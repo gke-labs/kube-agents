@@ -98,8 +98,8 @@ func broke(field, format string, args ...any) error {
 	return &RuleError{Field: field, Rule: fmt.Sprintf(format, args...)}
 }
 
-// Validate checks m against every rule in the Chat messages section for
-// carrier c. layout is the first broken rule outside mark, and a renderer
+// Validate checks m against every rule in the Chat messages section but
+// the wording one, which Lint checks, for carrier c. layout is the first broken rule outside mark, and a renderer
 // given one drops the whole message and posts the fallback; mark is a
 // broken mark, and drops the mark alone. On a terminal status-update only
 // the schema and the mark are read, so only they are checked.
@@ -260,10 +260,32 @@ func validateFold(f Fold) error {
 	return nil
 }
 
+// ButtonText is s without its Unicode format characters (category Cf: the
+// zero-width marks, the bidirectional controls, the tag block). A button's
+// label shows what a click will send, and the click arrives as the clicker's
+// own words, so nothing in either may be invisible or reorder what shows.
+// Emitters pass a label (and a reply) through it; the validator refuses what
+// it would remove.
+func ButtonText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// hasFormat reports whether s holds a character ButtonText removes.
+func hasFormat(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return unicode.Is(unicode.Cf, r) }) >= 0
+}
+
 // validateChoices holds the choice rules, the interactive-command one
 // included: a click posts the choice's reply (or text) as the clicker's own
 // message, so one the gateway would act on as a command, on any route and
-// in any task state, is refused.
+// in any task state, is refused. A reply holds its choice's text; the one
+// reply that may leave the text out is a fixed option reply
+// (chattext.IsOptionReply), which names the option and holds no other text.
 func validateChoices(choices []Choice) error {
 	if len(choices) > choicesMax {
 		return broke("choices", "%d choices, at most %d", len(choices), choicesMax)
@@ -273,8 +295,30 @@ func validateChoices(choices []Choice) error {
 		if err := between(field+".text", ch.Text, buttonTextMax); err != nil {
 			return err
 		}
+		if hasFormat(ch.Text) {
+			return broke(field+".text", "holds a format character (zero-width or bidirectional control)")
+		}
 		if chattext.IsCommand(ch.Text) {
 			return broke(field+".text", "%q is a gateway command", ch.Text)
+		}
+		if ch.Gateway {
+			// Only the gateway's own messages hand a press to it unclaimed;
+			// a carried one's question is the adapter's to settle.
+			return broke(field+".gateway", "is set by the gateway alone")
+		}
+		if ch.NewestOnly {
+			// Only the gateway knows which of its posts is the card of an
+			// alert run, and only the gateway may set the mark (no post sets
+			// it yet).
+			return broke(field+".newestOnly", "is set by the gateway alone")
+		}
+		// A look-alike of a confirm card's button, which the gateway refuses
+		// anyway unless it is pressed on the card itself.
+		if IsProposalReply(ch.Text) {
+			return broke(field+".text", "is a gateway proposal answer")
+		}
+		if IsProposalReply(ch.Reply) {
+			return broke(field+".reply", "is a gateway proposal answer")
 		}
 		if ch.Reply == "" {
 			continue
@@ -282,7 +326,10 @@ func validateChoices(choices []Choice) error {
 		if err := capped(field+".reply", ch.Reply, replyMax); err != nil {
 			return err
 		}
-		if !strings.Contains(ch.Reply, ch.Text) {
+		if hasFormat(ch.Reply) {
+			return broke(field+".reply", "holds a format character (zero-width or bidirectional control)")
+		}
+		if !strings.Contains(ch.Reply, ch.Text) && !chattext.IsOptionReply(ch.Reply) {
 			return broke(field+".reply", "does not contain the choice's text %q", ch.Text)
 		}
 		if chattext.IsCommand(ch.Reply) {
@@ -300,6 +347,9 @@ func validateLinks(links []Link) error {
 		field := fmt.Sprintf("links[%d]", i)
 		if err := between(field+".text", link.Text, buttonTextMax); err != nil {
 			return err
+		}
+		if hasFormat(link.Text) {
+			return broke(field+".text", "holds a format character (zero-width or bidirectional control)")
 		}
 		host, err := urlHost(link.URL)
 		if err != nil {

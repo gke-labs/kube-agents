@@ -14,17 +14,17 @@ these names:
   - `Merge labels`: the label test of Tide's query for this repository, read
     from the labels.
 
-A smoke green from before the blocking job changed what it grades does not
-pass. While the repository variable SMOKE_PIN_NOT_BEFORE holds a UTC time, the
-same cutoff `pin_smoke_status.py` applies to its re-pins, `Smoke gate` stays
-pending on a green whose build first reported before that time, until a run
-from after it replaces it. The time is the earliest success status on the
-commit naming the same build, as that script reads it: a re-pin is a fresh copy
-with its own creation time. A green with no build link counts from the earliest
-success with none. That is one more read per green while the variable is set,
-skipped when the head `Smoke gate` is already green.
+A smoke green from before the blocking job changed what it grades does not pass.
+While the repository variable SMOKE_PIN_NOT_BEFORE holds a UTC time,
+`Smoke gate` stays pending on a green whose build first reported before that
+time, until a run from after it replaces it. The time is the earliest success
+status on the commit naming the same build: each re-pin that the retired
+`pin_smoke_status.py` posted is a fresh copy with its own creation time. A green
+with no build link counts from the earliest success with none. That is one more
+read per green while the variable is set, skipped when the head `Smoke gate` is
+already green.
 An `/override` links its own comment, so it counts from when it was posted. A
-green that `pin_smoke_status.py` expired carries its note and stays pending
+green that the retired `pin_smoke_status.py` expired carries its note and stays pending
 even after the variable is cleared. A green from before the cutoff that the
 script did not expire, because Tide already saw it as stale, has no note. So
 leave the variable set: clearing it lets such a green pass again. An
@@ -76,9 +76,28 @@ The sweep posts one comment on such a pull request, with the reason and what
 to do for that reason. The first step is always a push: a fix, a rebase, or an
 empty commit. For a failed check, or a reason the comment does not name, a
 write user's re-add command follows if the push does not work.
+
+When the repository variable `SMOKE_TRIGGER_MODE` is set to `approval` or
+`push` (default `off`, inert), `sweep` also delegates to `scripts/smoke_trigger.py`
+to post a deduplicated `/test pull-kube-agents-smoke-test` comment using a
+separate narrow `permission-pull-requests: write` App token
+(`SMOKE_TRIGGER_TOKEN`). Unresolved review threads are fetched lazily via
+`hold_unresolved_threads.unresolved_threads` only for eligible approved pull
+requests so `PULLS_QUERY` stays light, and external approved pull requests
+without `ok-to-test` wait unless `SMOKE_TRIGGER_ALLOW_EXTERNAL=true` (set only
+after the posting App is added to Prow's `trusted_apps`). Trigger config errors
+or missing `SMOKE_TRIGGER_TOKEN` disable only the smoke trigger for that run
+and exit non-zero without blocking auto-merge or dequeue.
+
+`smoke-trigger-test` is a hand-started check that the narrow token can post:
+it posts one test comment, which is not a command, on one open pull request
+whose author started the run (`smoke_trigger.post_test_comment`), and makes no
+other write.
 """
 
 import argparse
+import http.client
+import json
 import os
 import re
 import sys
@@ -89,7 +108,7 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-from github_api import PER_PAGE, GitHubAPI, log  # noqa: E402
+from github_api import PER_PAGE, GitHubAPI, has_marker_comment, is_refusal, log  # noqa: E402
 
 #: The queue is `main`'s alone; a release line still merges through Tide.
 BASE = "main"
@@ -100,12 +119,22 @@ SMOKE_CONTEXT = "pull-kube-agents-smoke-test"
 SMOKE_GATE = "Smoke gate"
 LABELS_GATE = "Merge labels"
 GATES = (SMOKE_GATE, LABELS_GATE)
-#: The repository variable that holds the smoke cutoff (module docstring), read as
-#: `pin_smoke_status.py` reads it.
+#: The repository variable that holds the smoke cutoff (module docstring).
 NOT_BEFORE_ENV = "SMOKE_PIN_NOT_BEFORE"
+#: Narrow `pull-requests: write`-only App token used to post `/test` when on-demand smoke triggering is enabled.
+SMOKE_TRIGGER_TOKEN_ENV = "SMOKE_TRIGGER_TOKEN"
+#: Repository variable (`true`/`false`, default `false`) enabling approval triggers on external PRs lacking `ok-to-test`.
+SMOKE_TRIGGER_EXTERNAL_ENV = "SMOKE_TRIGGER_ALLOW_EXTERNAL"
+#: The subcommand that posts one test comment with the narrow token (module docstring).
+SMOKE_TRIGGER_TEST_COMMAND = "smoke-trigger-test"
+ENV_TRUE = "true"
+ENV_FALSE = "false"
+PR_STATE_OPEN = "open"
+#: Transport errors treated as transient during on-demand smoke triggering (unless `is_refusal` says 4xx).
+_TRANSIENT_TRIGGER_ERRORS = (OSError, http.client.HTTPException, json.JSONDecodeError)
 #: What `Smoke gate` says while it waits on a green from before the cutoff.
 SMOKE_PREDATES = f"smoke predates {NOT_BEFORE_ENV}; push a new commit to rerun {SMOKE_CONTEXT}"
-#: The note `pin_smoke_status.py` (EXPIRED_NOTE) adds to a pre-cutoff green that Tide still
+#: The note the retired `pin_smoke_status.py` added to a pre-cutoff green that Tide still
 #: credited. It holds that green with or without the variable, as it did for Tide.
 SMOKE_EXPIRED_NOTE = f"(predates {NOT_BEFORE_ENV}: retest)"
 #: Tide's query for this repository (`prow/oss/config.yaml` in oss-test-infra) wanted both.
@@ -123,12 +152,29 @@ HOLD_LABELS = (
 STICKY_LGTM_TEAM = "gke-labs/Googlers"
 #: `skip_if_only_changed` of `pull-kube-agents-smoke-test` in oss-test-infra
 #: `prow/prowjobs/gke-labs/kube-agents/kube-agents-presubmits.yaml`. Keep the two identical.
-#: k8s-api-proxy/ is there by choice, and only until the sandbox routes kubectl through the
-#: proxy (issue #4087); test_merge_gate fails once it does.
+#: It names only paths the eval never reads, so a new folder runs the eval until it is added
+#: here; past the folders, only `_test.go`, `scripts/test_*.py`, `agents/` test/testdata paths
+#: excluded by `.dockerignore` and `.gcloudignore`, `check_*.py`, and `print_instructions_*.sh`
+#: match new files. `test_smoke_skip_paths.py` fails if it covers anything the presubmit reads.
 SMOKE_SKIP_RE = re.compile(
-    r"^(docs/|\.github/|examples/|tests/|scripts/release/|scripts/eval_dashboard/|k8s-api-proxy/)"
-    r"|^scripts/test_[^/]+\.py$|^[^/]+\.md$"
-    r"|^(LICENSE|OWNERS|OWNERS_ALIASES|\.gitignore|install\.sh|upgrade\.sh|uninstall\.sh)$"
+    r"^(docs/|\.github/|\.agents/|\.claude/|examples/|tests/|admin_console/|terraform/"
+    r"|agents/contributor/|bench/cuj/|bench/dashboard/|bench/tests/"
+    r"|hack/slack-live-check/|scripts/dev/|scripts/eval_dashboard/|scripts/feedback_form/"
+    r"|scripts/release/|scripts/testdata/)"
+    r"|^agents/(.+/)?(test_[^/]+\.py|conftest\.py|(tests|__tests__|testdata)/.+|[^/]+\.py\.fixture)$"
+    r"|^agents/platform/scripts/(chat_cases|credential_proxy_test_support|no_live_google_auth"
+    r"|no_live_kubectl)\.py$"
+    r"|^scripts/test_[^/]+\.py$|_test\.go$|^[^/]+\.md$|^(hack|scripts)/[^/]+\.md$"
+    r"|^hack/(ci-dashboard-refresh\.sh|conformance-mutations\.py|pool_pressure_cron\.sh"
+    r"|slack-live-check-run\.sh)$"
+    r"|^scripts/(case_owner|check_[a-z_]+|classify_risk|domain_allowlist|domain_coverage"
+    r"|eval_rosters|generate_docs|github_api|hold_unresolved_threads|merge_gate"
+    r"|notify_broken_main|notify_flaky_check|pool_pressure|request_reviewers|rerun_failed_checks"
+    r"|skill_overlay|sync-upstream-skills)\.py$"
+    r"|^scripts/installer/(README\.md|common\.sh|installer_common\.sh|min_versions\.sh"
+    r"|print_instructions_[a-z]+\.sh)$"
+    r"|^(LICENSE|OWNERS|OWNERS_ALIASES|\.gitignore|install\.sh|upgrade\.sh|uninstall\.sh"
+    r"|install\.defaults\.env|install\.env\.example|requirements-test\.txt)$"
 )
 #: GitHub lists at most this many files for a pull request; a list that long may be cut short.
 FILES_CEILING = 3000
@@ -235,6 +281,13 @@ PUSH_REMOVAL_WINDOW = timedelta(minutes=2)
 CHECK_SUITES_READ = 10
 #: Queue removals read per pull request: enough to count the `failed_checks` ones since the push.
 REMOVALS_READ = 10
+#: Open pull requests read per page of the sweep's query. Each node carries labels, the queue
+#: entry, the head's check suites and its whole status rollup, so GitHub answers one page as a
+#: heavy request; at 50 the query began timing out with HTTP 504 at the repository's open-PR count,
+#: failing the scheduled sweep so approved pull requests were not enqueued. A smaller page keeps
+#: each request inside GitHub's gateway timeout; the retry in github_api does not help a request
+#: that is too heavy to answer at all, only one that fails in transit.
+PULLS_PAGE_SIZE = 20
 #: How many times per head commit the sweep puts a pull request back after `failed_checks`
 #: removals. `LEFT_OUT_HEADLINES` and the sweep's log line say "one retry"; change them with it.
 FAILED_CHECKS_RETRIES = 1
@@ -243,10 +296,10 @@ FAILED_CHECKS_RETRIES = 1
 PULLS_QUERY = """
 query($owner: String!, $name: String!, $base: String!, $after: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, baseRefName: $base, first: 50, after: $after) {
+    pullRequests(states: OPEN, baseRefName: $base, first: %(page)d, after: $after) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        id number isDraft headRefOid
+        id number isDraft headRefOid authorAssociation
         labels(first: 100) { nodes { name } }
         autoMergeRequest { enabledAt }
         mergeQueueEntry { id }
@@ -357,7 +410,7 @@ def smoke_first_reported(api, sha):
 
     The earliest success status naming the same build (its target URL); for a
     status with no link, the earliest success with none, because each re-pin
-    copies it with a new creation time. None
+    copied it with a new creation time. None
     when the latest smoke status is not green or a creation time is unreadable
     or zoneless, which the cutoff counts as before it.
     """
@@ -435,7 +488,7 @@ def post_verdicts(api, pull, results, dry_run=False):
     return lines
 
 
-def gate_pull(api, pull, dry_run=False, not_before=None):
+def gate_pull(api, pull, dry_run=False, not_before=None, files_fn=None):
     """Decide and post the two statuses for one pull request on `main`."""
     if pull["base"] not in BASES:
         return [f"#{pull['number']}: targets {pull['base']}, not {BASE}; left to Tide"]
@@ -443,9 +496,8 @@ def gate_pull(api, pull, dry_run=False, not_before=None):
     # cutoff says. Do not read the build history for it on each sweep.
     if (pull["statuses"].get(SMOKE_GATE) or (None,))[0] == SUCCESS:
         not_before = None
-    results = verdicts(
-        pull, lambda: changed_files(api, pull["number"]), not_before, lambda: smoke_first_reported(api, pull["sha"])
-    )
+    get_files = files_fn or (lambda: changed_files(api, pull["number"]))
+    results = verdicts(pull, get_files, not_before, lambda: smoke_first_reported(api, pull["sha"]))
     return post_verdicts(api, pull, results, dry_run=dry_run)
 
 
@@ -605,8 +657,7 @@ def comment_left_out(api, pull, line, dry_run=False):
     path = f"/repos/{api.repo}/issues/{pull['number']}/comments"
     try:
         # The marker comment is newer than the removal, so only comments since then can hold it.
-        since = f"{path}?since={removed}" if removed else path
-        if any((comment.get("body") or "").startswith(marker) for comment in api.get_all(since)):
+        if has_marker_comment(api, pull["number"], marker, since=removed):
             return f"#{pull['number']}: left-out comment already posted"
         if not dry_run:
             body = left_out_comment(pull, marker, line)
@@ -622,12 +673,12 @@ def parse_time(stamp):
 
 
 def graphql_pulls(api, base=BASE, actor=SWEEP_ACTOR):
-    """Every open pull request on `base`, with what the sweep reads, in one query per 50."""
+    """Every open pull request on `base`, with what the sweep reads, a page (`PULLS_PAGE_SIZE`) per query."""
     owner, name = api.repo.split("/", 1)
     pulls = []
     after = None
     while True:
-        page = api.graphql(PULLS_QUERY % {"removals": REMOVALS_READ, "suites": CHECK_SUITES_READ}, {"owner": owner, "name": name, "base": base, "after": after})
+        page = api.graphql(PULLS_QUERY % {"removals": REMOVALS_READ, "suites": CHECK_SUITES_READ, "page": PULLS_PAGE_SIZE}, {"owner": owner, "name": name, "base": base, "after": after})
         page = page["repository"]["pullRequests"]
         for node in page["nodes"]:
             commits = node["commits"]["nodes"]
@@ -638,6 +689,7 @@ def graphql_pulls(api, base=BASE, actor=SWEEP_ACTOR):
                 "sha": node["headRefOid"],
                 "base": base,
                 "draft": node["isDraft"],
+                "author_association": node.get("authorAssociation"),
                 "labels": {label["name"] for label in node["labels"]["nodes"]},
                 "auto_merge": node["autoMergeRequest"] is not None,
                 "queue_entry": (node["mergeQueueEntry"] or {}).get("id"),
@@ -651,11 +703,158 @@ def graphql_pulls(api, base=BASE, actor=SWEEP_ACTOR):
         after = page["pageInfo"]["endCursor"]
 
 
-def sweep(api, base=BASE, enqueuer=None, actor=SWEEP_ACTOR, dry_run=False, not_before=None):
-    """Re-post head statuses and reconcile auto-merge for every pull request. (lines, failures).
+def allow_external_smoke_from_env(environ=None):
+    """Whether `SMOKE_TRIGGER_ALLOW_EXTERNAL` is explicitly `true` (default `False`)."""
+    env = os.environ if environ is None else environ
+    raw = (env.get(SMOKE_TRIGGER_EXTERNAL_ENV) or "").strip().lower()
+    if not raw or raw == ENV_FALSE:
+        return False
+    if raw == ENV_TRUE:
+        return True
+    raise ValueError(f"{SMOKE_TRIGGER_EXTERNAL_ENV} must be {ENV_TRUE!r} or {ENV_FALSE!r}; got {raw!r}")
+
+
+def _smoke_trigger_runtime(repo, *, base=BASE, dry_run=False, environ=None):
+    """Load smoke-trigger config and optional narrow-scoped poster without aborting enqueueing."""
+    import smoke_trigger  # lazy: smoke_trigger imports merge_gate at module load
+
+    env = os.environ if environ is None else environ
+    try:
+        config = smoke_trigger.TriggerConfig.from_env(env)
+        allow_external = allow_external_smoke_from_env(env)
+    except ValueError as error:
+        return None, None, False, [f"invalid smoke trigger config; skipping trigger: {error}"], 1
+    if base != BASE or config.mode == smoke_trigger.MODE_OFF or dry_run:
+        return config, None, allow_external, [], 0
+    smoke_token = (env.get(SMOKE_TRIGGER_TOKEN_ENV) or "").strip()
+    if not smoke_token:
+        return (
+            None,
+            None,
+            False,
+            [
+                f"{SMOKE_TRIGGER_TOKEN_ENV} is required when {smoke_trigger.MODE_ENV}={config.mode} "
+                f"(unless --dry-run; also check {smoke_trigger.MODE_ENV} for leading/trailing whitespace "
+                f"and the token-mint step); skipping trigger"
+            ],
+            1,
+        )
+    poster = GitHubAPI(repo, smoke_token, user_agent=USER_AGENT)
+    return config, poster, allow_external, [], 0
+
+
+def _memoized_files(api, number):
+    """Return a zero-arg callable that fetches `/pulls/{number}/files` at most once."""
+    cached = None
+
+    def get_files():
+        nonlocal cached
+        if cached is None:
+            try:
+                cached = changed_files(api, number)
+            except Exception:
+                get_files.failed = True
+                raise
+        return cached
+
+    get_files.failed = False
+    return get_files
+
+
+def _confirm_pull_head(api, pull):
+    """Read live head SHA, labels, and commit statuses right before posting `/test`; fail closed."""
+    fresh = api.get(f"/repos/{api.repo}/pulls/{pull['number']}")
+    if not isinstance(fresh, dict):
+        return None, ()
+    if fresh.get("draft") is not False or fresh.get("state") != PR_STATE_OPEN:
+        return None, ()
+    if (fresh.get("base") or {}).get("ref") != pull["base"]:
+        return None, ()
+    raw_labels = fresh.get("labels")
+    if not isinstance(raw_labels, list):
+        return None, ()
+    head_sha = (fresh.get("head") or {}).get("sha")
+    # Re-check statuses directly via REST to close both mid-sweep TOCTOU and 100-item GraphQL rollup truncation.
+    if head_sha == pull["sha"] and latest_statuses(api, head_sha).get(SMOKE_CONTEXT) is not None:
+        return None, ()
+    labels = {label["name"] for label in raw_labels}
+    return head_sha, labels
+
+
+def _trigger_smoke_for_pull(
+    api,
+    pull,
+    files_fn,
+    smoke_config,
+    smoke_poster,
+    *,
+    allow_external_smoke=False,
+    dry_run=False,
+):
+    """Run `smoke_trigger.maybe_trigger` for one pull request, isolating errors from enqueueing.
+
+    Returns ``(log_line_or_none, count_as_failure)``. Only transport errors that
+    are not 4xx refusals (`_TRANSIENT_TRIGGER_ERRORS`) leave the sweep green for
+    retry on the next run; refusals, GraphQL errors, and programming bugs stay
+    isolated from enqueue/dequeue but count as failures.
+    """
+    import smoke_trigger  # lazy: smoke_trigger imports merge_gate at module load
+
+    if smoke_config.mode == smoke_trigger.MODE_OFF or pull.get("queue_entry") is not None:
+        return None, False
+    if not dry_run and smoke_poster is None:
+        return f"#{pull['number']}: smoke trigger enabled without smoke_poster; skipping", True
+    try:
+        trigger_pull = dict(pull)
+        if (
+            smoke_config.mode == smoke_trigger.MODE_APPROVAL
+            and not pull["draft"]
+            and pull["statuses"].get(SMOKE_CONTEXT) is None
+            and labels_verdict(pull["labels"])[0] == SUCCESS
+            and (allow_external_smoke or smoke_trigger.is_trusted_pull(pull))
+            and smoke_required(files_fn())
+        ):
+            import hold_unresolved_threads
+
+            trigger_pull["unresolved_threads"] = hold_unresolved_threads.unresolved_threads(api, pull["number"])
+        # Omit `since` so an earlier marker on a re-pushed/reverted SHA (or a PR without checkSuites) is never missed.
+        line = smoke_trigger.maybe_trigger(
+            api,
+            trigger_pull,
+            files_fn,
+            smoke_config,
+            poster=smoke_poster,
+            poster_can_trigger_external=allow_external_smoke,
+            confirm_head_fn=lambda: _confirm_pull_head(api, pull),
+            dry_run=dry_run,
+        )
+        return line, False
+    except Exception as error:
+        if is_refusal(error):
+            return f"#{pull['number']}: smoke trigger refused: {error}", True
+        if isinstance(error, _TRANSIENT_TRIGGER_ERRORS):
+            return f"#{pull['number']}: smoke trigger skipped after transient error: {error}", False
+        return f"#{pull['number']}: smoke trigger failed: {error}", True
+
+
+def sweep(
+    api,
+    base=BASE,
+    enqueuer=None,
+    actor=SWEEP_ACTOR,
+    dry_run=False,
+    not_before=None,
+    smoke_config=None,
+    smoke_poster=None,
+    allow_external_smoke=False,
+):
+    """Re-post head statuses, reconcile auto-merge, and optionally trigger on-demand smoke. (lines, failures).
 
     `api` reads, posts statuses, and posts the left-out comment; `enqueuer`,
-    the App token, makes the auto-merge and dequeue calls.
+    the App token, makes the auto-merge and dequeue calls; `smoke_poster`, a
+    narrow `pull-requests: write`-only App token, posts `/test` on `BASE`
+    (`main`) when `smoke_config` is enabled (`mode != 'off'`). Scratch-branch
+    sweeps (`merge-queue-dry-run`) never post live smoke trigger comments.
 
     Statuses are refreshed only for pull requests that pass the label test:
     those are the ones the queue can take, and refreshing every open pull
@@ -665,10 +864,21 @@ def sweep(api, base=BASE, enqueuer=None, actor=SWEEP_ACTOR, dry_run=False, not_b
     enqueuer = enqueuer or api
     lines = []
     failures = 0
+    active_smoke_config = None
+    if base == BASE and smoke_config is not None:
+        import smoke_trigger  # lazy: smoke_trigger imports merge_gate at module load
+
+        if smoke_config.mode != smoke_trigger.MODE_OFF:
+            if not dry_run and smoke_poster is None:
+                failures += 1
+                lines.append("smoke trigger enabled without smoke_poster; skipping")
+            else:
+                active_smoke_config = smoke_config
     for pull in graphql_pulls(api, base, actor):
+        files_fn = _memoized_files(api, pull["number"])
         try:
             if not pull["draft"] and labels_verdict(pull["labels"])[0] == SUCCESS:
-                lines += gate_pull(api, pull, dry_run=dry_run, not_before=not_before)
+                lines += gate_pull(api, pull, dry_run=dry_run, not_before=not_before, files_fn=files_fn)
             action = enqueue_action(pull)
             if action == ENABLE and not dry_run:
                 enqueuer.graphql(ENABLE_MUTATION, {"id": pull["id"]})
@@ -690,6 +900,20 @@ def sweep(api, base=BASE, enqueuer=None, actor=SWEEP_ACTOR, dry_run=False, not_b
         except Exception as error:  # one pull request must not stop the sweep
             failures += 1
             lines.append(f"#{pull['number']}: failed: {error}")
+        if active_smoke_config is not None and not files_fn.failed:
+            trigger_line, trigger_failed = _trigger_smoke_for_pull(
+                api,
+                pull,
+                files_fn,
+                active_smoke_config,
+                smoke_poster,
+                allow_external_smoke=allow_external_smoke,
+                dry_run=dry_run,
+            )
+            if trigger_line:
+                lines.append(trigger_line)
+            if trigger_failed:
+                failures += 1
     return lines, failures
 
 
@@ -708,6 +932,12 @@ def _parse_args(argv):
     sweep_ = sub.add_parser("sweep", help="refresh statuses and reconcile auto-merge for every pull request on a base")
     sweep_.add_argument("--base", default=BASE, choices=BASES)
     sweep_.add_argument("--actor", default=SWEEP_ACTOR, help="the login ENQUEUE_TOKEN acts as: the App's slug")
+    trigger_test = sub.add_parser(
+        SMOKE_TRIGGER_TEST_COMMAND,
+        help=f"post one test comment with {SMOKE_TRIGGER_TOKEN_ENV}; exit 1 unless it was posted",
+    )
+    trigger_test.add_argument("--number", required=True, help="an open pull request the --actor wrote")
+    trigger_test.add_argument("--actor", required=True, help="the login that started the run")
     return parser.parse_args(argv)
 
 
@@ -734,13 +964,35 @@ def main(argv=None):
     elif args.command == "group":
         passed, line = cmd_group(api, args.ref, args.gate, not_before=not_before)
         lines, failures = [line], 0 if passed else 1
+    elif args.command == SMOKE_TRIGGER_TEST_COMMAND:
+        import smoke_trigger  # lazy: smoke_trigger imports merge_gate at module load
+
+        smoke_token = (os.environ.get(SMOKE_TRIGGER_TOKEN_ENV) or "").strip()
+        poster = GitHubAPI(args.repo, smoke_token, user_agent=USER_AGENT) if smoke_token else None
+        line, posted = smoke_trigger.post_test_comment(api, poster, args.number, args.actor, dry_run=args.dry_run)
+        lines, failures = [line], 0 if posted else 1
     else:
         enqueue_token = os.environ.get("ENQUEUE_TOKEN")
         if not enqueue_token and not args.dry_run:
             print("ENQUEUE_TOKEN is required unless --dry-run", file=sys.stderr)
             return 2
         enqueuer = GitHubAPI(args.repo, enqueue_token, user_agent=USER_AGENT) if enqueue_token else None
-        lines, failures = sweep(api, args.base, enqueuer, args.actor, dry_run=args.dry_run, not_before=not_before)
+        smoke_config, smoke_poster, allow_external_smoke, config_lines, config_failures = _smoke_trigger_runtime(
+            args.repo, base=args.base, dry_run=args.dry_run
+        )
+        lines, failures = sweep(
+            api,
+            args.base,
+            enqueuer,
+            args.actor,
+            dry_run=args.dry_run,
+            not_before=not_before,
+            smoke_config=smoke_config,
+            smoke_poster=smoke_poster,
+            allow_external_smoke=allow_external_smoke,
+        )
+        lines = config_lines + lines
+        failures += config_failures
     for line in lines:
         log(line)
     return 1 if failures else 0

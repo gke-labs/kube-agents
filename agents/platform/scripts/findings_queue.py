@@ -15,6 +15,7 @@ import json
 import re
 import sqlite3
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from typing import Any, Iterable, Mapping
@@ -22,6 +23,7 @@ from typing import Any, Iterable, Mapping
 __all__ = [
     "FindingError",
     "FindingNotFound",
+    "FindingOfOtherSource",
     "init_findings_schema",
     "derive_finding_id",
     "rank_score",
@@ -56,6 +58,14 @@ class FindingNotFound(KeyError):
     """No row with that id. A distinct type because the caller maps it to 404,
     and a bare `KeyError` from a missing dict key anywhere in the call tree
     would then be reported to the agent as a finding that does not exist."""
+
+
+class FindingOfOtherSource(FindingNotFound):
+    """The row is there, and it is not of the source the caller held its verb to.
+
+    A `FindingNotFound`, so the caller gets the answer of a row that is not
+    there: the answer does not say which ids of other sources exist. The type
+    is for the server's log. Its arguments are the row's id and source."""
 
 
 SOURCES = ("inventory", "event-watcher", "audit", "upgrade-readiness")
@@ -113,6 +123,8 @@ PACED_PUBLISHERS = ("nudge", "first_report")
 # The two classes an item is counted under when it is added. Stored with the
 # addition so a later re-score cannot move it from one day's count to the other.
 ITEM_CLASSES = ("critical", "noncritical")
+# The key of `additions_on` that names the line of each addition that day.
+ADDITIONS_LINES_KEY = "lines"
 # The first UTC hour new criticals may be added and pending ones reminded:
 # after the last daily audit, and not the middle of the night in the US.
 REMIND_HOUR = 12
@@ -681,6 +693,35 @@ def get_finding(conn: sqlite3.Connection, finding_id: str) -> dict | None:
     return _row_to_finding(row) if row else None
 
 
+def _held_finding(conn: sqlite3.Connection, finding_id: str, source: str | None) -> dict:
+    """The row a verb names by id, held to `source` when the caller names one.
+
+    The state homes design (docs/designs/platform-as-profile-state-homes.md,
+    question 5) holds a verb with a finding id to the one source of its
+    caller: the source that the stream's row names in the design's table of
+    streams, which is not built. The check is here. It holds a verb only
+    when its caller names a source: `None` is a caller that names none, and
+    it gets the finding of any source, as before. So the hold is as strong
+    as the caller that names the source.
+
+    A named source is one of `SOURCES`. The empty string is not one, so a
+    caller that sends an empty name is refused and is not left without a
+    hold. The source is the one the finding has now: a registration by
+    another source rewrites it, but not on a dismissed finding
+    (`_register_one`). The server runs the verb in one transaction
+    (`session_kv_server._findings_write`), so the source cannot change
+    between this read and the write.
+    """
+    if source is not None and source not in SOURCES:
+        raise FindingError(f"source is {_brief(source)}; must be one of {list(SOURCES)}")
+    current = get_finding(conn, finding_id)
+    if current is None:
+        raise FindingNotFound(finding_id)
+    if source is not None and current["source"] != source:
+        raise FindingOfOtherSource(current["id"], current["source"])
+    return current
+
+
 # --------------------------------------------------------------------------
 # Registration (§5.2)
 # --------------------------------------------------------------------------
@@ -889,8 +930,11 @@ def mark_surfaced(
     publisher: str = "",
     added_class: str = "",
     run: str = "",
+    source: str | None = None,
 ) -> dict:
     """Record that this row was named in a message, after the send.
+
+    `source` holds the verb to a row of that source (`_held_finding`).
 
     Only a paced publisher passes `publisher`, and only that sets
     `first_shown_at`, on the row's first paced showing: a row named in answer
@@ -913,9 +957,7 @@ def mark_surfaced(
             raise FindingError("added_class is recorded only by a paced publisher")
         if added_class not in ITEM_CLASSES:
             raise FindingError(f"added_class is {_brief(added_class)}; must be one of {list(ITEM_CLASSES)}")
-    current = get_finding(conn, finding_id)
-    if current is None:
-        raise FindingNotFound(finding_id)
+    current = _held_finding(conn, finding_id, source)
     if publisher and current["state"] not in UNDECIDED_STATES:
         raise FindingError(
             f"{finding_id} is {current['state']}; a paced publisher shows only a row in {list(UNDECIDED_STATES)}"
@@ -940,23 +982,26 @@ def mark_surfaced(
     return get_finding(conn, finding_id)
 
 
-def patch_finding(conn: sqlite3.Connection, finding_id: str, patch: Any) -> dict:
+def patch_finding(conn: sqlite3.Connection, finding_id: str, patch: Any, source: str | None = None) -> dict:
     """The three human transitions, the early end of a snooze, and PR reconciliation.
+
+    `source` holds the verb to a row of that source (`_held_finding`). Under
+    a hold, no row of another source changes, also not by the decision on the
+    item below: it reaches the rows of the named source alone, and neither
+    list of its answer names a row of another source.
 
     A decision (`DECISION_STATES`) on a row that is an item at all (not
     `rolled_up`) covers the named rows of its item: every other row with the
     same `item_key` that `decided_with_item` accepts and that is in
     `CASCADE_STATES` takes the same state and `snoozed_until`. Their ids come
-    back as `item_rows_decided`. Without it, the nudge names one id for a
+    back as `item_rows_decided`. Without it, the nudge keeps one id for a
     gathered line, the user decides it, and the line stays pending. A
     `queued` row of the item, which no message has named, keeps its state:
     its id comes back as `item_rows_left_open`.
     """
     if not isinstance(patch, dict):
         raise FindingError("patch must be an object")
-    current = get_finding(conn, finding_id)
-    if current is None:
-        raise FindingNotFound(finding_id)
+    current = _held_finding(conn, finding_id, source)
 
     assignments, values = [], []
 
@@ -1014,7 +1059,9 @@ def patch_finding(conn: sqlite3.Connection, finding_id: str, patch: Any) -> dict
                 _row_to_finding,
                 conn.execute(f"{_SELECT} WHERE state IN ({placeholders}) AND id != ?", (*UNDECIDED_STATES, finding_id)),
             )
-            if item_key(sibling) == key and decided_with_item(sibling)
+            if item_key(sibling) == key
+            and decided_with_item(sibling)
+            and (source is None or sibling["source"] == source)
         ]
         siblings = [sibling["id"] for sibling in undecided if sibling["state"] in CASCADE_STATES]
         for sibling in siblings:
@@ -1047,11 +1094,13 @@ def record_verification(
     observed: str = "",
     rubric: Any = None,
     object_missing: bool = False,
+    source: str | None = None,
 ) -> dict:
-    """§7.4's three outcomes. "Could not verify" is not "no longer reproduces"."""
-    current = get_finding(conn, finding_id)
-    if current is None:
-        raise FindingNotFound(finding_id)
+    """§7.4's three outcomes. "Could not verify" is not "no longer reproduces".
+
+    `source` holds the verb to a row of that source (`_held_finding`).
+    """
+    current = _held_finding(conn, finding_id, source)
     outcome = _text(outcome, "outcome")
     if outcome not in VERIFY_OUTCOMES:
         raise FindingError(f"outcome is {_brief(outcome)}; must be one of {list(VERIFY_OUTCOMES)}")
@@ -1190,6 +1239,9 @@ def additions_on(conn: sqlite3.Connection, day: str) -> dict:
     Read from `findings_additions`, which only `mark_surfaced` writes and
     nothing clears: a dismissed, snoozed, resolved or recurred addition still
     spent that day's budget, and a line added twice in a day counts twice.
+    `lines` is the `item_key` of each addition that day, one entry per
+    addition, so `pace` can tell an announced line whose additions are all on
+    record from one with an addition whose marks all failed.
     """
     if not isinstance(day, str) or not DAY_RE.match(day):
         raise FindingError(f"day is {_brief(day)}; must be a UTC date, YYYY-MM-DD")
@@ -1202,7 +1254,13 @@ def additions_on(conn: sqlite3.Connection, day: str) -> dict:
         "SELECT added_class, COUNT(*) FROM findings_additions WHERE day = ? GROUP BY added_class", (day,)
     ):
         counts[added_class] = count
-    return {"day": day, **counts}
+    lines = [
+        json.loads(key)
+        for (key,) in conn.execute(
+            "SELECT item_key FROM findings_additions WHERE day = ? ORDER BY added_at, item_key", (day,)
+        )
+    ]
+    return {"day": day, **counts, ADDITIONS_LINES_KEY: lines}
 
 
 @dataclass(frozen=True)
@@ -1334,13 +1392,15 @@ def pace(
     rows: Iterable[Mapping],
     now: datetime,
     limits: PacingLimits,
-    added_today: Mapping[str, int],
+    added_today: Mapping[str, Any],
     may_add: bool = True,
     announced: Iterable[Iterable[str]] = (),
+    announced_ids: Iterable[str] | None = None,
 ) -> PacingPlan:
     """What a paced publisher names now, from the open rows in ranked order.
 
-    `added_today` is `additions_on` for now's UTC date. The rules, in order:
+    `added_today` is `additions_on` for now's UTC date: the counts by class,
+    and `lines`, the line of each addition on record. The rules, in order:
 
     - Stop-add: while any pending item is non-critical, nothing is added.
     - Criticals are added from `REMIND_HOUR`, up to `daily_criticals` a day.
@@ -1356,7 +1416,18 @@ def pace(
     `announced` is the keys of the items already added today. One that is
     still new (every mark of it failed) is not added again, counts as an
     addition of its class, as if `added_today` held it, and holds additions
-    back as a pending item of its class would.
+    back as a pending item of its class would. `announced_ids` is the ids of
+    the members those additions named: an announced item counts as one of
+    these only while one of those ids is still among its new members, so a
+    row that joined the line later (a decision left it open) is an ordinary
+    new item. None (a record from before the ids were kept) matches on the
+    key alone. An announced item whose line has as many entries in
+    `added_today["lines"]` as it was announced today had a mark succeed in each
+    of those additions, so `added_today` already counts it: it is not counted
+    again and does not stop additions, and it waits for tomorrow rather than
+    being added twice in a day. A recorded critical still holds non-criticals
+    back, as a critical waiting for the budget does. Without `lines`, every
+    announced item still new counts as unrecorded.
     """
     now = (now if now.tzinfo else now.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
     items, managed = _gather(rows)
@@ -1364,9 +1435,27 @@ def pace(
 
     pending = [item for item in items if item.pending]
     new = [item for item in items if not item.pending]
-    announced_keys = {tuple(key) for key in announced}
-    unrecorded = [item for item in new if item.key in announced_keys]
-    new = [item for item in new if item.key not in announced_keys]
+    announced = [tuple(key) for key in announced]
+    announced_keys = set(announced)
+    named = None if announced_ids is None else {str(finding_id) for finding_id in announced_ids}
+
+    def was_announced(item: Item) -> bool:
+        if item.key not in announced_keys:
+            return False
+        return named is None or any(str(member.get("id")) in named for member in item.members)
+
+    # A line announced twice today with one addition on record has a second
+    # addition whose marks all failed: it is still unrecorded.
+    recorded_lines = Counter(tuple(key) for key in added_today.get(ADDITIONS_LINES_KEY) or ())
+    times_announced = Counter(announced)
+
+    def on_record(item: Item) -> bool:
+        return recorded_lines[item.key] >= times_announced[item.key]
+
+    announced_today = [item for item in new if was_announced(item)]
+    unrecorded = [item for item in announced_today if not on_record(item)]
+    recorded = [item for item in announced_today if on_record(item)]
+    new = [item for item in new if not was_announced(item)]
 
     def spent(item_class: str) -> int:
         return int(added_today.get(item_class) or 0) + sum(1 for item in unrecorded if item.item_class == item_class)
@@ -1387,9 +1476,12 @@ def pace(
         # A critical left out of `add` waits for tomorrow's budget or today's
         # hour, and a non-critical added now would hold it back behind
         # stop-add. With a daily limit of 0 no critical is ever added, so none
-        # is waiting. A critical announced today but never recorded holds them
-        # back as a pending one would.
-        critical_waiting = limits.daily_criticals > 0 and len(new_critical) > len(add)
+        # is waiting. A recorded critical left new by a failed mark waits for
+        # tomorrow too. A critical announced today but never recorded holds
+        # them back as a pending one would.
+        critical_waiting = limits.daily_criticals > 0 and (
+            len(new_critical) > len(add) or any(item.item_class == critical for item in recorded)
+        )
         critical_unrecorded = any(item.item_class == critical for item in unrecorded)
         if (
             not pending_critical
@@ -1405,6 +1497,6 @@ def pace(
         add=add,
         remind=remind,
         blocking=blocking,
-        waiting=[item for item in new if item not in add],
+        waiting=[item for item in new if item not in add] + recorded,
         rolled_up=managed,
     )

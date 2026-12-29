@@ -1,7 +1,7 @@
 // hermes-bridge consumes tasks addressed to the platform profile and answers
-// them as turns on the pod's Hermes API server, or by one hermes CLI
-// subprocess per task on the cli executor. It runs as a sidecar in the
-// platform-agent pod. Design: a2a/docs/hermes-bridge.md.
+// them as turns on the pod's Hermes API server. It runs as a sidecar in the
+// platform-agent pod, from an image that holds this binary and nothing else
+// (a2a/Dockerfile.hermes-bridge). Design: a2a/docs/hermes-bridge.md.
 //
 // PLAYGROUND POSTURE: this deployment exists to prove the A2A fabric shape.
 // No queue-staleness guard is the playground, not the product; the stage-3
@@ -41,6 +41,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	hermesbridge "github.com/gke-labs/kube-agents/a2a/hermes-bridge"
+	"github.com/gke-labs/kube-agents/a2a/lib/memlimit"
 )
 
 const (
@@ -78,10 +79,29 @@ const (
 	// environment carries from the agent container's; the API executor's
 	// bearer token.
 	apiServerKeyEnv = "API_SERVER_KEY"
-	// executorEnv names the executor. Unset, the daemon picks the API
-	// executor when the key is present and the subprocess executor when it
-	// is not (bridgeExecutor).
+	// executorEnv names the executor. The daemon runs the API executor
+	// only: unset or "api" selects it, and executorRetiredCLI is refused at
+	// start (bridgeExecutor).
 	executorEnv = "BRIDGE_EXECUTOR"
+	// executorRetiredCLI is the subprocess executor's name, which the daemon
+	// used to accept: one `hermes chat` child per task. The bridge image no
+	// longer carries Hermes to run one, so the value is refused by name
+	// rather than passed on as an unknown executor.
+	executorRetiredCLI = "cli"
+	// memoryLimitEnv carries this container's memory limit in bytes, which
+	// the operator writes from the container's own limits.memory through the
+	// Downward API (a2aBridgeMemoryLimitEnvVar in
+	// k8s-operator/internal/controller/platformagent_a2a_bridge.go), so the
+	// soft limit follows whatever limit the cluster admitted, an Autopilot
+	// clamp included. Unset, the runtime default stands, which is how the
+	// bridge ran before it; an explicit GOMEMLIMIT wins (lib/memlimit).
+	memoryLimitEnv = "BRIDGE_MEMORY_LIMIT_BYTES"
+	// memoryLimitFraction is the share of the container limit the bridge
+	// takes as its soft limit. It is alone in its container, so the tenth
+	// left over is headroom for what the cgroup counts and the heap does
+	// not: goroutine stacks, the runtime's own structures, and the kernel's
+	// accounting.
+	memoryLimitFraction = 0.9
 
 	// saNamespaceFile is the kubelet's projection of the pod's own
 	// namespace, and it is capabilityScope's LAST rung rather than its
@@ -123,13 +143,20 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	if err := realMain(ctx, log); err != nil {
-		if errors.Is(err, errUsage) {
-			return exitUsage
-		}
+	return exitCode(realMain(ctx, log))
+}
+
+// exitCode maps realMain's result to the process exit: usage for a missing
+// or malformed environment, failure for anything else, zero for a clean stop.
+func exitCode(err error) int {
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, errUsage):
+		return exitUsage
+	default:
 		return exitFailure
 	}
-	return 0
 }
 
 // managedScopeDir is hermes's managed scope as this process sees it, the
@@ -152,6 +179,7 @@ func managedScopeDir() string {
 // logged where it is found and then returned; a missing NATS_URL returns
 // errUsage before anything is dialed.
 func realMain(ctx context.Context, log *slog.Logger) error {
+	applyMemoryLimit(log)
 	cfg, err := configFromEnv(log)
 	if err != nil {
 		return err
@@ -159,6 +187,12 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 
 	b, err := hermesbridge.New(ctx, cfg)
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			// Stopped (SIGTERM) while waiting for the bus: a clean stop, not
+			// an init failure.
+			log.Info("stopped while waiting for the bus")
+			return nil
+		}
 		log.Error("bridge init failed", "err", err)
 		return err
 	}
@@ -168,6 +202,22 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 	}
 	log.Info("bridge shut down cleanly")
 	return nil
+}
+
+// applyMemoryLimit sets the Go soft memory limit from the container's
+// admitted memory limit, before anything allocates in earnest, and logs one
+// line either way. Under GOGC's default pacing the heap may double between
+// collections whatever the cgroup says; a soft limit a tenth under the
+// container's makes the collector work before the kernel does. It does not
+// cap live heap: a bridge whose live data outgrows the container is still
+// OOM-killed, later.
+func applyMemoryLimit(log *slog.Logger) {
+	if limitBytes, applied, reason := memlimit.Apply(memoryLimitEnv, memoryLimitFraction); applied {
+		log.Info("Go soft memory limit set from the container's memory limit",
+			"bytes", limitBytes, "source", memoryLimitEnv, "fraction", memoryLimitFraction)
+	} else {
+		log.Info("Go soft memory limit not derived; the runtime default applies", "reason", reason)
+	}
 }
 
 // maxDurationSeconds is the largest count of seconds a time.Duration holds;
@@ -190,22 +240,30 @@ func progressInterval(log *slog.Logger, seconds int) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
-// bridgeExecutor is BRIDGE_EXECUTOR when set. Unset, it is the API executor
-// when the sidecar carries the pod's API server key, and the subprocess
-// executor, with a warning, when it does not: a sidecar declared before the
-// API executor existed has no key, and refusing to start would take the
-// agent pod down on an image bump. An explicit BRIDGE_EXECUTOR=api with no
-// key is still refused at start.
-func bridgeExecutor(log *slog.Logger) string {
-	if v := os.Getenv(executorEnv); v != "" {
-		return v
+// bridgeExecutor is the executor the environment names: the API executor
+// when BRIDGE_EXECUTOR is unset, else its value, which hermesbridge.New
+// checks. Two environments that used to select the subprocess executor are
+// refused here, before the bus is dialed, each with what to change:
+// BRIDGE_EXECUTOR=cli, and BRIDGE_EXECUTOR unset with no API server key (the
+// fallback a sidecar declared before the API executor relied on). The image
+// holds the bridge binary alone, so there is no Hermes for a child to run,
+// and starting anyway would fail every task instead of the container.
+func bridgeExecutor(log *slog.Logger) (string, error) {
+	v := os.Getenv(executorEnv)
+	if v == executorRetiredCLI {
+		log.Error("BRIDGE_EXECUTOR=cli is no longer supported: the bridge image carries no Hermes to run a subprocess per task. Remove BRIDGE_EXECUTOR (or set it to api) and give the sidecar the agent container's API_SERVER_KEY",
+			"executor_env", executorEnv, "key_env", apiServerKeyEnv, "supported", hermesbridge.ExecutorAPI)
+		return "", errUsage
 	}
-	if strings.TrimSpace(os.Getenv(apiServerKeyEnv)) == "" {
-		log.Warn("no API server key in the environment; running each task as a subprocess",
-			"key_env", apiServerKeyEnv, "executor", hermesbridge.ExecutorCLI)
-		return hermesbridge.ExecutorCLI
+	if v == "" && strings.TrimSpace(os.Getenv(apiServerKeyEnv)) == "" {
+		log.Error("API_SERVER_KEY is required: the bridge runs each task through the agent container's API server, and the subprocess executor it used to fall back to without the key is no longer supported. Set the sidecar's API_SERVER_KEY to the agent container's",
+			"key_env", apiServerKeyEnv, "executor", hermesbridge.ExecutorAPI)
+		return "", errUsage
 	}
-	return hermesbridge.ExecutorAPI
+	if v == "" {
+		return hermesbridge.ExecutorAPI, nil
+	}
+	return v, nil
 }
 
 // activityListen maps the environment's spelling of "off" to the Config's.
@@ -227,6 +285,10 @@ func configFromEnv(log *slog.Logger) (hermesbridge.Config, error) {
 		log.Error("NATS_URL is required")
 		return hermesbridge.Config{}, errUsage
 	}
+	executor, err := bridgeExecutor(log)
+	if err != nil {
+		return hermesbridge.Config{}, err
+	}
 	cfg := hermesbridge.Config{
 		NATSURL:      url,
 		Profile:      envOr("BRIDGE_PROFILE", defaultProfile),
@@ -234,21 +296,32 @@ func configFromEnv(log *slog.Logger) (hermesbridge.Config, error) {
 		TaskDeadline: time.Duration(envInt(log, "BRIDGE_TASK_DEADLINE_SECONDS", defaultTaskDeadlineSeconds)) * time.Second,
 		KillGrace:    time.Duration(envInt(log, "BRIDGE_KILL_GRACE_SECONDS", defaultKillGraceSeconds)) * time.Second,
 		KVBucket:     envOr("BRIDGE_KV_BUCKET", defaultKVBucket),
+		// Set by the operator (#4173): bind the pre-created intake durable.
+		DurablePrecreated: os.Getenv("BRIDGE_DURABLE_PRECREATED") == "true",
 		// The activity door (a2a/hermes-bridge/activity.go): on by default;
-		// each child is handed whatever address the door bound.
+		// the agent's hook posts to whatever address the door bound.
 		ActivityListen:   activityListen(envOr("BRIDGE_ACTIVITY_LISTEN", hermesbridge.DefaultActivityListen)),
 		ScratchDir:       os.Getenv("BRIDGE_SCRATCH_DIR"),
 		ManagedScopeDir:  managedScopeDir(),
 		ProgressInterval: progressInterval(log, envInt(log, "BRIDGE_PROGRESS_INTERVAL_SECONDS", defaultProgressIntervalSeconds)),
 		// The executor (a2a/hermes-bridge/api.go): a turn in the
-		// conversation's session through the pod's API server by default,
-		// BRIDGE_EXECUTOR=cli for the subprocess per task.
-		Executor:       bridgeExecutor(log),
-		APIURL:         envOr("BRIDGE_API_URL", hermesbridge.DefaultAPIURL),
-		APIModel:       envOr("BRIDGE_API_MODEL", hermesbridge.DefaultAPIModel),
-		APIKey:         os.Getenv(apiServerKeyEnv),
-		RouteURL:       envOr("BRIDGE_ROUTE_URL", hermesbridge.DefaultRouteURL),
-		RouteKey:       os.Getenv(hermesbridge.RouteKeyEnv),
+		// conversation's session through the pod's API server.
+		Executor: executor,
+		APIURL:   envOr("BRIDGE_API_URL", hermesbridge.DefaultAPIURL),
+		APIModel: envOr("BRIDGE_API_MODEL", hermesbridge.DefaultAPIModel),
+		APIKey:   os.Getenv(apiServerKeyEnv),
+		RouteURL: envOr("BRIDGE_ROUTE_URL", hermesbridge.DefaultRouteURL),
+		RouteKey: os.Getenv(hermesbridge.RouteKeyEnv),
+		// The channels an incident write may name (report_incident.go).
+		IncidentSlackHome:     os.Getenv(hermesbridge.IncidentSlackHomeEnv),
+		IncidentGchatHome:     os.Getenv(hermesbridge.IncidentGchatHomeEnv),
+		IncidentSlackHomeFile: os.Getenv(hermesbridge.IncidentSlackHomeFileEnv),
+		IncidentGchatHomeFile: os.Getenv(hermesbridge.IncidentGchatHomeFileEnv),
+		// The schedule destinations table, at the operator's mount: a fixed
+		// path, never the environment's (report_incident_destinations.go).
+		IncidentDestinationsFile: hermesbridge.DefaultIncidentDestinationsFile,
+		// Inject door routes, on an eval install alone (route.go).
+		InjectRoute:    hermesbridge.InjectRouteFromEnv(),
 		ActivitySecret: os.Getenv(hermesbridge.ActivitySecretEnv),
 		Logger:         log,
 		// The card stop's request to the same session-kv server
@@ -267,9 +340,6 @@ func configFromEnv(log *slog.Logger) (hermesbridge.Config, error) {
 		return hermesbridge.Config{}, err
 	}
 	cfg.Scope = scope
-	if bin := os.Getenv("HERMES_BIN"); bin != "" {
-		cfg.Command = []string{bin, "-p", cfg.Profile, "chat", "-Q", "-q"}
-	}
 	if user := os.Getenv("NATS_USER"); user != "" {
 		cfg.NATSOptions = append(cfg.NATSOptions, nats.UserInfo(user, os.Getenv("NATS_PASSWORD")))
 		// Push delivery answers on inbox subjects, and this user may only

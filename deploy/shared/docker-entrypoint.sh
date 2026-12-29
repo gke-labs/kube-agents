@@ -21,12 +21,22 @@ umask 0002
 # come up; every other non-zero exit there is still fatal. Change both together.
 readonly SANDBOX_MIRROR_RETRY_RC=2
 readonly OTEL_FLAG_DISABLED="--disabled"
-# The pinned tirith the image puts on PATH (deploy/docker/Dockerfile, a2a-tools).
-# Step 4.4 removes the per-home copies Hermes downloaded before it was there.
-readonly IMAGE_TIRITH=/usr/local/bin/tirith
+# The file name of the third-party command scanner earlier images let Hermes
+# download into each home. It is AGPL-licensed and no image runs it any more;
+# step 4.4 removes the copies left on the volume.
+readonly STALE_SCANNER_BINARY=tirith
+# Where that scanner kept its own files under a home: a downloaded threat
+# database, its state, and a log of the commands it scanned. Step 4.4 removes
+# the directory of the scanner's name under each.
+readonly STALE_SCANNER_DATA_PARENTS=".local/share .local/state"
 # The first four bytes of an ELF executable, in hex: step 4.4's check that a file
-# named tirith is a binary before it removes it.
+# of that name is a binary before it removes it.
 readonly ELF_MAGIC_HEX=7f454c46
+# The gateway's shutdown diagnostic log, and the section header images before
+# deploy/docker/patches/apply_shutdown_diag_names.py wrote into it above a
+# listing of full command lines. Step 4.4c removes a log that carries it.
+readonly SHUTDOWN_DIAG_LOG=gateway-shutdown-diag.log
+readonly SHUTDOWN_DIAG_ARGV_HEADER="--- ps auxf (top 60 by cpu) ---"
 # The model-call stale bound (providers.custom.stale_timeout_seconds) every profile
 # shipped with before the kanban workers got a shorter one. The cluster loop moves a
 # Cluster Agent profile that still holds it to its template's value
@@ -34,8 +44,17 @@ readonly ELF_MAGIC_HEX=7f454c46
 readonly OLD_SHIPPED_STALE_TIMEOUT_SECONDS=600
 readonly TSE_TEMPLATE="/opt/tse-template"
 readonly DEFAULTS_PLUGINS_DIR="/opt/defaults/plugins"
+# The plugins under DEFAULTS_PLUGINS_DIR that step 2b does not force-sync: installed into
+# the image from outside this repository, and the directory holds the plugin's own state
+# (hermes_otel's config.yaml carries the collector endpoint step 4 writes).
+readonly PINNED_EXTERNAL_PLUGINS="hermes_otel"
 readonly OPTIONAL_PROFILE_STAMP=".optional-profile"
 readonly DELETED_PROFILES_DIR=".deleted"
+# The boot stamp at the root of a cluster profile home: the digest of everything
+# step 2.6's cluster loop reads from the image, written after a pass with no
+# warning. A home whose stamp matches this start's digest is skipped by the loop.
+# STAMP_FILE in cluster_boot_stamp.py; change both together.
+readonly CLUSTER_BOOT_STAMP_FILE=".scaffold-stamp"
 readonly OPTIONAL_SYNC_ITEMS="config.yaml SOUL.md AGENTS.md CAPABILITIES.md"
 
 export TARGET_DIR="${PLATFORM_AGENT_HOME:-/opt/data}"
@@ -50,13 +69,17 @@ export INSTALL_DIR="/opt/hermes"
 SQLITE_JOURNAL_MIGRATE_SCRIPT="/opt/defaults/scripts/sqlite_journal_migrate.py"
 [ -f "$SQLITE_JOURNAL_MIGRATE_SCRIPT" ] || SQLITE_JOURNAL_MIGRATE_SCRIPT="$TARGET_DIR/scripts/sqlite_journal_migrate.py"
 
-# Pre-export AGENT_BROWSER_EXECUTABLE_PATH before running stage2-hook.sh.
-# Why: Upstream stage2-hook.sh scans for Playwright's Chromium binary and
-# attempts to export it to s6-overlay by creating /run/s6/container_environment/.
-# In unprivileged Kubernetes Pods (RunAsNonRoot: true), /run is read-only or
-# root-owned, so stage2-hook.sh crashes on `mkdir -p /run/s6/` with Permission denied.
-# By pre-exporting AGENT_BROWSER_EXECUTABLE_PATH here, stage2-hook.sh detects
-# [ -z "$AGENT_BROWSER_EXECUTABLE_PATH" ] is false and cleanly skips writing to /run/s6/.
+# Pre-export AGENT_BROWSER_EXECUTABLE_PATH before running stage2-hook.sh, for an
+# image built with a browser in it. The agent image ships none (the Dockerfile's
+# hermes-cleaned stage leaves Playwright's Chromium out), so there this block does
+# nothing and stage2-hook.sh, finding no browser directory, skips its own export.
+# Why it stays: when /opt/hermes/.playwright holds a Chromium, upstream
+# stage2-hook.sh exports the binary to s6-overlay by creating
+# /run/s6/container_environment/. In unprivileged Kubernetes Pods
+# (RunAsNonRoot: true), /run is read-only or root-owned, so it crashes on
+# `mkdir -p /run/s6/` with Permission denied. With the variable already set,
+# stage2-hook.sh sees [ -z "$AGENT_BROWSER_EXECUTABLE_PATH" ] is false and skips
+# writing to /run/s6/.
 if [ -z "$AGENT_BROWSER_EXECUTABLE_PATH" ] && [ -d "/opt/hermes/.playwright" ]; then
     AGENT_BROWSER_EXECUTABLE_PATH="$(find /opt/hermes/.playwright -type f -executable \( -name 'chrome' -o -name 'chromium' -o -name 'chrome-headless-shell' -o -name 'headless_shell' -o -name 'chromium-browser' \) 2>/dev/null | head -n 1)"
     export AGENT_BROWSER_EXECUTABLE_PATH
@@ -231,15 +254,17 @@ if ! agent_owns_shared_state "$@"; then
         # non-zero only while the managed scope pins `delete` and a governed header
         # still reads WAL; every other answer, including a script that cannot read the
         # config, is "nothing to wait for". Same budget, same proceed-anyway ending.
+        # The Session KV store is named the way step 1.7 names it.
         if [ -f "$SQLITE_JOURNAL_MIGRATE_SCRIPT" ] && [ -x "$INSTALL_DIR/.venv/bin/python3" ]; then
             _waited=0
             while ! "$INSTALL_DIR/.venv/bin/python3" "$SQLITE_JOURNAL_MIGRATE_SCRIPT" --check \
-                    --agent-home "$TARGET_DIR" --managed-config "$HERMES_MANAGED_DIR/config.yaml" 2>/dev/null; do
+                    --agent-home "$TARGET_DIR" --managed-config "$HERMES_MANAGED_DIR/config.yaml" \
+                    ${SESSION_KV_DB_PATH:+--database "$SESSION_KV_DB_PATH"} 2>/dev/null; do
                 if [ "$_waited" -ge "$_wait_secs" ]; then
-                    echo "[ENTRYPOINT] WARN: a database under $TARGET_DIR still reads WAL after ${_wait_secs}s with journal_mode=delete pinned; starting '$*' anyway (the owner converts it at its next start)." >&2
+                    echo "[ENTRYPOINT] WARN: a governed database still reads WAL after ${_wait_secs}s with journal_mode=delete pinned; starting '$*' anyway (the owner converts it at its next start)." >&2
                     break
                 fi
-                [ "$_waited" -gt 0 ] || echo "[ENTRYPOINT] a database under $TARGET_DIR still reads WAL with journal_mode=delete pinned; waiting up to ${_wait_secs}s for the owner's conversion (step 1.7)." >&2
+                [ "$_waited" -gt 0 ] || echo "[ENTRYPOINT] a governed database still reads WAL with journal_mode=delete pinned; waiting up to ${_wait_secs}s for the owner's conversion (step 1.7)." >&2
                 sleep 1
                 _waited=$((_waited + 1))
             done
@@ -431,8 +456,8 @@ if command -v flock >/dev/null 2>&1; then
     fi
 fi
 
-# 1.7 Convert the SQLite databases on this volume out of WAL, once, when the operator
-# has pinned `database.journal_mode: delete` in the managed scope.
+# 1.7 Convert the SQLite databases on this volume, and the Session KV store, out of WAL,
+# once, when the operator has pinned `database.journal_mode: delete` in the managed scope.
 #
 # The operator pins it whenever the agent pod has a runtime class (renderConfigYAML in
 # platformagent_manifests.go): under gVisor the volume is a 9p gofer mount that accepts
@@ -447,6 +472,11 @@ fi
 # board, the session store). The non-owner's wait below the shared-state gate is the
 # other half: a sidecar holds off opening a database until this has run.
 #
+# The Session KV store lives on the system-metadata volume, not this one, so it is named
+# with --database. Its server (step 5) reads the same pin and leaves the store out of WAL
+# once it is set; before the pin it put the store in WAL itself, so a store from then
+# needs this conversion like Hermes' databases do.
+#
 # The script checkpoints each database with TRUNCATE first and switches only when
 # SQLite reports the switch took. A database another process holds open is left as it
 # is and logged, and the next start retries; nothing here can make a file worse than
@@ -456,7 +486,22 @@ fi
 if [ -n "${HERMES_MANAGED_DIR:-}" ] && [ -f "$SQLITE_JOURNAL_MIGRATE_SCRIPT" ] && [ -x "$INSTALL_DIR/.venv/bin/python3" ]; then
     "$INSTALL_DIR/.venv/bin/python3" "$SQLITE_JOURNAL_MIGRATE_SCRIPT" \
         --agent-home "$TARGET_DIR" --managed-config "$HERMES_MANAGED_DIR/config.yaml" \
+        ${SESSION_KV_DB_PATH:+--database "$SESSION_KV_DB_PATH"} \
         || echo "WARN: the WAL-to-DELETE conversion did not finish (exit $?); a database still in WAL is converted at the next start" >&2
+fi
+
+# 1.8 Pin session parents before anything prunes. Hermes prunes ended sessions when the
+# gateway starts, and the session-retention cron job pins every session another session
+# still names as its parent so that prune keeps it. On the first start after an upgrade
+# the gateway's prune would run before the job ever had, so the same pinning runs here,
+# after the conversion above and before anything opens a session store. Best-effort, and
+# brief: each store gets a few seconds, since this runs under the bootstrap lock. A store
+# it cannot pin is logged, and the gateway's prune at this start may then delete an aged
+# parent there; the job pins what is left on its next tick.
+SESSION_RETENTION_SCRIPT="/opt/defaults/scripts/session_retention.py"
+if [ -f "$SESSION_RETENTION_SCRIPT" ] && [ -x "$INSTALL_DIR/.venv/bin/python3" ]; then
+    "$INSTALL_DIR/.venv/bin/python3" "$SESSION_RETENTION_SCRIPT" --pins-only --agent-home "$TARGET_DIR" \
+        || echo "WARN: pinning session parents did not finish (exit $?); the gateway's prune at this start may delete aged parents in the stores named above" >&2
 fi
 
 # 2. Sync default agent files and subdirectories (plugins, SOUL.md, AGENTS.md, procedures, cron, scripts, governance)
@@ -498,7 +543,7 @@ fi
 # they produce: a stale copy would grade an old prompt against the image's checks.
 if [ -d "/opt/defaults" ]; then
     for f in SOUL.md AGENTS.md CAPABILITIES.md hindsight/config.json \
-        onboarding/scan_in_progress.md onboarding/scan_completed.md; do
+        onboarding/scan_in_progress.md onboarding/scan_completed.md onboarding/report_filed.md; do
         if [ -f "/opt/defaults/$f" ]; then
             # Nested paths need their parent: step 2's recursive copy creates it
             # on a fresh PVC, but the force-sync must not depend on that.
@@ -526,19 +571,64 @@ if [ -d "/opt/defaults/scripts" ]; then
         || echo "WARN: could not refresh $TARGET_DIR/scripts from the image; runtime profile scaffolding may run stale code" >&2
 fi
 
-# 2b, continued: the onboarding plugin is image-owned too, and must come from the same image
-# as the delivery script above: its pre_llm_call hook holds the first report behind the greeting
-# and its post_llm_call hook releases it. A stale plugin beside a new bootstrap_delivery.py
-# writes no hold, so the report races the greeting as before the hold existed.
+# 2b, continued: every plugin the image ships is image-owned too, and must come from the
+# same image as the scripts above. The onboarding plugin showed why first: its pre_llm_call
+# hook holds the first report behind the greeting and its post_llm_call hook releases it, so
+# a stale plugin beside a new bootstrap_delivery.py writes no hold and the report races the
+# greeting. The rest go stale the same way. A roll to an image built earlier than the files
+# on the volume — a rollback, or a shared install that rolls between branches — leaves the
+# previous image's plugin code live beside the new image's operator, gateway and scripts,
+# and a metric series the image added never appears. So every plugin directory under
+# DEFAULTS_PLUGINS_DIR is copied over the volume's, except PINNED_EXTERNAL_PLUGINS. The copy
+# adds and overwrites without pruning, so a plugin's own runtime state on the volume
+# survives, and the loop walks directories only, so the files at the top of the plugins
+# directory are left as they are. A symlinked destination is left alone, as in the cluster
+# loop. An operator-mounted default-profile plugin is a mount at this path, not a symlink;
+# its name is a Kubernetes object name, so it cannot carry the underscore the shipped
+# names do, and only `common` could collide with one.
 #
-# Reported, not fatal: `$TARGET_DIR/plugins` is root-owned on a volume where the kubelet
-# created it as the parent of a plugin mounted beneath it, and `set -e` would otherwise end
-# the container on the mkdir. The scripts block above guards only its `cp`: step 2's bulk
-# copy has already created `scripts/`, so its bare `mkdir -p` meets an existing directory.
-if [ -d "/opt/defaults/plugins/bootstrap_onboarding" ]; then
-    { mkdir -p "$TARGET_DIR/plugins/bootstrap_onboarding" \
-        && cp -rf /opt/defaults/plugins/bootstrap_onboarding/. "$TARGET_DIR/plugins/bootstrap_onboarding/"; } \
-        || echo "WARN: could not refresh $TARGET_DIR/plugins/bootstrap_onboarding from the image; the first report may post before the greeting" >&2
+# Each file is copied to a temporary name beside its target and renamed over it, as the
+# cluster loop in step 2.6 does: replicas share this volume, and a sibling that imports a
+# module mid-copy must find the old file whole, never a truncated one that stops the plugin
+# loading. A copy that fails part-way leaves the old file whole for the same reason.
+#
+# Reported, not fatal: `$TARGET_DIR/plugins` is root-owned on a new volume where the
+# container runtime created it as the parent of a plugin mounted beneath it (an operator
+# that does not make the folder first), and `set -e` would otherwise end the container on
+# the mkdir. The scripts block above guards only its `cp`: step 2's bulk copy has already
+# created `scripts/`, so its bare `mkdir -p` meets an existing directory.
+#
+# The warning says what the volume is left with. A plugin folder that held a file before
+# the copy keeps the previous image's copy of each file not yet replaced. A folder that
+# held none, as on that new volume, has no copy to keep: the plugin is missing or
+# incomplete, and the agent runs without it.
+if [ -d "$DEFAULTS_PLUGINS_DIR" ]; then
+    # shellcheck disable=SC3028 # falls back to $$ where HOSTNAME is unset
+    _plugin_refresh_tag="${HOSTNAME:-$$}"
+    for _image_plugin_dir in "$DEFAULTS_PLUGINS_DIR"/*/; do
+        [ -d "$_image_plugin_dir" ] || continue
+        _image_plugin=$(basename "$_image_plugin_dir")
+        case " $PINNED_EXTERNAL_PLUGINS " in *" $_image_plugin "*) continue ;; esac
+        _plugin_dst="$TARGET_DIR/plugins/$_image_plugin"
+        [ -L "$_plugin_dst" ] && continue
+        # Before the copy, and a folder only: a file in the folder's place is no copy, and
+        # neither is a temporary file that an earlier failed copy left.
+        _plugin_had_copy=false
+        if [ -d "$_plugin_dst" ] && [ -n "$(find "$_plugin_dst" -type f ! -name '*.refresh.*' 2>/dev/null | head -n 1)" ]; then
+            _plugin_had_copy=true
+        fi
+        if ! (cd "$_image_plugin_dir" && find . -type f) | while IFS= read -r _file; do
+            _tmp="$_plugin_dst/$_file.refresh.$_plugin_refresh_tag"
+            { mkdir -p "$(dirname "$_plugin_dst/$_file")" && cp -p "$_image_plugin_dir$_file" "$_tmp" && mv -f "$_tmp" "$_plugin_dst/$_file"; } 2>/dev/null \
+                || { rm -f "$_tmp" 2>/dev/null; exit 1; }
+        done; then
+            if [ "$_plugin_had_copy" = true ]; then
+                echo "WARN: could not refresh $_plugin_dst from the image; each file not yet replaced keeps the previous image's copy" >&2
+            else
+                echo "WARN: could not refresh $_plugin_dst from the image; the volume had no earlier copy, so the $_image_plugin plugin is missing or incomplete and the agent runs without it" >&2
+            fi
+        fi
+    done
 fi
 
 # 2c. Invalidate locally-hosted MCP server schemas from each profile's on-disk cache.
@@ -1116,6 +1206,24 @@ if [ -f "/opt/defaults/cron/jobs.json" ] && [ -f "$SCAFFOLD" ]; then
         >/dev/null || echo "WARN: default-profile cron merge failed; jobs added by this image will not run" >&2
 fi
 
+# 2c-pre. The Hermes cron off-switch's persistent mark (#5625). Before the cron syncs
+# below, because they are what honour it: a job the operator's yield list marks is set
+# `enabled: false` with `disabled_by: kube-agents-hermes-cron`, and the syncs of this
+# image and later keep it off, so a rollback to an image without the tick gate doesn't
+# run it beside its built-in AgentSchedule. A mark the list no longer names is removed
+# here, its `enabled` from before the mark is given back, and the sync that runs next
+# gives a shipped job the image's value. With no list (not in effect, or not there)
+# every mark is cleared; with a list that can't be read the marks stay. The list is only
+# the operator's mounted file. See the script's docstring and
+# deploy/docker/patches/cron_off_gate.py.
+# This pass only lifts marks; 2.6d, after the syncs and the scaffolding, sets them.
+YIELD_MARK="/opt/defaults/scripts/hermes_cron_yield_mark.py"
+if [ -f "$YIELD_MARK" ]; then
+    HOME=/tmp HERMES_HOME="$TARGET_DIR" "$INSTALL_DIR/.venv/bin/python3" \
+        "$YIELD_MARK" --home "$TARGET_DIR" --phase lift \
+        || echo "WARN: Hermes cron yield mark (lift) failed; a job whose mark the operator removed may stay off until the next start" >&2
+fi
+
 # 2c-bis. Reconcile the image's cron jobs into the running agent's job file.
 # cron/jobs.json cannot join either force-sync above: the scheduler writes last_run into it
 # on every tick (which is also why `cp -u` never overwrites it — the PVC copy is always the
@@ -1184,6 +1292,7 @@ if [ -d "$PLATFORM_TEMPLATE" ] && [ ! -f "$TARGET_DIR/profiles/platform/profile.
         --name platform \
         --template "$PLATFORM_TEMPLATE" \
         --plugins /opt/defaults/plugins \
+        --cron-suspend "${KUBE_AGENTS_BUILTIN_SCHEDULES:-}" \
         --description "$PLATFORM_DESC" || echo "WARN: platform profile scaffold failed; continuing" >&2
 fi
 # Point the platform profile's home-relative `scripts/` at the shared scripts dir
@@ -1321,6 +1430,12 @@ fi
 #
 # This list shrinks to nothing once no live volume can still be carrying the
 # entries. Until then, removing a name from it silently strands that id.
+#
+# `--cron-suspend` is the one say an install has over this roster: the operator renders
+# PlatformAgent spec.schedules (suspendAll and the per-name overrides) into
+# KUBE_AGENTS_BUILTIN_SCHEDULES, and the merge holds those jobs off on every start
+# (suspend_cron_jobs in profile_scaffold.py). Step 2.5 passes it too, so a first scaffold's
+# roster is held off before anything ticks.
 
 # Whether the platform profile is the one the GATEWAY runs as, rather than one only
 # kanban workers and cron jobs ever home to. The operator sets HERMES_GATEWAY_PROFILE
@@ -1354,6 +1469,7 @@ if [ -f "$TARGET_DIR/profiles/platform/profile.yaml" ] && [ -d "$PLATFORM_TEMPLA
         --plugins /opt/defaults/plugins \
         --items "$(platform_sync_items)" \
         --cron-retire "blueprint-sync policy-propagation global-capacity-orchestrator standardization-validator lifecycle-deprecation-manager github-issue-resolver" \
+        --cron-suspend "${KUBE_AGENTS_BUILTIN_SCHEDULES:-}" \
         >/dev/null || echo "WARN: platform profile force-sync failed; continuing" >&2
 fi
 
@@ -1398,8 +1514,8 @@ fi
 # there puts the original back rather than leaving the gap.
 #
 # $3 is an OPTIONAL second source directory, overlaid onto the staged copy
-# before the swap. It exists for the A2A skill (step 2.6a-bis's gate decides
-# whether to pass it), and it goes through here rather than writing into the
+# before the swap. It exists for the A2A skill (step 2.6a-bis passes it when
+# the image ships it), and it goes through here rather than writing into the
 # live directory afterwards for the reason the staging exists at all: a
 # non-staged writer that lands in another replica's swap window recreates
 # $_dst holding only ITS files, which sends the other pod down the
@@ -1518,89 +1634,23 @@ sync_profile_skills() {
     rm -rf "$_old" 2>/dev/null || true
     return 0
 }
-# 2.6a-bis The A2A topics skill, overlaid into the platform profile only when
-# this install runs the next stack. The skill ships OUTSIDE the platform
-# template (/opt/a2a-template, see the Dockerfile) so that 2.6a's replace
-# never installs it on a today install: the mode switch's promise is that a
-# normal install cannot tell the feature exists, and a skill file in the
-# template would break it on day one. It rides 2.6a's staging as the overlay
-# argument rather than being copied in afterwards — see the note on $3 — so
-# the composed tree lands in one rename. A flip back to today self-cleans:
-# the next boot stages the template alone and renames that over the profile.
-#
-# The gate asks runtime_mode.py, the one agent-side reader the mode spec
-# allows. The mode rides the managed .env, which Hermes applies at load time
-# — it is NOT in this shell's environment — so the helper hands the managed
-# file to Python and lets runtime_mode read it from there.
-#
-# Parsed as the strict KEY=value lines renderManagedEnv writes, never sourced:
-# `.` in a shell would execute anything a value with a space grew, and this
-# script is pid 1.
-#
-# os.environ is CLEARED first, so the managed file is the only thing that can
-# answer. Without that the inherited container env would be a second delivery
-# path for the mode — an AgentPlugin's spec.env is copied into the container
-# verbatim — and the spec's whole point is that one delivery path means one
-# answer. Clearing also keeps this file from naming the key a third time,
-# which is what the grep rule forbids.
-#
-# Exit meanings: 0 next, 1 today (or no managed scope at all — a compose or
-# `docker run` start, not a fault), 2 the managed scope exists but its .env
-# could not be read or the reader is missing. Only 0 overlays; 2 warns,
-# because on an operator-managed install that is a real fault the skill's
-# silent absence would otherwise hide. Guarded like 2.6a: nothing here ever
-# kills the boot.
-a2a_mode_probe() {
-    [ -n "${HERMES_MANAGED_DIR:-}" ] || return 1
-    "$INSTALL_DIR/.venv/bin/python3" - "$HERMES_MANAGED_DIR/.env" <<'A2A_PYEOF'
-import os, sys
-
-try:
-    with open(sys.argv[1]) as f:
-        lines = f.readlines()
-except OSError:
-    sys.exit(2)
-
-os.environ.clear()
-for line in lines:
-    line = line.strip()
-    if not line or line.startswith("#") or "=" not in line:
-        continue
-    key, _, value = line.partition("=")
-    key = key.strip()
-    # An empty key is not a pin and os.environ refuses it; skipping keeps a
-    # malformed line from being reported as an unreadable file.
-    if key:
-        os.environ[key] = value.strip()
-
-try:
-    sys.path.insert(0, "/opt/defaults/scripts")
-    import runtime_mode
-except Exception:
-    # A missing or broken reader is not "today" — it is an image fault, and
-    # exit 2 is what says so instead of a bare traceback read as a decision.
-    sys.exit(2)
-
-sys.exit(0 if runtime_mode.is_next() else 1)
-A2A_PYEOF
-}
-
+# 2.6a-bis The A2A topics skill, overlaid into the platform profile. The skill
+# ships OUTSIDE the platform template (/opt/a2a-template, see the Dockerfile)
+# and rides 2.6a's staging as the overlay argument rather than being copied in
+# afterwards — see the note on $3 — so the composed tree lands in one rename.
+# Every install runs the A2A stack, so nothing gates the overlay: an image
+# with the template overlays it, and one without (no /opt/a2a-template/skills)
+# syncs the platform template alone. An image from this change pinned under
+# an operator from before it, with a stored `spec.mode: today`, gets the skill
+# with no bus rendered behind it: the `a2a` CLI refuses every call with
+# "NATS_URL is not set", which is degraded, not broken, and the pairing ends
+# with the operator's upgrade. Guarded like 2.6a: nothing here ever kills the
+# boot.
 if [ -d "$TARGET_DIR/profiles/platform" ] && [ -d "$PLATFORM_TEMPLATE" ]; then
-    # `|| rc=$?` keeps the non-zero answers out of set -e's reach — "today"
-    # is a return value here, not a failure.
     a2a_overlay=""
     if [ -d /opt/a2a-template/skills ]; then
-        a2a_probe_rc=0
-        a2a_mode_probe || a2a_probe_rc=$?
-        case $a2a_probe_rc in
-            0)
-                a2a_overlay=/opt/a2a-template/skills
-                echo "Next stack: overlaying the A2A topics skill into the platform profile"
-                ;;
-            2)
-                echo "WARN: the managed scope has no readable .env; treating the mode as today and skipping the A2A skill overlay" >&2
-                ;;
-        esac
+        a2a_overlay=/opt/a2a-template/skills
+        echo "Overlaying the A2A topics skill into the platform profile"
     fi
     sync_profile_skills "$PLATFORM_TEMPLATE" "$TARGET_DIR/profiles/platform" "$a2a_overlay"
 fi
@@ -1622,21 +1672,94 @@ CLUSTER_IMAGE_PLUGINS="tool_call_audit common"
 if [ -d "$CLUSTER_TEMPLATE" ]; then
     CLUSTER_PROFILE_SCRIPT="/opt/defaults/scripts/cluster_agent_profile.py"
     [ -f "$CLUSTER_PROFILE_SCRIPT" ] || CLUSTER_PROFILE_SCRIPT="$TARGET_DIR/scripts/cluster_agent_profile.py"
+    # The boot stamp. Every step of the loop below is a function of the image: the
+    # template tree (personas, config, skills), the shared plugin code, the two
+    # scaffold scripts and this file, which holds the config repairs. A home the
+    # loop brought up to date for this image has nothing left to take from it, and
+    # at a few hundred homes the serial loop outlives the pod's readiness budget.
+    # So the inputs are hashed once per start, every cluster-* home whose
+    # $CLUSTER_BOOT_STAMP_FILE carries that digest is skipped, and a home the loop
+    # refreshes without a warning is stamped with it at the end of its pass. The
+    # image's copy of the script, as for the scaffolder above, falling back to the
+    # volume's; with neither, or when either call fails, every home is refreshed
+    # and none is stamped, which is what the loop always did. Deleting a home's
+    # stamp forces its next start through the whole pass.
+    CLUSTER_BOOT_STAMP_SCRIPT="/opt/defaults/scripts/cluster_boot_stamp.py"
+    [ -f "$CLUSTER_BOOT_STAMP_SCRIPT" ] || CLUSTER_BOOT_STAMP_SCRIPT="$TARGET_DIR/scripts/cluster_boot_stamp.py"
+    CLUSTER_BOOT_DIGEST=""
+    CLUSTER_STALE_PROFILES=""
+    if [ -f "$CLUSTER_BOOT_STAMP_SCRIPT" ]; then
+        # In a command substitution so the `set --` that builds the argument list
+        # is local to it: the script's own positional parameters are the command
+        # `exec "$@"` runs at the end. $0 is this file, the entrypoint.
+        # The image version goes in as a salt beside the trees: the scripts the loop
+        # runs import helpers this list does not name, so a tagged image bump reaches
+        # every home whatever changed in it, and the trees still catch a rebuild
+        # under the same tag.
+        CLUSTER_BOOT_DIGEST="$(
+            set -- --input "$CLUSTER_TEMPLATE"
+            for _plugin in $CLUSTER_IMAGE_PLUGINS; do
+                set -- "$@" --input "$CLUSTER_SHARED_PLUGINS/$_plugin"
+            done
+            exec "$INSTALL_DIR/.venv/bin/python3" "$CLUSTER_BOOT_STAMP_SCRIPT" digest "$@" \
+                --input "$CLUSTER_PROFILE_SCRIPT" --input "$SCAFFOLD" --input "$0" \
+                --salt "${KUBE_AGENTS_VERSION:-}"
+        )" || CLUSTER_BOOT_DIGEST=""
+    fi
+    if [ -n "$CLUSTER_BOOT_DIGEST" ]; then
+        CLUSTER_STALE_PROFILES="$("$INSTALL_DIR/.venv/bin/python3" "$CLUSTER_BOOT_STAMP_SCRIPT" stale \
+            --profiles-dir "$TARGET_DIR/profiles" --digest "$CLUSTER_BOOT_DIGEST")" \
+            || { CLUSTER_STALE_PROFILES=""; CLUSTER_BOOT_DIGEST=""; }
+    fi
+    [ -n "$CLUSTER_BOOT_DIGEST" ] || echo "cluster boot stamp unavailable; every cluster profile is refreshed this start and none is stamped"
+    _cluster_refreshed=0
+    _cluster_current=0
+    _nl="
+"
     for d in "$TARGET_DIR"/profiles/cluster-*; do
         [ -d "$d" ] && [ -f "$d/config.yaml" ] || continue
+        # The stale list is one name per line; the newline padding makes the match
+        # whole-line, so cluster-a does not stand for cluster-ab.
+        if [ -n "$CLUSTER_BOOT_DIGEST" ]; then
+            case "${_nl}${CLUSTER_STALE_PROFILES}${_nl}" in
+                *"${_nl}${d##*/}${_nl}"*) ;;
+                *) _cluster_current=$((_cluster_current + 1)); continue ;;
+            esac
+        fi
+        # Cleared by any step below that warns: a pass that left something undone is
+        # not stamped, so the next start runs it again for this home.
+        _cluster_clean=1
+        # A persona copy that fails used to be silent and retried next start; with the
+        # stamp it has to say so, or the home would read as current with the old persona.
         for f in SOUL.md AGENTS.md CAPABILITIES.md; do
-            [ -f "$CLUSTER_TEMPLATE/$f" ] && cp -f "$CLUSTER_TEMPLATE/$f" "$d/$f" 2>/dev/null || true
+            [ -f "$CLUSTER_TEMPLATE/$f" ] || continue
+            cp -f "$CLUSTER_TEMPLATE/$f" "$d/$f" 2>/dev/null \
+                || { echo "WARN: could not copy $f from the image into $d; the profile keeps its previous copy" >&2; _cluster_clean=0; }
         done
         # The cp -f above replaces each cluster-* profile's SOUL.md with the blank
         # image template (/opt/cluster-template/SOUL.md) on every gateway restart.
         # Re-stamp this Cluster Agent's Target Cluster Identity from its preserved
         # $d/config.yaml via cluster_agent_profile.py so existing cluster-* profiles
-        # keep their identity in SOUL.md.
-        if [ -f "$d/SOUL.md" ] && [ -w "$d/SOUL.md" ] && [ -f "$d/config.yaml" ] && [ -f "$CLUSTER_PROFILE_SCRIPT" ]; then
-            "$INSTALL_DIR/.venv/bin/python3" "$CLUSTER_PROFILE_SCRIPT" stamp-soul --profile-dir "$d" \
-                || echo "WARN: failed to stamp cluster identity into $d/SOUL.md" >&2
+        # keep their identity in SOUL.md. A SOUL.md this container cannot write is
+        # skipped as before, and keeps the home off the stamp; so does a config.yaml
+        # with no readable identity, which the script exits non-zero for.
+        if [ -f "$d/SOUL.md" ] && [ -f "$d/config.yaml" ] && [ -f "$CLUSTER_PROFILE_SCRIPT" ]; then
+            if [ -w "$d/SOUL.md" ]; then
+                "$INSTALL_DIR/.venv/bin/python3" "$CLUSTER_PROFILE_SCRIPT" stamp-soul --profile-dir "$d" \
+                    || { echo "WARN: failed to stamp cluster identity into $d/SOUL.md" >&2; _cluster_clean=0; }
+            else
+                echo "WARN: $d/SOUL.md is not writable; its cluster identity was not stamped" >&2
+                _cluster_clean=0
+            fi
         fi
-        sync_profile_skills "$CLUSTER_TEMPLATE" "$d"
+        # The skills sync never returns non-zero and says what it could not do on
+        # stderr, so its stderr is read back: anything there is a warning, replayed
+        # where it would have gone and counted against the stamp.
+        _skills_warned="$(sync_profile_skills "$CLUSTER_TEMPLATE" "$d" 2>&1 >/dev/null)"
+        if [ -n "$_skills_warned" ]; then
+            printf '%s\n' "$_skills_warned" >&2
+            _cluster_clean=0
+        fi
         # Refresh the image-owned plugin code (see CLUSTER_IMAGE_PLUGINS). Each file is
         # copied to a temporary name beside its target and renamed over it, so a copy
         # that fails part-way leaves the old file whole, never a truncated module that
@@ -1656,8 +1779,21 @@ if [ -d "$CLUSTER_TEMPLATE" ]; then
                     || { rm -f "$_tmp" 2>/dev/null; exit 1; }
             done; then
                 echo "WARN: could not refresh the $_plugin plugin in $d; each file not yet replaced keeps the copy it was scaffolded with" >&2
+                _cluster_clean=0
             fi
         done
+        # The four config.yaml repairs below and the cron back-fill each step over a
+        # file this container cannot write, as they always did. With the stamp a step
+        # stepped over in silence would read as done, so the file is named here and
+        # the home stays off the stamp until it can be written.
+        if [ ! -w "$d/config.yaml" ]; then
+            echo "WARN: $d/config.yaml is not writable; its config repairs were skipped" >&2
+            _cluster_clean=0
+        fi
+        if [ -f "$d/cron/jobs.json" ] && [ ! -w "$d/cron/jobs.json" ]; then
+            echo "WARN: $d/cron/jobs.json is not writable; its risk tier back-fill was skipped" >&2
+            _cluster_clean=0
+        fi
         # Targeted self-heal: drop `memory.provider` from cluster configs already
         # on the PVC. The template no longer sets it (per-user memory scopes by
         # gateway user identity, which a dispatcher-spawned worker never has), but
@@ -1675,7 +1811,7 @@ if [ -d "$CLUSTER_TEMPLATE" ]; then
         # mode this whole change exists to fix.
         if [ -f "$d/config.yaml" ] && [ -w "$d/config.yaml" ]; then
             "$INSTALL_DIR/.venv/bin/python3" -c "import os, sys, yaml, pathlib; p = pathlib.Path(sys.argv[1]); c = yaml.safe_load(p.read_text()) or {}; m = c.get('memory'); sys.exit(0) if not isinstance(m, dict) or 'provider' not in m else None; m.pop('provider'); t = p.with_name(p.name + '.tmp'); t.write_text(yaml.safe_dump(c)); os.replace(t, p)" "$d/config.yaml" \
-                || echo "WARN: failed to strip memory.provider from $d/config.yaml; this cluster agent keeps an inert provider" >&2
+                || { echo "WARN: failed to strip memory.provider from $d/config.yaml; this cluster agent keeps an inert provider" >&2; _cluster_clean=0; }
         fi
         # Keys the template adds after a profile was scaffolded, filled with step 2d's
         # program: without this a cluster profile keeps the template it was onboarded
@@ -1686,7 +1822,7 @@ if [ -d "$CLUSTER_TEMPLATE" ]; then
         # the User-Agent repair, the same order step 2.6b uses.
         if [ -f "$CLUSTER_TEMPLATE/config.yaml" ] && [ -f "$d/config.yaml" ] && [ -w "$d/config.yaml" ]; then
             backfill_config_from_template "$CLUSTER_TEMPLATE/config.yaml" "$d/config.yaml" \
-                || echo "WARN: config back-fill failed for $d/config.yaml; this cluster agent keeps the keys it was scaffolded with" >&2
+                || { echo "WARN: config back-fill failed for $d/config.yaml; this cluster agent keeps the keys it was scaffolded with" >&2; _cluster_clean=0; }
         fi
         # Third targeted self-heal, same file: move the model-call stale bound from the
         # 600s every profile shipped with to the template's worker bound. Fill-only
@@ -1694,7 +1830,7 @@ if [ -d "$CLUSTER_TEMPLATE" ]; then
         # set on purpose and stays. Before the User-Agent repair, after the back-fill.
         if [ -f "$CLUSTER_TEMPLATE/config.yaml" ] && [ -f "$d/config.yaml" ] && [ -w "$d/config.yaml" ]; then
             migrate_stale_timeout_from_template "$CLUSTER_TEMPLATE/config.yaml" "$d/config.yaml" \
-                || echo "WARN: stale timeout migration failed for $d/config.yaml; this cluster agent keeps its old model-call bound" >&2
+                || { echo "WARN: stale timeout migration failed for $d/config.yaml; this cluster agent keeps its old model-call bound" >&2; _cluster_clean=0; }
         fi
         # Second targeted self-heal, same file, same reason it is not force-synced: the
         # User-Agent the profile's remote MCP calls carry is image-owned, and lives in
@@ -1709,16 +1845,29 @@ if [ -d "$CLUSTER_TEMPLATE" ]; then
         # current is not rewritten.
         if [ -f "$CLUSTER_TEMPLATE/config.yaml" ] && [ -f "$d/config.yaml" ] && [ -w "$d/config.yaml" ]; then
             repair_remote_mcp_user_agent "$CLUSTER_TEMPLATE/config.yaml" "$d/config.yaml" \
-                || echo "WARN: failed to repair the remote MCP entries in $d/config.yaml; this cluster agent keeps the header and server URLs it was scaffolded with, and if the back-fill added MCP_REMOTE_BEARER_FILE beside a Google URL its gke and developer_knowledge calls fail until the repair succeeds" >&2
+                || { echo "WARN: failed to repair the remote MCP entries in $d/config.yaml; this cluster agent keeps the header and server URLs it was scaffolded with, and if the back-fill added MCP_REMOTE_BEARER_FILE beside a Google URL its gke and developer_knowledge calls fail until the repair succeeds" >&2; _cluster_clean=0; }
         fi
         # Backfill default legacy risk onto any unannotated jobs in this cluster profile's
-        # cron store if one exists on the PVC.
+        # cron store if one exists on the PVC. The script exits non-zero for a store it
+        # could not read or rewrite, which is what keeps such a home off the stamp.
         if [ -f "$d/cron/jobs.json" ] && [ -w "$d/cron/jobs.json" ] && [ -f "$SCAFFOLD" ]; then
             HOME=/tmp HERMES_HOME="$TARGET_DIR" "$INSTALL_DIR/.venv/bin/python3" \
                 "$SCAFFOLD" --backfill-cron "$d/cron/jobs.json" \
-                || echo "WARN: failed to backfill risk tier in $d/cron/jobs.json" >&2
+                || { echo "WARN: failed to backfill risk tier in $d/cron/jobs.json" >&2; _cluster_clean=0; }
         fi
+        # The stamp, last, and only after a pass in which nothing warned. Written
+        # beside its target under the pod's name and renamed into place, as the plugin
+        # files are, so a start killed mid-write leaves no half stamp that reads as
+        # current. A failed write is a warning and nothing more: the home is simply
+        # refreshed again next start.
+        if [ -n "$CLUSTER_BOOT_DIGEST" ] && [ "$_cluster_clean" = 1 ]; then
+            _stamp_tmp="$d/$CLUSTER_BOOT_STAMP_FILE.$_refresh_tag"
+            { printf '%s\n' "$CLUSTER_BOOT_DIGEST" > "$_stamp_tmp" && mv -f "$_stamp_tmp" "$d/$CLUSTER_BOOT_STAMP_FILE"; } 2>/dev/null \
+                || { rm -f "$_stamp_tmp" 2>/dev/null; echo "WARN: could not write $d/$CLUSTER_BOOT_STAMP_FILE; this cluster profile is refreshed again on the next start" >&2; }
+        fi
+        _cluster_refreshed=$((_cluster_refreshed + 1))
     done
+    echo "cluster profiles: $_cluster_refreshed refreshed from the image, $_cluster_current current (stamp matched, skipped)"
 fi
 
 # 2.6b Back-fill the platform profile's config.yaml when it is the front door.
@@ -1780,8 +1929,7 @@ fi
 
 # 2.6c Reconcile optional built-in specialist profiles declared in KUBE_AGENTS_ENABLED_PROFILES.
 #
-# In `mode: next` (and when explicitly opted in via KUBE_AGENTS_ENABLED_PROFILES),
-# the operator populates KUBE_AGENTS_ENABLED_PROFILES from bound AgentProfile
+# The operator populates KUBE_AGENTS_ENABLED_PROFILES from bound AgentProfile
 # custom resources whose names match a built-in optional specialist template
 # baked into the image (currently `tse`, backed by /opt/tse-template).
 # Profiles marked with `.optional-profile` that are removed from KUBE_AGENTS_ENABLED_PROFILES
@@ -1925,6 +2073,17 @@ if [ -f "$PLUGIN_LINK_SCRIPT" ]; then
     # would be the one that silently keeps pointing at the old location.
     "$INSTALL_DIR/.venv/bin/python3" "$PLUGIN_LINK_SCRIPT" --hermes-home "$TARGET_DIR" \
         || echo "WARN: linking targeted plugin volumes failed; plugins targeting a named profile will not load" >&2
+fi
+
+# 2.6d The Hermes cron off-switch's persistent mark, set (#5625). After 2c-bis, 2.5, 2.6
+# and 2.6c, so every store and every job this image ships exists (a fresh volume's
+# platform profile is made at 2.5) and the value recorded beside a mark is the synced
+# one, with the install's suspensions applied. 2c-pre lifted the marks the list no
+# longer names. See the script's docstring.
+if [ -f "${YIELD_MARK:-}" ]; then
+    HOME=/tmp HERMES_HOME="$TARGET_DIR" "$INSTALL_DIR/.venv/bin/python3" \
+        "$YIELD_MARK" --home "$TARGET_DIR" --phase mark \
+        || echo "WARN: Hermes cron yield mark failed; a job its built-in AgentSchedule runs may run on Hermes cron after a rollback" >&2
 fi
 
 # 2.7 Merge operator-rendered per-profile config overlays.
@@ -2119,25 +2278,55 @@ if [ "$IS_BOOTSTRAP_PRIMARY" = "1" ] && [ -f "$TERMINAL_ENV_PIN_SCRIPT" ]; then
     fi
 fi
 
-# 4.4 Reclaim the tirith copies Hermes downloaded into each home before the
-# image carried one on PATH. Hermes' tools/tirith_security looks on PATH first,
-# so with the image's copy there a home's bin/tirith is dead cache, never used
-# again, and it was 38 MiB per scaffolded profile: 6.5 GiB of a 10 GiB data
-# volume at 209 clusters (gke-labs#3325). Removed only when PATH resolves the
-# image's copy, and only a regular file named exactly tirith in $TARGET_DIR/bin
-# or a profile's bin/ that starts with the ELF magic. The file is never run: it
-# sits on a volume workers can write, and this is the bootstrap container. Each
+# 4.4 Remove the command scanner copies earlier images left in each home. Hermes
+# downloaded the binary into every profile's bin/ (38 MiB each: 6.5 GiB of a
+# 10 GiB data volume at 209 clusters, gke-labs#3325). This image replaces the
+# module that ran it (deploy/docker/patches/no_external_scanner.py), so a copy
+# on the volume is never used again, and its licence is one the install does not
+# take. Removed: only a regular file of that exact name in $TARGET_DIR/bin or a
+# profile's bin/ that starts with the ELF magic. The file is never run: it sits
+# on a volume workers can write, and this is the bootstrap container. Each
 # removal is logged with its size, so an operator can see where the space went.
-if [ "$IS_BOOTSTRAP_PRIMARY" = "1" ] && [ "$(command -v tirith 2>/dev/null)" = "$IMAGE_TIRITH" ]; then
-    for stale_tirith in "$TARGET_DIR/bin/tirith" "$TARGET_DIR"/profiles/*/bin/tirith; do
-        [ -f "$stale_tirith" ] && [ ! -L "$stale_tirith" ] || continue
-        [ "$(od -An -tx1 -N4 "$stale_tirith" 2>/dev/null | tr -d ' \n')" = "$ELF_MAGIC_HEX" ] || continue
-        stale_bytes="$(stat -c %s "$stale_tirith" 2>/dev/null || echo unknown)"
-        if rm -f "$stale_tirith"; then
-            echo "Reclaimed a per-profile tirith copy: $stale_tirith ($stale_bytes bytes); the image's $IMAGE_TIRITH is on PATH"
+# The scanner's data directories go the same way: a real directory of that name
+# under a home's .local/share or .local/state, never a symlink, so the removal
+# stays inside the directory it names.
+if [ "$IS_BOOTSTRAP_PRIMARY" = "1" ]; then
+    for stale_scanner in "$TARGET_DIR/bin/$STALE_SCANNER_BINARY" "$TARGET_DIR"/profiles/*/bin/"$STALE_SCANNER_BINARY"; do
+        [ -f "$stale_scanner" ] && [ ! -L "$stale_scanner" ] || continue
+        [ "$(od -An -tx1 -N4 "$stale_scanner" 2>/dev/null | tr -d ' \n')" = "$ELF_MAGIC_HEX" ] || continue
+        stale_bytes="$(stat -c %s "$stale_scanner" 2>/dev/null || echo unknown)"
+        if rm -f "$stale_scanner"; then
+            echo "Removed a per-profile command scanner copy: $stale_scanner ($stale_bytes bytes); this image does not run it"
         fi
     done
+    for scanner_home in "$TARGET_DIR/home" "$TARGET_DIR"/profiles/*/home; do
+        for scanner_parent in $STALE_SCANNER_DATA_PARENTS; do
+            stale_scanner="$scanner_home/$scanner_parent/$STALE_SCANNER_BINARY"
+            [ -d "$stale_scanner" ] && [ ! -L "$stale_scanner" ] || continue
+            stale_kib="$(du -sk "$stale_scanner" 2>/dev/null | cut -f1)"
+            if rm -rf "$stale_scanner"; then
+                echo "Removed command scanner data: $stale_scanner (${stale_kib:-unknown} KiB); this image does not run it"
+            fi
+        done
+    done
 fi
+
+# 4.4c Remove a shutdown diagnostic log an earlier image wrote command lines
+# into. The gateway appends to $SHUTDOWN_DIAG_LOG under logs/ on every shutdown
+# signal and never trims it, so the listings earlier images wrote stay on the
+# volume after the image stops writing them (gke-labs/kube-agents#9235). Removed:
+# a regular file of that name in $TARGET_DIR/logs or a profile's logs/ that holds
+# the old listing's header. A log this image wrote has no such header and stays,
+# and the check runs on every start, so a log written again during a rollback
+# goes on the next start of this image. The file is only read, never run.
+for shutdown_diag in "$TARGET_DIR/logs/$SHUTDOWN_DIAG_LOG" "$TARGET_DIR"/profiles/*/logs/"$SHUTDOWN_DIAG_LOG"; do
+    [ "$IS_BOOTSTRAP_PRIMARY" = "1" ] || break
+    [ -f "$shutdown_diag" ] && [ ! -L "$shutdown_diag" ] || continue
+    grep -qF -e "$SHUTDOWN_DIAG_ARGV_HEADER" "$shutdown_diag" 2>/dev/null || continue
+    if rm -f "$shutdown_diag"; then
+        echo "Removed a shutdown diagnostic log that lists process command lines: $shutdown_diag"
+    fi
+done
 
 # 4.4b Point npm in every home on the volume at one cache, <agentHome>/.cache/npm,
 # through a ~/.npm symlink in each home. Each profile's processes run with HOME at
@@ -2206,7 +2395,14 @@ if [ "$IS_BOOTSTRAP_PRIMARY" = "1" ] && [ -f "$TARGET_DIR/scripts/session_kv_ser
     # container — reaches it over the shared pod network namespace, so nothing
     # needs it published on the pod IP. It carries chat identifiers, so the
     # narrower bind is the correct default.
-    PYTHONPATH="$TARGET_DIR/scripts" "$INSTALL_DIR/.venv/bin/python3" -m uvicorn scripts.session_kv_server:app --app-dir "$TARGET_DIR" --host 127.0.0.1 --port 8699 >"$TARGET_DIR/logs/session_kv_server.log" 2>&1 &
+    # Its output reaches the log through masked_log.py, which masks each line
+    # with the redactor agent.log uses and lives as long as the server does.
+    # The image's copy, like the other helpers above, not the data volume's.
+    # The wrapper writes nothing of the server's to its own stdout or stderr,
+    # so those stay on the container's, where a wrapper that fails to start
+    # shows up.
+    PYTHONPATH="$TARGET_DIR/scripts" "$INSTALL_DIR/.venv/bin/python3" /opt/defaults/scripts/masked_log.py "$TARGET_DIR/logs/session_kv_server.log" -- \
+        "$INSTALL_DIR/.venv/bin/python3" -m uvicorn scripts.session_kv_server:app --app-dir "$TARGET_DIR" --host 127.0.0.1 --port 8699 </dev/null &
 fi
 
 # 5.5. The default kubectl context is NOT established here. There is no `gcloud`
@@ -2284,7 +2480,8 @@ fi
 # on this pod's PVC and cluster profiles are created at runtime; the sandbox
 # cannot enumerate what it has never seen. cluster_agent_profile.py calls the
 # same script with --skeleton-only when it scaffolds one, so a profile created
-# between restarts does not wait for the next one.
+# between restarts does not wait for the next one, and with --remove-profile
+# when it deletes one (a prune: once per 50 names, delete_profiles).
 #
 # Foreground, and fatal on EXIT_FATAL only. It was neither, and the reason it
 # was both is sound as far as it goes: the sandbox is a separate StatefulSet

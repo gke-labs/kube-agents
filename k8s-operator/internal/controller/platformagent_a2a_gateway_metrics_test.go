@@ -46,7 +46,8 @@ import (
 // ports, nothing else. The conformance suite reads it
 // (tests/conformance, C1) to hold the policies to "the collector and the
 // operator, on the metrics port, and nobody else": the suite cannot run Go, and no golden
-// renders mode next, so this file is the contract between the two.
+// renders both doors armed (the settled golden is the example CR, which arms
+// neither), so this file is the contract between the two.
 //
 // Compared as parsed YAML, as the goldens are, because the file is kept in
 // prettier's style for CI's prettier check and the marshaller's is not.
@@ -155,6 +156,34 @@ func TestTheA2AGatewayDeclaresItsMetricsListener(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The gateway is not ready until its event relay binds (a2a/gateway's
+// ReadyzPath on the metrics listener), so the Deployment shows a gateway
+// waiting for the provision Job's TASKS stream instead of a crash loop. The
+// probe is served by the gateway's own listener on its named port, and
+// Recreate is what keeps it from opening a gap in a roll.
+func TestTheA2AGatewayIsReadyOnlyOnceItsRelayBinds(t *testing.T) {
+	dep := buildA2AGatewayDeployment(a2aTestAgent())
+	c := dep.Spec.Template.Spec.Containers[0]
+	if c.ReadinessProbe == nil || c.ReadinessProbe.HTTPGet == nil {
+		t.Fatalf("the gateway container has no HTTP readinessProbe: %+v", c.ReadinessProbe)
+	}
+	get := c.ReadinessProbe.HTTPGet
+	if get.Path != "/readyz" || get.Port.String() != a2aGatewayMetricsPortName {
+		t.Errorf("readinessProbe GET %s on %s, want /readyz on %s", get.Path, get.Port.String(), a2aGatewayMetricsPortName)
+	}
+	if c.LivenessProbe != nil {
+		t.Errorf("a liveness probe would restart a gateway that is only waiting for TASKS: %+v", c.LivenessProbe)
+	}
+	if dep.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType {
+		t.Errorf("strategy %s: the probe was argued safe under Recreate", dep.Spec.Strategy.Type)
+	}
+	// A wait for TASKS past the 600s default would read ProgressDeadlineExceeded
+	// and end every `kubectl rollout status` early.
+	if pd := dep.Spec.ProgressDeadlineSeconds; pd == nil || *pd < 1800 {
+		t.Errorf("progressDeadlineSeconds %v: a gateway waiting on a slow provision Job outlives the 600s default", pd)
 	}
 }
 
@@ -306,13 +335,19 @@ func TestTheA2AGatewayMetricsSurfaceOnTheAPIServerEnvtest(t *testing.T) {
 	agent.UID = types.UID("a2a-gateway-metrics-uid")
 	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 
-	if _, _, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil {
+	if _, _, _, err := r.reconcileA2ANetworkFencesNow(ctx, agent); err != nil {
 		t.Fatalf("reconcileA2ANetworkFences: %v", err)
 	}
-	if err := r.applyA2AGatewayDeployment(ctx, agent, buildA2AGatewayDeployment(agent)); err != nil {
+	// Owned as reconcileA2A owns it: the fence step fences only a gateway
+	// Deployment the agent controls.
+	gateway := buildA2AGatewayDeployment(agent)
+	if err := ctrl.SetControllerReference(agent, gateway, scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.applyA2AGatewayDeployment(ctx, agent, gateway); err != nil {
 		t.Fatalf("applyA2AGatewayDeployment: %v", err)
 	}
-	if _, _, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil {
+	if _, _, _, err := r.reconcileA2ANetworkFencesNow(ctx, agent); err != nil {
 		t.Fatalf("reconcileA2ANetworkFences over a running gateway: %v", err)
 	}
 
@@ -370,10 +405,12 @@ func assertA2AGatewayFence(t *testing.T, ctx context.Context, cl client.Client, 
 		t.Errorf("%s governs %v, want Ingress alone: an Egress type would cut the gateway off the bus", np.Name, np.Spec.PolicyTypes)
 	}
 	assertA2AGatewayFenceAdmitsOnlyTheCollector(t, np)
+	// Its egress policy renders with it (#6553).
+	assertA2AGatewayEgress(t, ctx, cl, agent)
 }
 
 // TestTheA2AGatewayFenceComesAndGoesWithTheGateway: the gateway's metrics
-// listener binds every interface on every next install, so the fence that
+// listener binds every interface on every install, so the fence that
 // admits the collector, and the operator where the reconciler knows its
 // namespace, to it renders wherever the gateway Deployment
 // does, door or no door (bnaylor's call on #2473, 2026-10-06), and not where
@@ -399,7 +436,7 @@ func TestTheA2AGatewayFenceComesAndGoesWithTheGateway(t *testing.T) {
 		agent := a2aTestAgent()
 		r, cl, _ := a2aGateTestReconciler(t, agent)
 		theCalloutIsServing(t, ctx, cl, r, agent)
-		if _, err := r.reconcileA2A(ctx, agent); err != nil {
+		if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
 			t.Fatal(err)
 		}
 		gatewayRendered(t, cl, agent)
@@ -417,7 +454,7 @@ func TestTheA2AGatewayFenceComesAndGoesWithTheGateway(t *testing.T) {
 		agent := gchatTestAgent("next", true)
 		r, cl, _ := a2aGateTestReconcilerWithoutABackend(t, agent)
 		theCalloutIsServing(t, ctx, cl, r, agent)
-		if _, err := r.reconcileA2A(ctx, agent); err != nil {
+		if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
 			t.Fatal(err)
 		}
 		gatewayRendered(t, cl, agent)
@@ -430,7 +467,7 @@ func TestTheA2AGatewayFenceComesAndGoesWithTheGateway(t *testing.T) {
 		agent := a2aTestAgent()
 		r, cl, _ := a2aGateTestReconcilerWithoutABackend(t, agent)
 		theCalloutIsServing(t, ctx, cl, r, agent)
-		if _, err := r.reconcileA2A(ctx, agent); err != nil {
+		if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
 			t.Fatal(err)
 		}
 		gatewayRendered(t, cl, agent)
@@ -450,7 +487,7 @@ func TestTheA2AGatewayFenceComesAndGoesWithTheGateway(t *testing.T) {
 		agent := a2aTestAgent()
 		r, cl, _ := a2aGateTestReconcilerWithoutABackend(t, agent)
 		theCalloutIsServing(t, ctx, cl, r, agent)
-		if _, err := r.reconcileA2A(ctx, agent); err != nil {
+		if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
 			t.Fatal(err)
 		}
 		gatewayRendered(t, cl, agent)
@@ -462,31 +499,33 @@ func TestTheA2AGatewayFenceComesAndGoesWithTheGateway(t *testing.T) {
 		t.Setenv(a2aAgentDoorEnvVar, "")
 		agent := a2aTestAgent()
 		r, cl, _ := a2aGateTestReconciler(t, agent)
-		state, err := r.reconcileA2A(ctx, agent)
+		state, err := r.reconcileA2A(ctx, agent, homeChannelRecord{})
 		if err != nil || !state.gatewayHeld {
 			t.Fatalf("precondition: want a held gateway (state=%+v err=%v)", state, err)
 		}
 		if err := cl.Get(ctx, a2aGatewayFenceKey(agent), &networkingv1.NetworkPolicy{}); !errors.IsNotFound(err) {
 			t.Errorf("the gateway is held and its fence %s rendered anyway (err=%v)", a2aGatewayFenceKey(agent).Name, err)
 		}
+		if err := cl.Get(ctx, a2aGatewayEgressKey(agent), &networkingv1.NetworkPolicy{}); !errors.IsNotFound(err) {
+			t.Errorf("the gateway is held and its egress policy %s rendered anyway (err=%v)", a2aGatewayEgressKey(agent).Name, err)
+		}
 	})
 
 	// A gateway whose last backend goes stays at one replica (on the
-	// console door alone) and keeps its fence. Only cleanupA2A takes the
-	// fence away.
+	// console door alone) and keeps its fence.
 	t.Run("a gateway whose backend goes keeps it", func(t *testing.T) {
 		t.Setenv(a2aInjectBackendEnvVar, "true")
 		t.Setenv(a2aAgentDoorEnvVar, "")
 		agent := a2aTestAgent()
 		r, cl, _ := a2aGateTestReconcilerWithoutABackend(t, agent)
 		theCalloutIsServing(t, ctx, cl, r, agent)
-		if _, err := r.reconcileA2A(ctx, agent); err != nil {
+		if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
 			t.Fatal(err)
 		}
 		gatewayRendered(t, cl, agent)
 		assertA2AGatewayFence(t, ctx, cl, agent)
 		t.Setenv(a2aInjectBackendEnvVar, "")
-		if _, err := r.reconcileA2A(ctx, agent); err != nil {
+		if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
 			t.Fatal(err)
 		}
 		dep := &appsv1.Deployment{}
@@ -510,7 +549,7 @@ func TestTheA2AGatewayFenceComesAndGoesWithTheGateway(t *testing.T) {
 		agent := a2aTestAgent()
 		r, cl, _ := a2aGateTestReconcilerWithoutABackend(t, agent)
 		theCalloutIsServing(t, ctx, cl, r, agent)
-		if _, err := r.reconcileA2A(ctx, agent); err != nil {
+		if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
 			t.Fatal(err)
 		}
 		gatewayRendered(t, cl, agent)
@@ -526,11 +565,20 @@ func TestTheA2AGatewayFenceComesAndGoesWithTheGateway(t *testing.T) {
 		if err := cl.Update(ctx, tampered); err != nil {
 			t.Fatal(err)
 		}
+		// And the egress policy opened to everything, for the same reason.
+		openEgress := &networkingv1.NetworkPolicy{}
+		if err := cl.Get(ctx, a2aGatewayEgressKey(agent), openEgress); err != nil {
+			t.Fatal(err)
+		}
+		openEgress.Spec.Egress = []networkingv1.NetworkPolicyEgressRule{{}}
+		if err := cl.Update(ctx, openEgress); err != nil {
+			t.Fatal(err)
+		}
 		t.Setenv(a2aInjectBackendEnvVar, "")
 		gatewayKey := types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}
 		r.APIReader = cl
 		r.Client = staleDeploymentClient{Client: cl, key: gatewayKey}
-		if _, err := r.reconcileA2A(ctx, agent); err != nil {
+		if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
 			t.Fatal(err)
 		}
 		dep := &appsv1.Deployment{}
@@ -552,7 +600,7 @@ func TestTheA2AGatewayFenceComesAndGoesWithTheGateway(t *testing.T) {
 		agent := a2aTestAgent()
 		r, cl, _ := a2aGateTestReconciler(t, agent)
 		theCalloutIsServing(t, ctx, cl, r, agent)
-		if _, err := r.reconcileA2A(ctx, agent); err != nil {
+		if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
 			t.Fatal(err)
 		}
 		gatewayRendered(t, cl, agent)
@@ -562,12 +610,15 @@ func TestTheA2AGatewayFenceComesAndGoesWithTheGateway(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		state, err := r.reconcileA2A(ctx, agent)
+		state, err := r.reconcileA2A(ctx, agent, homeChannelRecord{})
 		if err != nil || !state.gatewayHeld {
 			t.Fatalf("precondition: want a held pass (state=%+v err=%v)", state, err)
 		}
 		if err := cl.Get(ctx, a2aGatewayFenceKey(agent), &networkingv1.NetworkPolicy{}); !errors.IsNotFound(err) {
 			t.Errorf("the gateway is held and its fence %s survived the pass (err=%v)", a2aGatewayFenceKey(agent).Name, err)
+		}
+		if err := cl.Get(ctx, a2aGatewayEgressKey(agent), &networkingv1.NetworkPolicy{}); !errors.IsNotFound(err) {
+			t.Errorf("the gateway is held and its egress policy %s survived the pass (err=%v)", a2aGatewayEgressKey(agent).Name, err)
 		}
 	})
 
@@ -580,14 +631,17 @@ func TestTheA2AGatewayFenceComesAndGoesWithTheGateway(t *testing.T) {
 		agent := a2aTestAgent()
 		r, cl, _ := a2aGateTestReconciler(t, agent)
 		theCalloutIsServing(t, ctx, cl, r, agent)
-		if _, err := r.reconcileA2A(ctx, agent); err != nil {
+		if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
 			t.Fatal(err)
 		}
 		gatewayRendered(t, cl, agent)
 		if err := cl.Delete(ctx, &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: a2aGatewayFenceKey(agent).Name, Namespace: agent.Namespace}}); err != nil {
 			t.Fatalf("precondition: the fence was not there to delete: %v", err)
 		}
-		if _, _, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil {
+		if err := cl.Delete(ctx, &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: a2aGatewayEgressKey(agent).Name, Namespace: agent.Namespace}}); err != nil {
+			t.Fatalf("precondition: the egress policy was not there to delete: %v", err)
+		}
+		if _, _, _, err := r.reconcileA2ANetworkFencesNow(ctx, agent); err != nil {
 			t.Fatal(err)
 		}
 		assertA2AGatewayFence(t, ctx, cl, agent)
@@ -598,58 +652,14 @@ func TestTheA2AGatewayFenceComesAndGoesWithTheGateway(t *testing.T) {
 		t.Setenv(a2aAgentDoorEnvVar, "")
 		agent := a2aTestAgent()
 		r, cl, _ := a2aGateTestReconciler(t, agent)
-		if _, _, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil {
+		if _, _, _, err := r.reconcileA2ANetworkFencesNow(ctx, agent); err != nil {
 			t.Fatal(err)
 		}
 		if err := cl.Get(ctx, a2aGatewayFenceKey(agent), &networkingv1.NetworkPolicy{}); !errors.IsNotFound(err) {
 			t.Errorf("no gateway exists and the fences rendered %s anyway (err=%v)", a2aGatewayFenceKey(agent).Name, err)
 		}
-	})
-
-	// A flip to today takes the fence with the stack, and the early exit
-	// keys on it: a fence left standing alone (the Deployment and the bus
-	// fences deleted by hand) still drives the walk.
-	t.Run("the flip to today removes it, even alone", func(t *testing.T) {
-		t.Setenv(a2aInjectBackendEnvVar, "")
-		t.Setenv(a2aAgentDoorEnvVar, "")
-		agent := a2aTestAgent()
-		r, cl, _ := a2aGateTestReconciler(t, agent)
-		theCalloutIsServing(t, ctx, cl, r, agent)
-		if _, err := r.reconcileA2A(ctx, agent); err != nil {
-			t.Fatal(err)
-		}
-		gatewayRendered(t, cl, agent)
-		assertA2AGatewayFence(t, ctx, cl, agent)
-		if err := r.cleanupA2A(ctx, agent); err != nil {
-			t.Fatalf("cleanupA2A: %v", err)
-		}
-		if err := cl.Get(ctx, a2aGatewayFenceKey(agent), &networkingv1.NetworkPolicy{}); !errors.IsNotFound(err) {
-			t.Errorf("the gateway's fence %s survived the teardown (err=%v)", a2aGatewayFenceKey(agent).Name, err)
-		}
-
-		alone := &networkingv1.NetworkPolicy{
-			TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
-			ObjectMeta: metav1.ObjectMeta{
-				Name: a2aGatewayFenceKey(agent).Name, Namespace: agent.Namespace,
-				Labels: a2aLabels(agent, "gateway-netpol"),
-			},
-			Spec: networkingv1.NetworkPolicySpec{PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}},
-		}
-		stored := &agentv1alpha1.PlatformAgent{}
-		if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), stored); err != nil {
-			t.Fatal(err)
-		}
-		if err := ctrl.SetControllerReference(stored, alone, r.Scheme); err != nil {
-			t.Fatal(err)
-		}
-		if err := cl.Create(ctx, alone); err != nil {
-			t.Fatalf("seeding the fence alone: %v", err)
-		}
-		if err := r.cleanupA2A(ctx, stored); err != nil {
-			t.Fatalf("cleanupA2A over the fence alone: %v", err)
-		}
-		if err := cl.Get(ctx, a2aGatewayFenceKey(agent), &networkingv1.NetworkPolicy{}); !errors.IsNotFound(err) {
-			t.Errorf("the gateway's fence, standing alone, survived the flip (err=%v): the early exit does not key on it", err)
+		if err := cl.Get(ctx, a2aGatewayEgressKey(agent), &networkingv1.NetworkPolicy{}); !errors.IsNotFound(err) {
+			t.Errorf("no gateway exists and the fences rendered %s anyway (err=%v)", a2aGatewayEgressKey(agent).Name, err)
 		}
 	})
 }
@@ -704,7 +714,7 @@ func TestTheA2AGatewayFenceIsAppliedOncePerPass(t *testing.T) {
 	want := []string{"fence", "deployment"}
 	for _, pass := range []string{"first render", "running install"} {
 		applies = nil
-		if _, err := r.reconcileA2A(ctx, agent); err != nil {
+		if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
 			t.Fatalf("%s: reconcileA2A: %v", pass, err)
 		}
 		if !reflect.DeepEqual(applies, want) {

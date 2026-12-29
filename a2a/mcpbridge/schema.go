@@ -119,8 +119,11 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 			},
 		},
 		{
-			Name:        ToolSendMessage,
-			Description: "Send a prompt, question, task, or command to kube-agents over the A2A v2 JetStream bus and wait for the answer. A turn still running when the wait ends returns its task, to read later with task_control. The in-cluster server sends no progress while a turn runs yet: the answer shows when the turn ends.",
+			Name: ToolSendMessage,
+			Description: "Send a prompt, question, task, or command to kube-agents over the A2A v2 JetStream bus and wait for the answer (or stream live step envelopes when _meta.conversation_id is set). A turn still running when the wait ends returns its task, to read later with task_control. " +
+				"To send the turn straight to an AgentProfile, name it in addressee (for example cluster) and pass its task parameters in parameters " +
+				"(for cluster: project, location and cluster); read_topics with action cards lists the agent cards by profile. " +
+				"The gateway refuses an unknown profile, a tier the profile doesn't run at, or a target outside the install's scope, and its notice is the answer.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"message"},
@@ -137,6 +140,19 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 					"wait_timeout_seconds": map[string]any{
 						"type":        "integer",
 						"description": fmt.Sprintf("Seconds to wait for the answer before returning the still-running task to read later with task_control (default: %d, at most %d; larger values are clamped to %d).", defaultSendWaitSeconds, maxSendWaitSeconds, maxSendWaitSeconds),
+					},
+					"addressee": map[string]any{
+						"type":        "string",
+						"description": "Optional AgentProfile to send the turn to, by name (for example cluster), as a new task for it. Default: the conversation's agent. Refused on a stop word, a bare /feedback or /feedback summary, and on any /session text, a message after it included: an addressed turn is a new task for the profile, not a session.",
+					},
+					"parameters": map[string]any{
+						"type":                 "object",
+						"additionalProperties": map[string]any{"type": "string"},
+						"description":          "Optional task parameters for the addressed profile, as string values (for cluster: project, location and cluster). Only with addressee.",
+					},
+					"reply_to": map[string]any{
+						"type":        "string",
+						"description": "When this message answers a card's report, the task the report said it was on (`on task <id>` in its heading); the agent then reads that report before answering. Omit for a message that answers no report.",
 					},
 				},
 			},
@@ -193,8 +209,54 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 	}
 	if s.host != nil {
 		defs = s.host.AugmentToolSchemas(defs)
+	} else {
+		// With no host integration, poll_events goes to the in-cluster server (handlePollEvents).
+		for i := range defs {
+			if defs[i].Name == ToolSendMessage {
+				defs[i].Description += " " + sendMessagePollHint
+			}
+		}
+		defs = append(defs, pollEventsDefinition())
 	}
 	return defs
+}
+
+// sendMessagePollHint points send_message's caller at poll_events for the card reports that
+// arrive after the answer; it is advertised only when the bridge forwards poll_events.
+const sendMessagePollHint = "Card reports, and a pending turn's delegated chain result, that arrive after the answer can be read with poll_events, passing the conversation_token and since cursor the answer gives."
+
+// pollEventsDefinition is poll_events' schema in the stock bridge, which forwards the call to the
+// in-cluster server. conversation_token is the server's own name for its argument, so the hint a
+// send_message answer gives ("poll_events (conversation_token ..., since N)") can be followed
+// as written.
+func pollEventsDefinition() ToolDefinition {
+	return ToolDefinition{
+		Name: ToolPollEvents,
+		Description: "Read the card reports, and the delegated chain results labelled with their root task id, posted to a kube-agents conversation after a send_message answer returned, newer than a cursor. " +
+			"Pass the conversation_token and since that the send_message answer (or the previous poll_events answer) gives; the answer returns the new cursor for the next call. " +
+			"The in-cluster server keeps reports live only: reports posted before it first heard of the conversation, or before it restarted, are gone.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"conversation_token": map[string]any{
+					"type":        "string",
+					"description": "The server's token for the conversation, as a send_message answer reports it (\"poll_events (conversation_token ...)\"). Takes precedence over conversation. A console:conv-… token from manage_session list belongs in conversation, though the bridge maps it here too.",
+				},
+				"conversation": map[string]any{
+					"type":        "string",
+					"description": "Optional conversation alias or console token as manage_session lists it, when no conversation_token is given (defaults to the active conversation). The conversation must have had a turn sent on it.",
+				},
+				"since": map[string]any{
+					"type":        "integer",
+					"description": "Return reports newer than this cursor, as the send_message answer or the previous poll_events answer gave it (default 0: everything the server kept).",
+				},
+				"wait_seconds": map[string]any{
+					"type":        "integer",
+					"description": fmt.Sprintf("When nothing is newer than since, wait up to this many seconds for a report (default 0, at most %d; larger values are clamped to %d).", maxPollWaitSeconds, maxPollWaitSeconds),
+				},
+			},
+		},
+	}
 }
 
 // debugProperty is send_message's and task_control's debug argument, advertised only once

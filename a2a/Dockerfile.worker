@@ -19,9 +19,9 @@
 # a2a-worker entry; a mirrored or air-gapped build has to be able to resolve
 # the bases like any other.
 ARG GOLANG_IMAGE=golang
-ARG GOLANG_VERSION=1.27-alpine
-ARG NODE_IMAGE=node
-ARG NODE_VERSION=22-slim
+ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
+ARG UBUNTU_IMAGE=ubuntu
+ARG UBUNTU_VERSION=resolute@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 # --- adapter build stage ---
 FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS build
@@ -30,75 +30,576 @@ FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS build
 # fetches a newer one instead of failing the build (#1138).
 ENV GOTOOLCHAIN=local
 WORKDIR /src
+# go-licenses at the version hack/licenses/go.mod pins, built ahead of the
+# module so its layer caches.
+COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
+RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 COPY a2a/go.mod a2a/go.sum ./
 RUN go mod download
 COPY a2a/ .
 RUN CGO_ENABLED=0 GOOS=linux \
     go build -trimpath -ldflags="-w -s" -o /out/worker-adapter ./cmd/worker-adapter
-# The session agent's Claude Code home: the persona as CLAUDE.md and the
-# cluster agent's read-only skills as skills/<name>/SKILL.md, adapted for a
-# session by cmd/session-persona. agents/cluster/skills stays the one source
+# The core-agent harness runner, which the worker adapter starts once per
+# turn. core-agent is the worker's harness: an unset A2A_HARNESS selects it.
+RUN CGO_ENABLED=0 GOOS=linux \
+    go build -trimpath -ldflags="-w -s" -o /out/core-agent-harness ./cmd/core-agent-harness
+# The decision-memory curator's client, for the helpers profile's scripts
+# whose entries opt in to the bus (spec.scripts[].bus, #9951): the same
+# a2a/cmd/curator the tools image ships. The worker never runs it itself.
+RUN CGO_ENABLED=0 GOOS=linux \
+    go build -trimpath -ldflags="-w -s" -o /out/curator ./cmd/curator
+# The session agent's persona and the cluster agent's read-only skills, in
+# the core-agent harness's layout (instructions.md and skills/), adapted for
+# a session by cmd/session-persona. agents/cluster/skills stays the one source
 # of the skills; the build fails if one of them stops parsing as a skill.
 COPY agents/cluster/skills/ /skills/
-RUN go run ./cmd/session-persona -skills /skills -persona persona/session/persona.md -out /out/claude
+RUN go run ./cmd/session-persona -skills /skills -persona persona/session/persona.md \
+    -core-agent-out /out/core-agent-session
+# The license of each Go module in the three binaries, with the other license
+# and notice files beside it, and this repository's LICENSE, for the image to
+# ship (hack/licenses/notices.sh). The
+# build fails if a dependency's license is not on hack/licenses/allowed-licenses.txt.
+COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
+COPY LICENSE /licenses/LICENSE
+RUN GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
+    /licenses/notices.sh save . /out/licenses ./cmd/worker-adapter ./cmd/core-agent-harness ./cmd/curator
 
 # --- runtime ---
-FROM ${NODE_IMAGE}:${NODE_VERSION}
+FROM ${UBUNTU_IMAGE}:${UBUNTU_VERSION}
+
+# The worker's user. Ubuntu 26.04 LTS, not the node image the worker used to
+# be built on: nothing in the image runs Node (the worker adapter and the
+# core-agent harness are Go binaries, and each MCP server the harness starts
+# is the worker adapter itself), so the image carries no Node runtime and no
+# npm. Ubuntu ships a default `ubuntu` user and group with UID/GID 1000, so
+# remove it first (`USERGROUPS_ENAB yes` removes the empty group too) to free
+# 1000:1000 for `node`. The name, ids and home are kept as the prior image
+# had them: the session spawner runs the pod as UID 1000
+# (a2a/gateway/spawn.go, workerRunAsUser), and the operator runs profile
+# workers as 1000 with a volume at /home/node
+# (k8s-operator/internal/controller/agentprofile_pool.go). The home's mode is
+# set because Ubuntu's HOME_MODE is 0750, where the worker expects 0755.
+RUN userdel -r ubuntu \
+    && groupadd --gid 1000 node \
+    && useradd --uid 1000 --gid node --shell /bin/bash --create-home node \
+    && chmod 0755 /home/node \
+    && test "$(id -u node):$(id -g node)" = 1000:1000 \
+    && test "$(getent passwd node | cut -d: -f6)" = /home/node \
+    && test "$(stat -c '%U:%G %a' /home/node)" = 'node:node 755'
 
 WORKDIR /app
-# The agent SDK's platform package carries the harness as a native binary at
-# node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude, the path
-# DefaultHarnessPath in worker-adapter/harness.go names. Pinned to the
-# version these stream-json shapes were proved against.
-RUN npm install @anthropic-ai/claude-agent-sdk@0.3.236 \
-    && npm cache clean --force
+# The image's agent harness is core-agent (core-agent-harness, copied in
+# below), which an unset harness selector means. The prototype Claude Agent
+# SDK harness was removed (#6707), and a pod that names claude-code is refused.
 
-# The temporary cluster view (operator flag A2A_SESSION_CLUSTER_VIEW): kubectl
-# and gcloud on PATH are the credential broker's shim, which forwards an argv
-# to the broker and prints its refusal as `policy rule: <rule>`. The shim is
-# Python, so python3 is installed, with python3-yaml beside it: the shim parses
-# the kubeconfig `gcloud container clusters get-credentials` returns, and any
+# The temporary cluster view (on by default on the session route, or the
+# operator flag A2A_SESSION_CLUSTER_VIEW): stock
+# kubectl at /usr/local/libexec/kubectl with a /usr/local/bin/kubectl wrapper
+# (deploy/sandbox/session-kubectl.sh) that routes through <agent>-kube-proxy
+# when KUBE_PROXY_URL is set, recording a failed write attempt under a
+# read-only kube-proxy, and through the broker otherwise, and gcloud
+# on PATH as the credential broker's shim, which forwards an argv to the broker
+# and prints its refusal as `policy rule: <rule>`. The shim is Python, so
+# python3 is installed, with python3-yaml beside it: the shim parses the
+# kubeconfig `gcloud container clusters get-credentials` returns, and any
 # kubeconfig a `kubectl --kubeconfig=` or KUBECONFIG names, and without PyYAML
-# those crash after the broker has already run the command. Nothing else is
-# installed; no native kubectl, gcloud, gh or git exist in this image, and the
-# guard below keeps it so. With the flag off the pod has no
-# CREDENTIAL_PROXY_URL and the shim refuses with that name. gh and git are
-# deliberately not linked: the broker's session role refuses them anyway, and
-# a name that is not on PATH is a clearer answer. The forwarder itself lives
-# under libexec, off PATH, so the only names a shell finds are the two shims.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 python3-yaml \
+# those crash after the broker has already run the command. jq is installed
+# too, because the cluster agent's persona requires it (requires.commands in
+# agents/cluster/persona/persona.yaml): its skills filter gcloud and kubectl
+# JSON with it. It holds no credential. git is installed for the persona's
+# version-control skill, credential-free and local-only (the layer after the
+# shim says how). No native gcloud or gh exist in this image, and the guard
+# below keeps it so. With the flag off the pod has no KUBE_PROXY_URL or
+# CREDENTIAL_PROXY_URL. gh and git are deliberately not linked to the shim: the
+# broker's session role refuses them anyway, and the forge is reached through
+# the version-control verbs. The forwarder itself lives under libexec, off
+# PATH, so the only shim on PATH is gcloud.
+ARG KUBECTL_VERSION=1.38.0
+ARG KUBECTL_SHA256_AMD64=1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd
+ARG KUBECTL_SHA256_ARM64=221b7e17e75568a6b65f8c73e8c2db5392784c0083328b83e9c80e603817eee0
+# kubectl's license files, to /usr/share/licenses/kubectl: the LICENSES tree of
+# kubernetes.tar.gz, the small archive of the same release on dl.k8s.io, which
+# holds Kubernetes' own LICENSE and the license of each module it vendors. The
+# digest is the `.sha256` file beside the archive; it does not differ by
+# architecture, and it moves with every kubectl version. The shell sandbox and
+# credential-proxy ship the same tree, and tests/test_image_tool_notices.py
+# holds the three digests equal.
+ARG KUBERNETES_TAR_SHA256=b6ce0b9ed3e26ef809c057b5397e43370cf163d0d2f042d5e0790042d3a98b76
+COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
+COPY deploy/sandbox/kubectl_session_fastpath.py /tmp/kubectl_session_fastpath.py
+# The wrapper below asks this first, and starts Python only when the context is not registered yet.
+COPY --chmod=0755 deploy/sandbox/kubectl_context_registered.sh /usr/local/libexec/kubectl-context-registered
+# The sandbox shell's kubectl admission, at the sandbox's paths, so a cluster-wide read that
+# cannot fit in the pod's memory limit is refused with the alternatives rather than OOM-killing
+# the session pod. The wrapper's KUBE_PROXY_URL branch below runs it with three settings of
+# deploy/sandbox/kubectl-admit.py: its state in a directory the node user owns, the guard as a
+# library (nothing starts it as a daemon here; the worker adapter is PID 1), and a command that
+# finds the pod busy run as before, never refused, so its only refusal is a read larger than
+# the pod can ever hold. No limit file is written: the limit is SANDBOX_MEMORY_LIMIT_BYTES, which
+# the gateway sets from the container's limit through the Downward API, else the cgroup's
+# memory.max, else (under gVisor with neither) a fail-closed figure (#8100).
+COPY --chmod=0644 deploy/sandbox/kubectl-admit.py /usr/local/libexec/kubectl-admit
+COPY --chmod=0644 deploy/sandbox/shell-memory-guard.py /usr/local/libexec/shell-memory-guard
+# The table's directory first, so it's 0755: a COPY --chmod creates every
+# missing directory on its destination path with the file's mode (BuildKit's
+# fsutil MkdirAll), and under buildx, which publishes the images, that left
+# /usr/local/share/kube-agents 0644. The worker's user couldn't read the table, and
+# the admission fails open on a table it can't read. A directory that exists
+# keeps its mode; the RUN after the table checks it as that user.
+RUN mkdir -p /usr/local/share/kube-agents
+COPY --chmod=0644 deploy/sandbox/kubectl-costs.json /usr/local/share/kube-agents/kubectl-costs.json
+# Restrict Ubuntu apt sources to main and universe components and apply
+# current security updates before installing runtime packages.
+# The Ubuntu base image carries /usr/bin/pebble, a Go binary that no package
+# owns and that nothing in this image starts. The first commands remove it and
+# its state directory, so a scan of the image's file system reports none of
+# its findings. The base layer keeps the bytes, so the image is no smaller.
+# The build fails if a later base has a package that owns the file, which
+# needs a purge and not a file removal, or if a `pebble` is still on PATH.
+RUN ! dpkg -S /usr/bin/pebble >/dev/null 2>&1 \
+    && rm -f /usr/bin/pebble \
+    && rm -rf /var/lib/pebble \
+    && ! command -v pebble \
+    && sed -i 's|^Components: .*|Components: main universe|' /etc/apt/sources.list.d/ubuntu.sources \
+    && ! grep -Eq '^Components:.*\b(restricted|multiverse)\b' /etc/apt/sources.list.d/ubuntu.sources \
+    && DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml jq git \
     && rm -rf /var/lib/apt/lists/* \
-    && python3 -c 'import yaml'
-COPY --chmod=0755 agents/platform/scripts/credential_proxy_client.py /opt/credential-proxy/libexec/credential-proxy-exec
+    && python3 -c 'import yaml' \
+    && jq --version \
+    && ARCH=$(dpkg --print-architecture) \
+    && case "${ARCH}" in \
+         amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}" ;; \
+         arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}" ;; \
+         *) echo "no kubectl checksum pinned for ${ARCH}" >&2; exit 1 ;; \
+       esac \
+    && install -d -m 0755 /usr/local/libexec \
+    && curl -sSLf --retry 5 --retry-all-errors -o /usr/local/libexec/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" \
+    && echo "${KUBECTL_SHA256}  /usr/local/libexec/kubectl" | sha256sum -c - \
+    && chmod 0755 /usr/local/libexec/kubectl \
+    && python3 -I /tmp/check_kubectl_base_path.py /usr/local/libexec/kubectl \
+    && rm /tmp/check_kubectl_base_path.py \
+    && install -d -m 0755 /usr/share/licenses/kubectl \
+    && curl -sSLf --retry 8 --retry-all-errors -o /tmp/kubernetes.tar.gz "https://dl.k8s.io/v${KUBECTL_VERSION}/kubernetes.tar.gz" \
+    && echo "${KUBERNETES_TAR_SHA256}  /tmp/kubernetes.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/kubernetes.tar.gz --no-same-owner --strip-components=2 -C /usr/share/licenses/kubectl kubernetes/LICENSES \
+    && rm -f /tmp/kubernetes.tar.gz /usr/share/licenses/kubectl/OWNERS \
+    && chmod -R u=rwX,go=rX /usr/share/licenses/kubectl \
+    && test -s /usr/share/licenses/kubectl/LICENSE && test -d /usr/share/licenses/kubectl/vendor
+# Per cost tier, the smallest memory limit at which the admission above can refuse nothing
+# (deploy/sandbox/kubectl_session_fastpath.py); the wrapper runs kubectl directly for every
+# command on a pod at or above its tier's figure.
+RUN python3 -I -B /tmp/kubectl_session_fastpath.py /usr/local/libexec/kubectl-admit \
+      /usr/local/libexec/shell-memory-guard /usr/local/share/kube-agents/kubectl-costs.json \
+      >/usr/local/share/kube-agents/kubectl-session-fastpath \
+    && chmod 0644 /usr/local/share/kube-agents/kubectl-session-fastpath \
+    && test -s /usr/local/share/kube-agents/kubectl-session-fastpath \
+    && rm /tmp/kubectl_session_fastpath.py
+# kubectl's preferences file (deploy/sandbox/kubectl-kuberc.yaml), which the wrapper below
+# names in KUBERC on every call: its one entry defaults `describe` to --show-events=true,
+# because kubectl 1.36 prints no Events for a describe that matches more than one object.
+# Root-owned and 0644, so the worker's user reads it and cannot change it. The sandbox
+# image's Dockerfile says what the file may hold and what --kuberc does here.
+COPY --chmod=0644 deploy/sandbox/kubectl-kuberc.yaml /usr/local/share/kube-agents/kubectl-kuberc.yaml
+# The worker's user reads all three files: the admission's table, the wrapper's
+# fast-path figures and kubectl's preferences. Root reads through any mode, so only
+# this check sees one the user can't (the 0644 directory above), or one it can write.
+RUN su node -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-session-fastpath && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents'
+# The kubectl wrapper: deploy/sandbox/session-kubectl.sh says what it does on
+# each kind of pod.
+COPY --chmod=0755 deploy/sandbox/session-kubectl.sh /usr/local/bin/kubectl
+# kubectl exits 1 on every command when the file KUBERC names is missing, unreadable or
+# not a preferences document it knows, so this runs the installed kubectl through the
+# wrapper as the worker's user: `describe --help` needs no server, and fails on a file
+# kubectl cannot decode, an option `describe` does not have, or a value it does not
+# take. Nothing else in this image's build runs kubectl against the installed file.
+RUN su node -s /bin/sh -c '/usr/local/bin/kubectl describe --help >/dev/null'
+# credential-proxy-exec is a launcher that imports the client as a module, so
+# Python loads the client from bytecode compiled here and does not compile its
+# source at every brokered call (deploy/sandbox/Dockerfile says more).
+COPY --chmod=0755 deploy/shared/credential-proxy-exec.py /opt/credential-proxy/libexec/credential-proxy-exec
+COPY --chmod=0644 agents/platform/scripts/credential_proxy_client.py /opt/credential-proxy/libexec/credential_proxy_client.py
+# The command policy, beside the client, for the kubectl wrapper's write-attempt
+# record (credential_proxy_client.record_kubectl_write_attempt). Standard
+# library only; the import below fails the build if that stops being true.
+COPY --chmod=0644 agents/platform/scripts/command_policy.py /opt/credential-proxy/libexec/command_policy.py
+RUN python3 -m compileall -q --invalidation-mode unchecked-hash /opt/credential-proxy/libexec/credential_proxy_client.py /opt/credential-proxy/libexec/command_policy.py \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path.insert(0, '/opt/credential-proxy/libexec'); import command_policy" \
+    && python3 -v /opt/credential-proxy/libexec/credential-proxy-exec --help 2>&1 \
+       | grep "code object from '/opt/credential-proxy/libexec/__pycache__/credential_proxy_client\.cpython-[0-9]*\.pyc'" >/dev/null
+# The command policy knows each global flag of the kubectl installed above
+# (deploy/sandbox/check_kubectl_global_flags.py, as in the sandbox and
+# credential-proxy images): the build fails, with the names of the flags, for a
+# kubectl with one that no table of command_policy.py has. -B, so the check
+# writes no bytecode beside the file. The script is mounted for the RUN and is
+# in no layer.
+RUN --mount=type=bind,source=deploy/sandbox/check_kubectl_global_flags.py,target=/tmp/check_kubectl_global_flags.py \
+    python3 -I -B /tmp/check_kubectl_global_flags.py /usr/local/libexec/kubectl /opt/credential-proxy/libexec/command_policy.py
+# The version-control skill a profile persona carries (its scripts/vcs.py, a
+# copy of agents/platform/skills/version-control/scripts/vcs.py) imports
+# vcs_client from here, beside the broker client: vcs.py appends this directory
+# to its path. These three are vcs_client's whole import closure besides
+# credential_proxy_client, and the import below fails the build if that stops
+# being true. Root-owned and read-only to the node user, like the client.
+COPY --chmod=0644 agents/platform/scripts/vcs_client.py \
+     agents/platform/scripts/gitops_workspace.py \
+     agents/platform/scripts/repo_ref.py \
+     /opt/credential-proxy/libexec/
+# The fleet-audit report scripts, for the fleet-audit AgentProfile's persona
+# (agents/fleet-audit/persona, #5623): copied from their sources at build time,
+# flat in one directory, since a script's own directory is where Python finds
+# the others when the persona's skill runs `python3 /opt/kube-agents/scripts/fleet-audit/
+# audit_report.py`. They're the closure audit_report.py imports on its
+# `finish --dry-run` path (a live finish needs more, which the PR that runs one
+# adds), and, from collect.py on, the compliance collector's (below); the RUN
+# below fails the build if one no longer imports from here alone,
+# and tests/test_worker_fleet_audit_scripts.py runs that finish on a document.
+# upgrade_readiness_brief_queue.py and findings_queue.py are the weekly
+# brief's queue read (#10246), for the brief's turn on fleet-audit to run
+# first once its built-in row lands; it reads through credential_proxy_client's
+# findings read routes, a read the broker decides by the run's profile and
+# built-in stream.
+# Every worker carries them; they act only with the task's own confined
+# credential, so a cluster or tse worker gains nothing it couldn't already do.
+# They're under lib.ScriptRoot (/opt/kube-agents/scripts/), the one root a
+# script row may name, root-owned and not worker-writable as script mode
+# requires. tests/test_worker_fleet_audit_scripts.py holds this list to its
+# sources, and the directory to that root.
+# The directories first, so they're 0755: a COPY --chmod creates every
+# missing directory on its destination path with the files' mode (BuildKit's
+# fsutil MkdirAll), and under buildx, which publishes the images, that left
+# /opt/kube-agents, the script root and this directory 0644, which the
+# worker's user can't enter. A directory that exists keeps its mode. mkdir
+# changes no mode test_script_root_ownership.py would have to vouch for.
+RUN mkdir -p /opt/kube-agents/scripts/fleet-audit
+COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
+     agents/platform/skills/fleet-audit/scripts/report_status.py \
+     agents/platform/skills/fleet-audit/scripts/manifest_delta.py \
+     agents/platform/scripts/gitops_workspace.py \
+     agents/platform/scripts/repo_ref.py \
+     agents/platform/scripts/gitops_preflight.py \
+     agents/platform/scripts/credential_proxy_client.py \
+     agents/platform/scripts/vcs_client.py \
+     agents/platform/skills/fleet-audit/scripts/collect.py \
+     agents/platform/skills/fleet-audit/scripts/kcc_health.py \
+     agents/platform/scripts/fleet_scope_args.py \
+     agents/platform/scripts/collector_run.py \
+     agents/platform/scripts/broker_admission.py \
+     agents/platform/scripts/declared_intent_search.py \
+     agents/platform/skills/fleet-audit/scripts/fleet_drift.py \
+     agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py \
+     agents/platform/skills/fleet-audit/scripts/fleet_waste.py \
+     agents/platform/skills/fleet-audit/scripts/patch_readiness.py \
+     agents/platform/skills/fleet-audit/scripts/cluster_set.py \
+     agents/platform/scripts/upgrade_readiness_brief_queue.py \
+     agents/platform/scripts/findings_queue.py \
+     agents/platform/skills/fleet-audit/scripts/cluster_inventory_collect.py \
+     agents/platform/skills/fleet-audit/scripts/fleet_stockout.py \
+     agents/platform/scripts/logging_reads.py \
+     /opt/kube-agents/scripts/fleet-audit/
+# The helpers profile's scripts (#5622), each a Hermes job's port that a
+# built-in schedule runs as a script-run task: exec'd by path, so the entry
+# point is executable and root-owned, and the module it imports beside it is
+# not executable. feedback_prompt_row.py imports feedback_prompt.py (the
+# Hermes job's script, for its message and due rule) and the fleet-audit
+# report_status.py and audit_report.py above, for the report store (#9839).
+RUN mkdir -p /opt/kube-agents/scripts/helpers
+COPY --chmod=0644 agents/platform/scripts/feedback_prompt.py /opt/kube-agents/scripts/helpers/
+COPY --chmod=0755 agents/platform/scripts/feedback_prompt_row.py /opt/kube-agents/scripts/helpers/
+# memory_dream_row.py (#9951), the memory_dream sweep's port: it imports the
+# fleet-audit report_status.py, audit_report.py, gitops_workspace.py and
+# repo_ref.py above, and dream_diary.py (the sweep's diary text, shared so the
+# two cannot drift), from that directory.
+COPY --chmod=0644 agents/platform/scripts/dream_diary.py /opt/kube-agents/scripts/helpers/
+COPY --chmod=0755 agents/platform/scripts/memory_dream_row.py /opt/kube-agents/scripts/helpers/
+# Each entry's copy names its interpreter by absolute path, isolated, as every
+# helper script entry in this image does (#9877, sa_role_watch.py below says
+# why); tests/test_worker_script_interpreters.py holds every executable
+# script under the script root to it.
+RUN cd /opt/kube-agents/scripts/helpers \
+    && for entry in feedback_prompt_row.py memory_dream_row.py; do \
+         sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' "$entry" \
+         && test "$(head -n 1 "$entry")" = '#!/usr/bin/python3 -sE' \
+         && test "$(stat -c '%U %a' "$entry")" = 'root 755' \
+         || exit 1; \
+       done
+# The commands (collectors, and the fleet-audit seal) whose record a delegated child's worker returns as the
+# command printed it, not as its model retyped it (#5620,
+# a2a/worker-adapter/verbatimresult.go): read once at the worker's start, under
+# the script root and held to the script mode's file check, so neither a prompt
+# nor the agent can add one. tests/test_worker_fleet_audit_scripts.py holds each
+# entry to a script this image ships, its flag, its record prefix and its
+# optional args pattern.
+COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/verbatim-results.json \
+     /opt/kube-agents/scripts/fleet-audit/verbatim-results.json
+# The compliance audit's collector (collect.py and its closure, #5623): each
+# fan-out child runs it for its one cluster (--project with --cluster),
+# read-only, on its confined
+# credential, so the canary is collected the way the platform job collects.
+# Its webhook check imports the fleet-upgrade-verification readiness modules
+# from parents[2]/fleet-upgrade-verification/scripts, relative to collect.py,
+# so they go there as in the skill's own layout. Same tests and drift check.
+# The fleet consistency drift collector (fleet_drift.py, #5620) needs nothing
+# beyond collect.py's closure: each cluster child prints its cluster's record
+# (--cluster-record) and the parent votes over them (--vote-records), which
+# reads no cluster.
+# The upgrade retrospective's collector (upgrade_retrospective.py, #5620) adds
+# fleet_waste.py, whose Monitoring session it shares: each cluster child
+# reviews its one cluster over the parent's slice of the state
+# (--cluster-review), and the parent runs over the state with every read
+# answered from the children's records (--merge-reviews), reading no cluster.
+# The security-patch audit's collector (patch_readiness.py, #10244) needs
+# collect.py's closure, cluster_set.py (the reader of the scope's cluster set
+# the worker writes, for its merge's --cluster-set) and the readiness modules
+# below, all of which it imports at load: each cluster child prints its
+# cluster's record (--cluster-record), and the parent orders the clusters
+# (--delegation-order) and merges the records (--merge-records), reading no
+# cluster. Its 3.11 (upgrade-blocked) runs the fleet-upgrade-verification
+# reporter, which this image does not carry, so on a worker a behind cluster's
+# 3.11 is recorded unevaluated.
+# The stockout audit's collector (fleet_stockout.py, #10269) adds
+# logging_reads.py, its Cloud Logging reads through the broker: each cluster
+# child prints its cluster's record (--cluster-record) and the parent merges
+# them (--merge-records), which reads no cluster.
+# fleet_waste.py splits the same way for the waste audit: each cluster child
+# prints its cluster's record (--cluster-record), and the parent merges them
+# into the sweep's manifest (--merge-records), reading nothing. The merge
+# imports cluster_set.py, the reader of the scope's cluster set file the
+# worker writes (KA_SCOPE_CLUSTER_SET_FILE, its --cluster-set, #10284).
+COPY --chmod=0644 agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_readiness.py \
+     agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_shape_tables.py \
+     agents/platform/skills/fleet-upgrade-verification/scripts/known_issues.json \
+     agents/platform/skills/fleet-upgrade-verification/scripts/removed_apis.json \
+     /opt/kube-agents/fleet-upgrade-verification/scripts/
+# A directory copy takes no --chmod (it would set the directories' mode too,
+# and a 0644 directory can't be entered); the RUN makes it readable by all
+# and enterable (directories 0755), writable by root alone, and the last check imports it as the worker's own user.
+COPY agents/platform/skills/fleet-upgrade-verification/scripts/readiness_rules/ \
+     /opt/kube-agents/fleet-upgrade-verification/scripts/readiness_rules/
+# Its own RUN: a mode change beside a path under the helper script root is one
+# deploy/docker/test_script_root_ownership.py can't vouch for.
+RUN chmod -R u=rwX,go=rX /opt/kube-agents/fleet-upgrade-verification
+RUN cd /opt/kube-agents/scripts/fleet-audit \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import report_status, manifest_delta, gitops_workspace, repo_ref, gitops_preflight, credential_proxy_client, vcs_client, declared_intent_search, audit_report, collect, upgrade_readiness_brief_queue, logging_reads, fleet_stockout; assert collect._upgrade_readiness() is not None" \
+    && PYTHONDONTWRITEBYTECODE=1 python3 audit_report.py finish --help | grep -q -- --dry-run \
+    && PYTHONDONTWRITEBYTECODE=1 python3 collect.py --help | grep -q -- compliance-audit \
+    && PYTHONDONTWRITEBYTECODE=1 python3 fleet_drift.py --help | grep -q -- --vote-records \
+    && PYTHONDONTWRITEBYTECODE=1 python3 upgrade_retrospective.py --help | grep -q -- --merge-reviews \
+    && PYTHONDONTWRITEBYTECODE=1 python3 patch_readiness.py --help | grep -q -- --merge-records \
+    && PYTHONDONTWRITEBYTECODE=1 python3 fleet_stockout.py --help | grep -q -- --merge-records \
+    && PYTHONDONTWRITEBYTECODE=1 python3 fleet_waste.py --help | grep -q -- --merge-records \
+    && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/fleet-audit && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = [\".\"]; import collect; assert collect._upgrade_readiness() is not None"'
+# The findings nudge (agents/platform/scripts/findings_nudge.py, #5622) and
+# the modules it imports, flat in its own directory under the script root, for
+# a helpers profile's script entry to name. Script mode runs the entry by its
+# path, so it alone is executable; the modules it imports are not. Nothing
+# names it yet: no profile's spec.scripts lists it and no schedule row runs it.
+# Run as a script task it prints [SILENT] when it has nothing to say, and
+# KA_PARAM_DRY_RUN makes a run change nothing. It reads the queue through the
+# broker (credential_proxy_client). gitops_workspace and repo_ref are here for
+# slack_audit_report's install GitHub host, which it imports inside a function
+# and, without them, takes to be github.com. tests/test_worker_findings_nudge_script.py
+# holds this list to the script's import closure, imports inside functions
+# included; the RUN fails the build if one no longer imports from here alone.
+# The image's copy names its interpreter by absolute path, as the helpers'
+# sa_role_watch.py does below (#9877, which says why). The source keeps its
+# env line for the platform agent's Hermes job.
+RUN mkdir -p /opt/kube-agents/scripts/findings-nudge
+COPY --chmod=0755 agents/platform/scripts/findings_nudge.py /opt/kube-agents/scripts/findings-nudge/
+COPY --chmod=0644 agents/platform/scripts/findings_nudge_card.py \
+     agents/platform/scripts/credential_proxy_client.py \
+     agents/platform/scripts/gitops_workspace.py \
+     agents/platform/scripts/repo_ref.py \
+     agents/platform/scripts/findings_queue.py \
+     agents/platform/scripts/chat_message.py \
+     agents/platform/scripts/chat_notify.py \
+     agents/platform/scripts/slack_audit_report.py \
+     agents/platform/scripts/slack_moments.py \
+     agents/platform/scripts/slack_presenter.py \
+     agents/platform/scripts/slack_status.py \
+     /opt/kube-agents/scripts/findings-nudge/
+RUN cd /opt/kube-agents/scripts/findings-nudge \
+    && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' findings_nudge.py \
+    && test "$(head -n 1 findings_nudge.py)" = '#!/usr/bin/python3 -sE' \
+    && test "$(stat -c '%U %a' findings_nudge.py)" = 'root 755' \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path[:0] = ['.']; import findings_nudge, gitops_workspace" \
+    && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/findings-nudge && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path[:0] = [\".\"]; import findings_nudge, gitops_workspace"'
+# A helper script's client for its delegate socket
+# (a2a/worker-adapter/scriptdelegate.go): a script run on a scriptsOnly profile
+# that delegates imports delegate_client from here to ask for script children
+# and wait for them. Under the script root, root-owned and read-only to the
+# worker's user like the scripts that import it; standard library only, which
+# the import below, as the worker's user, checks. The directory first, so it
+# is 0755 (the fleet-audit block above says why).
+RUN mkdir -p /opt/kube-agents/scripts/lib
+COPY --chmod=0644 agents/platform/scripts/delegate_client.py /opt/kube-agents/scripts/lib/delegate_client.py
+RUN su node -s /bin/sh -c 'cd / && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path.insert(0, \"/opt/kube-agents/scripts/lib\"); import delegate_client"'
+# The helpers AgentProfile's scripts (#5622): each helper a script-run task
+# execs by the path its spec.scripts entry names, with no arguments, so the
+# script itself is 0755 and starts with its interpreter line, and the modules
+# it imports sit flat beside it, as the fleet-audit scripts' do. sa_role_watch.py
+# reads through the broker's sa-role-watch routes (credential_proxy_client) and
+# keeps its run state in the audit-report store (report_status), under the
+# install's store key (gitops_workspace, repo_ref, from the gitops-state copy
+# the worker pod mounts). The kube-agents-helpers-script-paths admission policy
+# pins the helpers profile's entry to this path. Root-owned and not
+# worker-writable, as script mode requires;
+# tests/test_worker_helper_scripts.py holds the lists to their sources.
+# The image's copy names its interpreter by absolute path, isolated (-sE), not
+# through env: the worker execs the script with its own PATH and environment,
+# and `env python3` would run whichever python3 that PATH finds first, with the
+# environment's PYTHON* settings and the user's site directory. Today the
+# profile pod's PATH is the image's own directories, with any spec.tools bin/
+# directories after them (profileWorkerImagePath in
+# k8s-operator/internal/controller/agentprofile_pool.go), so it finds
+# /usr/bin/python3; the absolute line keeps that from depending on PATH. The
+# source keeps its env line for the platform agent's cron. The directory is made above, for feedback-prompt's copies.
+COPY --chmod=0755 agents/platform/scripts/sa_role_watch.py /opt/kube-agents/scripts/helpers/sa_role_watch.py
+# listing_none_watch.py (#5622, I-1030), the repo watcher's listing_none sweep:
+# it reads the broker's listing-none-watch route and imports the same four
+# modules as sa_role_watch.py, from the one copy below. The admission policy
+# pins its entry to this path too.
+COPY --chmod=0755 agents/platform/scripts/listing_none_watch.py /opt/kube-agents/scripts/helpers/listing_none_watch.py
+COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/report_status.py \
+     agents/platform/scripts/credential_proxy_client.py \
+     agents/platform/scripts/gitops_workspace.py \
+     agents/platform/scripts/repo_ref.py \
+     /opt/kube-agents/scripts/helpers/
+# helper_state.py (#5622): the run record a helper keeps in the audit-report
+# store between its runs, which a helper's port imports from beside it. Its
+# closure is report_status, gitops_workspace and repo_ref, copied above; the
+# import below fails the build if that stops being true.
+COPY --chmod=0644 agents/platform/scripts/helper_state.py /opt/kube-agents/scripts/helpers/
+RUN cd /opt/kube-agents/scripts/helpers \
+    && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' sa_role_watch.py \
+    && test "$(head -n 1 sa_role_watch.py)" = '#!/usr/bin/python3 -sE' \
+    && test "$(stat -c '%U %a' sa_role_watch.py)" = 'root 755' \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import sa_role_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref, helper_state" \
+    && PYTHONDONTWRITEBYTECODE=1 ./sa_role_watch.py --help | grep -q -- --dry-run \
+    && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' listing_none_watch.py \
+    && test "$(head -n 1 listing_none_watch.py)" = '#!/usr/bin/python3 -sE' \
+    && test "$(stat -c '%U %a' listing_none_watch.py)" = 'root 755' \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import listing_none_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref" \
+    && PYTHONDONTWRITEBYTECODE=1 ./listing_none_watch.py --help | grep -q -- --dry-run
+# The weekday recap (eod_report_generator.py, #10605), on the same terms: it
+# reads the events ledger through the broker's recap route with
+# credential_proxy_client, and publishes its run's ring entry and latest on its
+# own stream with report_status, under the install's store key
+# (gitops_workspace, repo_ref), all four copied above; it imports nothing else
+# of the repository. The admission policy pins its entry to this path too.
+COPY --chmod=0755 agents/platform/scripts/eod_report_generator.py /opt/kube-agents/scripts/helpers/eod_report_generator.py
+RUN cd /opt/kube-agents/scripts/helpers \
+    && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' eod_report_generator.py \
+    && test "$(head -n 1 eod_report_generator.py)" = '#!/usr/bin/python3 -sE' \
+    && test "$(stat -c '%U %a' eod_report_generator.py)" = 'root 755' \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import eod_report_generator, credential_proxy_client, report_status, gitops_workspace, repo_ref" \
+    && PYTHONDONTWRITEBYTECODE=1 ./eod_report_generator.py --help | grep -q -- --window-hours
+# git for that skill's local half: the working copy `clone` unpacks from a
+# bundle, and `commit` and `publish` on it. It holds no credential; the profile
+# namespace's NetworkPolicy bounds the pod's egress. deploy/shared/worker-gitconfig,
+# the system config, sets no credential helper, refuses every transport but
+# `file`, opens a bare repository only when named, and runs no hooks. That is a
+# default the model can override, so git's curl-based helpers (the HTTP remote
+# helpers, http-fetch, http-push and imap-send) are deleted too, as in the
+# sandbox image (deploy/sandbox/Dockerfile says why deletion and not config is
+# what holds there), and no ssh client is installed. With the config overridden,
+# git:// and ext:: still work: those are git's own code, and egress is the
+# NetworkPolicy's to bound. The probes match git's
+# message rather than its exit status, since example.invalid fails to resolve
+# whatever the image holds: refused by the config, then, with the config
+# overridden, no helper to run. The last probe is the file transport working,
+# so a git broken outright doesn't pass for a git disarmed.
+COPY --chmod=0644 deploy/shared/worker-gitconfig /etc/gitconfig
+RUN rm -f /usr/lib/git-core/git-remote-http /usr/lib/git-core/git-remote-https \
+          /usr/lib/git-core/git-remote-ftp /usr/lib/git-core/git-remote-ftps \
+          /usr/lib/git-core/git-http-fetch /usr/lib/git-core/git-http-push \
+          /usr/lib/git-core/git-imap-send \
+    && for program in git-http-fetch git-http-push git-imap-send; do \
+         if [ -e "/usr/lib/git-core/${program}" ]; then \
+           echo "worker git still has a curl-based program: ${program}" >&2; exit 1; \
+         fi; \
+       done \
+    && for helper in http https ftp ftps; do \
+         if [ -e "/usr/lib/git-core/git-remote-${helper}" ]; then \
+           echo "worker git still has a remote transport: ${helper}" >&2; exit 1; \
+         fi; \
+         git ls-remote "${helper}://example.invalid/x.git" 2>&1 \
+           | grep -q "transport '${helper}' not allowed" \
+           || { echo "worker git does not refuse ${helper}:// by config" >&2; exit 1; }; \
+         git -c "protocol.${helper}.allow=always" ls-remote "${helper}://example.invalid/x.git" 2>&1 \
+           | grep -qE "'remote-${helper}' is not a git command|Unable to find remote helper" \
+           || { echo "worker git still resolves a ${helper} transport" >&2; exit 1; }; \
+       done \
+    && for client in ssh scp sftp; do \
+         if command -v "${client}" >/dev/null 2>&1; then \
+           echo "worker image has an ssh client: ${client}" >&2; exit 1; \
+         fi; \
+       done \
+    && git ls-remote ssh://example.invalid/x 2>&1 | grep -q "transport 'ssh' not allowed" \
+    && test -z "$(git config --system --get-all credential.helper)" \
+    && test "$(git config --system --get safe.bareRepository)" = explicit \
+    && test "$(git config --system --get core.hooksPath)" = /dev/null \
+    && git init -q /tmp/vcs-guard \
+    && git -C /tmp/vcs-guard -c user.name=g -c user.email=g@x commit -q --allow-empty -m g \
+    && git -C /tmp/vcs-guard bundle create /tmp/vcs-guard.bundle --all \
+    && git clone -q /tmp/vcs-guard.bundle /tmp/vcs-guard-clone \
+    && rm -rf /tmp/vcs-guard /tmp/vcs-guard.bundle /tmp/vcs-guard-clone \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path.append('/opt/credential-proxy/libexec'); import vcs_client, gitops_workspace, repo_ref"
 RUN mkdir -p /opt/credential-proxy/bin \
-    && for binary in kubectl gcloud; do \
+    && for binary in gcloud; do \
          ln -s /opt/credential-proxy/libexec/credential-proxy-exec "/opt/credential-proxy/bin/${binary}"; \
        done \
-    && for binary in gcloud kubectl gh git; do \
+    && for binary in gcloud gh; do \
          if command -v "${binary}" >/dev/null 2>&1; then \
            echo "unexpected credential-aware CLI in the worker image: ${binary}" >&2; exit 1; \
          fi; \
        done
+# No Node runtime and no JavaScript package manager, checked after every
+# package install above: none of them may bring one in as a dependency.
+# tests/test_worker_image_base.py holds this RUN, its place and its list.
+RUN for program in node nodejs npm npx pnpm pnpx yarn yarnpkg corepack bun bunx deno; do \
+      if command -v "${program}" >/dev/null 2>&1; then \
+        echo "unexpected JavaScript runtime or package manager in the worker image: ${program}" >&2; exit 1; \
+      fi; \
+    done
 ENV PATH="/opt/credential-proxy/bin:${PATH}"
 
 COPY --from=build /out/worker-adapter /usr/local/bin/worker-adapter
+COPY --from=build /out/core-agent-harness /usr/local/bin/core-agent-harness
+COPY --from=build /out/curator /usr/local/bin/curator
+# Licenses for what the image ships: the Go binaries' (from the build stage,
+# whose README also points at the page listing the OS packages), then where
+# kubectl's are (the layer that installs kubectl puts them there). The image
+# has no npm package.
+COPY --from=build /out/licenses/ /usr/share/licenses/kube-agents/
+RUN printf '%s\n' \
+      "kubectl ${KUBECTL_VERSION} (/usr/local/libexec/kubectl): Kubernetes, Apache License 2.0; its license files, and those of the modules it vendors, in /usr/share/licenses/kubectl; source at https://github.com/kubernetes/kubernetes/tree/v${KUBECTL_VERSION}." \
+      >> /usr/share/licenses/kube-agents/README
 
-# Non-root as the stock node user (UID 1000, matching the spawner's
-# runAsUser); the harness keeps its state under a writable HOME.
-RUN mkdir -p /home/node/.claude /scratch \
+# Non-root as the node user created at the top of this stage (UID 1000,
+# matching the spawner's runAsUser); the harness keeps its state under a
+# writable HOME.
+RUN mkdir -p /scratch \
     && chown -R node:node /home/node /app /scratch
-# The persona and skills land where Claude Code reads user memory and user
-# skills: CLAUDE_CONFIG_DIR below, which nothing in the session pod's spec
-# mounts over. Copied after the chown so they stay root-owned: the harness
-# reads them and cannot edit one in place. It does own /home/node/.claude, so
-# it could move skills/ aside and write its own; this keeps the shipped text
-# from being changed by accident, and is not a boundary against the harness.
-COPY --from=build /out/claude/CLAUDE.md /home/node/.claude/CLAUDE.md
-COPY --from=build /out/claude/skills/ /home/node/.claude/skills/
+# A core-agent session pod's persona: the session persona and skills, with
+# their content manifest, at the path the worker passes as
+# --persona-dir on a session pod (cmd/worker-adapter, coreAgentSessionPersonaDir).
+# Root-owned with every write bit cleared, which the harness's required-persona
+# check (coreagent.VerifyRendering) insists on. A profile pod never reads it:
+# its persona is the operator's rendering at /var/lib/agent-persona.
+COPY --from=build /out/core-agent-session/ /usr/share/kube-agents/persona/session/
+RUN chmod -R a-w /usr/share/kube-agents/persona/session
 USER node
+# The build this image came from, carried in worker-adapter mcp-relay's
+# User-Agent header (matching deploy/docker/Dockerfile).
+ARG KUBE_AGENTS_VERSION=dev
+# vcs_client's git and working copies: the image's git, and the worker's
+# scratch volume, which the worker empties after every task (the root
+# filesystem is read-only on a profile worker).
 ENV HOME=/home/node \
-    CLAUDE_CONFIG_DIR=/home/node/.claude \
-    CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
+    KUBE_AGENTS_LOCAL_GIT=/usr/bin/git \
+    KUBE_AGENTS_VCS_ROOT=/scratch/vcs \
+    KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 
 ENTRYPOINT ["/usr/local/bin/worker-adapter"]

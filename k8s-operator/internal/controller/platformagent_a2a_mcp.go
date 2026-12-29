@@ -23,6 +23,8 @@ import (
 	"os"
 	"path"
 	"strconv"
+	"strings"
+	"sync"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -40,28 +42,46 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// The MCP server (a2a/cmd/mcp): a Model Context Protocol endpoint for an
-// external coding agent, as a console client of the bus. It is opt-in per
-// install with the operator flag below, like the inject backend and the
-// agent door, and while it is off nothing of it is rendered. It runs in its
-// own pod, not the gateway's, so the only bus credential within its reach is
-// the console password, and the only way in is a kubectl port-forward and
-// the server's own bearer token. A CR field can replace the flag if the
-// server becomes a supported, documented feature.
+// The pod identity the a2a-tools pods (the MCP server and the OKF memory
+// curator) run as. Distroless, so the image's WORKDIR is /home/nonroot, 0700
+// owned by 65532, and these pods impose 1000; each server opens everything by
+// absolute path, so its container's WorkingDir is "/" (#1259,
+// hardenedSecurityContext()).
 const (
-	// a2aMCPDoorEnvVar is the operator flag. Anything but "true" is off, the
-	// rule a2aInjectBackendEnabled gives: a typo leaves the door shut.
+	// a2aToolsRunAsUser and a2aToolsFSGroup both name UID 1000: one as the
+	// process owner and one as the group the kubelet grants a mounted
+	// Secret file to.
+	a2aToolsRunAsUser int64 = 1000
+	a2aToolsFSGroup   int64 = 1000
+	// a2aBusCredsFileMode is 0440 with a2aToolsFSGroup: the kubelet makes a
+	// mounted key group-owned by the pod's fsGroup, so UID 1000 reads it and
+	// nobody else in the pod exists to.
+	a2aBusCredsFileMode int32 = 0o440
+)
+
+// The MCP server (a2a/cmd/mcp): a Model Context Protocol endpoint for an
+// external coding agent, as a console client of the bus. It runs by default
+// beside every PlatformAgent, and A2A_MCP_DOOR=false (the chart's
+// operator.mcpServer.enabled: false) switches it off and removes all of its
+// objects. It runs in its
+// own pod, not the gateway's, so the only bus credential within its reach is
+// its own console-mcp password, and the only way in is a kubectl port-forward and
+// the server's own bearer token.
+const (
+	// a2aMCPDoorEnvVar switches the MCP server off when strconv.ParseBool reads
+	// false or rejects the value; empty or unset leaves it on. The chart sets
+	// it from operator.mcpServer.enabled.
 	a2aMCPDoorEnvVar = "A2A_MCP_DOOR"
 
 	a2aMCPComponent    = "mcp"
 	a2aMCPContainer    = "mcp"
 	a2aMCPNameSuffix   = "-a2a-mcp"
 	a2aMCPNetpolSuffix = "-a2a-mcp-netpol"
-	a2aMCPAccessSuffix = "-a2a-mcp-token"
 	// a2aMCPNetpolComponent labels the MCP pod's deny-all NetworkPolicy.
 	a2aMCPNetpolComponent = a2aMCPComponent + "-netpol"
 
-	// The binary ships in the console image; the pod runs it by command.
+	// The binary ships in the tools image (a2aToolsImage); the pod runs it by
+	// command.
 	a2aMCPCommand = "/mcp"
 
 	a2aMCPPort       = 8089
@@ -73,8 +93,8 @@ const (
 	a2aMCPAccessKey      = "token"
 	a2aMCPAccessVolume   = "mcp-token"
 	a2aMCPAccessMountDir = "/var/run/secrets/a2a-mcp"
-	// The console password, one key of the creds Secret, mounted the way the
-	// console server mounts it.
+	// The console-mcp password, one key of the creds Secret, mounted the way
+	// the console server mounts its own.
 	a2aMCPBusKeyVolume   = "bus-key"
 	a2aMCPBusKeyMountDir = "/var/run/secrets/a2a-mcp-bus"
 
@@ -102,19 +122,37 @@ const (
 	a2aMCPStartupPeriod  = 5
 	a2aMCPStartupFailure = 60
 
-	// Sized like the console: GKE Autopilot raises a CPU request under 50m.
-	a2aMCPCPURequest    = "50m"
-	a2aMCPMemoryRequest = "64Mi"
-	a2aMCPMemoryLimit   = "128Mi"
+	// Sized like the console, whose pair is sized for GKE Autopilot without
+	// Pod bursting (the request is what the container runs under there).
+	// On by default, the settled golden renders it and footprint.yaml sums it
+	// from there (make chart-sync). The CPU limit is there because a
+	// namespace ResourceQuota on limits.cpu refuses a container with none.
+	a2aMCPCPURequest    = "100m"
+	a2aMCPMemoryRequest = "128Mi"
+	a2aMCPMemoryLimit   = "256Mi"
+	a2aMCPCPULimit      = "500m"
 )
 
 // a2aMCPGoMemLimit is the MCP container's GOMEMLIMIT: a2aMCPGoMemLimitPercent
-// of its memory limit, in bytes (114085068 for 128Mi), derived from
+// of its memory limit, in bytes (228170137 for 256Mi), derived from
 // a2aMCPMemoryLimit so a change to the limit carries over. The MCP server's
 // reads are sized against it (readMaxBytes in a2a/mcp/reader.go).
 func a2aMCPGoMemLimit() string {
 	limit := resource.MustParse(a2aMCPMemoryLimit)
 	return strconv.FormatInt(limit.Value()*a2aMCPGoMemLimitPercent/100, 10)
+}
+
+// The tools image (a2a/Dockerfile.tools) carries /mcp and /curator, and the
+// MCP server and curator pods run it with one of them as their command.
+const (
+	// Release surface, resolved by a2aReleaseImage like the gateway, the
+	// worker and the callout (the comment on a2aGatewayImageName says how).
+	a2aToolsImageName   = "a2a-tools"
+	a2aToolsImageEnvVar = "A2A_TOOLS_IMAGE"
+)
+
+func a2aToolsImage() string {
+	return a2aReleaseImage(a2aToolsImageEnvVar, a2aToolsImageName)
 }
 
 // a2aMCPFenceIndex and a2aMCPTokenIndex are the fence's and the token's
@@ -124,10 +162,28 @@ const (
 	a2aMCPTokenIndex = 3
 )
 
-// a2aMCPDoorEnabled reports whether the operator was deployed with the MCP
-// flag.
+// a2aRefusedMCPDoorValues holds each unparseable A2A_MCP_DOOR value already
+// logged, so a reconcile loop logs a typo once rather than per pass.
+var a2aRefusedMCPDoorValues sync.Map
+
+// a2aMCPDoorEnabled reports whether this operator renders the MCP server: on by
+// default when A2A_MCP_DOOR is unset or empty, parsed with strconv.ParseBool
+// when set, and off (fail-closed) when unparseable.
 func a2aMCPDoorEnabled() bool {
-	return os.Getenv(a2aMCPDoorEnvVar) == "true"
+	trimmed := strings.TrimSpace(os.Getenv(a2aMCPDoorEnvVar))
+	if trimmed == "" {
+		return true
+	}
+	enabled, err := strconv.ParseBool(trimmed)
+	if err != nil {
+		if _, seen := a2aRefusedMCPDoorValues.LoadOrStore(trimmed, true); !seen {
+			logf.Log.WithName("platformagent-controller").Info(
+				"Unparseable "+a2aMCPDoorEnvVar+" value; keeping the MCP server off",
+				"value", trimmed)
+		}
+		return false
+	}
+	return enabled
 }
 
 func a2aMCPName(agent *agentv1alpha1.PlatformAgent) string {
@@ -139,7 +195,7 @@ func a2aMCPNetpolName(agent *agentv1alpha1.PlatformAgent) string {
 }
 
 func a2aMCPAccessName(agent *agentv1alpha1.PlatformAgent) string {
-	return agent.Name + a2aMCPAccessSuffix
+	return agentv1alpha1.A2AMCPTokenSecretName(agent.Name)
 }
 
 // a2aMCPNATSPeers is the MCP pod as a 4222 peer of the bus fence, under the
@@ -170,38 +226,43 @@ func buildA2AMCPDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deploymen
 		}
 	}
 
-	return &appsv1.Deployment{
+	dep := &appsv1.Deployment{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace, Labels: a2aLabels(agent, a2aMCPComponent)},
 		Spec: appsv1.DeploymentSpec{
-			// One, and Recreate, for the console's reasons
-			// (buildA2AConsoleDeployment).
+			// One: a port-forward picks one pod anyway. Recreate, as the
+			// gateway is: at one replica the RollingUpdate default needs a
+			// surge Pod, which can stall under the namespace pod quota (#977,
+			// #1267).
 			Replicas: ptr.To(int32(1)),
 			Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType},
 			Selector: &metav1.LabelSelector{MatchLabels: selector},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: podLabels},
 				Spec: withA2AMCPBrokerAccess(agent, corev1.PodSpec{
+					ImagePullSecrets: resolveImagePullSecrets(agent.Spec.Deployment),
+					// ndots:3, see brokerCallerPodDNSConfig.
+					DNSConfig: brokerCallerPodDNSConfig(),
 					// It never talks to the API server.
 					AutomountServiceAccountToken: ptr.To(false),
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot:   ptr.To(true),
-						RunAsUser:      ptr.To(a2aConsoleRunAsUser),
-						FSGroup:        ptr.To(a2aConsoleFSGroup),
+						RunAsUser:      ptr.To(a2aToolsRunAsUser),
+						FSGroup:        ptr.To(a2aToolsFSGroup),
 						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
 					Volumes: []corev1.Volume{{
-						// The console password and nothing else from the creds
-						// Secret. Not optional, unlike the console's: without
-						// it the server cannot reach the bus and refuses to
-						// start, which is the honest failure.
+						// The MCP server's own bus password and nothing else
+						// from the creds Secret. Not optional: without it the
+						// server cannot reach the bus and refuses to start,
+						// which is the honest failure.
 						Name: a2aMCPBusKeyVolume,
 						VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
 							SecretName: a2aCredsSecretName(agent),
 							Items: []corev1.KeyToPath{{
-								Key:  a2aConsolePasswordKey,
-								Path: a2aConsolePasswordKey,
-								Mode: ptr.To(a2aConsoleCredsFileMode),
+								Key:  a2aConsoleMCPPasswordKey,
+								Path: a2aConsoleMCPPasswordKey,
+								Mode: ptr.To(a2aBusCredsFileMode),
 							}},
 						}},
 					}, {
@@ -211,27 +272,29 @@ func buildA2AMCPDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deploymen
 							Items: []corev1.KeyToPath{{
 								Key:  a2aMCPAccessKey,
 								Path: a2aMCPAccessKey,
-								Mode: ptr.To(a2aConsoleCredsFileMode),
+								Mode: ptr.To(a2aBusCredsFileMode),
 							}},
 						}},
 					}, a2aNATSCABundleVolume(agent)},
 					Containers: []corev1.Container{{
 						Name:    a2aMCPContainer,
-						Image:   a2aConsoleImage(),
+						Image:   a2aToolsImage(),
 						Command: []string{a2aMCPCommand},
-						// Distroless, run as 1000: see buildA2AConsoleDeployment.
+						// Distroless, run as 1000: see a2aToolsRunAsUser.
 						WorkingDir: "/",
-						Env: []corev1.EnvVar{
+						// The profile supervisor gate's env rides last, and
+						// only once the install has latched (#5301).
+						Env: append([]corev1.EnvVar{
 							{Name: "NATS_URL", Value: a2aNATSClientURL(agent)},
 							a2aNATSCAFileEnvVar(),
-							{Name: a2aMCPEnvBusUser, Value: a2aConsoleConfUser},
-							{Name: a2aMCPEnvPasswordFile, Value: path.Join(a2aMCPBusKeyMountDir, a2aConsolePasswordKey)},
+							{Name: a2aMCPEnvBusUser, Value: a2aConsoleMCPUser},
+							{Name: a2aMCPEnvPasswordFile, Value: path.Join(a2aMCPBusKeyMountDir, a2aConsoleMCPPasswordKey)},
 							{Name: a2aMCPEnvAccessFile, Value: path.Join(a2aMCPAccessMountDir, a2aMCPAccessKey)},
 							{Name: a2aMCPEnvListen, Value: fmt.Sprintf(":%d", a2aMCPPort)},
 							{Name: a2aMCPEnvAgent, Value: agent.Name},
 							{Name: a2aMCPEnvNamespace, Value: agent.Namespace},
 							{Name: a2aMCPEnvGoMemLimit, Value: a2aMCPGoMemLimit()},
-						},
+						}, a2aProfileSupervisorCutoffEnv(agent)...),
 						Ports: []corev1.ContainerPort{{Name: a2aMCPPortName, ContainerPort: a2aMCPPort}},
 						VolumeMounts: []corev1.VolumeMount{
 							{Name: a2aMCPBusKeyVolume, MountPath: a2aMCPBusKeyMountDir, ReadOnly: true},
@@ -243,13 +306,19 @@ func buildA2AMCPDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deploymen
 						StartupProbe:   probe(a2aMCPStartupPeriod, a2aMCPStartupFailure),
 						ReadinessProbe: probe(a2aMCPReadinessPeriod, a2aMCPReadinessFailure),
 						LivenessProbe:  probe(a2aMCPLivenessPeriod, a2aMCPLivenessFailure),
+						// Ephemeral-storage request and equal limit for the container's
+						// own log (emptyDirLogsAllowance), as a2aDispatcherResources sets:
+						// the server writes nothing else to disk.
 						Resources: corev1.ResourceRequirements{
 							Requests: corev1.ResourceList{
-								corev1.ResourceCPU:    resource.MustParse(a2aMCPCPURequest),
-								corev1.ResourceMemory: resource.MustParse(a2aMCPMemoryRequest),
+								corev1.ResourceCPU:              resource.MustParse(a2aMCPCPURequest),
+								corev1.ResourceMemory:           resource.MustParse(a2aMCPMemoryRequest),
+								corev1.ResourceEphemeralStorage: resource.MustParse(emptyDirLogsAllowance),
 							},
 							Limits: corev1.ResourceList{
-								corev1.ResourceMemory: resource.MustParse(a2aMCPMemoryLimit),
+								corev1.ResourceCPU:              resource.MustParse(a2aMCPCPULimit),
+								corev1.ResourceMemory:           resource.MustParse(a2aMCPMemoryLimit),
+								corev1.ResourceEphemeralStorage: resource.MustParse(emptyDirLogsAllowance),
 							},
 						},
 						SecurityContext: &corev1.SecurityContext{
@@ -263,6 +332,8 @@ func buildA2AMCPDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deploymen
 			},
 		},
 	}
+	withA2AProfileNamesFile(agent, &dep.Spec.Template.Spec, a2aMCPContainer)
+	return dep
 }
 
 // buildA2AMCPService is what `kubectl port-forward svc/...` names.
@@ -381,7 +452,13 @@ func a2aMCPTokenUsable(v []byte) bool {
 // it here would create and delete it on each pass, each an event that
 // wakes the next (NetworkPolicy is an Owns() kind). A fence over nothing
 // denies nothing.
-func (r *PlatformAgentReconciler) reconcileA2AMCP(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (string, error) {
+//
+// busHeld is a2aProvisionState.busHeld: the bus is still on its previous
+// config, which may not have the user a new render of the server dials as.
+// An existing Deployment is left as it is until the bus moves, so the pod
+// that is connected keeps running; a server rendered for the first time is
+// applied as usual.
+func (r *PlatformAgentReconciler) reconcileA2AMCP(ctx context.Context, agent *agentv1alpha1.PlatformAgent, busHeld bool) (string, error) {
 	if !a2aMCPDoorEnabled() {
 		return "", r.removeA2AMCP(ctx, agent)
 	}
@@ -392,10 +469,16 @@ func (r *PlatformAgentReconciler) reconcileA2AMCP(ctx context.Context, agent *ag
 	if !tokenOwned {
 		return a2aMCPTokenUnownedReason, r.removeA2AMCPServer(ctx, agent)
 	}
-	for _, obj := range []client.Object{
-		buildA2AMCPDeployment(agent),
-		buildA2AMCPService(agent),
-	} {
+	objs := []client.Object{buildA2AMCPService(agent)}
+	dep := buildA2AMCPDeployment(agent)
+	if !busHeld {
+		objs = append([]client.Object{dep}, objs...)
+	} else if err := r.Get(ctx, client.ObjectKeyFromObject(dep), &appsv1.Deployment{}); errors.IsNotFound(err) {
+		objs = append([]client.Object{dep}, objs...)
+	} else if err != nil {
+		return "", err
+	}
+	for _, obj := range objs {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {
 			return "", err
 		}

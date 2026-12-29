@@ -492,6 +492,127 @@ def write(path: Path, text: str) -> None:
 # skills — with every later start skipping the scaffold again.
 
 
+class CronSuspendTest(unittest.TestCase):
+    """The operator's suspend setting holds the image's jobs off, and nothing else.
+
+    PlatformAgent spec.schedules reaches the merge as one JSON document. These
+    pin every input class: suspend all, an override either way, a job the image
+    ships disabled, an operator's own job, no setting, a first scaffold, the
+    setting lifted, and a document that cannot be read.
+    """
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        root = Path(self.temp_dir.name)
+        self.template = root / "template"
+        self.home = root / "home"
+        for path in (self.template, self.home):
+            path.mkdir()
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def overlay(self, image_jobs, live_jobs, setting):
+        write(self.template / "cron" / "jobs.json", json.dumps({"jobs": image_jobs}))
+        if live_jobs is not None:
+            write(self.home / "cron" / "jobs.json", json.dumps({"jobs": live_jobs}))
+        suspend = ps.parse_cron_suspend(json.dumps(setting)) if setting is not None else None
+        ps.overlay_template(self.home, self.template, None, ("cron",), cron_suspend=suspend)
+        jobs = json.loads((self.home / "cron" / "jobs.json").read_text())["jobs"]
+        return {j["id"]: j for j in jobs}
+
+    def test_suspend_all_holds_every_shipped_job_off_and_keeps_its_run_state(self):
+        merged = self.overlay(
+            [job("audit"), job("watch")],
+            [job("audit", last_run="2026-08-03T06:20:00Z"), job("watch")],
+            {"suspendAll": True, "overrides": {}},
+        )
+        self.assertIs(False, merged["audit"]["enabled"])
+        self.assertIs(False, merged["watch"]["enabled"])
+        self.assertEqual("2026-08-03T06:20:00Z", merged["audit"]["last_run"])
+
+    def test_an_override_turns_one_job_back_on_under_suspend_all(self):
+        merged = self.overlay(
+            [job("audit"), job("watch")],
+            [job("audit"), job("watch")],
+            {"suspendAll": True, "overrides": {"audit": False}},
+        )
+        self.assertIs(True, merged["audit"]["enabled"])
+        self.assertIs(False, merged["watch"]["enabled"])
+
+    def test_an_override_suspends_one_job_alone(self):
+        merged = self.overlay(
+            [job("audit"), job("watch")],
+            [job("audit"), job("watch")],
+            {"suspendAll": False, "overrides": {"watch": True}},
+        )
+        self.assertIs(True, merged["audit"]["enabled"])
+        self.assertIs(False, merged["watch"]["enabled"])
+
+    def test_an_override_cannot_start_a_job_the_image_ships_disabled(self):
+        merged = self.overlay(
+            [job("retired", enabled=False)],
+            [job("retired", enabled=False)],
+            {"suspendAll": False, "overrides": {"retired": False}},
+        )
+        self.assertIs(False, merged["retired"]["enabled"])
+
+    def test_an_operators_own_job_is_left_alone(self):
+        merged = self.overlay(
+            [job("audit")],
+            [job("audit"), job("mine")],
+            {"suspendAll": True, "overrides": {"mine": True}},
+        )
+        self.assertIs(True, merged["mine"]["enabled"])
+
+    def test_no_setting_changes_nothing(self):
+        merged = self.overlay([job("audit")], [job("audit")], None)
+        self.assertIs(True, merged["audit"]["enabled"])
+        self.assertIsNone(ps.parse_cron_suspend(""))
+
+    def test_a_first_scaffold_is_held_off_too(self):
+        # No roster on the volume yet, so the merge has nothing to run on and
+        # the image's copy lands as shipped.
+        merged = self.overlay([job("audit")], None, {"suspendAll": True, "overrides": {}})
+        self.assertIs(False, merged["audit"]["enabled"])
+
+    def test_lifting_the_setting_returns_a_job_to_the_images_value(self):
+        self.overlay([job("audit")], [job("audit")], {"suspendAll": True, "overrides": {}})
+        live = json.loads((self.home / "cron" / "jobs.json").read_text())["jobs"]
+        merged = self.overlay([job("audit")], live, {"suspendAll": False, "overrides": {}})
+        self.assertIs(True, merged["audit"]["enabled"])
+
+    def test_the_merge_writes_the_suspension_itself(self):
+        # One write, so no file ever holds the merged roster with the suspended
+        # jobs enabled: with the first-scaffold pass taken away, the merge alone
+        # still holds them off.
+        with unittest.mock.patch.object(ps, "_suspend_after_overlay"):
+            merged = self.overlay([job("audit")], [job("audit")], {"suspendAll": True, "overrides": {}})
+        self.assertIs(False, merged["audit"]["enabled"])
+
+    def test_a_first_scaffold_that_cannot_write_the_suspension_warns(self):
+        stderr = io.StringIO()
+        with unittest.mock.patch.object(ps.os, "replace", side_effect=OSError("disk full")), redirect_stderr(stderr):
+            merged = self.overlay([job("audit")], None, {"suspendAll": True, "overrides": {}})
+        self.assertIs(True, merged["audit"]["enabled"])
+        self.assertIn("could not suspend jobs in cron/jobs.json", stderr.getvalue())
+
+    def test_an_unreadable_setting_stops_before_the_roster_is_touched(self):
+        # A misspelled key is unreadable too: read as absent, it would mean
+        # "nothing suspended" and start every job an operator turned off.
+        for text in (
+            "{not json",
+            "[]",
+            '{"suspendAll": "yes"}',
+            '{"overrides": {"audit": "no"}}',
+            '{"overrides": []}',
+            '{"suspend_all": true}',
+            '{"suspendAll": true, "override": {"audit": false}}',
+        ):
+            with self.subTest(text=text), self.assertRaises(SystemExit):
+                ps.parse_cron_suspend(text)
+
+
 class EnsureProfileTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -617,6 +738,10 @@ class NpmCacheTest(unittest.TestCase):
         (old / "index").write_bytes(b"x" * 10)
         return process_home / ".npm"
 
+    def reclaim_dirs(self, process_home):
+        """The directories the sweep moved an old cache to, or left behind."""
+        return sorted(path for path in process_home.glob(ps.NPM_RECLAIM_GLOB) if ps._is_reclaim_dir(path))
+
     def test_a_scaffolded_profile_uses_the_shared_cache(self):
         """Hermes looks for npx packages at ~/.npm/_npx, so that path leads to the shared cache too."""
         for hermes_home in (self.tmp / "opt" / "data", self.tmp / "srv" / "agent-home"):
@@ -669,7 +794,8 @@ class NpmCacheTest(unittest.TestCase):
         err = self.share(process_home, self.tmp, reclaim=True)
 
         self.assertEqual(old.resolve(), self.tmp / ".cache" / "npm")
-        self.assertIn(f"reclaimed the per-profile npm cache {process_home / ps.NPM_RECLAIM_NAME} (10 bytes)", err)
+        self.assertRegex(err, rf"reclaimed the per-profile npm cache {process_home}/\.npm\.reclaim\.[0-9a-f]{{32}} \(10 bytes\)")
+        self.assertEqual(self.reclaim_dirs(process_home), [])
 
     def test_a_failed_delete_still_leaves_the_link(self):
         # The old cache is moved aside before the link goes in, so a delete that
@@ -689,15 +815,16 @@ class NpmCacheTest(unittest.TestCase):
 
         self.assertTrue(old.is_symlink())
         self.assertEqual(old.resolve(), self.tmp / ".cache" / "npm")
-        self.assertTrue((process_home / ps.NPM_RECLAIM_NAME).is_dir())
-        self.assertIn(f"could not delete the old per-profile npm cache {process_home / ps.NPM_RECLAIM_NAME}", err)
+        [orphan] = self.reclaim_dirs(process_home)
+        self.assertTrue(orphan.is_dir())
+        self.assertIn(f"could not delete the old per-profile npm cache {orphan}", err)
         self.assertNotIn("could not point npm", err)
 
         # The next start-up sweep deletes the orphan.
         ps.shutil.rmtree = real_rmtree
         err = self.share(process_home, self.tmp, reclaim=True)
 
-        self.assertFalse((process_home / ps.NPM_RECLAIM_NAME).exists())
+        self.assertEqual(self.reclaim_dirs(process_home), [])
         self.assertIn("reclaimed the per-profile npm cache", err)
         self.assertTrue(old.is_symlink())
 
@@ -707,7 +834,7 @@ class NpmCacheTest(unittest.TestCase):
         process_home = self.tmp / "home"
         process_home.mkdir()
         old = self.old_cache(process_home)
-        orphan = process_home / ps.NPM_RECLAIM_NAME
+        orphan = process_home / ps.NPM_RECLAIM_PREFIX  # the fixed name an older image used
         (orphan / "_cacache").mkdir(parents=True)
         (orphan / "_cacache" / "index").write_text("x" * 7, encoding="utf-8")
 
@@ -721,12 +848,133 @@ class NpmCacheTest(unittest.TestCase):
         """Only the start-up sweep deletes, because a process can be using the directory."""
         process_home = self.tmp / "home"
         process_home.mkdir()
-        orphan = process_home / ps.NPM_RECLAIM_NAME
+        orphan = process_home / ps.NPM_RECLAIM_PREFIX  # the fixed name an older image used
         orphan.mkdir()
 
         self.share(process_home, self.tmp)
 
         self.assertTrue(orphan.is_dir())
+
+    def test_an_orphan_that_cannot_be_deleted_does_not_block_the_move(self):
+        # The issue's first case: a start-up stopped between the move and the
+        # link, a process made a new real cache, and now the orphan's delete
+        # fails. The move goes to a new name, so the link still goes in.
+        process_home = self.tmp / "home"
+        process_home.mkdir()
+        old = self.old_cache(process_home)
+        orphan = process_home / ps.NPM_RECLAIM_PREFIX
+        (orphan / "_cacache").mkdir(parents=True)
+        real_rmtree = ps.shutil.rmtree
+        self.addCleanup(setattr, ps.shutil, "rmtree", real_rmtree)
+
+        def fail_on_the_orphan(path, *args, **kwargs):
+            if Path(path) == orphan:
+                raise OSError(16, "Device or resource busy", str(path))
+            real_rmtree(path, *args, **kwargs)
+
+        ps.shutil.rmtree = fail_on_the_orphan
+        err = self.share(process_home, self.tmp, reclaim=True)
+
+        self.assertEqual(old.resolve(), self.tmp / ".cache" / "npm")
+        self.assertIn(f"could not delete the old per-profile npm cache {orphan}", err)
+        self.assertNotIn("could not point npm", err)
+        self.assertEqual(self.reclaim_dirs(process_home), [orphan])
+
+    def test_a_file_at_the_old_name_does_not_block_the_move(self):
+        # The issue's second case: a regular file at the fixed name made the move
+        # fail with ENOTDIR. It is not ours, so it stays, and no longer blocks.
+        process_home = self.tmp / "home"
+        process_home.mkdir()
+        old = self.old_cache(process_home)
+        stray = process_home / ps.NPM_RECLAIM_PREFIX
+        stray.write_text("not a directory\n", encoding="utf-8")
+
+        err = self.share(process_home, self.tmp, reclaim=True)
+
+        self.assertEqual(old.resolve(), self.tmp / ".cache" / "npm")
+        self.assertTrue(stray.is_file())
+        self.assertNotIn("WARN", err)
+
+    def test_the_sweep_deletes_a_leftover_with_a_unique_name(self):
+        process_home = self.scaffold(self.tmp)
+        leftover = process_home / f"{ps.NPM_RECLAIM_STEM}{'0123456789abcdef' * 2}"  # the sweep's own shape
+        (leftover / "_cacache").mkdir(parents=True)
+        (leftover / "_cacache" / "index").write_bytes(b"x" * 5)
+
+        err = self.share(process_home, self.tmp, reclaim=True)
+
+        self.assertFalse(leftover.exists())
+        self.assertIn(f"reclaimed the per-profile npm cache {leftover} (5 bytes)", err)
+
+    def test_a_failed_move_leaves_no_empty_directory(self):
+        process_home = self.tmp / "home"
+        process_home.mkdir()
+        old = self.old_cache(process_home)
+        real_rename = Path.rename
+        self.addCleanup(setattr, Path, "rename", real_rename)
+
+        def fail(path, target):
+            raise OSError(18, "Invalid cross-device link", str(path))
+
+        Path.rename = fail
+        err = self.share(process_home, self.tmp, reclaim=True)
+
+        self.assertIn("could not point npm", err)
+        self.assertEqual(self.reclaim_dirs(process_home), [])
+        self.assertTrue((old / "_cacache" / "index").is_file())
+
+    def test_the_sweep_names_what_it_leaves_without_the_link(self):
+        """A home the sweep cannot point at the shared cache gets one line naming the shape."""
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        (self.tmp / "a-file").write_text("x", encoding="utf-8")
+        shapes = {
+            "is not a directory": lambda npm: npm.write_text("x", encoding="utf-8"),
+            "is a dangling symlink": lambda npm: npm.symlink_to(self.tmp / "gone"),
+            "is a symlink to somewhere other than the shared cache": lambda npm: npm.symlink_to(elsewhere),
+            # Before Python 3.13 resolving a loop raised RuntimeError, which
+            # stopped the sweep for every home after this one.
+            "is a symlink loop": lambda npm: npm.symlink_to(npm.name),
+            # A target under a regular file stats as ENOTDIR, not ENOENT, and is
+            # named by its own error rather than called dangling.
+            "is a symlink whose target cannot be reached (Not a directory)":
+                lambda npm: npm.symlink_to(self.tmp / "a-file" / "npm"),
+        }
+        for shape, make in shapes.items():
+            with self.subTest(shape=shape):
+                process_home = self.tmp / "homes" / shape.replace(" ", "-")
+                process_home.mkdir(parents=True)
+                make(process_home / ".npm")
+
+                err = self.share(process_home, self.tmp, reclaim=True)
+                self.assertEqual(err.count("WARN"), 1, err)
+                self.assertIn(f"left npm in {process_home} as it is: ~/.npm {shape}", err)
+                # Profile create is quiet about the same home.
+                self.assertEqual(self.share(process_home, self.tmp), "")
+
+    def test_a_user_directory_under_the_prefix_is_not_swept(self):
+        """Only the bare prefix and the sweep's UUID names are its own; a name a person chose is not."""
+        process_home = self.scaffold(self.tmp)
+        rests = ("ed", ".bak", ".2026-11-03", ".backup-old",
+                 # Eight characters from [a-z0-9_], which a narrower guess at mkdtemp's shape still took.
+                 ".20261103", ".previous", ".old_copy", ".livetest")
+        mine = [process_home / f"{ps.NPM_RECLAIM_PREFIX}{rest}" for rest in rests]
+        for path in mine:
+            path.mkdir()
+
+        self.assertEqual(self.share(process_home, self.tmp, reclaim=True), "")
+        for path in mine:
+            self.assertTrue(path.is_dir(), path)
+
+    def test_the_sweep_is_quiet_after_the_agent_home_moves(self):
+        """The relative link resolves to the new shared cache, so nothing is reported."""
+        old_home, new_home = self.tmp / "opt" / "data", self.tmp / "srv" / "agent-home"
+        self.scaffold(old_home)
+        new_home.parent.mkdir(parents=True)
+        old_home.rename(new_home)
+        process_home = new_home / "profiles" / "cluster-a" / "home"
+
+        self.assertEqual(self.share(process_home, new_home, reclaim=True), "")
 
     def test_a_second_run_changes_nothing(self):
         process_home = self.scaffold(self.tmp)
@@ -830,6 +1078,45 @@ class BackfillCronStoreTest(unittest.TestCase):
     def test_backfill_cron_file_handles_nonexistent_file(self):
         self.assertFalse(ps.backfill_cron_file(self.root / "absent.json"))
 
+    def test_backfill_cron_file_tells_a_store_it_cannot_read_from_nothing_to_do(self):
+        # None, not False: the entrypoint stamps a cluster profile as refreshed only
+        # when every step finished, so a store it could not parse must not read as one
+        # with nothing to back-fill.
+        cron_file = self.root / "jobs.json"
+        cron_file.write_text("{not json", encoding="utf-8")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertIsNone(ps.backfill_cron_file(cron_file))
+        self.assertIn("WARN: could not read cron store", err.getvalue())
+        self.assertEqual(cron_file.read_text(encoding="utf-8"), "{not json")
+
+    def test_backfill_cron_file_tells_a_store_it_cannot_rewrite_from_nothing_to_do(self):
+        cron_file = self.root / "jobs.json"
+        cron_file.write_text(json.dumps({"jobs": [{"id": "job1"}]}))
+        err = io.StringIO()
+        with unittest.mock.patch.object(ps.os, "replace", side_effect=OSError("read-only file system")), \
+                redirect_stderr(err):
+            self.assertIsNone(ps.backfill_cron_file(cron_file))
+        self.assertIn("WARN: could not backfill cron store", err.getvalue())
+        self.assertEqual(json.loads(cron_file.read_text()), {"jobs": [{"id": "job1"}]})
+
+    def test_backfill_cron_cli_exits_non_zero_for_a_store_it_could_not_back_fill(self):
+        # The entrypoint reads this exit code and nothing else from the step.
+        cron_file = self.root / "jobs.json"
+        cron_file.write_text("{not json", encoding="utf-8")
+        with unittest.mock.patch.object(sys, "argv", ["profile_scaffold.py", "--backfill-cron", str(cron_file)]), \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            ps.main()
+        self.assertNotEqual(raised.exception.code, 0)
+        self.assertIn("could not read or rewrite", str(raised.exception.code))
+
+    def test_backfill_cron_cli_exits_zero_for_a_store_with_nothing_to_do(self):
+        cron_file = self.root / "jobs.json"
+        cron_file.write_text(json.dumps({"jobs": [{"id": "job1", "risk": "low"}]}))
+        with unittest.mock.patch.object(sys, "argv", ["profile_scaffold.py", "--backfill-cron", str(cron_file)]), \
+                redirect_stderr(io.StringIO()):
+            self.assertIsNone(ps.main())
+
     def test_backfill_cron_file_holds_cron_jobs_lock(self):
         cron_file = self.root / "jobs.json"
         cron_file.write_text(json.dumps({"jobs": [{"id": "job1"}]}))
@@ -855,6 +1142,57 @@ class BackfillCronStoreTest(unittest.TestCase):
             ps.backfill_cron_file(cron_file)
 
         self.assertTrue(lock_held, ".jobs.lock was NOT held exclusively during backfill_cron_file")
+
+
+class TestSuspendCronJobsOptIn(unittest.TestCase):
+    def _image(self):
+        return {
+            "jobs": [
+                {"id": "upgrade-preflight-check", "enabled": False, "opt_in": True},
+                {"id": "retired-tombstone", "enabled": False},
+                {"id": "compliance-audit", "enabled": True},
+            ]
+        }
+
+    def test_opt_in_job_stays_disabled_without_explicit_override(self):
+        image = self._image()
+        setting = {ps.CRON_SUSPEND_ALL_KEY: False, ps.CRON_SUSPEND_OVERRIDES_KEY: {}}
+        result = ps.suspend_cron_jobs(image, image, setting)
+        by_id = {j["id"]: j["enabled"] for j in result["jobs"]}
+        self.assertFalse(by_id["upgrade-preflight-check"])
+        self.assertFalse(by_id["retired-tombstone"])
+        self.assertTrue(by_id["compliance-audit"])
+
+    def test_opt_in_job_enables_only_with_suspend_false_override(self):
+        image = self._image()
+        setting = {
+            ps.CRON_SUSPEND_ALL_KEY: True,
+            ps.CRON_SUSPEND_OVERRIDES_KEY: {
+                "upgrade-preflight-check": False,
+                "retired-tombstone": False,
+            },
+        }
+        result = ps.suspend_cron_jobs(image, image, setting)
+        by_id = {j["id"]: j["enabled"] for j in result["jobs"]}
+        self.assertTrue(by_id["upgrade-preflight-check"])
+        self.assertFalse(by_id["retired-tombstone"])
+        self.assertFalse(by_id["compliance-audit"])
+
+    def test_opt_in_job_reverts_to_disabled_when_suspended_or_unoverridden(self):
+        image = self._image()
+        enabled_store = {
+            "jobs": [
+                {"id": "upgrade-preflight-check", "enabled": True, "opt_in": True},
+                {"id": "retired-tombstone", "enabled": False},
+                {"id": "compliance-audit", "enabled": True},
+            ]
+        }
+        for overrides in ({}, {"upgrade-preflight-check": True}):
+            with self.subTest(overrides=overrides):
+                setting = {ps.CRON_SUSPEND_ALL_KEY: False, ps.CRON_SUSPEND_OVERRIDES_KEY: overrides}
+                result = ps.suspend_cron_jobs(enabled_store, image, setting)
+                by_id = {j["id"]: j["enabled"] for j in result["jobs"]}
+                self.assertFalse(by_id["upgrade-preflight-check"])
 
 
 if __name__ == "__main__":

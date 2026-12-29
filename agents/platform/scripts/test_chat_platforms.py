@@ -16,6 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import chat_notify  # noqa: E402
 import chat_platforms as cp  # noqa: E402
 
 
@@ -209,14 +210,40 @@ class ManagedScopeTest(unittest.TestCase):
             self.assertEqual(cp.enabled_chat_platforms(), ["slack"])
 
 
+    def test_enabled_platforms_count_every_routed_platform(self):
+        # Under next the managed scope turns off the Hermes consumer of every
+        # platform the gateway holds; each routed platform still counts.
+        with _managed("platforms:\n  google_chat:\n    enabled: false\n"
+                      "  slack:\n    enabled: false\n"), \
+             _env(**{chat_notify.NOTIFY_PLATFORM_ENV: "google_chat,slack"}):
+            self.assertEqual(cp.enabled_chat_platforms(), ["google_chat", "slack"])
+
+    def test_teams_counts_only_as_a_routed_platform(self):
+        # The gateway's Teams backend is a destination through its chat.notify
+        # route; the Hermes teams platform, which the managed scope may enable,
+        # is not one of this resolver's (its cron delivery is `deliver: teams`),
+        # so an install that stays on Hermes sees no change.
+        with _managed("platforms:\n  google_chat:\n    enabled: true\n"
+                      "  teams:\n    enabled: true\n"), _env():
+            self.assertEqual(cp.enabled_chat_platforms(), ["google_chat"])
+        with _managed("platforms:\n  teams:\n    enabled: false\n"), \
+             _env(**{chat_notify.NOTIFY_PLATFORM_ENV: "teams"}):
+            self.assertEqual(cp.enabled_chat_platforms(), ["teams"])
+        with _managed("platforms:\n  google_chat:\n    enabled: false\n"), \
+             _env(**{chat_notify.NOTIFY_PLATFORM_ENV: "google_chat,teams"}):
+            self.assertEqual(cp.enabled_chat_platforms(), ["google_chat", "teams"])
+        with _managed("platforms:\n  teams:\n    enabled: true\n"), \
+             _env(TEAMS_HOME_CHANNEL="19:abc@thread.tacv2"):
+            self.assertEqual(cp.enabled_chat_platforms(), ["google_chat"])
+
+
 class ConfigPathContractTest(unittest.TestCase):
     """Both path constants are copied rather than imported; neither may drift."""
 
     @staticmethod
     def _definition(module: str, name: str) -> str:
-        # Read as text rather than imported: importing either neighbour for its
-        # constant would pull FastMCP in, which ImportCostTest below exists to
-        # prevent. Consumes lines until the parentheses balance, so a one-line and a
+        # Read as text rather than imported: session_kv_server needs fastapi,
+        # and a text read holds both neighbours the same way. Consumes lines until the parentheses balance, so a one-line and a
         # wrapped definition are both handled.
         src = (Path(__file__).resolve().parent / module).read_text().splitlines()
         start = next(i for i, l in enumerate(src) if l.startswith(f"{name} ="))
@@ -228,13 +255,13 @@ class ConfigPathContractTest(unittest.TestCase):
                 break
         return " ".join(block)
 
-    def test_config_path_matches_agent_common_server(self):
-        # CONFIG_PATH is deliberately repeated rather than imported — importing
-        # agent_common_server for it would pull FastMCP in. The copy is the cheap half
-        # of that trade; this is the other half, so the two cannot silently
-        # desynchronise.
+    def test_config_path_matches_agent_common_env(self):
+        # chat_platforms repeats CONFIG_PATH rather than import a sibling
+        # script for it. Its other home is agent_common_env, which
+        # agent_common_server and session_kv_server take it from. This holds
+        # the two copies equal, so they cannot silently desynchronise.
         self.assertEqual(self._definition("chat_platforms.py", "CONFIG_PATH"),
-                         self._definition("agent_common_server.py", "CONFIG_PATH"))
+                         self._definition("agent_common_env.py", "CONFIG_PATH"))
 
     def test_managed_config_path_matches_session_kv_server(self):
         # The same trade, for the constant #1111 added. These two modules resolve the

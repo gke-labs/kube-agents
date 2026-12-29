@@ -38,6 +38,10 @@ CRD_FILES = {
     "PlatformAgent": CRD_DIR / "kubeagents.x-k8s.io_platformagents.yaml",
     "AgentProfile": CRD_DIR / "kubeagents.x-k8s.io_agentprofiles.yaml",
     "AgentPlugin": CRD_DIR / "kubeagents.x-k8s.io_agentplugins.yaml",
+    "Tier": CRD_DIR / "kubeagents.x-k8s.io_tiers.yaml",
+    "AgentSchedule": CRD_DIR / "kubeagents.x-k8s.io_agentschedules.yaml",
+    "TeamBinding": CRD_DIR / "kubeagents.x-k8s.io_teambindings.yaml",
+    "ScheduleRunners": CRD_DIR / "kubeagents.x-k8s.io_schedulerunners.yaml",
 }
 
 FIXTURE = textwrap.dedent(
@@ -560,7 +564,9 @@ class CRDSchemaParityTest(unittest.TestCase):
     def schema_tree(self, kind: str, tree: str) -> dict:
         crd = yaml.safe_load(CRD_FILES[kind].read_text(encoding="utf-8"))
         (version,) = crd["spec"]["versions"]
-        return version["schema"]["openAPIV3Schema"]["properties"][tree]
+        # A kind with no status (TeamBinding) has no status tree in its schema.
+        # The empty schema holds the model to no row for that tree.
+        return version["schema"]["openAPIV3Schema"]["properties"].get(tree, {})
 
     def test_every_kind_is_modelled(self):
         self.assertEqual(set(self.model), set(CRD_FILES))
@@ -669,7 +675,8 @@ def schema_constraints(schema: dict, generated: list[tuple[str, str]]) -> list[t
             if marker in generate_docs.SCHEMA_IMPLIED_MARKERS and prefix + marker not in emitted:
                 continue
             value = node[key]
-            value = ";".join(value) if isinstance(value, list) else str(value)
+            # An enum may be of integers (busReplicas: 1;3) as well as strings.
+            value = ";".join(str(v) for v in value) if isinstance(value, list) else str(value)
             out.append((prefix + marker, value))
     return out
 
@@ -722,3 +729,17 @@ def collect_defaults(schema: dict, external: set[str], prefix: str, defaults: di
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CRDPluralTest(unittest.TestCase):
+    """The intro's `kubectl get crd` names the CRD as the API server serves it."""
+
+    def test_every_kind_reads_its_plural_from_the_generated_crd(self):
+        for kind in generate_docs.CRD_KINDS:
+            with self.subTest(kind=kind):
+                plural = generate_docs.crd_plural(kind)
+                bases = list(generate_docs.CRD_BASES_DIR.glob(f"*_{plural}.yaml"))
+                self.assertEqual(1, len(bases), f"no base CRD file for {kind} as {plural}")
+
+    def test_a_kind_ending_in_s_isnt_given_a_second_s(self):
+        self.assertEqual("schedulerunners", generate_docs.crd_plural("ScheduleRunners"))

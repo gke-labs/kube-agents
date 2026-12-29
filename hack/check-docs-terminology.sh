@@ -13,6 +13,9 @@
 
 set -uo pipefail
 
+readonly FORBIDDEN_OKF_NAME_PATTERN='Operational Knowledge Framework'
+readonly FORBIDDEN_OKF_NAME_REASON='Wrong OKF expansion. The published specification is Open Knowledge Format (https://github.com/GoogleCloudPlatform/open-knowledge-format).'
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 FAILED=0
@@ -92,9 +95,23 @@ forbid 'kubeagents-platform-agent-gsa' \
 forbid 'platform-agent-ksa' \
   "Wrong Kubernetes service account name. common.sh sets PLATFORM_AGENT_KSA_NAME=kubeagents-platform-agent (no -ksa suffix)."
 
+# --- Eval results tied to a third-party model ------------------------------
+# The evidence store keys each case's record by the agent model (<model>-kubeagents-mcp).
+# A third-party model's key in a document is a pass count or timing attributed to that
+# model in public; the records cite the date of the model change instead
+# (docs/eval-gate-roster.md). Product docs that list a model as a BYOM option name the
+# bare model, never the key, so this matches results only.
+forbid 'claude-[a-z0-9.-]*-kubeagents(-mcp)?' \
+  "An eval evidence-store key names a third-party model in public documentation. Cite the date of the model change instead (docs/eval-gate-roster.md does)."
+
 # --- Namespace ------------------------------------------------------------
 forbid 'platform-agent-system' \
   "Stale namespace. install.defaults.env sets DEFAULT_NAMESPACE=kubeagents-system."
+
+# --- Open Knowledge Format (OKF) ------------------------------------------
+# Ground truth: https://github.com/GoogleCloudPlatform/open-knowledge-format
+# (linked from docs/architecture/06-api-and-data-contracts.md §5).
+forbid "$FORBIDDEN_OKF_NAME_PATTERN" "$FORBIDDEN_OKF_NAME_REASON"
 
 # --- GKE host-discovery label -------------------------------------------
 # Ground truth: scripts/installer/common.sh. The Terraform full-install
@@ -221,12 +238,15 @@ if [ -n "$WRONG_GO" ]; then
 fi
 
 # --- cert-manager version -------------------------------------------------
-# Ground truth: images.json, which the mirror tooling also reads to build the release
-# URL it applies. Three pages quote the version back — two of them inside a
-# copy-pasteable `kubectl apply` URL — and there is nothing else to catch them,
-# because the pin has no other consumer to disagree with. Left unguarded, the
-# next cert-manager bump would hand readers a manifest the install does not use.
-CERT_MANAGER_VERSION=$(jq -r '.images[] | select(.name == "cert-manager-controller") | .tag' images.json)
+# Ground truth: the tag half of the images.json pin (tag@sha256:<digest>): the
+# version is what a page quotes. Markdown pages quote the version back, one of them
+# inside a copy-pasteable `kubectl apply` URL, and nothing else catches them. The
+# regex below sees only lines that name cert-manager. The variables.tf default
+# and the tfvars example are held to images.json by check 6 of
+# hack/check-image-inventory.sh; the mirror_images.sh comment is not checked.
+# Left unguarded, the next cert-manager bump would hand readers a manifest the
+# install does not use.
+CERT_MANAGER_VERSION=$(jq -r '.images[] | select(.name == "cert-manager-controller") | .tag | split("@")[0]' images.json)
 if [ -z "$CERT_MANAGER_VERSION" ] || [ "$CERT_MANAGER_VERSION" = "null" ]; then
   echo "ERROR: no cert-manager-controller pin in images.json; the version guard cannot run." >&2
   exit 1
@@ -460,14 +480,6 @@ cap_guard \
   'allowed [0-9,]+ characters' \
   "allowed $(spellings MAX_COMMAND_CHARS) characters" \
   "Documented evidence.command allowance does not match MAX_COMMAND_CHARS in ${AUDIT_SCRIPT}."
-
-# `evidence.command` is the roomy field, and the SOPs contrast it against the
-# cell clip above. Anchored on "allowed", since "command to 2,000" already has
-# its own guard and the two idioms must not satisfy each other.
-cap_guard \
-  'allowed [0-9,]+ characters' \
-  "allowed $(spellings MAX_COMMAND_CHARS) characters" \
-  "Documented evidence.command budget does not match MAX_COMMAND_CHARS in ${AUDIT_SCRIPT}."
 
 # --- Checks that could not run --------------------------------------------
 # Reported after the last `search` call so every broken pattern is named at

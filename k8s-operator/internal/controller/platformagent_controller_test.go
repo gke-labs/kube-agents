@@ -264,10 +264,13 @@ func TestPlatformAgentReconciler_Reconcile(t *testing.T) {
 		t.Fatalf("failed to delete agent: %v", err)
 	}
 
-	// Reconcile after deletion timestamp is set
-	_, err = r.Reconcile(ctx, req)
-	if err != nil {
-		t.Fatalf("Reconcile on delete failed: %v", err)
+	// Reconcile after deletion timestamp is set. Two passes: the first marks
+	// the A2A bus StatefulSet for deletion and requeues so its claims are
+	// reaped only once it is gone; the second releases the finalizer.
+	for i := range 2 {
+		if _, err = r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("Reconcile %d on delete failed: %v", i+1, err)
+		}
 	}
 
 	// Verify agent is deleted completely (because finalizer was removed)
@@ -351,7 +354,7 @@ func TestDeleteLegacyCredentialIsolationResources(t *testing.T) {
 }
 
 // TestLegacyCleanupSkipsAnUnownedObjectUnderItsNames (#3871): the legacy
-// cleanup runs on every reconcile in both modes, and a Deployment or
+// cleanup runs on every reconcile, and a Deployment or
 // ServiceAccount named <agent>-sandbox that this PlatformAgent does not
 // control is somebody else's. It is left as found and the cleanup completes;
 // refusing it stopped everything after this step, the status write included.
@@ -467,6 +470,76 @@ func TestReconcileDoesNotDeleteTheMetadataDenyGuardrail(t *testing.T) {
 	}
 }
 
+// Two agents whose instance labels collide: namespace team with agent a-x and
+// namespace team-a with agent x both label as team-a-x. The legacy sweep selects
+// by that label, so it must check the name's :<namespace>:<name> suffix before
+// deleting, or one agent's reconcile and teardown remove the other's cluster RBAC.
+func TestRBACSweepLeavesAnotherAgentWithTheSameInstanceLabel(t *testing.T) {
+	ctx := context.Background()
+	scheme := setupScheme()
+	a := a2aTestAgent()
+	a.Namespace, a.Name, a.UID = "team", "a-x", "uid-a"
+	b := a2aTestAgent()
+	b.Namespace, b.Name, b.UID = "team-a", "x", "uid-b"
+	if instanceLabel(a.Namespace, a.Name) != instanceLabel(b.Namespace, b.Name) {
+		t.Fatalf("the fixture's instance labels do not collide: %q, %q", instanceLabel(a.Namespace, a.Name), instanceLabel(b.Namespace, b.Name))
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, b).
+		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	if err := r.reconcileRBAC(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileCredentialBrokerTokenReviewRBAC(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	bObjects := []client.Object{
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:minimal:team-a:x"}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:minimal:team-a:x"}},
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:tokenreview:team-a:x"}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:tokenreview:team-a:x"}},
+	}
+	survives := func(when string) {
+		t.Helper()
+		for _, obj := range bObjects {
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+				t.Errorf("%s: agent team-a/x's %T %s: %v", when, obj, obj.GetName(), err)
+			}
+		}
+	}
+	survives("setup")
+	if err := r.reconcileRBAC(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	survives("after agent team/a-x reconciled")
+	if err := r.cleanupAgentRBAC(ctx, a, true); err != nil {
+		t.Fatal(err)
+	}
+	survives("after agent team/a-x's teardown")
+	if err := cl.Get(ctx, types.NamespacedName{Name: "kubeagents:minimal:team:a-x"}, &rbacv1.ClusterRoleBinding{}); !errors.IsNotFound(err) {
+		t.Errorf("agent team/a-x's teardown left its own minimal binding: %v", err)
+	}
+}
+
+func TestAgentRBACName(t *testing.T) {
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Namespace: "team", Name: "a-x"}}
+	for name, want := range map[string]bool{
+		"kubeagents:minimal:team:a-x":                 true,
+		"kubeagents:tokenreview:team:a-x":             true,
+		"kubeagents:viewer:team:a-x":                  true,
+		"kubeagents:a2a-callout-tokenreview:team:a-x": true,
+		"kubeagents:minimal:team-a:x":                 false,
+		"kubeagents:minimal:other-team:a-x":           false,
+		"kubeagents:minimal:team:other-a-x":           false,
+		"kubeagents-team-a-x":                         false,
+		"cluster-admin":                               false,
+	} {
+		if got := agentRBACName(name, agent); got != want {
+			t.Errorf("agentRBACName(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
 func TestReconcileRBAC_DeletesLegacyRBAC(t *testing.T) {
 	scheme := setupScheme()
 	agent := &agentv1alpha1.PlatformAgent{
@@ -502,7 +575,7 @@ func TestReconcileRBAC_DeletesLegacyRBAC(t *testing.T) {
 		},
 	}
 	legacyRoleBinding := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "kubeagents-test-agent-rolebinding", Namespace: "test-ns"},
+		ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:legacy:test-ns:test-agent", Namespace: "test-ns"},
 		Subjects: []rbacv1.Subject{
 			{Kind: "ServiceAccount", Name: "test-agent", Namespace: "test-ns"},
 		},
@@ -532,6 +605,54 @@ func TestReconcileRBAC_DeletesLegacyRBAC(t *testing.T) {
 	}
 }
 
+// Two agents in one namespace binding the same ServiceAccount: the RoleBinding
+// sweep matches bindings by subject, so it must check the binding's
+// :<namespace>:<name> suffix too, or one agent's reconcile and teardown remove
+// the other's local binding. (The leader binding names the gateway's
+// ServiceAccount, not the shared one; it is checked as a bystander.)
+func TestRBACSweepLeavesAnotherAgentSharingTheServiceAccount(t *testing.T) {
+	ctx := context.Background()
+	scheme := setupScheme()
+	shared := &agentv1alpha1.SecuritySpec{ServiceAccountName: "shared-sa"}
+	a := a2aTestAgent()
+	a.Name, a.UID = "alpha", "uid-alpha"
+	a.Spec.Security = shared.DeepCopy()
+	b := a2aTestAgent()
+	b.Name, b.UID = "beta", "uid-beta"
+	b.Spec.Security = shared.DeepCopy()
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, b).
+		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	if err := r.reconcileRBAC(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	bBindings := []client.Object{
+		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: b.Namespace, Name: fmt.Sprintf("kubeagents:local:%s:beta", b.Namespace)}},
+		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: b.Namespace, Name: fmt.Sprintf("kubeagents:leader:%s:beta", b.Namespace)}},
+	}
+	survives := func(when string) {
+		t.Helper()
+		for _, obj := range bBindings {
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+				t.Errorf("%s: agent beta's RoleBinding %s: %v", when, obj.GetName(), err)
+			}
+		}
+	}
+	survives("setup")
+	if err := r.reconcileRBAC(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	survives("after agent alpha reconciled")
+	if err := r.cleanupAgentRBAC(ctx, a, true); err != nil {
+		t.Fatal(err)
+	}
+	survives("after agent alpha's teardown")
+	own := types.NamespacedName{Namespace: a.Namespace, Name: fmt.Sprintf("kubeagents:local:%s:alpha", a.Namespace)}
+	if err := cl.Get(ctx, own, &rbacv1.RoleBinding{}); !errors.IsNotFound(err) {
+		t.Errorf("agent alpha's teardown left its own local binding: %v", err)
+	}
+}
+
 func TestReconcileRBAC_DeletesLegacyRBAC_ServiceAccountSwap(t *testing.T) {
 	scheme := setupScheme()
 	agent := &agentv1alpha1.PlatformAgent{
@@ -545,7 +666,7 @@ func TestReconcileRBAC_DeletesLegacyRBAC_ServiceAccountSwap(t *testing.T) {
 		},
 	}
 	oldDefaultSARoleBinding := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "kubeagents-test-agent-rolebinding", Namespace: "test-ns"},
+		ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:legacy:test-ns:test-agent", Namespace: "test-ns"},
 		Subjects: []rbacv1.Subject{
 			{Kind: "ServiceAccount", Name: "test-agent", Namespace: "test-ns"},
 		},
@@ -561,6 +682,144 @@ func TestReconcileRBAC_DeletesLegacyRBAC_ServiceAccountSwap(t *testing.T) {
 	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(oldDefaultSARoleBinding), oldDefaultSARoleBinding); !errors.IsNotFound(err) {
 		t.Errorf("expected old default SA RoleBinding %s to be deleted after SA swap, got %v", oldDefaultSARoleBinding.GetName(), err)
 	}
+}
+
+func TestReconcileRBAC_DisallowSecretsReadAndExistingInstallPreservation(t *testing.T) {
+	scheme := setupScheme()
+	roleName := "kubeagents:minimal:test-ns:test-agent"
+
+	t.Run("new install with unset DisallowSecretsRead omits secrets", func(t *testing.T) {
+		agent := &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+		if err := r.reconcileRBAC(context.Background(), agent); err != nil {
+			t.Fatalf("reconcileRBAC failed: %v", err)
+		}
+		var role rbacv1.ClusterRole
+		if err := cl.Get(context.Background(), client.ObjectKey{Name: roleName}, &role); err != nil {
+			t.Fatalf("Get ClusterRole failed: %v", err)
+		}
+		if clusterRoleGrantsCoreSecrets(&role) {
+			t.Fatalf("expected new install ClusterRole to omit secrets when DisallowSecretsRead is unset, got %v", role.Rules[0].Resources)
+		}
+	})
+
+	t.Run("new install with DisallowSecretsRead=false grants secrets", func(t *testing.T) {
+		agent := &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+			Spec: agentv1alpha1.PlatformAgentSpec{
+				AgentSpec: agentv1alpha1.AgentSpec{
+					Security: &agentv1alpha1.SecuritySpec{
+						DisallowSecretsRead: ptr.To(false),
+					},
+				},
+			},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+		if err := r.reconcileRBAC(context.Background(), agent); err != nil {
+			t.Fatalf("reconcileRBAC failed: %v", err)
+		}
+		var role rbacv1.ClusterRole
+		if err := cl.Get(context.Background(), client.ObjectKey{Name: roleName}, &role); err != nil {
+			t.Fatalf("Get ClusterRole failed: %v", err)
+		}
+		if !clusterRoleGrantsCoreSecrets(&role) {
+			t.Fatalf("expected DisallowSecretsRead=false to grant secrets on a new install, got %v", role.Rules[0].Resources)
+		}
+	})
+
+	t.Run("existing install with secrets keeps secrets when DisallowSecretsRead is unset", func(t *testing.T) {
+		agent := &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+		}
+		existingRole := buildMinimalPlatformRoleWithSecrets(agent, true)
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, existingRole).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+		if err := r.reconcileRBAC(context.Background(), agent); err != nil {
+			t.Fatalf("reconcileRBAC failed: %v", err)
+		}
+		var role rbacv1.ClusterRole
+		if err := cl.Get(context.Background(), client.ObjectKey{Name: roleName}, &role); err != nil {
+			t.Fatalf("Get ClusterRole failed: %v", err)
+		}
+		if !clusterRoleGrantsCoreSecrets(&role) {
+			t.Fatalf("expected existing ClusterRole with secrets to keep secrets when DisallowSecretsRead is unset, got %v", role.Rules[0].Resources)
+		}
+	})
+
+	t.Run("existing install without secrets keeps existing RBAC when DisallowSecretsRead is unset", func(t *testing.T) {
+		agent := &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+		}
+		existingRole := buildMinimalPlatformRoleWithSecrets(agent, false)
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, existingRole).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+		if err := r.reconcileRBAC(context.Background(), agent); err != nil {
+			t.Fatalf("reconcileRBAC failed: %v", err)
+		}
+		var role rbacv1.ClusterRole
+		if err := cl.Get(context.Background(), client.ObjectKey{Name: roleName}, &role); err != nil {
+			t.Fatalf("Get ClusterRole failed: %v", err)
+		}
+		if clusterRoleGrantsCoreSecrets(&role) {
+			t.Fatalf("expected existing ClusterRole without secrets to omit secrets when DisallowSecretsRead is unset, got %v", role.Rules[0].Resources)
+		}
+	})
+
+	t.Run("existing install without secrets adds secrets when DisallowSecretsRead is false", func(t *testing.T) {
+		agent := &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+			Spec: agentv1alpha1.PlatformAgentSpec{
+				AgentSpec: agentv1alpha1.AgentSpec{
+					Security: &agentv1alpha1.SecuritySpec{
+						DisallowSecretsRead: ptr.To(false),
+					},
+				},
+			},
+		}
+		existingRole := buildMinimalPlatformRoleWithSecrets(agent, false)
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, existingRole).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+		if err := r.reconcileRBAC(context.Background(), agent); err != nil {
+			t.Fatalf("reconcileRBAC failed: %v", err)
+		}
+		var role rbacv1.ClusterRole
+		if err := cl.Get(context.Background(), client.ObjectKey{Name: roleName}, &role); err != nil {
+			t.Fatalf("Get ClusterRole failed: %v", err)
+		}
+		if !clusterRoleGrantsCoreSecrets(&role) {
+			t.Fatalf("expected DisallowSecretsRead=false to grant secrets on existing ClusterRole, got %v", role.Rules[0].Resources)
+		}
+	})
+
+	t.Run("DisallowSecretsRead=true omits secrets on new and existing installs", func(t *testing.T) {
+		agent := &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+			Spec: agentv1alpha1.PlatformAgentSpec{
+				AgentSpec: agentv1alpha1.AgentSpec{
+					Security: &agentv1alpha1.SecuritySpec{
+						DisallowSecretsRead: ptr.To(true),
+					},
+				},
+			},
+		}
+		existingRole := buildMinimalPlatformRoleWithSecrets(agent, true)
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, existingRole).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+		if err := r.reconcileRBAC(context.Background(), agent); err != nil {
+			t.Fatalf("reconcileRBAC failed: %v", err)
+		}
+		var role rbacv1.ClusterRole
+		if err := cl.Get(context.Background(), client.ObjectKey{Name: roleName}, &role); err != nil {
+			t.Fatalf("Get ClusterRole failed: %v", err)
+		}
+		if clusterRoleGrantsCoreSecrets(&role) {
+			t.Fatalf("expected DisallowSecretsRead=true to omit secrets, got %v", role.Rules[0].Resources)
+		}
+	})
 }
 
 func TestPlatformAgentReconciler_Reconcile_MissingRuntimeClass(t *testing.T) {
@@ -638,6 +897,154 @@ func TestPlatformAgentReconciler_Reconcile_MissingRuntimeClass(t *testing.T) {
 	}
 }
 
+func TestPlatformAgentReconciler_Reconcile_UniverseDomainUnderGoogleapis(t *testing.T) {
+	scheme := setupScheme()
+	const name, namespace = "test-agent-universe", "test-ns"
+
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: agentv1alpha1.PlatformAgentSpec{
+			Harness: &agentv1alpha1.HarnessSpec{
+				ProjectID:      "sample-project",
+				Location:       kindLocation,
+				ClusterName:    "host-cluster",
+				UniverseDomain: "mtls.googleapis.com",
+			},
+		},
+	}
+	// A workload from an earlier reconcile, before the value was set.
+	running := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: name + "-gateway", Namespace: namespace, Labels: map[string]string{"kept": "yes"}},
+	}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(agent, running).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
+		Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: namespace}}
+	ctx := context.Background()
+
+	// 1st Reconcile adds the finalizer; the 2nd reaches the universe-domain check.
+	for i := 1; i <= 2; i++ {
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("Reconcile %d failed: %v", i, err)
+		}
+	}
+
+	updated := &agentv1alpha1.PlatformAgent{}
+	if err := cl.Get(ctx, req.NamespacedName, updated); err != nil {
+		t.Fatalf("failed to get agent: %v", err)
+	}
+	if updated.Status.Phase != "Degraded" {
+		t.Errorf("expected Status.Phase Degraded, got %q", updated.Status.Phase)
+	}
+	cond := meta.FindStatusCondition(updated.Status.Conditions, "Ready")
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != reasonUniverseDomainMismatch {
+		t.Fatalf("expected Ready False with reason %s, got %v", reasonUniverseDomainMismatch, cond)
+	}
+	// The message says what is wrong and what to set.
+	for _, want := range []string{`"mtls.googleapis.com" is under`, `Set spec.harness.universeDomain to "googleapis.com"`} {
+		if !strings.Contains(cond.Message, want) {
+			t.Errorf("Ready message %q does not contain %q", cond.Message, want)
+		}
+	}
+
+	// The workload that ran before stays as it was.
+	kept := &appsv1.Deployment{}
+	if err := cl.Get(ctx, types.NamespacedName{Name: name + "-gateway", Namespace: namespace}, kept); err != nil {
+		t.Fatalf("the running Deployment is gone: %v", err)
+	}
+	if kept.Labels["kept"] != "yes" || len(kept.Spec.Template.Spec.Containers) != 0 {
+		t.Errorf("the running Deployment was rewritten: labels %v, %d containers", kept.Labels, len(kept.Spec.Template.Spec.Containers))
+	}
+	// And nothing is rendered for the refused value.
+	deployments := &appsv1.DeploymentList{}
+	if err := cl.List(ctx, deployments, client.InNamespace(namespace)); err != nil {
+		t.Fatalf("list Deployments: %v", err)
+	}
+	if len(deployments.Items) != 1 {
+		t.Errorf("expected only the Deployment that ran before, got %d", len(deployments.Items))
+	}
+	statefulSets := &appsv1.StatefulSetList{}
+	if err := cl.List(ctx, statefulSets, client.InNamespace(namespace)); err != nil {
+		t.Fatalf("list StatefulSets: %v", err)
+	}
+	if len(statefulSets.Items) != 0 {
+		t.Errorf("expected no StatefulSet for a refused universe domain, got %d", len(statefulSets.Items))
+	}
+}
+
+func TestPlatformAgentReconciler_Reconcile_RefusedKeptUniverseDomainIsNotRendered(t *testing.T) {
+	scheme := setupScheme()
+	const name, namespace = "test-agent-kept-universe", "test-ns"
+
+	// The user removed a refused spec.harness.universeDomain, and the status
+	// still holds the value from before the operator refused it.
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: agentv1alpha1.PlatformAgentSpec{
+			Harness: &agentv1alpha1.HarnessSpec{
+				ProjectID:   "sample-project",
+				Location:    "us-central1",
+				ClusterName: "host-cluster",
+			},
+		},
+	}
+	agent.Status.ResolvedUniverseDomain = "mtls.googleapis.com"
+	agent.Status.UniverseDomainSource = universeDomainSourceSpec
+
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(agent).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
+		Build()
+	// The metadata probe fails, which is when the operator keeps the status value.
+	r := &PlatformAgentReconciler{
+		Client:                 cl,
+		Scheme:                 scheme,
+		UniverseDomainDetector: func(context.Context) (string, bool) { return "", false },
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: namespace}}
+	ctx := context.Background()
+
+	stored := &agentv1alpha1.PlatformAgent{}
+	if err := cl.Get(ctx, req.NamespacedName, stored); err != nil {
+		t.Fatalf("failed to get agent: %v", err)
+	}
+	if stored.Status.ResolvedUniverseDomain != "mtls.googleapis.com" {
+		t.Fatalf("the fake API server did not keep the status this test starts from: %q", stored.Status.ResolvedUniverseDomain)
+	}
+
+	// 1st Reconcile adds the finalizer; the 2nd reaches the universe-domain check.
+	var res ctrl.Result
+	for i := 1; i <= 2; i++ {
+		var err error
+		if res, err = r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("Reconcile %d failed: %v", i, err)
+		}
+	}
+	// The universe domain is not known, so the reconcile asks again and renders nothing.
+	if res.RequeueAfter != universeDomainMetadataRetryWindow {
+		t.Errorf("expected RequeueAfter %v, got %v", universeDomainMetadataRetryWindow, res.RequeueAfter)
+	}
+	deployments := &appsv1.DeploymentList{}
+	if err := cl.List(ctx, deployments, client.InNamespace(namespace)); err != nil {
+		t.Fatalf("list Deployments: %v", err)
+	}
+	statefulSets := &appsv1.StatefulSetList{}
+	if err := cl.List(ctx, statefulSets, client.InNamespace(namespace)); err != nil {
+		t.Fatalf("list StatefulSets: %v", err)
+	}
+	if len(deployments.Items) != 0 || len(statefulSets.Items) != 0 {
+		t.Errorf("expected no workload rendered for a refused kept universe domain, got %d Deployments and %d StatefulSets",
+			len(deployments.Items), len(statefulSets.Items))
+	}
+}
+
 func TestPlatformAgentReconciler_Reconcile_ExistingRuntimeClass(t *testing.T) {
 	scheme := setupScheme()
 
@@ -695,13 +1102,14 @@ func TestPlatformAgentReconciler_Reconcile_ExistingRuntimeClass(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile 2 failed: %v", err)
 	}
-	// No plugins, so no 30s plugin recheck. There is no collector Service in the fake
-	// client either, so telemetry falls through to the managed default and asks to be
-	// re-probed later. The Secret re-read asks sooner, and the pass returns the sooner
-	// of the two — so the telemetry deadline is still met, by a requeue that also
-	// picks up a rotated key.
-	if res.RequeueAfter != secretEnvReprobeInterval {
-		t.Errorf("expected RequeueAfter %v, got %v", secretEnvReprobeInterval, res.RequeueAfter)
+	// There is no collector Service in the fake client, so telemetry falls
+	// through to the managed default and asks to be re-probed later. The A2A
+	// stack is still converging (no controller runs the fake's workloads), and
+	// its pending requeue is the soonest ask, so the pass returns it -- which
+	// still meets the telemetry deadline, by a requeue that also picks up a
+	// rotated key.
+	if res.RequeueAfter != a2aPendingRequeue {
+		t.Errorf("expected RequeueAfter %v, got %v", a2aPendingRequeue, res.RequeueAfter)
 	}
 	if res.RequeueAfter > otelRediscoverAfter {
 		t.Errorf("RequeueAfter %v misses the telemetry re-probe deadline %v", res.RequeueAfter, otelRediscoverAfter)
@@ -761,6 +1169,9 @@ func TestPlatformAgentReconciler_Reconcile_PodUnschedulable(t *testing.T) {
 				"app": "test-agent-unschedulable-gateway",
 			},
 		},
+		// As the agent pod renders it: the CR's RuntimeClass on the pod,
+		// which is what lets the scan blame the RuntimeClass.
+		Spec: corev1.PodSpec{RuntimeClassName: ptr.To("gvisor")},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodPending,
 			Conditions: []corev1.PodCondition{
@@ -969,29 +1380,12 @@ func reconcileInvalidCredentialProxyResources(t *testing.T, override *corev1.Res
 	// With every workload ready, Ready is True and the phase Ready while
 	// Degraded still carries the refusal. The workloads' status is written
 	// after the reconciles, and the status writer is driven directly.
-	for _, key := range []client.ObjectKey{
-		{Name: agent.Name + "-gateway", Namespace: agent.Namespace},
-		{Name: credentialBrokerName(agent), Namespace: agent.Namespace},
-	} {
-		d := &appsv1.Deployment{}
-		if err := cl.Get(ctx, key, d); err != nil {
-			t.Fatalf("get %s: %v", key.Name, err)
-		}
-		d.Status.ReadyReplicas = 1
-		if err := cl.Status().Update(ctx, d); err != nil {
-			t.Fatalf("mark %s ready: %v", key.Name, err)
-		}
-	}
-	sts := &appsv1.StatefulSet{}
-	if err := cl.Get(ctx, client.ObjectKey{Name: shellSandboxName(agent), Namespace: agent.Namespace}, sts); err != nil {
-		t.Fatalf("get shell sandbox: %v", err)
-	}
-	sts.Status.ReadyReplicas = 1
-	if err := cl.Status().Update(ctx, sts); err != nil {
-		t.Fatalf("mark shell sandbox ready: %v", err)
+	markEveryWorkloadReady(t, ctx, cl, r, req, agent)
+	if err := cl.Get(ctx, req.NamespacedName, updated); err != nil {
+		t.Fatalf("failed to get agent: %v", err)
 	}
 	r.APIReader = cl
-	phase, err := r.updateStatusReady(ctx, updated, "", otlpSourceNone, r.resolveNetpolProfile(ctx, updated), a2aStateFrom(t, ctx, r, updated))
+	phase, _, err := r.updateStatusReady(ctx, updated, "", otlpSourceNone, r.resolveNetpolProfile(ctx, updated), a2aStateFrom(t, ctx, r, updated))
 	if err != nil {
 		t.Fatalf("updateStatusReady failed: %v", err)
 	}
@@ -1021,17 +1415,9 @@ func reconcileInvalidCredentialProxyResources(t *testing.T, override *corev1.Res
 	if want := resolveCredentialProxyImage(agent.Spec.Deployment); proxy.Image != want || proxy.Image == staleImage {
 		t.Errorf("the proxy container's image = %q, want %q; a refused override must not stop the Deployment being applied", proxy.Image, want)
 	}
-	wantResources := corev1.ResourceRequirements{
-		Requests: corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("500m"),
-			corev1.ResourceMemory: resource.MustParse("1Gi"),
-		},
-		Limits: corev1.ResourceList{
-			corev1.ResourceCPU:              resource.MustParse("1"),
-			corev1.ResourceMemory:           resource.MustParse("2Gi"),
-			corev1.ResourceEphemeralStorage: resource.MustParse("8Gi"),
-		},
-	}
+	// The operator's defaults, read from the merge with no override, so a
+	// change to them does not need a second copy here.
+	wantResources := withEphemeralStorageRequest(resolveCredentialProxyResources(nil, sizingTierSmall))
 	if !equality.Semantic.DeepEqual(proxy.Resources, wantResources) {
 		t.Errorf("the proxy container's resources = %v, want the operator's defaults %v; a refused override is ignored", proxy.Resources, wantResources)
 	}
@@ -1047,6 +1433,83 @@ func reconcileInvalidCredentialProxyResources(t *testing.T, override *corev1.Res
 		t.Errorf("no Warning %s event naming %s", conditionReasonInvalidCredentialProxyResources, wantField)
 	}
 	return degraded.Message
+}
+
+// markEveryWorkloadReady puts the whole render into the state Ready reads as
+// up: the callout serving so the gateway gate lets the A2A gateway through
+// (two passes), the provision Job complete, and every Deployment and
+// StatefulSet in the namespace reporting its replicas ready. The fake client
+// runs no controllers, so a test that wants the phase to reach Ready drives
+// this itself before reading the status writer.
+func markEveryWorkloadReady(t *testing.T, ctx context.Context, cl client.Client, r *PlatformAgentReconciler, req ctrl.Request, agent *agentv1alpha1.PlatformAgent) {
+	t.Helper()
+	letTheGatewayThrough(t, ctx, cl, r, req, agent)
+	completeTheProvisionJob(t, ctx, cl, agent)
+	deps := &appsv1.DeploymentList{}
+	if err := cl.List(ctx, deps, client.InNamespace(agent.Namespace)); err != nil {
+		t.Fatalf("list deployments: %v", err)
+	}
+	for i := range deps.Items {
+		d := &deps.Items[i]
+		want := int32(1)
+		if d.Spec.Replicas != nil {
+			want = *d.Spec.Replicas
+		}
+		d.Status.Replicas = want
+		d.Status.ReadyReplicas = want
+		if err := cl.Status().Update(ctx, d); err != nil {
+			t.Fatalf("mark %s ready: %v", d.Name, err)
+		}
+	}
+	stses := &appsv1.StatefulSetList{}
+	if err := cl.List(ctx, stses, client.InNamespace(agent.Namespace)); err != nil {
+		t.Fatalf("list statefulsets: %v", err)
+	}
+	for i := range stses.Items {
+		st := &stses.Items[i]
+		want := int32(1)
+		if st.Spec.Replicas != nil {
+			want = *st.Spec.Replicas
+		}
+		st.Status.Replicas = want
+		st.Status.ReadyReplicas = want
+		if err := cl.Status().Update(ctx, st); err != nil {
+			t.Fatalf("mark %s ready: %v", st.Name, err)
+		}
+	}
+}
+
+// settleA2AStack drives a fake-client install to the state where the A2A
+// stack asks for no sooner pass of its own (a2aProvisionState.wantsRequeue
+// and a2aNATSShort both false): the callout serving so the gateway and the
+// provision Job are created, the Job complete, every bus server and the
+// gateway ready, and one Ready callout pod whose /status reports the rendered
+// identity map taken. The gateway's leader election is off: with it on, a
+// gateway asking for more than one replica rechecks the Lease every minute
+// until a pod this fake never runs has taken it. Nothing runs these
+// controllers in the fake, so a test that reads the steady-state requeue off
+// Reconcile's tail does this first.
+func settleA2AStack(t *testing.T, ctx context.Context, cl client.Client, r *PlatformAgentReconciler, req ctrl.Request, agent *agentv1alpha1.PlatformAgent) {
+	t.Helper()
+	t.Setenv(a2aGatewayElectionEnvVar, "false")
+	markEveryWorkloadReady(t, ctx, cl, r, req, agent)
+	version := r.renderedAuthMapVersion(ctx, agent)
+	if version == "" {
+		t.Fatal("settleA2AStack: no identity map shard rendered, so no callout answer can match it")
+	}
+	pod := statusCalloutPod(agent, a2aCalloutName(agent)+"-settled", "10.0.0.1", true)
+	if err := cl.Create(ctx, pod); err != nil {
+		t.Fatalf("settleA2AStack: create the callout pod: %v", err)
+	}
+	if err := cl.Status().Update(ctx, pod); err != nil {
+		t.Fatalf("settleA2AStack: report the callout pod ready: %v", err)
+	}
+	r.calloutStatus = fakeCalloutStatus{pod.Status.PodIP: {Version: version}}
+	for i := range 2 {
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("settleA2AStack: Reconcile %d: %v", i+1, err)
+		}
+	}
 }
 
 // A memory limit under the floor: rendered, the broker would turn its budget
@@ -1100,7 +1563,8 @@ func TestPlatformAgentReconciler_Reconcile_CredentialProxyWarningLoggedOncePerGe
 		Spec: agentv1alpha1.PlatformAgentSpec{
 			AgentSpec: agentv1alpha1.AgentSpec{Deployment: &agentv1alpha1.DeploymentSpec{
 				CredentialProxy: &agentv1alpha1.CredentialProxySpec{Resources: &corev1.ResourceRequirements{
-					Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2Gi")},
+					// Above the 2Gi default request, so Autopilot's clamp is worth a note.
+					Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("3Gi")},
 				}},
 			}},
 			Harness: &agentv1alpha1.HarnessSpec{ProjectID: "test-project", Location: "us-central1", ClusterName: "test-cluster"},
@@ -1160,7 +1624,8 @@ func TestPlatformAgentReconciler_Reconcile_CredentialProxyWarningLoggedAfterAnEa
 			AgentSpec: agentv1alpha1.AgentSpec{Deployment: &agentv1alpha1.DeploymentSpec{
 				Availability: &agentv1alpha1.AvailabilitySpec{RuntimeClassName: ptr.To("gvisor")},
 				CredentialProxy: &agentv1alpha1.CredentialProxySpec{Resources: &corev1.ResourceRequirements{
-					Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2Gi")},
+					// Above the 2Gi default request, so Autopilot's clamp is worth a note.
+					Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("3Gi")},
 				}},
 			}},
 			Harness: &agentv1alpha1.HarnessSpec{ProjectID: "test-project", Location: "us-central1", ClusterName: "test-cluster"},
@@ -1642,16 +2107,22 @@ func TestBuildNetworkPolicy(t *testing.T) {
 	if len(netpol.Spec.PolicyTypes) != 2 {
 		t.Errorf("expected 2 PolicyTypes, got %d", len(netpol.Spec.PolicyTypes))
 	}
-	if len(netpol.Spec.Ingress) != 3 {
-		t.Fatalf("expected 3 Ingress rules (the agent namespace, the managed-Prometheus collector on the watcher's port and on the chat plugin's), got %d", len(netpol.Spec.Ingress))
+	if len(netpol.Spec.Ingress) != 5 {
+		t.Fatalf("expected 5 Ingress rules (the agent API door, the broker to the audit-report store, the managed-Prometheus collector on the watcher's port and on the chat plugin's, and the dashboard port), got %d", len(netpol.Spec.Ingress))
 	}
-	if len(netpol.Spec.Ingress[0].Ports) != 3 {
-		t.Errorf("expected 3 ports in agent namespace ingress rule when dashboard enabled, got %d", len(netpol.Spec.Ingress[0].Ports))
+	if !reflect.DeepEqual(netpol.Spec.Ingress[1], auditReportStoreIngressRule(agent)) {
+		t.Errorf("expected the second Ingress rule to be the audit-report store's, got %v", netpol.Spec.Ingress[1])
+	}
+	if !reflect.DeepEqual(netpol.Spec.Ingress[0], agentAPIIngressRule(agent)) {
+		t.Errorf("expected the first Ingress rule to be the agent API door's, got %v", netpol.Spec.Ingress[0])
+	}
+	if dash := netpol.Spec.Ingress[len(netpol.Spec.Ingress)-1]; len(dash.Ports) != 1 || dash.Ports[0].Port.IntVal != dashboardPort {
+		t.Errorf("expected the last Ingress rule to be the dashboard port's when enabled, got %v", dash)
 	}
 	// The collector's rule: the watcher's metrics port alone, from the
 	// gke-gmp-system namespace and nothing narrower, matching the LiteLLM
 	// policy's scrape rule for the same collector.
-	scrape := netpol.Spec.Ingress[1]
+	scrape := netpol.Spec.Ingress[2]
 	if len(scrape.Ports) != 1 || scrape.Ports[0].Port == nil || scrape.Ports[0].Port.IntVal != 9095 {
 		t.Errorf("expected the collector ingress rule to admit port 9095 alone, got %v", scrape.Ports)
 	}
@@ -1660,8 +2131,8 @@ func TestBuildNetworkPolicy(t *testing.T) {
 		scrape.From[0].PodSelector != nil {
 		t.Errorf("expected the collector ingress rule to admit every pod in gke-gmp-system, got %v", scrape.From)
 	}
-	if len(netpol.Spec.Egress) != 10 {
-		t.Errorf("expected 10 Egress rules (DNS, LiteLLM Gateway, vLLM Gemma, K8s Control Plane, External HTTPS, GKE OTel Collector, GitHub Token Minter, Hindsight API, shell sandbox sshd, credential broker), got %d", len(netpol.Spec.Egress))
+	if len(netpol.Spec.Egress) != 11 {
+		t.Errorf("expected 11 Egress rules (DNS, LiteLLM Gateway, vLLM Gemma, K8s Control Plane, External HTTPS, GKE OTel Collector, GitHub Token Minter, Hindsight API, shell sandbox sshd, credential broker, A2A bus), got %d", len(netpol.Spec.Egress))
 	}
 
 	findEgressRule := func(port int32, peerCheck func(networkingv1.NetworkPolicyPeer) bool) *networkingv1.NetworkPolicyEgressRule {
@@ -1763,11 +2234,74 @@ func TestBuildNetworkPolicy_DashboardDisabled(t *testing.T) {
 	}
 
 	netpol := buildNetworkPolicy(agent, nil, defaultTestNetpolProfile(), false, "", false)
-	if len(netpol.Spec.Ingress) != 3 {
-		t.Fatalf("expected 3 Ingress rules (the agent namespace, the managed-Prometheus collector on the watcher's port and on the chat plugin's), got %d", len(netpol.Spec.Ingress))
+	if len(netpol.Spec.Ingress) != 4 {
+		t.Fatalf("expected 4 Ingress rules (the agent namespace, the broker to the audit-report store, the managed-Prometheus collector on the watcher's port and on the chat plugin's), got %d", len(netpol.Spec.Ingress))
 	}
-	if len(netpol.Spec.Ingress[0].Ports) != 2 {
-		t.Errorf("expected 2 ports in agent namespace ingress rule when dashboard disabled, got %d", len(netpol.Spec.Ingress[0].Ports))
+	if !reflect.DeepEqual(netpol.Spec.Ingress[1], auditReportStoreIngressRule(agent)) {
+		t.Errorf("expected the second Ingress rule to be the audit-report store's, got %v", netpol.Spec.Ingress[1])
+	}
+	for _, rule := range netpol.Spec.Ingress {
+		for _, p := range rule.Ports {
+			if p.Port != nil && p.Port.IntVal == dashboardPort {
+				t.Errorf("a rule admits the dashboard port with the dashboard disabled: %v", rule)
+			}
+		}
+	}
+}
+
+// The agent API door (#4235): port 8643 alone, from the web console's pods
+// and the pods spec.networkPolicy.agentAPIClients names, and from no other
+// pod. 8642, the harness's own loopback port, takes no pod-network traffic,
+// so no rule admits it.
+func TestTheAgentAPIDoorAdmitsTheWebConsoleAndTheNamedClientsAlone(t *testing.T) {
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"}}
+	rule := agentAPIIngressRule(agent)
+	if len(rule.Ports) != 1 || rule.Ports[0].Port == nil || rule.Ports[0].Port.IntVal != 8643 {
+		t.Fatalf("door ports = %v, want 8643 alone", rule.Ports)
+	}
+	want := []map[string]string{{"app.kubernetes.io/name": "web-console"}}
+	got := func(r networkingv1.NetworkPolicyIngressRule) []map[string]string {
+		var out []map[string]string
+		for _, p := range r.From {
+			if p.NamespaceSelector != nil || p.IPBlock != nil || p.PodSelector == nil ||
+				len(p.PodSelector.MatchExpressions) > 0 || len(p.PodSelector.MatchLabels) == 0 {
+				t.Fatalf("door peer %+v is not a namespace-local pod selector by labels", p)
+			}
+			out = append(out, p.PodSelector.MatchLabels)
+		}
+		return out
+	}
+	if g := got(rule); !reflect.DeepEqual(g, want) {
+		t.Fatalf("door peers with no clients named = %v, want the web console alone", g)
+	}
+
+	agent.Spec.NetworkPolicy = &agentv1alpha1.NetworkPolicySpec{AgentAPIClients: []agentv1alpha1.AgentAPIClient{
+		{PodLabels: map[string]string{"app": "chat-bridge", "tier": "integration"}},
+		{PodLabels: map[string]string{}},
+		// Refused by the API server; kept, it would fail the whole policy's apply.
+		{PodLabels: map[string]string{"my app": "x"}},
+		{PodLabels: map[string]string{"app": "not a value"}},
+	}}
+	want = append(want, map[string]string{"app": "chat-bridge", "tier": "integration"})
+	if g := got(agentAPIIngressRule(agent)); !reflect.DeepEqual(g, want) {
+		t.Fatalf("door peers with one client named = %v, want the web console and that client alone", g)
+	}
+
+	netpol := buildNetworkPolicy(agent, nil, defaultTestNetpolProfile(), false, "", false)
+	for _, r := range netpol.Spec.Ingress {
+		for _, p := range r.Ports {
+			if p.Port == nil {
+				continue
+			}
+			switch p.Port.IntVal {
+			case 8642:
+				t.Errorf("a rule admits 8642, the harness's loopback port: %v", r)
+			case 8643:
+				if !reflect.DeepEqual(got(r), want) {
+					t.Errorf("a rule admits 8643 from %v, not the door's peers", got(r))
+				}
+			}
+		}
 	}
 }
 
@@ -1794,8 +2328,9 @@ func TestBuildNetworkPolicy_FQDNEnabled(t *testing.T) {
 	// 7. Hindsight memory API (8888)
 	// 8. The shell sandbox's sshd (2222)
 	// 9. The credential broker, which hosts the chat relay (8765)
-	if len(netpol.Spec.Egress) != 9 {
-		t.Errorf("expected 9 Egress rules when FQDN is enabled (external HTTPS omitted), got %d", len(netpol.Spec.Egress))
+	// 10. The A2A bus (4222)
+	if len(netpol.Spec.Egress) != 10 {
+		t.Errorf("expected 10 Egress rules when FQDN is enabled (external HTTPS omitted), got %d", len(netpol.Spec.Egress))
 	}
 	for _, egress := range netpol.Spec.Egress {
 		for _, peer := range egress.To {
@@ -3292,6 +3827,7 @@ func TestUpdatePluginStatuses_StagingFailureIsReported(t *testing.T) {
 			Namespace: "test-ns",
 			Labels:    map[string]string{"app": "target-agent-gateway"},
 		},
+		Spec: operatorStagingPodSpec(failingPlugin, healthyPlugin),
 		Status: corev1.PodStatus{
 			Phase: corev1.PodPending,
 			InitContainerStatuses: []corev1.ContainerStatus{
@@ -3363,6 +3899,7 @@ func TestUpdatePluginStatuses_StagingFailure_MissingShell(t *testing.T) {
 			Namespace: "test-ns",
 			Labels:    map[string]string{"app": "target-agent-gateway"},
 		},
+		Spec: operatorStagingPodSpec(plugin),
 		Status: corev1.PodStatus{
 			Phase: corev1.PodPending,
 			InitContainerStatuses: []corev1.ContainerStatus{
@@ -3432,6 +3969,7 @@ func TestUpdatePluginStatuses_StagingFailure_RunContainerError_MissingShell(t *t
 			Namespace: "test-ns",
 			Labels:    map[string]string{"app": "target-agent-gateway"},
 		},
+		Spec: operatorStagingPodSpec(plugin),
 		Status: corev1.PodStatus{
 			Phase: corev1.PodPending,
 			InitContainerStatuses: []corev1.ContainerStatus{
@@ -4589,8 +5127,8 @@ func TestReconcileNetworkPolicy_FQDNCRDNotPresentFallback(t *testing.T) {
 		t.Fatalf("failed to get reconciled NetworkPolicy: %v", err)
 	}
 
-	if len(netpol.Spec.Egress) != 10 {
-		t.Errorf("expected 10 Egress rules when FQDN CRD is not present (fallback to blanket external HTTPS), got %d", len(netpol.Spec.Egress))
+	if len(netpol.Spec.Egress) != 11 {
+		t.Errorf("expected 11 Egress rules when FQDN CRD is not present (fallback to blanket external HTTPS), got %d", len(netpol.Spec.Egress))
 	}
 	foundBlanketHTTPS := false
 	for _, egress := range netpol.Spec.Egress {
@@ -4652,8 +5190,8 @@ func TestReconcileNetworkPolicy_FQDNCRDWrappedErrorFallback(t *testing.T) {
 		t.Fatalf("failed to get reconciled NetworkPolicy: %v", err)
 	}
 
-	if len(netpol.Spec.Egress) != 10 {
-		t.Errorf("expected 10 Egress rules when FQDN CRD returns wrapped restmapping error (fallback to blanket external HTTPS), got %d", len(netpol.Spec.Egress))
+	if len(netpol.Spec.Egress) != 11 {
+		t.Errorf("expected 11 Egress rules when FQDN CRD returns wrapped restmapping error (fallback to blanket external HTTPS), got %d", len(netpol.Spec.Egress))
 	}
 }
 
@@ -5169,9 +5707,11 @@ func TestReconcileNetworkPolicy_StatusReporting(t *testing.T) {
 		Status: appsv1.DeploymentStatus{ReadyReplicas: 1},
 	}
 
+	// And the A2A stack, which Ready waits on as well.
+	objects := append(a2aStackUp(agent), agent, dep, shell, broker, a2aGatewayWorkload(agent, 1))
 	cl := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithObjects(agent, dep, shell, broker).
+		WithObjects(objects...).
 		WithStatusSubresource(agent).
 		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
 		Build()
@@ -5183,7 +5723,7 @@ func TestReconcileNetworkPolicy_StatusReporting(t *testing.T) {
 	}
 
 	profile := r.resolveNetpolProfile(ctx, agent)
-	phase, err := r.updateStatusReady(ctx, agent, "http://otel:4318", "Spec", profile, a2aProvisionState{})
+	phase, _, err := r.updateStatusReady(ctx, agent, "http://otel:4318", "Spec", profile, a2aStateFrom(t, ctx, r, agent))
 	if err != nil {
 		t.Fatalf("updateStatusReady failed: %v", err)
 	}
@@ -5273,7 +5813,7 @@ func TestReconcileNetworkPolicy_StatusReporting_Disabled(t *testing.T) {
 	}
 
 	profile := r.resolveNetpolProfile(ctx, agent)
-	if _, err := r.updateStatusReady(ctx, agent, "http://otel:4318", "Spec", profile, a2aProvisionState{}); err != nil {
+	if _, _, err := r.updateStatusReady(ctx, agent, "http://otel:4318", "Spec", profile, a2aProvisionState{}); err != nil {
 		t.Fatalf("updateStatusReady failed: %v", err)
 	}
 
@@ -5389,6 +5929,7 @@ func TestInitContainerPluginStagingFailureReportsDegraded(t *testing.T) {
 			Namespace: "test-ns",
 			Labels:    map[string]string{"app": "test-agent-gateway"},
 		},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: "stage-custom-plugin", Command: []string{"sh", "-ec"}}}},
 		Status: corev1.PodStatus{
 			InitContainerStatuses: []corev1.ContainerStatus{{
 				Name: "stage-custom-plugin",
@@ -5459,7 +6000,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 	ctx := context.Background()
 
 	// 0. Sync with empty managed_repos on fresh ConfigMap — should be a no-op and preserve unmanaged-static.yaml
-	err := r.syncGithubTokenMinterConfigMap(ctx, agent, "", "")
+	err := r.syncGithubTokenMinterConfigMap(ctx, agent, "", "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap with empty repos failed: %v", err)
 	}
@@ -5473,7 +6014,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 	}
 
 	// 1. Sync with managed_repos JSON: repo-1 and repo-2
-	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/test-org/repo-2"}]`, "")
+	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/test-org/repo-2"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap failed: %v", err)
 	}
@@ -5482,14 +6023,15 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 		t.Fatalf("failed to get updated ConfigMap: %v", err)
 	}
 
-	// Verify repo-1.yaml and repo-2.yaml were created and scoped to all managed repos in org
-	expectedRepo1 := "version: 'minty.abcxyz.dev/v2'\nscope:\n  platform-agent-scope:\n    repositories:\n      - 'repo-1'\n      - 'repo-2'\n"
-	expectedRepo2 := "version: 'minty.abcxyz.dev/v2'\nscope:\n  platform-agent-scope:\n    repositories:\n      - 'repo-1'\n      - 'repo-2'\n"
+	// Verify repo-1.yaml and repo-2.yaml were created, each scoped to its own repository
+	// alone: listing every managed repository in every key made the ConfigMap quadratic.
+	expectedRepo1 := "version: 'minty.abcxyz.dev/v2'\nscope:\n  platform-agent-scope:\n    repositories:\n      - 'repo-1'\n"
+	expectedRepo2 := "version: 'minty.abcxyz.dev/v2'\nscope:\n  platform-agent-scope:\n    repositories:\n      - 'repo-2'\n"
 	if updatedCM.Data["repo-1.yaml"] != expectedRepo1 {
-		t.Errorf("expected repo-1.yaml to contain all managed repos in org, got %q", updatedCM.Data["repo-1.yaml"])
+		t.Errorf("expected repo-1.yaml to list repo-1 alone, got %q", updatedCM.Data["repo-1.yaml"])
 	}
 	if updatedCM.Data["repo-2.yaml"] != expectedRepo2 {
-		t.Errorf("expected repo-2.yaml to contain all managed repos in org, got %q", updatedCM.Data["repo-2.yaml"])
+		t.Errorf("expected repo-2.yaml to list repo-2 alone, got %q", updatedCM.Data["repo-2.yaml"])
 	}
 
 	// Verify unmanaged-static.yaml was NOT pruned
@@ -5510,7 +6052,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 	}
 
 	// 2. Remove repo-2 from managed_repos
-	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"}]`, "")
+	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap failed: %v", err)
 	}
@@ -5537,7 +6079,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 	}
 
 	// 3. Sync with managed_repos including a cross-org repo (other-org/other-repo) — should skip creating other-repo.yaml
-	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "")
+	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap failed with cross-org repo: %v", err)
 	}
@@ -5567,7 +6109,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 			},
 		},
 	}
-	err = r.syncGithubTokenMinterConfigMap(ctx, agentInferred, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/forbidden-org/forbidden-repo"}]`, "")
+	err = r.syncGithubTokenMinterConfigMap(ctx, agentInferred, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/forbidden-org/forbidden-repo"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap with inferred org failed: %v", err)
 	}
@@ -5594,7 +6136,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 			},
 		},
 	}
-	err = r.syncGithubTokenMinterConfigMap(ctx, agentBadForge, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "")
+	err = r.syncGithubTokenMinterConfigMap(ctx, agentBadForge, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap with an invalid forge failed: %v", err)
 	}
@@ -5622,7 +6164,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 			},
 		},
 	}
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agentRefusedRepo, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, ""); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agentRefusedRepo, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "", ""); err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap with a refused repository failed: %v", err)
 	}
 	if err := cl.Get(ctx, client.ObjectKey{Name: "github-token-minter-config", Namespace: "test-ns"}, updatedCM); err != nil {
@@ -5667,7 +6209,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 				Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{IntegrationSpec: integration},
 			},
 		}
-		if err := r.syncGithubTokenMinterConfigMap(ctx, agentMoved, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, ""); err != nil {
+		if err := r.syncGithubTokenMinterConfigMap(ctx, agentMoved, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "", ""); err != nil {
 			t.Fatalf("%s: syncGithubTokenMinterConfigMap failed: %v", name, err)
 		}
 		if err := cl.Get(ctx, client.ObjectKey{Name: "github-token-minter-config", Namespace: "test-ns"}, updatedCM); err != nil {
@@ -5686,7 +6228,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 			Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{Slack: &agentv1alpha1.SlackSpec{}},
 		},
 	}
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agentChatOnly, `[{"type":"github","url":"https://github.com/test-org/repo-1"}]`, ""); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agentChatOnly, `[{"type":"github","url":"https://github.com/test-org/repo-1"}]`, "", ""); err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap with a chat-only integration failed: %v", err)
 	}
 }
@@ -5743,7 +6285,7 @@ func TestSyncGithubTokenMinterConfigMap_AdoptsPreRenderedKeys(t *testing.T) {
 	ctx := context.Background()
 
 	// Reconcile with managed_repos containing repo-1 and repo-2
-	err := r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/test-org/repo-2"}]`, "")
+	err := r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/test-org/repo-2"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap failed: %v", err)
 	}
@@ -5753,10 +6295,15 @@ func TestSyncGithubTokenMinterConfigMap_AdoptsPreRenderedKeys(t *testing.T) {
 		t.Fatalf("failed to get updated ConfigMap: %v", err)
 	}
 
-	// Verify repo-1.yaml was adopted and updated to include both repos
-	expectedRepo1 := "version: 'minty.abcxyz.dev/v2'\nscope:\n  platform-agent-scope:\n    repositories:\n      - 'repo-1'\n      - 'repo-2'\n"
+	// Verify repo-1.yaml was adopted and kept at its own repository, and repo-2.yaml rendered
+	// beside it listing repo-2 alone.
+	expectedRepo1 := "version: 'minty.abcxyz.dev/v2'\nscope:\n  platform-agent-scope:\n    repositories:\n      - 'repo-1'\n"
 	if updatedCM.Data["repo-1.yaml"] != expectedRepo1 {
-		t.Errorf("expected pre-rendered repo-1.yaml to be updated with all repos, got %q", updatedCM.Data["repo-1.yaml"])
+		t.Errorf("expected pre-rendered repo-1.yaml to list repo-1 alone, got %q", updatedCM.Data["repo-1.yaml"])
+	}
+	expectedRepo2 := "version: 'minty.abcxyz.dev/v2'\nscope:\n  platform-agent-scope:\n    repositories:\n      - 'repo-2'\n"
+	if updatedCM.Data["repo-2.yaml"] != expectedRepo2 {
+		t.Errorf("expected repo-2.yaml to list repo-2 alone, got %q", updatedCM.Data["repo-2.yaml"])
 	}
 
 	// Verify managed keys annotation includes both repo-1.yaml and repo-2.yaml
@@ -5906,7 +6453,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextRepos(t *testing.T) {
 	managed := `[{"type":"github","url":"https://github.com/test-org/gitops"}]`
 
 	// 1. A context repository renders a read-only key; the managed one keeps the write rendering.
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, `[{"type":"github","url":"https://github.com/test-org/tf-live"}]`); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, `[{"type":"github","url":"https://github.com/test-org/tf-live"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	if err := cl.Get(ctx, key, updatedCM); err != nil {
@@ -5949,7 +6496,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextRepos(t *testing.T) {
 
 	// 2. A second reconcile with the same lists changes nothing.
 	before := updatedCM.ResourceVersion
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, `[{"type":"github","url":"https://github.com/test-org/tf-live"}]`); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, `[{"type":"github","url":"https://github.com/test-org/tf-live"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	if err := cl.Get(ctx, key, updatedCM); err != nil {
@@ -5961,7 +6508,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextRepos(t *testing.T) {
 
 	// 3. A repository in both lists is managed: write rendering, and absent from the read list.
 	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed,
-		`[{"type":"github","url":"https://github.com/test-org/gitops"},{"type":"github","url":"https://github.com/test-org/tf-live"}]`); err != nil {
+		`[{"type":"github","url":"https://github.com/test-org/gitops"},{"type":"github","url":"https://github.com/test-org/tf-live"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	if err := cl.Get(ctx, key, updatedCM); err != nil {
@@ -5977,7 +6524,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextRepos(t *testing.T) {
 
 	// 4. Removing the context entry prunes its key; a cross-org entry never renders one.
 	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed,
-		`[{"type":"github","url":"https://github.com/other-org/tf-live"}]`); err != nil {
+		`[{"type":"github","url":"https://github.com/other-org/tf-live"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	if err := cl.Get(ctx, key, updatedCM); err != nil {
@@ -5992,16 +6539,16 @@ func TestSyncGithubTokenMinterConfigMap_ContextRepos(t *testing.T) {
 
 	// 5. Context entries alone, with no managed repository, still render.
 	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, "",
-		`[{"type":"github","url":"https://github.com/test-org/tf-live"},{"type":"github","url":"https://github.com/test-org/tf-modules"}]`); err != nil {
+		`[{"type":"github","url":"https://github.com/test-org/tf-live"},{"type":"github","url":"https://github.com/test-org/tf-modules"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	if err := cl.Get(ctx, key, updatedCM); err != nil {
 		t.Fatalf("get failed: %v", err)
 	}
-	for _, name := range []string{"tf-live.yaml", "tf-modules.yaml"} {
-		readScope = minterPolicyScopes(t, updatedCM.Data[name])["platform-agent-read-scope"].(map[string]interface{})
-		if got := fmt.Sprint(readScope["repositories"]); got != "[tf-live tf-modules]" {
-			t.Errorf("%s: expected every same-org context repository, got %s", name, got)
+	for _, name := range []string{"tf-live", "tf-modules"} {
+		readScope = minterPolicyScopes(t, updatedCM.Data[name+".yaml"])["platform-agent-read-scope"].(map[string]interface{})
+		if got := fmt.Sprint(readScope["repositories"]); got != "["+name+"]" {
+			t.Errorf("%s.yaml: expected the context repository alone, got %s", name, got)
 		}
 	}
 	if _, exists := updatedCM.Data["gitops.yaml"]; exists {
@@ -6034,7 +6581,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextReposNeedTheReadScope(t *testing.
 
 	if err := r.syncGithubTokenMinterConfigMap(ctx, agent,
 		`[{"type":"github","url":"https://github.com/test-org/gitops"}]`,
-		`[{"type":"github","url":"https://github.com/test-org/tf-live"}]`); err != nil {
+		`[{"type":"github","url":"https://github.com/test-org/tf-live"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	updatedCM := &corev1.ConfigMap{}
@@ -6088,7 +6635,7 @@ func TestSyncGithubTokenMinterConfigMap_NeverClaimsTheBaseTemplate(t *testing.T)
 			// Two reconciles: the second is the one that would read an
 			// overwritten template.
 			for i := 0; i < 2; i++ {
-				if err := r.syncGithubTokenMinterConfigMap(ctx, agent, lists.managed, lists.context); err != nil {
+				if err := r.syncGithubTokenMinterConfigMap(ctx, agent, lists.managed, lists.context, ""); err != nil {
 					t.Fatalf("sync %d failed: %v", i, err)
 				}
 			}
@@ -6162,10 +6709,6 @@ func TestReconcileGitopsStateConfigMap_SyncsContextRepos(t *testing.T) {
 	}
 }
 
-// An unrecognized spec.mode can only reach the reconciler through version skew
-// (enum validation rejects it at admission — the fake client, like a newer CRD
-// with an older binary, does not). The contract from the mode spec: Degraded
-// with reason ModeNotRecognized, today's stack still rendered, and a requeue.
 func TestSyncGithubTokenMinterConfigMap_UnparseableListLeavesTheConfigMapAlone(t *testing.T) {
 	// A hand-edited list that is not JSON must skip the sync, as it did before
 	// context_repos was read: an error that read as "no repositories" would
@@ -6215,7 +6758,7 @@ func TestSyncGithubTokenMinterConfigMap_UnparseableListLeavesTheConfigMapAlone(t
 			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
 			ctx := context.Background()
 
-			if err := r.syncGithubTokenMinterConfigMap(ctx, agent, tc.managedRepos, tc.contextRepos); err != nil {
+			if err := r.syncGithubTokenMinterConfigMap(ctx, agent, tc.managedRepos, tc.contextRepos, ""); err != nil {
 				t.Fatalf("syncGithubTokenMinterConfigMap returned an error for an unparseable list: %v", err)
 			}
 
@@ -6275,7 +6818,7 @@ func TestSyncGithubTokenMinterConfigMap_AnUnreadableEntryKeepsEveryTrackedPolicy
 	ctx := context.Background()
 
 	managed := `[{"type":"github","url":"ssh://git@github.com:test-org/repo-x"},{"type":"github","url":"https://github.com/test-org/repo-1"}]`
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, ""); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, "", ""); err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap() = %v", err)
 	}
 	got := &corev1.ConfigMap{}
@@ -6682,7 +7225,7 @@ func TestSyncGithubTokenMinterConfigMap_AnotherForgesEntryDoesNotHoldPruning(t *
 
 	managed := `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"gitlab","url":"https://gitlab.com/test-org/project"}]`
 	contextRepos := `[{"type":"gitlab","url":"https://gitlab.com/test-org/docs"}]`
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, contextRepos); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, contextRepos, ""); err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap() = %v", err)
 	}
 	got := &corev1.ConfigMap{}
@@ -6699,81 +7242,6 @@ func TestSyncGithubTokenMinterConfigMap_AnotherForgesEntryDoesNotHoldPruning(t *
 		if _, ok := got.Data[key]; ok {
 			t.Errorf("%s was rendered for a gitlab-typed entry", key)
 		}
-	}
-}
-
-func TestPlatformAgentReconciler_Reconcile_UnrecognizedMode(t *testing.T) {
-	scheme := setupScheme()
-
-	agent := &agentv1alpha1.PlatformAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
-		Spec:       agentv1alpha1.PlatformAgentSpec{Mode: ptr.To("quantum")},
-	}
-
-	cl := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(agent, shellSandboxKeysSecret(agent)).
-		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
-		Build()
-
-	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-agent", Namespace: "test-ns"}}
-	ctx := context.Background()
-
-	// 1st reconcile adds the finalizer, 2nd does the work.
-	if _, err := r.Reconcile(ctx, req); err != nil {
-		t.Fatalf("Reconcile 1 failed: %v", err)
-	}
-	result, err := r.Reconcile(ctx, req)
-	if err != nil {
-		t.Fatalf("Reconcile 2 failed: %v", err)
-	}
-	if result.RequeueAfter != 30*time.Second {
-		t.Errorf("expected 30s requeue while mode is unrecognized, got %v", result.RequeueAfter)
-	}
-
-	updated := &agentv1alpha1.PlatformAgent{}
-	if err := cl.Get(ctx, req.NamespacedName, updated); err != nil {
-		t.Fatalf("failed to get agent: %v", err)
-	}
-	if updated.Status.Phase != "Degraded" {
-		t.Errorf("expected phase Degraded, got %q", updated.Status.Phase)
-	}
-	cond := meta.FindStatusCondition(updated.Status.Conditions, "Ready")
-	if cond == nil {
-		t.Fatal("expected a Ready condition")
-	}
-	if cond.Reason != "ModeNotRecognized" {
-		t.Errorf("expected reason ModeNotRecognized, got %q", cond.Reason)
-	}
-	if !strings.Contains(cond.Message, "quantum") {
-		t.Errorf("condition message must name the unrecognized value, got %q", cond.Message)
-	}
-
-	// Fail-closed means the dark stack stays dark AND today's stack still renders:
-	// the cluster keeps running what it ran, with the skew visible in status.
-	dep := &appsv1.Deployment{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-gateway", Namespace: "test-ns"}, dep); err != nil {
-		t.Errorf("today's Deployment should still be rendered under an unrecognized mode: %v", err)
-	}
-
-	// Correcting the mode clears the Degraded phase on the next reconcile.
-	if err := cl.Get(ctx, req.NamespacedName, updated); err != nil {
-		t.Fatalf("failed to refetch agent: %v", err)
-	}
-	updated.Spec.Mode = nil
-	if err := cl.Update(ctx, updated); err != nil {
-		t.Fatalf("failed to update agent: %v", err)
-	}
-	if _, err := r.Reconcile(ctx, req); err != nil {
-		t.Fatalf("Reconcile 3 failed: %v", err)
-	}
-	if err := cl.Get(ctx, req.NamespacedName, updated); err != nil {
-		t.Fatalf("failed to get agent: %v", err)
-	}
-	if updated.Status.Phase == "Degraded" {
-		t.Errorf("expected Degraded to clear once the mode is valid, still %q", updated.Status.Phase)
 	}
 }
 
@@ -7179,6 +7647,7 @@ func TestGetDeploymentStatusDetails_StagingInitTerminatedReportsDegraded(t *test
 			Namespace: "test-ns",
 			Labels:    map[string]string{"app": "test-agent-gateway"},
 		},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: "stage-custom-plugin", Command: []string{"sh", "-ec"}}}},
 		Status: corev1.PodStatus{
 			InitContainerStatuses: []corev1.ContainerStatus{{
 				Name: "stage-custom-plugin",
@@ -7217,7 +7686,7 @@ func TestGetDeploymentStatusDetails_A2AGatewayFaultReportsDegraded(t *testing.T)
 	scheme := setupScheme()
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
-		Spec:       agentv1alpha1.PlatformAgentSpec{Mode: ptr.To(string(ModeNext))},
+		Spec:       agentv1alpha1.PlatformAgentSpec{Mode: ptr.To("next")},
 	}
 
 	pod := &corev1.Pod{
@@ -7251,45 +7720,6 @@ func TestGetDeploymentStatusDetails_A2AGatewayFaultReportsDegraded(t *testing.T)
 	}
 	if !strings.Contains(message, "test-agent-a2a-gateway-7d9f-abc") {
 		t.Errorf("message does not name the faulting pod: %q", message)
-	}
-}
-
-// TestGetDeploymentStatusDetails_A2AGatewayNotScannedOnATodayInstall keeps the
-// dark stack dark, and matches the gate readSplitWorkloads uses. A today install
-// renders no A2A gateway; a pod left behind by a mode flip, or one frozen by
-// version skew, must not turn that CR Degraded for a workload this install does
-// not claim to run.
-func TestGetDeploymentStatusDetails_A2AGatewayNotScannedOnATodayInstall(t *testing.T) {
-	scheme := setupScheme()
-	agent := &agentv1alpha1.PlatformAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
-	}
-
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-agent-a2a-gateway-7d9f-abc",
-			Namespace: "test-ns",
-			Labels:    map[string]string{"app": "test-agent-a2a-gateway"},
-		},
-		Status: corev1.PodStatus{
-			ContainerStatuses: []corev1.ContainerStatus{{
-				Name: "gateway",
-				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
-					Reason:  "ImagePullBackOff",
-					Message: "Back-off pulling image",
-				}},
-			}},
-			Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}},
-		},
-	}
-
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, pod).Build()
-	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-
-	phase, reason, _ := r.getDeploymentStatusDetails(context.Background(), agent, true)
-
-	if phase == "Degraded" {
-		t.Errorf("phase = Degraded (reason %q) -- a today install has no A2A gateway to be degraded by", reason)
 	}
 }
 
@@ -7722,5 +8152,316 @@ func TestReconcileGitopsStateGitOpsRepoFromTheDeprecatedAlias(t *testing.T) {
 	}
 	if got, want := cm.Data[gitopsStateGitOpsRepoKey], `{"type":"github","url":"https://github.com/acme/infra"}`; got != want {
 		t.Errorf("gitops_repo = %q, expected %q", got, want)
+	}
+}
+
+// TestReconcileRendersTheCredentialProxyRequestsForTheClusterMode: Reconcile
+// passes the discovered cluster mode to the proxy builder, so an Autopilot
+// cluster gets the Autopilot requests and a Standard one keeps the defaults.
+func TestReconcileRendersTheCredentialProxyRequestsForTheClusterMode(t *testing.T) {
+	autopilot := &mockAutopilotDiscovery{
+		serverGroupsList: &metav1.APIGroupList{Groups: []metav1.APIGroup{{
+			Name:     "auto.gke.io",
+			Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "auto.gke.io/v1", Version: "v1"}},
+		}}},
+		resourcesList: map[string]*metav1.APIResourceList{"auto.gke.io/v1": {
+			GroupVersion: "auto.gke.io/v1", APIResources: []metav1.APIResource{{Name: "allowlistedworkloads"}},
+		}},
+	}
+	tests := []struct {
+		name     string
+		dc       discovery.DiscoveryInterface
+		wantCPU  string
+		wantMem  string
+		wantType string
+	}{
+		{name: "standard", dc: &mockAutopilotDiscovery{}, wantCPU: "500m", wantMem: "1Gi", wantType: credentialProxyClusterTypeStandard},
+		{name: "autopilot", dc: autopilot, wantCPU: "2", wantMem: "2Gi", wantType: credentialProxyClusterTypeAutopilot},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := setupScheme()
+			agent := &agentv1alpha1.PlatformAgent{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-agent-proxy-mode", Namespace: "test-ns"},
+				Spec: agentv1alpha1.PlatformAgentSpec{
+					Harness: &agentv1alpha1.HarnessSpec{ProjectID: "test-project", Location: "us-central1", ClusterName: "test-cluster"},
+				},
+			}
+			cl := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(agent, shellSandboxKeysSecret(agent)).
+				WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+				WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
+				Build()
+			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(64), DiscoveryClient: tt.dc}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)}
+			ctx := context.Background()
+			for i := range 2 {
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatalf("Reconcile %d failed: %v", i+1, err)
+				}
+			}
+			dep := &appsv1.Deployment{}
+			if err := cl.Get(ctx, client.ObjectKey{Name: credentialBrokerName(agent), Namespace: agent.Namespace}, dep); err != nil {
+				t.Fatalf("get the proxy Deployment: %v", err)
+			}
+			proxy, found := findContainer(dep.Spec.Template.Spec, credentialProxyContainerName)
+			if !found {
+				t.Fatalf("no %s container in the proxy Deployment", credentialProxyContainerName)
+			}
+			assertQuantity(t, proxy.Resources.Requests, corev1.ResourceCPU, tt.wantCPU)
+			assertQuantity(t, proxy.Resources.Requests, corev1.ResourceMemory, tt.wantMem)
+			assertQuantity(t, proxy.Resources.Limits, corev1.ResourceCPU, "2")
+			if got := dep.Annotations[credentialProxyClusterTypeAnnotation]; got != tt.wantType {
+				t.Errorf("%s = %q, want %q", credentialProxyClusterTypeAnnotation, got, tt.wantType)
+			}
+			if _, onPod := dep.Spec.Template.Annotations[credentialProxyClusterTypeAnnotation]; onPod {
+				t.Errorf("%s is on the pod template, where a change restarts the proxy", credentialProxyClusterTypeAnnotation)
+			}
+		})
+	}
+}
+
+// TestReconcileKeepsTheRunningProxyRequestsWhileDiscoveryFails: when
+// discovery cannot say whether the cluster is Autopilot, Reconcile renders the
+// proxy at the cluster type the running proxy was rendered for: the one its
+// cluster-type annotation records, or, on a Deployment without one, the one
+// whose requests it carries. So a failed check after an operator restart does
+// not restart the proxy. With no proxy yet it renders the Standard requests.
+func TestReconcileKeepsTheRunningProxyRequestsWhileDiscoveryFails(t *testing.T) {
+	lowerMemory := &corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1536Mi")}}
+	cpuOnly := &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}}
+	cpuHalf := &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}}
+	memory2Gi := &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2Gi")}}
+	bothRequests := &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Gi")}}
+	tests := []struct {
+		name      string
+		resources *corev1.ResourceRequirements
+		running   *bool
+		// editedMeanwhile renders the running proxy without the CR's override,
+		// as before a CR edit made while discovery fails; runningResources, when
+		// set, is the override the running proxy was rendered from instead.
+		editedMeanwhile  bool
+		runningResources *corev1.ResourceRequirements
+		unannotated      bool
+		wantCPU          string
+		wantMem          string
+		// wantType is the cluster-type annotation after the reconcile; "" is
+		// none. A guess from the requests is never recorded.
+		wantType string
+	}{
+		{name: "running at the Autopilot requests", running: ptr.To(true), wantCPU: "2", wantMem: "2Gi", wantType: credentialProxyClusterTypeAutopilot},
+		{name: "running at the Standard requests", running: ptr.To(false), wantCPU: "500m", wantMem: "1Gi", wantType: credentialProxyClusterTypeStandard},
+		{name: "no proxy yet", running: nil, wantCPU: "500m", wantMem: "1Gi"},
+		// The annotation holds across a CR edit that moves the requests, which
+		// the request comparison cannot follow.
+		{name: "Autopilot, the CR edited meanwhile", resources: lowerMemory, running: ptr.To(true), editedMeanwhile: true, wantCPU: "1500m", wantMem: "1536Mi", wantType: credentialProxyClusterTypeAutopilot},
+		// A Standard proxy at 500m / 2Gi (requests.memory 2Gi), whose CR now
+		// sets only requests.cpu 500m: the new CR's Autopilot render is also
+		// 500m / 2Gi, so only the annotation keeps it Standard.
+		{
+			name: "Standard, the CR edited meanwhile", resources: cpuHalf, running: ptr.To(false), editedMeanwhile: true,
+			runningResources: memory2Gi, wantCPU: "500m", wantMem: "1Gi", wantType: credentialProxyClusterTypeStandard,
+		},
+		// A Deployment an older operator wrote has no annotation, so its
+		// requests decide.
+		{name: "unannotated, at the Autopilot requests", running: ptr.To(true), unannotated: true, wantCPU: "2", wantMem: "2Gi"},
+		{name: "unannotated, at the Standard requests", running: ptr.To(false), unannotated: true, wantCPU: "500m", wantMem: "1Gi"},
+		// requests.cpu 2 on Standard runs at 2 / 1Gi: the CPU matches the
+		// Autopilot render (2 / 2Gi) and the memory does not, so it is Standard.
+		{name: "unannotated, only the CPU matches the Autopilot render", resources: cpuOnly, running: ptr.To(false), unannotated: true, wantCPU: "2", wantMem: "1Gi"},
+		// A CR that sets both requests renders the same on either type, so the
+		// comparison matches Autopilot on a Standard proxy; that guess must not
+		// be written down, or a later CR edit would render the Autopilot
+		// defaults while discovery still fails.
+		{name: "unannotated, the requests match both renders", resources: bothRequests, running: ptr.To(false), unannotated: true, wantCPU: "1", wantMem: "1Gi"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := setupScheme()
+			agent := &agentv1alpha1.PlatformAgent{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-agent-proxy-mode", Namespace: "test-ns"},
+				Spec: agentv1alpha1.PlatformAgentSpec{
+					Harness: &agentv1alpha1.HarnessSpec{ProjectID: "test-project", Location: "us-central1", ClusterName: "test-cluster"},
+				},
+			}
+			if tt.resources != nil {
+				agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{CredentialProxy: &agentv1alpha1.CredentialProxySpec{Resources: tt.resources}}
+			}
+			objs := []client.Object{agent, shellSandboxKeysSecret(agent)}
+			if tt.running != nil {
+				source := agent.DeepCopy()
+				if tt.editedMeanwhile {
+					source.Spec.Deployment = nil
+					if tt.runningResources != nil {
+						source.Spec.Deployment = &agentv1alpha1.DeploymentSpec{CredentialProxy: &agentv1alpha1.CredentialProxySpec{Resources: tt.runningResources}}
+					}
+				}
+				live := buildCredentialProxyDeploymentForPlugins(source, "policy-hash", nil, allBrokerCallersOwned, credentialProxyProfileConfig{}, *tt.running)
+				if tt.unannotated {
+					delete(live.Annotations, credentialProxyClusterTypeAnnotation)
+				}
+				objs = append(objs, live)
+			}
+			cl := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(objs...).
+				WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+				WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
+				Build()
+			failing := &mockAutopilotDiscovery{serverGroupsErr: fmt.Errorf("503 Service Unavailable")}
+			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(64), DiscoveryClient: failing}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)}
+			ctx := context.Background()
+			for i := range 2 {
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatalf("Reconcile %d failed: %v", i+1, err)
+				}
+			}
+			if r.autopilotResolved {
+				t.Fatal("an undetermined discovery answer was cached")
+			}
+			dep := &appsv1.Deployment{}
+			if err := cl.Get(ctx, client.ObjectKey{Name: credentialBrokerName(agent), Namespace: agent.Namespace}, dep); err != nil {
+				t.Fatalf("get the proxy Deployment: %v", err)
+			}
+			proxy, found := findContainer(dep.Spec.Template.Spec, credentialProxyContainerName)
+			if !found {
+				t.Fatalf("no %s container in the proxy Deployment", credentialProxyContainerName)
+			}
+			assertQuantity(t, proxy.Resources.Requests, corev1.ResourceCPU, tt.wantCPU)
+			assertQuantity(t, proxy.Resources.Requests, corev1.ResourceMemory, tt.wantMem)
+			if got := dep.Annotations[credentialProxyClusterTypeAnnotation]; got != tt.wantType {
+				t.Errorf("%s = %q, want %q", credentialProxyClusterTypeAnnotation, got, tt.wantType)
+			}
+		})
+	}
+}
+
+func TestSlackConnectedFalseSetsDegradedWhileKeepingReadyTrue(t *testing.T) {
+	r, stored, state := settledA2AInstall(t)
+	ctx := context.Background()
+	// Mark all rendered Deployments and StatefulSets ready so updateStatusReady
+	// reaches Ready=True / Phase=Ready before SlackConnected=False is evaluated.
+	var deps appsv1.DeploymentList
+	if err := r.List(ctx, &deps, client.InNamespace(stored.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range deps.Items {
+		d := &deps.Items[i]
+		want := int32(1)
+		if d.Spec.Replicas != nil && *d.Spec.Replicas > want {
+			want = *d.Spec.Replicas
+		}
+		d.Status.Replicas = want
+		d.Status.ReadyReplicas = want
+		d.Status.AvailableReplicas = want
+		if err := r.Status().Update(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stss appsv1.StatefulSetList
+	if err := r.List(ctx, &stss, client.InNamespace(stored.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range stss.Items {
+		s := &stss.Items[i]
+		want := int32(1)
+		if s.Spec.Replicas != nil && *s.Spec.Replicas > want {
+			want = *s.Spec.Replicas
+		}
+		s.Status.Replicas = want
+		s.Status.ReadyReplicas = want
+		if err := r.Status().Update(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stored.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{
+		Slack: &agentv1alpha1.SlackSpec{Enabled: ptr.To(true)},
+	}
+	if err := r.Update(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	meta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
+		Type:               slackConnectedConditionType,
+		Status:             metav1.ConditionFalse,
+		Reason:             slackConnectedReasonFailed,
+		Message:            slackConnectedFailedMessage,
+		ObservedGeneration: stored.Generation,
+	})
+	if err := r.Status().Update(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+
+	phase, _, err := r.updateStatusReady(ctx, stored, "", otlpSourceNone, r.resolveNetpolProfile(ctx, stored), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if phase != readyPhase || stored.Status.Phase != readyPhase {
+		t.Fatalf("phase = %q / %q, want %q (conditions: %+v)", phase, stored.Status.Phase, readyPhase, stored.Status.Conditions)
+	}
+	ready := meta.FindStatusCondition(stored.Status.Conditions, readyConditionType)
+	if ready == nil || ready.Status != metav1.ConditionTrue {
+		t.Fatalf("Ready = %+v, want True", ready)
+	}
+	degraded := meta.FindStatusCondition(stored.Status.Conditions, degradedConditionType)
+	if degraded == nil || degraded.Status != metav1.ConditionTrue || degraded.Reason != conditionReasonSlackConnectionFailed || degraded.Message != slackConnectedFailedMessage {
+		t.Fatalf("Degraded = %+v, want True/%s with SlackConnected message", degraded, conditionReasonSlackConnectionFailed)
+	}
+
+	// Ranks above spec resource refusals (InvalidCredentialProxyResources).
+	stored.Spec.Deployment = &agentv1alpha1.DeploymentSpec{CredentialProxy: &agentv1alpha1.CredentialProxySpec{
+		Resources: &corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Mi")}},
+	}}
+	if err := r.Update(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.updateStatusReady(ctx, stored, "", otlpSourceNone, r.resolveNetpolProfile(ctx, stored), state); err != nil {
+		t.Fatal(err)
+	}
+	if d := meta.FindStatusCondition(stored.Status.Conditions, degradedConditionType); d == nil || d.Reason != conditionReasonSlackConnectionFailed {
+		t.Fatalf("Degraded with spec resource refusal = %+v, want %s to outrank resource refusal", d, conditionReasonSlackConnectionFailed)
+	}
+
+	// Ranks below A2ABusStreamsMissing.
+	meta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
+		Type:    busStreamsPresentConditionType,
+		Status:  metav1.ConditionFalse,
+		Reason:  busStreamsReasonMissing,
+		Message: "Missing from the A2A bus: TASKS.",
+	})
+	if _, _, err := r.updateStatusReady(ctx, stored, "", otlpSourceNone, r.resolveNetpolProfile(ctx, stored), state); err != nil {
+		t.Fatal(err)
+	}
+	if d := meta.FindStatusCondition(stored.Status.Conditions, degradedConditionType); d == nil || d.Reason != conditionReasonA2ABusStreamsMissing {
+		t.Fatalf("Degraded with missing bus streams = %+v, want %s to outrank %s", d, conditionReasonA2ABusStreamsMissing, conditionReasonSlackConnectionFailed)
+	}
+
+	// When BusStreamsPresent recovers and SlackConnected turns True, Degraded falls back to the resource refusal, then clears once valid.
+	meta.RemoveStatusCondition(&stored.Status.Conditions, busStreamsPresentConditionType)
+	meta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
+		Type:               slackConnectedConditionType,
+		Status:             metav1.ConditionTrue,
+		Reason:             slackConnectedReasonConnected,
+		Message:            slackConnectedUpMessage,
+		ObservedGeneration: stored.Generation,
+	})
+	if _, _, err := r.updateStatusReady(ctx, stored, "", otlpSourceNone, r.resolveNetpolProfile(ctx, stored), state); err != nil {
+		t.Fatal(err)
+	}
+	if d := meta.FindStatusCondition(stored.Status.Conditions, degradedConditionType); d == nil || d.Reason != conditionReasonInvalidCredentialProxyResources {
+		t.Fatalf("Degraded after Slack recovery with invalid resources = %+v, want %s", d, conditionReasonInvalidCredentialProxyResources)
+	}
+
+	stored.Spec.Deployment = nil
+	if err := r.Update(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.updateStatusReady(ctx, stored, "", otlpSourceNone, r.resolveNetpolProfile(ctx, stored), state); err != nil {
+		t.Fatal(err)
+	}
+	if d := meta.FindStatusCondition(stored.Status.Conditions, degradedConditionType); d != nil {
+		t.Fatalf("Degraded after Slack and resource recovery = %+v, want removed", d)
 	}
 }

@@ -137,6 +137,53 @@ func TestIntegrationSchemaRulesEnvtest(t *testing.T) {
 				CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "gl-token"},
 				CABundleRef:    &agentv1alpha1.ForgeCABundleRef{Name: "gl-ca", Key: ".."}}},
 		}, "caBundleRef.key may not be . or start with .."},
+		// The Bitbucket rules the API server holds with the webhook off: a
+		// credential on both providers, a host on Data Center, no CA at
+		// bitbucket.org, identity on the Bitbucket providers only, and a host
+		// with no port and no path on every provider.
+		"bitbucket-no-secret": {agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "bb", Provider: "bitbucket", Namespace: "acme"}},
+		}, "a bitbucket or bitbucket-datacenter forge needs credentialsRef.name"},
+		"bitbucket-dc-no-secret": {agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "dc", Provider: "bitbucket-datacenter", Host: "bitbucket.example.com",
+				Namespace: "ACME"}},
+		}, "a bitbucket or bitbucket-datacenter forge needs credentialsRef.name"},
+		"bitbucket-dc-no-host": {agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "dc", Provider: "bitbucket-datacenter", Namespace: "ACME",
+				CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "dc-token"}}},
+		}, "a bitbucket-datacenter forge needs host"},
+		"bitbucket-org-ca": {agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "bb", Provider: "bitbucket", Host: "WWW.Bitbucket.org", Namespace: "acme",
+				CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "bb-token"},
+				CABundleRef:    &agentv1alpha1.ForgeCABundleRef{Name: "bb-ca"}}},
+		}, "caBundleRef is for a self-managed host"},
+		"host-port": {agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "dc", Provider: "bitbucket-datacenter", Host: "bitbucket.example.com:7990",
+				Namespace: "ACME", CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "dc-token"}}},
+		}, "host is the hostname alone, with no port and no path"},
+		"host-context-path": {agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "dc", Provider: "bitbucket-datacenter", Host: "bitbucket.example.com/bitbucket",
+				Namespace: "ACME", CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "dc-token"}}},
+		}, "host is the hostname alone, with no port and no path"},
+		"identity-on-gitlab": {agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "gl", Provider: "gitlab", Namespace: "acme", Identity: "agent",
+				CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "gl-token"}}},
+		}, "identity is for a bitbucket, bitbucket-datacenter, or azure-devops forge"},
+		"identity-on-github": {agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "github", Namespace: "gke-labs", Identity: "agent"}},
+		}, "identity is for a bitbucket, bitbucket-datacenter, or azure-devops forge"},
+		"azure-devops-no-secret": {agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "ado", Provider: "azure-devops", Namespace: "myorg/myproj"}},
+		}, "an azure-devops forge needs credentialsRef.name"},
+		"azure-devops-default-host-ca": {agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "ado", Provider: "azure-devops", Host: "dev.azure.com", Namespace: "myorg/myproj",
+				CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "ado-token"},
+				CABundleRef:    &agentv1alpha1.ForgeCABundleRef{Name: "ado-ca"}}},
+		}, "caBundleRef is for a self-managed host"},
+		"identity-with-space": {agentv1alpha1.IntegrationSpec{
+			Forges: []agentv1alpha1.ForgeSpec{{Name: "bb", Provider: "bitbucket", Namespace: "acme", Identity: "two words",
+				CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "bb-token"}}},
+		}, "spec.integration.forges[0].identity"},
 		"bad-ca-key": {agentv1alpha1.IntegrationSpec{
 			Forges: []agentv1alpha1.ForgeSpec{{Name: "gl", Provider: "gitlab", Host: "gitlab.example.com", Namespace: "acme",
 				CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "gl-token"},
@@ -179,14 +226,16 @@ func TestIntegrationSchemaRulesEnvtest(t *testing.T) {
 			message     string
 		}{agentv1alpha1.IntegrationSpec{Forges: gh, Repositories: gitops(tc.base)}, tc.message}
 	}
-	// A context repository is never written: its branch pin is the ref in the
-	// gitops-state ConfigMap, so a base on it is refused.
-	refused["base-context"] = struct {
-		integration agentv1alpha1.IntegrationSpec
-		message     string
-	}{agentv1alpha1.IntegrationSpec{Forges: gh, Repositories: []agentv1alpha1.RepositorySpec{
-		{Forge: "github", Repository: "kubernetes/kubernetes", Role: "context", BaseBranch: "main"}}},
-		"baseBranch may not be set on a context repository"}
+	// A context or project repository is never written: its branch pin is
+	// the ref in the gitops-state ConfigMap, so a base on it is refused.
+	for _, role := range []string{"context", "project"} {
+		refused["base-"+role] = struct {
+			integration agentv1alpha1.IntegrationSpec
+			message     string
+		}{agentv1alpha1.IntegrationSpec{Forges: gh, Repositories: []agentv1alpha1.RepositorySpec{
+			{Forge: "github", Repository: "kubernetes/kubernetes", Role: role, BaseBranch: "main"}}},
+			"baseBranch may not be set on a context or project repository"}
+	}
 	for name, tc := range refused {
 		err := cl.Create(ctx, newAgent(name, tc.integration))
 		if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), tc.message) {
@@ -213,6 +262,21 @@ func TestIntegrationSchemaRulesEnvtest(t *testing.T) {
 		"ghes-ca": {Forges: []agentv1alpha1.ForgeSpec{{Name: "github", Provider: "github", Host: "ghe.example.com",
 			Namespace:   "acme",
 			CABundleRef: &agentv1alpha1.ForgeCABundleRef{Name: "ghe-ca"}}}},
+		// The API server admits both Bitbucket providers.
+		"bitbucket": {Forges: []agentv1alpha1.ForgeSpec{{Name: "bb", Provider: "bitbucket", Namespace: "acme",
+			Identity:       "{0f3b2c1d-aaaa-bbbb-cccc-0123456789ab}",
+			CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "bb-token"}}}},
+		"bitbucket-datacenter": {Forges: []agentv1alpha1.ForgeSpec{{Name: "dc", Provider: "bitbucket-datacenter",
+			Host: "bitbucket.example.com", Namespace: "ACME", Identity: "svc-agent@example.com",
+			CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "dc-token"},
+			CABundleRef:    &agentv1alpha1.ForgeCABundleRef{Name: "dc-ca"}}}},
+		"azure-devops": {Forges: []agentv1alpha1.ForgeSpec{{Name: "ado", Provider: "azure-devops",
+			Namespace: "myorg/myproj", Identity: "agent@example.com",
+			CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "ado-token"}}}},
+		"azure-devops-server": {Forges: []agentv1alpha1.ForgeSpec{{Name: "ado-server", Provider: "azure-devops",
+			Host: "ado.example.com", Namespace: "DefaultCollection/myproj",
+			CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "ado-token"},
+			CABundleRef:    &agentv1alpha1.ForgeCABundleRef{Name: "ado-ca"}}}},
 		"alias":    {GitHub: &agentv1alpha1.GitHubSpec{GitRepo: "gke-labs/kube-agents"}},
 		"base":     {Forges: gh, Repositories: gitops("release/2026")},
 		"base-max": {Forges: gh, Repositories: gitops(strings.Repeat("a", 200))},

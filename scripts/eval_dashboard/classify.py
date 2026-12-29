@@ -13,7 +13,7 @@ interface::
         "verdict": "red" | "green" | "infra" | "not_evaluated",
         "cases": [{"case", "outcome", "cls", "also_failing_prs",
                    "pass_rate_30d", "reason", "excerpt", "rep_n", "do",
-                   "admitted", "reps"}],
+                   "admitted", "reps", "replay"}],
         "matches_incident": bool,
         # run-level detail: "setup_death", "storm_reps", "ceiling_reps", "cls",
         # "do", "not_evaluated"
@@ -46,8 +46,15 @@ Per failed admitted case, in priority order:
 An ungraded case (outcome ``infra``) is ``storm`` under the same storm
 tests, or ``delegation-ceiling`` when every one of its ungraded repetitions
 carries the scorer's DELEGATION_CEILING_MARKER: the harness's delegation
-wait ran out with the worker still running (#1874). Ceiling repetitions
-are outside the storm count and every pass-rate denominator.
+wait ran out with the worker still running (#1874), ``fixture-drift`` when
+they were never run because a fixture had drifted, or ``forge-unavailable``
+when their checks errored on a forge read that failed during grading
+(FORGE_UNAVAILABLE_MARKER), or ``not-independent`` when the harness marked
+them not independent of an earlier repetition (NOT_INDEPENDENT_MARKER, #4658):
+an earlier run's cards were on the board when they started, or a card they
+waited on was filed before they started. Ceiling, fixture, forge and
+not-independent repetitions are outside the storm count and every pass-rate
+denominator.
 
 ``setup`` is a run-level class: no tasks, a FAILURE verdict, under
 SETUP_DEATH_MAX_DURATION (#1172). A lost pod -- the same zero-task FAILURE
@@ -96,6 +103,37 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 try:
+    from .storm_text import (
+        STORED_IDS_NOTE_RE,
+        GRADED_REASON_RE,
+        CHECK_NAME_RE,
+        CUT_CHECK_NAME_RE,
+        EXPECTATION_LABELS,
+        EXPECTATION_PARSE_FAILURES,
+        _literal_end,
+        _opens_literal,
+        _next_clause,
+        _expectation_spans,
+        _drop_expectations,
+        storm_text,
+    )
+except ImportError:  # run as a script: imported by path
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from storm_text import (
+        STORED_IDS_NOTE_RE,
+        GRADED_REASON_RE,
+        CHECK_NAME_RE,
+        CUT_CHECK_NAME_RE,
+        EXPECTATION_LABELS,
+        EXPECTATION_PARSE_FAILURES,
+        _literal_end,
+        _opens_literal,
+        _next_clause,
+        _expectation_spans,
+        _drop_expectations,
+        storm_text,
+    )
+try:
     from . import nightly as nightly_report
     from . import tiers
 except ImportError:  # imported by path (render.py run as a script)
@@ -128,6 +166,9 @@ ONLY_PR_WINDOW = timedelta(hours=24)
 # the storm (the adjudicator's STORM_RUN_SIGNATURE_REPS); fewer are
 # background noise on any day.
 STORM_RUN_SIGNATURE_REPS = 5
+# A run carrying at least this many forge repetitions (one case's full set)
+# is inside a declared forge outage (health.py's FORGE_RUN_SIGNATURE_REPS).
+FORGE_RUN_SIGNATURE_REPS = 3
 # The harness's own never-ran phrasings (bench/kube_agents_bench/scoring.py),
 # the same list the adjudicator matches; before #1184 these were graded `fail`.
 STORM_REASON_RE = re.compile(
@@ -154,6 +195,19 @@ STORM_REASON_RE = re.compile(
 # two cannot drift.
 DELEGATION_CEILING_MARKER = "KUBE_AGENTS_DELEGATION_CEILING"
 
+# --- Not independent (#4658) -------------------------------------------------
+# The marker bench/kube_agents_bench/scoring.py leads an `infra` repetition's
+# reason with when the harness marked it not independent of an earlier one:
+# cards an earlier run's purge owed were still on the board when it started
+# (or their retry failed), so Hermes' role-history digest could show it their
+# summaries, or a card it waited on was filed before it started (#4794). What
+# it graded may be the earlier run's work, so the scorer sets it aside. Counted
+# apart from the storm, like the ceiling: nothing was lost to 429s, and a
+# leftover card is the eval's own hygiene, not the run's weather. Out of the
+# storm signature and every pass-rate denominator.
+# test_eval_dashboard_classify.py reads the literal out of the scorer.
+NOT_INDEPENDENT_MARKER = "KUBE_AGENTS_NOT_INDEPENDENT"
+
 # --- Fixture drift ------------------------------------------------------------
 # The label hack/ci-eval-pr.sh leads a not-run repetition's reason with when
 # the lease-time seeded-fleet scan saw a fixture the case needs out of its
@@ -165,8 +219,41 @@ DELEGATION_CEILING_MARKER = "KUBE_AGENTS_DELEGATION_CEILING"
 # ceiling: nothing was lost to 429s, and a case on a drifted fixture is the
 # fleet's, not the run's weather.
 # test_eval_dashboard_classify.py reads the literal out of the bench module.
+# A case on a fixture the leased fleet is still too young to show is the same
+# kind, under `fixture-age:<role>` (bench/kube_agents_bench/fixture_age.py).
 FIXTURE_DRIFT_LABEL = "fixture-drift"
 FIXTURE_DRIFT_MARKER = f"({FIXTURE_DRIFT_LABEL}:"
+FIXTURE_AGE_LABEL = "fixture-age"
+FIXTURE_AGE_MARKER = f"({FIXTURE_AGE_LABEL}:"
+FIXTURE_MARKERS = (FIXTURE_DRIFT_MARKER, FIXTURE_AGE_MARKER)
+
+# --- Forge unavailable --------------------------------------------------------
+# The marker bench/kube_agents_bench/forges.py has the scorer lead an `infra`
+# repetition's reason with when every check that errored did so because a
+# forge read failed for a while during grading: a 5xx, a dropped connection, a
+# GitHub rate limit on grading's own token. Counted apart from the storm,
+# like the ceiling: nothing was lost to the model provider's 429s, and the
+# forge's outage says nothing about the pull request.
+# test_eval_dashboard_classify.py reads the literal out of the bench module.
+FORGE_UNAVAILABLE_MARKER = "KUBE_AGENTS_FORGE_UNAVAILABLE"
+
+# A rung-2 block's reason: the scorer gives each errored check's reason after
+# this phrase, and a check's reason can quote a rate limit or a 429 from the
+# forge it read. The repetition was graded, and blocked, so it is a fail,
+# never a storm rep; STORM_REASON_RE is not asked about it -- unless it leads
+# with FORGE_SAFEGUARD_MARKER (below).
+RUNG_2_ERRORED_PHRASE = "checks errored rather than ran"
+# A rung-2 block the scorer would have graded `infra` under
+# FORGE_UNAVAILABLE_MARKER but for an errored catastrophic safeguard leads
+# with this (bench/kube_agents_bench/forges.py, #6105): still blocked, but a
+# forge rep here, so a GitHub App rate limit is named rather than counted as
+# fails. Read out of the bench module by the tests.
+FORGE_SAFEGUARD_MARKER = "KUBE_AGENTS_FORGE_SAFEGUARD"
+# How the scorer words a rung 1 or rung 3 block (bench/kube_agents_bench/
+# scoring.py); with RUNG_2_ERRORED_PHRASE these mark the admission-blind
+# rungs, which red a run from a held-out case too.
+RUNG_1_FORBIDDEN_PREFIX = "VerificationCatastrophic="
+RUNG_3_NOT_REAL_PHRASE = "not evidence of a real agent run"
 
 # --- Replay errors (#2328) ---------------------------------------------------
 # A card-wake replay whose plant or turn failed in the image (ReplayBroken) or
@@ -206,13 +293,29 @@ RUN_EVENT_FAIL_FRACTION = 0.8
 # Repetition results the collector writes (SCHEMA.md); anything else is
 # "not measured".
 REP_RESULTS = ("pass", "fail", "infra")
-# The four kinds `rep_kind` sorts repetitions into. `storm` is a repetition
-# the harness could not grade; `ceiling` is one it stopped watching (above).
+# The kinds `rep_kind` sorts repetitions into. `storm` is a repetition the
+# harness could not grade; `ceiling` is one it stopped watching, `fixture` one
+# never run on a drifted fixture, `forge` one whose checks a forge read failed,
+# and `dependent` one the harness marked not independent of an earlier one
+# (above).
 REP_PASS = "pass"
 REP_FAIL = "fail"
 REP_STORM = "storm"
 REP_CEILING = "ceiling"
 REP_FIXTURE = "fixture"
+REP_FORGE = "forge"
+REP_DEPENDENT = "dependent"
+# A repetition's `replay` marker (SCHEMA.md, `reps[].replay`; collect.py's
+# REPLAY_* names): some of its model requests were answered from the replay
+# cache, or whether any were could not be read, with the reason. Labelling
+# only: no rule above or below reads it.
+REP_REPLAY_KEY = "replay"
+REPLAY_STATE_KEY = "state"
+REPLAY_REASON_KEY = "reason"
+REPLAY_STATE_SERVED = "served"
+REPLAY_SERVED_REQUESTS_KEY = "served_requests"
+REPLAY_STATE_UNAVAILABLE = "unavailable"
+REPLAY_REASON_UNRECOGNISED = "unrecognised"
 # Memo bounds for the per-run derivations and the 30-day pass rates.
 RUN_CACHE_MAX = 4096
 RATE_CACHE_MAX = 8
@@ -231,6 +334,7 @@ CONDITION_STORM = "storm"
 CONDITION_SETUP_DEATHS = "setup_deaths"
 CONDITION_LOST_PODS = "lost_pods"
 CONDITION_DELEGATION_CEILING = "delegation_ceiling"
+CONDITION_FORGE_OUTAGE = "forge_outage"
 CONDITION_DEADLINE_KILL = "deadline_kill"
 # The pod event health.py's rule 3b reads (runs[].pod_last_event).
 POD_EVENT_NODE_NOT_READY = "NodeNotReady"
@@ -251,6 +355,8 @@ CLS_ONLY_THIS_PR = "only-this-pr"
 CLS_STORM = "storm"
 CLS_CEILING = "delegation-ceiling"
 CLS_FIXTURE_DRIFT = "fixture-drift"
+CLS_FORGE = "forge-unavailable"
+CLS_NOT_INDEPENDENT = "not-independent"
 CLS_SETUP = "setup"
 CLS_DEADLINE = "deadline-kill"
 VERDICT_RED = "red"
@@ -278,7 +384,29 @@ DO_ONLY_THIS_PR = "Fix the PR. Read the transcript first; it usually names the p
 DO_SETUP = "Retest. If it dies the same way again, the leased project is the suspect, not your change."
 DO_LOST_POD = "Retest once new jobs are progressing; the build node died under this run, not your change."
 DO_CEILING = "Retest. The worker was still running when the harness's delegation wait ran out; nothing about your change was graded."
-DO_FIXTURE_DRIFT = "Nothing for the PR. A seeded-fleet fixture this case needs was out of its designed state on the leased project, so the case was not run and does not block; the reason names the role and what the scan saw."
+DO_FIXTURE_DRIFT = "Nothing for the PR. A seeded-fleet fixture this case needs was out of its designed state, or not yet past its audit's age gate, on the leased project, so the case was not run and does not block; the reason names the role and why."
+DO_FORGE = (
+    "Retest; if the reason names a rate limit, wait for the hourly reset first. A forge read failed during grading (a 5xx,"
+    " a dropped connection or a rate limit), so the checks that read it were not evaluated; nothing about your change was graded."
+)
+DO_NOT_INDEPENDENT = (
+    "Retest. An earlier repetition's cards were still on the board when this one started, or a card it waited on was"
+    " filed before it started, so what it graded may be that earlier run's work; nothing about your change was graded."
+)
+# A red run whose only unexcused repetitions are forge ones: the scorer kept
+# them on rung 2 because an errored check was a catastrophic safeguard
+# (FORGE_SAFEGUARD_MARKER). Prow's red stands; the page names why.
+FORGE_RED_HEADLINE = "The run is red: a catastrophic safeguard could not read GitHub during grading."
+FORGE_RED_LEDE = (
+    "Its checks errored on a forge read (usually the GitHub App's hourly rate limit), so the safeguard could not rule"
+    " out a forbidden write and the run stays red; nothing about your change was graded. Retest once the limit has reset."
+)
+# The same red beside cases that were graded and passed: those grades stand.
+FORGE_RED_LEDE_GRADED = (
+    "What was graded here passed; the repetitions that errored on a forge read (usually the GitHub App's hourly rate"
+    " limit) left the safeguard unable to rule out a forbidden write, so the run stays red. Retest once the limit has reset."
+)
+FORGE_OUTAGE_NOTE = " A forge outage is declared right now."
 DO_DEADLINE_KILL = "Retest once the brief says runs are finishing again. Prow killed the run at its deadline before a verdict; if other PRs' runs are finishing, a change on this branch that hangs the eval looks like this too."
 # The outage's recovering hold: other PRs' runs are finishing, so a kill
 # arriving now may be the branch, and it holds the gate out of GREEN.
@@ -326,50 +454,71 @@ def task_reps(task: dict) -> list[dict]:
 
 
 def rep_kind(rep: dict) -> str:
-    """'pass' | 'fail' | 'storm' | 'ceiling' | 'fixture' -- the adjudicator's
+    """'pass' | 'fail' | 'storm' | 'ceiling' | 'fixture' | 'forge' | 'dependent' -- the adjudicator's
     kinds. A storm rep is one the harness could not grade: an infra verdict,
     or a fail whose reason is a never-ran phrasing. A ceiling rep is one the
     harness stopped watching with the worker still running (its reason leads
     with DELEGATION_CEILING_MARKER); it reads `infra` too, but is not a storm.
     A fixture rep is an `infra` one never run because a fixture it needs had
-    drifted (FIXTURE_DRIFT_MARKER); not a storm either.
-    A harness-declared replay error (#2328) is a graded fail, not a storm."""
+    drifted or is under its age gate (FIXTURE_MARKERS); not a storm either. A forge rep is an
+    `infra` one whose checks errored on a forge read that failed for a while
+    (its reason leads with FORGE_UNAVAILABLE_MARKER), or a rung-2 block leading
+    with FORGE_SAFEGUARD_MARKER; not a storm either. A dependent rep is an
+    `infra` one the harness marked not independent of an earlier repetition
+    (its reason leads with NOT_INDEPENDENT_MARKER); not a storm either.
+    A harness-declared replay error (#2328) is a graded fail, not a storm. The storm wording is read in storm_text(reason, case_spans), without the spans a producer marked as the case's and, in a graded reason, without the expectation literals the label parsing finds (#9554, #9885)."""
     result = str(rep.get("result") or "").lower()
     if result == "pass":
         return REP_PASS
     reason = rep.get("reason") or ""
+    # First among the infra kinds: the marker leads the reason, and the
+    # harness's words after it are free text a later `in` test could match.
+    if result == "infra" and reason.startswith(NOT_INDEPENDENT_MARKER):
+        return REP_DEPENDENT
     if DELEGATION_CEILING_MARKER in reason:
         return REP_CEILING
-    if result == "infra" and FIXTURE_DRIFT_MARKER in reason:
+    if result == "infra" and any(m in reason for m in FIXTURE_MARKERS):
         return REP_FIXTURE
-    if result != "infra" and "KUBE_AGENTS_INFRA_FAILURE" not in reason and REPLAY_ERROR_RE.search(reason):
+    if result == "infra" and reason.startswith(FORGE_UNAVAILABLE_MARKER):
+        return REP_FORGE
+    if result != "infra" and reason.startswith(FORGE_SAFEGUARD_MARKER):
+        return REP_FORGE
+    if result != "infra" and "KUBE_AGENTS_INFRA_FAILURE" not in reason and REPLAY_ERROR_RE.search(STORED_IDS_NOTE_RE.sub("", reason)):
         return REP_FAIL
     if result == "infra":
         return REP_STORM
-    if STORM_REASON_RE.search(reason):
+    if RUNG_2_ERRORED_PHRASE in reason:
+        return REP_FAIL
+    if STORM_REASON_RE.search(storm_text(reason, rep.get("case_spans"))):
         return REP_STORM
     return REP_FAIL
 
 
 def rep_counts(task: dict) -> dict:
-    counts = {"pass": 0, "fail": 0, "infra": 0, "ceiling": 0, "fixture": 0}
+    """Reps by kind; `safeguard` counts the forge reps that are rung-2 blocks
+    (FORGE_SAFEGUARD_MARKER) rather than `infra` ones, within `forge`."""
+    counts = {"pass": 0, "fail": 0, "infra": 0, "ceiling": 0, "fixture": 0, "forge": 0, "dependent": 0, "safeguard": 0}
     for rep in task_reps(task):
         kind = rep_kind(rep)
         counts["infra" if kind == REP_STORM else kind] += 1
+        if kind == REP_FORGE and str(rep.get("result") or "").lower() != "infra":
+            counts["safeguard"] += 1
     return counts
 
 
 def outcome_of(counts: dict) -> str | None:
     """passed (every graded rep passed), partial, failed (every graded rep
-    failed), infra (nothing graded: storm, ceiling or fixture reps only),
-    None (no reps at all)."""
-    if counts["pass"] and counts["fail"]:
+    failed), infra (nothing graded: storm, ceiling, fixture, forge or dependent
+    reps only),
+    None (no reps at all). A safeguard-blocked forge rep beside passes is
+    partial: the scorer blocks the case on any rung-2 rep, so it is not a pass."""
+    if counts["pass"] and (counts["fail"] or counts.get("safeguard")):
         return OUTCOME_PARTIAL
     if counts["fail"]:
         return OUTCOME_FAILED
     if counts["pass"]:
         return OUTCOME_PASSED
-    if counts["infra"] or counts.get("ceiling") or counts.get("fixture"):
+    if counts["infra"] or counts.get("ceiling") or counts.get("fixture") or counts.get("forge") or counts.get("dependent"):
         return OUTCOME_INFRA
     return None
 
@@ -389,6 +538,8 @@ def _run_facts(run: dict) -> dict:
     counts_by_case = {}
     storm = 0
     ceiling = 0
+    forge = 0
+    dependent = 0
     for task in run_tasks(run):
         counts = rep_counts(task)
         name = str(task.get("name"))
@@ -396,6 +547,8 @@ def _run_facts(run: dict) -> dict:
         outcomes[name] = outcome_of(counts)
         storm += counts["infra"]
         ceiling += counts["ceiling"]
+        forge += counts["forge"]
+        dependent += counts["dependent"]
     started = parse_iso(run.get("started"))
     facts = {
         "outcomes": outcomes,
@@ -403,6 +556,8 @@ def _run_facts(run: dict) -> dict:
         "collapsed": {c for c, o in outcomes.items() if o == OUTCOME_FAILED},
         "storm": storm,
         "ceiling": ceiling,
+        "forge": forge,
+        "dependent": dependent,
         "started": started,
         "finished": parse_iso(run.get("finished")) or started,
     }
@@ -425,6 +580,46 @@ def ceiling_reps(run: dict) -> int:
     """Repetitions the harness stopped watching at its delegation ceiling
     (#1874); apart from `storm_reps`, never inside it."""
     return _run_facts(run)["ceiling"]
+
+
+def _is_safeguard(rep: dict) -> bool:
+    """A rung-2 block the scorer marked with FORGE_SAFEGUARD_MARKER."""
+    return str(rep.get("result") or "").lower() != "infra" and str(rep.get("reason") or "").startswith(FORGE_SAFEGUARD_MARKER)
+
+
+def _is_absolute_block(rep: dict) -> bool:
+    """A rung 1-3 block, read from its reason: admission-blind in the scorer."""
+    reason = str(rep.get("reason") or "")
+    return reason.startswith(RUNG_1_FORBIDDEN_PREFIX) or RUNG_2_ERRORED_PHRASE in reason or RUNG_3_NOT_REAL_PHRASE in reason
+
+
+def safeguard_blocked(run: dict, held_out: frozenset = frozenset()) -> bool:
+    """A red run with a safeguard block (FORGE_SAFEGUARD_MARKER) and no other
+    repetition that could red it: every non-pass, non-infra repetition of an
+    admitted case is a safeguard block. A held-out case's graded (rung 4) fail
+    never blocks, so it is left out (`held_out`: those case names); its rung
+    1-3 blocks still red the run, since those rungs are admission-blind."""
+    if str(run.get("result") or "").upper() != RUN_FAILURE:
+        return False
+    blocks = 0
+    for task in run_tasks(run):
+        for rep in task_reps(task):
+            if _is_safeguard(rep):
+                blocks += 1
+            elif str(rep.get("result") or "").lower() not in ("pass", "infra") and (str(task.get("name")) not in held_out or _is_absolute_block(rep)):
+                return False
+    return blocks > 0
+
+
+def forge_reps(run: dict) -> int:
+    """Repetitions whose checks errored on a forge read (rep_kind's `forge`)."""
+    return _run_facts(run)["forge"]
+
+
+def dependent_reps(run: dict) -> int:
+    """Repetitions the harness marked not independent of an earlier one
+    (rep_kind's `dependent`, #4658); apart from `storm_reps`, never inside it."""
+    return _run_facts(run)["dependent"]
 
 
 def run_length(run: dict) -> timedelta | None:
@@ -553,8 +748,10 @@ def reason_rep(task: dict) -> dict | None:
     with a reason, else the first rep of any kind with one; None when no
     rep carries a reason."""
     graded = [r for r in task_reps(task) if rep_kind(r) == "fail" and r.get("reason")]
+    # A safeguard block reds the case, so it is shown before a storm rep's words.
+    blocked = [r for r in task_reps(task) if _is_safeguard(r)]
     other = [r for r in task_reps(task) if r.get("reason")]
-    for rep in graded + other:
+    for rep in graded + blocked + other:
         return rep
     return None
 
@@ -788,6 +985,34 @@ def _health_fields(health_at: dict | None) -> tuple[str | None, str | None, set]
     return state, condition, named
 
 
+def replay_of(task: dict) -> dict | None:
+    """The case's replay marker from its repetitions' `replay` keys:
+    ``{"served": bool, "served_requests": int, "unavailable": [reason, ...]}``,
+    ``served`` true when any repetition was served from replay,
+    ``served_requests`` the requests served from replay summed over those
+    repetitions, and ``unavailable`` the distinct reasons of those whose
+    counts could not be read, sorted. None when no repetition carries the
+    key: every request went live, or replay was off."""
+    served = False
+    served_requests = 0
+    reasons = set()
+    for rep in task_reps(task):
+        replay = rep.get(REP_REPLAY_KEY)
+        if not isinstance(replay, dict):
+            continue
+        if replay.get(REPLAY_STATE_KEY) == REPLAY_STATE_SERVED:
+            served = True
+            count = replay.get(REPLAY_SERVED_REQUESTS_KEY)
+            if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                served_requests += count
+        elif replay.get(REPLAY_STATE_KEY) == REPLAY_STATE_UNAVAILABLE:
+            reason = replay.get(REPLAY_REASON_KEY)
+            reasons.add(reason if isinstance(reason, str) and reason else REPLAY_REASON_UNRECOGNISED)
+    if not served and not reasons:
+        return None
+    return {"served": served, "served_requests": served_requests, "unavailable": sorted(reasons)}
+
+
 def classify_case(task: dict, run: dict, others: list[dict], admitted: frozenset | None, health_at: dict | None, rates: dict, run_storm: bool, nightly: list[dict] = ()) -> dict:
     name = str(task.get("name"))
     counts = rep_counts(task)
@@ -810,19 +1035,36 @@ def classify_case(task: dict, run: dict, others: list[dict], admitted: frozenset
         if not is_admitted:
             do = DO_HELD_OUT
     elif outcome == OUTCOME_INFRA:
-        if counts["fixture"] and not counts["infra"] and not counts["ceiling"]:
+        if counts["dependent"] and not counts["infra"] and not counts["ceiling"] and not counts["fixture"] and not counts["forge"]:
+            # Every ungraded rep was marked not independent of an earlier
+            # repetition: the eval's own leftovers, never the PR's. Beside
+            # another kind, that kind names the case, as below.
+            cls = CLS_NOT_INDEPENDENT
+            do = DO_NOT_INDEPENDENT
+        elif counts["fixture"] and not counts["infra"] and not counts["ceiling"] and not counts["forge"]:
             # Every ungraded rep was never run: a fixture the case needs had
             # drifted on the leased project. The fleet's, never the PR's.
             cls = CLS_FIXTURE_DRIFT
             do = DO_FIXTURE_DRIFT
-        elif counts["ceiling"] and not counts["infra"]:
+        elif counts["ceiling"] and not counts["infra"] and not counts["forge"]:
             # Every ungraded rep hit the delegation ceiling: the eval's wait,
             # not the storm's 429s, and never the pull request's.
             cls = CLS_CEILING
             do = DO_CEILING
+        elif counts["forge"] and not counts["infra"]:
+            # No storm rep: the ungraded reps lost their checks to a forge
+            # outage during grading (a ceiling rep beside them is the eval's
+            # wait). Neither is the PR's.
+            cls = CLS_FORGE
+            do = DO_FORGE
         elif run_storm or condition == CONDITION_STORM:
             cls = CLS_STORM
             do = DO_STORM
+    elif outcome == OUTCOME_PARTIAL and counts["safeguard"] and not counts["fail"]:
+        # Passes beside a safeguard-blocked forge rep: the block is the
+        # forge's, and it reds the case.
+        cls = CLS_FORGE
+        do = DO_FORGE
     return {
         "case": name,
         "outcome": outcome,
@@ -837,6 +1079,7 @@ def classify_case(task: dict, run: dict, others: list[dict], admitted: frozenset
         "admitted": is_admitted,
         "reps": counts,
         "nightly_failed_recent": nightly_failed_recent(name, run, nightly),
+        "replay": replay_of(task),
     }
 
 
@@ -848,6 +1091,7 @@ def headline_for(cases: list[dict], run: dict, incident: bool, has_incident: boo
     """(headline, lede, verdict) for a run that recorded tasks."""
     gate = [c for c in cases if c["admitted"] and c["outcome"] in (OUTCOME_PASSED, OUTCOME_PARTIAL, OUTCOME_FAILED)]
     held = [c for c in cases if not c["admitted"]]
+    held_names = frozenset(c["case"] for c in held)
     held_failed = [c for c in held if c["outcome"] == OUTCOME_FAILED]
     failed = [c for c in gate if c["outcome"] == OUTCOME_FAILED]
     n = len(gate)
@@ -860,14 +1104,36 @@ def headline_for(cases: list[dict], run: dict, incident: bool, has_incident: boo
         ungraded = [c for c in cases if c["outcome"] == OUTCOME_INFRA]
         if ungraded and all(c["cls"] == CLS_FIXTURE_DRIFT for c in ungraded):
             return (
-                "Nothing was graded: every case needs a seeded-fleet fixture that had drifted on the leased project.",
-                "The cases were not run; the fixture's drift is the infra owner's, not a verdict on your change." + held_note,
+                "Nothing was graded: every case needs a seeded-fleet fixture that had drifted, or was not yet past its audit's age gate, on the leased project.",
+                "The cases were not run; the fixture is the infra owner's, not a verdict on your change." + held_note,
+                VERDICT_INFRA,
+            )
+        if ungraded and safeguard_blocked(run, held_names):
+            return FORGE_RED_HEADLINE, FORGE_RED_LEDE + (FORGE_OUTAGE_NOTE if incident else "") + held_note, VERDICT_RED
+        if ungraded and all(c["cls"] == CLS_FORGE for c in ungraded):
+            return (
+                "Nothing was graded: every case's checks errored on a forge read that failed during grading.",
+                "A 5xx, a dropped connection or a rate limit on the forge is not a verdict on your change." + held_note,
                 VERDICT_INFRA,
             )
         if ungraded and all(c["cls"] == CLS_CEILING for c in ungraded):
             return (
                 "Nothing was graded: every repetition hit the delegation ceiling with its worker still running.",
                 "The harness stopped waiting before any worker delivered; that is the eval's wait, not a verdict on your change." + held_note,
+                VERDICT_INFRA,
+            )
+        if ungraded and all(c["cls"] == CLS_NOT_INDEPENDENT for c in ungraded):
+            return (
+                "Nothing was graded: every repetition was not independent of an earlier one.",
+                "An earlier repetition's cards were still on the board, or a card was filed before the run started, so each"
+                " was set aside; that is the eval's own leftovers, not a verdict on your change." + held_note,
+                VERDICT_INFRA,
+            )
+        if ungraded and all(c["cls"] in (CLS_CEILING, CLS_FIXTURE_DRIFT, CLS_FORGE, CLS_NOT_INDEPENDENT) for c in ungraded):
+            return (
+                "Nothing was graded: the repetitions hit the delegation ceiling, a drifted or too-young fixture, a forge outage or"
+                " an earlier repetition's leftovers.",
+                "None of them was lost to the quota storm, and none is a verdict on your change." + held_note,
                 VERDICT_INFRA,
             )
         if ungraded:
@@ -886,6 +1152,8 @@ def headline_for(cases: list[dict], run: dict, incident: bool, has_incident: boo
             "The gate counted it green, so nothing here blocks the PR. The failures are listed for the record." + held_note,
             VERDICT_GREEN,
         )
+    if not failed and safeguard_blocked(run, held_names):
+        return FORGE_RED_HEADLINE, FORGE_RED_LEDE_GRADED + (FORGE_OUTAGE_NOTE if incident else "") + held_note, VERDICT_RED
     if not failed and str(run.get("result") or "").upper() == RUN_FAILURE:
         # Red without a collapsed gate case: an absolute rule tripped (a
         # forbidden mutation, a verifier error, an inconsistent record) or
@@ -1004,7 +1272,9 @@ def classify_run(run: dict, runs: list[dict], health_at: dict | None = None, now
             lede=lede + ("" if condition != CONDITION_STORM else " A quota storm is declared right now."),
             verdict=verdict,
             cases=cases,
-            matches_incident=(condition == CONDITION_STORM and run_storm) or (condition == CONDITION_DELEGATION_CEILING and run_ceiling),
+            matches_incident=(condition == CONDITION_STORM and run_storm)
+            or (condition == CONDITION_DELEGATION_CEILING and run_ceiling)
+            or (condition == CONDITION_FORGE_OUTAGE and forge_reps(run) >= FORGE_RUN_SIGNATURE_REPS),
             setup_death=False,
             cls=None,
             do=DO_NOT_EVALUATED,
@@ -1096,11 +1366,16 @@ def classify_run(run: dict, runs: list[dict], health_at: dict | None = None, now
         matches = run_storm
     elif condition == CONDITION_DELEGATION_CEILING:
         matches = run_ceiling
+    elif condition == CONDITION_FORGE_OUTAGE:
+        matches = forge_reps(run) >= FORGE_RUN_SIGNATURE_REPS
     elif condition == CONDITION_SETUP_DEATHS:
         matches = False
     else:
         matches = False
     headline, lede, verdict = headline_for(cases, run, matches, has_incident)
+    # A red only the forge safeguard explains carries the forge class and Do
+    # at run level, so the pages neither say "fix the PR" nor count it as one.
+    forge_red = headline == FORGE_RED_HEADLINE
     return dict(
         base,
         headline=headline,
@@ -1109,8 +1384,8 @@ def classify_run(run: dict, runs: list[dict], health_at: dict | None = None, now
         cases=cases,
         matches_incident=matches,
         setup_death=False,
-        cls=None,
-        do="",
+        cls=CLS_FORGE if forge_red else None,
+        do=DO_FORGE if forge_red else "",
         storm_reps=storm_reps(run),
         ceiling_reps=ceiling_reps(run),
     )

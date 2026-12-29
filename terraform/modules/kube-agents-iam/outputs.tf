@@ -3,6 +3,16 @@ output "service_account_email" {
   value       = google_service_account.agent.email
 }
 
+output "broker_service_account_unique_id" {
+  description = <<-EOT
+    Numeric unique ID of the created IAM service account, for a binding that
+    names the account by its ID rather than its email. In the Platform Agent's
+    instance of this module, this is the account the credential broker reaches
+    clusters as by default, when no scoped service account pool is armed.
+  EOT
+  value       = google_service_account.agent.unique_id
+}
+
 output "agent_project_roles" {
   description = <<-EOT
     Project-level roles actually granted to the agent's own service account.
@@ -75,7 +85,8 @@ output "scope_shared_vpc_hosts" {
   description = <<-EOT
     The Shared VPC host projects scope.shared_vpc_hosts named. One that is
     not otherwise in scope, and is not project_id, is bound with
-    roles/compute.viewer alone, so the reconcile's lookup can read it
+    roles/compute.viewer alone, so the reconcile's lookup and the networking
+    audit's Compute reads can read it
     (scope_lookup_only_hosts); one that is in scope carries scope_roles like
     any other member.
   EOT
@@ -107,7 +118,8 @@ output "scope_bound_projects" {
 output "scope_lookup_only_hosts" {
   description = <<-EOT
     The Shared VPC hosts bound with roles/compute.viewer alone, for the
-    reconcile's lookup of their service projects: every host in
+    reconcile's lookup of their service projects and the networking audit's
+    Compute reads: every host in
     scope.shared_vpc_hosts that is neither project_id nor in
     scope_bound_projects.
   EOT
@@ -149,4 +161,43 @@ output "scope_export_projects" {
     time, as scope_discovered_projects is.
   EOT
   value       = sort(tolist(setsubtract(local.scope_listed_projects, toset([var.project_id]))))
+}
+
+output "calendar_mode_advice_role" {
+  description = "Full name of the calendar-mode advice custom role bound to the agent (projects/<project>/roles/kubeAgentsCalendarModeAdvice), or null while calendar_mode_advice_enabled is false."
+  value       = var.calendar_mode_advice_enabled ? google_project_iam_custom_role.calendar_mode_advice[0].id : null
+}
+
+output "billing_export_roles" {
+  description = "The billing export queries' custom roles this apply created, by full name, or an empty list while billing_export is null: the read role per table project and the job role."
+  value = concat(
+    [for role in google_project_iam_custom_role.billing_export_read : role.id],
+    [for role in google_project_iam_custom_role.billing_export_jobs : role.id],
+  )
+}
+
+output "billing_export_grants_to_make" {
+  description = "What the owner of a project left out of billing_export.manage_iam_in_projects must create and bind for the billing export queries to work: one entry per dataset (the read role) and one for the job project (the job role), each with the role id, its permissions and the member. Empty when this apply manages every project, or while billing_export is null."
+  value = concat(
+    [
+      for dataset in sort(tolist(setsubtract(local.billing_export_datasets, local.billing_export_managed_datasets))) : {
+        project     = local.billing_export_dataset_parts[dataset].project
+        dataset     = local.billing_export_dataset_parts[dataset].dataset
+        role_id     = local.billing_export_read_role_id
+        permissions = local.billing_export_read_permissions
+        bind_on     = "dataset"
+        member      = "serviceAccount:${google_service_account.agent.email}"
+      }
+    ],
+    local.billing_export_on && !local.billing_export_jobs_managed ? [
+      {
+        project     = var.billing_export.job_project
+        dataset     = null
+        role_id     = local.billing_export_jobs_role_id
+        permissions = local.billing_export_jobs_permissions
+        bind_on     = "project"
+        member      = "serviceAccount:${google_service_account.agent.email}"
+      }
+    ] : [],
+  )
 }

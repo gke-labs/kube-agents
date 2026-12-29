@@ -119,6 +119,7 @@ version-control abstraction lands.
 | The shims themselves           | [`deploy/docker/Dockerfile`](../../deploy/docker/Dockerfile) — symlinks under `/opt/credential-proxy/bin`                                                                                                                                                                             |
 | Its command policy             | `/etc/credential-proxy/policy.json`, from `CREDENTIAL_PROXY_POLICY`                                                                                                                                                                                                                   |
 | Proxy placement and federation | [`credential_proxy_manifests.go`](../../k8s-operator/internal/controller/credential_proxy_manifests.go), `buildCredentialProxyEnv` in [`platformagent_manifests.go`](../../k8s-operator/internal/controller/platformagent_manifests.go)                                               |
+| The Kubernetes API proxy       | [`kube-proxy.md`](kube-proxy.md) — [`k8s-api-proxy/`](../../k8s-api-proxy/) and [`kube_proxy_manifests.go`](../../k8s-operator/internal/controller/kube_proxy_manifests.go)                                                                                                           |
 | The STS credential file        | [`agents/platform/scripts/wif_credentials.py`](../../agents/platform/scripts/wif_credentials.py)                                                                                                                                                                                      |
 | The isolation contract         | [`docs/credential-isolation-design.md`](../credential-isolation-design.md)                                                                                                                                                                                                            |
 | The Session KV store           | [`agents/platform/scripts/session_kv_server.py`](../../agents/platform/scripts/session_kv_server.py), SQLite under `/var/lib/kube-agents/session/`                                                                                                                                    |
@@ -990,6 +991,132 @@ which is the property this design exists to hold.
 Anything beyond this one token — a Role, a Secret, a second audience — is the boundary
 moving again, and should be argued for here the way this one is.
 
+#### A memory guard beside sshd
+
+A memory limit alone does not keep the container up: every session's commands share it, and one
+`kubectl get … -A -o json` of a cluster of 100,000 Pods holds about 14 GiB. That one read OOMKilled
+the shell, ended every session in it, and the agents sent it again after the restart. The entrypoint
+starts [`shell-memory-guard`](../../deploy/sandbox/shell-memory-guard.py) as root before `sshd`, in
+a loop that restarts it every 5 s if it exits. Every 100 ms the guard reads what the kernel cannot
+reclaim before an OOMKill: on cgroup v2, `memory.current` less the page cache (shared memory
+excepted) and the reclaimable slab; on cgroup v1, `memory.usage_in_bytes` less `total_cache` (shared
+memory excepted); nothing subtracted when `memory.stat` is absent. At the limit less the larger of
+256 MiB and an eighth of the limit, at most a quarter of it, the guard sends SIGKILL to processes of
+a non-root user that hold at least 64 MiB of the memory a kill frees (`RssAnon` plus `RssShmem`),
+largest first, in one batch large enough to bring usage 64 MiB under the watermark. Memory of a
+process it signalled in the last second counts as leaving, so one burst is not paid for twice.
+`sshd`, the entrypoint and the guard run as root, and a session's shell is far below the floor, so
+none of them is chosen. The commands fail as killed processes do, and the container and the other
+sessions stay up. Commands each under the floor are not stopped: the guard logs `no-candidate` once
+when small ones fill the container, and the kubectl admission's slots bound how many run at once. A
+process that does not exit after SIGKILL is not chosen again.
+
+Before each kill the guard checks that a kill can help. When the memory held outside processes
+(usage less the summed sizes of every process) is so large that stopping even a 64 MiB
+command would leave the container at its limit, that memory is in tmpfs or a mapping no kill frees.
+The guard then holds off rather than empty the container of sessions, and kills again as soon as a
+kill can keep the container under its limit, or once usage falls below the watermark. Sizes count copy-on-write and shared pages in every process that maps them, so the outside figure errs
+towards killing.
+
+It defends against the OOMKill at the limit, not against the kubelet's eviction of a pod above its
+request under node pressure. The limit comes from `SANDBOX_MEMORY_LIMIT_BYTES`, which the operator
+sets from the container's `limits.memory`, because under gVisor the cgroup v1 limit can be the
+sandbox's virtual memory (on the gateway pod it read 10.25 GiB). Without the variable the guard
+reads cgroup v2 `memory.max`, then cgroup v1's `memory.limit_in_bytes` when it is below the
+machine's `MemTotal` (on gVisor that file is the container's limit on the shell and the sandbox's
+whole memory elsewhere); with none, it stops nothing and logs that it is disabled. Under
+gVisor the shell has cgroup v1 with no `memory.stat`, so nothing is subtracted, and no `RssAnon`, so processes are sized by `VmRSS`; the guard stopped a process growing at 100 MiB/s at 1,834 MiB of a 2
+GiB limit, as on runc. Under gVisor the sentry also holds host memory per guest process that the
+guest's figures do not show: in a fan-out of about 180 processes the host OOM-killed the sentry while
+the guest read 1,795 MiB of 2 GiB, at least 1.4 MiB a process. The guard detects gVisor from the
+kernel release and lowers its watermark by 3 MiB, about twice that, per running process. Each kill, hold, release and `no-candidate` is a JSON line on the container's log. A kill names the command by its program and the plain words before its first flag. A flag and its value, a long word, and a word with a digit or punctuation end what is kept, so a token passed by flag, in a URL, or as a word holding a digit does not reach the log; a positional secret made only of letters could. The guard does not make an oversized read succeed: the read fails
+every time until it is narrowed.
+
+#### A cost check in front of kubectl
+
+The guard keeps the container up; it does not make an oversized read succeed, and it acts after the
+read has run for tens of seconds. The kubectl admission refuses such a read before it starts.
+`/usr/local/bin/kubectl` execs [`kubectl-admit`](../../deploy/sandbox/kubectl-admit.py), which
+charges a `get` across the cluster (`-A`, or a cluster-scoped kind) the peak memory that
+[`kubectl-costs.json`](../../deploy/sandbox/kubectl-costs.json) lists for it. The table's key is
+`get <kinds> cluster <json|table>`; every output that decodes full objects, `-o name` included, is
+`json`, and only the table the API server builds is `table`. A `--sort-by` read is `json` too: the
+Table request then carries every object. A `describe` across the cluster is charged as the `json`
+read of its kinds, because it reads the list as `get` does before it describes each object. A
+command whose key is not listed is charged the sum of its kinds' entries (`get all`, `get po,svc`,
+`deployments.apps`); a `table` read of a kind with no `table` entry is charged the kind's `json`
+entry, its upper bound; and the tier's `other` figure applies only when none of its kinds is listed.
+One namespace, named objects, other verbs, watches and `--raw` reads run unchanged: their cost does
+not grow with the fleet, and the guard bounds them. `top pods -A` is the exception: it holds one
+metrics object per Pod and is left to the guard, so a stopped one exits 137 with no `capacity:`
+reason.
+
+Nothing is estimated at run time. The table is measured ahead of time by
+[`scripts/dev/profile_kubectl_costs.py`](../../scripts/dev/profile_kubectl_costs.py), which runs
+each command alone, with the Linux `kubectl` the image pins, against a reference cluster and records
+its peak. Each column records the `kubectl` it was measured with, and a test holds that equal to the
+pin; the pin runs ahead of the table only as the one pair that test names, until the table is
+measured again. One read costs very different amounts on different fleets: `get pods -A -o json` peaks at
+67 MiB on a cluster of about 80 Pods and at 14,307 MiB on one of 104,944. So the table has one
+column per sizing tier, and the install picks one with `KUBEAGENTS_KUBECTL_COST_TIER` in
+`spec.deployment.env` (`default` when unset). The charge comes from the tier, not from the cluster
+read: on the `fleet` tier a small cluster's `get pods -A` is charged the reference cluster's figure
+and refused. The operator passes the tier only as a lowercase word, and the entrypoint writes it to
+a root-owned file. A command charged `other` is recorded in the admission's event log, which is how
+the table learns new commands. The procedure is the
+[`update-kubectl-cost-table`](../../.agents/skills/update-kubectl-cost-table/SKILL.md) skill.
+
+The charge is booked as a reservation: a file named by the wrapper's pid, in a directory every
+session user shares, written atomically under an exclusive lock. Two large reads therefore cannot
+both see free memory and both start. The free budget is the guard's watermark, less the memory in
+use outside admitted reads, less every reservation at full size. A read that fits runs as a child
+under its reservation. One that does not fit now waits up to 30 s and then fails with exit 75. One
+larger than a single read may take (the watermark less 256 MiB) fails at once with exit 3. Both
+refusals print a `capacity:` reason with the alternatives: a count from one item (`kubectl get --raw
+'<collection>?limit=1'` and its `metadata.remainingItemCount`), one namespace at a time, a selector
+when it matches few objects, or a batch of at most 10 clusters. A read with a selector narrows by an
+amount no table knows, so it is never refused for its size; it books what is free, up to its charge,
+and waits, then fails with exit 75, only while nothing is free. A read the
+guard stops prints the same reason.
+
+Every kubectl command also takes a slot, a pid-named file beside the reservations, for as long as it
+runs: the charged reads, and the reads of one namespace or one object that pass through. A command
+that passes through keeps its pid across the exec, so its slot lasts exactly as long as kubectl.
+Only verbs that decode objects take one (`get`, `describe`, `events`, `top`, `logs`, `diff`,
+`apply`, `delete`, `api-resources`); a watch, `logs -f`, `exec`, `rollout status` or `wait` stays
+open as long as the session likes and takes none.
+
+The limits are hard and come from the container's size. Every waiting command is a process holding
+about 16 MiB that the guard never stops, so the queue is bounded as well as the running reads: one
+read's capacity (the watermark less 256 MiB) is divided into pairs of a 96 MiB slot and a 16 MiB
+place in the queue. At the default 2 GiB that is 13 running and 13 waiting; under gVisor the reserve
+lowers the watermark and the count. A command that finds the slots full waits in the queue up to
+30 s, then fails with exit 75 and a `capacity:` reason. A command that finds the queue full too, or
+cannot take the lock within 5 s, fails at once, before it takes the lock, with the same exit and
+reason. The slots answer the shape the guard cannot: 60 concurrent per-namespace reads, each under the 64 MiB floor,
+grew together by about 1 GiB in a second, faster than kills could follow.
+
+The admission is advisory. A session can run `/usr/local/libexec/kubectl` directly, and the shared
+directory is writable by every session user, so the guard is the boundary that holds either way. The
+admission reads the guard's memory figure and watermark from the guard's own module, so the two
+agree. When it cannot read them, or fails in any other way, it runs the command unchanged. A command
+that cannot take the lock waits for it in the kernel for up to 5 s, once, and is then refused: in a fan-out of 60 commands on two CPUs, the commands that ran unslotted after a lock
+timeout outgrew the shell.
+
+A2A session Pods under the cluster view run kubectl against the kube-proxy too, in a container
+limited to `A2A_SESSION_MEMORY_LIMIT` (2 GiB by default) with no guard running. The worker image's
+wrapper runs kubectl directly, with no admission, when the tier's largest read fits the Pod's memory
+limit (every default install), or for a command the admission never charges. Otherwise it execs
+the same admission, with three settings from its environment: its state in a directory the session
+user owns (`KUBECTL_ADMIT_RUN_DIR`), the guard loaded only as a library for its memory figure and
+watermark (`KUBECTL_ADMIT_GUARD_PATH`), and `KUBECTL_ADMIT_ON_BUSY=run`. With `run`, a command the
+Pod finds busy waits up to the admission's wait (`ADMIT_WAIT_SECONDS`), then runs anyway,
+unslotted, and the event log records it as `ran-busy`; it is never refused for being busy. Only a
+read larger than the Pod could ever hold is refused, with exit 3. The sandbox's wrapper unsets
+these three settings, so a sandbox session cannot use them. The tier comes from `KUBEAGENTS_KUBECTL_COST_TIER`,
+which the operator passes to the gateway and the gateway to each session Pod, both checking it is a
+plain lowercase word.
+
 ### Running the sandbox under gVisor
 
 `harness.experimental.shellSandbox.runtimeClassName` puts the sandbox pod on a sandboxed
@@ -1007,9 +1134,11 @@ the shell container is the one place in this system where arbitrary code is expe
 
 The field is the sandbox's own rather than a reuse of
 `deployment.availability.runtimeClassName`, because the two pods do not want the same
-answer. The agent pod holds `session_kv.db`, WAL-mode SQLite, which gVisor corrupts on the
-gofer-backed mount ([#610](https://github.com/gke-labs/kube-agents/issues/610)); the sandbox
-pod holds no SQLite at all. One field would force the WAL hazard and the node protection to
+answer. The agent pod holds SQLite in WAL mode, which gVisor corrupts on the gofer-backed
+mount ([#610](https://github.com/gke-labs/kube-agents/issues/610)). A runtime class there
+pins most of those databases to DELETE, but not every one: the OpenTelemetry plugin's live
+span store sets WAL itself. The sandbox pod holds no SQLite at all. One field would force the
+WAL hazard and the node protection to
 be taken together or not at all, and the install that wants them is the one that wants the
 untrusted pod sandboxed and the trusted one left alone. Splitting them is what makes that
 expressible.
@@ -1143,7 +1272,7 @@ sandbox is on — which is the same condition under which `terminal.backend` bec
 
 The managed scope carries the whole block or none of it. With the sandbox off the
 key is absent, Hermes' own default (`local`) applies, and nothing about an existing
-install changes. With it on, six keys are Hermes' and one is this design's:
+install changes. With it on, seven keys are Hermes' and one is this design's:
 
 | Key                                | Value                                                                                           |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------- |
@@ -1151,6 +1280,7 @@ install changes. With it on, six keys are Hermes' and one is this design's:
 | `ssh_host`, `ssh_user`, `ssh_port` | the sandbox's Service, `agent`, 2222                                                            |
 | `ssh_key`                          | where the init container stages the private half                                                |
 | `lifetime_seconds`                 | 30 days — see [One connection under every environment](#one-connection-under-every-environment) |
+| `timeout`                          | 180, the terminal tool's per-call limit; see below                                              |
 | `workspace_root`                   | `/opt/data`, the sandbox's data path                                                            |
 
 `workspace_root` is not a Hermes key. It is published so that the agent-side
@@ -1162,14 +1292,18 @@ Scheduled runs and kanban wake turns do not read this block. Hermes builds their
 `tools/terminal_scope.build_profile_terminal_scope`, from the profile's own `.env` and
 `config.yaml` only, so `deploy/shared/terminal_env_pin.py` copies the block's
 Hermes keys into each profile's `.env` and asks Hermes to confirm they resolve: at
-start-up (entrypoint step 4b; [Container entrypoint](/kube-agents/deploy/docker-images/#container-entrypoint)
+start-up (entrypoint step 4b; [Container entrypoint](https://kubeagents.dev/deploy/docker-images/#container-entrypoint)
 says which failures stop the container) and when `cluster_agent_profile.py` scaffolds a profile. The image build's
 `--build-check` fails when a Hermes bump breaks the copy, and warns once Hermes
 resolves the managed backend without it. The same check reads the terminal tool's
 default call timeout out of that Hermes and fails the build when the Cluster Agent
 preflight's mirror of it (`TERMINAL_TOOL_TIMEOUT_SECONDS` in `cluster_preflight.sh`,
 which budgets the preflight's brokered calls under it) disagrees; the identifier
-sources table in [`docs/README.md`](../README.md) names both.
+sources table in [`docs/README.md`](../README.md) names both. The operator publishes
+that same default as `timeout` because Hermes' first boot seeds `.env` from its
+`.env.example`, whose `TERMINAL_TIMEOUT=60` would otherwise outrank it; the copy
+replaces that line, and `tests/test_terminal_env_pin.py` holds the published value
+to the preflight's mirror.
 
 #### Two sharp edges left
 
@@ -1343,7 +1477,7 @@ the model can rename it aside and put its own in its place until the next start.
 `/opt/vcs/libexec/platform` is the second copy, root-owned and mode 0755, and it is the
 one a caller that logs in as `hermes` runs: the pull-request and issue crons forward a
 forge verb into this container rather than holding a forge CLI themselves, the Cluster
-Agent reconcile sends its GKE reads to `gke_cluster_reads.py` here, and running
+Agent reconcile and stall_watch send their GKE reads to `gke_cluster_reads.py` here, and running
 the data volume's copy over that session would hand the credential to whatever sits at
 that path. The read-only mount narrows that to the fallback, and the second copy stays
 as defence in depth. The whole import closure is staged, because `sys.path[0]` is the
@@ -1399,7 +1533,14 @@ scaffolded later, so a cluster onboarded at 3am does not wait for a pod restart 
 directories. The scaffold passes `--profile <name>` and pushes that home plus the machine
 home and `profiles/platform`, the two roots the sandbox creates bare; the start pushes
 every home. Re-sending every home on every scaffold made onboarding N clusters
-cost O(N²) (#3701). Nothing about it is ordered against the sandbox starting: the Deployment and
+cost O(N²) (#3701). A profile delete runs it the other way: `--remove-profile <name>`
+removes that home from the sandbox once the agent pod's copy is gone, over the same
+SSH hop, and refuses a name that still has anything under the agent pod's `profiles/`.
+Create and delete hold a per-profile lock, so a delete cannot remove the sandbox home a
+concurrent scaffold of the same name has just pushed (#4389). The reconcile's PRUNE
+deletes its names together: it holds each one's lock, in sorted order and in chunks of
+50, and removes every chunk's sandbox homes with one `--remove-profile` call that reports
+each name's outcome, rather than one call and one SSH hop per profile (#4574). Nothing about it is ordered against the sandbox starting: the Deployment and
 the StatefulSet come up independently, so the script waits for sshd and, failing that,
 leaves the agent pod's files untouched and lets the next start retry.
 
@@ -1665,8 +1806,8 @@ worker on the default profile sends and is silent — the root is matched by val
 a data root with a `profiles` component in its own path is not read as a profile; a name
 that is not one component is refused with a line on stderr; a well-formed name with no
 home here is a profile the mirror has not
-delivered yet, so the wrapper says so and falls back to the cwd. `sandbox_mirror.py` runs
-on the agent pod's start and when a profile is scaffolded, and a card dispatched inside
+delivered yet, so the wrapper says so and falls back to the cwd. `sandbox_mirror.py` pushes
+the layout on the agent pod's start and when a profile is scaffolded, and a card dispatched inside
 that window would otherwise fail the same way with nothing beside the failure to say why.
 Nothing evaluates the value; every use is a quoted expansion.
 
@@ -1813,9 +1954,9 @@ wholesale would put a file named `credential_proxy.py` inside the sandbox, which
 wrong thing for a reviewer to find even though it is inert there. So the image gets an
 explicit allowlist: `sandbox_exec.py`, `forge.py`, `pr_triggers.py`,
 `github_token_refresh.py`, `gitops_workspace.py`, `gke_endpoint.py`, `cluster_preflight.sh`,
-`stall_report.py`, `audit_cluster.sh`, the three Cluster Agent domain collectors (`audit_storage.py`, `audit_networking.py`,
-`audit_certificates.py`) and `inventory_findings.py` — the entry points an agent is told to run,
-plus the transitive closure of what they import, and the shared modules the skill-tree collectors import from `/opt/defaults/scripts` (`credential_proxy_client.py`, `fleet_scope_args.py`, `collector_run.py`, `broker_admission.py`). `inventory_findings.py extract` and `select`
+`stall_report.py`, `audit_cluster.sh`, the four Cluster Agent domain collectors (`audit_storage.py`, `audit_networking.py`,
+`audit_certificates.py`, `kcc_fleet_audit.py`) and `inventory_findings.py` — the entry points an agent is told to run,
+plus the transitive closure of what they import, and the shared modules the skill-tree collectors import from `/opt/defaults/scripts` (`credential_proxy_client.py`, `fleet_scope_args.py`, `collector_run.py`, `broker_admission.py`, and `declared_intent_search.py`, which fleet-audit's `audit_report.py` imports when it loads). `inventory_findings.py extract` and `select`
 work there, and `select` chooses the report's items from the scores file alone. `register` calls
 the Session KV server on the agent pod's loopback and exits 13 from the sandbox, and the
 prioritization SOP answers that exit by going on to `select` and writing the report.
@@ -2078,7 +2219,7 @@ That split is now the smaller half of what has already happened. `resolver.py` r
 sandbox today; what is left to move is the script around them.
 
 `bootstrap_delivery.py` takes the same shape. Its gating markers, `.user_aligned` and
-`.bootstrap_completed`, are written agent-side and stay on the PVC, so it checks them
+`.bootstrap_completed` (and, for a report nobody aligned to, the age of `.bootstrap_scan_filed`), are written agent-side and stay on the PVC, so it checks them
 first; only once they say a delivery is due does it read `INVENTORY.md` out of the
 sandbox with `sandbox_exec.read_bytes`, claim the delivery on the PVC, print the report,
 and rename it to `INVENTORY.delivered.md` in the sandbox. Before the claim it reads the
@@ -2171,8 +2312,11 @@ from the test fleet now that cron runs have a working directory of their own. A 
 is listed before the pod's profile list is read, so a profile scaffolded between the two
 reads is never taken for stale; only cluster-prefixed names go, only when the pod lists the
 platform profile, and only under a profiles root that `find -P` reports as a real directory,
-by one `rm` per home as the model's account, which owns the homes; a home whose `rm` fails
-is named in one chat bullet each night until it goes. The listing runs as
+by one `rm` per home as the model's account, which owns the homes, each under that
+profile's lock, the one `create_profile` and `delete_profile` hold (#4389): taken without
+blocking, from the pod's last-moment recheck through the `rm`, so a name being scaffolded
+right then is left for the next night. A home whose `rm` fails is named in one chat bullet
+each night until it goes. The listing runs as
 `hermes`, the default principal, because its output is believed, under the sandbox's own
 `workspace_root` rather than the agent pod's home, and with NUL-terminated records so a
 name cannot forge a row.
@@ -2423,7 +2567,7 @@ the script deleted. An operator back-fills a card with no subscription with the 
 `agents/platform/skills/fleet-audit/references/on-demand.md`. Both spell it
 `/opt/hermes/.venv/bin/hermes`, which is absent from the sandbox twice over. The other
 matches across `agents/` are either prose mentioning the binary or agent-side processes
-that stay put; `agentplugins/gke-stockout-investigator/scenarios/lib/common.sh:617`
+that stay put; `tests/e2e/stockout_scenarios/lib/common.sh:810`
 runs `hermes kanban ls --json` and has not been classified.
 
 Installing `hermes` in the sandbox image is ruled out. The command needs
@@ -2499,10 +2643,13 @@ are questions about this pod that a file in the other one cannot answer.
 
 Reading that as the general answer would be a mistake. It crosses what one
 notifier was already going to deliver, at one moment in a card's life, into a
-directory nothing else reads. The one other agent-side reader that crosses is
-`bootstrap_delivery.py`, which reads the file it posts, `INVENTORY.md`, and the three
+directory nothing else reads. Two other agent-side readers cross.
+`bootstrap_delivery.py` reads the file it posts, `INVENTORY.md`, and the three
 JSON files written beside it by name once its markers say a delivery is due, and lands
-nothing on disk. Every other
+nothing on disk. `get_first_run_report` in `platform_mcp_server.py` reads one of three
+fixed names (`INVENTORY.delivered.md`, `INVENTORY.md`, `INVENTORY.raw.md`) through
+`sandbox_exec.read_bytes` under a byte cap when a user asks what onboarding found, and
+lands nothing on disk either: the bytes go back as the tool's result. Every other
 agent-side reader still looks on the gateway's volume and still finds nothing, and
 generalising either — a tool the model can call to bring a file across on demand,
 with a landing directory that persists past a single delivery — is a decision about
@@ -2535,18 +2682,21 @@ ReadWriteOnce data PVC that only the gateway pod mounts.
 
 So `CREDENTIAL_PROXY_ROLE` selects which services a container starts:
 
-| Role        | Starts                                               | Runs in                              |
-| ----------- | ---------------------------------------------------- | ------------------------------------ |
-| `broker`    | credential exec broker, Google Chat and Slack relays | the `<agent>-credential-proxy` pod   |
-| `api-proxy` | API authenticator, k8s-event-watcher, drift-detector | the gateway pod, as `agent-api-auth` |
-| `combined`  | all of them                                          | nothing, now — the default           |
+| Role        | Starts                                                                       | Runs in                                                                       |
+| ----------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `broker`    | credential exec broker, Google Chat and Slack relays                         | the `<agent>-credential-proxy` pod                                            |
+| `api-proxy` | API authenticator, k8s-event-watcher, drift-detector                         | the gateway pod, as `agent-api-auth`                                          |
+| `combined`  | all of them                                                                  | nothing, now — the default                                                    |
+| `exec`      | credential exec broker, without the event relays (the Cloud API relay stays) | the `<agent>-credential-proxy-exec-tier` pods, once the operator renders them |
 
 `combined` is the default, so an image paired with an operator that does not set the
 variable starts every service; `start-services.sh` refuses any other value rather than
-falling back to it. The `api-proxy` container loads no policy and builds no
-`CommandExecutor`: it compares one key and forwards, holding no credential path. It is
-called `agent-api-auth`, and `envoy-credential-proxy` names the `broker` container — the
-one that does proxy credentials.
+falling back to it. An `exec` pod serves only the exec routes that
+[`credential-broker-exec-tier.md`](credential-broker-exec-tier.md) §12 lists. The
+`api-proxy` container loads no policy and builds no `CommandExecutor`: it compares one key
+and forwards, holding no credential path. It is called `agent-api-auth`, and
+`envoy-credential-proxy` names the `broker` container — the one that does proxy
+credentials.
 
 ### How the proxy gets a token
 
@@ -2656,9 +2806,9 @@ API server. Every path on the credentialed listener except `/healthz` requires i
 unidentified caller gets an undifferentiated `401` rather than a reason. `CREDENTIAL_PROXY_ALLOWED_CALLERS` names the
 TokenReview usernames the broker will serve — the sandbox's ServiceAccount, which is where
 every credentialed command originates, the gateway's, because the chat relays go through
-the same listener, when the next stack takes Google Chat, the A2A gateway's, under the
-operator's `A2A_SESSION_CLUSTER_VIEW` flag the session pods', and, under `mode: next` with
-an `AgentProfile` bound, each profile tier's ServiceAccount. The operator grants
+the same listener, on every install the A2A gateway's, the A2A MCP server's own
+ServiceAccount unless `A2A_MCP_DOOR=false` (and while this `PlatformAgent` controls it), under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it) the session pods'. A profile tier's ServiceAccount is not on it: the profile
+audience admits the identity map's keys (below). The operator grants
 the broker exactly one verb, `create` on `tokenreviews`, to do it.
 
 **The audience is per Pod, and it is what separates the callers.** The sandbox's token is
@@ -2670,18 +2820,22 @@ the `TokenReview` layer. The audience is chosen by the operator, per Pod, and th
 will not validate a token against an audience it was not minted for, so it is a claim the
 caller cannot restate. `ROUTE_ROLES` in `credential_proxy.py` is the table it feeds: the
 sandbox, where every model-authored command runs, cannot reach `/v1/chat/**` at all, and the
-gateway cannot reach `/v1/exec`, `/v1/github/**` or `/v1/workspace/**`; `/v1/gcp/**`, the
-read-only Cloud API relay ([gcp-api-relay.md](gcp-api-relay.md)), is the shell's as well. Neither of those
+gateway cannot reach `/v1/exec` or `/v1/github/**`; `/v1/gcp/**`, the
+read-only Cloud API relay ([gcp-api-relay.md](gcp-api-relay.md)), is the shell's as well, with six reads for a
+profile worker. Neither of those
 two ever needed the other's routes, so this enforces a separation the deployment already
 had and nothing checked. The same table carries a third role, `a2a-chat`, for the A2A
 gateway: `/v1/chat/a2a/**` is that role's alone, `/v1/chat/api` it shares with the chat
 role, and the legacy event routes it cannot reach; [the chatops gateway
 design](spec-chatops-gateway.md) ("The Google Chat adapter") owns why that caller is kept
-apart from the legacy chat one. Under the operator's `A2A_SESSION_CLUSTER_VIEW` flag there is
+apart from the legacy chat one. It is bound to its caller as the session role is, below:
+`CREDENTIAL_PROXY_A2A_CHAT_CALLERS` names the A2A gateway's own ServiceAccount, which may present
+only the a2a-chat audience, or the a2a-reports audience when `CREDENTIAL_PROXY_A2A_REPORTS_CALLERS` names it too, and no other caller may present that audience; with the list empty,
+as from an operator that doesn't render it, the audience alone decides. Under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it) there is
 a fourth, `session`, for the pods the A2A gateway spawns per conversation: their token is
 minted for `kubeagents-credential-proxy-session`, `/v1/exec` admits the session beside the shell
 (the `profile` and `scope` roles, below, reach it too), and
-within that route `ROLE_EXECUTABLES` holds the session to `kubectl` and `gcloud`. One path
+within that route `ROLE_EXECUTABLES` holds the session to `gcloud` while session `kubectl` routes through `<agent>-kube-proxy`. One path
 under it is the shell's alone: `/v1/exec/admission`, the read-only report of how many commands
 the broker admits at once, which the shell's fleet sweeps size their pools by
 (`broker_admission.py`); the session, profile and scope roles don't reach it, and a sweep run under
@@ -2690,19 +2844,60 @@ Pod picks the audience it projects, the role is also bound to the caller:
 `CREDENTIAL_PROXY_SESSION_CALLERS` names the session ServiceAccount, which may present only
 the session audience, and no other caller may present that audience
 ([spec-mode-switch.md](spec-mode-switch.md#switches-inside-next) owns the flag). With the
-A2A MCP server on, a fifth, `mcp`, is the MCP pod's: its token is minted for
-`kubeagents-credential-proxy-mcp`, it reaches `/v1/vcs/` alone, and within it `ROLE_VCS_VERBS`
+A2A MCP server on (the default unless `A2A_MCP_DOOR=false`), a fifth, `mcp`, is the MCP
+pod's: its token is minted for `kubeagents-credential-proxy-mcp`, it reaches `/v1/vcs/` alone, and within it `ROLE_VCS_VERBS`
 admits `proposal-view` only, checked on the normalised verb before the body is read, with that
 verb's managed-repository check still applying. It is bound the same way:
 `CREDENTIAL_PROXY_MCP_CALLERS` names the MCP pod's own ServiceAccount, which may present only
 the mcp audience, and no other caller may present it; with the list empty, nobody holds the
-role. It names the account only while the operator controls it; an account somebody else holds under the name is never named. Under
-`mode: next` with an `AgentProfile` bound, a sixth, `profile`, is the profile workers':
+role. It names the account only while the operator controls it; an account somebody else holds under the name is never named. On
+every install, `a2a-reports` is the A2A gateway's audit-report reader: its token is minted for
+`kubeagents-credential-proxy-a2a-reports`, it reaches `/v1/audit-reports` alone, and there only
+`GET /v1/audit-reports/{audit_id}/publish/latest` and `GET .../publish/runs/{ts}` of any audit:
+it sends the reserved word `publish`, and the broker relays it as the install's publish key
+(`no_forge%2Flocal` when there is none). Any real key from it, listing, the run index, writes and
+deletes are refused, and no other role's `publish` is resolved. It
+is bound both ways: `CREDENTIAL_PROXY_A2A_REPORTS_CALLERS` names the gateway's ServiceAccount, no
+other caller may present the audience, and that account may present only this audience or the
+`a2a-chat` one, whose token the same pod holds ([fleet-audit-report-store.md](fleet-audit-report-store.md)
+§3). With
+an `AgentProfile` bound, a sixth, `profile`, is the profile workers':
 their token is minted for `kubeagents-credential-proxy-profile`, `/v1/exec` admits it, and
 `ROLE_EXECUTABLES` holds it to `kubectl` and `gcloud` with the session's `kubectl` flag
-allowlist. It is bound the same way: `CREDENTIAL_PROXY_PROFILE_IDENTITIES` maps each
+allowlist. `/v1/vcs/` admits it too, and every verb there needs a valid task credential:
+`ROLE_VCS_VERBS` gives it the reads (`clone`, `proposal-view`, `proposal-list`,
+`proposal-commits`, `branch-view`, `identity`, `issue-list`, `issue-view`, `capabilities`) and three writes,
+`publish`, `proposal-create` and `proposal-update`. Those three also need the
+`vcs:proposal-create` permit in the credential, which the dispatcher mints only for a
+submission that asked for a change. Both checks run before the body is read, and the managed
+list still bounds which repository any verb reaches. Under the permit, `proposal-update`
+reaches only a proposal the install opened from its own `platform-agent/` branch in this
+repository, `publish` only a `platform-agent/` branch, and onto one carrying open proposals
+only when they are all the install's, and `proposal-create` only from the install's own
+`platform-agent/` branch of this repository, each named by its bare branch name (rule
+`caller.vcs-ownership`). None of the three reaches `platform-agent/schedule` or a branch below
+it, a schedule's branches (rule `caller.vcs-schedule-branch`). Beyond the install's own, each write reaches only what the same task
+made: a branch it published while the name was free on the remote, and a proposal it opened
+(`PROPOSAL_NOT_THIS_TASKS`, same rule), from a record the one stateful broker pod keeps in
+memory and loses on a restart, which refuses rather than permits. A profile `proposal-update` changes only the title and body; a
+label edit is refused under `caller.vcs-labels`. A profile `issue-list` may not widen its
+search past the managed repository: a `query` that is not plain words (a `:`, quote,
+backslash or parenthesis, or `OR`, `AND` or `NOT` as a word), or a quote or backslash in a
+label name, is refused under `caller.vcs-query`. A profile `identity` with no repository answers the
+managed repositories' names, read-only, and nothing else. The shell is held to none of this. No
+other write is the profile role's. It is bound the same way: `CREDENTIAL_PROXY_PROFILE_IDENTITIES` maps each
 profile tier's ServiceAccount to its (profile, tier), and that account may present only the
-profile audience. Each call also carries the dispatcher's signed task credential in
+profile audience. The profile audience's callers are the map's keys alone, so a profile ServiceAccount needs no
+entry in `CREDENTIAL_PROXY_ALLOWED_CALLERS`, and an entry there doesn't widen who may present the profile audience.
+The map can come from a file instead (`CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE`), so it changes without a restart.
+Set, the file is the only source of the map. The broker checks it at most once a second, when a caller authenticates or `/metrics` is scraped.
+It binds the profile role to the map as it is now on every request, cached `TokenReview` answers included, so a
+worker a reload takes out is refused on its next request. A file that can't be read or parsed, or is blank, keeps
+the map last loaded. So does one whose SHA-256 is not `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256`, when that is set, unless it only takes workers away.
+The operator sets it, from the map it wrote, only on a broker in rollout fallback (one it can't confirm from its replicas' reports); there a file edited in place of the operator's can't add a worker or change one's tier. An unbind takes effect on the reload. A failure is logged and counted in `kubeagents_credential_proxy_profile_gate_reload_failures_total`,
+and one missing or bad at startup leaves the map empty. `kubeagents_credential_proxy_profile_gate_info` carries the loaded
+map's generation, the SHA-256 of the file's bytes, which a bad file never changes. Without `CREDENTIAL_PROXY_PROFILE_AUDIENCE`, or with it equal to another role's audience, the broker still starts: it confers no profile role, logs an error and reports
+the generation as `unconfigured`. Each call also carries the dispatcher's signed task credential in
 `X-Kube-Agents-Task-Credential`, bound to the caller's pod, and is confined to that
 credential's cluster and project. Profile calls together hold at most
 `CREDENTIAL_PROXY_PROFILE_SLOTS` of the command slots
@@ -2710,12 +2905,14 @@ credential's cluster and project. Profile calls together hold at most
 chosen, because it does nothing at all on a CNI that does not implement `NetworkPolicy` and
 `TokenReview` is answered by the API server on every cluster.
 
-The scope publisher Job under `mode: next` has a role of its own, `scope`:
+The scope publisher Job has a role of its own, `scope`:
 its token is minted for `kubeagents-credential-proxy-scope`, it is bound to its callers through
 `CREDENTIAL_PROXY_SCOPE_CALLERS` as the mcp role is, it reaches `/v1/exec` alone, and
 `ROLE_EXECUTABLES` holds it to `gcloud`. Within that, `scope_policy.py` admits five lookups token
 for token, each on an argument the `scope.json` at `CREDENTIAL_PROXY_SCOPE_FILE` declares or
-that an earlier lookup returned to the role within five hours. That record of returned members is
+that an earlier lookup returned to the role within five hours. The `clusters list` lookup also
+takes the install's management project (`CREDENTIAL_PROXY_SCOPE_MANAGEMENT_PROJECT`) and a project
+`scope.json` declares that no `exclude.projects` entry matches. That record of returned members is
 memory in the one broker process, so the role stays on the single broker pod
 ([credential-proxy-single-pod.md](credential-proxy-single-pod.md#2-state-that-lives-in-the-pod)).
 
@@ -2778,20 +2975,24 @@ longer. A `.gitattributes` naming `filter=evil` is a file the agent can still wr
 `filter.evil.clean` in `.git/config` it names a driver that does not exist, and git leaves the
 content alone.
 
-So the exchange stops being a directory and starts being content. The agent hands the broker
-`{path, contentBase64}` pairs and a commit message; the broker owns the only checkout, on a
-volume the agent does not mount, and commits and pushes there. `content_workspace.py` holds
+So the exchange stops being a directory and starts being content. The first form of it was the
+broker's content workspace, which is retired (#4243). The agent handed the broker
+`{path, contentBase64}` pairs and a commit message; the broker owned the only checkout, on a
+volume the agent does not mount, and committed and pushed there. `content_workspace.py` held
 the seven verbs — `open`, `read`, `list`, `grep`, `commit`, `push`, `close` — reached over the
-same loopback endpoint as `/v1/exec`, and `credential_proxy_client.Workspace` is the client. The
-broker refuses a path that is absolute, contains `..`, or sits behind a symlink, and it
-answers `list` from `git ls-files` rather than from a filesystem walk, so its own `.git` is
-not nameable. `commit` continues `origin/<branch>` when the remote already has it rather than
+same loopback endpoint as `/v1/exec`, and `credential_proxy_client.Workspace` was the client. The
+broker refused a path that was absolute, contained `..`, or sat behind a symlink, and it
+answered `list` from `git ls-files` rather than from a filesystem walk, so its own `.git` was
+not nameable. `commit` continued `origin/<branch>` when the remote already had it rather than
 recutting from the base, because recutting is how a second round of review feedback silently
-deletes the reviewed commits; `push` uses `--force-with-lease` and does not fetch immediately
-before it, since fetching first moves the very ref the lease compares against.
+deletes the reviewed commits; `push` used `--force-with-lease` and did not fetch immediately
+before it, since fetching first moves the very ref the lease compares against. Today the
+exchange is the version-control verbs ([version-control-support.md](version-control-support.md)):
+history crosses as a git bundle, a one-off read crosses as a `snapshot` tar, and each broker
+scratch tree lives for one request.
 
-`assert_disjoint_roots` runs at construction and refuses to start the broker if its tree root
-sits inside the agent-shared workspace, and `validateExtraVolumeMounts` in the operator
+`assert_disjoint_roots` runs at construction and refuses to start the broker if its
+version-control scratch root sits inside the agent-shared workspace, and `validateExtraVolumeMounts` in the operator
 refuses a CR that mounts a broker-owned volume into the agent container. Neither is an
 escape the agent could attempt — both are configuration mistakes that would apply cleanly and
 produce no symptom.
@@ -2804,32 +3005,25 @@ path is `execute_internal`, which runs the provider's own credential helper from
 image and nothing else. It is reached three ways, none of them with agent-supplied argv: the
 credential refresh route (`/v1/forge/refresh`, with `/v1/github/refresh` kept as an alias), the
 in-process refresh a version-control verb makes before it spends the credential, and the
-read-only mint for a context-repository clone. The content workspaces run their git
-through `execute_workspace_git`, which shares `_execute` with the agent-facing path — so it
+read-only mint for a context-repository clone. The version-control broker runs its git
+through `execute_vcs_git`, which shares `_execute` with the agent-facing path — so it
 inherits the same hardened environment — but is not reachable from `/v1/exec` and takes no
-agent-supplied argv: the subcommands are literals in `content_workspace.py`, and the only
-caller-supplied strings in them are a validated branch name and validated repository-relative
-paths. The clone URL is never one of them: the broker composes it from a validated `owner/name`
+agent-supplied argv: the subcommands are literals in `vcs_broker.py`, held to
+`VCS_GIT_SUBCOMMANDS`, and the caller-supplied strings in them are validated branch names and
+validated repository-relative paths. The clone URL is never one of them: the broker composes it from a validated `owner/name`
 for GitHub, or the forge that owns a host-qualified name composes it. That separation is what lets the agent-facing git surface go to zero once the skills
 migrate, rather than going to zero by accident.
 
-**What runs which way.** Both mechanisms are live at once, because a fleet does not upgrade
-atomically. The operator sets `CREDENTIAL_PROXY_CONTENT_WORKSPACE` on the broker whenever the
-sandbox is on, with no field to turn it off: the routes are what let the agent publish without
-holding a `.git`, and an install that could disarm them would be choosing to keep git's
-config-driven exec surface open. A skill asks the broker once per process whether the routes
-exist and takes the same fork for the whole run. An unreachable broker answers "no" and the run
-publishes through the leased clone, which is the one question in a run where falling back beats
-failing — every other call still fails loudly. It answers "no" by code as well as by status:
-`CONTENT_WORKSPACES_DISABLED` on a 404 says the broker does not have them armed, where a bare
-404 says that and "no such route" indistinguishably. The migrated skills were
-`submit-suggestion` and `fleet-audit`. `submit-suggestion` has since left content mode
-entirely — the version-control verbs give it a real checkout in its own container, with the
-credential in another, so there is nothing for the contentless fork to buy — and what is
-written here now describes `fleet-audit` alone. It needed the read side to replace what
-the clone used to answer: `list` pages the repository's tracked files, `read` fetches them
-singly or in a batch, and `grep` searches them, which is how a remediation path stays something
-discovered rather than invented when there is nothing local to search.
+**What runs which way.** The content workspace and the leased clone ran side by side, because
+a fleet does not upgrade atomically. The operator set `CREDENTIAL_PROXY_CONTENT_WORKSPACE` on
+the broker whenever the sandbox was on, and a skill asked the broker once per process whether
+the routes existed. The migrated skills were `submit-suggestion` and `fleet-audit`.
+`submit-suggestion` left content mode first: the version-control verbs give it a real checkout
+in its own container, with the credential in another. `fleet-audit` used the read side to
+replace what the clone used to answer: `list` paged the repository's tracked files, `read`
+fetched them singly or in a batch, and `grep` searched them. It now reads through `snapshot`
+and lands its changes through `clone`, `publish` and `proposal-create`. With no caller left,
+the routes, the client class and the variable are retired (#4243).
 
 **Reading is the half that nearly went missing.** Writing was the visible use of the shared
 tree, so the write skills were migrated first and the protocol was sized for them: a commit
@@ -2841,30 +3035,30 @@ had no search at all, and cloned full-depth into an `emptyDir` sized for manifes
 acceptance test that surfaced it is the one the change is now held to: clone a public
 repository and analyse the code in it, using no file access to a repository.
 
-What that took is four things, none of them a new trust boundary. `list` pages: it reports
-`total` and `truncated`, and takes an `after` cursor so a caller can walk a tree larger than
-the ceiling instead of guessing at names beyond it. `grep` runs `git grep` over the tracked
-files, fixed-string unless the caller asks for a regular expression, with the pattern carried
-as the argument of `-e` so one beginning with `-` is a pattern rather than an option; because
-git greps tracked files, no pattern reaches `.git`. `read` takes a list of paths as well as a
+What that took was four things, none of them a new trust boundary. `list` paged: it reported
+`total` and `truncated`, and took an `after` cursor so a caller could walk a tree larger than
+the ceiling instead of guessing at names beyond it. `grep` ran `git grep` over the tracked
+files, fixed-string unless the caller asked for a regular expression, with the pattern carried
+as the argument of `-e` so one beginning with `-` was a pattern rather than an option; because
+git greps tracked files, no pattern reached `.git`. `read` took a list of paths as well as a
 single one, since materialising a tree one round trip per file is a reader that reads less
-than it should, and it answers with what it skipped and why rather than dropping files
-quietly. And `open` takes a `depth`, which makes a shallow single-branch clone — refused
+than it should, and it answered with what it skipped and why rather than dropping files
+quietly. And `open` took a `depth`, which made a shallow single-branch clone — refused
 together with `branch`, since a single-branch clone cannot see whether the working branch
 exists on the remote and would answer from the base instead, and read-only, since `commit`
-refuses on a shallow workspace rather than failing later at a push the remote rejects. A
-clone that does not fit `CREDENTIAL_PROXY_MAX_CLONE_BYTES` is removed and refused; the ceiling
-bounds what stays on the volume, not what a clone transiently writes.
+refused on a shallow workspace rather than failing later at a push the remote rejects. A
+clone that did not fit `CREDENTIAL_PROXY_MAX_CLONE_BYTES` was removed and refused. The
+`snapshot` verb that replaced all four is stateless; the next paragraph describes it.
 
 The agent-facing surface for all of it is the `inspect-repository` skill, which is the thing a
 list of protocol verbs does not give you: without a skill naming the capability, the agent has
-no way to know that reading somebody else's code is still possible. Its `clone` subcommand
-pages the listing, batches the reads and writes the files into a scratch directory; what lands
-is source with no repository around it, which is the same property the write path has for the
-same reason. Its `open`/`grep`/`fetch`/`close` sequence is for repositories too large to copy,
-and the handle rather than a directory is what travels between the agent's turns. On a broker
-that has not been armed, `clone` falls back to the leased checkout and says `"mode":
-"directory"`; the handle subcommands say they cannot serve the request instead of pretending.
+no way to know that reading somebody else's code is still possible. Its `clone` command takes
+one revision through the broker's stateless `snapshot` verb (`/v1/vcs/snapshot`) and unpacks it
+into a scratch directory; what lands is source with no repository around it, which is the same
+property the write path has for the same reason. A repository over the snapshot ceiling is
+refused whole, and `--prefix` takes part of it. With no broker, `clone` falls back to
+the leased checkout and says `"mode": "directory"`. A broker older than the verb is an error that
+names the image to roll forward, because the sandbox's `git` has no transport for that checkout.
 
 What content-passing does not remove is the volume itself. The clone path still needs it, so
 the mount stays until the last skill has migrated and directory mode is deleted; the
@@ -2873,19 +3067,19 @@ after that. Nor does it change the exec path for `kubectl`, `gcloud` or `gh`, wh
 needed a shared filesystem — except that `gh` did, for `--body-file`, and now takes its
 documents on stdin instead.
 
-**The deny policy does not see the workspace verbs.** The proxy's policy matches on argv, and
-the workspace protocol has none: `commit` and `push` are JSON bodies on their own routes, not
+**The deny policy did not see the workspace verbs.** The proxy's policy matches on argv, and
+the workspace protocol had none: `commit` and `push` were JSON bodies on their own routes, not
 commands submitted to `/v1/exec`. So the rules that stop the agent merging its own pull
 request — no `gh pr merge`, no `gh pr review --approve`, no mutating `gh api`, no repository
-administration (#725) — do not apply to them. That is intended. `push` is the sanctioned
-write, the thing the write skills exist to do, and what it can do is bounded by the verb
-rather than by a pattern: it updates a branch, and it cannot merge, cannot approve or dismiss
-a review, and cannot change repository settings or branch protection, because there is no
-argv through which a caller could ask it to. It does trigger whatever CI the repository runs
-on a push, the same as any other push and bounded by the installation token's scope. The line
-worth writing down is that `commit` and `push` are a GitHub write path those `gh` rules do not
-cover, so reading the deny policy as the complete set of writes the agent can perform gives
-the wrong answer.
+administration (#725) — did not apply to them. That was intended. `push` was the sanctioned
+write, the thing the write skills exist to do, and what it could do was bounded by the verb
+rather than by a pattern: it updated a branch, and it could not merge, could not approve or
+dismiss a review, and could not change repository settings or branch protection, because there
+was no argv through which a caller could ask it to. It did trigger whatever CI the repository
+runs on a push, the same as any other push and bounded by the installation token's scope. The
+`/v1/vcs/*` verbs that replaced it are JSON bodies too, and the policy does not see them
+either. So reading the deny policy as the complete set of writes the agent can perform still
+gives the wrong answer.
 
 ### One replica
 
@@ -2900,22 +3094,42 @@ and the other state that keeps the broker at one pod.
 
 Building `credential-proxy` on the `platform` image would ship the model's personas,
 skills, plugins and cluster templates into the one container whose purpose is to be
-where credentials live. It builds on `agent-base` instead, through a `proxy-tools`
-stage that adds the credential-aware CLIs, the Envoy binary and the entrypoint, and a
-final stage that copies in the scripts directory. What it inherits from `agent-base`
-is the Hermes venv, the `k8s-event-watcher` binary and `/opt/defaults` — none of the
-agent's own content.
+where credentials live. Building it on `agent-base`, as it was for a time, kept the
+agent's own content out and still shipped the whole Hermes image: Node, a browser,
+compilers and about 150 Python distributions, none of which the proxy runs, all of
+them in reach of a process holding the install's tokens.
 
-Two consequences. `/opt/defaults/scripts` is now filled by two separate lists that
-have to agree rather than by one image being the other, which
-`scripts/test_check_prompt_assets.py` asserts. And `platform`, not
-`credential-proxy`, is the deepest chain shipped, so `scripts/check_image_layers.py`
-measures that one.
+It builds on the `ubuntu` base image instead, the one the inventory pins for
+the shell sandbox. A `proxy-tools` stage adds what the proxy runs and nothing else:
+the Python packages `deploy/docker/credential-proxy-requirements.txt` pins by hash;
+`gcloud`, `kubectl`, `gh` and `git`, the first three at stated versions; the Envoy
+binary and its config; the `k8s-event-watcher`, `drift-detector` and `a2a` binaries; and the
+entrypoint. A final stage copies in the scripts directory. Nothing of Hermes is in
+the image. The broker's scripts name one Hermes module, in an import guarded for the
+agent pod, and the broker takes the fallback.
 
-The federated credential path is written against the standard library alone for this
-reason: it runs in a container whose package set is inherited rather than declared for
-it, and a dependency added upstream to serve the agent is not a dependency the proxy
-should come to rely on.
+Three things are kept because something outside the image depends on them. Uid 10000
+keeps the name, group and home the Hermes image gave it, since the operator runs
+every container of this image as that uid. `/opt/hermes/.venv/bin/python3` stays as
+a symlink to the interpreter, for the tests and tools that `kubectl exec` that path
+in a running container, and for the scope publisher's Job, which the operator starts
+from this image with that path. `procps` stays for `start-services`. `curl` does not stay: the
+build downloads with it and then removes it.
+
+Three consequences. `/opt/defaults/scripts` is filled by two separate lists that have
+to agree rather than by one image being the other, which
+`scripts/test_check_prompt_assets.py` asserts. `platform`, not `credential-proxy`, is
+the deepest chain shipped, so `scripts/check_image_layers.py` measures that one. And
+the proxy's package set is declared rather than inherited: an import the broker or
+the scope publisher gains needs a line in `credential-proxy-requirements.in`, and
+`tests/test_credential_proxy_requirements.py` fails until it has one. The two images
+share no base layer, so a node pulls the proxy's base and packages separately from the
+agent image's.
+
+The federated credential path is written against the standard library alone. It was
+written that way while the package set was inherited, so that a dependency added
+upstream to serve the agent did not become one the proxy relied on. It stays that
+way: the path needs nothing more.
 
 ### Names and selectors
 
@@ -3032,16 +3246,17 @@ its own and take the annotation off the gateway's. Neither ships today.
 its callers, but `CREDENTIAL_PROXY_ALLOWED_CALLERS` names every calling ServiceAccount and
 nothing varies on which one presented the token. What separates them is the audience and
 the role table it feeds ([Caller authentication](#caller-authentication)), and that rests
-entirely on the operator projecting a distinct audience per Pod: an install whose broker
-has no `CREDENTIAL_PROXY_CHAT_AUDIENCE` is back to one role for every caller. Federation
-does not fix this one.
+entirely on the operator projecting a distinct audience per Pod: a service-account broker
+with no `CREDENTIAL_PROXY_CHAT_AUDIENCE`, or one equal to the shell's, refuses to start
+rather than give every caller one role. Federation does not fix this one.
 
 ---
 
 ## The Session KV store
 
 Part A of #737: the Session KV lives in a SQLite file at
-`/var/lib/kube-agents/session/session_kv.db`, in WAL mode, served over
+`/var/lib/kube-agents/session/session_kv.db`, in WAL mode (DELETE when the agent pod's
+runtime class pins it), served over
 `127.0.0.1:8699` with bearer authentication — **and** read and written directly as a
 file by several in-process clients. The direct-file access is what the incident used.
 
@@ -3082,7 +3297,7 @@ which argues for doing it early regardless of where it sits in the threat model.
 
 An earlier claim that `runtimeClassName: gvisor` is "nearly free" was wrong.
 [#610](https://github.com/gke-labs/kube-agents/issues/610) records gVisor corrupting
-WAL-mode SQLite on the gofer-backed mount, and `session_kv.db` is WAL-mode SQLite.
+WAL-mode SQLite on the gofer-backed mount, and `session_kv.db` was WAL-mode SQLite.
 
 That is a fact about the agent pod, which is where the session DB lives. The sandbox
 pod holds no SQLite, so it can run under the sentry while the agent pod does not —
@@ -3091,10 +3306,11 @@ for the runtime rather than for the design.
 
 Since then the agent pod's `runtimeClassName` has come to pin Hermes' own databases
 (`state.db`, `kanban.db` and the stores Hermes opens the same way) to the DELETE journal
-mode and convert existing ones once at start-up; the
+mode and convert existing ones once at start-up, and `session_kv.db` with them, since its
+server reads the same pin; the
 [CRD reference](../site/src/content/docs/operator/platformagent-crd.md) is canonical for
-what that covers. `session_kv.db` is not among them: it sets WAL itself, so it remains
-the database this split still protects. What it does still mean is that the
+what that covers. The OpenTelemetry plugin's live span store still sets WAL itself, so
+the split still protects it. What it does still mean is that the
 sandbox's storage has to be re-audited for SQLite whenever something new is written
 to `/opt/data`: the safety of the setting is a property of what the image puts there,
 not of the setting.

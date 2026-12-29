@@ -90,9 +90,9 @@ REQUEST_TIMEOUT_SECONDS = 30
 # agent's own (EVAL_GITHUB_APP_ID): the eval runs open their remediation pull
 # requests and write their ledger issues through the same installation, so the
 # sweep takes a share of that hour, not the whole of it. A close and its branch
-# delete are two writes; six runs an hour at this budget are 240 of the 500,
-# and a backlog drains across runs instead of in one burst. What a run leaves
-# is logged and reported.
+# delete are two writes; one run an hour at this budget is 40 of the 500, and
+# a backlog drains across runs instead of in one burst. What a run leaves is
+# logged and reported.
 WRITE_PAUSE_SECONDS = 1.0
 WRITE_BUDGET_PER_RUN = 40
 # A pull request left unclosed will cost its close and its branch delete, and
@@ -140,13 +140,25 @@ STALE_CLOSED_LABEL = "audit:stale-closed"
 JWT_LIFETIME_SECONDS = 540
 JWT_BACKDATE_SECONDS = 60
 
-# The App this signs as is the one the agent submits with (hack/ci-deploy.sh
-# hands it over as EVAL_GITHUB_APP_ID; a test pins the id to the provisioning
-# script), so the author to close for is its own bot: the slug GET /app
+# The App this signs as is the one the agent submits with (the project's row
+# of MINTER_APPS_FILE, which hack/ci-deploy.sh deploys; a test pins
+# DEFAULT_APP_ID to the provisioning script), so the author to close for is its own bot: the slug GET /app
 # returns under the same JWT, plus this suffix. Read rather than written out,
 # so a renamed App is followed instead of silently matching nothing.
 BOT_LOGIN_SUFFIX = "[bot]"
 DEFAULT_APP_ID = "4675512"
+# Which App a project's repository is on: the pool's repositories can be
+# spread over copies of the App, one per row of MINTER_APPS_FILE (App id, installation
+# id, the version of the project's KMS key that holds the App's private key),
+# MINTER_APP_SHARD_SIZE projects per row in number order, the rule
+# hack/ci-deploy.sh deploys by (minter_app_for_project; a test holds the two
+# sizes equal). One row serves the whole pool; with more, a project past the
+# last row is swept as the first row's App, DEFAULT_APP_ID. An App id given on the command line stands for every project,
+# with KMS_KEY_VERSION.
+MINTER_APPS_FILE = pathlib.Path(__file__).resolve().parent / "eval" / "minter-apps.txt"
+MINTER_APP_SHARD_SIZE = 10
+MINTER_APP_ROW_FIELDS = 3
+POOL_PROJECT_NUMBER_RE = re.compile(r"-([0-9]+)$")
 
 # What this asks for: pull_requests to close, contents to delete the head
 # branch (a ref delete is a contents write), issues to label an audit pull
@@ -195,10 +207,10 @@ DEFAULT_BOSKOS_OWNER = "ci-kube-agents-pull-sweep"
 # A sweep killed mid-hold (deadline, node loss) would leave its project in
 # BOSKOS_SWEEP_STATE: not free, not busy, unusable. Each run starts by asking
 # Boskos to return anything that has sat there longer than this to free -- its
-# own /reset, a Go duration. Under the periodic's ten-minute interval, so the
-# very next run returns a strand (15m would have let one sit for two or three
-# runs). A live hold's LastUpdate is refreshed by the heartbeat, so a sweep
-# that runs for minutes stays outside the window; only a dead run's is inside.
+# own /reset, a Go duration. Under the periodic's interval, so the very next
+# run returns a strand. A live hold's LastUpdate is refreshed by the heartbeat,
+# so a sweep that runs for minutes stays outside the window; only a dead run's
+# is inside.
 BOSKOS_STRANDED_AFTER = "5m"
 TERMINATED_EXIT_CODE = boskos_pool.TERMINATED_EXIT_CODE
 Terminated = boskos_pool.Terminated
@@ -279,7 +291,42 @@ def _b64(raw):
     return base64.urlsafe_b64encode(raw).rstrip(b"=")
 
 
-def kms_sign(project, signing_input, runner=subprocess.run):
+def minter_apps(path=MINTER_APPS_FILE):
+    """The rows of MINTER_APPS_FILE as (App id, installation id, key version) strings."""
+    rows = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        fields = line.split("#", 1)[0].split()
+        if not fields:
+            continue
+        if len(fields) != MINTER_APP_ROW_FIELDS or not all(field.isdigit() for field in fields):
+            raise SweepError("%s line %d is not '<App id> <installation id> <KMS key version>'" % (path, number))
+        rows.append(tuple(fields))
+    if not rows:
+        raise SweepError("%s names no token-minter App" % path)
+    return rows
+
+
+def minter_app_for(project, apps=None):
+    """(App id, KMS key version) of the minter App whose installation holds `project`'s repository.
+
+    One row serves the whole pool; with more, a project past the last row gets the first row's with a warning."""
+    apps = minter_apps() if apps is None else apps
+    numbered = POOL_PROJECT_NUMBER_RE.search(project)
+    shard = (max(1, int(numbered.group(1))) - 1 if numbered else 0) // MINTER_APP_SHARD_SIZE
+    if len(apps) == 1:
+        shard = 0
+    elif shard >= len(apps):
+        print(
+            "WARNING: %s is on minter App %d and %s has %d row(s); sweeping as minter App 1"
+            % (project, shard + 1, MINTER_APPS_FILE.name, len(apps)),
+            file=sys.stderr,
+        )
+        shard = 0
+    app_id, _, key_version = apps[shard]
+    return app_id, key_version
+
+
+def kms_sign(project, signing_input, runner=subprocess.run, key_version=KMS_KEY_VERSION):
     """PKCS#1 v1.5 SHA-256 signature over `signing_input`, by the project's key.
 
     gcloud rather than the KMS REST API: the periodic's image is the Cloud SDK,
@@ -300,7 +347,7 @@ def kms_sign(project, signing_input, runner=subprocess.run):
                 "--location=%s" % KMS_LOCATION,
                 "--keyring=%s" % KMS_KEYRING,
                 "--key=%s" % KMS_KEY,
-                "--version=%s" % KMS_KEY_VERSION,
+                "--version=%s" % key_version,
                 "--digest-algorithm=%s" % KMS_DIGEST_ALGORITHM,
                 "--input-file=%s" % input_path,
                 "--signature-file=%s" % signature_path,
@@ -324,7 +371,7 @@ def kms_sign(project, signing_input, runner=subprocess.run):
     return signature
 
 
-def app_jwt(app_id, project, runner=subprocess.run):
+def app_jwt(app_id, project, runner=subprocess.run, key_version=KMS_KEY_VERSION):
     """An App JWT signed by the copy of the key in `project`'s KMS."""
     now = int(time.time())
     header = _b64(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
@@ -339,7 +386,7 @@ def app_jwt(app_id, project, runner=subprocess.run):
         ).encode()
     )
     signing_input = header + b"." + payload
-    return (signing_input + b"." + _b64(kms_sign(project, signing_input, runner))).decode("ascii")
+    return (signing_input + b"." + _b64(kms_sign(project, signing_input, runner, key_version))).decode("ascii")
 
 
 def api(method, path, authorization, body=None, limit_as_error=False):
@@ -429,7 +476,10 @@ def scoped_token(app_id, project, repo, runner=subprocess.run):
     JWT names the App's slug, and its pull requests are authored by that plus
     BOT_LOGIN_SUFFIX.
     """
-    bearer = "Bearer " + app_jwt(app_id, project, runner)
+    key_version = KMS_KEY_VERSION
+    if app_id is None:
+        app_id, key_version = minter_app_for(project)
+    bearer = "Bearer " + app_jwt(app_id, project, runner, key_version)
     try:
         slug = _field(api("GET", "/app", bearer), "slug", "the App lookup", repo)
         installation = _field(api("GET", "/repos/%s/installation" % repo, bearer), "id", "the installation lookup", repo)
@@ -794,8 +844,11 @@ def sweep_gitlab_project(project, path, token, dry_run=False):
         exc.closed = len(record["closed"])
         raise
     except gitlab.RateLimited as exc:
-        # The GitHub pass's rule: a limit ends the run, and the projects
-        # Boskos still hands out are held and released untouched.
+        # Raised only once a request stayed refused through the module's
+        # Retry-After waits (a single 429 is waited out there and the project
+        # carries on, kube-agents#5215). Then the GitHub pass's rule: the run
+        # ends, and the projects Boskos still hands out are held and released
+        # untouched.
         raise RateLimited(str(exc), closed=len(record["closed"]))
     except gitlab.ResetError as exc:
         # The module's refusals (a path outside the pool, a lookup without a
@@ -899,7 +952,7 @@ def sweep_pool(server, owner, app_id, mapping, dry_run=False, runner=subprocess.
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "--app-id", default=DEFAULT_APP_ID, help="the agent's GitHub App id (EVAL_GITHUB_APP_ID)"
+        "--app-id", default=None, help="the agent's GitHub App id (default: each project's row in %s)" % MINTER_APPS_FILE.name
     )
     parser.add_argument(
         "--dry-run", action="store_true", help="report what would close, change nothing"

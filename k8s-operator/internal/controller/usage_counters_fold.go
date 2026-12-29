@@ -39,8 +39,21 @@ const (
 	// ceiling far below it. A body whose addition would exceed it is refused
 	// with the baseline advanced, so an honest burst past it costs that
 	// interval's count once, and a body that is not the listener's can raise
-	// a total by at most this much per poll.
+	// a total by at most this much per poll. The three inference totals take
+	// their own ceilings (usageDeltaCeilingFor): a model call bills thousands
+	// of tokens, and one five-minute interval of a busy install is millions.
 	usageDeltaCeiling int64 = 10000
+	// usageTokenDeltaCeiling bounds what one LiteLLM pod's body may add to a
+	// token total in one poll: a hundred million tokens in five minutes is
+	// three hundred thousand a second, past what any model the install can
+	// reach bills through one gateway pod, so an honest interval always
+	// folds, and a body that is not LiteLLM's can raise a token total by at
+	// most this much per poll.
+	usageTokenDeltaCeiling int64 = 100_000_000
+	// usageSpendDeltaCeiling bounds what one LiteLLM pod's body may add to
+	// the spend total in one poll, in micro-dollars: a thousand dollars in
+	// five minutes, the same reasoning at the price of the dearest model.
+	usageSpendDeltaCeiling int64 = 1_000_000_000
 	// usageTotalCeiling is the read-back bound on a stored total: the largest
 	// integer a float64 holds exactly. The operator keeps a total as an int64
 	// end to end, but a reader that decodes the CR's JSON untyped, a dynamic
@@ -68,6 +81,20 @@ const (
 	usageCounterChatTurnsErrored      = "chatTurnsErroredTotal"
 	usageCounterBackgroundTasksGaveUp = "backgroundTasksGaveUpTotal"
 	usageCounterNegativeFeedback      = "negativeFeedbackTotal"
+	usageCounterPositiveFeedback      = "positiveFeedbackTotal"
+	// The two ratings of the posts the agent made on its own (alerts and
+	// scheduled or audit reports), kept apart from the answer ratings above.
+	usageCounterAutonomousNegativeFeedback = "autonomousNegativeFeedbackTotal"
+	usageCounterAutonomousPositiveFeedback = "autonomousPositiveFeedbackTotal"
+	// The three inference totals, read from the LiteLLM pods: the tokens in
+	// and out, and the spend in micro-dollars (usageSpendMicrosPerUSD).
+	usageCounterInputTokens  = "inputTokensTotal"
+	usageCounterOutputTokens = "outputTokensTotal"
+	usageCounterSpendMicros  = "spendMicrosUSDTotal"
+	// The two ComputeClass stockout report totals, read from the A2A gateway's
+	// event_reports_total under trigger event-watcher/ccc-stockout.
+	usageCounterStockoutReportsPosted       = "stockoutReportsPostedTotal"
+	usageCounterStockoutReportsStoredNoHome = "stockoutReportsStoredNoHomeTotal"
 	// The two counters an earlier release kept for the proposals merged and
 	// closed unmerged, which are readings now (usageReadingSpecs): a document
 	// that carries them has their totals and pod entries dropped on read
@@ -86,8 +113,16 @@ const (
 	// counters project to, and the name the Warning for a failed listener
 	// carries. The field is in status.usage's first schema, so it has no
 	// pruning record of its own.
-	usageStatusFieldSessions          = "sessionsTotal"
+	usageStatusFieldSessions = "sessionsTotal"
+	// usageStatusFieldChatSessions is the status field the chat half alone
+	// projects to, and its pruning record's key: it arrived after the first
+	// schema, and usageExportFieldsOfRecord maps a record named for its
+	// field to that field.
+	usageStatusFieldChatSessions      = "chatSessionsTotal"
 	usageCounterToolExecutionsBlocked = "toolExecutionsBlockedTotal"
+	// usageCounterPRsScannedForMemory is the broker's count of pull requests
+	// fetched from a forge for decision-memory scanning.
+	usageCounterPRsScannedForMemory = "prsScannedForMemoryTotal"
 	// usagePodEntryKeySeparator joins a pod UID and a counter into an entry
 	// key; a UID carries no slash.
 	usagePodEntryKeySeparator = "/"
@@ -100,15 +135,31 @@ var (
 	usageGatewayCounters = []string{usageCounterEventsIngested, usageCounterSessionsTriage}
 	usageChatCounters    = []string{usageCounterChatMessagesInbound, usageCounterSessionsChat, usageCounterChatTurnsErrored, usageCounterBackgroundTasksGaveUp, usageCounterNegativeFeedback}
 	// usageA2AChatCounters are the counters the A2A gateway's body feeds: the
-	// chat counter, the chat sessions and the errored turns through its own
-	// families, and not the board's gave_up cards, which the chat_metrics
-	// listener alone serves, nor the thumbs-downs, which the Hermes gateway's
-	// reaction hook alone counts; asking would seed an idle entry per A2A pod
-	// and name the field in that pod's Warning.
-	usageA2AChatCounters = []string{usageCounterChatMessagesInbound, usageCounterSessionsChat, usageCounterChatTurnsErrored}
-	usageBrokerCounters  = []string{usageCounterToolExecutions, usageCounterRemediationsProposed, usageCounterToolExecutionsBlocked, usageCounterBrokerFailures}
+	// chat counter, the chat sessions, the errored turns, the two answer
+	// ratings, the two post ratings and the two stockout report counters
+	// through its own families, and not the
+	// board's gave_up cards, which the chat_metrics listener alone serves;
+	// asking would seed an idle entry per A2A pod and name the field in that
+	// pod's Warning. The thumbs-ups, the post ratings and the stockout report
+	// counters are the A2A
+	// gateway's alone: the Hermes gateway's reaction hook counts thumbs-downs
+	// on answers only, so usageChatCounters does not ask for them.
+	usageA2AChatCounters = []string{usageCounterChatMessagesInbound, usageCounterSessionsChat, usageCounterChatTurnsErrored, usageCounterNegativeFeedback, usageCounterPositiveFeedback, usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback, usageCounterStockoutReportsPosted, usageCounterStockoutReportsStoredNoHome}
+	// usageStockoutReportCounters are the two ComputeClass stockout report
+	// counters that share one pruning record (usageNewerFieldStockoutReports),
+	// since they arrived in one release.
+	usageStockoutReportCounters = []string{usageCounterStockoutReportsPosted, usageCounterStockoutReportsStoredNoHome}
+	usageBrokerCounters         = []string{usageCounterToolExecutions, usageCounterRemediationsProposed, usageCounterToolExecutionsBlocked, usageCounterBrokerFailures, usageCounterPRsScannedForMemory}
+	// usageExecTierCounters are the broker counters the exec tier's pods move:
+	// the commands they run, refuse or fail. The version-control counters are
+	// the stateful broker's alone, because /v1/vcs is not served on an exec pod.
+	usageExecTierCounters = []string{usageCounterToolExecutions, usageCounterToolExecutionsBlocked, usageCounterBrokerFailures}
+	// usageLiteLLMCounters are the counters each LiteLLM pod's body feeds, in
+	// the order the status names them; the three share one pruning record
+	// (usageNewerFieldInference), since they arrived in one release.
+	usageLiteLLMCounters = []string{usageCounterInputTokens, usageCounterOutputTokens, usageCounterSpendMicros}
 	// usageCounters is every counter the document keeps and the status seeds.
-	usageCounters = []string{usageCounterToolExecutions, usageCounterEventsIngested, usageCounterRemediationsProposed, usageCounterChatMessagesInbound, usageCounterSessionsTriage, usageCounterSessionsChat, usageCounterToolExecutionsBlocked, usageCounterBrokerFailures, usageCounterChatTurnsErrored, usageCounterBackgroundTasksGaveUp, usageCounterNegativeFeedback}
+	usageCounters = []string{usageCounterToolExecutions, usageCounterEventsIngested, usageCounterRemediationsProposed, usageCounterChatMessagesInbound, usageCounterSessionsTriage, usageCounterSessionsChat, usageCounterToolExecutionsBlocked, usageCounterBrokerFailures, usageCounterPRsScannedForMemory, usageCounterChatTurnsErrored, usageCounterBackgroundTasksGaveUp, usageCounterNegativeFeedback, usageCounterPositiveFeedback, usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback, usageCounterInputTokens, usageCounterOutputTokens, usageCounterSpendMicros, usageCounterStockoutReportsPosted, usageCounterStockoutReportsStoredNoHome}
 	// usageRetiredCounters are the counters an earlier release kept and this
 	// one does not: migrateUsageDocument drops them from a document.
 	usageRetiredCounters = []string{usageCounterRemediationsMerged, usageCounterRemediationsClosedUnmerged}
@@ -117,9 +168,17 @@ var (
 	// an unreachable fleet cluster through the relay produces every poll on
 	// an install nobody is using; the failed turns, each a failure whose
 	// message already moved the time; and a background card giving up, a
-	// failure, not the agent at work; and a thumbs-down, a person's verdict on
-	// a message that already moved it.
-	usageQuietCounters = map[string]bool{usageCounterBrokerFailures: true, usageCounterChatTurnsErrored: true, usageCounterBackgroundTasksGaveUp: true, usageCounterNegativeFeedback: true}
+	// failure, not the agent at work; and a rating either way, of an answer
+	// or of a post the agent made on its own, a person's verdict on a
+	// message, not the agent at work; and the three inference
+	// totals, which memory consolidation and the scheduled jobs move through
+	// LiteLLM with nobody asking, where the turn or command that billed them
+	// has already moved the time when it was activity.
+	usageQuietCounters = map[string]bool{
+		usageCounterBrokerFailures: true, usageCounterPRsScannedForMemory: true, usageCounterChatTurnsErrored: true, usageCounterBackgroundTasksGaveUp: true, usageCounterNegativeFeedback: true, usageCounterPositiveFeedback: true,
+		usageCounterAutonomousNegativeFeedback: true, usageCounterAutonomousPositiveFeedback: true,
+		usageCounterInputTokens: true, usageCounterOutputTokens: true, usageCounterSpendMicros: true,
+	}
 	// usageSessionsCounters is the pair that projects to usageStatusFieldSessions.
 	usageSessionsCounters = []string{usageCounterSessionsTriage, usageCounterSessionsChat}
 	// usageHumanCounters is the counter only a person moves: a chat message.
@@ -130,6 +189,19 @@ var (
 	// with a message this counter already counted.
 	usageHumanCounters = map[string]bool{usageCounterChatMessagesInbound: true}
 )
+
+// usageDeltaCeilingFor is the per-poll delta ceiling a counter takes, on every
+// adding branch: the token ceiling for the two token totals, the spend
+// ceiling for the spend total, and usageDeltaCeiling for every other counter.
+func usageDeltaCeilingFor(counter string) int64 {
+	switch counter {
+	case usageCounterInputTokens, usageCounterOutputTokens:
+		return usageTokenDeltaCeiling
+	case usageCounterSpendMicros:
+		return usageSpendDeltaCeiling
+	}
+	return usageDeltaCeiling
+}
 
 // usageStatusFieldFor is the status.usage field a document counter projects
 // to: the counter's own name, except the two sessions halves, which share one.
@@ -147,16 +219,35 @@ func usageSessionsTotal(totals map[string]int64) int64 {
 }
 
 // usageFieldFloor is the status floor of the field a counter projects to: the
-// counter's own for every counter but the sessions halves, whose one status
-// value the seed puts in the chat half. The unfolded rule reads this rather
-// than the half's own floor, because a zero floor means none of any sample is
-// in the total, and after a rollback and return the triage half's share of a
-// non-zero status is in the chat half's floor.
+// counter's own for every counter but the sessions halves, whose floor is the
+// two halves' summed floors, sessionsTotal as the seed split it
+// (usageStatusSeed). The unfolded rule reads this rather than the half's own
+// floor, because a zero floor means none of any sample is in the total, and
+// after a rollback and return the triage half's share of a non-zero status
+// may be in the chat half's floor.
 func usageFieldFloor(floors map[string]int64, counter string) int64 {
 	if slices.Contains(usageSessionsCounters, counter) {
-		return floors[usageCounterSessionsChat]
+		return floors[usageCounterSessionsChat] + floors[usageCounterSessionsTriage]
 	}
 	return floors[counter]
+}
+
+// usageBodyRead reports whether one of read, the counters a pod has entries
+// for, comes from the same listener body as counter: some pod group's list
+// holds both. A body is read whole or not at all, so such an entry means the
+// listener was read before and counter was not asked of it then.
+func usageBodyRead(read []string, counter string) bool {
+	for _, group := range [][]string{usageGatewayCounters, usageChatCounters, usageA2AChatCounters, usageBrokerCounters, usageLiteLLMCounters} {
+		if !slices.Contains(group, counter) {
+			continue
+		}
+		for _, other := range read {
+			if other != counter && slices.Contains(group, other) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // usagePodEntryKey is the document key of one pod's entry for one counter.
@@ -276,9 +367,10 @@ func usageUnfolded(doc *usageDocument, counter string) bool {
 // are baselined at their samples, and only a counter whose field's floor is
 // zero (usageFieldFloor), so that none of any sample can be in the total, is
 // recorded in Unfolded for foldUsage to add whole, on this poll or on the
-// first that reads the pod. The two sessions halves share one field: with a
-// status that carries sessions, neither half is unfolded, since the triage
-// half's share of that status sits in the chat half's floor.
+// first that reads the pod. The two sessions halves share one field, whose
+// floor is the halves' summed floors: with a status that carries sessions,
+// neither half is unfolded, since the triage half's share of that status sits
+// in the chat half's floor, or, under a split seed, in the triage half's own.
 // A retired counter (usageRetiredCounters) loses its total, its pod entries
 // and its unfolded mark, the same at either version, so the layout keeps its
 // version: dropping is idempotent, and every other counter keeps its baseline
@@ -375,14 +467,38 @@ type usageScrapedPod struct {
 	// Clusters is the watcher's cluster gauges, nil for any pod but a gateway's.
 	// Not folded: the poll projects the largest reading as it stands.
 	Clusters *usageClusterGauges
-	// Readings and ReadingsPresent are the broker's proposal readings, nil
-	// for any pod but a broker's. Not folded either: the poll projects the
-	// largest of each field across the brokers read (usageReadingsForPoll).
+	// FleetShape is the watcher's fleet-shape probe totals (nodes, node pools,
+	// controllers, pods, largest cluster pods), non-nil when at least one
+	// cluster was counted.
+	FleetShape *usageFleetShape
+	// Readings and ReadingsPresent are the readings the pod's target asked
+	// for: the broker's proposal readings or the A2A gateway's people reading,
+	// nil for any other pod. Not folded either: the poll projects the largest
+	// of each field across the pods read (usageReadingsForPoll).
 	Readings        map[string]int64
 	ReadingsPresent map[usageReadingKind]bool
 	// DataVolume is the watcher's data volume reading, nil for any pod but a
 	// gateway's and for a watcher body that carried none. Not folded either.
 	DataVolume *usageDataVolume
+	// Dispatcher is the chat plugin's kanban dispatcher reading, nil for any
+	// pod but the gateway's chat_metrics body. Not folded either.
+	Dispatcher *usageDispatcherReading
+	// ToolPairs is the broker's tool counter by tool and subcommand, nil for
+	// any pod but a broker's. Not folded either: the poll sums it across the
+	// broker pods read and projects the top rows (usageTopToolsForPoll).
+	ToolPairs map[usageToolPair]usageToolCounts
+	// Forges is the stateful broker's forge connection reading, nil for any
+	// pod but that broker's. Not folded either: the poll projects it into the
+	// ForgeConnected condition as it stands (usageForgesForPoll).
+	Forges *usageForgeReading
+	// Pace is the stateful broker's pace reading, nil for any other pod and
+	// for a broker that predates the series. Not folded either: a poll that
+	// reads none leaves the two pace conditions as they stand
+	// (usageForgePaceForPoll).
+	Pace *usageForgePaceReading
+	// SlackConnected is the A2A gateway's kubeagents_a2a_gateway_slack_connected
+	// gauge reading; nil when the body did not export the series.
+	SlackConnected *bool
 }
 
 // usageSeed is what a poll that finds no usable document starts from: the
@@ -474,8 +590,15 @@ func foldUsage(doc *usageDocument, agentUID string, seed usageSeed, live map[str
 	// set is the live pods the document already knew, so an entry recorded
 	// this poll, whose marker is this poll, resets no sibling.
 	markers := make(map[string]metav1.Time, len(doc.Pods))
+	// The counters the document already read on each pod, before this poll
+	// records anything: a counter first asked of a body the document already
+	// read under another counter (an upgrade that reads a new family from a
+	// listener it already scrapes) finds a sample that predates the asking,
+	// not one the pod started from zero.
+	readPods := map[string][]string{}
 	for key, entry := range doc.Pods {
 		markers[key] = entry.Marker
+		readPods[entry.PodUID] = append(readPods[entry.PodUID], entry.Counter)
 	}
 
 	candidates := map[string][]usageCandidate{}
@@ -487,6 +610,16 @@ func foldUsage(doc *usageDocument, agentUID string, seed usageSeed, live map[str
 	// first read later is the under-count that rule already accepts, taken
 	// over a set kept per pod.
 	folded := map[string]bool{}
+	// refusedInference is the pods whose body put one of the three inference
+	// totals past its ceiling this poll, on either adding branch. The three
+	// are one reading of one process, so they refuse together: a LiteLLM pod
+	// whose history is past the token ceiling when it is first read (an
+	// operator upgrade onto a pod that has run for weeks) would otherwise
+	// keep its spend and lose its tokens, or the reverse, and the status
+	// would carry a spend with no tokens behind it. Their candidates are
+	// dropped below, baselines advanced, and the three start together from
+	// the next poll's deltas.
+	refusedInference := map[string]bool{}
 	for _, s := range ordered {
 		key := usagePodEntryKey(s.UID, s.Counter)
 		entry, known := doc.Pods[key]
@@ -495,7 +628,8 @@ func foldUsage(doc *usageDocument, agentUID string, seed usageSeed, live map[str
 			// first recorded, it started from zero and none of it was seen, so
 			// the whole sample adds, under the ceiling; so does a sample for a
 			// counter the migration added unfolded, which no document and no
-			// status has seen any of; older on any other counter, or past the
+			// status has seen any of; older on any other counter, its listener
+			// already read under another counter (usageBodyRead), or past the
 			// ceiling, it is recorded and adds nothing.
 			entry = &usagePodEntry{Name: s.Name, PodUID: s.UID, Counter: s.Counter, Sample: s.Sample, StartTime: s.StartTime, Marker: stamp}
 			doc.Pods[key] = entry
@@ -540,7 +674,12 @@ func foldUsage(doc *usageDocument, agentUID string, seed usageSeed, live map[str
 			// interval of messages counts. Max counters are read on every
 			// replica from the first poll, so none reaches here that way.
 			youngProcess := usageAggregationFor(s.Counter) == usageAggregateSum && s.StartTime != nil && *s.StartTime > float64(doc.FirstRecorded.Unix())
-			if (s.Created.After(doc.FirstRecorded.Time) || unfolded || youngProcess) && s.Sample <= usageDeltaCeiling {
+			fresh := !usageBodyRead(readPods[s.UID], s.Counter) && (s.Created.After(doc.FirstRecorded.Time) || youngProcess)
+			wholeSample := fresh || unfolded
+			if wholeSample && s.Sample > usageDeltaCeilingFor(s.Counter) && slices.Contains(usageLiteLLMCounters, s.Counter) {
+				refusedInference[s.UID] = true
+			}
+			if wholeSample && s.Sample <= usageDeltaCeilingFor(s.Counter) {
 				candidates[s.Counter] = append(candidates[s.Counter], usageCandidate{entry: entry, delta: s.Sample, sample: s.Sample, startTime: s.StartTime})
 			}
 			continue
@@ -574,7 +713,10 @@ func foldUsage(doc *usageDocument, agentUID string, seed usageSeed, live map[str
 		}
 
 		delta, adds := usageBranch(entry, s)
-		if !adds || delta > usageDeltaCeiling {
+		if !adds || delta > usageDeltaCeilingFor(s.Counter) {
+			if adds && slices.Contains(usageLiteLLMCounters, s.Counter) {
+				refusedInference[s.UID] = true
+			}
 			// Refused, and because the body parsed the baseline advances to
 			// it: a refusal that kept the baseline would be repeated on every
 			// poll until the pod restarted.
@@ -590,6 +732,28 @@ func foldUsage(doc *usageDocument, agentUID string, seed usageSeed, live map[str
 		doc.Unfolded = slices.DeleteFunc(doc.Unfolded, func(counter string) bool { return folded[counter] })
 		if len(doc.Unfolded) == 0 {
 			doc.Unfolded = nil
+		}
+	}
+	for _, counter := range usageLiteLLMCounters {
+		if len(refusedInference) == 0 {
+			break
+		}
+		kept := candidates[counter][:0]
+		for _, c := range candidates[counter] {
+			if !refusedInference[c.entry.PodUID] {
+				kept = append(kept, c)
+				continue
+			}
+			// A sibling of a refused total: dropped as the refused one was,
+			// its baseline advanced to the body it would have added.
+			if advanceUsageBaseline(c.entry, c.sample, c.startTime) {
+				changed = true
+			}
+		}
+		if len(kept) == 0 {
+			delete(candidates, counter)
+		} else {
+			candidates[counter] = kept
 		}
 	}
 

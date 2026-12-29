@@ -44,7 +44,9 @@ import (
 
 // splitReadinessAgent is the CR these tests report on. Deliberately plainer than
 // brokerPodAgent: no chat integration, because nothing here depends on the
-// relays and their absence keeps the status under test to the three workloads.
+// relays. Every install renders the A2A stack, so the tests on the three
+// split workloads stand it up (a2aStackUp and a2aGatewayWorkload) and hold
+// the status under test to the workload each is about.
 func splitReadinessAgent() *agentv1alpha1.PlatformAgent {
 	return &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
@@ -125,10 +127,13 @@ func a2aStackUp(agent *agentv1alpha1.PlatformAgent) []client.Object {
 func a2aStateFrom(t *testing.T, ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent) a2aProvisionState {
 	t.Helper()
 	cl := r.Client
-	if !a2aStackRendering(agent) {
-		return a2aProvisionState{}
+	// The server count as the CR already carries it: a settled pass has
+	// nothing to write for it (busReplicasStatusCurrent).
+	state := a2aProvisionState{jobName: buildA2AProvisionJob(agent).Name, busReplicasPersisted: agent.Status.BusReplicas}
+	// So is the bus version the guard last reported.
+	if c := meta.FindStatusCondition(agent.Status.Conditions, a2aBusServerVersionConditionType); c != nil {
+		state.busVersion = a2aBusVersionState{status: c.Status, reason: c.Reason, message: c.Message}
 	}
-	state := a2aProvisionState{jobName: buildA2AProvisionJob(agent).Name}
 	gw := &appsv1.Deployment{}
 	if err := cl.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, gw); err == nil {
 		state.gatewayWaking = gw.Status.ReadyReplicas < 1 && a2aGatewayConditionStands(agent)
@@ -161,7 +166,7 @@ func settleStatus(t *testing.T, agent *agentv1alpha1.PlatformAgent, objects ...c
 	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 
 	ctx := context.Background()
-	phase, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), a2aStateFrom(t, ctx, r, agent))
+	phase, _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), a2aStateFrom(t, ctx, r, agent))
 	if err != nil {
 		t.Fatalf("updateStatusReady failed: %v", err)
 	}
@@ -172,27 +177,13 @@ func settleStatus(t *testing.T, agent *agentv1alpha1.PlatformAgent, objects ...c
 	return phase, cond.Message
 }
 
-// TestReadyMeansAllThreeWorkloads is the whole point of the gating: only the
-// full set earns the phase.
-func TestReadyMeansAllThreeWorkloads(t *testing.T) {
-	agent := splitReadinessAgent()
-	phase, msg := settleStatus(t, agent, readyGateway(agent), shellSandbox(agent, 1), credentialBroker(agent, 1))
-
-	if phase != "Ready" {
-		t.Errorf("got phase %q, want Ready: all three workloads have a ready replica", phase)
-	}
-	if want := "Gateway, shell sandbox and credential broker are all ready"; msg != want {
-		t.Errorf("got message %q, want %q", msg, want)
-	}
-}
-
 // TestAGatewayWithoutItsShellIsNotReady is the regression the split introduced.
 // Before it, the credential runtime was a native sidecar and a sandbox that
 // could not start held the gateway Pod out of readiness; afterwards the gateway
 // becomes Ready on its own while the model cannot run a single command.
 func TestAGatewayWithoutItsShellIsNotReady(t *testing.T) {
 	agent := splitReadinessAgent()
-	phase, msg := settleStatus(t, agent, readyGateway(agent), credentialBroker(agent, 1))
+	phase, msg := settleStatus(t, agent, append(a2aStackUp(agent), readyGateway(agent), credentialBroker(agent, 1), a2aGatewayWorkload(agent, 1))...)
 
 	if phase != "Provisioning" {
 		t.Errorf("got phase %q, want Provisioning: the agent has no shell to run commands in", phase)
@@ -209,7 +200,7 @@ func TestAGatewayWithoutItsShellIsNotReady(t *testing.T) {
 // chat for minutes while the CR named the Deployment and nothing else.
 func TestAGatewayWithoutItsBrokerIsNotReady(t *testing.T) {
 	agent := splitReadinessAgent()
-	phase, msg := settleStatus(t, agent, readyGateway(agent), shellSandbox(agent, 1), credentialBroker(agent, 0))
+	phase, msg := settleStatus(t, agent, append(a2aStackUp(agent), readyGateway(agent), shellSandbox(agent, 1), credentialBroker(agent, 0), a2aGatewayWorkload(agent, 1))...)
 
 	if phase != "Provisioning" {
 		t.Errorf("got phase %q, want Provisioning: nothing in the agent can mint a credential", phase)
@@ -229,7 +220,7 @@ func TestABrokerlessInstallWithGoogleChatNamesThePubSubWait(t *testing.T) {
 	agent.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{
 		GoogleChat: &agentv1alpha1.GoogleChatSpec{Enabled: ptr.To(true)},
 	}
-	_, msg := settleStatus(t, agent, readyGateway(agent), shellSandbox(agent, 1), credentialBroker(agent, 0))
+	_, msg := settleStatus(t, agent, append(a2aStackUp(agent), readyGateway(agent), shellSandbox(agent, 1), credentialBroker(agent, 0), a2aGatewayWorkload(agent, 1))...)
 
 	want := "Waiting for Deployment test-agent-credential-proxy to become ready; " +
 		"while the credential broker is away, brokered commands fail and Google Chat messages wait in Pub/Sub"
@@ -243,7 +234,7 @@ func TestABrokerlessInstallWithGoogleChatNamesThePubSubWait(t *testing.T) {
 // of two sends them back for a second round after they have fixed it.
 func TestTheMessageNamesEveryWorkloadItIsWaitingOn(t *testing.T) {
 	agent := splitReadinessAgent()
-	phase, msg := settleStatus(t, agent, readyGateway(agent))
+	phase, msg := settleStatus(t, agent, append(a2aStackUp(agent), readyGateway(agent), a2aGatewayWorkload(agent, 1))...)
 
 	if phase != "Provisioning" {
 		t.Errorf("got phase %q, want Provisioning", phase)
@@ -291,6 +282,10 @@ func TestReadSplitWorkloadsReportsAnAbsentObjectAsNotReady(t *testing.T) {
 	want := []splitWorkloadStatus{
 		{name: "test-agent-shell", kind: "StatefulSet", ready: 0},
 		{name: "test-agent-credential-proxy", kind: "Deployment", ready: 0},
+		{name: "test-agent-a2a-nats", kind: "StatefulSet", ready: 0},
+		{name: "test-agent-a2a-callout", kind: "Deployment", ready: 0},
+		{name: strings.TrimSuffix(agent.Name+a2aProvisionJobNameInfix, "-"), kind: "Job", ready: 0},
+		{name: "test-agent-a2a-gateway", kind: "Deployment", ready: 0},
 	}
 	if len(workloads) != len(want) {
 		t.Fatalf("got %d workloads, want %d: %#v", len(workloads), len(want), workloads)
@@ -302,22 +297,20 @@ func TestReadSplitWorkloadsReportsAnAbsentObjectAsNotReady(t *testing.T) {
 	}
 }
 
-// Under mode next the rest of the stack counts too: NATS, the auth callout,
-// the provisioning Job's first completion and the A2A gateway. They belong
-// here for the same reason the shell and the broker do — a next install
-// without them serves no A2A request, and the agent gateway's own readiness
+// The rest of the stack counts too: NATS, the auth callout, the provisioning
+// Job's first completion and the A2A gateway. They belong here for the same
+// reason the shell and the broker do — an install without them serves no A2A
+// request, and the agent gateway's own readiness
 // says nothing about that — and the gateway for one more reason the others do
 // not have: the operator withholds it deliberately, in
 // a2aGatewayWaitsForCallout while the auth callout is short of serving, and
 // in reconcileA2A's backend gate while the install configures no chat
 // backend. These tests are what a reader sees during those holds.
 
-// splitReadinessNextAgent is the same CR on an install that renders the A2A
-// stack.
+// splitReadinessNextAgent is the same CR; every install renders the A2A
+// stack, and the name marks the tests that count its workloads.
 func splitReadinessNextAgent() *agentv1alpha1.PlatformAgent {
-	agent := splitReadinessAgent()
-	agent.Spec.Mode = ptr.To(string(ModeNext))
-	return agent
+	return splitReadinessAgent()
 }
 
 func a2aGatewayWorkload(agent *agentv1alpha1.PlatformAgent, ready int32) *appsv1.Deployment {
@@ -327,14 +320,15 @@ func a2aGatewayWorkload(agent *agentv1alpha1.PlatformAgent, ready int32) *appsv1
 	}
 }
 
-// TestANextInstallCountsItsA2AGateway: the full set, and the sentence says so.
-func TestANextInstallCountsItsA2AGateway(t *testing.T) {
+// TestReadyMeansEveryWorkload is the whole point of the gating: only the
+// full set, the A2A gateway among it, earns the phase, and the sentence says so.
+func TestReadyMeansEveryWorkload(t *testing.T) {
 	agent := splitReadinessNextAgent()
 	objects := append(a2aStackUp(agent), readyGateway(agent), shellSandbox(agent, 1), credentialBroker(agent, 1), a2aGatewayWorkload(agent, 1))
 	phase, msg := settleStatus(t, agent, objects...)
 
 	if phase != "Ready" {
-		t.Errorf("got phase %q, want Ready: every workload the mode renders has a ready replica", phase)
+		t.Errorf("got phase %q, want Ready: every workload the operator renders has a ready replica", phase)
 	}
 	if want := "Gateway, shell sandbox, credential broker, NATS, auth callout, bus provisioning and A2A gateway are all ready"; msg != want {
 		t.Errorf("got message %q, want %q", msg, want)
@@ -357,39 +351,6 @@ func TestAWithheldA2AGatewayIsNotReady(t *testing.T) {
 		t.Errorf("got phase %q, want Provisioning: the install renders an A2A gateway and has none", phase)
 	}
 	if want := "Waiting for Deployment test-agent-a2a-gateway to become ready"; msg != want {
-		t.Errorf("got message %q, want %q", msg, want)
-	}
-}
-
-// TestATodayInstallDoesNotWaitOnAnA2AGateway keeps the dark stack dark. A today
-// install renders no A2A gateway, so requiring one would hold every one of them
-// at Provisioning forever.
-func TestATodayInstallDoesNotWaitOnAnA2AGateway(t *testing.T) {
-	agent := splitReadinessAgent()
-	phase, msg := settleStatus(t, agent, readyGateway(agent), shellSandbox(agent, 1), credentialBroker(agent, 1))
-
-	if phase != "Ready" {
-		t.Errorf("got phase %q, want Ready: a today install has no A2A gateway to wait on", phase)
-	}
-	if want := "Gateway, shell sandbox and credential broker are all ready"; msg != want {
-		t.Errorf("got message %q, want %q", msg, want)
-	}
-}
-
-// TestVersionSkewDoesNotAddASecondReasonToHoldReady. An unrecognized mode leaves
-// the A2A objects frozen rather than reconciled, on a CR the reconciler is
-// already reporting Degraded/ModeNotRecognized. Counting a gateway that nothing
-// is reconciling would report the freeze as a fault of its own, which is why
-// this reads a2aStackRendering and not a2aAgentSurface.
-func TestVersionSkewDoesNotAddASecondReasonToHoldReady(t *testing.T) {
-	agent := splitReadinessAgent()
-	agent.Spec.Mode = ptr.To("next-but-newer")
-	phase, msg := settleStatus(t, agent, readyGateway(agent), shellSandbox(agent, 1), credentialBroker(agent, 1))
-
-	if phase != "Ready" {
-		t.Errorf("got phase %q, want Ready: the skew is the CR's problem, not a missing workload", phase)
-	}
-	if want := "Gateway, shell sandbox and credential broker are all ready"; msg != want {
 		t.Errorf("got message %q, want %q", msg, want)
 	}
 }
@@ -514,9 +475,9 @@ func TestALegacyConditionOnADarkGatewayWaitsForTheReplica(t *testing.T) {
 	}
 }
 
-// TestReadyWaitsOnEveryWorkloadTheModeRenders: NATS, the callout and the
+// TestReadyWaitsOnEveryWorkloadTheOperatorRenders: NATS, the callout and the
 // provisioning Job each hold Ready on their own and are named when they do.
-func TestReadyWaitsOnEveryWorkloadTheModeRenders(t *testing.T) {
+func TestReadyWaitsOnEveryWorkloadTheOperatorRenders(t *testing.T) {
 	agent := splitReadinessNextAgent()
 	base := func() []client.Object {
 		return []client.Object{discordBotSecret(agent), readyGateway(agent), shellSandbox(agent, 1), credentialBroker(agent, 1), a2aGatewayWorkload(agent, 1)}
@@ -647,7 +608,7 @@ func TestBusProvisionedIsPersistedWhenNothingElseChanged(t *testing.T) {
 	// Settle the rest of the status the writer compares, then take the
 	// record away and persist that, so the record is the only thing the
 	// next pass finds different.
-	if _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), a2aStateFrom(t, ctx, r, agent)); err != nil {
+	if _, _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), a2aStateFrom(t, ctx, r, agent)); err != nil {
 		t.Fatal(err)
 	}
 	meta.RemoveStatusCondition(&agent.Status.Conditions, busProvisionedConditionType)
@@ -659,7 +620,7 @@ func TestBusProvisionedIsPersistedWhenNothingElseChanged(t *testing.T) {
 		t.Fatalf("precondition: the settled CR is not Ready: %+v", ready)
 	}
 
-	phase, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), a2aStateFrom(t, ctx, r, agent))
+	phase, _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), a2aStateFrom(t, ctx, r, agent))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -697,7 +658,7 @@ func TestTheStatusWriterReadsTheReadyCountItself(t *testing.T) {
 	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 	ctx := context.Background()
 	decided := a2aProvisionState{done: true, jobName: buildA2AProvisionJob(agent).Name, gatewayWaking: true}
-	phase, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), decided)
+	phase, _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), decided)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -706,17 +667,6 @@ func TestTheStatusWriterReadsTheReadyCountItself(t *testing.T) {
 	}
 	if cond := meta.FindStatusCondition(agent.Status.Conditions, a2aGatewayConditionType); cond != nil {
 		t.Errorf("the writer kept the condition off the render's stale answer: %+v", cond)
-	}
-}
-
-// TestBusProvisionedLeavesWithTheStack: a flip to today tears the bus down,
-// and the record goes with it rather than describing a bus that is gone.
-func TestBusProvisionedLeavesWithTheStack(t *testing.T) {
-	agent := splitReadinessAgent()
-	agent.Status.Conditions = []metav1.Condition{{Type: busProvisionedConditionType, Status: metav1.ConditionTrue, Reason: busProvisionedReason, LastTransitionTime: metav1.Now()}}
-	settleStatus(t, agent, readyGateway(agent), shellSandbox(agent, 1), credentialBroker(agent, 1))
-	if busProvisioned(agent) {
-		t.Error("a today install still carries BusProvisioned")
 	}
 }
 
@@ -738,7 +688,7 @@ func TestALegacyConditionClearsEvenWhenTheReadyMessageDoesNot(t *testing.T) {
 		Build()
 	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 	ctx := context.Background()
-	if _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), a2aStateFrom(t, ctx, r, agent)); err != nil {
+	if _, _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), a2aStateFrom(t, ctx, r, agent)); err != nil {
 		t.Fatal(err)
 	}
 	// The legacy condition lands on the settled CR; nothing else changes.
@@ -748,7 +698,7 @@ func TestALegacyConditionClearsEvenWhenTheReadyMessageDoesNot(t *testing.T) {
 	if err := cl.Status().Update(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), a2aStateFrom(t, ctx, r, agent)); err != nil {
+	if _, _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), a2aStateFrom(t, ctx, r, agent)); err != nil {
 		t.Fatal(err)
 	}
 	persisted := &agentv1alpha1.PlatformAgent{}
@@ -833,17 +783,6 @@ func TestADownVerifierIsReportedWithoutMovingReady(t *testing.T) {
 			}
 		}
 	})
-
-	t.Run("a today install never carries it", func(t *testing.T) {
-		agent := splitReadinessAgent()
-		phase, _ := settleStatus(t, agent, readyGateway(agent), shellSandbox(agent, 1), credentialBroker(agent, 1))
-		if phase != "Ready" {
-			t.Errorf("got phase %q, want Ready", phase)
-		}
-		if cond := meta.FindStatusCondition(agent.Status.Conditions, a2aVerifierConditionType); cond != nil {
-			t.Errorf("a today install has no verifier and must not report one: %+v", cond)
-		}
-	})
 }
 
 // TestTheVerifierConditionMovesOnASettledCR is the case the first version of
@@ -884,7 +823,7 @@ func TestTheVerifierConditionMovesOnASettledCR(t *testing.T) {
 
 	settle := func() {
 		t.Helper()
-		if _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone,
+		if _, _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone,
 			r.resolveNetpolProfile(ctx, agent), a2aStateFrom(t, ctx, r, agent)); err != nil {
 			t.Fatal(err)
 		}
@@ -958,6 +897,9 @@ func TestStaleCacheLaggingInformerDoesNotWriteSyncA2AConditions(t *testing.T) {
 		ObservedGeneration: agent.Generation,
 		LastTransitionTime: now,
 	}}
+	// The live object holds every condition this pass would write, the
+	// chat-less install's NoChatPlatform included, or the pass has a write.
+	setNoChatPlatformCondition(agent, noChatPlatformMsg(agent), now)
 	counter := &statusWriteCounter{}
 	scheme := setupScheme()
 	base := fake.NewClientBuilder().
@@ -1035,6 +977,7 @@ func TestStaleCacheLaggingInformerDoesNotWriteSyncA2AConditions_BusProvisionedLi
 			LastTransitionTime: now,
 		},
 	}
+	setNoChatPlatformCondition(agent, noChatPlatformMsg(agent), now)
 	counter := &statusWriteCounter{}
 	scheme := setupScheme()
 	base := fake.NewClientBuilder().
@@ -1083,5 +1026,189 @@ func TestStaleCacheLaggingInformerDoesNotWriteSyncA2AConditions_BusProvisionedLi
 	}
 	if staleAgent.ResourceVersion != agent.ResourceVersion {
 		t.Fatalf("syncA2AConditions did not adopt live resourceVersion into agent; got %q, want %q", staleAgent.ResourceVersion, agent.ResourceVersion)
+	}
+}
+
+// TestSyncA2AConditionsPersistsVerifierConditionWithAPIReader verifies that
+// syncA2AConditions writes and clears A2AVerifier on a settled CR when it is
+// the sole condition changing and APIReader is set (as in production). If
+// liveAgentSatisfies omits a2aVerifierConditionCurrent, the live re-read treats
+// the unchanged CR as satisfied and silently drops both transitions.
+func TestSyncA2AConditionsPersistsVerifierConditionWithAPIReader(t *testing.T) {
+	t.Parallel()
+
+	newFixture := func(t *testing.T, initialConds []metav1.Condition, verifierReady int32) (*agentv1alpha1.PlatformAgent, client.Client, *statusWriteCounter, *PlatformAgentReconciler) {
+		t.Helper()
+		agent := splitReadinessNextAgent()
+		agent.Generation = 1
+		agent.Status.Conditions = initialConds
+		setNoChatPlatformCondition(agent, noChatPlatformMsg(agent), metav1.Now())
+		verifier := a2aVerifierWorkload(agent, verifierReady)
+		scheme := setupScheme()
+		base := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(agent, verifier).
+			WithStatusSubresource(agent, verifier).
+			Build()
+		stored := &agentv1alpha1.PlatformAgent{}
+		if err := base.Get(context.Background(), client.ObjectKeyFromObject(agent), stored); err != nil {
+			t.Fatalf("get initial agent: %v", err)
+		}
+		counter := &statusWriteCounter{}
+		tracked := interceptor.NewClient(base, counter.interceptors())
+		r := &PlatformAgentReconciler{Client: tracked, APIReader: base, Scheme: scheme}
+		return stored, base, counter, r
+	}
+
+	setVerifierReplicas := func(t *testing.T, base client.Client, agent *agentv1alpha1.PlatformAgent, ready int32) {
+		t.Helper()
+		dep := &appsv1.Deployment{}
+		key := types.NamespacedName{Namespace: agent.Namespace, Name: a2aVerifierName(agent)}
+		if err := base.Get(context.Background(), key, dep); err != nil {
+			t.Fatalf("get verifier deployment: %v", err)
+		}
+		dep.Status.ReadyReplicas = ready
+		if err := base.Status().Update(context.Background(), dep); err != nil {
+			t.Fatalf("update verifier status: %v", err)
+		}
+	}
+
+	persistedVerifierCond := func(t *testing.T, base client.Client, agent *agentv1alpha1.PlatformAgent) *metav1.Condition {
+		t.Helper()
+		stored := &agentv1alpha1.PlatformAgent{}
+		if err := base.Get(context.Background(), client.ObjectKeyFromObject(agent), stored); err != nil {
+			t.Fatalf("get persisted agent: %v", err)
+		}
+		return meta.FindStatusCondition(stored.Status.Conditions, a2aVerifierConditionType)
+	}
+
+	downCond := func() []metav1.Condition {
+		return []metav1.Condition{{
+			Type:               a2aVerifierConditionType,
+			Status:             metav1.ConditionFalse,
+			Reason:             a2aVerifierNotReadyReason,
+			Message:            a2aVerifierNotReadyMessage,
+			ObservedGeneration: 1,
+			LastTransitionTime: metav1.Now(),
+		}}
+	}
+
+	t.Run("writes A2AVerifier=False when verifier drops to zero replicas", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		agent, base, counter, r := newFixture(t, nil, 1)
+		if err := r.syncA2AConditions(ctx, agent, a2aProvisionState{}); err != nil {
+			t.Fatalf("baseline syncA2AConditions: %v", err)
+		}
+		if counter.writes != 0 {
+			t.Fatalf("precondition: settled ready verifier made %d status writes, want 0", counter.writes)
+		}
+		setVerifierReplicas(t, base, agent, 0)
+		if err := r.syncA2AConditions(ctx, agent, a2aProvisionState{}); err != nil {
+			t.Fatalf("syncA2AConditions: %v", err)
+		}
+		if counter.writes != 1 {
+			t.Fatalf("syncA2AConditions made %d status writes, want 1", counter.writes)
+		}
+		cond := persistedVerifierCond(t, base, agent)
+		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != a2aVerifierNotReadyReason {
+			t.Fatalf("got persisted A2AVerifier=%+v, want False/%s", cond, a2aVerifierNotReadyReason)
+		}
+		if err := r.syncA2AConditions(ctx, agent, a2aProvisionState{}); err != nil {
+			t.Fatalf("repeat syncA2AConditions: %v", err)
+		}
+		if counter.writes != 1 {
+			t.Fatalf("settled down verifier made %d total status writes, want 1", counter.writes)
+		}
+	})
+
+	t.Run("clears A2AVerifier when verifier becomes ready", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		agent, base, counter, r := newFixture(t, downCond(), 0)
+		if err := r.syncA2AConditions(ctx, agent, a2aProvisionState{}); err != nil {
+			t.Fatalf("baseline syncA2AConditions: %v", err)
+		}
+		if counter.writes != 0 {
+			t.Fatalf("precondition: settled down verifier made %d status writes, want 0", counter.writes)
+		}
+		setVerifierReplicas(t, base, agent, 1)
+		if err := r.syncA2AConditions(ctx, agent, a2aProvisionState{}); err != nil {
+			t.Fatalf("syncA2AConditions: %v", err)
+		}
+		if counter.writes != 1 {
+			t.Fatalf("syncA2AConditions made %d status writes, want 1", counter.writes)
+		}
+		if cond := persistedVerifierCond(t, base, agent); cond != nil {
+			t.Fatalf("A2AVerifier survived verifier recovery: %+v", cond)
+		}
+	})
+
+	t.Run("skips write and adopts live A2AVerifier=False when only cache is stale", func(t *testing.T) {
+		t.Parallel()
+		liveAgent, _, counter, r := newFixture(t, downCond(), 0)
+		staleAgent := liveAgent.DeepCopy()
+		staleAgent.ResourceVersion = "1"
+		if liveAgent.ResourceVersion == staleAgent.ResourceVersion {
+			t.Fatalf("precondition: live ResourceVersion %q must differ from stale %q", liveAgent.ResourceVersion, staleAgent.ResourceVersion)
+		}
+		meta.RemoveStatusCondition(&staleAgent.Status.Conditions, a2aVerifierConditionType)
+
+		if err := r.syncA2AConditions(context.Background(), staleAgent, a2aProvisionState{}); err != nil {
+			t.Fatalf("syncA2AConditions: %v", err)
+		}
+		if counter.writes != 0 {
+			t.Fatalf("syncA2AConditions made %d status writes, want 0 when live already holds A2AVerifier=False", counter.writes)
+		}
+		cond := meta.FindStatusCondition(staleAgent.Status.Conditions, a2aVerifierConditionType)
+		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != a2aVerifierNotReadyReason {
+			t.Fatalf("did not adopt live A2AVerifier=False into stale agent: got %+v", cond)
+		}
+		if staleAgent.ResourceVersion != liveAgent.ResourceVersion {
+			t.Fatalf("did not adopt live resourceVersion: got %q, want %q", staleAgent.ResourceVersion, liveAgent.ResourceVersion)
+		}
+	})
+}
+
+// The ProfileSupervisorForm latch (#5301) has its own term in the unchanged-
+// status early return, as BusProvisioned does: a settled pass that reaches the
+// switch and changes nothing else still saves it. Without the term the latch
+// lived only in memory, so a gateway roll on the next release closed the gate
+// and moved the dispatcher back for the length of the roll.
+func TestTheSupervisorFormLatchIsPersistedWhenNothingElseChanged(t *testing.T) {
+	agent := splitReadinessNextAgent()
+	agent.Generation = 3
+	agent.Status.Phase = "Ready"
+	agent.Status.ObservedGeneration = 3
+	agent.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled",
+		Message:            "Gateway, shell sandbox, credential broker, NATS, auth callout, bus provisioning and A2A gateway are all ready",
+		ObservedGeneration: 3, LastTransitionTime: metav1.Now()}}
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(agent, discordBotSecret(agent), readyGateway(agent), shellSandbox(agent, 1), credentialBroker(agent, 1),
+			a2aGatewayWorkload(agent, 1), a2aNATS(agent, 1), a2aCallout(agent, 1), a2aProvisionJob(agent, true)).
+		WithStatusSubresource(agent).
+		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
+		Build()
+	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	ctx := context.Background()
+	if _, _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), a2aStateFrom(t, ctx, r, agent)); err != nil {
+		t.Fatal(err)
+	}
+	if meta.IsStatusConditionTrue(agent.Status.Conditions, a2aProfileSupervisorFormCondition) {
+		t.Fatal("precondition: the latch is set before any pass wanted it")
+	}
+	state := a2aStateFrom(t, ctx, r, agent)
+	state.profileSupervisorFormLatch = true
+	if _, _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), state); err != nil {
+		t.Fatal(err)
+	}
+	stored := &agentv1alpha1.PlatformAgent{}
+	if err := cl.Get(ctx, types.NamespacedName{Name: agent.Name, Namespace: agent.Namespace}, stored); err != nil {
+		t.Fatal(err)
+	}
+	if !meta.IsStatusConditionTrue(stored.Status.Conditions, a2aProfileSupervisorFormCondition) {
+		t.Error("the supervisor-form latch was not persisted on a pass where nothing else about the status changed")
 	}
 }

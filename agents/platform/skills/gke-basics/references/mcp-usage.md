@@ -47,6 +47,13 @@ Use `locations/-` to match all regions when listing.
 | `describe_k8s_resource`  | READ | Detailed info with events and conditions                   |
 | `list_k8s_api_resources` | READ | Discover available resource types                          |
 
+Config Connector clusters and node pools (`containercluster`,
+`containernodepool`) come back with their node metadata values replaced by
+`[REDACTED]`. For these two kinds, `describe_k8s_resource` and
+`get_k8s_resource` with `customColumns` are refused. Use `get_k8s_resource` with
+`outputFormat` `yaml` or `json`, or the default table. For any kind,
+`get_k8s_resource` takes only `table`, `wide`, `yaml` or `json` as `outputFormat`.
+
 ### Diagnostics & Observability
 
 | Tool                     | Mode | Purpose                                               |

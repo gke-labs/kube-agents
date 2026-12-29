@@ -81,17 +81,19 @@ func publishTerminal(t *testing.T, r *rig, origin *lib.Envelope, party lib.Party
 }
 
 // Each terminal the relay delivers logs one "task terminal" line that joins
-// its "ingress" line on taskId and names how the task ended: state, whose
+// its "ingress" line on task and names how the task ended: state, whose
 // word (executor or supervisor) and the executor's reason token. Before this
 // line the gateway logged a task going out and nothing about how it ended
 // (#2406).
 func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		state      lib.TaskState
 		supervisor bool
 		message    string
 		wantReason string
+		wantCause  string // "" means the line has no cause key
 	}{
 		{name: "completed", state: lib.StateCompleted, wantReason: ""},
 		{name: "failed", state: lib.StateFailed,
@@ -101,6 +103,26 @@ func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
 			message: "reason: capability-refused - the verifier could not be reached", wantReason: "capability-refused"},
 		{name: "failed-by-supervisor", state: lib.StateFailed, supervisor: true,
 			message: "reason: bridge-died-without-terminal-event", wantReason: "bridge-died-without-terminal-event"},
+		// #7966: a harness's API error reads "success" as its token, so the
+		// line also carries a cause classified from the detail: fixed words
+		// and a status code, never the executor's text.
+		{name: "failed-claude-api-error", state: lib.StateFailed,
+			message:    "reason: success\npartial output:\nAPI Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\nsecond line",
+			wantReason: "success", wantCause: "api-error-529-overloaded_error"},
+		{name: "failed-core-agent-cut-stream", state: lib.StateFailed,
+			message:    "reason: error_during_execution - gemini: the streamed answer ended before the model finished it\npartial output:\nhalf an answer",
+			wantReason: "error_during_execution", wantCause: "incomplete-stream"},
+		// A core-agent failure whose detail matches no shape logs the
+		// constant, never the detail (#7966).
+		{name: "failed-core-agent-unknown", state: lib.StateFailed,
+			message:    "reason: error_during_execution - turn: something new password=hunter2-example",
+			wantReason: "error_during_execution", wantCause: "unknown"},
+		// Only the executor's own failed terminal gets a cause: a
+		// supervisor's words are the gateway's, and its token says it all.
+		{name: "failed-by-supervisor-no-cause", state: lib.StateFailed, supervisor: true,
+			message: "reason: bridge-died-without-terminal-event\nAPI Error: 529", wantReason: "bridge-died-without-terminal-event"},
+		{name: "canceled-no-cause", state: lib.StateCanceled,
+			message: "reason: success\nAPI Error: 529", wantReason: "success"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -135,7 +157,7 @@ func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
 			line := got[0]
 			want := map[string]any{
 				"level":        "INFO",
-				"taskId":       origin.TaskID,
+				"task":         origin.TaskID,
 				"conversation": conv,
 				"addressee":    "platform",
 				"state":        string(tc.state),
@@ -147,8 +169,16 @@ func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
 					t.Errorf("%s = %v, want %v (line %v)", k, line[k], v, line)
 				}
 			}
+			if c, has := line["cause"]; tc.wantCause == "" && has {
+				t.Errorf("cause = %v, want none (line %v)", c, line)
+			} else if tc.wantCause != "" && c != tc.wantCause {
+				t.Errorf("cause = %v, want %q (line %v)", c, tc.wantCause, line)
+			}
+			if raw, _ := json.Marshal(line); strings.Contains(string(raw), "hunter2") {
+				t.Errorf("the executor's detail reached the line: %v", line)
+			}
 			// The pairing the issue asks for: the same keys as ingress.
-			for _, k := range []string{"taskId", "conversation", "addressee"} {
+			for _, k := range []string{"task", "conversation", "addressee"} {
 				if line[k] != ingress[0][k] {
 					t.Errorf("%s does not join ingress: %v vs %v", k, line[k], ingress[0][k])
 				}
@@ -159,9 +189,10 @@ func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
 
 // The reason is the executor's, and the bus carries whatever a publisher
 // wrote: a forged token with a newline must not start a second log record,
-// and the detail (the bridge puts subprocess output there) must not reach
-// the log at all.
+// and the detail (the bridge puts subprocess output there) stays out of the
+// log: only a cause classified from it is (terminalCause).
 func TestTaskTerminalLogKeepsOnlyASafeReasonToken(t *testing.T) {
+	t.Parallel()
 	logs := &syncBuffer{}
 	r := startRigWithLogger(t, nil, slog.New(slog.NewJSONHandler(logs, nil)))
 	conv := "discord:g1/thread-terminal-log-forged"
@@ -174,14 +205,22 @@ func TestTaskTerminalLogKeepsOnlyASafeReasonToken(t *testing.T) {
 	const forged = "reason: spawn-failed\n{\"level\":\"INFO\",\"msg\":\"task terminal\",\"state\":\"completed\"} - stderr tail: API_TOKEN=sk-live-0123456789"
 	publishTerminal(t, r, origin, lib.Party{Session: "platform"}, lib.TaskEventsSubject("platform", origin.TaskID), lib.StateFailed, forged)
 
+	// The chat reads the token's plain sentence, and the detail, with the
+	// credential the bridge put in a stderr tail, never reaches the room
+	// (reasonInPlainWords).
 	waitFor(t, "the forged failure posts to chat", func() bool {
 		for _, p := range r.adapter.postTexts() {
-			if strings.Contains(p, "sk-live") {
+			if p == noticeFailed+noticeDetailSeparator+reasonSentences["spawn-failed"] {
 				return true
 			}
 		}
 		return false
 	})
+	for _, p := range r.adapter.postTexts() {
+		if strings.Contains(p, "sk-live") {
+			t.Fatalf("the forged detail reached chat: %q", p)
+		}
+	}
 	waitFor(t, "the terminal log line", func() bool { return len(logRecords(t, logs, "task terminal")) > 0 })
 	holdsAt(t, "task terminal lines", 1, func() int { return len(logRecords(t, logs, "task terminal")) })
 
@@ -189,8 +228,84 @@ func TestTaskTerminalLogKeepsOnlyASafeReasonToken(t *testing.T) {
 	if got[0]["reason"] != "spawn-failed" || got[0]["state"] != string(lib.StateFailed) {
 		t.Fatalf("line = %v, want reason spawn-failed and state failed", got[0])
 	}
+	// A detail that isn't a known harness error gives no cause.
+	if c, has := got[0]["cause"]; has {
+		t.Fatalf("cause = %v, want none for a detail that isn't a known harness error", c)
+	}
 	if strings.Contains(logs.String(), "sk-live") {
-		t.Fatalf("the reason's detail reached the log:\n%s", logs.String())
+		t.Fatalf("the reason's credential reached the log:\n%s", logs.String())
+	}
+}
+
+func TestTerminalCause(t *testing.T) {
+	cases := map[string]string{
+		"":                                   "",
+		"reason: success":                    "",
+		"reason: success\n":                  "",
+		"reason: success\npartial output:\n": "",
+		// Claude Code: the first line after the heading, if it is an API error.
+		"reason: success\npartial output:\nAPI Error: 529 overloaded_error\nmore":                                     "api-error-529-overloaded_error",
+		"reason: success\npartial output:\nAPI Error: 500 {\"type\":\"api_error\"}":                                   "api-error-500-api_error",
+		"reason: success\npartial output:\nAPI Error: Overloaded":                                                     "api-error",
+		"reason: success\npartial output:\nAPI Error: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}": "api-error-overloaded_error",
+		"reason: success\n\n  API Error: Request timed out.  ":                                                        "api-error-timeout",
+		"reason: success\npartial output:\nAPI Error: Connection error.":                                              "api-error-connection",
+		"reason: success\npartial output:\nthe model's partial answer\nAPI Error: 529":                                "",
+		"reason: success\npassword=hunter2-example":                                                                   "",
+		// Whatever follows "API Error" in model or tool text, only fixed
+		// words and a status code come out.
+		"reason: success\nAPI Error: password=hunter2-example sk-live-0123": "api-error",
+		"reason: success\nAPI Error: 4040 see https://evil.example/?k=v":    "api-error",
+		"reason: success\nAPI Error: Request timed out; token=sk-live-0123": "api-error-timeout",
+		// core-agent: its error is on the reason line after the token.
+		"reason: error_during_execution - gemini: the streamed answer ended before the model finished it":               "incomplete-stream",
+		"reason: error_during_execution - turn: Error 503, Message: The model is overloaded., Status: UNAVAILABLE":      "api-error-503",
+		"reason: error_during_execution - turn: context deadline exceeded":                                              "timeout",
+		"reason: error_during_execution - something else: password=hunter2-example":                                     "unknown",
+		"reason: error_during_execution - retry: no response headers within the header timeout (30s): context canceled": "timeout",
+		// The core-agent shapes count on the reason line only.
+		"reason: error_during_execution - x\npartial output:\nError 503, Message: echoed":                             "unknown",
+		"reason: error_during_execution - x\npartial output:\nthe streamed answer ended before the model finished it": "unknown",
+		// A detail that matches no shape still says the turn failed for a
+		// reason not classified here (#7966), never the text itself.
+		"reason: error_during_execution - turn: model returned no usable content": "empty-response",
+		"reason: error_during_execution":                                          "unknown",
+		// #7966's buckets, each from the error text core-models, ADK or
+		// core-agent writes.
+		"reason: error_during_execution - turn: gemini: model returned no usable content with no finish reason and no error — likely a silent safety filter (model returned no usable content)": "empty-response",
+		"reason: error_during_execution - turn: Error 400, Message: The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)., Status: INVALID_ARGUMENT":          "context-length",
+		"reason: error_during_execution - turn: finish_reason=MAX_TOKENS":                                           "max-tokens",
+		"reason: error_during_execution - turn: context compaction failed: summarize: Error 503, Message: busy":     "compaction",
+		"reason: error_during_execution - panic in agent turn: runtime error: index out of range [3] with length 3": "panic",
+		"reason: error_during_execution - turn: error=SAFETY: blocked":                                              "blocked",
+		// A status code wins over a safety word in its message, and a word
+		// that only contains one isn't one.
+		"reason: error_during_execution - turn: Error 400, Message: check the SAFETY settings, Status: INVALID_ARGUMENT":              "api-error-400",
+		"reason: error_during_execution - turn: UNSAFETY_MARGIN reached":                                                              "unknown",
+		"reason: error_during_execution - turn: Post \"https://example.invalid/v1\": read tcp 10.0.0.1:443: connection reset by peer": "transport",
+		"reason: error_during_execution - turn: unexpected EOF":                                                                       "transport",
+		// A bucket's words count only on the reason line, and never under
+		// another token.
+		"reason: success - model returned no usable content":                               "",
+		"reason: error_during_execution - x\npartial output:\npanic in agent turn: echoed": "unknown",
+		// Claude Code ends a turn with the same token: no API error after its
+		// heading is a miss too.
+		"reason: error_during_execution\npartial output:\nsome text": "unknown",
+		// Claude Code's error_during_execution result falls through to its shape.
+		"reason: error_during_execution\npartial output:\nAPI Error: 529 overloaded_error": "api-error-529-overloaded_error",
+		// The type word that comes first on the line wins, whatever the list order.
+		"reason: success\nAPI Error: 400 {\"type\":\"invalid_request_error\",\"message\":\"api_error\"}": "api-error-400-invalid_request_error",
+		// core-agent's shapes count only under its token.
+		"reason: success - context deadline exceeded": "",
+	}
+	for in, want := range cases {
+		got := terminalCause(in)
+		if got != want {
+			t.Errorf("terminalCause(%q) = %q, want %q", in, got, want)
+		}
+		if strings.Contains(got, "hunter2") || strings.Contains(got, "sk-live") {
+			t.Errorf("terminalCause(%q) copied executor text: %q", in, got)
+		}
 	}
 }
 
@@ -226,6 +341,7 @@ func TestReasonToken(t *testing.T) {
 // record points somewhere else while the delegated task is still running, and
 // its terminal must still join its ingress line.
 func TestTaskTerminalLogNamesTheTasksOwnAddressee(t *testing.T) {
+	t.Parallel()
 	logs := &syncBuffer{}
 	r := startRigWithLogger(t, nil, slog.New(slog.NewJSONHandler(logs, nil)))
 	conv := "discord:g1/thread-terminal-log-rehomed"
@@ -296,7 +412,7 @@ func terminalLinesFor(t *testing.T, logs *syncBuffer, taskID string) []map[strin
 	t.Helper()
 	var out []map[string]any
 	for _, line := range logRecords(t, logs, "task terminal") {
-		if line["taskId"] == taskID {
+		if line["task"] == taskID {
 			out = append(out, line)
 		}
 	}
@@ -307,7 +423,7 @@ func terminalLinesFor(t *testing.T, logs *syncBuffer, taskID string) []map[strin
 // fails as loudly as a wrong one.
 func assertTerminalLine(t *testing.T, line map[string]any, want map[string]any) {
 	t.Helper()
-	for _, k := range []string{"level", "taskId", "conversation", "addressee", "state", "source", "reason"} {
+	for _, k := range []string{"level", "task", "conversation", "addressee", "state", "source", "reason"} {
 		if _, ok := line[k]; !ok {
 			t.Errorf("task terminal line has no %q key: %v", k, line)
 		}
@@ -323,13 +439,14 @@ func assertTerminalLine(t *testing.T, line map[string]any, want map[string]any) 
 // terminal the relay missed, the heal of a task no executor took, and a
 // submission that never reached the bus. Each of those paths calls
 // logTaskTerminal, as the relay does, so an operator joining "ingress" to
-// "task terminal" on taskId finds an outcome for each of these too (#2406,
+// "task terminal" on task finds an outcome for each of these too (#2406,
 // #2410 review).
 
 // The stale-task heal: the relay missed a final the stream holds, and the
 // next turn finds it and delivers it. One line, with the fold's state,
 // whose word it was, and the reason token from the final message.
 func TestTaskTerminalLogCoversTheStaleTaskHeal(t *testing.T) {
+	t.Parallel()
 	logs := &syncBuffer{}
 	r := startRigWithLogger(t, nil, slog.New(slog.NewJSONHandler(logs, nil)))
 	conv := "discord:g1/thread-terminal-log-stale-heal"
@@ -376,7 +493,7 @@ func TestTaskTerminalLogCoversTheStaleTaskHeal(t *testing.T) {
 		t.Fatalf("want one line from the relay and one from the heal, got %d: %v", len(got), got)
 	}
 	assertTerminalLine(t, got[1], map[string]any{
-		"level": "INFO", "taskId": origin.TaskID, "conversation": conv, "addressee": "platform",
+		"level": "INFO", "task": origin.TaskID, "conversation": conv, "addressee": "platform",
 		"state": string(lib.StateFailed), "source": string(TerminalFromExecutor), "reason": "hermes-exited-nonzero",
 	})
 }
@@ -398,7 +515,7 @@ func TestTaskTerminalLogCoversTheNeverStartedHeal(t *testing.T) {
 		t.Fatalf("want one task terminal line, got %d: %v", len(got), got)
 	}
 	assertTerminalLine(t, got[0], map[string]any{
-		"level": "INFO", "taskId": "task-never", "conversation": conv, "addressee": "chat-otter-dead",
+		"level": "INFO", "task": "task-never", "conversation": conv, "addressee": "chat-otter-dead",
 		"state": string(lib.StateFailed), "source": string(TerminalNeverStarted), "reason": "",
 	})
 }
@@ -406,6 +523,7 @@ func TestTaskTerminalLogCoversTheNeverStartedHeal(t *testing.T) {
 // The publish failure: the task was announced and never reached the bus.
 // Its ingress line is already written, so the line is its only outcome.
 func TestTaskTerminalLogCoversThePublishFailure(t *testing.T) {
+	t.Parallel()
 	logs := &syncBuffer{}
 	r := startRigWithLogger(t, nil, slog.New(slog.NewJSONHandler(logs, nil)))
 	deleteTasksStream(t, r.url)
@@ -428,7 +546,7 @@ func TestTaskTerminalLogCoversThePublishFailure(t *testing.T) {
 		t.Fatalf("want one ingress and one task terminal line, got %d and %d: %v", len(ingress), len(got), got)
 	}
 	assertTerminalLine(t, got[0], map[string]any{
-		"level": "INFO", "taskId": ingress[0]["taskId"], "conversation": conv, "addressee": "platform",
+		"level": "INFO", "task": ingress[0]["task"], "conversation": conv, "addressee": "platform",
 		"state": string(lib.StateFailed), "source": string(TerminalFromGateway), "reason": "",
 	})
 }
@@ -467,8 +585,9 @@ func textLogLines(logs *lockedBuffer, msg string, kv ...string) []string {
 // turn that delegated, the child minted to platform, and the wake. Each
 // logs its own terminal by its own id and addressee, though the observers
 // hear of the chain only by its root (observedAs), so a join of "ingress"
-// to "task terminal" on taskId finds an outcome for every one.
+// to "task terminal" on task finds an outcome for every one.
 func TestTaskTerminalLogCoversEachTaskOfADelegationChain(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/t-terminal-log-chain"
 	origin, session, child := delegated(t, r, spawn, conv, "")
@@ -482,7 +601,7 @@ func TestTaskTerminalLogCoversEachTaskOfADelegationChain(t *testing.T) {
 	}
 	completeTask(t, exec, "the fleet could not be read")
 	waitFor(t, "the wake's terminal line", func() bool {
-		return len(textLogLines(r.logs, "task terminal", "taskId="+wake.TaskID)) > 0
+		return len(textLogLines(r.logs, "task terminal", "task="+wake.TaskID)) > 0
 	})
 
 	for _, tc := range []struct {
@@ -494,17 +613,62 @@ func TestTaskTerminalLogCoversEachTaskOfADelegationChain(t *testing.T) {
 		{"the child", child.TaskID, []string{"addressee=" + targetPlatform, "state=failed", "source=executor", "reason=quota"}},
 		{"the wake", wake.TaskID, []string{"addressee=" + wakeSession, "state=completed", "source=executor"}},
 	} {
-		if n := len(textLogLines(r.logs, "ingress", "taskId="+tc.id)); n != 1 {
+		if n := len(textLogLines(r.logs, "ingress", "task="+tc.id)); n != 1 {
 			t.Errorf("%s: %d ingress lines, want 1", tc.name, n)
 		}
-		all := textLogLines(r.logs, "task terminal", "taskId="+tc.id)
+		all := textLogLines(r.logs, "task terminal", "task="+tc.id)
 		if len(all) != 1 {
 			t.Errorf("%s: %d task terminal lines, want 1: %v", tc.name, len(all), all)
 			continue
 		}
-		if got := textLogLines(r.logs, "task terminal", append([]string{"taskId=" + tc.id, "conversation=" + conv}, tc.kv...)...); len(got) != 1 {
+		if got := textLogLines(r.logs, "task terminal", append([]string{"task=" + tc.id, "conversation=" + conv}, tc.kv...)...); len(got) != 1 {
 			t.Errorf("%s: terminal line %q, want %v", tc.name, all[0], tc.kv)
 		}
+	}
+}
+
+// A chain whose child ended and whose wake could not start (here, the
+// requester is gone from the record) ends failed toward the adapter and the
+// read route, with nothing but the root's own `completed` and the child's
+// `completed` in the log. The root logs a second line for the chain's end:
+// failed, reason wake-not-started, under a source of its own, so a search on
+// "task terminal" and state=failed finds an install that cannot start wakes
+// (#2622). The child still logs one line.
+func TestTaskTerminalLogReportsAChainsWakeNotStartedEnd(t *testing.T) {
+	t.Parallel()
+	r, spawn, obs := startObservedRig(t, doorDelegation(t))
+	conv := "a2a:agent-1001/ctx-terminal-log-no-wake"
+	origin, session, child := delegated(t, r, spawn, conv, a2aBackend)
+	putRecord(t, r, conv, func(rec *SessionRecord) {
+		for i := range rec.Tasks {
+			if rec.Tasks[i].ID == origin.TaskID {
+				rec.Tasks[i].Requester, rec.Tasks[i].Attribution = nil, nil
+			}
+		}
+	})
+	completeTask(t, r.execFor(t, child, targetPlatform), "fleet is green")
+	waitFor(t, "the root's terminal", func() bool { _, ok := obs.terminalFor(origin.TaskID); return ok })
+	end, _ := obs.terminalFor(origin.TaskID)
+	if end.state != lib.StateFailed || reasonToken(end.text) != reasonWakeNotStarted {
+		t.Fatalf("observer's end = %+v, want failed with %s", end, reasonWakeNotStarted)
+	}
+
+	chainEnd := []string{"task=" + origin.TaskID, "conversation=" + conv, "addressee=" + session,
+		"state=failed", "source=" + string(terminalLogChainEnd), "reason=" + reasonWakeNotStarted}
+	waitFor(t, "the chain's end on the root's terminal lines", func() bool {
+		return len(textLogLines(r.logs, "task terminal", chainEnd...)) > 0
+	})
+	holdsAt(t, "the root's task terminal lines", 2, func() int {
+		return len(textLogLines(r.logs, "task terminal", "task="+origin.TaskID))
+	})
+	if got := textLogLines(r.logs, "task terminal", chainEnd...); len(got) != 1 {
+		t.Errorf("chain-end lines = %v, want one with %v", got, chainEnd)
+	}
+	if got := textLogLines(r.logs, "task terminal", "task="+origin.TaskID, "addressee="+session, "state=completed", "source=executor"); len(got) != 1 {
+		t.Errorf("the root's own terminal lines = %v, want one completed from the executor", got)
+	}
+	if got := textLogLines(r.logs, "task terminal", "task="+child.TaskID); len(got) != 1 {
+		t.Errorf("the child's terminal lines = %v, want 1", got)
 	}
 }
 
@@ -515,6 +679,7 @@ func TestTaskTerminalLogCoversEachTaskOfADelegationChain(t *testing.T) {
 // and on the stale heal's, or a count of terminals by state calls every
 // refused turn a success (#2410 review).
 func TestTaskTerminalLogReportsAHandOffsEnd(t *testing.T) {
+	t.Parallel()
 	refuse := func(t *testing.T) func(*Config) {
 		return func(c *Config) {
 			armInjectMap(t, c)
@@ -544,7 +709,7 @@ func TestTaskTerminalLogReportsAHandOffsEnd(t *testing.T) {
 			if end.state != lib.StateFailed || reasonToken(end.text) != tc.token {
 				t.Fatalf("observer's end = %+v, want failed with %s", end, tc.token)
 			}
-			want := []string{"taskId=" + origin.TaskID, "conversation=" + tc.conv, "addressee=" + session,
+			want := []string{"task=" + origin.TaskID, "conversation=" + tc.conv, "addressee=" + session,
 				"state=failed", "source=executor", "reason=" + tc.token}
 			lines := 1
 			if tc.heal {
@@ -563,9 +728,9 @@ func TestTaskTerminalLogReportsAHandOffsEnd(t *testing.T) {
 				lines = 2
 			}
 			waitFor(t, "the turn's terminal lines", func() bool {
-				return len(textLogLines(r.logs, "task terminal", "taskId="+origin.TaskID)) >= lines
+				return len(textLogLines(r.logs, "task terminal", "task="+origin.TaskID)) >= lines
 			})
-			all := textLogLines(r.logs, "task terminal", "taskId="+origin.TaskID)
+			all := textLogLines(r.logs, "task terminal", "task="+origin.TaskID)
 			if len(all) != lines {
 				t.Fatalf("%d task terminal lines for the turn, want %d: %v", len(all), lines, all)
 			}

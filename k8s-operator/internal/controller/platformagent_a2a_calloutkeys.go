@@ -327,9 +327,33 @@ func a2aTaskSigningKeyName(agent *agentv1alpha1.PlatformAgent) string {
 
 // a2aTaskSigningKey is the rendered view: the seed, which only the dispatcher
 // will read, and the public half for the callout.
-type a2aTaskSigningKey struct {
+type a2aTaskSigningKey = a2aClusterKey
+
+// a2aClusterKey is a cluster nkey the operator generates and keeps in a
+// Secret of its own: the task-signing key and the session-signing key.
+type a2aClusterKey struct {
 	Seed   string
 	Public string
+}
+
+// a2aClusterKeySecret says where one such key lives: the Secret's name, the
+// data keys of its seed and public half, the component label, and what to
+// call it in an error.
+type a2aClusterKeySecret struct {
+	name      func(*agentv1alpha1.PlatformAgent) string
+	seedKey   string
+	publicKey string
+	component string
+	what      string
+}
+
+// a2aTaskSigningKeySecret is the task-signing key's Secret.
+var a2aTaskSigningKeySecret = a2aClusterKeySecret{
+	name:      a2aTaskSigningKeyName,
+	seedKey:   a2aTaskSigningSeedKey,
+	publicKey: a2aTaskSigningPubKey,
+	component: "task-signing-key",
+	what:      "task-signing key",
 }
 
 // ensureA2ATaskSigningKeySecret creates the task-signing key once and then
@@ -338,24 +362,29 @@ type a2aTaskSigningKey struct {
 // changed on every reconcile would roll the callout every few seconds and
 // refuse every credential the dispatcher had already handed out.
 func (r *PlatformAgentReconciler) ensureA2ATaskSigningKeySecret(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*a2aTaskSigningKey, error) {
-	name := types.NamespacedName{Name: a2aTaskSigningKeyName(agent), Namespace: agent.Namespace}
+	return r.ensureA2AClusterKeySecret(ctx, agent, a2aTaskSigningKeySecret)
+}
+
+// ensureA2AClusterKeySecret creates spec's key once and then leaves it alone,
+// repairing an incomplete or corrupt Secret as a whole.
+func (r *PlatformAgentReconciler) ensureA2AClusterKeySecret(ctx context.Context, agent *agentv1alpha1.PlatformAgent, spec a2aClusterKeySecret) (*a2aClusterKey, error) {
+	name := types.NamespacedName{Name: spec.name(agent), Namespace: agent.Namespace}
 
 	existing := &corev1.Secret{}
 	err := r.a2aReader().Get(ctx, name, existing)
 	if err == nil {
 		// Not ours: refused before it is read, as ensureA2ADoorTokenSecret
 		// does. Adopting it would let whoever created a Secret at this name
-		// choose the task-signing seed (and so mint task credentials the
-		// callout honours), and repairing it would overwrite somebody
-		// else's object. Only a Secret this PlatformAgent controls is read
-		// or repaired.
+		// choose the seed (and so mint credentials a verifier honours), and
+		// repairing it would overwrite somebody else's object. Only a Secret
+		// this PlatformAgent controls is read or repaired.
 		if !metav1.IsControlledBy(existing, agent) {
-			return nil, fmt.Errorf("refusing to adopt unowned Secret %s/%s as the A2A task-signing key; delete it, or give it a controller reference to this PlatformAgent", name.Namespace, name.Name)
+			return nil, fmt.Errorf("refusing to adopt unowned Secret %s/%s as the A2A %s; delete it, or give it a controller reference to this PlatformAgent", name.Namespace, name.Name, spec.what)
 		}
-		if key, ok := readA2ATaskSigningKey(existing); ok {
+		if key, ok := readA2AClusterKey(existing, spec); ok {
 			return key, nil
 		}
-		generated, data, gerr := generateA2ATaskSigningKey()
+		generated, data, gerr := generateA2AClusterKey(spec)
 		if gerr != nil {
 			return nil, gerr
 		}
@@ -369,13 +398,13 @@ func (r *PlatformAgentReconciler) ensureA2ATaskSigningKeySecret(ctx context.Cont
 		return nil, err
 	}
 
-	generated, data, err := generateA2ATaskSigningKey()
+	generated, data, err := generateA2AClusterKey(spec)
 	if err != nil {
 		return nil, err
 	}
 	secret := &corev1.Secret{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
-		ObjectMeta: metav1.ObjectMeta{Name: name.Name, Namespace: name.Namespace, Labels: a2aLabels(agent, "task-signing-key")},
+		ObjectMeta: metav1.ObjectMeta{Name: name.Name, Namespace: name.Namespace, Labels: a2aLabels(agent, spec.component)},
 		Data:       data,
 	}
 	if err := ctrl.SetControllerReference(agent, secret, r.Scheme); err != nil {
@@ -392,7 +421,11 @@ func (r *PlatformAgentReconciler) ensureA2ATaskSigningKeySecret(ctx context.Cont
 // callout's environment, and one derived from a validated seed can't be
 // anything but a public key, nor the public half of some other seed.
 func readA2ATaskSigningKey(secret *corev1.Secret) (*a2aTaskSigningKey, bool) {
-	seed := string(secret.Data[a2aTaskSigningSeedKey])
+	return readA2AClusterKey(secret, a2aTaskSigningKeySecret)
+}
+
+func readA2AClusterKey(secret *corev1.Secret, spec a2aClusterKeySecret) (*a2aClusterKey, bool) {
+	seed := string(secret.Data[spec.seedKey])
 	if seed == "" {
 		return nil, false
 	}
@@ -407,24 +440,28 @@ func readA2ATaskSigningKey(secret *corev1.Secret) (*a2aTaskSigningKey, bool) {
 	if err != nil {
 		return nil, false
 	}
-	return &a2aTaskSigningKey{Seed: seed, Public: public}, true
+	return &a2aClusterKey{Seed: seed, Public: public}, true
 }
 
 func generateA2ATaskSigningKey() (*a2aTaskSigningKey, map[string][]byte, error) {
+	return generateA2AClusterKey(a2aTaskSigningKeySecret)
+}
+
+func generateA2AClusterKey(spec a2aClusterKeySecret) (*a2aClusterKey, map[string][]byte, error) {
 	kp, err := nkeys.CreateCluster()
 	if err != nil {
-		return nil, nil, fmt.Errorf("generating the task-signing key: %w", err)
+		return nil, nil, fmt.Errorf("generating the %s: %w", spec.what, err)
 	}
 	seed, err := kp.Seed()
 	if err != nil {
-		return nil, nil, fmt.Errorf("reading the task-signing seed: %w", err)
+		return nil, nil, fmt.Errorf("reading the %s seed: %w", spec.what, err)
 	}
 	public, err := kp.PublicKey()
 	if err != nil {
-		return nil, nil, fmt.Errorf("reading the task-signing public key: %w", err)
+		return nil, nil, fmt.Errorf("reading the %s public key: %w", spec.what, err)
 	}
-	return &a2aTaskSigningKey{Seed: string(seed), Public: public}, map[string][]byte{
-		a2aTaskSigningSeedKey: seed,
-		a2aTaskSigningPubKey:  []byte(public),
+	return &a2aClusterKey{Seed: string(seed), Public: public}, map[string][]byte{
+		spec.seedKey:   seed,
+		spec.publicKey: []byte(public),
 	}, nil
 }

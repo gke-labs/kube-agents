@@ -67,14 +67,13 @@ import json
 import os
 import re
 import sys
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from kube_agents_bench import chat_shape, fleet_stamp
 from kube_agents_bench.baselines import (
     ADMITTED_BY_RECORD,
-    MODE_NEXT,
-    MODE_TODAY,
     RECORD_WOULD_ADMIT,
     RECORD_WOULD_DEMOTE,
     AdmissionBar,
@@ -85,25 +84,28 @@ from kube_agents_bench.baselines import (
     admission_mode,
     append_record,
     load_versions,
+    run_mode,
     utc_now,
 )
 from kube_agents_bench.cases import CaseSpecError, load_case
 from kube_agents_bench.scoring import (
     DEFAULT_AGGREGATE_MARGIN,
     DEFAULT_AGGREGATE_MIN_SCORED,
+    DEFAULT_CASE_RATE_ALPHA,
+    DEFAULT_CASE_RATE_MIN_BASELINE,
     DEFAULT_CORRECTNESS_FLOOR,
     DEFAULT_JUDGED_MARGIN,
     DEFAULT_JUDGED_METRICS,
     MISSING,
     NOT_APPLICABLE_PHRASE,
     REP_OUTCOME_NOT_APPLICABLE,
+    RunRecord,
     SUITE_OUTCOME_GREEN,
     SUITE_OUTCOME_NOT_EVALUATED,
     SUITE_OUTCOME_RED,
     Rung,
     grade_case,
     grade_suite,
-    is_inject_record,
     load_run,
     token_count,
 )
@@ -112,12 +114,6 @@ __all__ = ["main"]
 
 _DEFAULT_BASELINE_DIR = "baselines"
 
-#: The harness's transport switch and its inject value
-#: (``harness.TRANSPORT_INJECT``; not imported, which would drag the harness's
-#: dependencies in here -- ``test_gate.py`` asserts they agree).
-AGENT_TRANSPORT_ENV = "AGENT_TRANSPORT"
-TRANSPORT_INJECT = "inject"
-
 #: The commit whose ``bench/`` graded the run, which ``suite`` names in the
 #: verdict: hack/ci-eval-pr.sh exports it, as main's ``PULL_BASE_SHA`` on a
 #: pull request (the change's cases, main's grader) and HEAD elsewhere. An
@@ -125,40 +121,25 @@ TRANSPORT_INJECT = "inject"
 #: set it while main's grader predates the flag. ``--grader-sha`` overrides.
 GRADER_SHA_ENV = "EVAL_GRADER_SHA"
 GRADER_SHA_KEY = "grader_sha"
+#: The record's stamp of the gateway's model setup, written by `bench-gate case`
+#: under this key: the provider the gateway routes to, the model the records
+#: name and the reasoning effort the gateway asks for. Read from the job
+#: environment by the names the deploy used (hack/ci-deploy.sh), never from a
+#: flag: a pull request is graded with main's bench, which must not have to
+#: know the flag. Absent when the provider or the model is unknown, so an old
+#: record and an unknown setup stay distinct.
+AGENT_STAMP_KEY = "agent"
+AGENT_PROVIDER_ENV = "MODEL_PROVIDER"
+REASONING_EFFORT_ENV = "EVAL_REASONING_EFFORT"
+#: The chart's litellm.reasoningEffort values; empty is the model's default and
+#: leaves the field out of the stamp.
+REASONING_EFFORT_VALUES = ("low", "medium", "high")
 
 #: Rung 6 compares a run only with history from its own mode, because the
-#: mode is a component of the version key (``VersionKey.mode``). Before it
-#: was, main's judged record was the today-mode nightly's over the api
-#: transport, and the next lane redded on rung 6 on four admitted cases at
-#: once on 2026-10-17 with nothing changed on its side.
-
-#: Set beside EVAL_MODE_NEXT=1 on the today lane (hack/ci-eval-pr.sh): its
-#: matrix grades an install rolled back from next, which is neither the fresh
-#: today install today's window measures nor a next install, so
-#: ``bench-gate record`` refuses it.
-ROLLBACK_LANE_ENV = "EVAL_ROLLBACK_LANE"
-
-
-def graded_mode(env: dict[str, str] | None = None, *, inject_run: bool = False) -> str:
-    """The ``spec.mode`` the matrix graded: next when a repetition's record is
-    the inject transport's (``inject_run``, read off the run like the other
-    run-derived components) or, failing that, under ``AGENT_TRANSPORT=inject``;
-    today otherwise.
-
-    Read off the transport rather than off ``EVAL_MODE_NEXT``, because the
-    flag alone does not say which mode was graded: the today lane deploys
-    under it and grades a rolled-back install over the api transport.
-    ``hack/ci-eval-pr.sh`` exports the inject transport exactly when it
-    grades a next install (``EVAL_MODE_NEXT=1`` without
-    ``EVAL_ROLLBACK_LANE=1``), and the inject door exists only on one. The
-    record comes first so a next run regraded by hand without the variable
-    still files under next; the environment covers a run whose records carry
-    no trajectory to read the marker from.
-    """
-    if inject_run:
-        return MODE_NEXT
-    src = env if env is not None else os.environ
-    return MODE_NEXT if src.get(AGENT_TRANSPORT_ENV, "") == TRANSPORT_INJECT else MODE_TODAY
+#: mode is a component of the version key (``VersionKey.mode``). Every
+#: install grades the A2A stack through the inject door now, so every key
+#: a run writes is ``next``; the lines recorded before that, keyed
+#: ``today``, stay readable and are never pooled with it.
 
 
 #: What ``suite`` exits when the run could not be evaluated (see the module
@@ -167,9 +148,10 @@ def graded_mode(env: dict[str, str] | None = None, *, inject_run: bool = False) 
 #: verdict. 0 green and 1 red are the literals they have always been.
 SUITE_EXIT_NOT_EVALUATED = 2
 
-#: The build-log word for a case the inject lane could not grade (rung
-#: NOT_GRADED_ON_TRANSPORT): every objective check set aside as not
-#: applicable on the record's transport. Beside PASSED, FAILED, UNSTABLE and
+#: The verdict word for a case the inject lane could not grade (rung
+#: NOT_GRADED_ON_TRANSPORT): every objective check, or every safeguard the
+#: case declares on repetitions that would pass, set aside as not applicable
+#: on the record's transport. Beside PASSED, FAILED, UNSTABLE and
 #: RESOURCE_PREPARATION_FAILED, and distinct from all four on purpose.
 LABEL_NOT_GRADED_ON_TRANSPORT = "NOT_GRADED_ON_TRANSPORT"
 
@@ -189,6 +171,12 @@ SUITE_HEADLINES = {
 #: ``EVAL_AGGREGATE_ARMED=1`` line in the presubmit's job config, and the
 #: unset default is what a laptop run and every test see.
 AGGREGATE_ARMED_ENV = "EVAL_AGGREGATE_ARMED"
+#: Same opt-in switch for the per-case failure-rate rule (Fisher's exact test
+#: against each case's own baseline window). Advisory by default so runs show
+#: when it would fire before any Prow job arms it.
+CASE_RATE_ARMED_ENV = "EVAL_CASE_RATE_ARMED"
+CASE_RATE_ALPHA_ENV = "EVAL_CASE_RATE_ALPHA"
+CASE_RATE_MIN_BASELINE_ENV = "EVAL_CASE_RATE_MIN_BASELINE"
 _TRUTHY = frozenset({"1", "true", "yes"})
 
 #: The verdict table's two evidence columns, shown together once a store is
@@ -216,19 +204,29 @@ RECORD_CELL_UNKNOWN = "--"
 # caps at the same figure, so the two never disagree about the cut.
 REPORT_EXCERPT_MAX_CHARS = 300
 # The keys of the `rep N timing:` line. The collector
-# (scripts/eval_dashboard/collect.py, _REP_TIMING_KEYS) parses the same two.
+# (scripts/eval_dashboard/collect.py, _REP_TIMING_KEYS) parses `agent_s` and `turn1_s`
+# and skips a key it does not know, so `llm_s` (the seconds the model calls
+# of the run's opening turn and workers took, kube_agents_bench.model_time)
+# stays in the build log and is not on the dashboard.
 REP_TIMING_AGENT_KEY = "agent_s"
 REP_TIMING_TURN1_KEY = "turn1_s"
+REP_TIMING_LLM_KEY = "llm_s"
 # The line's precision. A value that rounds to zero at it is left out, as the
 # collector reads `0.0` as unknown.
 REP_TIMING_DECIMALS = 1
 # The keys of the `rep N tokens:` line, which the collector
-# (scripts/eval_dashboard/collect.py, _REP_TOKENS_KEYS) parses the same way:
-# the record's top-level counts, and the flag, printed only when set, that
-# says they are short of what the run billed.
+# (scripts/eval_dashboard/collect.py, _REP_TOKENS_KEYS and
+# _REP_TOKENS_SPLIT_KEYS) parses the same way: the record's top-level counts,
+# then its prompt split (cache reads, cache writes, reasoning) when its
+# `input` excludes cache reads, and the flag, printed only when set, that
+# says they are short of what the run billed. The split keys come after
+# `total`, so a line without them reads as it always did.
 REP_TOKENS_INPUT_KEY = "input"
 REP_TOKENS_OUTPUT_KEY = "output"
 REP_TOKENS_TOTAL_KEY = "total"
+REP_TOKENS_CACHED_KEY = "cached"
+REP_TOKENS_CACHE_WRITE_KEY = "cache_write"
+REP_TOKENS_REASONING_KEY = "reasoning"
 REP_TOKENS_PARTIAL_FIELD = "partial=1"
 
 # What must not reach the log line: C0 and C1 controls and DEL (a captured
@@ -297,6 +295,11 @@ def _aggregate_armed() -> bool:
     return os.environ.get(AGGREGATE_ARMED_ENV, "").strip().lower() in _TRUTHY
 
 
+def _case_rate_armed() -> bool:
+    """Whether the per-case failure-rate rule may red the job. See :data:`CASE_RATE_ARMED_ENV`."""
+    return os.environ.get(CASE_RATE_ARMED_ENV, "").strip().lower() in _TRUTHY
+
+
 def _record_decided(cases: list[dict[str, Any]]) -> bool:
     """Whether the store held a full window for any case this run.
 
@@ -357,7 +360,7 @@ def _bootstrap_admitted() -> frozenset[str]:
 
 
 def _label(case: dict[str, Any]) -> str:
-    """The build-log word for a case verdict.
+    """The verdict word printed for a case.
 
     Four labels, not two, because the rate rules create a state a two-label
     scheme cannot say. UNSTABLE is a case that failed repetitions -- but not
@@ -368,8 +371,9 @@ def _label(case: dict[str, Any]) -> str:
     FAILED and RESOURCE_PREPARATION_FAILED keep their historical spellings:
     people and scripts grep build logs for both. NOT_GRADED_ON_TRANSPORT is
     the inject lane's fifth word (#2039): the case ran and was read, and
-    every objective check it declares was set aside as not applicable on
-    that transport, so neither PASSED, UNSTABLE nor the infrastructure word
+    every objective check it declares (or, on repetitions that would pass,
+    every safeguard it declares) was set aside as not applicable on that
+    transport, so neither PASSED, UNSTABLE nor the infrastructure word
     is true of it. The dashboard's collector does not know the word yet
     (#2008); a line it cannot parse is left out rather than misread.
     """
@@ -390,7 +394,7 @@ def _label(case: dict[str, Any]) -> str:
 
 
 def _report_excerpt(text: str | None, limit: int = REPORT_EXCERPT_MAX_CHARS) -> str:
-    """The agent's final report as one build-log line, or "" when it said nothing.
+    """The agent's final report as one grading line, or "" when it said nothing.
 
     Control characters and lone surrogates become spaces and whitespace is
     collapsed to single spaces, so the line is one printable line whatever
@@ -403,6 +407,34 @@ def _report_excerpt(text: str | None, limit: int = REPORT_EXCERPT_MAX_CHARS) -> 
     if len(flat) > limit:
         return flat[: limit - 1].rstrip() + "…"
     return flat
+
+
+def agent_stamp(
+    records: Sequence[RunRecord | None], environ: Mapping[str, str] | None = None
+) -> dict[str, str] | None:
+    """The ``agent`` stamp for a case document, or None when it cannot be named.
+
+    The provider and the effort come from the environment; the model from the
+    first record that carries one (devops-bench's ``manifest.json``, the same
+    place the version key's setup_id comes from). An effort outside
+    :data:`REASONING_EFFORT_VALUES` raises ValueError: a misspelt effort must
+    not be recorded as if it were one the gateway honours.
+    """
+    env = os.environ if environ is None else environ
+    provider = (env.get(AGENT_PROVIDER_ENV) or "").strip()
+    effort = (env.get(REASONING_EFFORT_ENV) or "").strip()
+    if effort and effort not in REASONING_EFFORT_VALUES:
+        raise ValueError(
+            f"{REASONING_EFFORT_ENV}={effort!r} is not one of "
+            f"{', '.join(REASONING_EFFORT_VALUES)} or empty (the model default)"
+        )
+    model = next((r.agent_model for r in records if r is not None and r.agent_model), None)
+    if not provider or not model:
+        return None
+    stamp = {"provider": provider, "model": model}
+    if effort:
+        stamp["reasoning_effort"] = effort
+    return stamp
 
 
 def _cmd_case(args: argparse.Namespace) -> int:
@@ -423,6 +455,15 @@ def _cmd_case(args: argparse.Namespace) -> int:
         None if d == MISSING else d for d in (args.result or [])
     ]
 
+    # The effort is checked before any grading, with the shell's own check
+    # (hack/ci-eval-pr.sh) as the first guard; a bad value here is exit 2
+    # like a bad VERSIONS.json, never a stamp that names an effort nobody set.
+    try:
+        agent_stamp([], None)
+    except ValueError as exc:
+        print(f"Task {spec.case_id} Result: [FAILED] {exc}", file=sys.stderr)
+        return 2
+
     # The version key comes off the first repetition whose record has one.
     # All repetitions of one case run on the same software, so any of them
     # answers; taking the first that has a key tolerates a lead-off infra
@@ -437,10 +478,10 @@ def _cmd_case(args: argparse.Namespace) -> int:
         print(f"Task {spec.case_id} Result: [FAILED] {exc}", file=sys.stderr)
         return 2
 
-    # The mode is the one component read across every repetition: any record
-    # carrying the inject transport's marker makes the run next's.
+    # Every install grades the A2A stack, so the key's mode is next, or
+    # next-session on a run that deployed the default session as its front
+    # door (EVAL_FRONT_DOOR=session), whose records stay apart from next's.
     loaded = [load_run(d) if d else None for d in run_dirs]
-    inject_run = any(r is not None and is_inject_record(r.trajectory) for r in loaded)
     for record in loaded:
         if record is None or record.empty_record:
             continue
@@ -449,7 +490,7 @@ def _cmd_case(args: argparse.Namespace) -> int:
             scoring_version=record.scoring_version,
             judge_model=args.judge_model or os.environ.get("JUDGE_MODEL"),
             versions=versions,
-            mode=graded_mode(inject_run=inject_run),
+            mode=run_mode(),
         )
         if key is not None:
             break
@@ -485,10 +526,20 @@ def _cmd_case(args: argparse.Namespace) -> int:
     # partial window (`collecting`) does have a mean at the key, and rung 6
     # compares against it -- fewer runs behind it than a full window, but
     # measured on main, which is what the rung asks for. The key carries the
-    # mode, so an inject-lane run reads only next-mode history: quiet until
-    # a next-mode run on main has recorded the case at this key.
+    # mode, so only lines a run on main recorded at this key are read:
+    # quiet until one has recorded the case there.
     evidence = store.evidence_for(spec.case_id, key, min_runs=bar.min_runs)
     baseline_judged = evidence.judged_means if evidence else None
+    # Snapshot the per-case rate baseline here, before `bench-gate record` appends
+    # the current run's line to the store on main/nightly runs. Keep `evidence`
+    # (and `baseline_judged`) on `bar.min_runs` so raising
+    # `EVAL_CASE_RATE_MIN_BASELINE` does not widen rung 6's judged window.
+    case_rate_min = _env_int(CASE_RATE_MIN_BASELINE_ENV, DEFAULT_CASE_RATE_MIN_BASELINE)
+    count_evidence = (
+        store.evidence_for(spec.case_id, key, min_runs=case_rate_min)
+        if case_rate_min > bar.min_runs
+        else evidence
+    )
 
     verdict = grade_case(
         spec,
@@ -513,12 +564,25 @@ def _cmd_case(args: argparse.Namespace) -> int:
     payload["record_verdict"] = decision.record
     payload["version_key"] = key.to_dict() if key else None
     payload["baseline_judged"] = baseline_judged
-    payload["baseline_runs"] = evidence.runs if evidence else 0
-    payload["baseline_passes"] = evidence.passes if evidence else 0
+    payload["baseline_runs"] = count_evidence.runs if count_evidence else 0
+    payload["baseline_passes"] = count_evidence.passes if count_evidence else 0
     # The shell used to grep this out of the task file itself and echo it; it
     # is reported here instead so there is one parser, not two that can
     # disagree about which task provisions infrastructure.
     payload["deployer"] = spec.deployer
+    # The gateway's model setup the run was graded under, for the validated-capabilities
+    # record: its reader groups repetitions per release and splits a window at
+    # a model or effort change, which setup_id alone cannot show (it carries
+    # the model, not the provider or the effort).
+    stamp = agent_stamp(loaded)
+    if stamp is not None:
+        payload[AGENT_STAMP_KEY] = stamp
+    # The leased project's seeded-fleet tree (fleet_stamp), so a miss on a
+    # project still on an older fleet can be told from drift. Absent when the
+    # run took no stamp.
+    lease_fleet = fleet_stamp.from_env()
+    if lease_fleet is not None:
+        payload[fleet_stamp.LEASE_FLEET_KEY] = lease_fleet
     payload["label"] = _label(payload)
 
     # The one-line log the presubmit has always printed, in the same shape so
@@ -529,11 +593,16 @@ def _cmd_case(args: argparse.Namespace) -> int:
         judged = " ".join(f"{k}={v}" for k, v in sorted(rep.judged.items()))
         print(f"  rep {rep.index}: {rep.outcome} -- {rep.reason}" + (f" [{judged}]" if judged else ""))
         # The agent run's wall clock and its opening chat turn, for the
-        # dashboard's latency rollup. A missing value is left out, and no
-        # line at all when both are. `rep N timing:` does not match `rep N:`.
+        # dashboard's latency rollup, and the seconds the model calls of its
+        # opening turn and workers took, which the dashboard does not collect. A missing value is left out,
+        # and no line at all when all are. `rep N timing:` does not match `rep N:`.
         timing = " ".join(
             f"{key}={value:.{REP_TIMING_DECIMALS}f}"
-            for key, value in ((REP_TIMING_AGENT_KEY, rep.latency), (REP_TIMING_TURN1_KEY, rep.turn1_s))
+            for key, value in (
+                (REP_TIMING_AGENT_KEY, rep.latency),
+                (REP_TIMING_TURN1_KEY, rep.turn1_s),
+                (REP_TIMING_LLM_KEY, rep.llm_s),
+            )
             if value is not None and round(value, REP_TIMING_DECIMALS) > 0
         )
         if timing:
@@ -547,14 +616,25 @@ def _cmd_case(args: argparse.Namespace) -> int:
                 (REP_TOKENS_INPUT_KEY, rep.input_tokens),
                 (REP_TOKENS_OUTPUT_KEY, rep.output_tokens),
                 (REP_TOKENS_TOTAL_KEY, token_count(rep.total_tokens)),
+                (REP_TOKENS_CACHED_KEY, rep.cached_tokens),
+                (REP_TOKENS_CACHE_WRITE_KEY, rep.cache_write_tokens),
+                (REP_TOKENS_REASONING_KEY, rep.reasoning_tokens),
             )
             if value is not None
         )
         if counts:
             partial = f" {REP_TOKENS_PARTIAL_FIELD}" if rep.tokens_partial else ""
             print(f"  rep {rep.index} tokens: {counts}{partial}")
+        # The delivered reply's shape under chat_shape.KEYS, a flag as 1 or
+        # 0, for the eval dashboard to collect. Reported, never scored; no line
+        # for a run that delivered nothing.
+        if rep.shape:
+            shape = " ".join(
+                f"{key}={int(rep.shape[key])}" for key in chat_shape.KEYS if key in rep.shape
+            )
+            print(f"  rep {rep.index} shape: {shape}")
         # The agent's own words, one line under the grading line (after the
-        # timing and tokens lines) of every repetition that did not pass, so the dashboard can quote the report
+        # timing, tokens and shape lines) of every repetition that did not pass, so the dashboard can quote the report
         # beside the check that failed. A pass needs no quote; an empty
         # report (a transport failure's, typically) prints nothing rather
         # than an empty line. Its own shape -- `rep N report:` -- so nothing
@@ -629,8 +709,9 @@ def _markdown(
             named = ", ".join(f"`{case_id}`" for case_id in verdict.not_graded)
             banner = (
                 "> **NOT EVALUATED — nothing on this transport could be graded.** "
-                f"{named}: every objective check is not applicable on this "
-                "transport, so this run graded nothing and cannot certify green. "
+                f"{named}: every objective check, or every safeguard the case "
+                "declares, is not applicable on this transport, so this run "
+                "graded nothing and cannot certify green. "
                 "This is not a finding against the change under test and not "
                 "an environment failure: the lane's roster is what to fix."
             )
@@ -691,7 +772,7 @@ def _read_case_results(paths: list[str]) -> list[dict[str, Any]] | str:
 
 def _baseline_rate(
     cases: list[dict[str, Any]], store: BaselineStore, bar: AdmissionBar
-) -> tuple[float | None, list[str]]:
+) -> float | None:
     """Main's pass rate over the same admitted cases this run graded.
 
     Pooled across cases rather than averaged over them, so a case with twenty
@@ -716,18 +797,10 @@ def _baseline_rate(
     main holds for it at this key would be pooled against a run that graded
     nothing of it, moving the comparison for nothing.
 
-    A case graded at a next key with nothing recorded there falls back to
-    the today key that differs from it only in mode, and is returned in the
-    second element so the verdict says so. Rung 6 never does this; the
-    aggregate does, because it is one advisory number over the whole run
-    (armed only by ``EVAL_AGGREGATE_ARMED``) and going dark until a next-mode
-    window exists at the presubmit's agent model would leave the merge gate
-    with no whole-suite comparison at all, where before the mode was on the
-    key it compared with today's history. Same-mode evidence wins wherever
-    it exists.
+    Same-mode evidence only: a case with nothing recorded at its key
+    contributes nothing to main's side, as rung 6 reads it.
     """
     passes = runs = 0
-    fallback: list[str] = []
     for case in cases:
         if not case.get("admitted"):
             continue
@@ -739,17 +812,11 @@ def _baseline_rate(
         case_id = str(case.get("case") or "")
         key = VersionKey.from_dict(raw_key)
         evidence = store.evidence_for(case_id, key, min_runs=bar.min_runs)
-        if evidence is None and key.mode != MODE_TODAY:
-            evidence = store.evidence_for(
-                case_id, dataclasses.replace(key, mode=MODE_TODAY), min_runs=bar.min_runs
-            )
-            if evidence is not None:
-                fallback.append(case_id)
         if evidence is None:
             continue
         passes += evidence.passes
         runs += evidence.runs
-    return ((passes / runs) if runs else None), sorted(fallback)
+    return (passes / runs) if runs else None
 
 
 def _cmd_suite(args: argparse.Namespace) -> int:
@@ -771,9 +838,8 @@ def _cmd_suite(args: argparse.Namespace) -> int:
     # the number comes from the store, which is the whole point: the aggregate
     # rule was a flag nothing supplied, and so never fired.
     baseline_rate = args.baseline_rate
-    cross_mode: list[str] = []
     if baseline_rate is None:
-        baseline_rate, cross_mode = _baseline_rate(cases, store, AdmissionBar.from_env())
+        baseline_rate = _baseline_rate(cases, store, AdmissionBar.from_env())
 
     verdict = grade_suite(
         cases,
@@ -781,6 +847,9 @@ def _cmd_suite(args: argparse.Namespace) -> int:
         margin=args.margin,
         min_scored=args.min_scored,
         armed=_aggregate_armed(),
+        case_rate_alpha=args.case_rate_alpha,
+        case_rate_min_baseline=args.case_rate_min_baseline,
+        case_rate_armed=_case_rate_armed(),
     )
 
     # BOOTSTRAP_ADMITTED is hand-edited in hack/eval/blocking-roster.txt, and a
@@ -835,14 +904,6 @@ def _cmd_suite(args: argparse.Namespace) -> int:
             "that is a typo, the case it was meant to keep blocking is not "
             "blocking."
         )
-    if cross_mode:
-        banners.append(
-            "> **NOTE — aggregate compared with today-mode history.** "
-            f"`{'`, `'.join(cross_mode)}` graded `next` with nothing recorded at "
-            "the next key, so main's side of the admitted-case rate uses its "
-            "today-mode lines at the same key otherwise. Rung 6 compares "
-            "same-mode history only."
-        )
     for note in case_notes:
         print(f"WARNING: {note}", file=sys.stderr)
         banners.append(f"> **WARNING — judged rung degraded.** {note}")
@@ -872,6 +933,9 @@ def _cmd_suite(args: argparse.Namespace) -> int:
         # it always wrote (tests/test_store_unset_golden.py pins it).
         if args.grader_sha:
             doc[GRADER_SHA_KEY] = args.grader_sha
+        lease_fleet = fleet_stamp.from_env()
+        if lease_fleet is not None:
+            doc[fleet_stamp.LEASE_FLEET_KEY] = lease_fleet
         if args.partial:
             doc["partial"] = True
             doc["partial_note"] = args.partial
@@ -906,30 +970,16 @@ def _record_for_case(
 
     reps = [r for r in (case.get("reps") or []) if isinstance(r, dict)]
     key = VersionKey.from_dict(raw_key)
-    # A repetition the inject lane touched (#2039) -- set aside whole
+    # A repetition the inject door touched (#2039) -- set aside whole
     # (outcome `not_applicable`) or graded with one of its checks set aside
     # (a `pass` or `fail` whose `not_applicable_checks` is non-empty, the
-    # captured agent-kanban-smoke shape) -- is not evidence for a today key:
-    # today's window is the api lane's, graded on every objective, and a 3/3
-    # line graded on half of them would sit beside it as if comparable.
-    # Skip the case, saying so. At a next key it is the window's own shape:
-    # every next-mode run, on main or on a pull request, goes through the
-    # same door under the same set-aside rule, so the graded repetitions
-    # are recorded and a whole set-aside one counts as neither pass nor fail.
-    set_aside = sum(
-        1
-        for r in reps
-        if r.get("outcome") == REP_OUTCOME_NOT_APPLICABLE or r.get("not_applicable_checks")
-    )
-    if set_aside and key.mode == MODE_TODAY:
-        return (
-            f"{case_id}: {set_aside} of {len(reps)} repetition(s) {NOT_APPLICABLE_PHRASE} "
-            "(whole, or one of its checks); not recorded at a today key, whose window "
-            "is the api lane's"
-        )
+    # captured agent-kanban-smoke shape) -- is the window's own shape: every
+    # run, on main or on a pull request, goes through the same door under
+    # the same set-aside rule, so the graded repetitions are recorded and a
+    # whole set-aside one counts as neither pass nor fail.
     scored = [r for r in reps if r.get("outcome") in ("pass", "fail")]
     if not scored:
-        # At a next key a repetition set aside whole reaches here too; it was
+        # A repetition set aside whole reaches here too; it was
         # neither blocked nor lost to infrastructure, so it is counted apart.
         whole = sum(1 for r in reps if r.get("outcome") == REP_OUTCOME_NOT_APPLICABLE)
         causes = []
@@ -1029,15 +1079,16 @@ def _cmd_record(args: argparse.Namespace) -> int:
         )
         return 2
 
-    if os.environ.get(ROLLBACK_LANE_ENV) == "1" and not args.force:
-        # Third way in, mirrored from hack/ci-eval-pr.sh's recorder decision:
-        # the today lane's periodic on main has no PULL_NUMBER and grades an
-        # install rolled back from next over the api transport. Its key reads
-        # today, and today's window measures a fresh today install.
+    if (os.environ.get(REASONING_EFFORT_ENV) or "").strip() and not args.force:
+        # Third way in, mirrored from hack/ci-eval-pr.sh's recorder decision: a run at a named
+        # reasoning effort would file its lines under the default-effort key,
+        # because the version key carries no effort. The effort in the key is
+        # a later change; until then such a run reads the store and never
+        # writes it.
         print(
-            f"::error::refusing to record a baseline with {ROLLBACK_LANE_ENV}=1: "
-            "the today lane grades a rolled-back install, which is not what "
-            "today's window measures",
+            f"::error::refusing to record a baseline with {REASONING_EFFORT_ENV}="
+            f"{os.environ[REASONING_EFFORT_ENV]}: the version key carries no "
+            "reasoning effort, so the lines would pool with the default-effort window",
             file=sys.stderr,
         )
         return 2
@@ -1199,6 +1250,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         help=(
             "scored repetitions the aggregate needs before it may block; "
             "below this it is reported but advisory (default: %(default)s)"
+        ),
+    )
+    suite.add_argument(
+        "--case-rate-alpha",
+        type=float,
+        default=_env_float(CASE_RATE_ALPHA_ENV, DEFAULT_CASE_RATE_ALPHA),
+        help=(
+            "one-sided Fisher exact p-value cutoff for the per-case failure-rate "
+            "rule (default: %(default)s)"
+        ),
+    )
+    suite.add_argument(
+        "--case-rate-min-baseline",
+        type=int,
+        default=_env_int(CASE_RATE_MIN_BASELINE_ENV, DEFAULT_CASE_RATE_MIN_BASELINE),
+        help=(
+            "baseline runs a case needs before the per-case failure-rate rule "
+            f"evaluates it (default: %(default)s; set via {CASE_RATE_MIN_BASELINE_ENV} "
+            "so `bench-gate case` snapshots a pre-record window at least this large)"
         ),
     )
     suite.add_argument(

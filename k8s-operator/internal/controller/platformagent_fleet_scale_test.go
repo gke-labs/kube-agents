@@ -38,15 +38,18 @@ import (
 // size grows with the fleet, measured at the fleet the gate names, against the
 // API server's object limit.
 //
-// Three objects grow past the limit today, so the checks below are inverted:
-// each asserts its object is STILL over the limit and fails, naming the fix
-// issue, the moment a change brings it under. The fix pull request drops the
-// issue from the requireConfigMapSizeGate call in the same diff, which turns
-// it into the forward check, and that is how the gate records the regression
-// on main without holding every other pull request red, and how the fix
-// proves itself. A forward check that goes red on main would be turned off;
-// an inverted one turns itself into the forward check at the moment the fix
-// lands.
+// An object that grows past the limit on main is checked inverted: the check
+// asserts its object is STILL over the limit and fails, naming the fix issue,
+// the moment a change brings it under. The fix pull request drops the issue
+// from the requireConfigMapSizeGate call in the same diff, which turns it into
+// the forward check, and that is how the gate records the regression on main
+// without holding every other pull request red, and how the fix proves
+// itself. A forward check that goes red on main would be turned off; an
+// inverted one turns itself into the forward check at the moment the fix
+// lands. The minter policy map and the identity map are forward checks now:
+// the policies name one repository each and the map is cut into shards, every
+// one of which is gated below. The dispatch config is a forward check too
+// now: compact JSON brings the fleet's config under the limit.
 //
 // Each check first confirms its fixture is the fleet the gate names, and does
 // so on the renderer's input (the repositories the sync parses, the profiles
@@ -93,11 +96,6 @@ const (
 	fleetScaleProject           = "fleet-project"
 	fleetScaleLocation          = "us-central1"
 	fleetScaleProfileNameFormat = "cluster-" + fleetScaleProject + "-cluster-%04d-" + fleetScaleLocation
-	// The fix issues the inverted checks name: the minter policy, the identity
-	// map and the dispatch config shrink under #4431.
-	minterConfigMapFixIssue   = "#4431"
-	identityMapFixIssue       = "#4431"
-	dispatchConfigMapFixIssue = "#4431"
 )
 
 // configMapDataSize is what the API server measures a ConfigMap by: the sum of
@@ -222,6 +220,11 @@ func shippedProfileSubscribeTopics(t *testing.T) []string {
 // reach the gate.
 func fleetScaleProfileFixtures(t *testing.T, agent *agentv1alpha1.PlatformAgent) []agentv1alpha1.AgentProfile {
 	t.Helper()
+	// With the dispatcher off: on, only the profiles its identity can carry
+	// are bound (refuseOverDispatcherCeiling, gke-labs/kube-agents#5381), so
+	// the gate would measure some 800 profiles rather than 2,500.
+	// TestTheDispatcherCeiling holds the dispatcher's side.
+	t.Setenv(a2aProfileDispatcherEnvVar, "false")
 	topics := shippedProfileSubscribeTopics(t)
 	profiles := make([]agentv1alpha1.AgentProfile, 0, fleetScaleProfiles)
 	for i := 1; i <= fleetScaleProfiles; i++ {
@@ -275,8 +278,10 @@ func TestTheConfigMapSizeVerdictAtItsBoundaries(t *testing.T) {
 }
 
 // The minter policy ConfigMap at R=500: the sync writes one policy key per
-// repository and lists every repository under each key, so the object grows
-// with R squared.
+// repository, each naming that repository alone, so the object grows with R.
+// It listed every repository under each key before, R squared, and crossed
+// the limit near 119 repositories; this is the forward check that holds it
+// under from here on.
 func TestTheMinterPolicyConfigMapAtFleetScale(t *testing.T) {
 	scheme := setupScheme()
 	agent := &agentv1alpha1.PlatformAgent{
@@ -317,7 +322,7 @@ func TestTheMinterPolicyConfigMapAtFleetScale(t *testing.T) {
 		t.Fatalf("the sync reads %d repositories (%d unreadable) from a fixture of %d: the fixture is not the fleet the gate measures", len(parsed), len(unreadable), fleetScaleRepositories)
 	}
 
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managedRepos, ""); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managedRepos, "", ""); err != nil {
 		t.Fatalf("syncing %d repositories: %v", fleetScaleRepositories, err)
 	}
 	synced := &corev1.ConfigMap{}
@@ -340,40 +345,53 @@ func TestTheMinterPolicyConfigMapAtFleetScale(t *testing.T) {
 	t.Logf("%s at R=%d: %d operator-managed policy keys, %d repository lines across them",
 		synced.Name, fleetScaleRepositories, len(managedKeys), repoLines)
 
-	requireConfigMapSizeGate(t, synced, fmt.Sprintf("R=%d repositories", fleetScaleRepositories), minterConfigMapFixIssue)
+	requireConfigMapSizeGate(t, synced, fmt.Sprintf("R=%d repositories", fleetScaleRepositories), "")
 }
 
 // The identity map at N=2,500: one entry per (profile, tier), each carrying
-// its ServiceAccount, user, profile and topics, indented for reading.
+// its ServiceAccount, user, profile and topics, indented for reading, cut
+// into numbered shards under a byte budget. The API server's limit applies
+// to each shard, so every shard the render produces goes through the forward
+// check; a map that fit one object again would be one shard and the same
+// check. The shard count and the placement of the entries are
+// TestTheIdentityMapShardsStayUnderTheConfigMapLimitAtFleetScale's.
 func TestTheIdentityMapConfigMapAtFleetScale(t *testing.T) {
-	// The shipped shape: no install sets the dispatcher image today, and
-	// its identity would add every durable's name to the map on top.
-	t.Setenv(a2aDispatcherImageEnvVar, "")
+	// The dispatcher is off for the whole fleet render
+	// (fleetScaleProfileFixtures says why).
 	agent := a2aTestAgent()
 	profiles := fleetScaleProfileFixtures(t, agent)
 
-	cm, _, err := buildA2AAuthMapConfigMap(agent, profiles)
+	cms, version, err := buildA2AAuthMapConfigMaps(agent, profiles, nil)
 	if err != nil {
 		t.Fatalf("rendering the identity map for %d profiles: %v", fleetScaleProfiles, err)
 	}
-	var doc a2aAuthMapDocument
-	if err := json.Unmarshal([]byte(cm.Data[a2aAuthMapKey]), &doc); err != nil {
-		t.Fatalf("decoding the rendered map: %v", err)
+	if len(cms) == 0 {
+		t.Fatalf("rendering the identity map for %d profiles produced no shard", fleetScaleProfiles)
 	}
-	t.Logf("%s at N=%d: %d identities rendered", cm.Name, fleetScaleProfiles, len(doc.Identities))
-
-	requireConfigMapSizeGate(t, cm, fmt.Sprintf("N=%d profiles", fleetScaleProfiles), identityMapFixIssue)
+	identities := 0
+	for i, cm := range cms {
+		var doc a2aAuthMapDocument
+		if err := json.Unmarshal([]byte(cm.Data[a2aAuthMapKey]), &doc); err != nil {
+			t.Fatalf("decoding shard %d of the rendered map: %v", i, err)
+		}
+		identities += len(doc.Identities)
+		requireConfigMapSizeGate(t, cm, fmt.Sprintf("N=%d profiles, shard %d of %d", fleetScaleProfiles, i, len(cms)), "")
+	}
+	t.Logf("identity map at N=%d: %d identities rendered across %d shards, version %s", fleetScaleProfiles, identities, len(cms), version)
 }
 
-// The dispatch config at N=2,500, rendered only when the dispatcher image is
-// set (no release sets it yet): one profile block per profile with its tiers,
-// parameters and a durable per (tier, kind), indented.
+// The dispatch config at N=2,500 with the dispatcher's own ceiling switched
+// off (fleetScaleProfileFixtures), so every profile is rendered: one compact
+// profile block per profile with its tiers and parameters, and no durables,
+// which the dispatcher derives (#5479). Job templates, which this fixture's
+// profiles don't carry, are named by hash only, and the dispatcher's ceiling
+// refuses the profiles they would push past it.
 func TestTheDispatchConfigMapAtFleetScale(t *testing.T) {
 	withDispatcher(t)
 	agent := a2aTestAgent()
 	profiles := fleetScaleProfileFixtures(t, agent)
 
-	cm, err := buildA2ADispatchConfigMap(agent, profiles)
+	cm, err := buildA2ADispatchConfigMap(agent, profiles, nil)
 	if err != nil {
 		t.Fatalf("rendering the dispatch config for %d profiles: %v", fleetScaleProfiles, err)
 	}
@@ -383,5 +401,32 @@ func TestTheDispatchConfigMapAtFleetScale(t *testing.T) {
 	}
 	t.Logf("%s at N=%d: %d profile blocks rendered", cm.Name, fleetScaleProfiles, len(cfg.Profiles))
 
-	requireConfigMapSizeGate(t, cm, fmt.Sprintf("N=%d profiles", fleetScaleProfiles), dispatchConfigMapFixIssue)
+	requireConfigMapSizeGate(t, cm, fmt.Sprintf("N=%d profiles", fleetScaleProfiles), "")
+}
+
+// jobModeScaleProfiles is past where an inline Job template per profile put
+// the dispatch config over the ConfigMap limit (about 240 two-tier
+// unattended profiles).
+const jobModeScaleProfiles = 600
+
+// Under Job mode each unattended profile names its DispatchJobTemplate
+// rather than carrying its pod template, so the dispatch config stays under
+// the limit well past where the inline copies passed it.
+func TestTheDispatchConfigMapUnderJobModeAtScale(t *testing.T) {
+	withDispatcher(t)
+	t.Setenv(a2aDispatcherJobPolicyEnvVar, "true")
+	agent := a2aTestAgent()
+	profiles := make([]agentv1alpha1.AgentProfile, 0, jobModeScaleProfiles)
+	for i := 0; i < jobModeScaleProfiles; i++ {
+		profiles = append(profiles, unattendedProfile(agent, fmt.Sprintf("u%04d", i)))
+	}
+	templates := dispatchJobTemplates(agent, profiles, false, a2aTaskSigningKeyPlaceholder)
+	if len(templates) != jobModeScaleProfiles {
+		t.Fatalf("%d Job templates rendered for %d unattended profiles", len(templates), jobModeScaleProfiles)
+	}
+	cm, err := buildA2ADispatchConfigMapWith(agent, profiles, templates, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireConfigMapSizeGate(t, cm, fmt.Sprintf("N=%d unattended profiles under Job mode", jobModeScaleProfiles), "")
 }

@@ -150,20 +150,20 @@ lacked.
 
 ### Field rules
 
-| Field                  | Rules                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `protocol`             | Required. Major.minor; bump major on breaking change. Consumers MUST reject unknown majors and MUST ignore unknown envelope fields within a major.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `envelopeId`           | Required, unique per envelope. The dedup key: JetStream redelivery means consumers will see repeats, and this is how the library delivers each envelope to the application at most once. Held and deferred-ack subscriptions are the exceptions: they expect redelivery, held ones recognising it by task id and deferred-ack ones by stream sequence (assertion 5). The dedup window is bounded - an LRU or time window sized to the redelivery horizon (`MaxAckPending` × ack wait, plus margin), never an unbounded set that grows for the life of the process.                                                                                                                                                                                                                                                                                                      |
-| `correlationId`        | Required. Minted once by the gateway at the user interaction that starts a task. Copied verbatim on every hop; never re-minted by an intermediary. A task spawned in service of another task inherits its parent's value, and a follow-up or steer to a running task carries the task's original value - the steer is attributed by its own envelope and `authority` block, not by a new correlation. This is the identifier that spans question, hops, and resulting change.                                                                                                                                                                                                                                                                                                                                                                                           |
-| `traceparent`          | Optional. W3C trace context, for OTel tooling. `correlationId` is authoritative; `traceparent` is a convenience and may be re-parented per span.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `taskId` / `contextId` | Required for kinds `message`, `status-update`, `artifact-update`, `cancel`. Optional for `topic-update` (present when a topic write happened in the course of a task - see Topics). Absent for `agent-card`, `agent-closed`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `ts`                   | Required. ISO-8601 UTC.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `from`                 | Required; only `from.session` is a presence rule. Never the source of identity or authority - both come from the subject an envelope was delivered on (Verified identity, below). On an identity-bearing subject `from` MUST agree with the writer the subject implies, and a disagreement is a protocol error, never a re-attribution. Refused on `…supervisor`, `…in` and the directory; on `…events` advisory as shipped - counted, and the envelope still published, delivered and folded - and hard only once an operator sets `A2A_STRICT_EVENTS_WRITER=true`. `from.profile` names the AgentProfile a worker runs as; mandatory (9/9) on the directory, where it is the profile binding. On a profile-addressed executor's events either it or `from.session` may carry the addressee token; neither alone is required. Display reads it; nothing decides on it. |
-| `to`                   | Optional, on every class - nothing requires it to be present. Addresses an envelope to a named session, and consumers on a wildcard MUST ignore envelopes addressed elsewhere. Where it IS present on any task subject it MUST agree with that subject's addressee token. Event envelopes carry no `to`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `identity`             | **Reserved and permanently null** (decided 9/9). Verified identity is a property of the delivery, not a field. See below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `authority`            | Populated by the chatops gateway only. `requester` and `audience` stay advisory forever. `grants` is decision-grade **by resolution, never by reading it** - it carries a capability reference, and a consumer hands that reference to the verifier rather than trusting the block. See below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `kind`                 | Required. Enum below; selects the payload type.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `payload`              | The A2A object, per kind.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Field                  | Rules                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `protocol`             | Required. Major.minor; bump major on breaking change. Consumers MUST reject unknown majors and MUST ignore unknown envelope fields within a major.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `envelopeId`           | Required, unique per envelope. The dedup key: JetStream redelivery means consumers will see repeats, and this is how the library delivers each envelope to the application at most once. Held and deferred-ack subscriptions are the exceptions: they expect redelivery, held ones recognising it by task id and deferred-ack ones by stream sequence (assertion 5). The dedup window is bounded - an LRU or time window sized to the redelivery horizon (`MaxAckPending` × ack wait, plus margin), never an unbounded set that grows for the life of the process.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `correlationId`        | Required. Minted once by the gateway at the user interaction that starts a task. Copied verbatim on every hop; never re-minted by an intermediary. A task spawned in service of another task inherits its parent's value, and a follow-up or steer to a running task carries the task's original value - the steer is attributed by its own envelope and `authority` block, not by a new correlation. This is the identifier that spans question, hops, and resulting change.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `traceparent`          | Optional. W3C trace context, for OTel tooling. `correlationId` is authoritative; `traceparent` is a convenience and may be re-parented per span.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `taskId` / `contextId` | Required for kinds `message`, `status-update`, `artifact-update`, `cancel`. Optional for `topic-update` (present when a topic write happened in the course of a task - see Topics). Absent for `agent-card`, `agent-closed`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `ts`                   | Required. ISO-8601 UTC.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `from`                 | Required; only `from.session` is a presence rule. Never the source of identity or authority - both come from the subject an envelope was delivered on (Verified identity, below). On an identity-bearing subject `from` MUST agree with the writer the subject implies, and a disagreement is a protocol error, never a re-attribution. Refused on `…supervisor`, `…in` and the directory; on `…events` advisory as shipped - counted, and the envelope still published, delivered and folded - and hard only once an operator sets `A2A_STRICT_EVENTS_WRITER=true`. `from.profile` names the AgentProfile a worker runs as; mandatory (9/9) on the directory, where it is the profile binding. On a profile-addressed executor's events either it or `from.session` may carry the addressee token; neither alone is required. Display reads it; nothing decides on it.                                                                                                                                                                                                                                                                                                                                                       |
+| `to`                   | Optional, on every class - nothing requires it to be present. Addresses an envelope to a named session, and consumers on a wildcard MUST ignore envelopes addressed elsewhere. Where it IS present on any task subject it MUST agree with that subject's addressee token. Event envelopes carry no `to`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `identity`             | **Reserved and permanently null** (decided 9/9). Verified identity is a property of the delivery, not a field. See below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `authority`            | Populated by the chatops gateway only. `requester`, `audience` and `via` stay advisory forever: never a reason to admit anything. The one read of `via` that admits nothing but offers a tool is the worker adapter's of a wake's `via.delegate` (#6861), which the gateway's checks on the delegation stand behind. The Hermes bridge reads a session's single platform child's `via.waitCards` (#8909) and holds the turn while the child's kanban cards run, which admits nothing either. The one read of `via` that acts is a refusal: the dispatcher re-checks a child whose parent is an AgentProfile task against the parent's chain and scope the gateway writes into `via` (`profileChain`, `scope`), and refuses one that breaks either or lacks them (#5686). `trigger`, `childScript`, and the run claims under `runClaims`, are claims the verifier checks against the grant. `depth` is neither advisory nor a claim: the gateway stamps it from its own record, and the dispatcher places on it (below). `grants` is decision-grade **by resolution, never by reading it** - it carries a capability reference, and a consumer hands that reference to the verifier rather than trusting the block. See below. |
+| `kind`                 | Required. Enum below; selects the payload type.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `payload`              | The A2A object, per kind.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 One rule spanning three fields: `correlationId`, `taskId`, and `contextId` are minted as
 opaque random tokens and MUST NOT embed backend identifiers, thread titles, emails, or
@@ -186,7 +186,7 @@ One of them is now decided the other way.
   the Verified identity section below.
 - `authority` carries a _reference_ to an attenuating capability held in KV - who
   originally asked, what scope they hold, what this hop is permitted to do, each further
-  hop a strict subset - per the capability envelope design
+  hop never wider than the one before it on any axis (equal is allowed) - per the capability envelope design
   (`docs/architecture/09-capability-envelope.md`): no token format, nothing signed in the
   envelope, the message carries a lookup id. The A2A `auth-required` task state is
   reserved alongside it. **Armed 9/9**; the Authority section below states the rule.
@@ -198,7 +198,8 @@ is populated by the chatops gateway at ingress and by nothing else. Consumers MA
 on the **subject-derived identity** of an envelope on the task plane, under exactly the
 conditions the Verified identity section states, and MAY decide on `authority.grants`
 under exactly the conditions the Authority section states. Neither `requester` nor
-`audience` is ever decision-grade, and libraries MUST pass the whole block through
+`audience` is ever decision-grade (the separate `runClaims.requester` is a claim the
+verifier checks, below), and libraries MUST pass the whole block through
 untouched.
 
 ### Authority
@@ -225,7 +226,86 @@ working code - and that is the one thing 09 forbids.
 asked and that turn's session. On the wake-up turn after it, `taskId` is the minted task whose
 end woke the session (not the turn that asked), and `session` is still the session that asked.
 Like `requester` and `audience` it is populated by the gateway only and advisory; absent on a
-task a human turn started.
+task a human turn started. On a child whose parent is an AgentProfile task (#5686), `via` also
+carries the parent's `profileChain` (the waiting profile tasks above the parent, nearest last) and
+its `scope`. The dispatcher reads those for one purpose, to refuse: a child whose `session` names a
+profile it dispatches is refused when it lacks `scope` (an older gateway's, which never checked),
+when its profile is already on the chain (the chain's head may start one child of its own
+profile), when the parent's scope is a project's (`project/<id>`, #6667: a project task runs no
+child), or when its target lies outside the parent's scope. Nothing reads `via` as a reason to
+admit a task. The worker adapter reads a wake's `via.delegate` (#6861) only to decide whether to
+offer that wake the delegate tool. It grants nothing the gateway doesn't check again: every
+delegation the wake asks for meets the gateway's checks as any turn's does.
+
+`authority.trigger` (added 11/11, #4685) is the unattended trigger that submitted the task:
+`{"name": "schedule/compliance-audit", "origin": "builtin", "stream": "compliance-audit"}`.
+`name` is `schedule/<name>` or a bare trigger source, `origin` is `builtin`, or `migrated`
+(#9880: a migrated schedule's run, `schedule/<name>` with no `stream` or `script` and no run
+claims; the gateway admits one only behind the migrated-run checks in
+[`scheduling-on-profiles.md`](scheduling-on-profiles.md) §3). A user's schedule runs at its
+creator's tier and carries no trigger. `stream` is
+the report stream the grant binds, absent when it binds none. A stream is only ever the
+schedule's own name: `schedule/<stream>`, nothing else. `script`, absent on a prompt run, names
+the profile script a built-in schedule's run executes (#5622): a DNS-1123 label, never a path,
+and only on a `schedule/<name>` trigger. The block is read strictly: a key twice,
+a key that matches `trigger` or one of its fields only under case folding, or a null inside the
+trigger is refused. The gateway writes it
+on a trigger's submission and nowhere else; it is absent on every other task. It is a claim,
+not authority: the dispatcher passes it to the verifier with `profile.run`
+(`capability.TriggerFromAuthority`), and the verifier permits only when it equals the trigger
+the grant itself binds, both ways (a trigger the grant lacks, and a grant trigger the block
+omits, are each refused). Only then does the dispatcher copy it into the task's
+credential-proxy credential, where the broker reads it ([`scheduling-on-profiles.md`](scheduling-on-profiles.md)).
+A block whose `trigger` is present but malformed is refused at admission, never read as none.
+The run claims sit beside it in one `runClaims` object, under the grant's own keys: `requester`
+(`{backend, subject}`), `interactive` (a JSON boolean) and `scheduledRun` (`{origin, schedule}`),
+read as strictly
+(`capability.RunClaimsFromAuthority`) and refused at admission when malformed. They are claims
+too: the verifier holds each equal to the grant's, and the dispatcher copies them into the
+credential-proxy credential only when the verifier's answer carries `runClaimsChecked`. An older
+verifier's permit runs the task without them (#5624, Track 7). So does a block with no
+`runClaims` against a grant binding some, as an older dispatcher's request carries none: the
+verifier allows it on everything else, without `runClaimsChecked` (#7733), rather than refuse
+every claimed run on an install that skipped or rolled back past the release that forwards them.
+A block naming some claims that differ from the grant's is still refused, and so is a block naming none against a grant binding a scheduled run, since that claim restricts rather than grants. The gateway is the one writer, and
+only once `A2A_MINT_RUN_CLAIMS=true` arms it (off by default; the operator renders it only for
+`spec.harness.tuning.runClaims: true`, and only while the gateway and broker images pass its version guard): on a
+profile task a verified human's turn starts, through a chat backend or the eval-only inject door,
+it writes `requester` (the turn's backend and the sender's membership pseudonym: the id normalized
+per backend, lowercased on Google Chat and Teams, then install-salted, the key tier membership and
+the allow lists use. It is not the block's own `requester.subject`, the audit pseudonym of the raw
+id that the audit join keys on, and nothing compares the two), and `interactive: true` on that turn's own root task alone, never
+on a child (a delegation from a session, a wake or a profile task). A trigger's run, and every task
+below one, carries none (a user schedule's run, which binds no trigger, and every task below it carry the creator as
+`requester` and the schedule as `scheduledRun`, never `interactive`, #5624), and so does a turn through the A2A doors (their callers reach the door
+through a program and are admitted under a rule of their own, so they mint nothing until a decision
+admits them) or the console (its users share one author). The task's grant binds the same values, from the one place the gateway works
+them out, so the verifier's comparison holds. Unarmed, the block has no `runClaims` key.
+
+`authority.depth` (#9355) is a profile child submission's delegation depth: 1 for a top-level
+task's child, 2 for its grandchild, and no key on anything else. The gateway writes it in
+`startTaskWith` from its own record of the chain (the parent's recorded depth plus one),
+overwriting whatever block it was handed, and never from anything the submitting task sends: a
+`delegate` request naming a depth is refused whole. It is not in the grant and the verifier doesn't
+check it. Its one reader is the dispatcher's reserve placement (`capability.DepthFromAuthority`),
+which lets a scheduled chain's grandchild take the last shared slot its children may not. A block
+without one (an older gateway's), with less than 1, or that doesn't parse reads as 1. The
+attribution a later task inherits leaves it out.
+
+`authority.childScript` (#8282) names the one profile script a script child's `read` grant runs: a
+string, the name of an entry in the child profile's `spec.scripts`. It is read as strictly as
+`trigger` (`capability.ChildScriptFromAuthority`): a key twice, a case-folded match, a null or an
+empty or malformed name is refused, never read as none. The dispatcher's admission reads it, and
+admits a script child only at the `read` tier, on a child submission with a cluster target, in Job
+mode, and never beside a trigger. It puts the script on the credential-proxy credential only when
+the verifier's answer says it compared it (`childScriptChecked`), and refuses the child otherwise. A
+`read` script run without the claim stays refused. It is a claim: the verifier permits `profile.run` only when the request's
+`childScript` equals the grant's, both ways. The credential-proxy credential's readers accept it as
+`child_script`, at the `read` tier only and never beside a trigger or `interactive`. The gateway
+writes it for a script child (a `delegate` entry naming `script`, below) once the entry passes its
+checks: into that child's grant and its submission's block, from that child's own entry alone. A
+batch's children each carry their own. The attribution a later task inherits leaves it out, so a
+delegation's child, a fresh root, never inherits one, a script child's own child included.
 
 **The rule.** A consumer MAY treat `authority.grants` as decision-grade, subject to all
 four of:
@@ -310,16 +390,24 @@ starting it.
 
 ### Subjects
 
-| Subject                                       | Carries                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `a2a.tasks.{addressee}.{taskId}.in`           | `message` (follow-up input, and the submission itself for a chat session or the platform agent) and `cancel`, requester to executor. The executor's own consumer takes everything after the submission (follow-ups, steers, cancels). A profile's new tasks move to `…submit` below once the dispatcher lands (#3655); a profile executor still reading its submission here then sees only follow-ups.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `a2a.tasks.{addressee}.{taskId}.events`       | `status-update` and `artifact-update`, executor to anyone. **The executor and only the executor writes here** (9/9): the addressee's own principal is the subject's writer set, which is what makes its identity subject-derived.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `a2a.tasks.{addressee}.{taskId}.supervisor`   | Added 9/9. The one terminal `status-update` a task's supervisor synthesizes for an executor that died or that it is tearing down on the requester's cancel - the gateway for chat sessions it spawned, the dispatcher's janitor for profile-addressed tasks. Supervisor to anyone; the executor's grant never reaches it. Same token count as `events`, so it shares the `TASKS` stream, its filters and its sequence.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `a2a.submit.{profile}.{tier}.{kind}.{taskId}` | Added 10/22 (#3660) as `a2a.tasks.{profile}.{tier}.{kind}.{taskId}.submit`, moved to its own prefix and stream (`PROFILE_SUBMITS`) 10/28 (#4121). A new task for a profile, `message` only, written by the gateway. `{tier}` is the requester's tier and `{kind}` is `top` for a task a client asked for or `child` for one another task started; both exist only to route the submission to the operator's durable for that (profile, tier, kind), whose dispatcher holds the task until it ends. Nothing on TASKS matches a submission, and a follow-up on `…in` never reaches the durable. The task's follow-ups and cancels go on `…in`, its events on `…events` and `…supervisor`. Envelope agreement: `taskId` and `to` match the tokens, and the writer is the submitter: `from.session` is the one a consumer names (the gateway), or, where it names none, neither `from.session` nor `from.profile` is the profile. |
-| `a2a.cap.verify.{caller}`                     | Added 9/9 with the capability envelope. An executor's request to resolve a capability reference, executor to the verifier. `{caller}` is the asking principal's name and the verifier reads its identity off that token rather than off the payload, which is sound only because each principal's grant is exactly one subject: a `a2a.cap.verify.*` grant would turn the identity check into a self-assertion. The `cap` KV bucket behind it is readable by the verifier alone.                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `a2a.cap.reply.{caller}.{inbox}`              | Added 9/9. The verifier's answer, verifier to the one executor that asked. Scoped under `{caller}` so a principal's reply grant cannot reach another's - a subscribe permission on a reply space is interception and not observation, because any subscriber may join a queue group on it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `a2a.agents.{profile}`                        | `agent-card` when a profile is created, `agent-closed` tombstone on delete - published by the profile's owner (the operator once profiles are CRs), not by workers. Chat sessions are not discoverable services and publish no card.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `agents.hb.{agentType}.{owner}.{session}`     | Core-NATS heartbeat every 15 s, Synadia-compatible shape, outside the stream. `owner` is the owning scope/account name - a single fixed value until the multi-scope split is exercised.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Subject                                       | Carries                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `a2a.tasks.{addressee}.{taskId}.in`           | `message` (follow-up input, and the submission itself for a chat session or the platform agent) and `cancel`, requester to executor. The executor's own consumer takes everything after the submission (follow-ups, steers, cancels). A profile's new tasks move to `…submit` below once the dispatcher lands (#3655); a profile executor still reading its submission here then sees only follow-ups.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `a2a.tasks.{addressee}.{taskId}.events`       | `status-update` and `artifact-update`, executor to anyone. **The executor and only the executor writes here** (9/9): the addressee's own principal is the subject's writer set, which is what makes its identity subject-derived.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `a2a.tasks.{addressee}.{taskId}.supervisor`   | Added 9/9. The one terminal `status-update` a task's supervisor synthesizes for an executor that died or that it is tearing down on the requester's cancel - the gateway for chat sessions it spawned, the dispatcher's janitor for profile-addressed tasks. Supervisor to anyone; the executor's grant never reaches it. Same token count as `events`, so it shares the `TASKS` stream, its filters and its sequence.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `a2a.tasks.p.{profile}.{taskId}.supervisor`   | Added 11/11 (#5301). A profile task's supervisor subject in its profile form: six tokens, so the gateway's five-token grant can never match it, and on TASKS beside the task's `events`. Readers accept it beside the five-token form, except that a reader given `A2A_PROFILE_SUPERVISOR_CUTOFF` (an RFC3339 time, the latched install's) no longer takes a five-token terminal as a profile task's once the server stored it after that time, or at a time the server's own metadata doesn't give; one stored before it, and every other addressee's, still counts. A profile task is one whose addressee is in the operator's profile names file (`A2A_PROFILE_NAMES_FILE`), and nothing the gateway writes moves a task in or out. The dispatcher writes a profile task's terminal here when its dispatch config's `profileSupervisorForm` is `profile`, and on the five-token form otherwise; the operator sets it once every reader watches both. It is the dispatcher's alone, and the auth callout refuses a session pod named `p`. |
+| `a2a.submit.{profile}.{tier}.{kind}.{taskId}` | Added 10/22 (#3660) as `a2a.tasks.{profile}.{tier}.{kind}.{taskId}.submit`, moved to its own prefix and stream (`PROFILE_SUBMITS`) 10/28 (#4121). A new task for a profile, `message` only, written by the gateway. `{tier}` is the requester's tier and `{kind}` is `top` for a task a client asked for or `child` for one another task started; both exist only to route the submission to the operator's durable for that (profile, tier, kind), whose dispatcher holds the task until it ends. Nothing on TASKS matches a submission, and a follow-up on `…in` never reaches the durable. The task's follow-ups and cancels go on `…in`, its events on `…events` and `…supervisor`. Envelope agreement: `taskId` and `to` match the tokens, and the writer is the submitter: `from.session` is the one a consumer names (the gateway), or, where it names none, neither `from.session` nor `from.profile` is the profile.                                                                                                               |
+| `a2a.cap.verify.{caller}`                     | Added 9/9 with the capability envelope. An executor's request to resolve a capability reference, executor to the verifier. `{caller}` is the asking principal's name and the verifier reads its identity off that token rather than off the payload, which is sound only because each principal's grant is exactly one subject: a `a2a.cap.verify.*` grant would turn the identity check into a self-assertion. The `cap` KV bucket behind it is readable by the verifier alone.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `a2a.cap.reply.{caller}.{inbox}`              | Added 9/9. The verifier's answer, verifier to the one executor that asked. Scoped under `{caller}` so a principal's reply grant cannot reach another's - a subscribe permission on a reply space is interception and not observation, because any subscriber may join a queue group on it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `a2a.trigger.{source}.submit`                 | Added 11/14 (#5617). An unattended trigger's request for one task (`lib.TriggerSubmit`), core request/reply, the trigger to the elected gateway. `{source}` is the trigger's source (`schedule` today), bound to its ServiceAccount by the callout, so the gateway reads the source off the token, not the payload. The gateway mints the task's unattended grant with the trigger bound and answers on the reply subject below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `a2a.trigger.{source}.status`                 | The trigger's question about one task the gateway started for it (`lib.TriggerStatus`), core request/reply, the trigger to the elected gateway, answered on the reply subject below with `lib.TriggerStatusReply`: the task's state, the bare token of its end reason, `delivery` (how the run's report was delivered), and `deliveryReason`, sent only beside a `delivery` of `post_failed` or `post_unknown`: one of the fixed `lib.ScheduleReport*` reason tokens, never the chat platform's error text.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `a2a.trigger.reply.{source}.{id}`             | Added 11/14 (#5617). The gateway's answer (`lib.TriggerSubmitReply`: a task ID or a refusal), gateway to the one source that asked. A namespace of its own, not the caller's `_INBOX`, for the reason `a2a.cap.reply` is: a grant to publish into callers' inboxes would reach where they read their JetStream replies. A submission naming any other reply subject is dropped unanswered.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `credential.session.turn.{pod}`               | Added 12/5 (#7878). A session pod's ask for the credential its turn's submission couldn't carry (`lib.SessionTurnCredentialAsk`), core request/reply, the pod to the elected gateway. `{pod}` is the asking pod, and the callout grants each pod its own subject alone. Outside `a2a.*`, beyond every `a2a.>` grant.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `credential.session.turnreply.{pod}.{id}`     | Added 12/5 (#7878). The gateway's answer (`lib.SessionTurnCredentialAnswer`: the credential, or a refusal that may be marked `retry`), gateway to the one pod that asked. A namespace of its own, not the pod's `_INBOX`, and outside `a2a.*`: the answer carries a credential.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `tools.session.ask.{pod}`                     | A session pod's tool invocation ask (`lib.SessionToolRequest`), core request/reply, the pod to the elected gateway. `{pod}` is the asking pod, and the callout grants each pod its own subject alone. Outside `a2a.*` and `_INBOX`, beyond every `a2a.>` grant. `a2a/gateway/session_tools.go` authorizes each call server-side per active turn.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `tools.session.reply.{pod}.{id}`              | The gateway's tool invocation answer (`lib.SessionToolResponse`: `result` or `error`, never both), gateway to the one pod that asked. `{id}` is one subject token, and the callout grants each pod `tools.session.reply.{pod}.*` alone. A namespace of its own, outside `a2a.*` and `_INBOX`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `a2a.agents.{profile}`                        | `agent-card` when a profile is created, `agent-closed` tombstone on delete - published by the profile's owner (the operator once profiles are CRs), not by workers. Chat sessions are not discoverable services and publish no card.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `agents.hb.{agentType}.{owner}.{session}`     | Core-NATS heartbeat every 15 s, Synadia-compatible shape, outside the stream. `owner` is the owning scope/account name - a single fixed value until the multi-scope split is exercised.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 **The addressee token (added in 0.4) is the authorization seam.** `{addressee}` is the
 executor's name - a profile, or a chat session (`{profile}` on `…submit` is the same token). With it in the subject, connection-time
@@ -334,9 +422,12 @@ are NATS token separators, and a dotted value silently changes the subject's tok
 count out from under every wildcard filter. (Topic tokens already carry this rule; it
 is the same rule.) Session names (`<profile>-<animal>`) and sanitized profile names
 comply by construction; the library enforces it anyway. Per-task (rather than
-per-executor) scoping is still parked: the authority work landed the capability
-envelope above, which answers "may this task do this" per task without narrowing the
-subject grants, and narrowing them remains a separate tightening nobody has needed yet.
+per-executor) scoping is built for AgentProfile workers (amended 12/7): a worker's task
+connection holds one task's subjects on a credential the dispatcher signs, and its pod
+connection holds no grant on a task subject
+([spec-subagent-profiles.md](spec-subagent-profiles.md), "Per-task credentials"). For a
+session pod and the bridge it is still parked: the capability envelope above answers "may
+this task do this" per task without narrowing their subject grants.
 
 (0.1's `.request` becomes `.in` because it now carries follow-up input and cancel, not just
 the one submission.)
@@ -346,14 +437,14 @@ the one submission.)
 A2A 1.0 defines its operations as JSON-RPC methods. On a bus, most of them stop being
 calls and become properties of the stream:
 
-| A2A operation                    | On the bus                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `message/send` (new task)        | Publish `kind: message` to `a2a.tasks.{addressee}.{taskId}.in`, or for a profile to `a2a.submit.{profile}.{tier}.{kind}.{taskId}` (10/22, moved 10/28). The publisher mints `taskId` - a deviation from HTTP A2A, where the server mints it, but the subject has to exist before anyone can answer on it.                                                                                                                       |
-| `message/stream`                 | The same publish, plus subscribe to BOTH the `events` and `supervisor` subjects - which a session pod cannot do today under its derived grants; see spec-chatops-gateway.md. Streaming is not an optional capability here; it is how the bus works. A subscriber to `events` alone is not wrong about anything it sees, but it never sees the terminal a supervisor declares, so it waits out a task the bus has already ended. |
-| `tasks/get`                      | Replay the `events` and `supervisor` subjects from sequence 1, in stream order, and fold them into a `Task`. No live executor required - this is the durability payoff. The two subjects share the stream sequence, so the fold needs no merge; whichever terminal the stream holds first is the task's, and the other is a post-final drop.                                                                                    |
-| `tasks/cancel`                   | Publish `kind: cancel` to the `in` subject. The executor emits a terminal `canceled`. A task racing to completion may emit `completed` first (or `failed` with `reason: hermes-unstructured-reasoning` when the bridge withholds the answer, assertion 13); both orders are legal and the terminal event wins.                                                                                                                  |
-| `tasks/resubscribe`              | JetStream consumer resume from the last delivered sequence. Comes with the transport.                                                                                                                                                                                                                                                                                                                                           |
-| push notification config methods | Not mapped. The bus is push; the library reports these as unsupported.                                                                                                                                                                                                                                                                                                                                                          |
+| A2A operation                    | On the bus                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `message/send` (new task)        | Publish `kind: message` to `a2a.tasks.{addressee}.{taskId}.in`, or for a profile to `a2a.submit.{profile}.{tier}.{kind}.{taskId}` (10/22, moved 10/28). The publisher mints `taskId` - a deviation from HTTP A2A, where the server mints it, but the subject has to exist before anyone can answer on it.                                                                                                                                                                                                                                                                                                                                    |
+| `message/stream`                 | The same publish, plus subscribe to BOTH the `events` and `supervisor` subjects (either supervisor form, #5301) - which a session pod cannot do today under its derived grants; see spec-chatops-gateway.md. Streaming is not an optional capability here; it is how the bus works. A subscriber to `events` alone is not wrong about anything it sees, but it never sees the terminal a supervisor declares, so it waits out a task the bus has already ended. One exception: once the install sets `A2A_PROFILE_SUPERVISOR_CUTOFF`, a five-token supervisor terminal on a profile task stored after the cutoff is not the task's terminal. |
+| `tasks/get`                      | Replay the `events` and `supervisor` subjects (either supervisor form, #5301) from sequence 1, in stream order, and fold them into a `Task`. No live executor required - this is the durability payoff. The two subjects share the stream sequence, so the fold needs no merge; whichever terminal the stream holds first is the task's, and the other is a post-final drop. One exception: once the install sets `A2A_PROFILE_SUPERVISOR_CUTOFF`, a five-token supervisor terminal on a profile task stored after the cutoff is not folded, and a task with nothing else reads as `TaskNotFound` or empty.                                  |
+| `tasks/cancel`                   | Publish `kind: cancel` to the `in` subject. The executor emits a terminal `canceled`. A task racing to completion may emit `completed` first (or `failed` with `reason: hermes-unstructured-reasoning` when the bridge withholds the answer, assertion 13); both orders are legal and the terminal event wins.                                                                                                                                                                                                                                                                                                                               |
+| `tasks/resubscribe`              | JetStream consumer resume from the last delivered sequence. Comes with the transport.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| push notification config methods | Not mapped. The bus is push; the library reports these as unsupported.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 ### Event ordering rules
 
@@ -371,7 +462,9 @@ calls and become properties of the stream:
   `kind: message` with the same `taskId` to `…in`. Executor resumes and publishes
   `working`.
 - Steering (added 8/24; refusal posture recorded 8/31): a follow-up `message` on `…in`
-  while the task is `working` is legal. It is steering input - delivered to the
+  while the task is `working` is legal, except into a task that holds `changeRequested`: the
+  gateway sends no steer into one, and so no `input-required` answer or choice click either
+  (#5884). It is steering input - delivered to the
   executor, incorporated at its next turn boundary, no state transition implied. The
   hard interrupt is `cancel`, not a steer. An executor that cannot absorb input mid-turn
   may queue it instead (the standing front door, 10/8): it answers each follow-up with a
@@ -434,17 +527,37 @@ calls and become properties of the stream:
 Added 8/24, ratified with the subagent framework. `artifact-update` payloads name their
 artifact, and nine names are reserved so renderers and audit tooling can rely on them:
 
-| Name       | Content                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `result`   | The deliverable, chunked per A2A chunking rules                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `thinking` | Reasoning deltas. Debug views only                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `activity` | Tool-call trace, one entry per invocation. Always in the audit replay                                                                                                                                                                                                                                                                                                                                                                                             |
-| `progress` | Agent-authored milestones, renderable to chat at zero model cost. Stage 1 derives these from model narration; the subagent framework spec records the deviation. May carry a chat message (Chat messages, below), the live message's whole state, so `progress` is text plus at most one chat message DataPart per chunk; assertion 18's validator takes a data part there only when it is a chat message                                                         |
-| `delegate` | The session's request to the gateway to mint a child task: one `data` part `{"addressee", "text", "parameters"?}` on the session's own task events (`parameters`: the child's task parameters, below). Consumed by the gateway's relay, never rendered to chat; reserved 10/5, used from the delegation primitive onward                                                                                                                                          |
-| `turn`     | One finished turn's answer on a task with more turns queued (an executor that queues follow-ups). Chunked like `result`, posted by renderers as it completes, never the deliverable; the last turn's answer is the `result`.                                                                                                                                                                                                                                      |
-| `notice`   | A message the task posts on its own, beside its live message and its answer (a PR it opened, say): a TextPart, optionally with a chat message. Each `notice` artifact posts once and is never edited. Not the gateway's own notices. A gateway older than 10/8 drops it, so a fact that matters is in the result too; reserved 10/8                                                                                                                               |
-| `handoff`  | The task handed work to kanban cards, which report into its conversation themselves: one TextPart, `cards`. The Hermes bridge's API executor publishes it ahead of the terminal of such a task whenever the conversation route was recorded (Slack or Google Chat). Never rendered; a delegated child's wake reads it as the cards-pending signal beside the terminal's mark, which the bridge sets only on Slack with `KAGE_SLACK_UX` on (#3258). Reserved 10/16 |
-| `usage`    | What the task's turns cost: one `data` part per finished turn, published by the executor before the turn's answer settles and never after the terminal. The object carries `model`, `inputTokens`, `outputTokens`, `costUsd` and `durationMs`, every one optional (below). Readers tolerate its absence and sum a task's parts; a reserved-name validator takes a part only when it is a usage object. Reserved 10/20                                             |
+| Name       | Content                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `result`   | The deliverable, chunked per A2A chunking rules                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `thinking` | Reasoning deltas. Debug views only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `activity` | Tool-call trace, one entry per invocation. Always in the audit replay                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `progress` | Agent-authored milestones, renderable to chat at zero model cost. Stage 1 derives these from model narration; the subagent framework spec records the deviation. May carry a chat message (Chat messages, below), the live message's whole state, so `progress` is text plus at most one chat message DataPart per chunk; assertion 18's validator takes a data part there only when it is a chat message                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `delegate` | The session's request to the gateway to mint a child task: one `data` part `{"addressee", "text", "parameters"?}`, or a batch `{"tasks": [{"addressee", "text", "parameters"?}, …]}` (never both; read strictly, so another key, at the top or in an entry, a key given twice in one object (the request's and an entry's keys compared case-folded, as the decoder matches fields; `parameters` keys exactly), or anything after the object makes the request malformed, never dropped; so a field added to the shape is `omitempty` and sent only to a gateway that advertises it), on the session's own task events (`parameters`: the child's task parameters, below; the batch: "Delegate targets", below). An entry may name `script` in place of `text` (#8282): a script child, which runs that one script from its own profile's `spec.scripts`. A script entry with any text is malformed. The gateway takes one only from a script run, a scheduled run whose bound trigger names a script, and refuses it from any other task (`delegation.script-parent`). It refuses a script the child profile's card doesn't list in `scripts` (`delegation.unknown-script`), and one whose target names no cluster (`delegation.script-target`), before anything is minted, and every rule a model child meets applies too. Consumed by the gateway's relay, never rendered to chat; reserved 10/5, used from the delegation primitive onward |
+| `turn`     | One finished turn's answer on a task with more turns queued (an executor that queues follow-ups). Chunked like `result`, posted by renderers as it completes, never the deliverable; the last turn's answer is the `result`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `notice`   | A message the task posts on its own, beside its live message and its answer (a PR it opened, say): a TextPart, optionally with a chat message. Each `notice` artifact posts once and is never edited. Not the gateway's own notices. A gateway older than 10/8 drops it, so a fact that matters is in the result too; reserved 10/8                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `handoff`  | The task handed work to kanban cards, which report into its conversation themselves: one TextPart, `cards`. The Hermes bridge's API executor publishes it ahead of the terminal of such a task whenever the conversation route was recorded (Slack or Google Chat). Never rendered; a delegated child's wake reads it as the cards-pending signal beside the terminal's mark, which the bridge sets only on Slack with `KAGE_SLACK_UX` on (#3258). A session's delegated child (`via.waitCards`) whose card wait answered with its cards' reports joined, every card completed with a result and no synthesis or text of the turn's own in the answer, publishes the part `cards-reported` instead, on any recorded route but the console's (a chat thread, or the eval inject door): not a cards-pending signal, it tells the gateway not to post that answer into the conversation, where the kanban notifier posts the reports. Reserved 10/16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `usage`    | What the task's turns cost: one `data` part per finished turn, published by the executor before the turn's answer settles and never after the terminal. The object carries `model`, `inputTokens`, `outputTokens`, `costUsd` and `durationMs`, every one optional (below). Readers tolerate its absence and sum a task's parts; a reserved-name validator takes a part only when it is a usage object. Reserved 10/20                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+
+**The session's tool-call capture (instrumentation, not an artifact).** A session pod's worker
+adapter also keeps every tool call its harness makes, as the driver decodes it, for the evals:
+the tool's name and its input, which the `activity` artifact may not carry. It is not published.
+It isn't on the TASKS stream, in any artifact, on a chat surface, or on disk; it stays in the
+adapter's memory and goes with the pod. Each input is scrubbed with the answer scrub's inline
+secret rules, on every string value and then on the whole input, and a secret-looking key's
+whole value is replaced. The task's seen values join once the session tracks them. An input is
+cut past 2000 bytes, a task keeps at most 2000 calls and 4 MB, and the pod keeps the last 8
+tasks within 16 MB. It is
+served read-only on the pod's loopback (`127.0.0.1:7346`, in no Service and no container port)
+and read with `kubectl exec <pod> -c worker -- worker-adapter trajectory <task>`. It's in memory
+rather than a file because the harness and every shell the agent runs share the adapter's uid, so
+a file could be rewritten and a graded trajectory forged. The adapter is marked not dumpable, so
+those processes can't reach its memory or file descriptors through `/proc` either. One residual
+remains, the same one the `activity` artifact and the answer have: a process with the agent's uid
+can write to the harness's own stdout pipe, and the adapter would decode what it wrote as the
+harness's. Only separate uids would close that. The agent in that pod can read its own
+session's scrubbed calls through the port: it made them, so nothing in it is private from the
+agent. If the port can't be bound, the session runs without a capture, and a reader sees none.
 
 Artifact names are data, so the set can grow without touching the envelope; only these
 nine carry reserved semantics. A `usage` part is one turn's figures as its producer had them:
@@ -454,8 +567,9 @@ model read for the turn, cached reads included, and `outputTokens` every token i
 own estimate for that turn alone and is carried only when the producer had a figure it did not
 invent: a harness that prices its own turns, never Hermes behind the inference gateway, which
 records no price for a turn (`docs/site/src/content/docs/deploy/telemetry.md`), so the
-hermes-bridge omits it and a cost reader turns to the gateway's `litellm_spend_metric_total`. The
-worker adapter's harness reports a running total (`total_cost_usd`) across every result line of
+hermes-bridge omits it and a cost reader turns to the gateway's `litellm_spend_metric_total`. An
+Antigravity (`agy`) worker reports no cost either: its driver publishes tokens and duration alone.
+The Claude Code harness reports a running total (`total_cost_usd`) across every result line of
 the process, a resumed session's earlier spend included, so the adapter publishes the difference
 between consecutive lines. A reused pod carries the total its previous run last read into the
 next run, so a resumed session's first line prices its own turn; only a resumed session the pod
@@ -464,28 +578,30 @@ is this turn's. A zero is "not known" and is omitted, so a reader never mistakes
 free, and a part with no figure at all is not published; the bridge's CLI executor, which sees
 no token counts, publishes the wall time alone. A turn that ran and failed still publishes what
 it read: the adapter on an errored result line, the bridge on a turn the API server answered as
-failed (a 200 with Hermes's failure verdict, with its counts, or a 5xx, with the wall time alone)
-or a CLI run that exited on its own; a request the server refused before a turn ran (a 4xx), or a
-turn killed by a cancel, the deadline or a shutdown, has no figure and publishes none. Telemetry
+failed (a 200 with Hermes's failure verdict, with its counts, or a 5xx other than the drain refusal
+below, with the wall time alone; the card synthesis turn publishes usage only for an answer it uses)
+or a CLI run that exited on its own; a request the server refused before a turn ran (a 4xx, or the
+503 the API server answers while the Hermes gateway drains, once it outlasted the bridge's retry),
+or a turn killed by a cancel, the deadline or a shutdown, has no figure and publishes none. Telemetry
 a producer cannot read is dropped field by field with one log line per turn, never the turn. An `activity` entry is one `data` part whose object carries
-`tool`, `input` when the call had one, and may carry `callId`, `status` (`completed`, `error`,
+`tool`, and `input` (the argument shape, on the Hermes bridge) or `title` (the worker-adapter's short scrubbed title, with no arguments), and may carry `callId`, `status` (`completed`, `error`,
 `interrupted` for a call still open at the terminal, or `truncated` on the one entry an executor
 publishes in place of the calls missing from the trace: past its budget, failed to publish,
 or unreported at its drain; `dropped` counts them all, and a delivery the executor could not
 read or refused over its body cap is outside it, logged, the call it belonged to in the trace
 as `interrupted` when its opening delivery arrived and whole from the closing one when the
 opening one was unreadable; over the cap the closing delivery is larger still, so that call is absent), `errorType` (the executor's own word for
-an error), `durationMs` and `at`; the library
+an error), `durationMs`, `at`, and (on the Hermes bridge's `api` executor) `title` too, `sessionId`, `worker`, `cardId`, and `resultPreview` (`card_id=<id>` on a successful `kanban_create` only; no other tool output, and no error text (outside the bridge's off-by-default `BRIDGE_DEBUG_ERROR_TEXT` debugging switch), is published - `input` is the argument shape under both executors); the library
 validates the part kind (assertion 18), and a reader tolerates the keys it does not know.
 
 One unreserved name has a defined shape: `steps`, `kube-agents.step/v1` data parts
 ([`a2a/lib/stepmsg`](../../a2a/lib/stepmsg/stepmsg.go)), by which an executor may state what a turn
-planned, which of its subtasks settled, and when it synthesized an answer, so a renderer lists a
+planned (`kind: "plan"`), which of its subtasks settled (`kind: "subtask"`, with a `subtask` object carrying `id`, `title`, `status`, `verdict`, `summary`, `settled`, `total`, and `parentTaskId`; the hermes bridge leaves `summary` empty, keeping a card's report off `TASKS`), and when it synthesized an answer (`kind: "synthesis"`), along with an optional single-line `thought` (at most 4,096 UTF-8 bytes) and `callIds` (up to 64 tool call IDs), so a renderer lists a
 turn's steps without parsing them out of `thinking`. It carries no reserved semantics: the relay
 ignores it, the fold keeps it, and a reader that does not know it skips it. A later version of the record is a new
 schema, as with chat messages: a v1 reader skips a `kube-agents.step/v2` part rather than guess
 at it, and skips a v1 part with an unknown `kind`. The Hermes bridge publishes it from its
-tool-call trace and the turn's model requests, structure only
+tool-call trace and the turn's model requests (and, on the `api` executor, settled Kanban cards)
 ([`a2a/docs/hermes-bridge.md`](../../a2a/docs/hermes-bridge.md), "Activity").
 
 ## Verified identity (added 9/9)
@@ -493,7 +609,7 @@ tool-call trace and the turn's model requests, structure only
 **An envelope's publisher is the principal implied by the subject it arrived on** - the
 stored subject, on replay - and that implication is decision-grade exactly where two
 conditions hold. No signed claim, no signing key on the hot path, no key registry at
-replay: every check is a field-to-token comparison, plus the one supervisor name a
+replay: every check is a field-to-token comparison, plus the supervisor names a
 consumer is configured with. The alternatives this beat - a signed claim per envelope,
 a server-stamped header, a key registry consulted at replay - were taken through
 successive hostile review rounds before it was ratified; this section is the contract, and the
@@ -512,14 +628,14 @@ Disagreement on any applicable check is a protocol error and the message carries
 identity. A consumer checks it at delivery, a publisher's library refuses it at the
 source, and replay skips and counts it.
 
-| Subject class                        | Admissible kinds                   | `taskId` | Writer the subject implies, and the check                                                                                                                                                                                                                                                        |
-| ------------------------------------ | ---------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `…events`                            | `status-update`, `artifact-update` | = token  | The addressee: `from.session` for a chat session, `from.profile` for a profile-addressed executor; at least one MUST equal the addressee token. Advisory as shipped; hard only once an operator sets `A2A_STRICT_EVENTS_WRITER=true`.                                                            |
-| `…supervisor`                        | `status-update`, `final: true`     | = token  | The supervisor the render assigns that addressee - a lookup against the render, not a token. A consumer that knows its supervisor's name checks `from.session` against it; one that does not checks the negative form, `from` is not the addressee.                                              |
-| `…in`                                | `message`, `cancel`                | = token  | A requester. Not computable from the tokens, so the check is the negative form - `from` is not the addressee. `to` is conventionally present here and checked when it is, but is not required; see the note below.                                                                               |
-| `…submit` (10/22)                    | `message`                          | = token  | The submitter, the gateway. A consumer that names it (`Submitter`, as a dispatcher does) checks `from.session` against it; one that names none uses the negative form, `from` is not the profile (neither `from.session` nor `from.profile`). `to`, where present, MUST equal the profile token. |
-| `a2a.agents.{profile}`               | `agent-card`, `agent-closed`       | absent   | The profile's owner; `from.profile` MUST equal the subject token (the profile binding, mandated 9/9 before any card publisher exists). A card MUST NOT be refused for lacking a `taskId`.                                                                                                        |
-| `agents.hb.>`, `$KV.session-state.>` | no envelope                        | -        | Condition 2 is inapplicable; condition 1 carries them alone. Heartbeat identity is live-only - no stream, no replay, no audit record.                                                                                                                                                            |
+| Subject class                        | Admissible kinds                                                                                | `taskId` | Writer the subject implies, and the check                                                                                                                                                                                                                                                        |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `…events`                            | `status-update`, `artifact-update`                                                              | = token  | The addressee: `from.session` for a chat session, `from.profile` for a profile-addressed executor; at least one MUST equal the addressee token. Advisory as shipped; hard only once an operator sets `A2A_STRICT_EVENTS_WRITER=true`.                                                            |
+| `…supervisor`                        | `status-update`, `final: true`; also the dispatcher's non-final `submitted` hold notice (#4362) | = token  | The supervisor the render assigns that addressee - a lookup against the render, not a token. A consumer that knows its supervisor's name checks `from.session` against it (the gateway's names the dispatcher too); one that does not checks the negative form, `from` is not the addressee.     |
+| `…in`                                | `message`, `cancel`                                                                             | = token  | A requester. Not computable from the tokens, so the check is the negative form - `from` is not the addressee. `to` is conventionally present here and checked when it is, but is not required; see the note below.                                                                               |
+| `…submit` (10/22)                    | `message`                                                                                       | = token  | The submitter, the gateway. A consumer that names it (`Submitter`, as a dispatcher does) checks `from.session` against it; one that names none uses the negative form, `from` is not the profile (neither `from.session` nor `from.profile`). `to`, where present, MUST equal the profile token. |
+| `a2a.agents.{profile}`               | `agent-card`, `agent-closed`                                                                    | absent   | The profile's owner; `from.profile` MUST equal the subject token (the profile binding, mandated 9/9 before any card publisher exists). A card MUST NOT be refused for lacking a `taskId`.                                                                                                        |
+| `agents.hb.>`, `$KV.session-state.>` | no envelope                                                                                     | -        | Condition 2 is inapplicable; condition 1 carries them alone. Heartbeat identity is live-only - no stream, no replay, no audit record.                                                                                                                                                            |
 
 **Where `to` is checked, since the table splits it.** There is no presence rule, on any
 class. An earlier draft of this section said `to` was REQUIRED on `…in`; no assertion
@@ -583,9 +699,9 @@ envelope's to make decision-grade.
 ## Chat messages (added 10/8)
 
 A task's answer is not always prose. A report has a headline and rows, a question has
-choices, and a running task has a plan. Under `today` the Slack presenter lays these out
-from the agent's text at post time. Under `next` the chat gateway posts what comes off the
-bus, and it holds no model and does not parse prose (#2149). So the executor states the
+choices, and a running task has a plan. The Hermes Slack presenter laid these out from the agent's text at post time. The A2A chat
+gateway, which serves Slack now, posts what comes off the bus, and it holds no model and
+does not parse prose (#2149). So the executor states the
 structure, and every adapter renders it: Block Kit, a card, an embed, or plain text.
 
 The mechanism is the one topics already use. A **chat message** is one DataPart whose
@@ -610,8 +726,12 @@ At most one chat message per artifact chunk or status message. `plan` is read on
 consumer that missed an event renders the next one correctly.
 A click on a choice arrives like any message in the conversation: a new turn once the task
 has ended, a steer while it runs, under the steering rules above (so on the fixed route,
-which refuses steers, a click on a mid-task `notice` gets the refusal). (The Hermes bridge emits
-no `input-required` today, so under `next` choices live on `result` and `notice` for now.)
+which refuses steers, a click on a mid-task `notice` gets the refusal). The one exception is a
+click whose reply is a fixed option reply (below): it is never a steer, and with a task running
+the gateway refuses it and runs no turn (`spec-chatops-gateway.md`, "Proactive posts"). The gateway
+also refuses such a click, and runs no turn, where the turn would run on a session pod and the
+gateway holds no report for the clicked message (the same section). (The Hermes bridge emits
+no `input-required` today, so choices live on `result` and `notice` for now.)
 
 ### The object
 
@@ -671,39 +791,45 @@ before any escaping. "Plain" means shown as written, with no markup. "Markdown" 
 CommonMark: a renderer draws what its backend can and shows the rest as text, and a pipe
 table in markdown is text, never a table (use `fold.table`).
 
-| Field      | Rules                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `schema`   | Required, exactly `kube-agents.chat/v1`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `headline` | Plain, one line, at most 150 characters. Rendered bold.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `note`     | Plain, one line, at most 300. A short qualifier on the headline; where it goes (same line, a context line) is the renderer's choice.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `detail`   | Markdown, at most 2,000, any number of lines. The body of a short message: a needs-you question's context, a report's extra line.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `tone`     | `success`, `attention` or `critical`; absent means none. The message's colour where a backend has one. On Slack, `success` is green (done, and yours to act on: a PR opened), `attention` yellow (waiting on you) and `critical` red (`#E01E5A`). Never the only place a fact is stated.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `rows`     | At most 20. Each has `text` (markdown, one line, at most 300), optional `severity` (a token of 1-16 characters of `[a-z0-9-]`, rendered as inline code ahead of the text, eg `critical`) and optional `detail` (markdown, one line, at most 300). A row may also carry `tasks` (1-50 board card ids, each 1-64 characters of `[A-Za-z0-9_-]`, at most 2000 characters joined by commas) and `actions` (`retry` and `drop`, each at most once), both or neither: the renderer draws those buttons under the row, labelled itself, and a click acts on the cards instead of arriving as a turn (spec-chatops-gateway.md, "The board-health card's buttons").                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `after`    | At most 5 lines, markdown, one line each, at most 300. Rendered after the rows.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `fold`     | One collapsed section. `title` plain, at most 40 (default `why`). `text` markdown, at most 12,000. Optional `table`: 1-10 `columns` (plain, 1-40 each) and at most 50 `rows`, each exactly as wide as `columns`, cells plain, at most 200.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `choices`  | At most 10. `text` plain, 1-75 characters, the button's label. Optional `reply`, at most 400, which MUST contain `text`, so it names what the answer reaches (a card, an option: `apply Option B: <title>` behind an `<title>` button) without hiding much the clicker didn't see. A click arrives as a message from the clicker whose text is `reply`, or `text` without one: text, through the principal map, no new intent (#2149). A `text` or `reply` that the gateway would act on as a command is invalid, judged against the superset whatever the route or state, each function applied to the raw `text` and `reply` as the gateway would receive them (`IsStop` and `IsStatusQuery` normalize for themselves): a stop word (`IsStop`), a status ask in its wide form (`IsStatusQuery(s, true)`), the `/session` command (`IsSessionCommand`), a bare `/feedback` or `/feedback summary` (`IsFeedbackCommand` with nothing after the word, or `IsFeedbackSummaryCommand`; any other `/feedback <text>` is an ordinary turn) or the `delegate` prefix (`IsDelegate`). |
-| `links`    | At most 10. `text` plain, 1-75. `url` is `https` or `http` with a host, no userinfo, no whitespace or unprintable character, no `\` in the host part, at most 3,000; every `http(s)://` url a `text` carries must name the url's own host as the url rule read it (`chattext.LabelMisnamesHost`); a label with no scheme is prose.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `primary`  | On at most one entry across `choices` and `links`: the message's main action, drawn as such.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `plan`     | `title` plain, at most 256. `items`: at most 20, each with `id` (opaque, 1-64 characters, unique in the plan), `title` (plain, at most 256), `status`, `steps` (at most 6 plain lines, at most 300 each), `stepCount` (how many steps the item has had, kept or not), `note` (plain, at most 300) and `result` (plain, at most 256). `note`, `result` and `stepCount` are already folded into `title`; they ride beside it for a backend that shows them as their own fields (a task card's details and output). `status` is `pending` (queued), `in_progress`, `complete` or `error`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `mark`     | Reaction state for the user message that started the work (below): `ask`, a token of 1-16 characters of `[a-z0-9-]` naming the kind of ask, and `settle`, one of `done`, `blocked` or `failed`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Field      | Rules                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema`   | Required, exactly `kube-agents.chat/v1`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `headline` | Plain, one line, at most 150 characters. Rendered bold.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `note`     | Plain, one line, at most 300. A short qualifier on the headline; where it goes (same line, a context line) is the renderer's choice.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `detail`   | Markdown, at most 2,000, any number of lines. The body of a short message: a needs-you question's context, a report's extra line.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `tone`     | `success`, `attention` or `critical`; absent means none. The message's colour where a backend has one. On Slack, `success` is green (done, and yours to act on: a PR opened), `attention` yellow (waiting on you) and `critical` red (`#E01E5A`). Never the only place a fact is stated.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `rows`     | At most 20. Each has `text` (markdown, one line, at most 300), optional `severity` (a token of 1-16 characters of `[a-z0-9-]`, rendered as inline code ahead of the text, eg `critical`) and optional `detail` (markdown, one line, at most 300). A row may also carry `tasks` (1-50 board card ids, each 1-64 characters of `[A-Za-z0-9_-]`, at most 2000 characters joined by commas) and `actions` (`retry` and `drop`, each at most once), both or neither: the renderer draws those buttons under the row, or under the message and labelled by the row's number where the platform has one button list per message, labels them itself, and a click acts on the cards instead of arriving as a turn (spec-chatops-gateway.md, "The board-health card's buttons").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `after`    | At most 5 lines, markdown, one line each, at most 300. Rendered after the rows.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `fold`     | One collapsed section. `title` plain, at most 40 (default `why`). `text` markdown, at most 12,000. Optional `table`: 1-10 `columns` (plain, 1-40 each) and at most 50 `rows`, each exactly as wide as `columns`, cells plain, at most 200.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `choices`  | At most 10. `text` plain, 1-75 characters, the button's label. Optional `reply`, at most 400, which MUST contain `text` unless it is a fixed option reply (see below), so it names what the answer reaches (a card, a row of a report) without hiding much the clicker didn't see. A click arrives as a message from the clicker whose text is `reply`, or `text` without one: text, through the principal map, no new intent (#2149). A `text` or `reply` that the gateway would act on as a command is invalid, judged against the superset whatever the route or state, each function applied to the raw `text` and `reply` as the gateway would receive them (`IsStop` and `IsStatusQuery` normalize for themselves): a stop word (`IsStop`), a status ask in its wide form (`IsStatusQuery(s, true)`), the `/session` command (`IsSessionCommand`), a bare `/feedback` or `/feedback summary` (`IsFeedbackCommand` with nothing after the word, or `IsFeedbackSummaryCommand`; any other `/feedback <text>` is an ordinary turn) or the `delegate` prefix (`IsDelegate`). A `text` or `reply` holding a Unicode format character (category Cf: a zero-width mark, a bidirectional control, a tag) is invalid, since it hides what the click will send; an emitter removes them (`chatmsg.ButtonText`). |
+| `links`    | At most 10. `text` plain, 1-75. `url` is `https` or `http` with a host, no userinfo, no whitespace or unprintable character, no `\` in the host part, at most 3,000; every `http(s)://` url a `text` carries must name the url's own host as the url rule read it (`chattext.LabelMisnamesHost`); a label with no scheme is prose. A `text` holding a Unicode format character is invalid, as for `choices`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `primary`  | On at most one entry across `choices` and `links`: the message's main action, drawn as such.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `plan`     | `title` plain, at most 256. `items`: at most 20, each with `id` (opaque, 1-64 characters, unique in the plan), `title` (plain, at most 256), `status`, `steps` (at most 6 plain lines, at most 300 each), `stepCount` (how many steps the item has had, kept or not), `note` (plain, at most 300) and `result` (plain, at most 256). `note`, `result` and `stepCount` are already folded into `title`; they ride beside it for a backend that shows them as their own fields (a task card's details and output). `status` is `pending` (queued), `in_progress`, `complete` or `error`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `mark`     | Reaction state for the user message that started the work (below): `ask`, a token of 1-16 characters of `[a-z0-9-]` naming the kind of ask, and `settle`, one of `done`, `blocked` or `failed`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 
-A choice may also carry `next: true`, which marks a finished answer's optional next step: a click arrives as the `choices` rule says, but nothing waits on it, so a renderer never reads a typed reply as its answer.
+A fixed option reply is exactly `apply` or `apply Option <letter>`, with one capital letter. It is the one `reply` that may leave `text` out, and the validator takes it on any choice: it names an option by its letter and holds no other text. Its one emitter is the triage of an alert, where the option's title stays display only (`<title>` on the button, `apply Option B` as its reply). An incident option button that an earlier release drew carries `<title> — apply Option B` as its reply and keeps working: where the adapter has the button's label, a click whose text is exactly `<label> — <fixed option reply>` arrives as the fixed option reply alone.
+
+A choice may also carry `next: true`, which marks a finished answer's optional next step: a click arrives as the `choices` rule says, but nothing waits on it, so a renderer never reads a typed reply as its answer. A choice's `gateway` mark, which hands its press to the gateway unclaimed (#8959), is set by the gateway alone: a message that carries it is refused. A choice whose `text` or `reply` reads as a gateway confirm card's answer (`confirm proposal` or `cancel proposal`, case aside, alone or followed by more) is refused too: only the gateway's own card offers one ([scheduling section 6](scheduling-on-profiles.md#6-user-created-schedules)).
+
+A choice's `newestOnly` mark, which holds a click on it whose reply is a fixed option reply to the newest report of its thread ([spec-chatops-gateway.md](spec-chatops-gateway.md), "Proactive posts"), is set by the gateway alone as well: a message that carries it is refused.
 
 Block order is fixed so every renderer agrees: headline and note, detail, rows, after, fold,
 then the buttons, choices before links. In `progress` the `plan` follows the headline and
 takes the place of the rows. The caps on headline, row text and row detail, button
-labels, the url rule and the plan are the `today` presenter's (`slack_presenter.py`,
+labels, the url rule and the plan are the Hermes Slack presenter's (`slack_presenter.py`,
 `slack_status.py`), and fold text is #2360's. The rest are chosen here and sit inside Slack's own
-limits. The `today` path clips where this spec refuses, so the emitter applies windows:
+limits. The presenter clips where this spec refuses, so the emitter applies windows:
 the presenter's newest 20 plan items (settled ones first to go) and last 6 steps of each,
 and the first 5 `after` lines, which the presenter leaves uncapped.
 
 **The emitter composes, the renderer lays out.** A plan item's `title` arrives finished
-(`today`'s `row_title`: "waiting on you", the result, or the note and "step N ▸"), and a
+(the presenter's `row_title`: "waiting on you", the result, or the note and "step N ▸"), and a
 choice's `reply` names whatever the answer needs to reach (a card, an option). The
 renderer adds only what is its backend's own: a "✓ name: choice" rewrite of an answered
 question (#2346), a "waiting on you" context line under an open one, which emoji a mark
-shows.
+shows, and the control a backend draws on a running task's line when the gateway asks for one
+(Google Chat's Stop button and Teams's, spec-chatops-gateway, "The Google Chat adapter" and
+"The Teams adapter").
 
 ### `mark`
 
@@ -730,19 +856,37 @@ and only its `mark` is validated. When the newest task ends with no mark on its 
 ### Task parameters and child results
 
 Reserved 10/22 for the profile dispatcher (`spec-subagent-profiles.md`), and used from the gateway's
-delegation to profiles onward; nothing writes them yet. Until a gateway reads a `delegate` request's `parameters`, the
-worker adapter refuses a request carrying any, rather than publish one whose child would be minted
-without its target. Both are `data` parts, and only the gateway
+delegation to profiles onward. The gateway carries a `delegate` request's `parameters` into the
+child's submission once their names pass the target profile's declared ones. These are `data` parts, and only the gateway
 writes them: the gateway strips any a client or a task supplies, and a reader refuses a message carrying two
-`taskParameters` parts.
+`taskParameters` parts. Of the task parameters' fields, `changeRequested` is set true only for a
+turn that arrived as a structured confirm.
 
 **Task parameters.** A profile task's submission carries
 `{"taskParameters": {"parameters": {"<name>": "<value>", …}}}`: the parameters its persona
 declares, such as the cluster persona's `project`, `location` and `cluster`. The gateway sets them
 from what the client or the parent task asked. They never ride the authority block. The dispatcher
 builds the verifier's resource from them (`project/<p>/location/<l>/cluster/<c>`) and passes each
-to the worker as `PROFILE_TASK_<NAME>`. The verifier refuses a target outside the grant's scope,
-and that check is what makes these message fields authoritative.
+to the worker as `PROFILE_TASK_<NAME>`, or to a script-run task's script as `KA_PARAM_<NAME>`
+(`spec-profiles-dispatch.md`, #5622), whose name may be at most 32 characters. The verifier refuses a target outside the grant's scope,
+and that check is what makes these message fields authoritative. A target with a `namespace/<n>`
+pair after its first pair, such as `project/<p>/location/<l>/cluster/<c>/namespace/<n>`, needs a
+grant with exactly that scope: a grant of the cluster does not admit it, so a task gets a namespace
+only when its grant names it. The dispatcher builds no such target today.
+
+The same object may carry `"changeRequested": true`: the requester asked for a change (a pull
+request) rather than an answer. Only the gateway may set it (it alone can publish a submission),
+and only for a turn that arrived as a structured confirm action, never from free text or a
+delegation's arguments. A child task or a wake carries its parent's value from the gateway's own
+record and cannot raise it, except a wake's children, which start without it
+([spec-profiles-dispatch.md](spec-profiles-dispatch.md) has the depth rule). No steer reaches a
+running task that holds it, from any door: a typed
+message there is refused with a notice to stop the task and confirm again, since the gateway can't
+tell which client on a door sent it and a change-permitted task's instructions must not change
+mid-run (a confirm is already refused while a task runs). When it is true the gateway attaches the part even with no parameters.
+Absent means false, so a submission that asks for no change is byte-identical to one written before
+the field existed. The dispatcher turns it into the `vcs:proposal-create` permit on the task's
+credential-proxy token.
 
 - A name is a lower-case identifier of at most 63 characters, the persona loader's own rule (`lib.TaskParameterNameRE`). A value is one token of at most 128
   characters, starting with a letter or digit and then letters, digits and `. _ : -`, so it is never
@@ -752,21 +896,562 @@ and that check is what makes these message fields authoritative.
 - A reader that finds the part and it breaks these bounds, or carries no parameters object, refuses
   the task rather than running it without parameters (`lib.TaskParametersOf`). The dispatcher also
   checks that every parameter the persona declares is present before it builds the resource.
-- A child result that is malformed (no task id, a non-terminal state, text past the cap) is
-  skipped: it is no event, where a malformed parameter set would change what runs.
+- A child result that is malformed (a non-terminal state, text past the cap, or no task id
+  outside a not-started batch entry) is skipped: it is no event, where a malformed parameter set
+  would change what runs.
+
+The task parameters may also carry `"maxTurns": <n>`, 0 (none) to 1000: a schedule's `spec.maxTurns`, which the
+gateway copies from the trigger submission onto the run's own task and onto no child (#8121). The
+worker runs each of the task's turns with the lower of it and its own per-turn budget (the profile's
+`spec.harness.maxTurns`, `A2A_MAX_TURNS`), so it can lower the profile's cap and never raise it, and
+it reaches the harness as the turn envelope's `max_turns`. When it is set the gateway attaches the
+part even with no parameters, with an empty `parameters` object. Absent means none. A
+dispatcher or worker from before the field ignores it, and the run keeps the profile's cap.
 
 **Child results.** When a child task ends, the gateway publishes a `message` on its parent's `…in`
-carrying `{"childResult": {"childTaskId", "addressee", "state", "text"?}}`. The parent's per-task
-reader takes it as a new turn. `state` is the child's terminal state. `text` is its deliverable
+carrying `{"childResult": {"childTaskId", "addressee", "state", "text"?, "entry"?, "round"?}}`. The parent's worker
+collects its children's ends and hands them to its model together, as one turn, once each entry has
+one (`spec-chatops-gateway.md`, "The profile parent's wait"). `state` is the child's terminal state. `text` is its deliverable
 when it completed and its reason otherwise, at most 64 KiB and cut by the gateway; the child's own
 `result` artifact keeps it whole. Only a top-level task's end goes to its conversation.
+
+A profile parent's batch gets one end per entry. `entry` is the entry's 1-based index in the
+batch, on every end of a batch, and absent for a single delegation. A `tasks` list of one entry is
+a single delegation, so its end has no `entry`. An end can arrive twice, so a parent waiting on a
+batch dedupes its ends on `round` and `entry` and counts them to the batch's size, and a single delegation's
+on `childTaskId`. `round` is the 1-based delegation round whose request minted the child, absent for round one,
+so an absent or `0` round reads as one. It is at most 64 (`lib.DelegateRoundsReadCeiling`), and `entry`
+at most 32 (`lib.DelegateBatchReadMax`); a part whose `round` is negative, past that, or not a number,
+or whose `entry` is past its bound, isn't a child result, so a forged end can't put an arbitrary
+round into a parent's dedupe. Nothing sends a round past one yet. An end can also be late or lost. A send that fails is recorded unsent and sent again when the
+gateway's heal next reads the conversation, which also finds a child whose terminal the relay
+missed. If its text passes the ask's retention (`A2A_ASK_TTL`) before that, the end is dropped, since nothing
+could send it then (the same bound clears what a send needs), and the parent's deadline bounds its wait. A withdrawn batch's ends
+are tried a few times on the spot instead, since the withdrawal leaves nothing for the heal to find;
+one that still fails is lost. A gateway restart at the wrong moment can drop one. Nothing heals a conversation no one
+writes to, so the parent's own deadline is what bounds its wait. A parent that ends, at its deadline or otherwise, gives the conversation up, and the
+gateway cancels its live children, each with its stop record, since nothing reads their results. A batch child that reaches `input-required` is cancelled and ends
+`canceled`, with its question as `text`. A batch withdrawn whole (cut short, or a child that
+couldn't reach the bus) ends each entry that has no end yet `failed`, with the reason as `text`.
+The end names no `childTaskId`, except for a child whose cancel couldn't be sent and which may
+still run. A withdrawn child's own later end sends nothing more, and a stopped parent gets
+nothing.
+
+**A refused request.** A profile parent whose delegate request mints no child, because the gateway
+refused it or nothing started, gets a `message` on its `…in` carrying `{"delegationRefused": {"text"}}`
+(#4860), so it stops waiting for a child that won't exist. `text` is the notice the room sees, at most
+64 KiB. A waiting parent reads it as the end of the whole wait. A refusal that fails to publish is logged and not sent again, so the parent's own deadline still bounds its wait. A batch whose plan was written gets
+its per-entry ends instead, and a stopped or ended parent gets nothing. `round` beside `text` is the 1-based
+delegation round the refused request would have been, absent for round one. A parent ends its wait only on a
+refusal for the round it waits on; one for a lower round is stale, and one for a higher round ends nothing.
+Every request the gateway handles for a task uses a round, minted or refused, except a busy refusal (below), so a request made once the task
+has used its rounds (`roundsMax`, one by default) is refused with the next round, which is `2` today: the
+earlier request's children, if it minted any, are still the task's to wait for, and a waiting parent keeps
+waiting on them. The gateway mints nothing for that request, records nothing, and posts nothing to the room.
+With rounds left (`roundsMax` above one, which only a script run's parent takes), a task's next request waits
+for its current round to settle: every child ended and no child still running (a batch child that asked is
+cancelled, and counts until that lands), every end sent to the task, and for a single child, the task
+holding the conversation again. A request before that is refused as busy (`delegation.busy`, #7547): a refusal
+for the round the request would have started, with `"busy": true`, which ends the parent's wait for that round.
+The gateway mints nothing, records nothing and uses no round for it, so a parent counting its rounds doesn't
+count it either. `busy` is a JSON boolean, absent on every other refusal. The next round's children carry its
+number, their entries start again at 1, and the earlier rounds' children stay on the record for a stop to
+reach.
+`round` is a JSON number from 0 to 64 (`lib.DelegateRoundsReadCeiling`); a part whose `round` is another type or
+out of that range isn't a refusal.
 
 This is the rule for a parent that waits by staying open: a profile task under the dispatcher. A
 profile parent that has already ended gets no child result; the gateway drops it and logs it. A
 chat session's turn ends when it delegates, so a session parent keeps the chatops wake instead
 (`spec-chatops-gateway.md`, the delegation primitive). On its child's end the gateway starts a new
 turn on the session that carries the child's result, and it doesn't deliver a `childResult` to the
-finished turn's `…in`.
+finished turn's `…in`. A session's request may mint a batch of children (`tasks`), which run side by
+side and queue at the dispatcher like any child, and wake the session once, when the last of them
+has ended, with every child's result or end (`spec-chatops-gateway.md`, "A fan-out's wake"). A
+child of such a batch that reaches `input-required` ends there, with its question as its result,
+rather than pausing the conversation. One stop cancels every child, each on its own `…in`, with a
+stop record for a profile task, and nothing a canceled task writes afterwards reaches the room
+(`spec-chatops-gateway.md`, "Stop").
+
+**Delegate targets.** A turn the gateway submits to a conversation's own session pod carries
+`{"delegateTargets": {"targets": [{"name", "description"?, "parameters"?, "scripts"?, "scriptsOnly"?}, …], "truncated"?, "widthMax"?, "roundsMax"?, "scriptChildren"?, "leftOut"?}}`: the
+agents that turn's requester may delegate to, `platform` first and then each AgentProfile whose card
+admits them, by the same checks a delegation meets (the target's list and the A2A door's own-list
+rule, for the requester and everyone else whose text reached the session, and the card's tiers). A
+wake carries none unless the gateway let it delegate again (#6861), and then it carries the list a turn
+by its requester would without `platform`, since a wake delegates only to an AgentProfile; every other wake runs without the tool. A profile's entry carries its card's routing
+blurb and the parameters the card declares (`{"name", "required"?}`). The session's delegate tool
+names them, so the model is told what it can address. The part is a hint, not a grant: the gateway
+checks the delegation again when it arrives. It rides every turn, so a reused pod keeps up with
+profiles added and removed, and its presence is the marker: a turn with one has exactly the agents
+listed, and a turn with none reads as `platform` only.
+
+A profile task carries one too (#6789), when it is submitted on its own (neither a child nor a wake:
+no `via`) to a profile whose card says it delegates (`delegates`, from AgentProfile
+`spec.delegates`): the profiles that task may delegate to, by the delegation's own checks
+(`delegation.go`, `delegateEntryCheck`), and the width. It never lists `platform`, which a profile
+parent may not reach. Under a parent scoped to a cluster it lists only what can run on that cluster;
+below a scheduled run it lists only profiles that run at `read` and list `unattended`, as the
+delegation holds it to; a parent the delegation refuses outright (at the depth cap, or with no scope
+on its record) gets an empty list. A scheduled run of a delegating profile carries the part too, built
+the same way when the trigger ingress submits it, so a run can fan out to what it lists. The
+checks that read a cluster the worker will choose for a target-taking profile (in scope, and a
+profile pinned to it: its tier, its `unattended` listing and its allow-lists) wait for the
+delegation. Every other profile submission carries no part and is
+unchanged, and a worker that predates the part ignores it.
+
+- A name is an addressee (a subject token). A description is one line of at most 200 bytes, cut by
+  the gateway. A parameter is named like a task parameter, at most 16 a target.
+- A list has at most 32 targets, and its object encodes to at most 16 KiB, so the session pod can hand it to its
+  tool server in one environment variable. The gateway stops before either bound and sets
+  `truncated`; a card whose parameters break the rules is left out.
+- `widthMax` is how many children one `delegate` request from the turn may ask for, the gateway's
+  `A2A_DELEGATION_WIDTH_MAX`, for a session turn and a profile task alike, except a script run's parent (`TaskRef.TriggerScript`), which is
+  offered and held to 16, `lib.DelegateBatchMax`, whatever the setting (#9950). The gateway sets it only when it is over one; absent means one, the
+  single shape, so the tool offers `tasks` only when it is present. The gateway's default is 10, and
+  it accepts no wider setting. A gateway offers at most 16 (`lib.DelegateBatchMax`). A batch reader
+  takes up to 32 (`lib.DelegateBatchReadMax`), the ceiling it holds a batch to, so a release can offer
+  more once the release before it reads more; each entry's text has the single shape's 16 KiB cap.
+  The `scopeClusters` page's reader still stops at 16 (`lib.ScopeClustersPageMax`), so a release
+  that offers more widens that reader first.
+- `roundsMax` is how many `delegate` requests a profile task may make: a script run's recorded rounds,
+  and for every other profile task the gateway's `A2A_DELEGATION_ROUNDS_MAX`. Only a profile task's list carries it, and only when it is over one;
+  absent means one. A gateway offers at most 16 (`lib.DelegateRoundsCeiling`), and a reader takes up
+  to 64 (`lib.DelegateRoundsReadCeiling`). The gateway holds the setting to
+  one until a later change lifts it (the worker already takes later rounds), so only a script run's
+  list carries it: the rounds its scope sweep needs at the script width, recorded when the run is
+  published ("Scope clusters sweep", below).
+- `scriptChildren` says the gateway takes a script child from this task (#8282). Only a script
+  run's list carries it, set true. There each target lists `scripts`, the names from its card's
+  `scripts` that a script child to it passes the delegation's checks with, so a profile whose
+  target names no cluster lists none. A scriptsOnly profile is
+  listed for those alone, with `scriptsOnly` true. Every other list carries none of the three, and
+  leaves scriptsOnly profiles out. A target's `scripts` and `scriptsOnly` appear only beside
+  `scriptChildren`. Each script is a lower-case DNS label, at most 16 a target, none twice, and a
+  `scriptsOnly` target lists at least one. A client names a script only for a target listed with
+  it; the list grants nothing, and the gateway checks the script child when it arrives.
+- `leftOut` counts the clusters a script run won't reach this run, with up to 32 named; see
+  "Scope clusters sweep" below.
+- A reader that finds a part breaking these bounds ignores it (`lib.DelegateTargetsOf`), as though
+  the turn carried none.
+
+**Session turn credential.** A task submitted to a conversation's own session pod may carry
+`{"sessionTurnCredential": {"token"}}` (#5624, Track 7): a credential-proxy credential for that
+task, on the submission rather than the pod, because one session pod can serve several people in a
+thread. The gateway mints it behind `A2A_MINT_RUN_CLAIMS` (off by default): a claims-only
+credential (`requester` and `interactive`, no target, permit, trigger or scheduled run) signed with
+the session-signing seed it alone mounts (`A2A_SESSION_SIGNING_SEED_FILE`, read afresh on every
+mint so a rotated key is used at the next turn). It names the turn's task, the `chat` profile, the
+requester's tier when it is minted (at submission, or at the pod's ask below), and the session pod and the UID the API server gives it at that
+moment. The tier is the turn's own author's (`tierOf`): the claim the credential broker and kube-proxy will select the tier's ServiceAccount from once tiers have their own identities (#9489). With that switch on (`A2A_TIER_IDENTITY=true`), a session thread runs at one tier, as a profile task's does: a turn by a person at a different tier from the thread's other authors is refused before it is minted, with the profile rule's notice (#9519). A reused session pod keeps its earlier turns' working state, so it takes a turn only at the tier its incarnation is stamped with. A turn at any other tier, or on an incarnation with no stamp, starts a fresh pod. So does a turn without a session turn credential on a tier's pod, or a tier's turn on a pod such a turn used. A wake keeps its parent turn's stamp (#9693). It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
+skew, capped at the credential lifetime ceiling (`A2A_TASK_CREDENTIAL_MAX_LIFETIME`, which the
+operator renders on the gateway beside the seed). It goes only on a person's own turn: no role
+(never a child or a wake), no `via`, not below a scheduled run, from a door a person speaks through
+(Discord, Slack, Google Chat, Teams, inject; never the console or the A2A doors) with a verified
+requester, on an install whose session pods have the cluster view, and it is minted against a
+running session pod. At submission that is a reused pod, or a warm pod the turn claimed; the gateway
+reads the pod and mints nothing for one that isn't in the Running phase or is being deleted. A
+conversation's first turn on a pod spawned for it has no UID to bind when its submission goes on
+the bus, so it carries `{"sessionTurnCredentialDue": {}}` instead (#7878), and so does any turn
+when pod reuse is off. Once the pod runs, its worker asks for the turn's credential on
+`credential.session.turn.<pod>` and reads the answer on `credential.session.turnreply.<pod>.<id>`.
+The gateway mints it with the same code, against the pod that asked, once per turn: only for a
+turn its conversation runs on that pod, that carried the marker and has no credential yet, and that
+is still the conversation's active turn (not detached by a stop, terminal or canceled). Its expiry
+counts from the turn's start, not the ask. It records the credential on the turn before it
+answers, so the turn's end revokes it; a record that can't be written answers no token. Both
+subjects are outside `a2a.*`, beyond every `a2a.>` grant. The callout grants each session pod its
+own ask and answer subjects alone, and only the gateway reads asks and writes answers. The worker
+waits at most ten seconds, asking again every two. A refusal that leaves the turn due says so (`retry`), and the
+worker asks again within the window: any failed read of the task index or the conversation, a
+record write that failed, and any failed read of the pod but one saying it will never run (gone,
+forbidden, being deleted, finished or not a session pod), including a pod not yet Running.
+Any other refusal, no answer or an error runs the turn without a credential, as before. An older gateway sends no marker, so a newer worker never
+asks; an older worker ignores it. At submission, a seed that can't be read, a pod UID that can't be fetched,
+or any other failure mints nothing and is logged; the turn runs without the part. The token is never
+logged or posted; the mint is logged by its `jti`. A turn that qualifies has its entry marked
+`interactive`, whether or not the mint succeeded, so a steer from anyone but its requester is refused (rule `steer-not-requester`,
+[spec-chatops-gateway.md](spec-chatops-gateway.md)). The session worker writes the token,
+mode 0400, to the file `CREDENTIAL_PROXY_SESSION_TOKEN_FILE` names. The file is on a tmpfs emptyDir
+that the gateway mounts on every session pod with the cluster view (a pod without it has no broker,
+and gets neither). The worker names that variable to the task's harness. The name is its own, not
+the profile task token's `CREDENTIAL_PROXY_TASK_TOKEN_FILE`, so the broker client's profile-task
+mode never switches on for a session task. That variable is withheld from every session task.
+
+Every task removes any file already there before it starts, and the worker removes the task's file
+when the task ends, however it ends. A warm or restarted worker removes a file left there before
+it waits. A task with neither the part nor a fetched credential runs with no file, and its harness
+isn't told the variable, so it runs exactly as before. Today's broker client sends a credential with no target only on the
+audit-report routes, or on the version-control read verbs when it claims `repo_read`, or, when it is a
+report credential (a `builtin` trigger and no `repo_read`; the broker checks that its tier is in unattended mode),
+on the routes of the client's report-credential list ([`unattended-write-permit.md`](unattended-write-permit.md), row 9). So it sends none of these yet; the route that reads one will make it.
+
+- The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
+  ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that
+  holds only `token`.
+- A reader decodes it strictly (`lib.SessionTurnCredentialOf`): an unknown field, another key, a
+  token out of shape or past the cap, or a second part is refused, and the worker runs the turn as
+  one without a credential.
+- The worker never reads the claims and never logs the token; the broker verifies whatever is sent.
+
+When a turn that has a session turn credential ends, whether its submission carried it or it was
+fetched, and however it ends, the gateway publishes
+`{"jti", "exp"}` for its credential on `credential.session.turnend` (core NATS, outside `a2a.*`;
+the gateway is its one writer, `lib.SessionTurnEnd`). The credential broker's revocation process
+(`a2a session-revocations`, run in the broker container when it verifies session credentials) is
+its one reader. It keeps each ended `jti` until that credential's expiry, and the broker refuses
+that credential from then on, though it has not expired. The broker honours a session credential
+only while the process is subscribed, and only if the credential was issued at least the clock skew
+allowance (`taskcred.Skew`) after the process last confirmed its subscription, since `iat` is the
+gateway's clock. So a broker restart or a bus disconnect refuses every credential issued before the
+process resubscribed, or within that allowance after, until the next turn mints a fresh one.
+
+The leading gateway replica (the one holding the election's lease, or the only one when the gateway
+is unelected), and no standby, also publishes a heartbeat on the same subject every 5 seconds while the session-signing seed is configured:
+`{"heartbeat", "source", "term"}`, its Unix time, its pod name and its gateway term
+(`lib.SessionTurnEndHeartbeat`). A message is exactly one of the two shapes; anything else is
+malformed. The broker refuses every session credential until the first heartbeat after the process
+subscribes, and again once 15 seconds pass without one, so a connection that looks live but
+delivers nothing can't hide a turn's end. A heartbeat that ends such a silence, one from another
+source or term (a leader handover), and a malformed message each count as the process
+resubscribing: credentials issued before it, or within the skew allowance after, are refused.
+
+The process holds a bounded number of ended credentials, sized from the lifetime ceiling. If ends
+arrive faster than that, the one that doesn't fit is dropped and every session credential is refused
+until the dropped one would have expired: at most the lifetime ceiling plus twice the skew
+allowance. Only the gateway publishes ends, so only the gateway can cause this.
+
+The gateway counts an end as published once the bus server confirms it. A turn dropped from the
+session's history while it still holds its credential publishes its end then too, and stays in the
+history if that publish fails. A publish that fails is logged and tried again on the turn's next
+path to its end; if none comes, that credential lasts until it expires.
+
+**Session tools.** A task submitted to a session pod may carry
+`{"sessionTools": {"tools": [{"name", "description", "parameters"?, "readOnly"?}, …]}}`
+(`lib.SessionToolsPayload`), listing the gateway-served tools authorized for that turn. Each tool
+name matches `^[a-z][a-z0-9_]{0,63}$` and is unique within the part; descriptions are non-empty and
+capped at 2048 bytes; optional `parameters` is a JSON object capped at 8 KiB; the list holds at most
+32 tools and the whole part is capped at 32 KiB. Readers decode it strictly (`lib.SessionToolsOf`):
+at most one `sessionTools` part, exact single-key wrapper, no unknown fields, and a non-null `tools`
+list. The gateway emits this part from registered `sessionToolProvider` implementations
+(`a2a/gateway/session_tools.go`, starting with the memory provider in
+`a2a/gateway/usermemory_tools.go`). At runtime, the session pod invokes a declared tool with a
+core-NATS request on `tools.session.ask.{pod}` carrying `lib.SessionToolRequest`
+(`{"taskId", "tool", "args"?}`, capped at 32 KiB, `args` a JSON object when set) and receives
+`lib.SessionToolResponse` (`{"result"?}` or `{"error"?}`, never both, capped at 96 KiB with
+`error` at most 512 bytes) on `tools.session.reply.{pod}.{id}`. Use `tools.session.*` for
+gateway-owned in-process tools that authorize against gateway session state without adding an MCP
+server process or JSON-RPC layer; use MCP only when integrating an external MCP server.
+
+**Scope clusters.** Beside its `delegateTargets` part, a delegating profile's own task (the same
+gate: a card that says it delegates, no `via`, a route set) carries
+`{"scopeClusters": {"count", "clusters": [{"project", "location", "cluster"}, …], "truncated", "cursor", "unknown"?, "unlistedProjects"?, "unlistedCount"?, "oldestListing"?, "parentScoped"?, "unbounded"?}}`:
+one page of the clusters a `cluster` child delegation from that task would be accepted for, as far as
+the install's scope decides it. Both a task started from a turn and a scheduled run carry it. The
+source is the cluster listing the resolved scope document points to (its own ConfigMap, #9662; the
+document carries no map of its own, #10680), which the scope publisher writes for member
+projects (`{project: {at, clusters: [[location, name], …], complete, missingLocations?}}`,
+`scope_publisher.py`; `complete` is false, with the locations that did not answer, for a listing
+some locations did not respond to, #10388, and the page does not read it yet) and the gateway
+already reads with its own ServiceAccount. Each cluster is held to the delegation's own scope check
+(exclusions, the declaration, the resolved rows) and to the parent's scope, so the page offers
+nothing the delegation refuses on scope. It is checked on scope only, by design: a profile's own
+checks (its tiers, a pinned profile's tiers on its cluster, the lists) stay with `delegateTargets`
+and are run when the delegation arrives, so a cluster on the page can still be refused for the
+profile it is sent to. A parent the delegation refuses outright, or an install whose scope file
+can't be read, gets an empty page with a known `count` of 0.
+
+- The page is the first `min(width, 16)` accepted clusters in (project, location,
+  cluster) order, where width is the parent's `widthMax` (16 for a script run's parent), so it is one batch of targets. `count` is every accepted cluster with a published
+  listing, and `truncated` is `count` past the page.
+- `cursor` is reserved and is always empty; a reader ignores it. A script run that sweeps more than
+  one page gets the clusters in a separate part instead (below, "Scope clusters sweep").
+- `unknown` is set when there is no cluster listing to count from: no document, one that isn't
+  `ok`, or one with no listing the gateway can use. The listing is read only from the cluster
+  listings' own ConfigMap (`A2A_SCOPE_CLUSTERS_CONFIGMAP`, #9662), when the document's `clustersRef`
+  names it for this run and the gzip bytes' sha256 matches; the document carries no map of its own
+  (#10680), and a `clusters` map left in one from an older publisher is not read. `count` is then
+  only the clusters the gateway knows of, and `truncated` is always set. A listing the gateway
+  can't read, can't trust or isn't allowed to read is logged once per document. A document with no
+  pointer may say why: `clustersListingOverflow` (the listing would not fit one ConfigMap) or
+  `clustersListingUnwritten` (its write was refused, with a fixed code); the operator reports them
+  as `ScopeClustersListed=False/ListingTooLarge` or `False/ListingNotWritten`, and the gateway logs
+  either once per document. The listing's entries are read one by one, as the publisher reads a
+  previous run's: an entry that isn't whole (an `at` not in the publisher's time format, a pair
+  that isn't two strings) is left out, and its project reads as one no probe has listed.
+- `unlistedProjects` names the projects in scope whose clusters no map entry carries, "listed
+  elsewhere": a member no probe has listed yet, and, from a publisher that predates #7107, an
+  explicitly declared project and the management project, which it never probes (from #7107 the
+  publisher lists those in the map too). Without a map every project in scope is one. At most
+  16 are named, sorted; `unlistedCount` is the total. A delegation to one is checked as it arrives.
+- `unbounded` is set when the install's scope declares no boundary, so any project not excluded is
+  in scope and no list can be complete: `unknown` is set too, and no project is named as listed
+  elsewhere.
+- `parentScoped` is set for a parent scoped to one cluster, which the delegation holds to that
+  cluster: the page is that cluster when the install's scope admits it, and empty otherwise, with
+  `count` 0 or 1; the map isn't used.
+- `oldestListing` is the oldest `at` among the projects the counted clusters came from. A probe that
+  fails keeps its previous entry and its `at`, so this is how stale the page may be. A stamp ahead
+  of the gateway's clock gives no age, and `oldestListing` is then left out: clusters counted with
+  no `oldestListing` have an unknown age.
+- Every name is a subject token and the part encodes to at most 8 KiB, so the session pod hands it to
+  its tool server in one environment variable (`A2A_SCOPE_CLUSTERS`), beside the targets. The
+  delegate tool names the page once, at the end of its own description, when an agent on the list
+  takes a cluster (declares `project`, `location` and `cluster`), as plain facts: the count of
+  clusters with a published listing (or that it is unknown, and why), the page, how many are off
+  it, the oldest listing, the projects listed elsewhere, and that a profile's tiers and pins are
+  checked when a task is delegated. A reader that finds a part breaking these bounds ignores it
+  (`lib.ScopeClustersOf`), and a worker that predates the part ignores it too: it reads text parts
+  and its own data keys only.
+
+**Scope clusters sweep.** A script run's parent, the one parent the gateway lets take more than one
+delegation round (enough rounds of the script width to cover its scope, under
+`A2A_SCRIPT_DELEGATION_ROUNDS_MAX`), carries the clusters it sweeps beside its page:
+`{"scopeClustersSweep": {"count", "offset", "clusters": [{"project", "location", "cluster"}, …], "truncated", "notListed", "unknown"?}}`.
+`clusters` is a window of at most 1,024 of the clusters its scope accepts, by the page's own checks
+and in the page's order, starting at `offset` and wrapping, so the page is its first entries when
+`offset` is 0. `count` is every accepted cluster (a lower bound when `unknown`), and `notListed` is
+how many the window leaves out (at least `count` less the window when `unknown`), with `truncated`
+set whenever any is left out, so a reader reports them rather than dropping them. The part is
+capped at 256 KiB, which fits a full window of the longest cluster targets the wire admits
+(231 bytes each), so the window keeps a constant width as it moves from run to run. The
+`delegateTargets` part's `leftOut` counts the clusters a run won't reach (`{"count", "clusters"?}`,
+at most 32 named), and is always present when the sweep's count is unknown, its count then a lower
+bound that may be 0. A reader that predates either skips the part and ignores the field, and its run
+sweeps the page in one round. A worker older than the sweep part sees only the page, so its script
+sweeps at most the page and `leftOut` (counted against the window) understates what it leaves out;
+that is harmless while its rounds times the width cover the page.
+
+**Scope cluster set.** Beside the `scopeClusters` page, and only where the page goes (the same
+parents, from the same build), the gateway attaches
+`{"scopeClusterSet": {"unknown"?, "projects": [{"project", "at"?, "complete", "clusters": [[location, name], …]}, …], "notCarried"?: [project, …]}}`:
+the whole cluster set of each project the scope admits for that parent, for a split audit's merge
+to judge the checks that need every cluster of a project (#10284). It reads nothing the page doesn't.
+
+```json
+{
+  "scopeClusterSet": {
+    "projects": [
+      {
+        "project": "team-a",
+        "at": "2026-12-18T10:00:00Z",
+        "complete": true,
+        "clusters": [
+          ["us-central1-a", "prod"],
+          ["us-east1", "web"]
+        ]
+      },
+      {
+        "project": "team-b",
+        "at": "2026-12-18T09:45:00Z",
+        "complete": false,
+        "clusters": [["europe-west1", "edge"]]
+      },
+      { "project": "team-d", "complete": false, "clusters": [] }
+    ],
+    "notCarried": ["team-z"]
+  }
+}
+```
+
+- `projects` is in strictly increasing project order. Each entry's `clusters` are the ones the page would offer from
+  that project, every one rather than a page's worth: a cluster `exclude.clusters` names is dropped,
+  as on the page. `at` is the listing's own stamp in the publisher's time format
+  (`2006-01-02T15:04:05Z`). An entry whose `at` isn't exactly that (fractional seconds, say) is
+  listed as though no listing carried it, so one bad entry never costs the whole set.
+- `complete` is true only when all of these hold: the publisher's entry says `complete: true` with
+  no `missingLocations` (#10388), its `at` is within the resolved scope's freshness bound and not
+  ahead of the gateway's clock past the skew allowed, and the parent's scope holds the whole project
+  with no cluster dropped except by `exclude.clusters`. Otherwise it is false, and the clusters are
+  still listed. An entry from a publisher that writes no `complete` reads as not complete, as does
+  a malformed one. A project the scope admits but no listing carries, one the page names in
+  `unlistedProjects`, is an entry with no `at`, no clusters and `complete: false`. A complete
+  listing of no clusters is complete.
+- `notCarried` names projects left out whole because they didn't fit the caps: at most 1,024
+  clusters in all (`ScopeClusterSetMaxClusters`), and at most 256 KiB encoded
+  (`ScopeClusterSetMaxBytes`). Projects are carried in order, each one whole or not at all. A project
+  that doesn't fit goes to `notCarried`, and a later one that fits is still carried. A project in
+  `notCarried`, or absent from the set, is not complete.
+- `unknown` is set as the page's is: the gateway has no listing to build from (the set then names
+  every project in scope, none complete), or the scope declares no boundary. It is also set for a
+  parent scoped to one cluster, whose set is empty. An empty set with no `unknown` means the gateway
+  read a listing and the scope admitted nothing for that parent, or that the parent gets an empty,
+  known page (a delegation it refuses outright, or past the depth limit).
+- Under an unbounded scope, `unknown` comes with per-project entries that may be complete: only
+  projects with a listing are listed, so `unknown` there means the set of projects is open, not that
+  no project's clusters are known.
+- Names are DNS-1123 labels, projects are unique, a project lists a cluster at most once, and
+  `complete` or a non-empty `clusters` needs an `at`. A reader refuses a value past 256 KiB before
+  decoding it, and refuses a part that breaks these bounds, or a second part (`lib.ScopeClusterSetOf`).
+  Older readers select their parts by key, so they skip it.
+- **The worker writes it to a file, `KA_SCOPE_CLUSTER_SET_FILE`.** Two merges read it through
+  `--cluster-set "$KA_SCOPE_CLUSTER_SET_FILE"` (`cluster_set.py`). The security-patch merge
+  (`patch_readiness.py --merge-records`) judges `fleet-spread` and names the fleet's notification topic
+  only when the set names no project the run doesn't (other than one listed complete with no clusters)
+  and lists every project of the run complete and fresh, with a good record (collected, or out of
+  scope) from each listed cluster; otherwise it leaves `fleet-spread` unevaluated with the reason. The
+  waste merge (`fleet_waste.py --merge-records`) judges a project as the sweep does when the set covers
+  it and the run states the install's cluster exclusions. The other split merges take it in a later
+  step. See "Declared-part files" below.
+
+**Declared-part files.** Some parts are for a command the task runs, not for the model to read. The
+worker adapter keeps an allowlist of them (`declaredFiles`, `a2a/worker-adapter/declaredfiles.go`).
+Each entry has a file name, an environment variable, a scope, the profiles whose runs get it, and a
+builder that renders the file from the submission. The scope is `script`, `tool-children`, or both;
+there is no default, and an entry with neither fails the table's validation. An entry's profile set
+may be left unset, restricting nothing, only on a `script`-only entry; a `tool-children` entry
+reaches other processes, so it must name its profiles, which the validation checks. A test holds
+every named profile to the chart's reserved names. The first and only entry so far:
+
+| Part              | Variable                    | File                                                                                                                         | Scope                        |
+| ----------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+| `scopeClusterSet` | `KA_SCOPE_CLUSTER_SET_FILE` | `scope-cluster-set.json`: the part's value (`{"projects": [...], "notCarried"?: [...], "unknown"?: true}`) as canonical JSON | `tool-children` and `script` |
+
+- **Origin only.** A builder reads only the origin envelope: the submission the gateway published,
+  which the worker fetches before any model turn or script starts. Nothing later feeds it: not a
+  steered or follow-up message, a tool result, a delegated child's result, or model output.
+- **Written before the run.** Each run (a model task's turn, or a script run) gets a fresh 0700
+  directory, `<root>/declared-<random>/`, where `<root>` is the scratch mount (`/scratch`, or
+  `A2A_DECLARED_FILE_ROOT`). Each file is created there with `O_EXCL|O_NOFOLLOW`, mode 0600, so an
+  existing name or a symlink is refused, and is made 0400 through the descriptor it was written
+  through. Once its files are written the directory is made 0500, so nothing can be created in it or
+  renamed over a file while the run lasts. At the run's end it is made 0700 again and removed, and a
+  removal that fails is logged. Two runs never share a directory. A pod with no
+  root directory gets no files and no variables.
+- **Refusal and skew.** A part no entry names is ignored, so a worker older than a part skips it. A
+  builder that refuses (no part, an invalid one, or two) writes nothing and exports nothing. A
+  variable only ever names a file this run wrote: the same name in the pod's own environment is
+  dropped from the harness's, and a script's environment is an allowlist that carries none.
+- **Which turns get a `tool-children` file.** Only a turn that meets all three of these, the
+  profile check being each entry's own and the other two holding for every `tool-children` entry:
+  - it delegates: the delegate server the worker builds for it carries the submission's
+    `delegateTargets` (`turnDelegateServer`, `a2a/worker-adapter/coreagent_mcp.go`);
+  - its profile is one the entry names, by the AgentProfile name the operator renders into the pod
+    as `PROFILE`. The `scopeClusterSet` entry names the shipped fleet-audit profile
+    (`declaredFileProfiles`: `fleet-audit` only, the one name the chart reserves).
+    `fleet-audit-project` joins with #6667 part 2 (a parent delegating a project child), reserved
+    in the chart at the same time;
+  - every MCP server the turn runs is one the image ships (`declaredFileShippedMCPServers`: today the
+    worker's own delegate server, `a2a`), each named once. A user can make an AgentProfile with the
+    same name, so the name alone isn't enough.
+
+  Any other turn gets no file and no variable, and the worker logs the reason once when the
+  submission carried a part it would have written.
+
+- **Who can read the set.** On a delegating turn of the shipped fleet-audit profile, all of that turn's
+  tool children can read it: the shell tool, our MCP stdio servers, hooks and sciontool. The
+  variable goes into the harness's environment, and core-agent hands that environment, minus what
+  the tool-child allowlist withholds, to every process a turn starts; the harness can't tell its
+  shell from the rest, so the scope is named for what it reaches. No third-party MCP server ever
+  reads it, because a turn that runs one gets no file. A tool-children variable is on the tool-child
+  allowlist (`childenv.go`), and a script-only one, such as the script delegate's targets file, is
+  held off it, which the table's validation checks.
+- **No new data.** The file carries the parent's own scope to the parent's own processes. The gateway
+  already sends this parent the page from the same listing and verdict. The page reaches its delegate
+  MCP server as `A2A_SCOPE_CLUSTERS` (`turnDelegateServer`, `a2a/worker-adapter/coreagent_mcp.go`;
+  the variable is declared in `mcp.go`), and reaches the model in the delegate tool's description
+  (`scopeClustersDescription`, `mcp.go`). What is new is that the turn's other tool children (the
+  shell, hooks, sciontool) can read the whole set, where before only the delegate server held one
+  page of it.
+- **`script` scope.** The variable is added to the script's environment, beside the hand-off variables
+  and `KA_PARAM_<NAME>`, for a script run of a profile the entry allows: for `scopeClusterSet`, the
+  fleet-audit profile only, as for tool children. A `script`-only entry with no profile set (as
+  #9852's targets file would be, were it moved into the table) applies to a script run of any profile. A script's environment is
+  exact, so no other process gets it.
+- **Threat scope.** The model runs in the same pod, likely as the same user. So the origin-only,
+  write-before-run, env-named-path design guards against relay mix-ups and model-typed lists, not a
+  hostile agent in the pod. The 0400 file in a 0500 directory makes a careless write, an in-place
+  rewrite (`sed -i`) or a rename over the file fail. A process running as the same user can still
+  chmod the directory back, and the model can set the variable itself when it invokes the merge.
+  That is by design.
+- **The value is a path, which the reader resolves again.** `/scratch` is a per-pod emptyDir owned by
+  the worker, so no other uid can swap a component of it.
+
+**Reply to.** A turn that answers a card's report carries `{"replyTo": {"taskId": "<task>"}}`: the
+gateway task whose turn filed the card, which the report's console frame named as `replyTo` (the
+root of its chain when a delegated child filed it, so that card's row, keyed by the child's task, is
+not reached; the pushed report below carries it; `a2a/docs/hermes-bridge.md`) and the client echoed with its reply (the console frame's `replyTo`; the MCP server's `send_message`
+`reply_to`). The hermes-bridge reads the report the kanban notifier stored for that turn when the
+turn carries no pushed report (below) (`a2a/docs/hermes-bridge.md`, the reply under a pushed
+report) and puts it ahead of the words. A
+chat backend's turn never carries one: a Slack or Google Chat reply is in the report's thread. The
+task id is a subject token; the gateway drops one that is not and sends the turn without it, and
+a reader that finds a part breaking that, or two parts, ignores them (`lib.ReplyToOf`) and looks the
+report up by the conversation alone.
+
+**Pushed report.** A turn under a report the gateway's notify route posted into the conversation
+carries `{"pushedReport": {"taskId"?, "text", "incidentSource"?, "cardSource"?}}`: the report's text, kept by the gateway from the
+report it posted (a post the kanban notifier marks as a card's report, `report`, naming its task
+with `reply_to` on a console post, or a scheduled run's report the gateway posted into the home
+channel; `spec-chatops-gateway.md`, "Proactive posts"), and, for a console
+report, the root of the task it reported on. The gateway
+attaches it to a human turn, on any route, that names the task (`replyTo`, read as its chain's
+root), a console or MCP turn, and to the next human turn that opens in a chat thread (a Slack,
+Google Chat or Teams thread key, `lib.ThreadKeyedConversation`), which names no task and carries the newest
+report kept for the thread's key, after which the gateway forgets the reports that turn read, except on a thread with its own session
+pod, where every opening typed turn carries the newest; a report the gateway stored in its session-state
+bucket outlives a gateway restart
+(`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). `incidentSource` is the incident
+source of the run that posted the report: `a2a-alert` (`lib.IncidentSourceAlert`) on the post of an
+alert route's run, and on a report that the inject door planted with the mark of such a post
+(`alertRun`, `spec-chatops-gateway.md`); `a2a-triage` (`lib.IncidentSourceTriage`) on a triage run's
+thread delivery under that source that the gateway also keeps as an incident row (a completed run of a
+triage trigger whose report offers options; [`scheduling-on-profiles.md`](scheduling-on-profiles.md#4-where-an-unattended-result-goes) item 5). It is absent on each other report, from a gateway from
+before the field, and on a report that the gateway reads back from a row stored before the field
+(a row lives 14 days). The
+gateway keeps it with the report, in memory and on the stored row, so each turn that carries the
+report carries it. It is the word that the stored incident row of a new alert thread has, and the two
+can differ: a reply of an alert run in a thread recorded with no source, and a thread delivery of an
+alert run, are stored under another source and relayed with `a2a-alert`. So an absent field does
+not say that the report is no alert run's. `cardSource` is the source the kanban notifier's card relay
+named for a card's report (`a2a notify --report --source`, `lib.PushedReport.CardSource`): `kanban-triage`
+(`lib.IncidentSourceKanbanTriage`), the one value on `lib.CardReportSources`, on a completed card's report whose
+posted text passes `kanban_notifier.actionable_report` (the notifier stores a `kanban-triage` row from the same
+result when it has a threaded address and the write succeeds; `spec-chatops-gateway.md`, "Proactive posts"). The gateway keeps it
+with the report, in memory and on the stored row (`card_source`), on a console report and a thread's alike, and
+keeps any other value the request names as no source. It is absent on each other report, beside an
+`incidentSource`, from a gateway or a notifier from before the field, and on a row stored before it; a
+reader reads a value off the list as absent (`lib.PushedReportOf`), and `lib.PushedReport.Source` is
+`incidentSource`, else `cardSource`. It is a field of its own, not `incidentSource`: a reader from before it
+refuses an `incidentSource` without the `a2a-` prefix and drops the whole part, while it ignores a key it does not
+know, so an older reader takes the report with no source. A reader frames the text the same
+way with or without either; the hermes-bridge writes `lib.PushedReport.Source` as `source` on the log line of the attach. A click on a choice button that
+opens a turn in a chat thread carries the report kept as the message the click was made on, or no
+part, whatever the thread's newest is, on either route; the gateway reads its memory alone for
+the report of such a click. A stored report names the message of its post, and the gateway reads
+that name only for the check of a click with the `newestOnly` mark (`spec-chatops-gateway.md`,
+"Proactive posts"). A click through the inject door names a
+root (`replyTo`, which the door sets from the clicked planted report) and carries the report
+kept on that root. With no report kept as that message, a click whose
+text is a fixed option reply opens a turn, after that check, on the platform route alone: the turn carries no part, and
+the bridge looks the report up; with none stored for the thread the turn carries the fixed option
+reply alone. On the session route the gateway opens no turn for that click and says so in the thread
+(`spec-chatops-gateway.md`, "Proactive posts"): it opens the turn of an option click there only
+when it finds the report of the clicked message kept as the click arrives. A click through the
+inject door on a plant that the plant route no longer keeps has a fixed option reply as its text
+and no report kept on its root: its turn opens on the platform route with no part, and on the
+session route the gateway opens no turn for it. The hermes-bridge (the platform route, the install's default) frames
+the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup
+(`a2a/docs/hermes-bridge.md`); the a2a-worker (the session route) frames it the same way
+(`lib.FrameReport`) on the task's opening prompt. `text` is at most 64 KiB
+(`lib.PushedReportTextCap`), cut by the gateway with a note; a part with no text, text past the cap,
+a task id that is not a subject token, an incident source that is not one of the gateway's
+(`lib.ValidKeptIncidentSource`), or a second part is ignored (`lib.PushedReportOf`) and the
+bridge looks the report up instead, while the worker, which has no lookup, runs the turn on the
+words alone. Only the gateway writes it; it is the gateway's own relay, not the sender's text.
+
+**User memory.** A human own-session turn submission may carry a `userMemory` `data` part:
+`{"userMemory":{"state":"attributed","entries":[{"scope":"personal","text":"..."}]}}` (`entries`
+omitted when empty). `state` is `attributed`, `shared-space`, `unattributable`, or `unattended`;
+`entries[].scope` is `personal` (valid only under `attributed`) or `shared` (`lib.UserMemoryPart`).
+Bounds: at most `50` entries (`lib.UserMemoryMaxEntries`), `2000` B per entry text
+(`lib.UserMemoryMaxEntryBytes`), `16 KiB` summed entry text (`lib.UserMemoryMaxTotalBytes`), and
+`32 KiB` JSON-encoded payload (`lib.UserMemoryMaxEncodedBytes`). Only the gateway writes it on
+human own-session turns (skipped on `ChangeRequested` turns; `a2a/gateway/usermemory_recall.go`).
+Malformed, out-of-bounds, extra-key, unknown-field, or duplicate parts fail `lib.UserMemoryOf` and
+are ignored fail-open. `a2a-worker` (`withUserMemory`, session turns only) prepends entries inside
+`<untrusted_user_memory state="...">` via `lib.FrameUserMemory` and `lib.NeutralizeUserMemory`
+without mutating static system instructions.
 
 ### Card work after the task ends
 
@@ -775,8 +1460,8 @@ through the delegation primitive and the profile dispatcher), at which point car
 ride the carriers above. The plan is on #2149
 ([the 10/8 comment](https://github.com/gke-labs/kube-agents/issues/2149#issuecomment-6065582878)).
 
-Under `next` the Planning Agent often answers "on it", hands the work to kanban cards, and
-its task ends. The cards keep going outside any A2A task, so none of the carriers above
+On the chat platforms the gateway holds (`slack` and `gchat`), the Planning Agent often answers "on it", hands the work to kanban cards, and
+its task ends (whereas on console, MCP and A2A door origins, and on a session's single delegated child (`via.waitCards`, #8909), only, `waitsForCardsInTurn`, the `api` executor holds the turn open while polling the agent container's session-kv server for the session's cards (`POST /v1/kanban/session-cards`), emits `subtask` steps as cards settle, and synthesizes multi-card results into the task's `result` artifact; see `a2a/docs/hermes-bridge.md`). Where the task ends at the acknowledgement, the cards keep going outside that A2A task, so none of the carriers above
 reach them. Their updates reach the conversation on the chat.notify route instead,
 addressed to the asking conversation and checked against the gateway's session record
 (spec-chatops-gateway, the conversation-addressed notify of #2679). A notify request may
@@ -785,7 +1470,7 @@ carry the same chat message:
 - **`chat`** is a `kube-agents.chat/v1` object beside the request's `text`, which is its
   fallback. Every rule in this section applies to it, as on the bus. (On Slack it takes
   the place of the request's raw `blocks` for a conversation post. A home-channel request
-  may carry one too: the cron relay's fleet-audit card or the first inventory's, laid out
+  may carry one too: the cron relay's fleet-audit card, its findings-nudge card or the first inventory's, laid out
   the same way, its `update` key kept per home thread as below and its `mark` not read.)
 - **`update`** is a key the sender picks (eg `plan`, or a card's question). The first
   request with a key posts a message. A later request with the same key edits that
@@ -815,22 +1500,37 @@ then carry the plan (under one `update` key per plan), ⏸️ (`settle: blocked`
 and the folded answer, and the final settle. The task is not held open for its cards:
 that would turn every follow-up into a steer queued behind hours of idle.
 
-**The emitter.** Two halves, each a port of the `today` presenter run on the shared
+**The emitter.** Two halves, each a port of the Hermes Slack presenter run on the shared
 cases. The hermes-bridge emits what its own turn owns: the answer on the `result` (the
-first sentence as `headline`, cut at a clause when it runs past the headline's cap, the rest
-as `detail`, or under `fold` past `detail`'s cap; an answer that ends by asking which of two
+first sentence as `headline`, cut at a clause when it runs past the headline's cap, or at a
+word with an ellipsis when no clause fits, the rest as `detail`, or under `fold` past `detail`'s cap; an answer that ends by asking which of two
 to five listed options to take carries them as `choices`, its opening paragraph, each
 option's label and first sentence (when every option has one) and the question as `detail`, and the rest under `fold`,
-by the rule `slack_moments.answer_choices` applies under `today`; an answer that instead
-declares its one next step on a last line of its own, `[next: <label>]`, carries that
+by the rule `slack_moments.answer_choices` applied on the Hermes Slack platform; an answer that instead
+declares its one next step on a last line of its own, `[next: <label>]` (or on the line just above a final `[confirm: …]` marker), carries that
 step as its only choice, `next` and not `primary`, and leaves the line out of `headline`, `detail`
-and `fold`, by `slack_moments.next_step`'s rule; the line is plumbing, so the text fallback
-leaves it out too (`slack_moments.visible_text`, the bridge's `visibleText`), and a renderer
+and `fold`, by `slack_moments.next_step`'s rule; a step that rule refuses for its length or a
+bracket (`slack_moments.refused_step`, a scrubbed `[redacted]` in it, say), or that the gateway
+would read as a command, or that reads as a fixed option reply (above), is no choice, and an
+option whose label reads as either keeps the options as text; a step refused for its length or a
+bracket, or because it reads as a fixed option reply, closes the
+layout's rest (the `detail`, or the `fold` past its cap) in words as `Next step: <label>`, unless
+it holds a link or a mention or the answer offers options, and a command word is never said, so
+the text invites no command its button was refused to prevent; the line is plumbing, so the text fallback
+leaves it out too (`slack_moments.visible_text`, `chatanswer.VisibleText`), and a renderer
 without buttons shows the answer alone),
-the prompt's `mark.ask` on each `progress` heartbeat, and, when the turn filed a card (a
-`kanban_create` call that did not fail) in a Slack conversation with `KAGE_SLACK_UX` on and its conversation route recorded,
+the prompt's `mark.ask` on each `progress` heartbeat (the gateway draws the same kind on the ask
+when it accepts a human turn on any route, from the same keyword match, `a2a/lib/askkind`, so
+the reaction stands before the first heartbeat and a turn that ends sooner still shows it; a
+click or an answer continues an earlier ask and draws nothing new), and, when the turn filed a card (a
+`kanban_create` call that did not fail), or still has one running that an earlier turn filed (#9132), in a Slack conversation with `KAGE_SLACK_UX` on and its conversation route recorded,
 the terminal's mark-only message; anywhere else nothing settles the ask later, so the
-terminal keeps its default. The kanban notifier, in the Hermes gateway process where the
+terminal keeps its default. A session's delegated child waits on its cards in the turn, so
+once that wait settles them nothing is left running and its terminal keeps the default too. The worker adapter lays out a completed turn's `result` the
+same way (`a2a/lib/chatanswer`, `publishResult`), from the scrubbed answer, with the step line
+left out of its text; a script run's output carries none, since it is tool output and not a model
+answer. The worker adapter puts the prompt's `mark.ask` on each `progress` heartbeat as the bridge does and sends
+no mark-only terminal. A `[confirm: <summary>]` line that the gateway takes as an offer from the posted text is plumbing too (#4429). One finder decides it for the layout and the gateway alike (`chatanswer.PostedOffer`, `slack_moments.posted_offer`): the posted text is the text fallback's (`chatanswer.VisibleOr`, trailing step lines off), and the gateway's rule (`chatanswer.OfferMarker`) reads one marker line there, last and outside any fenced block, with a well-formed summary. Both layouts then leave it out of `headline`, `detail` and `fold` and make no choice of it, wherever the step lines around it are, since the gateway draws the offer's Confirm control; the text keeps it last for the gateway to read, with the step lines above it left out. A marker line the gateway won't take is prose, shown as written. `progress` never carries a marker at its end: only the result needs it. The kanban notifier, in the Hermes gateway process where the
 board is, sends a card's work through `a2a notify --chat-file <object> --update <key>`
 with these keys: `plan-<first card>-<serial>` for a plan, `question-<card>-<blocked event>`
 for a card's question and its answered form, and `alert-<event session>` for an incident's
@@ -911,23 +1611,25 @@ and only when the operator renders `A2A_CARD_STOP=true` (spec-chatops-gateway, S
 ### Rules
 
 - **The text fallback is the answer.** It stands alone, because a consumer that is not a
-  chat renderer (another agent, the eval, an older gateway) reads only it. The chat
+  chat renderer (another agent, the eval's answer checks, an older gateway) reads only it; the
+  eval's `reply_chat` check reads the chat message the inject door records, for its layout and its words. The chat
   message lays out the same content and adds no fact the text lacks, except an answer's
   next step (`next`), an optional follow-up the text's own offer, if any, already makes. A
   chat message with no text fallback is invalid, except the terminal mark-only one above.
 - **The renderer validates, then renders or falls back.** A chat message that breaks a rule
   above (an unknown `schema`, a cap exceeded, a `tone` or `status` outside its set, an
-  unsafe url, a `reply` that doesn't contain its `text`) is dropped whole and the
-  fallback posted, with the reason logged and counted. A renderer doesn't clip, repair or
-  partly render one, since clipping would hide an emitter bug the fallback makes visible.
+  unsafe url, a `reply` that neither contains its `text` nor is a fixed option reply) is
+  dropped whole and the fallback posted, with the reason logged and counted. A renderer
+  doesn't clip, repair or partly render one, since clipping would hide an emitter bug the
+  fallback makes visible.
   The one exception is `mark`: a bad `mark` is dropped alone and the layout still renders.
   Unknown fields are ignored, so `v1` can grow.
 - **Nothing mentions.** Every field is escaped by the renderer, so none can mention a user,
   a group or a channel. A markdown link renders only when its url passes the `links` rule,
   label check included. The fallback keeps the gateway's existing escaping.
 - **The gateway renders, it doesn't compose.** It neither invents fields nor reads the text
-  to fill one. Under `next` the Hermes bridge emits the chat message, as a port of the
-  `today` presenter's rules with the same fixtures (#2149).
+  to fill one. The Hermes bridge and the worker adapter emit the chat message through
+  `a2a/lib/chatanswer`, a port of the Hermes Slack presenter's rules with the same fixtures (#2149).
 - **Size.** The part counts against the envelope's max message size like any other. A
   carrier too large with it is published without it: the text is the deliverable.
 - **A backend that can't hold it.** The caps fit Slack. A valid chat message may still be
@@ -936,13 +1638,22 @@ and only when the operator renders `A2A_CARD_STOP=true` (spec-chatops-gateway, S
   message posts the fallback, logged and counted, as for an invalid one, and never clips
   it or sends a card the API will refuse. The same goes for a post the backend's API
   refuses: the renderer retries it once as the fallback.
+- **Wording is linted, not validated.** A headline names no card id (`t_` and eight hex
+  digits), opens with no markdown heading or apology ("Sorry", "I apologize",
+  "Unfortunately") and carries no code fence; a choice's label is no slash command, code
+  span, or command line opening on a CLI's name (`kubectl`, `gcloud`, `git` and the like). Breaking one is an emitter bug, but not one a renderer acts on:
+  dropping the message for its wording would lose the answer. `chatmsg.Lint` and
+  `chat_cases.lint` check them, and the emitters' tests and the shared cases hold the
+  emitters to them. The Slack renderer keeps the buttons to five a row by wrapping.
 
-`a2a/lib/chatmsg` implements this section: the types, `Validate` for every rule above, the
+`a2a/lib/chatmsg` implements this section: the types, `Validate` for every rule above but
+the wording one, which `Lint` checks, the
 fallback each carrier pairs with a chat message, and the DataPart encoding. The command
 matchers and the label check it shares with the gateway are in `a2a/lib/chattext`. The shared
-cases in `tests/conformance/chat/` pair inputs from the `today` presenters' tests with the chat
-messages the emitter owes for them; `chatmsg` validates every one, and
+cases in `tests/conformance/chat/` pair inputs from the Hermes Slack presenters' tests with the chat
+messages the emitter owes for them; `chatmsg` validates and lints every one, and
 `agents/platform/scripts/chat_cases.py` reads them for the Python presenters.
+`tests/conformance/chat-ux/lint.json` holds the lint's own cases, which both lints read.
 
 ## Topics
 
@@ -969,22 +1680,35 @@ granted as one wildcard at connection time. Not built; recorded so the door has 
 
 Worked examples:
 
-| Subject                                       | Class   | Writer                 | Content                                                                                         |
-| --------------------------------------------- | ------- | ---------------------- | ----------------------------------------------------------------------------------------------- |
-| `a2a.topics.agent.platform.upgrade-readiness` | state   | platform agent         | DataPart: current per-cluster readiness verdicts                                                |
-| `a2a.topics.agent.platform.topology-skew`     | state   | platform agent         | DataPart: the latest `leeway.report/v1alpha1` document (per-cluster topology and rank findings) |
-| `a2a.topics.agent.platform.version-skew`      | state   | platform agent         | DataPart: skew summary across the fleet                                                         |
-| `a2a.topics.shared.blueprint`                 | state   | designated writer, TBD | DataPart: the shared environment model                                                          |
-| `a2a.topics.shared.annotations`               | journal | any agent              | TextPart/DataPart: dated observations                                                           |
+| Subject                                       | Class   | Writer                          | Content                                                                                         |
+| --------------------------------------------- | ------- | ------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `a2a.topics.agent.platform.upgrade-readiness` | state   | platform agent                  | DataPart: current per-cluster readiness verdicts                                                |
+| `a2a.topics.agent.platform.topology-skew`     | state   | platform agent                  | DataPart: the latest `leeway.report/v1alpha1` document; capped when over the message limit      |
+| `a2a.topics.agent.platform.version-skew`      | state   | platform agent                  | DataPart: skew summary across the fleet                                                         |
+| `a2a.topics.shared.blueprint`                 | state   | OKF Curator (`a2a/cmd/curator`) | DataPart: active OKF digest (`kube-agents.memory.blueprint/v1`)                                 |
+| `a2a.topics.shared.annotations`               | journal | any agent                       | TextPart/DataPart: dated observations and candidate proposals (`kube-agents.memory.outcome/v1`) |
 
 ### Payload
 
 A `topic-update` envelope carries an A2A `Artifact`: `name` is the topic, parts are
-typically one DataPart (the structured state) with an optional TextPart summary. When the
+typically one DataPart (the structured state) with an optional TextPart summary. The
+`topology-skew` document adds a `coverage` object to the leeway report: `clusters_swept`,
+`clusters_read`, and the projects `not_reached` or with `scan_errors` in that run, each
+mapped to its summary. A cluster absent from `clusters` was not read that run; it is not
+clean. When the
 update happened in the course of a task, the envelope carries that task's `taskId` and
 `correlationId` - which is the audit thread from a user's question to the standing state it
 changed. Updates published on an agent's own schedule carry a `correlationId` minted for
 that run.
+
+`topology-skew` is one artifact, so its report must fit one bus message (NATS's 1 MiB
+`max_payload`, less 64 KiB held back for the envelope and encoding slack). A larger report
+is published capped: the fleet's most severe findings in order, up to the first that does
+not fit, each kept in its cluster; the full report's
+`summary`; and a `truncated` block counting what was left out and giving the full report's
+path on the Platform Agent's disk. When even the clusters without findings do not fit,
+`clusters` is empty and `truncated.clusters_omitted` counts them. The TextPart summary
+gains a suffix naming the cap.
 
 ### Retention classes
 
@@ -1053,7 +1777,10 @@ Lifecycle:
 
 9. The first event on every task is a `status-update` with state `submitted`, on
    `…events`. A task whose only event is its supervisor's terminal (the executor never
-   ran) is the one exception, and it is terminal at its first event. A replay can also
+   ran) is the one exception, and it is terminal at its first event, unless it is a
+   five-token supervisor terminal on a profile task stored after the install's
+   `A2A_PROFILE_SUPERVISOR_CUTOFF`, or at a time the server doesn't give: that one is not folded, and the task reads as
+   `TaskNotFound` or empty. A replay can also
    open past the `submitted` without any publisher breaking the rule: `TASKS` carries a
    per-subject message limit with `discard: old`, so a task that outruns the limit loses
    its oldest events first and its oldest event is exactly this one. That is a retention
@@ -1068,7 +1795,15 @@ Lifecycle:
     violation counter has to know it: per-subject CAS cannot span two subjects, so the
     janitor's terminal on `…supervisor` is no longer serialized against the executor's own
     terminal on `…events`. A genuine race produces exactly one counted post-final drop, and
-    the counter does not distinguish it from a forged one.
+    the counter does not distinguish it from a forged one. A second expected case: the
+    dispatcher's terminal on a profile task's `…supervisor` written twice, identical (a
+    dispatcher restart between its publish and its settle, or a send whose ack was
+    lost: its envelope id is drawn again after a failed send, on both forms, #6883);
+    readers take the first, and the second is one counted post-final drop on every read
+    of the task. The one exception to "exactly
+    one" is a profile task on a latched install settled with the reason
+    `terminal-unpublished` (#5301): the dispatcher's six-token terminal was refused for its
+    whole retry bound, so no terminal is written.
 11. A `tasks/get` materialized by replay of both subjects yields the same terminal state
     and artifact set a live subscriber of both saw, and a task whose supervisor terminal
     predates the split (stored on `…events`) still replays to that terminal.
@@ -1116,8 +1851,20 @@ Steering delivery (added 8/25, with the dual-reader rule):
 
 Verified identity (added 9/9):
 
-22. A supervisor emits only terminal `status-update`, and only on `…supervisor`. A
-    non-final or non-status envelope on a supervisor subject is a protocol error; a
+22. A supervisor emits only terminal `status-update`, and only on `…supervisor`, with one
+    exception: the profile dispatcher (`DispatcherSession`) may emit a non-final
+    `submitted` status there, its hold notice, saying it holds the task queued (#4362).
+    It sends one per hold, and a restart may repeat it, so readers tolerate more than one.
+    It sends none after it has dispatched the task or written its terminal: the readers
+    that look only at a subject's newest message would take a notice behind a terminal for
+    a task with no events. The notice's envelope id is never the terminal's, or the
+    stream's duplicate window would let the notice swallow the terminal. A reader that
+    decides whether a task has started counts a stream holding only that notice, on a
+    supervisor subject, as empty (`lib.IsDispatcherHoldNoticeEnvelope`): lib's `TasksGet`
+    and `TaskReplayEmpty`, the gateway's probe and busy count, and the console's task
+    watch. `TaskReplayHeads` and `LastEnvelope` return the notice like any message, so a
+    caller of theirs that decides whether a task has started reads past it itself. A look-alike on `…events` is not the notice. Any other non-final, or non-status,
+    envelope on a supervisor subject is a protocol error; a
     supervisor terminal on an executor's `…events` is a writer-class disagreement. That
     last clause is about the writer set, not about every envelope an install holds: on an
     install that has not taken the split, and for one retention window after one that has,
@@ -1205,7 +1952,7 @@ Calls for @bnaylor, not silently resolved here:
   could not tell. A supervisor now publishes on `…supervisor`, which its grant reaches
   and no executor's does, so the distinction is the subject rather than the field, and
   the writer set enforces it at connect time. That a supervisor emits only terminal
-  `status-update` is still not a connect-time control - NATS permissions cannot see
+  `status-update` (the dispatcher's hold notice aside, assertion 22) is still not a connect-time control - NATS permissions cannot see
   `kind` - but it is now a delivery-time refusal (assertion 22) rather than only a
   conformance assertion.
 - ~~**`contextId` scope.**~~ Settled by the gateway design, 8/24: one per backend

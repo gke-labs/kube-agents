@@ -4,8 +4,8 @@ The PlatformAgent CR gains one volume projecting `redaction.yaml` out of the
 `litellm-config` ConfigMap and one read-only mount of it at the fixed path the agent
 image looks for (`DEFAULT_RULE_FILE` in `deploy/docker/patches/credential_redaction.py`).
 The file's presence is the switch: the operator admits no path-valued variable through
-`spec.deployment.env`, so there is no env entry. Off, the default, the CR carries neither,
-so the render is what it was.
+`spec.deployment.env`, so there is no env entry. On by default (#8467); set off, the CR carries
+neither.
 
 Run: python3 -m unittest discover -s tests -p 'test_chart_disk_redaction.py' -v
 """
@@ -26,6 +26,10 @@ _REQUIRED = [
     "--set", "platformAgent.harness.clusterName=ci-cluster",
     "--set", "platformAgent.harness.location=us-central1",
     "--set", "platformAgent.harness.projectId=ci-project",
+    # The helpers profile's broker switch (CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES)
+    # is an entry of its own while admission policies are on; off so these
+    # renders show this file's entries alone.
+    "--set", "admissionPolicy.enabled=false",
 ]
 _ENV_NAME = "KUBE_AGENTS_REDACTION_CONFIG"
 _PATCH_MODULE = _REPO_ROOT / "deploy" / "docker" / "patches" / "credential_redaction.py"
@@ -38,8 +42,13 @@ _CONFIG_MAP = "litellm-config"
 _KEY = "redaction.yaml"
 
 
+# The fold window renders an env entry of its own by default; nulled so "no env"
+# below means none of the redaction's.
+_NO_FOLD_WINDOW = "platformAgent.deployment.incidentWorkloadDedupSeconds=null"
+
+
 def _render(*overrides: str) -> dict:
-    args = [_HELM, "template", "ka", str(_CHART), "--show-only", _CR_TEMPLATE, *_REQUIRED]
+    args = [_HELM, "template", "ka", str(_CHART), "--show-only", _CR_TEMPLATE, *_REQUIRED, "--set", _NO_FOLD_WINDOW]
     for override in overrides:
         args += ["--set", override]
     out = subprocess.run(args, check=True, capture_output=True, text=True).stdout
@@ -48,8 +57,12 @@ def _render(*overrides: str) -> dict:
 
 @unittest.skipUnless(_HELM, "helm not on PATH")
 class DiskRedactionRenderTest(unittest.TestCase):
-    def test_off_by_default_the_cr_carries_none_of_it(self):
-        deployment = _render()["spec"]["deployment"]
+    def test_on_by_default(self):
+        # #8467: the default render projects the rule file, as an explicit true does.
+        self.assertEqual(_render()["spec"]["deployment"], _render("litellm.redaction.enabled=true")["spec"]["deployment"])
+
+    def test_explicitly_off_the_cr_carries_none_of_it(self):
+        deployment = _render("litellm.redaction.enabled=false")["spec"]["deployment"]
         self.assertNotIn("env", deployment)
         self.assertNotIn("extraVolumes", deployment)
         self.assertNotIn("extraVolumeMounts", deployment)

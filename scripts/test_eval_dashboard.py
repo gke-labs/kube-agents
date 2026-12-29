@@ -47,24 +47,25 @@ LONG_REASON = (
     "that does not exist"
 )
 
-# The real post-kube-agents-eval-rc build the collector fixture is built from
-# (scripts/eval_dashboard/testdata_rc/), reduced to the releases[] record.
+# A releases[] record in the shape the collector derives from a
+# post-kube-agents-eval-rc build (scripts/eval_dashboard/testdata_rc/ is one);
+# the values here are this test's own.
 RC_TASKS = [{"name": f"case-{n}", "result": "pass" if n < 15 else "fail"} for n in range(25)]
 RC_TASKS.append({"name": "case-infra", "result": "infra"})
 RC_RELEASE = {
-    "build_id": "2097891568546484224",
-    "rc_tag": "staging_2609092307_5b5ad10",
-    "commit": "5b5ad10",
+    "build_id": "2090000000000000070",
+    "rc_tag": "staging_2609092307_0707070",
+    "commit": "0707070",
     "tier": "nightly",
     "verdict": "GREEN",
     "result": "SUCCESS",
-    "started": "2026-09-10T03:35:01+00:00",
-    "finished": "2026-09-10T07:51:10+00:00",
-    "duration_s": 15006,
+    "started": "2025-09-11T03:35:01+00:00",
+    "finished": "2025-09-11T07:51:10+00:00",
+    "duration_s": 10554,
     "project": "kube-agents-evals-10",
     "artifacts_url": "https://oss.gprow.dev/view/gs/kube-agents-prow/logs/"
-                     "post-kube-agents-eval-rc/2097891568546484224",
-    "pass_rate": 0.9,
+                     "post-kube-agents-eval-rc/2090000000000000070",
+    "pass_rate": 0.88,
     "baseline_rate": None,
     "margin": None,
     "tasks": RC_TASKS,
@@ -467,15 +468,28 @@ class ReleasesAndPendingTest(unittest.TestCase):
 
     def test_a_real_release_is_compacted_and_its_cases_counted(self):
         release = self.brief_with(releases=[RC_RELEASE])["releases"][0]
-        self.assertEqual(release["build"], "2097891568546484224")
-        self.assertEqual(release["rc_tag"], "staging_2609092307_5b5ad10")
+        self.assertEqual(release["build"], "2090000000000000070")
+        self.assertEqual(release["rc_tag"], "staging_2609092307_0707070")
         self.assertEqual(release["artifacts_url"], RC_RELEASE["artifacts_url"])
         self.assertEqual((release["tier"], release["verdict"], release["result"]), ("nightly", "GREEN", "SUCCESS"))
-        self.assertEqual(release["pass_rate"], 0.9)
+        self.assertEqual(release["pass_rate"], 0.88)
         self.assertIsNone(release["baseline_rate"])
         self.assertEqual(release["cases"], {"passed": 15, "graded": 25, "infra": 1})
-        self.assertEqual(release["duration_s"], 15006)
+        self.assertEqual(release["duration_s"], 10554)
         self.assertNotIn("tasks", release)
+
+    def test_a_release_in_a_private_bucket_links_the_console(self):
+        """Deck cannot read the bucket the lane moved to, so the row links the
+        Console's bucket browser: from `gcs_base` when the collector recorded
+        it, and from a Spyglass `artifacts_url` into that bucket for a record
+        written before the field. A release in the old bucket keeps its link."""
+        base = "gs://kube-agents-evals-presubmit-logs/logs/post-kube-agents-eval-rc/2090000000000000070/"
+        console = "https://console.cloud.google.com/storage/browser/kube-agents-evals-presubmit-logs/logs/post-kube-agents-eval-rc/2090000000000000070"
+        recorded = self.brief_with(releases=[dict(RC_RELEASE, gcs_base=base, artifacts_url=console)])["releases"][0]
+        self.assertEqual(recorded["artifacts_url"], console)
+        stale = self.brief_with(releases=[dict(RC_RELEASE, artifacts_url="https://oss.gprow.dev/view/gs/kube-agents-evals-presubmit-logs/logs/post-kube-agents-eval-rc/2090000000000000070")])["releases"][0]
+        self.assertEqual(stale["artifacts_url"], console)
+        self.assertNotIn("gcs_base", recorded)
 
     def test_a_non_https_artifacts_url_never_reaches_the_page(self):
         release = self.brief_with(releases=[dict(RC_RELEASE, artifacts_url="javascript:alert(1)")])["releases"][0]
@@ -483,7 +497,7 @@ class ReleasesAndPendingTest(unittest.TestCase):
 
     def test_a_run_with_no_banner_keeps_its_nulls(self):
         blank = {"build_id": "42", "rc_tag": None, "commit": None, "tier": None, "verdict": None, "result": "FAILURE",
-                 "started": "2026-09-10T03:35:01+00:00", "finished": None, "duration_s": None, "project": None,
+                 "started": "2025-09-11T03:35:01+00:00", "finished": None, "duration_s": None, "project": None,
                  "artifacts_url": None, "pass_rate": None, "baseline_rate": None, "margin": None, "tasks": []}
         release = self.brief_with(releases=[blank])["releases"][0]
         self.assertEqual((release["build"], release["verdict"], release["result"], release["cases"]), ("42", None, "FAILURE", None))
@@ -523,17 +537,18 @@ class ReleasesAndPendingTest(unittest.TestCase):
 
 
 class RenderedPagesTest(unittest.TestCase):
-    def test_six_pages_are_written_and_none_names_the_legacy_page(self):
+    def test_seven_pages_are_written_and_none_names_the_legacy_page(self):
         out_dir, _, tmp = render_fixture(fixture_data())
         self.addCleanup(tmp.cleanup)
-        self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["brief.json", "cases.html", "data.json", "grid.html", "index.html", "nightly.html", "run.html", "trend.html", "trend.json"])
-        for page in ("index.html", "run.html", "grid.html", "cases.html", "nightly.html", "trend.html"):
+        self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["brief.json", "cases.html", "data.json", "grid.html", "index.html", "nightly.html", "run.html", "trend.html", "trend.json", "validated.html"])
+        for page in ("index.html", "run.html", "grid.html", "cases.html", "nightly.html", "trend.html", "validated.html"):
             text = (out_dir / page).read_text()
             self.assertNotIn("legacy", text.lower(), page)
             self.assertIn('href="grid.html"', text, page)
             self.assertIn('href="cases.html"', text, page)
             self.assertIn('href="nightly.html"', text, page)
             self.assertIn('href="trend.html"', text, page)
+            self.assertIn('href="validated.html"', text, page)
         for template in TEMPLATES:
             self.assertNotIn("legacy", template.read_text().lower(), template.name)
 
@@ -566,8 +581,8 @@ class RenderedPagesTest(unittest.TestCase):
 
     def test_todays_production_shape_without_reps_falls_back_to_single_results(self):
         data = {
-            "schema_version": 1, "generated_at": "2026-08-28T14:02:11Z", "source": "logs",
-            "runs": [{"build_id": "b1", "pr": 998, "started": "2026-08-27T09:00:00Z", "result": "FAILURE", "duration_s": 5793,
+            "schema_version": 1, "generated_at": "2025-08-29T14:02:11Z", "source": "logs",
+            "runs": [{"build_id": "b1", "pr": 102, "started": "2025-08-28T09:00:00Z", "result": "FAILURE", "duration_s": 4105,
                       "tasks": [{"name": "case-x", "result": "pass"}, {"name": "case-y", "result": "fail"}, {"name": "case-z", "result": "infra"}]}],
             "cases": [{"name": "case-x", "active": True}, {"name": "case-y", "active": True}, {"name": "case-z", "active": True}],
         }
@@ -661,7 +676,7 @@ class CaseNotesTest(unittest.TestCase):
         notes = render.load_notes(REPO_NOTES)
         for name in ("agent-kanban-smoke", "capacity-pinned-pool-probe", "compliance-rbac-overgrant", "gpu-stress-test-diagnosis"):
             self.assertIn(name, notes)
-        self.assertEqual(notes["compliance-rbac-overgrant"]["issues"], ["#998", "#985", "#1171", "#2013"])
+        self.assertEqual(notes["compliance-rbac-overgrant"]["issues"], ["#998", "#985", "#1171", "#2013", "#4094"])
         self.assertEqual(notes["pdb-remediation-pr"]["issues"], ["#2016", "#3120"])
         self.assertEqual(notes["consistency-authorized-networks-probe"]["issues"], ["#3598"])
         self.assertEqual(notes["capacity-pinned-pool-probe"]["issues"], ["#1840", "#1874"])

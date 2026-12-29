@@ -15,13 +15,17 @@
 
 import argparse
 import contextlib
+import errno
+import fcntl
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Callable
 
@@ -35,6 +39,11 @@ except ImportError:
 # profile home, POSIX-separated; each one needs a merge rule below.
 MERGE_PATHS: tuple[str, ...] = ("cron/jobs.json",)
 DEFAULT_LEGACY_CRON_RISK: str = "low"
+# The keys of the suspend setting the operator renders from PlatformAgent
+# spec.schedules into KUBE_AGENTS_BUILTIN_SCHEDULES (imageCronPolicy in
+# k8s-operator/internal/controller/platformagent_image_cron.go).
+CRON_SUSPEND_ALL_KEY = "suspendAll"
+CRON_SUSPEND_OVERRIDES_KEY = "overrides"
 DEFAULT_JOBS_LOCK_TIMEOUT_SECONDS: float = 15.0
 DEFAULT_HERMES_HOME = "/opt/data"
 
@@ -48,8 +57,15 @@ DEFAULT_HERMES_HOME = "/opt/data"
 PROCESS_HOME = "home"
 NPM_HOME_CACHE = ".npm"
 NPM_SHARED_CACHE = Path(".cache", "npm")
-# Where the start-up sweep moves an old per-profile cache before it deletes it.
-NPM_RECLAIM_NAME = ".npm.reclaim"
+# The start-up sweep moves an old per-profile cache to a directory it names itself,
+# this stem and a random UUID's 32 hex digits, before it deletes it. It deletes every
+# such directory an earlier start-up left, and the bare prefix, the fixed name an
+# older image used, and nothing else under the prefix: a name a person picks, such as
+# ~/.npm.reclaimed or ~/.npm.reclaim.previous, does not have that shape.
+NPM_RECLAIM_PREFIX = ".npm.reclaim"
+NPM_RECLAIM_STEM = NPM_RECLAIM_PREFIX + "."
+NPM_RECLAIM_GLOB = NPM_RECLAIM_PREFIX + "*"
+NPM_RECLAIM_MOVED_RE = re.compile(re.escape(NPM_RECLAIM_STEM) + r"[0-9a-f]{32}")
 
 _jobs_lock_state = threading.local()
 
@@ -147,11 +163,62 @@ log = make_log("PROFILE-SCAFFOLD")
 # the entrypoint runs, so an unbuilt profile can already have a directory (see
 # deploy/shared/profile_plugins.py for the whole failure mode).
 PROFILE_MARKER = "profile.yaml"
+# One lock file per profile name, under the data root beside profiles/, held by
+# whatever creates, deletes or removes a profile's homes (#4389): create_profile,
+# delete_profile, and kanban_workspace_gc's stale-home sweep. A dot-directory, so
+# no lister takes it for a profile.
+PROFILE_LOCKS_DIRNAME = ".profile-locks"
+# Longer names get a hashed lock-file name, the same for every caller, so a name
+# the filesystem can hold as a directory (up to 255 bytes) can always be locked:
+# the name's first PROFILE_LOCK_NAME_KEEP characters, then PROFILE_LOCK_HASH_CHARS
+# of its sha256.
+PROFILE_LOCK_NAME_MAX = 200
+PROFILE_LOCK_NAME_KEEP = 64
+PROFILE_LOCK_HASH_CHARS = 16
 
 
 def profiles_base(hermes_home: Path) -> Path:
     # Hermes stores each named profile at $HERMES_HOME/profiles/<name>.
     return hermes_home / "profiles"
+
+
+def profile_lock_file(data_root: Path, name: str) -> Path:
+    """Where profile *name*'s lock lives under *data_root*."""
+    if len(name.encode("utf-8", "surrogateescape")) > PROFILE_LOCK_NAME_MAX:
+        import hashlib
+
+        digest = hashlib.sha256(name.encode("utf-8", "surrogateescape")).hexdigest()[:PROFILE_LOCK_HASH_CHARS]
+        name = f"{name[:PROFILE_LOCK_NAME_KEEP]}-{digest}"
+    return data_root / PROFILE_LOCKS_DIRNAME / f"{name}.lock"
+
+
+@contextlib.contextmanager
+def profile_lock(data_root: Path, name: str, blocking: bool = True, on_error=None):
+    """Hold profile *name*'s lock under *data_root*; yield whether it is held.
+
+    *data_root* is the agent pod's data volume, the directory holding profiles/,
+    which every holder must pass alike for the lock to mean anything. Under the
+    chat roster that is HERMES_HOME; under the platform roster HERMES_HOME is
+    profiles/platform, and the data root is PLATFORM_AGENT_HOME (the entrypoint
+    sets the machine HERMES_HOME from it). An unopenable lock yields False, with
+    the error passed to *on_error*; so does a held one when *blocking* is False.
+    """
+    path = profile_lock_file(data_root, name)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "w")  # noqa: SIM115 - closed below
+    except OSError as e:
+        if on_error is not None:
+            on_error(e)
+        yield False
+        return
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
 
 
 def is_scaffolded(home: Path) -> bool:
@@ -247,32 +314,46 @@ def share_npm_cache(process_home: Path, hermes_home: Path, reclaim: bool = False
     over ~/.npm. A real ~/.npm directory is the old per-profile cache. With `reclaim`,
     it is moved aside, the link takes its place, and then the moved copy is deleted,
     so a delete that fails leaves an orphan directory, never a home with no link.
-    The next run with `reclaim` deletes an orphan that an earlier run left, before
-    anything else. Only the start-up sweep sets `reclaim`, because a process of the
+    Each move goes to a new name (NPM_RECLAIM_STEM and a random UUID), so an orphan,
+    or a file something else put at the old fixed name, never sits where the next
+    move lands. The next run with `reclaim` deletes every orphan directory with the
+    prefix, before anything else. One that another start-up is still moving into is
+    deleted too, which is harmless: that copy is deleted anyway, and a rename onto
+    a missing name still succeeds. With `reclaim`, a home left without the link
+    gets one log line naming what is at ~/.npm. Only the start-up sweep sets `reclaim`, because a process of the
     profile can be using the directory at any other time. On an install with more
     than one replica, a pod that has not restarted yet can still be using it during
-    the sweep; no shipped agent runs an npx MCP server, and such a server starts
-    again through npx. npx runs an installed package without a new integrity check,
-    so a package changed in the shared cache stays for every profile: after a
+    the sweep; no shipped agent runs an npx MCP server. The platform-agent image has
+    no npm or npx, so such a server starts only from a package already in this cache,
+    which Hermes runs directly for an unpinned `npx -y <pkg>`, without a new integrity
+    check. A package changed in the shared cache stays for every profile: after a
     suspected compromise, clear `<agentHome>/.cache/npm`, not only the profile.
     """
     if not process_home.is_dir():
         return
     link = process_home / NPM_HOME_CACHE
-    aside = process_home / NPM_RECLAIM_NAME
     shared = hermes_home / NPM_SHARED_CACHE
     try:
         # Also when the link exists: npm fails on every command when its cache is a dangling link.
         shared.mkdir(parents=True, exist_ok=True)
-        if reclaim and aside.is_dir() and not aside.is_symlink():
-            # Left by an earlier start-up whose delete failed or that stopped
-            # before the link; it would also block the rename below.
-            _delete_reclaimed_npm_cache(aside)
+        if reclaim:
+            for orphan in sorted(process_home.glob(NPM_RECLAIM_GLOB)):
+                # Left by an earlier start-up whose delete failed or that stopped
+                # before the link. A file or symlink with the prefix is not ours
+                # and no longer blocks anything, so it stays.
+                if _is_reclaim_dir(orphan):
+                    _delete_reclaimed_npm_cache(orphan)
         if link.is_symlink():
+            if reclaim and not _points_at(link, shared):
+                log(f"WARN: left npm in {process_home} as it is: ~/.npm is {_symlink_shape(link)} "
+                    f"({os.readlink(link)}), not the shared cache {shared}")
             return
         if link.exists():
             if not (reclaim and link.is_dir()):
+                if reclaim:
+                    log(f"WARN: left npm in {process_home} as it is: ~/.npm is not a directory, so it is not replaced by the shared cache {shared}")
                 return
+            aside = process_home / f"{NPM_RECLAIM_STEM}{uuid.uuid4().hex}"
             link.rename(aside)
             link.symlink_to(os.path.relpath(shared.resolve(), process_home.resolve()), target_is_directory=True)
             log(f"pointed npm in {process_home} at the shared cache {shared}")
@@ -282,6 +363,40 @@ def share_npm_cache(process_home: Path, hermes_home: Path, reclaim: bool = False
         log(f"pointed npm in {process_home} at the shared cache {shared}")
     except OSError as exc:
         log(f"WARN: could not point npm in {process_home} at the shared cache {shared} ({exc})")
+
+
+def _points_at(link: Path, target: Path) -> bool:
+    """Whether the symlink `link` resolves to `target`, which exists.
+
+    RuntimeError too: before Python 3.13, resolve(strict=True) raises it, not
+    OSError, for a symlink loop, and the sweep must not stop at one home.
+    """
+    try:
+        return link.resolve(strict=True) == target.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _symlink_shape(link: Path) -> str:
+    """How a ~/.npm symlink that is not the shared cache looks, for the sweep's log line."""
+    try:
+        link.stat()
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return "a symlink loop"
+        if exc.errno == errno.ENOENT:
+            return "a dangling symlink"
+        # ENOTDIR, EACCES and the rest: the target is there but cannot be reached.
+        return f"a symlink whose target cannot be reached ({exc.strerror})"
+    return "a symlink to somewhere other than the shared cache"
+
+
+def _is_reclaim_dir(path: Path) -> bool:
+    """Whether `path` is a directory the sweep named, or an older image's fixed name."""
+    name = path.name
+    if name != NPM_RECLAIM_PREFIX and not NPM_RECLAIM_MOVED_RE.fullmatch(name):
+        return False
+    return path.is_dir() and not path.is_symlink()
 
 
 def _delete_reclaimed_npm_cache(aside: Path) -> None:
@@ -311,8 +426,128 @@ def read_json(path: Path) -> object | None:
         return None
 
 
+# The Hermes cron off-switch's persistent mark (#5625), as the entrypoint's
+# hermes_cron_yield_mark.py writes it on a job whose built-in AgentSchedule
+# runs it (MARK_FIELD/MARK_VALUE in deploy/docker/patches/cron_off_gate.py;
+# tests hold the copies equal). merge_cron_store and suspend_cron_jobs keep a
+# job that carries it off, whatever the image ships, while the operator's list
+# still marks it (yield_mark_holds), so a rollback to an image without the
+# off-switch's gate doesn't run it beside its schedule. It only ever holds a
+# job off; clearing it returns the job to the image's value.
+YIELD_MARK_FIELD = "disabled_by"
+YIELD_MARK_VALUE = "kube-agents-hermes-cron"
+# Beside the mark: the job's enabled before the mark set it false, which the
+# lift gives back (MARK_PRIOR_FIELD in cron_off_gate.py). While a shipped job
+# stays marked, each sync refreshes it to the enabled it would write without
+# the mark, so a lift gives back today's value, not the one at first mark
+# (#10537).
+YIELD_MARK_PRIOR_FIELD = "enabled_before_yield_mark"
+
+# Where deploy/docker/Dockerfile installs the off-switch's gate, whose reader is
+# the one way the operator's yield list is read; the variable is for tests.
+YIELD_GATE_ENV = "KUBE_AGENTS_HERMES_CRON_GATE"
+DEFAULT_YIELD_GATE = "/opt/hermes/tools/cron_off_gate.py"
+_yield_gates: dict = {}
+
+
+def load_yield_gate(path: str | None = None):
+    """The installed tools/cron_off_gate.py as a module, or None when there is none."""
+    path = path or os.environ.get(YIELD_GATE_ENV) or DEFAULT_YIELD_GATE
+    if path not in _yield_gates:
+        module = None
+        try:
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("cron_off_gate", path)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = module  # its dataclass looks the module up while it is defined
+                spec.loader.exec_module(module)
+        except Exception:  # noqa: BLE001 - no gate: nothing yields, so no mark holds
+            module = None
+        _yield_gates[path] = module
+    return _yield_gates[path]
+
+
+def yield_profile_for_home(home: Path | str | None, gate=None) -> str | None:
+    """The profile whose ids apply to the cron store under ``home``, by the gate's
+    own rule (cron_off_gate.profile_for_home): a named profile's home
+    ($HERMES_HOME/profiles/<name>) is that profile; the front door's home, or
+    any other, is None, which takes the operator's top-level ids alone. The
+    home is resolved first, as Hermes resolves its own before the gate reads
+    it, so a symlinked profile home is named by its target here too. ``gate``
+    is the gate module a caller already loaded (the mark step's ``--gate``);
+    without one, the image's own is loaded."""
+    if gate is None:
+        gate = load_yield_gate()
+    if gate is None or home is None:
+        return None
+    try:
+        return gate.profile_for_home(os.path.realpath(home))
+    except Exception:  # noqa: BLE001 - an older gate without profiles: top-level ids alone
+        return None
+
+
+def yield_profile_for_store(store: Path | str | None) -> str | None:
+    """As yield_profile_for_home, for the store's own path (<home>/cron/jobs.json)."""
+    if store is None:
+        return None
+    return yield_profile_for_home(Path(store).parent.parent)
+
+
+def yield_mark_holds(job_id: str, profile: str | None = None) -> bool:
+    """Whether a mark on ``job_id`` in ``profile``'s store still holds a job off.
+
+    ``profile`` is the store's profile (yield_profile_for_home); None is the
+    front door's store, which takes the operator's top-level ids alone, never
+    a profile's. Only while the operator's mounted list marks that id for that
+    store, or can't be read (an unreadable list fails towards no double run,
+    and is loud: the gate warns and the gauge reports it). With no list, or one
+    that doesn't mark the id there, a mark is not honoured: a ``disabled_by``
+    planted on the agent-writable volume then turns nothing off, and the
+    image's ``enabled`` stands.
+    """
+    gate = load_yield_gate()
+    if gate is None:
+        return False
+    try:
+        listed = gate.read_yield_list()
+        if listed.state == gate.STATE_UNREADABLE:
+            return True
+        return listed.active and job_id in listed.ids_for(profile).mark_ids
+    except Exception:  # noqa: BLE001 - the reader never raises; a sync must not either
+        return False
+
+
+def yield_mark_lift_pending(job_id: str, profile: str | None = None) -> bool:
+    """Whether a job carrying the mark in ``profile``'s store is due to have it
+    lifted in the running pod: the operator's list can be read and, for that
+    store, neither yields nor marks it. Exactly when the due scan's lift
+    (cron_off_gate._reenable_unmarked) acts, which only a job the list doesn't
+    yield reaches, so a tick spawned for it has work to do; an unreadable or
+    absent list never lifts, and a job still yielded keeps its mark until the
+    entrypoint's lift at the next start."""
+    gate = load_yield_gate()
+    if gate is None:
+        return False
+    try:
+        listed = gate.read_yield_list()
+        ids = listed.ids_for(profile)
+        return listed.active and job_id not in ids.yield_ids and job_id not in ids.mark_ids
+    except Exception:  # noqa: BLE001 - the reader never raises; a spawn filter must not either
+        return False
+
+
+def _yield_marked(job: object, profile: str | None = None) -> bool:
+    return (
+        isinstance(job, dict)
+        and job.get(YIELD_MARK_FIELD) == YIELD_MARK_VALUE
+        and yield_mark_holds(str(job.get("id", "")), profile)
+    )
+
+
 def merge_cron_store(
-    image: object, live: object, only_ids: tuple[str, ...] | None = None
+    image: object, live: object, only_ids: tuple[str, ...] | None = None, profile: str | None = None
 ) -> object:
     """Overlay the image's cron definitions onto the volume's cron store.
 
@@ -359,6 +594,9 @@ def merge_cron_store(
     Naming the ids keeps the force-merge to the entries whose definition the
     image genuinely owns; the platform profile passes nothing here and merges
     its whole roster as before.
+
+    `profile` is the store's profile for the Hermes cron off-switch's mark
+    (yield_profile_for_home; None for the front door's store).
     """
     if not isinstance(image, dict) or not isinstance(live, dict):
         return image
@@ -384,7 +622,13 @@ def merge_cron_store(
             continue
         # Image fields first so the file still reads in the shipped order; the
         # volume contributes only the keys the image is silent about.
-        out.append({**job, **{k: v for k, v in existing.items() if k not in job}})
+        refreshed = {**job, **{k: v for k, v in existing.items() if k not in job}}
+        if _yield_marked(existing, profile):
+            # What this merge would write without the mark: the image's value
+            # (suspend_cron_jobs, which runs next, applies the suspensions).
+            refreshed[YIELD_MARK_PRIOR_FIELD] = bool(job.get("enabled", True))
+            refreshed["enabled"] = False
+        out.append(refreshed)
 
     shipped = {str(j.get("id", "")) for j in image_jobs if isinstance(j, dict)}
     for j in live_jobs:
@@ -421,15 +665,21 @@ def backfill_cron_store(store: object) -> object:
     return {**store, "jobs": out}
 
 
-def backfill_cron_file(path: Path) -> bool:
+def backfill_cron_file(path: Path) -> bool | None:
     """Backfill DEFAULT_LEGACY_CRON_RISK into a cron/jobs.json file if present.
 
     Atomic rewrite using a .tmp sibling and os.replace, matching _merge_after_overlay.
-    Returns True if the file was modified, False otherwise.
+    Returns True if the file was modified, False if it needed nothing, and None when
+    the store could not be read or rewritten: the entrypoint runs this on a pass it
+    stamps as finished only when every step finished, so "nothing to do" and "could
+    not" have to be told apart.
     """
     with cron_jobs_lock(path.parent):
         data = read_json(path)
         if data is None:
+            if path.exists():
+                log(f"WARN: could not read cron store {path}; its jobs were not backfilled")
+                return None
             return False
         backfilled = backfill_cron_store(data)
         if backfilled == data:
@@ -441,7 +691,7 @@ def backfill_cron_file(path: Path) -> bool:
             return True
         except OSError as exc:
             log(f"WARN: could not backfill cron store {path}: {exc}")
-            return False
+            return None
 
 
 def retire_cron_jobs(store: object, retire_ids: tuple[str, ...]) -> object:
@@ -480,6 +730,118 @@ def retire_cron_jobs(store: object, retire_ids: tuple[str, ...]) -> object:
     return {**store, "jobs": kept}
 
 
+def parse_cron_suspend(text: str) -> dict | None:
+    """Read the operator's suspend setting; None when `text` is empty.
+
+    Exits on a document it cannot read, before anything is overlaid: the caller's
+    whole overlay is skipped for this start (the entrypoint warns), so the
+    volume's roster stays as the last start wrote it, and a profile not yet
+    scaffolded is not created. Guessing "nothing suspended" instead would start
+    every job an operator turned off. The operator always writes a readable
+    document; this guards a hand-set variable.
+    """
+    if not text.strip():
+        return None
+    try:
+        setting = json.loads(text)
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: --cron-suspend is not JSON: {exc}")
+    overrides = setting.get(CRON_SUSPEND_OVERRIDES_KEY, {}) if isinstance(setting, dict) else None
+    if (
+        not isinstance(overrides, dict)
+        # A key this does not know is a misspelled one: read as absent, it would be
+        # the "nothing suspended" guess.
+        or not set(setting).issubset({CRON_SUSPEND_ALL_KEY, CRON_SUSPEND_OVERRIDES_KEY})
+        or not isinstance(setting.get(CRON_SUSPEND_ALL_KEY, False), bool)
+        or not all(isinstance(v, bool) for v in overrides.values())
+    ):
+        raise SystemExit(
+            f"ERROR: --cron-suspend must be an object with only a boolean {CRON_SUSPEND_ALL_KEY} "
+            f"and a {CRON_SUSPEND_OVERRIDES_KEY} object of booleans"
+        )
+    return {
+        CRON_SUSPEND_ALL_KEY: setting.get(CRON_SUSPEND_ALL_KEY, False),
+        CRON_SUSPEND_OVERRIDES_KEY: overrides,
+    }
+
+
+def suspend_cron_jobs(
+    store: object, image: object, setting: dict | None, profile: str | None = None
+) -> object:
+    """Apply the operator's schedule setting to the image's cron jobs.
+
+    The image decides `enabled` (`merge_cron_store`); this is the one thing an
+    install may say on top of it. For ordinary jobs, a job runs only when the
+    image enables it and the setting doesn't suspend it: an override naming its
+    id decides, and with none, `suspendAll` does. A retired tombstone (`enabled:
+    false` without `opt_in: true`) can never be started by an override. An opt-in
+    job (`enabled: false`, `opt_in: true`) stays disabled by default (including
+    under `suspendAll: false`) and runs only when an override explicitly sets
+    `suspend: false` for its id. Lifting an override returns the job to the
+    image's value on the next start. Jobs the image doesn't ship (an operator's
+    own) are left alone, as is every key but `enabled`. A job carrying the
+    Hermes cron off-switch's mark (YIELD_MARK_FIELD) that the operator's list
+    still marks for this store (`profile`, as merge_cron_store takes it) stays
+    off, and the enabled the mark replaced (YIELD_MARK_PRIOR_FIELD) is set to
+    what this computes, so the lift gives back today's value.
+    """
+    if setting is None or not isinstance(store, dict) or not isinstance(image, dict):
+        return store
+    jobs, image_jobs = store.get("jobs"), image.get("jobs")
+    if not isinstance(jobs, list) or not isinstance(image_jobs, list):
+        return store
+    shipped = {str(j.get("id", "")): j for j in image_jobs if isinstance(j, dict) and j.get("id")}
+    overrides = setting[CRON_SUSPEND_OVERRIDES_KEY]
+    out: list[object] = []
+    for job in jobs:
+        image_job = shipped.get(str(job.get("id", ""))) if isinstance(job, dict) else None
+        if image_job is None:
+            out.append(job)
+            continue
+        job_id = str(job["id"])
+        if image_job.get("opt_in") is True:
+            enabled = job_id in overrides and overrides[job_id] is False
+        else:
+            suspended = overrides.get(job_id, setting[CRON_SUSPEND_ALL_KEY])
+            enabled = bool(image_job.get("enabled", True)) and not suspended
+        if _yield_marked(job, profile):
+            # Held off by the mark: refresh what it replaced to what this
+            # would write without it, the image's value with the setting
+            # applied, so the lift gives back today's value (#10537).
+            out.append({**job, YIELD_MARK_PRIOR_FIELD: enabled, "enabled": False})
+        else:
+            out.append({**job, "enabled": enabled})
+    return {**store, "jobs": out}
+
+
+def _suspend_after_overlay(home: Path, template_dir: Path, setting: dict | None) -> None:
+    """Apply `suspend_cron_jobs` to the roster the overlay left on the volume.
+
+    The merge already applies it in its one write, so this pass changes a file
+    only where the merge did not run: on a first scaffold the volume had no
+    roster, the image's copy lands as shipped, and it has to be held off just
+    the same.
+    """
+    if setting is None:
+        return
+    profile = yield_profile_for_home(home)
+    for relative in MERGE_PATHS:
+        parts = relative.split("/")
+        destination = home.joinpath(*parts)
+        current = read_json(destination)
+        suspended = suspend_cron_jobs(current, read_json(template_dir.joinpath(*parts)), setting, profile)
+        if current is None or suspended == current:
+            continue
+        try:
+            scratch = destination.with_name(destination.name + ".tmp")
+            scratch.write_text(json.dumps(suspended, indent=2) + "\n", encoding="utf-8")
+            os.replace(scratch, destination)
+        except OSError as exc:
+            # Loud, and not raised, as in _merge_after_overlay: the rest of the
+            # overlay is still worth having. What is lost is the suspension.
+            log(f"WARN: could not suspend jobs in {relative}; they run as the image ships them ({exc})")
+
+
 def _merge_after_overlay(
     home: Path,
     template_dir: Path,
@@ -487,6 +849,7 @@ def _merge_after_overlay(
     prior: dict[str, object],
     cron_job_ids: tuple[str, ...] | None = None,
     cron_retire_ids: tuple[str, ...] = (),
+    cron_suspend: dict | None = None,
 ) -> None:
     """Restore the merged form of every MERGE_PATHS entry the copy just replaced.
 
@@ -497,8 +860,10 @@ def _merge_after_overlay(
     The retire pass runs last, on the merged result, because the ids it deletes
     are by definition ones the image no longer ships — `merge_cron_store` will
     have carried the volume's copies through untouched, which is exactly what
-    has to be undone.
+    has to be undone. The operator's suspend setting goes on in the same write
+    (`suspend_cron_jobs`), so no file ever holds the merge without it.
     """
+    profile = yield_profile_for_home(home)
     for relative, previous in prior.items():
         parts = relative.split("/")
         if parts[0] not in names:
@@ -508,9 +873,12 @@ def _merge_after_overlay(
             continue
         destination = home.joinpath(*parts)
         with cron_jobs_lock(destination.parent) if parts[0] == "cron" else contextlib.nullcontext():
-            merged = retire_cron_jobs(
-                merge_cron_store(read_json(source), previous, cron_job_ids),
-                cron_retire_ids,
+            image = read_json(source)
+            merged = suspend_cron_jobs(
+                retire_cron_jobs(merge_cron_store(image, previous, cron_job_ids, profile), cron_retire_ids),
+                image,
+                cron_suspend,
+                profile,
             )
             try:
                 # Temp file and os.replace, not a plain write: a torn jobs.json is
@@ -533,6 +901,7 @@ def overlay_template(
     items: tuple[str, ...] | None = None,
     cron_job_ids: tuple[str, ...] | None = None,
     cron_retire_ids: tuple[str, ...] = (),
+    cron_suspend: dict | None = None,
 ) -> None:
     """Copy a baked template onto a profile home (overwrites).
 
@@ -544,7 +913,9 @@ def overlay_template(
     overwritten with the rest, and then rewritten as a merge of the two. See
     `merge_cron_store` for why a file can be both image-owned and runtime state,
     and what `cron_job_ids` narrows that merge to; `cron_retire_ids` names the
-    ids to delete from the volume outright (see `retire_cron_jobs`).
+    ids to delete from the volume outright (see `retire_cron_jobs`), and
+    `cron_suspend` the operator's setting that holds shipped jobs off (see
+    `suspend_cron_jobs`).
     """
     if not template_dir.is_dir():
         raise SystemExit(f"ERROR: template dir not found: {template_dir}")
@@ -575,7 +946,8 @@ def overlay_template(
                     shutil.copytree(src, dest, dirs_exist_ok=True)
                 else:
                     shutil.copy2(src, dest)
-            _merge_after_overlay(home, template_dir, names, prior, cron_job_ids, cron_retire_ids)
+            _merge_after_overlay(home, template_dir, names, prior, cron_job_ids, cron_retire_ids, cron_suspend)
+            _suspend_after_overlay(home, template_dir, cron_suspend)
     if plugins_dir and plugins_dir.is_dir():
         try:
             shutil.copytree(plugins_dir, home / "plugins", dirs_exist_ok=True)
@@ -643,7 +1015,16 @@ def main() -> None:
             "for jobs this release moved elsewhere (see retire_cron_jobs)."
         ),
     )
+    ap.add_argument(
+        "--cron-suspend",
+        default="",
+        help=(
+            "The operator's suspend setting for the image's cron jobs, as the JSON document "
+            "in KUBE_AGENTS_BUILTIN_SCHEDULES; empty applies none (see suspend_cron_jobs)."
+        ),
+    )
     args = ap.parse_args()
+    cron_suspend = parse_cron_suspend(args.cron_suspend)
     hermes_home = Path(os.environ.get("HERMES_HOME", DEFAULT_HERMES_HOME))
 
     if args.share_npm_cache:
@@ -655,7 +1036,8 @@ def main() -> None:
         target = Path(args.backfill_cron)
         if not target.is_file():
             raise SystemExit(f"ERROR: --backfill-cron target not found: {target}")
-        backfill_cron_file(target)
+        if backfill_cron_file(target) is None:
+            raise SystemExit(f"ERROR: --backfill-cron could not read or rewrite {target}")
         return
 
     if not args.template:
@@ -674,6 +1056,7 @@ def main() -> None:
         tuple(args.items.split()) or None,
         tuple(args.cron_jobs.split()) or None,
         tuple(args.cron_retire.split()),
+        cron_suspend,
     )
     print(str(home))
 

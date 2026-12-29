@@ -25,6 +25,12 @@ const (
 	delegateHandoffWait    = 10 * time.Second
 	delegatePublishTimeout = 3 * time.Second
 	delegateConnDeadline   = delegateHandoffWait + delegatePublishTimeout + time.Second
+
+	// taskSocketSuffixBytes is the random part of a per-turn socket name, in
+	// bytes (twice as many hex characters).
+	taskSocketSuffixBytes = 8
+	delegateSocketLabel   = "delegate"
+	taskSocketNameSep     = "-"
 )
 
 // delegateAsk is one request handed from the listener to supervise, which
@@ -104,34 +110,94 @@ func serveDelegateConn(c net.Conn, ch chan<- delegateAsk, done <-chan struct{}, 
 	_ = enc.Encode(<-ask.reply)
 }
 
-// delegateParametersNotYet refuses a delegate request that carries task
-// parameters, which no gateway reads yet (lib.DelegateRequest.Parameters).
-const delegateParametersNotYet = "parameters are not supported by this gateway yet; delegate without them"
+// delegatePlatform is the platform agent's addressee, the one that takes no
+// parameters (the gateway's targetPlatform).
+const delegatePlatform = "platform"
 
 // validateDelegate is the adapter's share of the check; the gateway's is the
-// one that matters (allowlist, target, depth), this one keeps junk off the bus.
+// one that matters (allowlist, target, depth, and the parameters the target
+// profile declares), this one keeps junk off the bus.
 func validateDelegate(req lib.DelegateRequest) string {
 	switch {
+	case req.Script != "":
+		// A script child (#8282) is a script run's to ask for, on the
+		// script's own socket (scriptdelegate.go). Every request on this
+		// one is a model turn's, which names an agent and text, never a
+		// script.
+		return refuseDelegateScript
 	case strings.TrimSpace(req.Addressee) == "":
 		return "addressee is required"
 	case strings.TrimSpace(req.Text) == "":
 		return "text is required"
 	case len(req.Text) > lib.DelegateTextCap:
 		return "text is too long for a delegation"
+	case strings.TrimSpace(req.Addressee) == delegatePlatform && len(req.Parameters) > 0:
+		// The platform agent takes its target from the text; parameters
+		// sent to it would be dropped, so the turn hears why instead.
+		return "platform takes no parameters; put the target in text"
 	}
-	// No gateway reads a delegate request's parameters yet, so a child
-	// would be minted without the target its parent asked for; refuse
-	// rather than drop them. The gateway's delegation to profiles lifts
-	// this, validating with lib.ValidateTaskParameters.
-	if len(req.Parameters) > 0 {
-		return delegateParametersNotYet
+	// Parameters are held to the bounds every reader holds them to; which
+	// names the target takes is the gateway's to say, from the profile's
+	// card (checkDeclaredParameters).
+	if err := lib.ValidateTaskParameters(req.Parameters); err != nil {
+		return err.Error()
 	}
 	return ""
 }
 
-// taskSocketSuffixBytes is the random part of a reused pod's per-turn
-// delegate socket name, in bytes (twice as many hex characters).
-const taskSocketSuffixBytes = 8
+// The refusals of a batch the turn may not send, and the prefix that names
+// the entry a per-entry refusal is about.
+const (
+	refuseBatchNoWidth   = "this conversation takes one task per call; send addressee and text"
+	refuseDelegateScript = "a delegation names an agent and the task's text; it can't name a script"
+	refuseBatchOverWidth = "%d tasks; this conversation may hand out at most %d in one call: split them over turns or pick the ones that matter"
+	batchEntryRefusal    = "task %d: %s"
+)
+
+// validateDelegateFor is validateDelegate for a request that may be a batch:
+// the single shape is checked as it always was, and a batch is held to the
+// shape (lib.ValidateDelegateRequest), to the width the turn's targets
+// advertised (one when none: a gateway built before batches would drop the
+// tasks list), and each entry to validateDelegate.
+func validateDelegateFor(req lib.DelegateRequest, width int) string {
+	if !req.IsBatch() {
+		return validateDelegate(req)
+	}
+	if req.Addressee != "" || req.Text != "" || req.Script != "" || len(req.Parameters) > 0 || len(req.Tasks) == 0 {
+		return lib.ValidateDelegateRequest(req).Error()
+	}
+	if width <= 1 {
+		return refuseBatchNoWidth
+	}
+	if len(req.Tasks) > width {
+		return fmt.Sprintf(refuseBatchOverWidth, len(req.Tasks), width)
+	}
+	for i, e := range req.Tasks {
+		if why := validateDelegate(lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}); why != "" {
+			return fmt.Sprintf(batchEntryRefusal, i+1, why)
+		}
+	}
+	return ""
+}
+
+// delegatedTo is how a published request reads in the turn's reply and
+// result (lib.DelegateRequest.HandOffLine): the gateway matches that exact
+// text to hold back the bare hand-off line (#8908).
+func delegatedTo(req lib.DelegateRequest) string {
+	return req.HandOffLine()
+}
+
+// taskRandomSocket is a fresh per-turn socket path: base's name with a random
+// hex suffix, in the same directory.
+func taskRandomSocket(base, label string) (string, error) {
+	suffix := make([]byte, taskSocketSuffixBytes)
+	if _, err := rand.Read(suffix); err != nil {
+		return "", fmt.Errorf("%s socket name: %w", label, err)
+	}
+	ext := filepath.Ext(base)
+	name := strings.TrimSuffix(filepath.Base(base), ext) + taskSocketNameSep + hex.EncodeToString(suffix) + ext
+	return filepath.Join(filepath.Dir(base), name), nil
+}
 
 // taskDelegateSocket is a fresh delegate socket path for one turn of a reused
 // pod: the configured socket's name with a random suffix, in the same
@@ -140,50 +206,83 @@ const taskSocketSuffixBytes = 8
 // reaching this turn, but not one running as the pod's user that lists the
 // directory.
 func taskDelegateSocket(base string) (string, error) {
-	suffix := make([]byte, taskSocketSuffixBytes)
-	if _, err := rand.Read(suffix); err != nil {
-		return "", fmt.Errorf("delegate socket name: %w", err)
-	}
-	ext := filepath.Ext(base)
-	name := strings.TrimSuffix(filepath.Base(base), ext) + "-" + hex.EncodeToString(suffix) + ext
-	return filepath.Join(filepath.Dir(base), name), nil
+	return taskRandomSocket(base, delegateSocketLabel)
 }
 
-// withDelegateSocket tells one turn's harness its delegate socket: in the
-// environment, and in the delegate MCP server's own env inside the
-// --mcp-config argument, which is where the harness passes it on to the
-// server (cmd/worker-adapter builds that argument once, with the configured
-// path). An argv with no such entry (an A2A_HARNESS_CMD override) is left as
-// it is, and rewrote reports whether the delegate server's entry was found.
-// Neither input is modified.
-func withDelegateSocket(argv, env []string, socket string) (out, outEnv []string, rewrote bool) {
+// withDelegateSocketEnv is env with this turn's delegate socket added, for
+// the harness to pass on to the delegate server it starts (the server's own
+// env, in the turn's envelope, carries it too).
+func withDelegateSocketEnv(env []string, socket string) []string {
 	if env == nil {
 		env = os.Environ()
 	}
-	outEnv = append(slices.Clone(env), EnvDelegateSocket+"="+socket)
-	out = slices.Clone(argv)
-	for i := 1; i < len(out); i++ {
-		if out[i-1] != MCPConfigFlag {
-			continue
-		}
-		var cfg map[string]map[string]map[string]any
-		if err := json.Unmarshal([]byte(out[i]), &cfg); err != nil {
-			continue
-		}
-		srv, ok := cfg[MCPServersKey][DelegateMCPServer]
-		if !ok {
-			continue
-		}
-		srvEnv, _ := srv[MCPEnvKey].(map[string]any)
-		if srvEnv == nil {
-			srvEnv = map[string]any{}
-		}
-		srvEnv[EnvDelegateSocket] = socket
-		srv[MCPEnvKey] = srvEnv
-		if b, err := json.Marshal(cfg); err == nil {
-			out[i] = string(b)
-			rewrote = true
-		}
+	return append(slices.Clone(env), EnvDelegateSocket+"="+socket)
+}
+
+// delegateScopeJSON is the submission's scopeClusters part as the JSON the
+// delegate server reads from EnvScopeClusters, and false when it has none or
+// one that doesn't parse (the targets still go).
+func delegateScopeJSON(origin *lib.Envelope) (string, bool) {
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return "", false
 	}
-	return out, outEnv, rewrote
+	scope, ok, err := lib.ScopeClustersOf(m.Parts)
+	if !ok || err != nil {
+		return "", false
+	}
+	raw, err := json.Marshal(scope)
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
+}
+
+// delegateTargetsJSON is the submission's delegateTargets part as the JSON
+// the delegate server reads from EnvDelegateTargets, and false when it has no
+// part or one that doesn't parse (the server then names platform only).
+func delegateTargetsJSON(origin *lib.Envelope) (string, bool) {
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return "", false
+	}
+	targets, ok, err := lib.DelegateTargetsOf(m.Parts)
+	if !ok || err != nil {
+		return "", false
+	}
+	raw, err := json.Marshal(targets)
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
+}
+
+// delegateWidthOf is the batch width the submission's delegateTargets part
+// advertises, or one when it has no part or one that doesn't parse: the
+// single shape, which every gateway takes.
+func delegateWidthOf(origin *lib.Envelope) int {
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return 1
+	}
+	targets, ok, err := lib.DelegateTargetsOf(m.Parts)
+	if !ok || err != nil {
+		return 1
+	}
+	return targets.Width()
+}
+
+// delegateRoundsOf is the delegation rounds the submission's delegateTargets
+// part advertises (lib.DelegateTargets.Rounds), or one when it has no part or
+// one that doesn't parse: one request a task, which every gateway takes.
+func delegateRoundsOf(origin *lib.Envelope) int {
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return 1
+	}
+	targets, ok, err := lib.DelegateTargetsOf(m.Parts)
+	if !ok || err != nil {
+		return 1
+	}
+	return targets.Rounds()
 }

@@ -18,10 +18,28 @@ spec:
       labels:
         app: standalone-replay
     spec:
+      # Kept in step with
+      # k8s-operator/config/integrations/inference-replay/base/deployment.yaml
+      # and asserted by tests/test_replay_proxy_nonroot.py. The image runs as
+      # uid/gid 65532 on a read-only root filesystem; fsGroup: 65532 makes the
+      # cache PVC mounted at /data writable by that UID/GID.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: replay-proxy-container
           image: <YOUR-REGISTRY>/replay-proxy:latest
           imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           ports:
             - containerPort: 8080
           env:
@@ -31,7 +49,7 @@ spec:
               value: "/data/replay_cache.json"
             - name: MODE_FILE
               value: "/etc/replay/mode"
-          # /admin/mode is a real FastAPI route declared before the catch-all
+          # /admin/mode is a real local route declared before the catch-all
           # proxy route, so it answers without forwarding upstream to LiteLLM —
           # a probe on /v1/... would report the gateway's health, not this pod's.
           readinessProbe:

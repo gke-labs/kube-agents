@@ -45,6 +45,7 @@ func waitIdle(t *testing.T, r *rig, conv string) {
 // same session as its delegate. Then a stop reaches the task that is running
 // in it, not the one before.
 func TestASecondTurnGoesToTheLivePod(t *testing.T) {
+	t.Parallel()
 	r, spawn := startReuseRig(t)
 	ctx := context.Background()
 	conv := "discord:g1/t-reuse-1"
@@ -101,6 +102,7 @@ func TestASecondTurnGoesToTheLivePod(t *testing.T) {
 // Every way the live pod cannot take the turn falls back to today's path:
 // retire it, mint a new incarnation, spawn cold.
 func TestATurnStartsAFreshPodWhenTheLiveOneCannotTakeIt(t *testing.T) {
+	t.Parallel()
 	const pod = "chat-otter-r9"
 	for _, tc := range []struct {
 		name        string
@@ -160,6 +162,7 @@ func TestATurnStartsAFreshPodWhenTheLiveOneCannotTakeIt(t *testing.T) {
 // "/session <text>" turn is an ordinary turn and goes to the live pod the same
 // way.
 func TestASessionCommandTurnGoesToTheLivePod(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawnerCap(t, "platform", 0, reuseOn)
 	ctx := context.Background()
 	conv := "discord:g1/t-reuse-cmd"
@@ -185,6 +188,7 @@ func TestASessionCommandTurnGoesToTheLivePod(t *testing.T) {
 // author set is the delegating turn's already and nothing is re-seeded, and
 // the wake still carries via, which is what turns its delegate tool off.
 func TestAWakeGoesToTheLivePod(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawnerCap(t, "platform", 0, reuseOn)
 	ctx := context.Background()
 	conv := "discord:g1/t-wake-reuse"
@@ -271,6 +275,7 @@ func TestATurnStampsTheLastUserMessage(t *testing.T) {
 // pod's (which has its own deadline), and a task already final on the stream
 // are left alone.
 func TestAnOverdueTaskOnAReusedPodIsClosedAndThePodRetired(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		age      time.Duration
@@ -352,6 +357,7 @@ func overdueRecord(key, pod, taskID string) *SessionRecord {
 // from the start has passed, and a pod with no start time on record leaves
 // the submission's clock in charge.
 func TestASlowPodStartDoesNotSpendTheOverdueGrace(t *testing.T) {
+	t.Parallel()
 	r, spawn := startReuseRig(t)
 	ctx := context.Background()
 	bound := defaultTaskDeadline + podDeadlineGrace
@@ -387,6 +393,7 @@ func TestASlowPodStartDoesNotSpendTheOverdueGrace(t *testing.T) {
 // A pod read that fails holds the overdue check for the next pass rather
 // than guessing which clock applies.
 func TestAnOverdueCheckWaitsOutAFailedPodRead(t *testing.T) {
+	t.Parallel()
 	r, spawn := startReuseRig(t)
 	ctx := context.Background()
 	rec := overdueRecord("discord:g1/t-overdue-read", "chat-lynx-read", "task-read")
@@ -410,6 +417,7 @@ func TestAnOverdueCheckWaitsOutAFailedPodRead(t *testing.T) {
 // it does not write the terminal the deletion rule pairs with the delete, and
 // the reap does not dereference the missing spawner.
 func TestAnOverdueTaskIsLeftAloneWithoutASpawner(t *testing.T) {
+	t.Parallel()
 	r := startRigWith(t, reuseOn)
 	ctx := context.Background()
 	pod := "chat-lynx-nil"
@@ -438,6 +446,7 @@ func TestAnOverdueTaskIsLeftAloneWithoutASpawner(t *testing.T) {
 // the reap, but unmarked: once the relay releases the task, the next turn
 // retires the wedged pod and spawns fresh rather than being routed to it.
 func TestAFailedOverdueDeleteUnmarksThePod(t *testing.T) {
+	t.Parallel()
 	r, spawn := startReuseRig(t)
 	ctx := context.Background()
 	pod := "chat-lynx-del"
@@ -590,6 +599,7 @@ func (a *fakeAdapter) postTextsFor(conversation string) []string {
 // later turn, the sweep has to close that turn, which the record holds as
 // active, and not report a clean exit because the first task is final.
 func TestTheSweepClosesTheTaskAReusedPodDiedOn(t *testing.T) {
+	t.Parallel()
 	r, spawn := startReuseRig(t)
 	ctx := context.Background()
 	pod := "chat-heron-sw"
@@ -664,6 +674,7 @@ func TestTheSweepClosesTheTaskAReusedPodDiedOn(t *testing.T) {
 // conversation is running anything is never evicted, and with only those at
 // the cap the turn is refused as before.
 func TestTheCapEvictsTheLongestIdlePod(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	idle := func(key, pod string, quiet time.Duration) *SessionRecord {
 		return &SessionRecord{Key: key, ContextID: "ctx-" + pod, Kind: "group", Addressee: pod, BusSession: pod,
@@ -732,7 +743,7 @@ func TestTheCapEvictsTheLongestIdlePod(t *testing.T) {
 		spawn.live = 1
 		spawn.setSessionPods(sessionPod{PodName: "chat-vole-held", SessionKey: held.Key, Reuse: true})
 		say(r, "discord:g1/t-blocked", "m1", "anyone home?")
-		waitFor(t, "the cap refusal", postedContaining(r, "not started"))
+		waitFor(t, "the turn queued at the cap", postedContaining(r, "**queued**"))
 		if d := spawn.deleted(); len(d) != 0 {
 			t.Fatalf("evicted %v from a conversation whose lock was held", d)
 		}
@@ -748,7 +759,7 @@ func TestTheCapEvictsTheLongestIdlePod(t *testing.T) {
 		spawn.live = 1
 		spawn.setSessionPods(sessionPod{PodName: "chat-vole-busy", SessionKey: busy.Key, Reuse: true})
 		say(r, "discord:g1/t-refused", "m1", "anyone home?")
-		waitFor(t, "the cap refusal", postedContaining(r, "not started"))
+		waitFor(t, "the turn queued at the cap", postedContaining(r, "**queued**"))
 		if d := spawn.deleted(); len(d) != 0 {
 			t.Fatalf("evicted %v; a pod with a running task must stay", d)
 		}
@@ -757,7 +768,7 @@ func TestTheCapEvictsTheLongestIdlePod(t *testing.T) {
 		}
 	})
 	t.Run("a pod that turned busy after the candidate scan stays", func(t *testing.T) {
-		// evictIdleSession read this conversation idle; a turn then took and
+		// evictIdleSessions read this conversation idle; a turn then took and
 		// released its lock, leaving a task running. evictSession is what
 		// sees the record now, under the lock, so it is called directly:
 		// nothing between the two reads can be hooked.
@@ -768,7 +779,7 @@ func TestTheCapEvictsTheLongestIdlePod(t *testing.T) {
 		if err := r.g.reg.Put(ctx, turned); err != nil {
 			t.Fatal(err)
 		}
-		if r.g.evictSession(ctx, sessionPod{PodName: "chat-vole-turned", SessionKey: turned.Key, Reuse: true}) {
+		if r.g.evictSession(ctx, sessionPod{PodName: "chat-vole-turned", SessionKey: turned.Key, Reuse: true}, r.g.post) {
 			t.Fatal("evictSession evicted a pod whose fresh record has a task running")
 		}
 		if d := spawn.deleted(); len(d) != 0 {
@@ -831,6 +842,58 @@ func TestAReusedPodIsSpawnedWithTheFlagTheLifetimeAndThePerTaskTool(t *testing.T
 	}
 }
 
+// Reusable reads the pod and judges it against this gateway's own harness:
+// on an install that names none, that's core-agent, the worker's default.
+// A pod stamped core-agent is reusable, and one with no stamp (from before
+// the stamp, so claude-code) or another harness's stamp is not. Passing the
+// install's raw setting instead of the effective harness would make no pod
+// reusable on a default install; this catches that.
+func TestReusableJudgesThePodAgainstTheGatewaysEffectiveHarness(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		stamp  string
+		named  string
+		reused bool
+	}{
+		{"default install, core-agent pod", "core-agent", "", true},
+		{"default install, unstamped pod", "", "", false},
+		{"default install, another harness's pod", "antigravity", "", false},
+		{"install naming core-agent, core-agent pod", "core-agent", "core-agent", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := k8sfake.NewSimpleClientset()
+			cfg := &Config{Namespace: "test-ns", WorkerImage: "img", SessionServiceAccount: "agent-a2a-session",
+				TaskDeadline: 15 * time.Minute, NATSURL: "nats://bus:4222", SessionHarness: tc.named}
+			s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
+			annos := map[string]string{annoReuse: reuseValue, annoBusTransport: s.busTransport()}
+			if tc.stamp != "" {
+				annos[annoSessionHarness] = tc.stamp
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "chat-otter-r3us", Namespace: "test-ns", Annotations: annos},
+				Spec:       corev1.PodSpec{ActiveDeadlineSeconds: ptr.To(int64((4 * time.Hour) / time.Second))},
+				Status: corev1.PodStatus{
+					Phase:     corev1.PodRunning,
+					StartTime: &metav1.Time{Time: time.Now().Add(-time.Minute)},
+					ContainerStatuses: []corev1.ContainerStatus{{Name: workerContainer,
+						State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
+				},
+			}
+			if _, err := cs.CoreV1().Pods("test-ns").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.Reusable(context.Background(), pod.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.reused {
+				t.Errorf("Reusable = %v, want %v", got, tc.reused)
+			}
+		})
+	}
+}
+
 // Reusable vouches only for a pod that can run a whole task: spawned for
 // reuse, running with its worker up, not being deleted, and with the task's
 // bound left in its lifetime.
@@ -839,7 +902,7 @@ func TestPodReusable(t *testing.T) {
 	const deadline = 30 * time.Minute
 	base := func() *corev1.Pod {
 		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "p", Annotations: map[string]string{annoReuse: reuseValue, annoBusTransport: "tls-1"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "p", Annotations: map[string]string{annoReuse: reuseValue, annoBusTransport: "tls-1", annoSessionHarness: "core-agent"}},
 			Spec:       corev1.PodSpec{ActiveDeadlineSeconds: ptr.To(int64((4 * time.Hour) / time.Second))},
 			Status: corev1.PodStatus{
 				Phase:     corev1.PodRunning,
@@ -849,35 +912,52 @@ func TestPodReusable(t *testing.T) {
 			},
 		}
 	}
+	const (
+		gvisorRuntimeClass = "gvisor"
+		otherRuntimeClass  = "kata"
+	)
 	for _, tc := range []struct {
-		name   string
-		mutate func(*corev1.Pod)
-		want   bool
+		name         string
+		runtimeClass string
+		mutate       func(*corev1.Pod)
+		want         bool
 	}{
-		{"a live reused pod", func(*corev1.Pod) {}, true},
-		{"no reuse annotation", func(p *corev1.Pod) { delete(p.Annotations, annoReuse) }, false},
-		{"pending", func(p *corev1.Pod) { p.Status.Phase = corev1.PodPending }, false},
-		{"succeeded", func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded }, false},
-		{"being deleted", func(p *corev1.Pod) { p.DeletionTimestamp = &metav1.Time{Time: now} }, false},
-		{"worker exited", func(p *corev1.Pod) {
+		{"a live reused pod", "", func(*corev1.Pod) {}, true},
+		{"no reuse annotation", "", func(p *corev1.Pod) { delete(p.Annotations, annoReuse) }, false},
+		{"pending", "", func(p *corev1.Pod) { p.Status.Phase = corev1.PodPending }, false},
+		{"succeeded", "", func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded }, false},
+		{"being deleted", "", func(p *corev1.Pod) { p.DeletionTimestamp = &metav1.Time{Time: now} }, false},
+		{"worker exited", "", func(p *corev1.Pod) {
 			p.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}
 		}, false},
-		{"no time left for a task", func(p *corev1.Pod) {
+		{"no time left for a task", "", func(p *corev1.Pod) {
 			p.Status.StartTime = &metav1.Time{Time: now.Add(-4*time.Hour + deadline + podDeadlineGrace)}
 		}, false},
-		{"just enough time left", func(p *corev1.Pod) {
+		{"just enough time left", "", func(p *corev1.Pod) {
 			p.Status.StartTime = &metav1.Time{Time: now.Add(-4*time.Hour + deadline + 2*podDeadlineGrace + time.Minute)}
 		}, true},
 		// A pod spawned against another bus transport keeps the env it was
 		// given, so after the bus moved to TLS it retries forever and never
 		// reconnects. It is not handed a task.
-		{"spawned for another bus transport", func(p *corev1.Pod) { p.Annotations[annoBusTransport] = "plaintext-0" }, false},
-		{"spawned before the stamp existed", func(p *corev1.Pod) { delete(p.Annotations, annoBusTransport) }, false},
+		{"spawned for another bus transport", "", func(p *corev1.Pod) { p.Annotations[annoBusTransport] = "plaintext-0" }, false},
+		{"spawned before the stamp existed", "", func(p *corev1.Pod) { delete(p.Annotations, annoBusTransport) }, false},
+		// Runtime class mismatch: an unsandboxed pre-upgrade pod must not be
+		// reused once gVisor is enabled, and vice versa.
+		{"gvisor pod reused under gvisor", gvisorRuntimeClass, func(p *corev1.Pod) { p.Spec.RuntimeClassName = ptr.To(gvisorRuntimeClass) }, true},
+		{"unsandboxed pod refused under gvisor", gvisorRuntimeClass, func(*corev1.Pod) {}, false},
+		{"gvisor pod refused when runtime cleared", "", func(p *corev1.Pod) { p.Spec.RuntimeClassName = ptr.To(gvisorRuntimeClass) }, false},
+		{"other runtime pod refused under gvisor", gvisorRuntimeClass, func(p *corev1.Pod) { p.Spec.RuntimeClassName = ptr.To(otherRuntimeClass) }, false},
+		// A reused pod keeps the harness it started with. After the session
+		// harness changes, an upgrade from Claude Code among them, a pod
+		// stamped with another harness, or with none (from before the stamp,
+		// when every session pod ran claude-code), is not handed a task.
+		{"no harness stamp, so claude-code", "", func(p *corev1.Pod) { delete(p.Annotations, annoSessionHarness) }, false},
+		{"stamped with another harness", "", func(p *corev1.Pod) { p.Annotations[annoSessionHarness] = "antigravity" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := base()
 			tc.mutate(p)
-			if got := podReusable(p, "tls-1", deadline, now); got != tc.want {
+			if got := podReusable(p, "tls-1", tc.runtimeClass, "core-agent", deadline, now); got != tc.want {
 				t.Errorf("podReusable = %v, want %v", got, tc.want)
 			}
 		})
@@ -918,14 +998,6 @@ func TestSessionPodsListsTheLiveOnes(t *testing.T) {
 	slices.Sort(got)
 	if want := []string{"live=conv-live", "pending=conv-pending"}; !slices.Equal(got, want) {
 		t.Fatalf("SessionPods = %v, want %v", got, want)
-	}
-	// The cap counts exactly the pods its eviction can choose from.
-	n, err := s.LiveSessions(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n != len(pods) {
-		t.Fatalf("LiveSessions = %d over %d evictable pods; the count and the candidates disagree", n, len(pods))
 	}
 }
 

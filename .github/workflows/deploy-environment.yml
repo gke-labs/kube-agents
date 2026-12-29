@@ -14,36 +14,22 @@ on:
         options:
           - "rc"
           - "nightly"
-          # autopush, autopush-next and staging are here as the escape hatch
+          # autopush and staging are here as the escape hatch
           # for when an in-place reconcile cannot converge — #1117's Option B.
           # They are long-lived and this workflow DESTROYS what it finds, so
           # they are dispatch-only and guarded by confirm_destroy below.
           # `Shared: Reconcile Environment` is the routine way to move them.
-          #
-          # autopush-next is refused `mode: next` here like the other two: a
-          # long-lived environment's mode is its PLATFORM_AGENT_MODE variable,
-          # applied by the reconcile path, not this input. A rebuild installs
-          # today and the next reconcile moves it to the declared mode.
           - "autopush"
-          - "autopush-next"
           - "staging"
       rc_tag:
         description: "Release Candidate Tag or Commit SHA (Mandatory for standalone launch)"
         required: true
         type: string
       confirm_destroy:
-        description: "For autopush/autopush-next/staging only: type the environment name to confirm the teardown"
+        description: "For autopush/staging only: type the environment name to confirm the teardown"
         required: false
         default: ""
         type: string
-      mode:
-        description: "The PlatformAgent's spec.mode to install: today, or next (the A2A stack)"
-        required: false
-        default: "today"
-        type: choice
-        options:
-          - "today"
-          - "next"
   workflow_call:
     inputs:
       # The GitHub Actions environment, and nothing else: it renders straight
@@ -64,21 +50,17 @@ on:
         description: "Release Candidate Tag or Commit SHA"
         required: true
         type: string
-      # The PlatformAgent's spec.mode, `today` or `next`. Defaulted, unlike the
-      # two above, because `today` is what every caller installed before the
-      # input existed and the default changes nothing: the provisioning script
-      # sees no PLATFORM_AGENT_MODE at all. `next` reaches install.sh, which
-      # renders it, and the script then waits for the stack it renders
-      # (platform_agent_mode.sh).
-      mode:
-        description: "The PlatformAgent's spec.mode to install: today or next"
-        required: false
-        default: "today"
-        type: string
     secrets:
       GEMINI_API_KEY:
         description: "Gemini API Key"
         required: true
+
+env:
+  # Cap @actions/cache's wait on one cache segment so a restore the service
+  # refuses costs a step about a minute, not the default ten. The rule, the
+  # trade-off and the test that holds it: .agents/rules/github_actions.md,
+  # "Cap the Actions cache segment download wait".
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
 
 jobs:
   deploy-environment:
@@ -99,12 +81,13 @@ jobs:
     # eleven for its second run), two failed creates that each take about ten
     # minutes to be refused, two ten-minute waits, two teardowns of the
     # half-built environment (ten each, plus eleven for each second run), and
-    # one full install (forty) -- about 150 minutes, so 170 with margin.
-    # `next` adds the mode switch's wait on top: the agent rolls again, and
-    # Ready waits on the bus, the callout and the provisioning Job. A job
-    # stopped here reports `cancelled`, not `failure`, which the promotion
-    # pipeline's teardown condition names.
-    timeout-minutes: ${{ inputs.mode == 'next' && 200 || 170 }}
+    # one full install (forty) -- about 150 minutes, so 170 with margin. On
+    # top of that, the A2A readiness gate the script runs after the install
+    # (a2a_readiness.sh, one 30-minute budget: Ready waits on the bus, the
+    # callout and the provisioning Job), so 200. A job stopped here reports
+    # `cancelled`, not `failure`, which the promotion pipeline's teardown
+    # condition names.
+    timeout-minutes: 200
     permissions:
       contents: read
       id-token: write
@@ -127,7 +110,7 @@ jobs:
         # workflow_call from a scheduled parent that targeted a long-lived
         # environment would skip both guards and destroy it unannounced. No
         # caller passes these today; the gate is what keeps that true.
-        if: inputs.github_environment == 'autopush' || inputs.github_environment == 'autopush-next' || inputs.github_environment == 'staging'
+        if: inputs.github_environment == 'autopush' || inputs.github_environment == 'staging'
         env:
           TARGET: ${{ inputs.github_environment }}
           CONFIRM: ${{ inputs.confirm_destroy }}
@@ -137,50 +120,6 @@ jobs:
             exit 1
           fi
           echo "==> Teardown of '${TARGET}' confirmed."
-
-      # Also before the checkout, and for the same reason. A `workflow_call`
-      # input is a free string, so this is where a caller's typo stops; the
-      # dispatch form offers the two values only.
-      #
-      # Unconditional, and matched in shell. A GitHub expression compares
-      # strings case-insensitively, so an `if:` on the input would skip this
-      # for `TODAY` and let it reach the candidate's exact-match check only
-      # after the checkout, auth and setup. Exactly '', `today` and `next`
-      # pass; '' is today, as it is to the scripts. The steps only `next`
-      # needs read this step's `next` output rather than the input.
-      #
-      # `next` is refused on autopush, autopush-next and staging, matched
-      # case-insensitively like the two guards above. A long-lived
-      # environment's mode is its PLATFORM_AGENT_MODE variable, which the
-      # reconcile path renders into the chart; this input is not consulted
-      # for it, so a rebuild installs today and the next reconcile moves the
-      # environment to its declared mode. provision_environment.sh refuses it
-      # as well.
-      - name: Check the PlatformAgent mode
-        id: mode
-        env:
-          MODE: ${{ inputs.mode }}
-          TARGET: ${{ inputs.github_environment }}
-        run: |
-          case "${MODE}" in
-            "" | today)
-              echo "next=false" >> "${GITHUB_OUTPUT}"
-              exit 0
-              ;;
-            next) ;;
-            *)
-              echo "::error title=Not a PlatformAgent mode::mode is '${MODE}'. The PlatformAgent's spec.mode takes exactly today or next, lowercase; pass one of those, or leave the input unset for today."
-              exit 1
-              ;;
-          esac
-          case "$(printf '%s' "${TARGET}" | tr '[:upper:]' '[:lower:]')" in
-            autopush | autopush-next | staging)
-              echo "::error title=spec.mode next is for the ephemeral environments::Refusing mode next on '${TARGET}', a long-lived environment: its mode is its PLATFORM_AGENT_MODE variable, applied by the reconcile path, not this input. A rebuild installs today and the next reconcile moves it to the declared mode. Use rc or nightly for next."
-              exit 1
-              ;;
-          esac
-          echo "next=true" >> "${GITHUB_OUTPUT}"
-          echo "==> Installing with spec.mode: ${MODE}."
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -206,21 +145,6 @@ jobs:
         with:
           ref: ${{ steps.resolve_target.outputs.commit_sha }}
           persist-credentials: false
-
-      # The scripts below are the candidate's, and a candidate older than
-      # platform_agent_mode.sh ignores PLATFORM_AGENT_MODE: it would install
-      # `today` and the run would report `next` validated. Refused here, before
-      # the teardown, rather than discovered from the tests. Skipped unless
-      # the mode check passed `next`; every candidate installs today.
-      - name: Confirm the candidate can install the mode
-        if: steps.mode.outputs.next == 'true'
-        env:
-          MODE: ${{ inputs.mode }}
-        run: |
-          if [ ! -f scripts/release/platform_agent_mode.sh ]; then
-            echo "::error title=This candidate predates the mode input::The commit being deployed has no scripts/release/platform_agent_mode.sh, so its provisioning script would ignore mode '${MODE}' and install today. Re-run with rc_tag set to a commit at or after the one that added it, or with mode today."
-            exit 1
-          fi
 
       - name: Validate & Log Deployment Configuration Summary
         env:
@@ -250,7 +174,7 @@ jobs:
         run: ./scripts/release/validate_and_log_deploy_summary.sh
 
       - name: Authenticate to GCP via Workload Identity Federation (WIF)
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
@@ -270,7 +194,7 @@ jobs:
       # Only the long-lived environments. `rc` and `nightly` are rebuilt every
       # pipeline run and nobody live-tests against them.
       - name: Refuse while somebody is live-testing
-        if: inputs.github_environment == 'autopush' || inputs.github_environment == 'autopush-next' || inputs.github_environment == 'staging'
+        if: inputs.github_environment == 'autopush' || inputs.github_environment == 'staging'
         env:
           # Configured in GitHub Environment Variables (vars.KUBE_AGENTS_KUBECTL_TIMEOUT).
           # Overrides the default 8s kubectl timeout in live_test_lease.py to accommodate
@@ -281,11 +205,6 @@ jobs:
           GCP_REGION: ${{ vars.GCP_REGION }}
           GKE_CLUSTER_NAME: ${{ vars.GKE_CLUSTER_NAME }}
           NAMESPACE: ${{ vars.NAMESPACE }}
-          # No PLATFORM_AGENT_MODE here. This step runs only on the long-lived
-          # environments, where the mode check refuses `next`, so the only values
-          # that could reach it render no key anyway. The reconcile path
-          # (reconcile-environment.yml) is the one that carries the key into a
-          # long-lived environment's install.env, from vars.PLATFORM_AGENT_MODE.
         run: |
           set -euo pipefail
           # The workspace here is the CANDIDATE's tree (see the checkout step
@@ -354,11 +273,11 @@ jobs:
           if ! describe_err="$(gcloud container clusters describe "${GKE_CLUSTER_NAME}" \
                 --location "${GCP_REGION}" --project "${GCP_PROJECT_ID}" \
                 --format='value(name)' 2>&1 >/dev/null)"; then
-            if printf '%s' "${describe_err}" | grep -Eq 'SERVICE_DISABLED|has not been used in project'; then
+            if grep -Eq 'SERVICE_DISABLED|has not been used in project' <<<"${describe_err}"; then
               echo "::error title=${TARGET}'s project has the Kubernetes Engine API disabled::gcloud could not describe '${GKE_CLUSTER_NAME}' in '${GCP_PROJECT_ID}' because container.googleapis.com is not enabled there, so whether a cluster exists is unknown. Enable it first (scripts/dev/setup-gcp-github-wif.sh does, as part of the project setup) and re-run. ${describe_err}"
               exit 1
             fi
-            if ! printf '%s' "${describe_err}" | grep -Eq 'code=404|NOT_FOUND'; then
+            if ! grep -Eq 'code=404|NOT_FOUND' <<<"${describe_err}"; then
               echo "::error title=Could not read ${TARGET}'s cluster::gcloud could not describe '${GKE_CLUSTER_NAME}' in '${GCP_PROJECT_ID}', and the answer was not NOT_FOUND, so whether the cluster exists is unknown. Refusing to tear down blind. ${describe_err}"
               exit 1
             fi
@@ -386,7 +305,7 @@ jobs:
             state_json="$(gcloud storage cat "${state_object}" 2>"${probe_err_file}")" || state_rc=$?
             if [ "${state_rc}" -ne 0 ]; then
               state_err="$(cat "${probe_err_file}")"
-              if ! printf '%s' "${state_err}" | grep -qiE 'matched no objects|NotFoundException|HTTPError 404|not found|does not exist'; then
+              if ! grep -qiE 'matched no objects|NotFoundException|HTTPError 404|not found|does not exist' <<<"${state_err}"; then
                 echo "::error title=Could not read ${TARGET}'s Terraform state::No cluster '${GKE_CLUSTER_NAME}' in '${GCP_PROJECT_ID}', and the state probe at ${state_object} failed for a reason other than absence, so whether an install exists is unknown. Refusing to tear down blind. ${state_err}"
                 exit 1
               fi
@@ -447,13 +366,13 @@ jobs:
           # could not be asked has not answered "no" — and refusing to grep for
           # "held" is what keeps a transient API-server error from reading as
           # an idle cluster and destroying somebody's live validation.
-          if ! printf '%s' "${status}" | grep -q '"state": "free"'; then
+          if ! grep -q '"state": "free"' <<<"${status}"; then
             echo "::error title=The live-test lease is held, or could not be read::Refusing to tear down '${TARGET}'. A held lease means somebody is live-testing against it and a teardown destroys their evidence mid-run; an unreadable one means this job cannot tell. Ask the holder to release it (scripts/live_test_lease.py release), wait for it to expire, or fix the cluster access this job reported above."
             exit 1
           fi
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: "k8s-operator/go.mod"
           cache-dependency-path: "k8s-operator/go.sum"
@@ -479,9 +398,6 @@ jobs:
         env:
           CLOUDSDK_CORE_DISABLE_PROMPTS: "1"
           IMAGE_TAG: ${{ steps.resolve_target.outputs.commit_sha }}
-          # The input, under the installer's name for it. The script clears it
-          # for `today`, so uninstall.sh and install.sh inherit nothing new.
-          PLATFORM_AGENT_MODE: ${{ inputs.mode }}
           REGISTRY_PREFIX: ${{ vars.REGISTRY_PREFIX }}
           GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
           GCP_REGION: ${{ vars.GCP_REGION }}
@@ -489,12 +405,15 @@ jobs:
           GOOGLE_CHAT_ENABLED: ${{ vars.GOOGLE_CHAT_ENABLED }}
           GOOGLE_CHAT_MODE: ${{ vars.GOOGLE_CHAT_MODE }}
           GOOGLE_CHAT_HOME_CHANNEL: ${{ vars.GOOGLE_CHAT_HOME_CHANNEL }}
+          GOOGLE_CHAT_HOME_CHANNEL_POLICY: ${{ vars.GOOGLE_CHAT_HOME_CHANNEL_POLICY }}
           CHAT_TOPIC_NAME: ${{ vars.CHAT_TOPIC_NAME }}
           MODEL_PROVIDER: ${{ vars.MODEL_PROVIDER }}
           MODEL_DEFAULT_NAME: ${{ vars.MODEL_DEFAULT_NAME }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ENABLE_GVISOR: ${{ vars.ENABLE_GVISOR }}
           ENABLE_GKE_BACKUP_PLAN: ${{ vars.ENABLE_GKE_BACKUP_PLAN }}
+          HELM_UPGRADE_INSTALL: ${{ vars.HELM_UPGRADE_INSTALL }}
+          CARD_STOP_ENABLED: ${{ vars.CARD_STOP_ENABLED }}
           PLATFORM_AGENT_PERMISSION_SET: ${{ vars.PLATFORM_AGENT_PERMISSION_SET }}
           MEMORY_PROVIDER: ${{ vars.MEMORY_PROVIDER }}
           USER_PROFILE_ENABLED: ${{ vars.USER_PROFILE_ENABLED }}
@@ -503,6 +422,7 @@ jobs:
           # Unset takes install.sh's default, which is on. Here so that a rebuilt
           # environment can decline it, matching what the reconcile path reads.
           ENABLE_DRIFT_DETECTOR: ${{ vars.ENABLE_DRIFT_DETECTOR }}
+          LITELLM_REDACTION_ENABLED: ${{ vars.LITELLM_REDACTION_ENABLED }}
           # Likewise on: a vertex_ai install manages the serving project unless
           # this says false.
           VERTEX_MANAGE_SERVING_PROJECT: ${{ vars.VERTEX_MANAGE_SERVING_PROJECT }}
@@ -586,7 +506,7 @@ jobs:
           # every run and carry no allowlist by design, so they stay exempt —
           # the same long-lived/ephemeral split `render_install_env.sh` draws
           # with --strict.
-          LONG_LIVED_ENVIRONMENT: ${{ (inputs.github_environment == 'autopush' || inputs.github_environment == 'autopush-next' || inputs.github_environment == 'staging') && 'true' || '' }}
+          LONG_LIVED_ENVIRONMENT: ${{ (inputs.github_environment == 'autopush' || inputs.github_environment == 'staging') && 'true' || '' }}
           SLACK_ENABLED: ${{ vars.SLACK_ENABLED }}
           SLACK_ALLOWED_USERS: ${{ vars.SLACK_ALLOWED_USERS }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -603,6 +523,7 @@ jobs:
           KMS_KEYRING: ${{ vars.KMS_KEYRING }}
           KMS_KEY: ${{ vars.KMS_KEY }}
           PLATFORM_AGENT_CUSTOM_ROLES: ${{ vars.PLATFORM_AGENT_CUSTOM_ROLES }}
+          PLATFORM_AGENT_SIZING_PROFILE: ${{ vars.PLATFORM_AGENT_SIZING_PROFILE }}
           HERMES_DASHBOARD_ENABLED: ${{ vars.HERMES_DASHBOARD_ENABLED }}
           WEB_CONSOLE_ENABLED: ${{ vars.WEB_CONSOLE_ENABLED }}
           THIRD_PARTY_REGISTRY_PREFIX: ${{ vars.THIRD_PARTY_REGISTRY_PREFIX }}

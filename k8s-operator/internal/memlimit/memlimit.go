@@ -20,10 +20,12 @@ limitations under the License.
 // The operator's manifests hand each process its container's limits.memory
 // through the Downward API, as a byte count in an environment variable of
 // the process's own (the manager's OPERATOR_MEMORY_LIMIT_BYTES, the event
-// watcher's EVENT_WATCHER_MEMORY_LIMIT_BYTES), so the soft limit follows
+// watcher's EVENT_WATCHER_MEMORY_LIMIT_BYTES, the drift detector's
+// DRIFT_DETECTOR_MEMORY_LIMIT_BYTES), so the soft limit follows
 // whatever limit the cluster admitted, an Autopilot clamp included, with no
 // second number to keep in step. Each process takes a share of it: the
-// manager most of its container, the watcher half of one it shares. A soft
+// manager most of its container; the watcher half and the drift detector a
+// quarter of the one they share. A soft
 // limit makes the collector work harder as the heap approaches it; it does
 // not cap live heap, so a process that genuinely needs more is still
 // OOM-killed, later and after more collection.
@@ -31,6 +33,10 @@ limitations under the License.
 // debug.SetMemoryLimit is the same knob GOMEMLIMIT turns. When GOMEMLIMIT is
 // set the runtime has already applied it before main runs, and it is an
 // explicit choice this package does not second-guess.
+//
+// A copy lives at a2a/lib/memlimit for the bus module's binaries, which
+// cannot import this internal package; tests/test_memlimit_copies_agree.py
+// holds the two bodies identical, so a change here is made there too.
 package memlimit
 
 import (
@@ -55,8 +61,8 @@ const (
 // bytes and true when the caller should apply it, or zero, false and the
 // reason when the runtime's own setting should stand: GOMEMLIMIT already set
 // (the runtime applied it and it wins), the container limit absent (running
-// outside the operator's manifests), or unparseable or non-positive (the
-// value is not a byte count, so nothing is derived from it).
+// outside a rendered manifest), or unparseable or non-positive (the value
+// is not a byte count, so nothing is derived from it).
 func Derive(envName, goMemLimit, containerLimit string, fraction float64) (int64, bool, string) {
 	if goMemLimit != "" {
 		return 0, false, fmt.Sprintf("%s=%s is set and takes precedence", GoMemLimitEnv, goMemLimit)

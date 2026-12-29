@@ -267,22 +267,15 @@ def newest_output(store_path: Path, job_id: str, last_run_at: str | None) -> str
         return None
 
 
-def newest_output_is_silent(store_path: Path, job_id: str, last_run_at: str | None) -> bool:
-    """Whether the job's latest run delivered nothing on purpose.
-
-    Deliberately biased: with no document for the run, the run is treated as a
-    real delivery, so an unreadable history closes an alert rather than holding
-    one open.
-    """
-    text = newest_output(store_path, job_id, last_run_at)
-    return bool(text) and is_silent_document(text)
-
-
 def is_silent_document(text: str) -> bool:
     """Whether a saved run document records a response the scheduler treated as silence."""
     if SILENT_STATUS_MARKER in text:
         return True
-    response = text.rsplit(RESPONSE_HEADING, 1)[-1] if RESPONSE_HEADING in text else text
+    return is_silent_response(text.rsplit(RESPONSE_HEADING, 1)[-1] if RESPONSE_HEADING in text else text)
+
+
+def is_silent_response(response: str) -> bool:
+    """Whether an agent's final message is one of the scheduler's silence tokens."""
     lines = [line.strip() for line in response.splitlines() if line.strip()]
     if not lines:
         return False
@@ -307,9 +300,13 @@ def grade_error(error: str) -> str:
 
 
 def platforms_from(error: str) -> list[str]:
-    match = PARTIAL_RE.search(error) or HARD_UNDELIVERED_RE.search(error)
-    if match:
-        return [p.strip() for p in match.group(1).split(",") if p.strip()]
+    partial = PARTIAL_RE.search(error)
+    # A refusal for several platforms repeats the hard phrase once per platform,
+    # so every match counts, in order, each platform once.
+    groups = [partial.group(1)] if partial else HARD_UNDELIVERED_RE.findall(error)
+    if groups:
+        names = [p.strip() for group in groups for p in group.split(",") if p.strip()]
+        return list(dict.fromkeys(names))
     return sorted(set(NOT_CONFIGURED_RE.findall(error)))
 
 

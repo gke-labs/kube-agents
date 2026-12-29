@@ -38,6 +38,7 @@ func natsCLI(t *testing.T) string {
 }
 
 func TestTheProvisionJobsCredentialShapeWorksWithTheRealCLI(t *testing.T) {
+	t.Parallel()
 	cli := natsCLI(t)
 	h := startLiveHarness(t)
 
@@ -92,6 +93,17 @@ func TestTheProvisionJobsCredentialShapeWorksWithTheRealCLI(t *testing.T) {
 		}
 	}
 
+	// Provision stays create-only (#6397): `nats stream edit` is refused on
+	// TOPICS-STATE as well as TASKS.
+	for _, stream := range []string{"TASKS", "TOPICS-STATE"} {
+		if out, err := run("stream", "edit", stream,
+			"--subjects", "probe."+stream+".>",
+			"--force",
+		); err == nil {
+			t.Errorf("the provision credential edited %s, which must stay create-only:\n%s", stream, out)
+		}
+	}
+
 	// A provisioned topic, which the script writes starter entries to.
 	if out, err := run("pub", "a2a.topics.shared.blueprint", "hello"); err != nil {
 		t.Errorf("the provision credential could not publish a granted topic: %v\n%s", err, out)
@@ -118,6 +130,7 @@ func TestTheProvisionJobsCredentialShapeWorksWithTheRealCLI(t *testing.T) {
 // own grant, and the CLI reports a TIMEOUT. W6 lost a provisioning Job to
 // exactly this: the Job could never succeed and nothing said why.
 func TestWithoutTheInboxPrefixTheProvisionCredentialTimesOutRatherThanFailing(t *testing.T) {
+	t.Parallel()
 	cli := natsCLI(t)
 	h := startLiveHarness(t)
 
@@ -156,6 +169,7 @@ func TestWithoutTheInboxPrefixTheProvisionCredentialTimesOutRatherThanFailing(t 
 // This asserts both halves: the reads the principal genuinely needs still work,
 // and the two escapes do not.
 func TestTheProvisionPrincipalCannotEscapeThroughTheJetStreamAPI(t *testing.T) {
+	t.Parallel()
 	cli := natsCLI(t)
 	h := startLiveHarness(t)
 

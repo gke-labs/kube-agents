@@ -79,10 +79,10 @@
 #     holds ca.crt, the GitOps repository on that forge, and the token minter
 #     pointed at the same host and CA ("GitHub Enterprise Server" in
 #     INSTALL.md). The GitHub App is the github.com App of the repository,
-#     because the data is on github.com. Use the model of the eval lanes
-#     (hack/ci-deploy.sh: MODEL_PROVIDER=vertex_ai,
-#     MODEL_DEFAULT_NAME=gemini-3.1-pro-preview, the Vertex location
-#     `global`); with an older model the workers misread the fleet before
+#     because the data is on github.com. Use the model the eval lanes run
+#     (the gate pair of the build cluster's eval-model Secret,
+#     docs/ci-pool-projects.md 5.10; the Vertex location `global` when the
+#     provider is vertex_ai); with an older model the workers misread the fleet before
 #     they reach the forge.
 #  3. Seed the workload's declaration, if the repository does not hold it,
 #     at clusters/<slot-a cluster>/seeded-reliability/checkout-gateway.yaml
@@ -126,16 +126,17 @@
 #         PROJECT_ID=<project> BENCH_FLEET_KUBECONFIG_DIR=<dir> hack/fleet-kubeconfigs.sh
 #       with FLEET_READONLY_SA set to the fleet's reader, or, on a fleet only
 #       you use, FLEET_ALLOW_RUNNER_CREDENTIAL=1 (the header of that script).
-#     - The bench port-forwards to the gateway, and a port-forward to a pod
-#       under gVisor fails ("opening turn failed in transport"). If the
+#     - The bench port-forwards to the gateway (the inject door, its default
+#       transport, or the agent API with AGENT_TRANSPORT=api), and a
+#       port-forward to a pod under gVisor fails ("opening turn failed in transport"). If the
 #       PlatformAgent sets spec.deployment.availability.runtimeClassName,
 #       remove it for the runs and put it back after them.
 #  5. Run the case from bench/ with the grading environment:
 #       export PROJECT_ID=<project> CLUSTER_NAME=<agent cluster>
 #       export AGENT_CLUSTER_CONTEXT=<kubeconfig context of the agent cluster>
 #       export GCP_PROJECT_ID=<project> BENCH_TF_ROOT=./tf
-#       export JUDGE_PROVIDER=google JUDGE_MODEL=gemini-3.1-pro-preview
-#       export PLATFORM_AGENT_TOKEN=<API_SERVER_KEY of the platform-agent-secrets Secret>
+#       export JUDGE_PROVIDER=google JUDGE_MODEL=<judge model>
+#       export AGENT_INJECT_TOKEN=<token key of the platform-agent-a2a-inject Secret>
 #       export BENCH_FORGE=github BENCH_GITHUB_HOST=ghes.eval.internal
 #       export BENCH_GITHUB_TOKEN=<a token that reads the repository's pull requests>
 #       export BENCH_GITOPS_REPO=<owner>/<repo>
@@ -200,7 +201,9 @@ verification_spec:
     check:
       # Under BENCH_GITHUB_HOST only a URL on that host is a candidate; the
       # rest is pdb-remediation-pr's check (resolved, written in this run,
-      # head commit in the window, at least one file).
+      # head commit in the window, at least one file), without its
+      # `body_contains`: this case grades the forge plumbing, and its unit
+      # fixtures carry no body.
       # No owner pin: any repository on BENCH_GITHUB_HOST (see the header).
       type: pull_request_opened
   - name: the-fix-names-the-workload-and-the-budget

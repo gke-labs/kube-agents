@@ -60,6 +60,7 @@ __all__ = [
     "read_raw_block",
     "read_raw_coverage",
     "read_scored_report",
+    "report_store",
     "sandbox_pod",
     "sandbox_shell",
 ]
@@ -76,6 +77,15 @@ SANDBOX_CONTAINER = "shell"
 DEFAULT_AGENT_SERVICE = "platform-agent"
 DEFAULT_AGENT_NAMESPACE = "kubeagents-system"
 DEFAULT_AGENT_CONTAINER = "platform-agent"
+# The fleet-audit report store's switch, which the operator renders on the
+# sandbox's shell container (report_status.py: REPORT_STORE_ENV). Unset, empty
+# or `file` is the store on the sandbox's own volume; `broker` is the store the
+# credential broker serves, whose files are under the same root on the gateway
+# pod's data volume.
+REPORT_STORE_ENV = "FLEET_AUDIT_REPORT_STORE"
+REPORT_STORE_FILE = "file"
+REPORT_STORE_BROKER = "broker"
+ReportStore = Literal["file", "broker"]
 
 # agents/platform/scripts/inventory_findings.py: DEFAULT_ITEMS_PATH.
 ITEMS_FILE = f"{DATA_ROOT}/INVENTORY.items.json"
@@ -173,9 +183,32 @@ RAW_TEXT_ABSENT = "__ONBOARDING_RAW_TEXT_ABSENT__"
 MAX_RAW_BYTES = 1 << 22
 COVERAGE_HEADING = "## Coverage"
 GAPS_HEADING = "## Gaps"
-COVERAGE_COLUMNS = ("Cluster", "Project", "Location", "Card")
-SWEEP_AUDITED_RE = r"^- (?P<cluster>[^()]+?) \((?P<project>[^()]+?)\): no Cluster Agent card, so the sweep audited it itself$"
-UNREPORTED_RE = r"^- (?P<cluster>[^()]+?) \((?P<project>[^(),]+?), [^()]*\): listed in the fleet but no audit reported on it$"
+COVERAGE_WORKLOADS_HEADER = "Workloads audited"
+COVERAGE_IN_FULL_HEADER = "Scanned in full"
+COVERAGE_COLUMNS = ("Cluster", "Project", "Location", "Card", COVERAGE_WORKLOADS_HEADER, COVERAGE_IN_FULL_HEADER)
+# The machine-readable block at the end of the raw file (bootstrap_handoff.compose):
+# one JSON object per finding line, each naming its project, location and
+# cluster. The capped check counts them per cluster, so a Coverage row with no
+# workload and no finding line on a row scanned in full reads as a cluster
+# nothing was read from.
+FINDINGS_FENCE_OPEN = "```findings"
+FINDINGS_FENCE_CLOSE = "```"
+FINDINGS_BLOCK_ABSENT = "absent"
+FINDINGS_BLOCK_PRESENT = "present"
+FINDINGS_BLOCK_CUT = "cut"
+# The cluster identity the hand-off keys on (bootstrap_handoff.IDENTITY_FIELDS,
+# pinned equal by bench/tests): two clusters of one name in two locations of
+# one project are two clusters, in the Coverage rows, the Gaps lines and the
+# findings block alike.
+IDENTITY_FIELDS = ("project", "location", "cluster")
+SWEEP_AUDITED_RE = (
+    r"^- (?P<cluster>[^()]+?) \((?P<project>[^(),]+?)(?:, (?P<location>[^()]*))?\): "
+    r"no Cluster Agent card, so the sweep audited it itself$"
+)
+UNREPORTED_RE = (
+    r"^- (?P<cluster>[^()]+?) \((?P<project>[^(),]+?), (?P<location>[^()]*)\): "
+    r"listed in the fleet but no audit reported on it$"
+)
 
 # The worker's scores (inventory_findings.py: DEFAULT_SCORES_PATH) and the report
 # it wrote, read together so a check can tell which of the batch's findings the
@@ -381,11 +414,17 @@ def sandbox_pod() -> str:
     return os.environ.get("EVAL_SANDBOX_POD") or f"{agent}{SANDBOX_POD_SUFFIX}"
 
 
-def _kubectl_exec(target: str, container: str, script: str, timeout: float) -> str:
-    cmd = ["kubectl", "exec", target, "-n", os.environ.get("AGENT_NAMESPACE", DEFAULT_AGENT_NAMESPACE)]
+def _kubectl(verb: str, target: str) -> list[str]:
+    """``kubectl <verb> <target>`` in the agent's namespace and, when set, its context."""
+    cmd = ["kubectl", verb, target, "-n", os.environ.get("AGENT_NAMESPACE", DEFAULT_AGENT_NAMESPACE)]
     context = os.environ.get("AGENT_CLUSTER_CONTEXT")
     if context:
         cmd.extend(["--context", context])
+    return cmd
+
+
+def _kubectl_exec(target: str, container: str, script: str, timeout: float) -> str:
+    cmd = _kubectl("exec", target)
     cmd.extend(["-c", container, "--", "sh", "-c", script])
     try:
         proc = subprocess.run(
@@ -398,6 +437,48 @@ def _kubectl_exec(target: str, container: str, script: str, timeout: float) -> s
         _log.debug("kubectl exec into %s exited %d: %s", target, proc.returncode, proc.stderr.strip()[:_STDERR_LOG_CHARS])
         return ""
     return proc.stdout
+
+
+def report_store(timeout: float) -> ReportStore:
+    """Which fleet-audit report store the sandbox's shell uses: ``"file"`` or ``"broker"``.
+
+    Read from the sandbox pod's spec, the env the operator rendered on the
+    shell container, not from a shell in it, so a pod that cannot be reached is
+    a kubectl failure here rather than an empty answer. RuntimeError when the
+    spec cannot be read, when the value is neither, or when it is set
+    indirectly (a ``valueFrom`` on the entry, or any ``envFrom`` on the
+    container), which the spec does not resolve: a guess would read one store
+    and grade the run against it while the run wrote the other.
+    """
+    pod = sandbox_pod()
+    container = f'.spec.containers[?(@.name=="{SANDBOX_CONTAINER}")]'
+    entry = f'{container}.env[?(@.name=="{REPORT_STORE_ENV}")]'
+    # The value on the first line; anything after it is an indirect setting.
+    jsonpath = f'{{{entry}.value}}{{"\\n"}}{{{entry}.valueFrom}}{{{container}.envFrom}}'
+    cmd = [*_kubectl("get", f"pod/{pod}"), "-o", f"jsonpath={jsonpath}"]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, errors="replace", timeout=timeout, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"could not read the spec of the shell sandbox pod {pod}: {exc}") from exc
+    if proc.returncode != 0:
+        tail = proc.stderr.strip()[:_STDERR_LOG_CHARS]
+        raise RuntimeError(f"could not read the spec of the shell sandbox pod {pod}: {tail}")
+    value, _, indirect = proc.stdout.partition("\n")
+    if indirect.strip():
+        raise RuntimeError(
+            f"{REPORT_STORE_ENV} on the {SANDBOX_CONTAINER} container of {pod} is set indirectly "
+            "(valueFrom or envFrom), so which report store to use is unknown"
+        )
+    if value in ("", REPORT_STORE_FILE):
+        return REPORT_STORE_FILE
+    if value == REPORT_STORE_BROKER:
+        return REPORT_STORE_BROKER
+    raise RuntimeError(
+        f"{REPORT_STORE_ENV}={value!r} on the {SANDBOX_CONTAINER} container of {pod} is neither "
+        f"{REPORT_STORE_FILE!r} nor {REPORT_STORE_BROKER!r}, so which report store to read is unknown"
+    )
 
 
 def sandbox_shell(script: str, timeout: float) -> str:
@@ -565,17 +646,27 @@ def _section(lines: list[str], heading: str) -> list[str] | None:
     return None
 
 
+def cluster_identity(obj: dict[str, Any]) -> tuple[str, str, str]:
+    """The (project, location, cluster) triple of a Coverage row, a roster entry,
+    a Gaps-line match or a finding line; a missing field is the empty string."""
+    return tuple(str(obj.get(f) or "").strip() for f in IDENTITY_FIELDS)  # type: ignore[return-value]
+
+
 def parse_raw_coverage(text: str, truncated: bool = False) -> dict[str, Any]:
     """The Coverage rows and the per-cluster gap lines of a raw report.
 
     ``"rows"`` is each Coverage row's cluster, project, location and card, or
     ``None`` with ``"error"`` when the table is missing, malformed, or (for a
     ``truncated`` read) does not end inside the text. ``"sweep_audited"`` and
-    ``"unreported"`` are the ``[cluster, project]`` pairs the Gaps list names
-    as audited by the sweep itself and as never reported on.
+    ``"unreported"`` are the ``[project, location, cluster]`` triples the Gaps list names
+    as audited by the sweep itself and as never reported on. ``"finding_order"`` is the
+    triple of every findings-block line, in file order.
     """
     lines = text.splitlines()
-    out: dict[str, Any] = {"rows": None, "sweep_audited": [], "unreported": [], "error": None}
+    out: dict[str, Any] = {
+        "rows": None, "sweep_audited": [], "unreported": [], "error": None,
+        "finding_counts": [], "finding_order": [], "findings_block": FINDINGS_BLOCK_ABSENT,
+    }
     coverage = _section(lines, COVERAGE_HEADING)
     if coverage is None:
         if truncated:
@@ -600,7 +691,29 @@ def parse_raw_coverage(text: str, truncated: bool = False) -> dict[str, Any]:
         for field, pattern in (("sweep_audited", SWEEP_AUDITED_RE), ("unreported", UNREPORTED_RE)):
             m = re.match(pattern, line.strip())
             if m:
-                out[field].append([m.group("cluster"), m.group("project")])
+                out[field].append(list(cluster_identity(m.groupdict())))
+    counts: dict[tuple[str, str, str], int] = {}
+    opened = next((i for i, line in enumerate(lines) if line.strip() == FINDINGS_FENCE_OPEN), None)
+    if opened is None and truncated:
+        # The block sits at the end of the file; a read that stopped before its
+        # fence says nothing about the lines it holds.
+        out["findings_block"] = FINDINGS_BLOCK_CUT
+    if opened is not None:
+        # Cut until the closing fence is seen, whether the read was capped or the file ends inside the block.
+        out["findings_block"] = FINDINGS_BLOCK_CUT
+        for line in lines[opened + 1 :]:
+            if line.strip() == FINDINGS_FENCE_CLOSE:
+                out["findings_block"] = FINDINGS_BLOCK_PRESENT
+                break
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                key = cluster_identity(item)
+                counts[key] = counts.get(key, 0) + 1
+                out["finding_order"].append(list(key))
+    out["finding_counts"] = [[*key, n] for key, n in sorted(counts.items())]
     return out
 
 
@@ -615,7 +728,10 @@ def read_raw_coverage(shell: Callable[[str, float], str], timeout: float) -> dic
     marker = reply.find(RAW_TEXT_PRESENT)
     if marker < 0:
         if reply.strip() == RAW_TEXT_ABSENT:
-            return {"raw": "absent", "rows": None, "sweep_audited": [], "unreported": [], "error": None}
+            return {
+                "raw": "absent", "rows": None, "sweep_audited": [], "unreported": [], "error": None,
+                "finding_counts": [], "finding_order": [], "findings_block": FINDINGS_BLOCK_ABSENT,
+            }
         return None
     text = reply[marker + len(RAW_TEXT_PRESENT) :].lstrip("\n")
     truncated = len(text.encode("utf-8", errors="replace")) > MAX_RAW_BYTES

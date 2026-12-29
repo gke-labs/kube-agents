@@ -13,6 +13,9 @@ vars.sh.tmp
 # neither `.env` nor `.env.*` matches it. Same for tags.env, which is committed.
 install.env
 **/install.env
+# upgrade.sh's record of the one-time notices it has shown, beside install.env.
+.install-notices
+**/.install-notices
 .env
 .env.*
 !.env.example
@@ -27,7 +30,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
-.venv/
+.venv
 
 # Coverage measurement (`make coverage`)
 .coverage-data/
@@ -42,6 +45,7 @@ coverage-go.xml
 # The seeded fleet's lock is committed: the scheduled reconcile applies it
 # unattended in every pool project, so provider versions are chosen by a person.
 !bench/tf/fleet/.terraform.lock.hcl
+!bench/tf/sized-fleet/.terraform.lock.hcl
 
 # Terraform state and variable files hold credentials and infrastructure
 # details — never commit them. Committed examples keep the .example suffix.
@@ -86,7 +90,6 @@ k8s-operator/cmd/k8s-event-watcher/k8s-event-watcher
 a2a/a2a
 a2a/cmd/a2a/a2a
 a2a/cmd/authcallout/authcallout
-a2a/cmd/console/console
 a2a/cmd/gateway/gateway
 a2a/cmd/hermes-bridge/hermes-bridge
 a2a/cmd/worker-adapter/worker-adapter
@@ -95,6 +98,10 @@ a2a/cmd/worker-adapter/worker-adapter
 # they match nothing until that merges, and the binary is never offered after.
 k8s-operator/drift-detector
 k8s-operator/cmd/drift-detector/drift-detector
+
+# kwok-seed, the scale lane's seeder (tests/scale/kwok), built the same two ways.
+k8s-operator/kwok-seed
+k8s-operator/cmd/kwok-seed/kwok-seed
 
 # Per-developer Claude Code state (session settings). The shared
 # slash commands in .claude/commands/ and the review skills in .agents/skills/
@@ -116,3 +123,9 @@ k8s-operator/cmd/drift-detector/drift-detector
 !.claude/settings.json.example
 !.claude/skills
 !.claude/rules
+
+# The scale lane's local records (tests/scale/kwok/baseline.sh and saturation.sh); CI uploads them as artifacts.
+tests/scale/kwok/results/
+
+# The replay proxy's base-commit build context (hack/ci-env.sh stage_replay_proxy_base).
+.replay-proxy-base/

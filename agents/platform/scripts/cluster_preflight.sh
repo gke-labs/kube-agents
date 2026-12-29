@@ -52,19 +52,21 @@ readonly KUBECONFIG_READ_RC_NO_PARSER=12
 #
 # The Cluster Agent runs this script as `bash cluster_preflight.sh --json` with
 # no `timeout` argument (agents/cluster/SOUL.md §6, agents/cluster/AGENTS.md),
-# so Hermes' terminal tool bounds the run at its own default:
+# so Hermes' terminal tool bounds the run at TERMINAL_TIMEOUT. The operator pins
+# that through terminal.timeout in the managed config to Hermes' own code default,
 # `_parse_env_var("TERMINAL_TIMEOUT", "180")` in tools/terminal_tool.py at the
-# Hermes tags.env pins, with nothing in this repository setting TERMINAL_TIMEOUT
-# or terminal.timeout. One thing can lower it: the dispatcher gives a worker
-# whose card carries max_runtime_seconds a TERMINAL_TIMEOUT of that figure less
-# 30 s (hermes_cli/kanban_db_dispatch.py), and nothing in this repository sets
-# max_runtime_seconds on a card. A script killed there prints no JSON, and a Cluster Agent
+# Hermes tags.env pins (shellSandboxTerminalTimeoutSeconds in
+# platformagent_manifests.go); without the pin, the TERMINAL_TIMEOUT=60 that
+# Hermes' first boot seeds into .env from its .env.example would win. The
+# dispatcher's max_runtime_seconds rule (hermes_cli/kanban_db_dispatch.py) only
+# ever raises it. A script killed there prints no JSON, and a Cluster Agent
 # with no JSON cannot block its card with a reason, which is the silent crash
 # this script exists to prevent. So checks 4 and 5, the two calls that go
 # through the credential proxy, share one budget under that bound: the tool's
 # default less the margin the file read, the python parse and the JSON need.
 # deploy/shared/terminal_env_pin.py --build-check reads the default out of the
-# Hermes the image ships and fails the build if this mirror disagrees with it.
+# Hermes the image ships and fails the build if this mirror disagrees with it,
+# and tests/test_terminal_env_pin.py holds the operator's pin to the same value.
 #
 # Within the budget, one call is capped at what the broker can take to answer
 # it: in the sandbox `kubectl` is the credential-proxy shim, and the broker
@@ -76,7 +78,15 @@ readonly KUBECONFIG_READ_RC_NO_PARSER=12
 # a margin lets a queued call wait its turn, and past it the broker has
 # answered or refused, so waiting longer only delays the JSON. Each call gets
 # the smaller of that cap and what the budget has left, and a call that hits
-# its cap says which bound it ran into.
+# its cap says which bound it ran into. The shim retries a refusal on its own
+# (credential_proxy_client.py), keeping a retry's admission wait, but not the
+# command's run after it, inside a deadline the caller may shorten through
+# SHIM_RETRY_DEADLINE_ENV. The cap has room for one admission wait and one
+# run: a retry admitted late and then run would carry past it, where
+# `timeout` kills the shim with the broker's reason unread and this script's
+# text stands in for it. So `capped` tells the shim the cap less the margin
+# and the run bound, 60 s, under which no retry fits, and the shim gives up
+# at the first refusal, held or immediate, with that refusal's text.
 #
 # An instruction that passes the tool a larger `timeout` can raise the budget
 # to match through CLUSTER_PREFLIGHT_BUDGET_SECONDS (today no instruction does,
@@ -94,6 +104,10 @@ readonly BROKER_ADMISSION_WAIT_SECONDS=60
 readonly BROKER_KUBECTL_RUN_SECONDS=60
 readonly CAP_MARGIN_SECONDS=5
 readonly KUBECTL_CAP_SECONDS=$((BROKER_ADMISSION_WAIT_SECONDS + BROKER_KUBECTL_RUN_SECONDS + CAP_MARGIN_SECONDS))
+# The shim's variable for the deadline its retries keep to, in seconds from
+# its first send (credential_proxy_client.RETRY_DEADLINE_ENV; test_cluster_preflight.py
+# holds the two equal).
+readonly SHIM_RETRY_DEADLINE_ENV=CREDENTIAL_PROXY_RETRY_DEADLINE_SECONDS
 # The smallest cap a call gets once the budget is spent: one second, because
 # `timeout 0` runs the command uncapped. What `timeout` exits with when it fires.
 readonly KUBECTL_CAP_FLOOR_SECONDS=1
@@ -104,10 +118,38 @@ readonly RC_TIMED_OUT=124
 readonly CONNECTIVITY_FAILURE_RE='i/o timeout|timed out|context deadline exceeded|Client\.Timeout|no route to host|connection refused|network is unreachable|TLS handshake timeout|dial tcp'
 # ...except the shim's own messages, which are the shim or the broker and not
 # the cluster (matched on the shim's prefixes, since the cap text above
-# mentions "the credential proxy's admission wait" and is a real timeout), and
-# anything the API server answered, which "Error from server" fronts: a
-# degraded etcd's "request timed out" was reached, and the list cannot help.
-readonly NOT_A_CONNECTION_FAILURE_RE='credential proxy( token)? unavailable|credential proxy error|credential proxy:|Error from server'
+# mentions "the credential proxy's admission wait" and is a real timeout; only
+# its terminal lines, since a "credential proxy busy ... retrying" line is
+# followed by the admitted attempt's own stderr), and anything the API server
+# answered, which "Error from server" fronts: a degraded etcd's "request timed
+# out" was reached, and the list cannot help.
+readonly NOT_A_CONNECTION_FAILURE_RE='credential proxy( token)? unavailable|credential proxy error|credential proxy:|credential proxy throttled|Error from server'
+# The install-wide refusals kube-proxy and the credential broker give a cluster
+# the platform's operators took out of reach (scope_exclude.py, the proxy's
+# hold.go and exclude.go): check 5 reports these as what they are, not as an
+# unreachable cluster, and offers neither re-scaffolding nor the endpoint remedy.
+readonly SCOPE_HOLD_REFUSAL_RE='scope\.held-cluster'
+readonly SCOPE_EXCLUDE_REFUSAL_RE='scope\.excluded-cluster'
+# The unreadable forms are not an operator's decision: the proxy or the broker
+# can't read the file it was given and refuses every cluster (fail-closed).
+readonly SCOPE_UNREADABLE_REFUSAL_RE='scope\.hold-unreadable|scope\.exclude-unreadable'
+# The hold's reason sits between the first "on hold (spec.hold...): " and the last
+# ". An operator paused agent access to it;" of kube-proxy's or the broker's refusal,
+# so a reason that repeats either phrase is kept whole. Read by python3, which caps it
+# by characters (not bytes) and replaces bytes that are not UTF-8.
+readonly SCOPE_HOLD_REASON_READER='
+import re, sys
+text = " ".join(sys.stdin.buffer.read().decode("utf-8", "replace").split())
+start = re.search(r"on hold \(spec\.hold[.a-z]*\): ", text)
+end = text.rfind(". An operator paused agent access to it;")
+if start and end > start.end():
+    print(text[start.end():end][:int(sys.argv[1])])
+'
+readonly SCOPE_HOLD_REASON_MAX_CHARS=256
+readonly SCOPE_HOLD_REMEDIATION="Report the hold to the user and stop; do not retry, re-scaffold, or work around it. An operator lifts it by removing the cluster from spec.hold."
+readonly SCOPE_UNREADABLE_REASON="The credential broker or Kubernetes API proxy cannot read its scope/hold file, so it refuses every cluster (fail-closed). This is a platform fault, not a hold."
+readonly SCOPE_UNREADABLE_REMEDIATION="Report it to the platform team (check the <agent>-hold / <agent>-config ConfigMap and the pods' mounts); do not retry or re-scaffold."
+readonly SCOPE_EXCLUDE_REMEDIATION="Report the exclusion to the user and stop; do not retry, re-scaffold, or work around it. An operator lets the agents back in by removing the cluster from spec.scope.exclude.clusters."
 # What a shell returns for a command it cannot find or cannot execute.
 readonly RC_COMMAND_NOT_FOUND=127
 readonly RC_COMMAND_NOT_EXECUTABLE=126
@@ -202,8 +244,14 @@ call_cap() {
     [ "$cap" -lt "$KUBECTL_CAP_FLOOR_SECONDS" ] && cap="$KUBECTL_CAP_FLOOR_SECONDS"
     printf '%s' "$cap"
 }
+# The deadline the shim is told under a cap: the cap less the margin and the
+# command's run bound, which the shim's rule does not reserve, so a retry it
+# admitted late would still run out before `timeout` fires; never negative.
+# Under the per-call cap that is 60 s, which no retry fits.
+readonly SHIM_DEADLINE_RESERVE_SECONDS=$((CAP_MARGIN_SECONDS + BROKER_KUBECTL_RUN_SECONDS))
+shim_deadline() { printf '%s' "$(( $1 > SHIM_DEADLINE_RESERVE_SECONDS ? $1 - SHIM_DEADLINE_RESERVE_SECONDS : 0 ))"; }
 if command -v timeout >/dev/null 2>&1; then
-    capped() { timeout "$1" "${@:2}"; }
+    capped() { env "$SHIM_RETRY_DEADLINE_ENV=$(shim_deadline "$1")" timeout "$1" "${@:2}"; }
 else
     capped() { "${@:2}"; }
 fi
@@ -451,6 +499,22 @@ if [ "$STATUS" = "ok" ]; then
                     && ! printf '%s' "$ERR" | grep -Eiq "$NOT_A_CONNECTION_FAILURE_RE"; then
                 REMEDIATION_5="$ENDPOINT_REMEDY $REMEDIATION_5"
             fi
+        fi
+        # A hold or an exclusion is the platform's operators keeping the agents
+        # out, not a cluster that can't be reached: say so, and nothing else.
+        if grep -Eq "$SCOPE_UNREADABLE_REFUSAL_RE" <<<"$ERR"; then
+            REASON_5="$SCOPE_UNREADABLE_REASON"
+            REMEDIATION_5="$SCOPE_UNREADABLE_REMEDIATION"
+        elif grep -Eq "$SCOPE_HOLD_REFUSAL_RE" <<<"$ERR"; then
+            REASON_5="The target cluster is on hold by the platform's operators (spec.hold): kube-proxy and the credential broker refuse its API to every agent."
+            # From the whole message, not ERR_ONE: its 500-character cut can fall
+            # inside a long reason, past which the pattern's anchor is lost.
+            HOLD_REASON="$(printf '%s' "$ERR" | python3 -I -c "$SCOPE_HOLD_REASON_READER" "$SCOPE_HOLD_REASON_MAX_CHARS" 2>/dev/null)"
+            [ -n "$HOLD_REASON" ] && REASON_5="$REASON_5 Reason given: $HOLD_REASON."
+            REMEDIATION_5="$SCOPE_HOLD_REMEDIATION"
+        elif grep -Eq "$SCOPE_EXCLUDE_REFUSAL_RE" <<<"$ERR"; then
+            REASON_5="The target cluster is excluded from this install's scope (spec.scope.exclude.clusters): kube-proxy and the credential broker refuse its API to every agent."
+            REMEDIATION_5="$SCOPE_EXCLUDE_REMEDIATION"
         fi
         fail "5" "$REASON_5" "$REMEDIATION_5" "kubectl cluster-info: $ERR_ONE"
     fi

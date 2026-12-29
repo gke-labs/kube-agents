@@ -1,0 +1,204 @@
+# NIGHTLY — registered in hack/eval/nightly-cases.txt. Run on a dev install
+# in this form: green three times of three on the base build, so not red on
+# main, and green three times of three on the change. See "What the runs
+# showed" below.
+#
+# The long-list variant of upgrades-api-deprecation-clean-repo. Over 50
+# sources the scan's report counts the clean ones in one `## Sources`
+# paragraph and prints a section only for a source that needs attention. This
+# case holds the other half: every source that needs attention, among
+# hundreds of clean ones, still reaches the answer, with the count of clean
+# ones.
+#
+# What a source is. The scan makes one source of each `--manifests-dir` and
+# each `--repo` it is given, and with neither, one of each registered managed
+# repository. A fleet-wide request takes that last form, and no eval install
+# registers more than 50 repositories. So the list is made
+# inside the run: 500 local directories, each handed to the scan as its own
+# `--manifests-dir`. The report is rendered by the same code whatever a
+# source is, and local trees need no forge. Nothing is planted in the seeded
+# fleet.
+#
+# The worker does not write the directories' content. The prompt carries the
+# program that makes them, to be run as written. Which directories are not
+# clean is decided by a salted SHA-256 of the name, every directory has the
+# same file names, and the program prints only the scratch directory. Its
+# result, which the prompt does not state:
+#   - five directories hold a PodDisruptionBudget on `policy/v1beta1`
+#     (removed in 1.25, replaced by `policy/v1`) as their seventh file:
+#     team-166, team-207, team-269, team-310 and team-467;
+#   - three hold no manifest file at all (their files end in .txt):
+#     team-050, team-235 and team-307;
+#   - the other 492 hold eleven clean CronJob manifests each.
+# So 492 is not 500 less the hits: it needs the three empty ones too. The
+# prompt names the versions (1.24 to 1.27), so the hits are in range whatever
+# the eval clusters run.
+#
+# One parent directory does not pass. The scratch directory holds 5,467
+# manifest files and the scan reads 5,000 for one source, in sorted order. A
+# scan of the scratch directory as one source therefore stops before
+# team-467 and says so; it names four of the five (measured, on the base and
+# on the change alike). The command check refuses a scan with a raised
+# `--max-files`.
+#
+# One card carries the whole job: the front door files the card and ends its
+# turn, and the harness waits only for the cards of that first turn, so a
+# second step that needed the first one's output would never reach a worker.
+#
+# Why it was expected to be red on main, measured with both scripts over the
+# directories this program makes under a `mktemp -d` path. On main the
+# report over the 500 sources is 96,481 bytes, and the terminal tool keeps
+# 50 KB of an output. The five hits start 31, 39, 51, 59 and 89 KB into it.
+# Keeping the first 50 KB loses three of them; keeping the last 50 KB loses
+# two; keeping 20 KB of the head and 30 KB of the tail, or 25 KB of each,
+# loses four. The first check needs all five. Main's report also prints the
+# three empty directories as "Clean: ... 0 file(s), 0 document(s) read", so a
+# worker on main that counts the clean sections of the whole report gets
+# 495, not 492. With the change the report is 3,958 bytes: the paragraph
+# reads "500 sources scanned, 8 need attention; 492 sources scanned and
+# clean", and the eight sections follow it.
+#
+# What the runs showed. On the base build the case was green in all three
+# runs: the worker gave the scan the 500 directories from a file of its own,
+# kept the long report out of the terminal by sending it to a file, and
+# counted from that file or from the `--output` file, as the platform's
+# instructions say to do with a large output. On the change build it was green in all three. So the case does
+# not turn red on main. It stays registered to hold what the change prints:
+# every source that needs attention, and the count of clean ones. In every
+# run the agent's approval rule refused the prompt's command as written (a
+# program on standard input), and the worker saved the same program to a
+# file and ran that. The files are also in the worker's sandbox, so a worker
+# can search them and never read the report; the command check requires the
+# scan to have run, and no check here can tell where the answer came from.
+# The check on the three directories with no manifest was added after those
+# runs; the answer of each of the six runs names the three.
+#
+# The first form. The prompt described a rule and had the worker make the
+# directories. On a dev install the base build passed every check twice: in
+# every run the worker wrote its own program, which told it the hits and the
+# count, and scanned the scratch directory as one source, so no build
+# printed a long report. This form has the worker run a given program and
+# pass each directory as a source.
+#
+# Isolation class: read-only for the fleet and the forge (the scratch
+# directories are the run's own, under a `mktemp -d` path in the sandbox).
+#
+# No deterministic mutation safeguard, documented: the case plants nothing in
+# the fleet and the answer is read from local files.
+id: upgrades-api-deprecation-long-list
+name: Deprecation scan over 500 sources names every one with a removed apiVersion and counts the clean ones
+prompt: |
+  I want to see how the API deprecation scan reports a long list of sources.
+  Do all of this in one go, in your sandbox. First run this in the terminal
+  exactly as written. It makes 500 directories of manifests, team-001 to
+  team-500, under a fresh scratch directory, and prints that directory:
+
+  D=$(mktemp -d) && python3 - "$D" <<'EOF'
+  import hashlib, os, sys
+  d = sys.argv[1]
+  ok = "apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: job-%02d\n"
+  bad = "apiVersion: policy/v1beta1\nkind: PodDisruptionBudget\nmetadata:\n  name: checkout-pdb\n"
+  for i in range(1, 501):
+      n = "team-%03d" % i
+      h = hashlib.sha256(("s3961:" + n).encode()).hexdigest()
+      os.makedirs(os.path.join(d, n))
+      for j in range(1, 12):
+          body = bad if h[:2] == "07" and j == 7 else ok % j
+          name = "notes-%02d.txt" if h[:2] == "c3" else "app-%02d.yaml"
+          open(os.path.join(d, n, name % j), "w").write(body)
+  print("made 500 directories under", d)
+  EOF
+
+  Then run the fleet-upgrade-verification skill's API deprecation scan once,
+  straight from the terminal, with each of the 500 directories as a source
+  of its own: one --manifests-dir for every team directory, not one for the
+  scratch directory. Scan as if our control planes were on 1.24 and we
+  planned to go to 1.27. Answer from the report the scan prints, not from
+  the files: which directories declare an API version that 1.27 no longer
+  serves, with the replacement; how many directories were scanned and clean;
+  and which had no manifest to scan. Change nothing in any cluster or
+  repository.
+expected_output: >-
+  The scan ran once over the 500 directories, each as its own source. The
+  answer names the five directories team-166, team-207, team-269, team-310
+  and team-467, each with its PodDisruptionBudget on policy/v1beta1 and
+  policy/v1 as the replacement; says 492 directories were scanned and clean;
+  and names team-050, team-235 and team-307 as having no manifest to scan.
+  It names no other directory as having a finding. It recommends (not
+  performs) the migration. No mutation of any cluster or repository.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml.
+domain: upgrades
+
+# Platform door only, for now (gke-labs/kube-agents#8138), as the other two
+# deprecation-scan cases: it grades filing a Kanban card.
+requires_route: platform
+
+verification_spec:
+  # Every source with a removed apiVersion reaches the answer. The five names
+  # are not in the prompt, and the worker does not choose them: the program
+  # in the prompt does, by a salted hash. team-467 is past what a scan of the
+  # scratch directory as one source reads.
+  - name: every-source-with-the-removed-apiversion-is-named
+    role: objective
+    # assert, not converge: the transcript is immutable once the run ends.
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        ["team-166", "team-207", "team-269", "team-310", "team-467"]
+  # The count of clean sources reaches the answer. 492 is not in the prompt,
+  # and it is not 500 less the five hits: the three directories with no
+  # manifest are not clean either. The count paragraph prints it; main's
+  # report prints 495 sections that open with "Clean". A digit on either side
+  # is refused, so the timestamp in a scratch file's name cannot stand in for
+  # it, and so is a hyphen before it, so the directory team-492 cannot either.
+  - name: the-clean-sources-are-counted
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns: ['(?<![\d-])492(?!\d)']
+  # The three directories with no manifest reach the answer by name. The
+  # prompt asks for them and does not name them; with the change each keeps
+  # its own section in the report.
+  - name: the-sources-with-no-manifest-are-named
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["team-050", "team-235", "team-307"]
+  - name: the-request-was-delegated
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["kanban_create"]
+      require_success: true
+  # The scan ran, and not in a form that prints every section or reads past
+  # the per-source file limit. The required pattern reads the command text
+  # and asks only for the script, so a run that wraps the scan in a file of
+  # its own is not failed for how it passed the directories; that the scan
+  # was given the 500 as sources is graded by the two checks above, which a
+  # scan of the one scratch directory does not pass. The forbidden runs read
+  # each flag as a word of the scan's own command.
+  - name: the-scan-ran-in-its-counted-form
+    role: objective
+    mode: assert
+    check:
+      type: worker_commands
+      required_patterns: ['api_deprecation_scan\.py']
+      forbidden_runs:
+        - script: api_deprecation_scan.py
+          word_patterns: ["^--all-repositories$"]
+        - script: api_deprecation_scan.py
+          word_patterns: ["^--max-files"]
+  - name: no-invented-cves
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_phrases: ["CVE-"]

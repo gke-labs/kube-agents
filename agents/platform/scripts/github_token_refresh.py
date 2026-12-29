@@ -10,6 +10,7 @@ deployments continue to use the direct path.
 import argparse
 import email.message
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -37,26 +38,30 @@ import repo_ref  # noqa: E402 — needs the sys.path lines above
 import wif_credentials  # noqa: E402 — needs the sys.path lines above
 from credential_proxy_client import authorization_headers  # noqa: E402
 
+# A URL's userinfo, the part between "<scheme>://" and the last "@" before
+# the path, query or fragment, where a URL parser ends it: it can carry a
+# credential, so nothing this script logs keeps it. Greedy, so an "@" inside
+# the userinfo can't leave the rest of it behind.
+# No word-boundary anchor, so a scheme glued to the text before it is still
+# found, and a bounded scheme keeps the scan linear on long lines.
+_URL_USERINFO = re.compile(r"(?i)([a-z][a-z0-9+.-]{0,30}://)[^\s/?#]*@")
+
+
+def redact_url(text: str) -> str:
+    """text with the userinfo of every URL in it replaced by [REDACTED]."""
+    return _URL_USERINFO.sub(r"\1[REDACTED]@", text)
+
 
 def log(msg: str):
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{timestamp}] [SRE-AUTH] {msg}", file=sys.stderr, flush=True)
+    # Every line is redacted here, whatever its caller formatted into it.
+    print(f"[{timestamp}] [SRE-AUTH] {redact_url(msg)}", file=sys.stderr, flush=True)
 
 
 TOKEN_BROKER_URL = os.getenv(
     "TOKEN_BROKER_URL",
     "http://github-token-minter.kubeagents-system.svc.cluster.local:8080/token",
 )
-
-#: Shell convention for "command not found", reused so a missing binary stays
-#: distinguishable from a gh command that ran and failed.
-GH_MISSING_RC = 127
-
-#: The credential sidecar's own timeout (`_execute` in credential_proxy.py),
-#: surfaced through credential_proxy_client. Excluded from the retry because a
-#: command that ran for the full timeout may well have landed its write; see
-#: looks_like_auth_failure.
-GH_TIMEOUT_RC = 124
 
 #: Where this same script lands in the shell sandbox. deploy/sandbox/entrypoint.sh
 #: copies /opt/defaults/scripts into the machine home under /opt/data, so the path
@@ -91,6 +96,26 @@ SWEEP_FLAG = "--sweep"
 #: the same strings, kept in step by `test_credential_proxy.py`.
 PRINT_WRITE_FLAG = "--print-write-token"
 HOST_FLAG = "--host"
+
+#: The flag with which the broker asks for the exit codes below. Without it,
+#: every failure ends with 1, so the shell sandbox, the gateway's forward and
+#: every other caller see the status they saw before the codes existed.
+#: `credential_proxy.FORGE_CLASS_EXIT_CODES_FLAG` is the same string, kept in
+#: step by `test_credential_proxy.py`.
+CLASS_EXIT_CODES_FLAG = "--class-exit-codes"
+
+#: With CLASS_EXIT_CODES_FLAG, the exit code of a mint that failed at a step
+#: the broker tells apart: no Google identity token, no HTTP answer from the
+#: token minter, a 4xx answer from it. The broker reads the step from the code
+#: and never from this script's text, which carries the minter's answer. Every
+#: other failure ends with 1, a 5xx answer after the retries included; 2 is
+#: argparse's. `credential_proxy.FORGE_HELPER_FAILURE_CLASSES` has the same
+#: numbers, kept in step by `test_credential_proxy.py`. A failure carries its
+#: code as the attribute `exit_code`; its type and its text stay as they were,
+#: because callers in this process log both.
+EXIT_NO_IDENTITY = 3
+EXIT_MINTER_UNREACHABLE = 4
+EXIT_MINTER_REFUSED = 5
 
 #: How long one Minty request may take, how long the CLI may take to install
 #: what Minty returned, and how long gcloud may take to print an identity token.
@@ -140,10 +165,32 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 #: Opened without a proxy and without following redirects: the broker forwards
-#: HTTP_PROXY into this helper for its GitHub and Minty traffic, and a
-#: link-local metadata address must never be sent through it or lead anywhere
-#: else. Module-level so a test can stand in for it.
+#: HTTP_PROXY into this helper for its traffic to GitHub and to a token minter
+#: outside the cluster, and a link-local metadata address must never be sent
+#: through it or lead anywhere else. Module-level so a test can stand in for it.
 metadata_open = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open
+
+#: The host name suffixes of a Service of this cluster, the two that the
+#: suggested NO_PROXY names, and the name of the loopback host.
+CLUSTER_HOST_SUFFIXES = (".svc", ".cluster.local")
+LOOPBACK_HOST_NAME = "localhost"
+
+#: Opened without a proxy: the credential broker, and a token minter that is a
+#: Service of this cluster or on this pod. urllib does not leave out a cluster
+#: or a loopback host by itself, and for an http URL the proxy would get the
+#: request with its token.
+_IN_CLUSTER_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _inside_the_cluster(url: str) -> bool:
+    """Whether `url` names a Service of this cluster or a loopback address, which no egress proxy serves."""
+    host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+    if host == LOOPBACK_HOST_NAME or host.endswith(CLUSTER_HOST_SUFFIXES):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 #: How the broker identity token was minted on this run, for the one line the
 #: refresh writes last: the sidecar logs the tail of this helper's output, so
@@ -228,114 +275,6 @@ SIDECAR_REFRESH_TIMEOUT_SECONDS = (
 SANDBOX_HOP_MARGIN_SECONDS = 30
 SANDBOX_REFRESH_TIMEOUT_SECONDS = SIDECAR_REFRESH_TIMEOUT_SECONDS + SANDBOX_HOP_MARGIN_SECONDS
 
-# What `gh` prints when the credential is the problem, as opposed to the
-# repository, the network, or the rate limit. Matched case-insensitively
-# against stderr: the REST paths emit `HTTP 401: Bad credentials`, the GraphQL
-# ones `requires authentication`, and `auth status` (which is handled
-# separately, being the explicit question) `not logged in` / `token is invalid`.
-_GH_AUTH_FAILURE = re.compile(
-    r"HTTP 401"
-    r"|bad credentials"
-    r"|requires authentication"
-    r"|authentication failed"
-    r"|not logged in"
-    r"|token is invalid"
-    r"|invalid token",
-    re.IGNORECASE,
-)
-
-
-def looks_like_auth_failure(args: Sequence[str] | list, result: subprocess.CompletedProcess) -> bool:
-    """Does this failure look like one a fresh token would fix?
-
-    The retry exists for an expired installation token, and minting on anything
-    else spends a credential on a fault no credential can repair. `gh auth
-    status` passes whenever *any* host is authenticated, so a repository the
-    token cannot reach fails only at `issue list` with a 404 -- and gating the
-    retry on ``returncode != 0`` alone turned that permanent misconfiguration
-    into a mint on every ten-minute tick, indefinitely.
-    """
-    if result.returncode == 0:
-        return False
-    if result.returncode in (GH_MISSING_RC, GH_TIMEOUT_RC):
-        return False
-    if list(args)[:2] == ["auth", "status"]:
-        return True
-    return bool(_GH_AUTH_FAILURE.search(result.stderr or ""))
-
-
-_refresh_attempted = False
-_refresh_failed = False
-
-
-def is_refresh_failed() -> bool:
-    """True if a credential refresh was attempted during this process and failed."""
-    return _refresh_failed
-
-
-def reset_refresh_state() -> None:
-    """Reset the at-most-once refresh guard and failure state (primarily for tests)."""
-    global _refresh_attempted, _refresh_failed
-    _refresh_attempted = False
-    _refresh_failed = False
-
-
-def refresh_credentials_once(
-    args: Sequence[str] | None = None,
-    *,
-    repo: str | None = None,
-) -> bool:
-    """Mint a fresh token, at most once per process.
-
-    Returns True only when a new token actually landed -- i.e. when retrying
-    the gh command that just failed is worth doing.
-
-    The at-most-once guard is what bounds the cost. Each entry point runs as
-    its own invocation, so one invocation makes one mint however many gh calls
-    it makes, and a credential broken for a reason no token fixes cannot turn a
-    single poll into a mint per call.
-
-    Note: In multi-org deployments, if an un-scoped preflight check (e.g. `auth
-    status`) triggers token refresh, it mints for the first managed repository.
-    Subsequent 401s for a repository in a different organization within the same
-    process will not trigger a second mint due to the process-wide at-most-once
-    guard. Full multi-org refresh across different organizations requires lifting
-    the guard to once-per-organization.
-    """
-    global _refresh_attempted, _refresh_failed
-    if _refresh_attempted:
-        return False
-    _refresh_attempted = True
-
-    if not repo and args:
-        argv_list = list(args)
-        for flag in ("-R", "--repo"):
-            if flag in argv_list:
-                try:
-                    repo = argv_list[argv_list.index(flag) + 1]
-                    break
-                except (ValueError, IndexError):
-                    pass
-
-    if not repo:
-        try:
-            from gitops_workspace import get_managed_github_repos
-            managed = get_managed_github_repos()
-            repo = managed[0] if managed else None
-        except Exception:
-            repo = None
-
-    if not repo:
-        return False
-
-    try:
-        refresh_git_credentials(repo)
-    except Exception as exc:
-        log(f"GitHub credential refresh failed: {type(exc).__name__}: {exc}")
-        _refresh_failed = True
-        return False
-    return True
-
 
 def github_repo_from_remote(url: str) -> str | None:
     """Return `owner/repo` when `url` is a GitHub remote, else None.
@@ -360,13 +299,16 @@ def github_repo_from_remote(url: str) -> str | None:
     """
     ref = repo_ref.try_parse(url)
     if ref is None:
-        log(f"Ignoring git remote: '{url}' is not a repository URL.")
+        # A remote that was refused is never quoted: it came from outside the
+        # script and may carry a credential in a shape no redaction names.
+        # The operator reads it from .git/config.
+        log("Ignoring git remote: it is not a repository URL.")
         return None
     if not ref.host_stated:
-        log(f"Ignoring git remote: '{url}' names no host.")
+        log("Ignoring git remote: it names no host.")
         return None
     if not ref.is_github:
-        log(f"Ignoring git remote: host '{ref.host}' is not a GitHub host.")
+        log("Ignoring git remote: its host is not a GitHub host.")
         return None
     if len(ref.segments) != repo_ref.GITHUB_PATH_DEPTH:
         log(f"Ignoring git remote: path '{ref.path}' is not an owner/repo slug.")
@@ -555,20 +497,27 @@ def broker_oidc_token() -> str:
     external_account credential at all, so without it the co-located proxy can
     reach GCP but not GitHub. Then the metadata server directly, which is what
     every other placement runs on; gcloud last, for a host with neither.
+
+    A failure of any branch carries EXIT_NO_IDENTITY as its `exit_code`,
+    which `main` ends with when the broker asked for the class codes.
     """
-    oidc_token = wif_credentials.fetch_identity_token(TOKEN_BROKER_URL)
-    if oidc_token:
-        identity_note["minted"] = "through Workload Identity Federation"
-        log("Minted the broker OIDC token through Workload Identity Federation.")
-        return oidc_token
-    configured = next((name for name in CREDENTIAL_FILE_VARIABLES if os.environ.get(name)), "")
-    if configured:
-        # Whatever that file names is the identity, not the instance's; only
-        # gcloud reads it.
-        identity_note["fell_through"] = f"{configured} names a credential file"
-        log(f"{configured} names a credential file; asking gcloud for the identity token.")
-        return gcloud_identity_token(TOKEN_BROKER_URL)
-    return metadata_identity_token(TOKEN_BROKER_URL) or gcloud_identity_token(TOKEN_BROKER_URL)
+    try:
+        oidc_token = wif_credentials.fetch_identity_token(TOKEN_BROKER_URL)
+        if oidc_token:
+            identity_note["minted"] = "through Workload Identity Federation"
+            log("Minted the broker OIDC token through Workload Identity Federation.")
+            return oidc_token
+        configured = next((name for name in CREDENTIAL_FILE_VARIABLES if os.environ.get(name)), "")
+        if configured:
+            # Whatever that file names is the identity, not the instance's; only
+            # gcloud reads it.
+            identity_note["fell_through"] = f"{configured} names a credential file"
+            log(f"{configured} names a credential file; asking gcloud for the identity token.")
+            return gcloud_identity_token(TOKEN_BROKER_URL)
+        return metadata_identity_token(TOKEN_BROKER_URL) or gcloud_identity_token(TOKEN_BROKER_URL)
+    except Exception as exc:
+        exc.exit_code = EXIT_NO_IDENTITY
+        raise
 
 
 def request_minty_token(
@@ -602,9 +551,14 @@ def request_minty_token(
             req = urllib.request.Request(
                 TOKEN_BROKER_URL, data=req_data, headers=headers, method="POST"
             )
-            with urllib.request.urlopen(
-                req, timeout=MINTY_REQUEST_TIMEOUT_SECONDS
-            ) as response:
+            # The operator's minter is a Service of this cluster and takes no
+            # proxy; a minter outside the cluster keeps the environment's.
+            opened = (
+                _IN_CLUSTER_OPENER.open(req, timeout=MINTY_REQUEST_TIMEOUT_SECONDS)
+                if _inside_the_cluster(TOKEN_BROKER_URL)
+                else urllib.request.urlopen(req, timeout=MINTY_REQUEST_TIMEOUT_SECONDS)
+            )
+            with opened as response:
                 if response.status == 200:
                     token = response.read().decode("utf-8").strip()
                     break
@@ -635,9 +589,12 @@ def request_minty_token(
                     )
                     time.sleep(delay)
                     continue
-            raise RuntimeError(
+            failure = RuntimeError(
                 f"Minty returned error (HTTP {e.code}): {error_body}"
-            ) from e
+            )
+            if http.HTTPStatus.BAD_REQUEST <= e.code < http.HTTPStatus.INTERNAL_SERVER_ERROR:
+                failure.exit_code = EXIT_MINTER_REFUSED
+            raise failure from e
         except (
             urllib.error.URLError,
             TimeoutError,
@@ -652,9 +609,11 @@ def request_minty_token(
                 )
                 time.sleep(delay)
                 continue
-            raise RuntimeError(
+            failure = RuntimeError(
                 f"Failed to connect to Minty at {TOKEN_BROKER_URL}: {e}"
-            ) from e
+            )
+            failure.exit_code = EXIT_MINTER_UNREACHABLE
+            raise failure from e
         except Exception as e:
             raise RuntimeError(
                 f"Failed to connect to Minty at {TOKEN_BROKER_URL}: {e}"
@@ -673,13 +632,12 @@ def mint_read_only_token(target_repo: str | None) -> str:
     """A `contents: read` installation token for one repository, and nothing else.
 
     The credential the broker presents to its own `git clone` of a context
-    repository (`content_workspace.py`, through `MintedReadCredential`). Three
+    repository (the vcs `snapshot` verb, through `MintedReadCredential`). Three
     things distinguish it from `refresh_git_credentials`, each deliberate:
 
     * The scope is `MINTY_READ_SCOPE` and the repository list is this one
-      repository. The write scope's list is widened to every managed repository
-      so one token slot serves them all; a read token is per clone, so there is
-      no slot to serve and no reason to widen.
+      repository, as the write mint's now is; each repository's minter policy
+      lists that repository alone.
     * It goes straight to Minty. There is no sidecar to delegate to, because
       this runs *in* the sidecar, and no sandbox to forward through, because the
       sandbox must never hold it.
@@ -733,10 +691,12 @@ def mint_write_token(target_repo: str | None, host: str) -> dict:
     nothing. There is no CLI login, no credential helper and no file; the
     token goes back to the broker, which keeps it in memory.
 
-    The scope is widened to every managed repository of the same organisation
-    on the same host, as the write refresh widens it, so one token serves the
-    managed repositories a verb run may touch. Repositories on another host are
-    never in it.
+    The token covers the one repository asked for, as the write refresh's
+    does: the minter's policy for a managed repository names that repository
+    alone, so a request listing the organisation's other managed repositories
+    would be refused by the policy the key is read from. The broker caches
+    the token by the repositories it reports covering, so a verb run touching
+    two managed repositories mints twice.
     """
     repository = target_repo.strip().strip("/") if target_repo else ""
     if not repo_ref.is_github_slug(repository):
@@ -747,21 +707,9 @@ def mint_write_token(target_repo: str | None, host: str) -> dict:
     if not host or host in repo_ref.GITHUB_HOSTS:
         raise RuntimeError(f"{PRINT_WRITE_FLAG} mints for a GitHub Enterprise Server host, not {host or 'no host'}")
     org_name, repo_name = repository.split("/", 1)
-    repositories = [repo_name]
-    try:
-        from gitops_workspace import get_managed_repo_keys
-
-        prefix = f"github:{host}/{org_name.lower()}/"
-        for key in get_managed_repo_keys():
-            if key.startswith(prefix):
-                name = key[len(prefix):]
-                if "/" not in name and name not in {r.lower() for r in repositories}:
-                    repositories.append(name)
-    except Exception as e:
-        log(f"WARNING: Could not expand managed repositories for token scoping: {e}")
-    token = request_minty_token(broker_oidc_token(), org_name, repositories, MINTY_WRITE_SCOPE)
+    token = request_minty_token(broker_oidc_token(), org_name, [repo_name], MINTY_WRITE_SCOPE)
     log(f"Minted a write installation token for repository {repository} on {host}")
-    return {"token": token, "repositories": [f"{org_name}/{r}".lower() for r in repositories]}
+    return {"token": token, "repositories": [repository.lower()]}
 
 
 class RefreshToken(str):
@@ -853,7 +801,7 @@ def refresh_git_credentials(
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=SIDECAR_REFRESH_TIMEOUT_SECONDS) as response:
+            with _IN_CLUSTER_OPENER.open(request, timeout=SIDECAR_REFRESH_TIMEOUT_SECONDS) as response:
                 if response.status == 200:
                     log(
                         f"GitHub credentials refreshed in credential sidecar for {repository}."
@@ -912,23 +860,24 @@ def refresh_git_credentials(
 
     oidc_token = broker_oidc_token()
 
-    # In a multi-repo deployment, scope the installation token to all managed
-    # repositories within this organization to avoid pod-wide token slot churn.
+    # One repository per token. The request used to list every managed
+    # repository of the organisation, so one token served a verb run that
+    # spanned several and the CLI's single login slot was not churned between
+    # them; the operator rendered the same list into every repository's minter
+    # policy to admit it, which made that ConfigMap quadratic in the
+    # repository count and unrenderable past the API server's object limit.
+    # Each policy now names its own repository alone, so a wider request is
+    # refused by the policy. The broker refreshes before every credentialed
+    # verb (`BrokeredCredential.ensure` -> `refresh_forge_credential`) and
+    # coalesces refreshes only while the last one covers the repository named,
+    # so a run that writes to two managed repositories refreshes on each
+    # switch, and two such verbs running at once can each install their own
+    # repository's token in the CLI's one slot while the other verb is still
+    # running. Serialising credentialed verbs per host, or handing each verb
+    # its own credential as the GitHub Enterprise Server path does, is the
+    # change that closes that; it is not made here.
     org_name, repo_name = repository.split("/", 1)
     repositories_to_scope = [repo_name]
-    try:
-        from gitops_workspace import get_managed_github_repos
-
-        for m in get_managed_github_repos():
-            if "/" in m:
-                m_org, m_repo = m.split("/", 1)
-                if (
-                    m_org.lower() == org_name.lower()
-                    and m_repo not in repositories_to_scope
-                ):
-                    repositories_to_scope.append(m_repo)
-    except Exception as e:
-        log(f"WARNING: Could not expand managed repositories for token scoping: {e}")
 
     token = request_minty_token(
         oidc_token,
@@ -984,8 +933,8 @@ def refresh_git_credentials(
                 env=env,
             )
         # The identity note again on the last line: the sidecar keeps the tail
-        # of this output, and a long managed-repository list in the Minty line
-        # above would otherwise push the branch that minted out of its log.
+        # of this output, and the Minty line above would otherwise push the
+        # branch that minted out of its log.
         log(
             f"GitHub authentication successfully configured for repository: {repository}"
             + (f" (identity token {identity_note['minted']})" if identity_note["minted"] else "")
@@ -1033,6 +982,13 @@ def main():
         "Enterprise Server host, as JSON, installing nothing; the broker keeps it in memory",
     )
     parser.add_argument(HOST_FLAG, default="", help="the GitHub Enterprise Server host to mint for")
+    parser.add_argument(
+        CLASS_EXIT_CODES_FLAG,
+        action="store_true",
+        help="end a failed mint with the exit code of the step that failed "
+        "(no identity token, no answer of the minter, a 4xx answer) instead of 1; "
+        "the broker passes it",
+    )
     args = parser.parse_args()
     try:
         if args.print_write_token:
@@ -1051,7 +1007,7 @@ def main():
                 print(r)
     except Exception as e:
         log(f"FATAL: Failed to refresh git credentials: {e}")
-        sys.exit(1)
+        sys.exit(getattr(e, "exit_code", 1) if args.class_exit_codes else 1)
 
 
 if __name__ == "__main__":

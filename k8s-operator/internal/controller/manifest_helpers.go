@@ -25,6 +25,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -51,7 +52,7 @@ func fallbackPlatformAgentImage() string {
 }
 
 const (
-	fallbackFluentBitImage = "fluent/fluent-bit:5.1.2"
+	fallbackFluentBitImage = "fluent/fluent-bit:5.2.2@sha256:eea52a2acac36efb36a1c19b14adce3b739ac2fe75aaa1a2cb6947a314db4caa"
 
 	// Operator-level image overrides for installs that mirror images into a
 	// private registry. Set on the controller-manager Deployment; a CR's
@@ -94,6 +95,17 @@ const (
 	interfaceGoogleChat = "googlechat"
 	interfaceSlack      = "slack"
 	interfaceTeams      = "teams"
+
+	imagePathSeparator   = "/"
+	imageTagSeparator    = ":"
+	imageDigestSeparator = "@"
+
+	// gitRepoSuffix is the optional ".git" suffix stripped when deduplicating
+	// configured repository identifiers for status.usage.repositoriesCount.
+	gitRepoSuffix = ".git"
+	// repoDedupKeySeparator joins forge, namespace, and repository parts when
+	// building a deduplication key for status.usage.repositoriesCount.
+	repoDedupKeySeparator = "|"
 )
 
 // The Kubernetes recommended labels, stamped on every object this controller
@@ -277,6 +289,48 @@ func deriveImageFromOperator(operatorImage, repository string) string {
 		suffix = refPart[tagIdx:]
 	}
 	return prefix + repository + suffix
+}
+
+// extractImageVersion returns only the tag or digest portion of a container
+// image reference (for example, "v0.12.3", "sha-abc1234", or "sha256:...").
+// The registry host and repository path are never returned because private
+// mirrors embed project or tenant identifiers in the path.
+func extractImageVersion(image string) string {
+	image = strings.TrimSpace(image)
+	if image == "" {
+		return ""
+	}
+	refPart := image
+	if lastSlash := strings.LastIndex(image, imagePathSeparator); lastSlash >= 0 {
+		refPart = image[lastSlash+len(imagePathSeparator):]
+	}
+	digestIdx := strings.Index(refPart, imageDigestSeparator)
+	withoutDigest := refPart
+	if digestIdx >= 0 {
+		withoutDigest = refPart[:digestIdx]
+	}
+	if tagIdx := strings.Index(withoutDigest, imageTagSeparator); tagIdx >= 0 {
+		if tag := withoutDigest[tagIdx+len(imageTagSeparator):]; tag != "" {
+			return tag
+		}
+	}
+	if digestIdx >= 0 {
+		if digest := refPart[digestIdx+len(imageDigestSeparator):]; digest != "" {
+			return digest
+		}
+	}
+	return ""
+}
+
+// workloadObservedVersion extracts the running agent version from the
+// platform-agent container in a reconciled gateway workload's PodSpec.
+func workloadObservedVersion(containers []corev1.Container) string {
+	for i := range containers {
+		if containers[i].Name == platformAgentContainerName {
+			return extractImageVersion(containers[i].Image)
+		}
+	}
+	return ""
 }
 
 // defaultPlatformAgentImage returns the agent image used when a CR omits
@@ -487,8 +541,14 @@ func resolveDeploymentReplicasAndStrategy(deployment *agentv1alpha1.DeploymentSp
 	if deployment == nil {
 		return replicasAndStrategyFor(1, false)
 	}
-	scaleToZero := deployment.ScaleToZero != nil && *deployment.ScaleToZero
-	return replicasAndStrategyFor(min(requestedGatewayReplicas(deployment), supportedGatewayReplicas), scaleToZero)
+	return replicasAndStrategyFor(min(requestedGatewayReplicas(deployment), supportedGatewayReplicas), scaleToZeroRequested(deployment))
+}
+
+// scaleToZeroRequested reports whether the spec asks for the gateway at zero
+// replicas. The render and the status writer both read it, so the phase that
+// reports the pause keys on the same predicate as the replica count it reports.
+func scaleToZeroRequested(deployment *agentv1alpha1.DeploymentSpec) bool {
+	return deployment != nil && deployment.ScaleToZero != nil && *deployment.ScaleToZero
 }
 
 // replicasAndStrategyFor is the replica count and strategy for a gateway meant
@@ -573,11 +633,21 @@ func resolveResources(deployment *agentv1alpha1.DeploymentSpec) corev1.ResourceR
 	// kanban cap of six is about 2.6 GiB over the idle set, and 8Gi leaves room
 	// for coordinators that wait on their children while resident without
 	// holding a slot: about fourteen workers at that size in all.
-	// Requests stay at 2Gi, so scheduling is unchanged either way.
+	//
+	// The memory request is 4Gi, not the 2Gi it was, because the request is
+	// the figure that matters twice over. Under node pressure the kubelet
+	// evicts a Burstable pod whose working set is above its request, and the
+	// gateway was evicted three times in four days at 3.1 to 3.5 GiB against
+	// 2Gi. And the kanban dispatcher's memory admission takes the request as
+	// its default budget: the A2A gateway idles at about
+	// 1.5 GiB of working set, so a 2Gi budget admitted no worker at all on the
+	// presubmit install and refused every card after the queue bound. 4Gi
+	// holds the idle set and about five or six workers at 430 MiB, the count
+	// cap's worth, and is what the pod uses when it works (#4758).
 	return corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
 			corev1.ResourceCPU:    resource.MustParse("1"),
-			corev1.ResourceMemory: resource.MustParse("2Gi"),
+			corev1.ResourceMemory: resource.MustParse("4Gi"),
 		},
 		Limits: corev1.ResourceList{
 			corev1.ResourceCPU:    resource.MustParse("3"),
@@ -661,4 +731,59 @@ func resolveActiveInterfaces(agent *agentv1alpha1.PlatformAgent) []string {
 	}
 	slices.Sort(interfaces)
 	return interfaces
+}
+
+// resolveRepositoriesCount counts the distinct configured repositories on
+// agent's spec (from spec.integration.repositories, or 1 when the deprecated
+// spec.integration.github.gitRepo names a repository) with zero network calls.
+// Nil-safe on every pointer along the way; skips empty entries and
+// NoRepositorySentinel.
+func resolveRepositoriesCount(agent *agentv1alpha1.PlatformAgent) int64 {
+	if agent == nil || agent.Spec.Integration == nil {
+		return 0
+	}
+	resolved, err := agent.Spec.Integration.ResolveGit()
+	if err != nil || resolved == nil {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(resolved.Repositories))
+	for _, repo := range resolved.Repositories {
+		if repo == nil {
+			continue
+		}
+		raw := strings.TrimSpace(repo.Repository)
+		if raw == "" || raw == agentv1alpha1.NoRepositorySentinel {
+			continue
+		}
+		var key string
+		if ref, resolveErr := repo.Resolve(); resolveErr == nil && repo.Forge != nil {
+			key = strings.ToLower(repo.Forge.Provider + repoDedupKeySeparator + repo.Forge.RepoURL(ref))
+		} else {
+			normalized := strings.TrimSuffix(strings.ToLower(raw), gitRepoSuffix)
+			key = strings.ToLower(strings.TrimSpace(repo.ForgeName)) +
+				repoDedupKeySeparator +
+				strings.ToLower(strings.TrimSpace(repo.EffectiveNamespace())) +
+				repoDedupKeySeparator +
+				normalized
+		}
+		seen[key] = struct{}{}
+	}
+	return int64(len(seen))
+}
+
+// resolveUsageSizing mirrors status.effectiveSizingTier and the
+// SizingCappedByQuota condition into status.usage so telemetry readers of
+// status.usage see the active sizing state. Returns ("", nil) before sizing
+// has been resolved and no SizingCappedByQuota condition is present.
+func resolveUsageSizing(agent *agentv1alpha1.PlatformAgent) (string, *bool) {
+	if agent == nil {
+		return "", nil
+	}
+	tier := agent.Status.EffectiveSizingTier
+	cappedCond := meta.FindStatusCondition(agent.Status.Conditions, sizingCappedByQuotaConditionType)
+	if tier == "" && cappedCond == nil {
+		return "", nil
+	}
+	capped := cappedCond != nil && cappedCond.Status == metav1.ConditionTrue
+	return tier, ptr.To(capped)
 }

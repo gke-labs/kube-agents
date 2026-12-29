@@ -1,8 +1,9 @@
 """The chart forwards `platformAgent.harness.experimental.shellSandbox.resources` to the CR.
 
 The value is the chart's route to `spec.harness.experimental.shellSandbox.resources`, the
-PlatformAgent field that sizes the shell container. Four things have to hold: a default
-render writes no block at all (an empty one would be pruned by an API server serving an
+PlatformAgent field that sizes the shell container. Five things have to hold: a default
+render writes no `resources` block (and when `runtimeClassName` is also empty, writes no
+`experimental` block at all — an empty one would be pruned by an API server serving an
 older CRD and read as an override by everyone else); a set value reaches the CR under the
 path the operator reads, beside the sandbox's other fields; the schema, which is closed
 under `shellSandbox`, declares the key; the shape check the operator's refusals need fails
@@ -34,6 +35,8 @@ _REQUIRED = [
     "--set", "platformAgent.harness.projectId=ci-project",
 ]
 _VALUE_PATH = "platformAgent.harness.experimental.shellSandbox.resources"
+_RUNTIME_CLASS_PATH = "platformAgent.harness.experimental.shellSandbox.runtimeClassName"
+_DEFAULT_RUNTIME_CLASS = "gvisor"
 _CR_PATH = ("spec", "harness", "experimental", "shellSandbox", "resources")
 _SANDBOX_VALUES_PATH = ("platformAgent", "harness", "experimental", "shellSandbox")
 _GIB = 1024**3
@@ -108,24 +111,34 @@ class ShellSandboxResourcesRenderTest(unittest.TestCase):
         self.assertEqual(len(docs), 1, res.stdout)
         return docs[0]
 
-    def test_default_render_writes_no_experimental_block(self):
+    def test_default_render_writes_no_resources_block(self):
         cr = self._render_cr()
+        self.assertEqual(_cr_sandbox(cr), {"runtimeClassName": _DEFAULT_RUNTIME_CLASS})
+
+    def test_unset_runtime_class_writes_no_experimental_block(self):
+        cr = self._render_cr([f"{_RUNTIME_CLASS_PATH}="])
         self.assertNotIn("experimental", cr["spec"]["harness"])
 
     def test_a_nulled_leaf_alone_writes_no_block(self):
-        cr = self._render_cr(values=_sandbox_values({"limits": {"memory": None}}))
+        cr = self._render_cr([f"{_RUNTIME_CLASS_PATH}="], values=_sandbox_values({"limits": {"memory": None}}))
         self.assertNotIn("experimental", cr["spec"]["harness"])
 
     def test_an_empty_string_leaf_alone_writes_no_block(self):
-        cr = self._render_cr([f"{_VALUE_PATH}.limits.memory="])
+        cr = self._render_cr([f"{_RUNTIME_CLASS_PATH}=", f"{_VALUE_PATH}.limits.memory="])
         self.assertNotIn("experimental", cr["spec"]["harness"])
 
     def test_the_memory_pair_reaches_the_cr_as_written_and_nothing_else(self):
         cr = self._render_cr([f"{_VALUE_PATH}.requests.memory=1Gi", f"{_VALUE_PATH}.limits.memory=3Gi"])
-        # Only the keys set: the operator merges them over its defaults, so the chart
-        # must not pad the block with defaults of its own, nor with the sandbox's other
-        # fields when they are unset.
-        self.assertEqual(_cr_sandbox(cr), {"resources": {"requests": {"memory": "1Gi"}, "limits": {"memory": "3Gi"}}})
+        # Only the keys set (plus the chart's default runtimeClassName): the operator merges
+        # resources over its defaults, so the chart must not pad the block with defaults of
+        # its own, nor with the sandbox's other fields when they are unset.
+        self.assertEqual(
+            _cr_sandbox(cr),
+            {
+                "runtimeClassName": _DEFAULT_RUNTIME_CLASS,
+                "resources": {"requests": {"memory": "1Gi"}, "limits": {"memory": "3Gi"}},
+            },
+        )
 
     def test_a_float_cpu_from_a_values_file_reaches_the_cr_as_a_string(self):
         # The CRD types a quantity as int-or-string; a bare 1.5 is refused by the API server.
@@ -137,11 +150,21 @@ class ShellSandboxResourcesRenderTest(unittest.TestCase):
             "platformAgent.harness.experimental.shellSandbox.image=example.invalid/sandbox:v1",
             f"{_VALUE_PATH}.limits.cpu=4",
         ])
-        self.assertEqual(_cr_sandbox(cr), {"image": "example.invalid/sandbox:v1", "resources": {"limits": {"cpu": "4"}}})
+        self.assertEqual(
+            _cr_sandbox(cr),
+            {
+                "image": "example.invalid/sandbox:v1",
+                "runtimeClassName": _DEFAULT_RUNTIME_CLASS,
+                "resources": {"limits": {"cpu": "4"}},
+            },
+        )
 
     def test_the_sandbox_image_alone_still_renders_without_a_resources_block(self):
         cr = self._render_cr(["platformAgent.harness.experimental.shellSandbox.image=example.invalid/sandbox:v1"])
-        self.assertEqual(_cr_sandbox(cr), {"image": "example.invalid/sandbox:v1"})
+        self.assertEqual(
+            _cr_sandbox(cr),
+            {"image": "example.invalid/sandbox:v1", "runtimeClassName": _DEFAULT_RUNTIME_CLASS},
+        )
 
     def test_the_schema_refuses_an_unknown_key_under_shell_sandbox(self):
         res = self._render_cr(["platformAgent.harness.experimental.shellSandbox.replicas=2"], expect_failure=True)

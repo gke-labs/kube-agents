@@ -48,6 +48,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import forge  # noqa: E402
 import sandbox_exec  # noqa: E402
 import vcs_client  # noqa: E402
+from providers import AVAILABLE as AVAILABLE_FORGES  # noqa: E402
+from providers import validate as provider_validate  # noqa: E402
 
 
 def protocol_members() -> set[str]:
@@ -364,6 +366,12 @@ class IsAgentPullRequestTest(unittest.TestCase):
 class CallTest(BrokerCase):
     """`forge.call`: one verb, one repository, one exception type above it."""
 
+    def test_an_install_wide_verb_goes_to_the_broker_with_no_repository(self):
+        """With no sandbox this is already across the boundary, as `call` is."""
+        self.broker.answers["proposal-listing"] = {"repositories": []}
+        self.assertEqual(forge.call_install("proposal-listing", {}), {"repositories": []})
+        self.assertEqual(self.broker.one("proposal-listing"), {})
+
     def test_the_repository_travels_with_the_verb(self):
         self.broker.answers["capabilities"] = {"acknowledge": True}
         forge.call("capabilities", {}, REPO)
@@ -408,6 +416,12 @@ class CallTest(BrokerCase):
             forge.call("proposal-list", {}, REPO)
         self.assertEqual(ctx.exception.reason, "BROKER_UNREACHABLE")
         self.assertEqual(ctx.exception.value, "the proxy fell over")
+
+    def test_no_time_left_starts_nothing_on_the_direct_path_either(self):
+        with self.assertRaises(forge.ForgeError) as ctx:
+            forge.call("proposal-claim", {}, REPO, timeout_s=0)
+        self.assertEqual(ctx.exception.reason, forge.REASON_SANDBOX_UNREACHABLE)
+        self.assertEqual(self.broker.calls, [])
 
     # -- the one retry -----------------------------------------------------
     def test_a_transient_failure_on_a_read_is_tried_once_more(self):
@@ -556,6 +570,31 @@ class ForwardTest(unittest.TestCase):
         argv = run.call_args.args[0]
         self.assertEqual(argv, ["python3", forge.SANDBOX_FORGE, "call", "identity", "--repository", REPO])
 
+    def test_an_install_wide_verb_crosses_with_no_repository(self):
+        """`proposal-listing` answers for every managed repository, so it names none."""
+        run = self._run(stdout=json.dumps({"answer": {"repositories": []}}))
+        answer = forge.call_install("proposal-listing", {"maxAge": 60}, timeout_s=7)
+        self.assertEqual(answer, {"repositories": []})
+        self.assertEqual(self.broker.calls, [])
+        self.assertEqual(run.call_args.args[0], ["python3", forge.SANDBOX_FORGE, "call-install", "proposal-listing"])
+        self.assertEqual(json.loads(run.call_args.kwargs["stdin"]), {"maxAge": 60})
+        self.assertEqual(run.call_args.kwargs["timeout"], 7)
+
+    def test_an_install_wide_refusal_keeps_its_code(self):
+        self._run(
+            stdout=json.dumps({"refusal": {"message": "off", "code": "PROPOSAL_LISTING_UNAVAILABLE", "detail": "the listing is off"}})
+        )
+        with self.assertRaises(forge.ForgeError) as ctx:
+            forge.call_install("proposal-listing", {})
+        self.assertEqual(ctx.exception.reason, "PROPOSAL_LISTING_UNAVAILABLE")
+        self.assertEqual(ctx.exception.value, "the listing is off")
+
+    def test_an_install_wide_call_takes_only_the_install_wide_verbs(self):
+        run = self._run(stdout=json.dumps({"answer": {}}))
+        with self.assertRaises(ValueError):
+            forge.call_install("proposal-list", {})
+        run.assert_not_called()
+
     def test_the_payload_travels_on_stdin_never_on_the_command_line(self):
         """A comment body is a reviewer's own words, thousands of characters of them.
 
@@ -575,6 +614,74 @@ class ForwardTest(unittest.TestCase):
         run = self._run(stdout=json.dumps({"answer": {}}))
         forge.call("capabilities", {}, REPO)
         self.assertEqual(run.call_args.kwargs["timeout"], forge.FORWARD_TIMEOUT_S)
+
+    def test_a_callers_ceiling_bounds_the_hop(self):
+        """A caller with a deadline passes what is left of it, and the hop gets that."""
+        run = self._run(stdout=json.dumps({"answer": {}}))
+        forge.call("proposal-claim", {}, REPO, timeout_s=7)
+        self.assertEqual(run.call_args.kwargs["timeout"], 7)
+
+    def test_no_ceiling_keeps_the_default_bound(self):
+        run = self._run(stdout=json.dumps({"answer": {}}))
+        forge.call("capabilities", {}, REPO, timeout_s=None)
+        self.assertEqual(run.call_args.kwargs["timeout"], forge.FORWARD_TIMEOUT_S)
+
+    def test_a_timed_out_hop_names_the_ceiling_that_applied(self):
+        self._run(side_effect=subprocess.TimeoutExpired(cmd="ssh", timeout=7))
+        with self.assertRaises(forge.ForgeError) as ctx:
+            forge.call("proposal-claim", {}, REPO, timeout_s=7)
+        self.assertEqual(ctx.exception.reason, forge.REASON_SANDBOX_UNREACHABLE)
+        self.assertIn("within 7s", ctx.exception.value)
+        self.assertNotIn(f"{forge.FORWARD_TIMEOUT_S}s", ctx.exception.value)
+
+    def test_no_time_left_starts_nothing(self):
+        """A caller whose budget is gone gets the timed-out hop's code, without the hop."""
+        for spent in (0, -0.5):
+            with self.subTest(timeout_s=spent):
+                run = self._run(stdout=json.dumps({"answer": {}}))
+                with self.assertRaises(forge.ForgeError) as ctx:
+                    forge.call("proposal-claim", {}, REPO, timeout_s=spent)
+                self.assertEqual(ctx.exception.reason, forge.REASON_SANDBOX_UNREACHABLE)
+                run.assert_not_called()
+                self.assertEqual(self.broker.calls, [])
+
+    def test_the_retry_gets_what_is_left_of_the_ceiling(self):
+        """The ceiling bounds the whole call: a retry is not a second helping of it."""
+        transient = json.dumps(
+            {"refusal": {"message": "blip", "code": "FORGE_UNAVAILABLE"}}
+        )
+        run = self._run(stdout=transient)
+        clock, answer, spent = [100.0], run.return_value, 3.0
+
+        def timed(*args, **kwargs):
+            clock[0] += spent
+            return answer
+
+        run.side_effect = timed
+        with mock.patch.object(forge.time, "monotonic", lambda: clock[0]), \
+                self.assertRaises(forge.ForgeError):
+            forge.call("proposal-list", {}, REPO, retry_transient=True, timeout_s=7)
+        self.assertEqual([c.kwargs["timeout"] for c in run.call_args_list], [7, 7 - spent])
+
+    def test_a_retry_with_no_time_left_is_not_started(self):
+        transient = json.dumps(
+            {"refusal": {"message": "blip", "code": "FORGE_UNAVAILABLE"}}
+        )
+        run = self._run(stdout=transient)
+        clock, answer, spent = [100.0], run.return_value, 8.0
+
+        def timed(*args, **kwargs):
+            clock[0] += spent
+            return answer
+
+        run.side_effect = timed
+        with mock.patch.object(forge.time, "monotonic", lambda: clock[0]), \
+                self.assertNoLogs(forge.LOGGER, "WARNING"), \
+                self.assertRaises(forge.ForgeError) as ctx:
+            forge.call("proposal-list", {}, REPO, retry_transient=True, timeout_s=7)
+        self.assertEqual(ctx.exception.reason, forge.REASON_SANDBOX_UNREACHABLE)
+        self.assertIn("was not retried", str(ctx.exception))
+        self.assertEqual(run.call_count, 1, "the retry had no time left and was not started")
 
     def test_a_refusal_survives_the_crossing_with_its_code(self):
         """Flattening it to "the far side exited 1" loses what the callers act on."""
@@ -686,6 +793,21 @@ class MainTest(unittest.TestCase):
         self.assertEqual(json.loads(out), {"answer": {"identity": {"login": VIEWER}}})
         self.assertEqual(self.broker.one("identity")["repository"], REPO)
 
+    def test_an_install_wide_verb_is_sent_with_no_repository(self):
+        self.broker.answers["proposal-listing"] = {"repositories": []}
+        rc, out = self._main(["call-install", "proposal-listing"], json.dumps({"maxAge": 60}))
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), {"answer": {"repositories": []}})
+        self.assertEqual(self.broker.one("proposal-listing"), {"maxAge": 60})
+
+    def test_the_install_wide_command_refuses_any_other_verb(self):
+        stderr = mock.patch.object(sys, "stderr", io_text(""))
+        stderr.start()
+        self.addCleanup(stderr.stop)
+        with self.assertRaises(SystemExit):
+            self._main(["call-install", "proposal-create"], json.dumps({}))
+        self.assertEqual(self.broker.calls, [])
+
     def test_the_payload_is_forwarded_verbatim(self):
         rc, _ = self._main(
             ["call", "proposal-view", "--repository", REPO],
@@ -753,6 +875,63 @@ class MainTest(unittest.TestCase):
              mock.patch.object(sandbox_exec, "run", far_side):
             answer = forge.call("proposal-commits", {"number": 12, "limit": 100}, REPO)
         self.assertEqual(answer["commits"][0]["sha"], "b" * 40)
+
+    def test_open_memory_proposal_pr_round_trips_through_sandbox_and_cleans_up(self):
+        import shutil
+        import tempfile
+
+        tmp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(tmp_dir, ignore_errors=True))
+        ws = tmp_dir / "ws"
+        ws.mkdir(parents=True)
+
+        def far_side(argv, **kwargs):
+            out = io_text("")
+            with mock.patch.object(sys, "stdin", io_text(kwargs["stdin"])), \
+                 mock.patch.object(sys, "stdout", out):
+                rc = forge.main(argv[2:])
+            return subprocess.CompletedProcess(argv, rc, stdout=out.getvalue(), stderr="")
+
+        def fake_call(verb, payload):
+            self.broker(verb, payload)
+            if verb == "proposal-create":
+                return {"proposal": {"url": "https://forge.invalid/pulls/88", "number": 88}}
+            return {}
+
+        with mock.patch.object(sandbox_exec, "sandbox_enabled", lambda: True), \
+             mock.patch.object(sandbox_exec, "run", far_side), \
+             mock.patch.object(vcs_client, "call", side_effect=fake_call), \
+             mock.patch.object(vcs_client, "clone", return_value={"path": str(ws), "branch": "main", "baseBranch": "main"}) as clone_m, \
+             mock.patch.object(vcs_client, "branch", return_value={"exitCode": 0}) as branch_m, \
+             mock.patch.object(vcs_client, "commit", return_value={"revision": "c1"}) as commit_m, \
+             mock.patch.object(vcs_client, "publish", return_value={"revision": "c1", "decisionMemoryMarkdown": "### Prior decisions and lessons\n- DEC-2026-001"}) as pub_m, \
+             mock.patch.object(vcs_client, "discard", return_value={"removed": str(ws)}) as disc_m:
+            res = forge.open_memory_proposal_pr(
+                repo=REPO,
+                branch="platform-agent/memory/DEC-2026-010",
+                rel_path="knowledge/decisions/DEC-2026-010.md",
+                pr_markdown="---\nid: DEC-2026-010\nstatus: active\n---\n",
+                title="docs(knowledge): record DEC-2026-010 (Keep ttl)",
+                body="Records DEC-2026-010.",
+            )
+
+        self.assertEqual(res, {"url": "https://forge.invalid/pulls/88", "number": 88, "revision": "c1"})
+        clone_m.assert_called_once_with(REPO, key="platform-agent/memory/DEC-2026-010")
+        branch_m.assert_called_once_with(REPO, name="platform-agent/memory/DEC-2026-010", key="platform-agent/memory/DEC-2026-010")
+        commit_m.assert_called_once_with(
+            "docs(knowledge): record DEC-2026-010 (Keep ttl)",
+            paths=["knowledge/decisions/DEC-2026-010.md"],
+            spec=REPO,
+            key="platform-agent/memory/DEC-2026-010",
+        )
+        pub_m.assert_called_once_with(REPO, target="main", key="platform-agent/memory/DEC-2026-010")
+        created_payload = self.broker.one("proposal-create")
+        self.assertIn("### Prior decisions and lessons", created_payload["body"])
+        self.assertEqual(disc_m.call_count, 2)
+        self.assertEqual(
+            (ws / "knowledge/decisions/DEC-2026-010.md").read_text(encoding="utf-8"),
+            "---\nid: DEC-2026-010\nstatus: active\n---\n",
+        )
 
 
 def io_text(value: str):
@@ -1160,7 +1339,11 @@ class ListCommentsTest(BrokerCase):
         sent = self.broker.one("proposal-view")
         self.assertEqual(sent["number"], 12)
         self.assertTrue(sent["comments"])
-        self.assertEqual(sent["limit"], forge.PAGE_SIZE)
+        self.assertEqual(sent["limit"], forge.MAX_CONVERSATION_SIZE)
+
+    def test_conversation_limit_matches_broker_ceiling(self):
+        """Sandbox-side `forge.py` cannot import `providers.validate`, so pin them together."""
+        self.assertEqual(forge.MAX_CONVERSATION_SIZE, provider_validate.MAX_CONVERSATION_SIZE)
 
     def test_rows_are_normalised(self):
         provider = self._provider(
@@ -1280,6 +1463,84 @@ class ListCommentsTest(BrokerCase):
             }
         )
         self.assertEqual(len(provider.list_comments(REPO, self.pr)), 1)
+
+    def _github_proposal_view_for(self, comment_count: int):
+        """Wire `proposal-view` to `GitHubForge` over a paginated fake GitHub API."""
+        issue_comments = [
+            {
+                "id": idx,
+                "user": {"login": "reviewer", "type": "User"},
+                "body": f"comment {idx}",
+                "created_at": f"2026-09-01T00:{idx // 60:02d}:{idx % 60:02d}Z",
+            }
+            for idx in range(1, comment_count + 1)
+        ]
+
+        def fake_api(_method, path, params=None, **_kwargs):
+            if path == f"repos/{REPO}/pulls/12":
+                return {
+                    "number": 12,
+                    "title": "a change",
+                    "state": "open",
+                    "user": {"login": VIEWER, "type": "Bot"},
+                    "head": {
+                        "ref": "platform-agent/fix-1",
+                        "sha": "a" * 40,
+                        "repo": {"full_name": REPO},
+                    },
+                    "base": {"ref": "main"},
+                    "labels": [],
+                    "html_url": f"https://github.com/{REPO}/pull/12",
+                }
+            if path == f"repos/{REPO}/issues/12/comments":
+                per_page = int((params or {}).get("per_page") or 30)
+                page = int((params or {}).get("page") or 1)
+                start = (page - 1) * per_page
+                return issue_comments[start : start + per_page]
+            return []
+
+        gh = next(cls for cls in AVAILABLE_FORGES if cls.name == "github")()
+        return lambda payload: gh.proposal_view(fake_api, REPO, payload)
+
+    def test_a_150_comment_conversation_pages_through_github_forge_without_truncation(self):
+        """A PR thread past 100 comments pages up to the 1,000-comment broker ceiling."""
+        observed = []
+
+        def handle_view(payload):
+            ans = self._github_proposal_view_for(150)(payload)
+            observed.append(ans)
+            return ans
+
+        provider = self.provider(
+            **{
+                "proposal-view": handle_view,
+                "identity": {"identity": {"login": VIEWER, "canWrite": True}},
+            }
+        )
+        comments = provider.list_comments(REPO, self.pr)
+        self.assertEqual(len(comments), 150)
+        self.assertFalse(observed[0]["commentsTruncated"])
+
+    def test_a_1000_comment_conversation_still_fails_closed(self):
+        """At `MAX_CONVERSATION_SIZE` comments, `list_comments` still refuses with `CONVERSATION_TRUNCATED`."""
+        observed = []
+
+        def handle_view(payload):
+            ans = self._github_proposal_view_for(provider_validate.MAX_CONVERSATION_SIZE)(payload)
+            observed.append(ans)
+            return ans
+
+        provider = self.provider(
+            **{
+                "proposal-view": handle_view,
+                "identity": {"identity": {"login": VIEWER, "canWrite": True}},
+            }
+        )
+        with self.assertRaises(forge.ForgeError) as caught:
+            provider.list_comments(REPO, self.pr)
+        self.assertTrue(observed[0]["commentsTruncated"])
+        self.assertEqual(caught.exception.reason, forge.REASON_CONVERSATION_TRUNCATED)
+        self.assertIn(str(forge.MAX_CONVERSATION_SIZE), str(caught.exception))
 
 
 class PostCommentTest(BrokerCase):
@@ -1539,6 +1800,77 @@ class AgentPullRequestOnAHostQualifiedRepoTest(unittest.TestCase):
         self.assertFalse(
             forge.is_agent_pull_request(self.pr("stranger/live"), self.REPO, "bot")
         )
+
+
+class SnapshotRefusalEnvelopeTest(BrokerCase):
+    """Verify `ForgeError` preserves `revision` and `entries` locally and across the sandbox hop."""
+
+    def test_direct_refusal_preserves_revision_and_entries(self):
+        entries = [
+            {"path": "docs", "type": "tree", "bytes": 4096},
+            {"path": "src", "type": "tree", "bytes": 20000000},
+        ]
+        self.broker.refuse["snapshot"] = vcs_client.VcsError(
+            "snapshot exceeds ceiling",
+            code="SNAPSHOT_TOO_LARGE",
+            detail="name paths to narrow",
+            revision="abc123def456",
+            entries=entries,
+        )
+        with self.assertRaises(forge.ForgeError) as ctx:
+            forge.call("snapshot", {"maxBytes": 8388608}, REPO)
+        self.assertEqual(ctx.exception.reason, "SNAPSHOT_TOO_LARGE")
+        self.assertEqual(ctx.exception.revision, "abc123def456")
+        self.assertEqual(ctx.exception.entries, entries)
+
+    def test_sandbox_hop_round_trips_revision_and_entries(self):
+        entries = [{"path": "knowledge", "type": "tree", "bytes": 1024}]
+        self.broker.refuse["snapshot"] = vcs_client.VcsError(
+            "snapshot exceeds ceiling",
+            code="SNAPSHOT_TOO_LARGE",
+            detail="narrow with paths",
+            revision="feedface1234",
+            entries=entries,
+        )
+
+        def far_side(argv, **kwargs):
+            out = io_text("")
+            with mock.patch.object(sys, "stdin", io_text(kwargs["stdin"])), \
+                 mock.patch.object(sys, "stdout", out):
+                rc = forge.main(argv[2:])
+            return subprocess.CompletedProcess(argv, rc, stdout=out.getvalue(), stderr="")
+
+        with mock.patch.object(sandbox_exec, "sandbox_enabled", lambda: True), \
+             mock.patch.object(sandbox_exec, "run", far_side):
+            with self.assertRaises(forge.ForgeError) as ctx:
+                forge.call("snapshot", {"maxBytes": 8388608}, REPO)
+
+        self.assertEqual(ctx.exception.reason, "SNAPSHOT_TOO_LARGE")
+        self.assertEqual(ctx.exception.revision, "feedface1234")
+        self.assertEqual(ctx.exception.entries, entries)
+
+    def test_sandbox_hop_round_trips_path_not_found_revision_without_entries(self):
+        self.broker.refuse["snapshot"] = vcs_client.VcsError(
+            "path not found",
+            code="PATH_NOT_FOUND",
+            revision="deadbeef9999",
+        )
+
+        def far_side(argv, **kwargs):
+            out = io_text("")
+            with mock.patch.object(sys, "stdin", io_text(kwargs["stdin"])), \
+                 mock.patch.object(sys, "stdout", out):
+                rc = forge.main(argv[2:])
+            return subprocess.CompletedProcess(argv, rc, stdout=out.getvalue(), stderr="")
+
+        with mock.patch.object(sandbox_exec, "sandbox_enabled", lambda: True), \
+             mock.patch.object(sandbox_exec, "run", far_side):
+            with self.assertRaises(forge.ForgeError) as ctx:
+                forge.call("snapshot", {"paths": ["docs"]}, REPO)
+
+        self.assertEqual(ctx.exception.reason, "PATH_NOT_FOUND")
+        self.assertEqual(ctx.exception.revision, "deadbeef9999")
+        self.assertIsNone(ctx.exception.entries)
 
 
 if __name__ == "__main__":

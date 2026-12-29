@@ -79,6 +79,7 @@ import time
 from pathlib import Path
 
 import bootstrap_handoff  # beside this script in the pod
+import first_run_report  # beside this script in the pod
 
 SCAN_TASK_TITLE = "First-time environment discovery: write the onboarding inventory report"
 # Second line of defence only — see the module docstring. The marker below is
@@ -100,16 +101,16 @@ SCAN_ASSIGNEE = "platform"
 SCAN_FILED_MARKER = ".bootstrap_scan_filed"
 # Written by bootstrap_delivery.py once the report is delivered; past it there is
 # nothing left to hand off.
-COMPLETED_MARKER = ".bootstrap_completed"
+COMPLETED_MARKER = first_run_report.COMPLETED_FILE
 
 # The scan runs as a `platform` worker, whose HERMES_HOME is the platform profile
 # home, but the delivery job looks for the report at one absolute path: on the
 # sandbox pod when the shell sandbox is on, in the Chat Agent's home when it is
 # off. Pin the output to that path so both halves agree.
-INVENTORY_PATH = "/opt/data/INVENTORY.md"
+INVENTORY_PATH = f"{first_run_report.SANDBOX_HOME}/{first_run_report.REPORT_NAME}"
 # Every finding, no length limit, never delivered directly; bootstrap_handoff.py
 # writes it. It stays on disk after delivery so the user can ask for the full inventory.
-RAW_INVENTORY_PATH = "/opt/data/INVENTORY.raw.md"
+RAW_INVENTORY_PATH = f"{first_run_report.SANDBOX_HOME}/{first_run_report.RAW_REPORT_NAME}"
 INSTRUCTIONS_PATHS = (
     "/opt/data/profiles/platform/governance/inventory.md",
     "/opt/platform-template/governance/inventory.md",
@@ -122,6 +123,13 @@ CLUSTER_AUDIT_INSTRUCTIONS_PATHS = (
     "/opt/data/profiles/platform/governance/cluster_inventory_audit_sop.md",
     "/opt/platform-template/governance/cluster_inventory_audit_sop.md",
 )
+# The sweep worker's Step 3 as one command per cluster: reads Steps 2 to 4 of
+# the single-cluster SOP and prints its Step 5 `metadata` object. It lives in
+# the fleet-audit skill tree the shell sandbox stages from its image, beside
+# the other collectors, and runs where the worker's terminal does.
+CLUSTER_INVENTORY_COLLECTOR_PATH = "/opt/data/profiles/platform/skills/fleet-audit/scripts/cluster_inventory_collect.py"
+# Where that script leaves each cluster's object for the hand-off (bootstrap_handoff.SWEEP_DIR).
+SWEEP_DIR = bootstrap_handoff.SWEEP_DIR
 # Present only where per-cluster agents are deployed. When absent, the sweep degrades to
 # a single-agent walk of the fleet; when present, the gate files one audit card per Cluster
 # Agent up to the first-run cap, and the sweep audits the rest.
@@ -159,6 +167,15 @@ RECONCILE_SETTLE_SECONDS = 30
 # script, because the hourly `cluster-agent-reconcile` job runs it too and the
 # gateway's cron lock is per job id — a lock held here would not keep the two apart.
 RECONCILE_ALREADY_RUNNING = 4
+# `cluster_agent_reconcile.EXIT_CREATES_DEFERRED`: the run created its cap's worth of
+# profiles (BOOTSTRAP_MAX_CREATES_PER_TICK there, 100 by default) and left the rest for
+# the next run, so a fleet too large to scaffold inside the ceiling below arrives in
+# batches, one tick apart, rather than being killed mid-run every tick. Nothing failed,
+# so the attempt is given back as for a held lock.
+RECONCILE_CREATES_DEFERRED = 5
+# How much of the reconcile's stderr a deferral line repeats: its last lines carry the
+# created/deferred counts.
+RECONCILE_STDERR_TAIL_CHARS = 500
 # After this many failed reconciles, AND this much wall clock since the first of them,
 # the sweep proceeds anyway. A reconcile that cannot succeed (no IAM to list clusters)
 # must not hold onboarding shut forever — a solo sweep is a worse report, no report is
@@ -271,6 +288,8 @@ def cluster_agents(capped: bool = True) -> list[dict]:
             "key": f"{CLUSTER_IDEMPOTENCY_KEY_PREFIX}{name}",
             "title": f"Report cluster inventory: {label}",
             "cluster_label": label,
+            # The hand-off predicts the collector's file for a cluster past the cap from this.
+            "identity": {k: identity[k] for k in ("project", "location", "cluster")},
         })
     # The first-run cap (#3702): the first so many by profile name, a stable
     # order across ticks; the rest stay off the roster, so the sweep audits them.
@@ -557,6 +576,20 @@ def ensure_cluster_agents(data_dir: Path) -> bool:
         _record_reconcile_attempt(data_dir, attempts, since)
         return False
 
+    if proc.returncode == RECONCILE_CREATES_DEFERRED:
+        # The run made progress and stopped at its cap; the next tick continues from
+        # the profiles it left. The listing succeeded and a cap's worth of creates did,
+        # so the reconcile can succeed here: the streak ends as it does on exit 0, and
+        # the give-up clock starts over. Carrying the old streak through would let the
+        # IAM-propagation failures a fresh install starts with trip the clock while the
+        # batches were still landing, and file the sweep against a partial roster.
+        _record_reconcile_attempt(data_dir, 0)
+        sys.stderr.write(
+            "bootstrap_scan_gate: reconcile created a batch of Cluster Agents and deferred the rest "
+            f"to the next tick. stderr: {proc.stderr.strip()[-RECONCILE_STDERR_TAIL_CHARS:]}\n"
+        )
+        return False
+
     if proc.returncode != 0:
         sys.stderr.write(
             f"bootstrap_scan_gate: reconcile exited {proc.returncode}; "
@@ -589,8 +622,8 @@ def should_skip(data_dir: Path) -> bool:
     """
     return (
         (data_dir / SCAN_FILED_MARKER).exists()
-        or (data_dir / "INVENTORY.raw.md").exists()
-        or (data_dir / "INVENTORY.md").exists()
+        or (data_dir / first_run_report.RAW_REPORT_NAME).exists()
+        or (data_dir / first_run_report.REPORT_NAME).exists()
         or (data_dir / COMPLETED_MARKER).exists()
     )
 
@@ -665,17 +698,29 @@ def _task_body(cap: int | None = None, ready: list[dict] | None = None) -> str:
         "list above is `(none)`, there are no Cluster Agents: audit every cluster yourself in "
         "Step 3.** That is the normal case for a single-cluster install and it is not an "
         "error.\n\n"
-        "**Step 3 — audit the clusters the list does not cover**, following Steps 2 to 4 of the "
-        "single-cluster audit SOP (its own numbering) for each, reading whichever of these "
-        f"exists:\n{cluster_audit_list}\n\n"
-        f"and record each in that SOP's `metadata` shape. {step3_count}\n\n"
+        "**Step 3 — audit the clusters the list does not cover.** For each one run, once, from your "
+        "card's workspace (its environment names your card, which the file carries), with the "
+        "terminal's `timeout` set to 600:\n\n"
+        f"    {CLUSTER_INVENTORY_COLLECTOR_PATH} --project <project> --location <location> --cluster <cluster> "
+        "--sweep-id <this card's id>\n\n"
+        "It reads Steps 2 to 4 of the single-cluster audit SOP in three reads (one gcloud describe "
+        "through the credential proxy, two paged kubectl dumps through the sandbox's kube-proxy "
+        "kubeconfig), writes that SOP's `metadata` object to "
+        f"`{SWEEP_DIR}/<project>__<location>__<cluster>.json`, where the onboarding gate reads it, and "
+        "prints it; any read that failed is in its `gaps`. Do not copy the object anywhere: the gate "
+        "takes it from the file. Do not walk the SOP by hand for a cluster the script answered; walk "
+        "it (its own numbering, reading whichever of these exists) only where the script itself "
+        f"cannot run, and record that walk's object in Step 4:\n{cluster_audit_list}\n\n"
+        f"{step3_count}\n\n"
         "**Step 4 — complete this card now. Do not wait for the per-cluster cards, do not write "
         f"`{RAW_INVENTORY_PATH}` or `{INVENTORY_PATH}`, and do not file a ranking card.** The "
         "onboarding gate waits for the per-cluster cards, writes the raw findings from their "
         "`metadata`, and files the ranking card itself. Call `kanban_complete` with a short "
         "factual `result` and this `metadata`: `fleet` — one `{project, cluster, location, "
-        "status}` object per cluster Step 1 listed; `clusters` — the Step 3 audits, each in the "
-        "single-cluster SOP's shape (an empty list only when no cluster lacked a Cluster Agent and none "
+        "status}` object per cluster Step 1 listed; `clusters` — one `{project, location, cluster, "
+        "gaps}` entry per cluster Step 3 audited, naming it and nothing more when the script wrote "
+        "its file (the gate reads the audit from the file), the SOP's full object only for a by-hand "
+        "walk (an empty list only when no cluster lacked a Cluster Agent and none "
         "was past the first-run cap); `telemetry` — "
         "the PlatformAgent's `.status.telemetry`, one line; `gaps` — anything you could not do, and why. A cluster you could not reach goes in `gaps`, not "
         "silently out of `fleet`.\n\n"

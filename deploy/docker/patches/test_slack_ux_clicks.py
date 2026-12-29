@@ -2,11 +2,9 @@
 
 Run: python3 -m pytest deploy/docker/patches/test_slack_ux_clicks.py
 
-The fixture carries the shape of upstream's ``_register_bolt_handlers`` around
-the anchor (v2026.9.14). The tests apply the patch, exec both the patched and
-the unpatched fixture, and compare the listeners each wires: with the flag off
-they must be identical, which is the flag-off identity for this surface. The
-runtime module is driven with a stub adapter.
+The fixture carries the shape of upstream's ``_register_bolt_handlers``
+(v2026.9.14), for the verifier's read of the adapter members the runtime module
+calls. The runtime module is driven with a stub adapter.
 """
 
 import ast
@@ -29,11 +27,12 @@ SCRIPTS = HERE.parents[2] / "agents" / "platform" / "scripts"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(SCRIPTS))
 
-import apply_slack_ux_clicks as applier
 import slack_presenter as presenter
 import slack_ux_clicks as runtime
 import slack_ux_incident as incident
 import verify_slack_ux_clicks as verifier
+
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
 
 UPSTREAM = '''\
 """Fixture standing in for plugins/platforms/slack/adapter.py."""
@@ -156,7 +155,7 @@ class _Root:
 
     def __init__(self):
         self.dir = Path(tempfile.mkdtemp())
-        adapter = self.dir / applier.RELATIVE
+        adapter = self.dir / verifier.ADAPTER
         adapter.parent.mkdir(parents=True)
         adapter.write_text(UPSTREAM)
         gateway = self.dir / "gateway"
@@ -164,60 +163,20 @@ class _Root:
         shutil.copy(HERE / "slack_ux_clicks.py", gateway / "slack_ux_clicks.py")
         (gateway / "__init__.py").write_text("")
 
-    def load(self, name):
-        """Exec the (possibly patched) fixture adapter with ``gateway`` importable."""
-        sys.path.insert(0, str(self.dir))
-        try:
-            sys.modules.pop("gateway", None)
-            sys.modules.pop("gateway.slack_ux_clicks", None)
-            namespace = {"__name__": name}
-            exec(compile((self.dir / applier.RELATIVE).read_text(), name, "exec"), namespace)  # noqa: S102
-            return namespace
-        finally:
-            sys.path.remove(str(self.dir))
-
     def cleanup(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-def _listeners(namespace):
-    adapter = namespace["SlackAdapter"]()
-    adapter._register_bolt_handlers()
-    return adapter._app.listeners
-
-
-class ApplierTest(unittest.TestCase):
+class VerifierTest(unittest.TestCase):
     def setUp(self):
         self.root = _Root()
         self.addCleanup(self.root.cleanup)
 
-    def test_applies_once(self):
-        applier.apply(self.root.dir)
-        text = (self.root.dir / applier.RELATIVE).read_text()
-        self.assertEqual(text.count(applier.BUILD_MARKER), 1)
-        with self.assertRaises(SystemExit):
-            applier.apply(self.root.dir)
-
-    def test_drifted_anchor_fails_loudly(self):
-        path = self.root.dir / applier.RELATIVE
-        drifted = UPSTREAM.replace("        self._register_plugin_action_handlers()\n", "")
-        path.write_text(drifted)
-        with self.assertRaises(SystemExit) as caught:
-            applier.apply(self.root.dir)
-        self.assertIn("plugin action handler wiring", str(caught.exception))
-        self.assertEqual(path.read_text(), drifted)
-
-    def test_verifier_passes_on_patched_tree(self):
-        applier.apply(self.root.dir)
+    def test_verifier_passes_on_the_adapter_fixture(self):
         verifier.main(self.root.dir)
 
-    def test_verifier_refuses_unpatched_tree(self):
-        with self.assertRaises(SystemExit):
-            verifier.main(self.root.dir)
-
     def test_verifier_refuses_an_adapter_missing_what_the_runtime_calls(self):
-        applier.apply(self.root.dir)
-        path = self.root.dir / applier.RELATIVE
+        path = self.root.dir / verifier.ADAPTER
         patched = path.read_text()
         returns = "return team_id, action_id, value, message, msg_ts, channel_id, user_name, user_id"
         for old, new, named in (
@@ -306,47 +265,18 @@ class ApplierTest(unittest.TestCase):
         self.assertTrue(verifier._accepts(annotated, 1, ()))
 
     def test_verifier_refuses_an_adapter_whose_bolt_app_is_renamed(self):
-        applier.apply(self.root.dir)
-        path = self.root.dir / applier.RELATIVE
+        path = self.root.dir / verifier.ADAPTER
         path.write_text(path.read_text().replace("self._app", "self._bolt_app"))
         with self.assertRaises(SystemExit) as caught:
             verifier.main(self.root.dir)
         self.assertIn("self._app", str(caught.exception))
 
     def test_verifier_refuses_an_adapter_that_only_mentions_its_bolt_app(self):
-        applier.apply(self.root.dir)
-        path = self.root.dir / applier.RELATIVE
+        path = self.root.dir / verifier.ADAPTER
         path.write_text(path.read_text().replace("self._app.action(", "self._bolt_app.action("))
         with self.assertRaises(SystemExit) as caught:
             verifier.main(self.root.dir)
         self.assertIn("self._app", str(caught.exception))
-
-
-class FlagOffIdentityTest(unittest.TestCase):
-    """With KAGE_SLACK_UX off the patched adapter wires exactly upstream's listeners."""
-
-    def test_identical_to_upstream(self):
-        root = _Root()
-        self.addCleanup(root.cleanup)
-        upstream = root.load("upstream_fixture")
-        applier.apply(root.dir)
-        patched = root.load("patched_fixture")
-        for value in ("", "0", "false"):
-            with self.subTest(flag=value), mock.patch.dict(os.environ, {"KAGE_SLACK_UX": value}):
-                self.assertEqual(_listeners(patched), _listeners(upstream))
-
-    def test_flag_on_registers_after_the_plugin_handlers(self):
-        root = _Root()
-        self.addCleanup(root.cleanup)
-        applier.apply(root.dir)
-        patched = root.load("patched_fixture_on")
-        with mock.patch.dict(os.environ, {"KAGE_SLACK_UX": "1"}):
-            listeners = _listeners(patched)
-        self.assertEqual(listeners[1], "plugin_action")
-        self.assertEqual(
-            listeners[2:],
-            [presenter.CHOICE_ACTION_ID_PATTERN, presenter.LINK_ACTION_ID_PATTERN, runtime.BOARD_ACTION_ID_PATTERN],
-        )
 
 
 class BoardActionTest(unittest.TestCase):
@@ -475,6 +405,55 @@ class BoardActionTest(unittest.TestCase):
                                    ("kage_board.delete", False), ("kage.choice.0", False)):
             with self.subTest(action_id=action_id):
                 self.assertEqual(bool(runtime.BOARD_ACTION_ID_PATTERN.match(action_id)), matched)
+class BoardRequestProxyTest(unittest.TestCase):
+    """Session KV is on the pod's loopback address. With a proxy variable and no NO_PROXY
+    entry for it, urllib hands the request to the proxy."""
+
+    def test_a_proxy_in_the_environment_is_not_used_to_reach_session_kv(self):
+        import http.server
+        import socket
+        import threading
+        import urllib.request
+
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802 - the stdlib's name
+                sent = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                seen.append((self.path, self.headers.get("Authorization"), sent))
+                answer = json.dumps({"results": [{"id": "t_1", "outcome": "done"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            proxy = f"http://127.0.0.1:{closed.getsockname()[1]}"
+        # A plain `urlopen` builds its opener at the first call and keeps it. The
+        # test drops the kept one, so that a call that went back to `urlopen`
+        # reads this environment and goes to the closed port.
+        with mock.patch.object(runtime, "SESSION_KV_URL", url), \
+                mock.patch.dict(os.environ, {runtime.SESSION_KV_KEY_ENV: "k", "http_proxy": proxy, "HTTP_PROXY": proxy}), \
+                mock.patch.object(urllib.request, "_opener", None):
+            for name in ("no_proxy", "NO_PROXY"):
+                os.environ.pop(name, None)
+            results = runtime._board_request("retry", ["t_1"], "U1")
+        self.assertEqual(results, [{"id": "t_1", "outcome": "done"}])
+        self.assertEqual(
+            seen,
+            [(runtime.BOARD_ACTIONS_PATH, "Bearer k", {"action": "retry", "tasks": ["t_1"], "by": "U1"})],
+        )
+
+
 class ActionIdTest(unittest.TestCase):
     def test_choice_pattern_matches_the_presenters_choice_buttons_only(self):
         ids = [
@@ -642,9 +621,12 @@ def _message(thread=THREAD):
     return message
 
 
-def _alert_choice(index, value):
-    """A click on an incident alert's option, on the alert itself: the thread's parent."""
-    return _choice(index, value, prefix=incident.ACTION_PREFIX, thread=None)
+def _alert_choice(index, shown, value="apply Option B"):
+    """A click on an incident alert's option, on the alert itself: the thread's parent.
+
+    The button shows ``shown`` and carries ``value``, by default the fixed reply of Option B.
+    """
+    return _choice(index, value, shown=shown, prefix=incident.ACTION_PREFIX, thread=None)
 
 
 def _choice(index=1, value="Leave it", shown=None, prefix="kage", **message_kwargs):
@@ -961,6 +943,57 @@ class RuntimeTest(unittest.TestCase):
         self._answer(adapter, body, action)
         return (entry[1] for entry in adapter.log)
 
+    def test_a_findings_nudge_button_names_the_row_of_its_own_card(self):
+        """The nudge's card on the relay path: its button's value is the label and the card's
+        first row, a line the card shows whole. So a click under an earlier card of the day
+        names that card's row, whatever a later card stored for the thread."""
+        import findings_nudge_card
+
+        card = {
+            "version": 1,
+            "text": "fallback",
+            "headline": "2 critical issues will delay or block cluster upgrades",
+            "note": "· 4 open issues covering 4 objects on 2 clusters",
+            "rows": [
+                {
+                    "severity": "critical",
+                    "text": "**kube-system/istiod** on `prod-central` — PodDisruptionBudget blocks drain",
+                    "detail": "Allow at least 1 disruption.",
+                },
+                {"severity": "critical", "text": "**gke-pool-1** on `prod-central` — Orphan Node has no backing VM"},
+            ],
+            "choices": ["Fix first issue"],
+            "replies": {"Fix first issue": "Fix first issue: kube-system/istiod on prod-central — PodDisruptionBudget blocks drain"},
+        }
+        blocks, _ = findings_nudge_card.blocks_from_card(card)
+        (button,) = [element for block in blocks if block["type"] == "actions" for element in block["elements"]]
+        self.assertEqual(button["value"], card["replies"]["Fix first issue"])
+        self.assertEqual(
+            runtime._turn("Fix first issue", button["value"], {"blocks": blocks}),
+            "Fix first issue: kube-system/istiod on prod-central — PodDisruptionBudget blocks drain",
+        )
+        # A value that named a row this card does not show would send the label alone.
+        self.assertEqual(
+            runtime._turn("Fix first issue", "Fix first issue: billing/worker on staging-east", {"blocks": blocks}),
+            "Fix first issue",
+        )
+
+    def test_a_findings_nudge_button_names_a_row_too_long_for_the_card(self):
+        """A real nudge with a title past the card's row limit: the nudge cuts the row where
+        the card shows it whole, so the click still names it and does not send the label alone."""
+        import findings_nudge
+        import findings_nudge_card
+        from test_findings_nudge import finding, plan_for
+
+        rows = [finding(id="a", title="word " * 100)]
+        bundle = findings_nudge.build_nudge(plan_for(rows), 1, False, rows=rows)
+        label = bundle.card["choices"][0]
+        blocks, _ = findings_nudge_card.blocks_from_card(bundle.card)
+        (button,) = [element for block in blocks if block["type"] == "actions" for element in block["elements"]]
+        turn = runtime._turn(label, button["value"], {"blocks": blocks})
+        self.assertTrue(turn.startswith(f"{label}: payments/api on prod — word word"))
+        self.assertGreater(len(turn), len(label))
+
     def test_a_session_that_never_read_the_card_is_told_which_finding(self):
         # An existing session in the thread is not re-hydrated with it, so the turn itself names the row the card shows.
         update, turn = self._card_click("Fix the first one: seeded-b and seeded-c admit privileged pods")
@@ -1212,8 +1245,8 @@ class RuntimeTest(unittest.TestCase):
         _run(presenter.ack_link_click(ack, {}, {"action_id": "kage.link.0"}))
         self.assertEqual(acks, [True])
 
-    def _incident(self, adapter, value="Apply Option B", edited=None, channel_name=None):
-        body, action = _alert_choice(1, value)
+    def _incident(self, adapter, shown="Apply Option B", edited=None, channel_name=None):
+        body, action = _alert_choice(1, shown)
         if edited:
             body["message"]["edited"] = {"user": "B1", "ts": edited}
         if channel_name is not None:
@@ -1403,21 +1436,30 @@ class RuntimeTest(unittest.TestCase):
                 self._incident(adapter)
                 check(adapter)
 
-    def _options_incident(self, adapter, *replies, recommended=None, user=None):
-        """An alert whose option buttons send ``replies``, each showing its title, the last one clicked by ``user``."""
+    def _options_incident(self, adapter, *replies, recommended=None, user=None, text=None):
+        """An alert with one option button per entry of ``replies``, the last one clicked by ``user``.
+
+        Each entry names an option as "<its reply>: <its title>". The button shows the title and
+        carries the reply alone, and the message's text offers each title whole, as
+        ``slack_ux_incident`` draws and writes them. ``text`` replaces that text.
+        """
         forms = [runtime.BUTTON_FORM.fullmatch(reply) for reply in replies]
         choices = [
             incident._option_choice(form.group(1), form.group(2), i == recommended)
-            if form.group(1) else (form.group(2), reply, i == recommended)
-            for i, (form, reply) in enumerate(zip(forms, replies))
+            if form.group(1) else (form.group(2), incident.SINGLE_REPLY, i == recommended)
+            for i, form in enumerate(forms)
         ]
-        triage = {"headline": "Pod OOMKilled", "links": [], "fold_title": "Options", "choices": choices}
-        body, action = _alert_choice(len(replies) - 1, replies[-1])
+        triage = {
+            "headline": "Pod OOMKilled", "links": [], "fold_title": "Options", "choices": choices,
+            "titles": [incident._own_title(form.group(2)) for form in forms],
+        }
+        body, action = _alert_choice(len(replies) - 1, "")
         if user is not None:
             body["user"] = user
+        body["message"]["text"] = incident.fallback_text(triage) if text is None else text
         body["message"]["blocks"] = incident.blocks_triage(triage, [])
         clicked = body["message"]["blocks"][1]["elements"][len(replies) - 1]
-        action["text"] = clicked["text"]
+        action["text"], action["value"] = clicked["text"], clicked["value"]
         self._answer(adapter, body, action)
 
     def test_a_colon_counts_only_before_that_options_own_text(self):
@@ -1435,9 +1477,19 @@ class RuntimeTest(unittest.TestCase):
             )),
             (single, self._drops, ("apply: roll back checkout-gateway",)),
             (single, self._runs, ("apply: no wait", "apply A: Roll back checkout-gateway")),
-            # The text after the colon is matched as typed: an apostrophe, a title the button clips,
-            # and an ampersand as Slack sends it.
-            (quoted, self._drops, ("apply A: Don't restart it", f"apply B: {long_title}", "apply C: Scale &amp; wait")),
+            # The text after the colon is matched as typed: an apostrophe, a title as the button
+            # clips it, and an ampersand as Slack sends it.
+            (quoted, self._drops, (
+                "apply A: Don't restart it", f"apply B: {presenter._clip(long_title, presenter.BUTTON_TEXT_MAX)}",
+                "apply C: Scale &amp; wait",
+            )),
+            # The alert's text offers the title whole, and the button shows a stem of it: the whole
+            # title is that option's too.
+            (quoted, self._drops, (f"apply B: {long_title}", f"apply Option B: {long_title}.")),
+            # Less than the stem, the title under another letter, and the start of a title no button clips.
+            (quoted, self._runs, (
+                f"apply B: {long_title[:40]}", f"apply C: {long_title}", "apply A: Don't restart it now",
+            )),
         ]
         for labels, check, texts in cases:
             for text in texts:
@@ -1447,14 +1499,166 @@ class RuntimeTest(unittest.TestCase):
                     self._options_incident(adapter, *labels)
                     check(adapter)
 
+    def test_other_words_after_a_clipped_title_do_not_drop_the_click(self):
+        title = "Roll back checkout-gateway to the last revision that served without OOMKills in prod"
+        lettered = ("apply Option A: Raise the limit", f"apply Option B: {title}")
+        # The labels of the alert, the recommended option, and how a reply names the clipped option.
+        forms = ((lettered, None, "apply B"), (lettered, 1, "apply Option B"), ((f"apply: {title}",), None, "apply"))
+        for labels, recommended, reply in forms:
+            # The recommended button clips the title shorter, to keep room for its suffix.
+            room = presenter.BUTTON_TEXT_MAX - (len(incident.RECOMMENDED_SUFFIX) if recommended else 0)
+            shown = presenter._clip(title, room)
+            stem = shown.removesuffix("…")
+            self.assertLess(len(stem), len(title))
+            cases = (
+                # The title to its end, whole or as the button shows it, with the ellipsis or without.
+                (self._drops, f"{reply}: {title}"),
+                (self._drops, f"{reply}: {title.lower()}."),
+                (self._drops, f"{reply}: {shown}"),
+                (self._drops, f"{reply}: {stem}"),
+                # Other words after the whole title, and after the shown part of it.
+                (self._runs, f"{reply}: {title}, then wait for the canary"),
+                (self._runs, f"{reply}: {title} - wait, not yet"),
+                (self._runs, f"{reply}: {stem} but not in prod"),
+                (self._runs, f"{reply}: {shown} but not in prod"),
+                # More than the button shows and less than the whole title.
+                (self._runs, f"{reply}: {title.rsplit(' ', 1)[0]}"),
+            )
+            for check, text in cases:
+                with self.subTest(recommended=recommended, text=text):
+                    importlib.reload(runtime)
+                    adapter = _Adapter(replies=[{"type": "message", "user": "U2", "text": text, "ts": "223.000"}])
+                    self._options_incident(adapter, *labels, recommended=recommended)
+                    check(adapter)
+
+    def test_a_clipped_title_counts_whole_only_as_the_alerts_text_offers_it(self):
+        title = "Roll back checkout-gateway to the last revision that served without OOMKills in prod"
+        shown = presenter._clip(title, presenter.BUTTON_TEXT_MAX)
+        labels = ("apply Option A: Raise the limit", f"apply Option B: {title}")
+        lead, sep = presenter.CHOICES_LEAD, presenter.CHOICE_SEPARATOR
+        offers = f"{lead}apply Option A: Raise the limit{sep}apply Option B: {title}"
+        texts = (
+            # No line of offers.
+            "*Pod OOMKilled*",
+            # The offer of another letter, and an offer of B that does not start as the button does.
+            f"*Pod OOMKilled*\n{lead}apply Option A: Raise the limit",
+            f"*Pod OOMKilled*\n{lead}apply Option A: {title}{sep}apply Option B: Restore the secret",
+            # The same line where the alert builder does not write it: under the first paragraph,
+            # which is the report, and before the last line of the first paragraph.
+            f"*Pod OOMKilled*\n\n{offers}",
+            f"{offers}\n*Pod OOMKilled*",
+        )
+        for alert_text in texts:
+            for check, typed in (
+                (self._runs, f"apply B: {title}"),
+                (self._runs, "apply B: Restore the secret"),
+                (self._drops, f"apply B: {shown}"),
+                (self._drops, f"apply B: {shown.removesuffix('…')}"),
+            ):
+                with self.subTest(alert_text=alert_text, typed=typed):
+                    importlib.reload(runtime)
+                    adapter = _Adapter(replies=[{"type": "message", "user": "U2", "text": typed, "ts": "223.000"}])
+                    self._options_incident(adapter, *labels, text=alert_text)
+                    check(adapter)
+
+    def test_a_button_that_shows_its_whole_title_takes_no_other_title_from_the_alerts_text(self):
+        labels = ("apply Option A: Raise the limit", "apply Option B: Restore the secret")
+        lead, sep = presenter.CHOICES_LEAD, presenter.CHOICE_SEPARATOR
+        alert_text = f"*Pod OOMKilled*\n{lead}apply Option A: Raise the limit{sep}apply Option B: Restore the secret and wait"
+        for check, typed in ((self._drops, "apply B: Restore the secret"), (self._runs, "apply B: Restore the secret and wait")):
+            with self.subTest(typed=typed):
+                importlib.reload(runtime)
+                adapter = _Adapter(replies=[{"type": "message", "user": "U2", "text": typed, "ts": "223.000"}])
+                self._options_incident(adapter, *labels, text=alert_text)
+                check(adapter)
+
+    def test_a_clipped_title_with_a_link_counts_whole_as_slack_sends_it(self):
+        # Slack sends a url as <url>, in the alert's text and in a typed reply.
+        title = "Open https://grafana.example.com/d/abc and compare the memory of checkout-gateway with last week"
+        linked = title.replace("https://grafana.example.com/d/abc", "<https://grafana.example.com/d/abc>")
+        self.assertTrue(presenter._clip(title, presenter.BUTTON_TEXT_MAX).endswith("…"))
+        labels = ("apply Option A: Raise the limit", f"apply Option B: {title}")
+        lead, sep = presenter.CHOICES_LEAD, presenter.CHOICE_SEPARATOR
+        alert_text = f"*Pod OOMKilled*\n{lead}apply Option A: Raise the limit{sep}apply Option B: {linked}\n\nreport"
+        for check, typed in (
+            (self._drops, f"apply B: {linked}"),
+            (self._drops, f"apply B: {title}"),
+            (self._runs, f"apply B: {linked} and then the limits"),
+        ):
+            with self.subTest(typed=typed):
+                importlib.reload(runtime)
+                adapter = _Adapter(replies=[{"type": "message", "user": "U2", "text": typed, "ts": "223.000"}])
+                self._options_incident(adapter, *labels, text=alert_text)
+                check(adapter)
+
+    def test_the_offers_of_an_alerts_text_are_read_by_letter(self):
+        lead, sep = presenter.CHOICES_LEAD, presenter.CHOICE_SEPARATOR
+        cases = (
+            ("", {}),
+            ("*Pod OOMKilled*\nno offers here", {}),
+            (f"*Pod OOMKilled*\n{lead}apply: Roll back checkout-gateway", {"": "Roll back checkout-gateway"}),
+            (
+                f"*Pod OOMKilled*\n{lead}apply Option A: Raise the limit{sep}apply Option B: Restore the secret\n\nreport",
+                {"A": "Raise the limit", "B": "Restore the secret"},
+            ),
+            # A separator in a title: the part after it is no offer, so it stays in that title.
+            (
+                f"{lead}apply Option A: Scale down{sep}then up{sep}apply Option B: apply: the fix",
+                {"A": f"Scale down{sep}then up", "B": "apply: the fix"},
+            ),
+            # A link as Slack sends it is read as it was typed.
+            (
+                f"{lead}apply Option A: Open <https://grafana.example.com/d/x>{sep}"
+                "apply Option B: Drain <http://checkout.example.com|checkout.example.com>",
+                {"A": "Open https://grafana.example.com/d/x", "B": "Drain checkout.example.com"},
+            ),
+            # Only the last line of the first paragraph is the line of offers: the same words in
+            # another line of it, or under it in the report, are not.
+            (f"{lead}apply Option A: Raise the limit\n*Pod OOMKilled*", {}),
+            (f"*Pod OOMKilled*\n\n{lead}apply Option A: Raise the limit", {}),
+            (f"*Pod OOMKilled*\n{lead}apply Option A: Raise the limit\n\n{lead}apply Option A: Drop the limit", {"A": "Raise the limit"}),
+        )
+        for text, titles in cases:
+            with self.subTest(text=text):
+                self.assertEqual(runtime._offered_titles(text), titles)
+
+    def test_a_title_clipped_after_a_sentence_end_counts_whole_too(self):
+        # The clip cuts at a space. After a "." or "!" the button shows that mark before the
+        # ellipsis, and the whole title that the alert's text offers still starts as the button does.
+        for end in ".!":
+            title = (
+                f"Roll back payments-api to the release of 14:02 and wait for the rollout{end} "
+                "Recreate payments-db-creds from the GitOps repo"
+            )
+            shown = presenter._clip(title, presenter.BUTTON_TEXT_MAX)
+            self.assertTrue(shown.endswith(f"rollout{end}…"), shown)
+            labels = ("apply Option A: Raise the limit", f"apply Option B: {title}")
+            cases = (
+                (self._drops, f"apply B: {title}"),
+                (self._drops, f"apply Option B: {shown}"),
+                (self._drops, f"apply B: {shown.removesuffix('…')}"),
+                (self._runs, f"apply A: {title}"),
+                (self._runs, f"apply B: {title[:40]}"),
+            )
+            for check, text in cases:
+                with self.subTest(end=end, text=text):
+                    importlib.reload(runtime)
+                    adapter = _Adapter(replies=[{"type": "message", "user": "U2", "text": text, "ts": "223.000"}])
+                    self._options_incident(adapter, *labels)
+                    check(adapter)
+
     def test_a_bare_apply_counts_only_for_a_letter_the_alert_offers(self):
         options = ("apply Option A: Raise the limit", "apply Option B: Restore the secret")
         single = ("apply: Roll back checkout-gateway",)
+        reads_like_a_reply = ("apply Option A: Raise the limit", "apply Option B: apply: the fix")
         cases = [
             (options, self._drops, ("apply B", "apply option a", "apply")),
             (options, self._runs, ("apply D", "apply Option C")),
             # A single fix has no letter to check a typed one against; the agent may apply it anyway.
             (single, self._drops, ("apply", "apply A")),
+            # A title that itself reads like a reply is still that option's title, under its own letter.
+            (reads_like_a_reply, self._drops, ("apply B", "apply Option B", "apply Option B: apply: the fix")),
+            (reads_like_a_reply, self._runs, ("apply C", "apply: the fix", "apply A: apply: the fix")),
         ]
         for labels, check, texts in cases:
             for text in texts:
@@ -1511,7 +1715,8 @@ class RuntimeTest(unittest.TestCase):
                 update = next(entry[1] for entry in adapter.log if entry[0] == "chat_update")
                 turn = next(entry[1] for entry in adapter.log if entry[0] == "message")
                 self.assertEqual(update["blocks"][-1]["elements"][0]["text"], "✓ Jayanti: Restore the secret")
-                self.assertEqual(turn["text"], "apply Option B: Restore the secret")
+                # The turn names the option and holds no word of its title.
+                self.assertEqual(turn["text"], "apply Option B")
 
     def test_an_incident_click_names_the_clicker_in_plain_text_and_never_by_id(self):
         handle = {"id": USER, "username": "jpatil", "name": "jpatil"}
@@ -1537,32 +1742,83 @@ class RuntimeTest(unittest.TestCase):
                 self.assertNotIn(USER, json.dumps(update))
                 self.assertEqual(adapter.named, [(USER, CHANNEL, TEAM)])
 
-    def test_an_incident_click_on_a_clipped_title_sends_the_whole_reply(self):
+    def test_an_incident_click_on_a_clipped_title_sends_the_fixed_reply(self):
         title = "Restore the secret payments-db-creds from the GitOps repository and restart the rollout"
         adapter = _Adapter()
         self._options_incident(adapter, "apply Option A: Roll back", f"apply Option B: {title}", recommended=1)
         turn = next(entry[1] for entry in adapter.log if entry[0] == "message")
-        self.assertEqual(turn["text"], f"apply Option B: {title}")
+        self.assertEqual(turn["text"], "apply Option B")
 
-    def test_an_incident_value_naming_another_title_sends_the_title_shown(self):
-        body, action = _alert_choice(1, "apply Option B: Delete the namespace")
-        action["text"]["text"] = "Restore the secret (recommended)"
+    def test_a_single_fix_click_sends_apply_alone(self):
         adapter = _Adapter()
-        self._answer(adapter, body, action)
+        self._options_incident(adapter, "apply: Roll back checkout-gateway", recommended=0)
+        update = next(entry[1] for entry in adapter.log if entry[0] == "chat_update")
         turn = next(entry[1] for entry in adapter.log if entry[0] == "message")
-        self.assertEqual(turn["text"], "Restore the secret")
+        self.assertEqual(update["blocks"][-1]["elements"][0]["text"], "✓ Jayanti: Roll back checkout-gateway")
+        self.assertEqual(turn["text"], "apply")
 
-    def test_a_button_from_before_titles_still_sends_what_it_shows(self):
-        reply = "apply Option B: Restore the secret"
-        for shown, sent in ((reply, reply), ("apply Option B: Restore the…", "apply Option B: Restore the…")):
-            with self.subTest(shown=shown):
+    def test_a_button_drawn_with_its_title_in_the_value_sends_the_fixed_reply_by_its_letter(self):
+        # An alert edited before the value named the option alone: the value carries a title
+        # after the colon. No title reaches the turn, the value's or the one shown.
+        cases = (
+            ("apply Option B: Restore the secret", "Restore the secret (recommended)", "apply Option B"),
+            ("apply Option B: Scale to zero", "Restore the secret (recommended)", "apply Option B"),
+            ("apply Option B: Restore the secret", "apply Option B: Restore the…", "apply Option B"),
+            ("apply Option B: Restore\nthe secret", "Restore the secret", "apply Option B"),
+            ("apply: Roll back checkout-gateway", "Roll back checkout-gateway", "apply"),
+        )
+        for value, shown, sent in cases:
+            with self.subTest(value=value, shown=shown):
                 runtime._answered.clear()
-                body, action = _alert_choice(1, reply)
-                action["text"]["text"] = shown
+                body, action = _alert_choice(1, shown, value)
                 adapter = _Adapter()
                 self._answer(adapter, body, action)
                 turn = next(entry[1] for entry in adapter.log if entry[0] == "message")
                 self.assertEqual(turn["text"], sent)
+
+    def test_an_incident_turn_is_a_fixed_reply_or_nothing(self):
+        for value, turn in (
+            ("apply", "apply"),
+            ("apply Option A", "apply Option A"),
+            ("apply Option Z", "apply Option Z"),
+            ("apply Option B: Restore the secret", "apply Option B"),
+            ("apply: Roll back", "apply"),
+            # Anything else names no option: another case, a second line, words after the
+            # letter, a title alone, a command, and a value that is not text.
+            ("Apply Option B", ""),
+            ("apply option b", ""),
+            ("apply Option BB", ""),
+            ("apply Option B\nRestore the secret", ""),
+            ("apply Option B and more", ""),
+            ("apply Option B:", ""),
+            ("apply:", ""),
+            ("apply Option b", ""),
+            ("Restore the secret", ""),
+            ("Restore the secret — apply Option B", ""),
+            ("/stop", ""),
+            ("", ""),
+            (None, ""),
+            (7, ""),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(runtime._incident_turn(value), turn)
+
+    def test_an_incident_click_whose_value_names_no_option_runs_nothing(self):
+        for value in ("Restore the secret", "Apply Option B", "apply Option B\nRestore the secret"):
+            with self.subTest(value=value):
+                runtime._answered.clear()
+                body, action = _alert_choice(1, "Restore the secret", value)
+                adapter = _Adapter()
+                with self.assertLogs(runtime.logger, level="WARNING") as logs:
+                    self._answer(adapter, body, action)
+                # No thread read, no rewrite and no turn: the buttons stay, and a later click is not "a second".
+                self.assertEqual(adapter.log, [])
+                self.assertEqual(runtime._answered, {})
+                self.assertTrue(any("names no option" in line for line in logs.output))
+
+    def test_the_incident_turns_are_the_replies_the_alert_buttons_carry(self):
+        self.assertEqual(runtime.INCIDENT_OPTION_TURN, incident.OPTION_REPLY)
+        self.assertEqual(runtime.INCIDENT_SINGLE_TURN, incident.SINGLE_REPLY)
 
     def test_a_typed_apply_as_a_button_from_before_titles_showed_it_drops_the_click(self):
         # An alert posted before buttons showed titles: its button shows the reply, clipped.
@@ -1574,16 +1830,20 @@ class RuntimeTest(unittest.TestCase):
             (f"apply B: {typed_title}", self._drops),
             (f"apply B: {typed_title.removesuffix('…')}", self._drops),
             ("apply B: Restore the secret", self._runs),
+            # The value of such a button holds the whole title. Other words after the title, or
+            # after the part that the button shows, are another reply.
+            (f"apply B: {title}", self._drops),
+            (f"apply B: {title} and then wait", self._runs),
+            (f"apply B: {typed_title.removesuffix('…')} but not yet", self._runs),
         ):
             with self.subTest(typed=typed):
                 importlib.reload(runtime)
                 adapter = _Adapter(replies=[{"type": "message", "user": "U2", "text": typed, "ts": "223.000"}])
-                body, action = _alert_choice(1, reply)
+                body, action = _alert_choice(1, shown, reply)
                 button = body["message"]["blocks"][1]["elements"][2]
                 button.update(
                     action_id=action["action_id"], value=reply, text={"type": "plain_text", "text": shown, "emoji": True},
                 )
-                action["text"]["text"] = shown
                 self._answer(adapter, body, action)
                 check(adapter)
 
@@ -1768,6 +2028,7 @@ class RuntimeTest(unittest.TestCase):
             "headline": "Pod OOMKilled",
             "links": [("Cloud Logs", "https://console.cloud.google.com/logs")],
             "choices": [("Apply Option A", "raise", False), ("Apply Option B", "roll back", False)],
+            "titles": ["Raise the limit", "Roll back"],
         }
         # The report's own line that reads like the call to action stays: only the fallback's goes.
         report = f"Option A: raise the limit\n{presenter.CHOICES_LEAD}apply Option A or apply Option B"
@@ -1851,13 +2112,14 @@ class RuntimeTest(unittest.TestCase):
             await asyncio.gather(
                 runtime.answer(adapter, self._ack(adapter), *_alert_choice(1, "Apply Option B"),
                                runtime.CHOICE_KIND),
-                runtime.answer(adapter, self._ack(adapter), *_alert_choice(0, "Apply Option A"),
+                runtime.answer(adapter, self._ack(adapter), *_alert_choice(0, "Apply Option A", "apply Option A"),
                                runtime.CHOICE_KIND),
             )
 
         _run(both())
         turns = [entry[1]["text"] for entry in adapter.log if entry[0] == "message"]
-        self.assertEqual(turns, ["Apply Option B"])
+        # The first click's turn, and not the second one's.
+        self.assertEqual(turns, ["apply Option B"])
 
     def test_a_click_on_a_card_question_does_not_read_the_thread(self):
         adapter = _Adapter(replies=[{"type": "message", "user": "U2", "text": "apply Option B", "ts": "223.000"}])

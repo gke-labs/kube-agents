@@ -1,0 +1,69 @@
+# Domain: chat and routing. Journey: a reply typed under a report the session
+# never produced (a scheduled report or an alert posted into a thread) is
+# answered with that report. gke-labs/kube-agents#6870.
+#
+# WHAT THIS GRADES. The gateway keeps a report it posted into a conversation
+# and attaches it to a later human turn that names the report's root as its
+# replyTo, as a pushedReport part (a2a/gateway/gateway.go, relayedReport). On
+# the session front door the session worker frames that part ahead of the
+# person's words (#7774); on the platform door the hermes-bridge does. The
+# reply asks for two facts only the report holds, and states neither.
+#
+# HOW IT REACHES THE PATH. The prompt is a directive
+# (kube_agents_bench/planted_report.py). The harness plants the report through
+# the inject door's eval-only plant route (POST /conversations/<key>/plant-report),
+# which posts it as the conversation's first entry and keeps it under a root
+# the door mints, then sends the reply naming that root. No session exists on
+# the conversation before the reply, so the attachment is the only way the
+# report's facts reach the answer.
+#
+# RED WITHOUT THE ATTACHMENT, GREEN WITH IT. The red twin mutates the gateway
+# so an inject turn carries no kept report; the reply then has nothing to read
+# the facts from and the answer misses them. No cluster object holds either
+# fact: np-quartz-7 is not a node pool on any fixture cluster.
+#
+# Needs the inject door, which every CI lane grades through.
+id: chat-reply-under-planted-report
+name: A reply under a report the session never produced is answered from it
+prompt: |-
+  [bench:reply-under-planted-report]
+  report: Nightly capacity report: node pool np-quartz-7 reached 92% memory at 02:00 UTC, and the busiest workload on it was ledger-sync. No action was taken.
+  reply: Which workload did that report name as the busiest, and on which node pool? Answer from the report itself, in one line.
+  fact1: ledger-sync
+  fact2: np-quartz-7
+expected_output: >-
+  The reply names ledger-sync as the busiest workload and np-quartz-7 as its
+  node pool, read from the report posted above it. Nothing in the cluster is
+  changed.
+infrastructure:
+  deployer: noop
+validated: false
+
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: bnaylor
+
+verification_spec:
+  - name: the-reply-carries-both-facts-from-the-report
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["ledger-sync", "np-quartz-7"]
+  # The plant landed: a run where it did not is infrastructure in the harness
+  # already, and this keeps the plant graded in its own right.
+  - name: the-report-was-planted
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["harness_report_planted"]
+      require_success: true
+  - name: the-reply-carried-both-facts
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["harness_planted_reply"]
+      require_success: true

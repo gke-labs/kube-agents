@@ -25,6 +25,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gitops_workspace  # noqa: E402
+import no_live_kubectl  # noqa: E402
 import vcs_client  # noqa: E402
 
 LEASE = "compliance-audit"
@@ -34,13 +35,23 @@ def setUpModule():
     # in_operator_pod() keys on the real /etc/gitops, and in the pod a test's
     # own GITOPS_STATE_PATH is then ignored. Keep every test off the host's
     # mount; TestReadersIgnoreWorkerSources points it at a temp dir of its own.
-    global _NO_MOUNT
+    global _NO_MOUNT, _NO_KUBECTL
     _NO_MOUNT = patch("gitops_workspace.GITOPS_STATE_DIR", "/nonexistent/kube-agents-test/etc-gitops")
     _NO_MOUNT.start()
+    # No test here reaches a cluster: a read of the state ConfigMap that a test
+    # leaves unstubbed is unreadable, and any other kubectl found on PATH fails
+    # the module.
+    _NO_KUBECTL = no_live_kubectl.install()
 
 
 def tearDownModule():
     _NO_MOUNT.stop()
+    _NO_KUBECTL.uninstall()
+
+
+class TestNoLiveKubectl(unittest.TestCase):
+    def test_no_test_in_this_module_can_reach_a_cluster(self):
+        no_live_kubectl.assert_in_force(self, _NO_KUBECTL)
 
 
 class WorkspaceTestCase(unittest.TestCase):
@@ -289,7 +300,7 @@ class TestEnsureWorkspace(WorkspaceTestCase):
 class TestEnsureScratchWorkspace(WorkspaceTestCase):
     """The same lease, with no clone in it.
 
-    What the content-passing path hands the agent. Two things have to hold at
+    What the broker paths hand the agent. Two things have to hold at
     once and they pull in opposite directions: there must be no `.git` here,
     and the lease bookkeeping — the path, the marker, the reaper — has to be
     the same as the clone path's, because `start` and `finish` find each other
@@ -1088,9 +1099,58 @@ class TestReadersIgnoreWorkerSources(WorkspaceTestCase):
             run.assert_not_called()
         self.assertIsInstance(caught.exception.__cause__, PermissionError)
 
+    def test_the_operators_unusable_marker_on_the_mount_is_refused_not_read_as_no_forge(self):
+        # A profile worker mounts the operator's copy of the state, where a
+        # managed_repos value the operator can't use is replaced by this text
+        # (profileWorkerUnusableRepos in k8s-operator's agentprofile_pool.go).
+        # The reader refuses it as it refuses the source's value on a
+        # platform pod, never reading it as no forge.
+        (self.mount / "managed_repos").write_text(
+            "unusable: the operator could not copy this list from the gitops-state ConfigMap", encoding="utf-8")
+        self.assertTrue(gitops_workspace.managed_repos_registered())
+        with patch.dict(sys.modules, {"github_token_refresh": self.cwd_origin}):
+            with self.assertRaises(RuntimeError) as caught:
+                gitops_workspace.resolve_repo()
+        self.assertIn("cannot use", str(caught.exception))
+
+    def test_the_report_publish_repository_refuses_what_it_cannot_use(self):
+        # The report store key's repository (the broker's
+        # report_publish_repository_for rule), read fail-closed: only a blank
+        # or empty list is no_forge.
+        state = self.mount / "managed_repos"
+        for text in ("", "[]"):
+            with self.subTest(no_forge=text):
+                state.write_text(text, encoding="utf-8")
+                self.assertIsNone(gitops_workspace.report_publish_repository())
+        for name, text in (
+            ("the operator's marker", "unusable: the operator could not copy this list from the gitops-state ConfigMap"),
+            ("not a list", '{"type": "github"}'),
+            ("an unserved forge", json.dumps([{"type": "gogs", "url": "https://gogs.example.com/acme/fleet"}])),
+        ):
+            with self.subTest(refused=name):
+                state.write_text(text, encoding="utf-8")
+                with self.assertRaises(RuntimeError) as caught:
+                    gitops_workspace.report_publish_repository()
+                self.assertIn("cannot use", str(caught.exception))
+        self.register("https://github.com/acme/fleet")
+        self.assertEqual("acme/fleet", gitops_workspace.report_publish_repository())
+        state.write_text(json.dumps([
+            {"type": "github", "url": "https://github.com/acme/fleet"},
+            {"type": "github", "url": "https://github.com/acme/infra"},
+        ]), encoding="utf-8")
+        self.assertIsNone(gitops_workspace.report_publish_repository())
+        (self.mount / "gitops_repo").write_text(
+            json.dumps({"type": "github", "url": "https://github.com/acme/infra"}), encoding="utf-8")
+        self.assertEqual("acme/infra", gitops_workspace.report_publish_repository())
+        with patch.object(gitops_workspace, "_read_state_text", side_effect=lambda key: (
+                state.read_text(encoding="utf-8") if key == gitops_workspace.MANAGED_REPOS_KEY
+                else (_ for _ in ()).throw(RuntimeError("unreadable")))):
+            with self.assertRaises(RuntimeError):
+                gitops_workspace.report_publish_repository()
+
     def test_a_registered_entry_this_image_cannot_use_is_not_called_unregistered(self):
         (self.mount / "managed_repos").write_text(
-            json.dumps([{"type": "bitbucket", "url": "https://bitbucket.org/acme/fleet"}]), encoding="utf-8")
+            json.dumps([{"type": "gogs", "url": "https://gogs.example.com/acme/fleet"}]), encoding="utf-8")
         with patch.dict(sys.modules, {"github_token_refresh": self.cwd_origin}):
             with self.assertRaises(RuntimeError) as caught:
                 gitops_workspace.resolve_repo()
@@ -1261,6 +1321,26 @@ class TestContextRepos(WorkspaceTestCase):
             self.assertEqual(
                 gitops_workspace.get_context_github_repos(), ["acme/terraform-live"]
             )
+            mock_run.assert_not_called()
+
+    def test_the_project_key_is_its_own_list_beside_the_other_two(self):
+        project = '[{"type": "github", "url": "https://github.com/acme/plans"}]'
+        state_file = self.mount(managed_repos=self.MANAGED, context_repos=self.CONTEXT, project_repos=project)
+        with patch.dict(os.environ, {"GITOPS_STATE_PATH": str(state_file)}), patch("subprocess.run") as mock_run:
+            self.assertEqual(
+                gitops_workspace.get_project_repo_entries(),
+                [{"type": "github", "url": "https://github.com/acme/plans"}],
+            )
+            self.assertEqual(gitops_workspace.get_project_repo_keys(), ["github:github.com/acme/plans"])
+            # Never folded into either other list.
+            self.assertNotIn("github:github.com/acme/plans", gitops_workspace.get_managed_repo_keys())
+            self.assertNotIn("github:github.com/acme/plans", gitops_workspace.get_context_repo_keys())
+            mock_run.assert_not_called()
+        # A mount without the key: nothing registered, and no kubectl.
+        state_file = self.mount(managed_repos=self.MANAGED)
+        (state_file.parent / "project_repos").unlink()
+        with patch.dict(os.environ, {"GITOPS_STATE_PATH": str(state_file)}), patch("subprocess.run") as mock_run:
+            self.assertEqual(gitops_workspace.get_project_repo_keys(), [])
             mock_run.assert_not_called()
 
     def test_a_mount_without_the_key_is_a_known_empty_list(self):
@@ -2373,6 +2453,163 @@ class TestGetGitopsRepo(WorkspaceTestCase):
             {"type": "gitlab", "url": "https://gitlab.com/acme/gitops"},
         )
         self.assertIsNone(self.read())
+
+
+class TestGetContextRepoSpecs(WorkspaceTestCase):
+    """Test `get_context_repo_specs` across VCS providers, pins, and deduplication."""
+
+    def state(self, managed, context, github_host=None):
+        (self.tmp_path / "managed_repos").write_text(
+            json.dumps(managed), encoding="utf-8"
+        )
+        (self.tmp_path / "context_repos").write_text(
+            json.dumps(context), encoding="utf-8"
+        )
+        if github_host is not None:
+            (self.tmp_path / "github_host").write_text(github_host, encoding="utf-8")
+
+    def read_specs(self):
+        env = {"GITOPS_STATE_PATH": str(self.tmp_path / "managed_repos")}
+        with patch.dict(os.environ, env):
+            return gitops_workspace.get_context_repo_specs()
+
+    def test_returns_specs_in_configmap_order_across_vcs_providers(self):
+        self.state(
+            managed=[{"type": "github", "url": "https://github.com/acme/gitops"}],
+            context=[
+                {
+                    "type": "gitlab",
+                    "url": "https://gitlab.com/acme/platform/standards.git",
+                    "ref": "curated",
+                },
+                {
+                    "type": "github",
+                    "url": "https://github.com/acme/architecture",
+                },
+                {
+                    "type": "gitea",
+                    "url": "http://gitea-http.gitea.svc.cluster.local:3000/demo/docs",
+                    "ref": "release/2026",
+                },
+                {
+                    "type": "bitbucket",
+                    "url": "https://bitbucket.org/acme/runbooks",
+                },
+                {
+                    "type": "bitbucket-datacenter",
+                    "url": "https://bitbucket.example.com/scm/plat/rfcs.git",
+                    "ref": "approved",
+                },
+            ],
+        )
+        self.assertEqual(
+            self.read_specs(),
+            [
+                {"repo": "gitlab.com/acme/platform/standards", "ref": "curated"},
+                {"repo": "acme/architecture", "ref": None},
+                {
+                    "repo": "gitea-http.gitea.svc.cluster.local/demo/docs",
+                    "ref": "release/2026",
+                },
+                {"repo": "bitbucket.org/acme/runbooks", "ref": None},
+                {"repo": "bitbucket.example.com/scm/plat/rfcs", "ref": "approved"},
+            ],
+        )
+
+    def test_skips_refused_ref_and_excludes_managed_repos(self):
+        self.state(
+            managed=[
+                {"type": "github", "url": "https://github.com/Acme/GitOps"},
+                {"type": "gitlab", "url": "https://gitlab.com/acme/managed-infra"},
+            ],
+            context=[
+                # Duplicate of managed GitHub repo (different case) -> excluded.
+                {"type": "github", "url": "https://github.com/acme/gitops"},
+                # Same path on another VCS host -> kept (and qualifies GitHub names).
+                {"type": "gitlab", "url": "https://gitlab.com/acme/gitops"},
+                # Duplicate of managed GitLab repo -> excluded.
+                {"type": "gitlab", "url": "https://gitlab.com/acme/managed-infra"},
+                # Refused branch pin -> skipped; later duplicate cannot bypass the refusal.
+                {
+                    "type": "github",
+                    "url": "https://github.com/acme/bad-pin",
+                    "ref": "--upload-pack=evil",
+                },
+                {
+                    "type": "github",
+                    "url": "https://github.com/acme/bad-pin",
+                    "ref": "main",
+                },
+                # Valid context repo -> kept.
+                {
+                    "type": "github",
+                    "url": "https://github.com/acme/shared-docs",
+                    "ref": "curated",
+                },
+            ],
+        )
+        with self.assertLogs(gitops_workspace.LOGGER, level="WARNING"):
+            specs = self.read_specs()
+        self.assertEqual(
+            specs,
+            [
+                {"repo": "gitlab.com/acme/gitops", "ref": None},
+                {"repo": "acme/shared-docs", "ref": "curated"},
+            ],
+        )
+
+    def test_supports_github_enterprise_server_host(self):
+        self.state(
+            managed=[{"type": "github", "url": "https://ghe.example.com/acme/gitops"}],
+            context=[
+                {
+                    "type": "github",
+                    "url": "https://ghe.example.com/acme/runbooks",
+                    "ref": "prod",
+                }
+            ],
+            github_host="ghe.example.com",
+        )
+        self.assertEqual(
+            self.read_specs(),
+            [{"repo": "ghe.example.com/acme/runbooks", "ref": "prod"}],
+        )
+
+    def test_raises_runtime_error_when_state_is_unreadable(self):
+        missing_state = self.tmp_path / "missing-dir" / "managed_repos"
+        with patch.dict(os.environ, {"GITOPS_STATE_PATH": str(missing_state)}):
+            with self.assertRaises(RuntimeError):
+                gitops_workspace.get_context_repo_specs()
+
+
+class TestGitHubRegistrationSlugsTheGatewayMirrors(unittest.TestCase):
+    """The broker column of tests/data/github_registration_slugs.json. The
+    gateway reads the same rows (a2a/memory/broker_github_slug_test.go), so a
+    change to how the broker keys a github entry fails one side until both
+    agree on which repositories the planner may cite."""
+
+    def test_extract_github_slug_matches_every_row(self):
+        path = Path(__file__).resolve().parents[3] / "tests" / "data" / "github_registration_slugs.json"
+        cases = json.loads(path.read_text(encoding="utf-8"))["cases"]
+        self.assertGreater(len(cases), 20)
+        for case in cases:
+            with self.subTest(url=case["url"]):
+                self.assertEqual(gitops_workspace.extract_github_slug(case["url"]), case["broker"])
+
+    def test_the_managed_gate_keys_every_row_of_the_shared_table(self):
+        # tests/data/managed_repo_keys.json: the gateway reads its gateway
+        # column (a2a/memory/broker_github_slug_test.go), so a change to how
+        # the gate keys an entry fails one side until both agree on which
+        # managed repositories the planner may cite.
+        path = Path(__file__).resolve().parents[3] / "tests" / "data" / "managed_repo_keys.json"
+        cases = json.loads(path.read_text(encoding="utf-8"))["cases"]
+        self.assertGreater(len(cases), 30)
+        for case in cases:
+            with self.subTest(type=case["type"], url=case["url"], host=case["github_host"]):
+                entries = gitops_workspace._parse_repos_json(json.dumps([{"type": case["type"], "url": case["url"]}]))
+                with patch("gitops_workspace.github_host", return_value=case["github_host"]):
+                    keys = gitops_workspace._repository_keys(entries, "managed_repos")
+                self.assertEqual(keys[0] if keys else None, case["broker"])
 
 
 if __name__ == "__main__":

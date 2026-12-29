@@ -1,0 +1,452 @@
+name: Scale Lane
+
+# Measures the two stock binaries that read a cluster at scale, the event
+# watcher and the k8s-api-proxy, against a large KWOK cluster:
+# tests/scale/kwok/README.md says what the lane is and what the JSON holds.
+# Measurements only. No measured value fails the run; the job goes red only
+# when a step could not run (the tools did not install, the cluster did not
+# come up, the seeder or a read errored).
+#
+# Two profiles run on their own. A pull request that touches the lane runs the
+# `smoke` profile (100 nodes, 3,000 pods, about ten minutes); the schedule runs
+# `large-cluster` (2,000 nodes, 60,000 pods, most of the 150-minute budget); a
+# dispatch runs the profile it names, `smoke` unless told otherwise, and is the
+# only way to run `smoke-heavy` (the smoke counts with padded pods). The
+# `Resolve the profile` step is the one place that mapping lives.
+#
+# A second job, `saturation`, sweeps the proxy's in-flight cap against a
+# number of concurrent callers (saturation.sh), in three legs: its matrix is
+# the one place that says what is behind the proxy, which profile it serves
+# and which reads a caller makes. The `kwok` leg always
+# seeds a cluster of its own from the `smoke` profile, whatever the baseline
+# job measures: a caller's read has to finish inside a cell, and on
+# `large-cluster` none does. The other two legs put
+# k8s-operator/cmd/kwok-fake-upstream behind the proxy and create no cluster:
+# on the runner the KWOK API server is busy before the proxy is, and the fake
+# limits nothing. The second serves the same profile's counts to the same
+# reads. The third is on `fake/smoke-secrets`, and every read is a page of
+# Secrets, the answer the proxy holds whole to redact: under the memory limit
+# its proxy may be OOM-killed, which is a row with that outcome and not a
+# failed step. What fails the step, on any leg, is a cell that could not be
+# measured, which ends the sweep with the rows it has; under memory pressure
+# the likely one is a proxy alive after the callers that does not answer its
+# metrics port. Each leg is a job of its own, with its own time budget and
+# artifact, and none cancels another. A pull request runs the small sweep on
+# all three, the schedule and a
+# dispatch the full one; tests/scale/kwok/README.md has the cells and the
+# estimated durations. In all of them a cell's callers are the workers of one
+# load generator (k8s-operator/cmd/kwok-load, which saturation.sh builds), not
+# a `kubectl` process per read: `SATURATION_CALLER`, set by the `Resolve the
+# sweep` step, is the one place that choice lives, and the README says what
+# each caller's rows mean.
+#
+# The pull-request trigger filters with `paths:` at the trigger, not in a
+# step: this is not a required check, so a run that never starts blocks
+# nothing, and an unrelated pull request should not spend 4 vCPU for ten
+# minutes seeding a cluster. k8s-operator-test.yml's header says why a
+# required check cannot filter this way.
+on:
+  pull_request:
+    branches: [main, "release/**"]
+    paths:
+      - "tests/scale/kwok/**"
+      - "k8s-operator/cmd/kwok-seed/**"
+      # The sweep's callers by default: a change to what the generator sends
+      # or counts changes the sweep's rows.
+      - "k8s-operator/cmd/kwok-load/**"
+      # The sweep's other upstream: the `saturation` job's two legs behind
+      # the fake build and run it on every event, so a change to what it
+      # serves changes those legs' rows. Its own tests run with the operator's.
+      - "k8s-operator/cmd/kwok-fake-upstream/**"
+      # The seeder reuses this package's object generator, so a change to the
+      # shapes it emits changes what the lane measures.
+      - "k8s-operator/pkg/fakeapiserver/**"
+      # The proxy is what both jobs measure, so a change to its code runs
+      # them, on the smoke profile: about ten minutes of runner time for the
+      # baseline, an estimated six for the small sweep behind the KWOK
+      # cluster (three of set-up, then four cells of about 40 seconds) and
+      # an estimated five for each of the two behind the fake upstream (two
+      # of build with no cluster to create, then the same cells; the figure
+      # is the `smoke` reads' and was not measured for Secret reads, whose
+      # leg took three minutes in its first run). Its README,
+      # examples and tests' fixtures outside these paths do not.
+      - "k8s-api-proxy/pkg/**"
+      - "k8s-api-proxy/cmd/**"
+      - "k8s-api-proxy/go.mod"
+      - "k8s-api-proxy/go.sum"
+      - ".github/workflows/scale-lane.yml"
+  #checkov:skip=CKV_GHA_7:One input, the profile, a choice between the profile files; it reaches the steps through env, nothing is built from it and it is not interpolated into a shell
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: The profile under tests/scale/kwok/profiles/ to seed and measure
+        type: choice
+        options: [smoke, smoke-heavy, large-cluster]
+        default: smoke
+  schedule:
+    # Off the hour, because GitHub queues on-the-hour crons behind everyone
+    # else's, and in the quiet window before the 06:00 drift report and the
+    # 06:17 release scheduler.
+    - cron: "23 3 * * *"
+
+# A re-push supersedes this pull request's earlier run instead of stacking a
+# second full set of checks behind it. Runs that are not from a pull request
+# fall back to github.run_id, which is unique, so each sits alone in its own
+# group and none is ever cancelled. A shared key would not be safe there:
+# GitHub holds only one run pending per group, so a burst of merges to main
+# would lose the runs in the middle before they started.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # Cap @actions/cache's wait on one cache segment so a restore the service
+  # refuses costs a step about a minute, not the default ten. The rule, the
+  # trade-off and the test that holds it: .agents/rules/github_actions.md,
+  # "Cap the Actions cache segment download wait".
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
+
+jobs:
+  baseline:
+    name: Seed a KWOK cluster and measure the watcher and the proxy
+    # A fork inherits the schedule. Nothing here needs a secret, but an
+    # unguarded job would spend 90 minutes of the fork owner's runner budget
+    # every night on a measurement nobody reads.
+    if: github.repository == 'gke-labs/kube-agents'
+    # ubuntu-latest, because on a public repository it is the 4 vCPU / 16 GB
+    # standard runner, and the large-cluster profile needs the 16 GB: the
+    # kwok API server alone reaches 5 GB of RSS at 60,000 pods, and the
+    # seeder's worker pool, the controller manager and the two unpaged pod
+    # lists sit beside it. A smaller runner cannot hold that, and a larger one
+    # is a paid class this repository does not use.
+    runs-on: ubuntu-latest
+    # Seeding the large-cluster profile took 18 minutes on an 8 vCPU machine
+    # and its baseline 35 more; the runner has half the cores.
+    timeout-minutes: 150
+    env:
+      # One cluster per run. The name is also the kubeconfig's file name under
+      # kwok-cluster.sh's state directory, and the `down` step at the end
+      # deletes it by this name.
+      CLUSTER_NAME: scale
+      PROFILE_DIR: tests/scale/kwok/profiles
+      # baseline.sh reads this variable for where it writes, so the artifact
+      # step below uploads the directory the script wrote into, whatever the
+      # script's own default is. Gitignored; it holds the JSON and the logs.
+      BASELINE_OUT_DIR: tests/scale/kwok/results
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # schedule -> large-cluster; dispatch -> the input; pull_request ->
+      # smoke. Resolved once, here, so every later step reads the same name
+      # and the artifact carries it.
+      - name: Resolve the profile
+        id: profile
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PROFILE: ${{ inputs.profile }}
+          SCHEDULE_PROFILE: large-cluster
+          PULL_REQUEST_PROFILE: smoke
+        run: |
+          case "$EVENT_NAME" in
+            schedule) profile="$SCHEDULE_PROFILE" ;;
+            workflow_dispatch) profile="$INPUT_PROFILE" ;;
+            *) profile="$PULL_REQUEST_PROFILE" ;;
+          esac
+          if [ ! -f "${PROFILE_DIR}/${profile}.json" ]; then
+            echo "::error::No profile file ${PROFILE_DIR}/${profile}.json for event ${EVENT_NAME}."
+            exit 1
+          fi
+          echo "Profile: ${profile}"
+          echo "profile=${profile}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "k8s-operator/go.mod"
+          cache: true
+          # Two modules build here: the seeder and the event watcher from
+          # k8s-operator, the proxy from k8s-api-proxy (baseline.sh builds the
+          # last two).
+          cache-dependency-path: |
+            k8s-operator/go.sum
+            k8s-api-proxy/go.sum
+
+      # kwokctl downloads the control-plane binaries for `--runtime binary`
+      # (kube-apiserver, kube-controller-manager, etcd) into this directory on
+      # the first `create cluster`, and the two pins in kwok-cluster.sh decide
+      # which. The key is read from the script (`pins` prints both versions),
+      # so a bump there misses the old cache instead of serving the old
+      # binaries, and nothing has to be kept equal by hand. A miss is not a
+      # failure: kwokctl downloads again. Restore everywhere, save from the
+      # schedule only: a save from a pull-request ref is visible to that ref
+      # alone and still counts against the repository's cache budget, which
+      # k8s-operator-test.yml notes is already over its 10 GB.
+      - name: Read the kwok pins for the cache key
+        id: pins
+        run: echo "key=${RUNNER_OS}-$(./tests/scale/kwok/kwok-cluster.sh pins)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the kwokctl download cache
+        id: kwok-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.kwok/cache
+          key: ${{ steps.pins.outputs.key }}
+
+      - name: Install kwokctl and kwok
+        run: ./tests/scale/kwok/kwok-cluster.sh install-tools
+
+      - name: Create the cluster
+        run: ./tests/scale/kwok/kwok-cluster.sh up "$CLUSTER_NAME"
+
+      # The first `up` filled the cache directory; keep it for the next night
+      # and for every pull-request run, which restore from main's entries.
+      - name: Save the kwokctl download cache
+        if: github.event_name == 'schedule' && steps.kwok-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.kwok/cache
+          key: ${{ steps.pins.outputs.key }}
+
+      # From k8s-operator, because the seeder is a command of that module.
+      # The summary
+      # goes to the runner's temp directory and baseline.sh embeds it in its
+      # JSON, so it needs no upload of its own.
+      - name: Seed the cluster
+        env:
+          PROFILE: ${{ steps.profile.outputs.profile }}
+        run: |
+          kubeconfig="$(./tests/scale/kwok/kwok-cluster.sh kubeconfig "$CLUSTER_NAME")"
+          cd k8s-operator
+          go run ./cmd/kwok-seed \
+            --profile "${GITHUB_WORKSPACE}/${PROFILE_DIR}/${PROFILE}.json" \
+            --kubeconfig "$kubeconfig" \
+            --summary-out "${RUNNER_TEMP}/seed.json"
+
+      # Prints a Markdown table and appends it to the job summary itself.
+      - name: Measure the watcher and the proxy
+        env:
+          PROFILE: ${{ steps.profile.outputs.profile }}
+        run: |
+          BASELINE_SEED_SUMMARY="${RUNNER_TEMP}/seed.json" \
+            ./tests/scale/kwok/baseline.sh "$CLUSTER_NAME" "$PROFILE"
+
+      # always(): a baseline that stopped half way still leaves the proxy and
+      # watcher logs, which are what explains the stop. An empty directory is
+      # an error, not a warning: the record is the lane's one product.
+      - name: Upload the baseline
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scale-baseline-${{ steps.profile.outputs.profile || 'unresolved' }}-${{ github.run_id }}
+          path: ${{ env.BASELINE_OUT_DIR }}
+          if-no-files-found: error
+          retention-days: 30
+
+      # always(): the control-plane processes outlive a failed step until the
+      # runner is torn down, and a self-hosted runner never is; a cluster left
+      # behind holds its ports and the next `up` reports it as existing.
+      # `down` exits 0 when there is nothing to delete.
+      - name: Delete the cluster
+        if: always()
+        run: ./tests/scale/kwok/kwok-cluster.sh down "$CLUSTER_NAME"
+
+  saturation:
+    name: ${{ matrix.name }}
+    # The same guard as the baseline job, for the same reason: a fork
+    # inherits the schedule, and nobody there reads the table.
+    if: github.repository == 'gke-labs/kube-agents'
+    # Three legs, on every event. `upstream` is saturation.sh's
+    # SATURATION_UPSTREAM, and the steps that create, seed and delete a
+    # cluster run for `kwok` alone: behind the fake the script asks no
+    # cluster for anything and takes its name argument as a label. `profile`
+    # is the script's profile argument and `reads` its SATURATION_READS: the
+    # first two legs make the script's default reads on `smoke`.
+    # `fail-fast: false`: a leg that fails must not cancel the others' sweeps.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # About two minutes to create and seed the smoke cluster and one
+          # to build the proxy and the load generator, then the sweep: the
+          # README's estimate for the full one is under half an hour. Twice
+          # the sum, because the estimate is not a bound: a cell that has to
+          # be stopped the hard way takes minutes, not seconds.
+          - upstream: kwok
+            name: Seed a smoke KWOK cluster and sweep the proxy's in-flight cap
+            timeout_minutes: 60
+            artifact: scale-saturation
+            profile: smoke
+            reads: pods events nodes
+          # No cluster: about two minutes to build the proxy, the load
+          # generator and the fake upstream, then the same cells, an
+          # estimated 20 minutes for the full sweep. Twice the sum again,
+          # and a budget of its own: this leg cannot spend the other's.
+          - upstream: fake
+            name: Sweep the proxy's in-flight cap behind a fake upstream
+            timeout_minutes: 45
+            artifact: scale-saturation-fake
+            profile: smoke
+            reads: pods events nodes
+          # The same build and the same cells as the leg above, so that
+          # leg's estimate and budget, which were not measured for these
+          # reads. Every read is one page of 500 padded Secrets, about
+          # 14 MiB, which the proxy buffers whole to redact: the leg that
+          # runs the read under the memory limit. A cell whose proxy is
+          # OOM-killed is a row.
+          - upstream: fake
+            name: Sweep the proxy's in-flight cap with Secret lists behind a fake upstream
+            timeout_minutes: 45
+            artifact: scale-saturation-secrets
+            profile: fake/smoke-secrets
+            reads: secrets
+    # The baseline job's runner class, so the two tables come from the same
+    # kind of machine.
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    env:
+      # The cluster's name on the `kwok` leg; on a `fake` leg only the
+      # label saturation.sh puts in the record and the table's heading.
+      CLUSTER_NAME: saturation
+      PROFILE_DIR: tests/scale/kwok/profiles
+      # The leg's profile, always the smoke counts: `smoke` itself, or for
+      # the Secret reads the fake's profile that adds Secrets to them. On a
+      # larger cluster one page read outlasts a cell, and saturation.sh's
+      # calibration step stops the sweep rather than print rows of zeros;
+      # tests/test_scale_lane_wiring.py holds each leg's value.
+      PROFILE: ${{ matrix.profile }}
+      # saturation.sh reads this variable for where it writes, so the
+      # artifact step uploads the directory the script wrote into. Gitignored;
+      # it holds the JSON, the table, one proxy log and one generator log per
+      # cell, and the `-rows.jsonl` file when no record was built.
+      SATURATION_OUT_DIR: tests/scale/kwok/results
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # pull_request -> the small sweep, and the memory limit demanded
+      # (`cgroup`): a runner that cannot apply it fails the step in its first
+      # seconds, on the run somebody is watching. schedule and dispatch -> the
+      # full sweep with `auto`: a night on a runner that refuses the cgroup
+      # still yields rows, each marked with the mode it ran in. The mapping is
+      # the same on every leg: the limit is on the proxy, which the script
+      # puts in its group whatever is behind it. The caller is the load
+      # generator on every event, and has to be on a `fake` leg, where
+      # saturation.sh refuses the other; `kubectl` is for a run by hand
+      # against a cluster that needs the CLI's own retries or a comparison
+      # with a sweep from before the generator.
+      - name: Resolve the sweep
+        id: sweep
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PULL_REQUEST_SWEEP: small
+          PULL_REQUEST_LIMIT_MODE: cgroup
+          FULL_SWEEP: full
+          FULL_LIMIT_MODE: auto
+          PULL_REQUEST_CALLER: generator
+          FULL_CALLER: generator
+        run: |
+          case "$EVENT_NAME" in
+            pull_request) sweep="$PULL_REQUEST_SWEEP"; limit_mode="$PULL_REQUEST_LIMIT_MODE"; caller="$PULL_REQUEST_CALLER" ;;
+            *) sweep="$FULL_SWEEP"; limit_mode="$FULL_LIMIT_MODE"; caller="$FULL_CALLER" ;;
+          esac
+          if [ ! -f "${PROFILE_DIR}/${PROFILE}.json" ]; then
+            echo "::error::No profile file ${PROFILE_DIR}/${PROFILE}.json."
+            exit 1
+          fi
+          echo "Sweep: ${sweep}; memory limit mode: ${limit_mode}; caller: ${caller}; profile: ${PROFILE}"
+          {
+            echo "sweep=${sweep}"
+            echo "limit_mode=${limit_mode}"
+            echo "caller=${caller}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "k8s-operator/go.mod"
+          cache: true
+          # The seeder, the load generator and the fake upstream build from
+          # k8s-operator, the proxy from k8s-api-proxy; saturation.sh builds
+          # all but the seeder.
+          cache-dependency-path: |
+            k8s-operator/go.sum
+            k8s-api-proxy/go.sum
+
+      # The baseline job's cache, restored and never saved from here: that
+      # job's scheduled run is the one writer. From here to `Seed the
+      # cluster`, and `Delete the cluster` at the end: the `kwok` leg only.
+      # kubectl, which saturation.sh requires on every leg, is the runner
+      # image's; `install-tools` adds kwokctl and kwok alone.
+      - name: Read the kwok pins for the cache key
+        id: pins
+        if: matrix.upstream == 'kwok'
+        run: echo "key=${RUNNER_OS}-$(./tests/scale/kwok/kwok-cluster.sh pins)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the kwokctl download cache
+        if: matrix.upstream == 'kwok'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.kwok/cache
+          key: ${{ steps.pins.outputs.key }}
+
+      - name: Install kwokctl and kwok
+        if: matrix.upstream == 'kwok'
+        run: ./tests/scale/kwok/kwok-cluster.sh install-tools
+
+      - name: Create the cluster
+        if: matrix.upstream == 'kwok'
+        run: ./tests/scale/kwok/kwok-cluster.sh up "$CLUSTER_NAME"
+
+      - name: Seed the cluster
+        if: matrix.upstream == 'kwok'
+        run: |
+          kubeconfig="$(./tests/scale/kwok/kwok-cluster.sh kubeconfig "$CLUSTER_NAME")"
+          cd k8s-operator
+          go run ./cmd/kwok-seed \
+            --profile "${GITHUB_WORKSPACE}/${PROFILE_DIR}/${PROFILE}.json" \
+            --kubeconfig "$kubeconfig" \
+            --summary-out "${RUNNER_TEMP}/seed.json"
+
+      # Prints its table and appends it to the job summary itself.
+      # `exec`: believed, and not verified, that a cancelled or timed-out job
+      # signals only the step's shell and not its children; as that shell the
+      # script would get the signal and write the record and the table for
+      # the cells that finished. Without it, or if that is wrong, the rows
+      # file is still uploaded.
+      - name: Sweep the proxy's in-flight cap
+        env:
+          SATURATION_SWEEP: ${{ steps.sweep.outputs.sweep }}
+          SATURATION_MEMORY_LIMIT_MODE: ${{ steps.sweep.outputs.limit_mode }}
+          SATURATION_CALLER: ${{ steps.sweep.outputs.caller }}
+          SATURATION_UPSTREAM: ${{ matrix.upstream }}
+          SATURATION_READS: ${{ matrix.reads }}
+        run: exec ./tests/scale/kwok/saturation.sh "$CLUSTER_NAME" "$PROFILE"
+
+      # always(): a sweep that stopped half way still leaves the proxy logs
+      # of the cells it ran, which are what explains the stop, and their rows:
+      # in the record and the table when the script reached its exit trap (a
+      # signal, or a cell that could not be measured), else, for a run killed
+      # outright or a record that did not build, in the rows file it appends
+      # to after every cell. An artifact of its own, not the baseline's and
+      # not another leg's: no two jobs share a directory, and the matrix
+      # gives each leg its name.
+      - name: Upload the sweep
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}-${{ steps.sweep.outputs.sweep || 'unresolved' }}-${{ github.run_id }}
+          path: ${{ env.SATURATION_OUT_DIR }}
+          if-no-files-found: error
+          retention-days: 30
+
+      # always(), as in the baseline job: `down` exits 0 when there is
+      # nothing to delete. Not on a `fake` leg, which has no kwokctl.
+      - name: Delete the cluster
+        if: always() && matrix.upstream == 'kwok'
+        run: ./tests/scale/kwok/kwok-cluster.sh down "$CLUSTER_NAME"

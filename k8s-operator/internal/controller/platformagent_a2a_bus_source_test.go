@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/utils/ptr"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -180,18 +179,25 @@ func TestUserAuthoredVolumesCannotCarryTheBusCredentialBySource(t *testing.T) {
 	if n := len(agent.Spec.Deployment.SidecarVolumes) + len(agent.Spec.Deployment.ExtraVolumes); n != 5 {
 		t.Errorf("the CR has %d user volumes after the render, want 5; the strip edited the cached CR", n)
 	}
+}
 
-	// Gated on the surface, like the name half: a today install has no bus,
-	// so a token for its audience and a Secret that does not exist are the
-	// author's business, and dropping them would be one more way to tell the
-	// next stack exists.
-	today := a2aTestAgent()
-	today.Spec.Mode = ptr.To("today")
-	today.Spec.Deployment = busSourceDeploymentSpec()
-	todayPT := buildPodTemplateSpec(today, "", "", "", "", nil, renderOptions{})
-	for _, name := range []string{busSourceStolenProjection, busSourceStolenSecret, busSourceStolenBundle} {
-		if podVolume(todayPT, name) == nil {
-			t.Errorf("a today install lost user volume %q; the source strip is not gated on the surface", name)
+// TestTheAgentAPIAuthBusAudienceIsStrippedFromUserVolumes: the audience the
+// callout maps to agent-api-auth's own principal is reserved like the bus
+// audience, so a CR volume projecting it under any name is a bus credential
+// route the render strips, whichever source of the projection carries it.
+func TestTheAgentAPIAuthBusAudienceIsStrippedFromUserVolumes(t *testing.T) {
+	for _, vol := range []corev1.Volume{
+		{Name: "innocuous-cache", VolumeSource: busSourceTokenProjection("a2a-bus-agent-api-auth")},
+		{Name: "bundle", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+			{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Audience: "vault", Path: "vault"}},
+			{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Audience: "a2a-bus-agent-api-auth", Path: "token"}},
+		}}}},
+	} {
+		if !a2aHasBusCredentialRoute(vol) {
+			t.Errorf("volume %q projects the agent-api-auth bus audience and is not a bus credential route", vol.Name)
 		}
+	}
+	if a2aHasBusCredentialRoute(corev1.Volume{Name: "vault", VolumeSource: busSourceTokenProjection("vault")}) {
+		t.Error("a volume projecting an unreserved audience is a bus credential route")
 	}
 }

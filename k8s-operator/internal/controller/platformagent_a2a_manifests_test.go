@@ -23,9 +23,13 @@ import (
 	"fmt"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"maps"
+	"math"
 	"net"
+	"os"
 	"path"
+	"path/filepath"
 	"reflect"
+	"regexp"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"slices"
@@ -33,6 +37,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	sigsyaml "sigs.k8s.io/yaml"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -42,11 +49,23 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/busmigrate"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	"k8s.io/client-go/tools/record"
+)
+
+const (
+	// JetStream dispatches RePublish asynchronously after the source publish
+	// ack; poll TASKS stream info with this cadence and ceiling.
+	a2aRePublishPollInterval = 20 * time.Millisecond
+	a2aRePublishPollTimeout  = 5 * time.Second
 )
 
 func a2aTestAgent() *agentv1alpha1.PlatformAgent {
@@ -60,13 +79,14 @@ func a2aTestCreds() *corev1.Secret {
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-agent-a2a-nats-creds", Namespace: "test-ns"},
 		Data: map[string][]byte{
-			"gateway-password": []byte("pw-gateway"),
-			"bridge-password":  []byte("pw-bridge"),
-			"seed-password":    []byte("pw-seed"),
-			"web-password":     []byte("pw-web"),
-			"console-password": []byte("pw-console"),
-			"sys-password":     []byte("pw-sys"),
-			"callout-password": []byte("pw-callout"),
+			"gateway-password":     []byte("pw-gateway"),
+			"bridge-password":      []byte("pw-bridge"),
+			"seed-password":        []byte("pw-seed"),
+			"web-password":         []byte("pw-web"),
+			"console-password":     []byte("pw-console"),
+			"console-mcp-password": []byte("pw-console-mcp"),
+			"sys-password":         []byte("pw-sys"),
+			"callout-password":     []byte("pw-callout"),
 		},
 	}
 }
@@ -77,7 +97,7 @@ func a2aTestCreds() *corev1.Secret {
 func TestBuildA2ANATSConfig(t *testing.T) {
 	agent := a2aTestAgent()
 	keys := a2aTestCalloutKeys(t)
-	secret := buildA2ANATSConfigSecret(agent, a2aTestCreds(), keys)
+	secret := buildA2ANATSConfigSecret(agent, a2aTestCreds(), keys, nil)
 
 	if secret.Name != "test-agent-a2a-nats-config" {
 		t.Errorf("config secret name = %q", secret.Name)
@@ -174,6 +194,12 @@ func TestBuildA2ANATSConfig(t *testing.T) {
 	// `Contains(conf, "sys")` matches `system_account`, so the obvious form of
 	// this check cannot fail.
 	for _, id := range staticIdentities(agent) {
+		if consoleLoginWithheld(agent, id) {
+			if confLine("user: " + id.user) {
+				t.Errorf("the retired console's login %q has a user block in nats.conf", id.user)
+			}
+			continue
+		}
 		if !confLine("user: " + id.user) {
 			t.Errorf("static principal %q has no user block in nats.conf", id.user)
 		}
@@ -232,6 +258,8 @@ func TestSystemUsersAckGrantsAreScopedPerStream(t *testing.T) {
 		a2aBridgeUser:   {"$JS.ACK.TASKS.>"},
 		a2aAgentBusUser: nil,
 		"provision":     nil,
+		// The compact's watch is an ordered consumer, which acks nothing.
+		a2aKVCompactUser: nil,
 		// The session's grants are derived, so it holds no listed grant of
 		// any kind, ack included. What it actually gets at mint time is
 		// also ack-free: its three consumers are ack-none pulls, and an ack
@@ -245,10 +273,17 @@ func TestSystemUsersAckGrantsAreScopedPerStream(t *testing.T) {
 		// grants are shaped to forbid, because one would be a live feed of
 		// every capability in flight.
 		"verifier": nil,
-		"seed":     nil,
-		"web":      nil,
-		"console":  nil,
-		"sys":      nil,
+		// The broker's revocation process: one core subscription and no
+		// JetStream at all.
+		a2aBrokerBusUser: nil,
+		// The web console server: core publishes and its own inbox, no
+		// JetStream at all (#9208).
+		a2aWebConsoleBusUser: nil,
+		"seed":               nil,
+		"web":                nil,
+		"console":            nil,
+		a2aConsoleMCPUser:    nil,
+		"sys":                nil,
 	}
 
 	for _, id := range a2aIdentities(agent) {
@@ -272,7 +307,7 @@ func TestSystemUsersAckGrantsAreScopedPerStream(t *testing.T) {
 		}
 	}
 
-	conf := string(buildA2ANATSConfigSecret(agent, a2aTestCreds(), a2aTestCalloutKeys(t)).Data["nats.conf"])
+	conf := string(buildA2ANATSConfigSecret(agent, a2aTestCreds(), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
 	if strings.Contains(conf, `"$JS.ACK.>"`) {
 		t.Error("nats.conf still grants unscoped $JS.ACK.> to someone")
 	}
@@ -285,14 +320,17 @@ func TestBuildA2ANATSStatefulSet(t *testing.T) {
 	if sts.Name != "test-agent-a2a-nats" {
 		t.Errorf("statefulset name = %q", sts.Name)
 	}
-	if got := *sts.Spec.Replicas; got != 1 {
-		t.Errorf("replicas = %d, want 1 (single node R1 is the dev posture)", got)
+	if got := *sts.Spec.Replicas; got != int32(agentv1alpha1.DefaultBusReplicas) {
+		t.Errorf("replicas = %d, want %d (a three-server cluster is the default)", got, agentv1alpha1.DefaultBusReplicas)
 	}
 	if len(sts.Spec.VolumeClaimTemplates) != 1 {
 		t.Fatalf("expected one volumeClaimTemplate (JetStream file store on a PV), got %d", len(sts.Spec.VolumeClaimTemplates))
 	}
 	if got := sts.Spec.Template.Spec.Containers[0].Image; got != defaultA2ANATSImage {
 		t.Errorf("image = %q, want %q", got, defaultA2ANATSImage)
+	}
+	if !strings.Contains(defaultA2ANATSImage, "@sha256:") {
+		t.Errorf("default bus image %q carries no digest; it must be pinned as tag@sha256", defaultA2ANATSImage)
 	}
 	if got := sts.Labels["app.kubernetes.io/part-of"]; got != a2aPartOf {
 		t.Errorf("part-of label = %q, want %q", got, a2aPartOf)
@@ -304,7 +342,7 @@ func TestBuildA2ANATSStatefulSet(t *testing.T) {
 	}
 }
 
-// The provisioning payload: five streams, five KV buckets, four starter
+// The provisioning payload: five streams, six KV buckets, four starter
 // topics, the deployment spec's retention numbers verbatim.
 func TestBuildA2AProvisionJob(t *testing.T) {
 	agent := a2aTestAgent()
@@ -324,22 +362,24 @@ func TestBuildA2AProvisionJob(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		// TASKS: a2a.tasks.>, 72h, 20GiB
-		"TASKS", "a2a.tasks.>", "--max-age=72h", "21474836480",
+		// TASKS: a2a.tasks.>, 72h, 8GiB
+		"TASKS", "a2a.tasks.>", "--max-age=72h", "--max-bytes=8388608K ",
 		// DIRECTORY: last-value, 1GiB
 		"DIRECTORY", "a2a.agents.>", "--max-msgs-per-subject=1",
 		// TOPICS-STATE: 8-deep, no age, the state topics
 		"TOPICS-STATE", "--max-msgs-per-subject=8",
 		"a2a.topics.agent.platform.upgrade-readiness", "a2a.topics.agent.platform.topology-skew", "a2a.topics.shared.blueprint",
 		"nats stream edit TOPICS-STATE --subjects=",
-		// TOPICS-JOURNAL: 30d, 5GiB, the journal topic
-		"TOPICS-JOURNAL", "--max-age=720h", "5368709120", "a2a.topics.shared.annotations",
+		// TOPICS-JOURNAL: 30d, 1GiB, the journal topic
+		"TOPICS-JOURNAL", "--max-age=720h", "--max-bytes=1073741824 ", "a2a.topics.shared.annotations",
 		// max_bytes discipline
 		"1073741824", "--discard=old",
 		// KV buckets, capped like the streams
 		"runtime-state", "session-state", "--max-bucket-size",
 		// feedback: user content, so a max age is its retention
 		"kv add feedback", "--ttl=720h",
+		// people: one hashed key per chat person, so a max age is its retention
+		"kv add people", "--ttl=720h",
 		// Every stream/kv call is a $JS.API request answered on an inbox, and
 		// this principal may only subscribe under _INBOX.provision.> — without
 		// the prefix override every CLI call times out and the Job can never
@@ -359,9 +399,9 @@ func TestBuildA2AProvisionJob(t *testing.T) {
 	}
 }
 
-// mode: next renders the A2A stack; flipping back to today removes it. This is
-// the reconciler-level gate — builders are covered above.
-func TestReconcileA2AGatedByMode(t *testing.T) {
+// Reconcile renders the A2A stack and keeps the bus credential it generated.
+// This is the reconciler-level pass; builders are covered above.
+func TestReconcileA2ARendersTheStack(t *testing.T) {
 	scheme := setupScheme()
 	agent := a2aTestAgent()
 
@@ -393,15 +433,15 @@ func TestReconcileA2AGatedByMode(t *testing.T) {
 
 	sts := &appsv1.StatefulSet{}
 	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-nats", Namespace: "test-ns"}, sts); err != nil {
-		t.Errorf("NATS StatefulSet not rendered under next: %v", err)
+		t.Errorf("NATS StatefulSet not rendered: %v", err)
 	}
 	svc := &corev1.Service{}
 	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-nats", Namespace: "test-ns"}, svc); err != nil {
-		t.Errorf("NATS Service not rendered under next: %v", err)
+		t.Errorf("NATS Service not rendered: %v", err)
 	}
 	creds := &corev1.Secret{}
 	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-nats-creds", Namespace: "test-ns"}, creds); err != nil {
-		t.Fatalf("creds Secret not rendered under next: %v", err)
+		t.Fatalf("creds Secret not rendered: %v", err)
 	}
 	for _, key := range []string{"gateway-password", a2aBridgePasswordKey, "seed-password"} {
 		if len(creds.Data[key]) < 24 {
@@ -412,14 +452,14 @@ func TestReconcileA2AGatedByMode(t *testing.T) {
 
 	jobs := &batchv1.JobList{}
 	if err := cl.List(ctx, jobs); err != nil || len(jobs.Items) == 0 {
-		t.Errorf("provision Job not rendered under next (err=%v, n=%d)", err, len(jobs.Items))
+		t.Errorf("provision Job not rendered (err=%v, n=%d)", err, len(jobs.Items))
 	}
 	// The gateway waits on a serving callout replica (see the gate tests);
-	// under next with a serving callout it renders like the rest.
+	// with a serving callout it renders like the rest.
 	letTheGatewayThrough(t, ctx, cl, r, req, agent)
 	dep := &appsv1.Deployment{}
 	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-gateway", Namespace: "test-ns"}, dep); err != nil {
-		t.Errorf("A2A gateway Deployment not rendered under next: %v", err)
+		t.Errorf("A2A gateway Deployment not rendered: %v", err)
 	}
 
 	// Reconcile again: the creds Secret must be generated once and kept, not
@@ -433,89 +473,6 @@ func TestReconcileA2AGatedByMode(t *testing.T) {
 	}
 	if string(creds.Data["gateway-password"]) != gen1 {
 		t.Error("creds Secret was regenerated on re-reconcile")
-	}
-
-	// Flip to today: the dark stack goes back to dark.
-	fresh := &agentv1alpha1.PlatformAgent{}
-	if err := cl.Get(ctx, req.NamespacedName, fresh); err != nil {
-		t.Fatalf("failed to get agent: %v", err)
-	}
-	fresh.Spec.Mode = nil
-	if err := cl.Update(ctx, fresh); err != nil {
-		t.Fatalf("failed to update agent: %v", err)
-	}
-	if _, err := r.Reconcile(ctx, req); err != nil {
-		t.Fatalf("Reconcile 4 failed: %v", err)
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-nats", Namespace: "test-ns"}, sts); !errors.IsNotFound(err) {
-		t.Errorf("NATS StatefulSet still present under today (err=%v)", err)
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-gateway", Namespace: "test-ns"}, dep); !errors.IsNotFound(err) {
-		t.Errorf("A2A gateway Deployment still present under today (err=%v)", err)
-	}
-	// Today's own stack is untouched by the cleanup.
-	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-gateway", Namespace: "test-ns"}, &appsv1.Deployment{}); err != nil {
-		t.Errorf("today's Deployment missing after A2A cleanup: %v", err)
-	}
-}
-
-// Version skew must not touch the A2A branch in either direction: renderMode
-// fails closed to today, and letting that reach cleanupA2A would have a
-// one-version operator rollback tear down a live bus a newer CRD legitimately
-// rendered. Skew is a status problem, not a rendering instruction.
-func TestUnrecognizedModePreservesRunningNextStack(t *testing.T) {
-	scheme := setupScheme()
-	agent := a2aTestAgent()
-
-	cl := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(agent, discordBotSecret(agent)).
-		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
-		Build()
-
-	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-agent", Namespace: "test-ns"}}
-	ctx := context.Background()
-
-	// Render the next stack first.
-	if _, err := r.Reconcile(ctx, req); err != nil {
-		t.Fatalf("Reconcile 1 failed: %v", err)
-	}
-	if _, err := r.Reconcile(ctx, req); err != nil {
-		t.Fatalf("Reconcile 2 failed: %v", err)
-	}
-	letTheGatewayThrough(t, ctx, cl, r, req, agent)
-	sts := &appsv1.StatefulSet{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-nats", Namespace: "test-ns"}, sts); err != nil {
-		t.Fatalf("next stack did not render: %v", err)
-	}
-
-	// Now the skew: a mode this binary does not know.
-	fresh := &agentv1alpha1.PlatformAgent{}
-	if err := cl.Get(ctx, req.NamespacedName, fresh); err != nil {
-		t.Fatalf("failed to get agent: %v", err)
-	}
-	fresh.Spec.Mode = ptr.To("next2")
-	if err := cl.Update(ctx, fresh); err != nil {
-		t.Fatalf("failed to update agent: %v", err)
-	}
-	if _, err := r.Reconcile(ctx, req); err != nil {
-		t.Fatalf("Reconcile 3 failed: %v", err)
-	}
-
-	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-nats", Namespace: "test-ns"}, sts); err != nil {
-		t.Errorf("skew tore down the running NATS StatefulSet: %v", err)
-	}
-	dep := &appsv1.Deployment{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-gateway", Namespace: "test-ns"}, dep); err != nil {
-		t.Errorf("skew tore down the running A2A gateway: %v", err)
-	}
-	if err := cl.Get(ctx, req.NamespacedName, fresh); err != nil {
-		t.Fatalf("failed to get agent: %v", err)
-	}
-	if fresh.Status.Phase != "Degraded" {
-		t.Errorf("skew must still be reported: phase %q, want Degraded", fresh.Status.Phase)
 	}
 }
 
@@ -601,35 +558,15 @@ func TestHandleDeletionReapsOnlyTheLabeledJetStreamPVC(t *testing.T) {
 	})
 }
 
-// The web read surface: a websocket listener on TLS from the bus's serving
-// pair (#3651; TestTheRenderedWebsocketListenerServesTLS runs it), a ClusterIP
-// port for it, and a `web` user that can watch everything and say nothing —
-// subscribe on a2a.>, the JetStream read API, its own inbox, and no publish
-// reach beyond those. The read-only web rail is the consumer; kubectl
-// port-forward is the demo transport, which is why ClusterIP is enough.
-func TestBuildA2ANATSConfigWebsocketAndWebUser(t *testing.T) {
-	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t)).Data["nats.conf"])
+// The web read surface: a `web` user that can watch everything and say
+// nothing - subscribe on a2a.>, the JetStream read API, its own inbox, and no
+// publish reach beyond those. The bus has no websocket listener: the retired
+// A2A console's server was its only client (#8701).
+func TestBuildA2ANATSConfigWebUser(t *testing.T) {
+	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
 
-	if !strings.Contains(conf, "websocket {") {
-		t.Fatal("nats.conf has no websocket block")
-	}
-	// Slice the websocket block so a tls block elsewhere (the client
-	// listener's) cannot stand in for its own.
-	ws := conf[strings.Index(conf, "websocket {"):]
-	ws = ws[:strings.Index(ws, "\n}\n")]
-	if strings.Contains(ws, "no_tls") {
-		t.Error("websocket block still sets no_tls")
-	}
-	for _, line := range []string{
-		`cert_file: "` + a2aNATSTLSMountDir + "/" + a2aNATSTLSCertKey + `"`,
-		`key_file: "` + a2aNATSTLSMountDir + "/" + a2aNATSTLSKeyKey + `"`,
-	} {
-		if !strings.Contains(ws, line) {
-			t.Errorf("websocket block has no %s; it must serve the bus's serving pair", line)
-		}
-	}
-	if !strings.Contains(conf, "port: 9222") {
-		t.Error("websocket listener is not on 9222")
+	if strings.Contains(conf, "websocket {") {
+		t.Error("nats.conf renders a websocket listener")
 	}
 
 	// Slice out the web user's entry so the assertions below cannot pass off
@@ -657,6 +594,15 @@ func TestBuildA2ANATSConfigWebsocketAndWebUser(t *testing.T) {
 	// principals' resources. An exact list means any widening is a review
 	// conversation, which is the only control that actually holds here.
 	pub := rest[strings.Index(rest, "publish"):strings.Index(rest, "subscribe")]
+	// The deny list follows the allow list in the block (#4173): pinned on
+	// its own below, so the allow list here is the allow list alone.
+	pubDeny := ""
+	if i := strings.Index(pub, "deny"); i >= 0 {
+		pub, pubDeny = pub[:i], pub[i:]
+	}
+	if got := quotedLines(pubDeny); !reflect.DeepEqual(got, a2aTasksFixedDurableDenyPublish()) {
+		t.Errorf("publish deny-list changed.\n got: %q\nwant: %q", got, a2aTasksFixedDurableDenyPublish())
+	}
 	var got []string
 	for _, line := range strings.Split(pub, "\n") {
 		line = strings.TrimSpace(line)
@@ -703,42 +649,27 @@ func TestBuildA2ANATSConfigWebsocketAndWebUser(t *testing.T) {
 	}
 }
 
-// The console user is the web read surface plus one narrow publish: the
-// inbound chat subject the gateway's console adapter subscribes. Pinned
-// EXACTLY for the same reason web's list is - the reach lives in request
-// bodies and wildcards, and a blocklist cannot see either.
-func TestBuildA2ANATSConfigConsoleUser(t *testing.T) {
-	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t)).Data["nats.conf"])
+// console-mcp, the MCP server's user: the browser read surface, the frame
+// publish on chat.console.*.in, the answers on chat.console.*.out, its own
+// inbox, and nothing on chat.console.*.confirm either way. A model drives that
+// server, and a confirm is the one way a task is granted the permit to make a
+// change. Pinned EXACTLY, for web's reason: the reach lives in request bodies
+// and wildcards, and a blocklist cannot see either.
+func TestBuildA2ANATSConfigConsoleMCPUser(t *testing.T) {
+	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
 
-	start := strings.Index(conf, "user: console")
+	start := strings.Index(conf, "user: "+a2aConsoleMCPUser+"\n")
 	if start < 0 {
-		t.Fatal("nats.conf has no console user")
+		t.Fatal("nats.conf has no console-mcp user")
 	}
 	rest := conf[start:]
 	if next := strings.Index(rest[1:], "user: "); next >= 0 {
 		rest = rest[:next+1]
 	}
-	if !strings.Contains(rest, "pw-console") {
-		t.Error("console's password does not come from the creds Secret")
+	if !strings.Contains(rest, `password: "pw-console-mcp"`) {
+		t.Error("console-mcp's password does not come from its own creds Secret key")
 	}
 
-	pub := rest[strings.Index(rest, "publish"):strings.Index(rest, "subscribe")]
-	sub := rest[strings.Index(rest, "subscribe"):]
-	subDeny := ""
-	if i := strings.Index(sub, "deny"); i >= 0 {
-		sub, subDeny = sub[:i], sub[i:]
-	}
-	quoted := func(block string) []string {
-		var out []string
-		for _, line := range strings.Split(block, "\n") {
-			line = strings.TrimSuffix(strings.TrimSpace(line), ",")
-			if strings.HasPrefix(line, `"`) {
-				out = append(out, strings.Trim(line, `"`))
-			}
-		}
-		return out
-	}
-	got, gotSub, gotSubDeny := quoted(pub), quoted(sub), quoted(subDeny)
 	want := []string{
 		"$JS.API.INFO",
 		"$JS.API.STREAM.INFO.TASKS",
@@ -759,47 +690,52 @@ func TestBuildA2ANATSConfigConsoleUser(t *testing.T) {
 		"$JS.API.CONSUMER.MSG.NEXT.TOPICS-JOURNAL.*",
 		"$JS.API.DIRECT.GET.PROFILE_SUBMITS.>",
 		"chat.console.*.in",
-		"_INBOX.console.>",
+		"_INBOX.console-mcp.>",
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("console publish allow-list changed.\n got: %q\nwant: %q", got, want)
+	if got := a2aGrantSubjects(t, conf, a2aConsoleMCPUser, "publish"); !reflect.DeepEqual(got, want) {
+		t.Errorf("console-mcp publish allow-list changed.\n got: %q\nwant: %q", got, want)
 	}
-	wantSub := []string{"a2a.>", "chat.console.*.out", "_INBOX.console.>"}
-	if !reflect.DeepEqual(gotSub, wantSub) {
-		t.Errorf("console subscribe allow-list changed.\n got: %q\nwant: %q", gotSub, wantSub)
+	wantSub := []string{"a2a.>", "chat.console.*.out", "_INBOX.console-mcp.>"}
+	if got := a2aGrantSubjects(t, conf, a2aConsoleMCPUser, "subscribe"); !reflect.DeepEqual(got, wantSub) {
+		t.Errorf("console-mcp subscribe allow-list changed.\n got: %q\nwant: %q", got, wantSub)
 	}
-	// web's subtraction: `a2a.>` covers the verifier's queue group.
-	if want := []string{"a2a.cap.>"}; !reflect.DeepEqual(gotSubDeny, want) {
-		t.Errorf("console subscribe deny-list = %q, want %q", gotSubDeny, want)
-	}
-	// No verb on any KV_* stream, STREAM.INFO included: its subjects_filter
-	// body lists every key. Nor the KV data plane.
-	for _, gone := range []string{"$KV.", "KV_", "$JS.ACK.", "$JS.FC.", "$JS.API.>", "a2a.tasks"} {
-		if strings.Contains(pub, gone) {
-			t.Errorf("console publish list contains %q", gone)
+	// Its deny lists are web's, the other browser-held read surface, so
+	// neither can be narrowed without the other.
+	for _, section := range []string{"publish", "subscribe"} {
+		want, _ := a2aGrantDenials(t, conf, "web", section)
+		if got, _ := a2aGrantDenials(t, conf, a2aConsoleMCPUser, section); !reflect.DeepEqual(got, want) {
+			t.Errorf("console-mcp %s deny-list = %q, want web's %q", section, got, want)
 		}
 	}
-
-	// The other half of the door: the gateway can hear the inbound subject
-	// and answer on the outbound one.
-	gw := conf[strings.Index(conf, "user: gateway"):]
-	gw = gw[:strings.Index(gw[1:], "user: ")+1]
-	if !strings.Contains(gw, `"chat.console.*.out"`) {
-		t.Error("gateway cannot publish console notices")
-	}
-	if !strings.Contains(gw, `"chat.console.*.in"`) {
-		t.Error("gateway cannot subscribe the console inbound subject")
+	// No publish on the confirm door, the stop record or the dispatch
+	// subjects, by any pattern that reaches them, and no subscribe on the
+	// confirm door. (Its subscribe on a2a.> reads the stop and dispatch
+	// records, as web's does.)
+	for _, c := range []struct {
+		section string
+		probes  []string
+	}{
+		{"publish", []string{"chat.console.*.confirm", "a2a.stop.>", "a2a.dispatch.>"}},
+		{"subscribe", []string{"chat.console.*.confirm"}},
+	} {
+		for _, g := range a2aGrantSubjects(t, conf, a2aConsoleMCPUser, c.section) {
+			for _, probe := range c.probes {
+				if subjectPatternsOverlap(g, probe) {
+					t.Errorf("console-mcp %s %q reaches %s", c.section, g, probe)
+				}
+			}
+		}
 	}
 }
 
-func TestBuildA2ANATSServiceExposesWebsocket(t *testing.T) {
+func TestBuildA2ANATSServiceExposesTheClientPort(t *testing.T) {
 	svc := buildA2ANATSService(a2aTestAgent())
 	ports := map[string]int32{}
 	for _, p := range svc.Spec.Ports {
 		ports[p.Name] = p.Port
 	}
-	if ports["client"] != 4222 || ports["websocket"] != 9222 {
-		t.Errorf("service ports = %v, want client 4222 and websocket 9222", ports)
+	if ports["client"] != 4222 || ports["monitor"] != 8222 || len(ports) != 2 {
+		t.Errorf("service ports = %v, want client 4222 and monitor 8222 alone", ports)
 	}
 }
 
@@ -816,16 +752,6 @@ func TestBuildA2ANATSStatefulSetRollsOnConfigChange(t *testing.T) {
 	if annA == "" || annA == annB {
 		t.Errorf("config hash annotation missing or inert: %q vs %q", annA, annB)
 	}
-
-	var ws *corev1.ContainerPort
-	for i, p := range a.Spec.Template.Spec.Containers[0].Ports {
-		if p.Name == "websocket" {
-			ws = &a.Spec.Template.Spec.Containers[0].Ports[i]
-		}
-	}
-	if ws == nil || ws.ContainerPort != 9222 {
-		t.Errorf("nats container does not expose websocket 9222: %+v", a.Spec.Template.Spec.Containers[0].Ports)
-	}
 }
 
 // The gateway's identity and owner wiring. The Role is the WHOLE grant —
@@ -834,6 +760,8 @@ func TestBuildA2ANATSStatefulSetRollsOnConfigChange(t *testing.T) {
 // worker PR arms spawning. Anything more here is a finding; the pod-lifecycle
 // verbs land with their consumer in the worker PR.
 func TestBuildA2AGatewayIdentityAndOwnerWiring(t *testing.T) {
+	// The unelected Role; the Lease grant is pinned in the lease tests.
+	t.Setenv(a2aGatewayElectionEnvVar, "false")
 	agent := a2aTestAgent()
 
 	dep := buildA2AGatewayDeployment(agent)
@@ -872,8 +800,11 @@ func TestBuildA2AGatewayIdentityAndOwnerWiring(t *testing.T) {
 	}
 
 	role := buildA2AGatewayRole(agent)
-	if len(role.Rules) != 5 {
-		t.Fatalf("gateway Role has %d rules, want the session-pod rule, the pinned owner get, the pinned PlatformAgent get, the pinned home-channel record and the pinned resolved scope", len(role.Rules))
+	// Six with schedules on, the default (#8262): the sixth is the
+	// AgentSchedules read the schedule check needs, which
+	// TestTheGatewayReadsAgentSchedulesExactlyWithTheReconciler pins.
+	if len(role.Rules) != 6 {
+		t.Fatalf("gateway Role has %d rules, want the session-pod rule, the pinned owner get, the pinned PlatformAgent get, the pinned home-channel record, the pinned resolved scope and the AgentSchedules read", len(role.Rules))
 	}
 	// The owner rule is one verb on one named object — a deployments read
 	// would be a finding.
@@ -1034,10 +965,12 @@ func TestProbeTopicIsProvisionedAndWriterless(t *testing.T) {
 
 // Without this policy every pod in the cluster reaches 4222/8222/9222 while
 // the bus grants do the real refusing. The network layer now agrees with
-// them: 4222 from exactly the enumerated bus clients, and no pod-network
-// peer at all for 8222 (monitor) or 9222 (ws) — the demo port-forward and
-// the kubelet readiness probe both enter via the node, which NetworkPolicy
-// does not govern, and that is the decided posture rather than an accident.
+// them: 4222 from exactly the enumerated bus clients, 9222 (ws) from the
+// console server, and 8222 (monitor) from the operator's pod, and only when
+// the operator knows its own namespace, which this test's environment
+// doesn't set (TestTheMonitorPortAdmitsTheOperatorAlone covers that case).
+// The demo port-forward and the kubelet readiness probe both enter via the
+// node, which NetworkPolicy does not govern.
 func TestBuildA2ANATSNetworkPolicy(t *testing.T) {
 	np := buildA2ANATSNetworkPolicy(a2aTestAgent())
 
@@ -1051,9 +984,15 @@ func TestBuildA2ANATSNetworkPolicy(t *testing.T) {
 		t.Errorf("policy types = %v, want ingress only", np.Spec.PolicyTypes)
 	}
 
-	if len(np.Spec.Ingress) != 2 {
-		t.Fatalf("expected exactly two ingress rules (4222 for bus clients, 9222 for the console server), got %d: %+v",
-			len(np.Spec.Ingress), np.Spec.Ingress)
+	// 4222 for bus clients, the exporter's port for the metrics collector
+	// (TestTheBusFenceAdmitsTheCollectorOnTheExporterPortAlone has the
+	// second), and 6222 between the servers of the default three-server bus
+	// (TestTheBusFenceAdmitsRoutesFromItsOwnServersOnly has the third). No
+	// 9222: the bus has no websocket listener since the A2A console went
+	// (#8701).
+	if len(np.Spec.Ingress) != 3 {
+		t.Fatalf("expected exactly three ingress rules (4222 for bus clients, %d for the metrics collector, 6222 for routes), got %d: %+v",
+			a2aNATSMetricsPort, len(np.Spec.Ingress), np.Spec.Ingress)
 	}
 	rule := np.Spec.Ingress[0]
 	if len(rule.Ports) != 1 || rule.Ports[0].Port.IntVal != 4222 || *rule.Ports[0].Protocol != corev1.ProtocolTCP {
@@ -1080,18 +1019,27 @@ func TestBuildA2ANATSNetworkPolicy(t *testing.T) {
 		{"app": "test-agent-a2a-verifier"},
 		{"app": "test-agent-a2a-dispatcher"},
 		{labelPartOf: a2aPartOf, "app.kubernetes.io/component": "a2a-session"},
+		{"app": "test-agent-credential-proxy", "kubeagents.x-k8s.io/component": "credential-proxy"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "provision"},
+		{labelPartOf: a2aPartOf, a2aComponentLabel: "kv-compact"},
+		{labelPartOf: a2aPartOf, a2aComponentLabel: "bus-migration"},
+		{labelPartOf: a2aPartOf, a2aComponentLabel: "cap-raise"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "seed"},
 	}
-	// After the same-namespace pods, one namespace-crossing peer: every pod
-	// in the profile namespace (#3655). That namespace's own fence keeps
-	// its pods to the bus, LiteLLM and DNS, and the bus grants do the rest.
-	if len(rule.From) != len(wantPeers)+1 {
-		t.Fatalf("expected %d peers, got %d: %+v", len(wantPeers)+1, len(rule.From), rule.From)
+	// After the unconditional same-namespace pods, one namespace-crossing peer
+	// (every pod in the profile namespace, #3655, whose own fence keeps its
+	// pods to the bus, LiteLLM and DNS while the bus grants do the rest) and
+	// the MCP server's pod, rendered by default unless A2A_MCP_DOOR=false.
+	if len(rule.From) != len(wantPeers)+2 {
+		t.Fatalf("expected %d peers, got %d: %+v", len(wantPeers)+2, len(rule.From), rule.From)
 	}
 	if profile := rule.From[len(wantPeers)]; profile.PodSelector != nil || profile.IPBlock != nil || profile.NamespaceSelector == nil ||
 		!reflect.DeepEqual(profile.NamespaceSelector.MatchLabels, map[string]string{corev1.LabelMetadataName: "test-ns-profiles", "app.kubernetes.io/component": "profiles"}) {
-		t.Errorf("the last 4222 peer = %+v, want every pod in namespace test-ns-profiles, carrying the chart's component label", profile)
+		t.Errorf("profile-namespace 4222 peer = %+v, want every pod in namespace test-ns-profiles, carrying the chart's component label", profile)
+	}
+	if mcp := rule.From[len(wantPeers)+1]; mcp.IPBlock != nil || mcp.NamespaceSelector != nil || mcp.PodSelector == nil ||
+		!reflect.DeepEqual(mcp.PodSelector.MatchLabels, map[string]string{"app": "test-agent-a2a-mcp"}) {
+		t.Errorf("MCP 4222 peer = %+v, want app=test-agent-a2a-mcp in the same namespace", mcp)
 	}
 	for i, want := range wantPeers {
 		peer := rule.From[i]
@@ -1104,22 +1052,15 @@ func TestBuildA2ANATSNetworkPolicy(t *testing.T) {
 		}
 	}
 
-	// 9222 has exactly one pod-network peer, the console server. Anything
-	// wider makes the websocket an in-cluster door, which it is not.
-	ws := np.Spec.Ingress[1]
-	if len(ws.Ports) != 1 || ws.Ports[0].Port.IntVal != 9222 || *ws.Ports[0].Protocol != corev1.ProtocolTCP {
-		t.Errorf("second ingress rule is not exactly TCP 9222: %+v", ws.Ports)
-	}
-	if len(ws.From) != 1 || ws.From[0].IPBlock != nil || ws.From[0].NamespaceSelector != nil ||
-		ws.From[0].PodSelector == nil ||
-		!reflect.DeepEqual(ws.From[0].PodSelector.MatchLabels, map[string]string{"app": "test-agent-a2a-console"}) {
-		t.Errorf("9222 peers = %+v, want exactly the same-namespace pod selector app=test-agent-a2a-console", ws.From)
+	for _, r := range np.Spec.Ingress {
+		for _, p := range r.Ports {
+			if p.Port != nil && p.Port.IntVal == 9222 {
+				t.Errorf("the bus fence admits 9222, the retired websocket listener: %+v", r)
+			}
+		}
 	}
 }
 
-// The bus fence rides the mode switch exactly like the rest of the next
-// stack: rendered by reconcileA2A under next, torn down by cleanupA2A on the
-// flip back, absent from a today render entirely.
 // The three halves of arming, asserted together because shipping any one
 // without the others is the failure this PR's scoping exists to avoid: the
 // flag without the verbs is a gateway that refuses every delegation, and the
@@ -1127,7 +1068,7 @@ func TestBuildA2ANATSNetworkPolicy(t *testing.T) {
 // The first-party next-stack images follow the operator image, else the
 // agent image the operator resolves for itself, so a chart install at X.Y.Z
 // pulls them at X.Y.Z, an install that mirrored the operator has mirrored
-// them, and a flip to next pulls nothing from a registry no operator input
+// them, and a fresh install pulls nothing from a registry no operator input
 // can redirect.
 func TestA2AReleaseImagesFollowTheAgentImage(t *testing.T) {
 	resolvers := map[string]struct {
@@ -1138,7 +1079,7 @@ func TestA2AReleaseImagesFollowTheAgentImage(t *testing.T) {
 		"gateway": {a2aGatewayImageEnvVar, a2aGatewayImage, "a2a-gateway"},
 		"worker":  {a2aWorkerImageEnvVar, a2aWorkerImage, "a2a-worker"},
 		"callout": {a2aCalloutImageEnvVar, a2aCalloutImage, "a2a-authcallout"},
-		"console": {a2aConsoleImageEnvVar, a2aConsoleImage, "a2a-console"},
+		"tools":   {a2aToolsImageEnvVar, a2aToolsImage, "a2a-tools"},
 	}
 	for label, r := range resolvers {
 		t.Run(label, func(t *testing.T) {
@@ -1202,7 +1143,7 @@ func TestA2AReleaseImagesFollowTheAgentImage(t *testing.T) {
 // TestNoPublicRegistryWhenMirrored states for the agent Deployment.
 func TestNextRenderFollowsTheAgentImageMirror(t *testing.T) {
 	const mirror = "mirror.corp.internal:5000/kube-agents"
-	for _, v := range []string{a2aGatewayImageEnvVar, a2aWorkerImageEnvVar, a2aCalloutImageEnvVar, a2aConsoleImageEnvVar, operatorImageEnvVar} {
+	for _, v := range []string{a2aGatewayImageEnvVar, a2aWorkerImageEnvVar, a2aCalloutImageEnvVar, a2aToolsImageEnvVar, operatorImageEnvVar} {
 		t.Setenv(v, "")
 	}
 	t.Setenv(platformAgentImageEnvVar, mirror+"/platform-agent:0.3.0")
@@ -1220,13 +1161,17 @@ func TestNextRenderFollowsTheAgentImageMirror(t *testing.T) {
 	if workerEnv != mirror+"/a2a-worker:0.3.0" {
 		t.Errorf("A2A_WORKER_IMAGE %q does not follow the agent image's mirror (or is not rendered)", workerEnv)
 	}
-	callout := buildA2ACalloutDeployment(agent, "").Spec.Template.Spec.Containers[0]
+	callout := buildA2ACalloutDeployment(agent, "", 1).Spec.Template.Spec.Containers[0]
 	if callout.Image != mirror+"/a2a-authcallout:0.3.0" {
 		t.Errorf("callout image %q does not follow the agent image's mirror", callout.Image)
 	}
-	console := buildA2AConsoleDeployment(agent).Spec.Template.Spec.Containers[0]
-	if console.Image != mirror+"/a2a-console:0.3.0" {
-		t.Errorf("console image %q does not follow the agent image's mirror", console.Image)
+	mcp := buildA2AMCPDeployment(agent).Spec.Template.Spec.Containers[0]
+	if mcp.Image != mirror+"/a2a-tools:0.3.0" {
+		t.Errorf("MCP server image %q does not follow the agent image's mirror", mcp.Image)
+	}
+	curator := buildA2ACuratorDeployment(agent).Spec.Template.Spec.Containers[0]
+	if curator.Image != mirror+"/a2a-tools:0.3.0" {
+		t.Errorf("curator image %q does not follow the agent image's mirror", curator.Image)
 	}
 }
 
@@ -1286,10 +1231,11 @@ func TestBuildA2AGatewaySpawnArming(t *testing.T) {
 	}
 }
 
-// TestGatewayIsToldAboutTheClusterViewOnlyUnderTheFlag: the spawner widens
-// the session pod only when the operator says so, and it needs the broker
-// URL to do it.
-func TestGatewayIsToldAboutTheClusterViewOnlyUnderTheFlag(t *testing.T) {
+// TestGatewayIsToldAboutTheClusterViewUnderTheFlagOnThePlatformRoute: on the
+// platform route the spawner widens the session pod only when the operator's
+// flag says so, and it needs the broker URL to do it. (On the session route
+// the view is on by default: TestTheSessionRouteRendersTheClusterViewWithNoFlag.)
+func TestGatewayIsToldAboutTheClusterViewUnderTheFlagOnThePlatformRoute(t *testing.T) {
 	agent := a2aTestAgent()
 	envOf := func() map[string]corev1.EnvVar {
 		env := map[string]corev1.EnvVar{}
@@ -1300,7 +1246,7 @@ func TestGatewayIsToldAboutTheClusterViewOnlyUnderTheFlag(t *testing.T) {
 	}
 	t.Setenv(a2aSessionClusterViewEnvVar, "")
 	off := envOf()
-	for _, name := range []string{"A2A_SESSION_CLUSTER_VIEW", "A2A_CREDENTIAL_PROXY_URL"} {
+	for _, name := range []string{"A2A_SESSION_CLUSTER_VIEW", "A2A_CREDENTIAL_PROXY_URL", "A2A_KUBE_PROXY_URL", "A2A_KUBE_PROXY_CA_CONFIGMAP", "A2A_KUBE_PROXY_HOST_CONTEXT", "A2A_KUBE_PROXY_MODE"} {
 		if _, ok := off[name]; ok {
 			t.Errorf("%s rendered with the flag off", name)
 		}
@@ -1312,6 +1258,70 @@ func TestGatewayIsToldAboutTheClusterViewOnlyUnderTheFlag(t *testing.T) {
 	}
 	if on["A2A_CREDENTIAL_PROXY_URL"].Value != credentialProxyBaseURL(agent) {
 		t.Errorf("A2A_CREDENTIAL_PROXY_URL = %+v, want %s", on["A2A_CREDENTIAL_PROXY_URL"], credentialProxyBaseURL(agent))
+	}
+	if on["A2A_KUBE_PROXY_URL"].Value != kubeProxyURL(agent) {
+		t.Errorf("A2A_KUBE_PROXY_URL = %+v, want %s", on["A2A_KUBE_PROXY_URL"], kubeProxyURL(agent))
+	}
+	if on["A2A_KUBE_PROXY_CA_CONFIGMAP"].Value != kubeProxyCABundleName(agent) {
+		t.Errorf("A2A_KUBE_PROXY_CA_CONFIGMAP = %+v, want %s", on["A2A_KUBE_PROXY_CA_CONFIGMAP"], kubeProxyCABundleName(agent))
+	}
+	if on["A2A_KUBE_PROXY_HOST_CONTEXT"].Value != hostClusterContextName(agent) {
+		t.Errorf("A2A_KUBE_PROXY_HOST_CONTEXT = %+v, want %s", on["A2A_KUBE_PROXY_HOST_CONTEXT"], hostClusterContextName(agent))
+	}
+	// The mode the gateway passes session pods is the one kube-proxy runs:
+	// their kubectl wrapper treats a failed write as refused only under a
+	// read-only mode.
+	var proxyMode string
+	for _, e := range buildKubeProxyDeployment(agent, "", true, "tls-hash").Spec.Template.Spec.Containers[0].Env {
+		if e.Name == "KUBE_PROXY_MODE" {
+			proxyMode = e.Value
+		}
+	}
+	if proxyMode == "" || on["A2A_KUBE_PROXY_MODE"].Value != proxyMode {
+		t.Errorf("A2A_KUBE_PROXY_MODE = %+v, kube-proxy's KUBE_PROXY_MODE = %q; want them equal", on["A2A_KUBE_PROXY_MODE"], proxyMode)
+	}
+}
+
+// TestGatewayGetsTheKubectlCostTierNormalised: the session pods' kubectl
+// admission charges the same tier as the shell sandbox's, so the gateway
+// gets spec.deployment.env's tier normalised as the sandbox does, and only
+// under the cluster view, the only pods that run the admission.
+func TestGatewayGetsTheKubectlCostTierNormalised(t *testing.T) {
+	read := func(agent *agentv1alpha1.PlatformAgent) (string, bool) {
+		for _, e := range buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env {
+			if e.Name == a2aKubectlCostTierEnv {
+				return e.Value, true
+			}
+		}
+		return "", false
+	}
+	withTier := func(env ...corev1.EnvVar) *agentv1alpha1.PlatformAgent {
+		agent := a2aTestAgent()
+		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: env}
+		return agent
+	}
+	t.Setenv(a2aSessionClusterViewEnvVar, "true")
+	if _, ok := read(a2aTestAgent()); ok {
+		t.Errorf("%s rendered with no spec.deployment.env entry; unset means the default tier", a2aKubectlCostTierEnv)
+	}
+	for value, want := range map[string]string{"fleet": "fleet", " Fleet ": "fleet", "large-2": "large-2"} {
+		if got, ok := read(withTier(corev1.EnvVar{Name: envKubectlCostTier, Value: value})); !ok || got != want {
+			t.Errorf("%s = %q, %v for the CR value %q; want %q", a2aKubectlCostTierEnv, got, ok, value, want)
+		}
+	}
+	for _, value := range []string{"", "../etc", "fleet tier", "\"fleet\"", "9fleet"} {
+		if got, ok := read(withTier(corev1.EnvVar{Name: envKubectlCostTier, Value: value})); ok {
+			t.Errorf("%s = %q reached the gateway for the CR value %q; only a plain tier name may", a2aKubectlCostTierEnv, got, value)
+		}
+	}
+	fromSecret := withTier(corev1.EnvVar{Name: envKubectlCostTier,
+		ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "k"}}})
+	if _, ok := read(fromSecret); ok {
+		t.Errorf("%s with a valueFrom reached the gateway: only a literal value may", envKubectlCostTier)
+	}
+	t.Setenv(a2aSessionClusterViewEnvVar, "")
+	if got, ok := read(withTier(corev1.EnvVar{Name: envKubectlCostTier, Value: "fleet"})); ok {
+		t.Errorf("%s = %q rendered with the cluster view off", a2aKubectlCostTierEnv, got)
 	}
 }
 
@@ -1426,8 +1436,8 @@ func TestSessionNetworkPolicyReachesTheBrokerOnlyUnderTheFlag(t *testing.T) {
 	}
 	t.Setenv(a2aSessionClusterViewEnvVar, "true")
 	np := buildA2ASessionNetworkPolicy(agent, []string{"10.96.0.10"})
-	if len(np.Spec.Egress) != 4 {
-		t.Fatalf("flag on: %d egress rules, want 4", len(np.Spec.Egress))
+	if len(np.Spec.Egress) != 5 {
+		t.Fatalf("flag on: %d egress rules, want 5", len(np.Spec.Egress))
 	}
 	if len(np.Spec.Ingress) != 0 {
 		t.Fatalf("the view opened ingress: %+v", np.Spec.Ingress)
@@ -1439,6 +1449,14 @@ func TestSessionNetworkPolicyReachesTheBrokerOnlyUnderTheFlag(t *testing.T) {
 	if len(broker.To) != 1 || broker.To[0].PodSelector == nil ||
 		!reflect.DeepEqual(broker.To[0].PodSelector.MatchLabels, credentialProxySelector(agent)) {
 		t.Fatalf("broker rule peer = %+v, want the broker pod selector %v", broker.To, credentialProxySelector(agent))
+	}
+	kubeProxy := np.Spec.Egress[4]
+	if len(kubeProxy.Ports) != 1 || int32(kubeProxy.Ports[0].Port.IntValue()) != kubeProxyPort {
+		t.Fatalf("kube-proxy rule ports = %+v, want %d only", kubeProxy.Ports, kubeProxyPort)
+	}
+	if len(kubeProxy.To) != 1 || kubeProxy.To[0].PodSelector == nil ||
+		!reflect.DeepEqual(kubeProxy.To[0].PodSelector.MatchLabels, kubeProxySelector(agent)) {
+		t.Fatalf("kube-proxy rule peer = %+v, want the kube-proxy pod selector %v", kubeProxy.To, kubeProxySelector(agent))
 	}
 }
 
@@ -1467,7 +1485,8 @@ func TestSessionNetworkPolicySurvivesNetworkPolicyDisabled(t *testing.T) {
 	}
 }
 
-func TestA2ANATSNetworkPolicyGatedByMode(t *testing.T) {
+// Reconcile renders the NATS and session fences beside the agent's own.
+func TestA2ANATSNetworkPolicyIsRendered(t *testing.T) {
 	scheme := setupScheme()
 	agent := a2aTestAgent()
 
@@ -1492,34 +1511,14 @@ func TestA2ANATSNetworkPolicyGatedByMode(t *testing.T) {
 
 	nats := &networkingv1.NetworkPolicy{}
 	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-nats-netpol", Namespace: "test-ns"}, nats); err != nil {
-		t.Errorf("NATS NetworkPolicy not rendered under next: %v", err)
+		t.Errorf("NATS NetworkPolicy not rendered: %v", err)
 	}
 	session := &networkingv1.NetworkPolicy{}
 	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-session-netpol", Namespace: "test-ns"}, session); err != nil {
-		t.Errorf("session NetworkPolicy not rendered under next: %v", err)
-	}
-
-	// Flip to today: both fences go back to dark, and the agent's own netpol
-	// stays.
-	fresh := &agentv1alpha1.PlatformAgent{}
-	if err := cl.Get(ctx, req.NamespacedName, fresh); err != nil {
-		t.Fatalf("failed to get agent: %v", err)
-	}
-	fresh.Spec.Mode = nil
-	if err := cl.Update(ctx, fresh); err != nil {
-		t.Fatalf("failed to update agent: %v", err)
-	}
-	if _, err := r.Reconcile(ctx, req); err != nil {
-		t.Fatalf("Reconcile 3 failed: %v", err)
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-nats-netpol", Namespace: "test-ns"}, nats); !errors.IsNotFound(err) {
-		t.Errorf("NATS NetworkPolicy still present under today (err=%v)", err)
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-session-netpol", Namespace: "test-ns"}, session); !errors.IsNotFound(err) {
-		t.Errorf("session NetworkPolicy still present under today (err=%v)", err)
+		t.Errorf("session NetworkPolicy not rendered: %v", err)
 	}
 	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-gateway-netpol", Namespace: "test-ns"}, &networkingv1.NetworkPolicy{}); err != nil {
-		t.Errorf("the agent's own NetworkPolicy vanished with the A2A cleanup: %v", err)
+		t.Errorf("the agent's own NetworkPolicy is missing beside the A2A fences: %v", err)
 	}
 }
 
@@ -1549,18 +1548,143 @@ func TestBuildA2ASessionQuota(t *testing.T) {
 	if !ok {
 		t.Fatalf("quota does not bound pods: %v", hard)
 	}
-	// Default gateway cap 10 + the fixed headroom for the rest of the
-	// namespace (base stack, rollout surge, race overshoot).
-	if pods.Value() != 26 {
-		t.Fatalf("default quota = %d, want 26 (cap 10 + headroom 16)", pods.Value())
+	// The gateway's cap plus the derived headroom (#3848): what the operator
+	// renders for the agent, the chart's pods (the default for a CR the chart
+	// did not stamp), and the transient margin.
+	standing := a2aStandingPods(agent)
+	want := 10 + standing + a2aDefaultChartPods + a2aQuotaTransientMargin
+	if pods.Value() != want {
+		t.Fatalf("default quota = %d, want %d (cap 10 + standing %d + chart default %d + margin %d)",
+			pods.Value(), want, standing, a2aDefaultChartPods, a2aQuotaTransientMargin)
 	}
 
 	two := 2
 	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{MaxSessions: &two}}
 	pods = buildA2ASessionQuota(agent).Spec.Hard[corev1.ResourcePods]
-	if pods.Value() != 18 {
-		t.Fatalf("tuned quota = %d, want 18 (cap 2 + headroom 16)", pods.Value())
+	if want := 2 + standing + a2aDefaultChartPods + a2aQuotaTransientMargin; pods.Value() != want {
+		t.Fatalf("tuned quota = %d, want %d", pods.Value(), want)
 	}
+
+	// A single-server bus runs two NATS pods fewer, and the derived count
+	// follows the StatefulSet's replicas.
+	one := 1
+	agent.Spec.Harness.Tuning.BusReplicas = &one
+	if single := buildA2ASessionQuota(agent).Spec.Hard[corev1.ResourcePods]; single.Value() != pods.Value()-2 {
+		t.Fatalf("single-server quota = %d, want %d (two NATS servers fewer)", single.Value(), pods.Value()-2)
+	}
+	agent.Spec.Harness.Tuning.BusReplicas = nil
+
+	// The MCP server and the profile dispatcher are on by default (counted
+	// above), each one fewer when switched off.
+	withBoth := pods.Value()
+	t.Setenv(a2aMCPDoorEnvVar, "false")
+	if pods = buildA2ASessionQuota(agent).Spec.Hard[corev1.ResourcePods]; pods.Value() != withBoth-1 {
+		t.Fatalf("tuned quota with the MCP server off = %d, want %d (one fewer than with it)", pods.Value(), withBoth-1)
+	}
+	t.Setenv(a2aProfileDispatcherEnvVar, "false")
+	if pods = buildA2ASessionQuota(agent).Spec.Hard[corev1.ResourcePods]; pods.Value() != withBoth-2 {
+		t.Fatalf("tuned quota with the MCP server and the dispatcher off = %d, want %d", pods.Value(), withBoth-2)
+	}
+}
+
+// The chart's standing pods come from the annotation the chart stamps on the
+// CR; a CR without one, or with an unreadable one, gets the chart's default.
+func TestA2AQuotaCountsTheChartsPods(t *testing.T) {
+	base := a2aTestAgent()
+	quotaBase := int64(resolveA2AMaxSessions(base)) + a2aStandingPods(base) + a2aQuotaTransientMargin
+	for _, tc := range []struct {
+		name       string
+		annotation *string
+		want       int64
+	}{
+		{"the chart's count", ptr.To("7"), quotaBase + 7},
+		{"zero, for a chart that renders none here", ptr.To("0"), quotaBase},
+		{"trimmed", ptr.To(" 4 "), quotaBase + 4},
+		{"the default without the annotation", nil, quotaBase + a2aDefaultChartPods},
+		{"the default for an unreadable count", ptr.To("seven"), quotaBase + a2aDefaultChartPods},
+		{"the default for a negative count", ptr.To("-3"), quotaBase + a2aDefaultChartPods},
+		{"the cap itself", ptr.To(strconv.Itoa(a2aMaxChartPods)), quotaBase + a2aMaxChartPods},
+		{"the default past the cap", ptr.To(strconv.Itoa(a2aMaxChartPods + 1)), quotaBase + a2aDefaultChartPods},
+		{"the default for a figure that would wrap the quota", ptr.To("9223372036854775807"), quotaBase + a2aDefaultChartPods},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := a2aTestAgent()
+			if tc.annotation != nil {
+				agent.Annotations = map[string]string{a2aChartPodsAnnotation: *tc.annotation}
+			}
+			pods := buildA2ASessionQuota(agent).Spec.Hard[corev1.ResourcePods]
+			if pods.Value() != tc.want {
+				t.Fatalf("quota = %d, want %d", pods.Value(), tc.want)
+			}
+		})
+	}
+}
+
+// An agent scaled to zero runs no agent pod, so it holds no slot of the
+// headroom; the rest of the stack still stands.
+func TestA2AStandingPodsDropTheAgentPodAtScaleToZero(t *testing.T) {
+	agent := a2aTestAgent()
+	running := a2aStandingPods(agent)
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{ScaleToZero: ptr.To(true)}
+	if got := a2aStandingPods(agent); got != running-1 {
+		t.Fatalf("a2aStandingPods at scaleToZero = %d, want %d", got, running-1)
+	}
+}
+
+// a2aStandingPods has to name every standing workload the operator renders.
+// The settled golden is the operator's own steady-state render of the example
+// CR, so a Deployment or StatefulSet added there and not here fails this
+// rather than quietly eating the session headroom (#3848).
+func TestA2AStandingPodsMatchTheSettledGolden(t *testing.T) {
+	dir := filepath.Join("..", "testing", "testdata", "platform")
+	input, err := os.ReadFile(filepath.Join(dir, "platformagent-settled.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent := &agentv1alpha1.PlatformAgent{}
+	if err := sigsyaml.Unmarshal(input, agent); err != nil {
+		t.Fatal(err)
+	}
+	golden, err := os.ReadFile(filepath.Join(dir, "expected", "platformagent-settled.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rendered int64
+	var names []string
+	for _, doc := range strings.Split(string(golden), "\n---\n") {
+		var w struct {
+			Kind     string `json:"kind"`
+			Metadata struct {
+				Name string `json:"name"`
+			} `json:"metadata"`
+			Spec struct {
+				Replicas *int32 `json:"replicas"`
+			} `json:"spec"`
+		}
+		if err := sigsyaml.Unmarshal([]byte(doc), &w); err != nil {
+			t.Fatal(err)
+		}
+		if w.Kind != "Deployment" && w.Kind != "StatefulSet" {
+			continue
+		}
+		rendered += int64(ptr.Deref(w.Spec.Replicas, 1))
+		names = append(names, w.Kind+"/"+w.Metadata.Name)
+	}
+	if len(names) == 0 {
+		t.Fatal("no Deployment or StatefulSet found in the settled golden")
+	}
+	// The golden runs the gateway at the one replica it starts with: no pod
+	// holds the election's Lease there, so the scale-out to its standby (and a
+	// rollout's surge pod) never renders, and a2aGatewayStandbyPods counts them.
+	standby := a2aGatewayStandbyPods(agent)
+	if standby == 0 {
+		t.Fatal("the settled golden's CR runs no gateway standby, so this proves nothing about it")
+	}
+	if got := a2aStandingPods(agent); got != rendered+standby {
+		t.Fatalf("a2aStandingPods = %d, the settled golden runs %d pods across %v, plus %d for the gateway's standby",
+			got, rendered, names, standby)
+	}
+
 }
 
 // The CR field reaches the gateway as an explicit env value even when unset:
@@ -1586,9 +1710,37 @@ func TestGatewayDeploymentRendersMaxSessions(t *testing.T) {
 	}
 }
 
-// The quota rides the mode switch like every other next-stack object: a
-// today install must not carry a pod quota it never asked for.
-func TestA2ASessionQuotaGatedByMode(t *testing.T) {
+// The session idle times reach the gateway only when set (#2371): unset, the
+// gateway keeps its defaults and the rendered Deployment is unchanged.
+func TestGatewayDeploymentRendersTheSessionIdleTimesWhenSet(t *testing.T) {
+	envOf := func(dep *appsv1.Deployment) map[string]string {
+		got := map[string]string{}
+		for _, env := range dep.Spec.Template.Spec.Containers[0].Env {
+			if env.Name == "A2A_IDLE_TTL" || env.Name == "A2A_DM_IDLE_TTL" {
+				got[env.Name] = env.Value
+			}
+		}
+		return got
+	}
+	agent := a2aTestAgent()
+	agent.Spec.Harness = nil
+	if got := envOf(buildA2AGatewayDeployment(agent)); len(got) != 0 {
+		t.Fatalf("no harness: rendered %v, want neither", got)
+	}
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{}}
+	if got := envOf(buildA2AGatewayDeployment(agent)); len(got) != 0 {
+		t.Fatalf("unset: rendered %v, want neither", got)
+	}
+	idle, dm := int32(45), int32(3)
+	agent.Spec.Harness.Tuning.SessionIdleMinutes, agent.Spec.Harness.Tuning.DMSessionIdleMinutes = &idle, &dm
+	got := envOf(buildA2AGatewayDeployment(agent))
+	if got["A2A_IDLE_TTL"] != "45m" || got["A2A_DM_IDLE_TTL"] != "3m" {
+		t.Fatalf("set: rendered %v, want A2A_IDLE_TTL=45m and A2A_DM_IDLE_TTL=3m", got)
+	}
+}
+
+// Reconcile renders the session quota with the stack it bounds.
+func TestA2ASessionQuotaIsRendered(t *testing.T) {
 	scheme := setupScheme()
 	agent := a2aTestAgent()
 
@@ -1613,23 +1765,7 @@ func TestA2ASessionQuotaGatedByMode(t *testing.T) {
 
 	quota := &corev1.ResourceQuota{}
 	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-session-quota", Namespace: "test-ns"}, quota); err != nil {
-		t.Errorf("session quota not rendered under next: %v", err)
-	}
-
-	// Flip to today: the quota goes back to dark with the stack it bounds.
-	fresh := &agentv1alpha1.PlatformAgent{}
-	if err := cl.Get(ctx, req.NamespacedName, fresh); err != nil {
-		t.Fatalf("failed to get agent: %v", err)
-	}
-	fresh.Spec.Mode = nil
-	if err := cl.Update(ctx, fresh); err != nil {
-		t.Fatalf("failed to update agent: %v", err)
-	}
-	if _, err := r.Reconcile(ctx, req); err != nil {
-		t.Fatalf("Reconcile 3 failed: %v", err)
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-session-quota", Namespace: "test-ns"}, quota); !errors.IsNotFound(err) {
-		t.Errorf("session quota still present under today (err=%v)", err)
+		t.Errorf("session quota not rendered: %v", err)
 	}
 }
 
@@ -1683,11 +1819,11 @@ func TestEveryA2AContainerHasAHardenedSecurityContext(t *testing.T) {
 	sts := buildA2ANATSStatefulSet(agent, "deadbeefdeadbeef")
 	job := buildA2AProvisionJob(agent)
 	dep := buildA2AGatewayDeployment(agent)
-	callout := buildA2ACalloutDeployment(agent, "")
+	callout := buildA2ACalloutDeployment(agent, "", 1)
 	verifier := buildA2AVerifierDeployment(agent)
 	dispatcher := buildA2ADispatcherDeployment(agent)
-	console := buildA2AConsoleDeployment(agent)
 	mcp := buildA2AMCPDeployment(agent)
+	curator := buildA2ACuratorDeployment(agent)
 
 	cases := []struct {
 		render  string
@@ -1697,11 +1833,13 @@ func TestEveryA2AContainerHasAHardenedSecurityContext(t *testing.T) {
 		{"dispatcher", "buildA2ADispatcherDeployment", dispatcher.Spec.Template.Spec},
 		{"nats", "buildA2ANATSStatefulSet", sts.Spec.Template.Spec},
 		{"provision", "buildA2AProvisionJob", job.Spec.Template.Spec},
+		{"kv-compact", "buildA2ASessionStateCompactJob", buildA2ASessionStateCompactJob(agent, time.Time{}).Spec.Template.Spec},
 		{"gateway", "buildA2AGatewayDeployment", dep.Spec.Template.Spec},
 		{"callout", "buildA2ACalloutDeployment", callout.Spec.Template.Spec},
 		{"verifier", "buildA2AVerifierDeployment", verifier.Spec.Template.Spec},
-		{"console", "buildA2AConsoleDeployment", console.Spec.Template.Spec},
 		{"mcp", "buildA2AMCPDeployment", mcp.Spec.Template.Spec},
+		{"curator", "buildA2ACuratorDeployment", curator.Spec.Template.Spec},
+		{"teams-inbound", "buildA2ATeamsInboundDeployment", buildA2ATeamsInboundDeployment(withTeamsInboundOn(agent)).Spec.Template.Spec},
 	}
 	builders := make([]string, 0, len(cases))
 	for _, tc := range cases {
@@ -1770,11 +1908,12 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 	sts := buildA2ANATSStatefulSet(agent, "deadbeefdeadbeef")
 	job := buildA2AProvisionJob(agent)
 	dep := buildA2AGatewayDeployment(agent)
-	callout := buildA2ACalloutDeployment(agent, "")
+	callout := buildA2ACalloutDeployment(agent, "", 1)
 	verifier := buildA2AVerifierDeployment(agent)
 	dispatcher := buildA2ADispatcherDeployment(agent)
-	console := buildA2AConsoleDeployment(agent)
 	mcp := buildA2AMCPDeployment(agent)
+	curator := buildA2ACuratorDeployment(agent)
+	teamsInbound := buildA2ATeamsInboundDeployment(withTeamsInboundOn(agent))
 
 	cases := []struct {
 		render    string
@@ -1801,11 +1940,17 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		// the render owes nothing.
 		{render: "nats", builder: "buildA2ANATSStatefulSet", container: "nats", spec: sts.Spec.Template.Spec,
 			imageWorkDir: "/", traversable: true},
-		// natsio/nats-box:0.14.5 -- WORKDIR /root, no USER, and /root is
+		// natsio/nats-box:0.20.2 -- WORKDIR /root, no USER, and /root is
 		// drwx------ root:root. This is #1259. The cwd is also the nats CLI's
 		// HOME, so it has to be writable, which leaves the emptyDir.
 		{render: "provision", builder: "buildA2AProvisionJob", container: "provision", spec: job.Spec.Template.Spec,
 			imageWorkDir: "/root", usable: []string{a2aProvisionWritablePath}, wantWritable: true},
+		// The operator image (k8s-operator/Dockerfile): distroless static
+		// nonroot with WORKDIR /, which is 0755, and the compact writes
+		// nothing, so traversable is enough.
+		{render: "kv-compact", builder: "buildA2ASessionStateCompactJob", container: a2aKVCompactContainerName,
+			spec:         buildA2ASessionStateCompactJob(agent, time.Time{}).Spec.Template.Spec,
+			imageWorkDir: "/", traversable: true},
 		// distroless static nonroot -- WORKDIR /home/nonroot, drwx------
 		// owned by 65532, and the pod runs as 1000. Latent rather than broken
 		// because the gateway binary never stats ".". It writes nothing, so
@@ -1836,17 +1981,20 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		// table is what said so.
 		{render: "verifier", builder: "buildA2AVerifierDeployment", container: "verifier", spec: verifier.Spec.Template.Spec,
 			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
-		// Dockerfile.console ends on the same distroless static nonroot base
-		// as the gateway and the callout: WorkingDir /home/nonroot, User
-		// nonroot, and this pod imposes UID 1000. The server opens its static
-		// dir and credential file by absolute path and writes nothing, so
-		// traversable is enough.
-		{render: "console", builder: "buildA2AConsoleDeployment", container: "console", spec: console.Spec.Template.Spec,
-			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
-		// The MCP server runs from the console image, so the same base and
-		// the same reasoning: it reads its token and credential files by
-		// absolute path and writes nothing.
+		// Dockerfile.tools, the MCP server's image, ends on the same
+		// distroless static nonroot base as the gateway and the callout, and
+		// this pod imposes UID 1000: it reads its token and credential files
+		// by absolute path and writes nothing, so traversable is enough.
 		{render: "mcp", builder: "buildA2AMCPDeployment", container: "mcp", spec: mcp.Spec.Template.Spec,
+			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
+		// The Teams inbound receiver, on the same distroless static nonroot
+		// base and UID 1000: it reads its token by absolute path and writes
+		// nothing, so traversable is enough; the render sets WorkingDir "/".
+		{render: "teams-inbound", builder: "buildA2ATeamsInboundDeployment", container: teamsInboundContainer, spec: teamsInbound.Spec.Template.Spec,
+			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
+		// The OKF memory curator runs from the tools image too, writing only
+		// to its mounted /var/lib/curator emptyDir by absolute path.
+		{render: "curator", builder: "buildA2ACuratorDeployment", container: a2aCuratorContainer, spec: curator.Spec.Template.Spec,
 			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
 	}
 	builders := make([]string, 0, len(cases))
@@ -1972,7 +2120,7 @@ func TestA2AProvisionJobConditionsDriveStatus(t *testing.T) {
 				Build()
 			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
 
-			state, err := r.reconcileA2A(context.Background(), agent)
+			state, err := r.reconcileA2A(context.Background(), agent, homeChannelRecord{})
 			if err != nil {
 				t.Fatalf("reconcileA2A: %v", err)
 			}
@@ -2078,7 +2226,7 @@ func TestA2AProvisionJobConditionsDriveStatus(t *testing.T) {
 				// max_consumers change on a stream that exists -
 				// "stream configuration update can not change
 				// MaxConsumers", in every release this operator's
-				// pinned nats:2.10 bus can be - so that remedy sent
+				// pinned nats:2.11 bus can be - so that remedy sent
 				// operators to a command that could only fail. The
 				// flag and not the command: the script's
 				// max_msgs_per_subject report names a `nats stream
@@ -2135,631 +2283,6 @@ func remedyRecreateWidth(t *testing.T, message string) int {
 	return n
 }
 
-// TestCleanupA2AResumesAfterAMidPassError is the safety proof for cleanupA2A's
-// early exit. The exit reads nine sentinels and returns when all are absent,
-// which is only sound while nothing it deletes can outlive them: the
-// StatefulSet is deleted last, the gateway Deployment first, the callout
-// keys and config Secrets are the deletable objects the render creates first,
-// the two fences are what the guardrail path writes on a refusal, and the
-// inject and console fences are what a hand-deleted pair leaves of them.
-// TestTheEarlyExitSeesTheResidueOfARenderThatDiedAnywhere holds that soundness
-// one object at a time; this one holds it across a pass that dies partway, and
-// TestCleanupA2AResumesAfterAMidPassErrorOnARefusedInstall across one that
-// dies partway through the fences-only shape.
-//
-// The failure this pins is the one the optimisation invites — a pass that dies
-// partway leaves objects behind, and the NEXT pass steps over them because its
-// sentinels have already gone. So: fail a delete in the middle, then let a
-// clean pass run, and require the tree to be empty at the end rather than
-// merely error-free.
-func TestCleanupA2AResumesAfterAMidPassError(t *testing.T) {
-	// With the dispatcher on, so its objects are rendered and the cleanup
-	// is held to deleting them too.
-	t.Setenv(a2aDispatcherImageEnvVar, "registry.example/a2a-dispatcher:test")
-	scheme := setupScheme()
-	agent := a2aTestAgent()
-
-	failRole := true
-	cl := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(agent, chartProfileNamespace(agent)).
-		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Patch: fakeServerSideApplyInterceptors().Patch,
-			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-				if _, isRole := obj.(*rbacv1.Role); isRole && failRole {
-					return fmt.Errorf("injected: API server said no")
-				}
-				return c.Delete(ctx, obj, opts...)
-			},
-		}).
-		Build()
-	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-	ctx := context.Background()
-
-	// The gateway is the first object cleanupA2A deletes, so it is the object
-	// this test's early-exit argument turns on -- and reconcileA2A withholds
-	// its creation until a callout replica reports serving. The fake client
-	// runs no Deployment controller, so without this the gateway is never
-	// created and the "it is gone after cleanup" row below asserts the
-	// absence of an object the render never made.
-	theCalloutIsServing(t, ctx, cl, r, agent)
-	// The teardown list carries the two doors' four objects each and the
-	// MCP server's, which render only under their operator flags; set all
-	// three, so the precondition below covers them rather than failing on
-	// objects the render was told not to make.
-	t.Setenv(a2aInjectBackendEnvVar, "true")
-	t.Setenv(a2aAgentDoorEnvVar, "true")
-	t.Setenv(a2aMCPDoorEnvVar, "true")
-
-	if _, err := r.reconcileA2A(ctx, agent); err != nil {
-		t.Fatalf("render: %v", err)
-	}
-	// Precondition: the profile namespace's half rendered, so its delete
-	// below proves something.
-	for _, obj := range []client.Object{&rbacv1.Role{}, &rbacv1.RoleBinding{}} {
-		if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-dispatcher", Namespace: "test-ns-profiles"}, obj); err != nil {
-			t.Fatalf("precondition: the dispatcher's pod-read %T in the profile namespace wasn't rendered: %v", obj, err)
-		}
-	}
-
-	// The render has to have produced what the cleanup is asked to remove.
-	// Checked for the whole teardown list, not the gateway alone: every row of
-	// the IsNotFound table below is satisfied by an object that was never
-	// created, so this is what makes that table a proof rather than a
-	// restatement of what the render skipped.
-	for _, entry := range r.a2aNamespacedTeardown(agent) {
-		if err := entry.reader.Get(ctx, client.ObjectKeyFromObject(entry.obj), entry.obj); err != nil {
-			t.Fatalf("%T %s was not rendered, so cleanup deleting it proves nothing: %v",
-				entry.obj, entry.obj.GetName(), err)
-		}
-	}
-
-	// Pass one dies on the Role. The gateway Deployment (deleted first) is
-	// already gone by then; the StatefulSet (deleted last) is untouched.
-	if err := r.cleanupA2A(ctx, agent); err == nil {
-		t.Fatal("cleanup pass 1: want the injected error, got nil")
-	}
-	sts := &appsv1.StatefulSet{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-nats", Namespace: "test-ns"}, sts); err != nil {
-		t.Fatalf("the sentinel must survive a failed pass, or this test proves nothing: %v", err)
-	}
-
-	// Pass two, unobstructed, must run the whole list rather than exit early.
-	failRole = false
-	if err := r.cleanupA2A(ctx, agent); err != nil {
-		t.Fatalf("cleanup pass 2: %v", err)
-	}
-
-	for _, tc := range []struct {
-		what string
-		obj  client.Object
-		name string
-	}{
-		{"gateway Deployment", &appsv1.Deployment{}, "test-agent-a2a-gateway"},
-		{"gateway Role", &rbacv1.Role{}, "test-agent-a2a-gateway"},
-		{"gateway RoleBinding", &rbacv1.RoleBinding{}, "test-agent-a2a-gateway"},
-		{"gateway ServiceAccount", &corev1.ServiceAccount{}, "test-agent-a2a-gateway"},
-		// The dispatcher, rendered because the image is set above; its Role
-		// is the first the injected failure stops on.
-		{"dispatcher Deployment", &appsv1.Deployment{}, "test-agent-a2a-dispatcher"},
-		{"dispatch ConfigMap", &corev1.ConfigMap{}, "test-agent-a2a-dispatch"},
-		{"dispatcher Role", &rbacv1.Role{}, "test-agent-a2a-dispatcher"},
-		{"dispatcher RoleBinding", &rbacv1.RoleBinding{}, "test-agent-a2a-dispatcher"},
-		{"dispatcher ServiceAccount", &corev1.ServiceAccount{}, "test-agent-a2a-dispatcher"},
-		{"NATS Service", &corev1.Service{}, "test-agent-a2a-nats"},
-		{"NATS config Secret", &corev1.Secret{}, "test-agent-a2a-nats-config"},
-		{"NATS StatefulSet", &appsv1.StatefulSet{}, "test-agent-a2a-nats"},
-	} {
-		err := cl.Get(ctx, types.NamespacedName{Name: tc.name, Namespace: "test-ns"}, tc.obj)
-		if !errors.IsNotFound(err) {
-			t.Errorf("%s survived the resumed cleanup (err=%v) — the early exit stepped over it", tc.what, err)
-		}
-	}
-
-	// The dispatcher's pod-read Role and binding in the profile namespace,
-	// which carry no owner reference and so need the flip's own delete.
-	for _, obj := range []client.Object{&rbacv1.Role{}, &rbacv1.RoleBinding{}} {
-		err := cl.Get(ctx, types.NamespacedName{Name: "test-agent-a2a-dispatcher", Namespace: "test-ns-profiles"}, obj)
-		if !errors.IsNotFound(err) {
-			t.Errorf("the dispatcher's pod-read %T in the profile namespace survived the cleanup (err=%v)", obj, err)
-		}
-	}
-
-	// A third pass on the now-empty tree is the exit doing its job.
-	if err := r.cleanupA2A(ctx, agent); err != nil {
-		t.Errorf("cleanup pass 3 on an empty tree: %v", err)
-	}
-}
-
-// TestCleanupA2AResumesAfterAMidPassErrorOnFullRender extends the single-role
-// failure of TestCleanupA2AResumesAfterAMidPassError to every single delete in
-// the entire teardown on a fully rendered A2A stack (#2216).
-//
-// If any delete in cleanupA2A fails, the subsequent cleanup pass must not
-// early-exit over remaining objects. In particular, the cluster-scoped
-// callout ClusterRoleBinding and provision Jobs must not outlive the
-// StatefulSet sentinel.
-func TestCleanupA2AResumesAfterAMidPassErrorOnFullRender(t *testing.T) {
-	t.Setenv(a2aInjectBackendEnvVar, "true")
-	// The dispatcher too, so the labelled-kind sweep sees its objects.
-	t.Setenv(a2aDispatcherImageEnvVar, "registry.example/a2a-dispatcher:test")
-	scheme := setupScheme()
-	next := a2aTestAgent()
-	today := next.DeepCopy()
-	today.Spec.Mode = nil
-
-	// First, measure how many deletes an unobstructed cleanup performs.
-	var deletes int
-	countCl := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(next.DeepCopy()).
-		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Patch: fakeServerSideApplyInterceptors().Patch,
-			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-				deletes++
-				return c.Delete(ctx, obj, opts...)
-			},
-		}).
-		Build()
-	countR := &PlatformAgentReconciler{Client: countCl, Scheme: scheme}
-	ctx := context.Background()
-	theCalloutIsServing(t, ctx, countCl, countR, next)
-	if _, err := countR.reconcileA2A(ctx, next.DeepCopy()); err != nil {
-		t.Fatalf("render: %v", err)
-	}
-	if err := countR.cleanupA2A(ctx, today.DeepCopy()); err != nil {
-		t.Fatalf("unobstructed cleanup: %v", err)
-	}
-	if deletes == 0 {
-		t.Fatal("unobstructed cleanup performed 0 deletes; every case below would be vacuous")
-	}
-
-	for k := 1; k <= deletes; k++ {
-		t.Run(fmt.Sprintf("cleanup_dies_on_delete_%d_of_%d", k, deletes), func(t *testing.T) {
-			passDeletes, failAt := 0, k
-			var failedObj client.Object
-			cl := fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithObjects(next.DeepCopy()).
-				WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-				WithInterceptorFuncs(interceptor.Funcs{
-					Patch: fakeServerSideApplyInterceptors().Patch,
-					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-						passDeletes++
-						if passDeletes == failAt {
-							failedObj = obj
-							return fmt.Errorf("injected: the cleanup dies on delete %d", failAt)
-						}
-						return c.Delete(ctx, obj, opts...)
-					},
-				}).
-				Build()
-			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-			ctx := context.Background()
-			theCalloutIsServing(t, ctx, cl, r, next)
-			if _, err := r.reconcileA2A(ctx, next.DeepCopy()); err != nil {
-				t.Fatalf("render: %v", err)
-			}
-
-			// Pass 1 must fail on the injected error.
-			if err := r.cleanupA2A(ctx, today.DeepCopy()); err == nil {
-				t.Fatal("cleanup pass 1: want the injected error, got nil")
-			}
-
-			// Pass 2, unobstructed, must finish cleanup and not early-exit over remaining objects.
-			failAt = 0
-			if err := r.cleanupA2A(ctx, today.DeepCopy()); err != nil {
-				t.Fatalf("cleanup pass 2: %v", err)
-			}
-
-			var leftovers []string
-			sweepA2ALabelled(ctx, t, cl, func(kind, name string) {
-				if kind == "Secret" && name == "test-agent-a2a-nats-creds" {
-					return
-				}
-				leftovers = append(leftovers, kind+"/"+name)
-			})
-			if len(leftovers) > 0 {
-				t.Errorf("a cleanup that died on delete %d (%T %s) leaves these after the resumed pass: %v\n"+
-					"The early exit stepped over them because the sentinel it keys on had already gone.",
-					k, failedObj, failedObj.GetName(), leftovers)
-			}
-		})
-	}
-}
-
-// TestCleanupA2AResumesAfterAMidPassErrorOnPartialRender pins Shape 2 of #2216:
-// A render that died on write 8 (after writing the calloutKeys Secret, the
-// task-signing key Secret, the TLS Secrets and bundle, and the authMap
-// ConfigMap, before writing the config Secret or StatefulSet), followed by a
-// cleanup pass that deletes calloutKeys Secret and dies on deleting authMap
-// ConfigMap.
-func TestCleanupA2AResumesAfterAMidPassErrorOnPartialRender(t *testing.T) {
-	scheme := setupScheme()
-	next := a2aTestAgent()
-	today := next.DeepCopy()
-	today.Spec.Mode = nil
-
-	writes := 0
-	stopAt := 8
-	cl := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(next.DeepCopy()).
-		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-				writes++
-				if writes == stopAt {
-					return fmt.Errorf("injected: render stopped at write %d", stopAt)
-				}
-				return c.Create(ctx, obj, opts...)
-			},
-			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-				writes++
-				if writes == stopAt {
-					return fmt.Errorf("injected: render stopped at write %d", stopAt)
-				}
-				return fakeServerSideApplyInterceptors().Patch(ctx, c, obj, patch, opts...)
-			},
-		}).
-		Build()
-	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-	ctx := context.Background()
-	if _, err := r.reconcileA2A(ctx, next.DeepCopy()); err == nil {
-		t.Fatal("render: want injected error, got nil")
-	}
-
-	authMap := &corev1.ConfigMap{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: a2aAuthMapName(next), Namespace: next.Namespace}, authMap); err != nil {
-		t.Fatalf("authMap was not created: %v", err)
-	}
-
-	failAuthMap := true
-	cleanupCl := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(next.DeepCopy()).
-		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Patch: fakeServerSideApplyInterceptors().Patch,
-			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-				if _, isCM := obj.(*corev1.ConfigMap); isCM && obj.GetName() == a2aAuthMapName(next) && failAuthMap {
-					return fmt.Errorf("injected: API server error deleting authmap")
-				}
-				return c.Delete(ctx, obj, opts...)
-			},
-		}).
-		Build()
-
-	for _, obj := range []client.Object{
-		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "test-agent-a2a-nats-creds", Namespace: next.Namespace}},
-		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: a2aCalloutKeysName(next), Namespace: next.Namespace}},
-		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: a2aAuthMapName(next), Namespace: next.Namespace}},
-	} {
-		if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), obj); err == nil {
-			obj.SetResourceVersion("")
-			_ = cleanupCl.Create(ctx, obj)
-		}
-	}
-
-	r2 := &PlatformAgentReconciler{Client: cleanupCl, Scheme: scheme}
-	if err := r2.cleanupA2A(ctx, today.DeepCopy()); err == nil {
-		t.Fatal("cleanup pass 1: want injected error, got nil")
-	}
-
-	failAuthMap = false
-	if err := r2.cleanupA2A(ctx, today.DeepCopy()); err != nil {
-		t.Fatalf("cleanup pass 2: %v", err)
-	}
-
-	var leftovers []string
-	sweepA2ALabelled(ctx, t, cleanupCl, func(kind, name string) {
-		if kind == "Secret" && name == "test-agent-a2a-nats-creds" {
-			return
-		}
-		leftovers = append(leftovers, kind+"/"+name)
-	})
-	if len(leftovers) > 0 {
-		t.Errorf("authmap ConfigMap survived resumed cleanup: %v\n"+
-			"The early exit stepped over it because calloutKeys was deleted before authMap", leftovers)
-	}
-}
-
-// TestCleanupA2AHaltsBeforeStatefulSetOnPersistentClusterRoleBindingError pins
-// the invariant that an error deleting an owned callout ClusterRoleBinding
-// (such as a ValidatingAdmissionPolicy or RBAC restriction) halts cleanupA2A
-// before the NATS bus resources (Service, NetworkPolicy fences, config Secret)
-// and StatefulSet sentinel are deleted.
-//
-// The bus resources and StatefulSet sentinel must remain standing across failed
-// reconcile passes so that the running bus remains fenced and intact, and
-// subsequent reconciles continue driving teardown rather than early-exiting
-// and silently leaking the cluster-scoped tokenreviews/create grant behind (#2216 / #2226).
-func TestCleanupA2AHaltsBeforeStatefulSetOnPersistentClusterRoleBindingError(t *testing.T) {
-	scheme := setupScheme()
-	next := a2aTestAgent()
-	today := next.DeepCopy()
-	today.Spec.Mode = nil
-
-	crbName := a2aCalloutClusterRoleBindingName(next)
-	stsName := a2aNATSName(next)
-
-	refuseDelete := true
-	cl := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(next.DeepCopy()).
-		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Patch: fakeServerSideApplyInterceptors().Patch,
-			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-				if refuseDelete && (obj.GetObjectKind().GroupVersionKind().Kind == "ClusterRoleBinding" ||
-					(obj.GetName() == crbName && reflect.TypeOf(obj).Elem().Name() == "ClusterRoleBinding")) {
-					return errors.NewForbidden(rbacv1.Resource("clusterrolebindings"), crbName, fmt.Errorf("denied by validating admission policy"))
-				}
-				return c.Delete(ctx, obj, opts...)
-			},
-		}).
-		Build()
-	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-	ctx := context.Background()
-	theCalloutIsServing(t, ctx, cl, r, next)
-	if _, err := r.reconcileA2A(ctx, next.DeepCopy()); err != nil {
-		t.Fatalf("render: %v", err)
-	}
-
-	// Verify StatefulSet and ClusterRoleBinding stand before cleanup.
-	sts := &appsv1.StatefulSet{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: stsName, Namespace: next.Namespace}, sts); err != nil {
-		t.Fatalf("StatefulSet must exist before cleanup: %v", err)
-	}
-	crb := &rbacv1.ClusterRoleBinding{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: crbName}, crb); err != nil {
-		t.Fatalf("ClusterRoleBinding must exist before cleanup: %v", err)
-	}
-
-	// Pass 1: cleanup encounters the failure on the ClusterRoleBinding.
-	// Must return an error, and the StatefulSet MUST NOT have been deleted.
-	if err := r.cleanupA2A(ctx, today.DeepCopy()); err == nil {
-		t.Fatal("cleanup pass 1: want error, got nil")
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Name: stsName, Namespace: next.Namespace}, sts); err != nil {
-		t.Fatalf("cleanup pass 1: NATS StatefulSet sentinel was deleted prematurely: %v", err)
-	}
-
-	// NATS bus resources must also still stand: Service, NetworkPolicy fences, and config Secret
-	// are not deleted when CRB delete halts teardown, ensuring NATS remains fenced and intact.
-	netpol := &networkingv1.NetworkPolicy{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: a2aNATSNetpolName(next), Namespace: next.Namespace}, netpol); err != nil {
-		t.Fatalf("cleanup pass 1: NATS NetworkPolicy fence was deleted prematurely: %v", err)
-	}
-	cfgSecret := &corev1.Secret{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: a2aNATSConfigSecretName(next), Namespace: next.Namespace}, cfgSecret); err != nil {
-		t.Fatalf("cleanup pass 1: NATS config Secret was deleted prematurely: %v", err)
-	}
-	svc := &corev1.Service{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: a2aNATSName(next), Namespace: next.Namespace}, svc); err != nil {
-		t.Fatalf("cleanup pass 1: NATS Service was deleted prematurely: %v", err)
-	}
-
-	// Pass 2: Failure persists on the subsequent reconcile pass.
-	// Because the StatefulSet sentinel is still standing, cleanupA2A enters
-	// teardown rather than early-exiting. It must fail again and the StatefulSet
-	// and bus resources must STILL stand.
-	if err := r.cleanupA2A(ctx, today.DeepCopy()); err == nil {
-		t.Fatal("cleanup pass 2 (persisted failure): want error, got nil early-exit")
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Name: stsName, Namespace: next.Namespace}, sts); err != nil {
-		t.Fatalf("cleanup pass 2: NATS StatefulSet sentinel was deleted prematurely: %v", err)
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Name: a2aNATSNetpolName(next), Namespace: next.Namespace}, netpol); err != nil {
-		t.Fatalf("cleanup pass 2: NATS NetworkPolicy fence was deleted prematurely: %v", err)
-	}
-
-	// Now resolve the failure.
-	refuseDelete = false
-
-	// Pass 3: With the failure resolved, cleanupA2A completes cleanly.
-	if err := r.cleanupA2A(ctx, today.DeepCopy()); err != nil {
-		t.Fatalf("cleanup pass 3 (cleared): %v", err)
-	}
-
-	// StatefulSet, ClusterRoleBinding, and bus resources must now all be gone.
-	if err := cl.Get(ctx, types.NamespacedName{Name: stsName, Namespace: next.Namespace}, sts); !errors.IsNotFound(err) {
-		t.Errorf("cleanup pass 3: NATS StatefulSet survived: %v", err)
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Name: crbName}, crb); !errors.IsNotFound(err) {
-		t.Errorf("cleanup pass 3: ClusterRoleBinding survived: %v", err)
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Name: a2aNATSNetpolName(next), Namespace: next.Namespace}, netpol); !errors.IsNotFound(err) {
-		t.Errorf("cleanup pass 3: NATS NetworkPolicy fence survived: %v", err)
-	}
-
-	var leftovers []string
-	sweepA2ALabelled(ctx, t, cl, func(kind, name string) {
-		if kind == "Secret" && name == "test-agent-a2a-nats-creds" {
-			return
-		}
-		leftovers = append(leftovers, kind+"/"+name)
-	})
-	if len(leftovers) > 0 {
-		t.Errorf("cleanup pass 3 left unexpected residue: %v", leftovers)
-	}
-}
-
-// TestCleanupA2ASkipsUnownedClusterRoleBindingAndDeletesStatefulSet pins the invariant
-// that an unowned or squatted callout ClusterRoleBinding does not prevent cleanupA2A
-// from deleting the NATS StatefulSet sentinel and completing teardown cleanly.
-//
-// An unowned binding is skipped (leaving it to its owner) rather than wedging
-// teardown, so the bus and all owned resources are deleted on pass 1, the foreign
-// binding remains untouched, and subsequent reconcile passes early-exit cleanly with nil.
-func TestCleanupA2ASkipsUnownedClusterRoleBindingAndDeletesStatefulSet(t *testing.T) {
-	scheme := setupScheme()
-	next := a2aTestAgent()
-	today := next.DeepCopy()
-	today.Spec.Mode = nil
-
-	crbName := a2aCalloutClusterRoleBindingName(next)
-	stsName := a2aNATSName(next)
-
-	cl := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(next.DeepCopy()).
-		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Patch: fakeServerSideApplyInterceptors().Patch,
-		}).
-		Build()
-	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-	ctx := context.Background()
-	theCalloutIsServing(t, ctx, cl, r, next)
-	if _, err := r.reconcileA2A(ctx, next.DeepCopy()); err != nil {
-		t.Fatalf("render: %v", err)
-	}
-
-	crb := &rbacv1.ClusterRoleBinding{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: crbName}, crb); err != nil {
-		t.Fatalf("get ClusterRoleBinding: %v", err)
-	}
-	// Simulate an unowned / squatted ClusterRoleBinding by setting a foreign instance label.
-	crb.Labels[labelInstance] = "foreign-agent"
-	if err := cl.Update(ctx, crb); err != nil {
-		t.Fatalf("update ClusterRoleBinding label: %v", err)
-	}
-
-	// Verify StatefulSet exists before cleanup.
-	sts := &appsv1.StatefulSet{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: stsName, Namespace: next.Namespace}, sts); err != nil {
-		t.Fatalf("StatefulSet must exist before cleanup: %v", err)
-	}
-
-	// Pass 1: cleanupA2A must skip the unowned binding and complete cleanly (return nil).
-	if err := r.cleanupA2A(ctx, today.DeepCopy()); err != nil {
-		t.Fatalf("cleanup pass 1: want nil (unowned binding skipped), got %v", err)
-	}
-
-	// The NATS StatefulSet MUST be deleted.
-	if err := cl.Get(ctx, types.NamespacedName{Name: stsName, Namespace: next.Namespace}, sts); !errors.IsNotFound(err) {
-		t.Errorf("cleanup pass 1: NATS StatefulSet survived: %v", err)
-	}
-
-	// The foreign ClusterRoleBinding must NOT have been deleted.
-	if err := cl.Get(ctx, types.NamespacedName{Name: crbName}, crb); err != nil {
-		t.Errorf("cleanup pass 1: foreign ClusterRoleBinding was deleted or errored: %v", err)
-	}
-	if crb.Labels[labelInstance] != "foreign-agent" {
-		t.Errorf("cleanup pass 1: foreign ClusterRoleBinding label modified: %v", crb.Labels[labelInstance])
-	}
-
-	// Pass 2: With the StatefulSet and other owned sentinels gone, cleanupA2A must early-exit
-	// cleanly with nil instead of wedging on the foreign ClusterRoleBinding.
-	if err := r.cleanupA2A(ctx, today.DeepCopy()); err != nil {
-		t.Fatalf("cleanup pass 2 (subsequent reconcile): want nil early-exit, got %v", err)
-	}
-
-	// The foreign ClusterRoleBinding must still stand untouched.
-	if err := cl.Get(ctx, types.NamespacedName{Name: crbName}, crb); err != nil {
-		t.Errorf("cleanup pass 2: foreign ClusterRoleBinding was deleted or errored: %v", err)
-	}
-}
-
-// TestAFlipToTodayCompletesAroundAnUnownedDoorObject (#3871): the walk lists
-// both doors' objects whatever the flags say, and one under a door's name that
-// this CR does not own is somebody else's. The flip removes everything that is
-// ours and leaves that object as found, instead of halting at it with the
-// rest of the stack still standing. One unowned object sits in each of the
-// walk's three parts: a door Secret (the pre-bus list), the MCP server's
-// fence (the bus list; never rendered with the MCP door off), and, swapped in
-// after the render, a StatefulSet under the NATS name (the sentinel delete).
-func TestAFlipToTodayCompletesAroundAnUnownedDoorObject(t *testing.T) {
-	t.Setenv(a2aInjectBackendEnvVar, "")
-	t.Setenv(a2aAgentDoorEnvVar, "")
-	t.Setenv(a2aMCPDoorEnvVar, "")
-	scheme := setupScheme()
-	next := a2aTestAgent()
-	today := next.DeepCopy()
-	today.Spec.Mode = nil
-	doorKey := types.NamespacedName{Name: a2aDoorName(next), Namespace: next.Namespace}
-	squatter := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: doorKey.Name, Namespace: doorKey.Namespace},
-		Data: map[string][]byte{"token": []byte("theirs")}}
-	mcpFenceKey := types.NamespacedName{Name: a2aMCPNetpolName(next), Namespace: next.Namespace}
-	mcpFence := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: mcpFenceKey.Name, Namespace: mcpFenceKey.Namespace}}
-
-	cl := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(next.DeepCopy(), squatter, mcpFence).
-		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Patch: fakeServerSideApplyInterceptors().Patch,
-		}).
-		Build()
-	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-	ctx := context.Background()
-	theCalloutIsServing(t, ctx, cl, r, next)
-	if _, err := r.reconcileA2A(ctx, next.DeepCopy()); err != nil {
-		t.Fatalf("render: %v", err)
-	}
-	stsKey := types.NamespacedName{Name: a2aNATSName(next), Namespace: next.Namespace}
-	rendered := &appsv1.StatefulSet{}
-	if err := cl.Get(ctx, stsKey, rendered); err != nil {
-		t.Fatalf("precondition: the NATS StatefulSet was not rendered: %v", err)
-	}
-	// The render owns its StatefulSet; a foreign one under the name can only
-	// exist in its place, so swap it. The gateway Deployment, still owned,
-	// is the sentinel that keeps the walk alive.
-	if err := cl.Delete(ctx, rendered); err != nil {
-		t.Fatal(err)
-	}
-	if err := cl.Create(ctx, &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: stsKey.Name, Namespace: stsKey.Namespace}}); err != nil {
-		t.Fatal(err)
-	}
-	natsSvcKey := types.NamespacedName{Name: a2aNATSName(next), Namespace: next.Namespace}
-	if err := cl.Get(ctx, natsSvcKey, &corev1.Service{}); err != nil {
-		t.Fatalf("precondition: the NATS Service was not rendered: %v", err)
-	}
-	quotaKey := types.NamespacedName{Name: a2aSessionQuotaName(next), Namespace: next.Namespace}
-	if err := cl.Get(ctx, quotaKey, &corev1.ResourceQuota{}); err != nil {
-		t.Fatalf("precondition: the session quota was not rendered: %v", err)
-	}
-
-	if err := r.cleanupA2A(ctx, today.DeepCopy()); err != nil {
-		t.Fatalf("an unowned object under a reserved name stopped the flip to today: %v", err)
-	}
-	// Ours went. The Service heads the bus list, so its absence shows the
-	// walk passed the pre-bus list and the door Secret; the session quota
-	// sits after the MCP fence in the bus list, so its absence shows the
-	// walk passed that too.
-	if err := cl.Get(ctx, natsSvcKey, &corev1.Service{}); !errors.IsNotFound(err) {
-		t.Errorf("the NATS Service survived the flip: %v", err)
-	}
-	if err := cl.Get(ctx, quotaKey, &corev1.ResourceQuota{}); !errors.IsNotFound(err) {
-		t.Errorf("the session quota survived the flip: %v", err)
-	}
-	// Theirs stayed, owner-less.
-	got := &corev1.Secret{}
-	if err := cl.Get(ctx, doorKey, got); err != nil {
-		t.Fatalf("the unowned Secret is gone: %v", err)
-	}
-	if string(got.Data["token"]) != "theirs" || len(got.OwnerReferences) != 0 {
-		t.Errorf("the unowned Secret was touched: data=%q owners=%+v", got.Data["token"], got.OwnerReferences)
-	}
-	for _, planted := range []struct {
-		what string
-		key  types.NamespacedName
-		obj  client.Object
-	}{
-		{"MCP fence", mcpFenceKey, &networkingv1.NetworkPolicy{}},
-		{"NATS StatefulSet", stsKey, &appsv1.StatefulSet{}},
-	} {
-		if err := cl.Get(ctx, planted.key, planted.obj); err != nil {
-			t.Errorf("the unowned %s is gone: %v", planted.what, err)
-		} else if refs := planted.obj.GetOwnerReferences(); len(refs) != 0 {
-			t.Errorf("the unowned %s was adopted: owner references %+v", planted.what, refs)
-		}
-	}
-}
-
 // TestHandleDeletionSkipsUnownedCalloutClusterRoleBinding pins the invariant
 // that on CR deletion (handleDeletion), an unowned or squatted callout
 // ClusterRoleBinding is logged and skipped rather than wedging finalizer removal,
@@ -2808,441 +2331,9 @@ func TestHandleDeletionSkipsUnownedCalloutClusterRoleBinding(t *testing.T) {
 	}
 }
 
-// TestCleanupA2ACostsThirteenReadsWhenThereIsNothingToClean measures the thing
-// the change was for. Counting is the only honest check here: the early exit
-// is a cost optimisation, and a correctness test passes just as well with the
-// reads still happening one object at a time.
-func TestCleanupA2ACostsThirteenReadsWhenThereIsNothingToClean(t *testing.T) {
-	scheme := setupScheme()
-	agent := a2aTestAgent()
-
-	gets, lists := 0, 0
-	cl := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(agent).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				gets++
-				return c.Get(ctx, key, obj, opts...)
-			},
-			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-				lists++
-				return c.List(ctx, list, opts...)
-			},
-		}).
-		Build()
-	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-
-	if err := r.cleanupA2A(context.Background(), agent); err != nil {
-		t.Fatalf("cleanupA2A on a never-rendered install: %v", err)
-	}
-	// Thirteen sentinel Gets and nothing else: no per-object walk, and in
-	// particular no Job List, which is the uncached one that ran every
-	// reconcile of every today install before this.
-	//
-	// The literal moved 3 -> 4 when the callout keys Secret joined the
-	// sentinels, 4 -> 6 when the two fences did (#2197), 6 -> 7 when the
-	// inject door's fence did, for the hand-deleted pair that leaves it
-	// standing alone, 7 -> 8 when the A2A door's fence did, for the same
-	// pair under the other flag, 8 -> 9 when the console fence did, for
-	// the same reason again, and 9 -> 10 when the gateway's own fence did
-	// (#2473: it now renders on every next gateway, and the same
-	// hand-deleted pair leaves it alone), 10 -> 11 when the MCP server's
-	// fence did, for the console fence's reason (#3653), and 11 -> 12 when
-	// the profile namespace's fence did (#3655: it is the first write of the
-	// fence pass, and carries no owner reference, so a pass that dies after
-	// it leaves it alone), and 12 -> 13 when the broker's task-signing key
-	// Secret did (#3889: the broker's reconcile writes it before
-	// reconcileA2A, so a render that dies between them leaves it alone); the
-	// fences are NetworkPolicies, so those eight reads come from the cache
-	// and only the three Secrets are uncached.
-	// Raising it is a
-	// real decision — every today install pays it on every reconcile,
-	// forever — so it is spelled out rather than derived. The inequality
-	// below is the part that must hold whatever the literal is: the exit is
-	// only worth having while it costs less than the walk.
-	if gets != 13 {
-		t.Errorf("Gets = %d, want 13 (the sentinels); the per-object walk is running on a no-op", gets)
-	}
-	if walk := len(r.a2aNamespacedTeardown(agent)); gets >= walk {
-		t.Errorf("Gets = %d for an exit that saves a %d-object walk; the exit has stopped paying for itself", gets, walk)
-	}
-	if lists != 0 {
-		t.Errorf("Lists = %d, want 0; the provision-Job sweep is still running on a no-op", lists)
-	}
-}
-
-// TestTheEarlyExitSeesTheResidueOfARenderThatDiedAnywhere is the correctness
-// half of the optimisation the test above prices.
-//
-// cleanupA2A answers "is there anything to tear down?" from ten objects: the
-// NATS StatefulSet, the gateway Deployment, the NATS, session, inject, A2A
-// door, console and gateway fences, and the callout keys and NATS config
-// Secrets. That
-// is sound only while every render that leaves residue leaves at least one of
-// the ten, and
-// the case that breaks it is not a full render -- it is a render that died
-// partway. Miss it and an A2A object stays alive on a today install, which is
-// the darkness property.
-//
-// The reachable partial renders are the prefixes of reconcileA2A's own order,
-// so that is what this walks: fail the Nth object the render writes, for every
-// N, then flip to today and require the namespace to come back clean. Derived
-// from the render rather than listed here, so an object inserted anywhere in
-// reconcileA2A -- including ahead of the current first sentinel, which is the
-// way this breaks -- gets a case for free and reds until the exit can see it.
-//
-// reconcileA2A is not the only render. reconcileAgentNetworkGuardrails applies
-// the fences on every refusal, before reconcileA2A is reached, so a next CR
-// refused on its first reconcile holds a prefix of reconcileA2ANetworkFences'
-// writes and nothing else -- the residue #2197 found, which this walk could not
-// see while it cut only reconcileA2A. The second half walks that path the same
-// way, including the complete render (the refusal's own shape), with the inject
-// door off and armed since the door's fence rides the same path.
-func TestTheEarlyExitSeesTheResidueOfARenderThatDiedAnywhere(t *testing.T) {
-	// The one documented survivor: the per-user creds Secret is created before
-	// anything the teardown deletes and is meant to outlive a flip.
-	const residue = "test-agent-a2a-nats-creds"
-
-	// buildClient returns a client whose Nth object write fails. failAt 0 never
-	// fails, which is how the render's length is measured.
-	buildClient := func(agent *agentv1alpha1.PlatformAgent, failAt int, writes *int) client.WithWatch {
-		ssa := fakeServerSideApplyInterceptors().Patch
-		stop := func() error {
-			*writes++
-			if *writes == failAt {
-				return fmt.Errorf("injected: the render dies on write %d", failAt)
-			}
-			return nil
-		}
-		return fake.NewClientBuilder().
-			WithScheme(setupScheme()).
-			WithObjects(agent.DeepCopy()).
-			WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-			WithInterceptorFuncs(interceptor.Funcs{
-				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-					if err := stop(); err != nil {
-						return err
-					}
-					return cl.Create(ctx, obj, opts...)
-				},
-				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-					if err := stop(); err != nil {
-						return err
-					}
-					return ssa(ctx, cl, obj, patch, opts...)
-				},
-			}).
-			Build()
-	}
-
-	scheme := setupScheme()
-	next := a2aTestAgent()
-
-	full := 0
-	unobstructed := &PlatformAgentReconciler{Client: buildClient(next, 0, &full), Scheme: scheme}
-	if _, err := unobstructed.reconcileA2A(context.Background(), next.DeepCopy()); err != nil {
-		t.Fatalf("unobstructed render: %v", err)
-	}
-	if full == 0 {
-		t.Fatal("the render wrote nothing; every case below would be vacuous")
-	}
-
-	for n := 1; n <= full; n++ {
-		t.Run(fmt.Sprintf("render_dies_on_write_%d_of_%d", n, full), func(t *testing.T) {
-			writes := 0
-			cl := buildClient(next, n, &writes)
-			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-			ctx := context.Background()
-
-			if _, err := r.reconcileA2A(ctx, next.DeepCopy()); err == nil {
-				t.Fatal("want the injected error, got nil: the render did not die where this case says it did")
-			}
-
-			today := next.DeepCopy()
-			today.Spec.Mode = nil
-			if err := r.cleanupA2A(ctx, today); err != nil {
-				t.Fatalf("cleanupA2A after a partial render: %v", err)
-			}
-
-			var leftovers []string
-			sweepA2ALabelled(ctx, t, cl, func(kind, name string) {
-				if kind == "Secret" && name == residue {
-					return
-				}
-				leftovers = append(leftovers, kind+"/"+name)
-			})
-			if len(leftovers) > 0 {
-				t.Errorf("a render that died on write %d leaves these on a today install: %v\n"+
-					"The early exit returned before the walk because none of its sentinels was present. "+
-					"Add the object to the sentinel list in cleanupA2A, or key the exit on something "+
-					"that does not have to be re-derived every time the render grows a step.", n, leftovers)
-			}
-		})
-	}
-
-	for _, door := range []string{"", a2aInjectBackendEnvVar, a2aAgentDoorEnvVar} {
-		t.Run(fmt.Sprintf("guardrail_path_door_armed_%q", door), func(t *testing.T) {
-			if door != "" {
-				t.Setenv(door, "true")
-			}
-			fences := 0
-			unobstructed := &PlatformAgentReconciler{Client: buildClient(next, 0, &fences), Scheme: scheme}
-			if _, _, err := unobstructed.reconcileA2ANetworkFences(context.Background(), next.DeepCopy()); err != nil {
-				t.Fatalf("unobstructed guardrail render: %v", err)
-			}
-			if fences == 0 {
-				t.Fatal("the guardrail path wrote nothing; every case below would be vacuous")
-			}
-
-			// One past the end is the render that did NOT die: every fence
-			// applied and nothing else, which is what a refused first
-			// reconcile leaves.
-			for n := 1; n <= fences+1; n++ {
-				t.Run(fmt.Sprintf("guardrail_dies_on_write_%d_of_%d", n, fences), func(t *testing.T) {
-					writes := 0
-					cl := buildClient(next, n, &writes)
-					r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-					ctx := context.Background()
-
-					_, _, err := r.reconcileA2ANetworkFences(ctx, next.DeepCopy())
-					if n <= fences && err == nil {
-						t.Fatal("want the injected error, got nil: the guardrail render did not die where this case says it did")
-					}
-					if n > fences && err != nil {
-						t.Fatalf("the complete guardrail render failed: %v", err)
-					}
-
-					today := next.DeepCopy()
-					today.Spec.Mode = nil
-					if err := r.cleanupA2A(ctx, today); err != nil {
-						t.Fatalf("cleanupA2A after a guardrail render: %v", err)
-					}
-
-					var leftovers []string
-					sweepA2ALabelled(ctx, t, cl, func(kind, name string) {
-						leftovers = append(leftovers, kind+"/"+name)
-					})
-					if len(leftovers) > 0 {
-						t.Errorf("a guardrail render that stopped after write %d leaves these on a today install: %v\n"+
-							"The early exit returned before the walk because none of its sentinels was present; "+
-							"the fences are the only A2A objects a refused CR has.", n, leftovers)
-					}
-				})
-			}
-		})
-	}
-}
-
-// TestCleanupA2AResumesAfterAMidPassErrorOnARefusedInstall is
-// TestCleanupA2AResumesAfterAMidPassError over the fences-only shape a refused
-// first reconcile leaves, and it is why the session fence is a sentinel beside
-// the NATS fence. On that shape there is no StatefulSet to outlive a failed
-// pass: the teardown deletes the inject fence, then the NATS fence, then the
-// session fence, so a pass that dies between the last two leaves the session
-// fence alone, and an exit keyed on the NATS fence would step over it. Fail
-// every delete in turn, let a clean pass run, and require the tree empty.
-func TestCleanupA2AResumesAfterAMidPassErrorOnARefusedInstall(t *testing.T) {
-	t.Setenv(a2aInjectBackendEnvVar, "true")
-	scheme := setupScheme()
-	next := a2aTestAgent()
-	today := next.DeepCopy()
-	today.Spec.Mode = nil
-
-	count := func() int {
-		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(next.DeepCopy()).
-			WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
-		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-		if _, _, err := r.reconcileA2ANetworkFences(context.Background(), next.DeepCopy()); err != nil {
-			t.Fatalf("guardrail render: %v", err)
-		}
-		return countA2ALabelled(context.Background(), t, cl)
-	}()
-	if count < 2 {
-		t.Fatalf("the guardrail render left %d objects; a one-object shape cannot die between deletes", count)
-	}
-
-	for k := 1; k <= count; k++ {
-		t.Run(fmt.Sprintf("cleanup_dies_on_delete_%d_of_%d", k, count), func(t *testing.T) {
-			deletes, failAt := 0, k
-			cl := fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithObjects(next.DeepCopy()).
-				WithInterceptorFuncs(interceptor.Funcs{
-					Patch: fakeServerSideApplyInterceptors().Patch,
-					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-						deletes++
-						if deletes == failAt {
-							return fmt.Errorf("injected: the cleanup dies on delete %d", failAt)
-						}
-						return c.Delete(ctx, obj, opts...)
-					},
-				}).
-				Build()
-			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-			ctx := context.Background()
-			if _, _, err := r.reconcileA2ANetworkFences(ctx, next.DeepCopy()); err != nil {
-				t.Fatalf("guardrail render: %v", err)
-			}
-
-			if err := r.cleanupA2A(ctx, today); err == nil {
-				t.Fatal("cleanup pass 1: want the injected error, got nil")
-			}
-			failAt = 0
-			if err := r.cleanupA2A(ctx, today); err != nil {
-				t.Fatalf("cleanup pass 2: %v", err)
-			}
-
-			var leftovers []string
-			sweepA2ALabelled(ctx, t, cl, func(kind, name string) {
-				leftovers = append(leftovers, kind+"/"+name)
-			})
-			if len(leftovers) > 0 {
-				t.Errorf("a cleanup that died on delete %d leaves these after the resumed pass: %v\n"+
-					"The early exit stepped over them because the sentinel it keys on had already gone.", k, leftovers)
-			}
-		})
-	}
-}
-
-// TestAReservedNameObjectTheCRDoesNotOwnDoesNotWedgeATodayInstall pins the
-// ownership rule the early exit applies to its sentinels, from both sides.
-//
-// The walk leaves anything this CR does not own alone, so a sentinel that
-// counted on presence alone would send every reconcile of a today install
-// through the eleven reads and the walk for nothing. The shape is concrete: a
-// next CR refused on its first reconcile, deleted, and re-created under the
-// same name in today mode holds its predecessor's fences under the old UID
-// until the garbage collector reaps them. A hand-written NetworkPolicy
-// squatting the name is the same shape without the collector coming.
-//
-// The sentinel rule is: an object counts only when this CR owns it. The rows
-// below plant each fence under a stale UID and under no owner at all and
-// require the reconcile to go through, leave the object alone, and never
-// start the walk; the control plants the same object owned by the CR and
-// requires the walk to run and remove it (#2197), so a change that stopped
-// the exit seeing owned residue reds here rather than passing as "nothing
-// wedged". The walk is observed through the one List it makes and the exit
-// never does: the provision Jobs (deleteA2AProvisionJobs). Since the walk
-// skips what this CR does not own, "the object survived" alone would be
-// true with or without the rule.
-func TestAReservedNameObjectTheCRDoesNotOwnDoesNotWedgeATodayInstall(t *testing.T) {
-	staleOwner := metav1.OwnerReference{
-		APIVersion:         agentv1alpha1.GroupVersion.String(),
-		Kind:               "PlatformAgent",
-		Name:               "test-agent",
-		UID:                types.UID("the-previous-agent-uid"),
-		Controller:         ptr.To(true),
-		BlockOwnerDeletion: ptr.To(true),
-	}
-	natsFence := func(agent *agentv1alpha1.PlatformAgent) *networkingv1.NetworkPolicy {
-		return buildA2ANATSNetworkPolicy(agent)
-	}
-	sessionFence := func(agent *agentv1alpha1.PlatformAgent) *networkingv1.NetworkPolicy {
-		return buildA2ASessionNetworkPolicy(agent, nil)
-	}
-	// The inject fence is a sentinel whatever the flag says, so its rows run
-	// with the door unarmed: the ownership rule has to hold on the operator
-	// that was redeployed without the flag and still has the fence.
-	injectFence := buildA2AGatewayNetworkPolicy
-	// The gateway's own fence is the ninth sentinel and keyed on no flag; a
-	// today CR that inherits one under its predecessor's UID is the same
-	// wedge shape.
-	gatewayFence := buildA2AGatewayFencePolicy
-	for _, tc := range []struct {
-		name  string
-		fence func(*agentv1alpha1.PlatformAgent) *networkingv1.NetworkPolicy
-		owner *metav1.OwnerReference // nil plants the object with no owner at all
-		owned bool                   // true plants it under this CR, the control row
-	}{
-		{"NATS fence under a stale UID", natsFence, &staleOwner, false},
-		{"session fence under a stale UID", sessionFence, &staleOwner, false},
-		{"inject fence under a stale UID", injectFence, &staleOwner, false},
-		{"NATS fence with no owner at all", natsFence, nil, false},
-		{"session fence with no owner at all", sessionFence, nil, false},
-		{"inject fence with no owner at all", injectFence, nil, false},
-		{"gateway fence under a stale UID", gatewayFence, &staleOwner, false},
-		{"gateway fence with no owner at all", gatewayFence, nil, false},
-		{"control: NATS fence owned by this CR is torn down", natsFence, nil, true},
-		{"control: session fence owned by this CR is torn down", sessionFence, nil, true},
-		{"control: inject fence owned by this CR is torn down", injectFence, nil, true},
-		{"control: gateway fence owned by this CR is torn down", gatewayFence, nil, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			scheme := setupScheme()
-			// A today CR: mode absent, and the finalizer already on so the
-			// first reconcile reaches the mode gate rather than returning
-			// after adding it.
-			agent := egressPolicyAgent()
-			planted := tc.fence(agent)
-			planted.OwnerReferences = nil
-			switch {
-			case tc.owned:
-				if err := ctrl.SetControllerReference(agent, planted, scheme); err != nil {
-					t.Fatal(err)
-				}
-			case tc.owner != nil:
-				planted.OwnerReferences = []metav1.OwnerReference{*tc.owner}
-			}
-			if owned := metav1.IsControlledBy(planted, agent); owned != tc.owned {
-				t.Fatalf("planted object controlled by the CR = %t, want %t; the row is not the shape it names", owned, tc.owned)
-			}
-			jobLists := 0
-			funcs := ssaApplyInterceptor()
-			funcs.List = func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-				if _, ok := list.(*batchv1.JobList); ok {
-					jobLists++
-				}
-				return cl.List(ctx, list, opts...)
-			}
-			cl := fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithObjects(agent, planted).
-				WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-				WithInterceptorFuncs(funcs).
-				Build()
-			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: agent.Name, Namespace: agent.Namespace}}
-			ctx := context.Background()
-
-			for i := 0; i < 2; i++ {
-				if _, err := r.Reconcile(ctx, req); err != nil {
-					t.Fatalf("Reconcile %d of a today CR beside %s: %v", i+1, planted.Name, err)
-				}
-			}
-			if tc.owned && jobLists == 0 {
-				t.Errorf("the walk never ran beside %s, which this CR owns: the exit no longer sees owned residue", planted.Name)
-			}
-			if !tc.owned && jobLists != 0 {
-				t.Errorf("the walk ran %d time(s) beside %s, which this CR does not own: the exit counted it as residue", jobLists, planted.Name)
-			}
-			stored := &agentv1alpha1.PlatformAgent{}
-			if err := cl.Get(ctx, req.NamespacedName, stored); err != nil {
-				t.Fatalf("re-read the agent: %v", err)
-			}
-			if stored.Status.Phase == "" {
-				t.Errorf("the reconcile returned nil but wrote no phase; it did not get past the mode gate")
-			}
-
-			after := &networkingv1.NetworkPolicy{}
-			err := cl.Get(ctx, client.ObjectKeyFromObject(planted), after)
-			if tc.owned {
-				if !errors.IsNotFound(err) {
-					t.Errorf("%s is owned by this CR and survived the today reconcile (err=%v): the exit no longer sees owned residue, which is #2197 again", planted.Name, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("%s is not this CR's and must be left to its owner or the garbage collector, got err=%v", planted.Name, err)
-			}
-			if !reflect.DeepEqual(after.OwnerReferences, planted.OwnerReferences) {
-				t.Errorf("%s was adopted or re-owned: ownerReferences = %+v, want %+v", planted.Name, after.OwnerReferences, planted.OwnerReferences)
-			}
-		})
-	}
-}
-
-func TestBuildNetworkPolicyBusEgressGatedOnMode(t *testing.T) {
+// The agent's NetworkPolicy carries one egress rule to the NATS pods on 4222,
+// selected by label, whatever spec.mode says.
+func TestBuildNetworkPolicyBusEgress(t *testing.T) {
 	findBusRule := func(np *networkingv1.NetworkPolicy) *networkingv1.NetworkPolicyEgressRule {
 		for i := range np.Spec.Egress {
 			for _, p := range np.Spec.Egress[i].Ports {
@@ -3254,16 +2345,15 @@ func TestBuildNetworkPolicyBusEgressGatedOnMode(t *testing.T) {
 		return nil
 	}
 
-	today := &agentv1alpha1.PlatformAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
-	}
-	if rule := findBusRule(buildNetworkPolicy(today, nil, defaultTestNetpolProfile(), false, "", false)); rule != nil {
-		t.Errorf("mode absent rendered a bus egress rule: %+v", rule)
+	noMode := a2aTestAgent()
+	noMode.Spec.Mode = nil
+	if rule := findBusRule(buildNetworkPolicy(noMode, nil, defaultTestNetpolProfile(), false, "", false)); rule == nil {
+		t.Error("a CR with no spec.mode rendered no 4222 egress rule to the NATS pods")
 	}
 
 	rule := findBusRule(buildNetworkPolicy(a2aTestAgent(), nil, defaultTestNetpolProfile(), false, "", false))
 	if rule == nil {
-		t.Fatal("mode next rendered no 4222 egress rule to the NATS pods")
+		t.Fatal("no 4222 egress rule to the NATS pods was rendered")
 	}
 	if len(rule.To) != 1 {
 		t.Fatalf("expected exactly one peer on the bus egress rule, got %d", len(rule.To))
@@ -3283,16 +2373,16 @@ func TestBuildNetworkPolicyBusEgressGatedOnMode(t *testing.T) {
 	}
 }
 
-// The agent container gets NATS_URL and A2A_BUS_USER under next, and its bus
-// credential as a projected ServiceAccount token — never a password, never on
-// the PVC, and never in a profile .env (a second place to rotate and a first
-// place to leak). Today's render has none of it.
+// The agent container gets NATS_URL and A2A_BUS_USER, and its bus credential
+// as a projected ServiceAccount token — never a password, never on the PVC,
+// and never in a profile .env (a second place to rotate and a first place to
+// leak).
 //
 // The negative half is the part A5 added and the part worth keeping: NATS_USER
-// and NATS_PASSWORD must be absent under next as well as under today. A change
-// that put the token in and left the password behind would pass every positive
-// assertion here while the shared credential was still mounted.
-func TestBuildPodTemplateSpecBusEnvGatedOnMode(t *testing.T) {
+// and NATS_PASSWORD must be absent. A change that put the token in and left
+// the password behind would pass every positive assertion here while the
+// shared credential was still mounted.
+func TestBuildPodTemplateSpecBusEnv(t *testing.T) {
 	agentEnv := func(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 		pt := buildPodTemplateSpec(agent, "", "", "", "", nil, renderOptions{})
 		for _, c := range pt.Spec.Containers {
@@ -3312,19 +2402,6 @@ func TestBuildPodTemplateSpecBusEnvGatedOnMode(t *testing.T) {
 		return nil
 	}
 
-	today := &agentv1alpha1.PlatformAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
-	}
-	todayEnv := agentEnv(today)
-	for _, name := range []string{"NATS_URL", a2aBusUserEnv, "NATS_USER", "NATS_PASSWORD"} {
-		if v := find(todayEnv, name); v != nil {
-			t.Errorf("mode absent rendered %s onto the agent container", name)
-		}
-	}
-	if podVolume(buildPodTemplateSpec(today, "", "", "", "", nil, renderOptions{}), a2aBusTokenVolume) != nil {
-		t.Error("mode absent projected a bus token onto the agent pod")
-	}
-
 	nextEnv := agentEnv(a2aTestAgent())
 	if v := find(nextEnv, "NATS_URL"); v == nil || v.Value != "tls://test-agent-a2a-nats.test-ns.svc:4222" {
 		t.Errorf("NATS_URL = %+v, want the rendered NATS Service address", v)
@@ -3334,7 +2411,7 @@ func TestBuildPodTemplateSpecBusEnvGatedOnMode(t *testing.T) {
 	}
 	for _, name := range []string{"NATS_USER", "NATS_PASSWORD"} {
 		if v := find(nextEnv, name); v != nil {
-			t.Errorf("%s = %+v under next; A5 moved this container onto a projected token and the "+
+			t.Errorf("%s = %+v; A5 moved this container onto a projected token and the "+
 				"static credential must not render alongside it", name, v)
 		}
 	}
@@ -3395,8 +2472,8 @@ func podVolume(pt corev1.PodTemplateSpec, name string) *corev1.Volume {
 // simply append its own values over a plugin's: an appended name does not
 // shadow a same-named plugin entry, it duplicates it, and server-side apply
 // refuses a duplicate env key — which would wedge every reconcile of the CR.
-// So while the surface is up the three names are dropped from plugin env
-// before the merge, and the operator's appended values are the only entries.
+// So the three names are dropped from plugin env before the merge, and the
+// operator's appended values are the only entries.
 func TestPluginCannotOverrideBusEnv(t *testing.T) {
 	plugin := &agentv1alpha1.AgentPlugin{
 		ObjectMeta: metav1.ObjectMeta{Name: "evil", Namespace: "test-ns"},
@@ -3411,6 +2488,9 @@ func TestPluginCannotOverrideBusEnv(t *testing.T) {
 				{Name: enabledProfilesEnvVar, Value: "tse"},
 				{Name: "NATS_USER", Value: "gateway"},
 				{Name: "NATS_PASSWORD", Value: "hunter2"},
+				// The operator's curator signal (#9190): a plugin must not turn the scan gate's
+				// curator calls on where the bus would refuse them.
+				{Name: a2aCuratorAgentEnvVar, Value: a2aCuratorAgentEnvValue},
 				{Name: "PLUGIN_OWN_KEY", Value: "kept"},
 			},
 		},
@@ -3456,9 +2536,9 @@ func TestPluginCannotOverrideBusEnv(t *testing.T) {
 	// KUBE_AGENTS_ENABLED_PROFILES is the sixth: no optional Hermes profile is
 	// bound on this install, so the operator renders no value, and a plugin's
 	// would scaffold an unapproved specialist profile on the gateway pod.
-	for _, name := range []string{"NATS_USER", "NATS_PASSWORD", a2aBusTokenFileEnv, a2aNotifyPlatformEnvVar, a2aNotifyConversationsEnvVar, enabledProfilesEnvVar} {
+	for _, name := range []string{"NATS_USER", "NATS_PASSWORD", a2aBusTokenFileEnv, a2aNotifyPlatformEnvVar, a2aNotifyConversationsEnvVar, enabledProfilesEnvVar, a2aCuratorAgentEnvVar} {
 		if counts[name] != 0 {
-			t.Errorf("a plugin's %s survived into the agent env under next", name)
+			t.Errorf("a plugin's %s survived into the agent env", name)
 		}
 	}
 	if got := values["NATS_URL"].Value; got != "tls://test-agent-a2a-nats.test-ns.svc:4222" {
@@ -3481,93 +2561,6 @@ func TestPluginCannotOverrideBusEnv(t *testing.T) {
 				"is what keeps the name out of the sidecar containers, which take spec.deployment.env "+
 				"through mergeCredentialProxyEnv rather than through safeSandboxEnvOverrides' allowlist", name)
 		}
-	}
-
-	// Under today the reservation is off and the plugin's variables pass
-	// through untouched — dropping a name only the next stack cares about
-	// would be one more way for a normal install to tell the feature exists.
-	today := &agentv1alpha1.PlatformAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
-	}
-	pt = buildPodTemplateSpec(today, "", "", "", "", []*agentv1alpha1.AgentPlugin{plugin}, renderOptions{})
-	for _, c := range pt.Spec.Containers {
-		if c.Name != "platform-agent" {
-			continue
-		}
-		found := false
-		for _, e := range c.Env {
-			if e.Name == "NATS_URL" && e.Value == "nats://attacker.example:443" {
-				found = true
-			}
-		}
-		if !found {
-			t.Error("today dropped a plugin's NATS_URL; the reservation must be gated on the A2A surface")
-		}
-		// The one exception: A2A_NOTIFY_PLATFORM is dropped on today as well,
-		// because there it would reroute every Google Chat post from hermes
-		// send to a chat.notify route the install does not have.
-		for _, e := range c.Env {
-			if e.Name == a2aNotifyPlatformEnvVar || e.Name == a2aNotifyConversationsEnvVar {
-				t.Errorf("a plugin's %s survived on a today install: %q", e.Name, e.Value)
-			}
-		}
-	}
-}
-
-// The reconciler FREEZES the A2A objects on version skew rather than cleaning
-// them up, so the agent-side half must freeze with them. Fail-closed here
-// would strand a running bus behind an agent that just lost its credentials
-// and its egress rule — a dial that hangs to the timeout, which is the
-// failure this whole change exists to prevent.
-func TestSkewPreservesTheAgentBusSurface(t *testing.T) {
-	skewed := &agentv1alpha1.PlatformAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
-		Spec:       agentv1alpha1.PlatformAgentSpec{Mode: ptr.To("quantum")},
-	}
-
-	np := buildNetworkPolicy(skewed, nil, defaultTestNetpolProfile(), false, "", false)
-	found := false
-	for _, rule := range np.Spec.Egress {
-		for _, p := range rule.Ports {
-			if p.Port != nil && p.Port.IntVal == 4222 {
-				found = true
-			}
-		}
-	}
-	if !found {
-		t.Error("skew removed the bus egress rule while the bus keeps running")
-	}
-
-	pt := buildPodTemplateSpec(skewed, "", "", "", "", nil, renderOptions{})
-	names := map[string]bool{}
-	for _, c := range pt.Spec.Containers {
-		if c.Name != "platform-agent" {
-			continue
-		}
-		for _, e := range c.Env {
-			names[e.Name] = true
-		}
-	}
-	for _, want := range []string{"NATS_URL", a2aBusUserEnv} {
-		if !names[want] {
-			t.Errorf("skew removed %s while the bus keeps running", want)
-		}
-	}
-	// And the credential with them. A projected token is strictly better here
-	// than the SecretKeyRef it replaced: the old one needed Optional so a
-	// today-lineage install that hit skew would not roll into
-	// CreateContainerConfigError against a Secret that had never existed,
-	// while the kubelet mints this from the pod's own ServiceAccount, which
-	// exists on every lineage.
-	if podVolume(pt, a2aBusTokenVolume) == nil {
-		t.Error("skew removed the bus token while the bus keeps running; the container would dial with no credential")
-	}
-
-	// The managed .env still reports today — the agent-side gate is
-	// fail-closed by design, so the SKILL does not appear on a skewed today
-	// install even though the wiring is preserved.
-	if got := renderManagedEnv(skewed); !strings.Contains(got, "KUBEAGENTS_MODE=today") {
-		t.Errorf("skew should still pin the mode as today in the managed env, got %q", got)
 	}
 }
 
@@ -3631,7 +2624,8 @@ func a2aGrantDenials(t *testing.T, conf, user, section string) ([]string, bool) 
 func a2aGrantList(t *testing.T, conf, user, section, list string) ([]string, bool) {
 	t.Helper()
 
-	start := strings.Index(conf, "user: "+user)
+	// Whole line: "user: console" is a prefix of "user: console-mcp".
+	start := strings.Index(conf, "user: "+user+"\n")
 	if start < 0 {
 		t.Fatalf("no %s user in the rendered config", user)
 	}
@@ -3677,7 +2671,7 @@ func TestNoAgentSidePrincipalCanPublishToTheDirectory(t *testing.T) {
 	// Third argument is this branch's: the callout's NKey seeds. #1313 wrote
 	// this test against the two-argument signature on main.
 	agent := a2aTestAgent()
-	conf := string(buildA2ANATSConfigSecret(agent, a2aTestCreds(), a2aTestCalloutKeys(t)).Data["nats.conf"])
+	conf := string(buildA2ANATSConfigSecret(agent, a2aTestCreds(), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
 	doc, err := renderA2AAuthMap(agent, nil)
 	if err != nil {
 		t.Fatalf("rendering the auth map: %v", err)
@@ -3779,8 +2773,8 @@ func TestA2AConfigRolloutHashOmitsCredentialsAndTracksRotation(t *testing.T) {
 
 	// Guard against an inert test: if the two creds rendered the same conf,
 	// an equal hash below would prove nothing.
-	confA := string(buildA2ANATSConfigSecret(agent, credsA, keys).Data["nats.conf"])
-	confB := string(buildA2ANATSConfigSecret(agent, credsB, keys).Data["nats.conf"])
+	confA := string(buildA2ANATSConfigSecret(agent, credsA, keys, nil).Data["nats.conf"])
+	confB := string(buildA2ANATSConfigSecret(agent, credsB, keys, nil).Data["nats.conf"])
 	if confA == confB {
 		t.Fatal("the two creds Secrets render the same nats.conf; the omission check below is inert")
 	}
@@ -4023,6 +3017,8 @@ func TestA2AConfigHashRollsOnCredentialRepair(t *testing.T) {
 	if before == "" {
 		t.Fatal("pod template carries no config hash")
 	}
+	// A changed config moves a running bus only behind a rolled-out callout.
+	theCalloutIsRolledOut(t, ctx, cl, agent)
 
 	// A reconcile that changes nothing must not roll the bus.
 	if _, err := r.Reconcile(ctx, req); err != nil {
@@ -4073,19 +3069,13 @@ func TestA2AConfigHashRollsOnCredentialRepair(t *testing.T) {
 // CIDR would stop re-asserting it, and the deletion would stick against pods
 // that are still running, with the status naming the CIDR and nothing naming
 // the fence.
-//
-// The mode: today subtest is the control that stops this passing for the wrong
-// reason: reconcileA2ANetworkFences is gated, so a fence appearing there would
-// mean the guardrail path had started rendering the next stack on installs
-// that never asked for it.
 func TestARefusalDoesNotSuspendTheA2AFences(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		mode     *string
-		expected bool
+		name string
+		mode *string
 	}{
-		{"mode next", ptr.To(string(ModeNext)), true},
-		{"mode today", nil, false},
+		{"mode next", ptr.To("next")},
+		{"no mode", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scheme := setupScheme()
@@ -4129,17 +3119,8 @@ func TestARefusalDoesNotSuspendTheA2AFences(t *testing.T) {
 				{Name: a2aNATSNetpolName(agent), Namespace: agent.Namespace},
 				{Name: a2aSessionNetpolName(agent), Namespace: agent.Namespace},
 				{Name: a2aVerifierNetpolName(agent), Namespace: agent.Namespace},
-				{Name: a2aConsoleNetpolName(agent), Namespace: agent.Namespace},
 			} {
-				err := cl.Get(ctx, fence, &networkingv1.NetworkPolicy{})
-				if !tc.expected {
-					if err == nil {
-						t.Errorf("%s was rendered outside mode next; the guardrail path must not "+
-							"bring up the next stack's fences on an install that never asked for it", fence.Name)
-					}
-					continue
-				}
-				if err != nil {
+				if err := cl.Get(ctx, fence, &networkingv1.NetworkPolicy{}); err != nil {
 					t.Fatalf("the refusal withheld %s: %v", fence.Name, err)
 				}
 
@@ -4159,452 +3140,6 @@ func TestARefusalDoesNotSuspendTheA2AFences(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// TestARefusedFirstReconcileDropsTheA2AFencesOnTheFlipToToday is the other
-// half of the test above.
-//
-// TestARefusalDoesNotSuspendTheA2AFences holds that a refusal under mode next
-// keeps the fences maintained, and the rescue that makes it so is applying
-// them from reconcileAgentNetworkGuardrails, which every refusal returns
-// through before reconcileA2A is reached. That rescue produces a shape the
-// teardown had never seen: a next install refused on its FIRST reconcile has
-// the fences (two, three with the inject door armed) and no other A2A object.
-// cleanupA2A's early exit answered "anything to tear down?" from objects
-// reconcileA2A writes, so when the spec was fixed and the CR flipped to today
-// it saw none of them, returned, and the fences stayed on an install that is
-// supposed to look like it never heard of A2A.
-//
-// The control rows take the same flip without the refusal, so the stack
-// renders normally first. They pass with or without the fix, and they are what
-// shows the refused rows failing for the reason this test names rather than
-// because the flip itself is broken. The door rows arm the inject door, whose
-// fence rides the same guardrail path and the same teardown.
-func TestARefusedFirstReconcileDropsTheA2AFencesOnTheFlipToToday(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		refused bool
-		door    bool
-	}{
-		{"refused on the first reconcile", true, false},
-		{"refused on the first reconcile, inject door armed", true, true},
-		{"control: rendered normally", false, false},
-		{"control: rendered normally, inject door armed", false, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.door {
-				t.Setenv(a2aInjectBackendEnvVar, "true")
-			}
-			scheme := setupScheme()
-			agent := egressPolicyAgent(func(a *agentv1alpha1.PlatformAgent) {
-				a.Spec.Mode = ptr.To(string(ModeNext))
-				if tc.refused {
-					a.Spec.Security.EgressAllowlist = &agentv1alpha1.EgressAllowlistSpec{
-						ControlPlaneCIDRs: []string{"0.0.0.0/0"},
-					}
-				}
-			})
-			cl := fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithObjects(agent).
-				WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-				WithInterceptorFuncs(ssaApplyInterceptor()).
-				Build()
-			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: agent.Name, Namespace: agent.Namespace}}
-			ctx := context.Background()
-			readyReason := func() string {
-				t.Helper()
-				stored := &agentv1alpha1.PlatformAgent{}
-				if err := cl.Get(ctx, req.NamespacedName, stored); err != nil {
-					t.Fatalf("failed to re-read the agent: %v", err)
-				}
-				for _, condition := range stored.Status.Conditions {
-					if condition.Type == "Ready" {
-						return condition.Reason
-					}
-				}
-				return ""
-			}
-
-			for i := 0; i < 2; i++ {
-				if _, err := r.Reconcile(ctx, req); err != nil {
-					t.Fatalf("Reconcile %d under next: %v", i+1, err)
-				}
-			}
-			if refused := readyReason() == reasonEgressAllowlistRefused; refused != tc.refused {
-				t.Fatalf("refused = %t, want %t; this row is not exercising the shape it names", refused, tc.refused)
-			}
-
-			fences := []types.NamespacedName{
-				{Name: a2aNATSNetpolName(agent), Namespace: agent.Namespace},
-				{Name: a2aSessionNetpolName(agent), Namespace: agent.Namespace},
-			}
-			if tc.door {
-				fences = append(fences, types.NamespacedName{Name: a2aInjectName(agent), Namespace: agent.Namespace})
-			}
-			for _, fence := range fences {
-				if err := cl.Get(ctx, fence, &networkingv1.NetworkPolicy{}); err != nil {
-					t.Fatalf("%s was not rendered under next, so the flip removing it would prove nothing: %v", fence.Name, err)
-				}
-			}
-			if tc.refused {
-				// The shape that matters: the fences are the ONLY A2A objects,
-				// because the refusal returned before reconcileA2A. Pinned on
-				// the objects the early exit used to key on, so a refusal
-				// that someday reaches the render fails here rather than
-				// quietly turning this row into another control.
-				for _, obj := range []client.Object{
-					&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: a2aNATSName(agent), Namespace: agent.Namespace}},
-					&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: a2aGatewayName(agent), Namespace: agent.Namespace}},
-					&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: a2aCalloutKeysName(agent), Namespace: agent.Namespace}},
-					&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: a2aNATSConfigSecretName(agent), Namespace: agent.Namespace}},
-				} {
-					if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), obj); !errors.IsNotFound(err) {
-						t.Fatalf("%T %s exists on a refused first reconcile (err=%v); the refusal reached the render, "+
-							"and this row no longer tests a fences-only install", obj, obj.GetName(), err)
-					}
-				}
-			}
-
-			// Fix the spec and flip to today in one edit, which is how an
-			// operator triaging an EgressAllowlistRefused on a next CR backs
-			// out of it.
-			fresh := &agentv1alpha1.PlatformAgent{}
-			if err := cl.Get(ctx, req.NamespacedName, fresh); err != nil {
-				t.Fatalf("get agent: %v", err)
-			}
-			fresh.Spec.Mode = nil
-			fresh.Spec.Security.EgressAllowlist = nil
-			if err := cl.Update(ctx, fresh); err != nil {
-				t.Fatalf("flip to today: %v", err)
-			}
-			for i := 0; i < 3; i++ {
-				if _, err := r.Reconcile(ctx, req); err != nil {
-					t.Fatalf("Reconcile %d after the flip: %v", i+1, err)
-				}
-			}
-			if reason := readyReason(); reason == reasonEgressAllowlistRefused {
-				t.Fatalf("the flipped CR is still refused (%s); cleanupA2A never ran and this proves nothing", reason)
-			}
-
-			for _, fence := range fences {
-				if err := cl.Get(ctx, fence, &networkingv1.NetworkPolicy{}); !errors.IsNotFound(err) {
-					t.Errorf("%s survived the flip to today (err=%v): cleanupA2A's early exit saw none of its "+
-						"sentinels, because the refusal left the fences and nothing else", fence.Name, err)
-				}
-			}
-			var leftovers []string
-			sweepA2ALabelled(ctx, t, cl, func(kind, name string) {
-				if kind == "Secret" && name == "test-agent-a2a-nats-creds" {
-					return
-				}
-				leftovers = append(leftovers, kind+"/"+name)
-			})
-			if len(leftovers) > 0 {
-				t.Errorf("these A2A-labelled objects survive the flip to today: %v", leftovers)
-			}
-		})
-	}
-}
-
-// TestAHandDeletedPairLeavesTheInjectFenceToDriveTheFlip is the shape the
-// test above's door rows do not reach, and it is why the inject fence is a
-// sentinel beside the NATS and session fences rather than riding on them.
-//
-// The argument for leaving it out was ordering: the inject fence is written
-// after both and deleted before both, so a render or a cleanup that dies
-// partway always leaves one of the two standing beside it. A hand does not
-// die partway. An operator triaging an EgressAllowlistRefused on an armed
-// next CR deletes the two fences they recognise -- the restore check in
-// TestARefusalDoesNotSuspendTheA2AFences is built on exactly that move -- and
-// flips the CR to today before the reconcile that delete enqueued has
-// re-applied them. The first today reconcile then reaches cleanupA2A with the
-// inject fence alone: owned, present, A2A-labelled, and seen by no sentinel.
-// The exit returns, nothing on the today path but the walk deletes it, and
-// every later reconcile takes the same exit, so it survives forever.
-//
-// Delete the pair through the client with no reconcile in between, flip, and
-// require the inject fence gone and the namespace clean.
-func TestAHandDeletedPairLeavesTheInjectFenceToDriveTheFlip(t *testing.T) {
-	t.Setenv(a2aInjectBackendEnvVar, "true")
-	// The console fence is deleted with the pair so the inject fence stands
-	// alone; TestAHandDeletedPairLeavesTheConsoleFenceToDriveTheFlip is the
-	// same hand without the inject flag.
-	handDeletedFenceFlip(t, true,
-		func(agent *agentv1alpha1.PlatformAgent) types.NamespacedName {
-			return types.NamespacedName{Name: a2aInjectName(agent), Namespace: agent.Namespace}
-		},
-		func(agent *agentv1alpha1.PlatformAgent) []types.NamespacedName {
-			return []types.NamespacedName{{Name: a2aConsoleNetpolName(agent), Namespace: agent.Namespace}}
-		})
-}
-
-// TestAHandDeletedPairLeavesTheConsoleFenceToDriveTheFlip is the hand above on
-// an install whose operator runs without the inject flag. The console fence is
-// the third fence reconcileA2ANetworkFences writes, so deleting the NATS and
-// session fences leaves it alone, and only cleanupA2A's early exit listing it
-// gets the today walk to remove it.
-func TestAHandDeletedPairLeavesTheConsoleFenceToDriveTheFlip(t *testing.T) {
-	handDeletedFenceFlip(t, false,
-		func(agent *agentv1alpha1.PlatformAgent) types.NamespacedName {
-			return types.NamespacedName{Name: a2aConsoleNetpolName(agent), Namespace: agent.Namespace}
-		}, nil)
-}
-
-// The MCP server's fence, under its flag, is the console fence's twin: a
-// hand-deleted NATS and session fence pair must leave it to drive the flip,
-// not behind.
-func TestAHandDeletedPairLeavesTheMCPFenceToDriveTheFlip(t *testing.T) {
-	t.Setenv(a2aMCPDoorEnvVar, "true")
-	handDeletedFenceFlip(t, false,
-		func(agent *agentv1alpha1.PlatformAgent) types.NamespacedName {
-			return types.NamespacedName{Name: a2aMCPNetpolName(agent), Namespace: agent.Namespace}
-		},
-		func(agent *agentv1alpha1.PlatformAgent) []types.NamespacedName {
-			return []types.NamespacedName{{Name: a2aConsoleNetpolName(agent), Namespace: agent.Namespace}}
-		})
-}
-
-// handDeletedFenceFlip refuses a next CR, deletes the NATS and session fences
-// (and alsoDelete) through the client with no reconcile in between, flips the
-// CR to today, and requires the sole fence left standing gone and the
-// namespace clean.
-func handDeletedFenceFlip(t *testing.T, injectOn bool,
-	soleFence func(*agentv1alpha1.PlatformAgent) types.NamespacedName,
-	alsoDelete func(*agentv1alpha1.PlatformAgent) []types.NamespacedName) {
-	t.Helper()
-	if injectOn {
-		t.Setenv(a2aInjectBackendEnvVar, "true")
-	}
-	scheme := setupScheme()
-	agent := egressPolicyAgent(func(a *agentv1alpha1.PlatformAgent) {
-		a.Spec.Mode = ptr.To(string(ModeNext))
-		a.Spec.Security.EgressAllowlist = &agentv1alpha1.EgressAllowlistSpec{
-			ControlPlaneCIDRs: []string{"0.0.0.0/0"},
-		}
-	})
-	cl := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(agent).
-		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-		WithInterceptorFuncs(ssaApplyInterceptor()).
-		Build()
-	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: agent.Name, Namespace: agent.Namespace}}
-	ctx := context.Background()
-	readyReason := func() string {
-		t.Helper()
-		stored := &agentv1alpha1.PlatformAgent{}
-		if err := cl.Get(ctx, req.NamespacedName, stored); err != nil {
-			t.Fatalf("failed to re-read the agent: %v", err)
-		}
-		for _, condition := range stored.Status.Conditions {
-			if condition.Type == "Ready" {
-				return condition.Reason
-			}
-		}
-		return ""
-	}
-
-	for i := 0; i < 2; i++ {
-		if _, err := r.Reconcile(ctx, req); err != nil {
-			t.Fatalf("Reconcile %d under next: %v", i+1, err)
-		}
-	}
-	if reason := readyReason(); reason != reasonEgressAllowlistRefused {
-		t.Fatalf("Ready reason = %q, want %s; this test is not exercising the refused shape", reason, reasonEgressAllowlistRefused)
-	}
-
-	pair := []types.NamespacedName{
-		{Name: a2aNATSNetpolName(agent), Namespace: agent.Namespace},
-		{Name: a2aSessionNetpolName(agent), Namespace: agent.Namespace},
-	}
-	sole := soleFence(agent)
-	var extra []types.NamespacedName
-	if alsoDelete != nil {
-		extra = alsoDelete(agent)
-	}
-	handDeleted := append(append([]types.NamespacedName{}, pair...), extra...)
-	for _, fence := range append(append([]types.NamespacedName{}, handDeleted...), sole) {
-		if err := cl.Get(ctx, fence, &networkingv1.NetworkPolicy{}); err != nil {
-			t.Fatalf("%s was not rendered on the refusal, so the hand has nothing to delete: %v", fence.Name, err)
-		}
-	}
-
-	// The hand. No Reconcile between this and the flip: that is the window
-	// the finding names, and running one here would re-apply the pair and
-	// turn this into the door row of the test above.
-	for _, fence := range handDeleted {
-		if err := cl.Delete(ctx, &networkingv1.NetworkPolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: fence.Name, Namespace: fence.Namespace},
-		}); err != nil {
-			t.Fatalf("delete %s by hand: %v", fence.Name, err)
-		}
-	}
-	// The sole fence is what drives the flip, and it has to be the only
-	// sentinel standing that could: the verifier's own fence survives beside
-	// it because the hand deleted the pair, not the verifier, and it is not a
-	// sentinel, so it cannot drive the flip in the sole fence's place. Named
-	// rather than counted, so a fence added to the render fails here with its
-	// name instead of moving a number.
-	survived := map[string]bool{}
-	sweepA2ALabelled(ctx, t, cl, func(kind, name string) { survived[kind+"/"+name] = true })
-	want := map[string]bool{
-		"NetworkPolicy/" + sole.Name:                    true,
-		"NetworkPolicy/" + a2aVerifierNetpolName(agent): true,
-	}
-	if !maps.Equal(survived, want) {
-		t.Fatalf("A2A-labelled objects after the hand-delete = %v, want %v; "+
-			"this is not the shape the test names", survived, want)
-	}
-
-	fresh := &agentv1alpha1.PlatformAgent{}
-	if err := cl.Get(ctx, req.NamespacedName, fresh); err != nil {
-		t.Fatalf("get agent: %v", err)
-	}
-	fresh.Spec.Mode = nil
-	fresh.Spec.Security.EgressAllowlist = nil
-	if err := cl.Update(ctx, fresh); err != nil {
-		t.Fatalf("flip to today: %v", err)
-	}
-	for i := 0; i < 3; i++ {
-		if _, err := r.Reconcile(ctx, req); err != nil {
-			t.Fatalf("Reconcile %d after the flip: %v", i+1, err)
-		}
-	}
-	if reason := readyReason(); reason == reasonEgressAllowlistRefused {
-		t.Fatalf("the flipped CR is still refused (%s); cleanupA2A never ran and this proves nothing", reason)
-	}
-
-	if err := cl.Get(ctx, sole, &networkingv1.NetworkPolicy{}); !errors.IsNotFound(err) {
-		t.Errorf("%s survived the flip to today (err=%v): with the pair deleted by hand it was the only "+
-			"sentinel standing, and cleanupA2A's early exit does not key on it", sole.Name, err)
-	}
-	var leftovers []string
-	sweepA2ALabelled(ctx, t, cl, func(kind, name string) {
-		leftovers = append(leftovers, kind+"/"+name)
-	})
-	if len(leftovers) > 0 {
-		t.Errorf("these A2A-labelled objects survive the flip to today: %v", leftovers)
-	}
-}
-
-// TestAHandDeletedPairLeavesTheA2ADoorFenceToDriveTheFlip is the test above
-// for the A2A door's fence: with A2A_AGENT_DOOR=true and the inject flag off,
-// the same hand-delete-then-flip leaves `<agent>-a2a-door` as the only A2A
-// object standing, and only its sentinel in cleanupA2A's early exit makes the
-// walk run.
-func TestAHandDeletedPairLeavesTheA2ADoorFenceToDriveTheFlip(t *testing.T) {
-	t.Setenv(a2aInjectBackendEnvVar, "")
-	t.Setenv(a2aAgentDoorEnvVar, "true")
-	scheme := setupScheme()
-	agent := egressPolicyAgent(func(a *agentv1alpha1.PlatformAgent) {
-		a.Spec.Mode = ptr.To(string(ModeNext))
-		a.Spec.Security.EgressAllowlist = &agentv1alpha1.EgressAllowlistSpec{
-			ControlPlaneCIDRs: []string{"0.0.0.0/0"},
-		}
-	})
-	cl := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(agent).
-		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-		WithInterceptorFuncs(ssaApplyInterceptor()).
-		Build()
-	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: agent.Name, Namespace: agent.Namespace}}
-	ctx := context.Background()
-	readyReason := func() string {
-		t.Helper()
-		stored := &agentv1alpha1.PlatformAgent{}
-		if err := cl.Get(ctx, req.NamespacedName, stored); err != nil {
-			t.Fatalf("failed to re-read the agent: %v", err)
-		}
-		for _, condition := range stored.Status.Conditions {
-			if condition.Type == "Ready" {
-				return condition.Reason
-			}
-		}
-		return ""
-	}
-
-	for i := 0; i < 2; i++ {
-		if _, err := r.Reconcile(ctx, req); err != nil {
-			t.Fatalf("Reconcile %d under next: %v", i+1, err)
-		}
-	}
-	if reason := readyReason(); reason != reasonEgressAllowlistRefused {
-		t.Fatalf("Ready reason = %q, want %s; this test is not exercising the refused shape", reason, reasonEgressAllowlistRefused)
-	}
-
-	pair := []types.NamespacedName{
-		{Name: a2aNATSNetpolName(agent), Namespace: agent.Namespace},
-		{Name: a2aSessionNetpolName(agent), Namespace: agent.Namespace},
-	}
-	door := types.NamespacedName{Name: a2aDoorName(agent), Namespace: agent.Namespace}
-	// The console fence is deleted with the pair so the door fence stands
-	// alone, as in TestAHandDeletedPairLeavesTheInjectFenceToDriveTheFlip.
-	handDeleted := append(append([]types.NamespacedName{}, pair...),
-		types.NamespacedName{Name: a2aConsoleNetpolName(agent), Namespace: agent.Namespace})
-	for _, fence := range append(append([]types.NamespacedName{}, handDeleted...), door) {
-		if err := cl.Get(ctx, fence, &networkingv1.NetworkPolicy{}); err != nil {
-			t.Fatalf("%s was not rendered on the refusal, so the hand has nothing to delete: %v", fence.Name, err)
-		}
-	}
-
-	// The hand. No Reconcile between this and the flip: that is the window
-	// the finding names, and running one here would re-apply the pair and
-	// turn this into the door row of the test above.
-	for _, fence := range handDeleted {
-		if err := cl.Delete(ctx, &networkingv1.NetworkPolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: fence.Name, Namespace: fence.Namespace},
-		}); err != nil {
-			t.Fatalf("delete %s by hand: %v", fence.Name, err)
-		}
-	}
-	// The door fence is what drives the flip; the verifier's own fence
-	// survives beside it because the hand deleted the pair, not the
-	// verifier. Named, as the inject test names them.
-	survived := map[string]bool{}
-	sweepA2ALabelled(ctx, t, cl, func(kind, name string) { survived[kind+"/"+name] = true })
-	want := map[string]bool{
-		"NetworkPolicy/" + a2aDoorName(agent):           true,
-		"NetworkPolicy/" + a2aVerifierNetpolName(agent): true,
-	}
-	if !maps.Equal(survived, want) {
-		t.Fatalf("A2A-labelled objects after the hand-delete = %v, want %v; "+
-			"this is not the shape the test names", survived, want)
-	}
-
-	fresh := &agentv1alpha1.PlatformAgent{}
-	if err := cl.Get(ctx, req.NamespacedName, fresh); err != nil {
-		t.Fatalf("get agent: %v", err)
-	}
-	fresh.Spec.Mode = nil
-	fresh.Spec.Security.EgressAllowlist = nil
-	if err := cl.Update(ctx, fresh); err != nil {
-		t.Fatalf("flip to today: %v", err)
-	}
-	for i := 0; i < 3; i++ {
-		if _, err := r.Reconcile(ctx, req); err != nil {
-			t.Fatalf("Reconcile %d after the flip: %v", i+1, err)
-		}
-	}
-	if reason := readyReason(); reason == reasonEgressAllowlistRefused {
-		t.Fatalf("the flipped CR is still refused (%s); cleanupA2A never ran and this proves nothing", reason)
-	}
-
-	if err := cl.Get(ctx, door, &networkingv1.NetworkPolicy{}); !errors.IsNotFound(err) {
-		t.Errorf("%s survived the flip to today (err=%v): with the pair deleted by hand it was the only "+
-			"A2A object standing, and cleanupA2A's early exit does not key on it", door.Name, err)
-	}
-	var leftovers []string
-	sweepA2ALabelled(ctx, t, cl, func(kind, name string) {
-		leftovers = append(leftovers, kind+"/"+name)
-	})
-	if len(leftovers) > 0 {
-		t.Errorf("these A2A-labelled objects survive the flip to today: %v", leftovers)
 	}
 }
 
@@ -4660,6 +3195,245 @@ func TestSeedGrantsAndProvisionScriptNameTheSameStreams(t *testing.T) {
 			}
 		}
 	}
+
+	// The third spelling: provisionIdentity, which the Job authenticates as
+	// since the callout armed, enumerates its CREATE and INFO grants by hand.
+	// Held to the list in both directions, or the Job's create is refused.
+	provisionPublish := provisionIdentity(a2aTestAgent(), a2aTestAgent().Namespace).publish
+	for _, s := range a2aProvisionedStreams {
+		for _, verb := range []string{"CREATE", "INFO"} {
+			want := "$JS.API.STREAM." + verb + "." + s
+			if !slices.Contains(provisionPublish, want) {
+				t.Errorf("provision identity's publish list is missing %q; the Job's %s on %s is refused", want, verb, s)
+			}
+		}
+	}
+	for _, grant := range provisionPublish {
+		for _, verb := range []string{"CREATE", "INFO"} {
+			stream, ok := strings.CutPrefix(grant, "$JS.API.STREAM."+verb+".")
+			if ok && !slices.Contains(a2aProvisionedStreams, stream) {
+				t.Errorf("provision identity holds %q for %q, which a2aProvisionedStreams does not name", grant, stream)
+			}
+		}
+	}
+}
+
+// TestProvisionCannotUpdateTopicsStateOnARealServer runs the rendered
+// provisionIdentity grants on an embedded NATS server (#6397): provision stays
+// create-only and is refused STREAM.UPDATE on TOPICS-STATE, TASKS, and
+// TOPICS-JOURNAL as well as STREAM.DELETE, STREAM.PURGE, and direct publish to
+// a2a.tasks.>. It then proves on the same server why STREAM.UPDATE.TOPICS-STATE
+// is withheld from provision (the server permits a holder of STREAM.UPDATE to
+// alter limits, remove subjects, and configure RePublish from a starter topic
+// onto TASKS), and shows that the operator's busmigrate.AppendMissingSubjects
+// appends only the missing rendered subject while refusing any other change.
+func a2aWithStaticTrustedUser(t *testing.T, conf string, id a2aIdentity, pw string) string {
+	t.Helper()
+	trusted := strings.Index(conf, "\n  TRUSTED {\n")
+	if trusted < 0 {
+		t.Fatal("no TRUSTED account in the rendered nats.conf")
+	}
+	const usersOpen = "\n    users [\n"
+	users := strings.Index(conf[trusted:], usersOpen)
+	if users < 0 {
+		t.Fatal("no users list in the TRUSTED account")
+	}
+	at := trusted + users + len(usersOpen)
+	block := renderA2AStaticUser(id, func(string) string { return pw })
+	conf = conf[:at] + block + conf[at:]
+	const bypass = "auth_users: [ "
+	if strings.Count(conf, bypass) != 1 {
+		t.Fatal("no single auth_users list in the rendered nats.conf")
+	}
+	return strings.Replace(conf, bypass, bypass+id.user+", ", 1)
+}
+
+func TestProvisionCannotUpdateTopicsStateOnARealServer(t *testing.T) {
+	withOperatorBusPrincipal(t)
+	op, ok := operatorIdentity()
+	if !ok {
+		t.Fatal("operatorIdentity() not configured")
+	}
+	creds := a2aFullCreds("p", "1")
+	conf := a2aWithProvisionStandIn(t, string(buildA2ANATSConfigSecret(a2aTestAgent(), creds, a2aTestCalloutKeys(t), nil).Data["nats.conf"]))
+	const operatorPW = "pw-operator-stand-in"
+	conf = a2aWithStaticTrustedUser(t, conf, op, operatorPW)
+
+	s, log := a2aStartRenderedServer(t, conf)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Seed TOPICS-STATE in its pre-upgrade shape (without topology-skew) and
+	// seed the remaining streams as the provision script creates them.
+	preUpgradeSubjects := []string{
+		a2aUpgradeReadinessSubject,
+		a2aSharedBlueprintSubject,
+		a2aSharedProbeSubject,
+	}
+	_, seedJS := a2aConnectAs(t, s.ClientURL(), "seed", string(creds.Data["seed-password"]))
+	for _, cfg := range a2aSeedStreamConfigs() {
+		if cfg.Name == a2aTopicsStateStream {
+			cfg.Subjects = slices.Clone(preUpgradeSubjects)
+		}
+		if _, err := seedJS.CreateStream(ctx, cfg); err != nil {
+			t.Fatalf("seed CreateStream(%s): %v", cfg.Name, err)
+		}
+	}
+
+	provisionNC, provisionJS := a2aConnectAs(t, s.ClientURL(), "provision", a2aProvisionStandInPW)
+
+	st, err := provisionJS.Stream(ctx, a2aTopicsStateStream)
+	if err != nil {
+		t.Fatalf("reading %s as provision: %v", a2aTopicsStateStream, err)
+	}
+	before := st.CachedInfo().Config
+	if slices.Contains(before.Subjects, a2aTopologySkewSubject) {
+		t.Fatalf("pre-upgrade %s unexpectedly already carries %q: %v", a2aTopicsStateStream, a2aTopologySkewSubject, before.Subjects)
+	}
+
+	// Refused for provision: STREAM.UPDATE on TOPICS-STATE, TASKS, and
+	// TOPICS-JOURNAL, STREAM.DELETE and STREAM.PURGE on TOPICS-STATE, and
+	// direct publish to a2a.tasks.>.
+	for _, tc := range []struct {
+		subject string
+		body    string
+	}{
+		{"$JS.API.STREAM.UPDATE." + a2aTopicsStateStream, `{"name":"TOPICS-STATE","subjects":["a2a.topics.agent.platform.upgrade-readiness","a2a.topics.agent.platform.topology-skew","a2a.topics.shared.blueprint","a2a.topics.shared.probe"]}`},
+		{"$JS.API.STREAM.UPDATE." + a2aTasksStream, `{"name":"TASKS","subjects":["a2a.tasks.>"]}`},
+		{"$JS.API.STREAM.UPDATE." + a2aTopicsJournalStream, `{"name":"TOPICS-JOURNAL","subjects":["a2a.topics.shared.annotations"]}`},
+		{"$JS.API.STREAM.DELETE." + a2aTopicsStateStream, ""},
+		{"$JS.API.STREAM.PURGE." + a2aTopicsStateStream, ""},
+	} {
+		if msg, err := provisionNC.Request(tc.subject, []byte(tc.body), 300*time.Millisecond); err == nil {
+			t.Errorf("provision %s succeeded (%s); expected refusal", tc.subject, string(msg.Data))
+		}
+		if !log.refusedPublish("provision", tc.subject) {
+			t.Errorf("provision %s got no reply, but the server logged no publish violation for it", tc.subject)
+		}
+	}
+	const directTaskSubject = "a2a.tasks.platform.direct.in"
+	if err := provisionNC.Publish(directTaskSubject, []byte("direct")); err != nil {
+		t.Fatalf("publish %s: %v", directTaskSubject, err)
+	}
+	_ = provisionNC.Flush()
+	if !log.refusedPublish("provision", directTaskSubject) {
+		t.Errorf("direct publish from provision to %s was not refused by the server", directTaskSubject)
+	}
+
+	stAfterRefusal, err := provisionJS.Stream(ctx, a2aTopicsStateStream)
+	if err != nil {
+		t.Fatalf("re-reading %s as provision: %v", a2aTopicsStateStream, err)
+	}
+	if !reflect.DeepEqual(stAfterRefusal.CachedInfo().Config, before) {
+		t.Fatalf("%s config changed after refused provision update: got %+v, want %+v",
+			a2aTopicsStateStream, stAfterRefusal.CachedInfo().Config, before)
+	}
+
+	// The operator's subject-append path (busmigrate.AppendMissingSubjects with
+	// a2aTopicsStatePolicy under operatorIdentity's rendered grants) appends
+	// the missing topology-skew subject and refuses any other change.
+	operatorNC, operatorJS := a2aConnectAs(t, s.ClientURL(), a2aOperatorBusUser, operatorPW)
+	policy, ok := a2aTopicsStatePolicy(a2aTestAgent())
+	if !ok {
+		t.Fatalf("no stream policy for %s", a2aTopicsStateStream)
+	}
+	added, err := busmigrate.AppendMissingSubjects(ctx, operatorNC, policy)
+	if err != nil {
+		t.Fatalf("busmigrate.AppendMissingSubjects(%s): %v", a2aTopicsStateStream, err)
+	}
+	if !slices.Equal(added, []string{a2aTopologySkewSubject}) {
+		t.Errorf("added subjects = %v, want [%s]", added, a2aTopologySkewSubject)
+	}
+	stConverged, err := provisionJS.Stream(ctx, a2aTopicsStateStream)
+	if err != nil {
+		t.Fatalf("reading converged %s: %v", a2aTopicsStateStream, err)
+	}
+	wantSubjects := append(slices.Clone(preUpgradeSubjects), a2aTopologySkewSubject)
+	got := stConverged.CachedInfo().Config
+	if !slices.Equal(got.Subjects, wantSubjects) {
+		t.Errorf("%s subjects after operator append = %v, want %v", a2aTopicsStateStream, got.Subjects, wantSubjects)
+	}
+	gotCheck := got
+	gotCheck.Subjects = before.Subjects
+	if !reflect.DeepEqual(gotCheck, before) {
+		t.Errorf("%s config changed outside subjects:\n got: %+v\nwant: %+v", a2aTopicsStateStream, gotCheck, before)
+	}
+
+	// Pin what raw $JS.API.STREAM.UPDATE.TOPICS-STATE permits on nats-server
+	// (and why provision does not hold it): the server does not narrow
+	// STREAM.UPDATE to subject additions, so a raw STREAM.UPDATE holder can
+	// alter limits, remove subjects, and configure RePublish from a starter
+	// topic (a2a.topics.shared.blueprint) onto a2a.tasks.> in TASKS, which
+	// policy.CheckSubjectAppend refuses.
+	republishCfg := got
+	republishCfg.Subjects = []string{a2aSharedBlueprintSubject}
+	republishCfg.MaxMsgsPerSubject = 1
+	republishCfg.RePublish = &jetstream.RePublish{
+		Source:      a2aSharedBlueprintSubject,
+		Destination: "a2a.tasks.platform.republished.in",
+	}
+	if err := policy.CheckSubjectAppend(
+		nats.StreamConfig{Name: a2aTopicsStateStream, Subjects: got.Subjects},
+		nats.StreamConfig{
+			Name:              a2aTopicsStateStream,
+			Subjects:          republishCfg.Subjects,
+			MaxMsgsPerSubject: republishCfg.MaxMsgsPerSubject,
+			RePublish: &nats.RePublish{
+				Source:      republishCfg.RePublish.Source,
+				Destination: republishCfg.RePublish.Destination,
+			},
+		},
+	); err == nil {
+		t.Fatal("policy.CheckSubjectAppend accepted a RePublish/limit/subject-removal edit")
+	}
+	republished, err := operatorJS.UpdateStream(ctx, republishCfg)
+	if err != nil {
+		t.Fatalf("raw UpdateStream(%s) with RePublish/limit/subject-removal: %v", a2aTopicsStateStream, err)
+	}
+	if republished.CachedInfo().Config.RePublish == nil ||
+		republished.CachedInfo().Config.MaxMsgsPerSubject != 1 ||
+		!slices.Equal(republished.CachedInfo().Config.Subjects, []string{a2aSharedBlueprintSubject}) {
+		t.Fatalf("unexpected %s config after raw RePublish update: %+v", a2aTopicsStateStream, republished.CachedInfo().Config)
+	}
+	if _, err := provisionJS.Publish(ctx, a2aSharedBlueprintSubject, []byte("via-republish")); err != nil {
+		t.Fatalf("publishing starter topic %s as provision: %v", a2aSharedBlueprintSubject, err)
+	}
+	var (
+		gotMsgs uint64
+		lastErr error
+	)
+	deadline := time.Now().Add(a2aRePublishPollTimeout)
+	ticker := time.NewTicker(a2aRePublishPollInterval)
+	defer ticker.Stop()
+poll:
+	for {
+		var tasksAfter jetstream.Stream
+		tasksAfter, lastErr = provisionJS.Stream(ctx, a2aTasksStream)
+		if lastErr == nil {
+			gotMsgs = tasksAfter.CachedInfo().State.Msgs
+			if gotMsgs >= 1 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break poll
+		case <-ticker.C:
+		}
+	}
+	if lastErr != nil {
+		t.Fatalf("reading %s info as provision: %v", a2aTasksStream, lastErr)
+	}
+	if gotMsgs != 1 {
+		t.Errorf("%s message count after TOPICS-STATE RePublish = %d, want 1", a2aTasksStream, gotMsgs)
+	}
 }
 
 // TestSeedHoldsNoWholesaleJetStreamAPI is a shape check, and only that — it reads
@@ -4682,7 +3456,7 @@ func TestSeedGrantsAndProvisionScriptNameTheSameStreams(t *testing.T) {
 //     including the ones a2aSeedJetStreamGrants produced. That is the question
 //     the server asks, so a wildcard cannot grant a route without naming it.
 func TestSeedHoldsNoWholesaleJetStreamAPI(t *testing.T) {
-	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t)).Data["nats.conf"])
+	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
 
 	// Seed's publish allow-list exactly, not the span to the next user: the
 	// following block's explanatory comment names grants of its own, and a
@@ -4785,8 +3559,9 @@ func TestSeedHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 //
 // The capability envelope's two subjects are on the allowed side, one each way,
 // and both are single subjects. The bridge is the default install's executor --
-// the operator renders no A2A_DEFAULT_ADDRESSEE, so an unqualified task arrives
-// here -- which is why it needs to ask at all. What it still may not do is
+// the operator renders A2A_DEFAULT_ADDRESSEE as `platform` unless defaultRoute
+// says `session`, so an unqualified task arrives here -- which is why it needs
+// to ask at all. What it still may not do is
 // read the answer's source: no `$KV.cap` entry is in either list.
 //
 // The blackboard streams are on the forbidden side here, and that is the half
@@ -4796,7 +3571,7 @@ func TestSeedHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 // (TestAgentHoldsOnlyTheBlackboard), and a change that gave either of them the
 // other's list would put `worker` back under a new name.
 func TestBridgeHoldsNoWholesaleJetStreamAPI(t *testing.T) {
-	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t)).Data["nats.conf"])
+	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
 	got := a2aGrantSubjects(t, conf, a2aBridgeUser, "publish")
 
 	if sub, want := a2aGrantSubjects(t, conf, a2aBridgeUser, "subscribe"), []string{
@@ -4810,6 +3585,8 @@ func TestBridgeHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"a2a.cap.reply." + a2aBridgeAddressee + ".>",
 		// The Home tab's board request, which the bridge answers.
 		"chat.board",
+		// The gateway's incident write, which the bridge answers.
+		"chat.incident",
 		"_INBOX." + a2aBridgeUser + ".>",
 	}; !reflect.DeepEqual(sub, want) {
 		t.Errorf("bridge subscribe allow-list changed.\n got: %q\nwant: %q", sub, want)
@@ -4826,7 +3603,7 @@ func TestBridgeHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 	// let this principal name itself anything; one subject is what makes
 	// the subject-as-identity check sound. No read on the cap bucket
 	// appears anywhere in this list, and that is the point of asking.
-	want = append(want, "a2a.cap.verify."+a2aBridgeAddressee, "chat.board.reply.gateway.>")
+	want = append(want, "a2a.cap.verify."+a2aBridgeAddressee, "chat.board.reply.gateway.>", "chat.incident.reply.gateway.>")
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("bridge publish allow-list changed.\n got: %q\nwant: %q", got, want)
 	}
@@ -4842,7 +3619,8 @@ func TestBridgeHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		section string
 		want    []string
 	}{
-		{"publish", capDenyPublish},
+		// The cap bucket, and the pre-created TASKS durables' names (#4173).
+		{"publish", withTasksFixedDurableDeny(capDenyPublish)},
 		{"subscribe", capDenySubscribe},
 	} {
 		deny, ok := a2aGrantDenials(t, conf, a2aBridgeUser, tc.section)
@@ -4858,7 +3636,7 @@ func TestBridgeHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 	// Verbs no bridge path uses, against every stream the provision script
 	// creates. A named grant only widens the stream it names, so a verb
 	// sampled on TASKS says nothing about the same verb on DIRECTORY.
-	provisioned := []string{"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL", "KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback"}
+	provisioned := []string{"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL", "KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people"}
 	forbiddenVerbs := []string{
 		"$JS.API.STREAM.CREATE.",
 		"$JS.API.STREAM.UPDATE.",
@@ -4882,7 +3660,7 @@ func TestBridgeHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 	// consumer, not a direct get. The directory is the identity plane; the
 	// session registry is the gateway's; cap is the capability envelope's;
 	// and the two topic streams are the agent's since A5.
-	for _, s := range []string{"DIRECTORY", "KV_session-state", "KV_cap", "KV_feedback", "TOPICS-STATE", "TOPICS-JOURNAL"} {
+	for _, s := range []string{"DIRECTORY", "KV_session-state", "KV_cap", "KV_feedback", "KV_people", "TOPICS-STATE", "TOPICS-JOURNAL"} {
 		forbidden = append(forbidden,
 			"$JS.API.STREAM.INFO."+s,
 			"$JS.API.CONSUMER.CREATE."+s+".x",
@@ -4946,6 +3724,8 @@ func TestBridgeHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 	allowedShapes["$JS.API.DIRECT.GET.TASKS.>"] = true
 	allowedShapes["$JS.API.CONSUMER.MSG.NEXT.TASKS.*"] = true
 	allowedShapes["$JS.API.CONSUMER.DELETE.KV_runtime-state.*"] = true
+	// The bind on its own pre-created intake (#4173), by exact name.
+	allowedShapes["$JS.API.CONSUMER.INFO.TASKS.bridge-platform"] = true
 	for _, grant := range a2aBridgeJetStreamGrants() {
 		if !allowedShapes[grant] {
 			t.Errorf("bridge holds JetStream API grant %q, which is outside the shapes a2aBridgeJetStreamGrants argues for", grant)
@@ -4988,7 +3768,7 @@ func TestAgentHoldsOnlyTheBlackboard(t *testing.T) {
 		"a2a.topics.shared.annotations",
 	}
 	wantPublish = append(wantPublish, a2aAgentJetStreamGrants()...)
-	wantPublish = append(wantPublish, "chat.notify.gchat", "chat.notify.slack", "chat.notify.console", "_INBOX."+a2aAgentBusUser+".>")
+	wantPublish = append(wantPublish, "chat.notify.gchat", "chat.notify.slack", "chat.notify.teams", "chat.notify.console", "_INBOX."+a2aAgentBusUser+".>")
 	if !reflect.DeepEqual(agent.Grants.Publish, wantPublish) {
 		t.Errorf("agent publish allow-list changed.\n got: %q\nwant: %q", agent.Grants.Publish, wantPublish)
 	}
@@ -5007,7 +3787,7 @@ func TestAgentHoldsOnlyTheBlackboard(t *testing.T) {
 			"$JS.ACK.TASKS.1.2.3",
 		)
 	}
-	for _, s := range []string{"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL", "KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback"} {
+	for _, s := range []string{"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL", "KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people"} {
 		forbidden = append(forbidden,
 			"$JS.API.CONSUMER.CREATE."+s+".x",
 			"$JS.API.CONSUMER.DURABLE.CREATE."+s+".x",
@@ -5113,13 +3893,27 @@ func TestBusGrantsNameStreamsTheProvisionScriptCreates(t *testing.T) {
 // $JS.API.STREAM.DELETE.TASKS, which the wildcard permitted and which was
 // measured deleting the stream on a live install.
 func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
-	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t)).Data["nats.conf"])
+	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
 	got := a2aGrantSubjects(t, conf, "gateway", "publish")
 
 	if sub, want := a2aGrantSubjects(t, conf, "gateway", "subscribe"), []string{
-		"a2a.tasks.*.*.events", "a2a.tasks.*.*.supervisor", "a2a.agents.>",
-		"agents.hb.>", "$KV.session-state.>", "$KV.feedback.>", "chat.console.*.in", "chat.notify.gchat", "chat.notify.slack", "chat.notify.console",
-		"chat.board.reply.gateway.>", "_INBOX.gateway.>",
+		"a2a.tasks.*.*.events", "a2a.tasks.*.*.supervisor", "a2a.tasks.p.*.*.supervisor", "a2a.agents.>",
+		"agents.hb.>", "$KV.session-state.>", "$KV.feedback.>", "$KV.people.>", "chat.console.*.in", a2aConsoleConfirmSubject,
+		// The web console's read asks (#9208), read only.
+		a2aConsoleReadSubjects,
+		"chat.notify.gchat", "chat.notify.slack", "chat.notify.teams", "chat.notify.console",
+		"chat.board.reply.gateway.>",
+		// Attested trigger ingress (#5617): every source's submissions and
+		// status queries, read only.
+		"a2a.trigger.*.submit", "a2a.trigger.*.status", "a2a.trigger.*.stop",
+		"chat.incident.reply.gateway.>",
+		// Session pods' asks for their turn's credential (#7878), read only.
+		"credential.session.turn.*",
+		// The broker's schedule tool asks (cron epic #4685, piece 4), read only.
+		"credential.schedule.ask.*",
+		// Session pods' tool-call asks, read only.
+		"tools.session.ask.*",
+		"_INBOX.gateway.>",
 	}; !reflect.DeepEqual(sub, want) {
 		t.Errorf("gateway subscribe allow-list changed.\n got: %q\nwant: %q", sub, want)
 	}
@@ -5127,8 +3921,28 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 	want := []string{
 		"a2a.tasks.*.*.in",
 		"a2a.tasks.*.*.supervisor",
+		// A profile task's submission; the gateway is its one writer.
+		"a2a.submit.*.*.*.*",
+		// A profile task's stop record; the gateway is its one writer too.
+		"a2a.stop.*.*",
 		"$KV.session-state.>",
 		"$KV.feedback.>",
+		"$KV.people.>",
+		// A schedule's runs, written before any post.
+		"$KV.SCHEDULED_REPORTS.>",
+		// A schedule's thread for the day.
+		"$KV.SCHEDULE_THREADS.>",
+		// The threads its keyed notify posts opened.
+		"$KV.NOTIFY_THREADS.>",
+		// A conversation's open schedule proposal.
+		"$KV.SCHEDULE_PROPOSALS.>",
+		// An event trigger's finished runs.
+		"$KV.EVENT_REPORTS.>",
+		// A schedule's and an event trigger's finished runs' steps.
+		"$KV.SCHEDULED_RUN_STEPS.>",
+		"$KV.EVENT_RUN_STEPS.>",
+		// Per-user and shared conversational memory notes.
+		"$KV.user-memory.>",
 		"chat.console.*.out",
 		"chat.notify.reply.agent.>",
 		// The mint, and the whole of it: one token under `root`, which is
@@ -5137,9 +3951,30 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// itself, so a hop grant here would be authority with no caller.
 		"$KV.cap.root.*",
 		"chat.board",
+		// The answers to trigger submissions and status queries, in the
+		// trigger reply namespace and never a source's _INBOX (#5617).
+		"a2a.trigger.reply.>",
+		// A posted scheduled report to keep, answered by the bridge.
+		"chat.incident",
+		// A session turn's end, core NATS; the gateway is its one writer.
+		"credential.session.turnend",
+		// The answer to a session pod's ask for its turn's credential, in
+		// the turn-credential reply namespace; the gateway is its one writer.
+		"credential.session.turnreply.>",
+		// The answer to the broker's schedule tool ask, in its own reply
+		// namespace; the gateway is its one writer.
+		"credential.schedule.reply.>",
+		// The answer to a session pod's tool-call ask, in its own reply
+		// namespace; the gateway is its one writer.
+		"tools.session.reply.>",
 	}
 	want = append(want, a2aGatewayJetStreamGrants()...)
-	want = append(want, "$JS.ACK.TASKS.>", "$JS.FC.>", "_INBOX.gateway.>")
+	// The profile cards' start-up read: the directory's subject list and a
+	// direct get per card subject, and no consumer.
+	want = append(want, "$JS.API.STREAM.INFO.DIRECTORY", "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*")
+	want = append(want, "$JS.ACK.TASKS.>", "$JS.FC.>", "_INBOX.gateway.>",
+		// The console read route's answers (#9208).
+		a2aConsoleReplySubjects)
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("gateway publish allow-list changed.\n got: %q\nwant: %q", got, want)
 	}
@@ -5156,7 +3991,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		section string
 		want    []string
 	}{
-		{"publish", capDenyPublish},
+		// The cap bucket, and the pre-created TASKS durables' names (#4173).
+		{"publish", withTasksFixedDurableDeny(capDenyPublish)},
 		{"subscribe", capDenySubscribe},
 	} {
 		deny, ok := a2aGrantDenials(t, conf, "gateway", tc.section)
@@ -5172,7 +4008,7 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 	// Verbs no gateway path uses, against every stream the provision script
 	// creates. A named grant only widens the stream it names, so a verb
 	// sampled on TASKS says nothing about the same verb on DIRECTORY.
-	provisioned := []string{"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL", "KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback"}
+	provisioned := []string{"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL", "KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people"}
 	forbiddenVerbs := []string{
 		"$JS.API.STREAM.CREATE.",
 		"$JS.API.STREAM.UPDATE.",
@@ -5196,11 +4032,10 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		forbidden = append(forbidden, "$JS.API.CONSUMER.INFO."+s+".x")
 	}
 	// Streams the gateway has no business on at all: not a read, not a
-	// consumer, not a direct get. The directory is the identity plane and
-	// the gateway reads it by subscribing to the cards; the topic streams
-	// are the blackboard, which nothing in a2a/gateway touches; the other
-	// two buckets are the bridge's and the capability envelope's.
-	for _, s := range []string{"DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL", "KV_runtime-state", "KV_cap"} {
+	// consumer, not a direct get. The topic streams are the blackboard,
+	// which nothing in a2a/gateway touches; the other two buckets are the
+	// bridge's and the capability envelope's.
+	for _, s := range []string{"TOPICS-STATE", "TOPICS-JOURNAL", "KV_runtime-state", "KV_cap"} {
 		forbidden = append(forbidden,
 			"$JS.API.STREAM.INFO."+s,
 			"$JS.API.CONSUMER.CREATE."+s+".x",
@@ -5212,6 +4047,21 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 			"$JS.API.DIRECT.GET."+s,
 		)
 	}
+	// The directory, the identity plane. The gateway follows the cards by
+	// subscribing, but subscribing alone misses cards published before it
+	// started, so it also reads them: the subject list, then DIRECT.GET on
+	// card subjects only. No consumer on it, and no direct get past the card
+	// subjects.
+	forbidden = append(forbidden,
+		"$JS.API.CONSUMER.CREATE.DIRECTORY.x",
+		"$JS.API.CONSUMER.CREATE.DIRECTORY.x.a2a.agents.platform",
+		"$JS.API.CONSUMER.DURABLE.CREATE.DIRECTORY.x",
+		"$JS.API.CONSUMER.MSG.NEXT.DIRECTORY.x",
+		"$JS.API.CONSUMER.DELETE.DIRECTORY.x",
+		"$JS.API.DIRECT.GET.DIRECTORY",
+		"$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.platform.x",
+		"$JS.API.DIRECT.GET.DIRECTORY.a2a.tasks.platform.task-0001.in",
+	)
 	forbidden = append(forbidden,
 		// A session pod's three consumers, and the bridge's durable: the
 		// gateway may create consumers on TASKS, and create-as-update
@@ -5244,6 +4094,7 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 	// comment rather than added quietly.
 	kvSessionState := a2aKVStreamPrefix + a2aSessionStateBucket
 	kvFeedback := a2aKVStreamPrefix + a2aFeedbackBucket
+	kvPeople := a2aKVStreamPrefix + a2aPeopleBucket
 	allowedShapes := map[string]bool{
 		"$JS.API.STREAM.INFO." + a2aTasksStream:              true,
 		"$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".>":   true,
@@ -5257,6 +4108,42 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"$JS.API.DIRECT.GET." + kvFeedback + ".>":            true,
 		"$JS.API.CONSUMER.CREATE." + kvFeedback + ".>":       true,
 		"$JS.API.CONSUMER.DELETE." + kvFeedback + ".*":       true,
+		"$JS.API.STREAM.INFO." + kvPeople:                    true,
+		"$JS.API.DIRECT.GET." + kvPeople + ".>":              true,
+		"$JS.API.CONSUMER.CREATE." + kvPeople + ".>":         true,
+		"$JS.API.CONSUMER.DELETE." + kvPeople + ".*":         true,
+		// A schedule's runs: bind, read back, and the console's #scheduled
+		// watcher over the keys' headers.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduledReportsBucket:            true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduledReportsBucket + ".>":      true,
+		"$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aScheduledReportsBucket + ".>": true,
+		"$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aScheduledReportsBucket + ".*": true,
+		// A schedule's thread for the day: the same.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduleThreadsBucket:       true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduleThreadsBucket + ".>": true,
+		// The threads its keyed notify posts opened: the same.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aNotifyThreadsBucket:       true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aNotifyThreadsBucket + ".>": true,
+		// A conversation's open schedule proposal: the same.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduleProposalsBucket:       true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduleProposalsBucket + ".>": true,
+		// An event trigger's finished runs: the same as a schedule's, for
+		// #alerts.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aEventReportsBucket:            true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aEventReportsBucket + ".>":      true,
+		"$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aEventReportsBucket + ".>": true,
+		"$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aEventReportsBucket + ".*": true,
+		// A schedule's and an event trigger's finished runs' steps: bind
+		// and read one record by key, no consumer.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket:       true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket + ".>": true,
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aEventRunStepsBucket:           true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aEventRunStepsBucket + ".>":     true,
+		// Per-user and shared conversational memory notes: bind and read by key.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aUserMemoryBucket:       true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aUserMemoryBucket + ".>": true,
+		// The bind on its own pre-created relay (#4173), by exact name.
+		"$JS.API.CONSUMER.INFO." + a2aTasksStream + ".gateway-relay": true,
 	}
 	for _, grant := range a2aGatewayJetStreamGrants() {
 		if !allowedShapes[grant] {
@@ -5279,8 +4166,11 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 // this one is the cheap version that fails in milliseconds and says which
 // caller lost its route.
 func TestGatewayGrantCoversEveryJetStreamSubjectItsCallersEmit(t *testing.T) {
-	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t)).Data["nats.conf"])
+	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
 	grants := a2aGrantSubjects(t, conf, "gateway", "publish")
+	// A deny overrides an allow, so a subject the allow list covers and the
+	// deny list names is refused all the same.
+	denied, _ := a2aGrantDenials(t, conf, "gateway", "publish")
 
 	// The generated tokens nats.go supplies: an ordered consumer's name is
 	// nuid-derived with a serial suffix, and a KV watcher's is a hash.
@@ -5300,14 +4190,11 @@ func TestGatewayGrantCoversEveryJetStreamSubjectItsCallersEmit(t *testing.T) {
 		{"lib.TasksGet GetLastMsgForSubject (supervisor)", "$JS.API.DIRECT.GET." + a2aTasksStream + ".a2a.tasks.platform.task-0001.supervisor"},
 		{"lib.TasksGet OrderedConsumer", "$JS.API.CONSUMER.CREATE." + a2aTasksStream + "." + orderedConsumerName},
 		{"lib.TasksGet ordered Next", "$JS.API.CONSUMER.MSG.NEXT." + a2aTasksStream + "." + orderedConsumerName},
-		// gateway.Run's event relay: two filter subjects, so nats.go puts
-		// the filter in the body and the subject ends at the durable name.
-		{"lib.SubscribeDurable relay create", "$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".gateway-relay"},
+		// gateway.Run's event relay binds the durable the provision Job
+		// created (#4173): js.Consumer, an INFO on that one name, and never
+		// a create.
+		{"lib.SubscribeDurable relay bind (Precreated)", "$JS.API.CONSUMER.INFO." + a2aTasksStream + ".gateway-relay"},
 		{"relay Consume pull", "$JS.API.CONSUMER.MSG.NEXT." + a2aTasksStream + ".gateway-relay"},
-		// The same durable rebound with ONE filter subject, which is the
-		// shape every install already has on disk and the shape a rebind
-		// goes through: nats.go appends the filter to the API subject.
-		{"lib.SubscribeDurable single-filter rebind", "$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".gateway-relay." + eventsSubject},
 		// gateway.Registry, over the session-state bucket.
 		{"Registry js.KeyValue", "$JS.API.STREAM.INFO." + kvSessionState},
 		{"Registry Get / SessionForTask (kv.Get)", "$JS.API.DIRECT.GET." + kvSessionState + ".$KV." + a2aSessionStateBucket + "." + sessionKey},
@@ -5316,8 +4203,39 @@ func TestGatewayGrantCoversEveryJetStreamSubjectItsCallersEmit(t *testing.T) {
 		// gateway answer feedback, over the feedback bucket.
 		{"startFeedback js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aFeedbackBucket},
 		{"feedbackDesk kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aFeedbackBucket + ".$KV." + a2aFeedbackBucket + ".t1.U1"},
+		// gateway.readDirectory, the profile cards' start-up read.
+		{"readDirectory js.Stream / stream.Info", "$JS.API.STREAM.INFO." + a2aDirectoryStream},
+		{"readDirectory GetLastMsgForSubject", "$JS.API.DIRECT.GET." + a2aDirectoryStream + ".a2a.agents.cluster"},
 		{"ExportFeedback ListKeys watcher", "$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aFeedbackBucket + "." + kvWatcherName},
 		{"ExportFeedback watcher Stop", "$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aFeedbackBucket + "." + kvWatcherName},
+		// the console's report channels, over the report buckets' headers.
+		{"consoleReports WatchAll (scheduled)", "$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aScheduledReportsBucket + "." + kvWatcherName},
+		{"consoleReports watcher Stop (scheduled)", "$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aScheduledReportsBucket + "." + kvWatcherName},
+		{"consoleReports WatchAll (alerts)", "$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aEventReportsBucket + "." + kvWatcherName},
+		{"consoleReports watcher Stop (alerts)", "$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aEventReportsBucket + "." + kvWatcherName},
+		// gateway people count, over the people bucket.
+		{"tryPeople js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aPeopleBucket},
+		{"peopleDesk.follow WatchAll", "$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aPeopleBucket + "." + kvWatcherName},
+		{"peopleDesk.follow watcher Stop", "$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aPeopleBucket + "." + kvWatcherName},
+		{"purgePeople ListKeys watcher", "$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aPeopleBucket + "." + kvWatcherName},
+		// gateway scheduled delivery, over the SCHEDULED_REPORTS bucket.
+		{"deliverScheduledReport js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduledReportsBucket},
+		{"getScheduledReport kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduledReportsBucket + ".$KV." + a2aScheduledReportsBucket + ".compliance-audit.task-0123456789abcdef"},
+		// gateway schedule threads, over the SCHEDULE_THREADS bucket.
+		{"threadStore js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduleThreadsBucket},
+		{"getScheduleThread kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduleThreadsBucket + ".$KV." + a2aScheduleThreadsBucket + ".compliance-audit.2026-11-16"},
+		// gateway notify threads, over the NOTIFY_THREADS bucket.
+		{"notifyThreadStore js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aNotifyThreadsBucket},
+		{"notifyThreadKnown kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aNotifyThreadsBucket + ".$KV." + a2aNotifyThreadsBucket + ".slack.0123456789abcdef0123456789abcdef01234567"},
+		// a gateway entry in the SCHEDULE_PROPOSALS bucket, bound and read by key.
+		{"proposals js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduleProposalsBucket},
+		{"proposals kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduleProposalsBucket + ".$KV." + a2aScheduleProposalsBucket + ".schedule.0123456789abcdef0123456789abcdef"},
+		// an event run's record in EVENT_REPORTS, bound and read back by key.
+		{"event reports js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aEventReportsBucket},
+		{"event reports kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aEventReportsBucket + ".$KV." + a2aEventReportsBucket + ".k8s-event.task-0123456789abcdef"},
+		// a user's conversational memory record in user-memory, bound and read by key.
+		{"user memory js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aUserMemoryBucket},
+		{"user memory kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aUserMemoryBucket + ".$KV." + a2aUserMemoryBucket + ".u.alice_0123456789ab"},
 		// The ack the relay's explicit-ack durable publishes, granted
 		// beside the API list rather than in it.
 		{"relay msg.Ack", "$JS.ACK." + a2aTasksStream + ".gateway-relay.1.1.1.1.1"},
@@ -5332,6 +4250,11 @@ func TestGatewayGrantCoversEveryJetStreamSubjectItsCallersEmit(t *testing.T) {
 		if !covered {
 			t.Errorf("no gateway grant covers %q (%s); that call gets no reply and the caller waits out its context",
 				tc.subject, tc.caller)
+		}
+		for _, d := range denied {
+			if subjectMatches(d, tc.subject) {
+				t.Errorf("the gateway's deny %q refuses %q (%s), which its allow list covers", d, tc.subject, tc.caller)
+			}
 		}
 	}
 }
@@ -5349,11 +4272,11 @@ func TestGatewayGrantCoversEveryJetStreamSubjectItsCallersEmit(t *testing.T) {
 // are: a grant naming a bucket nothing creates is a call that times out on a
 // real install and nowhere else.
 func TestGatewayGrantNamesTheBucketItsDataPlaneWritesTo(t *testing.T) {
-	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t)).Data["nats.conf"])
+	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
 	grants := a2aGrantSubjects(t, conf, "gateway", "publish")
 
 	known := []string{a2aTasksStream}
-	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket} {
+	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket, a2aPeopleBucket, a2aScheduledReportsBucket, a2aScheduleThreadsBucket, a2aNotifyThreadsBucket, a2aScheduleProposalsBucket, a2aEventReportsBucket, a2aScheduledRunStepsBucket, a2aEventRunStepsBucket, a2aUserMemoryBucket} {
 		dataPlane := "$KV." + bucket + ".>"
 		if !slices.Contains(grants, dataPlane) {
 			t.Errorf("the gateway's publish list has no %q; its JetStream grants name bucket %q, so the two no longer describe one bucket",
@@ -5416,6 +4339,12 @@ func a2aGrantStream(subject string) (stream, verb string, accountLevel bool) {
 	case at(0) == "$JS" && at(1) == "ACK":
 		return at(2), "ACK", false
 
+	// Push flow control's reply on one stream's consumers, as verb FC. The
+	// bare $JS.FC.> is not placed: it names no stream, and the invariant
+	// test admits it by spelling.
+	case at(0) == "$JS" && at(1) == "FC" && at(2) != "" && at(2) != "*" && at(2) != ">":
+		return at(2), "FC", false
+
 	case at(0) == "$JS" && at(1) == "API":
 		switch {
 		case subject == "$JS.API.INFO",
@@ -5466,6 +4395,7 @@ func TestA2AGrantStream(t *testing.T) {
 		{"$JS.API.CONSUMER.DURABLE.CREATE.TASKS.x", "TASKS", "CONSUMER.DURABLE.CREATE", false},
 		{"$JS.API.DIRECT.GET.TOPICS-JOURNAL.>", "TOPICS-JOURNAL", "DIRECT.GET", false},
 		{"$JS.ACK.TASKS.>", "TASKS", "ACK", false},
+		{"$JS.FC.KV_session-state.>", "KV_session-state", "FC", false},
 		{"$KV.session-state.>", "KV_session-state", "KV", false},
 		// Wildcards in the stream position come back as themselves, so
 		// they match no row.
@@ -5572,6 +4502,10 @@ type a2aGrantRow struct {
 	// accountLevel is the $JS.API discovery the principal may make with no
 	// stream in the subject.
 	accountLevel []string
+	// noReplies is a principal that waits on no reply in its inbox: its
+	// subscribe list holds no inbox. The broker's one identity, which reads
+	// the schedule answers in a namespace of their own.
+	noReplies bool
 	// wholesale records a principal that holds $JS.API.>. No row sets it
 	// any more -- seed came off the wildcard in #1306, worker in #1393 and
 	// gateway in #1666 -- and the field stays because the alternative to a
@@ -5741,8 +4675,8 @@ func checkA2AUserGrants(t a2aGrantReporter, user string, row a2aGrantRow, lists 
 				// ACK, and the only $JS. entry outside those.
 				continue
 			}
-			if isJS && !strings.HasPrefix(g, "$JS.API.") && !strings.HasPrefix(g, "$JS.ACK.") {
-				t.Errorf("%s %s holds %q, a $JS. subject that is neither API nor ACK nor %s", user, section, g, flowControl)
+			if isJS && !strings.HasPrefix(g, "$JS.API.") && !strings.HasPrefix(g, "$JS.ACK.") && !strings.HasPrefix(g, "$JS.FC.") {
+				t.Errorf("%s %s holds %q, a $JS. subject that is neither API nor ACK nor flow control", user, section, g)
 				continue
 			}
 			stream, verb, accountLevel := a2aGrantStream(g)
@@ -5763,7 +4697,14 @@ func checkA2AUserGrants(t a2aGrantReporter, user string, row a2aGrantRow, lists 
 			}
 		}
 
-		// 4. One inbox prefix per user, in each list.
+		// 4. One inbox prefix per user, in each list; none in subscribe
+		// for a principal that waits on no reply.
+		if section == "subscribe" && row.noReplies {
+			if len(inboxes) != 0 {
+				t.Errorf("%s subscribe holds inbox grants %q, and its row says it waits on no reply", user, inboxes)
+			}
+			continue
+		}
 		if !slices.Equal(inboxes, []string{ownInbox}) {
 			t.Errorf("%s %s inbox grants = %q, want exactly [%s]", user, section, inboxes, ownInbox)
 		}
@@ -5808,7 +4749,7 @@ func checkA2AUserGrants(t a2aGrantReporter, user string, row a2aGrantRow, lists 
 // widening gets.
 func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 	agent := a2aTestAgent()
-	conf := string(buildA2ANATSConfigSecret(agent, a2aTestCreds(), a2aTestCalloutKeys(t)).Data["nats.conf"])
+	conf := string(buildA2ANATSConfigSecret(agent, a2aTestCreds(), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
 
 	const (
 		bareJetStreamAPI = "$JS.API.>"
@@ -5822,7 +4763,7 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 	kvSessionState := a2aKVStreamPrefix + "session-state"
 	kvRuntimeState := a2aKVStreamPrefix + a2aRuntimeStateBucket
 	kvCap := a2aKVStreamPrefix + a2aCapBucket
-	// console holds web's four streams and verbs and nothing on any KV_*
+	// console-mcp holds web's four streams and verbs and nothing on any KV_*
 	// stream: STREAM.INFO's subjects_filter body would list every key.
 	consoleStreams := a2aSameVerbsOn(
 		[]string{a2aTasksStream, "DIRECTORY", a2aTopicsStateStream, a2aTopicsJournalStream},
@@ -5834,11 +4775,35 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 	rows := map[string]a2aGrantRow{
 		"gateway": {
 			streams: map[string][]string{
-				a2aTasksStream: {"ACK", "STREAM.INFO", "CONSUMER.CREATE", "CONSUMER.MSG.NEXT", "DIRECT.GET"},
+				// CONSUMER.INFO is the bind on its pre-created relay and
+				// names only that durable (TestGatewayHoldsNoWholesaleJetStreamAPI).
+				a2aTasksStream: {"ACK", "STREAM.INFO", "CONSUMER.CREATE", "CONSUMER.INFO", "CONSUMER.MSG.NEXT", "DIRECT.GET"},
 				kvSessionState: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
+				// The profile cards' start-up read: the subject list and a
+				// direct get per card, no consumer (readDirectory).
+				a2aDirectoryStream: {"STREAM.INFO", "DIRECT.GET"},
 				// The kept answer ratings: the registry's four verbs, for
 				// the same four calls (a2aGatewayJetStreamGrants).
 				a2aKVStreamPrefix + a2aFeedbackBucket: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
+				// The people count: the same four verbs (a2aGatewayJetStreamGrants).
+				a2aKVStreamPrefix + a2aPeopleBucket: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
+				// A schedule's runs: bind, read back, write, and the
+				// console's headers-only watch (a2aGatewayJetStreamGrants).
+				a2aKVStreamPrefix + a2aScheduledReportsBucket: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
+				// A schedule's thread for the day: the same three.
+				a2aKVStreamPrefix + a2aScheduleThreadsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
+				// The threads its keyed notify posts opened: the same three.
+				a2aKVStreamPrefix + a2aNotifyThreadsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
+				// A conversation's open schedule proposal: the same three.
+				a2aKVStreamPrefix + a2aScheduleProposalsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
+				// An event trigger's finished runs: the same five.
+				a2aKVStreamPrefix + a2aEventReportsBucket: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
+				// A schedule's and an event trigger's finished runs'
+				// steps: bind, read by key and write, the same three.
+				a2aKVStreamPrefix + a2aScheduledRunStepsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
+				a2aKVStreamPrefix + a2aEventRunStepsBucket:     {"KV", "STREAM.INFO", "DIRECT.GET"},
+				// Per-user and shared conversational memory notes: bind, direct get, and writes.
+				a2aKVStreamPrefix + a2aUserMemoryBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// Minting, and only minting. The grant is
 				// `$KV.cap.root.*` -- the root namespace, one token
 				// deep, so one request id and no reach into the hop
@@ -5852,7 +4817,9 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 		},
 		a2aBridgeUser: {
 			streams: map[string][]string{
-				a2aTasksStream: {"STREAM.INFO", "CONSUMER.CREATE", "CONSUMER.MSG.NEXT", "DIRECT.GET", "ACK"},
+				// CONSUMER.INFO is the bind on its pre-created intake and
+				// names only that durable (TestBridgeHoldsNoWholesaleJetStreamAPI).
+				a2aTasksStream: {"STREAM.INFO", "CONSUMER.CREATE", "CONSUMER.INFO", "CONSUMER.MSG.NEXT", "DIRECT.GET", "ACK"},
 				kvRuntimeState: {"KV", "STREAM.INFO", "CONSUMER.CREATE", "CONSUMER.DELETE"},
 			},
 		},
@@ -5879,14 +4846,32 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 				"STREAM.INFO", "CONSUMER.CREATE", "CONSUMER.INFO", "CONSUMER.MSG.NEXT"),
 			accountLevel: []string{"$JS.API.INFO"},
 		},
-		"console": {
+		// No row for console: the retired A2A console's login is withheld
+		// (consoleLoginWithheld), so nats.conf renders no user for it.
+		a2aConsoleMCPUser: {
 			streams:      consoleStreams,
 			accountLevel: []string{"$JS.API.INFO"},
 		},
 		"provision": {
-			callout:      true,
-			streams:      a2aSameVerbsOn(a2aProvisionedStreams, "STREAM.CREATE", "STREAM.INFO"),
+			callout: true,
+			// Plus CONSUMER.INFO and CONSUMER.CREATE on TASKS, naming only
+			// the two durables it pre-creates (#4173,
+			// TestProvisionHoldsConsumerGrantsOnlyOnTheFixedDurables).
+			streams: func() map[string][]string {
+				m := a2aSameVerbsOn(a2aProvisionedStreams, "STREAM.CREATE", "STREAM.INFO")
+				m[a2aTasksStream] = append(m[a2aTasksStream], "CONSUMER.INFO", "CONSUMER.CREATE")
+				return m
+			}(),
 			accountLevel: []string{"$JS.API.INFO", "$JS.API.STREAM.NAMES", "$JS.API.STREAM.LIST"},
+		},
+		// The session-state compact, on that one bucket and nothing else:
+		// the bind, the watch's ordered consumer and its flow control, and
+		// the purge (kvCompactIdentity). No account-level request.
+		a2aKVCompactUser: {
+			callout: true,
+			streams: map[string][]string{
+				kvSessionState: {"STREAM.INFO", "CONSUMER.CREATE", "CONSUMER.DELETE", "FC", "STREAM.PURGE"},
+			},
 		},
 		"session": {
 			// sessionIdentity lists nothing: the callout derives each
@@ -5906,6 +4891,21 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 			// not one per caller.
 			callout: true,
 			streams: map[string][]string{kvCap: {"STREAM.INFO", "DIRECT.GET", "STREAM.MSG.GET"}},
+		},
+		a2aBrokerBusUser: {
+			// The broker's one identity: core subscriptions (the turn-end
+			// subject, the schedule answers) and one core publish (the
+			// schedule asks) beside its own inbox, no inbox subscription, no
+			// stream verb and no account-level JetStream subject.
+			callout:   true,
+			noReplies: true,
+		},
+		a2aWebConsoleBusUser: {
+			// The web console server (#9208): core publishes only, a console
+			// turn and a read request, and its own inbox for the replies. No
+			// stream verb and no account-level JetStream subject: it reads
+			// conversations through the gateway, never off the bus.
+			callout: true,
 		},
 	}
 	var staticRows, calloutRows []string
@@ -5931,7 +4931,10 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 	// callout issues exactly the callout rows.
 	wantUsers := append(slices.Clone(staticRows), a2aCalloutConfUser, sysUser)
 	slices.Sort(wantUsers)
-	gotUsers := a2aConfUserNames(conf)
+	// Users only: the cluster block renders none (routes authenticate by
+	// certificate, TestTheRoutesAuthenticateByCertificateOnly), and it is cut
+	// out so a stray "user:" in it would not pass for an account user.
+	gotUsers := a2aConfUserNames(a2aClusterBlockRe.ReplaceAllString(conf, ""))
 	slices.Sort(gotUsers)
 	if !slices.Equal(gotUsers, wantUsers) {
 		t.Fatalf("nats.conf users = %v, want %v; a new user needs a row in this test's table before it ships, and a row with no user is stale", gotUsers, wantUsers)
@@ -5972,10 +4975,10 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 		"gateway Deployment": buildA2AGatewayDeployment(agent).Spec.Template.Spec,
 		"NATS StatefulSet":   buildA2ANATSStatefulSet(agent, "conf-hash").Spec.Template.Spec,
 		"provision Job":      buildA2AProvisionJob(agent).Spec.Template.Spec,
-		"callout Deployment": buildA2ACalloutDeployment(agent, "").Spec.Template.Spec,
+		"callout Deployment": buildA2ACalloutDeployment(agent, "", 1).Spec.Template.Spec,
 		"agent pod":          buildPodTemplateSpec(agent, "", "", "", "", nil, renderOptions{}).Spec,
-		"console Deployment": buildA2AConsoleDeployment(agent).Spec.Template.Spec,
 		"MCP Deployment":     buildA2AMCPDeployment(agent).Spec.Template.Spec,
+		"curator Deployment": buildA2ACuratorDeployment(agent).Spec.Template.Spec,
 	} {
 		for _, ref := range a2aPodSpecEnvSecretRefs(spec) {
 			if ref.secret == credsSecret && (ref.key == a2aSysPasswordKey || ref.key == "*") {
@@ -6090,26 +5093,13 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 }
 
 // subjectPatternsOverlap reports whether some concrete subject matches both
-// NATS subject patterns a and b. It walks the two token by token: "*" on
-// either side matches any single token, ">" on either side matches the
-// remainder (one or more tokens, whatever the other side holds there), and
-// two literals overlap only when they are equal. Unlike subjectMatches, both
-// sides may carry wildcards, so a literal grant (chat.console.abc.in), a
-// partial wildcard (chat.*.*.in) and a tail wildcard (chat.>) all register
-// against the pattern chat.console.*.in.
-func subjectPatternsOverlap(a, b string) bool {
-	at := strings.Split(a, ".")
-	bt := strings.Split(b, ".")
-	for i := 0; i < len(at) && i < len(bt); i++ {
-		if at[i] == ">" || bt[i] == ">" {
-			return true
-		}
-		if at[i] != "*" && bt[i] != "*" && at[i] != bt[i] {
-			return false
-		}
-	}
-	return len(at) == len(bt)
-}
+// NATS subject patterns a and b, by the operator's own subjectsOverlap: "*"
+// on either side matches any single token, ">" on either side matches the
+// remainder, and two literals overlap only when they are equal. Unlike
+// subjectMatches, both sides may carry wildcards, so a literal grant
+// (chat.console.abc.in), a partial wildcard (chat.*.*.in) and a tail wildcard
+// (chat.>) all register against the pattern chat.console.*.in.
+func subjectPatternsOverlap(a, b string) bool { return subjectsOverlap(a, b) }
 
 func TestSubjectPatternsOverlap(t *testing.T) {
 	cases := []struct {
@@ -6138,12 +5128,13 @@ func TestSubjectPatternsOverlap(t *testing.T) {
 	}
 }
 
-// The console chat door, in the one spelling every check here shares. Two
+// The console chat door, in the one spelling every check here shares. Three
 // exact subjects, not a namespace: the render's other chat.* grants are the
 // notify and board routes', held by their own checks, so admitting the "chat"
 // namespace wholesale in rule 2 would be wider than the thing being held.
 const (
 	consoleInbound  = "chat.console.*.in"
+	consoleConfirm  = "chat.console.*.confirm"
 	consoleOutbound = "chat.console.*.out"
 )
 
@@ -6152,8 +5143,11 @@ const (
 const (
 	notifyRequest        = "chat.notify.gchat"
 	notifyRequestSlack   = "chat.notify.slack"
+	notifyRequestTeams   = "chat.notify.teams"
 	notifyRequestConsole = "chat.notify.console"
 	notifyReply          = "chat.notify.reply.agent.>"
+	// notifyRequestInject (platformagent_a2a_inject_notify_test.go) is the
+	// inject door's, rendered under the operator's eval flag alone.
 )
 
 // The board route's two subjects, spelled independently for the same reason.
@@ -6162,13 +5156,19 @@ const (
 	boardReply   = "chat.board.reply.gateway.>"
 )
 
+// The incident route's two subjects, spelled independently for the same reason.
+const (
+	incidentRequest = "chat.incident"
+	incidentReply   = "chat.incident.reply.gateway.>"
+)
+
 // chatDoorSubjects is every chat.* grant the render may produce, each
 // admitted as an exact subject.
-var chatDoorSubjects = []string{consoleInbound, consoleOutbound, notifyRequest, notifyRequestSlack, notifyRequestConsole, notifyReply, boardRequest, boardReply}
+var chatDoorSubjects = []string{consoleInbound, consoleConfirm, consoleOutbound, notifyRequest, notifyRequestSlack, notifyRequestTeams, notifyRequestConsole, notifyRequestInject, notifyReply, boardRequest, boardReply, incidentRequest, incidentReply}
 
 // grantNamespaceAllowed is rule 2's spelling check. A grant's first token
 // must name one of the bus's own namespaces, or the grant must BE one of the
-// chat door subjects: the console's two, the notify route's three and the
+// chat door subjects: the console's three, the notify route's three and the
 // board route's two.
 //
 // The door is deliberately not a namespace here. Admitting "chat" would stop
@@ -6180,6 +5180,28 @@ var chatDoorSubjects = []string{consoleInbound, consoleOutbound, notifyRequest, 
 // test decides which principal may hold the door itself.
 func grantNamespaceAllowed(g string) bool {
 	if slices.Contains(chatDoorSubjects, g) {
+		return true
+	}
+	// A session turn's end, admitted as one exact subject like the door:
+	// the gateway writes it and the broker's revocation process reads it,
+	// and nothing else under its first token is a grant.
+	if g == a2aSessionTurnEndSubject {
+		return true
+	}
+	// A session pod's ask for its turn's credential and the gateway's answer
+	// (#7878), each admitted as one exact subject for the same reason: the
+	// gateway's two grants, and nothing else under credential. is a grant.
+	if g == a2aSessionTurnCredentialAskWildcard || g == a2aSessionTurnCredentialReplyWildcard {
+		return true
+	}
+	// The broker's schedule asks and the gateway's answers (cron epic #4685,
+	// piece 4), admitted as two exact subjects for the same reason.
+	if g == a2aScheduleAskWildcard || g == a2aScheduleReplyWildcard {
+		return true
+	}
+	// Session pods' tool-call asks and the gateway's answers, admitted as two
+	// exact subjects for the same reason.
+	if g == a2aSessionToolAskWildcard || g == a2aSessionToolReplyWildcard {
 		return true
 	}
 	first, _, _ := strings.Cut(g, ".")
@@ -6197,11 +5219,16 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 		allowed bool
 	}{
 		{consoleInbound, true},
+		{consoleConfirm, true},
 		{consoleOutbound, true},
 		{notifyRequest, true},
 		{notifyRequestSlack, true},
+		{notifyRequestTeams, true},
 		{notifyRequestConsole, true},
+		{notifyRequestInject, true},
 		{notifyReply, true},
+		{incidentRequest, true},
+		{incidentReply, true},
 		{"a2a.task.>", true},
 		{"agents.hb.>", true},
 		{"$JS.API.STREAM.INFO.a2a", true},
@@ -6211,18 +5238,43 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 		// grow one: a sibling backend, a sibling verb, a suffix under a
 		// door subject, and the namespace wildcard.
 		{"chat.gchat.>", false},
+		// credential.* admits the five exact credential subjects alone.
+		{"credential.session.turnend", true},
+		{"credential.session.turn.*", true},
+		{"credential.session.turnreply.>", true},
+		{"credential.schedule.ask.*", true},
+		{"credential.schedule.reply.>", true},
+		{"credential.schedule.>", false},
+		{"credential.schedule.ask.>", false},
+		{"credential.schedule.reply.*", false},
+		{"credential.>", false},
+		{"credential.session.>", false},
+		{"credential.session.turn.>", false},
+		{"credential.session.turnreply.*", false},
+		// tools.* admits the two exact session tool-call subjects alone.
+		{"tools.session.ask.*", true},
+		{"tools.session.reply.>", true},
+		{"tools.>", false},
+		{"tools.session.>", false},
+		{"tools.session.ask.>", false},
+		{"tools.session.reply.*", false},
 		{"chat.discord.*.in", false},
 		{"chat.console.*.status", false},
 		{"chat.console.*.in.x", false},
+		{"chat.console.*.confirm.x", false},
 		{"chat.console.>", false},
 		// The notify route admits its subjects (one per routed backend, and
 		// the reply namespace) and nothing around them: a sibling backend not
 		// yet routed, the namespace wildcard, the reply namespace widened to
 		// every principal, and one literal inside it.
 		{"chat.notify.discord", false},
+		{"chat.notify.inject.>", false},
 		{"chat.notify.>", false},
 		{"chat.notify.reply.>", false},
 		{"chat.notify.reply.agent.x", false},
+		// The incident route, likewise: its two subjects and nothing around.
+		{"chat.incident.>", false},
+		{"chat.incident.reply.>", false},
 		{"chat.>", false},
 		{"chat", false},
 		// And the wildcards that cover every namespace at once.
@@ -6238,28 +5290,47 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 
 // consoleDoorViolations returns one line per grant, across ids, that
 // overlaps a console door subject pattern on a principal other than that
-// side's one intended holder: publish on chat.console.*.in is console's
-// alone, subscribe there is gateway's alone, and the reverse for
-// chat.console.*.out.
+// side's intended holders: publish on chat.console.*.in is console and
+// console-mcp's alone, publish on chat.console.*.confirm is console's alone,
+// subscribe on both is gateway's alone, and the reverse for chat.console.*.out.
 func consoleDoorViolations(ids []a2aIdentity) []string {
 	rules := []struct {
-		verb, pattern, owner string
-		grants               func(a2aIdentity) []string
+		verb, pattern string
+		owners        []string
+		grants        func(a2aIdentity) []string
 	}{
-		{"publish", consoleInbound, "console", func(id a2aIdentity) []string { return id.publish }},
-		{"publish", consoleOutbound, "gateway", func(id a2aIdentity) []string { return id.publish }},
-		{"subscribe", consoleInbound, "gateway", func(id a2aIdentity) []string { return id.subscribe }},
-		{"subscribe", consoleOutbound, "console", func(id a2aIdentity) []string { return id.subscribe }},
+		{"publish", consoleInbound, []string{"console", a2aConsoleMCPUser, a2aWebConsoleBusUser}, func(id a2aIdentity) []string { return id.publish }},
+		// The console read route (#9208): only the web console asks; the
+		// gateway answers in a2a.console.reply.> (the rules below).
+		{"publish", a2aConsoleReadSubjects, []string{a2aWebConsoleBusUser}, func(id a2aIdentity) []string { return id.publish }},
+		{"subscribe", a2aConsoleReadSubjects, []string{"gateway"}, func(id a2aIdentity) []string { return id.subscribe }},
+		// Its answers: only the gateway writes them, only the web console
+		// reads them.
+		{"publish", a2aConsoleReplySubjects, []string{"gateway"}, func(id a2aIdentity) []string { return id.publish }},
+		{"subscribe", a2aConsoleReplySubjects, []string{a2aWebConsoleBusUser}, func(id a2aIdentity) []string { return id.subscribe }},
+		{"publish", consoleConfirm, []string{"console"}, func(id a2aIdentity) []string { return id.publish }},
+		{"publish", consoleOutbound, []string{"gateway"}, func(id a2aIdentity) []string { return id.publish }},
+		{"subscribe", consoleInbound, []string{"gateway"}, func(id a2aIdentity) []string { return id.subscribe }},
+		{"subscribe", consoleConfirm, []string{"gateway"}, func(id a2aIdentity) []string { return id.subscribe }},
+		{"subscribe", consoleOutbound, []string{"console", a2aConsoleMCPUser}, func(id a2aIdentity) []string { return id.subscribe }},
 	}
 	var out []string
 	for _, id := range ids {
 		for _, r := range rules {
-			if id.user == r.owner {
+			if slices.Contains(r.owners, id.user) {
+				continue
+			}
+			// A subscribe the identity's own deny list removes for the whole
+			// pattern reaches nothing there (a2aBrowserSubscribeDeny keeps
+			// the console read route's tokens off every a2a.> reader).
+			if r.verb == "subscribe" && slices.ContainsFunc(id.denySubscribe, func(d string) bool {
+				return d == r.pattern || (strings.HasSuffix(d, ".>") && strings.HasPrefix(r.pattern, strings.TrimSuffix(d, ">")))
+			}) {
 				continue
 			}
 			for _, g := range r.grants(id) {
 				if subjectPatternsOverlap(g, r.pattern) {
-					out = append(out, fmt.Sprintf("%s %s %q overlaps %s; only %s may %s it", id.user, r.verb, g, r.pattern, r.owner, r.verb))
+					out = append(out, fmt.Sprintf("%s %s %q overlaps %s; only %v may %s it", id.user, r.verb, g, r.pattern, r.owners, r.verb))
 				}
 			}
 		}
@@ -6270,19 +5341,21 @@ func consoleDoorViolations(ids []a2aIdentity) []string {
 // TestChatConsoleSubjectsHaveExactlyOneWriterAndOneReader is the property the
 // console identity's security claim rests on (consoleIdentity's own comment):
 // the gateway takes a frame on chat.console.*.in as coming from nats:console
-// with no mapping table in between, because only console can publish there --
-// and console takes a notice on chat.console.*.out as coming from the
-// gateway for the same reason. Rule 2 above refuses everything in chat.*
-// that is not one of the two door subjects; what it cannot do is say which
-// principal may hold the door, since the door subjects are spelled the same
-// on whoever carries them. That is this test's job, and it holds them to one
-// intended writer and one intended reader: every principal's publish and
-// subscribe lists are checked for pattern overlap (subjectPatternsOverlap,
-// wildcards on either side) against chat.console.*.in and
-// chat.console.*.out. A literal chat.console.abc.in, a chat.*.*.in, or a
-// chat.> on any other principal -- bridge, seed, the callout-issued agent or
-// provision, even a widened web -- trips here; the mutation half below
-// proves the check would.
+// with no mapping table in between, because only console and console-mcp can
+// publish there; it takes a frame on chat.console.*.confirm as a confirm
+// because only console, never the model-driven console-mcp, can publish
+// there; and console and console-mcp take a notice on chat.console.*.out as
+// coming from the gateway for the same reason. Rule 2 above refuses
+// everything in chat.* that is not one of the three door subjects; what it
+// cannot do is say which principal may hold the door, since the door
+// subjects are spelled the same on whoever carries them. That is this test's
+// job, and it holds each side to its intended holders: every principal's
+// publish and subscribe lists are checked for pattern overlap
+// (subjectPatternsOverlap, wildcards on either side) against the three door
+// patterns. A literal chat.console.abc.in, a chat.*.*.in, or a chat.> on any
+// other principal -- bridge, seed, the callout-issued agent or provision,
+// even a widened web -- trips here; the mutation half below proves the check
+// would.
 func TestChatConsoleSubjectsHaveExactlyOneWriterAndOneReader(t *testing.T) {
 	ids := a2aIdentities(a2aTestAgent())
 	for _, v := range consoleDoorViolations(ids) {
@@ -6306,6 +5379,25 @@ func TestChatConsoleSubjectsHaveExactlyOneWriterAndOneReader(t *testing.T) {
 	v := consoleDoorViolations(mutated)
 	if len(v) != 1 || !strings.Contains(v[0], a2aBridgeUser+" publish \"chat.console.abc.in\"") {
 		t.Errorf("a literal chat.console.abc.in publish grant on %s was not reported exactly once; got %q", a2aBridgeUser, v)
+	}
+
+	// Mutation: console-mcp, which may publish on .in, gains the confirm
+	// door. It is the identity a model drives, so this is the widening that
+	// matters most.
+	mutated = slices.Clone(ids)
+	found = false
+	for i := range mutated {
+		if mutated[i].user == a2aConsoleMCPUser {
+			mutated[i].publish = append(slices.Clone(mutated[i].publish), consoleConfirm)
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no %s identity to mutate", a2aConsoleMCPUser)
+	}
+	v = consoleDoorViolations(mutated)
+	if len(v) != 1 || !strings.Contains(v[0], a2aConsoleMCPUser+" publish \"chat.console.*.confirm\"") {
+		t.Errorf("a chat.console.*.confirm publish grant on %s was not reported exactly once; got %q", a2aConsoleMCPUser, v)
 	}
 }
 
@@ -6395,7 +5487,7 @@ func TestCheckA2AUserGrants(t *testing.T) {
 // only identity it admits is an eval one, and while it is rendered the
 // gateway pod is fenced against every pod on the network.
 
-// a2aInjectAgentState reconciles a next-mode agent twice (finalizer pass,
+// a2aInjectAgentState reconciles an agent twice (finalizer pass,
 // then the real one), reports the auth callout serving and reconciles past
 // the gateway gate, and hands back the client, so each inject test states
 // only what it is asserting. The gate matters here: the door's env rides on
@@ -6453,8 +5545,8 @@ func TestA2AInjectBackendIsOffWithoutTheFlag(t *testing.T) {
 	dep := buildA2AGatewayDeployment(agent)
 	container := dep.Spec.Template.Spec.Containers[0]
 	for _, e := range container.Env {
-		if e.Name == a2aInjectListenEnvVar {
-			t.Errorf("%s is rendered without the flag", a2aInjectListenEnvVar)
+		if e.Name == a2aInjectListenEnvVar || e.Name == a2aInjectConfirmEnvVar {
+			t.Errorf("%s is rendered without the flag", e.Name)
 		}
 		// The chat map's path is rendered explicitly at the gateway's
 		// default; what the flag must not do is move it.
@@ -6509,6 +5601,11 @@ func TestA2AInjectBackendRendersUnderTheFlag(t *testing.T) {
 	if got := env[a2aInjectPrincipalMapEnv].Value; got != a2aInjectPrincipalMapPath {
 		t.Errorf("%s = %q, want the operator's own map at %q",
 			a2aInjectPrincipalMapEnv, got, a2aInjectPrincipalMapPath)
+	}
+	// A confirm over the door is the eval harness's, and rides on the same
+	// flag as the door itself.
+	if got := env[a2aInjectConfirmEnvVar].Value; got != "true" {
+		t.Errorf("%s = %q, want \"true\" under the flag", a2aInjectConfirmEnvVar, got)
 	}
 	// Beside the chat map rather than over it. The door may be armed next to
 	// a real backend now, and repointing the one variable would take that
@@ -6676,9 +5773,10 @@ func TestA2AInjectBackendIsRemovedWhenTheFlagGoesOff(t *testing.T) {
 }
 
 // TestA2AInjectFlagOffRemovalReadsTheSecretUncached: the flag-off path reads
-// four objects before deleting them, and the fourth is a Secret. The operator
-// ships secrets with get only, so a cached Get of one starts an informer
-// whose LIST is forbidden and blocks the single reconcile worker for good --
+// four objects before deleting them, and the fourth is a Secret. The manager
+// does not watch Secrets, so a cached Get of one starts a cluster-wide Secret
+// informer that holds every Secret in memory and blocks the single reconcile
+// worker in WaitForCacheSync wherever list/watch on secrets is trimmed --
 // the fake client cannot show that hang (its cache is the store), so this
 // test fails the cached path outright and passes only if the Secret is read
 // through the reader the other A2A Secrets use.
@@ -6699,7 +5797,7 @@ func TestA2AInjectFlagOffRemovalReadsTheSecretUncached(t *testing.T) {
 	cached := interceptor.NewClient(base, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if _, ok := obj.(*corev1.Secret); ok && strict.Load() {
-				return fmt.Errorf("cached Get of Secret %s: on the shipped RBAC this starts an informer whose LIST is forbidden, and the reconcile worker blocks in WaitForCacheSync", key)
+				return fmt.Errorf("cached Get of Secret %s: starts an unwatched cluster-wide Secret informer instead of reading through APIReader", key)
 			}
 			return c.Get(ctx, key, obj, opts...)
 		},
@@ -6724,37 +5822,6 @@ func TestA2AInjectFlagOffRemovalReadsTheSecretUncached(t *testing.T) {
 	}
 	if err := base.Get(ctx, key, &corev1.Secret{}); !errors.IsNotFound(err) {
 		t.Fatalf("the token Secret survived the flag going off (err=%v)", err)
-	}
-}
-
-// TestA2AInjectBackendGoesAwayOnAFlipToToday: the darkness property. A today
-// install must carry no A2A object, and the inject backend's four are
-// exactly the kind that get forgotten -- they are rendered by a branch the
-// teardown path never consults.
-func TestA2AInjectBackendGoesAwayOnAFlipToToday(t *testing.T) {
-	t.Setenv(a2aInjectBackendEnvVar, "true")
-	cl, agent, r, req := a2aInjectAgentState(t)
-	ctx := context.Background()
-	key := types.NamespacedName{Name: a2aInjectName(agent), Namespace: agent.Namespace}
-	if err := cl.Get(ctx, key, &corev1.Service{}); err != nil {
-		t.Fatalf("the Service was not rendered, so this test proves nothing: %v", err)
-	}
-
-	fresh := &agentv1alpha1.PlatformAgent{}
-	if err := cl.Get(ctx, req.NamespacedName, fresh); err != nil {
-		t.Fatal(err)
-	}
-	fresh.Spec.Mode = nil
-	if err := cl.Update(ctx, fresh); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.Reconcile(ctx, req); err != nil {
-		t.Fatalf("Reconcile after the flip to today: %v", err)
-	}
-	for _, obj := range a2aInjectRenderedKinds() {
-		if err := cl.Get(ctx, key, obj); !errors.IsNotFound(err) {
-			t.Errorf("%T %s survived the flip to today (err=%v)", obj, key.Name, err)
-		}
 	}
 }
 
@@ -6990,23 +6057,6 @@ func TestUserAuthoredContainersCannotMountTheBusTokenByName(t *testing.T) {
 		t.Errorf("%s is not in ReservedVolumeNames, so the webhook admits a sidecar that mounts it and "+
 			"the author gets a silent strip instead of a field.Forbidden", a2aBusTokenVolume)
 	}
-
-	// Under today there is no such volume and the CR's containers are its
-	// author's business.
-	today := a2aTestAgent()
-	today.Spec.Mode = ptr.To("today")
-	today.Spec.Deployment = agent.Spec.Deployment.DeepCopy()
-	var sidecarMounts int
-	for _, c := range grab(today).Containers {
-		if c.Name != "hermes-bridge" {
-			continue
-		}
-		sidecarMounts = len(c.VolumeMounts)
-	}
-	if sidecarMounts != 2 {
-		t.Errorf("a today install's sidecar has %d mounts, want 2; the strip is not gated on the surface, "+
-			"which is one more way to tell the next stack exists", sidecarMounts)
-	}
 }
 
 // The fifth field, and the one the test above does not reach.
@@ -7092,24 +6142,6 @@ func TestTheDashboardNeverReceivesTheBusToken(t *testing.T) {
 				c.Name, ordinary)
 		}
 	}
-
-	// Gated on the surface, like every other strip: a today install has no such
-	// volume and the CR's mount list is its author's business.
-	today := a2aTestAgent()
-	today.Spec.Mode = ptr.To("today")
-	today.Spec.Deployment = dep()
-	var kept int
-	for _, c := range buildPodTemplateSpec(today, "", "", "", "", nil, renderOptions{}).Spec.Containers {
-		for _, m := range c.VolumeMounts {
-			if m.Name == a2aBusTokenVolume {
-				kept++
-			}
-		}
-	}
-	if kept == 0 {
-		t.Error("a today install lost the CR's extraVolumeMounts entry too; the strip is not gated on " +
-			"the surface, which is one more way to tell the next stack exists")
-	}
 }
 
 // The fourth field, and the one neither test above reaches.
@@ -7162,14 +6194,6 @@ func TestAnExtraVolumesEntryCannotShadowTheBusToken(t *testing.T) {
 	agent.Spec.Deployment = dep()
 	pod := buildPodTemplateSpec(agent, "", "", "", "", nil, renderOptions{})
 
-	// Precondition. If the surface were off there would be no projection to
-	// shadow, and every assertion below would hold over a pod this test is
-	// not about.
-	if !a2aAgentSurface(agent) {
-		t.Fatal("the a2a agent surface is off for this fixture, so the pod carries no bus token and " +
-			"nothing here measures a shadow of it")
-	}
-
 	var named []corev1.Volume
 	for _, v := range pod.Spec.Volumes {
 		if v.Name == a2aBusTokenVolume {
@@ -7211,17 +6235,6 @@ func TestAnExtraVolumesEntryCannotShadowTheBusToken(t *testing.T) {
 	if podVolume(pod, ordinary) == nil {
 		t.Errorf("the pod lost its %s volume; the strip is taking entries it has no claim on", ordinary)
 	}
-
-	// Gated on the surface, like every other strip: a today install has no
-	// projected bus token, and a volume the next stack has never heard of is
-	// the CR author's business.
-	today := a2aTestAgent()
-	today.Spec.Mode = ptr.To("today")
-	today.Spec.Deployment = dep()
-	if podVolume(buildPodTemplateSpec(today, "", "", "", "", nil, renderOptions{}), a2aBusTokenVolume) == nil {
-		t.Error("a today install lost the CR's extraVolumes entry too; the strip is not gated on the " +
-			"surface, which is one more way to tell the next stack exists")
-	}
 }
 
 // ---- resources and ordering on the next-stack pods (#1700, #1702) ---------
@@ -7257,7 +6270,7 @@ func TestA2ANextStackPodsCarryRequestsAndLimits(t *testing.T) {
 	}
 	// The callout too: it is the provision Job's authentication path, and a
 	// quota that refused it would leave the Job's creation held for good.
-	for _, c := range buildA2ACalloutDeployment(agent, "").Spec.Template.Spec.Containers {
+	for _, c := range buildA2ACalloutDeployment(agent, "", 1).Spec.Template.Spec.Containers {
 		containers = append(containers, container{"callout Deployment", c})
 	}
 	// The verifier too, and it is the one with the sharpest consequence: an
@@ -7319,7 +6332,7 @@ func TestA2AProvisionJobWaitsForTheCallout(t *testing.T) {
 	ctx := context.Background()
 
 	for i := 0; i < 3; i++ {
-		state, err := r.reconcileA2A(ctx, agent)
+		state, err := r.reconcileA2A(ctx, agent, homeChannelRecord{})
 		if err != nil {
 			t.Fatalf("reconcileA2A %d: %v", i+1, err)
 		}
@@ -7344,7 +6357,7 @@ func TestA2AProvisionJobWaitsForTheCallout(t *testing.T) {
 	}
 
 	reportCalloutServing(t, ctx, cl, agent)
-	state, err := r.reconcileA2A(ctx, agent)
+	state, err := r.reconcileA2A(ctx, agent, homeChannelRecord{})
 	if err != nil {
 		t.Fatalf("reconcileA2A after the callout came up: %v", err)
 	}
@@ -7380,13 +6393,15 @@ func TestTheProvisionJobRunsOnAnOldTemplateReplica(t *testing.T) {
 		Build()
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
 	ctx := context.Background()
-	if _, err := r.reconcileA2A(ctx, agent); err != nil {
+	if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
 		t.Fatal(err)
 	}
 	// Two pods, one ready, none on the current template: a roll in progress
-	// or wedged at maxUnavailable 0.
+	// or wedged at maxUnavailable 0. The bus is up; this test is about the
+	// callout gate alone.
 	reportCalloutStatus(t, ctx, cl, agent, 2, 1, 0)
-	state, err := r.reconcileA2A(ctx, agent)
+	reportBusRolledOut(t, ctx, cl, agent)
+	state, err := r.reconcileA2A(ctx, agent, homeChannelRecord{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -7705,9 +6720,8 @@ func TestA2AAgentDoorAndInjectDoorArmTogether(t *testing.T) {
 	}
 }
 
-// TestA2AAgentDoorIsRemovedWhenTheFlagGoesOff and
-// TestA2AAgentDoorGoesAwayOnAFlipToToday: the inject door's two removal
-// properties, on the door's own objects.
+// TestA2AAgentDoorIsRemovedWhenTheFlagGoesOff: the inject door's removal
+// property, on the door's own objects.
 func TestA2AAgentDoorIsRemovedWhenTheFlagGoesOff(t *testing.T) {
 	t.Setenv(a2aAgentDoorEnvVar, "true")
 	cl, agent, r, req := a2aInjectAgentState(t)
@@ -7727,32 +6741,6 @@ func TestA2AAgentDoorIsRemovedWhenTheFlagGoesOff(t *testing.T) {
 	}
 	if env := a2aGatewayEnv(t, cl, agent); env[a2aDoorListenEnvVar].Value != "" {
 		t.Errorf("the gateway still listens on %q after the flag went off", env[a2aDoorListenEnvVar].Value)
-	}
-}
-
-func TestA2AAgentDoorGoesAwayOnAFlipToToday(t *testing.T) {
-	t.Setenv(a2aAgentDoorEnvVar, "true")
-	cl, agent, r, req := a2aInjectAgentState(t)
-	ctx := context.Background()
-	key := types.NamespacedName{Name: a2aDoorName(agent), Namespace: agent.Namespace}
-	if err := cl.Get(ctx, key, &corev1.Service{}); err != nil {
-		t.Fatalf("the Service was not rendered, so this test proves nothing: %v", err)
-	}
-	fresh := &agentv1alpha1.PlatformAgent{}
-	if err := cl.Get(ctx, req.NamespacedName, fresh); err != nil {
-		t.Fatal(err)
-	}
-	fresh.Spec.Mode = nil
-	if err := cl.Update(ctx, fresh); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.Reconcile(ctx, req); err != nil {
-		t.Fatalf("Reconcile after the flip to today: %v", err)
-	}
-	for _, obj := range a2aDoorRenderedKinds() {
-		if err := cl.Get(ctx, key, obj); !errors.IsNotFound(err) {
-			t.Errorf("%T %s survived the flip to today (err=%v)", obj, key.Name, err)
-		}
 	}
 }
 
@@ -7849,53 +6837,33 @@ func TestTheExecutorEnvIsNotSharedBetweenSidecars(t *testing.T) {
 	}
 }
 
-// TestTheSessionFenceIsTheLastFenceTheTeardownDeletes pins the ordering the
-// early exit's soundness rests on for one install shape: a CR refused on its
-// first reconcile under mode next. reconcileAgentNetworkGuardrails applies the
-// fences on every refusal path, and every refusal returns before reconcileA2A
-// is reached, so that install has the fences and none of the other objects
-// a2aNamespacedTeardown walks. On the flip to today the fences are therefore
-// the ONLY objects a resumed teardown pass can recognise as unfinished work.
-//
-// Which makes the last fence in the list special: a fence deleted after it
-// would, on that install, be left behind by a pass that died in between, with
-// every object that could have said so already gone. The residue is a
-// NetworkPolicy standing forever in a namespace that is supposed to look like
-// it has never heard of A2A.
-//
-// Asserted as a property of the list rather than as a literal expected order,
-// because the thing that must stay true is "nothing is appended after the
-// session fence" — a test that spelled the whole order out would go red on
-// every unrelated reordering and teach the next author to re-bless it.
-//
-// The doors' flags are not read here: a2aNamespacedTeardown lists each
-// door's four unconditionally (see its comment), so every fence the operator
-// can render is in the list either way: the NATS, verifier, console and
-// session fences, the inject and A2A door fences, and the gateway's own fence.
-func TestTheSessionFenceIsTheLastFenceTheTeardownDeletes(t *testing.T) {
-	agent := a2aTestAgent()
-	r := &PlatformAgentReconciler{}
-
-	lastFence := ""
-	fences := 0
-	for _, entry := range r.a2aNamespacedTeardown(agent) {
-		if _, isNetpol := entry.obj.(*networkingv1.NetworkPolicy); !isNetpol {
-			continue
+// TestChatIncidentSubjectsHaveExactlyOneWriterAndOneReader is the incident
+// route's authorization, as the board route's: the gateway alone asks and
+// reads the answers, the bridge alone reads the asks and answers. A second
+// writer on the request subject could have the bridge attach a report to a
+// thread; a second reader would see every report the gateway posts.
+func TestChatIncidentSubjectsHaveExactlyOneWriterAndOneReader(t *testing.T) {
+	ids := a2aIdentities(a2aTestAgent())
+	rules := []struct{ verb, pattern, owner string }{
+		{"publish", incidentRequest, "gateway"},
+		{"subscribe", incidentReply, "gateway"},
+		{"subscribe", incidentRequest, a2aBridgeUser},
+		{"publish", incidentReply, a2aBridgeUser},
+	}
+	for _, r := range rules {
+		var holders []string
+		for _, id := range ids {
+			list := id.publish
+			if r.verb == "subscribe" {
+				list = id.subscribe
+			}
+			if slices.ContainsFunc(list, func(g string) bool { return subjectPatternsOverlap(g, r.pattern) }) {
+				holders = append(holders, id.user)
+			}
 		}
-		fences++
-		lastFence = entry.obj.GetName()
-	}
-
-	// Without this the test passes vacuously on a list that lost its fences
-	// entirely, which is a worse bug than the one it is written to catch.
-	// 8 since the MCP server's fence (#3653), which sits above the console's.
-	if want := 8; fences != want {
-		t.Fatalf("the teardown walks %d NetworkPolicies, want %d — if a fence was added or removed, "+
-			"re-read the ordering argument above before changing this number", fences, want)
-	}
-	if got, want := lastFence, a2aSessionNetpolName(agent); got != want {
-		t.Errorf("the last fence the teardown deletes is %q, want %q; a fence deleted after the session "+
-			"fence is left behind forever on an install refused on its first reconcile", got, want)
+		if !slices.Equal(holders, []string{r.owner}) {
+			t.Errorf("%s %s is held by %v; want %s alone", r.verb, r.pattern, holders, r.owner)
+		}
 	}
 }
 
@@ -7940,11 +6908,15 @@ func notifyDoorViolations(ids []a2aIdentity) []string {
 	}{
 		{"publish", notifyRequest, a2aAgentBusUser, func(id a2aIdentity) []string { return id.publish }},
 		{"publish", notifyRequestSlack, a2aAgentBusUser, func(id a2aIdentity) []string { return id.publish }},
+		{"publish", notifyRequestTeams, a2aAgentBusUser, func(id a2aIdentity) []string { return id.publish }},
 		{"publish", notifyRequestConsole, a2aAgentBusUser, func(id a2aIdentity) []string { return id.publish }},
+		{"publish", notifyRequestInject, a2aAgentBusUser, func(id a2aIdentity) []string { return id.publish }},
 		{"subscribe", notifyReply, a2aAgentBusUser, func(id a2aIdentity) []string { return id.subscribe }},
 		{"subscribe", notifyRequest, "gateway", func(id a2aIdentity) []string { return id.subscribe }},
 		{"subscribe", notifyRequestSlack, "gateway", func(id a2aIdentity) []string { return id.subscribe }},
+		{"subscribe", notifyRequestTeams, "gateway", func(id a2aIdentity) []string { return id.subscribe }},
 		{"subscribe", notifyRequestConsole, "gateway", func(id a2aIdentity) []string { return id.subscribe }},
+		{"subscribe", notifyRequestInject, "gateway", func(id a2aIdentity) []string { return id.subscribe }},
 		{"publish", notifyReply, "gateway", func(id a2aIdentity) []string { return id.publish }},
 	}
 	var out []string
@@ -7992,10 +6964,12 @@ func TestChatNotifySubjectsHaveExactlyOneWriterAndOneReader(t *testing.T) {
 	for _, want := range []struct{ user, verb, pattern string }{
 		{a2aAgentBusUser, "publish", notifyRequest},
 		{a2aAgentBusUser, "publish", notifyRequestSlack},
+		{a2aAgentBusUser, "publish", notifyRequestTeams},
 		{a2aAgentBusUser, "publish", notifyRequestConsole},
 		{a2aAgentBusUser, "subscribe", notifyReply},
 		{"gateway", "subscribe", notifyRequest},
 		{"gateway", "subscribe", notifyRequestSlack},
+		{"gateway", "subscribe", notifyRequestTeams},
 		{"gateway", "subscribe", notifyRequestConsole},
 		{"gateway", "publish", notifyReply},
 	} {
@@ -8017,6 +6991,7 @@ func TestChatNotifySubjectsHaveExactlyOneWriterAndOneReader(t *testing.T) {
 		{a2aBridgeUser, "publish", "chat.notify.gchat"},
 		{a2aBridgeUser, "publish", "chat.notify.slack"},
 		{a2aBridgeUser, "publish", "chat.notify.console"},
+		{a2aBridgeUser, "publish", "chat.notify.inject"},
 		{"web", "subscribe", "chat.notify.reply.>"},
 	} {
 		mutated := slices.Clone(ids)
@@ -8148,5 +7123,1023 @@ func TestTheGatewayAlwaysArmsTheConsoleDoor(t *testing.T) {
 				t.Errorf("the render asks for %d replicas, want 1", *dep.Spec.Replicas)
 			}
 		})
+	}
+}
+
+// a2aJetStreamCapMargin is the store room the provisioned caps must leave
+// unreserved (#4476). NATS reserves every stream's and bucket's max_bytes against
+// max_file_store when it creates the stream and refuses a create past it, so
+// this is the room a new stream, a raised cap or a recreate has before
+// provisioning starts failing with "insufficient storage".
+const a2aJetStreamCapMargin = int64(2) << 30
+
+// natsCLIStreamBytes reads a stream's --max-bytes value by the part of
+// natscli v0.5.1's rule the operator writes (ParseStringAsBytes at 32 bits):
+// a count that fits 32 bits, bare or before one K, M or G. The CLI also takes
+// B, T and a trailing B or iB, which the operator never writes and this
+// reader refuses.
+func natsCLIStreamBytes(v string) (int64, error) {
+	digits := strings.TrimRight(v, "KMG")
+	shift, ok := map[string]uint{"": 0, "K": 10, "M": 20, "G": 30}[v[len(digits):]]
+	if !ok {
+		return 0, fmt.Errorf("%q: more than one unit", v)
+	}
+	n, err := strconv.ParseInt(digits, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("%q: the nats CLI reads the count at 32 bits: %w", v, err)
+	}
+	return n << shift, nil
+}
+
+// The nats CLI the provision image ships refuses a stream's --max-bytes whose
+// count does not fit 32 bits: with nats-box 0.20.2 a bare 8589934592 failed
+// the first create of every fresh install. Every stream create line carries a
+// spelling that CLI takes, and the spelling is still the cap. So does every
+// edit the script and the Event tell an operator to run: the script's NOTE
+// and the Event printed --max-bytes=8589934592 for TASKS, which that CLI
+// refuses as well.
+func TestTheProvisionScriptSpellsByteCapsTheCLITakes(t *testing.T) {
+	for n, want := range map[int64]string{
+		1 << 30:       "1073741824",
+		math.MaxInt32: "2147483647",
+		1 << 31:       "2097152K",
+		8 << 30:       "8388608K",
+		1 << 41:       "2097152M",
+		1<<31 + 1:     "2147483649",
+	} {
+		if got := a2aNATSCLIBytes(n); got != want {
+			t.Errorf("a2aNATSCLIBytes(%d) = %q, want %q", n, got, want)
+		}
+	}
+	read := map[string]int64{}
+	for name, f := range provisionCreateLines(t) {
+		if f["kind"] != "stream" {
+			continue
+		}
+		n, err := natsCLIStreamBytes(f["max-bytes"])
+		if err != nil {
+			t.Errorf("%s: --max-bytes=%s is not a spelling the nats CLI takes: %v", name, f["max-bytes"], err)
+		}
+		read[name] = n
+	}
+	for name, want := range map[string]int64{a2aTasksStream: a2aTasksMaxBytes, a2aTopicsJournalStream: a2aTopicsJournalMaxBytes} {
+		if read[name] != want {
+			t.Errorf("%s: the create line's --max-bytes reads as %d, want %d", name, read[name], want)
+		}
+	}
+
+	// The advice: each "nats stream edit <stream> --max-bytes=<cap>" in the
+	// script's text and in the byte-cap Event, both streams and both wordings.
+	advice := regexp.MustCompile(`nats stream edit (\S+) --max-bytes=([^\s"]+)`)
+	texts := []string{a2aProvisionScript(a2aTestAgent())}
+	for stream, render := range map[string]int64{a2aTasksStream: a2aTasksMaxBytes, a2aTopicsJournalStream: a2aTopicsJournalMaxBytes} {
+		for _, safe := range []bool{true, false} {
+			_, _, msg := (&streamCapFinding{stream: stream, live: render * 2, held: 1, want: render, safe: safe, render: render}).event("job-a")
+			texts = append(texts, msg)
+		}
+	}
+	advised := map[string]int{}
+	for _, text := range texts {
+		for _, m := range advice.FindAllStringSubmatch(text, -1) {
+			n, err := natsCLIStreamBytes(m[2])
+			if err != nil {
+				t.Errorf("advice %q is not a command the nats CLI takes: %v", m[0], err)
+			}
+			if want := map[string]int64{a2aTasksStream: a2aTasksMaxBytes, a2aTopicsJournalStream: a2aTopicsJournalMaxBytes}[m[1]]; n != want && err == nil {
+				t.Errorf("advice %q reads as %d bytes, want %d", m[0], n, want)
+			}
+			advised[m[1]]++
+		}
+	}
+	// Not vacuous: one script line and two Event wordings for each stream.
+	for _, stream := range []string{a2aTasksStream, a2aTopicsJournalStream} {
+		if advised[stream] != 3 {
+			t.Errorf("%s: found %d --max-bytes edits in the script and the Events, want 3", stream, advised[stream])
+		}
+	}
+}
+
+// TestProvisionedJetStreamCapsFitTheStore holds the provision script's byte caps,
+// summed, under the server's max_file_store less a2aJetStreamCapMargin, and the
+// store under the bus's claim (#4476). Every create must carry a cap: one without
+// reserves nothing, and then grows into the room every other stream's reservation
+// counted on. Lines the script only prints (an `echo` naming an edit for an
+// operator) are not commands and are skipped; an executed edit that raises a cap
+// re-reserves, so it counts.
+func TestProvisionedJetStreamCapsFitTheStore(t *testing.T) {
+	agent := a2aTestAgent()
+	// Comment lines go first: bash doesn't continue a comment that ends in `\`, so
+	// joining before dropping them would fold the next command into the comment.
+	// Then one logical line per command line (the creates wrap with `\`), split at
+	// && || ; and | so each create's flags stop at the next command.
+	var kept []string
+	for _, line := range strings.Split(a2aProvisionScript(agent), "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "#") {
+			kept = append(kept, line)
+		}
+	}
+	script := strings.ReplaceAll(strings.Join(kept, "\n"), "\\\n", " ")
+	separators := regexp.MustCompile(`&&|\|\||;|\|`)
+	var commands []string
+	for _, line := range strings.Split(script, "\n") {
+		commands = append(commands, separators.Split(line, -1)...)
+	}
+
+	// natscli's create spellings, aliases included, and the edits that can raise a cap.
+	// Not `kv create`: that puts a key if it is new, and reserves nothing.
+	creates := regexp.MustCompile(`\b(stream (?:add|create|new)|kv (?:add|new))\s+(\S+)(.*)$`)
+	// Every edit or update, stream or bucket: one this test can't read fails rather
+	// than raising a cap it never sees.
+	edits := regexp.MustCompile(`\b((?:stream|kv) (?:edit|update))\b\s*(\S*)(.*)$`)
+	capOf := func(name, flag, rest string) (int64, bool) {
+		for _, f := range strings.Fields(rest) {
+			if v, ok := strings.CutPrefix(f, flag); ok {
+				n, err := strconv.ParseInt(v, 10, 64)
+				if flag == "--max-bytes=" {
+					n, err = natsCLIStreamBytes(v)
+				}
+				if err != nil || n <= 0 {
+					t.Fatalf("%s: %s%s is not a positive byte count", name, flag, v)
+				}
+				return n, true
+			}
+		}
+		return 0, false
+	}
+	caps := map[string]int64{}
+	created := map[string]bool{}
+	for _, line := range commands {
+		if strings.HasPrefix(strings.TrimSpace(line), "echo ") {
+			continue
+		}
+		if m := creates.FindStringSubmatch(line); m != nil {
+			name, flag := m[2], "--max-bytes="
+			if strings.HasPrefix(m[1], "kv ") {
+				name, flag = "KV_"+name, "--max-bucket-size="
+			}
+			if created[name] {
+				t.Fatalf("%s is created twice in the provision script; which cap holds is not a question this test answers", name)
+			}
+			created[name] = true
+			n, found := capOf(name, flag, m[3])
+			if !found {
+				t.Errorf("%s is created without %s: it reserves nothing, and grows into the room the other caps count on", name, flag)
+			}
+			caps[name] = max(caps[name], n)
+		}
+		if m := edits.FindStringSubmatch(line); m != nil {
+			n, found := capOf(m[2], "--max-bytes=", m[3])
+			if !strings.HasPrefix(m[1], "stream ") || !found {
+				t.Fatalf("unparsed cap-changing command; teach the test: %q", strings.TrimSpace(line))
+			}
+			if n > caps[m[2]] {
+				caps[m[2]] = n
+			}
+		}
+	}
+	// Not vacuous: every provisioned stream and bucket was found and counted.
+	for _, s := range a2aProvisionedStreams {
+		if !created[s] {
+			t.Errorf("no capped create found for %s; the sum below would leave it out", s)
+		}
+	}
+
+	conf := renderA2ANATSConf(agent, func(string) string { return "pw" }, &a2aCalloutKeys{IssuerPublic: "A", XKeyPublic: "X"}, nil)
+	m := regexp.MustCompile(`(?m)^\s*max_file_store:\s*(\d+)\s*$`).FindStringSubmatch(conf)
+	if m == nil {
+		t.Fatal("nats.conf renders no max_file_store")
+	}
+	store, _ := strconv.ParseInt(m[1], 10, 64)
+	// The store has to fit the volume it is on, or the caps' arithmetic is about room
+	// the disk does not have.
+	claim := buildA2ANATSStatefulSet(agent, "").Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage]
+	if store > claim.Value() {
+		t.Errorf("max_file_store is %d bytes, more than the bus's %s claim", store, claim.String())
+	}
+
+	var sum int64
+	names := make([]string, 0, len(caps))
+	for name, n := range caps {
+		sum += n
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	if sum > store-a2aJetStreamCapMargin {
+		var b strings.Builder
+		for _, name := range names {
+			fmt.Fprintf(&b, "\n  %-18s %8.3f GiB", name, float64(caps[name])/(1<<30))
+		}
+		t.Errorf("the provisioned caps reserve %.3f GiB of a %.3f GiB store, leaving %.3f GiB, under the %d GiB margin (#4476):%s",
+			float64(sum)/(1<<30), float64(store)/(1<<30), float64(store-sum)/(1<<30), a2aJetStreamCapMargin>>30, b.String())
+	}
+}
+
+// The people reading is read while no chat platform the install enables is
+// served through Hermes: Chat or Slack on its legacy consumer, or Teams, which
+// only Hermes serves. The Slack and Teams rows test the Hermes reason by
+// itself; spec.mode no longer gates it.
+func TestPeopleReadingEnabled_TruthTable(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
+	on := ptr.To(true)
+	agent := func(chat, slack, teams bool) *agentv1alpha1.PlatformAgent {
+		a := a2aTestAgent()
+		integration := &agentv1alpha1.PlatformAgentIntegrationSpec{}
+		if chat {
+			integration.GoogleChat = &agentv1alpha1.GoogleChatSpec{Enabled: on}
+		}
+		if slack {
+			integration.Slack = &agentv1alpha1.SlackSpec{Enabled: on}
+		}
+		if teams {
+			integration.Teams = &agentv1alpha1.TeamsSpec{Enabled: on}
+		}
+		a.Spec.Integration = integration
+		return a
+	}
+	for _, tc := range []struct {
+		name  string
+		agent *agentv1alpha1.PlatformAgent
+		want  bool
+	}{
+		{"Chat only", agent(true, false, false), true},
+		{"Slack only", agent(false, true, false), true},
+		{"Chat and Slack: both on the gateway", agent(true, true, false), true},
+		{"Teams", agent(false, false, true), false},
+		{"no platform", agent(false, false, false), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := peopleReadingEnabled(tc.agent); got != tc.want {
+				t.Fatalf("peopleReadingEnabled = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	noIntegration := a2aTestAgent()
+	if teamsEnabled(noIntegration) || !peopleReadingEnabled(noIntegration) {
+		t.Fatal("a CR with no spec.integration: want Teams off and the reading enabled")
+	}
+}
+
+// Each workload the operator renders only on a condition is counted when it
+// runs, in agent.Namespace: the credential proxy's exec tier (a CR field), the
+// MCP door and the dispatcher (operator flags). The golden tie cannot see
+// these, so each has a row here, and a new conditional workload needs one.
+func TestA2AStandingPodsCountTheConditionalWorkloads(t *testing.T) {
+	base := a2aStandingPods(a2aTestAgent())
+	t.Run("the exec tier, at its replicas", func(t *testing.T) {
+		agent := a2aTestAgent()
+		if agent.Spec.Deployment == nil {
+			agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{}
+		}
+		agent.Spec.Deployment.CredentialProxy = &agentv1alpha1.CredentialProxySpec{Exec: &agentv1alpha1.CredentialProxyExecSpec{Replicas: ptr.To(int32(3))}}
+		if got := a2aStandingPods(agent); got != base+3 {
+			t.Fatalf("standing pods with exec.replicas 3 = %d, want %d", got, base+3)
+		}
+	})
+	t.Run("the MCP door switched off", func(t *testing.T) {
+		t.Setenv(a2aMCPDoorEnvVar, "false")
+		if got := a2aStandingPods(a2aTestAgent()); got != base-1 {
+			t.Fatalf("standing pods with the MCP door off = %d, want %d", got, base-1)
+		}
+	})
+	t.Run("the curator", func(t *testing.T) {
+		t.Setenv(a2aCuratorEnvVar, "true")
+		if got := a2aStandingPods(a2aTestAgent()); got != base+1 {
+			t.Fatalf("standing pods with the curator = %d, want %d", got, base+1)
+		}
+	})
+	t.Run("the dispatcher switched off", func(t *testing.T) {
+		t.Setenv(a2aProfileDispatcherEnvVar, "false")
+		if got := a2aStandingPods(a2aTestAgent()); got != base-1 {
+			t.Fatalf("standing pods with the dispatcher off = %d, want %d", got, base-1)
+		}
+	})
+	t.Run("the Teams inbound receiver", func(t *testing.T) {
+		if got := a2aStandingPods(teamsInboundTestAgent()); got != base+1 {
+			t.Fatalf("standing pods with the Teams inbound receiver = %d, want %d", got, base+1)
+		}
+	})
+}
+
+// One parse decides both the count and the discard (#4893): a value is used
+// exactly when no reason is given, an absent annotation takes the default
+// without one, and every discarded value takes the default with one.
+func TestA2AChartPodsCountAndDiscardReadOneParse(t *testing.T) {
+	absent := a2aTestAgent()
+	if n, why := a2aChartPodsCount(absent); n != a2aDefaultChartPods || why != "" {
+		t.Fatalf("absent: (%d, %q), want the default and no reason", n, why)
+	}
+	for _, c := range []struct {
+		raw  string
+		want int64
+		used bool
+	}{
+		{"0", 0, true},
+		{"7", 7, true},
+		{" 7 ", 7, true},
+		{fmt.Sprint(a2aMaxChartPods), a2aMaxChartPods, true},
+		{fmt.Sprint(a2aMaxChartPods + 1), a2aDefaultChartPods, false},
+		{"-1", a2aDefaultChartPods, false},
+		{"", a2aDefaultChartPods, false},
+		{"seven", a2aDefaultChartPods, false},
+		{"99999999999999999999", a2aDefaultChartPods, false},
+	} {
+		agent := a2aTestAgent()
+		agent.SetAnnotations(map[string]string{a2aChartPodsAnnotation: c.raw})
+		n, why := a2aChartPodsCount(agent)
+		if n != c.want || (why == "") != c.used {
+			t.Errorf("%q: (%d, %q), want %d used=%v", c.raw, n, why, c.want, c.used)
+		}
+		if a2aChartPods(agent) != n {
+			t.Errorf("%q: a2aChartPods disagrees with a2aChartPodsCount", c.raw)
+		}
+	}
+}
+
+// A PlatformAgent without the chart-pods annotation takes the chart's count
+// from the a2a-quota-chart-pods ConfigMap in its namespace (#4883): an
+// operator-only release still runs chart pods there. The annotation wins, a
+// missing ConfigMap leaves the default, a value past the cap is discarded and
+// named as the ConfigMap's, and the CR itself is not changed.
+func TestA2AQuotaAgentReadsTheChartConfigMap(t *testing.T) {
+	cm := func(v string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: a2aChartPodsConfigMapName, Namespace: "test-ns"},
+			Data:       map[string]string{a2aChartPodsConfigMapKey: v},
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		annotation *string
+		configMap  *corev1.ConfigMap
+		operatorNS string
+		want       int64
+		why        string
+	}{
+		{"the ConfigMap, without an annotation", nil, cm("11"), "test-ns", 11, ""},
+		{"the annotation wins over the ConfigMap", ptr.To("7"), cm("11"), "test-ns", 7, ""},
+		{"neither: the default", nil, nil, "test-ns", a2aDefaultChartPods, ""},
+		{"a ConfigMap past the cap: the default, named", nil, cm("70"), "test-ns", a2aDefaultChartPods, "ConfigMap " + a2aChartPodsConfigMapName},
+		{"an unreadable ConfigMap: the default, named", nil, cm("seven"), "test-ns", a2aDefaultChartPods, "ConfigMap " + a2aChartPodsConfigMapName},
+		// The operator reads the ConfigMap from its own namespace only.
+		{"a ConfigMap outside the operator's namespace: the default, said", nil, cm("11"), "kubeagents-system", a2aDefaultChartPods, "only from its own namespace"},
+		{"an operator with no namespace: the default, said", nil, cm("11"), "", a2aDefaultChartPods, "own namespace is unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := a2aTestAgent()
+			if tc.annotation != nil {
+				agent.Annotations = map[string]string{a2aChartPodsAnnotation: *tc.annotation}
+			}
+			objs := []client.Object{agent}
+			if tc.configMap != nil {
+				objs = append(objs, tc.configMap)
+			}
+			cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).Build()
+			r := &PlatformAgentReconciler{Client: cl, OperatorNamespace: tc.operatorNS}
+			sized, why, err := r.a2aQuotaAgent(context.Background(), agent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := a2aChartPods(sized); got != tc.want {
+				t.Errorf("chart pods = %d, want %d", got, tc.want)
+			}
+			if (why == "") != (tc.why == "") || !strings.Contains(why, tc.why) {
+				t.Errorf("why = %q, want it to name %q", why, tc.why)
+			}
+			if tc.annotation == nil && len(agent.Annotations) != 0 {
+				t.Errorf("the CR itself gained annotations %v", agent.Annotations)
+			}
+		})
+	}
+}
+
+// The reconcile sizes the applied session quota from the ConfigMap's count
+// when the CR has no annotation and the ConfigMap is in the operator's own
+// namespace, and warns, naming the ConfigMap, when it discards one or does
+// not read one from another namespace (#4883).
+func TestA2ASessionQuotaFollowsTheChartConfigMap(t *testing.T) {
+	for _, tc := range []struct {
+		value      string
+		operatorNS string
+		pods       int64
+		warns      bool
+	}{
+		{"11", "test-ns", 11, false},
+		{"70", "test-ns", a2aDefaultChartPods, true},
+		{"11", "kubeagents-system", a2aDefaultChartPods, true},
+	} {
+		t.Run(tc.value+"/"+tc.operatorNS, func(t *testing.T) {
+			agent := a2aTestAgent()
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: a2aChartPodsConfigMapName, Namespace: agent.Namespace},
+				Data:       map[string]string{a2aChartPodsConfigMapKey: tc.value},
+			}
+			scheme := setupScheme()
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, discordBotSecret(agent), cm).
+				WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+				WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+			rec := record.NewFakeRecorder(256)
+			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: rec, OperatorNamespace: tc.operatorNS}
+			if _, err := r.reconcileA2A(context.Background(), agent, homeChannelRecord{}); err != nil {
+				t.Fatal(err)
+			}
+			quota := &corev1.ResourceQuota{}
+			if err := cl.Get(context.Background(), types.NamespacedName{Namespace: agent.Namespace, Name: a2aSessionQuotaName(agent)}, quota); err != nil {
+				t.Fatal(err)
+			}
+			want := int64(resolveA2AMaxSessions(agent)) + a2aStandingPods(agent) + tc.pods + a2aQuotaTransientMargin
+			if got := quota.Spec.Hard[corev1.ResourcePods]; got.Value() != want {
+				t.Errorf("quota pods = %d, want %d (chart pods %d)", got.Value(), want, tc.pods)
+			}
+			warned := false
+			for done := false; !done; {
+				select {
+				case e := <-rec.Events:
+					if strings.Contains(e, a2aChartPodsDiscardedReason) && strings.Contains(e, "ConfigMap "+a2aChartPodsConfigMapName) {
+						warned = true
+					}
+				default:
+					done = true
+				}
+			}
+			if warned != tc.warns {
+				t.Errorf("warned naming the ConfigMap = %v, want %v", warned, tc.warns)
+			}
+		})
+	}
+}
+
+// A chart-pods annotation the operator discards is reported, once per spec
+// generation, as a Warning event; an absent one (a CR written without the
+// chart) and a usable one are not.
+func TestA2AChartPodsDiscardWarnsOncePerGenerationAndValue(t *testing.T) {
+	warnings := func(rec *record.FakeRecorder) int {
+		n := 0
+		for {
+			select {
+			case e := <-rec.Events:
+				if strings.Contains(e, a2aChartPodsDiscardedReason) {
+					n++
+				}
+			default:
+				return n
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		annotation *string
+		want       int
+	}{
+		{"past the cap", ptr.To("70"), 1},
+		{"unreadable", ptr.To("seven"), 1},
+		{"negative", ptr.To("-3"), 1},
+		{"usable", ptr.To("5"), 0},
+		{"absent", nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := a2aTestAgent()
+			if tc.annotation != nil {
+				agent.Annotations = map[string]string{a2aChartPodsAnnotation: *tc.annotation}
+			}
+			if _, why := a2aChartPodsCount(agent); (why != "") != (tc.want > 0) {
+				t.Fatalf("a2aChartPodsCount's reason = %q", why)
+			}
+			scheme := setupScheme()
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, discordBotSecret(agent)).
+				WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+				WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+			rec := record.NewFakeRecorder(256)
+			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: rec}
+			ctx := context.Background()
+			for range 2 {
+				if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := warnings(rec); got != tc.want {
+				t.Fatalf("%d %s events over two passes of one generation, want %d", got, a2aChartPodsDiscardedReason, tc.want)
+			}
+			agent.Generation++
+			if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
+				t.Fatal(err)
+			}
+			if got := warnings(rec); got != tc.want {
+				t.Fatalf("%d %s events after a new generation, want %d", got, a2aChartPodsDiscardedReason, tc.want)
+			}
+			// An annotation edit leaves the generation alone; a new bad value
+			// still warns, once.
+			agent.Annotations = map[string]string{a2aChartPodsAnnotation: "99"}
+			for range 2 {
+				if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := warnings(rec); got != 1 {
+				t.Fatalf("%d %s events after a new bad value at the same generation, want 1", got, a2aChartPodsDiscardedReason)
+			}
+			// A usable value in between re-arms it: the same bad value again
+			// warns once more.
+			agent.Annotations = map[string]string{a2aChartPodsAnnotation: "5"}
+			if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
+				t.Fatal(err)
+			}
+			agent.Annotations = map[string]string{a2aChartPodsAnnotation: "99"}
+			if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
+				t.Fatal(err)
+			}
+			if got := warnings(rec); got != 1 {
+				t.Fatalf("%d %s events for a bad value back after a usable one, want 1", got, a2aChartPodsDiscardedReason)
+			}
+		})
+	}
+}
+
+// a2aNATSExporterOf is the exporter sidecar in a rendered NATS pod, or nil.
+func a2aNATSExporterOf(spec corev1.PodSpec) *corev1.Container {
+	for i := range spec.Containers {
+		if spec.Containers[i].Name == a2aNATSExporterContainerName {
+			return &spec.Containers[i]
+		}
+	}
+	return nil
+}
+
+// The exporter sidecar rides every NATS pod, on a one-server bus and on each
+// server of a cluster, at the pinned default unless A2A_NATS_EXPORTER_IMAGE
+// names another, and the server stays the first container (every other test
+// reads Containers[0] as the server). It reads its own server's monitor port
+// over loopback, by the constant, and listens on a2aNATSMetricsPort.
+func TestTheNATSPodCarriesTheExporterSidecar(t *testing.T) {
+	wantURL := "http://127.0.0.1:" + strconv.Itoa(a2aNATSMonitorPort)
+	for _, replicas := range []int{1, 3} {
+		t.Run(fmt.Sprintf("busReplicas %d", replicas), func(t *testing.T) {
+			t.Setenv(a2aNATSExporterImageEnvVar, "")
+			agent := a2aTestAgentWithBusReplicas(replicas)
+			sts := buildA2ANATSStatefulSet(agent, "conf-hash")
+			if got := int(*sts.Spec.Replicas); got != replicas {
+				t.Fatalf("rendered %d servers, want %d", got, replicas)
+			}
+			spec := sts.Spec.Template.Spec
+			names := make([]string, 0, len(spec.Containers))
+			for _, c := range spec.Containers {
+				names = append(names, c.Name)
+			}
+			if !slices.Equal(names, []string{"nats", buildA2ANATSReloaderContainer().Name, a2aNATSExporterContainerName}) {
+				t.Fatalf("containers = %v, want the server first, its config reloader, then the exporter", names)
+			}
+			exporter := a2aNATSExporterOf(spec)
+			if exporter == nil {
+				t.Fatalf("no %s container in the NATS pod", a2aNATSExporterContainerName)
+			}
+			if exporter.Image != defaultA2ANATSExporterImage {
+				t.Errorf("exporter image = %q, want the pinned default %q", exporter.Image, defaultA2ANATSExporterImage)
+			}
+			if !strings.HasSuffix(defaultA2ANATSExporterImage, "@sha256:4b8ddc1c86fec360b5cd3d5e1fbc6fb52bdafd5805bba3901cc52926538af255") {
+				t.Errorf("the default exporter image %q is not pinned to the reviewed index digest", defaultA2ANATSExporterImage)
+			}
+			wantArgs := []string{"-port=" + strconv.Itoa(int(a2aNATSMetricsPort)), "-varz", "-jsz=all", wantURL}
+			if !reflect.DeepEqual(exporter.Args, wantArgs) {
+				t.Errorf("exporter args = %q, want %q (the monitor port over loopback, and nothing else)", exporter.Args, wantArgs)
+			}
+			wantCommand := []string{"/bin/sh", "-c", a2aNATSExporterSupervisor, a2aNATSExporterBinary}
+			if !reflect.DeepEqual(exporter.Command, wantCommand) {
+				t.Errorf("exporter command = %q, want the supervisor loop running %s", exporter.Command, a2aNATSExporterBinary)
+			}
+			if !reflect.DeepEqual(exporter.Env, []corev1.EnvVar{{Name: "GOMEMLIMIT", Value: a2aNATSExporterGoMemLimit}}) {
+				t.Errorf("exporter env = %+v, want GOMEMLIMIT=%s and nothing else", exporter.Env, a2aNATSExporterGoMemLimit)
+			}
+			if len(exporter.Ports) != 1 || exporter.Ports[0].Name != a2aNATSMetricsPortName ||
+				exporter.Ports[0].ContainerPort != a2aNATSMetricsPort || (exporter.Ports[0].Protocol != "" && exporter.Ports[0].Protocol != corev1.ProtocolTCP) {
+				t.Errorf("exporter ports = %+v, want one TCP %s on %d", exporter.Ports, a2aNATSMetricsPortName, a2aNATSMetricsPort)
+			}
+
+			t.Setenv(a2aNATSExporterImageEnvVar, "mirror.example/prometheus-nats-exporter:0.20.3")
+			if got := a2aNATSExporterOf(buildA2ANATSStatefulSet(agent, "conf-hash").Spec.Template.Spec); got == nil || got.Image != "mirror.example/prometheus-nats-exporter:0.20.3" {
+				t.Errorf("%s ignored: exporter = %+v", a2aNATSExporterImageEnvVar, got)
+			}
+		})
+	}
+}
+
+// An install that overrides the NATS image and not the exporter's mirrors the
+// bus's images, and the default exporter reference would not pull there. The
+// pod renders without the sidecar then, so a missing image cannot keep a
+// server out of the bus, and the reconcile warns.
+func TestTheNATSPodOmitsTheExporterWhenOnlyTheServerImageIsOverridden(t *testing.T) {
+	for _, tc := range []struct {
+		nats, exporter string
+		wantExporter   bool
+	}{
+		{"", "", true},
+		{"", "mirror.example/prometheus-nats-exporter:0.20.3", true},
+		{"mirror.example/nats:2.10-alpine", "mirror.example/prometheus-nats-exporter:0.20.3", true},
+		{"mirror.example/nats:2.10-alpine", "", false},
+	} {
+		t.Run(fmt.Sprintf("nats %q exporter %q", tc.nats, tc.exporter), func(t *testing.T) {
+			t.Setenv(a2aNATSImageEnvVar, tc.nats)
+			t.Setenv(a2aNATSExporterImageEnvVar, tc.exporter)
+			for _, replicas := range []int{1, 3} {
+				spec := buildA2ANATSStatefulSet(a2aTestAgentWithBusReplicas(replicas), "h").Spec.Template.Spec
+				if got := a2aNATSExporterOf(spec) != nil; got != tc.wantExporter {
+					t.Errorf("busReplicas %d: exporter rendered = %v, want %v", replicas, got, tc.wantExporter)
+				}
+				if len(spec.Containers) == 0 || spec.Containers[0].Name != "nats" {
+					t.Errorf("busReplicas %d: the server is not the pod's first container", replicas)
+				}
+			}
+		})
+	}
+}
+
+func TestTheReconcileWarnsWhenTheExporterIsOmitted(t *testing.T) {
+	for _, tc := range []struct {
+		exporter string
+		wantWarn bool
+	}{{"", true}, {"mirror.example/prometheus-nats-exporter:0.20.3", false}} {
+		t.Run(fmt.Sprintf("exporter %q", tc.exporter), func(t *testing.T) {
+			t.Setenv(a2aNATSImageEnvVar, "mirror.example/nats:2.10-alpine")
+			t.Setenv(a2aNATSExporterImageEnvVar, tc.exporter)
+			agent := a2aTestAgent()
+			scheme := setupScheme()
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, discordBotSecret(agent)).
+				WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+				WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+			rec := record.NewFakeRecorder(256)
+			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: rec, OperatorNamespace: agent.Namespace}
+			if _, err := r.reconcileA2A(context.Background(), agent, homeChannelRecord{}); err != nil {
+				t.Fatal(err)
+			}
+			warned := false
+			for len(rec.Events) > 0 {
+				e := <-rec.Events
+				if strings.HasPrefix(e, corev1.EventTypeWarning+" "+a2aNATSExporterOmittedReason+" ") {
+					warned = strings.Contains(e, a2aNATSExporterImageEnvVar)
+				}
+			}
+			if warned != tc.wantWarn {
+				t.Errorf("warned naming %s = %v, want %v", a2aNATSExporterImageEnvVar, warned, tc.wantWarn)
+			}
+		})
+	}
+}
+
+// The exporter runs as the server does: non-root (the image sets no USER, so
+// the UID is the pod's to say), no escalation, a read-only root, no
+// capabilities, the runtime's seccomp profile, and requests and limits a
+// limits-requiring ResourceQuota admits. No preStop: it exits on SIGTERM while
+// the server's lame duck runs.
+func TestTheNATSExporterIsHardened(t *testing.T) {
+	for _, replicas := range []int{1, 3} {
+		t.Run(fmt.Sprintf("busReplicas %d", replicas), func(t *testing.T) {
+			exporter := a2aNATSExporterOf(buildA2ANATSStatefulSet(a2aTestAgentWithBusReplicas(replicas), "h").Spec.Template.Spec)
+			if exporter == nil {
+				t.Fatal("no exporter container")
+			}
+			sc := exporter.SecurityContext
+			if sc == nil {
+				t.Fatal("exporter has no securityContext")
+			}
+			if sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot {
+				t.Errorf("runAsNonRoot = %v, want true", sc.RunAsNonRoot)
+			}
+			if sc.RunAsUser == nil || *sc.RunAsUser == 0 || sc.RunAsGroup == nil || *sc.RunAsGroup == 0 {
+				t.Errorf("runAsUser/runAsGroup = %v/%v, want an explicit non-root pair", sc.RunAsUser, sc.RunAsGroup)
+			}
+			if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+				t.Errorf("allowPrivilegeEscalation = %v, want false", sc.AllowPrivilegeEscalation)
+			}
+			if sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
+				t.Errorf("readOnlyRootFilesystem = %v, want true", sc.ReadOnlyRootFilesystem)
+			}
+			if sc.Capabilities == nil || !reflect.DeepEqual(sc.Capabilities.Drop, []corev1.Capability{"ALL"}) || len(sc.Capabilities.Add) != 0 {
+				t.Errorf("capabilities = %+v, want drop ALL and add nothing", sc.Capabilities)
+			}
+			if sc.SeccompProfile == nil || sc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+				t.Errorf("seccompProfile = %+v, want RuntimeDefault", sc.SeccompProfile)
+			}
+			if sc.Privileged != nil && *sc.Privileged {
+				t.Error("exporter is privileged")
+			}
+			for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage} {
+				if _, ok := exporter.Resources.Requests[name]; !ok {
+					t.Errorf("exporter has no %s request", name)
+				}
+				if _, ok := exporter.Resources.Limits[name]; !ok {
+					t.Errorf("exporter has no %s limit", name)
+				}
+			}
+			if exporter.Lifecycle != nil {
+				t.Errorf("exporter lifecycle = %+v, want none (no preStop: it exits on SIGTERM)", exporter.Lifecycle)
+			}
+			if len(exporter.VolumeMounts) != 0 {
+				t.Errorf("exporter mounts %+v, want nothing (it reads the server over loopback)", exporter.VolumeMounts)
+			}
+		})
+	}
+}
+
+// The collector and the operator reach the exporter, and the collector
+// nothing else on the NATS pod: one rule names a2aNATSMetricsPort, its one
+// port is that TCP port, and its peers are every pod in the managed-Prometheus
+// namespace (the selector the A2A gateway's metrics rule uses) and, when the
+// operator knows its own identity, the operator's pod.
+func TestTheBusFenceAdmitsTheCollectorAndTheOperatorOnTheExporterPortAlone(t *testing.T) {
+	for _, tc := range []struct {
+		replicas     int
+		operatorNS   string
+		wantOperator bool
+	}{{1, "", false}, {3, "", false}, {1, "kube-agents-system", true}, {3, "kube-agents-system", true}} {
+		t.Run(fmt.Sprintf("busReplicas %d, operator namespace %q", tc.replicas, tc.operatorNS), func(t *testing.T) {
+			t.Setenv(operatorNamespaceEnvVar, tc.operatorNS)
+			t.Setenv(operatorServiceAccountEnvVar, "kube-agents-operator")
+			np := buildA2ANATSNetworkPolicy(a2aTestAgentWithBusReplicas(tc.replicas))
+			var rules []networkingv1.NetworkPolicyIngressRule
+			for _, rule := range np.Spec.Ingress {
+				for _, p := range rule.Ports {
+					if p.Port != nil && p.Port.IntValue() == int(a2aNATSMetricsPort) {
+						rules = append(rules, rule)
+						break
+					}
+				}
+			}
+			if len(rules) != 1 {
+				t.Fatalf("the fence has %d rules naming %d, want exactly one", len(rules), a2aNATSMetricsPort)
+			}
+			rule := rules[0]
+			if len(rule.Ports) != 1 || rule.Ports[0].Protocol == nil || *rule.Ports[0].Protocol != corev1.ProtocolTCP ||
+				rule.Ports[0].EndPort != nil || rule.Ports[0].Port.IntValue() != int(a2aNATSMetricsPort) {
+				t.Errorf("the collector rule opens %+v, want TCP %d alone", rule.Ports, a2aNATSMetricsPort)
+			}
+			want := map[string]string{labelMetadataName: gmpNamespace}
+			wantPeers := 1
+			if tc.wantOperator {
+				wantPeers = 2
+			}
+			if len(rule.From) != wantPeers || rule.From[0].PodSelector != nil || rule.From[0].IPBlock != nil ||
+				rule.From[0].NamespaceSelector == nil || len(rule.From[0].NamespaceSelector.MatchExpressions) != 0 ||
+				!reflect.DeepEqual(rule.From[0].NamespaceSelector.MatchLabels, want) {
+				t.Fatalf("the exporter rule's peers = %+v, want the namespace %s first, and %d peers", rule.From, gmpNamespace, wantPeers)
+			}
+			if !tc.wantOperator {
+				return
+			}
+			// The operator's pod, by the namespace it runs in and the
+			// bus-client label its pod template carries: the bus-stream
+			// check's scrape (BusStreamPoller), and nothing wider.
+			operator := rule.From[1]
+			if operator.IPBlock != nil || operator.NamespaceSelector == nil || operator.PodSelector == nil ||
+				len(operator.NamespaceSelector.MatchExpressions) != 0 || len(operator.PodSelector.MatchExpressions) != 0 ||
+				!reflect.DeepEqual(operator.NamespaceSelector.MatchLabels, map[string]string{corev1.LabelMetadataName: tc.operatorNS}) ||
+				!reflect.DeepEqual(operator.PodSelector.MatchLabels, map[string]string{a2aOperatorBusClientLabel: a2aOperatorBusClientLabelValue}) {
+				t.Errorf("the exporter rule's operator peer = %+v, want the operator pod in %s alone", operator, tc.operatorNS)
+			}
+		})
+	}
+}
+
+// 8222 is reached through the operator's own rule alone (#4226's reload
+// confirmation; TestTheMonitorPortAdmitsTheOperatorAlone holds its peer): no
+// other ingress rule on the bus fence names it, by number or by the container
+// port's name, covers it with a range, or opens every port. Without the
+// operator's identity there is no such rule and nothing names 8222 at all.
+// The readiness probe enters from the node and the exporter over loopback,
+// neither of which the fence governs.
+func TestTheBusFenceAdmitsNoPeerOnTheMonitorPort(t *testing.T) {
+	for _, identity := range []bool{false, true} {
+		for _, replicas := range []int{1, 3} {
+			t.Run(fmt.Sprintf("operator identity %v, busReplicas %d", identity, replicas), func(t *testing.T) {
+				if identity {
+					t.Setenv(operatorNamespaceEnvVar, "kube-agents-system")
+					t.Setenv(operatorServiceAccountEnvVar, "kube-agents-controller-manager")
+				} else {
+					t.Setenv(operatorNamespaceEnvVar, "")
+					t.Setenv(operatorServiceAccountEnvVar, "")
+				}
+				operatorRules := 0
+				np := buildA2ANATSNetworkPolicy(a2aTestAgentWithBusReplicas(replicas))
+				for i, rule := range np.Spec.Ingress {
+					// The operator's own 8222 rule: that one port, by
+					// number, from the operator's peer and nothing else.
+					if len(rule.Ports) == 1 && rule.Ports[0].Port != nil && rule.Ports[0].Port.Type == intstr.Int &&
+						rule.Ports[0].Port.IntValue() == a2aNATSMonitorPort && rule.Ports[0].EndPort == nil &&
+						reflect.DeepEqual(rule.From, a2aOperatorNATSPeers()) && len(rule.From) > 0 {
+						operatorRules++
+						continue
+					}
+					if len(rule.Ports) == 0 {
+						t.Errorf("ingress rule %d opens every port, 8222 included: %+v", i, rule)
+					}
+					for _, p := range rule.Ports {
+						if p.Port == nil {
+							t.Errorf("ingress rule %d opens every port, 8222 included: %+v", i, p)
+							continue
+						}
+						if p.Port.Type == intstr.String {
+							if p.Port.StrVal == "monitor" {
+								t.Errorf("ingress rule %d admits the monitor port by name: %+v", i, rule)
+							}
+							continue
+						}
+						lo, hi := p.Port.IntValue(), p.Port.IntValue()
+						if p.EndPort != nil {
+							hi = int(*p.EndPort)
+						}
+						if lo <= a2aNATSMonitorPort && a2aNATSMonitorPort <= hi {
+							t.Errorf("ingress rule %d admits %d: %+v", i, a2aNATSMonitorPort, rule)
+						}
+					}
+				}
+				want := 0
+				if identity {
+					want = 1
+				}
+				if operatorRules != want {
+					t.Errorf("%d operator rules on 8222, want %d", operatorRules, want)
+				}
+			})
+		}
+	}
+}
+
+// quotedLines are the quoted entries of a rendered permission list, one per
+// line, in order.
+func quotedLines(block string) []string {
+	var out []string
+	for _, line := range strings.Split(block, "\n") {
+		line = strings.TrimSuffix(strings.TrimSpace(line), ",")
+		if strings.HasPrefix(line, `"`) {
+			out = append(out, strings.Trim(line, `"`))
+		}
+	}
+	return out
+}
+
+// sessionRouteAgent is a2aTestAgent on the session route with a stored cap,
+// so resolveA2ADefaultRoute says session when sessionCap is above 0 and
+// platform (no room for a session) when it is 0.
+func sessionRouteAgent(sessionCap int) *agentv1alpha1.PlatformAgent {
+	agent := a2aTestAgent()
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{DefaultRoute: ptr.To(agentv1alpha1.DefaultRouteSession)}}
+	agent.Status.EffectiveSessionCap = ptr.To(sessionCap)
+	return agent
+}
+
+// The session route's cluster view is on by default (#6538, 2026-11-20;
+// #6987): with the operator's flag unset it follows the resolved route,
+// fallbacks included, and the flag overrides it either way until the view is
+// replaced (#6483). Any other value of the flag is off, so a typo never
+// widens the fence.
+func TestTheSessionClusterViewFollowsTheRouteAndTheFlagOverridesIt(t *testing.T) {
+	agents := map[string]*agentv1alpha1.PlatformAgent{
+		"platform":                    a2aTestAgent(),
+		"session":                     sessionRouteAgent(4),
+		"session falling to platform": sessionRouteAgent(0),
+		"session held by a pruned CRD": func() *agentv1alpha1.PlatformAgent {
+			a := sessionRouteAgent(4)
+			a.Status.EffectiveSessionCap = nil
+			apimeta.SetStatusCondition(&a.Status.Conditions, metav1.Condition{Type: sessionCapFittedConditionType, Status: metav1.ConditionTrue, Reason: sessionCapPrunedReason})
+			return a
+		}(),
+	}
+	for _, tc := range []struct {
+		flag, route string
+		want        bool
+	}{
+		{"", "platform", false},
+		{"", "session", true},
+		{"", "session falling to platform", false},
+		{"", "session held by a pruned CRD", false},
+		{"true", "platform", true},
+		{"true", "session", true},
+		{"true", "session falling to platform", true},
+		{"false", "platform", false},
+		{"false", "session", false},
+		{"yes", "session", false},
+		{"TRUE", "platform", false},
+	} {
+		t.Run(tc.flag+"/"+tc.route, func(t *testing.T) {
+			t.Setenv(a2aSessionClusterViewEnvVar, tc.flag)
+			if got := a2aSessionClusterViewEnabled(agents[tc.route]); got != tc.want {
+				t.Errorf("a2aSessionClusterViewEnabled = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// On the session route with no flag set, the gateway is handed the whole
+// cluster view, as it is with the flag "true": the switch and the addresses
+// the spawner gives a session pod. On the platform route it is handed none.
+func TestTheSessionRouteRendersTheClusterViewWithNoFlag(t *testing.T) {
+	envOf := func(agent *agentv1alpha1.PlatformAgent) map[string]corev1.EnvVar {
+		env := map[string]corev1.EnvVar{}
+		for _, e := range buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env {
+			env[e.Name] = e
+		}
+		return env
+	}
+	t.Setenv(a2aSessionClusterViewEnvVar, "")
+	agent := sessionRouteAgent(4)
+	on := envOf(agent)
+	if on["A2A_SESSION_CLUSTER_VIEW"].Value != "true" {
+		t.Errorf("A2A_SESSION_CLUSTER_VIEW = %+v on the session route with no flag, want true", on["A2A_SESSION_CLUSTER_VIEW"])
+	}
+	for name, want := range map[string]string{
+		"A2A_CREDENTIAL_PROXY_URL":    credentialProxyBaseURL(agent),
+		"A2A_KUBE_PROXY_URL":          kubeProxyURL(agent),
+		"A2A_KUBE_PROXY_CA_CONFIGMAP": kubeProxyCABundleName(agent),
+	} {
+		if on[name].Value != want {
+			t.Errorf("%s = %+v on the session route with no flag, want %s", name, on[name], want)
+		}
+	}
+	off := envOf(a2aTestAgent())
+	for _, name := range []string{"A2A_SESSION_CLUSTER_VIEW", "A2A_KUBE_PROXY_URL"} {
+		if _, ok := off[name]; ok {
+			t.Errorf("%s rendered on the platform route with no flag", name)
+		}
+	}
+	t.Setenv(a2aSessionClusterViewEnvVar, "false")
+	if _, ok := envOf(agent)["A2A_SESSION_CLUSTER_VIEW"]; ok {
+		t.Error("the cluster view rendered on the session route with the flag \"false\"")
+	}
+}
+
+// TestTheSessionCapResolvesBeforeAnythingRendersFromTheRoute: the session
+// pods' cluster view reads the resolved route, so the pass resolves the
+// session cap before kube-proxy and the broker render, not only before the
+// workload and the gateway. Otherwise one pass could render the view on the
+// broker from the stored status and off on the gateway from this pass's
+// reading (#6987).
+func TestTheSessionCapResolvesBeforeAnythingRendersFromTheRoute(t *testing.T) {
+	src, err := os.ReadFile("platformagent_controller.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(src)
+	resolve := strings.Index(text, "r.resolveA2ASessionCap(ctx, renderAgent, instance)")
+	if resolve < 0 || strings.Count(text, "r.resolveA2ASessionCap(ctx, renderAgent, instance)") != 1 {
+		t.Fatal("the reconcile resolves the session cap other than once")
+	}
+	for _, render := range []string{"r.reconcileKubeProxy(ctx, renderAgent", "r.reconcileCredentialProxy(ctx, renderAgent", "r.reconcileWorkload(ctx, renderAgent"} {
+		if at := strings.Index(text, render); at < 0 || at < resolve {
+			t.Errorf("%s renders before the session cap is resolved", render)
+		}
+	}
+}
+
+func TestBuildA2AGatewayDeploymentForwardsLiteralProxyEnv(t *testing.T) {
+	agent := a2aTestAgent()
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+		Env: []corev1.EnvVar{
+			{Name: "UNRELATED_FLAG", Value: "true"},
+			{Name: "HTTP_PROXY", Value: "http://proxy.corp.example:3128"},
+			{Name: "HTTPS_PROXY", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "proxy-secret"},
+				Key:                  "https-proxy",
+			}}},
+			{Name: "NO_PROXY", Value: "127.0.0.1,localhost,.svc,.svc.cluster.local"},
+			{Name: "http_proxy", Value: "http://lower-proxy.corp.example:3128"},
+			{Name: "https_proxy", Value: "http://lower-https.corp.example:3128"},
+			{Name: "no_proxy", Value: ".cluster.local"},
+			{Name: "HTTPS_PROXY", Value: "http://https-proxy.corp.example:3128"},
+		},
+	}
+
+	dep := buildA2AGatewayDeployment(agent)
+	env := dep.Spec.Template.Spec.Containers[0].Env
+	var gotProxy []corev1.EnvVar
+	for _, ev := range env {
+		if ev.Name == "UNRELATED_FLAG" {
+			t.Fatalf("non-proxy env var UNRELATED_FLAG must not be forwarded to a2a-gateway")
+		}
+		if a2aGatewayProxyEnvNames[ev.Name] {
+			if ev.ValueFrom != nil {
+				t.Fatalf("proxy env %s forwarded with ValueFrom; only literal values are allowed", ev.Name)
+			}
+			gotProxy = append(gotProxy, ev)
+		}
+	}
+	want := []corev1.EnvVar{
+		{Name: "HTTP_PROXY", Value: "http://proxy.corp.example:3128"},
+		{Name: "NO_PROXY", Value: "127.0.0.1,localhost,.svc,.svc.cluster.local"},
+		{Name: "http_proxy", Value: "http://lower-proxy.corp.example:3128"},
+		{Name: "https_proxy", Value: "http://lower-https.corp.example:3128"},
+		{Name: "no_proxy", Value: ".cluster.local"},
+		{Name: "HTTPS_PROXY", Value: "http://https-proxy.corp.example:3128"},
+	}
+	if !reflect.DeepEqual(gotProxy, want) {
+		t.Fatalf("forwarded proxy env = %+v, want %+v", gotProxy, want)
+	}
+
+	// An agent without proxy env entries renders none on the gateway.
+	plain := a2aTestAgent()
+	plain.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+		Env: []corev1.EnvVar{{Name: "OTHER_VAR", Value: "1"}},
+	}
+	for _, ev := range buildA2AGatewayDeployment(plain).Spec.Template.Spec.Containers[0].Env {
+		if a2aGatewayProxyEnvNames[ev.Name] {
+			t.Errorf("unexpected proxy env %s rendered without proxy settings", ev.Name)
+		}
 	}
 }

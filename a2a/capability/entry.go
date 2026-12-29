@@ -1,13 +1,16 @@
 // Package capability implements the attenuating capability envelope of
 // docs/architecture/09-capability-envelope.md.
 //
-// There is no token format here, nothing is signed, and no key sits on the
-// capability path. A capability lives in the NATS KV bucket `cap`; a message
-// carries a lookup id and the revision the write returned, never the
-// capability itself. Integrity comes from two places and neither is
-// cryptography: the server's subject permissions, fixed when a client
-// authenticates, decide who could have written a key; and every reference pins
-// a revision, so an entry rewritten after it was resolved no longer resolves.
+// There is no token format here, and no key sits at any hop. A capability
+// lives in the NATS KV bucket `cap`; a message carries a lookup id and the
+// revision the write returned, never the capability itself. Integrity comes
+// from two places and neither is cryptography: the server's subject
+// permissions, fixed when a client authenticates, decide who could have
+// written a key; and every reference pins a revision, so an entry rewritten
+// after it was resolved no longer resolves. The gateway also signs the entries
+// it mints, and the verifier checks a signature when an entry carries one
+// (signing.go); an unsigned entry is still accepted, below the signed-since
+// gate (gate.go).
 //
 // The package holds the data shapes and the rules. The chain walk is in
 // verify.go and is the verification service's alone — 09 §4 is explicit that no
@@ -19,6 +22,16 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+const (
+	// scopeNamespaceKind is the kind of the Scope pair that names a
+	// namespace, as in `.../cluster/<c>/namespace/<n>`.
+	scopeNamespaceKind = "namespace"
+	// scopePairLen is the count of segments of one kind/name pair of a Scope.
+	scopePairLen = 2
 )
 
 // Tier is the authority tier an entry carries. platform, cluster-admin and
@@ -59,6 +72,7 @@ var profileTiers = map[Tier]bool{TierRead: true, TierUnattended: true}
 //	project/P/cluster/C
 //	project/P/cluster/C/ns/N
 //	project/P/location/L/cluster/C   (a profile task's target, #3659)
+//	project/P/location/L/cluster/C/namespace/N   (a namespace of that cluster, #3009)
 //
 // 09 §3's example narrows `scope: project-P` to `scope: cluster-C` with nothing
 // linking the two, which cannot be checked — a cluster named in isolation could
@@ -121,6 +135,43 @@ type Entry struct {
 	// task's child task does not hop: the gateway mints it a fresh root,
 	// naming the child's own profile at the parent's tier.
 	Profile string `json:"profile,omitempty"`
+
+	// Trigger is the unattended trigger the gateway minted this grant for
+	// (#4685, Track 2). It is set only at a tier of the unattended mode (the
+	// built-in unattended or a Tier resource of that mode, #9769), and only on
+	// a grant a trigger's submission started. profile.run is refused unless
+	// the request names this same trigger, or none when this is nil, so the
+	// trigger the dispatcher puts in the task credential is the grant's. A
+	// hop carries its parent's trigger unchanged, as it does Profile.
+	Trigger *Trigger `json:"trigger,omitempty"`
+
+	// ChildScript names the one profile script a script child may run
+	// (#8282): the name of an entry in the child profile's spec.scripts. It
+	// is set only at the read tier, on a profile grant, never beside a
+	// Trigger or Interactive. profile.run is refused unless the request names
+	// this same script, or none when this is empty. A hop carries it
+	// unchanged, as it does Trigger. A delegation never inherits it: a child
+	// task's grant is a fresh root, and its ChildScript, if any, comes from
+	// that child's own request. Readers ship a release before anything
+	// mints it.
+	ChildScript string `json:"childScript,omitempty"`
+
+	// Requester, Interactive and ScheduledRun are the run claims (#4685,
+	// Track 7), bound as Trigger is: profile.run is refused unless the
+	// request names each of them equal to the grant's, and a hop carries
+	// Requester and ScheduledRun unchanged and never carries Interactive,
+	// which is a root grant's alone (the human's own turn). Requester is the
+	// verified human who started the chain; Interactive says this grant is
+	// that human's own turn; and
+	// ScheduledRun names the user schedule a run belongs to. Requester and
+	// Interactive are independent: a user schedule's run carries its
+	// creator as Requester with ScheduledRun and without Interactive.
+	// The gateway mints them behind its default-off A2A_MINT_RUN_CLAIMS
+	// (gateway.runClaimsFor): Requester and Interactive for a human turn,
+	// and Requester and ScheduledRun for a user schedule's run (#5624).
+	Requester    *Requester    `json:"requester,omitempty"`
+	Interactive  bool          `json:"interactive,omitempty"`
+	ScheduledRun *ScheduledRun `json:"scheduledRun,omitempty"`
 
 	// Parent pins the entry this one descends from. Nil for a root.
 	Parent *Ref `json:"parent,omitempty"`
@@ -227,7 +278,8 @@ func writerOf(key string) (principal string, isRoot bool, err error) {
 // has no verb set, and treating that as an empty set would make it a subset of
 // every parent's.
 func (e Entry) Validate() error {
-	if _, ok := tierVerbs[e.Tier]; !ok {
+	t := tiers()
+	if _, ok := t.verbs[e.Tier]; !ok {
 		return refuse("entry carries a tier that is not a known tier")
 	}
 	if err := e.Scope.validate(); err != nil {
@@ -237,14 +289,61 @@ func (e Entry) Validate() error {
 		return err
 	}
 	switch {
-	case profileTiers[e.Tier] && e.Profile == "":
+	case t.profile[e.Tier] && e.Profile == "":
 		// Without this a read root with no profile would let the first
 		// hop choose any profile its chain may run.
 		return refuse("entry at a profile tier names no profile")
-	case !profileTiers[e.Tier] && e.Profile != "":
+	case !t.profile[e.Tier] && e.Profile != "":
 		return refuse("entry names a profile at a tier that is not a profile tier")
 	case e.Profile != "" && !validProfileName(e.Profile):
 		return refuse("entry carries a profile name that is not a DNS label")
+	// The run claims' combinations come before the trigger's tier rule, so
+	// each is checked by its own name even where the tier rule would refuse
+	// the same entry (a trigger is unattended-only, and neither interactive
+	// nor a scheduled run may be unattended).
+	case e.Interactive && e.Requester == nil:
+		return refuse("entry is interactive and names no requester")
+	case e.Interactive && e.Trigger != nil:
+		return refuse("entry is interactive and names a trigger")
+	case e.Interactive && e.ScheduledRun != nil:
+		return refuse("entry is interactive and names a scheduled run")
+	// By verb set, not name: an unattended-mode tier is the one without
+	// task.execute, whatever an install named it (IsInteractiveProfileTier).
+	case e.Interactive && !t.verbs[e.Tier].has(VerbTaskExecute):
+		return refuse("entry is interactive at the unattended tier")
+	case e.ScheduledRun != nil && e.Trigger != nil:
+		return refuse("entry names both a scheduled run and a trigger")
+	// A migrated schedule's run carries no run claims at all (#9880).
+	case e.Requester != nil && e.Trigger != nil && e.Trigger.Origin == lib.TriggerOriginMigrated:
+		return refuse("entry names a requester beside a migrated trigger")
+	case e.ScheduledRun != nil && !t.verbs[e.Tier].has(VerbTaskExecute):
+		return refuse("entry names a scheduled run at the unattended tier")
+	case e.Requester != nil && e.Requester.validate() != nil:
+		return refuse("entry carries a requester whose shape is not valid")
+	case e.ScheduledRun != nil && e.ScheduledRun.validate() != nil:
+		return refuse("entry carries a scheduled run whose shape is not valid")
+	// By verb set too (#9769): a trigger runs at the unattended-mode tier its
+	// profile lists, the built-in unattended or a Tier resource of that mode.
+	case e.Trigger != nil && !t.unattendedProfile(e.Tier):
+		return refuse("entry names a trigger at a tier that is not of the unattended mode")
+	// A migrated schedule's run (#9880) is held to the built-in unattended
+	// tier, the only tier its credential is carried at (taskcred), not to a
+	// Tier resource of that mode.
+	case e.Trigger != nil && e.Trigger.Origin == lib.TriggerOriginMigrated && e.Tier != TierUnattended:
+		return refuse("entry names a migrated trigger at a tier other than the built-in unattended")
+	case e.Trigger != nil && e.Trigger.validate() != nil:
+		return refuse("entry carries a trigger whose shape is not valid")
+	// The child-script claim (#8282): read tier only, on a profile grant,
+	// alone. The profile rule above already refuses one at a tier with no
+	// profile; these name its own rules.
+	case e.ChildScript != "" && e.Tier != TierRead:
+		return refuse("entry names a child script at a tier that is not read")
+	case e.ChildScript != "" && e.Trigger != nil:
+		return refuse("entry names both a child script and a trigger")
+	case e.ChildScript != "" && e.Interactive:
+		return refuse("entry is interactive and names a child script")
+	case e.ChildScript != "" && lib.ValidateChildScript(e.ChildScript) != nil:
+		return refuse("entry carries a child script whose name is not valid")
 	}
 	if e.Parent != nil {
 		if e.Parent.Key == "" {
@@ -288,6 +387,29 @@ func (s Scope) validate() error {
 	return nil
 }
 
+// IsProject reports whether s is a project's scope, `project/<id>` and
+// nothing below it (#6667, docs/designs/profile-reads-with-no-cluster.md row
+// 3): the scope of a task whose target names a project and no cluster.
+func (s Scope) IsProject() bool {
+	segs := strings.Split(string(s), "/")
+	return len(segs) == 2 && segs[0] == "project" && segs[1] != ""
+}
+
+// HasNamespace reports whether s names a namespace below another resource: a
+// `namespace/<n>` pair after its first pair, as in
+// `project/<p>/location/<l>/cluster/<c>/namespace/<n>` (#3009,
+// docs/designs/profile-namespace-bound.md row 2). The install's own scope,
+// `namespace/<ns>` (NamespaceScope), is one pair and is not one.
+func (s Scope) HasNamespace() bool {
+	segs := strings.Split(string(s), "/")
+	for i := scopePairLen; i+1 < len(segs); i += scopePairLen {
+		if segs[i] == scopeNamespaceKind {
+			return true
+		}
+	}
+	return false
+}
+
 // Contains reports whether s contains other: every segment of s is a prefix of
 // other's, segment-wise. A scope contains itself.
 func (s Scope) Contains(other Scope) bool {
@@ -312,22 +434,44 @@ func (s Scope) Contains(other Scope) bool {
 // do. What this rule buys is the bound that makes that survivable — a hop
 // cannot exceed what it was delegated.
 func Narrows(parent, child Entry) error {
-	ps, ok := tierVerbs[parent.Tier]
+	t := tiers()
+	ps, ok := t.verbs[parent.Tier]
 	if !ok {
 		return refuse("parent carries a tier that is not a known tier")
 	}
-	cs, ok := tierVerbs[child.Tier]
+	cs, ok := t.verbs[child.Tier]
 	if !ok {
 		return refuse("child carries a tier that is not a known tier")
 	}
 	if !cs.subsetOf(ps) {
 		return refuse("child widens the tier: its verb set is not inside the parent's")
 	}
-	if (profileTiers[parent.Tier] || profileTiers[child.Tier]) && child.Tier != parent.Tier {
+	if (t.profile[parent.Tier] || t.profile[child.Tier]) && child.Tier != parent.Tier {
 		return refuse("child widens the tier: a profile tier narrows only to itself")
 	}
 	if child.Profile != parent.Profile {
 		return refuse("child changes or drops the parent's profile")
+	}
+	if !child.Trigger.equal(parent.Trigger) {
+		return refuse("child changes or drops the parent's trigger")
+	}
+	// A hop is the same chain (Profile, above), so it runs the same script:
+	// it carries the child-script claim unchanged and never adds, drops or
+	// changes it (#8282).
+	if child.ChildScript != parent.ChildScript {
+		return refuse("child changes, adds or drops the parent's child script")
+	}
+	// interactive is only ever a root grant's: the human's own turn
+	// (bnaylor on #5624, q3 A, 2026-11-28). No hop carries it, so a task
+	// below the human's turn never reads as that turn.
+	if child.Interactive {
+		return refuse("child is interactive; only a root grant may be")
+	}
+	if !child.Requester.equal(parent.Requester) {
+		return refuse("child changes or drops the parent's requester")
+	}
+	if !child.ScheduledRun.equal(parent.ScheduledRun) {
+		return refuse("child changes or drops the parent's scheduled run")
 	}
 	if !parent.Scope.Contains(child.Scope) {
 		return refuse("child widens the scope")

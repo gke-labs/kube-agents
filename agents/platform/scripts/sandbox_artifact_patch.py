@@ -67,8 +67,8 @@ delivered as ``tmp8ug1ke`` is a worse bug than the one this fixes.
 
 The notice keeps naming the agent's own path, not the staged one, because the
 staged one is deleted before the message is read and describes nothing anyone
-can act on. ``google_chat_relay_patch`` and the build-time attachment-notice
-patch both ask ``original_path`` below for the translation.
+can act on. ``google_chat_relay_patch`` asks ``original_path`` below for the
+translation.
 """
 
 from __future__ import annotations

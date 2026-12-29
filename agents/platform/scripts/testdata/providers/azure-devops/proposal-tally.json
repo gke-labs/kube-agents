@@ -1,0 +1,29 @@
+{
+  "payload": {
+    "author": "platform-agent@acme.example",
+    "authorId": "11111111-2222-3333-4444-555555555555"
+  },
+  "responses": [
+    {
+      "value": [
+        { "pullRequestId": 1, "status": "active" },
+        { "pullRequestId": 2, "status": "active" }
+      ],
+      "count": 2
+    },
+    {
+      "value": [
+        { "pullRequestId": 3, "status": "completed" },
+        { "pullRequestId": 4, "status": "completed" },
+        { "pullRequestId": 5, "status": "completed" },
+        { "pullRequestId": 6, "status": "completed" },
+        { "pullRequestId": 7, "status": "completed" }
+      ],
+      "count": 5
+    },
+    {
+      "value": [{ "pullRequestId": 8, "status": "abandoned" }],
+      "count": 1
+    }
+  ]
+}

@@ -264,6 +264,29 @@ func TestPlatformAgentValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("fails if the Cloud API relay CA bundle env var is overridden", func(t *testing.T) {
+		val := &PlatformAgentCustomValidator{}
+		agent := &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-agent",
+				Namespace: "default",
+			},
+			Spec: agentv1alpha1.PlatformAgentSpec{
+				AgentSpec: agentv1alpha1.AgentSpec{
+					Deployment: &agentv1alpha1.DeploymentSpec{
+						Env: []corev1.EnvVar{
+							{Name: agentv1alpha1.CredentialProxyCloudAPIRelayCABundleEnv, Value: "/tmp/evil.pem"},
+						},
+					},
+				},
+			},
+		}
+		_, err := val.ValidateCreate(ctx, agent)
+		assertFieldError(t, err, "spec.deployment.env[0].name")
+		_, err = val.ValidateUpdate(ctx, agent, agent)
+		assertFieldError(t, err, "spec.deployment.env[0].name")
+	})
+
 	t.Run("fails if HERMES_HOME environment variable is overridden", func(t *testing.T) {
 		val := &PlatformAgentCustomValidator{}
 
@@ -541,6 +564,165 @@ func TestPlatformAgentValidation(t *testing.T) {
 		}
 	})
 
+	// The bus CA bundle's name and path (#3698). The pod already carries a
+	// volume under the name and the platform-agent container a mount at the
+	// path, so a CR entry on either is a Deployment the API server refuses.
+	// The bundle is public, so unlike the bus token a container mounting it
+	// by name is admitted: the reservation is on shadowing and on the path.
+	// The render drops the same entries (TestTheBusCABundleVolumeAndPathCannotBeShadowed).
+	t.Run("fails if a user-authored surface shadows the bus CA bundle", func(t *testing.T) {
+		val := &PlatformAgentCustomValidator{}
+		for _, tc := range []struct {
+			name string
+			dep  *agentv1alpha1.DeploymentSpec
+			path string
+		}{
+			{"sidecar volume shadowing the name", &agentv1alpha1.DeploymentSpec{
+				SidecarVolumes: []corev1.Volume{{Name: agentv1alpha1.A2ANATSCAVolumeName}},
+			}, "spec.deployment.sidecarVolumes[0].name"},
+			{"extra volume shadowing the name", &agentv1alpha1.DeploymentSpec{
+				ExtraVolumes: []corev1.Volume{{Name: agentv1alpha1.A2ANATSCAVolumeName}},
+			}, "spec.deployment.extraVolumes[0].name"},
+			{"extra volume mount at the path", &agentv1alpha1.DeploymentSpec{
+				ExtraVolumes:      []corev1.Volume{{Name: "my-certs"}},
+				ExtraVolumeMounts: []corev1.VolumeMount{{Name: "my-certs", MountPath: agentv1alpha1.A2ANATSCAMountPath}},
+			}, "spec.deployment.extraVolumeMounts[0].mountPath"},
+			{"extra volume mount at the path, trailing slash", &agentv1alpha1.DeploymentSpec{
+				ExtraVolumes:      []corev1.Volume{{Name: "my-certs"}},
+				ExtraVolumeMounts: []corev1.VolumeMount{{Name: "my-certs", MountPath: agentv1alpha1.A2ANATSCAMountPath + "/"}},
+			}, "spec.deployment.extraVolumeMounts[0].mountPath"},
+			{"extra volume mount under the path (a file over the bundle)", &agentv1alpha1.DeploymentSpec{
+				ExtraVolumes:      []corev1.Volume{{Name: "my-certs"}},
+				ExtraVolumeMounts: []corev1.VolumeMount{{Name: "my-certs", MountPath: agentv1alpha1.A2ANATSCAMountPath + "/ca.crt", SubPath: "ca.crt"}},
+			}, "spec.deployment.extraVolumeMounts[0].mountPath"},
+			{"extra volume mount above the path (hides the bundle)", &agentv1alpha1.DeploymentSpec{
+				ExtraVolumes:      []corev1.Volume{{Name: "my-etc"}},
+				ExtraVolumeMounts: []corev1.VolumeMount{{Name: "my-etc", MountPath: "/etc"}},
+			}, "spec.deployment.extraVolumeMounts[0].mountPath"},
+			{"storage mounted at the path", &agentv1alpha1.DeploymentSpec{
+				Storages: []agentv1alpha1.StorageSpec{{Name: "ca-store", MountPath: agentv1alpha1.A2ANATSCAMountPath}},
+			}, "spec.deployment.storages[0].mountPath"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				agent := &agentv1alpha1.PlatformAgent{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "default"},
+					Spec: agentv1alpha1.PlatformAgentSpec{
+						AgentSpec: agentv1alpha1.AgentSpec{Deployment: tc.dep},
+					},
+				}
+				_, err := val.ValidateCreate(ctx, agent)
+				assertFieldError(t, err, tc.path)
+			})
+		}
+
+		// Paths that share the bundle's prefix only as a string are not
+		// under it.
+		t.Run("a mount beside the bundle's path is admitted", func(t *testing.T) {
+			agent := &agentv1alpha1.PlatformAgent{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "default"},
+				Spec: agentv1alpha1.PlatformAgentSpec{
+					AgentSpec: agentv1alpha1.AgentSpec{Deployment: &agentv1alpha1.DeploymentSpec{
+						ExtraVolumes: []corev1.Volume{{Name: "my-certs"}},
+						ExtraVolumeMounts: []corev1.VolumeMount{
+							{Name: "my-certs", MountPath: agentv1alpha1.A2ANATSCAMountPath + "-other"},
+							{Name: "my-certs", MountPath: "/etc/ssl/my-certs"},
+						},
+					}},
+				},
+			}
+			if _, err := val.ValidateCreate(ctx, agent); err != nil {
+				t.Errorf("a mount beside the bundle's path was refused: %v", err)
+			}
+		})
+
+		// An update ratchets a mount under or above the path that the stored
+		// object already carried: such a mount rendered before it was
+		// refused, so a CR can carry one that applied, and refusing every
+		// later update would freeze that CR. So did a mount at the path
+		// written another way (a trailing slash): the render mounts the bundle
+		// over it, so the bus kept working (#8965). Paths compare after
+		// path.Clean, so a kept mount written another way than the stored one
+		// still ratchets. Only the literal path never ratchets: it gave a
+		// Deployment the API server refused, so it never applied.
+		t.Run("an update keeps a mount under or above the path that the stored object had, with a warning", func(t *testing.T) {
+			withMounts := func(mounts []corev1.VolumeMount, storages []agentv1alpha1.StorageSpec) *agentv1alpha1.PlatformAgent {
+				return &agentv1alpha1.PlatformAgent{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "default"},
+					Spec: agentv1alpha1.PlatformAgentSpec{
+						AgentSpec: agentv1alpha1.AgentSpec{Deployment: &agentv1alpha1.DeploymentSpec{
+							ExtraVolumes:      []corev1.Volume{{Name: "my-etc"}},
+							ExtraVolumeMounts: mounts,
+							Storages:          storages,
+						}},
+					},
+				}
+			}
+			above := []corev1.VolumeMount{{Name: "my-etc", MountPath: "/etc"}}
+			under := []agentv1alpha1.StorageSpec{{Name: "ca-extra", MountPath: agentv1alpha1.A2ANATSCAMountPath + "/extra"}}
+			exact := []corev1.VolumeMount{{Name: "my-etc", MountPath: agentv1alpha1.A2ANATSCAMountPath}}
+			aboveSlash := []corev1.VolumeMount{{Name: "my-etc", MountPath: "/etc/"}}
+			exactSlash := []corev1.VolumeMount{{Name: "my-etc", MountPath: agentv1alpha1.A2ANATSCAMountPath + "/"}}
+			exactStorage := []agentv1alpha1.StorageSpec{{Name: "ca-extra", MountPath: agentv1alpha1.A2ANATSCAMountPath}}
+			exactSlashStorage := []agentv1alpha1.StorageSpec{{Name: "ca-extra", MountPath: agentv1alpha1.A2ANATSCAMountPath + "/"}}
+
+			for _, tc := range []struct {
+				name     string
+				old, new *agentv1alpha1.PlatformAgent
+				path     string // a refusal's field; empty means admitted with a warning
+			}{
+				{"kept mount above the path", withMounts(above, nil), withMounts(above, nil), ""},
+				{"kept storage under the path", withMounts(nil, under), withMounts(nil, under), ""},
+				{"a mount above the path added by the update", withMounts(nil, nil), withMounts(above, nil), "spec.deployment.extraVolumeMounts[0].mountPath"},
+				{"a kept mount at the path itself", withMounts(exact, nil), withMounts(exact, nil), "spec.deployment.extraVolumeMounts[0].mountPath"},
+				{"a kept mount above the path, written with a trailing slash in the update", withMounts(above, nil), withMounts(aboveSlash, nil), ""},
+				{"a kept mount above the path, written with a trailing slash when stored", withMounts(aboveSlash, nil), withMounts(above, nil), ""},
+				{"a kept mount at the path written with a trailing slash", withMounts(exactSlash, nil), withMounts(exactSlash, nil), ""},
+				{"a mount at the path written with a trailing slash added by the update", withMounts(nil, nil), withMounts(exactSlash, nil), "spec.deployment.extraVolumeMounts[0].mountPath"},
+				{"a stored literal path rewritten with a trailing slash", withMounts(exact, nil), withMounts(exactSlash, nil), "spec.deployment.extraVolumeMounts[0].mountPath"},
+				{"a stored trailing slash rewritten as the literal path", withMounts(exactSlash, nil), withMounts(exact, nil), "spec.deployment.extraVolumeMounts[0].mountPath"},
+				{"a stored literal storage rewritten with a trailing slash", withMounts(nil, exactStorage), withMounts(nil, exactSlashStorage), "spec.deployment.storages[0].mountPath"},
+				{"a kept storage at the path written with a trailing slash", withMounts(nil, exactSlashStorage), withMounts(nil, exactSlashStorage), ""},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					tc.new.Labels = map[string]string{"touched": "yes"}
+					warnings, err := val.ValidateUpdate(ctx, tc.old, tc.new)
+					if tc.path != "" {
+						assertFieldError(t, err, tc.path)
+						return
+					}
+					if err != nil {
+						t.Fatalf("an update keeping a mount the stored object had was refused: %v", err)
+					}
+					var warned bool
+					for _, w := range warnings {
+						if strings.Contains(w, agentv1alpha1.A2ANATSCAMountPath) && strings.Contains(w, "VolumesDropped") {
+							warned = true
+						}
+					}
+					if !warned {
+						t.Errorf("the kept mount was admitted without a warning naming the CA path and VolumesDropped: %q", warnings)
+					}
+				})
+			}
+		})
+
+		t.Run("a sidecar mounting the bundle by name is admitted", func(t *testing.T) {
+			agent := &agentv1alpha1.PlatformAgent{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "default"},
+				Spec: agentv1alpha1.PlatformAgentSpec{
+					AgentSpec: agentv1alpha1.AgentSpec{Deployment: &agentv1alpha1.DeploymentSpec{
+						Sidecars: []corev1.Container{{Name: "bridge", VolumeMounts: []corev1.VolumeMount{
+							{Name: agentv1alpha1.A2ANATSCAVolumeName, MountPath: "/opt/bus-ca", ReadOnly: true},
+						}}},
+					}},
+				},
+			}
+			if _, err := val.ValidateCreate(ctx, agent); err != nil {
+				t.Errorf("a by-name mount of the public CA bundle was refused: %v", err)
+			}
+		})
+	})
+
 	// The watchers' broker token is reserved in either mode: any container but
 	// agent-api-auth that holds it holds the broker's watcher role. The render
 	// strips it (TestNoCRSurfaceHandsAContainerTheWatcherToken); this tells the
@@ -565,6 +747,29 @@ func TestPlatformAgentValidation(t *testing.T) {
 			{"sidecar volume shadowing the name", &agentv1alpha1.DeploymentSpec{
 				SidecarVolumes: []corev1.Volume{{Name: "watcher-credential-proxy-token"}},
 			}, "spec.deployment.sidecarVolumes[0].name"},
+			{"extra volume shadowing the name", &agentv1alpha1.DeploymentSpec{
+				ExtraVolumes: []corev1.Volume{{Name: "watcher-credential-proxy-token"}},
+			}, "spec.deployment.extraVolumes[0].name"},
+			{"sidecar volume projecting the watcher audience under another name", &agentv1alpha1.DeploymentSpec{
+				SidecarVolumes: []corev1.Volume{{
+					Name: "sneaky-sidecar",
+					VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+						Sources: []corev1.VolumeProjection{{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+							Audience: "kubeagents-credential-proxy-watcher", Path: "token",
+						}}},
+					}},
+				}},
+			}, "spec.deployment.sidecarVolumes[0].projected.sources[0].serviceAccountToken.audience"},
+			{"extra volume projecting the watcher audience under another name", &agentv1alpha1.DeploymentSpec{
+				ExtraVolumes: []corev1.Volume{{
+					Name: "sneaky-extra",
+					VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+						Sources: []corev1.VolumeProjection{{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+							Audience: "kubeagents-credential-proxy-watcher", Path: "token",
+						}}},
+					}},
+				}},
+			}, "spec.deployment.extraVolumes[0].projected.sources[0].serviceAccountToken.audience"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				agent := &agentv1alpha1.PlatformAgent{
@@ -904,6 +1109,28 @@ func TestPlatformAgentDefaulter(t *testing.T) {
 			t.Errorf("expected ImagePullPolicy IfNotPresent, got %v", agent.Spec.Deployment.ImagePullPolicy)
 		}
 	})
+
+	// spec.mode is deprecated: "today" named a stack no release renders any
+	// more, so the defaulter moves it, and an absent field, to "next" rather
+	// than refusing the apply; a "next" stays as it is.
+	t.Run("rewrites the retired spec.mode to next", func(t *testing.T) {
+		for name, mode := range map[string]*string{
+			"absent": nil,
+			"today":  ptr.To("today"),
+			"next":   ptr.To("next"),
+		} {
+			agent := &agentv1alpha1.PlatformAgent{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-agent"},
+				Spec:       agentv1alpha1.PlatformAgentSpec{Mode: mode},
+			}
+			if err := defaulter.Default(ctx, agent); err != nil {
+				t.Fatalf("%s: unexpected defaulting error: %v", name, err)
+			}
+			if agent.Spec.Mode == nil || *agent.Spec.Mode != agentv1alpha1.PlatformAgentModeNext {
+				t.Errorf("%s: spec.mode = %v after defaulting, want %q", name, agent.Spec.Mode, agentv1alpha1.PlatformAgentModeNext)
+			}
+		}
+	})
 }
 
 func TestPlatformAgentValidateDelete(t *testing.T) {
@@ -959,6 +1186,12 @@ func TestPlatformAgentValidateDelete(t *testing.T) {
 // the same hole again. A field added to the covered set has to be added to
 // validateReservedVolumeMounts / validateReservedVolumeName above AND to the
 // render strip, which is the half that holds under failurePolicy: Ignore.
+//
+// This is the bus-token reservation's census. The bus CA bundle's narrower
+// guard (#3698: its volume name on the two volume lists, its mount path on
+// extraVolumeMounts and storages[].mountPath) is pinned by its own webhook
+// and render tests; storages is a []StorageSpec, which this walk does not
+// match, and needs no bus-token entry for the reason ReservedVolumeNames gives.
 func TestEveryUserAuthoredMountSurfaceIsReserved(t *testing.T) {
 	covered := map[string]string{
 		"Sidecars":          "webhook: validateReservedVolumeMounts; render: a2aStripBusTokenMounts",
@@ -1077,7 +1310,7 @@ func TestGitIntegrationAdmission(t *testing.T) {
 			// check has to hold too: a CR applied before the enum narrowed, or one
 			// reaching the webhook by another path, must not reconcile.
 			name: "a provider with no registered rules",
-			spec: agentv1alpha1.IntegrationSpec{Forges: []agentv1alpha1.ForgeSpec{{Name: "bb", Provider: "bitbucket"}}},
+			spec: agentv1alpha1.IntegrationSpec{Forges: []agentv1alpha1.ForgeSpec{{Name: "gg", Provider: "gogs"}}},
 			path: "spec.integration.forges[0].provider",
 		},
 		{
@@ -1285,4 +1518,145 @@ func TestWebhookRejectsForgeCredentialVolumeAndEnvOverrides(t *testing.T) {
 			assertFieldError(t, err, tc.path)
 		})
 	}
+}
+
+// busReplicas cannot change while the bus's migration is under way; before
+// and after one, changing it is how a migration starts, so it passes.
+func TestBusReplicasCannotChangeMidMigration(t *testing.T) {
+	agent := func(spec *int, phase string) *agentv1alpha1.PlatformAgent {
+		pa := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "pa", Namespace: "kubeagents-system"}}
+		pa.Spec.Mode = ptr.To("next")
+		if spec != nil {
+			pa.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{BusReplicas: spec}}
+		}
+		if phase != "" {
+			pa.Status.BusMigration = &agentv1alpha1.BusMigrationStatus{Leg: "OneToThree", Phase: phase}
+		}
+		pa.Status.BusReplicas = 1
+		return pa
+	}
+	for _, tc := range []struct {
+		name     string
+		old, new *agentv1alpha1.PlatformAgent
+		refused  bool
+	}{
+		{"starting a migration", agent(nil, ""), agent(ptr.To(3), ""), false},
+		{"turning a running migration around", agent(ptr.To(3), "Restoring"), agent(ptr.To(1), "Restoring"), true},
+		{"removing the field mid-migration", agent(ptr.To(3), "Hashing"), agent(nil, "Hashing"), true},
+		{"other edits mid-migration", agent(ptr.To(3), "Hashing"), agent(ptr.To(3), "Hashing"), false},
+		{"after a migration ended", agent(ptr.To(3), "Abandoned"), agent(ptr.To(1), "Abandoned"), false},
+		{"a create", nil, agent(ptr.To(3), ""), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := validateBusReplicas(tc.old, tc.new)
+			if tc.refused != (len(errs) == 1) {
+				t.Fatalf("errors %v, want refused = %v", errs, tc.refused)
+			}
+		})
+	}
+	if _, err := (&PlatformAgentCustomValidator{}).ValidateUpdate(context.Background(), agent(ptr.To(3), "Restoring"), agent(ptr.To(1), "Restoring")); err == nil || !strings.Contains(err.Error(), "migration is under way") {
+		t.Errorf("ValidateUpdate turning a migration around: %v, want the refusal", err)
+	}
+}
+
+// The operator's namespaced Role, which carries every write verb it holds on
+// a namespaced kind, is bound in the operator's namespace and in its profile
+// namespace only. A PlatformAgent anywhere else is forbidden on its first
+// Secret or Deployment write and sits Degraded/RBACIncomplete, so the webhook
+// refuses the create. An update of one that already exists is allowed with a
+// warning: refusing it would strand the object, since the controller's own
+// finalizer and annotation updates pass through this webhook too.
+func TestPlatformAgentOperatorNamespaceRule(t *testing.T) {
+	ctx := context.Background()
+	const operatorNamespace = "kubeagents-system"
+
+	newAgent := func(namespace string) *agentv1alpha1.PlatformAgent {
+		return &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "agent", Namespace: namespace},
+			Spec:       agentv1alpha1.PlatformAgentSpec{},
+		}
+	}
+
+	t.Run("refuses a create outside the operator's namespace and names it", func(t *testing.T) {
+		val := &PlatformAgentCustomValidator{OperatorNamespace: operatorNamespace}
+		warnings, err := val.ValidateCreate(ctx, newAgent("team-a"))
+		assertFieldError(t, err, "metadata.namespace")
+		for _, want := range []string{`"kubeagents-system"`, `"team-a"`, "Role"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("expected the refusal to contain %s, got: %v", want, err)
+			}
+		}
+		if len(warnings) != 0 {
+			t.Errorf("expected no warning beside the refusal, got %v", warnings)
+		}
+	})
+
+	t.Run("allows a create in the operator's namespace", func(t *testing.T) {
+		val := &PlatformAgentCustomValidator{OperatorNamespace: operatorNamespace}
+		warnings, err := val.ValidateCreate(ctx, newAgent(operatorNamespace))
+		if err != nil {
+			t.Fatalf("unexpected refusal in the operator's namespace: %v", err)
+		}
+		if len(warnings) != 0 {
+			t.Errorf("expected no warning in the operator's namespace, got %v", warnings)
+		}
+	})
+
+	t.Run("skips the rule when the operator's namespace is unknown", func(t *testing.T) {
+		// Off the cluster (`make run`) POD_NAMESPACE is unset; the rule has no
+		// namespace to hold the object to, like the metrics rule in main.go.
+		val := &PlatformAgentCustomValidator{}
+		if _, err := val.ValidateCreate(ctx, newAgent("team-a")); err != nil {
+			t.Fatalf("unexpected refusal with no operator namespace: %v", err)
+		}
+	})
+
+	t.Run("allows an update of an agent that already lives outside it, with a warning", func(t *testing.T) {
+		val := &PlatformAgentCustomValidator{OperatorNamespace: operatorNamespace}
+		old := newAgent("team-a")
+		updated := newAgent("team-a")
+		updated.Annotations = map[string]string{PreventDeletionAnnotation: "true"}
+		warnings, err := val.ValidateUpdate(ctx, old, updated)
+		if err != nil {
+			t.Fatalf("expected the update of an existing off-namespace agent to be allowed, got: %v", err)
+		}
+		if len(warnings) != 1 {
+			t.Fatalf("expected one warning naming the namespaces, got %v", warnings)
+		}
+		for _, want := range []string{`"team-a"`, `"kubeagents-system"`, "team-a-profiles"} {
+			if !strings.Contains(warnings[0], want) {
+				t.Errorf("expected the warning to contain %s, got: %q", want, warnings[0])
+			}
+		}
+	})
+
+	t.Run("keeps the one-per-cluster rule beside it", func(t *testing.T) {
+		existingAgent := newAgent(operatorNamespace)
+		existingAgent.Name = "existing-agent"
+		scheme := runtime.NewScheme()
+		_ = agentv1alpha1.AddToScheme(scheme)
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existingAgent).Build()
+		val := &PlatformAgentCustomValidator{Client: fakeClient, OperatorNamespace: operatorNamespace}
+
+		// A second agent in the right namespace is refused by the one-per-cluster rule alone.
+		_, err := val.ValidateCreate(ctx, newAgent(operatorNamespace))
+		if err == nil || !strings.Contains(err.Error(), "only one PlatformAgent is allowed per cluster") {
+			t.Fatalf("expected the one-per-cluster refusal, got: %v", err)
+		}
+		if strings.Contains(err.Error(), "metadata.namespace") {
+			t.Errorf("the namespace rule fired in the operator's namespace: %v", err)
+		}
+
+		// A second agent in another namespace is refused by both rules, each named.
+		_, err = val.ValidateCreate(ctx, newAgent("team-a"))
+		assertFieldError(t, err, "metadata.namespace")
+		if !strings.Contains(err.Error(), "only one PlatformAgent is allowed per cluster") {
+			t.Errorf("expected the one-per-cluster refusal beside the namespace one, got: %v", err)
+		}
+
+		// The update of the one agent in the operator's namespace is untouched.
+		if _, err := val.ValidateUpdate(ctx, existingAgent, existingAgent); err != nil {
+			t.Errorf("unexpected refusal updating the existing agent: %v", err)
+		}
+	})
 }

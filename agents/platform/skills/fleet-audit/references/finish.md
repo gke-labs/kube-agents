@@ -11,13 +11,26 @@ Part of the `fleet-audit` skill (`/opt/data/profiles/platform/skills/fleet-audit
   [--repo "<owner>/<repo>"] \
   [--manifest-file <path> | --no-collector-manifest "<why>"] \
   [--decline-fix <finding-id> "<why>" ...] \
+  [--no-promote] \
   [--scheduled]
 ```
+
+Pass `--no-promote` when the card that asked for the run says not to open a pull request (the
+Planning Agent's propose-only line). The ledger publishes as on any run; the automatic remediation
+sweep opens nothing on that run, and the ledger lists those fixes under "Awaiting `/remediate`" with
+the reason. The install's own switch (`KUBEAGENTS_AUDIT_AUTO_PROMOTE`) is not changed.
 
 Pass `--scheduled` only when the cron prompt tells you to: it says that the run is a scheduled run,
 and only a scheduled run can get `silent_ok: true` (see [The clean run](clean-run.md#the-clean-run)). Do not
 pass it on a run that a person asked for. A fleet-audit cron job that you create on request must
-carry the same sentence as the shipped jobs in its prompt.
+carry the same sentence as the shipped jobs in its prompt. The same flag goes to `precheck`, which
+runs this `finish` itself on a scheduled run whose collector manifest digests the same as the last
+scheduled run's ([`draft` and `precheck`](lifecycle.md#between-the-collector-and-finish-draft-and-precheck)): the
+document is that run's stored one, the manifest is this run's, and every rule below applies as it
+is. The line such a run prints is this command's, plus `precheck: unchanged`; a `finish` you run
+yourself never carries that key. A scheduled `finish` with a manifest also records the manifest's
+digest for the next run's `precheck`; one that waived the manifest removes the record, so the next
+run drafts in full.
 
 The last pair belongs to a stream whose SOP runs a collector (the repository's collector-manifest
 design says what the manifest holds), and on such a stream one of the two is **required**:
@@ -44,18 +57,52 @@ goes in neither `checks_run` nor `checks_not_applicable` but in that target's `l
 keeps the run partial and leaves open every finding that check filed there. `finish` rejects the
 slug anywhere else.
 
+The compliance collector, and the drift, patch readiness and stockout collectors with
+`--config-connector` or while this run is in flight, also give `kcc_unready`, the Config Connector
+objects whose `Ready` condition is `False`, to a cluster that serves a kind they read: any Config
+Connector kind for compliance, `ContainerCluster` or `ContainerNodePool` for the other three. A
+cluster whose read failed, also at the discovery, gets `kcc_unread` with the reason. You copy
+neither into the document. `finish` reads them: any fix whose finding's own object is among them
+gets a last paragraph. It starts "**Config Connector is not applying this file.**" for a manifest
+fix of the declaring file, "**Config Connector is not applying `<path>`.**" for any other fix when
+one file declares the object, or "**Config Connector is not applying the declaration of this
+object.**". The fix keeps its kind. Do not write the paragraph yourself, and do not copy it from an earlier ledger:
+`finish` removes it and writes it again from this run's manifest.
+
 The script validates the document, reconciles every finding against the pull requests already open
 for this stream, rewrites (or opens) the ledger issue, comments the delta, opens pull requests for
 the fixes that qualify, and closes the ones whose findings have stopped reproducing. It prints one
 JSON line — `status`, `issue_url`, `new`, `resolved`, `prs_opened`, `prs_still_open` (remediation
 pull requests already open on findings this run still carries; empty on a clean run), `prs_closed`,
-`partial`, `coverage_gaps`, `unreported_under_gap` (only when not empty), `since_last_scheduled` (only on a scheduled run whose findings changed since the last scheduled run while `new` and `resolved` do not say it, or `null` when that is not known; absent when every id that moved left under a coverage gap; see [The clean run](clean-run.md#the-clean-run)), `silent_ok`, `declared`, the number of postures a repository
+`partial`, `coverage_gaps`, `precheck` (only on a run `precheck` closed from the stored document; its value is `unchanged`), `unreported_under_gap` (only when not empty), `since_last_scheduled` (only on a scheduled run whose findings changed since the last scheduled run while `new` and `resolved` do not say it, or `null` when that is not known; absent when every id that moved left under a coverage gap; see [The clean run](clean-run.md#the-clean-run)), `silent_ok`, `declared`, the number of postures a repository
 declaration kept off the ledger (it never decides silence), `postures_withheld`, the ids of the
 posture findings `finish` held back because the document recorded no complete declared-intent
 search (empty everywhere but on a declaring stream that skipped the step; see
-[`declared_intent_searched`](findings-document.md#declared_intent_searched)), and `unaccounted`, the ids of the previous
+[`declared_intent_searched`](findings-document.md#declared_intent_searched)), `unaccounted`, the ids of the previous
 findings a clean run was refused its close over (empty on every other outcome; see
-[The clean run](clean-run.md#the-clean-run)). A `finish` that follows an earlier `finish` of the same
+[The clean run](clean-run.md#the-clean-run)), and `retired_unlisted` (only when not empty), the ids
+of the previous findings a clean close retired unread because their cluster was in neither scope
+list (see [The clean run](clean-run.md#the-clean-run)). On every status, the line also carries `notes` when a
+target has one: a list of `{target, note}`, each one a sentence from the collector about what a check
+read on that target but could not see. A note is not a coverage gap: `partial` does not count it.
+The set of noted objects speaks once: a scheduled run is not silent when its set of noted objects
+is different from the set of the last scheduled run — a new noted object, or one whose note
+cleared — and its line then carries `noted_changed: true`, with `noted_cleared`, the ids of the
+objects that left the set, when there are some: the notes list names only what is still noted, so
+this is how a reader hears that an object is visible again. When the set is the same, the notes do
+not stop `silent_ok`, so one long-lived noted object does not wake the channel each day. The
+comparison uses the objects' identities, not the note text. Beside `notes`, the line of the two
+forge statuses carries `report_notes`: the same entries as ready-made lines, one per noted target,
+capped like every rendered notes list, with a closing "…and N more" row when the cap cut some.
+Copy each line of `report_notes` into your report verbatim, directly before the closing ledger
+line — the ledger URL stays the last line; when the run has no ledger line (`issue_url` is null),
+they are the last lines of the report — and do not report the objects it
+names as clean. On `NO_FORGE` and `STORE_LEDGER` there is no `report_notes`: the report is
+`summary` verbatim, and `summary` already carries the notes. The one exception is a scheduled run with `silent_ok: true`: it
+answers `[SILENT]` and does not report the notes in chat, and they stay in the stored report. On
+any other scheduled run the chat relay posts the report `finish` leaves, which lists the notes too. A previous finding on an object the collector lists under `noted_objects` did not go away in this run's
+sight: report it again from the previous finding, because `finish` refuses a `resolved_because`
+entry for it. A `finish` that follows an earlier `finish` of the same
 repository in the run also carries `refinish: true`; when that earlier `finish` wrote the report
 store, `new` and `resolved` count against it. When that earlier `finish` reported news or opened a
 pull request, the line also carries `silent_floor: true`: its `silent_ok` stays `false` and its
@@ -92,7 +139,9 @@ Add `--dry-run` to validate and print the rendered ledger body — and every PR 
 to stdout with **zero** git or forge side effects. It applies the same grouping and the same
 degradation as the real run, so the branch names it names are the branch names it would create,
 except a PodDisruptionBudget `finish` would write for a declared `no-pdb` finding, which only the
-real run plans. It
+real run plans. The `## Safety checks` section a `no-pdb` fix's body gets while
+`KUBEAGENTS_AUTOMERGE` is not `off` is also left out: it reads the cluster, and only the real run
+does. It
 resolves every `remediation.path` against the same `workspace` directory the real run uses, not against
 the directory you happen to be standing in, so "the manifest is missing" is a finding of the dry run
 and not a surprise at publish time. Use it whenever you are unsure your document is well formed.
@@ -216,7 +265,7 @@ too: its note gives the reason and the fix, and the JSON line carries it under
 does not exist. `silent_ok` decides silence as usual: on a scheduled run, `silent_ok: true` → exactly
 `[SILENT]`. Otherwise, and on every on-demand run (where `silent_ok` is always `false`), your final response is `summary` verbatim. It
 names the most severe findings, one short line each with its cluster and the object it is about,
-counts the rest, and gives the ids held for the collector, the coverage gaps, and that no GitOps
+counts the rest, and gives the ids held for the collector, the targets' notes, the coverage gaps, and that no GitOps
 repository is connected or which repository could not be reached. Do not report the run as
 failed, and do not invent an issue URL.
 
@@ -262,5 +311,5 @@ follows it. A `capabilities` answer that cannot be read keeps the ledger issue.
   the ids they name ([remediation.md](remediation.md)).
 
 **Report.** As for `NO_FORGE`: `silent_ok` decides silence, and otherwise your final response is
-`summary` verbatim. It names the findings, the pull request links, and why the ledger is in the
-report store. Do not invent an issue URL.
+`summary` verbatim. It names the findings, the pull request links, the targets' notes, and why the
+ledger is in the report store. Do not invent an issue URL.

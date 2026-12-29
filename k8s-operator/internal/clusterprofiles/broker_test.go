@@ -17,6 +17,7 @@ package clusterprofiles
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -503,6 +504,287 @@ func TestABrokerRefusalReachesTheJoinAsAStatusError(t *testing.T) {
 			}
 			if got := strings.Contains(err.Error(), rule); got != tc.wantRule {
 				t.Errorf("rule id in %q = %v, want %v", err.Error(), got, tc.wantRule)
+			}
+		})
+	}
+}
+
+// TestDescribeClusterThroughTheBroker covers the exported describe a caller
+// that already holds a Broker makes: a Discoverer with a Broker and no Describe
+// reaches the broker's GKE route, and the answer's currentNodeCount, which the
+// broker's projection keeps, comes back on the Cluster.
+func TestDescribeClusterThroughTheBroker(t *testing.T) {
+	fb, broker := newFakeBroker(t)
+	fb.answers["c"] = fakeAnswer{status: http.StatusOK, body: `{"name":"c","currentNodeCount":7}`}
+	d := Discoverer{Broker: broker}
+	cluster, err := d.DescribeCluster(context.Background(), Identity{Project: "p", Location: "l", Cluster: "c"})
+	if err != nil {
+		t.Fatalf("DescribeCluster: %v", err)
+	}
+	if cluster.CurrentNodeCount != 7 {
+		t.Errorf("CurrentNodeCount = %d; want 7", cluster.CurrentNodeCount)
+	}
+	requests, _ := fb.seen()
+	want := "GET /v1/watcher/gcp/container.googleapis.com/v1/projects/p/locations/l/clusters/c"
+	if len(requests) != 1 || requests[0] != want {
+		t.Errorf("requests = %v; want exactly [%s]", requests, want)
+	}
+}
+
+// TestDescribeClusterFillsTheBrokerFromTheEnvironment covers the describe the
+// shipped watcher makes: its fleet-shape probe binds DescribeCluster on a
+// zero-value Discoverer, with neither Describe nor Broker set, so the broker
+// has to be filled from BrokerURLEnv and BrokerTokenFileEnv the way
+// DiscoverAndBuild fills it. The one GKE request lands on the fake the
+// environment names, bearing the token from the file it names; without the
+// fill the describe would fall through to the GKE API, which newFakeBroker
+// leaves no credential for.
+func TestDescribeClusterFillsTheBrokerFromTheEnvironment(t *testing.T) {
+	fb, envBroker := newFakeBroker(t)
+	fb.answers["c"] = fakeAnswer{status: http.StatusOK, body: `{"name":"c","currentNodeCount":5}`}
+	t.Setenv(BrokerURLEnv, envBroker.URL)
+	t.Setenv(BrokerTokenFileEnv, envBroker.TokenFile)
+	var d Discoverer
+	cluster, err := d.DescribeCluster(context.Background(), Identity{Project: "p", Location: "l", Cluster: "c"})
+	if err != nil {
+		t.Fatalf("DescribeCluster on a zero Discoverer with the broker in the environment: %v", err)
+	}
+	if cluster.CurrentNodeCount != 5 {
+		t.Errorf("CurrentNodeCount = %d; want 5", cluster.CurrentNodeCount)
+	}
+	requests, auths := fb.seen()
+	want := "GET /v1/watcher/gcp/container.googleapis.com/v1/projects/p/locations/l/clusters/c"
+	if len(requests) != 1 || requests[0] != want {
+		t.Errorf("requests = %v; want exactly [%s]", requests, want)
+	}
+	if got := strings.Join(auths, ","); got != "Bearer token-1" {
+		t.Errorf("Authorization headers = %q; want the token from the file the environment names", got)
+	}
+	if d.Broker != nil {
+		t.Error("DescribeCluster wrote the filled broker back onto the caller's value; the fill is per call")
+	}
+}
+
+// TestDescribeClusterRefusesHalfABrokerPair: the fill applies BrokerFromEnv's
+// rule, so one of the two variables without the other is the describe's error
+// rather than a fall back to the GKE API on the pod's own identity.
+func TestDescribeClusterRefusesHalfABrokerPair(t *testing.T) {
+	fb, envBroker := newFakeBroker(t)
+	t.Setenv(BrokerURLEnv, envBroker.URL)
+	t.Setenv(BrokerTokenFileEnv, "")
+	var d Discoverer
+	if _, err := d.DescribeCluster(context.Background(), Identity{Project: "p", Location: "l", Cluster: "c"}); err == nil {
+		t.Fatal("DescribeCluster with only the broker URL set succeeded; want BrokerFromEnv's error")
+	} else if !strings.Contains(err.Error(), BrokerTokenFileEnv) {
+		t.Errorf("error = %v; want it to name %s", err, BrokerTokenFileEnv)
+	}
+	if requests, _ := fb.seen(); len(requests) != 0 {
+		t.Errorf("half a pair still reached the broker: %v", requests)
+	}
+}
+
+// TestDescribeClusterPrefersTheStub: a Describe field wins over the broker,
+// as it does inside Discover, so a test that stubs the describe is not
+// reached through by a broker the environment names.
+func TestDescribeClusterPrefersTheStub(t *testing.T) {
+	fb, broker := newFakeBroker(t)
+	d := Discoverer{Broker: broker, Describe: func(_ context.Context, id Identity) (*container.Cluster, error) {
+		return &container.Cluster{Name: id.Cluster, CurrentNodeCount: 3}, nil
+	}}
+	cluster, err := d.DescribeCluster(context.Background(), Identity{Project: "p", Location: "l", Cluster: "c"})
+	if err != nil {
+		t.Fatalf("DescribeCluster: %v", err)
+	}
+	if cluster.CurrentNodeCount != 3 {
+		t.Errorf("CurrentNodeCount = %d; want the stub's 3", cluster.CurrentNodeCount)
+	}
+	if requests, _ := fb.seen(); len(requests) != 0 {
+		t.Errorf("the stubbed describe reached the broker: %v", requests)
+	}
+}
+
+func TestBrokerSharedHTTPClientAndServiceIsolation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	tokA := filepath.Join(dir, "token-a")
+	tokB := filepath.Join(dir, "token-b")
+	writeToken(t, tokA, "token-a")
+	writeToken(t, tokB, "token-b")
+
+	b1 := &Broker{URL: "http://broker-a.internal:8765", TokenFile: tokA}
+	b1Copy := &Broker{URL: "http://broker-a.internal:8765", TokenFile: tokA, UniverseDomain: DefaultUniverseDomain}
+	bDiffToken := &Broker{URL: "http://broker-a.internal:8765", TokenFile: tokB}
+	bDiffURL := &Broker{URL: "http://broker-b.internal:8765", TokenFile: tokA}
+	bDiffUniverse := &Broker{URL: "http://broker-a.internal:8765", TokenFile: tokA, UniverseDomain: "universe.example.test"}
+
+	hc1 := b1.HTTPClient()
+	hc1Copy := b1Copy.HTTPClient()
+	if hc1 == hc1Copy {
+		t.Fatal("HTTPClient() returned the same mutable *http.Client pointer; want fresh clients")
+	}
+	hc1.Timeout = 1
+	if hc1Copy.Timeout != 0 {
+		t.Fatal("mutating Timeout on one Broker.HTTPClient() affected another")
+	}
+
+	svc1, err := sharedBrokerContainerService(ctx, b1)
+	if err != nil {
+		t.Fatalf("sharedBrokerContainerService(b1): %v", err)
+	}
+	svc1Copy, err := sharedBrokerContainerService(ctx, b1Copy)
+	if err != nil {
+		t.Fatalf("sharedBrokerContainerService(b1Copy): %v", err)
+	}
+	if svc1 != svc1Copy {
+		t.Fatalf("equivalent brokers did not share *container.Service: %p vs %p", svc1, svc1Copy)
+	}
+
+	for name, other := range map[string]*Broker{
+		"TokenFile":      bDiffToken,
+		"URL":            bDiffURL,
+		"UniverseDomain": bDiffUniverse,
+	} {
+		otherSvc, err := sharedBrokerContainerService(ctx, other)
+		if err != nil {
+			t.Fatalf("sharedBrokerContainerService(%s): %v", name, err)
+		}
+		if otherSvc == svc1 {
+			t.Fatalf("broker differing in %s shared *container.Service with baseline", name)
+		}
+	}
+
+	// Swapping http.DefaultTransport must invalidate the service cache for the
+	// new base transport.
+	origDefault := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = origDefault })
+
+	replacement := origDefault.(*http.Transport).Clone()
+	http.DefaultTransport = replacement
+
+	hcAfterSwap := b1.HTTPClient()
+	if tr, ok := hcAfterSwap.Transport.(*bearerFileTransport); !ok || tr.base != replacement {
+		t.Fatalf("broker HTTPClient transport base after swap = %T (%v); want replacement *http.Transport", hcAfterSwap.Transport, ok)
+	}
+	svcAfterSwap, err := sharedBrokerContainerService(ctx, b1)
+	if err != nil {
+		t.Fatalf("sharedBrokerContainerService after swap: %v", err)
+	}
+	if svcAfterSwap == svc1 {
+		t.Fatal("swapping http.DefaultTransport returned a stale cached *container.Service")
+	}
+
+	// Non-*http.Transport DefaultTransport must bypass the cache cleanly and
+	// route requests through the replacement RoundTripper.
+	_, liveBroker := newFakeBroker(t)
+	var called int
+	http.DefaultTransport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		called++
+		return origDefault.RoundTrip(r)
+	})
+	svcCustom1, err := sharedBrokerContainerService(ctx, liveBroker)
+	if err != nil {
+		t.Fatalf("sharedBrokerContainerService(custom 1): %v", err)
+	}
+	svcCustom2, err := sharedBrokerContainerService(ctx, liveBroker)
+	if err != nil {
+		t.Fatalf("sharedBrokerContainerService(custom 2): %v", err)
+	}
+	if svcCustom1 == svcCustom2 || svcCustom1 == svc1 || svcCustom1 == svcAfterSwap {
+		t.Fatal("non-*http.Transport DefaultTransport returned a cached *container.Service")
+	}
+	if _, err := liveBroker.describeCluster(ctx, Identity{Project: "p", Location: "us-central1", Cluster: "c"}); err != nil {
+		t.Fatalf("describeCluster through custom DefaultTransport: %v", err)
+	}
+	if called == 0 {
+		t.Fatal("describeCluster did not invoke the swapped non-*http.Transport DefaultTransport")
+	}
+}
+
+func TestBrokerCachesBoundedAndRaceSafe(t *testing.T) {
+	ctx := context.Background()
+
+	brokerServicesMu.Lock()
+	clear(brokerServices)
+	brokerServicesMu.Unlock()
+
+	for i := range maxBrokerCacheEntries + 10 {
+		b := &Broker{
+			URL:       fmt.Sprintf("http://broker-%d.internal:8765", i),
+			TokenFile: fmt.Sprintf("/nonexistent/token-%d", i),
+		}
+		if _, err := sharedBrokerContainerService(ctx, b); err != nil {
+			t.Fatalf("iter %d: %v", i, err)
+		}
+		brokerServicesMu.RLock()
+		nSvc := len(brokerServices)
+		brokerServicesMu.RUnlock()
+		if nSvc > maxBrokerCacheEntries {
+			t.Fatalf("brokerServices len = %d; exceeds cap %d", nSvc, maxBrokerCacheEntries)
+		}
+	}
+
+	_, broker := newFakeBroker(t)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := range 10 {
+				id := Identity{Project: "p", Location: "us-central1", Cluster: fmt.Sprintf("c-%d-%d", worker, j)}
+				if _, err := broker.describeCluster(ctx, id); err != nil {
+					t.Errorf("describeCluster(%v): %v", id, err)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestBrokerResolveAPIHostAndWatcherGCPBaseURL(t *testing.T) {
+	cases := []struct {
+		name     string
+		universe string
+		apiHost  string
+		wantHost string
+		wantBase string
+	}{
+		{
+			name:     "default commercial monitoring",
+			universe: "",
+			apiHost:  MonitoringAPIHost,
+			wantHost: "monitoring.googleapis.com",
+			wantBase: "http://proxy.ns.svc:8765/v1/watcher/gcp/monitoring.googleapis.com/",
+		},
+		{
+			name:     "explicit googleapis.com monitoring",
+			universe: DefaultUniverseDomain,
+			apiHost:  MonitoringAPIHost,
+			wantHost: "monitoring.googleapis.com",
+			wantBase: "http://proxy.ns.svc:8765/v1/watcher/gcp/monitoring.googleapis.com/",
+		},
+		{
+			name:     "custom universe monitoring",
+			universe: "custom-universe.example",
+			apiHost:  MonitoringAPIHost,
+			wantHost: "monitoring.custom-universe.example",
+			wantBase: "http://proxy.ns.svc:8765/v1/watcher/gcp/monitoring.custom-universe.example/",
+		},
+		{
+			name:     "custom universe container",
+			universe: "CUSTOM-UNIVERSE.EXAMPLE",
+			apiHost:  ContainerAPIHost,
+			wantHost: "container.custom-universe.example",
+			wantBase: "http://proxy.ns.svc:8765/v1/watcher/gcp/container.custom-universe.example/",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &Broker{URL: "http://proxy.ns.svc:8765", TokenFile: "/var/run/tok", UniverseDomain: tc.universe}
+			if got := b.ResolveAPIHost(tc.apiHost); got != tc.wantHost {
+				t.Errorf("ResolveAPIHost(%q) = %q, want %q", tc.apiHost, got, tc.wantHost)
+			}
+			if got := b.WatcherGCPBaseURL(tc.apiHost); got != tc.wantBase {
+				t.Errorf("WatcherGCPBaseURL(%q) = %q, want %q", tc.apiHost, got, tc.wantBase)
 			}
 		})
 	}

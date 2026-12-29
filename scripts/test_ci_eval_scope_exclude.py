@@ -1,6 +1,6 @@
 """The per-case scope exclusion in hack/ci-eval-pr.sh (#3213), against its real text.
 
-A case that declares `scope_exclude:` runs alone, after every other unit,
+A case that declares `scope_exclude:` runs alone, after the first two phases,
 between a patch of the PlatformAgent's spec.scope and its restore. The shell
 functions are lifted out of the script and run with kubectl stubbed, as
 test_ci_eval_fanout.py does; bench/tests/test_scope_exclude.py covers the
@@ -21,6 +21,14 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 ANNOTATION = "bench.kubeagents.x-k8s.io/scope-before-exclude"
 ANNOTATION_PATH = "/metadata/annotations/bench.kubeagents.x-k8s.io~1scope-before-exclude"
 SEEDED_B = {"projectId": "pool-1", "location": "us-central1-b", "clusterName": "seeded-b"}
+EMPTY_RENDERED_SCOPE = {"present": True, "exclude": {"projects": [], "clusters": []}}
+# SettleTest runs under a multi-minute budget so runner CPU contention cannot
+# cross deadline during workload discovery or rollout status; the stubbed sleep
+# jumps SECONDS to deadline at the phase under test and ticks by 1s otherwise.
+SETTLE_BUDGET_SECONDS = 300
+EXPIRE_AT_ROLLOUT = "rollout"
+EXPIRE_AT_FILE = "file"
+EXPIRE_AT_RECONCILE = "reconcile"
 
 # The globals the functions read, as the script sets them before the fan-out.
 ENV = textwrap.dedent(
@@ -92,6 +100,7 @@ class UnitPhaseTest(unittest.TestCase):
                 "SCOPE_EXCLUDE_NAMES=scoped,scoped-writer",
                 "INJECT_LANE_REQUESTING=writer,scoped-writer",
                 "STOPPED_ASK_CASES=",
+                "WRITES_ALONE_CASES=alone",
                 f"unit_phase {name}",
             ]
         )
@@ -103,6 +112,8 @@ class UnitPhaseTest(unittest.TestCase):
 
     def test_the_other_phases_are_unchanged(self):
         self.assertEqual(self.phase("writer"), "1")
+        # A writes_alone case runs in the serial phase with the writers.
+        self.assertEqual(self.phase("alone"), "1")
         self.assertEqual(self.phase("plain"), "0")
         # A name that only contains a scoped case's name is not one.
         self.assertEqual(self.phase("scope"), "0")
@@ -258,25 +269,51 @@ class SettleTest(unittest.TestCase):
     """scope_exclude_settle waits for the operator, the rollout and the mounted
     file, then runs one reconcile and waits out a run that holds its lock."""
 
-    def settle(self, file_clusters: list, reconcile_rcs: str, seconds: int = 5, failure_pause: int = 0) -> tuple[subprocess.CompletedProcess, str]:
+    def settle(
+        self,
+        file_clusters: list,
+        reconcile_rcs: str,
+        expire_at: str = "",
+    ) -> tuple[subprocess.CompletedProcess, str]:
         cr = {"metadata": {"generation": 3}, "status": {"observedGeneration": 3}, "spec": {"scope": {"exclude": {"clusters": [SEEDED_B]}}}}
         rendered = {"present": True, "exclude": {"projects": [], "clusters": file_clusters}}
         stub = textwrap.dedent(
             f"""\
             echo {reconcile_rcs} > rcs
+            expire_at="{expire_at}"
+            sleep() {{
+              case "$expire_at" in
+                {EXPIRE_AT_ROLLOUT})
+                  if [ ! -f rollouts ] && [ "$SECONDS" -lt "$deadline" ]; then SECONDS="$deadline"; return 0; fi ;;
+                {EXPIRE_AT_FILE}|{EXPIRE_AT_RECONCILE})
+                  if [ -f rollouts ] && [ ! -f reconciles ] && [ "$SECONDS" -lt "$deadline" ]; then SECONDS="$deadline"; return 0; fi ;;
+              esac
+              SECONDS="$((SECONDS + 1))"
+            }}
             kubectl() {{
               case " $* " in
-                *" jsonpath="*) printf '3 3' ;;
+                *" jsonpath="*)
+                  if [ "$expire_at" = "{EXPIRE_AT_ROLLOUT}" ] && [ ! -f gen_polled ]; then
+                    : > gen_polled
+                    printf '3 2'
+                  else
+                    printf '3 3'
+                  fi ;;
                 *" get platformagent "*) printf '%s' '{json.dumps(cr)}' ;;
                 *" get deployment/"*) echo deployment/platform-agent-gateway ;;
                 *" get statefulset/platform-agent-shell "*) echo statefulset/platform-agent-shell ;;
                 *" get statefulset/"*) return 1 ;;
                 *" rollout status "*) echo "$*" >> rollouts; echo rolled ;;
-                *" cat /etc/kube-agents/scope.json"*) printf '%s' '{json.dumps(rendered)}' ;;
+                *" cat /etc/kube-agents/scope.json"*)
+                  if [ "$expire_at" = "{EXPIRE_AT_RECONCILE}" ] && [ ! -f scope_polled ]; then
+                    : > scope_polled
+                    printf '%s' '{json.dumps(EMPTY_RENDERED_SCOPE)}'
+                  else
+                    printf '%s' '{json.dumps(rendered)}'
+                  fi ;;
                 *" --require-create-pass"*)
                   echo "$*" >> reconciles
                   read -r rc rest < rcs; echo "$rest" > rcs
-                  [ "$rc" = 0 ] || sleep {failure_pause}
                   echo "Done: created=0 pruned=1"; return "$rc" ;;
                 *) echo "unexpected kubectl $*" >&2; return 1 ;;
               esac
@@ -288,7 +325,7 @@ class SettleTest(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             body = "\n".join(
-                [ENV, f"EVAL_SCOPE_SETTLE_SECONDS={seconds}", *map(lifted, FUNCTIONS), lifted("scope_exclude_settle"), stub, "scope_exclude_settle case-x; echo rc=$?"]
+                [ENV, f"EVAL_SCOPE_SETTLE_SECONDS={SETTLE_BUDGET_SECONDS}", *map(lifted, FUNCTIONS), lifted("scope_exclude_settle"), stub, "scope_exclude_settle case-x; echo rc=$?"]
             )
             result = run_bash(body, tmp)
             reconciles = pathlib.Path(tmp) / "reconciles"
@@ -307,21 +344,32 @@ class SettleTest(unittest.TestCase):
         self.assertIn("rollout status statefulset/platform-agent-shell", self.rollouts)
         self.assertIn("env HERMES_HOME=/opt/data python3 /opt/data/scripts/cluster_agent_reconcile.py", reconciles)
 
+    def test_rollout_with_no_time_left_fails_without_a_reconcile(self):
+        result, reconciles = self.settle([SEEDED_B], "0", expire_at=EXPIRE_AT_ROLLOUT)
+        self.assertIn("rc=1", result.stdout, result.stderr)
+        self.assertIn("no time left", result.stderr)
+        self.assertEqual(self.rollouts, "")
+        self.assertEqual(reconciles, "")
+
     def test_a_file_that_never_matches_fails_without_a_reconcile(self):
-        result, reconciles = self.settle([], "0", seconds=1)
-        self.assertIn("rc=1", result.stdout)
+        result, reconciles = self.settle([], "0", expire_at=EXPIRE_AT_FILE)
+        self.assertIn("rc=1", result.stdout, result.stderr)
         self.assertIn("still reads []", result.stderr)
+        self.assertEqual(len(self.rollouts.splitlines()), 2)
         self.assertEqual(reconciles, "")
 
     def test_reconcile_retries_stop_at_the_settle_bound(self):
-        result, reconciles = self.settle([SEEDED_B], "3 3 3", seconds=1, failure_pause=2)
-        self.assertIn("rc=1", result.stdout)
+        result, reconciles = self.settle([SEEDED_B], "3 3 3", expire_at=EXPIRE_AT_RECONCILE)
+        self.assertIn("rc=1", result.stdout, result.stderr)
         self.assertIn("settle bound", result.stderr)
+        self.assertEqual(len(self.rollouts.splitlines()), 2)
         self.assertEqual(len(reconciles.splitlines()), 1)
 
     def test_a_reconcile_that_keeps_failing_fails_the_settle(self):
         result, reconciles = self.settle([SEEDED_B], "3 3 3")
-        self.assertIn("rc=1", result.stdout)
+        self.assertIn("rc=1", result.stdout, result.stderr)
+        self.assertNotIn("settle bound", result.stderr)
+        self.assertEqual(len(self.rollouts.splitlines()), 2)
         self.assertEqual(len(reconciles.splitlines()), 3)
 
 

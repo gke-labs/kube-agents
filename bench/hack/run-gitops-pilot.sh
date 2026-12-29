@@ -27,7 +27,8 @@
 #      GitOps repository's entry, and a PlatformAgent with no such entry when
 #      AGENT_STATE_RESET is not set to write one (the stack would refuse both
 #      only after the task cluster is built).
-#   3. Reads PLATFORM_AGENT_TOKEN and the judge key from the install's secret.
+#   3. Reads the inject door's token (AGENT_INJECT_TOKEN) and the judge key
+#      from the install's Secrets.
 #   4. Runs `devops-bench ./tasks/<CASE> --agent-type kubeagents` with
 #      the stack and harness pointed at the same run branch.
 #   5. Logs the pull requests opened since the run started with their bases
@@ -73,6 +74,14 @@
 #   AGENT_MODEL (read from the install's LiteLLM config: the model behind
 #     `model-default`) the model id recorded on the result row
 #   JUDGE_API_KEY (read from the install's secret when unset)
+#   AGENT_INJECT_TOKEN (read from the <AGENT_SERVICE_NAME>-a2a-inject Secret's
+#     `token` key when unset) the bearer token of the gateway's inject door,
+#     which the run goes through. The door exists only on an install whose
+#     operator runs with A2A_INJECT_BACKEND=true (bench/README.md, Transports,
+#     says how to keep it set through upgrades); without it the wrapper stops
+#     before the run
+#   AGENT_SERVICE_NAME (platform-agent) the agent's Service name, which the
+#     door's Secret and Service are named after
 #   BENCH_VERIFY_TIMEOUT_SEC (120) per-entry cap of the post-run verification
 #     pass; BENCH_VERIFY_TOTAL_BUDGET_SEC is derived from it and the entry count
 #   BASE_BRANCH_MODE: accepted only as `default-branch`, for old invocations;
@@ -136,6 +145,10 @@ readonly GATEWAY_ROLLOUT_TIMEOUT=1500s
 readonly GITOPS_REPO_HELPER="./tf/prebuilt/gitops-fix-cycle/scripts/gitops_repo.py"
 readonly NO_GITOPS_ENTRY=3
 readonly GITHUB_URL_PREFIX="https://github.com/"
+# The Secret the operator renders beside the inject door, <agent>-a2a-inject,
+# and its key, as hack/ci-eval-pr.sh reads them.
+readonly INJECT_TOKEN_SECRET_SUFFIX="-a2a-inject"
+readonly INJECT_TOKEN_SECRET_KEY="token"
 
 : "${GCP_PROJECT_ID:?set GCP_PROJECT_ID to the project that hosts the task cluster of a run}"
 : "${AGENT_HOST_CONTEXT:?set AGENT_HOST_CONTEXT to the kubectl context of the cluster running the platform agent}"
@@ -145,6 +158,7 @@ readonly GITHUB_URL_PREFIX="https://github.com/"
 : "${CLUSTER_NAME:=gitops-pilot-$(date +%Y%m%d-%H%M%S)}"
 : "${GITOPS_TOKEN_FILE:=${HOME}/.config/gitops-pilot/github-token}"
 : "${JUDGE_MODEL:=gemini-3.1-pro-preview}"
+: "${AGENT_SERVICE_NAME:=platform-agent}"
 
 K=(kubectl --context "${AGENT_HOST_CONTEXT}" -n "${AGENT_NAMESPACE}")
 CR="platformagents.kubeagents.x-k8s.io/platform-agent"
@@ -381,7 +395,7 @@ fi
 # devops-bench stamps AGENT_MODEL on the result row; unset, the row carried
 # the harness name in that field (runs 7 and 8). Resolve the alias the agent
 # calls to the model LiteLLM routes it to, minus the provider prefix
-# (`vertex_ai/gemini-2.5-flash` -> `gemini-2.5-flash`). Done before the
+# (`vertex_ai/<model>` -> `<model>`). Done before the
 # rollout wait below so a missing ConfigMap fails fast instead of after it.
 if [ -z "${AGENT_MODEL:-}" ]; then
   # The ConfigMap the LiteLLM Deployment mounts, not the newest one by name: a
@@ -551,7 +565,8 @@ if repo and (lists or integration.get("forges") or integration.get("repositories
         r for r in integration.get("repositories") or [] if r.get("role") != "gitops"]
 elif repo:
     integration.setdefault("github", {})["gitRepo"] = repo
-d["spec"].setdefault("harness", {})["eventWatcher"] = {"enabled": watcher}
+harness = d["spec"].setdefault("harness", {})
+harness["eventWatcher"] = {**(harness.get("eventWatcher") or {}), "enabled": watcher}
 if drift_field:
     d["spec"]["harness"]["driftDetector"] = {**(d["spec"]["harness"].get("driftDetector") or {}), "enabled": drift}
 print(json.dumps(d))' "${backup}" "${GITOPS_REPO:-}" "${AGENT_EVENT_WATCHER:-false}" "${lists}" "${AGENT_DRIFT_DETECTOR:-false}" "${drift_field}" "${GITOPS_REPO_HELPER%/*}" > "${reapply}"
@@ -623,11 +638,31 @@ else
 fi
 
 # 3. tokens -----------------------------------------------------------------
-PLATFORM_AGENT_TOKEN="$("${K[@]}" get secret platform-agent-secrets -o jsonpath='{.data.API_SERVER_KEY}' | base64 -d)"
+# The run goes through the gateway's inject door, the harness's default
+# transport (#10235), so it needs the door's bearer token. Read after the
+# agent state reset (1d), which re-creates the PlatformAgent and with it the
+# operator's Secret. An install whose operator does not run with
+# A2A_INJECT_BACKEND=true renders no door and no Secret: stopped here, before
+# the stack builds a task cluster, rather than by the harness after it.
+if [ -z "${AGENT_INJECT_TOKEN:-}" ]; then
+  inject_secret="${AGENT_SERVICE_NAME}${INJECT_TOKEN_SECRET_SUFFIX}"
+  inject_token_data="$("${K[@]}" get secret "${inject_secret}" --ignore-not-found -o jsonpath="{.data.${INJECT_TOKEN_SECRET_KEY}}")" \
+    || { read_rc=$?; echo "cannot read the inject door's token Secret ${inject_secret} in ${AGENT_NAMESPACE} on ${AGENT_HOST_CONTEXT}" >&2; exit "${read_rc}"; }
+  AGENT_INJECT_TOKEN="$(printf '%s' "${inject_token_data}" | base64 -d)" || AGENT_INJECT_TOKEN=""
+  if [ -z "${AGENT_INJECT_TOKEN}" ]; then
+    echo "AGENT_INJECT_TOKEN is unset and the inject door's token Secret ${inject_secret} (key ${INJECT_TOKEN_SECRET_KEY}) is missing or empty in ${AGENT_NAMESPACE} on ${AGENT_HOST_CONTEXT}." >&2
+    echo "The pilot runs on the inject door, which the operator renders only with A2A_INJECT_BACKEND=true in its own environment (bench/README.md, Transports); set it on the install, or export AGENT_INJECT_TOKEN." >&2
+    exit 1
+  fi
+fi
 JUDGE_API_KEY="${JUDGE_API_KEY:-$("${K[@]}" get secret platform-agent-secrets -o jsonpath='{.data.GEMINI_API_KEY}' | base64 -d)}"
-export PLATFORM_AGENT_TOKEN JUDGE_API_KEY JUDGE_MODEL JUDGE_PROVIDER=google
+export AGENT_INJECT_TOKEN AGENT_SERVICE_NAME JUDGE_API_KEY JUDGE_MODEL JUDGE_PROVIDER=google
 
 # 4. run --------------------------------------------------------------------
+# The inject door, the harness's default transport, named so an ambient
+# AGENT_TRANSPORT cannot send the run elsewhere; the harness holds the run open
+# for the fix cycle (gitops.await_fix_cycle) on it (#10235).
+export AGENT_TRANSPORT=inject
 export GCP_PROJECT_ID PROJECT_ID="${GCP_PROJECT_ID}" GCP_LOCATION
 export CLUSTER_NAME GKE_CLUSTER_NAME="${CLUSTER_NAME}" TF_VAR_cluster_name="${CLUSTER_NAME}"
 export AGENT_CLUSTER_CONTEXT="${AGENT_HOST_CONTEXT}" AGENT_NAMESPACE
@@ -727,14 +762,14 @@ if [ "${BENCH_NO_TEARDOWN:-false}" != "true" ]; then
   [ "${default_branch}" = "${REPO_DEFAULT_BRANCH}" ] || echo "WARN leak: default branch of ${repo_slug} is '${default_branch}', not ${REPO_DEFAULT_BRANCH}" >&2
   if ! agent_base_lines="$(agent_bases 2>/dev/null)"; then
     echo "WARN leak: whether a PlatformAgent spec.integration.repositories[].baseBranch still names ${RUN_BRANCH} is unknown (it could not be read); check it by hand" >&2
-  elif cut -f3 <<<"${agent_base_lines}" | grep -qxF "${RUN_BRANCH}"; then
+  elif grep -qxF "${RUN_BRANCH}" <<<"$(cut -f3 <<<"${agent_base_lines}")"; then
     echo "WARN leak: a PlatformAgent spec.integration.repositories[].baseBranch still names ${RUN_BRANCH}" >&2
   fi
-  if gcloud container clusters list --project "${GCP_PROJECT_ID}" --filter="name=${CLUSTER_NAME}" --format="value(name)" 2>/dev/null | grep -q .; then
+  if grep -q . <<<"$(gcloud container clusters list --project "${GCP_PROJECT_ID}" --filter="name=${CLUSTER_NAME}" --format="value(name)" 2>/dev/null)"; then
     echo "WARN leak: task cluster ${CLUSTER_NAME} still exists" >&2
   fi
 elif [ "${case_pin}" = "true" ] \
-  && { agent_bases 2>/dev/null || true; } | cut -f3 | grep -qxF "${RUN_BRANCH}"; then
+  && grep -qxF "${RUN_BRANCH}" <<<"$({ agent_bases 2>/dev/null || true; } | cut -f3)"; then
   echo "WARN BENCH_NO_TEARDOWN=true: the PlatformAgent's spec.integration.repositories[].baseBranch still names ${RUN_BRANCH}, so every proposal onto ${slug} from this install targets it until the stack's destroy is run by hand" >&2
 fi
 exit "${rc}"

@@ -87,6 +87,13 @@ CONSOLE_PLATFORM = "console"
 #: --reply-to). '#' cannot occur in a console conversation's token, which is
 #: one DNS-1123 label.
 CONSOLE_THREAD_TASK_SEP = "#"
+#: The eval inject door's platform name on a conversation route
+#: (lib.NotifyPlatformInject). The bridge records such a route only on an eval
+#: install, and it is served only where NOTIFY_CONVERSATIONS_ENV names it. Its
+#: card's thread carries the turn's task as a console card's does, but always
+#: suffixed (``inject:<key>#<task>``, the task possibly empty): an inject key
+#: may itself contain '#', so the notifier splits on the last one.
+INJECT_PLATFORM = "inject"
 
 #: How long to wait for the routing database. The caller is holding a board
 #: transaction open, so this is deliberately short: losing the thread is better
@@ -114,12 +121,26 @@ COMPRESSION_WALK_MAX = 32
 #: route, the conversation key); the kanban stand-in reads the context id back
 #: from here, and a wake self-posts into that session.
 CONVERSATION_ROUTE_KEY = "conversation_route"
-#: The platform whose gateway conversations the kanban notifier serves
-#: (kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV, rendered by the operator). A
-#: route for any other platform is not substituted: the card keeps its
-#: api_server address, whose wake still reaches the bridge's session, rather
-#: than a chat address nothing collects.
+#: The platforms whose gateway conversations the kanban notifier serves
+#: (kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV, rendered by the operator), a
+#: list separated by PLATFORM_LIST_SEPARATOR. A route for any other platform
+#: is not substituted: the card keeps its api_server address, whose wake still
+#: reaches the bridge's session, rather than a chat address nothing collects.
 NOTIFY_CONVERSATIONS_ENV = "A2A_NOTIFY_CONVERSATIONS"
+#: What separates the platform names (kanban_chat_notify.PLATFORM_LIST_SEPARATOR).
+PLATFORM_LIST_SEPARATOR = ","
+#: What the log lines print for an empty or absent value.
+UNSET_LABEL = "<unset>"
+
+
+def _served_conversation_platforms() -> list[str]:
+    """The platforms NOTIFY_CONVERSATIONS_ENV names: stripped, empties dropped, first of a duplicate kept, in order."""
+    names: list[str] = []
+    for part in os.environ.get(NOTIFY_CONVERSATIONS_ENV, "").split(PLATFORM_LIST_SEPARATOR):
+        name = part.strip()
+        if name and name not in names:
+            names.append(name)
+    return names
 
 
 def session_kv_db_path() -> str:
@@ -155,6 +176,8 @@ def _conversation_route(session_id: str, metadata: Optional[dict[str, Any]]) -> 
     task_id = str(route.get("task_id") or "")
     if platform == CONSOLE_PLATFORM and task_id and CONSOLE_THREAD_TASK_SEP not in task_id:
         conversation += CONSOLE_THREAD_TASK_SEP + task_id
+    elif platform == INJECT_PLATFORM:
+        conversation += CONSOLE_THREAD_TASK_SEP + (task_id if CONSOLE_THREAD_TASK_SEP not in task_id else "")
     return platform, session_id, conversation
 
 
@@ -271,13 +294,13 @@ def resolve_chat_route(
                 break
     conversation = _conversation_route(holder, metadata)
     if conversation:
-        served = os.environ.get(NOTIFY_CONVERSATIONS_ENV, "").strip()
-        if conversation[0] in (served, CONSOLE_PLATFORM):
+        served = _served_conversation_platforms()
+        if conversation[0] in (*served, CONSOLE_PLATFORM):
             return conversation
         _log_undeliverable(
             chat_id,
             f"its conversation route is on {conversation[0]}, which no notifier serves here "
-            f"({NOTIFY_CONVERSATIONS_ENV}={served or '<unset>'})",
+            f"({NOTIFY_CONVERSATIONS_ENV}={PLATFORM_LIST_SEPARATOR.join(served) or UNSET_LABEL})",
         )
         return platform, chat_id, thread_id
     if not metadata:
@@ -297,7 +320,7 @@ def resolve_chat_route(
         _log_undeliverable(
             chat_id,
             "the recorded route is not a chat surface either: "
-            f"{route_platform or '<unset>'}/{route_chat_id or '<unset>'}",
+            f"{route_platform or UNSET_LABEL}/{route_chat_id or UNSET_LABEL}",
         )
         return platform, chat_id, thread_id
 

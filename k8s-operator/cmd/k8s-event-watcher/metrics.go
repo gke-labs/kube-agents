@@ -20,10 +20,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	dto "github.com/prometheus/client_model/go"
 )
 
 // processStartTimeMetric is the gauge the operator's usage poller reads to
@@ -34,6 +36,12 @@ import (
 // a second under an unchanged process, which the poller would read as a
 // restart. docs/designs/usage-counters-producer.md, "Resets".
 const processStartTimeMetric = "process_start_time_seconds"
+
+// watchSetReadyMetric is 0 while buildWatchSet is assembling the initial
+// watch set and 1 once cluster_up has been published for every initial
+// cluster. The operator's usage poller treats 0 as "still starting" so a
+// scrape during startup reads as no fleet reading rather than an empty fleet.
+const watchSetReadyMetric = "k8s_event_watcher_watch_set_ready"
 
 // metrics holds the Prometheus counters and gauges for the event watcher.
 //
@@ -120,10 +128,49 @@ type metrics struct {
 	// CAs), so watching only one of them leaves half the surface dark.
 	clusterDiscoveryErrors *prometheus.CounterVec
 	clusterUp              *prometheus.GaugeVec
+	// relists counts the backlog re-reads a cluster's reflector made after its
+	// initial delivery, paged lists and watch-list streams alike; before it
+	// nothing distinguished a relist loop from a quiet cluster.
+	relists *prometheus.CounterVec
 	// processStart is processStartTimeMetric, set once in newMetrics, which
 	// runs at process start, and constant for the life of the process by
 	// construction.
 	processStart prometheus.Gauge
+	// The fleet's shape, set by the fleet-shape probe (fleetshape.go) every
+	// --fleet-shape-interval and read between probes: plain gauges rather
+	// than per-cluster ones, because what they exist to answer is the size
+	// of the whole fleet (the operator projects them into status.usage,
+	// where the automatic sizing profile reads them), and
+	// per-cluster series would be one more family that grows with the
+	// fleet. fleetShapeClusters{outcome} says how many clusters the totals
+	// hold (counted) and how many they leave out (failed), so a total read
+	// beside a failed count above zero is read as partial. All of them are 0
+	// until the first probe finishes, which counted=0 says.
+	fleetNodes           prometheus.Gauge
+	fleetNodePools       prometheus.Gauge
+	fleetMaxClusterNodes prometheus.Gauge
+	fleetControllers     prometheus.Gauge
+	fleetPods            prometheus.Gauge
+	fleetMaxClusterPods  prometheus.Gauge
+	fleetShapeClusters   *prometheus.GaugeVec
+	// alertExcludeRules is the number of alert-exclude rules in force, and
+	// alertExcludeRefused is 1 when --alert-exclude, or the last change to
+	// --alert-exclude-file, was refused, which an alert can read where the
+	// ALERT log line cannot be. loadAlertExclude sets both at start, and
+	// reloadAlertExcludeFile again on each change to the file.
+	alertExcludeRules   prometheus.Gauge
+	alertExcludeRefused prometheus.Gauge
+	// watchSetReady is 0 at boot until buildWatchSet returns and cluster_up
+	// is seeded for every initial cluster, then 1 for the life of the process.
+	// watchSetMu serializes that initial publish against scrapes so both
+	// families are collected from the same state.
+	watchSetReady prometheus.Gauge
+	watchSetMu    sync.RWMutex
+	// cccPolls and cccAlerts report the ComputeClass capacity-metrics poll
+	// loop (cccwatch.go): per-project Cloud Monitoring poll batch outcomes and
+	// per-cluster detection/suppression outcomes.
+	cccPolls  *prometheus.CounterVec
+	cccAlerts *prometheus.CounterVec
 }
 
 // newMetrics instantiates and registers all watcher metrics using a custom registry.
@@ -180,7 +227,7 @@ func newMetrics() *metrics {
 		}, []string{"cluster", "project", "location", "reason", "namespace"}),
 		settleOutcomes: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "k8s_event_watcher_settle_outcomes_total",
-			Help: "Settle-family keys a gate stopped (the settle gate or a count gate), by what became of them: forwarded once a later sighting was accepted, or self_resolved once the key went unsighted for the settle period plus the slack. Settle-held sightings themselves are events_filtered_total{gate=\"settle\"}.",
+			Help: "Settle-family keys a gate stopped (the settle gate or a count gate), by what became of them: forwarded once a later sighting in the family was accepted, or self_resolved once the key went unsighted for the settle period plus the slack. Settle-held sightings themselves are events_filtered_total{gate=\"settle\"}.",
 		}, []string{"cluster", "project", "location", "reason", "outcome"}),
 		followups: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "k8s_event_watcher_followups_total",
@@ -241,12 +288,71 @@ func newMetrics() *metrics {
 			Name: "k8s_event_watcher_cluster_up",
 			Help: "1 once this cluster's informer has completed its initial list and is delivering events; 0 while it has not synced (including a stuck informer retrying an unreachable API server), while the API server refuses its events list or watch with 403 Forbidden and the informer is held between attempts, or once it has stopped.",
 		}, []string{"cluster", "project", "location"}),
+		relists: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "k8s_event_watcher_relists_total",
+			Help: "Full re-reads of a cluster's Event backlog after its initial sync, as a paged list or a new watch-list stream: the watch could not be resumed or the stream failed.",
+		}, []string{"cluster", "project", "location"}),
 		processStart: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: processStartTimeMetric,
 			Help: "Start time of the process since unix epoch in seconds, captured once at start.",
 		}),
+		watchSetReady: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: watchSetReadyMetric,
+			Help: "1 once buildWatchSet has assembled the initial watch set and published k8s_event_watcher_cluster_up for every initial cluster; 0 while startup is still building it.",
+		}),
+		fleetNodes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "k8s_event_watcher_fleet_nodes",
+			Help: "Nodes across the clusters counted in the last fleet-shape probe: each cluster's currentNodeCount from its GKE description, summed. The direct cluster contributes 0 until a profile names it. 0 until the first probe finishes.",
+		}),
+		fleetNodePools: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "k8s_event_watcher_fleet_node_pools",
+			Help: "Node pools across the clusters counted in the last fleet-shape probe: len(nodePools) from each cluster's GKE description, summed. 0 until the first probe finishes or when descriptions omit nodePools.",
+		}),
+		fleetMaxClusterNodes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "k8s_event_watcher_fleet_max_cluster_nodes",
+			Help: "The largest single cluster's node count in the last fleet-shape probe.",
+		}),
+		fleetControllers: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "k8s_event_watcher_fleet_controllers",
+			Help: "Deployments, StatefulSets, DaemonSets and CronJobs across the clusters counted in the last fleet-shape probe, read as one-item metadata-only lists plus the server's remainingItemCount.",
+		}),
+		fleetPods: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "k8s_event_watcher_fleet_pods",
+			Help: "Pods across the clusters counted in the last fleet-shape probe, read the same way.",
+		}),
+		fleetMaxClusterPods: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "k8s_event_watcher_fleet_max_cluster_pods",
+			Help: "The largest single cluster's pod count in the last fleet-shape probe.",
+		}),
+		alertExcludeRules: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "k8s_event_watcher_alert_exclude_rules",
+			Help: "Alert-exclude rules in force, from --alert-exclude or --alert-exclude-file: events they match open no incident. 0 with no rules and when the list at startup was refused.",
+		}),
+		alertExcludeRefused: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "k8s_event_watcher_alert_exclude_refused",
+			Help: "1 when --alert-exclude, or the last change to --alert-exclude-file, was refused as malformed: the watcher runs with no rules, or with the file's rules from before that change. 0 otherwise.",
+		}),
+		fleetShapeClusters: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "k8s_event_watcher_fleet_shape_clusters",
+			Help: "Clusters in the last fleet-shape probe by outcome: counted (every read answered; in the totals) or failed (a describe or a list failed or timed out; left out of the totals, so a failed count above 0 means the totals are partial). counted=0 and failed=0 is no probe finished yet.",
+		}, []string{"outcome"}),
+		cccPolls: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "k8s_event_watcher_ccc_polls_total",
+			Help: "Total Cloud Monitoring ComputeClass pending-pod poll batches, labeled by project and outcome: ok, truncated, 404_unsupported, 403_iam, 403_policy, 429_quota, skipped_no_identity, or error.",
+		}, []string{"project", "outcome"}),
+		cccAlerts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "k8s_event_watcher_ccc_alerts_total",
+			Help: "Total ComputeClass stockout detection outcomes, labeled by cluster, project, location, and outcome (metrics-only: detected_dry_run and cleared_dry_run count once per open episode per watcher process, using an in-memory marker kept separate from persisted alert state so upgrading to live alerting still alerts on already-stuck classes and cleared_dry_run never exceeds detected_dry_run across restarts; matching an alert-exclude rule ends active tracking without emitting cleared_dry_run, including if the class recovers while excluded, and removing the rule while still stuck counts a new detected_dry_run once the threshold is met again; suppressed_excluded, suppressed_cooldown, and suppressed_cap count per poll while the condition persists; alert submission is wired separately).",
+		}, []string{"cluster", "project", "location", "outcome"}),
 	}
 	m.processStart.Set(processStartSeconds(time.Now()))
+	// Seeded to 0 from the first scrape so a reader sees an unready startup
+	// rather than an omitted gauge before buildWatchSet finishes.
+	m.watchSetReady.Set(0)
+	// Both children from the first scrape, so a reader finds counted=0
+	// before the first probe rather than an absent series.
+	m.fleetShapeClusters.WithLabelValues(fleetShapeOutcomeCounted).Set(0)
+	m.fleetShapeClusters.WithLabelValues(fleetShapeOutcomeFailed).Set(0)
 	reg.MustRegister(
 		m.eventsSeen,
 		m.eventsFiltered,
@@ -264,10 +370,73 @@ func newMetrics() *metrics {
 		m.triageSessions,
 		m.activeIncidents,
 		m.clusterDiscoveryErrors,
-		m.clusterUp,
+		watchSetCollector{m: m},
+		m.relists,
 		m.processStart,
+		m.fleetNodes,
+		m.fleetNodePools,
+		m.fleetMaxClusterNodes,
+		m.fleetControllers,
+		m.fleetPods,
+		m.fleetMaxClusterPods,
+		m.fleetShapeClusters,
+		m.alertExcludeRules,
+		m.alertExcludeRefused,
+		m.cccPolls,
+		m.cccAlerts,
 	)
 	return m
+}
+
+// watchSetCollector collects clusterUp and watchSetReady together under
+// watchSetMu.RLock so Gather never observes watch_set_ready=1 while the initial
+// cluster_up series are still being registered.
+type watchSetCollector struct {
+	m *metrics
+}
+
+func (c watchSetCollector) Describe(ch chan<- *prometheus.Desc) {
+	c.m.clusterUp.Describe(ch)
+	c.m.watchSetReady.Describe(ch)
+}
+
+func (c watchSetCollector) Collect(ch chan<- prometheus.Metric) {
+	c.m.watchSetMu.RLock()
+	defer c.m.watchSetMu.RUnlock()
+	c.m.clusterUp.Collect(ch)
+	// Emit an immutable snapshot captured under watchSetMu.RLock instead of
+	// delegating to watchSetReady.Collect: Registry.Gather calls Metric.Write
+	// after Collect returns and RUnlock has run, which would otherwise read 1
+	// from a concurrent publishWatchSet alongside 0 cluster_up series.
+	var snap dto.Metric
+	if err := c.m.watchSetReady.Write(&snap); err != nil {
+		ch <- prometheus.NewInvalidMetric(c.m.watchSetReady.Desc(), err)
+		return
+	}
+	ch <- prometheus.MustNewConstMetric(c.m.watchSetReady.Desc(), prometheus.GaugeValue, snap.GetGauge().GetValue())
+}
+
+// publishWatchSet seeds cluster_up=0 for every initial cluster and marks
+// watch_set_ready=1 atomically under watchSetMu.
+func (m *metrics) publishWatchSet(clusters []targetCluster) {
+	m.watchSetMu.Lock()
+	defer m.watchSetMu.Unlock()
+	for _, tc := range clusters {
+		m.clusterUp.WithLabelValues(tc.Name, tc.ProjectID, tc.Location).Set(0)
+	}
+	m.watchSetReady.Set(1)
+}
+
+// publishFleetShape sets the fleet gauges from one probe's reading.
+func (m *metrics) publishFleetShape(shape fleetShape) {
+	m.fleetNodes.Set(float64(shape.nodes))
+	m.fleetNodePools.Set(float64(shape.nodePools))
+	m.fleetMaxClusterNodes.Set(float64(shape.maxClusterNodes))
+	m.fleetControllers.Set(float64(shape.controllers))
+	m.fleetPods.Set(float64(shape.pods))
+	m.fleetMaxClusterPods.Set(float64(shape.maxClusterPods))
+	m.fleetShapeClusters.WithLabelValues(fleetShapeOutcomeCounted).Set(float64(shape.counted))
+	m.fleetShapeClusters.WithLabelValues(fleetShapeOutcomeFailed).Set(float64(shape.failed))
 }
 
 // deleteClusterGauges drops the two gauge series labelled with one cluster's

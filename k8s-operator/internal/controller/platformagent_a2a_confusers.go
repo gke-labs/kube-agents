@@ -48,7 +48,7 @@ const a2aCalloutConfUser = "callout"
 //
 // It is deliberately not a row of a2aIdentities(): the callout is exempt from
 // the callout, so it must not reach the identity map, and a2aStaticPrincipalNames
-// lists it by hand for auth_users and the reserved principals.
+// lists it by hand for the callout's reserved principal names.
 var a2aCalloutConfIdentity = a2aIdentity{
 	user:     a2aCalloutConfUser,
 	auth:     a2aAuthStatic,
@@ -67,8 +67,8 @@ const (
 	a2aSubjectListIndent = a2aUserBlockIndent + "    "
 )
 
-// The separators the two renders of the static principal names join with.
-// auth_users is nats.conf syntax and its spacing is hashed into
+// The separators auth_users and the callout's reserved principal names join
+// with. auth_users is nats.conf syntax and its spacing is hashed into
 // a2aConfigRolloutHash, so it keeps the spacing it always had; the callout's
 // list is parsed by authcallout.ParseReservedPrincipals, which splits on a bare
 // comma.
@@ -85,11 +85,17 @@ const (
 // every non-secret byte without covering a credential. Reading the Secret here
 // would put five real passwords back into the hashed input by a route the
 // digest's own guard test cannot see.
-func renderA2AStaticUsers(agent *agentv1alpha1.PlatformAgent, pw func(key string) string, account string) string {
+//
+// profiles are the bound AgentProfiles' names, whose supervisor subjects the
+// gateway is denied (gatewayProfileSupervisorDeny).
+func renderA2AStaticUsers(agent *agentv1alpha1.PlatformAgent, pw func(key string) string, account string, profiles []string) string {
 	var b strings.Builder
 	for _, id := range staticIdentities(agent) {
-		if id.account != account {
+		if id.account != account || frozenOut(agent, id) || consoleLoginWithheld(agent, id) {
 			continue
+		}
+		if id.user == a2aGatewayUser {
+			id = withGatewayProfileDeny(id, profiles)
 		}
 		b.WriteString(renderA2AStaticUser(id, pw))
 	}
@@ -231,13 +237,33 @@ func renderA2ASubjectList(indent, kind string, subjects []string) string {
 // block is the quiet one: the server accepts the config, and the exemption
 // simply covers nothing.
 func renderA2AAuthUsers(agent *agentv1alpha1.PlatformAgent) string {
-	return strings.Join(a2aStaticPrincipalNames(agent), a2aAuthUsersSeparator)
+	names := []string{a2aCalloutConfUser}
+	for _, id := range staticIdentities(agent) {
+		// A withheld console login has no user block, so its name leaves the
+		// exemption too; it stays reserved (a2aStaticPrincipalNames), so the
+		// callout refuses a connect under it.
+		if !frozenOut(agent, id) && !consoleLoginWithheld(agent, id) {
+			names = append(names, id.user)
+		}
+	}
+	return strings.Join(names, a2aAuthUsersSeparator)
+}
+
+// frozenOut reports a static user the bus migration's write freeze removes
+// from nats.conf: every static user outside SYS, whichever application
+// account it is in (TRUSTED's gateway and seed, APP's bridge and web,
+// CONSOLE's console and console-mcp), once the bus is rendered for the
+// freeze. The callout's own user (AUTH) and SYS stay, and so does the
+// callout's list of reserved principal names, which this does not touch.
+// Keyed on SYS rather than on a list of application accounts, so an account
+// added later is frozen too.
+func frozenOut(agent *agentv1alpha1.PlatformAgent, id a2aIdentity) bool {
+	return id.account != a2aAccountSys && busMigrationFreezeConfigured(agent)
 }
 
 // a2aStaticPrincipalNames is every user nats.conf authenticates by password,
-// in render order: the callout's own user, then the static identities. It is
-// the one list both auth_users and the callout's reserved principal names are
-// rendered from, so the two cannot disagree.
+// in render order: the callout's own user, then the static identities. The
+// callout's reserved principal names are rendered from it.
 func a2aStaticPrincipalNames(agent *agentv1alpha1.PlatformAgent) []string {
 	names := []string{a2aCalloutConfUser}
 	for _, id := range staticIdentities(agent) {
@@ -252,4 +278,14 @@ func a2aStaticPrincipalNames(agent *agentv1alpha1.PlatformAgent) []string {
 // nats.conf, which carries every static user's password.
 func renderA2AReservedPrincipals(agent *agentv1alpha1.PlatformAgent) string {
 	return strings.Join(a2aStaticPrincipalNames(agent), a2aReservedPrincipalsSeparator)
+}
+
+// consoleLoginWithheld is whether nats.conf leaves out id's login because it
+// is the retired A2A console's (#8701): no console server runs, so the bus
+// accepts no console login. Only the login goes: the identity stays in
+// a2aIdentities, so its name stays reserved (a2aStaticPrincipalNames) and no
+// narrowed pod can be named after it and take its inbox prefix, and an older
+// release's nats.conf, after a rollback, can't hand the name to anything else.
+func consoleLoginWithheld(agent *agentv1alpha1.PlatformAgent, id a2aIdentity) bool {
+	return id.user == a2aConsoleConfUser
 }

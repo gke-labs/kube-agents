@@ -6,14 +6,13 @@ has run, with ``slack_presenter.py`` staged beside this script.
 
 Two things are checked:
 
-1. The five calls are in place, read from the parsed tree as the statement
+1. The four calls are in place, read from the parsed tree as the statement
    right after its upstream anchor, in the same block of the function that
    must make it: ``build_wake_text`` calls ``note_wake`` after the moments
    wake-text line, ``_process_message_background`` calls ``start`` after its
    processing-start hook, ``send_final_ledgered`` calls ``begin`` and then
    sends inside a ``try`` whose ``finally`` calls ``end``,
-   ``SlackAdapter._maybe_blocks`` opens by handing upstream's renamed body to
-   ``maybe_blocks``, and ``_run_agent_queued_followup`` calls ``drop`` after
+   and ``_run_agent_queued_followup`` calls ``drop`` after
    its processing-start hook, each importing the module and reading only
    names bound where it runs (``patchlib.unbound``).
 2. The module, loaded by path: flag off a failure wake marks nothing; flag on,
@@ -47,7 +46,6 @@ IMPORT_MODULE = "gateway"
 IMPORT_NAME = "slack_ux_failure"
 ALIAS = "_kage_slack_failure"
 
-ADAPTER_CLASS = "SlackAdapter"
 #: The send ``begin`` must sit right above, with ``end`` in its ``finally``.
 BRACKETED_SEND = (
     "try:\n"
@@ -56,9 +54,8 @@ BRACKETED_SEND = (
     "finally:\n"
     "    _kage_slack_failure.end(_kage_failure_token)"
 )
-#: Each file's inserted statements, by the function that must make them (``Class.name`` for a
-#: method looked up on that class only), as ``(anchor, statement)`` source pairs: the statement
-#: comes right after the anchor in the same block, or first in the body when the anchor is None.
+#: Each file's inserted statements, by the function that must make them, as
+#: ``(anchor, statement)`` source pairs: the statement comes right after the anchor in the same block.
 PLACED = {
     "gateway/kanban_watchers_notifier.py": {
         "build_wake_text": (
@@ -73,12 +70,6 @@ PLACED = {
             ("await self._run_processing_hook('on_processing_start', event)", "_kage_slack_failure.start(event)"),
         ),
         "send_final_ledgered": (("_kage_failure_token = _kage_slack_failure.begin(event)", BRACKETED_SEND),),
-    },
-    "plugins/platforms/slack/adapter.py": {
-        f"{ADAPTER_CLASS}._maybe_blocks": (
-            (None, "return _kage_slack_failure.maybe_blocks(content, self._kage_upstream_maybe_blocks)"),
-        ),
-        f"{ADAPTER_CLASS}._kage_upstream_maybe_blocks": (),
     },
     "gateway/run_turn.py": {
         "_run_agent_queued_followup": (
@@ -142,13 +133,8 @@ def _code(source: str) -> str:
 
 
 def _defs(tree: ast.Module, function: str) -> list:
-    """The defs named ``function`` anywhere in ``tree``, or, for ``Class.name``, on that class only."""
-    owner, _, name = function.rpartition(".")
-    if owner:
-        nodes = [n for c in tree.body if isinstance(c, ast.ClassDef) and c.name == owner for n in c.body]
-    else:
-        nodes = list(ast.walk(tree))
-    return [n for n in nodes if isinstance(n, FUNCTION_DEFS) and n.name == name]
+    """The defs named ``function`` anywhere in ``tree``."""
+    return [n for n in ast.walk(tree) if isinstance(n, FUNCTION_DEFS) and n.name == function]
 
 
 def _blocks(node: ast.AST):
@@ -277,7 +263,7 @@ def main(root: Path = Path("/opt/hermes")) -> None:
     drive(_load_runtime(root))
     print(
         "slack_ux_failure verify: marked from the wake, claimed when its turn starts, "
-        "bracketed in the final send, drawn in _maybe_blocks, dropped by a later user "
+        "bracketed in the final send, dropped by a later user "
         "message; a failure reply leads in bold and offers its question once"
     )
 

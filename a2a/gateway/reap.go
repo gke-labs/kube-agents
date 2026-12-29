@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -17,6 +18,11 @@ const (
 	// and reasoning as the orphan sweep's pair in spawn.go.
 	reapInterval    = time.Minute
 	reapPassTimeout = time.Minute
+	// primerTaskAskCap bounds one task's user ask in the rehydration primer.
+	// Delegation wakes read the full wakeAskCap ask directly; the primer caps
+	// each turn's ask so multi-turn history and the opening turn still fit
+	// inside primerCap.
+	primerTaskAskCap = 1024
 	// primerTaskResultCap bounds one task's result text in the rehydration
 	// primer, so one giant artifact cannot crowd every other task out of a
 	// fresh pod's first input.
@@ -29,6 +35,10 @@ const (
 // message will do. Nothing is released here (noticeNoFirstEvent says why),
 // so the line hedges on a start that is merely late.
 const noFirstEventNotice = "⚠️ task `%s` has produced nothing on its event stream in %s; unless it starts first, your next message here starts a new task instead of going to it"
+
+// lineNotStartedMark is a session turn's line beside the no-first-event
+// notice (markSessionLineNotStarted): the notice's glyph alone.
+const lineNotStartedMark = "⚠️"
 
 // reapLoop enforces the idle TTL — a session nobody has written to for the
 // TTL loses its pod — the overdue bound on a reused pod's running task
@@ -55,6 +65,8 @@ func (g *Gateway) reapOnce(ctx context.Context) {
 
 	g.mu.Lock()
 	cursor := g.reapCursor
+	// A fresh waiting-children count for this pass (noticeChildWaiting).
+	g.waitingPass = map[string]int{}
 	g.mu.Unlock()
 
 	nextCursor, done, err := g.reg.ScanSessions(ctx, cursor, func(rec *SessionRecord) (bool, error) {
@@ -78,7 +90,11 @@ func (g *Gateway) reapOnce(ctx context.Context) {
 }
 
 func (g *Gateway) reapSession(ctx context.Context, rec *SessionRecord) {
+	if p := rec.FreshPrompt; p != nil && time.Since(p.At) >= freshPromptTTL {
+		g.expireFreshPrompt(ctx, rec.Key)
+	}
 	g.boundAskCopy(ctx, rec)
+	g.noticeChildWaiting(ctx, rec)
 	g.noticeNoFirstEvent(ctx, rec)
 
 	// Prune records older than SessionTTL whose pod has been reaped (or never
@@ -92,6 +108,9 @@ func (g *Gateway) reapSession(ctx context.Context, rec *SessionRecord) {
 				g.log.Error("reap: session record delete failed", "session", fresh.Key, "err", err)
 			} else {
 				g.log.Info("reaped expired session record", "session", fresh.Key, "lastActivity", fresh.LastActivity)
+				if err := g.reg.DropDoorTasks(ctx, fresh); err != nil {
+					g.log.Warn("reap: door task index cleanup failed", "session", fresh.Key, "err", err)
+				}
 				if fresh.ActiveTask != nil {
 					_ = g.reg.DropTask(ctx, fresh.ActiveTask.TaskID)
 					g.mu.Lock()
@@ -120,8 +139,9 @@ func (g *Gateway) reapSession(ctx context.Context, rec *SessionRecord) {
 		return // never delete a pod out from under a running task
 	}
 	// The idle clock is the last user message, not the last activity: the
-	// answer to a message does not keep the pod (idleSince).
-	if time.Since(rec.idleSince()) < g.cfg.IdleTTL {
+	// answer to a message does not keep the pod (idleSince), except under the
+	// short single-turn DM TTL (Config.idleExpired).
+	if !g.cfg.idleExpired(rec, time.Now()) {
 		return
 	}
 	l := g.lockSession(rec.Key)
@@ -133,7 +153,7 @@ func (g *Gateway) reapSession(ctx context.Context, rec *SessionRecord) {
 	fresh, err := g.reg.Get(ctx, rec.Key)
 	if err != nil || fresh == nil || fresh.PodName == "" ||
 		(fresh.ActiveTask != nil && !fresh.ActiveTask.Detached) ||
-		time.Since(fresh.idleSince()) < g.cfg.IdleTTL {
+		!g.cfg.idleExpired(fresh, time.Now()) {
 		l.Unlock()
 		return
 	}
@@ -155,6 +175,9 @@ func (g *Gateway) reapSession(ctx context.Context, rec *SessionRecord) {
 		}
 	}
 	g.log.Info("reaped idle session", "session", fresh.Key, "pod", fresh.PodName)
+	if g.spawner != nil {
+		g.kickCapQueue()
+	}
 	// The pod was an incarnation, not the identity: contextId persists
 	// until SessionTTL expires.
 	fresh.PodName = ""
@@ -186,7 +209,7 @@ func (g *Gateway) boundAskCopyAt(ctx context.Context, rec *SessionRecord, now ti
 	active := rec.ActiveTask
 	askExpired := active != nil && active.Ask != "" && !active.SubmittedAt.IsZero() &&
 		now.Sub(active.SubmittedAt) >= g.cfg.AskTTL
-	if !askExpired && !g.requesterExpired(rec, now) && !g.sessionAuthorsExpired(rec, now) {
+	if !askExpired && !g.requesterExpired(rec, now) && !g.sessionAuthorsExpired(rec, now) && !g.batchTextExpired(rec, now) {
 		return
 	}
 	l := g.lockSession(rec.Key)
@@ -221,11 +244,32 @@ func (g *Gateway) boundAskCopyAt(ctx context.Context, rec *SessionRecord, now ti
 		if ref.StartedAt.IsZero() || now.Sub(ref.StartedAt) < g.cfg.AskTTL {
 			continue
 		}
-		ref.Requester, ref.Attribution = nil, nil
+		ref.Requester, ref.Attribution, ref.InteractiveOwner = nil, nil, nil
 		ref.SteerAuthors, ref.SteerAuthorsOverflow = nil, false
+		ref.InjectEvalAttributed, ref.InjectMemoryPrincipal = false, ""
 		ref.Request = "" // user content, the ActiveTask.Ask posture
 		requesterIDs = append(requesterIDs, ref.ID)
 		changed = true
+	}
+	// A fan-out child's result kept for a wake that hasn't run is a content
+	// copy too, from the child's terminal on the stream: bounded from the
+	// child's start, which is never later than that terminal, so the copy
+	// never outlives the stream's. The end itself stays, so the batch still
+	// counts the child ended. A profile parent's end that was never sent
+	// (Unsent) can't be sent past this bound either, since the loop above
+	// clears the parent's attribution, so it is dropped with its text.
+	var batchTextIDs []string
+	for i := range fresh.Tasks {
+		ref := &fresh.Tasks[i]
+		if g.batchTextPast(*ref, now) {
+			if ref.BatchEnd.Unsent {
+				g.log.Warn("a batch child's end was never sent to its profile parent and is dropped at the ask bound; the parent's deadline bounds its wait",
+					lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "session", fresh.Key, "child", ref.ID, "parent", ref.ParentTaskID, "entry", ref.BatchIndex)
+			}
+			ref.clearBatchText()
+			batchTextIDs = append(batchTextIDs, ref.ID)
+			changed = true
+		}
 	}
 	// The incarnation's author set is the same kind of copy (hashed ids a
 	// delegation is checked against) and is bounded the same way, from its
@@ -246,7 +290,27 @@ func (g *Gateway) boundAskCopyAt(ctx context.Context, rec *SessionRecord, now ti
 		return
 	}
 	g.log.Info("ask bound: cleared copies past their TTL", "session", fresh.Key,
-		"taskId", askTaskID, "requesterTaskIds", requesterIDs, "sessionAuthors", sessionAuthorsCleared)
+		otherTaskAttr(askTaskID), "requesterTaskIds", requesterIDs, "sessionAuthors", sessionAuthorsCleared, "batchTextTaskIds", batchTextIDs)
+}
+
+// batchTextPast reports a fan-out child's entry holding result text
+// (BatchEnd.Text) past AskTTL from its start.
+func (g *Gateway) batchTextPast(ref TaskRef, now time.Time) bool {
+	// An unsent end counts with no text too (a failure with no message):
+	// past the bound it can't be sent, and clearBatchText drops it.
+	return ref.BatchEnd != nil && (ref.BatchEnd.Text != "" || ref.BatchEnd.Unsent) && !ref.StartedAt.IsZero() &&
+		now.Sub(ref.StartedAt) >= g.cfg.AskTTL
+}
+
+// batchTextExpired reports whether any entry's batch result text is past
+// AskTTL, from the scan's own view of the record.
+func (g *Gateway) batchTextExpired(rec *SessionRecord, now time.Time) bool {
+	for _, ref := range rec.Tasks {
+		if g.batchTextPast(ref, now) {
+			return true
+		}
+	}
+	return false
 }
 
 // sessionAuthorsExpired reports whether the incarnation's author set is past
@@ -258,10 +322,12 @@ func (g *Gateway) sessionAuthorsExpired(rec *SessionRecord, now time.Time) bool 
 
 // holdsRequesterCopy reports whether the entry holds any of the copies the
 // ask bound ages out: the requester, its attribution, the steer authors,
-// and the request text.
+// the inject eval principal, the request text, and the interactive owner
+// copied below a turn.
 func (ref TaskRef) holdsRequesterCopy() bool {
 	return ref.Requester != nil || ref.Attribution != nil || len(ref.SteerAuthors) > 0 || ref.SteerAuthorsOverflow ||
-		ref.Request != ""
+		ref.InjectEvalAttributed || ref.InjectMemoryPrincipal != "" ||
+		ref.Request != "" || ref.InteractiveOwner != nil
 }
 
 // requesterExpired reports whether any history entry's requester copy is
@@ -291,7 +357,9 @@ func (g *Gateway) requesterExpired(rec *SessionRecord, now time.Time) bool {
 //
 // It also returns the people behind every turn it replays (each turn's
 // requester and steer authors), the mark when one of them is no longer on
-// record, and the oldest turn's start. The pod reads what they said, so a
+// record, and the oldest replayed turn's start: with turns dropped to fit,
+// that is the opening turn's, so the set's AskTTL clock starts there. The
+// pod reads what they said, so a
 // delegation from it is checked against them too (seedSessionAuthors, in
 // ensureSessionPod), exactly as a wake carries its parent's set. Task-stream retention bounds how far back this
 // reaches, deliberately: a three-day-silent thread restarting with fresh
@@ -316,8 +384,8 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 			continue
 		}
 		var said, answered, ended string
-		if ref.Role == "" && strings.TrimSpace(ref.Request) != "" {
-			said = ref.Request
+		if req := strings.TrimSpace(ref.Request); ref.Role == "" && req != "" {
+			said = truncateRunes(req, primerTaskAskCap)
 		}
 		task, err := g.client.TasksGet(ctx, ref.Addressee, ref.ID)
 		if err != nil && !isTaskNotFound(err) {
@@ -333,9 +401,18 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 				// UTF-8 becomes U+FFFD rather than an error. spawn.go's outer
 				// truncateRunes only guards the primer's tail; a byte cut here
 				// lands mid-transcript and survives it.
-				answered = truncateRunes(joinTextParts(art.Parts), primerTaskResultCap)
+				text := joinTextParts(art.Parts)
+				if ref.Role == taskRoleChild {
+					text = g.scrubPrimerText(text, primerTaskResultCap, ref, task.State)
+				}
+				answered = truncateRunes(text, primerTaskResultCap)
 			}
 			ended = primerTurnEnd(task)
+			if ref.Role == taskRoleChild && task.FinalMessage != nil {
+				ended = primerTurnEndWith(task, func(reason string) string {
+					return g.scrubPrimerText(reason, primerTurnEndCap, ref, task.State)
+				})
+			}
 			// A turn that asked to delegate ended with the hand-off line
 			// ("delegated to <addressee>"), which is never a deliverable.
 			// With a child it is skipped above, and the child's labelled
@@ -379,11 +456,11 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 	if len(turns) == 0 {
 		return "", nil, false, time.Time{}
 	}
-	primer, first := primerFromTurns(turns)
+	primer, kept := primerFromTurns(turns)
 	// Only the turns the primer carries count: a turn dropped to fit is
 	// text the pod never reads, and counting its people would overflow the
 	// incarnation's set in a busy conversation and refuse every delegation.
-	for i := first; i < len(turns); i++ {
+	for _, i := range kept {
 		authors = append(authors, people[i]...)
 		unknown = unknown || overflow[i]
 		if !started[i].IsZero() && (since.IsZero() || started[i].Before(since)) {
@@ -393,38 +470,78 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 	return primer, authors, unknown, since
 }
 
-// primerHeader and primerOmitted open the primer; the second only when
-// earlier turns were dropped to fit.
+// primerHeader opens the primer; primerOmitted marks the place where turns
+// were dropped to fit, only when some were.
 const (
 	primerHeader  = "Transcript primer, replayed from the task stream for this conversation:\n"
-	primerOmitted = "\n(Earlier turns are omitted to fit.)\n"
+	primerOmitted = "\n(Turns are omitted here to fit.)\n"
 )
 
-// primerFromTurns joins the turns oldest first, keeping the newest that fit
-// primerCap and dropping whole turns from the front, since a follow-up needs
-// the most recent context most. spawn.go's truncateRunes stays as the
-// backstop for a single turn larger than the cap. It returns the primer and
-// the index of the first turn it kept, so the caller counts the people of
-// the kept turns only.
-func primerFromTurns(turns []string) (string, int) {
+// primerFromTurns joins the turns oldest first within primerCap. When they
+// don't all fit, it keeps the opening turn and then the newest turns that
+// fit beside it, dropping whole turns from the middle: a follow-up needs the
+// most recent context most, and the opening turn is where a conversation
+// usually says what it is about (#8064: a fact stated first was gone after
+// three full turns). An opening turn too large to sit beside the newest turn
+// is dropped like any other, and the newest turns fill the cap. spawn.go's
+// truncateRunes stays as the backstop for a single turn larger than the cap.
+// It returns the primer and the indices of the turns it kept, ascending, so
+// the caller counts the people of the kept turns only.
+func primerFromTurns(turns []string) (string, []int) {
 	budget := primerCap - len(primerHeader) - len(primerOmitted)
+	total := 0
+	for _, t := range turns {
+		total += len(t)
+	}
+	if total <= budget+len(primerOmitted) {
+		return joinPrimerTurns(turns, allTurns(len(turns)), -1), allTurns(len(turns))
+	}
+	last := len(turns) - 1
+	head := 0 // turns kept from the front: the opening turn, or none
+	if last > 0 && len(turns[0])+len(turns[last]) <= budget {
+		head = 1
+		budget -= len(turns[0])
+	}
 	start, size := len(turns), 0
-	for start > 0 && size+len(turns[start-1]) <= budget {
+	for start > head && size+len(turns[start-1]) <= budget {
 		start--
 		size += len(turns[start])
 	}
 	if start == len(turns) {
-		start = len(turns) - 1 // one turn alone past the cap: the backstop cuts it
+		start = last // one turn alone past the cap: the backstop cuts it
 	}
+	kept := allTurns(head)
+	for i := start; i < len(turns); i++ {
+		kept = append(kept, i)
+	}
+	gap := -1
+	if start > head {
+		gap = head // the note goes after the head, where turns were dropped
+	}
+	return joinPrimerTurns(turns, kept, gap), kept
+}
+
+// allTurns is the indices 0..n-1.
+func allTurns(n int) []int {
+	idx := make([]int, n)
+	for i := range idx {
+		idx[i] = i
+	}
+	return idx
+}
+
+// joinPrimerTurns writes the header and the kept turns in order, with
+// primerOmitted before kept[gap] (gap -1: nothing was dropped).
+func joinPrimerTurns(turns []string, kept []int, gap int) string {
 	var b strings.Builder
 	b.WriteString(primerHeader)
-	if start > 0 {
-		b.WriteString(primerOmitted)
+	for n, i := range kept {
+		if n == gap {
+			b.WriteString(primerOmitted)
+		}
+		b.WriteString(turns[i])
 	}
-	for _, t := range turns[start:] {
-		b.WriteString(t)
-	}
-	return b.String(), start
+	return b.String()
 }
 
 // primerTurnEnd says how a turn that didn't complete ended (failed,
@@ -432,6 +549,12 @@ func primerFromTurns(turns []string) (string, int) {
 // carried one, so a follow-up such as "did that work?" can be answered. A
 // completed or still-open task says nothing.
 func primerTurnEnd(task *lib.Task) string {
+	return primerTurnEndWith(task, func(reason string) string { return reason })
+}
+
+// primerTurnEndWith is primerTurnEnd with the reason passed through prepare
+// before its cut: a child's reason is scrubbed there (scrubPrimerText).
+func primerTurnEndWith(task *lib.Task, prepare func(string) string) string {
 	switch task.State {
 	case lib.StateFailed, lib.StateCanceled, lib.StateRejected:
 	default:
@@ -440,10 +563,23 @@ func primerTurnEnd(task *lib.Task) string {
 	end := string(task.State)
 	if task.FinalMessage != nil {
 		if reason := strings.TrimSpace(joinTextParts(task.FinalMessage.Parts)); reason != "" {
-			end += ": " + truncateRunes(reason, primerTurnEndCap)
+			end += ": " + truncateRunes(prepare(reason), primerTurnEndCap)
 		}
 	}
 	return end
+}
+
+// scrubPrimerText is a child's words as a re-spawned parent's rehydration
+// primer replays them, cut to limit bytes: scrubbed over the part of them
+// that can survive the cut (scrubWindow), as a wake scrubs them (#9807), and
+// ending in "…" when cut, as truncateRunes marks the primer's own cuts. A
+// change logs the Warn and counts on the primer route.
+func (g *Gateway) scrubPrimerText(text string, limit int, child TaskRef, state lib.TaskState) string {
+	out, changed, cut := scrubWindow(text, limit)
+	if changed {
+		g.noteChildScrubbed(scrubPathPrimer, child, child.ParentTaskID, state)
+	}
+	return capWithNote(out, cut, limit, "…")
 }
 
 // primerTurnEndCap bounds the reason quoted for a turn that didn't finish:
@@ -480,25 +616,103 @@ func noFirstEventPastGrace(active *ActiveTask, streamEmpty bool, grace time.Dura
 // taskStreamEmpty reports whether nothing is on either of a task's replay
 // subjects in the retention window. It is the test the replay makes before
 // it opens a consumer (TasksGet answers TaskNotFound exactly when this
-// answers true), made with direct gets and no consumer, so a caller that
-// only needs to know whether the task has a first event does not spend one
-// of the TASKS stream's consumer slots on a five-second ephemeral. An error
-// is the read failing, not the subjects being empty.
+// answers true, but for the case lib.TaskReplayHeads names), made with
+// direct gets, so a caller that only needs to know whether the task has a
+// first event does not spend one of the TASKS stream's consumer slots on a
+// five-second ephemeral. The exception is a profile task's five-token
+// supervisor subject on a latched gateway: a direct get can't give its
+// stored time, so it is read on one such consumer (lib.TaskReplayHeads). A
+// five-token supervisor message the cutoff refuses on a profile's addressee
+// is not a first event here either. It stops at the first message it takes, events first, so a task
+// with a first event costs one direct get, as before the cutoff; one with
+// none costs three, bounded by the three replay subjects. An error is the
+// read failing, not the subjects being empty.
 func (g *Gateway) taskStreamEmpty(ctx context.Context, addressee, taskID string) (bool, error) {
+	return g.client.TaskReplayEmpty(ctx, nil, addressee, taskID)
+}
+
+// taskProbe is what the newest message on each of a task's replay subjects
+// says, read with direct gets, and a stored-time consumer only for the
+// five-token subject lib.TaskReplayHeads names (probeTask).
+type taskProbe struct {
+	// empty is nothing on any of the subjects in the retention window.
+	empty bool
+	// final is a terminal status on one of them, the newest message there.
+	final bool
+	// state is the terminal's state when final, else the newest status
+	// among the subjects' newest messages, else working: a task with events
+	// on its stream and no status among the newest is under way.
+	state lib.TaskState
+}
+
+// The probe reads only each subject's newest message. A terminal followed
+// by a later write on the same subject reads as running, and a child whose
+// newest message is an artifact reads as working even after an
+// input-required status: the heal's spot check (healFanOut) covers the
+// first, and the second only shows in the status answer.
+//
+// probeTask reads a task's state from the newest message on each of its
+// replay subjects (lib.TaskReplaySubjects) with direct gets, the read
+// taskStreamEmpty makes, so a fan-out's status and heal learn which children
+// are running, ended or not yet started without opening a replay consumer
+// per child (#6646). Only a terminal needs the full replay, for its folded
+// final message, and the caller makes that read for those children alone.
+// An error is the read failing, not the subjects being empty.
+func (g *Gateway) probeTask(ctx context.Context, stream jetstream.Stream, addressee, taskID string) (taskProbe, error) {
+	p := taskProbe{empty: true, state: lib.StateWorking}
+	var newest, finalSeq uint64
+	for _, subject := range lib.TaskReplaySubjects(addressee, taskID) {
+		// Screened as the replay screens each envelope (LastEnvelopeOn), so
+		// an envelope the fold drops is dropped here too, a profile task's
+		// five-token supervisor terminal past the install's cutoff among
+		// them (lib.Client.AcceptSupervisorEvent, on the operator's profile
+		// names and the server's stored time; #5301). That includes a
+		// status whose payload names another task: ParseEnvelope refuses
+		// it, and LastEnvelopeOn skips it.
+		env, seq, err := g.client.LastEnvelopeOn(ctx, stream, subject)
+		if err != nil {
+			return taskProbe{}, err
+		}
+		if seq == 0 {
+			continue // nothing on this subject
+		}
+		var status lib.StatusUpdate
+		decoded := env != nil && env.Kind == lib.KindStatusUpdate && json.Unmarshal(env.Payload, &status) == nil
+		if decoded && strings.HasSuffix(subject, "."+lib.TaskClassSupervisor) && lib.IsDispatcherHoldNotice(env, status) {
+			// The dispatcher's hold notice says the task is queued, not
+			// started (#4362): a subject that holds only it is still empty,
+			// so the never-started heal and the first-event check still
+			// end a task the dispatcher never handed out.
+			continue
+		}
+		p.empty = false
+		if !decoded {
+			continue
+		}
+		if status.Final {
+			// Two terminals (an executor's and a supervisor's that raced
+			// it): the first in stream order is the task's, as the fold has
+			// it, and the later one its post-final drop.
+			if !p.final || seq < finalSeq {
+				p.final, p.state, finalSeq = true, status.Status.State, seq
+			}
+			continue
+		}
+		if !p.final && seq > newest {
+			newest, p.state = seq, status.Status.State
+		}
+	}
+	return p, nil
+}
+
+// tasksStream is the TASKS stream handle a pass of probes shares, so one
+// pass makes one STREAM.INFO round trip, not one per task.
+func (g *Gateway) tasksStream(ctx context.Context) (jetstream.Stream, error) {
 	stream, err := g.client.JetStream().Stream(ctx, lib.TasksStream)
 	if err != nil {
-		return false, fmt.Errorf("stream %s: %w", lib.TasksStream, err)
+		return nil, fmt.Errorf("stream %s: %w", lib.TasksStream, err)
 	}
-	for _, subject := range lib.TaskReplaySubjects(addressee, taskID) {
-		_, err := stream.GetLastMsgForSubject(ctx, subject)
-		if err == nil {
-			return false, nil
-		}
-		if !errors.Is(err, jetstream.ErrMsgNotFound) {
-			return false, fmt.Errorf("newest message on %s: %w", subject, err)
-		}
-	}
-	return true, nil
+	return stream, nil
 }
 
 // noticeCeilingGraces bounds the no-first-event notice from above, in
@@ -545,9 +759,10 @@ func (g *Gateway) sessionPruneDue(rec *SessionRecord, now time.Time) bool {
 // record, bounded for the notice: when the active task is past the grace,
 // inside the ceiling (withinNoticeCeiling), and the record is not about to
 // be pruned (sessionPruneDue), it asks the stream whether the task has a
-// first event (taskStreamEmpty, no consumer) and applies the test. A read
-// and nothing else: no lock, no post, no write. A task outside that window
-// is answered without touching the stream. A read that fails answers false.
+// first event (taskStreamEmpty, no consumer but the one it names) and
+// applies the test. A read and nothing else: no lock, no post, no write. A
+// task outside that window is answered without touching the stream. A read
+// that fails answers false.
 func (g *Gateway) firstEventOverdue(ctx context.Context, rec *SessionRecord) bool {
 	active := rec.ActiveTask
 	now := time.Now()
@@ -614,11 +829,40 @@ func (g *Gateway) noticeNoFirstEvent(ctx context.Context, rec *SessionRecord) {
 	}
 	fresh.ActiveTask.NoFirstEventNoticeAt = time.Now().UTC()
 	if err := g.reg.Put(ctx, fresh); err != nil {
-		g.log.Error("no-first-event notice: record write failed", "conversation", fresh.Key, "err", err)
+		g.log.Error("no-first-event notice: record write failed", "conversation", fresh.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	g.log.Info("no first event inside the grace; told the conversation",
-		"taskId", active.TaskID, "conversation", fresh.Key, "addressee", fresh.AddresseeFor(active.TaskID),
+		lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "conversation", fresh.Key, "addressee", fresh.AddresseeFor(active.TaskID),
 		"age", time.Since(active.SubmittedAt).Round(time.Second), "grace", g.cfg.FirstEventGrace)
+	// A child whose line says it's waiting gets that line closed instead,
+	// so no ⏳ is left on it (closeWaitingLine); otherwise the post.
+	if g.closeWaitingLine(fresh) {
+		return
+	}
+	g.markSessionLineNotStarted(fresh)
 	g.post(fresh.Key, fmt.Sprintf(noFirstEventNotice, active.TaskID, g.cfg.FirstEventGrace))
+}
+
+// markSessionLineNotStarted edits the active task's line to lineNotStartedMark
+// beside the no-first-event notice, which posts on its own so it notifies,
+// when that line is a session turn's on a backend that shows task status
+// itself (fixedStatusLine) and still reads submitted: no ⏳ is left above
+// the notice, and the line doesn't repeat it. As closeWaitingLine does, it
+// marks the line shown, so the relay's own submitted render doesn't replace
+// it, and the task's first event does. Callers hold the conversation's
+// session lock.
+func (g *Gateway) markSessionLineNotStarted(rec *SessionRecord) {
+	active := rec.ActiveTask
+	if active == nil || active.StatusMsgID == "" || active.Detached || active.LineClosed || !g.fixedStatusLine(rec, active.TaskID) {
+		return
+	}
+	rs, still := g.lineStillWaiting(active.TaskID)
+	if !still {
+		return
+	}
+	if g.editLine(rec.Key, active.StatusMsgID, lineNotStartedMark, active.TaskID) {
+		rs.lastLine = lineNotStartedMark
+		rs.busyShown = true
+	}
 }

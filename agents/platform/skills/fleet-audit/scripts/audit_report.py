@@ -16,8 +16,8 @@ produced here, deterministically.
 
 Two-command lifecycle, plus three on-demand commands:
 
-    audit_report.py start     --audit <audit-id>
-    audit_report.py finish    --audit <audit-id> --findings-file <path> [--dry-run]
+    audit_report.py start     --audit <audit-id> [--store-only]
+    audit_report.py finish    --audit <audit-id> --findings-file <path> [--dry-run | --store-only]
                           [--scheduled]
                           [--manifest-file <path> | --no-collector-manifest <why>]
                           [--decline-fix <id> <why> ...]
@@ -25,6 +25,10 @@ Two-command lifecycle, plus three on-demand commands:
                           --finding <id> [--finding <id>...] [--dry-run]
     audit_report.py fetch     --audit <audit-id> --path <repo-path> [--path ...]
     audit_report.py list      --audit <audit-id> [--prefix <repo-path>]
+
+A shadow run (`--store-only`, which the runtime's PROFILE_TASK_DRY_RUN=true
+requires) keeps its report in the report store's shadow stream and does
+nothing else: see `shadow_mode` and `shadow_stream`.
 
 There are two ways a fix reaches GitHub, and which one runs depends on whether
 a broker is configured.
@@ -59,23 +63,27 @@ import contextvars
 import copy
 import fcntl
 import hashlib
+import ipaddress
 import json
 import math
 import os
 import re
+import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
 from collections.abc import Callable, Iterable
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, NamedTuple
 
-# The shared scripts dir holds github_token_refresh and gitops_workspace (see
+# The shared scripts dir holds github_token_refresh, gitops_workspace and the
+# fix_recipes package (the no-pdb generator) (see
 # docker-entrypoint.sh: executable scripts are shared across profiles, not
 # copied per-profile). The import itself is lazy so `--dry-run` works on a dev
 # machine with no sandbox. The third entry is the same directory in a source
@@ -83,6 +91,94 @@ from typing import Any, Literal, NamedTuple
 sys.path.append("/opt/defaults/scripts")
 sys.path.append("/opt/data/scripts")
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+
+# The declared-intent search (#7950), shared with the credential broker: one
+# source for how a note is read. Its names are this module's too.
+import declared_intent_search as _declared_intent_search  # noqa: E402
+from declared_intent_search import (  # noqa: E402
+    ValidationError,
+    COMMENT_OPENER,
+    COMMENT_OPENER_ESCAPED,
+    COMPLIANCE_DECLARABLE_OBJECT_KINDS,
+    COMPUTE_DECLARABLE_OBJECT_KINDS,
+    COST_CONTROLLER_CHECKS,
+    COST_DECLARABLE_OBJECT_KINDS,
+    DECLARABLE_OBJECT_KINDS,
+    DECLARATION_CLUSTER_FIELD,
+    DECLARATION_EXPIRES_FIELD,
+    DECLARATION_EXPIRES_FORMAT,
+    DECLARATION_EXPIRES_FORMAT_HINT,
+    DECLARATION_ITEM_FIELDS,
+    DECLARES_KEY,
+    FENCE_OPEN_RE,
+    FRONTMATTER_DELIMITER,
+    FRONTMATTER_END_DELIMITERS,
+    GLOB_METACHARACTERS,
+    GPU_POOL_TAINT_CHECK,
+    HEADING_RE,
+    HEADING_TRAILER_CHARS,
+    ID_EMPTY_SEGMENT,
+    INTENT_FILE,
+    INTENT_PATHS_KEY,
+    MAX_TITLE_CHARS,
+    MTU_PEERING_CHECK,
+    NAMESPACE_KIND_SPELLINGS,
+    NETWORKING_DECLARABLE_OBJECT_KINDS,
+    NOTE_SUFFIX,
+    OKF_TITLE_KEY,
+    OKF_TYPE_KEY,
+    ORPHANED_SNAPSHOT_CHECK,
+    REDACTED,
+    SKIPPED_TREE_DIRS,
+    STOCKOUT_DECLARABLE_OBJECT_KINDS,
+    UNNAMESPACED_CHECKS,
+    UNNAMESPACED_SCOPE_SPELLINGS,
+    UTF8_BOM,
+    ZONE_ARM_CHECK,
+    _BEARER_RE,
+    _BLOCK_SCALAR_RE,
+    _CREDENTIAL_NAME_RE,
+    _ENV_NAME_RE,
+    _ENV_PAIR_INLINE_RE,
+    _ENV_VALUE_RE,
+    _INDENTED_PAIR_RE,
+    _NON_SECRET_VALUE_RE,
+    _PEM_RE,
+    _SECRET_BLOCK_RE,
+    _SECRET_KEY_INLINE_RE,
+    _SECRET_KEY_RE,
+    _SECRET_KEY_WORDS,
+    _TOKEN_SHAPE_RE,
+    _URL_CREDENTIAL_RE,
+    _blank_named_value,
+    _bounds_searched_notes,
+    _id_segment,
+    _note_excerpt,
+    _object_kind_segment,
+    _read_declares,
+    _redact_env_value_pairs,
+    _redact_pem,
+    _redact_secret_blocks,
+    _require_repo_relative,
+    _rollup_scope_reason,
+    _split_note,
+    _symlinked_component,
+    _under_prefixes,
+    _unmatched_prefixes,
+    _whole_tree_for_unmatched,
+    clip_text,
+    normalise_newlines,
+    note_paths,
+    parse_declaration_expiry,
+    parse_declarations,
+    publishable_text,
+    read_intent_paths,
+    redact_secrets,
+    search_tree,
+    split_frontmatter,
+    strip_fenced_blocks,
+)
+
 
 # --------------------------------------------------------------------------- #
 # Constants
@@ -141,6 +237,9 @@ class AuditSpec(NamedTuple):
     `declared` fails validation instead of publishing a silenced fault as
     intended. Never a superset of `checks`, never a `derived` slug;
     `test_declarable_checks_are_posture_checks_on_the_roster` holds both.
+    `declared_intent_search.DECLARABLE_BY_AUDIT` mirrors these sets for the
+    credential broker, which can't import this file;
+    `test_the_declarable_table_is_the_audit_tables` holds the two equal.
     """
 
     title: str
@@ -149,6 +248,14 @@ class AuditSpec(NamedTuple):
     derived: tuple[str, ...] = ()
     scopes: tuple[tuple[str, tuple[str, ...]], ...] = ()
     declarable: tuple[str, ...] = ()
+    # Whether the stream runs as a Hermes cron watchdog in
+    # agents/platform/cron/jobs.json. False for a stream only the fleet-audit
+    # profile runs (`onboarding`, #5623), which has no watchdog: the catalogue
+    # tests about the cron roster itself skip it, and every other test holds
+    # it like any stream. `test_hermes_cron_is_the_watchdog_roster` holds the
+    # field both ways. When Hermes cron retires, this field and those tests go
+    # together.
+    hermes_cron: bool = True
 
 
 # The audit streams allowed to own a ledger. An id not listed here is rejected
@@ -157,7 +264,8 @@ class AuditSpec(NamedTuple):
 # The human names mirror the `name` of the matching watchdog in
 # agents/platform/cron/jobs.json — this profile's own roster, which holds every
 # live governance schedule. Keep the two in step so the issue title and the
-# cron catalogue name the same thing.
+# cron catalogue name the same thing. A stream with `hermes_cron=False` has no
+# watchdog there and mirrors nothing.
 AUDITS: dict[str, AuditSpec] = {
     "compliance-audit": AuditSpec(
         "Security & RBAC Posture Audit",
@@ -180,14 +288,22 @@ AUDITS: dict[str, AuditSpec] = {
             "lb-world-open",
             "anonymous-rbac-binding",
             "configsync-reconciler-stalled",
+            "webhook-backend-unreachable",
+            "serviceentry-host-collision",
+            "webhook-ca-bundle-expired",
+            "wi-gsa-iam-binding-unverifiable",
+            "kcc-kubelet-cfs-quota-drift",
         ),
-        # The two compliance checks that judge a posture an owner may choose:
+        # The three compliance checks that judge a posture an owner may choose:
         # a namespace that talks to nothing and so carries no NetworkPolicy
         # (2.6, the zero-policy and partial-coverage shapes, which name the
         # namespace; the allow-all shape names the policy and is a fault),
-        # and a workload that needs the API token the default ServiceAccount
-        # mounts (2.7). Every other check is a fault no declaration excuses.
-        declarable=("netpol-missing", "default-sa-automount"),
+        # a workload that needs the API token the default ServiceAccount
+        # mounts (2.7), and a Workload Identity ServiceAccount annotation
+        # pointing into a central-IAM project outside this install's read
+        # scope (2.19, `ServiceAccount/<name>`). Every other check is a fault
+        # no declaration excuses.
+        declarable=("netpol-missing", "default-sa-automount", "wi-gsa-iam-binding-unverifiable"),
     ),
     "security-patch-orchestrator": AuditSpec(
         "Upgrade & Patch Readiness Audit",
@@ -204,16 +320,21 @@ AUDITS: dict[str, AuditSpec] = {
             "stale-image-type",
             "no-notifications",
             "upgrade-blocked",
+            "upgrade-surge-quota-insufficient",
+            "upgrade-system-crd-webhook-block",
         ),
         # §4a of the SOP: the six checks that read a knob the owner sets —
         # channel enrolment, a pool's auto-upgrade and auto-repair, the
         # maintenance window, an exclusion, upgrade notifications — and so
         # the only six a repository declaration may keep off the ledger. The
-        # other five report where the fleet ended up, not what anyone chose:
+        # other seven report where the fleet ended up, not what anyone chose:
         # a master behind its channel is the effect of an exclusion or a
         # rollout, a skewed pool and a withdrawn image can take no patches,
-        # the spread is a fleet-wide signal no one object owns, and a blocked
-        # upgrade is a drain held to a forced eviction or a move GKE refuses.
+        # the spread is a fleet-wide signal no one object owns, a blocked
+        # upgrade is a drain held to a forced eviction or a move GKE refuses,
+        # a regional quota shortfall stalls the next node-pool upgrade, and a
+        # system-CRD-blocking admission webhook blocks GKE 1.35+ CRD
+        # installation or CapacityBuffer writes.
         declarable=(
             "no-channel",
             "no-autoupgrade",
@@ -251,6 +372,18 @@ AUDITS: dict[str, AuditSpec] = {
             "hpa-floors-at-one",
             "pdb-overlapping",
             "untargeted-compute-class-workload",
+            "hpa-aggressive-scaledown",
+            "ingress-gateway-healthcheck-mismatch",
+            "network-daemonset-missing-ccc-toleration",
+            "image-pull-failing",
+            "apiserver-configmap-lease-write-storm",
+            "missing-ephemeral-storage-limit",
+            "boot-disk-log-throughput",
+            "observability-agent-oom-or-crashloop",
+            "fluentbit-cpu-throttling-backpressure",
+            "hostpath-mount-propagation",
+            "pid-exhaustion",
+            "heavy-list-caller",
         ),
         # §4a of the SOP: the four checks that judge a posture rather than a
         # fault, and so the only four a repository declaration may keep off the
@@ -360,9 +493,16 @@ AUDITS: dict[str, AuditSpec] = {
             "label-keys",
             "image-type",
             "database-encryption",
-            # §4.14, the one check that runs outside a cohort. Last because
-            # the roster is the SOP's `####` heading order.
+            # §4.14, the one check that runs outside a cohort.
             "no-environment-label",
+            # §4.15, voted by node pool. The roster is the SOP's `####`
+            # heading order.
+            "boot-disk",
+            # §4.16, the second facet voted by node pool.
+            "kubelet-config",
+            # §4.17, cohort-independent check for Standard pools with
+            # cpuCfsQuota=false hosting pods that declare CPU limits.
+            "kubelet-cpu-cfs-quota",
         ),
         # §3 step 6's split-cluster guard: a cluster that is an outlier on six
         # or more facets is a different kind of cluster, not a drifting one, so
@@ -398,6 +538,11 @@ AUDITS: dict[str, AuditSpec] = {
             "reservation-mismatch-risk",
             "autoscaler-out-of-resources",
             "dangling-compute-class",
+            "ccc-unbacked-manual-fallback",
+            "capacity-buffer-not-ready",
+            "gpu-pool-missing-taint",
+            "nap-multifamily-node-affinity",
+            "tpu-nap-limit-unset",
         ),
         # §4's manifest note: the `project/<id>` entry carries the two
         # project-scoped checks. `reservation-mismatch-risk` sits under both
@@ -418,10 +563,28 @@ AUDITS: dict[str, AuditSpec] = {
                     "reservation-mismatch-risk",
                     "autoscaler-out-of-resources",
                     "dangling-compute-class",
+                    "ccc-unbacked-manual-fallback",
+                    "capacity-buffer-not-ready",
+                    "gpu-pool-missing-taint",
+                    "nap-multifamily-node-affinity",
+                    "tpu-nap-limit-unset",
                 ),
             ),
             ("project", ("quota-exhaustion-risk", "reservation-mismatch-risk")),
         ),
+        # §4a of the SOP: the one check that judges a shape an owner chooses,
+        # a node pool kept in one zone on a cluster that is single-zone by
+        # design (3.9's zone-locked arm), and so the only one a repository
+        # declaration may keep off the ledger. The slug's other arm, a pool at
+        # its autoscaling ceiling, is the pool's live headroom and stays a
+        # finding; the join tells the arms apart by the collector's excerpt
+        # (`ZONE_LOCKED_ARM_MARK` opening it, `CEILING_ARM_MARK` absent), the
+        # validator cannot, and the SOP's step carries that distinction. The
+        # other sixteen are capacity faults no
+        # declaration excuses: a quota near its limit, a ComputeClass with no
+        # fallback, a Spot shape that gets preempted, an autoscaler that
+        # already failed to add a node.
+        declarable=("single-zone-nodepool",),
     ),
     "gcp-networking-fabric-audit": AuditSpec(
         "GCP Networking Fabric & VPC IPAM Audit",
@@ -433,10 +596,14 @@ AUDITS: dict[str, AuditSpec] = {
             "mtu-packet-fragmentation",
             "cloud-armor-false-positive",
             "firewall-world-open-ingress",
+            "missing-nodelocal-dnscache",
+            "firewall-health-check-shadowed",
+            "firewall-orphaned-cluster-rule",
+            "firewall-orphaned-service-rule",
         ),
         # SOP §2's target rule: one `<project>/<region>/<subnet>` entry per
         # subnet for the IPAM check, one `project/<id>` entry for the other
-        # five. This stream enumerates no clusters.
+        # nine. This stream enumerates no clusters.
         scopes=(
             ("subnet", ("subnet-ip-exhaustion",)),
             (
@@ -447,9 +614,26 @@ AUDITS: dict[str, AuditSpec] = {
                     "mtu-packet-fragmentation",
                     "cloud-armor-false-positive",
                     "firewall-world-open-ingress",
+                    "missing-nodelocal-dnscache",
+                    "firewall-health-check-shadowed",
+                    "firewall-orphaned-cluster-rule",
+                    "firewall-orphaned-service-rule",
                 ),
             ),
         ),
+        # §2a of the SOP: the one check that compares two values an owner
+        # sets, each peered network's MTU, and reads nothing live, so the only
+        # one a repository declaration may keep off the ledger (a jumbo-frame
+        # network peered with a 1460 one on purpose). One arm, one object kind
+        # (`NetworkPeering/<a>--<b>`), so no arm rule. The other nine are
+        # faults no declaration excuses: a range under 15% free, a VM at its
+        # NAT port ceiling, a rejected PSC connection, a preview or duplicate
+        # Cloud Armor rule on a production backend, a management port open to
+        # the internet on a live external address, a Standard cluster without
+        # NodeLocal DNSCache, a DENY that blocks the health-check probes of
+        # live backends, a GKE rule left by a deleted cluster, a GKE rule left
+        # by a deleted Service.
+        declarable=("mtu-packet-fragmentation",),
     ),
     "gce-compute-fleet-audit": AuditSpec(
         "GCE Compute Engine and MIG Fleet Audit",
@@ -459,11 +643,13 @@ AUDITS: dict[str, AuditSpec] = {
             "mig-convergence-stalled",
             "sole-tenant-headroom",
             "orphaned-snapshots",
+            "node-conntrack-saturation",
         ),
-        # Every check reads Compute Engine objects that belong to a project, so
+        # Every check reads objects that belong to a project (Compute Engine
+        # objects, and for the last one the project's serial console log), so
         # the collector names one `project/<id>` entry per project and nothing
         # else. Declaring the partition is what makes a run that enumerated
-        # some other kind of target -- and so ran none of these four anywhere --
+        # some other kind of target -- and so ran none of these five anywhere --
         # report a gap instead of passing silently.
         scopes=(
             (
@@ -473,9 +659,21 @@ AUDITS: dict[str, AuditSpec] = {
                     "mig-convergence-stalled",
                     "sole-tenant-headroom",
                     "orphaned-snapshots",
+                    "node-conntrack-saturation",
                 ),
             ),
         ),
+        # §2a of the SOP: the one check that judges a retained object an
+        # owner may keep on purpose, a snapshot whose source disk is gone
+        # (a legal hold, a pre-migration copy), and so the only one a
+        # repository declaration may keep off the ledger; the waste audit
+        # already lets an owner declare the same shape for a kept disk. One
+        # arm, one object kind (`Snapshot/<name>`), so no arm rule. The other
+        # four are live faults no declaration excuses: a startup script that
+        # failed on the last boot, a group creating and deleting at once, a
+        # reservation with less than one host free, a node whose kernel dropped
+        # connections on a full connection tracking table.
+        declarable=("orphaned-snapshots",),
     ),
     "upgrade-retrospective": AuditSpec(
         "Upgrade Retrospective",
@@ -498,6 +696,30 @@ AUDITS: dict[str, AuditSpec] = {
             "upgrade-log-volume-rose",
         ),
     ),
+    # The onboarding report (#5623): the fleet-audit profile's first-boot run,
+    # each cluster's inventory collected by a `cluster` child
+    # (`cluster_inventory_collect.py --record`) and merged by the parent
+    # (`--merge-records`), which prints this stream's collector manifest. The
+    # roster is the Hermes inventory SOP's own slugs (the collector's ROSTER);
+    # the checks the first-run audits own are not reported here under any
+    # slug. No Hermes watchdog: the profile runs it, once, on first boot.
+    "onboarding": AuditSpec(
+        "Cluster Inventory (Onboarding)",
+        "onboarding_audit_sop.md",
+        (
+            "probes-startup",
+            "no-resourcequota",
+            "readonly-root-fs",
+            "shielded-nodes",
+            "datapath-provider",
+            "managed-prometheus",
+            "no-autoupgrade",
+            "static-sa-key",
+            "added-capabilities",
+            "no-otel-collector",
+        ),
+        hermes_cron=False,
+    ),
 }
 
 # The streams whose SOP runs a collector, and so the streams whose `finish`
@@ -518,6 +740,7 @@ COLLECTOR_AUDITS = frozenset(
         "gce-compute-fleet-audit",
         "gcp-networking-fabric-audit",
         "obtainability-audit",
+        "onboarding",
         "security-patch-orchestrator",
         "stockout-prevention",
         "upgrade-retrospective",
@@ -532,9 +755,16 @@ MAX_REPORTED_FINDINGS_ERRORS = 20
 # argparse's own line, and what a missing input names: the command that
 # produces it, not only the flag (#2856).
 DRAFT_COMMAND = "draft --audit <id> --manifest-file <collector manifest> --out <findings file>"
+PRECHECK_COMMAND = "precheck --audit <id> --manifest-file <collector manifest> [--scheduled]"
 LIFECYCLE_HINT = (
-    f"The order is `start`, the SOP's collector command, `{DRAFT_COMMAND}`, then "
+    f"The order is `start`, the SOP's collector command, `{PRECHECK_COMMAND}` on its manifest (which "
+    f"closes an unchanged scheduled run itself), the drafting by hand (`{DRAFT_COMMAND}` writes the "
+    "document to fill), then "
     "`finish --audit <id> --findings-file <findings file> --manifest-file <collector manifest>`."
+)
+PRECHECK_USAGE_HINT = (
+    f"`{PRECHECK_COMMAND}` takes the manifest the SOP's collector command wrote; pass --scheduled "
+    "only when the cron prompt says the run is scheduled."
 )
 FINISH_USAGE_HINT = (
     f"`finish` takes --audit, --findings-file (write it with `{DRAFT_COMMAND}`) and "
@@ -543,13 +773,35 @@ FINISH_USAGE_HINT = (
 )
 DRAFT_USAGE_HINT = (
     "`draft` takes --audit and --manifest-file <the manifest the SOP's collector command "
-    "wrote>, and writes the findings document for `finish` to --out <findings file>."
+    "wrote>, and writes the findings document for `finish` to --out <findings file> "
+    "(the run's findings path when --out is left out)."
+)
+# `--out -` prints the document instead of writing it: for a person or a test, never for a run.
+DRAFT_STDOUT = "-"
+# Beside the drafted findings file: the sha256 of what `draft` wrote, so a second
+# `draft` replaces a file the worker never changed, whatever manifest it came from.
+DRAFTED_SUFFIX = ".drafted"
+# The field of a `.drafted` or `.assembled` record that holds the digest.
+DIGEST_KEY = "sha256"
+# What one tool call may carry while the worker fills the drafted file. A tool call's arguments do
+# not stream, so the runtime sees silence while they are written and drops the call past its stale
+# bound (agents/platform/config.yaml: 120 s, raised to 300 s for the large prompt an audit has by
+# this step). A slow writer, 25 tokens a second, writes this much in under half of that bound.
+DRAFT_FILL_CALL_CHARS = 12000
+DRAFT_FILL_HINT = (
+    "Fill each finding's `recommendation` and `remediation` in that file, in place: a short "
+    "script that loads the file, sets the fields and writes it back, or one `patch` for one "
+    f"finding's fields. Keep every tool call under about {DRAFT_FILL_CALL_CHARS} characters. "
+    "Never send the document, or a block of its findings, through a tool call (write_file, "
+    "patch, a heredoc, execute_code): a call that large is dropped before it completes and "
+    "the audit files nothing."
 )
 SEVERITIES = ("critical", "major", "minor")
 SEVERITY_RANK = {severity: i for i, severity in enumerate(SEVERITIES)}
 REMEDIATION_KINDS = ("manifest", "gcloud", "manual")
 MANIFEST_REMEDIATION_KIND = "manifest"
 MANUAL_REMEDIATION_KIND = "manual"
+GCLOUD_REMEDIATION_KIND = "gcloud"
 # The fields `carry_unchanged_findings` always copies from the previous run.
 # Severity is not in the list: the collector calculates it, so it is not
 # wording. `recommendation` and `remediation` carry together when
@@ -557,6 +809,87 @@ MANUAL_REMEDIATION_KIND = "manual"
 # Remediation block never come from different runs.
 CARRIED_FINDING_FIELDS = ("title", "impact")
 CARRIED_REMEDIATION_FIELDS = ("recommendation", "remediation")
+# The checks whose remediation gives a flag a value that only the cluster's
+# owner can supply, and those flags. The drift SOP forbids a copied range for
+# authorized networks, and the compliance SOP (§2.10) leaves
+# `public-control-plane`'s list to a human, so a literal range in either
+# command is one the run invented or copied.
+OWNER_SUPPLIED_FLAGS: dict[str, tuple[str, ...]] = {
+    "authorized-networks": ("--master-authorized-networks",),
+    "public-control-plane": ("--master-authorized-networks",),
+}
+# The checks whose evidence is the cluster's own list, so a literal range that
+# the finding's excerpt holds restates it and was not invented. Not the drift
+# check: its evidence holds the peers' ranges, which the SOP forbids copying.
+OWNER_VALUE_FROM_EVIDENCE_CHECKS = ("public-control-plane",)
+# What marks a command argument that is not one part of a cluster target: a
+# placeholder or a shell variable that the reader fills in, or a resource path
+# (`projects/p/locations/l/clusters/c`), which holds all three parts.
+COMMAND_UNCOMPARED_MARKS = ("<", "$", "{", "…", "/")
+# The names of the carry rules, as the run log prints them.
+CARRY_RULE_OTHER_CLUSTER = "a command for another cluster"
+CARRY_RULE_OWNER_VALUE = "a literal value where the SOP leaves the value to the owner"
+CARRY_RULE_SERVICE_OWNED_RULE = "a delete or update of a firewall rule GKE wrote for a Service"
+# What `withhold_rule_failing_remediations` publishes in place of a text that
+# holds a command failing a carry rule, by rule. Words only, with no command
+# and no placeholder, so the replacement passes every rule.
+RULE_FAILED_NOTES = {
+    CARRY_RULE_OTHER_CLUSTER: (
+        "Make the fix by hand on the cluster this finding names: the audit took out a "
+        "command that named another cluster."
+    ),
+    CARRY_RULE_OWNER_VALUE: (
+        "Choose which address ranges should reach this control plane: the audit took out "
+        "a range that the cluster's owner did not give."
+    ),
+    CARRY_RULE_SERVICE_OWNED_RULE: (
+        "Set the source ranges on the Service instead: the audit took out a change to a "
+        "firewall rule that GKE wrote for the Service and writes back."
+    ),
+}
+# What the guard adds to a `recommendation.risk` that lost a failing command,
+# with the rule's reason in words a reader can act on (the rule names are for
+# the run log).
+RULE_FAILED_RISK = (
+    "The audit took out a command here because {reason}. Read the cluster's current "
+    "settings before you apply any change by hand."
+)
+RULE_FAILED_REASONS = {
+    CARRY_RULE_OTHER_CLUSTER: "it named another cluster",
+    CARRY_RULE_OWNER_VALUE: "it gave an address range that the cluster's owner did not give",
+    CARRY_RULE_SERVICE_OWNED_RULE: "it changed a firewall rule that GKE writes back for a Service",
+}
+# A token in an excerpt that may be an address range.
+EXCERPT_NETWORK_PATTERN = re.compile(r"[0-9A-Fa-f:.]+/\d+")
+# What may be a literal address in any text that names an owner flag
+# (`_text_gives_owner_value`): an IPv4 address and an IPv6 one, each with an
+# optional prefix length. Found anywhere in the text, whatever surrounds it
+# (a quote, `;`, `^DELIM^`, a comma), so no shell or `gcloud` grammar is read;
+# `ipaddress` then says whether a match is an address.
+LITERAL_NETWORK_PATTERNS = (
+    re.compile(r"(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?"),
+    re.compile(r"[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:/\d{1,3})?"),
+)
+# The characters a CommonMark code fence is made of, and the fewest that
+# make one.
+FENCE_CHARS = ("`", "~")
+MIN_FENCE_LENGTH = 3
+# What starts a comment line in a `gcloud` note, which renders as shell.
+SHELL_COMMENT_PREFIX = "# "
+# The networking collector's excerpt clause for a finding whose own rule GKE
+# wrote for a Service (networking_audit.py `SERVICE_CLAUSE` with
+# `SERVICE_SUBJECT_RULE`; test_networking_audit.py holds the two in step).
+# GKE reconciles such a rule back, so SOP §2.6 fixes the Service instead.
+SERVICE_OWNED_RULE_PHRASE = "the rule written by GKE for Service(s) "
+# The checks whose fix for that rule is the Service. §2.8 names the Service
+# behind the shadowed allows, not the finding's own rule (a DENY a person
+# owns); §2.9 carries the same clause, but deleting a confirmed orphan is its
+# fix, as deleting the rule of a Service that is gone is §2.10's.
+SERVICE_OWNED_RULE_CHECKS = ("firewall-world-open-ingress",)
+# The finding object of a firewall rule, and the gcloud words that change one.
+FIREWALL_RULE_OBJECT_PREFIX = "FirewallRule/"
+FIREWALL_RULES_GROUP = "firewall-rules"
+FIREWALL_RULE_WRITE_VERBS = ("delete", "update")
 
 # Every finding must carry all three. The hint is quoted back in the rejection,
 # because "recommendation.rationale is required" does not tell the model what
@@ -681,18 +1014,110 @@ _GCLOUD_NEGATED_ENABLE_PREFIX = "--no-enable-"
 # anything else -- a Deployment, a Namespace -- is out of scope even where a
 # name collides.
 KCC_API_GROUP_SUFFIX = "cnrm.cloud.google.com"
-# The group both indexed kinds live in, and what the broker searches for. The
-# bare suffix also matches every `cnrm.cloud.google.com/project-id`
-# annotation, which fills the broker's match ceiling with files that declare
-# nothing this check reads.
+# The group both kinds of the gcloud check live in: its read of a snapshot
+# takes the files that name it. The Config Connector paragraph's read
+# (`every_kind`) takes the files that name any group (`KCC_API_GROUP_SUFFIX`),
+# so every kind is indexed.
 KCC_CONTAINER_API_GROUP = f"container.{KCC_API_GROUP_SUFFIX}"
+
 _KCC_OBJECT_KINDS: dict[str, tuple[str, ...]] = {
     "Cluster": ("ContainerCluster",),
     "NodePool": ("ContainerNodePool",),
 }
+
+# Object spellings that change a finding's id (#10602). The id derives from
+# `object`, so a hand-composed document that spells the cluster
+# `ContainerCluster/<n>` where the collector writes `Cluster/<n>`, or names a
+# Namespace where the check judges a workload, files one problem as resolved
+# and new at once. Per stream and per check, because the same kind is right
+# elsewhere: compliance 2.12 and 2.22 name Config Connector objects by their
+# own kinds, and 2.6 files `Namespace/<ns>`.
+#
+# The checks whose object is the cluster or a node pool itself, and the kind
+# the collector writes (`_cluster_object`, `NodePool/<pool>` in collect.py).
+# Only the Config Connector spellings are refused there, the ones a run has
+# written (12-19's canary); another kind is not yet.
+CLUSTER_OBJECT_CHECKS: dict[str, dict[str, str]] = {
+    "compliance-audit": {
+        "public-control-plane": "Cluster",
+        "workload-identity-off": "Cluster",
+        "legacy-metadata": "NodePool",
+    },
+}
+# The checks that judge a workload, and the kinds that can't be one. The
+# collector writes only its COMPLIANCE_WORKLOAD_KINDS and drops owned Pods, but
+# the SOP has a hand-written finding name an owned Pod's owning controller, and
+# that can be any kind. So only a deny list, and `Cluster` is not on it: a
+# custom resource of that kind (CloudNativePG's) owns its Pods.
+WORKLOAD_OBJECT_CHECKS: dict[str, frozenset[str]] = {
+    "compliance-audit": frozenset({
+        "privileged-container",
+        "host-namespace",
+        "hostpath-mount",
+        "default-sa-automount",
+        "podsecurity-gaps",
+        "image-floating-tag",
+        "unbound-sa-automount",
+    }),
+}
+# Folded as the id folds the kind (`_object_kind_segment`): lower case, every
+# separator one `-`. The namespace spellings are the join's own
+# (`NAMESPACE_KIND_SPELLINGS`), and the node pool takes its plural.
+# The Config Connector spellings of the cluster and the node pool, singular and
+# plural (`containerclusters`, the resource name), folded: the one set both
+# rules below refuse.
+KCC_RESPELLED_KINDS: dict[str, frozenset[str]] = {
+    want: frozenset(f for k in kinds for f in (k.lower(), f"{k.lower()}s"))
+    for want, kinds in _KCC_OBJECT_KINDS.items()
+}
+NOT_A_WORKLOAD_KINDS = frozenset(
+    {
+        *NAMESPACE_KIND_SPELLINGS,
+        "serviceaccount", "serviceaccounts", "sa",
+        "nodepool", "nodepools",
+        *(kind for kinds in KCC_RESPELLED_KINDS.values() for kind in kinds),
+    }
+)
+
+
+def object_respelling_error(audit_id: str, check: str, obj: str) -> str | None:
+    """Why `obj` is a spelling of `check`'s object that changes the finding's id, or None.
+
+    The kind is read as the id reads it (`_object_kind_segment`), so
+    `ContainerCluster prod`, `containercluster-prod` and `/ContainerCluster/prod`
+    are the one second id `ContainerCluster/prod` is.
+    """
+    kind = _object_kind_segment(obj)
+    if not kind:
+        return None
+    folded = _id_segment(obj)
+    name = folded[len(kind) + 1:] if folded.startswith(kind + "-") else ""
+    want = CLUSTER_OBJECT_CHECKS.get(audit_id, {}).get(check)
+    if want is not None and kind in KCC_RESPELLED_KINDS.get(want, frozenset()):
+        return (
+            f"{obj!r} names the {want.lower()} by its Config Connector kind; "
+            f"{check!r} names it {want}/{name or '<name>'}, as the collector does. The object "
+            "is part of the finding's id, so the other spelling files this finding "
+            "as a new one and the one it replaces as resolved"
+        )
+    if check in WORKLOAD_OBJECT_CHECKS.get(audit_id, frozenset()) and kind in NOT_A_WORKLOAD_KINDS:
+        return (
+            f"{obj!r} is not a workload; {check!r} judges each workload "
+            "(Deployment, StatefulSet, DaemonSet, CronJob, an unowned Pod, or the "
+            "controller that owns one) and names it, as the collector does. "
+            "Report the workload, once per workload"
+        )
+    return None
+
+
 _YAML_SUFFIXES = ("*.yaml", "*.yml")
 # The same two, as `str.endswith` wants them for a path the broker reports.
 _KCC_YAML_EXTENSIONS = (".yaml", ".yml")
+# The files a Config Connector declaration can be in: YAML, and JSON, which
+# Config Sync also applies. Both the clone walk and the broker read take them.
+_KCC_MANIFEST_SUFFIXES = (*_YAML_SUFFIXES, "*.json")
+_KCC_MANIFEST_EXTENSIONS = (*_KCC_YAML_EXTENSIONS, ".json")
+_KCC_JSON_EXTENSION = ".json"
 # What `degrade_reverted_gcloud_remediations` wraps the command in, counted
 # against `MAX_NOTE_CHARS`.
 _KCC_NOTE_FENCE_OVERHEAD = "\n\n```bash\n\n```"
@@ -785,6 +1210,7 @@ _WORD_APOSTROPHE_RE = re.compile(r"(?<=\w)'(?=\w)")
 # The `recommendation` fields that carry a command a reader pastes. `rationale`
 # is argument, never a command, so it is not rewritten.
 COMMAND_BEARING_RECOMMENDATION_FIELDS = ("action", "risk")
+RECOMMENDATION_ACTION_FIELD = "action"
 
 # The `#` line `add_dns_access_command` writes above the command it adds, so a
 # reader who pastes the note sees what the second invocation costs before it
@@ -898,6 +1324,12 @@ CHAT_REPORT_BASELINE_FILED_KEY = "run_baseline_filed"
 # are against that record (False with no open ledger).
 CHAT_REPORT_BASELINE_SCHEDULED_KEY = "run_baseline_scheduled"
 SCHEDULED_CONTEXT_IDS_KEY = "ids"
+# The noted baseline the run's first `finish` read (`scheduled_noted_baseline`),
+# saved with the rest of the context: a later `finish` of the same run reads
+# the envelope the earlier one just stored, whose `scheduled_noted_ids` is
+# this run's own set, so measuring against it loses `noted_changed`,
+# `noted_cleared` and the Visible-again line.
+SCHEDULED_CONTEXT_NOTED_KEY = "noted"
 SCHEDULED_CONTEXT_REPORTED_KEY = "reported"
 SCHEDULED_CONTEXT_KIND_KEY = "record_scheduled"
 SCHEDULED_CONTEXT_AGAINST_KEY = "against_record"
@@ -1071,11 +1503,17 @@ STORE_LEDGER_UNSTORED_NOTE = (
 STORE_REACHABILITY_PROBE_VERB = "proposal-list"
 # The refusal when several repositories are managed and none has role gitops.
 # The audit never chooses one of them itself (gke-labs/kube-agents#2989).
-NO_GITOPS_ROLE_MESSAGE = (
+NO_GITOPS_ROLE_REFUSAL = (
     "Multiple repositories configured in ConfigMap ({repos}) and {why}, so the "
     "audit cannot choose the repository for its ledger issue and its fixes. "
-    "{remedy} For one run, pass --repo <owner/name>."
+    "{remedy}"
 )
+ONE_RUN_REPO_REMEDY = " For one run, pass --repo <owner/name>."
+NO_GITOPS_ROLE_MESSAGE = NO_GITOPS_ROLE_REFUSAL + ONE_RUN_REPO_REMEDY
+# The audits whose refusal leaves out `ONE_RUN_REPO_REMEDY`: the SOP of the
+# upgrade retrospective passes no `--repo`, also when a person names a
+# repository, so that remedy does not work for it.
+NO_ONE_RUN_REPO_AUDITS = frozenset({"upgrade-retrospective"})
 # What `NoGitOpsRepo` adds for the agent, on stderr only. The note that goes
 # to chat and to the report store is for the operator and does not hold it.
 NO_REPOSITORY_CHOSEN_AGENT_NOTE = "Do not choose a repository yourself: report this to the user."
@@ -1163,6 +1601,11 @@ CHECK_PHRASES = {
     "lb-world-open": "{object} is a load balancer open to the internet",
     "anonymous-rbac-binding": "{object} grants access to anonymous users",
     "configsync-reconciler-stalled": "{object} is stuck in Config Sync",
+    "webhook-backend-unreachable": "{object} is a fail-closed webhook with no reachable backend",
+    "serviceentry-host-collision": "{object} is routed by Istio's pick in namespaces that declare none of its entries",
+    "webhook-ca-bundle-expired": "{object} has an expired or expiring webhook CA bundle",
+    "wi-gsa-iam-binding-unverifiable": "{object} names a Google service account this install cannot vouch for",
+    "kcc-kubelet-cfs-quota-drift": "{object} disagrees with GKE's disabled CPU quota enforcement",
     # Upgrade & Patch Readiness Audit
     "master-behind": "control plane is behind its release channel",
     "pool-skew": "{object} node pool lags the control plane",
@@ -1175,6 +1618,8 @@ CHECK_PHRASES = {
     "stale-image-type": "{object} node pool uses a retired node image",
     "no-notifications": "upgrade notifications are off",
     "upgrade-blocked": "an upgrade is blocked",
+    "upgrade-surge-quota-insufficient": "{object} node pool lacks regional GCE quota for surge or blue-green upgrades",
+    "upgrade-system-crd-webhook-block": "{object} can block GKE 1.35+ system CRDs during upgrades",
     # Workload Reliability Audit
     "no-requests": "{object} sets no resource requests",
     "no-memory-limit": "{object} has no memory limit",
@@ -1195,11 +1640,23 @@ CHECK_PHRASES = {
     "service-port-unresolved": "{object} points at a port no pod exposes",
     "liveness-preempts-readiness": "{object} restarts before it is ready",
     "spread-not-achieved": "{object} isn't spread the way it asks",
-    "prestop-outlives-grace": "{object} is killed before its shutdown hook ends",
+    "prestop-outlives-grace": "{object} gets about two seconds to shut down",
     "rwo-claim-contended": "{object} shares a volume only one node can write",
     "hpa-floors-at-one": "{object} can scale down to one replica",
     "pdb-overlapping": "{object} has overlapping disruption budgets",
     "untargeted-compute-class-workload": "{object} isn't placed by a compute class",
+    "hpa-aggressive-scaledown": "{object} scales down aggressively with no preStop hook",
+    "ingress-gateway-healthcheck-mismatch": "{object} routes or health-checks a port no pod exposes",
+    "network-daemonset-missing-ccc-toleration": "{object} can't start on one or more node pools",
+    "image-pull-failing": "{object} cannot pull its image",
+    "apiserver-configmap-lease-write-storm": "{object} disables client-side Kubernetes API rate limiting",
+    "missing-ephemeral-storage-limit": "{object} has no ephemeral-storage limit",
+    "boot-disk-log-throughput": "{object} boot disk throughput or kubelet log rotation at risk",
+    "observability-agent-oom-or-crashloop": "{object} is OOM-killed, crash-looping, or unschedulable",
+    "fluentbit-cpu-throttling-backpressure": "{object} is throttled at its CPU limit",
+    "hostpath-mount-propagation": "{object} mounts a host path with mount propagation",
+    "pid-exhaustion": "{object} starts processes on a pool with no pod PID limit",
+    "heavy-list-caller": "{object} lists a whole type across the cluster again and again",
     # Fleet Waste Audit
     "overrequest": "{object} requests far more than it uses",
     "orphan-pv": "{object} is a volume nothing uses",
@@ -1235,6 +1692,9 @@ CHECK_PHRASES = {
     "label-keys": "labels differ from its peers",
     "image-type": "node image type differs from its peers",
     "database-encryption": "secrets encryption differs from its peers",
+    "boot-disk": "{object} node pool has a different boot disk from its peers",
+    "kubelet-config": "{object} node pool has a different kubelet configuration from its peers",
+    "kubelet-cpu-cfs-quota": "{object} node pool disables CPU quota enforcement while pods set CPU limits",
     "no-environment-label": "has no environment label",
     "uncohorted": "differs from its peers on too many settings to compare",
     # AI Workload Security Audit
@@ -1256,7 +1716,12 @@ CHECK_PHRASES = {
     "single-zone-nodepool": "{object} node pool sits in one zone",
     "reservation-mismatch-risk": "a reservation doesn't match what runs",
     "autoscaler-out-of-resources": "the autoscaler couldn't get machines",
-    "dangling-compute-class": "{object} asks for a compute class that doesn't exist",
+    "dangling-compute-class": "{object} has a compute class problem that can leave pods unscheduled",
+    "ccc-unbacked-manual-fallback": "ComputeClass `{object}` lists machine options that it cannot use",
+    "capacity-buffer-not-ready": "{object} capacity buffer cannot provision warm headroom",
+    "gpu-pool-missing-taint": "Node pool `{object}` lets workloads without a GPU take its GPU machines",
+    "nap-multifamily-node-affinity": "`{object}` lists multiple machine families in nodeAffinity on a NAP cluster",
+    "tpu-nap-limit-unset": "{object} cannot auto-provision TPUs because cluster NAP TPU resourceLimits are unset or too low",
     # GCP Networking Fabric & VPC IPAM Audit
     "subnet-ip-exhaustion": "subnet is running out of IP addresses",
     "cloud-nat-exhaustion": "Cloud NAT is running out of ports",
@@ -1264,11 +1729,16 @@ CHECK_PHRASES = {
     "mtu-packet-fragmentation": "MTU settings fragment packets",
     "cloud-armor-false-positive": "Cloud Armor blocks legitimate traffic",
     "firewall-world-open-ingress": "{object} firewall rule is open to the internet",
+    "missing-nodelocal-dnscache": "{object} cluster runs without NodeLocal DNSCache",
+    "firewall-health-check-shadowed": "{object} firewall rule blocks load-balancer health checks",
+    "firewall-orphaned-cluster-rule": "{object} firewall rule outlived its GKE cluster",
+    "firewall-orphaned-service-rule": "{object} firewall rule outlived its Service",
     # GCE Compute Engine and MIG Fleet Audit
     "gce-startup-script-status": "{object} startup script failed",
     "mig-convergence-stalled": "{object} instance group isn't converging",
     "sole-tenant-headroom": "sole-tenant nodes are nearly full",
     "orphaned-snapshots": "{object} is a snapshot of a deleted disk",
+    "node-conntrack-saturation": "{object} dropped connections on a full connection tracking table",
     # Upgrade Retrospective
     "upgrade-operation-failed": "an upgrade operation failed",
     "upgrade-broke-workload": "{object} broke after the upgrade",
@@ -1277,6 +1747,14 @@ CHECK_PHRASES = {
     "upgrade-symptom-unclassified": "{object} shows a symptom after the upgrade that matches no known pattern",
     "symptom-predates-upgrade": "{object} was already broken before the upgrade",
     "upgrade-log-volume-rose": "{object} writes far more logs since the upgrade",
+    # Cluster Inventory (Onboarding); its cluster checks share their slugs with
+    # the drift and patch streams, phrased for it in CHECK_PHRASES_BY_AUDIT.
+    "probes-startup": "{object} has no startup probe",
+    "no-resourcequota": "{object} namespace has no ResourceQuota or LimitRange",
+    "readonly-root-fs": "{object} has a writable root filesystem",
+    "static-sa-key": "{object} uses a static Google Cloud key",
+    "added-capabilities": "{object} adds Linux capabilities",
+    "no-otel-collector": "no OpenTelemetry collector is reachable",
 }
 
 # Applied to a pull request the harness itself closed as stale. It is the
@@ -1295,6 +1773,83 @@ STALE_CLOSED_LABEL = "audit:stale-closed"
 REMEDIATION_STREAM_MARKER = "<!-- audit-remediation: {audit_id} -->"
 STALE_CLOSED_BODY_MARKER = "<!-- audit:stale-closed -->"
 
+# The ledger's scope label: `audit-scope:<slug>`, beside `audit:<id>` on the
+# ledger and on every remediation pull request. `audit:<id>` names the stream;
+# this names the install that writes the ledger, so two installs that audit
+# different fleets into one repository keep one ledger per stream *each*.
+# Without it both rewrote the same issue in turn, and a clean run over one
+# fleet closed a ledger that carried the other fleet's findings (#4901). The
+# slug is `ledger_scope()`'s: the host cluster's name, then a digest of the
+# full identity, so two clusters of one name in two projects differ.
+SCOPE_LABEL_PREFIX = "audit-scope:"
+# A scope set in the shell pod's own environment, in place of the derived
+# one; the whole string is the identity and the name, and the slug and the
+# digest come from it. No operator setting reaches the shell pod with it
+# today (the pod forwards a fixed list of variables), so it is for a test or
+# a hand-driven run in that pod, where it stands in for a second install.
+LEDGER_SCOPE_ENV = "FLEET_AUDIT_LEDGER_SCOPE"
+# The install's identity when no override is set: the host cluster that the
+# operator declares on the shell pod and the agent pod. All three, or none:
+# the operator sets them together, and a BYO install without them keeps the
+# unscoped ledger it has today.
+SCOPE_IDENTITY_ENVS = ("GKE_PROJECT_ID", "GKE_LOCATION", "GKE_CLUSTER_NAME")
+# GitHub caps a label name at 50 characters; the slug is cut to fit the
+# prefix, the dash and the digest under it.
+MAX_LABEL_CHARS = 50
+# GitHub caps a label description at 100 characters; the scope label's names
+# the install and is clipped to fit, as `test_label_descriptions_fit_github_s_
+# limit` checks for the fixed ones.
+MAX_LABEL_DESCRIPTION_CHARS = 100
+# How many hex digits of the identity's SHA-256 the slug ends in.
+SCOPE_DIGEST_CHARS = 8
+# What joins the three identity variables into one identity string.
+SCOPE_IDENTITY_SEPARATOR = "/"
+# The slug of a name with no letter or digit in it.
+SCOPE_SLUG_FALLBACK = "scope"
+# What the slug keeps of the readable name: lowercase letters, digits and
+# dashes, one dash for every other run of characters.
+SCOPE_SLUG_RE = re.compile(r"[^a-z0-9]+")
+# A relative age in a finding's text ("completed 166 days ago"), as the model
+# and the collectors write them: a number or a range, a unit, and "ago". The
+# ledger body is rewritten only by a run with findings and a finding's text is
+# carried between runs, so such an age is read weeks after it was true.
+# `anchor_relative_ages` dates each one to the run that published it.
+RELATIVE_AGE_RE = re.compile(
+    r"\b\d+(?:\s*[-–]\s*\d+)?\s+(?:second|minute|hour|day|week|month|year)s?\s+ago\b",
+    re.IGNORECASE,
+)
+# The words that follow a relative age the pass has already dated, so a text
+# carried between two runs is dated once.
+RELATIVE_AGE_ANCHOR = " as of "
+# The date the pass writes after the anchor: the day of the run, in UTC.
+RELATIVE_AGE_DATE_FORMAT = "%Y-%m-%d"
+# A run of backticks opens a Markdown code span, and the next run of the
+# same length closes it (CommonMark); text inside one is a command or an
+# identifier, which the pass leaves as written. A fence is a run of three
+# or more, closed the same way.
+CODE_SPAN_RUN_RE = re.compile(r"`+")
+# Why a `/remediate` naming a finding the close retires unread is deferred,
+# not answered "no longer reproduces": nobody checked its cluster this run.
+RETIRED_HOLD_REASON = (
+    "`{target}` is on a cluster this run listed in neither `scope.clusters` nor "
+    "`scope.skipped`, so it is retired with the ledger, not confirmed fixed; its "
+    "{noun} stays open, and the install that audits that cluster answers for it."
+)
+# The finding fields whose text the pass dates: the free text a reader sees in
+# the ledger body. The evidence is left as the collector or the worker wrote
+# it: a command is reproduced, not read, and the excerpt is what
+# `carry_unchanged_findings` compares byte for byte between runs, so a date
+# in it would make every finding read as changed every day. The collectors
+# write an absolute timestamp beside each age they put in an excerpt.
+RELATIVE_AGE_FIELDS = (
+    ("title",),
+    ("impact",),
+    ("recommendation", "action"),
+    ("recommendation", "rationale"),
+    ("recommendation", "risk"),
+    ("remediation", "note"),
+)
+
 # The issue verbs a ledger kept in issues uses. Mirrors the broker's issue
 # group (`providers.ISSUE_VERBS`); a forge serves all of them or none.
 LEDGER_ISSUE_VERBS = (
@@ -1309,6 +1864,9 @@ CAPABILITY_VERBS_KEY = "verbs"
 CAPABILITY_LABELS_KEY = "labels"
 # The broker's refusal of a label field on a forge with no labels.
 LABELS_UNSUPPORTED_CODE = "LABELS_UNSUPPORTED"
+# The broker's refusal of a `proposal-create` in draft mode whose proposal the
+# forge opened ready for review (`vcs_broker.DRAFT_NOT_MADE_CODE`).
+DRAFT_NOT_MADE_CODE = "DRAFT_NOT_MADE"
 # The JSON line's and the envelope's key for why a store-ledger run could not
 # list its remediation proposals, and so ran with remediation off.
 REMEDIATION_REFUSED_KEY = "remediation_refused"
@@ -1321,11 +1879,6 @@ DEFAULT_PROPOSAL_NOUN = "pull request"
 # remediation files only, never the whole working tree.
 FORBIDDEN_ADD_PATHSPECS = {".", "-A", "--all", "-a", "*", ":/", "./", ":"}
 
-# Glob metacharacters git expands in a pathspec. `git --literal-pathspecs` is
-# the real guard (see build_git_add_command); rejecting these at validation time
-# means the refusal names the offending finding instead of silently staging the
-# wrong files.
-GLOB_METACHARACTERS = "*?[]"
 
 # The id is the join key of the hidden delta block and of the
 # `audit-persists:<id>` marker, both matched by line-anchored regexes that a
@@ -1357,13 +1910,6 @@ FINDING_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?\Z")
 # The per-SOP `wra-`/`spo-` prefixes it replaces carried no information the
 # ledger did not already have: an id never leaves the stream that minted it.
 ID_SEGMENTS = 4
-# Stands in for an absent namespace, and for a value that sanitises to nothing.
-# `_` and not `-`: it has to be a character `_id_segment` can never emit, or a
-# cluster-scoped finding and one in a namespace named after its object would
-# collide. This is also the spelling the live ledgers already carry, so
-# derivation lands on them byte-identical and the first run after it reports no
-# spurious delta.
-ID_EMPTY_SEGMENT = "_"
 # Kept in step with FINDING_ID_RE's own 100-character ceiling.
 MAX_FINDING_ID = 100
 # Hex characters of a SHA-256 over the full derived id that `_shorten_id`
@@ -1459,9 +2005,10 @@ ID_SCHEME_RE = re.compile(
 FINDING_MARKER_RE = re.compile(
     r"^####[ \t]+(.*?)[ \t]*<!--[ \t]*finding:[ \t]*(\S+?)[ \t]*-->[ \t]*$", re.M
 )
-# Written on its own line under a finding's heading when this run measured the
-# finding as new since the last one, for the Slack card's "new" tag
-# (`agents/platform/scripts/slack_audit_report.py` reads it). Never written
+# Written on its own line under a finding's heading — or indented beneath its
+# one-line listed bullet (`render_listed_finding`) — when this run measured the
+# finding as new since the last one, for the Slack/Chat card's "new" tag
+# (`agents/platform/scripts/slack_audit_report.py` reads both). Never written
 # when the delta is unknown, so no finding is ever wrongly called new; and on a
 # line of its own because anything after the heading's marker stops
 # `FINDING_MARKER_RE` matching it. Model text cannot forge it: every free-text
@@ -1479,7 +2026,8 @@ LEDGER_STAMP_FORMAT = "%Y-%m-%d %H:%M UTC"
 # such a title, so it never rewrites a body that lists findings.
 COVERAGE_TITLE_RE = re.compile(r" — coverage incomplete \(\d+ gaps?, 0 findings\)$")
 # The renderer's own brackets around the one-line rows `_render_listed`
-# writes, which `parse_finding_locations` reads back with the full blocks.
+# writes, read back by `parse_finding_locations` and by
+# `agents/platform/scripts/slack_audit_report.py` alongside the full blocks.
 # Comments, like the held span's: `publishable_text` escapes `<!--` in every
 # model-written field, so no title or excerpt can spell one.
 LISTED_SECTION_BEGIN = "<!-- audit-listed:begin -->"
@@ -1615,18 +2163,6 @@ MAX_HINT_IDS = 10
 # rather than measuring the concatenation and reporting a failure that is not
 # real. Deliberately not valid Markdown — nothing a renderer would produce.
 DRY_RUN_PR_SEPARATOR = "=== WOULD OPEN PULL REQUEST ==="
-# A fence opener. Fenced code blocks are stripped before command matching, so a
-# `/remediate` quoted inside an evidence excerpt never fires; strip_fenced_blocks
-# scans line by line rather than with one regex, because the regex form missed
-# both an unterminated fence and a block closed by a longer run of backticks.
-# CommonMark, and the indentation is load-bearing rather than cosmetic. A fence
-# opener may be indented up to three spaces; at four it is an indented code
-# block and not a fence at all, and a closer follows the same rule. Matching a
-# stripped line instead treats `    ``` ` — which every Markdown renderer shows
-# as literal text *inside* the surrounding block — as a real delimiter, which
-# ends the block early and leaves the lines after it exposed. That is how a
-# `/remediate` a reader quoted inside a code block gets read as a command.
-FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 # A block quote opener (CommonMark §5.1): 0-3 spaces followed by '>'.
 BLOCKQUOTE_OPEN_RE = re.compile(r"^ {0,3}>")
 # Block starters that terminate a paragraph's lazy continuation in a blockquote:
@@ -1647,12 +2183,91 @@ MAX_EXCERPT_CHARS = 2000
 # The SOPs mandate pasting the evidence command verbatim, which makes it the
 # dominant per-finding term; trim_excerpt guards the wrong field on its own.
 MAX_COMMAND_CHARS = 2000
-# The free-text schema fields. Without these a schema-valid document can render
-# one finding larger than the whole body budget, and since at least one finding
-# always renders that overflows the body and publishes nothing at all.
-MAX_TITLE_CHARS = 300
 MAX_TEXT_CHARS = 1500
 MAX_NOTE_CHARS = 2000
+# A target's `notes`: what the collector read but could not show, or set aside
+# for a lasting reason, written for the reader and never counted as a coverage
+# gap (`scope_notes`): the GCE
+# collector's rotated serial consoles and what its conntrack check could not
+# see, and the networking collector's unmeasured host ranges and undecided
+# `firewall-orphaned-service-rule` rules, and the compliance collector's
+# §2.14 set aside by a group grant (docs/designs/fleet-audit-collector-manifest.md).
+SCOPE_NOTES_KEY = "notes"
+# The key on `finish`'s JSON line that holds the targets' notes as
+# `{target, note}` objects (`notes_payload`). It is on the line only when a
+# target has a note, so a run without one prints the line it printed before.
+NOTES_RESULT_KEY = "notes"
+NOTE_TARGET_FIELD = "target"
+NOTE_TEXT_FIELD = "note"
+# Beside `notes` on the JSON line of the two forge statuses: the same
+# entries as ready-made report lines, one per noted target. The worker
+# copies these lines into its report verbatim, directly before the closing
+# ledger line — the SOP told it to "relay each entry of `notes`" and on
+# the forge path, where the report is model-composed, two runs in five
+# dropped the relay. A line the worker copies is a rule it cannot
+# misremember. On `NO_FORGE` and `STORE_LEDGER` the report is `summary`
+# verbatim and `summary` already carries the notes, so those lines carry no
+# `report_notes` — a second copy would print each note twice. A `[SILENT]`
+# run posts no report, so it copies nothing; `notes` stays the structured
+# field on every status.
+REPORT_NOTES_KEY = "report_notes"
+# The lead of each `report_notes` line: what the note means for the reader.
+# The eval case gce-rotated-console-notes requires this lead in the report,
+# and bench/tests/test_gce_rotated_console_notes_patterns.py holds the two
+# equal; change them together.
+REPORT_NOTE_PREFIX = "Not visible, not clean:"
+# The stderr reminder beside a published, non-silent line that carries
+# `report_notes`, in the style of the NOT VISIBLE and HELD lines. Two
+# texts, because the anchor differs: a CLEAN run with no ledger has no
+# ledger line (`issue_url` is null), so there the lines close the report.
+REPORT_NOTES_REMINDER = (
+    "NOTES: the report must carry report_notes verbatim, directly before the closing ledger line."
+)
+REPORT_NOTES_REMINDER_NO_LEDGER = (
+    "NOTES: the report must carry report_notes verbatim, as its last lines: this run has no ledger line."
+)
+# On the JSON line of a scheduled run whose noted set changed, when objects
+# left the set since the last scheduled run: their ledger ids. The chat
+# report and the no-forge and store-ledger summaries name them under
+# `VISIBLE_AGAIN_LEAD`, so a run that speaks only because a noted object
+# cleared says which one; the forge-path worker can relay the line.
+NOTED_CLEARED_KEY = "noted_cleared"
+VISIBLE_AGAIN_LEAD = "Visible again, no longer in the noted set"
+# The lead of the notes list in a comment and in the no-forge summary.
+NOTES_LEAD = "Read but not visible, which is not a coverage gap"
+# Ceiling on every rendered notes list (`_capped_notes`): the ledger body's
+# list, the clean and held comments, `report_notes`, the chat report and
+# the no-forge and store-ledger summaries. The scope table's Notes cell is
+# clipped at MAX_CELL_CHARS, which ends before ROTATED_SERIAL_NOTE reaches
+# the instance names, so the body carries the full notes in a list of its
+# own — bounded, so sixty projects of MAX_NOTE_CHARS notes cannot squeeze
+# out the findings, overrun a comment, or flood chat.
+NOTES_SECTION_CAP = 6_000
+# The row that says what the cap left out, wherever the cap applied.
+MORE_NOTES_ROW = "…and {more} more; the stored report carries every full note"
+# A collected target's manifest entry may list objects that a check did not see
+# as `{check, object}` (and `namespace` where the check has one, and an
+# optional `command`, the read that says so): each one an object whose result
+# a check could not see. `finish` refuses a `resolved_because`
+# entry for one of them (`refuse_resolved_over_notes`), because the run did
+# not see the finding go away.
+NOTED_OBJECTS_KEY = "noted_objects"
+# A collected target's manifest entry may also list, as strings, one key per
+# check and scope a check set aside for a lasting reason (`<check>` for the
+# target, `<check>:<namespace>` for one namespace), written beside the note
+# that says so. Resolution-neutral: unlike `noted_objects`, nothing here holds
+# a finding open or refuses a `resolved_because`. `finish` adds each key to
+# the speak-once set (`speak_once_ids`), so a set-aside that appears or clears
+# wakes one scheduled run.
+SET_ASIDE_KEY = "set_aside"
+# How a set-aside key is spelled in the speak-once set: the prefix, then the
+# target's name and the key joined by the separator. A ledger id
+# (`FINDING_ID_RE`) never contains the separator, so the two cannot collide.
+SET_ASIDE_ID_PREFIX = "set-aside/"
+SET_ASIDE_ID_SEPARATOR = "/"
+# The key a held entry carries when it is held because a note names its
+# object, not because the collector still flags it (`collector_held_entries`).
+NOTED_HELD_KEY = "noted"
 MAX_CELL_CHARS = 120
 # `cluster`, `namespace` and `object` are Kubernetes identifiers, and the API
 # bounds every one of them: a namespace is a 63-character DNS label, a resource
@@ -1680,6 +2295,14 @@ ALL_FINDINGS_RE = re.compile(r"^[ \t]*<!--[ \t]*audit-findings-all:[ \t]*(\[[^\n
 # What an id costs the hidden delta block beyond its own length: its two
 # quotes and the comma joining it to the next.
 DELTA_SLOT_CHARS = 3
+FINDING_ID_FIELD = "id"
+LINE_JOINER = "\n"
+LISTED_CONTINUATION_INDENT = "  "
+OMITTED_BREAKDOWN_WRAP = " ({breakdown})"
+# Margin for uncharged headings and chrome inside `_render_findings`: the
+# summary line, up to three severity headings, section joiners, and the
+# omitted-findings notice with its per-severity breakdown (~512 chars max).
+SECTION_CHROME_CHARS = 600
 MAX_SCOPE_ROWS = 60
 MAX_DELTA_ROWS = 50
 # Rows in the ledger's `## Declared intent` table: postures a check would have
@@ -1688,6 +2311,25 @@ MAX_DELTA_ROWS = 50
 # rows are — a fleet with hundreds of declared postures still publishes its
 # findings, and says how many rows it left out.
 MAX_DECLARED_ROWS = 50
+# Cloud Recommender corroboration attached to a finding under
+# `evidence.corroboration` (either one object or a list of objects) and active
+# Recommender recommendations that matched no kube-agents finding, rendered once
+# on the ledger under `UNCOVERED_RECOMMENDATIONS_HEADING` and never promoted to
+# findings or `/remediate`.
+CORROBORATION_KEY = "corroboration"
+CORROBORATION_RESOURCE_KEYS = ("recommendation", "insight", "name")
+CORROBORATION_SAVING_KEY = "monthly_saving"
+CORROBORATION_SUBTYPE_KEY = "subtype"
+CORROBORATION_RECOMMENDER_KEY = "recommender"
+CORROBORATION_DESCRIPTION_KEY = "description"
+CORROBORATION_TARGET_KEY = "target"
+CORROBORATION_EMPTY_CELL = "—"
+CORROBORATION_CLAUSE_SEPARATOR = "; "
+MAX_CORROBORATION_TEXT_CHARS = 300
+MAX_CORROBORATION_ENTRIES = 5
+UNCOVERED_RECOMMENDATIONS_KEY = "uncovered_recommendations"
+UNCOVERED_RECOMMENDATIONS_HEADING = "## Open GKE recommendations not covered by this audit"
+MAX_UNCOVERED_RECOMMENDATIONS_ROWS = 25
 # What a `declared[]` entry must point at. A declared posture with nothing to
 # point at is a finding the worker chose not to write, so all three are
 # required: the repository and path a reviewer opens, and the lines that pin
@@ -1716,6 +2358,12 @@ POSTURES_WITHHELD_KEY = "postures_withheld"
 # reported nor explained (`unaccounted_previous_findings`). Non-empty only on
 # a `HELD` result; carried on every JSON line so the field is never absent.
 UNACCOUNTED_KEY = "unaccounted"
+# The ids of previous findings on a cluster that a clean run listed in neither
+# `scope.clusters` nor `scope.skipped` (`unlisted_previous_findings`). The run
+# retires them with the ledger because its fleet listing has no such cluster,
+# and it says so instead of counting them as resolved. On the JSON line only
+# when it is not empty.
+RETIRED_UNLISTED_KEY = "retired_unlisted"
 # The ids of findings the stored run listed and this run does not publish,
 # on a run with a coverage gap. A gap holds `resolved` at 0, so without this
 # key a finding could leave the ledger and nothing would say so. On the JSON
@@ -1749,6 +2397,21 @@ SCHEDULED_COVERAGE_GAPS_KEY = "scheduled_coverage_gaps"
 # first, new or resolved, still reaches the channel. None when no record
 # shows them; a scheduled run then speaks (`scheduled_published_baseline`).
 SCHEDULED_PUBLISHED_IDS_KEY = "scheduled_published_ids"
+# On the stored envelope only: the ledger ids (`published_id`) of the objects
+# that the last scheduled run's targets' notes named (`noted_ids`). Kept and
+# copied forward like `SCHEDULED_COVERAGE_GAPS_KEY`. A scheduled run whose
+# noted set is not this set speaks once (`noted_set_changed`): a new noted
+# object, and one whose note cleared, each reach the channel on one run,
+# and an unchanged noted object does not wake the channel every morning.
+# None when no record shows the set; a scheduled run with a noted object
+# then speaks (`scheduled_noted_baseline`).
+SCHEDULED_NOTED_IDS_KEY = "scheduled_noted_ids"
+# On the JSON line of a scheduled run only, like `SINCE_SCHEDULED_KEY`: the
+# run is not silent because its set of noted objects is not the set the last
+# scheduled run stored. An on-demand run reports everything anyway, so its
+# line never carries the key. The notes themselves are under `notes`
+# (`NOTES_RESULT_KEY`) on every run.
+NOTED_CHANGED_KEY = "noted_changed"
 # On the stored envelope only: the ids under `REPORTED_UNDER_GAP_KEY` that a
 # scheduled run reported. A scheduled run does not report these again; an id
 # that only an on-demand run reported is still news to the channel.
@@ -1764,6 +2427,52 @@ SCHEDULED_REPORTED_UNDER_GAP_KEY = "scheduled_reported_under_gap"
 # the published ids did not move, or when `new` and `resolved` counted
 # against the record of the last scheduled run. See `since_last_scheduled`.
 SINCE_SCHEDULED_KEY = "since_last_scheduled"
+# On the JSON line and the stored envelope of a `finish` that `precheck` ran
+# from the stored document of the last scheduled run, because the
+# collector manifest digested the same as that run's: its value is the
+# gate's verdict, `unchanged`. Absent on every `finish` a worker ran.
+PRECHECK_KEY = "precheck"
+# On `precheck`'s own JSON line when it did not close the run: the gate's
+# verdict (`first-run`, `findings-changed`, `periodic-refresh` or
+# `unchanged`), whether the run was closed (always false on that line), and
+# why the SOP continues.
+PRECHECK_VERDICT_KEY = "verdict"
+PRECHECK_CLOSED_KEY = "closed"
+PRECHECK_REASON_KEY = "reason"
+PRECHECK_NOT_SCHEDULED_REASON = (
+    "not a scheduled run: only a scheduled run is closed from the stored document; the SOP continues"
+)
+PRECHECK_REASON_FIRST_RUN = "no scheduled run of this stream has recorded a manifest digest; the SOP continues"
+PRECHECK_REASON_FINDINGS_CHANGED = (
+    "the collector's findings are not the last scheduled run's, or the run is partial; the SOP continues"
+)
+PRECHECK_REASON_PERIODIC_REFRESH = "the last full synthesis is a week or more old; the SOP continues"
+PRECHECK_CONTINUES_SUFFIX = "; the SOP continues as a full run"
+PRECHECK_PENDING_REQUESTS_REASON = "a /remediate request is pending on the ledger for {ids}"
+PRECHECK_LEDGER_UNREAD_REASON = "the ledger's requests could not be read ({error})"
+PRECHECK_CONVERSATION_UNREAD = "the conversation could not be read whole"
+PRECHECK_RECORD_MISMATCH_REASON = (
+    "the digest record was written for the scheduled run that finished at {recorded}, and the newest "
+    "stored run finished at {stored}"
+)
+PRECHECK_HELD_OPEN_REASON = (
+    "the newest stored run held the ledger open over findings it neither reported nor explained, "
+    "so its document is no baseline"
+)
+PRECHECK_REMEDIATION_REASON = (
+    "the stored document's remediation for {ids} names a file this run has not written, or "
+    "carries a note finish wrote, which a close cannot write again"
+)
+PRECHECK_WITHHELD_REASON = (
+    "the stored run withheld posture findings for want of a declared-intent search, so it is no baseline"
+)
+PRECHECK_NO_RUN_RECORD_REASON = "this run has no record from start, so its declared-intent search is unknown"
+PRECHECK_UNSEARCHED_REASON = (
+    "this run's start did not search {slugs}, which the stored document's own search record would hide"
+)
+PRECHECK_DECLARATION_GONE_REASON = (
+    "the declaration the stored document relied on for {ids} is not among the ones this run's start filed"
+)
 # On the stored envelope only: the title and place of each previous finding
 # that the run kept under _Not re-checked this run_ (`unread_held_entries`).
 # The note and id-only tiers of the held span write no row for them, and the
@@ -1772,6 +2481,10 @@ SINCE_SCHEDULED_KEY = "since_last_scheduled"
 NOT_RECHECKED_KEY = "not_rechecked"
 # The fields of one entry under `NOT_RECHECKED_KEY`.
 NOT_RECHECKED_FIELDS = ("id", "title", "check", "cluster", "namespace", "object")
+# The place of a previous finding as `parse_finding_locations` reads it off a
+# body row; `unlisted_previous_findings` reads the same four off the stored
+# document for an id with no row.
+FINDING_PLACE_FIELDS = ("title", "cluster", "namespace", "object")
 # What `start` hands the worker about the open ledger: every finding its body
 # carries, by id and identity, so a run that finds one gone can say so under
 # `resolved_because` instead of being held over the silence.
@@ -1804,34 +2517,8 @@ NAMESPACE_SHAPE_KIND = "Namespace"
 # The allow-all fault names the policy; the withhold publishes only that spelling
 # and holds every other, so an object it cannot classify errs toward holding.
 ALLOW_ALL_SHAPE_KIND = "NetworkPolicy"
-# A roll-up names the scope it covers, not an object: the cost SOP's §5
-# collapse gives one `Cluster/<name>` or `Namespace/<name>`, and its 3.5
-# ten-address roll-up `Project/<id>`. The cost stream refuses them the way
-# 2.7 refuses a non-workload with `SHARED_ACCOUNT_WORKLOAD_KINDS`: each of
-# its declarable checks names objects of known kinds, folded as
-# `_object_kind_segment` folds them, and anything else — a scope, or a short
-# spelling like `ns/` a worker may give a §5 collapse — covers no object the
-# check names and is refused on the join, the manifest route and the
-# validator alike. Per check, so the patch stream's `Cluster/<name>`
-# declarations are untouched. 3.1 and 3.13 name whatever controller kind owns
-# the pod — a ReplicationController or a pod-owning custom resource as readily
-# as a Deployment — so for those two only the scope spellings are refused.
-COST_CONTROLLER_CHECKS = frozenset({"overrequest", "idle-workload"})
-# A namespace owns no pods, so under the controller checks these spellings are
-# a roll-up whatever the item says. `Cluster/` and `Project/` are a roll-up
-# only in the roll-up's shape, an empty namespace: a controller always carries
-# its namespace, and a pod-owning custom resource may be called `Cluster`
-# (CloudNativePG's is), so the name alone cannot decide.
-NAMESPACE_KIND_SPELLINGS = frozenset({"namespace", "namespaces", "ns"})
-UNNAMESPACED_SCOPE_SPELLINGS = frozenset({"project", "projects", "cluster", "clusters"})
-COST_DECLARABLE_OBJECT_KINDS: dict[str, frozenset[str]] = {
-    "unconsumed-pvc": frozenset({"persistentvolumeclaim"}),
-    "unattached-disk": frozenset({"disk"}),
-    "idle-address": frozenset({"address"}),
-    "idle-nodepool": frozenset({"nodepool"}),
-    "idle-namespace": frozenset({"namespace"}),
-    "registry-no-cleanup": frozenset({"artifactregistryrepository"}),
-}
+ZONE_LOCKED_ARM_MARK = "single-zone ("
+CEILING_ARM_MARK = "at its autoscaling ceiling:"
 # A cost declaration names the object and not its size, and every cost
 # finding is about a size, so the Declared intent row for one carries what
 # the collector measured and the grade it gave, `MAJOR` spelled out: a
@@ -1839,16 +2526,6 @@ COST_DECLARABLE_OBJECT_KINDS: dict[str, frozenset[str]] = {
 # declared. The excerpt is clipped to its first line and this many characters.
 COST_DECLARED_EXCERPT_CHARS = 100
 COST_DECLARED_MINOR = "minor"
-# The cost checks whose collector candidate carries no `namespace`: 3.10
-# names the namespace itself, 3.7 a node pool, and 3.4, 3.5 and 3.14 a
-# project's disk, address and registry repository. A worker or a note author
-# given a namespace may write it into the field, which would give the same
-# object a second identity, so the validator empties it on these checks before
-# the id is derived and the parser reads it as empty on a note item. Per check
-# and not per object kind: 3.9 files its pile as `Namespace/<ns>` with the
-# namespace set, and compliance 2.6 does too. Every slug here is the cost
-# stream's alone, so no stream test is needed where it is consulted.
-UNNAMESPACED_CHECKS = frozenset({"idle-namespace", "idle-nodepool", "unattached-disk", "idle-address", "registry-no-cleanup"})
 # 2.7 `default-sa-automount` is declared per workload and fixed per namespace
 # (one `default` ServiceAccount). A fix that merges for an undeclared sibling
 # would take the declared workload's token too, so a namespace holding a
@@ -1864,6 +2541,16 @@ SHARED_ACCOUNT_SHIELD_NOTE = (
 )
 # How many declared workloads the note names before counting the rest.
 SHARED_ACCOUNT_SHIELD_NAMES = 3
+# How a remediation note that carries the shield starts: the note up to its
+# first clause. A finding listed on one line keeps the shield on the line under
+# it (`render_listed_finding`), since its full block, where the note is, is not
+# on the ledger.
+SHARED_ACCOUNT_SHIELD_PREFIX = SHARED_ACCOUNT_SHIELD_NOTE[: SHARED_ACCOUNT_SHIELD_NOTE.index(";")]
+# Where the shield note ends inside a remediation note it opens: the
+# template's closing `.)_` at the end of the note or before the worker's own
+# text. The declared names in between come from the repository, so a bare `)_`
+# in a path or object is not the end.
+SHARED_ACCOUNT_SHIELD_END_RE = re.compile(r"\.\)_(?=\s|$)")
 # The kinds a 2.7 declaration may name: collect.py's COMPLIANCE_WORKLOAD_KINDS,
 # the set `check_default_sa_automount` walks, folded as `_object_kind_segment`
 # folds them. An item naming anything else covers no workload's token.
@@ -1918,11 +2605,30 @@ RUN_RECORD_STARTED_KEY = "started_at"
 # cleared finding of it `manual`: a PodDisruptionBudget is fully determined by
 # the workload's selector (obtainability SOP §3.3), which the collector reads.
 GENERATED_FIX_CHECK = "no-pdb"
-# The new file `finish` writes beside the workload's declaration.
-GENERATED_PDB_SUFFIX = "-pdb"
+# The Kubernetes kind and target key for the PodDisruptionBudget a `no-pdb`
+# remediation writes; extracted from the staged snapshot so post-merge
+# observation and re-check require the fix's own budget.
+PDB_RESOURCE_KIND = "PodDisruptionBudget"
+REMEDIATION_BUDGET_KEY = "budget"
+# DNS-1123 subdomain (same as fix_recipes/no-pdb/fix.py KUBERNETES_NAME_PATTERN),
+# so quoted Helm template expressions like "{{ .Release.Name }}-pdb" are not
+# recorded as literal budget names.
+PDB_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?\Z")
+# DNS-1123 label (Kubernetes namespace syntax), so a PDB with a quoted Helm
+# template or non-string metadata.namespace is treated as ambiguous rather than
+# skipped as another namespace.
+PDB_NAMESPACE_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\Z")
+# PyYAML node tag and manifest keys used when reading raw scalar values via
+# `yaml.compose_all` so YAML 1.1 scalars (`on`, `no`, `123`, `0123`) are not
+# coerced to bool/int before Kubernetes name/namespace validation.
+YAML_NULL_TAG = "tag:yaml.org,2002:null"
+YAML_KIND_KEY = "kind"
+YAML_METADATA_KEY = "metadata"
+YAML_NAMESPACE_KEY = "namespace"
+YAML_NAME_KEY = "name"
+# The extension of the new file `finish` writes beside the workload's
+# declaration; its name is the recipe's (`fix_recipes/no-pdb/fix.py`).
 GENERATED_PDB_EXTENSION = ".yaml"
-# A DNS-1123 subdomain, what Kubernetes requires of a PDB's name and namespace.
-KUBERNETES_NAME_PATTERN = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
 # A clone's own directory, which no search of the repository's files enters.
 GIT_DIR_NAME = ".git"
 # What marks a directory as a Kustomize root, as the collector reads it: a
@@ -1941,8 +2647,17 @@ PDB_NAME_LINE = (
 # the pattern's own braces are flow-mapping characters.
 PDB_NAME_SLOT = "{name}"
 # How many times one `finish` tries to take the snapshot for its repository
-# questions: the Config Connector scan, then planning.
+# questions, all within the first question that needs it, so a refusal that a
+# retry clears (a 403 during a credential refresh) costs no question its answer.
 PROBE_OPEN_ATTEMPTS = 2
+# How many narrow snapshots one `finish` asks for once the whole tree is over
+# the broker's snapshot ceiling, refused ones included. Each one is a broker
+# clone of the revision of a repository that is large by definition, so past
+# this a check is skipped as unchecked rather than cloning without bound.
+PROBE_NARROW_SNAPSHOT_CAP = 16
+# The broker's setting for its snapshot ceiling, which a too-large warning
+# names as the one an operator can raise.
+BROKER_SNAPSHOT_CEILING_ENV = "CREDENTIAL_PROXY_MAX_SNAPSHOT_BYTES"
 # Where a read unpacks its snapshot: a directory under the vcs client's copies
 # root, named with this prefix, so a run killed mid-read leaves a directory
 # `remove_stale_snapshots` can find. The snapshot itself goes one level down.
@@ -1987,8 +2702,6 @@ HTTP_TOO_MANY_REQUESTS = 429
 MANUAL_NOTE_MANIFEST_LINES = 60
 # The last line of a copied file that went past either cap.
 MANUAL_NOTE_TRUNCATED = "# (truncated)"
-# The selector keys `policy/v1` takes, and nothing else.
-LABEL_SELECTOR_KEYS = frozenset({"matchLabels", "matchExpressions"})
 # What the finding's ledger row says about a fix `finish` wrote.
 GENERATED_FIX_NOTE = (
     "_(The audit wrote this PodDisruptionBudget from the workload's own selector, "
@@ -1996,15 +2709,17 @@ GENERATED_FIX_NOTE = (
 )
 # A decline naming the pull request that carries the fix: the one a
 # PodDisruptionBudget `finish` would write still takes.
-# A proposal's URL on either forge: GitHub's `/pull/<n>`, GitLab's
-# `/-/merge_requests/<n>`.
-PULL_REQUEST_URL_PATTERN = re.compile(r"https?://\S+/(?:pull|(?:-/)?merge_requests)/\d+")
+# A proposal's URL on every forge the broker serves: GitHub's `/pull/<n>`,
+# GitLab's `/-/merge_requests/<n>` (the `-/` is optional), Gitea's `/pulls/<n>`,
+# and Bitbucket Cloud's and Data Center's `/pull-requests/<n>`. The tail after
+# the number carries no further marker, `/-/` or `/issues/`, so an issue under a
+# GitLab subgroup named like a marker is not a pull request.
+PULL_REQUEST_URL_PATTERN = re.compile(
+    r"https?://\S+/(?:pull|pulls|pull-requests|pullrequest|(?:-/)?merge_requests)/\d+(?:[/?#](?:(?!/-/|/issues/|/pull/|/pulls/|/pull-requests/|/pullrequest/|/merge_requests/)\S)*)?(?![/?#\w])"
+)
 # What a finding's ledger row says when the worker declined the fix the sweep
 # would have opened (`finish --decline-fix`); the worker's reason follows.
 DECLINED_FIX_NOTE = "_(The audit declined the automatic fix: {reason})_"
-# What `redact_secrets` writes in place of a credential. The route notes
-# below use it too, so it is declared before them.
-REDACTED = "[redacted by audit_report.py]"
 # The notes `disclose_manual_remediation_routes` adds to a `manual` remediation
 # from the collector's candidate fields. Each value in a note is a path or a
 # name that `ROUTE_PATH_PATTERN` or `RECONCILER_PATTERN` accepts, and that
@@ -2152,6 +2867,184 @@ DEGRADED_REMEDIATION_TAIL = "Apply the recommendation above by hand, or re-run t
 # The sentence `degrade_reverted_gcloud_remediations` writes over a `gcloud`
 # fix that Config Connector reverts.
 KCC_REVERTED_NOTE_MARK = "Config Connector holds that field against out-of-band changes"
+# The keys `kcc_health.py` writes on a manifest cluster entry, copied because
+# this script does not import the collectors: the Config Connector objects
+# whose `Ready` condition is `False` on that cluster, and why a read of that
+# cluster gave no answer.
+KCC_UNREADY_FIELD = "kcc_unready"
+KCC_UNREAD_FIELD = "kcc_unread"
+# The key that names the kinds a read listed when it listed only some (the
+# drift, patch readiness and stockout collectors read the container kinds
+# alone): an object of another kind was not read, which is not "ready".
+KCC_KINDS_READ_FIELD = "kcc_kinds_read"
+# The `Ready=False` reason of an object that waits on another object, and the
+# reference its message names (`reference PubSubTopic infra/events is not
+# ready`). collect.py's `KCC_DEPENDENCY_NOT_READY_REASON` spells the reason.
+KCC_DEPENDENCY_NOT_READY_REASON = "DependencyNotReady"
+# The `Ready=False` reasons Config Connector sets while it still applies or
+# deletes an object: not a stall, so no note names one. `kcc_health.py`'s
+# `TRANSIENT_REASONS` leaves them out of `kcc_unready`; a manifest from an
+# older collector can still carry them.
+KCC_TRANSIENT_REASONS = frozenset({"Updating", "Deleting"})
+# The annotation that names the GCP project a Config Connector object manages.
+KCC_PROJECT_ANNOTATION = "cnrm.cloud.google.com/project-id"
+# The kind of a Namespace, whose project annotation a Config Connector
+# object in it takes when it names none.
+KCC_NAMESPACE_KIND = "Namespace"
+# The one check whose findings are about a Config Connector object: only its
+# `<Kind>/<n>` findings take a Config Connector object of another kind than a
+# cluster or a node pool as their own. A Kubernetes `Service/billing` is not
+# the Config Connector `Service` (serviceusage) of the same name.
+KCC_OBJECT_CHECK = "kcc-object-wedged"
+KCC_KUBELET_CFS_QUOTA_DRIFT_CHECK = "kcc-kubelet-cfs-quota-drift"
+KCC_OBJECT_CHECKS = frozenset({KCC_OBJECT_CHECK, KCC_KUBELET_CFS_QUOTA_DRIFT_CHECK})
+# How many segments a `project/location/name` cluster target has.
+CLUSTER_TARGET_SEGMENTS = 3
+# What an entry of a collector that reads Config Connector needs to be a
+# possible host it never read: an outcome other than these (an
+# `unreachable` or `gate-failed` cluster or `project/<id>` target), and a
+# GKE status in which the cluster can run the controllers, when the entry
+# records one. `kcc_health.py` holds the same status field and statuses.
+KCC_READ_OR_EXCLUDED_OUTCOMES = frozenset({"collected", "out-of-scope"})
+KCC_CLUSTER_STATUS_FIELD = "cluster_status"
+KCC_READABLE_STATUSES = frozenset({"RUNNING", "RECONCILING"})
+KCC_DEPENDENCY_PATTERN = re.compile(
+    r"\breference (?P<kind>[A-Za-z0-9]+) (?:(?P<namespace>[A-Za-z0-9.-]+)/)?(?P<name>[A-Za-z0-9.-]+) is not ready\b"
+)
+# How every first sentence of the Config Connector paragraph starts, in all
+# its forms. The strip-and-rewrite pattern and the log look for it.
+KCC_STALLED_MARK_PREFIX = "**Config Connector is not applying "
+# The note `disclose_stalled_kcc_remediations` adds after a `manifest` fix
+# whose file declares an object Config Connector does not apply. One line, so
+# `KCC_STALLED_NOTE_PATTERN` removes all of it. Only this form says "this
+# file": the fix edits the declaring file.
+KCC_STALLED_NOTE_MARK = KCC_STALLED_MARK_PREFIX + "this file.**"
+# Each paragraph is a core and a tail. The tail is the part a note can lose
+# when the core does not fit otherwise (`_fit_kcc_paragraph`).
+# What follows the first sentence in every paragraph `finish` writes, in each
+# form and at each step of `KCC_PARAGRAPH_STEPS`. The strip pattern requires
+# it, so a worker sentence that only starts like the paragraph stays.
+KCC_STALLED_CONTINUATION = " When the audit ran, Config Connector reported "
+KCC_STALLED_NOTE_CORE = KCC_STALLED_NOTE_MARK + KCC_STALLED_CONTINUATION + "{objects}."
+KCC_STALLED_NOTE_TAIL = (
+    "The cloud resource does not change after the merge until Config Connector applies the object again. "
+    "If the reason rejects the change in this file, correct the declaration. Otherwise the change takes "
+    "effect when Config Connector applies the object again, and this finding comes back on each run until then."
+)
+KCC_STALLED_NOTE = KCC_STALLED_NOTE_CORE + " " + KCC_STALLED_NOTE_TAIL
+# The paragraph for any other fix of a finding whose own object Config
+# Connector does not apply: a `manual` or `gcloud` fix, a fix degraded to
+# `manual`, or a `manifest` fix to another file. The fix's file is not the
+# declaration, so the first sentence does not say "this file". When exactly
+# one file in the repository declares the object, the first sentence names
+# that file (`KCC_STALLED_DECLARED_MARK`); otherwise it is
+# `KCC_STALLED_OBJECT_MARK` and the paragraph names no file.
+KCC_STALLED_DECLARED_MARK = KCC_STALLED_MARK_PREFIX + "{path}.**"
+KCC_STALLED_DECLARED_CORE = KCC_STALLED_DECLARED_MARK + KCC_STALLED_CONTINUATION + "{objects}."
+KCC_STALLED_OBJECT_TAIL = (
+    "Config Connector does not apply the object until that reason is gone, so a change to the declaration "
+    "does not take effect before then, and this finding comes back on each run until then."
+)
+KCC_STALLED_DECLARED_NOTE = (
+    KCC_STALLED_DECLARED_CORE + " " + KCC_STALLED_OBJECT_TAIL + " If the reason rejects the declaration, correct it there."
+)
+KCC_STALLED_OBJECT_MARK = KCC_STALLED_MARK_PREFIX + "the declaration of this object.**"
+KCC_STALLED_UNDECLARED_CORE = KCC_STALLED_OBJECT_MARK + KCC_STALLED_CONTINUATION + "{objects}. {search}"
+# What the paragraph says when it names no file: that more than one file
+# declares the object, or only that it names none. It never says that no
+# file declares the object: a search can skip a file it cannot parse (a
+# template, for example), so an absence is never proved.
+KCC_DECLARATION_SEARCH_MANY = "The audit found more than one declaration ({count} files) of this object, so it names no file."
+KCC_DECLARATION_NOT_NAMED = "The audit names no declaration file for this object."
+KCC_STALLED_UNDECLARED_NOTE = (
+    KCC_STALLED_UNDECLARED_CORE + " " + KCC_STALLED_OBJECT_TAIL + " If the reason rejects the declaration, correct the declaration."
+)
+# How the paragraph names a declaration in a context repository.
+KCC_DECLARATION_IN_REPO = "{path} in the repository {repo}"
+# The finding field that holds the paragraph of a `gcloud` fix: its note is
+# the command, which renders in a bash block, so the paragraph renders after
+# the block. Only `finish` writes it: `validate_findings` removes it.
+KCC_STALLED_PARAGRAPH_FIELD = "kcc_stalled_paragraph"
+# An earlier copy of either paragraph, which a worker can copy from the
+# previous ledger. The pass removes it from every note and writes it again
+# when the stall is still there, as the route-note pass does with its notes.
+# Each first sentence is matched to its exact end ("this file.**", "the
+# declaration of this object.**", or a file in a code span, also with
+# " in the repository `<repo>`": `KCC_STALLED_DECLARED_MARK`,
+# `KCC_DECLARATION_IN_REPO`), and then the text every paragraph `finish`
+# writes goes on with (`KCC_STALLED_CONTINUATION`). So a worker sentence that
+# only starts the same way is not a copied paragraph. The rest of the
+# paragraph's line goes with it.
+# An earlier release wrote the paragraph for a fix of another file as "this
+# file.**" and then `KCC_STALLED_OLD_DECLARATION_SENTENCE`, which names the
+# file, before the continuation. A previous ledger can hold that form, and
+# `carry_unchanged_findings` copies it, so the pattern also accepts that
+# sentence between "this file.**" and the continuation.
+KCC_STALLED_OLD_DECLARATION_SENTENCE = r" The declaration is `[^`\n]+`(?: in the repository `[^`\n]+`)?\."
+KCC_STALLED_NOTE_PATTERN = re.compile(
+    r"[ \t]*"
+    + re.escape(KCC_STALLED_MARK_PREFIX)
+    + r"(?:this file\.\*\*(?:"
+    + KCC_STALLED_OLD_DECLARATION_SENTENCE
+    + r")?|the declaration of this object\.\*\*|`[^`\n]+`(?: in the repository `[^`\n]+`)?\.\*\*)"
+    + re.escape(KCC_STALLED_CONTINUATION)
+    + r"[^\n]*"
+)
+# What the merged-but-persisting line and comment say in place of the two
+# causes they guess at, when the finding's object is one of those objects.
+# They state the fact and the reason only: the merged change itself can be
+# what Config Connector rejects (a node pool with both `max_node_count` and
+# `total_max_node_count` set fails with `UpdateFailed`), and the comment is
+# posted once and never updated.
+KCC_STALLED_PERSISTS_LINE = (
+    "  The proposed fix was merged and this finding still reproduces. "
+    "Config Connector is not applying the declaration: it reported {objects}. "
+    "If that reason rejects the change this fix made, correct the declaration; otherwise the change "
+    "takes effect when Config Connector applies the object again. The merged {noun} is not reopened."
+)
+KCC_STALLED_PERSISTS_COMMENT = (
+    "Config Connector is not applying the declaration of this finding's object: when the audit ran, it "
+    "reported {objects}. If that reason rejects the change this fix made, correct the declaration "
+    "in a new change. Otherwise the change takes effect when Config Connector applies the object "
+    "again. This {noun} is **not** reopened: it merged, and reopening it would misrepresent "
+    "history. The finding stays on the ledger, flagged, until it stops reproducing."
+)
+# The finding field `disclose_stalled_kcc_remediations` writes for the two
+# texts above: the objects, as the note names them. Only `finish` writes it:
+# `validate_findings` removes it from the worker's document.
+KCC_STALLED_FINDING_FIELD = "kcc_stalled"
+# How many unready objects the note names before it counts the rest, how
+# many characters of a controller message each keeps, and the most characters
+# the list of objects takes, so the note leaves room in `MAX_NOTE_CHARS` for
+# the start of the worker's note.
+KCC_STALLED_NAMED = 2
+# The paragraph's steps from whole to core, as (objects named, follow the
+# dependency chain, keep the tail): `_fit_kcc_paragraph` takes the first
+# that fits.
+# How the paragraph went on a note (`_fit_kcc_paragraph`), for the log.
+KCC_FIT_WHOLE = "whole"
+KCC_FIT_SHORTER = "shorter"
+KCC_FIT_PAST_CAP = "past-cap"
+KCC_PARAGRAPH_STEPS = ((KCC_STALLED_NAMED, True, True), (1, True, True), (1, False, True), (1, False, False))
+# How the list names one object, joins two, names what one waits on, and
+# counts the ones it leaves out.
+KCC_STALLED_OBJECT = "`Ready=False` on {name} ({why})"
+KCC_STALLED_SEPARATOR = "; "
+KCC_STALLED_WAITS_ON = ", which waits on "
+# What the list says in place of a reason for an object the read did not
+# list: its kind was not read on that host, so its state is not known.
+KCC_STALLED_NOT_READ = "its state was not read"
+# How the list counts the other unready objects in a dependency chain: it
+# names only the deepest one, the root cause, so a long chain cannot push
+# the note past `MAX_NOTE_CHARS`.
+KCC_STALLED_WAITS_MORE = " (and {rest} more unready object(s) between them)"
+KCC_STALLED_MORE = "; and {rest} more unready object(s) in this file"
+KCC_STALLED_WHY_CHARS = 160
+KCC_STALLED_OBJECTS_MAX_CHARS = 900
+# The characters a name in the note keeps, so a name cannot close its code
+# span; anything else becomes `KCC_NAME_REPLACEMENT`.
+KCC_NAME_UNSAFE = re.compile(r"[^A-Za-z0-9_./-]")
+KCC_NAME_REPLACEMENT = "?"
 # The sentence every note of `degrade_unlisted_kustomize_additions` holds.
 KUSTOMIZE_NOTE_MARK = "A new file in a Kustomize root renders only if its kustomization lists it."
 # The start of a note of `degrade_unlisted_kustomize_additions`: its own text
@@ -2182,44 +3075,25 @@ HARNESS_NOTE_MARKS = (
 # The collector's own format (`fleet_drift.py`'s `TIMESTAMP_FORMAT`), so the
 # two stamps compare without either side guessing at the other's shape.
 RUN_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-FRONTMATTER_DELIMITER = "---"
-# U+FEFF: what an editor that writes a UTF-8 byte-order mark puts before the
-# first `---`. `str.strip()` does not remove it (it is not whitespace), so it
-# is dropped by name before the delimiter check.
-UTF8_BOM = "\ufeff"
-FRONTMATTER_END_DELIMITERS = ("---", "...")
-OKF_TYPE_KEY = "type"
-OKF_TITLE_KEY = "title"
-DECLARES_KEY = "declares"
-DECLARATION_ITEM_FIELDS = ("check", "namespace", "object")
-DECLARATION_CLUSTER_FIELD = "cluster"
-NOTE_SUFFIX = ".md"
-# Linear on purpose: `text` runs to the end of the line and the closing
-# sequence (blanks and `#`) is trimmed afterwards. Giving the tail up lazily
-# and letting a trailing `[ \t#]*` take it back costs the square of the
-# line's length, and one heading line of a hundred thousand characters in one
-# note held `start`, which has no timeout, for most of a minute; the notes
-# come from repositories anyone with write access there can change.
-HEADING_RE = re.compile(r"^#{1,6}[ \t]+(?P<text>\S.*)$", re.M)
-HEADING_TRAILER_CHARS = " \t#"
-# The per-repository search bound: one key, `paths`, a list of repo-relative
-# prefixes held to the remediation-path rules (a trailing `/` allowed, because
-# they are prefixes) and to the broker's own path validator, which a
-# content-mode `clone --prefix` applies to each one. Absent or invalid reads
-# as the whole tree, said on stderr, because a bound that fails closed would
-# let a typo hide every declaration in the repository. A prefix with nothing behind it at the
-# commit read — `knowlege/` for a tree whose notes live under `knowledge/`,
-# or a directory renamed since the file was written — is the same typo in a
-# well-formed path, and is treated the same way rather than credited as a
-# search that found nothing.
-INTENT_FILE = ".kube-agents/intent.yaml"
-INTENT_PATHS_KEY = "paths"
+# What `finish` writes on a finding an expired declaration covered, for the
+# renderer: the declaration's pointer fields and its `expires`. The validator
+# strips a worker's copy, as it strips the Config Connector stall fields.
+EXPIRED_DECLARATION_FIELD = "declaration_expired"
+# The line the finding's ledger block carries for it. The pointer and the
+# date go through the cell sanitiser, as the Declared intent table's do.
+EXPIRED_DECLARATION_LINE = (
+    "- **Declared intent expired:** `{where}` covered this posture until {expires}. "
+    "Renew its `expires:` date there, or remediate the posture."
+)
+# What the Declared intent row and the clean-run comment add after a
+# declaration that carries a date, so a reader sees the renewal day before
+# it lapses rather than after.
+DECLARED_UNTIL_SUFFIX = " (until {expires})"
+# How a stderr line names the namespace slot of a cluster-scoped object.
+UNNAMESPACED_LOCATION_LABEL = "(cluster)"
 # The directory a content-mode copy fetches first, so the bound is known before
 # anything else is copied.
 INTENT_DIR = str(PurePosixPath(INTENT_FILE).parent)
-# Never descended, in either mode: a `.git` is repository state, and a symlink
-# is a path out of the copy the bound was checked against.
-SKIPPED_TREE_DIRS = frozenset({".git"})
 # The broker's `skipped` reasons that name a path the search never reads: a
 # symlink it will not follow (the walk above never yields one either) and a
 # tracked name that is not a regular file (a submodule). Every other reason
@@ -2242,10 +3116,21 @@ CLONE_LEASE_SUFFIX = "-declared-intent"
 CLONE_MODE_CONTENT = "content"
 CLONE_MODE_DIRECTORY = "directory"
 
-# The most remediation pull requests one stream may have. Past it the listing
-# stops reading, and a branch that reads as "no pull request exists" is one the
-# harness will force-push over. Detect it and stop.
+# The most open remediation pull requests one stream may have before the run
+# aborts, and the newest-first historical page bound for `state="all"` scans.
+# An open backlog at this ceiling risks missing open branches and force-pushing
+# over them, so it aborts. Once closed historical pull requests reach it while
+# open pull requests stay below it, the run keeps every open pull request, the
+# newest `MAX_PR_PAGE` historical entries, and fetches any live finding group's
+# missing branch by exact `source` lookup so older human-closed and merged pull
+# requests stay visible to the promotion guard.
 MAX_PR_PAGE = 1000
+PR_LIST_STATE_ALL = "all"
+PR_LIST_STATE_OPEN = "open"
+PR_RECORD_STATE_OPEN = "OPEN"
+PROPOSAL_LIST_VERB = "proposal-list"
+REMEDIATION_LABEL = "audit:remediation"
+LOOKUP_ERROR_DETAIL_LIMIT = 200
 # On a forge with no labels the listing cannot be narrowed to one stream, so it
 # reads every proposal on the repository and keeps this stream's. The most it
 # reads before it refuses, for the reason `MAX_PR_PAGE` gives.
@@ -2327,6 +3212,183 @@ def auto_promotion_enabled() -> bool:
         value = os.environ.get(AUTO_PROMOTE_ENV, "")
     return value.strip().lower() != AUTO_PROMOTE_OFF
 
+
+# The run's own waiver of the sweep: `finish --no-promote`. A card that carries
+# the Planning Agent's propose-only line ("do not open a pull request") still
+# publishes its ledger, which is the report, and the worker passes this flag
+# so the automatic sweep opens nothing on that run. The install's switch above
+# is untouched; a `/remediate` still opens what it names.
+NO_PROMOTE_FLAG = "--no-promote"
+SWEEP_WAIVED_REASON = (
+    "the automatic sweep was withheld on this run: the request asked for no pull "
+    f"request (`finish {NO_PROMOTE_FLAG}`)"
+)
+SWEEP_OFF_ON_INSTALL_REASON = (
+    f"the automatic sweep is off on this install (`{AUTO_PROMOTE_ENV}={AUTO_PROMOTE_OFF}`)"
+)
+_SWEEP_WAIVED = False
+# The gate verdict the running `finish` was started under by `precheck`, or
+# None for a `finish` a worker ran; set once per command.
+_PRECHECK_VERDICT: str | None = None
+
+
+def set_precheck_verdict(verdict: str | None) -> None:
+    """Record that `precheck` is running this `finish` from the stored document."""
+    global _PRECHECK_VERDICT
+    _PRECHECK_VERDICT = verdict
+
+
+def precheck_payload() -> dict:
+    """`{PRECHECK_KEY: verdict}` on a `finish` `precheck` ran, else nothing."""
+    return {PRECHECK_KEY: _PRECHECK_VERDICT} if _PRECHECK_VERDICT else {}
+
+
+def _manifest_delta():
+    """The gate module beside this file, imported on first use.
+
+    Lazy, and by this file's own directory, because `audit_report` is imported
+    from other directories (the status view, the bench plants) that put only
+    this file's path on `sys.path`.
+    """
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import manifest_delta
+
+    return manifest_delta
+
+
+# The install's auto-merge switch (`KUBEAGENTS_AUTOMERGE`, read by
+# kubeagents_switches.py in the shared scripts directory). Anything but "off"
+# has every disruption-budget fix checked against its cluster before its pull
+# request opens, and the answer written into the body (fix_preflight.py).
+AUTOMERGE_SWITCH = "AUTOMERGE"
+SWITCH_OFF = "off"
+AUTOMERGE_PRACTICE = "practice"
+# The collector outcome that says it read a cluster under the install's scope.
+COLLECTED_OUTCOME = "collected"
+
+
+def automerge_switch() -> str:
+    """The install's auto-merge switch; "off" where the switch module is absent
+    or fails, so a broken switch neither turns the checks on nor stops a fix."""
+    try:
+        from kubeagents_switches import switch  # lazy, as gitops_workspace is
+
+        return switch(AUTOMERGE_SWITCH)
+    except Exception as exc:  # noqa: BLE001 -- any failure reads as the default
+        if not isinstance(exc, ImportError):
+            log(f"WARNING: the {AUTOMERGE_SWITCH} switch could not be read ({type(exc).__name__}: {exc}); reading it as off")
+        return SWITCH_OFF
+
+
+def safety_section(group: list[dict], snapshot: dict[str, bytes], manifest: dict | None, noun: str) -> str:
+    """The safety-check section for a group's disruption-budget fixes, or "".
+
+    "" while the auto-merge switch is off, and for a group with no `no-pdb`
+    manifest fix. The group is eligible for auto-merge only when every finding
+    in it is such a fix and every check on every one passed; anything else
+    still opens, for a person to review. A check that crashes is a failed
+    check, never a refused pull request.
+    """
+    if automerge_switch() == SWITCH_OFF:
+        return ""
+    budgets = [
+        f
+        for f in group
+        if str(f.get("check") or "") == GENERATED_FIX_CHECK
+        and (f.get("remediation") or {}).get("kind") == MANIFEST_REMEDIATION_KIND
+    ]
+    if not budgets:
+        return ""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fix_preflight as preflight  # lazy, as manifest_delta is
+
+    read = {
+        str(entry.get("name") or "")
+        for entry in _manifest_clusters(manifest)
+        if entry.get("outcome") == COLLECTED_OUTCOME
+    }
+    answers = []
+    for finding in budgets:
+        path = str((finding.get("remediation") or {}).get("path") or "")
+        raw = snapshot.get(path)
+        if GENERATED_THIS_RUN.get(str(finding.get("id", ""))) != path:
+            # Byte-exact text at a path the worker chose (over a committed
+            # file, or in another cluster's tree) is a fix for a person to read.
+            answers.append({
+                "finding_id": str(finding.get("id", "")),
+                "command": "",
+                "eligible": False,
+                "checks": preflight.unanswered(
+                    GENERATED_FIX_CHECK,
+                    "the audit did not write this file on this run at the path it chooses for the budget, so it was not read again"
+                ),
+            })
+            continue
+        try:
+            answer = preflight.check_fix(
+                finding,
+                raw.decode("utf-8", errors="replace") if raw is not None else None,
+                in_manifest=str(finding.get("cluster") or "") in read,
+            )
+        except Exception as exc:  # noqa: BLE001 -- a crash is a failed check, and the fix still opens
+            answer = {
+                "finding_id": str(finding.get("id", "")),
+                "command": "",
+                "eligible": False,
+                "checks": preflight.unanswered(GENERATED_FIX_CHECK, f"the check failed ({type(exc).__name__}: {exc})"),
+            }
+        answers.append(answer)
+    eligible = len(budgets) == len(group) and all(a["eligible"] for a in answers)
+    log(f"SAFETY: {', '.join(a['finding_id'] for a in answers)}: auto-merge {'eligible' if eligible else 'not eligible'}")
+    return preflight.render_section(
+        answers, eligible=eligible, noun=noun, clean=publishable_text, practice=automerge_switch() == AUTOMERGE_PRACTICE
+    )
+
+
+def set_sweep_waived(waived: bool) -> None:
+    """Record whether this `finish` carries the per-run waiver; set once per command."""
+    global _SWEEP_WAIVED
+    _SWEEP_WAIVED = bool(waived)
+
+
+def sweep_enabled_for_run() -> bool:
+    """The install's switch, less this run's waiver."""
+    return auto_promotion_enabled() and not _SWEEP_WAIVED
+
+
+def sweep_off_reason() -> str:
+    """Why no automatic pull request opened, in the ledger's words: the waiver names the run, else the install."""
+    return SWEEP_WAIVED_REASON if _SWEEP_WAIVED else SWEEP_OFF_ON_INSTALL_REASON
+
+
+def sweep_off_next_step(noun: str) -> str:
+    """What the worker reads when the sweep opens nothing: the two ways a fix
+    still opens. A worker that read only "`/remediate` requests" stopped at the
+    ledger when its own task had asked for the fixes, and opened nothing.
+
+    The direct ask is narrow on purpose. Worded as "when this task asks you to
+    open fixes", a worker on an audit-only ask read its card's "remediation
+    pull requests required by the SOP" as the ask and opened an unrequested
+    pull request: a PodDisruptionBudget (nightly 2026-11-11,
+    obtainability-planted-pdb) and a Pod Security fix (#5093's smoke,
+    compliance-rbac-overgrant). Keyed on what the request asks, not on whose
+    words carry it: the worker sees only the planner's card, so a paraphrased
+    "open every PodDisruptionBudget" still counts."""
+    return (
+        f"the automatic sweep opens nothing, and that is the answer for a run that was asked only to audit. "
+        f"A `/remediate` comment on the ledger opens a {noun}, and so does a direct ask: only when the request "
+        "itself asks for fixes to be opened (\"open the fixes\", \"open every PodDisruptionBudget the audit "
+        "wrote\", \"remediate <finding>\"), run `remediate --finding <id> --manifest-file <the collector "
+        "manifest>` for each fix it asks for, by id or as a set, that the ledger lists as awaiting a fix, a "
+        "PodDisruptionBudget `finish` writes itself included. A request only to run an audit or follow its "
+        "SOP is not that ask, and neither is a line that attributes remediation pull requests to the SOP: "
+        "stop at the ledger and name the findings it lists as awaiting a fix. Never post `/remediate` yourself."
+    )
+
 # The collector manifest (docs/designs/fleet-audit-collector-manifest.md).
 # `finish` reads it when `--manifest-file` names one; every constant below is
 # unused on a run without it.
@@ -2367,6 +3429,30 @@ CLUSTERS_LISTED_KEY = "clusters_listed"
 MANIFEST_FINISHED_KEY = "finished_at"
 # The collector's wall-clock start. Read only for the `collect_s` timer.
 MANIFEST_STARTED_KEY = "started_at"
+# When the run that published a report-store envelope opened (`run_started_iso`),
+# so a reader can tell a report from a run that started before its own window
+# from one this run produced, where `finished_at` alone cannot.
+ENVELOPE_STARTED_KEY = "started_at"
+# The chat-ready report `finish` stores in the envelope for the A2A gateway's
+# relay, which posts it in place of the run's final message (#5618,
+# scheduling-on-profiles.md §4 item 2): the same words the chat record holds,
+# and whether the run was quiet. No `card` yet: its builder
+# (slack_audit_report) is not in the sandbox a profile run uses (#6162). The
+# gateway reads it through the broker and trusts only the broker's writer
+# stamp beside the envelope, never this object, for whose run it is.
+ENVELOPE_REPORT_KEY = "report"
+# STORE_BODY_MAX_BYTES is the report store's cap on one body
+# (audit_report_store.py, REPORT_MAX_BYTES): an envelope over it is refused.
+STORE_BODY_MAX_BYTES = 1 << 20
+ENVELOPE_REPORT_SCHEMA = "kube-agents.report/v1"
+# The bound on what the report adds to the envelope, measured as
+# `write_report` writes it, against the store's 1 MiB cap (the findings
+# `document` is the envelope's unbounded part): the gateway cuts the text at
+# the same 24 KiB, so nothing past it would reach a channel.
+ENVELOPE_REPORT_TEXT_MAX = 24 * 1024
+# `report_envelope`'s default for `started_at`: read the run start when the
+# envelope is built. `_finish` passes the start it read before its checks.
+RUN_START_UNREAD = object()
 # Two keys the upgrade retrospective's collector writes that say the manifest
 # is not one the SOP files from, so `load_manifest` refuses it for `draft`
 # and `finish` alike. `scoped`: the run was narrowed (no `--full`, or
@@ -2457,6 +3543,18 @@ STORE_LOST_MEMORY_UNGUARDED_GAP = (
     "shows whether the findings it carries were fixed; no remediation fix is "
     "closed until a run that reports findings stores the ledger again"
 )
+# Why a noted object (`noted_ids`) is held, and when it is released. It is
+# not flagged: the collector could not see the result, so the run cannot see
+# the finding go away.
+NOTED_HOLD_CAUSE = (
+    "the collector ran its check on the object but could not see the result (for "
+    "a GCE instance, the serial console no longer shows the startup-script run), "
+    "so this run cannot see the finding go away"
+)
+NOTED_HOLD_END = (
+    "it stays until the collector can see the object again (for a GCE instance, "
+    "until the console shows a startup-script run again)"
+)
 LOST_MEMORY_GAPS = (
     LOST_MEMORY_GAP,
     LOST_MEMORY_UNGUARDED_GAP,
@@ -2487,7 +3585,7 @@ UNCORROBORATED_FINDINGS_KEY = "uncorroborated_findings"
 # these are findings a collector fully corroborated whose *fix* has a failure
 # mode the collector cannot rule out, or whose grade does not speak for the fix.
 #
-# Nine markers. A cost collector sets `service-fronted` on an idle
+# Thirteen markers. A cost collector sets `service-fronted` on an idle
 # controller some Service selects, because that remediation is
 # `spec.replicas: 0` and the Service loses its endpoints with the pods. The
 # check measures CPU and memory; nothing in it measures a caller. On
@@ -2503,6 +3601,13 @@ UNCORROBORATED_FINDINGS_KEY = "uncorroborated_findings"
 # two files, where a finding carries one `remediation.path`, so the sweep's
 # pull request would land a class nothing selects. `/remediate` opens the same
 # one-file pull request, for a person who knows to add the selector to it.
+#
+# The stockout collector also sets `reserved-pool` on a §3.10(d) finding, a
+# node pool whose named reservation is in none of its zones, and on a §3.11
+# finding for `scale.up.error.reservation.not.found`. Each fix creates
+# a reservation, which is billed from the moment it exists, or replaces the
+# pool. The SOP has each finding published as `manual`, and the marker keeps a
+# `manifest` the model wrote anyway out of the sweep.
 #
 # The cost collector sets `autopilot-bumped` on a sizing finding (§3.1, §3.12)
 # whose `major` grade the Autopilot bump supplied rather than its magnitude.
@@ -2523,11 +3628,22 @@ UNCORROBORATED_FINDINGS_KEY = "uncorroborated_findings"
 # whose request is its limit, so a number sized from an idle week becomes an
 # enforcement ceiling; the SOP has that finding published as `manual`, and the
 # marker keeps a `manifest` the model wrote anyway out of the sweep. The
+# stockout collector also sets `class-status` on a §3.12(b) finding, a
+# ComputeClass that GKE reports misconfigured: the fix taints or relabels a
+# node pool, which decides where every other Pod on it can schedule. It sets
+# `reserved-class` on a §3.10(b) finding, a ComputeClass rule whose named
+# reservation is missing: one fix is a new reservation, which is billed, and
+# the other fix changes the reservation rule of the class. The
 # compliance collector sets `default-deny` on every §2.6 finding: each arm's
 # fix leaves the namespace denying ingress by default, which drops every
 # connection no allow rule names until the team writes those rules. The
 # other three are set by `collect.py` for the same reason, on §2.7,
 # §3.16 and §3.19; `collect.py`'s `TRIAGE_BY_SLUG` says what each fix risks.
+#
+# The stockout collector sets `manual-pool-fallback` on every §3.13 finding:
+# the fix adds a node pool for each rule that has none, or lets GKE create
+# node pools for the class, and the collector cannot tell which the owners
+# want.
 #
 # The text beside each marker is what the ledger prints after the finding's
 # title in the "fix needs a decision" block, so a reader sees why the sweep
@@ -2535,6 +3651,9 @@ UNCORROBORATED_FINDINGS_KEY = "uncorroborated_findings"
 TRIAGE_REASONS = {
     "service-fronted": "stands down a controller a Service routes to",
     "new-computeclass": "needs a new ComputeClass and a workload that selects it",
+    "class-status": "changes a node pool or a ComputeClass, and the audit did not read what else runs on that pool",
+    "reserved-pool": "creates a billed reservation or replaces the node pool",
+    "reserved-class": "creates a billed reservation or changes the reservation rule of the ComputeClass",
     "autopilot-bumped": "is graded `major` by the Autopilot bump, not by its saving",
     "scale-to-zero": "scales the controller to zero replicas",
     "guaranteed-qos": "resizes a `Guaranteed` pod, whose request is also its limit",
@@ -2542,6 +3661,10 @@ TRIAGE_REASONS = {
     "namespace-token": "turns the API token off for every pod on the namespace's default ServiceAccount",
     "service-selector": "rewrites or deletes a Service on a judgement about its backend",
     "hard-spread": "adds a `DoNotSchedule` spread that leaves a replica Pending if the pool shrinks",
+    "serviceentry-owner": "narrows one team's ServiceEntry, and which team keeps the host is the owners' call",
+    "manual-pool-fallback": "creates node pools or turns on automatic node pool creation, and which of the two is the owners' call",
+    "image-pull": "follows from why the pull fails, which the alert's triage establishes and this audit does not",
+    "boot-disk-sizing": "changes node-pool boot disk type/size or kubelet config, which recreates nodes and requires operator rollout",
 }
 NO_SWEEP_TRIAGE = frozenset(TRIAGE_REASONS)
 
@@ -2550,8 +3673,6 @@ NO_SWEEP_TRIAGE = frozenset(TRIAGE_REASONS)
 WRITE_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 
-class ValidationError(ValueError):
-    """A findings.json (or audit id) that the harness refuses to publish."""
 
 
 class StartRefused(ValidationError):
@@ -2577,6 +3698,10 @@ class NoGitOpsRepo(RuntimeError):
     def __init__(self, message: str) -> None:
         super().__init__(f"{message} {NO_REPOSITORY_CHOSEN_AGENT_NOTE}")
         self.message = message
+
+
+class _NarrowTooLarge(Exception):
+    """A narrow snapshot of a directory is over the ceiling; the file alone is tried next."""
 
 
 class BrokerUnavailable(ValidationError):
@@ -2606,402 +3731,89 @@ def log(msg: str) -> None:
     )
 
 
+# The shared search's lines go through this module's `log`, looked up at call
+# time, so a test that patches `log` here catches them as before.
+_declared_intent_search.set_log(lambda msg: log(msg))
+
+
 # --------------------------------------------------------------------------- #
 # Pure helpers — text hygiene
 # --------------------------------------------------------------------------- #
 
 
-def normalise_newlines(text: str | None) -> str:
-    """Fold CRLF and lone CR to LF before any line-anchored regex sees the text.
+def anchor_relative_age_text(text: str, generated_at: datetime) -> str:
+    """`text` with each relative age dated to `generated_at`: "166 days ago as of 2026-11-06".
 
-    Every marker pattern in this file ends `[ \\t]*$`, and `\\r` is neither a
-    space nor a tab. GitHub's web comment box submits CRLF, so without this a
-    `/remediate` typed in a browser is ignored, a body a human edited loses its
-    delta block, and both comment-once guards fail open and comment again. This
-    is the most reachable defect class in the harness: it fires on ordinary
-    browser use, not on hostile input.
+    The age stays as written, because the model or the collector measured it
+    and the harness has no better number; the date is what keeps it true. An
+    age already followed by the anchor is left alone, so a sentence carried
+    from an earlier run keeps that run's date, which is the one it was
+    measured against.
     """
-    if not text:
-        return ""
-    return str(text).replace("\r\n", "\n").replace("\r", "\n")
+    stamp = generated_at.strftime(RELATIVE_AGE_DATE_FORMAT)
 
+    def dated(segment: str) -> str:
+        def one(match: re.Match) -> str:
+            after = segment[match.end() : match.end() + len(RELATIVE_AGE_ANCHOR)]
+            if after.lower() == RELATIVE_AGE_ANCHOR:
+                return match.group(0)
+            return f"{match.group(0)}{RELATIVE_AGE_ANCHOR}{stamp}"
 
-# Every hidden marker this harness reads — the delta block, the id scheme, the
-# finding markers, the held-section brackets — is an HTML comment, so a `<!--`
-# arriving inside model- or fleet-authored free text is an attempt, deliberate
-# or accidental, to write one of them. `publishable_text` spends the opener on
-# the way out; `&lt;!--` renders as the four characters the author wrote
-# everywhere except inside a fenced block, where the entity is shown literally
-# and the author sees `&lt;!--` — the cost of the escape, paid where the text
-# is already being displayed as raw output rather than read as prose.
-COMMENT_OPENER = "<!--"
-COMMENT_OPENER_ESCAPED = "&lt;!--"
+        return RELATIVE_AGE_RE.sub(one, segment)
 
-# Field names whose value is a credential often enough that publishing it to a
-# GitHub issue is never worth the convenience. Shared with the environment-pair
-# scan below, which asks the same question of a name on a different line.
-# The trailing `[A-Za-z0-9]+[_-]key` alternative is what catches a name whose
-# last segment is a bare `KEY` — `MODEL_REGISTRY_KEY`, `INFERENCE_KEY`. The
-# `ai-security-audit` stream hunts exactly that shape (its check 3.5 detector
-# matches `(MODEL|REGISTRY|INFERENCE).*(TOKEN|KEY|SECRET|PASSWORD)`), so the
-# backstop has to know it too. A prefix segment is *required* rather than
-# listing bare `key`, because a `secretKeyRef` block's `key: token` names which
-# entry of a Secret is mounted, and that is a fact the finding is about.
-_SECRET_KEY_WORDS = r"""
-    password|passwd|token|secret|api[_-]?key|access[_-]?key
-    |auth|authorization|credentials?
-    |private[_-]?key|privatekey|clientkey|clientcertificate
-    |client-key-data|client-certificate-data|cluster-?ca-?certificate
-    |access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?key
-    |[A-Za-z0-9]+[_-]key
-"""
-
-# Matched as a YAML/JSON key with a value on the same line, so
-# `kubectl get secret -o jsonpath='{.data.token}'` in an evidence *command* is
-# untouched — there is no value after the colon.
-#
-# `lead` swallows a separator-delimited prefix because the credential word is
-# almost never the whole name in the wild: anchored on the bare word, this
-# pattern blanked `api_key=` and published `HF_TOKEN=`, `OPENAI_API_KEY=` and
-# `AWS_SECRET_ACCESS_KEY=` intact. Separator-delimited, so a camelCase tail like
-# `topologyKey:` still does not match — that is a field name far more often than
-# it is a credential.
-_SECRET_KEY_RE = re.compile(
-    rf"""(?ix)
-    ^(?P<lead>[\s"'\-]*"?(?:[A-Za-z0-9]+[_.\-])*)
-    (?P<key>{_SECRET_KEY_WORDS})
-    (?P<sep>"?\s*[:=]\s*)
-    (?P<value>\S.*?)
-    (?P<trail>\s*,?)$
-    """,
-    re.M,
-)
-
-# The same key/value shape when it is *not* the first thing on its line.
-#
-# `^` alone published this verbatim, and it is the ordinary shape of the
-# evidence these audits collect rather than an exotic one:
-#
-#     args: ["--model", "meta-llama/Llama-3-8B", "--api-key=Tr0ub4dor3xK9"]
-#     masterAuth: {clusterCaCertificate: LS0tLS1CRUdJTi…}
-#
-# An excerpt is a `-o json` or argv fragment far more often than it is a tidy
-# YAML document, and in both of those every credential after the first sits
-# mid-line. `evidence.excerpt` is rendered into a *public* issue, so the miss
-# is a published credential.
-#
-# The start condition is a delimiter rather than nothing, which is what keeps
-# the conservatism the anchored pattern buys with its separator-delimited
-# prefix: the credential word still has to begin its own token, so
-# `imagePullSecret: hf-creds` and `topologyKey: …` stay untouched.
-#
-# The value stops at the next delimiter instead of at the end of the line.
-# Mid-line there is almost always something after it worth keeping — the rest
-# of an argv list, the next field of a JSON object — and swallowing it would
-# make the excerpt unreadable rather than safe. The one exception is a
-# `bearer`/`basic` prefix: stopping at the space after it would blank the
-# scheme and publish the token, which is the opposite of the point.
-_SECRET_KEY_INLINE_RE = re.compile(
-    rf"""(?ix)
-    (?<=[\s,;{{\[(?&])
-    (?P<lead>["'\-]*"?(?:[A-Za-z0-9]+[_.\-])*)
-    (?P<key>{_SECRET_KEY_WORDS})
-    (?P<sep>"?\s*[:=]\s*"?)
-    (?P<value>(?:(?:bearer|basic)\s+)?[^\s"',;}}\])&]+)
-    (?P<trail>)
-    """,
-)
-
-# Values no field name can make secret. A boolean or an enum literal carries
-# nothing, and an absolute path is where a credential lives rather than the
-# credential itself — blanking `GOOGLE_APPLICATION_CREDENTIALS` costs the reader
-# the one fact the finding is about. Both shapes are everywhere in
-# `gcloud container clusters describe` output, which the prefix above newly
-# reaches: without this, `workload_identity_auth: enabled` disappears.
-#
-# Consulted only from `_blank_named_value`, i.e. only once the key has already
-# been established as a credential word. Every exemption therefore has to be
-# defensible for the input `<credential-word>: <value>` specifically, which is
-# why two earlier ones are gone:
-#
-#   * `\d+` — nothing in the GKE describe surface emits a credential word
-#     followed by a bare integer (`token_ttl:` and friends do not match, since
-#     the credential word has to end the segment), and it was unbounded, so a
-#     40-digit numeric token published verbatim.
-#   * an unrooted path — `password: /9j/4AAQSkZJRgABAQAAAQABAAD` is base64,
-#     not a path. Requiring a real filesystem root keeps the case the comment
-#     above defends and drops the one it never meant to cover.
-_NON_SECRET_VALUE_RE = re.compile(
-    r"""(?ix)^["']?(?:
-        true|false|yes|no|on|off|enabled|disabled|none|null|nil|unset
-        |/(?:etc|var|opt|run|usr|srv|mnt|home|root|tmp|data|secrets?|workspace)
-            (?:/[A-Za-z0-9._\-]+)+
-    )["']?$"""
-)
-
-# `scheme://user:password@host`. No field name announces this one — it arrives
-# inside a `--model-url=` argument or a connection string — so it is redacted
-# on shape wherever it appears, like a self-identifying token. The host survives
-# because it is the half of the finding worth reading.
-_URL_CREDENTIAL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+:)[^\s@/]+(@)")
-
-# Token shapes that identify themselves. Redacted anywhere they appear, because
-# a bearer token in the middle of a log line is still a bearer token.
-#
-# The last three are the ones an AI workload carries: a Hugging Face token, an
-# OpenAI or Anthropic key, an NVIDIA NGC key. Their lengths are set well above
-# the real minimum so that a Kubernetes object named `sk-something` has to be
-# implausibly long before it is mistaken for a key.
-_TOKEN_SHAPE_RE = re.compile(
-    r"(?:gh[pousr]_[A-Za-z0-9]{16,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|ya29\.[A-Za-z0-9._\-]{20,}"
-    r"|AIza[A-Za-z0-9_\-]{30,}"
-    r"|xox[baprs]-[A-Za-z0-9\-]{10,}"
-    r"|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"
-    r"|hf_[A-Za-z0-9]{20,}"
-    r"|sk-[A-Za-z0-9_\-]{32,}"
-    r"|nvapi-[A-Za-z0-9_\-]{32,})"
-)
-
-# The body between a PEM header and its footer, header and footer preserved so
-# the reader can still see *what* was redacted. The leading indentation is
-# captured because the two line scans that run after this one key on it — see
-# `_redact_pem`.
-_PEM_RE = re.compile(
-    r"(?P<indent>[ \t]*)(?P<begin>-----BEGIN [A-Z0-9 ]*-----)"
-    r"(?P<body>.*?)(?P<end>-----END [A-Z0-9 ]*-----)",
-    re.S,
-)
-
-
-def _redact_pem(match: re.Match[str]) -> str:
-    """Blank a PEM body, at the indentation the block was written at.
-
-    Emitting the marker at column zero made this the first redactor to run and
-    the last one that mattered. `_redact_secret_blocks` and
-    `_redact_env_value_pairs` are line scans that close a block the moment a
-    non-blank line stops being indented past its opener, so an unindented
-    `[redacted]` in the middle of a Secret's `data:` payload closed the payload
-    early: every entry *after* the private key — the `.dockerconfigjson`, the
-    `ca.crt`, whatever else that Secret carried — was then published into a
-    public issue verbatim. Preserving the indentation keeps the invariant those
-    scans depend on.
-    """
-    indent = match.group("indent")
-    return (
-        f"{indent}{match.group('begin')}\n"
-        f"{indent}{REDACTED}\n"
-        f"{indent}{match.group('end')}"
-    )
-
-
-_BEARER_RE = re.compile(r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._\-+/=]{12,})")
-
-# The opener of a Kubernetes Secret payload. Everything indented under it is a
-# credential by definition, whatever the individual keys are called.
-_SECRET_BLOCK_RE = re.compile(r"^(\s*)(data|stringData)\s*:\s*$")
-_INDENTED_PAIR_RE = re.compile(r"^(\s*)([\w.\-/]+)\s*:\s*(\S.*)$")
-
-
-def _redact_secret_blocks(text: str) -> str:
-    """Blank every value indented under a `data:` / `stringData:` key.
-
-    A Secret's payload is credential material regardless of what the individual
-    keys are named, so the key-name heuristic below cannot see it. Indentation
-    is the only structure available in an excerpt, which is why this is a line
-    scan rather than a YAML parse — the excerpt is a fragment, not a document.
-    """
+    # Prose only: a `--since "2 days ago"` inside a code span is a command,
+    # and a date in it breaks the command. A span opens with a run of
+    # backticks and closes with the next run of the same length, which is
+    # CommonMark's rule for code spans, so a double-backtick span, a fence
+    # closed by a fence of the same length and a lone backtick with no
+    # partner (literal text) all come out right; a run with no closing
+    # partner opens nothing. Not read: a fence closed by a longer fence, and
+    # a backslash-escaped backtick, both rare in a finding's prose.
+    pieces = CODE_SPAN_RUN_RE.split(text)
+    runs = CODE_SPAN_RUN_RE.findall(text)
     out: list[str] = []
-    block_indent: int | None = None
-    for line in text.split("\n"):
-        opener = _SECRET_BLOCK_RE.match(line)
-        if opener:
-            block_indent = len(opener.group(1))
-            out.append(line)
+    closing: str | None = None
+    for index, piece in enumerate(pieces):
+        out.append(piece if closing else dated(piece))
+        if index < len(runs):
+            run = runs[index]
+            if closing is None and run in runs[index + 1 :]:
+                closing = run
+            elif run == closing:
+                closing = None
+            out.append(run)
+    return "".join(out)
+
+
+def anchor_relative_ages(findings: list[dict], generated_at: datetime) -> list[str]:
+    """Date every relative age in the findings' free text (`RELATIVE_AGE_FIELDS`), in place.
+
+    Returns the ids of the findings whose text changed. A `gcloud`
+    remediation's note is its command and is left as written.
+    """
+    changed: list[str] = []
+    for finding in findings:
+        if not isinstance(finding, dict):
             continue
-        if block_indent is not None:
-            pair = _INDENTED_PAIR_RE.match(line)
-            if pair and len(pair.group(1)) > block_indent:
-                out.append(f"{pair.group(1)}{pair.group(2)}: {REDACTED}")
+        touched = False
+        for path in RELATIVE_AGE_FIELDS:
+            holder: Any = finding
+            for key in path[:-1]:
+                holder = holder.get(key) if isinstance(holder, dict) else None
+            if not isinstance(holder, dict):
                 continue
-            if line.strip() and (len(line) - len(line.lstrip())) <= block_indent:
-                block_indent = None
-        out.append(line)
-    return "\n".join(out)
-
-
-# An environment variable splits itself in half: the credential-ness lives on
-# the `name:` line and the credential on the `value:` line below it, so the
-# key-name scan sees neither — `value` names nothing and `name` carries nothing.
-# That two-line pair is the exact shape `model-credential-plaintext-env` exists
-# to find, which makes it the one shape this backstop must not miss.
-#
-# The credential word has to END the variable's name. The AI security SOP draws
-# the same line when it tells the model not to flag `HF_TOKEN_PATH` or
-# `OPENAI_API_KEY_FILE`: a name whose last segment is `PATH` or `FILE` says
-# where a credential is kept, and that is a fact worth publishing.
-_CREDENTIAL_NAME_RE = re.compile(rf"(?ix)^(?:[A-Za-z0-9]+[_.\-])*(?:{_SECRET_KEY_WORDS})$")
-_ENV_NAME_RE = re.compile(r"""^[\s\-]*"?name"?\s*:\s*"?([A-Za-z0-9_.\-]+)"?,?\s*$""")
-_ENV_VALUE_RE = re.compile(
-    r"""^(?P<head>[\s\-]*"?value"?\s*:\s*)(?P<value>\S.*?)(?P<trail>,?\s*)$"""
-)
-
-# A `value:` whose payload is a YAML block scalar — `|`, `>`, either with a
-# chomping indicator and/or an explicit indentation indicator. kubectl emits
-# this whenever an environment variable contains a newline, which is exactly
-# what a JSON service-account blob or a multi-line registry credential is.
-_BLOCK_SCALAR_RE = re.compile(r"^[|>][+\-]?\d*$|^[|>]\d*[+\-]?$")
-
-# The same pair collapsed onto one line, which is what `-o json | jq -c` gives.
-_ENV_PAIR_INLINE_RE = re.compile(
-    rf"""(?ix)
-    (?P<head>"name"\s*:\s*"(?:[A-Za-z0-9]+[_.\-])*(?:{_SECRET_KEY_WORDS})"
-        \s*,\s*"value"\s*:\s*")
-    [^"]*
-    (?P<tail>")
-    """
-)
-
-
-def _redact_env_value_pairs(text: str) -> str:
-    """Blank a `value:` whose `name:` names a credential.
-
-    A line scan rather than a YAML parse for the same reason as the block scan
-    above: an excerpt is a fragment, not a document. `name:` both arms and
-    disarms, so a `valueFrom.secretKeyRef` block's inner `name: hf-creds`
-    disarms before any `value:` is reached, and an excerpt that begins partway
-    through an item — no `name:` line at all — never arms.
-
-    Indentation closes the pair, as it does for a `data:` block. An env
-    variable's `value:` sits at or below its `name:`, so anything that
-    outdents past the `name:` has left the item — which keeps a Secret
-    *called* `hf-token` from arming some unrelated `value:` further down the
-    excerpt.
-
-    A block scalar is the one shape where the `value:` line does not carry the
-    value: `value: |` is a header, and the credential is on the indented lines
-    below it. Blanking the header alone left the payload published *and* the
-    excerpt unparseable, so the header is kept and the body is what gets
-    replaced.
-    """
-    out: list[str] = []
-    armed_indent: int | None = None
-    block_indent: int | None = None
-    for line in text.split("\n"):
-        indent = len(line) - len(line.lstrip())
-        if block_indent is not None:
-            # A block scalar runs until something indents no further than the
-            # `value:` that opened it. Blank lines belong to the body.
-            if not line.strip() or indent > block_indent:
+            if path == ("remediation", "note") and holder.get("kind") == "gcloud":
                 continue
-            block_indent = None
-        name = _ENV_NAME_RE.match(line)
-        if name:
-            armed_indent = indent if _CREDENTIAL_NAME_RE.match(name.group(1)) else None
-            out.append(line)
-            continue
-        value = _ENV_VALUE_RE.match(line)
-        if value:
-            if armed_indent is not None and indent >= armed_indent:
-                armed_indent = None
-                if _BLOCK_SCALAR_RE.match(value.group("value").strip()):
-                    out.append(line)
-                    out.append(f"{' ' * (indent + 2)}{REDACTED}")
-                    block_indent = indent
-                else:
-                    out.append(f"{value.group('head')}{REDACTED}{value.group('trail')}")
+            value = holder.get(path[-1])
+            if not isinstance(value, str):
                 continue
-            armed_indent = None
-        elif line.strip() and armed_indent is not None and indent <= armed_indent:
-            armed_indent = None
-        out.append(line)
-    return "\n".join(out)
-
-
-def _blank_named_value(match: re.Match[str]) -> str:
-    """Replace a credential-named field's value, keeping the name visible.
-
-    The name survives so the reader knows what was hidden — including the
-    prefix, since `[redacted]` under a bare `TOKEN:` would misname the variable
-    the finding is about.
-    """
-    if _NON_SECRET_VALUE_RE.match(match.group("value")):
-        return match.group(0)
-    lead, key, sep, trail = (match.group(g) for g in ("lead", "key", "sep", "trail"))
-    return f"{lead}{key}{sep}{REDACTED}{trail}"
-
-
-def redact_secrets(text: str | None) -> str:
-    """Strip high-confidence credential shapes out of model-authored text.
-
-    Every governance SOP tells the model never to paste a Secret's `data:`, a
-    token, or a private key into evidence, and promises this backstop for when
-    it does anyway. Six shapes: a PEM body, a `data:`/`stringData:` payload, an
-    environment variable whose *name* is a credential, a *named* field with a
-    value after it — at the start of its line or anywhere later on it — an
-    `Authorization:` header, and a self-identifying token prefix.
-
-    It is deliberately conservative — never bare base64, never a boolean, never
-    an absolute path — because audit evidence legitimately contains base64 and
-    long opaque identifiers, and over-redaction destroys the artifact's whole
-    purpose.
-
-    A backstop, not a licence. Anything that reaches here has already been
-    written into a file on disk.
-    """
-    if not text:
-        return ""
-    out = _PEM_RE.sub(_redact_pem, str(text))
-    out = _redact_secret_blocks(out)
-    out = _redact_env_value_pairs(out)
-    out = _ENV_PAIR_INLINE_RE.sub(rf"\g<head>{REDACTED}\g<tail>", out)
-    # Mid-line first. The anchored pattern replaces its value to the end of the
-    # line, so running it first would leave the marker as the only thing the
-    # mid-line pattern could still find on that line and redact it twice.
-    out = _SECRET_KEY_INLINE_RE.sub(_blank_named_value, out)
-    out = _SECRET_KEY_RE.sub(_blank_named_value, out)
-    out = _BEARER_RE.sub(rf"\1 {REDACTED}", out)
-    out = _URL_CREDENTIAL_RE.sub(rf"\1{REDACTED}\2", out)
-    return _TOKEN_SHAPE_RE.sub(REDACTED, out)
-
-
-def publishable_text(text: str | None) -> str:
-    """Redact, then take the comment opener out of text bound for a published body.
-
-    The one gate every piece of model- or fleet-authored text passes on its
-    way into an issue body or a comment: titles and impacts through
-    `clip_text`, table cells through `_cell`, identity rows through `_ident`,
-    evidence through `trim_excerpt` and `trim_command`, and the coverage-gap
-    sentences, which redact early because they leave by the run-summary JSON
-    as well — that line is relayed into chat, which renders Markdown too, so
-    the escape is right on both doors.
-
-    Redaction alone was not enough once the held section existed. A hidden
-    comment forged inside free text could at worst confuse one run's read of
-    one body before; between the held-section brackets it becomes an id list
-    that every later run carries forward and no later run can clear, because
-    a run without a manifest has no evidence to contradict it with. Own-line
-    marker matching in `_held_span` narrows that to a multi-line title
-    carrying a whole begin/list/end trio; this closes it, and is why a title
-    cannot spell `<!--` in the rendered body at all.
-    """
-    return redact_secrets(text).replace(COMMENT_OPENER, COMMENT_OPENER_ESCAPED)
-
-
-def clip_text(text: str | None, limit: int) -> str:
-    """Redact, then clip a free-text schema field to `limit` characters.
-
-    Every free-text field is capped, not only the evidence: `title`, `impact`,
-    the three `recommendation` sub-fields and `remediation.note` were uncapped,
-    and since `select_rendered_findings` guarantees at least one finding always
-    renders, a single oversized field could push the body past GitHub's limit
-    and publish nothing at all.
-    """
-    value = publishable_text(text).strip()
-    if len(value) <= limit:
-        return value
-    return value[:limit].rstrip() + " …(truncated)"
+            anchored = anchor_relative_age_text(value, generated_at)
+            if anchored != value:
+                holder[path[-1]] = anchored
+                touched = True
+        if touched:
+            changed.append(str(finding.get("id", "")))
+    return changed
 
 
 # --------------------------------------------------------------------------- #
@@ -3018,8 +3830,317 @@ def validate_audit_id(audit_id: str) -> str:
     return audit_id
 
 
+# Shadow runs (#5623): a run beside the job it may replace, which writes its
+# report to the report store and nothing else: no ledger, no forge or git
+# write, no remediation, no chat. The task decides it, not the model's command
+# line: the worker exports a task's parameters as PROFILE_TASK_<NAME>, so a
+# task whose `dry_run` parameter is true (the fleet-audit profile declares it,
+# #6807, and a canary's AgentSchedule sets it) has SHADOW_TASK_ENV set.
+# `--store-only` on `start` and `finish` must agree with it (`shadow_mode`),
+# and `start` records the mode, so a run started as a shadow run ends as one
+# even with no runtime word (`run_is_shadow`). A run with neither is live.
+STORE_ONLY_FLAG = "--store-only"
+SHADOW_TASK_ENV = "PROFILE_TASK_DRY_RUN"
+# The schedule a dispatched task came from. The worker adapter exports it
+# when the task carries a trigger (#6959); a task with none, or a run
+# started by hand, leaves it unset and takes the fallback stream. It is outside the
+# PROFILE_TASK_ prefix the task's parameters use, so no parameter can set it.
+# It names the shadow stream (`shadow_stream`), which the broker requires to
+# be the trigger's stream for a profile's write.
+SHADOW_TRIGGER_STREAM_ENV = "PROFILE_TRIGGER_STREAM"
+# A shadow run with no schedule identity (one started by hand) writes to
+# `<audit>` plus this.
+SHADOW_STREAM_SUFFIX = "-shadow"
+# The report store's stream-name shape (audit_report_store.AUDIT_ID_RE).
+SHADOW_STREAM_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+# The envelope keys a shadow run adds: that it is one, the stream it went to,
+# and the summary a live run would have sent to chat, kept instead of posted.
+SHADOW_KEY = "shadow"
+SHADOW_STREAM_KEY = "shadow_stream"
+SHADOW_SUMMARY_KEY = "shadow_summary"
+# The run record's mark that `start` began a shadow run.
+RUN_RECORD_SHADOW_KEY = "shadow"
+# A delegated declared-intent search (#7950): a fleet-audit profile task's
+# credential reads no repository, so its `start` asks the credential broker to
+# search the install's publish repository (`search_is_delegated`: a scheduled
+# shadow run, decided by the task). This run's record
+# says so: `searched` is empty, the record carries this key, and `finish`
+# joins the broker's record or withholds every declarable posture.
+RUN_RECORD_SEARCH_DELEGATED_KEY = "search_delegated"
+# What reads as "not a shadow run" in SHADOW_TASK_ENV; anything else set reads
+# as one, so a spelling the runtime didn't mean as false can't publish live.
+SHADOW_TASK_FALSE = frozenset({"false", "0", "no", "off"})
+# Why `precheck` closes nothing in a shadow run.
+PRECHECK_SHADOW_REASON = "a shadow run closes nothing from the live stream's stored document"
+# A report-only run (#11071): a live run on the schedule's own stream that
+# writes the report store's envelope and nothing else, as an install with no
+# forge does: no forge probe or clone, no ledger, no labels, no remediation.
+# The operator sets the task's `report_only` parameter on a live built-in
+# fleet-audit row, so the worker exports it as REPORT_ONLY_TASK_ENV. A shadow
+# run wins over it (`run_report_only`). Unlike SHADOW_TASK_ENV it fails closed
+# the other way: only an explicit true (REPORT_ONLY_TASK_TRUE) is report-only,
+# and anything else is the normal path, which a profile's broker refuses.
+REPORT_ONLY_TASK_ENV = "PROFILE_TASK_REPORT_ONLY"
+REPORT_ONLY_TASK_TRUE = frozenset({"true", "1", "yes", "on"})
+# The JSON line's mark of a report-only run.
+REPORT_ONLY_KEY = "report_only"
+REPORT_ONLY_NOTE = (
+    "This run is report-only, so it kept its report in the report store and opened "
+    "no ledger issue or fix pull requests."
+)
+REPORT_ONLY_UNSTORED_NOTE = (
+    "This run is report-only, so it opened no ledger issue or fix pull requests. "
+    "This run could not be saved on the install, so keep this message."
+)
+
+
+def task_is_shadow() -> bool | None:
+    """What the runtime says: True or False when SHADOW_TASK_ENV is set, None when it isn't.
+
+    Fails closed: only an explicit false (SHADOW_TASK_FALSE) is live.
+    """
+    raw = os.environ.get(SHADOW_TASK_ENV)
+    if raw is None or not raw.strip():
+        return None
+    return raw.strip().lower() not in SHADOW_TASK_FALSE
+
+
+def task_is_report_only() -> bool:
+    """Whether the runtime says this task is report-only (REPORT_ONLY_TASK_ENV).
+
+    Fails closed toward the normal path: only an explicit true
+    (REPORT_ONLY_TASK_TRUE) is report-only; unset, blank or any other value
+    is not.
+    """
+    raw = os.environ.get(REPORT_ONLY_TASK_ENV)
+    return raw is not None and raw.strip().lower() in REPORT_ONLY_TASK_TRUE
+
+
+def run_report_only(audit_id: str) -> bool:
+    """Whether this run is report-only: the runtime says so and it is not a shadow run (`run_shadow`), which wins."""
+    return task_is_report_only() and not run_shadow(audit_id)
+
+
+def delegated_search_stream(audit_id: str) -> str:
+    """The stream a delegated declared-intent search is asked and read on: the run's own.
+
+    A report-only run is live on the audit's own stream; a shadow run's is
+    `shadow_stream`.
+    """
+    return audit_id if run_report_only(audit_id) else shadow_stream(audit_id)
+
+
+def run_is_shadow(audit_id: str) -> bool:
+    """Whether this stream's last `start` was a shadow run's; read to block a live publish, so it fails closed.
+
+    True while the stream's run record says shadow, whether or not that run is
+    still in flight: a shadow `finish` that died releases its in-flight note,
+    and its retry must not publish live by leaving the flag out. The record
+    goes when the next `start` replaces it, so a live run begins with a live
+    `start`. A live record never refuses `--store-only`: a shadow publish
+    writes nothing live (`shadow_mode`).
+    """
+    try:
+        record = json.loads(Path(run_record_path_for(audit_id)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(record, dict) and record.get("audit") == audit_id and record.get(RUN_RECORD_SHADOW_KEY) is True
+
+
+def run_shadow(audit_id: str) -> bool:
+    """Whether this run is a shadow run: the runtime's word when it gives one, else this stream's last `start`.
+
+    An explicit runtime word wins both ways, as in `shadow_mode`: a task the
+    runtime marks live is live whatever record a shadow run left, and one it
+    marks shadow is shadow. Only a silent runtime (a run started by hand)
+    reads the record (`run_is_shadow`), which fails closed.
+    """
+    runtime = task_is_shadow()
+    if runtime is not None:
+        return runtime
+    return run_is_shadow(audit_id)
+
+
+def shadow_store_repo(audit_id: str) -> str:
+    """The store key a shadow run writes its stream under: the install's own.
+
+    The broker lets a profile write only to the key `finish` publishes to
+    (credential_proxy.report_write_permitted), so a shadow run uses the same
+    rule, read from the registered repositories with no forge call:
+    `NO_FORGE_REPO` with none, the one repository, or the gitops-role one;
+    several with none chosen is `NO_FORGE_REPO`, as the broker answers.
+    A list that can't be read raises: the run can't know where it may write.
+    """
+    try:
+        return resolve_repo_or_no_forge(audit_id)
+    except NoGitOpsRepo:
+        # Several repositories and none chosen: the broker's answer is
+        # no_forge too. Anything else (a list that can't be read or used)
+        # raises: the run can't know where it may write.
+        return NO_FORGE_REPO
+
+
+def shadow_mode(args: argparse.Namespace, command: str) -> bool:
+    """Whether this `start` or `finish` is a shadow run; ValidationError when the flag and the runtime disagree.
+
+    The runtime decides (`task_is_shadow`). A task that is a shadow run must
+    say `--store-only` on the publishing calls, so no step can write a live
+    ledger by leaving the flag out; a `finish --dry-run` preview writes
+    nothing and passes. A task the runtime says is live refuses
+    `--store-only`. With no runtime word (a run started by hand) the flag
+    decides, and `--store-only` with `--dry-run` is refused: a preview of a
+    shadow run is the dry run itself.
+    """
+    flag = bool(getattr(args, "store_only", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    runtime = task_is_shadow()
+    # With the runtime silent, a `finish` after a shadow `start` is a shadow
+    # run's (`run_is_shadow`, fail-closed); a live record decides nothing.
+    if runtime is None and command == "finish" and run_is_shadow(validate_audit_id(args.audit)):
+        runtime = True
+    if flag and dry_run:
+        raise ValidationError(
+            f"{STORE_ONLY_FLAG} and --dry-run: pass one. --dry-run writes nothing; "
+            f"{STORE_ONLY_FLAG} writes the report to the store and nothing else."
+        )
+    if runtime is True and not flag and not dry_run:
+        raise ValidationError(
+            f"this is a shadow run ({SHADOW_TASK_ENV}, or this run's `start`): `{command}` must pass "
+            f"{STORE_ONLY_FLAG}, which writes the report to the store and nothing else."
+        )
+    if runtime is False and flag:
+        raise ValidationError(
+            f"{STORE_ONLY_FLAG}: this task is live ({SHADOW_TASK_ENV} is false), so it "
+            "publishes as a live run; leave the flag out."
+        )
+    if runtime is None and flag and task_is_report_only():
+        raise ValidationError(
+            f"{STORE_ONLY_FLAG}: this task is report-only ({REPORT_ONLY_TASK_ENV}), a live run "
+            "on its own stream that keeps its report in the store alone; leave the flag out."
+        )
+    return flag
+
+
+def shadow_stream(audit_id: str) -> str:
+    """The report-store stream a shadow run of `audit_id` writes to.
+
+    The schedule's own name when the runtime gives one
+    (SHADOW_TRIGGER_STREAM_ENV), so two canaries of one audit keep separate
+    baselines; it must be a store stream name and must not be a real audit's
+    stream. Otherwise `<audit>-shadow`. Never a command-line argument: the
+    model doesn't choose where its run's report goes.
+    """
+    raw = (os.environ.get(SHADOW_TRIGGER_STREAM_ENV) or "").strip()
+    if not raw:
+        return audit_id + SHADOW_STREAM_SUFFIX
+    if not SHADOW_STREAM_RE.match(raw):
+        raise ValidationError(
+            f"{SHADOW_TRIGGER_STREAM_ENV}={raw!r} is not a report-store stream name "
+            "(a DNS-1123 label); the shadow run has nowhere to write."
+        )
+    if raw in AUDITS:
+        raise ValidationError(
+            f"{SHADOW_TRIGGER_STREAM_ENV}={raw!r} is a live audit's stream; a shadow "
+            "run never writes there."
+        )
+    return raw
+
+
+def refuse_remediate_in_shadow(args: argparse.Namespace, audit_id: str) -> None:
+    """`remediate` drafts nothing in a shadow run: ValidationError when the flag, the runtime or this run's `start` says it is one."""
+    if getattr(args, "store_only", False) or run_shadow(audit_id):
+        raise ValidationError(
+            f"remediate: this is a shadow run ({STORE_ONLY_FLAG}, {SHADOW_TASK_ENV}, or this run's `start`), "
+            "which writes its report to the store and nothing else; it opens no remediation."
+        )
+    if run_report_only(audit_id):
+        raise ValidationError(
+            f"remediate: this task is report-only ({REPORT_ONLY_TASK_ENV}), which writes its "
+            "report to the store and nothing else; it opens no remediation."
+        )
+
+
 def audit_name(audit_id: str) -> str:
     return AUDITS[audit_id].title
+
+
+class LedgerScope(NamedTuple):
+    """The install a ledger belongs to: its readable name, its label, and its full identity."""
+
+    name: str
+    label: str
+    identity: str
+
+
+def ledger_scope() -> LedgerScope | None:
+    """The scope this install's ledgers carry, or None on an unscoped install.
+
+    `LEDGER_SCOPE_ENV` when it is set, else the host cluster the operator
+    declared (`SCOPE_IDENTITY_ENVS`, read as `project/location/cluster`), else
+    None: an install with neither keeps the unscoped ledger it has today, and
+    every lookup and label is as it was. Read from the environment on each
+    call, so a test or an operator can set it without a restart of anything.
+    """
+    override = os.environ.get(LEDGER_SCOPE_ENV, "").strip()
+    if override:
+        return _ledger_scope_of(override, override)
+    values = [os.environ.get(name, "").strip() for name in SCOPE_IDENTITY_ENVS]
+    if not all(values):
+        return None
+    return _ledger_scope_of(values[-1], SCOPE_IDENTITY_SEPARATOR.join(values))
+
+
+def _ledger_scope_of(name: str, identity: str) -> LedgerScope:
+    """`name` as a label slug, with the digest of `identity` after it."""
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:SCOPE_DIGEST_CHARS]
+    room = MAX_LABEL_CHARS - len(SCOPE_LABEL_PREFIX) - len(digest) - 1
+    slug = SCOPE_SLUG_RE.sub("-", name.lower()).strip("-")[:room].rstrip("-")
+    return LedgerScope(
+        name=name,
+        label=f"{SCOPE_LABEL_PREFIX}{slug or SCOPE_SLUG_FALLBACK}-{digest}",
+        identity=identity,
+    )
+
+
+def scope_label_of(labels: Iterable | None) -> str | None:
+    """The `audit-scope:` label among `labels`, lowercased, or None without one.
+
+    `labels` is the forge's list of names, or `pr_record`'s list of
+    `{"name": ...}` dicts; both are read.
+    """
+    for label in labels or []:
+        name = str(label.get("name", "") if isinstance(label, dict) else label).lower()
+        if name.startswith(SCOPE_LABEL_PREFIX):
+            return name
+    return None
+
+
+def belongs_to_scope(labels: Iterable | None, scope: LedgerScope | None) -> bool:
+    """Whether an issue or pull request with `labels` is this install's.
+
+    One with no scope label is: a ledger from before scopes, which this
+    install adopts, or a pull request from one. One with another install's
+    scope label is not. With no scope of its own, an install owns everything
+    on the stream, as it did before scopes.
+    """
+    found = scope_label_of(labels)
+    return scope is None or found is None or found == scope.label.lower()
+
+
+def ledger_labels(audit_id: str) -> list[str]:
+    """The labels a new ledger issue carries."""
+    scope = ledger_scope()
+    return ["agent:audit", f"audit:{audit_id}"] + ([scope.label] if scope else [])
+
+
+def ledger_name(audit_id: str) -> str:
+    """The stream's name as a ledger title writes it: with the scope's name when the install has one.
+
+    Two installs' ledgers for one stream sit side by side in the repository's
+    issue list, and the name is what tells them apart there.
+    """
+    scope = ledger_scope()
+    return f"{audit_name(audit_id)} ({scope.name})" if scope else audit_name(audit_id)
 
 
 def audit_checks(audit_id: str) -> tuple[str, ...]:
@@ -3173,25 +4294,31 @@ def skill_path(*parts: str) -> str:
     return "/".join([gitops_workspace.agent_home(), PLATFORM_PROFILE_SUBDIR, SKILL_SUBDIR, *parts])
 
 
-def next_steps(audit_id: str, findings_path: str) -> list[str]:
-    """What `start` tells the worker to do after it, each step with the file it needs."""
+def next_steps(audit_id: str, findings_path: str, store_only: bool = False) -> list[str]:
+    """What `start` tells the worker to do after it, each step with the file it needs.
+
+    A shadow run's `finish` must pass --store-only (`shadow_mode`), so its
+    command carries it.
+    """
     finish = (
         f"{skill_path(SCRIPTS_DIR_NAME, SCRIPT_NAME)} finish --audit {audit_id} "
         f"--findings-file {findings_path}"
     )
     if audit_id in COLLECTOR_AUDITS:
         finish += f" --manifest-file {manifest_path_for(audit_id)}"
+    if store_only:
+        finish += " --store-only"
     return [
         f"Read the SOP at {sop_path(audit_id)} in full, then run every check in `checks` "
         "the way it says, recording each check and its command in checks_run as it completes.",
-        f"Write the findings document at {findings_path}"
-        + (
-            f", starting it with {skill_path(SCRIPTS_DIR_NAME, SCRIPT_NAME)} draft --audit {audit_id} "
-            f"--manifest-file {manifest_path_for(audit_id)}"
+        (
+            f"Run {skill_path(SCRIPTS_DIR_NAME, SCRIPT_NAME)} draft --audit {audit_id} "
+            f"--manifest-file {manifest_path_for(audit_id)}: it writes the findings document to "
+            f"{findings_path}. {DRAFT_FILL_HINT}"
             if audit_id in COLLECTOR_AUDITS
-            else ""
+            else f"Write the findings document at {findings_path}."
         )
-        + f". Its rules are in {skill_path(REFERENCES_DIR_NAME, FINDINGS_REFERENCE)}.",
+        + f" Its rules are in {skill_path(REFERENCES_DIR_NAME, FINDINGS_REFERENCE)}.",
         f"Run {finish}. Its output and exit codes are in "
         f"{skill_path(REFERENCES_DIR_NAME, FINISH_REFERENCE)}.",
     ]
@@ -3280,6 +4407,25 @@ INFLIGHT_TTL_SECONDS = 2 * 60 * 60
 # The keys of the in-flight note that `start` writes.
 INFLIGHT_AUDIT_KEY = "audit"
 INFLIGHT_STARTED_KEY = "started_at"
+# The run id `start` made for a run in the shell, for `finish` to mark that
+# run's run-start record done (#6812). A profile worker's run id is its task
+# id, read from its own task credential instead.
+INFLIGHT_RUN_ID_KEY = "run_id"
+# A run id `start` makes when no task credential names one: this prefix and
+# RUN_ID_RANDOM_BYTES random bytes in hex, a DNS-1123 label.
+RUN_ID_LOCAL_PREFIX = "local-"
+RUN_ID_RANDOM_BYTES = 6
+# A Hermes-scheduled run in the shell has a per-run name of its own:
+# deploy/sandbox/session-command.sh exports it as HERMES_CRON_RUN, taken from
+# the run's working directory `<home>/cron/runs/<job>_<execution>`, and where
+# only the directory is there (the agent pod) it is read from the cwd the same
+# way, in the same grammar. The run id is this prefix and the first
+# RUN_ID_CRON_HEX hex digits of the name's sha256, a DNS-1123 label.
+CRON_RUN_ENV = "HERMES_CRON_RUN"
+CRON_RUNS_SEGMENT = "/cron/runs/"
+CRON_RUN_NAME_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
+RUN_ID_CRON_PREFIX = "cron-"
+RUN_ID_CRON_HEX = 16
 
 
 def _in_flight_since(path: Path) -> float | None:
@@ -3321,7 +4467,7 @@ def _in_flight_since(path: Path) -> float | None:
         return None
 
 
-def claim_in_flight(audit_id: str) -> None:
+def claim_in_flight(audit_id: str, run_id: str | None = None) -> None:
     """Refuse a second `start` while a run of this stream is under way.
 
     Every path `start` scrubs — the run record, the declarations, the
@@ -3424,7 +4570,13 @@ def claim_in_flight(audit_id: str) -> None:
         staged = Path(f"{path}.tmp")
         try:
             staged.write_text(
-                json.dumps({INFLIGHT_AUDIT_KEY: audit_id, INFLIGHT_STARTED_KEY: time.time()}),
+                json.dumps(
+                    {
+                        INFLIGHT_AUDIT_KEY: audit_id,
+                        INFLIGHT_STARTED_KEY: time.time(),
+                        **({INFLIGHT_RUN_ID_KEY: run_id} if run_id else {}),
+                    }
+                ),
                 encoding="utf-8",
             )
             os.replace(staged, path)
@@ -3458,6 +4610,198 @@ def release_in_flight(audit_id: str) -> None:
     is a change to the SOP contract and not made here.
     """
     Path(inflight_path_for(audit_id)).unlink(missing_ok=True)
+
+
+def cron_run_id() -> str | None:
+    """The run id of a Hermes-scheduled run in the shell, or None for any other run.
+
+    From HERMES_CRON_RUN when set, else from the cwd when it lies under
+    `<...>/cron/runs/<name>`, read as session-command.sh's
+    export_cron_run_var reads it; the name in that function's grammar alone.
+    The same for every command of one run, and for no other run, so `start`
+    and `finish` each compute it without the in-flight note.
+    """
+    name = os.environ.get(CRON_RUN_ENV, "")
+    if not name:
+        try:
+            cwd = os.getcwd()
+        except OSError:
+            return None
+        _, found, rest = cwd.partition(CRON_RUNS_SEGMENT)
+        name = rest.split("/", 1)[0] if found else ""
+    if not CRON_RUN_NAME_RE.match(name):
+        return None
+    return RUN_ID_CRON_PREFIX + hashlib.sha256(name.encode("utf-8")).hexdigest()[:RUN_ID_CRON_HEX]
+
+
+def new_run_id() -> str:
+    """The id of the run `start` is opening (#6812).
+
+    A profile worker's task id, from its own task credential: no other run
+    has it, so a late `finish` of an older task cannot mark this one done. A
+    Hermes-scheduled run in the shell: its cron run's id (`cron_run_id`),
+    which `finish` computes again for itself. A run started by hand in the
+    shell: a fresh random id, which `start` keeps in the in-flight note for
+    `finish`.
+    """
+    return (
+        _report_status().task_id_from_credential()
+        or cron_run_id()
+        or RUN_ID_LOCAL_PREFIX + secrets.token_hex(RUN_ID_RANDOM_BYTES)
+    )
+
+
+def run_is_scheduled(flag: bool = False) -> bool:
+    """Whether the run `start` is opening is a scheduled one (#6812).
+
+    `start` works this out itself, so no prompt has to remember a flag:
+
+    - a Hermes cron run: HERMES_CRON_RUN is set, or the cwd lies under
+      `<home>/cron/runs/<name>`, the detection `cron_run_id` makes for the run
+      id;
+    - a profile task whose task credential carries a builtin schedule's
+      trigger (`origin: builtin`, named `schedule/<name>`,
+      `report_status.task_trigger_is_schedule`).
+
+    `start --scheduled` (`flag`) is still taken as an override. Any other run,
+    one started by hand in the shell, is not scheduled.
+    """
+    return bool(flag) or cron_run_id() is not None or _report_status().task_trigger_is_schedule()
+
+
+def this_run_id(audit_id: str) -> str | None:
+    """The id of the run `finish` is closing, or None when it cannot be told.
+
+    The task credential's task id, or the cron run's id, each computed here
+    as `new_run_id` computed it, never read from the note. Only a run started
+    by hand in the shell falls back to the id `start` kept in the stream's
+    in-flight note. That note is the stream's, not the run's: such a run that
+    outlived its lease after a later `start` replaced the note reads the later
+    run's id, the known limit `release_in_flight` names. Read before `finish`
+    releases the note.
+    """
+    task = _report_status().task_id_from_credential() or cron_run_id()
+    if task:
+        return task
+    try:
+        note = json.loads(Path(inflight_path_for(audit_id)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(note, dict) or note.get(INFLIGHT_AUDIT_KEY) != audit_id:
+        return None
+    run_id = note.get(INFLIGHT_RUN_ID_KEY)
+    status = _report_status()
+    return run_id if isinstance(run_id, str) and status.RUN_ID_RE.match(run_id) else None
+
+
+# One line per process for a run-start record the store would not take, so a
+# store that predates the records costs each run one line, not one per call.
+_RUN_START_LOGGED: set[str] = set()
+
+
+def _log_run_start_once(message: str) -> None:
+    if message not in _RUN_START_LOGGED:
+        _RUN_START_LOGGED.add(message)
+        log(message)
+
+
+def _run_start_store(audit_id: str, repo: str):
+    """The store root `report_status` reads run-start records from: the broker
+    client, or the file store's root."""
+    client = _report_store_client()
+    if client is not None:
+        return client
+    return str(Path(os.environ.get("FLEET_AUDIT_REPORTS_DIR") or REPORTS_DIR))
+
+
+def _run_start_refused(exc: BaseException) -> bool:
+    """Whether `exc` is a broker or listener that does not know the record's
+    name: a broker from before #6812 answers 404 for the route, a listener
+    400 for a run that is not a stamp."""
+    status = _report_status()
+    return isinstance(exc, status.ReportStoreError) and exc.status in (400, 404)
+
+
+def record_run_start(audit_id: str, repo: str, run_id: str, scheduled: bool, now: datetime) -> None:
+    """Write this run's run-start record (#6812). Best-effort: never stops the run.
+
+    A store that refuses it (an older broker or listener) or fails is logged
+    once, and the run goes on untracked: a reader then says nothing about it.
+    A stream with no store for `repo` yet (its first run there) is untracked
+    and says nothing: a record never creates a store.
+    """
+    status = _report_status()
+    try:
+        record = status.run_start_record(run_id, now.astimezone(timezone.utc).isoformat(), scheduled)
+        status.write_run_start(_run_start_store(audit_id, repo), audit_id, repo, record)
+    except FileNotFoundError:
+        return
+    except Exception as exc:  # noqa: BLE001 -- a record a store won't take must not stop the run
+        if _run_start_refused(exc):
+            _log_run_start_once(
+                f"NOTE: the report store does not take run-start records yet ({exc}); "
+                f"this run of {audit_id} goes on, and a reader will not see it if it does not finish."
+            )
+        else:
+            _log_run_start_once(
+                f"WARNING: the run-start record for {audit_id} was not written ({exc}); "
+                "this run goes on untracked."
+            )
+
+
+def mark_run_done(audit_id: str, run_id: str | None, repos: list, outcome: str, now: datetime) -> bool:
+    """Mark this run's run-start record done (#6812), matched by run id. Best-effort.
+
+    Reads the record named for `run_id` in the first of `repos` that holds one
+    and rewrites it with `done_at` and `outcome`, keeping its `started_at`. A
+    run with no record (its `start` was refused, or ran before records
+    existed) writes nothing: a done mark with no start would be no record. A
+    late `finish` of an older run marks that run's record alone, so a newer
+    run's stays unfinished. Returns whether a mark was written.
+    """
+    if not run_id:
+        return False
+    status = _report_status()
+    for repo in dict.fromkeys(repo for repo in repos if isinstance(repo, str) and repo):
+        try:
+            store = _run_start_store(audit_id, repo)
+            record = status.read_run_start(store, audit_id, repo, run_id)
+            if record is None:
+                continue
+            done = status.run_start_record(
+                run_id,
+                record["started_at"],
+                record.get("scheduled") is True,
+                done_at=now.astimezone(timezone.utc).isoformat(),
+                outcome=outcome,
+            )
+            status.write_run_start(store, audit_id, repo, done)
+            return True
+        except Exception as exc:  # noqa: BLE001 -- the run has published; the mark is for readers
+            if not _run_start_refused(exc):
+                _log_run_start_once(f"WARNING: the run-start record of {audit_id} was not marked done ({exc}).")
+    return False
+
+
+def _mark_finished(audit_id: str, run_id: str | None, stored: dict | None) -> None:
+    """`finish` published: mark its run done where `start` recorded it.
+
+    Where: the repository `start` recorded in the run record, then the one the
+    stored envelope names. A report-only run's run record names no forge, and
+    its `start` wrote the run-start record under the install's store key
+    (`shadow_store_repo`), so when the store kept no envelope, which would
+    name that key, the key is tried itself. The outcome is the envelope's `status`, or
+    `unstored` when the store did not keep it.
+    """
+    record = read_run_record(audit_id) or {}
+    repos = [record.get("repo"), (stored or {}).get("repo")]
+    if not stored and run_report_only(audit_id):
+        try:
+            repos.append(shadow_store_repo(audit_id))
+        except Exception as exc:  # noqa: BLE001 -- the run has published; the mark is for readers
+            _log_run_start_once(f"WARNING: the run-start record of {audit_id} was not marked done ({exc}).")
+    outcome = str((stored or {}).get("status") or "unstored")
+    mark_run_done(audit_id, run_id, repos, outcome, datetime.now(timezone.utc))
 
 
 def inflight_started_at(audit_id: str, now: float) -> float | None:
@@ -3591,6 +4935,179 @@ def reports_dir_for(audit_id: str, repo: str) -> Path:
     return root.joinpath(audit_id, *segments)
 
 
+# The broker store (#5619): with FLEET_AUDIT_REPORT_STORE=broker, which the
+# operator renders on the shell sandbox and on profile workers, every read and
+# write below goes to the credential broker's /v1/audit-reports instead of the
+# directory reports_dir_for names. The client is report_status.py's
+# (BrokerReportStore), so the two scripts cannot spell a request differently;
+# report_status imports nothing outside the standard library. The names,
+# semantics and order are the file store's: the ring entry, then latest as its
+# byte copy, latest dropped before each ledger rewrite and after a failed
+# write, and the server prunes the ring.
+_REPORT_STORE_LOGGED: set[str] = set()
+
+
+def _report_status():
+    """report_status.py beside this file, imported on first use, as
+    `_manifest_delta` is."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import report_status
+
+    return report_status
+
+
+def _report_store_client():
+    """The broker store client when FLEET_AUDIT_REPORT_STORE is `broker`, else
+    None for the file store. Logs which, once per choice per process, whenever
+    the switch is set to anything. With it unset the file store is used and
+    nothing is logged, so `finish`'s stderr stays what it was before the switch
+    (TestFinishWithoutAManifestIsUnchanged records it byte for byte)."""
+    status = _report_status()
+    store, line = status.select_report_store(log=log)
+    if os.environ.get(status.REPORT_STORE_ENV, "").strip() and line not in _REPORT_STORE_LOGGED:
+        _REPORT_STORE_LOGGED.add(line)
+        log(line)
+    if not isinstance(store, status.BrokerReportStore):
+        return None
+    # One client per process and URL, so a stream is checked for a seed once.
+    cached = _BROKER_CLIENTS.get(str(store))
+    if cached is None or cached.local_root != store.local_root:
+        _BROKER_CLIENTS[str(store)] = cached = store
+    return cached
+
+
+_BROKER_CLIENTS: dict = {}
+
+
+class _FileStoreDir:
+    """One stream's store for one repository in the file store: the
+    directory reports_dir_for names. Names are relative to it: `latest.json`
+    and `runs/<stamp>.json`."""
+
+    def __init__(self, directory: Path):
+        self.path = directory
+
+    def __str__(self) -> str:
+        return str(self.path)
+
+    def exists(self) -> bool:
+        return self.path.exists()
+
+    def has(self, name: str) -> bool:
+        return (self.path / name).exists()
+
+    def read(self, name: str) -> str:
+        return (self.path / name).read_text(encoding="utf-8")
+
+    def ring(self) -> list[str]:
+        """The ring's names, oldest first."""
+        return sorted(p.name for p in (self.path / REPORT_RUNS_DIR).glob("*.json"))
+
+    def write_run(self, name: str, text: str) -> None:
+        runs = self.path / REPORT_RUNS_DIR
+        _make_store_dirs(runs)
+        _atomic_write(runs / name, text)
+
+    def write_latest(self, text: str) -> None:
+        _atomic_write(self.path / REPORT_LATEST_NAME, text)
+
+    def delete_latest(self, missing_ok: bool = False) -> None:
+        (self.path / REPORT_LATEST_NAME).unlink(missing_ok=missing_ok)
+
+    def prune(self) -> None:
+        for stale in sorted((self.path / REPORT_RUNS_DIR).glob("*.json"))[:-REPORT_HISTORY]:
+            stale.unlink()
+
+
+class _BrokerStoreDir:
+    """The same stream store, through the broker (report_status.BrokerReportStore).
+
+    Reads are cached for the life of this object, which a caller makes per
+    question, so `has` then `read` is one request. A store the broker cannot
+    answer for is there and unreadable, never absent: absent would read as a
+    first run, where unreadable is a lost memory.
+    """
+
+    def __init__(self, client, audit_id: str, repo: str):
+        self.client = client
+        self.audit_id = audit_id
+        self.repo = repo
+        self._reads: dict[str, object] = {}
+
+    def __str__(self) -> str:
+        return f"{self.client} {self.audit_id}/{self.repo}"
+
+    def _get(self, name: str) -> bytes | None:
+        if name not in self._reads:
+            try:
+                if name == REPORT_LATEST_NAME:
+                    value: object = self.client.read_latest(self.audit_id, self.repo)
+                else:
+                    value = self.client.read_run(self.audit_id, self.repo, name[len(REPORT_RUNS_DIR) + 1 :])
+            except OSError as exc:
+                value = exc
+            self._reads[name] = value
+        value = self._reads[name]
+        if isinstance(value, BaseException):
+            raise value
+        return value  # type: ignore[return-value]
+
+    def exists(self) -> bool:
+        try:
+            return self.has(REPORT_LATEST_NAME) or bool(self.ring())
+        except OSError:
+            return True
+
+    def has(self, name: str) -> bool:
+        try:
+            return self._get(name) is not None
+        except OSError:
+            return True
+
+    def read(self, name: str) -> str:
+        data = self._get(name)
+        if data is None:
+            raise FileNotFoundError(f"{self}: no {name}")
+        return data.decode("utf-8")
+
+    def ring(self) -> list[str]:
+        return self.client.list_runs(self.audit_id, self.repo)
+
+    def write_run(self, name: str, text: str) -> None:
+        self._reads.clear()
+        self.client.write_run(self.audit_id, self.repo, name, text.encode("utf-8"))
+
+    def write_latest(self, text: str) -> None:
+        self._reads.clear()
+        self.client.write_latest(self.audit_id, self.repo, text.encode("utf-8"))
+
+    def delete_latest(self, missing_ok: bool = False) -> None:
+        # The broker answers 204 whether or not there was one.
+        self._reads.clear()
+        self.client.delete_latest(self.audit_id, self.repo)
+
+    def prune(self) -> None:
+        """The listener prunes the ring on every write."""
+
+
+def report_store_dir(audit_id: str, repo: str):
+    """The store for one stream's ledger in one repository: the file store's
+    directory (reports_dir_for), or the broker store's when it is selected.
+    ValueError for a `repo` reports_dir_for refuses, either way."""
+    directory = reports_dir_for(audit_id, repo)
+    client = _report_store_client()
+    if client is None:
+        return _FileStoreDir(directory)
+    return _BrokerStoreDir(client, audit_id, repo)
+
+
+def _as_store_dir(directory):
+    """A store directory; a Path is the file store's."""
+    return _FileStoreDir(directory) if isinstance(directory, Path) else directory
+
+
 def _redact_document(value: object) -> object:
     """`value` with the body's redaction backstop applied to every string in it.
 
@@ -3629,7 +5146,9 @@ def report_envelope(
     scheduled: bool = False,
     scheduled_coverage_gaps: list[str] | None = None,
     scheduled_published_ids: list[str] | None = None,
+    scheduled_noted_ids: list[str] | None = None,
     scheduled_reported_under_gap: list[str] | None = None,
+    started_at: str | None | object = RUN_START_UNREAD,
     open_issue_number: int | None = None,
     not_rechecked: list[dict] | None = None,
 ) -> dict:
@@ -3664,6 +5183,10 @@ def report_envelope(
     run_; each is stored with its title and place (`NOT_RECHECKED_KEY`).
     `finished_at` is the run's own generation timestamp, the one the ledger
     footer prints, so the envelope and the body agree about when it ran.
+    `started_at` (`ENVELOPE_STARTED_KEY`) is when the run opened
+    (`run_started_iso`), or None when no record of it reads. `_finish` passes
+    the value it read before its own checks, so a later `start` that rewrites
+    the run record while this run publishes does not put its stamp here.
     The phase timers (`PHASE_TIMER_KEYS`) are copied from `payload`, and a
     timer that `payload` does not have is left out.
 
@@ -3675,13 +5198,16 @@ def report_envelope(
     --scheduled`). `scheduled_coverage_gaps` is the gap list of the last
     scheduled run (`next_scheduled_value`), or None when no record shows it.
     `scheduled_published_ids` is the id set the last scheduled run published
-    (`next_scheduled_value`), or None. `scheduled_reported_under_gap` is the
-    part of `reported_under_gap` that a scheduled run reported.
+    (`next_scheduled_value`), or None. `scheduled_noted_ids` is the noted set
+    of the last scheduled run (`next_scheduled_value` over `noted_ids`), or
+    None. `scheduled_reported_under_gap` is the part of `reported_under_gap`
+    that a scheduled run reported.
     """
     return {
         "audit_id": audit_id,
         "repo": repo,
         "finished_at": now.isoformat(),
+        ENVELOPE_STARTED_KEY: run_started_iso(audit_id, now) if started_at is RUN_START_UNREAD else started_at,
         "status": payload.get("status"),
         "issue_number": issue_number,
         "issue_url": payload.get("issue_url"),
@@ -3704,8 +5230,12 @@ def report_envelope(
         SCHEDULED_PUBLISHED_IDS_KEY: (
             sorted(set(scheduled_published_ids)) if scheduled_published_ids is not None else None
         ),
+        SCHEDULED_NOTED_IDS_KEY: (
+            sorted(set(scheduled_noted_ids)) if scheduled_noted_ids is not None else None
+        ),
         SCHEDULED_REPORTED_UNDER_GAP_KEY: sorted(set(scheduled_reported_under_gap or [])),
         **({SILENT_FLOOR_KEY: True} if payload.get(SILENT_FLOOR_KEY) else {}),
+        **({PRECHECK_KEY: payload[PRECHECK_KEY]} if payload.get(PRECHECK_KEY) else {}),
         "ledger_held_open": ledger_held_open,
         **({OPEN_LEDGER_KEY: open_issue_number} if open_issue_number is not None else {}),
         "delta_known": delta_known,
@@ -3743,17 +5273,22 @@ def report_envelope(
     }
 
 
-def _adopt_owner(path: Path, owner: os.stat_result) -> None:
-    """Give `path` to `owner`'s uid and gid when this run is root.
+def _adopt_owner(descriptor: int, owner: os.stat_result) -> None:
+    """Give the open file or directory `descriptor` to `owner`'s uid and gid
+    when this run is root.
 
     Mode alone cannot fix a root hand-run: uid 1000 can read a root-owned 0755
     directory but cannot create the temp file or rename over `latest.json` in
     it, so every later run would lose its memory and fail its write. Root is
     the one writer that can hand what it creates to the store's owner, and
     any other uid creates what it owns.
+
+    Through a descriptor, never a name: the store's directories are the store
+    owner's, so an entry root just made can be swapped for a link before the
+    chown, and a chown by name would follow it to the link's target.
     """
     if os.geteuid() == ROOT_UID:
-        os.chown(path, owner.st_uid, owner.st_gid)
+        os.fchown(descriptor, owner.st_uid, owner.st_gid)
 
 
 def _make_store_dirs(path: Path) -> None:
@@ -3771,8 +5306,18 @@ def _make_store_dirs(path: Path) -> None:
         except FileExistsError:
             # A rival run made it, and chose its ownership then.
             continue
-        os.chmod(directory, REPORT_DIR_MODE)
-        _adopt_owner(directory, owner)
+        _settle_new_dir(directory, owner)
+
+
+def _settle_new_dir(directory: Path, owner: os.stat_result) -> None:
+    """Set a just-made directory's mode and owner through a no-follow open of
+    it, so neither lands on a link swapped in since the mkdir."""
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(descriptor, REPORT_DIR_MODE)
+        _adopt_owner(descriptor, owner)
+    finally:
+        os.close(descriptor)
 
 
 def _ownership_note(exc: BaseException) -> str:
@@ -3808,9 +5353,11 @@ def _atomic_write(path: Path, text: str) -> None:
     )
     try:
         with handle:
+            # Mode and owner through the open descriptor, not the name, which
+            # can be swapped for a link before the rename.
+            os.fchmod(handle.fileno(), REPORT_FILE_MODE)
+            _adopt_owner(handle.fileno(), path.parent.stat())
             handle.write(text)
-        os.chmod(handle.name, REPORT_FILE_MODE)
-        _adopt_owner(Path(handle.name), path.parent.stat())
         os.replace(handle.name, path)
     except BaseException:
         # Anything that leaves the temp file behind leaves it in the store,
@@ -4019,6 +5566,7 @@ def scheduled_context(
         SCHEDULED_CONTEXT_REPORTED_KEY: sorted(scheduled_reported_baseline(memory)),
         SCHEDULED_CONTEXT_KIND_KEY: kind if isinstance(kind, bool) else None,
         SCHEDULED_CONTEXT_AGAINST_KEY: existing_issue is not None,
+        SCHEDULED_CONTEXT_NOTED_KEY: scheduled_noted_baseline(scheduled_memory),
     }
 
 
@@ -4029,12 +5577,16 @@ def _saved_scheduled_context(value: object) -> dict | None:
     ids = value.get(SCHEDULED_CONTEXT_IDS_KEY)
     reported = value.get(SCHEDULED_CONTEXT_REPORTED_KEY)
     kind = value.get(SCHEDULED_CONTEXT_KIND_KEY)
+    noted = value.get(SCHEDULED_CONTEXT_NOTED_KEY)
     if (
         (ids is None or (isinstance(ids, list) and all(isinstance(fid, str) for fid in ids)))
         and isinstance(reported, list)
         and all(isinstance(fid, str) for fid in reported)
         and (kind is None or isinstance(kind, bool))
         and isinstance(value.get(SCHEDULED_CONTEXT_AGAINST_KEY), bool)
+        # An entry saved without the noted key (an older image's first
+        # `finish`) stays valid; the reader falls back to its own read.
+        and (noted is None or (isinstance(noted, list) and all(isinstance(fid, str) for fid in noted)))
     ):
         return value
     return None
@@ -4047,6 +5599,7 @@ def run_since_scheduled(
     gaps: list[str],
     stale_scheme: bool,
     reported_under_gap: list[str],
+    retired: Iterable[str] = (),
 ) -> dict:
     """The `SINCE_SCHEDULED_KEY` entry for a later `finish`'s chat report, or `{}`.
 
@@ -4054,7 +5607,8 @@ def run_since_scheduled(
     against what the run's first `finish` read (`context`), and not against
     the record an earlier `finish` of this run stored. The chat report of a
     later `finish` counts the whole run, so its line must also cover the
-    whole run.
+    whole run. `retired` is the ids a clean close retired unread: not
+    resolved on this line either, gap or no gap.
     """
     ids = context[SCHEDULED_CONTEXT_IDS_KEY]
     reported = (
@@ -4070,7 +5624,7 @@ def run_since_scheduled(
         {RUN_SCHEDULED_KEY: context[SCHEDULED_CONTEXT_KIND_KEY]},
         ids,
         published_ids,
-        not_resolved=reported_under_gap if gaps else (),
+        not_resolved=sorted(set(reported_under_gap if gaps else ()) | set(retired)),
         counted_against_record=context[SCHEDULED_CONTEXT_AGAINST_KEY],
     )
 
@@ -4082,13 +5636,15 @@ def whole_run_chat_payload(
     published_ids: set[str],
     gaps: list[str],
     reported_under_gap: list[str],
+    retired: Iterable[str] = (),
 ) -> dict:
     """`payload` for the chat report of a later `finish` that counts the whole run.
 
     Its `SINCE_SCHEDULED_KEY` entry is replaced by the whole run's
     (`run_since_scheduled`). An entry with no saved context keeps the entry
     of this `finish`. The JSON line keeps its own entry, as it keeps its
-    own counts.
+    own counts. `retired` is the ids a clean close retired unread: not
+    resolved on that line either.
     """
     if baseline.scheduled is None:
         return payload
@@ -4101,6 +5657,7 @@ def whole_run_chat_payload(
             gaps,
             baseline.stale_scheme,
             reported_under_gap,
+            retired,
         )
     )
     return chat_payload
@@ -4238,6 +5795,66 @@ def since_scheduled_line(payload: dict, delta_known: bool = True) -> str | None:
     return CHAT_REPORT_SINCE_SCHEDULED_LINE.format(changes=HEADLINE_CLAUSE_SEPARATOR.join(changes))
 
 
+def _encodable(text: str) -> str:
+    """`text` with each lone surrogate (a broken escape in the findings JSON),
+    which has no UTF-8 form, as "?"."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _clip_as_written(text: str, limit: int) -> str:
+    """The longest prefix of `text` whose JSON string, as `write_report`
+    writes it (ASCII escapes), is at most `limit` bytes, quotes left out.
+
+    An escaped character is never shorter than its UTF-8 form, so the
+    gateway's own UTF-8 cut at the same size leaves the prefix whole.
+    """
+    if len(json.dumps(text)) - 2 <= limit:
+        return text
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(json.dumps(text[:mid])) - 2 <= limit:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low]
+
+
+def attach_chat_report(envelope: dict, render: Callable[[], str], silent: bool) -> str | None:
+    """Set the envelope's `report` from `render()`'s text, and return that text. Best-effort.
+
+    Called before `write_report`, so anything that keeps the report from
+    building, a render included, leaves the envelope without one and the
+    store write and the run go on: the gateway then posts the run's final
+    message, as before the report existed. The text is None when the render
+    itself failed, for a caller that needs it to render again after the write.
+    """
+    try:
+        text = render()
+    except Exception as exc:  # noqa: BLE001 -- the report is optional; the store write is not
+        log(f"WARNING: the stored envelope carries no chat report: {exc}")
+        return None
+    try:
+        envelope[ENVELOPE_REPORT_KEY] = envelope_chat_report(text, silent)
+    except Exception as exc:  # noqa: BLE001 -- as above
+        log(f"WARNING: the stored envelope carries no chat report: {exc}")
+    return text
+
+
+def envelope_chat_report(text: str, silent: bool) -> dict:
+    """The envelope's `report` object (ENVELOPE_REPORT_KEY) for `text`.
+
+    `text` is the run's chat report, the words the chat record holds for this
+    repository; `silent` is `finish`'s quiet verdict for it (`silent_ok`).
+    The body's redaction backstop is applied, as to the envelope's document.
+    """
+    return {
+        "schema": ENVELOPE_REPORT_SCHEMA,
+        "text": _clip_as_written(redact_secrets(_encodable(text)), ENVELOPE_REPORT_TEXT_MAX),
+        "silent": bool(silent),
+    }
+
+
 def render_chat_report(
     audit_id: str,
     payload: dict,
@@ -4282,36 +5899,69 @@ def render_chat_report(
         )
     else:
         head = findings_headline(name, findings, new, resolved, delta_known)
-    lines = [head]
+    def _one_line(text: object) -> str:
+        return " ".join(str(text).split())
+
+    lines = [_one_line(head)]
     since = since_scheduled_line(payload, delta_known)
     if since:
-        lines.append(f"- {since}")
+        lines.append(f"- {_one_line(since)}")
     for label, key in (
         ("Pull requests opened", "prs_opened"),
         ("Pull requests waiting for review", "prs_still_open"),
         ("Pull requests closed", "prs_closed"),
     ):
-        urls = [str(url) for url in payload.get(key) or []]
+        urls = [_one_line(url) for url in payload.get(key) or [] if _one_line(url)]
         if urls:
             lines.append(f"- {label}: " + ", ".join(urls))
     gaps = list(payload.get("coverage_gaps") or [])
     if gaps:
-        lines.append("- Coverage is incomplete: " + "; ".join(redact_secrets(gap) for gap in gaps))
+        lines.append("- Coverage is incomplete: " + "; ".join(_one_line(redact_secrets(gap)) for gap in gaps))
     under_gap = list(payload.get(UNREPORTED_UNDER_GAP_KEY) or [])
     if under_gap:
         lines.append(
             f"- {len(under_gap)} finding(s) are no longer reported while a coverage gap stays "
-            f"(not resolved): " + ", ".join(under_gap)
+            f"(not resolved): " + ", ".join(_one_line(item) for item in under_gap)
         )
     if unaccounted:
-        lines.append("- Not accounted for: " + ", ".join(unaccounted))
+        lines.append("- Not accounted for: " + ", ".join(_one_line(item) for item in unaccounted))
+    retired = list(payload.get(RETIRED_UNLISTED_KEY) or [])
+    if retired:
+        lines.append(
+            f"- {len(retired)} finding(s) retired with the ledger, not confirmed fixed: their "
+            "cluster is no longer in the fleet listing: " + ", ".join(_one_line(item) for item in retired)
+        )
     dropped = list(payload.get(UNPUBLISHED_CANDIDATES_KEY) or [])
     if dropped:
         lines.append(
             f"- The collector flagged {len(dropped)} candidate(s) this run's document does not carry."
         )
+    # A noted object that cleared: the notes list below names only what is
+    # still noted, so the run that speaks for the clear says which object
+    # is visible again (`noted_cleared_ids`).
+    cleared = [_one_line(fid) for fid in payload.get(NOTED_CLEARED_KEY) or []]
+    if cleared:
+        shown_cleared, left_cleared = _capped_notes(cleared)
+        lines.append(
+            f"- {VISIBLE_AGAIN_LEAD} ({len(cleared)}): "
+            + ", ".join(shown_cleared)
+            + (f", {MORE_NOTES_ROW.format(more=left_cleared)}" if left_cleared else "")
+        )
+    # The targets' notes, before the ledger line, which stays last for the
+    # Slack headline. A `[SILENT]` run posts no report, so its notes stay in
+    # the store — and a run whose noted set changed is not silent
+    # (`noted_set_changed`), so the change reaches the channel once. Capped
+    # (`_capped_notes`), so sixty long notes do not flood the channel.
+    notes = [_one_line(note) for note in scope_notes(data)]
+    if notes:
+        shown, left = _capped_notes(notes)
+        lines.append(
+            f"- {NOTES_LEAD}: "
+            + "; ".join(shown)
+            + (f"; {MORE_NOTES_ROW.format(more=left)}" if left else "")
+        )
     if payload.get("issue_url"):
-        lines.append(CHAT_REPORT_LEDGER_LINE.format(url=payload["issue_url"]))
+        lines.append(CHAT_REPORT_LEDGER_LINE.format(url=_one_line(payload["issue_url"])))
     return "\n".join(lines)
 
 
@@ -4330,18 +5980,23 @@ def write_report(
     describes that body exactly.
     """
     try:
-        directory = reports_dir_for(audit_id, str(envelope.get("repo")))
+        store = report_store_dir(audit_id, str(envelope.get("repo")))
     except ValueError as exc:
         log(f"WARNING: report store write for {audit_id} skipped: {exc}")
         return False
-    runs = directory / REPORT_RUNS_DIR
     try:
-        _make_store_dirs(runs)
         text = json.dumps(envelope, indent=2, sort_keys=True) + "\n"
+        if len(text.encode("utf-8")) > STORE_BODY_MAX_BYTES and ENVELOPE_REPORT_KEY in envelope:
+            # The chat report is optional and must never cost the run its
+            # store write: an envelope it would push over the store's body
+            # cap goes without it, and the gateway posts the run's message.
+            log(f"WARNING: the stored envelope for {audit_id} carries no chat report: it would pass the store's size cap")
+            envelope.pop(ENVELOPE_REPORT_KEY)
+            text = json.dumps(envelope, indent=2, sort_keys=True) + "\n"
         stamp = now.astimezone(timezone.utc).strftime(REPORT_STAMP_FORMAT)
-        _atomic_write(runs / f"{stamp}.json", text)
+        store.write_run(f"{stamp}.json", text)
         # A copy, not a symlink: one fewer behaviour to ask of the mount.
-        _atomic_write(directory / REPORT_LATEST_NAME, text)
+        store.write_latest(text)
     except Exception as exc:  # noqa: BLE001 — a store write must never fail a run
         log(f"WARNING: report store write for {audit_id} failed: {exc}{_ownership_note(exc)}")
         if ledger_unchanged:
@@ -4353,7 +6008,7 @@ def write_report(
         # same ledger, same scheme, so the next run would trust a memory that
         # lacks everything this one published. Absent is honest; stale is not.
         try:
-            (directory / REPORT_LATEST_NAME).unlink(missing_ok=True)
+            store.delete_latest(missing_ok=True)
         except OSError as unlink_exc:
             log(
                 f"WARNING: could not drop the stale latest.json for {audit_id}: "
@@ -4361,8 +6016,7 @@ def write_report(
             )
         return False
     try:
-        for stale in sorted(runs.glob("*.json"))[:-REPORT_HISTORY]:
-            stale.unlink()
+        store.prune()
     except Exception as exc:  # noqa: BLE001 — the memory is already written
         # Not the invalidating path above: the envelope landed and is correct,
         # and an over-long ring costs disk rather than accuracy.
@@ -4394,12 +6048,12 @@ def read_report_memory(audit_id: str, issue_number: int | None, repo: str) -> di
     if issue_number is None:
         return None
     try:
-        path = reports_dir_for(audit_id, repo) / REPORT_LATEST_NAME
+        store = report_store_dir(audit_id, repo)
     except ValueError as exc:
         log(f"WARNING: no report store for {audit_id}: {exc}; {MEMORY_UNKNOWABLE}")
         return None
     try:
-        envelope = json.loads(path.read_text(encoding="utf-8"))
+        envelope = json.loads(store.read(REPORT_LATEST_NAME))
     except FileNotFoundError:
         log(
             f"No stored report for {audit_id} in {repo}, but issue #{issue_number} is open; "
@@ -4419,7 +6073,7 @@ def read_report_memory(audit_id: str, issue_number: int | None, repo: str) -> di
         # A run that could not reach this repository stored its envelope here
         # with no ledger. The memory is the newest envelope a run that
         # published here wrote, from the ring.
-        envelope = _newest_published_envelope(path.parent / REPORT_RUNS_DIR)
+        envelope = _newest_published_envelope(store)
         if envelope is None:
             log(
                 f"Stored reports for {audit_id} in {repo} since the last published run are "
@@ -4444,26 +6098,51 @@ def read_report_memory(audit_id: str, issue_number: int | None, repo: str) -> di
     return envelope
 
 
-def _ring_envelopes(runs: Path) -> list[dict]:
-    """The readable envelopes in the `runs/` ring, newest first."""
+def _ring_envelopes(store) -> list[dict]:
+    """The readable envelopes in the `runs/` ring of a store directory, newest first."""
+    return _read_ring_envelopes(store)[0]
+
+
+def _read_ring_envelopes(store) -> tuple[list[dict], bool]:
+    """`_ring_envelopes`, and whether the store answered for its whole ring:
+    False when the listing or a read of an entry failed (an OSError other
+    than the entry being gone), so a reader can tell a ring it could not read
+    from an empty one. An entry that is not a JSON object was read, and is
+    skipped."""
+    store = _as_store_dir(store)
     try:
-        paths = sorted(runs.glob("*.json"), reverse=True)
+        names = sorted(store.ring(), reverse=True)
     except OSError:
-        return []
+        return [], False
     envelopes = []
-    for path in paths:
+    answered = True
+    for name in names:
         try:
-            envelope = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            envelope = json.loads(store.read(f"{REPORT_RUNS_DIR}/{name}"))
+        except FileNotFoundError:
+            continue  # pruned since the listing: gone, not unread
+        except OSError:
+            answered = False
+            continue
+        except ValueError:
             continue
         if isinstance(envelope, dict):
             envelopes.append(envelope)
-    return envelopes
+    return envelopes, answered
 
 
-def _newest_published_envelope(runs: Path) -> dict | None:
-    """The newest envelope in the `runs/` ring that `is_diverted` does not mark, or None."""
-    return next((e for e in _ring_envelopes(runs) if not is_diverted(e)), None)
+def _newest_published_envelope(store) -> dict | None:
+    """The newest envelope in a store directory's `runs/` ring that `is_diverted` does not mark, or None."""
+    return _read_newest_published_envelope(store)[0]
+
+
+def _read_newest_published_envelope(store) -> tuple[dict | None, bool]:
+    """`_newest_published_envelope`, and whether None means the ring holds no
+    such envelope: False when none was found and part of the ring could not
+    be read (`_read_ring_envelopes`), where one may be."""
+    envelopes, answered = _read_ring_envelopes(store)
+    envelope = next((e for e in envelopes if not is_diverted(e)), None)
+    return envelope, envelope is not None or answered
 
 
 def _envelope_document(envelope: object, key: str) -> dict | None:
@@ -4507,7 +6186,7 @@ def previous_run_document(audit_id: str, repo: str | None) -> dict | None:
     if not repo:
         return None
     try:
-        directory = reports_dir_for(audit_id, repo)
+        directory = report_store_dir(audit_id, repo)
     except ValueError:
         return None
     key = _ledger_key(repo)
@@ -4530,7 +6209,7 @@ def invalidate_report_memory(audit_id: str, repo: str) -> None:
     issue is never trusted again anyway. The ring is left alone.
     """
     try:
-        (reports_dir_for(audit_id, repo) / REPORT_LATEST_NAME).unlink()
+        report_store_dir(audit_id, repo).delete_latest()
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as exc:
@@ -4634,15 +6313,21 @@ def store_never_published(directory: Path) -> bool:
     that is not marked: a run that could not reach the repository creates
     the directory, but it leaves no memory of the ledger. An unreadable or
     absent `latest.json` in a directory that exists is a lost memory, not a
-    store that was never written.
+    store that was never written, and so is a ring that could not be read
+    behind a marked one: a published envelope may be in it. `directory` is a store directory
+    (report_store_dir) or the file store's Path.
     """
-    if not directory.exists():
+    store = _as_store_dir(directory)
+    if not store.exists():
         return True
     try:
-        latest = json.loads((directory / REPORT_LATEST_NAME).read_text(encoding="utf-8"))
+        latest = json.loads(store.read(REPORT_LATEST_NAME))
     except (OSError, ValueError):
         return False
-    return is_diverted(latest) and _newest_published_envelope(directory / REPORT_RUNS_DIR) is None
+    if not is_diverted(latest):
+        return False
+    envelope, known = _read_newest_published_envelope(store)
+    return envelope is None and known
 
 
 def previous_run_memory(
@@ -4660,7 +6345,7 @@ def previous_run_memory(
     if issue_number is None:
         return None
     try:
-        never_stored = store_never_published(reports_dir_for(audit_id, repo))
+        never_stored = store_never_published(report_store_dir(audit_id, repo))
     except ValueError:
         never_stored = False
     if never_stored:
@@ -4729,6 +6414,14 @@ def previous_filed_ids(
     filed = report_filed(memory) if existing_issue is not None and not stale_scheme else None
     if filed is not None:
         return set(filed[0])
+    return body_filed_ids(previous_body)
+
+
+def body_filed_ids(previous_body: str) -> set[str]:
+    """The ids in a body's `audit-findings-all` block: every finding a body that cut rows for space filed.
+
+    Empty for a body that cut nothing, or whose block cannot be read.
+    """
     complete = ALL_FINDINGS_RE.findall(normalise_newlines(previous_body))
     try:
         return set(json.loads(complete[-1])) if complete else set()
@@ -4898,11 +6591,12 @@ NON_INSPECTING_COMMAND_RE = re.compile(
 # A command has to reach a cluster or the cloud API to have checked anything.
 # An allowlist rather than a deny-list because the failure mode being closed is
 # an agent inventing plausible-looking filler; a new SOP that needs another
-# binary adds it here and `test_check_commands_use_an_inspection_binary` says so.
+# binary adds it here; `test_a_command_naming_no_inspection_binary_is_rejected`
+# holds the other side.
 # fleet_upgrade_report.py is the fleet-upgrade-verification skill's read-only
 # reporter; the upgrade audit's 3.11 records its invocation as the command that
-# ran, and that invocation names none of the six binaries.
-INSPECTION_BINARIES = ("kubectl", "gcloud", "gsutil", "bq", "helm", "curl", "fleet_upgrade_report.py")
+# ran, and that invocation names none of the five binaries.
+INSPECTION_BINARIES = ("kubectl", "gcloud", "bq", "helm", "curl", "fleet_upgrade_report.py")
 
 MIN_CHECK_COMMAND_CHARS = 8
 
@@ -4999,67 +6693,6 @@ def validate_na_reason(value: object, where: str, check: str) -> str:
     return reason
 
 
-def _require_repo_relative(path: str, where: str) -> str:
-    """A remediation path is staged with `git add` — keep it inside the repo.
-
-    Returns the **normalised** path. Normalising here rather than at each call
-    site is what makes `remediation_groups` correct: `a/b.yaml` and `./a/b.yaml`
-    name one file, and a grouper that compares raw strings puts them in two
-    groups, opens two pull requests against the same file, and the second one
-    conflicts. Every downstream consumer — grouping, the branch digest, the
-    `git add` pathspec, the existence check — sees the same spelling.
-    """
-    if not isinstance(path, str) or not path.strip():
-        raise ValidationError(f"{where}: required, must be a non-empty path")
-    if "\x00" in path:
-        raise ValidationError(f"{where}: must not contain a NUL byte")
-    if "\\" in path or path.startswith("/") or PurePosixPath(path).is_absolute():
-        raise ValidationError(
-            f"{where}: must be a POSIX path relative to the repository root, got {path!r}"
-        )
-    if path.startswith(":"):
-        raise ValidationError(
-            f"{where}: must not begin with ':' — git reads a leading colon as a "
-            f"pathspec magic prefix, not a filename; got {path!r}"
-        )
-    found = [char for char in GLOB_METACHARACTERS if char in path]
-    if found:
-        raise ValidationError(
-            f"{where}: must name one literal file, not a glob "
-            f"(contains {', '.join(repr(c) for c in found)}), got {path!r}"
-        )
-
-    # Drop the no-op segments git itself would drop, then judge what remains.
-    # Checking `..` before this would pass `a/./../../etc`, whose *parts* start
-    # with a legitimate-looking `a`.
-    parts = [p for p in PurePosixPath(path).parts if p not in ("", ".")]
-    if ".." in parts:
-        raise ValidationError(
-            f"{where}: must not escape the repository root ('..' segment), got {path!r}"
-        )
-    if not parts:
-        raise ValidationError(
-            f"{where}: must name a file inside the repository, got {path!r}"
-        )
-    # Every part, case-folded — not just the first, and not case-sensitively.
-    # `sub/.git/config` is a submodule's repository state and writing there
-    # rewrites where that submodule points; `.GIT/config` is the same file as
-    # `.git/config` on the case-insensitive filesystems this runs on
-    # (macOS by default, and any repo checked out on one), so a case-sensitive
-    # test is a guard the attacker picks the spelling around.
-    for part in parts:
-        if part.casefold() == ".git":
-            raise ValidationError(
-                f"{where}: must not write inside '.git' — that is a repository's "
-                f"own state, not a manifest; got {path!r}"
-            )
-    if path.endswith("/"):
-        raise ValidationError(
-            f"{where}: must name one file, not a directory, got {path!r}"
-        )
-    return "/".join(parts)
-
-
 def validate_finding_id(fid: str, where: str) -> str:
     """A finding id is a join key and an operator types it, so its charset is narrow.
 
@@ -5089,24 +6722,6 @@ def validate_finding_id(fid: str, where: str) -> str:
             f"{where}: {fid!r} ends in '.lock', which git refuses in a ref name"
         )
     return fid
-
-
-def _id_segment(value: str) -> str:
-    """One interpolated value, reduced to the id charset minus the separator.
-
-    `.` is squeezed out along with everything else outside `[a-z0-9-]`, so a
-    value can never manufacture a segment boundary. That is what makes
-    `ID_SEGMENTS` a structural invariant rather than a hope: an object named
-    `widgets.example.com` used to split a four-segment id into six, and no
-    amount of counting dots could tell that apart from a legacy scheme.
-    Squeezing runs of `-` keeps `Cluster//foo` and `Cluster/foo` from being two
-    findings. An empty result becomes the same sentinel an absent value gets —
-    every segment is non-empty, so `..` cannot occur and the `git
-    check-ref-format` half of `validate_finding_id` is unreachable by
-    construction.
-    """
-    out = re.sub(r"[^a-z0-9]+", "-", value.strip().lower()).strip("-")
-    return out or ID_EMPTY_SEGMENT
 
 
 def derive_finding_id(finding: dict) -> str:
@@ -5237,14 +6852,21 @@ def _scope_spelling_hint(
     return f" Did you mean {' or '.join(map(repr, entries))}?" if entries else ""
 
 
-def validate_findings(data: object, audit_id: str) -> dict:
+def validate_findings(data: object, audit_id: str, expiry_day: date | None = None) -> dict:
     """Validate a findings document. Raises one ValidationError naming every
     missing or empty string field by index, up to MAX_REPORTED_FINDINGS_ERRORS,
-    plus the first other problem it met; a single problem reads as before."""
+    plus the first other problem it met; a single problem reads as before.
+
+    `expiry_day` is the day a hand-written `declared[].declaration.expires`
+    is held against: `finish` passes the day its run started, so a note the
+    worker read that had already lapsed is refused on the day, and a `finish`
+    retried after midnight reads the same document the same way. Without it
+    the date is held to its format only, which is how `remediate` reopens a
+    document on a later day without the calendar turning it bad."""
     errors: list[str] = []
     token = _FIELD_ERRORS.set(errors)
     try:
-        result = _validate_findings_document(data, audit_id)
+        result = _validate_findings_document(data, audit_id, expiry_day=expiry_day)
     except ValidationError as exc:
         # A check that read a field already recorded as wrong repeats that
         # field ("'None' is not a check"); the recorded error is the real one.
@@ -5288,7 +6910,7 @@ def _repeats_a_recorded_field(message: str, recorded: list[str]) -> bool:
     )
 
 
-def _validate_findings_document(data: object, audit_id: str) -> dict:
+def _validate_findings_document(data: object, audit_id: str, expiry_day: date | None = None) -> dict:
     validate_audit_id(audit_id)
 
     if not isinstance(data, dict):
@@ -5377,6 +6999,8 @@ def _validate_findings_document(data: object, audit_id: str) -> dict:
             f"scope.clusters[{i}].limitations",
             allow_empty=False,
         )
+        if SCOPE_NOTES_KEY in cluster:
+            _require_str_ok(cluster.get(SCOPE_NOTES_KEY), f"scope.clusters[{i}].{SCOPE_NOTES_KEY}")
         if CLUSTERS_LISTED_KEY in cluster:
             listed = cluster[CLUSTERS_LISTED_KEY]
             if not name.startswith(PROJECT_TARGET_PREFIX) or isinstance(listed, bool) or listed != 0:
@@ -5571,6 +7195,13 @@ def _validate_findings_document(data: object, audit_id: str) -> dict:
     for i, finding in enumerate(findings):
         if not isinstance(finding, dict):
             raise ValidationError(f"findings[{i}]: expected an object")
+        # Only `finish` writes these fields, from the collector's manifest; a
+        # worker's copy would state a Config Connector stall nobody read.
+        finding.pop(KCC_STALLED_FINDING_FIELD, None)
+        finding.pop(KCC_STALLED_PARAGRAPH_FIELD, None)
+        # Likewise the lapsed declaration `finish` reports against a finding,
+        # from `start`'s file: a worker's copy would name a note nobody read.
+        finding.pop(EXPIRED_DECLARATION_FIELD, None)
 
         # Which check produced this. Was implicit in the id's first segment,
         # which meant it was only ever as reliable as the id — and the id was
@@ -5638,6 +7269,10 @@ def _validate_findings_document(data: object, audit_id: str) -> dict:
                     "digit in it, so it names nothing and cannot carry the "
                     "finding's identity"
                 )
+        if check_ok and object_ok:
+            respelled = object_respelling_error(audit_id, str(finding["check"]), str(finding["object"]))
+            if respelled:
+                raise ValidationError(f"findings[{i}].object: {respelled}")
 
         if check_ok and cluster_ok and object_ok:
             # Identity, computed once its components are valid; a run whose check,
@@ -5715,6 +7350,40 @@ def _validate_findings_document(data: object, audit_id: str) -> dict:
             _require_str(
                 evidence.get("excerpt", ""), f"findings[{i}].evidence.excerpt"
             )
+            if CORROBORATION_KEY in evidence and evidence[CORROBORATION_KEY] is not None:
+                raw_corr = evidence[CORROBORATION_KEY]
+                entries = raw_corr if isinstance(raw_corr, list) else [raw_corr]
+                if not isinstance(raw_corr, (dict, list)) or not entries:
+                    _field_error(
+                        f"findings[{i}].evidence.{CORROBORATION_KEY}: expected a corroboration object "
+                        "or non-empty list of objects with a recommendation or insight resource name"
+                    )
+                else:
+                    for j, item in enumerate(entries):
+                        where_corr = f"findings[{i}].evidence.{CORROBORATION_KEY}[{j}]"
+                        if not isinstance(item, dict):
+                            _field_error(f"{where_corr}: expected an object")
+                            continue
+                        resource = next(
+                            (
+                                str(item[key]).strip()
+                                for key in CORROBORATION_RESOURCE_KEYS
+                                if isinstance(item.get(key), str) and str(item[key]).strip()
+                            ),
+                            "",
+                        )
+                        if not resource:
+                            _field_error(
+                                f"{where_corr}: required non-empty 'recommendation', 'insight', or 'name' string"
+                            )
+                        for opt_key in (
+                            CORROBORATION_SAVING_KEY,
+                            CORROBORATION_SUBTYPE_KEY,
+                            CORROBORATION_RECOMMENDER_KEY,
+                            CORROBORATION_DESCRIPTION_KEY,
+                        ):
+                            if opt_key in item and item[opt_key] is not None:
+                                _require_str(item[opt_key], f"{where_corr}.{opt_key}")
 
         # Required on EVERY finding, not only the promotable ones. Deferring the
         # reasoning to promotion time means writing it when the evidence is no
@@ -5840,6 +7509,9 @@ def _validate_findings_document(data: object, audit_id: str) -> dict:
                     "finding is gone. Say what the command showed — the binding "
                     "deleted, the setting changed — so a reader can weigh it"
                 )
+            respelled = object_respelling_error(audit_id, str(entry["check"]), str(entry["object"]))
+            if respelled:
+                raise ValidationError(f"{where}.object: {respelled}")
             fold_unnamespaced_check(entry)
             full_id = derive_finding_id(entry)
             if full_id in seen_ids:
@@ -5977,10 +7649,37 @@ def _validate_findings_document(data: object, audit_id: str) -> dict:
                 f"{where}.declaration.excerpt",
                 allow_empty=False,
             )
+            if DECLARATION_EXPIRES_FIELD in declaration:
+                # Optional, one format, and — on the day the run started,
+                # when the caller names it — not in the past: a note whose
+                # date had lapsed when the worker read it justifies nothing,
+                # and the posture it covered is a finding until the owner
+                # renews or remediates. Held against the run's day rather
+                # than the clock, so a `finish` retried after midnight, or a
+                # `remediate` that reopens the document later (no day given),
+                # does not refuse a document that was right when written.
+                raw_expires = declaration[DECLARATION_EXPIRES_FIELD]
+                expires = parse_declaration_expiry(raw_expires)
+                if expires is None:
+                    raise ValidationError(
+                        f"{where}.declaration.{DECLARATION_EXPIRES_FIELD}: must be one date as "
+                        f"{DECLARATION_EXPIRES_FORMAT_HINT} (UTC) when present, got {raw_expires!r}"
+                    )
+                declaration[DECLARATION_EXPIRES_FIELD] = expires
+                if expiry_day is not None and declaration_expired(declaration, expiry_day):
+                    raise ValidationError(
+                        f"{where}.declaration.{DECLARATION_EXPIRES_FIELD}: the declaration expired "
+                        f"on {expires}, before this run started on {expiry_day.strftime(DECLARATION_EXPIRES_FORMAT)}, "
+                        "so it justifies nothing — write the posture under `findings`; the owner "
+                        "renews the date in the note, or remediates"
+                    )
             # Identity, on the same four fields as a finding, so that one
             # posture cannot be both. A worker that writes the finding *and*
             # the declaration has not decided, and the ledger would report the
             # object as broken in one section and intended in the next.
+            respelled = object_respelling_error(audit_id, str(entry["check"]), str(entry["object"]))
+            if respelled:
+                raise ValidationError(f"{where}.object: {respelled}")
             fold_unnamespaced_check(entry)
             full_id = derive_finding_id(entry)
             if full_id in seen_ids:
@@ -6033,6 +7732,28 @@ def _validate_findings_document(data: object, audit_id: str) -> dict:
                     f"at as owner/name@sha, the sha {MIN_SHA_CHARS} to "
                     f"{MAX_SHA_CHARS} lowercase hex characters, got {entry!r}"
                 )
+
+    uncovered = data.get(UNCOVERED_RECOMMENDATIONS_KEY)
+    if uncovered is not None:
+        if not isinstance(uncovered, list):
+            raise ValidationError(
+                f"{UNCOVERED_RECOMMENDATIONS_KEY}: must be a list when present — one object "
+                "per uncovered Cloud Recommender recommendation — or omit the key"
+            )
+        for i, entry in enumerate(uncovered):
+            where = f"{UNCOVERED_RECOMMENDATIONS_KEY}[{i}]"
+            if not isinstance(entry, dict):
+                raise ValidationError(f"{where}: expected an object with 'name'")
+            _require_str(entry.get("name"), f"{where}.name", allow_empty=False)
+            for opt_key in (
+                CORROBORATION_RECOMMENDER_KEY,
+                CORROBORATION_SUBTYPE_KEY,
+                CORROBORATION_TARGET_KEY,
+                CORROBORATION_SAVING_KEY,
+                CORROBORATION_DESCRIPTION_KEY,
+            ):
+                if opt_key in entry and entry[opt_key] is not None:
+                    _require_str(entry[opt_key], f"{where}.{opt_key}")
 
     return data
 
@@ -7168,6 +8889,253 @@ def _candidates(manifest: dict | None):
                 yield entry, candidate
 
 
+def adopt_collector_notes(data: dict, manifest: dict | None) -> list[str]:
+    """Copy each collected target's `notes` from the manifest onto the
+    document's target of the same name. Returns the names changed.
+
+    A note is the collector's own sentence about what it read but could not
+    show, so it is taken from the collector, as the evidence is, rather than
+    left to the model to copy. It is information, not a gap: `coverage_gaps`
+    never reads it.
+
+    A collected target whose manifest entry has no note loses the note the
+    document carries: a precheck replays a stored document, and its note
+    can be from an earlier collection. A target with no collected entry
+    keeps its note.
+    """
+    if not isinstance(manifest, dict):
+        return []
+    by_name = {
+        str(entry.get("name")): str(entry.get(SCOPE_NOTES_KEY) or "").strip()
+        for entry in manifest.get("clusters") or []
+        if isinstance(entry, dict) and entry.get("outcome") == MANIFEST_OUTCOME_COLLECTED
+    }
+    changed = []
+    for cluster in (data.get("scope") or {}).get("clusters") or []:
+        if not isinstance(cluster, dict):
+            continue
+        name = str(cluster.get("name"))
+        if name not in by_name:
+            continue
+        note = by_name[name]
+        if note:
+            cluster[SCOPE_NOTES_KEY] = note[:MAX_NOTE_CHARS]
+            changed.append(name)
+        elif SCOPE_NOTES_KEY in cluster:
+            del cluster[SCOPE_NOTES_KEY]
+            changed.append(name)
+    return changed
+
+
+def scope_note_entries(data: dict) -> list[dict]:
+    """`{target, note}` for every audited target that carries `notes`.
+
+    The JSON line of `finish` carries these on every status
+    (`notes_payload`), so the worker can relay them: on a clean run with no
+    open ledger, the line is the only place the note goes.
+    """
+    out = []
+    for cluster in (data.get("scope") or {}).get("clusters") or []:
+        if not isinstance(cluster, dict):
+            continue
+        # Flattened to one line: a worker-written note can carry newlines, a
+        # Markdown heading or a line that reads as a verdict, and every
+        # reader of an entry — `report_notes`, the comments, the chat
+        # report — treats it as one line.
+        note = " ".join(publishable_text(str(cluster.get(SCOPE_NOTES_KEY) or "")).split())
+        if note:
+            name = str(cluster.get("name", "")).strip() or UNNAMED_EVIDENCE_TARGET
+            out.append({NOTE_TARGET_FIELD: name, NOTE_TEXT_FIELD: note[:MAX_NOTE_CHARS]})
+    return out
+
+
+def notes_payload(data: dict) -> dict:
+    """`{NOTES_RESULT_KEY: [...]}` for the JSON line, or nothing when no target has a note."""
+    entries = scope_note_entries(data)
+    return {NOTES_RESULT_KEY: entries} if entries else {}
+
+
+def log_report_notes_reminder(payload: dict) -> None:
+    """The worker-facing reminder (`REPORT_NOTES_REMINDER`), in the style of
+    the NOT VISIBLE and HELD lines, printed beside a published line whose
+    report the worker composes: it carries `report_notes` and is not silent.
+    A `[SILENT]` run, a dry run and a refused document get none, and the
+    `summary` statuses carry the notes inside `summary`. The text follows
+    the anchor: directly before the closing ledger line, or, on a run with
+    no ledger line, as the report's last lines."""
+    if payload.get(REPORT_NOTES_KEY) and not payload.get("silent_ok"):
+        log(REPORT_NOTES_REMINDER if payload.get("issue_url") else REPORT_NOTES_REMINDER_NO_LEDGER)
+
+
+def report_notes_payload(data: dict) -> dict:
+    """`report_notes` for the JSON line of the two forge statuses, or nothing.
+
+    The same entries as `notes`, as ready-made lines the worker copies into
+    its report verbatim, directly before the closing ledger line
+    (`REPORT_NOTES_KEY`): the relay is a copy, not a rule to remember. Only
+    the forge statuses carry it — on `NO_FORGE` and `STORE_LEDGER` the
+    report is `summary` verbatim, and `summary` already carries the notes.
+    Capped like every rendered notes list (`_capped_notes`).
+    """
+    entries = scope_note_entries(data)
+    if not entries:
+        return {}
+    lines = [
+        f"{REPORT_NOTE_PREFIX} {e[NOTE_TARGET_FIELD]}: {e[NOTE_TEXT_FIELD]}"
+        for e in entries
+    ]
+    shown, left = _capped_notes(lines)
+    if left:
+        shown = [*shown, MORE_NOTES_ROW.format(more=left)]
+    return {REPORT_NOTES_KEY: shown}
+
+
+def _capped_notes(notes: list[str]) -> tuple[list[str], int]:
+    """The notes that fit `NOTES_SECTION_CAP` (at most `MAX_SCOPE_ROWS` of
+    them), and how many were left out. Every rendered notes list uses it, so
+    sixty MAX_NOTE_CHARS notes cannot overrun a body section, a comment, a
+    summary, the chat report or the JSON line; `MORE_NOTES_ROW` says where
+    the rest is."""
+    shown: list[str] = []
+    total = 0
+    for note in notes[:MAX_SCOPE_ROWS]:
+        if total + len(note) > NOTES_SECTION_CAP:
+            break
+        shown.append(note)
+        total += len(note)
+    return shown, len(notes) - len(shown)
+
+
+def scope_notes(data: dict) -> list[str]:
+    """`<target>: <note>` for every audited target that carries `notes`.
+
+    Rendered on the ledger (the scope table, the clean comment and the held
+    comment) so a run never reads as having cleared what it could not see;
+    never a coverage gap, because what it describes is the ordinary state of
+    a healthy fleet.
+    """
+    return [f"{e[NOTE_TARGET_FIELD]}: {e[NOTE_TEXT_FIELD]}" for e in scope_note_entries(data)]
+
+
+def _comment_scope_notes(data: dict) -> list[str]:
+    """The comment lines that list the targets' notes, or none without a note."""
+    notes = scope_notes(data)
+    if not notes:
+        return []
+    shown, left = _capped_notes(notes)
+    out = ["", f"{NOTES_LEAD} ({len(notes)}):", ""]
+    out += [f"- {_cell(note, limit=MAX_NOTE_CHARS)}" for note in shown]
+    if left:
+        out.append(f"- _{MORE_NOTES_ROW.format(more=left)}_")
+    return out
+
+
+def _render_body_notes(data: dict) -> list[str]:
+    """The un-clipped notes list for the ledger body, under the scope table.
+
+    The table's Notes cell is clipped at MAX_CELL_CHARS, which ends before
+    ROTATED_SERIAL_NOTE reaches the instance names, so without this list a
+    findings run's ledger never names the noted objects; the clean and held
+    comments already carry the same list (`_comment_scope_notes`). Bounded
+    at NOTES_SECTION_CAP, so a fleet of MAX_NOTE_CHARS notes cannot squeeze
+    the findings out of the budget: the rows past the cap are counted, and
+    every full note stays in the stored report and on the JSON line.
+    """
+    return _comment_scope_notes(data)
+
+
+def _noted_objects(manifest: dict | None):
+    """`(entry, identity, command)` for every object a collected target lists
+    under `noted_objects`. `identity` has the four identity fields of a
+    finding; `command` is the object's own read, or "" when the entry has none."""
+    for entry in _manifest_clusters(manifest):
+        if entry.get("outcome") != MANIFEST_OUTCOME_COLLECTED:
+            continue
+        for item in entry.get(NOTED_OBJECTS_KEY) or []:
+            if isinstance(item, dict) and item.get("check") and item.get("object"):
+                yield entry, {
+                    "check": str(item["check"]),
+                    "cluster": str(entry.get("name") or ""),
+                    "namespace": str(item.get("namespace") or ""),
+                    "object": str(item["object"]),
+                }, str(item.get("command") or "").strip()
+
+
+def noted_finding_ids(findings: list[dict], manifest: dict | None) -> set[str]:
+    """The ids of the document's findings on a noted object (`noted_ids`).
+
+    The sweep passes over them: the collector could not see their result.
+    """
+    noted = noted_ids(manifest)
+    return {str(f.get("id") or "") for f in findings if isinstance(f, dict) and published_id(f) in noted}
+
+
+def noted_ids(manifest: dict | None) -> set[str]:
+    """The ledger ids (`published_id`) of the objects the targets' notes name.
+
+    The collector ran the check on each one but could not see the result, so
+    a previous finding on one did not go away in this run's sight. A noted id
+    that the previous ledger carries is held as a candidate the collector
+    still emits is (`still_flagged_ids` with `carried`): it is not resolved,
+    and its pull request is not closed. A noted id that no previous finding
+    carries holds nothing, because there is no finding to keep.
+    """
+    return {published_id(identity) for _entry, identity, _command in _noted_objects(manifest)}
+
+
+def set_aside_ids(manifest: dict | None) -> set[str]:
+    """The speak-once spelling of every key a collected target lists under
+    `set_aside`: `set-aside/<target>/<key>`.
+
+    A set-aside is a check the collector set aside for a lasting reason and
+    said so in the target's note. Unlike a noted object it holds no finding
+    open, so neither `noted_ids` nor `refuse_resolved_over_notes` reads it;
+    it only joins the speak-once set (`speak_once_ids`).
+    """
+    ids = set()
+    for entry in _manifest_clusters(manifest):
+        if entry.get("outcome") != MANIFEST_OUTCOME_COLLECTED:
+            continue
+        name = str(entry.get("name") or "")
+        keys = entry.get(SET_ASIDE_KEY)
+        for key in keys if isinstance(keys, list) else []:
+            if isinstance(key, str) and key.strip():
+                ids.add(f"{SET_ASIDE_ID_PREFIX}{name}{SET_ASIDE_ID_SEPARATOR}{key.strip()}")
+    return ids
+
+
+def speak_once_ids(manifest: dict | None) -> set[str]:
+    """The set a scheduled run compares with the last scheduled run's
+    (`noted_set_changed`) and stores for the next: the noted objects'
+    ledger ids and the set-aside keys (`set_aside_ids`)."""
+    return noted_ids(manifest) | set_aside_ids(manifest)
+
+
+def refuse_resolved_over_notes(data: dict, manifest: dict | None) -> None:
+    """Refuse a `resolved_because` entry for an object a target's note names.
+
+    The collector lists under `noted_objects` each object whose check it ran
+    but could not see: a GCE instance whose serial console rotated past its
+    last startup-script run. A previous finding on such an object did not go
+    away in this run's sight, so "resolved" closes a fault that can still be
+    there. The worker carries it forward: it reports the finding again from
+    the previous finding.
+    """
+    noted = noted_ids(manifest)
+    if not noted:
+        return
+    for i, entry in enumerate(data.get("resolved_because") or []):
+        if isinstance(entry, dict) and published_id(entry) in noted:
+            raise ValidationError(
+                f"resolved_because[{i}]: {entry.get('object')!r} on {entry.get('cluster')!r} "
+                f"is named in that target's `{SCOPE_NOTES_KEY}`: the collector ran "
+                f"{entry.get('check')!r} there but could not see the result, so this "
+                "run did not see the finding go away. Do not write it as resolved. "
+                "Carry it forward: report it again in `findings`, from the previous "
+                "finding that `start` listed under `carried`."
+            )
+
+
 def adopt_collector_evidence(findings: list[dict], manifest: dict | None) -> list[str]:
     """Replace each finding's `evidence` with what the collector recorded for
     the same identity. Returns the ids changed.
@@ -7230,9 +9198,44 @@ def adopt_collector_evidence(findings: list[dict], manifest: dict | None) -> lis
         if evidence.get("command") != command:
             evidence["command"] = command
             changed = True
+        corroboration = candidate.get(CORROBORATION_KEY)
+        if corroboration is not None:
+            if evidence.get(CORROBORATION_KEY) != corroboration:
+                evidence[CORROBORATION_KEY] = corroboration
+                changed = True
+        elif CORROBORATION_KEY in evidence:
+            del evidence[CORROBORATION_KEY]
+            changed = True
         if changed:
             adopted.append(str(finding.get("id") or ""))
     return adopted
+
+
+def adopt_uncovered_recommendations(data: dict, manifest: dict | None) -> None:
+    """Adopt uncovered Cloud Recommender recommendations from `manifest` onto `data`.
+
+    The collector records active recommendations that matched no kube-agents
+    finding under `uncovered_recommendations`; adopting them here keeps the
+    ledger section deterministic even when the worker omitted the list from
+    `findings.json`, and clears stale or fabricated entries when the fresh
+    manifest carries none.
+    """
+    if not isinstance(manifest, dict):
+        return
+    entries = manifest.get(UNCOVERED_RECOMMENDATIONS_KEY)
+    valid = (
+        [
+            entry
+            for entry in entries
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"].strip()
+        ]
+        if isinstance(entries, list)
+        else []
+    )
+    if valid:
+        data[UNCOVERED_RECOMMENDATIONS_KEY] = valid
+    else:
+        data.pop(UNCOVERED_RECOMMENDATIONS_KEY, None)
 
 
 def adopt_arm_impact(findings: list[dict], manifest: dict | None) -> list[str]:
@@ -7291,6 +9294,28 @@ def _harness_wrote_note(remediation: object) -> bool:
     return any(mark in note for note in notes for mark in HARNESS_NOTE_MARKS)
 
 
+def _holds_rule_failed_text(finding: dict) -> bool:
+    """Whether `finding`'s remediation note or a command-bearing recommendation
+    field holds text that `withhold_rule_failing_remediations` wrote.
+
+    The carry does not copy such a pair: the guard runs again after the carry
+    and writes its text again when this run's command fails too, so a copy
+    would put a withheld-command sentence over this run's right text. It is
+    not in `HARNESS_NOTE_MARKS`, because a scheduled close can replay it: the
+    guard leaves its own output alone. The note before the route-note cut
+    (`ROUTE_UNCUT_NOTE_FIELD`) counts too: the carry puts it back as the
+    note."""
+    remediation = finding.get("remediation")
+    recommendation = finding.get("recommendation")
+    texts: list[object] = []
+    if isinstance(remediation, dict):
+        texts += [remediation.get(field) for field in ("note", ROUTE_UNCUT_NOTE_FIELD)]
+    if isinstance(recommendation, dict):
+        texts += [recommendation.get(field) for field in COMMAND_BEARING_RECOMMENDATION_FIELDS]
+    marks = [*RULE_FAILED_NOTES.values(), RULE_FAILED_RISK.split("{", 1)[0]]
+    return any(isinstance(text, str) and mark in text for text in texts for mark in marks)
+
+
 def _remediation_may_carry(before: object, now: object) -> bool:
     """Whether the previous run's remediation can replace this run's.
 
@@ -7308,6 +9333,9 @@ def _remediation_may_carry(before: object, now: object) -> bool:
     that wrote the other parts runs again after the carry, so a copied note
     gets the text two times, or keeps a statement that is not true for this
     run.
+
+    Not when the previous remediation does not pass the rules that
+    `validate_findings` has for a new one: a known `kind`, a string `note`.
     """
     if not isinstance(before, dict) or not isinstance(now, dict):
         return False
@@ -7315,7 +9343,359 @@ def _remediation_may_carry(before: object, now: object) -> bool:
         return False
     if before.get("kind") == MANUAL_REMEDIATION_KIND and now.get("kind") != MANUAL_REMEDIATION_KIND:
         return False
+    if before.get("kind") not in REMEDIATION_KINDS or not isinstance(before.get("note", ""), str):
+        return False
     return not (_harness_wrote_note(before) or _harness_wrote_note(now))
+
+
+def _command_names_another_cluster(finding: dict, command: str) -> bool:
+    """Whether a `clusters update` `command` is for a cluster other than `finding`'s.
+
+    The finding's `cluster` is `project/location/name`. Each part the command
+    gives as a literal must agree. False where there is nothing to compare: a
+    `cluster` of another shape (`project/<id>`), a command `_parse_update_target`
+    cannot read, a placeholder, a shell variable or a resource path
+    (`COMMAND_UNCOMPARED_MARKS`), a project given by number.
+    """
+    parts = str(finding.get("cluster") or "").split("/")
+    if len(parts) != CLUSTER_TARGET_SEGMENTS or not command.startswith(CLUSTERS_UPDATE_PREFIX):
+        return False
+    target = _parse_update_target(command)
+    if target is None:
+        return False
+    name, location, project = target
+    if project.isdigit():
+        project = ""
+    project_id, cluster_location, cluster_name = parts
+    return any(
+        given
+        and not any(mark in given for mark in COMMAND_UNCOMPARED_MARKS)
+        and given.lower() != want.lower()
+        for given, want in (
+            (name, cluster_name),
+            (location, cluster_location),
+            (project, project_id),
+        )
+    )
+
+
+def _excerpt_networks(finding: dict) -> set:
+    """The address ranges in `finding`'s excerpt, for a check in
+    `OWNER_VALUE_FROM_EVIDENCE_CHECKS`; empty for any other check. A default
+    route is left out: restating it keeps the endpoint open."""
+    evidence = finding.get("evidence")
+    if str(finding.get("check") or "") not in OWNER_VALUE_FROM_EVIDENCE_CHECKS or not isinstance(evidence, dict):
+        return set()
+    networks = set()
+    for token in EXCERPT_NETWORK_PATTERN.findall(str(evidence.get("excerpt") or "")):
+        try:
+            network = ipaddress.ip_network(token, strict=False)
+        except ValueError:
+            continue
+        if network.prefixlen:
+            networks.add(network)
+    return networks
+
+
+def _literal_networks(text: str) -> set:
+    """Every address or range written as a literal anywhere in `text`
+    (`LITERAL_NETWORK_PATTERNS`), read with no shell or `gcloud` grammar."""
+    networks = set()
+    for pattern in LITERAL_NETWORK_PATTERNS:
+        for token in pattern.findall(text):
+            try:
+                networks.add(ipaddress.ip_network(token, strict=False))
+            except ValueError:
+                continue
+    return networks
+
+
+def _names_owner_flag(finding: dict, text: str) -> bool:
+    """Whether `text` names a flag in `OWNER_SUPPLIED_FLAGS` for `finding`'s check."""
+    return any(flag in text for flag in OWNER_SUPPLIED_FLAGS.get(str(finding.get("check") or ""), ()))
+
+
+def _invented_networks(finding: dict, text: str) -> set:
+    """The literal addresses in `text` that the cluster's own list in the
+    excerpt does not hold (`_excerpt_networks`)."""
+    return _literal_networks(text) - _excerpt_networks(finding)
+
+
+def _text_gives_owner_value(finding: dict, text: str) -> bool:
+    """Whether `text` names a flag in `OWNER_SUPPLIED_FLAGS` for `finding`'s
+    check and holds a literal address anywhere. A range the excerpt holds
+    does not count for a check in `OWNER_VALUE_FROM_EVIDENCE_CHECKS`.
+
+    Fail closed: the text is not split into commands, words or list items,
+    so no way of writing the value (an operator after it, `^DELIM^`, quotes,
+    a comment, a variable set on another line) puts a range out of sight.
+    A literal on another flag of the same text fails it too."""
+    return _names_owner_flag(finding, text) and bool(_invented_networks(finding, text))
+
+
+def _command_changes_service_owned_rule(finding: dict, command: str) -> bool:
+    """Whether `command` deletes or updates the firewall rule a §2.6 finding
+    names, when the finding's excerpt says GKE wrote that rule for a Service.
+    GKE reconciles the rule back, so the fix is the Service's
+    `spec.loadBalancerSourceRanges`. False for any other check, a finding
+    whose excerpt does not say so, and a command `shlex` cannot read."""
+    if str(finding.get("check") or "") not in SERVICE_OWNED_RULE_CHECKS:
+        return False
+    evidence = finding.get("evidence")
+    excerpt = str(evidence.get("excerpt") or "") if isinstance(evidence, dict) else ""
+    obj = str(finding.get("object") or "")
+    if SERVICE_OWNED_RULE_PHRASE not in excerpt or not obj.startswith(FIREWALL_RULE_OBJECT_PREFIX):
+        return False
+    rule = obj.removeprefix(FIREWALL_RULE_OBJECT_PREFIX)
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return False
+    if FIREWALL_RULES_GROUP not in argv:
+        return False
+    rest = argv[argv.index(FIREWALL_RULES_GROUP) + 1:]
+    return bool(rest) and rest[0] in FIREWALL_RULE_WRITE_VERBS and rule in rest[1:]
+
+
+# One row per rule on a published remediation, carried or this run's: its
+# name in the run log, and whether a text fails it for a finding. The
+# owner-value rule reads a whole text (`_text_gives_owner_value`); the others
+# read one gcloud command at a time and answer False where they cannot tell,
+# so a command they cannot read is not refused.
+CARRY_RULES: tuple[tuple[str, Callable[[dict, str], bool]], ...] = (
+    (CARRY_RULE_OTHER_CLUSTER, _command_names_another_cluster),
+    (CARRY_RULE_OWNER_VALUE, _text_gives_owner_value),
+    (CARRY_RULE_SERVICE_OWNED_RULE, _command_changes_service_owned_rule),
+)
+
+
+def _texts_failed_rule(finding: dict, texts: list[object]) -> str:
+    """The first `CARRY_RULES` rule that `texts` fail for `finding`, or `""`:
+    the owner-value rule on each whole text, the others on each gcloud
+    command in them."""
+    strings = [text for text in texts if isinstance(text, str)]
+    commands = [command for text in strings for command, _line in _gcloud_commands(text)]
+    for name, fails in CARRY_RULES:
+        pieces = strings if name == CARRY_RULE_OWNER_VALUE else commands
+        if any(fails(finding, piece) for piece in pieces):
+            return name
+    return ""
+
+
+def _carry_rule_failed(finding: dict, source: dict) -> str:
+    """The first `CARRY_RULES` rule that `source`'s `recommendation` and
+    `remediation` fail for `finding`, or `""`.
+
+    Every field that publishes a command is read: the note, the note before
+    the route-note cut, which the carry puts back, and the Recommendation and
+    confirm lines.
+    """
+    remediation = source.get("remediation")
+    recommendation = source.get("recommendation")
+    texts: list[object] = []
+    if isinstance(remediation, dict):
+        texts += [remediation.get(field) for field in ("note", ROUTE_UNCUT_NOTE_FIELD)]
+    if isinstance(recommendation, dict):
+        texts += [recommendation.get(field) for field in COMMAND_BEARING_RECOMMENDATION_FIELDS]
+    return _texts_failed_rule(finding, texts)
+
+
+def _span_failed_rule(finding: dict, span: str, owner_value_failed: bool) -> str:
+    """The first rule that one logical line `span` of a text fails for
+    `finding`, or `""`. The owner-value rule judges the whole text, so
+    `owner_value_failed` says whether the text failed it; a line then fails
+    it when it names an owner flag or holds a literal address the excerpt
+    does not."""
+    commands = [command for command, _line in _gcloud_commands(span)]
+    for name, fails in CARRY_RULES:
+        if name == CARRY_RULE_OWNER_VALUE:
+            if owner_value_failed and (
+                _names_owner_flag(finding, span) or _invented_networks(finding, span)
+            ):
+                return name
+        elif any(fails(finding, command) for command in commands):
+            return name
+    return ""
+
+
+def _prose_lines(text: str) -> str:
+    """`text`, what a `gcloud` note kept with no gcloud command in it, as
+    prose for a `manual` note: blank and fence lines dropped, a `#`
+    comment's mark taken off, the rest joined into one paragraph."""
+    lines = (line.strip() for line in text.split("\n"))
+    return NOTE_SEPARATOR.join(
+        line.removeprefix(SHELL_COMMENT_PREFIX.strip()).strip()
+        for line in lines
+        if line and not _fence_marker(line)
+    )
+
+
+def _fence_marker(line: str) -> str:
+    """The run of fence characters that opens a code fence on `line`, or `""`."""
+    stripped = line.strip()
+    char = stripped[:1]
+    if char not in FENCE_CHARS:
+        return ""
+    run = len(stripped) - len(stripped.lstrip(char))
+    return stripped[:run] if run >= MIN_FENCE_LENGTH else ""
+
+
+def _closes_fence(line: str, marker: str) -> bool:
+    """Whether `line` closes the fence `marker` opened: the same character,
+    at least as many, and nothing else."""
+    stripped = line.strip()
+    return len(stripped) >= len(marker) and stripped == marker[0] * len(stripped)
+
+
+def _drop_empty_fences(text: str) -> str:
+    """`text` without each fenced block whose lines are all blank."""
+    lines = text.split("\n")
+    out: list[str] = []
+    index = 0
+    while index < len(lines):
+        marker = _fence_marker(lines[index])
+        close = next(
+            (end for end in range(index + 1, len(lines)) if marker and _closes_fence(lines[end], marker)),
+            None,
+        )
+        if close is None:
+            out.append(lines[index])
+            index += 1
+            continue
+        if any(line.strip() for line in lines[index + 1 : close]):
+            out.extend(lines[index : close + 1])
+        index = close + 1
+    return "\n".join(out)
+
+
+def _join_guard_text(first: str, second: str) -> str:
+    """`first` and `second`, the guard's sentence and what a text kept, as
+    one text. A fence line with text after it does not close the fence, and
+    one with text before it opens none, so where a fence line meets the
+    join they are a paragraph apart."""
+    if not first or not second:
+        return first or second
+    at_fence = _fence_marker(first.split("\n")[-1]) or _fence_marker(second.split("\n")[0])
+    return (ROUTE_PARAGRAPH_BREAK if at_fence else NOTE_SEPARATOR).join((first, second))
+
+
+def _drop_failing_commands(finding: dict, text: str) -> tuple[str, str]:
+    """`(kept, rule)`: `text` with each logical line that fails a
+    `CARRY_RULES` rule taken out, and the first rule failed; or
+    `(text, "")`.
+
+    A line at a time, so a passing command beside a failing one stays: a
+    `public-control-plane` note holds the IP command and the DNS command, and
+    a wrong range in the first is no reason to drop the second. No line is
+    rewritten. When the text fails the owner-value rule, every line that
+    names an owner flag or holds an invented literal address goes. A failing
+    line goes whole, prose and all, with the `#` comment lines right above
+    it, and a fenced block left empty goes too."""
+    lines = text.split("\n")
+    owner_value_failed = _text_gives_owner_value(finding, text)
+    kept: list[str] = []
+    rule = ""
+    for first, last, _joined in _logical_command_spans(lines):
+        span = "\n".join(lines[first : last + 1])
+        failed = _span_failed_rule(finding, span, owner_value_failed)
+        if not failed:
+            kept.extend(lines[first : last + 1])
+            continue
+        rule = rule or failed
+        while kept and kept[-1].lstrip().startswith(SHELL_COMMENT_PREFIX.strip()):
+            kept.pop()
+    if not rule:
+        return text, ""
+    return _drop_empty_fences("\n".join(kept)).strip(), rule
+
+
+def withhold_rule_failing_remediations(findings: list[dict]) -> list[tuple[str, str]]:
+    """Take out of every published text each line that fails a
+    `CARRY_RULES` rule, and put that rule's `RULE_FAILED_NOTES` entry first.
+
+    `carry_unchanged_findings` never keeps a previous run's command that
+    fails a rule. This holds the same rules to this run's text, so no run
+    publishes a failing command, and no command is rewritten: the rule's
+    note stands where the command was.
+
+    `_drop_failing_commands` does the line work. A `gcloud` note that still
+    holds a gcloud command keeps its kind, with the rule's note as a `#`
+    comment above the rest; one left with none becomes `manual` and holds the
+    rule's note, then what is left as prose (`_prose_lines`), so nothing that
+    is not a command renders as shell. A `manual` or file-backed note keeps
+    its kind and path, with the rule's note before what is left. The note
+    before the route-note cut is dropped, so it cannot come back. A
+    `recommendation.action` that changed gets the rule's note in front, and
+    a `risk` gets `RULE_FAILED_RISK` after what is left. Where a fence line
+    meets the join, the two are a paragraph apart.
+
+    Returns `(id, rule)` for each finding changed, with the first rule a
+    text failed, for the caller to log.
+    """
+    changed: list[tuple[str, str]] = []
+    for finding in findings:
+        first_rule = ""
+        remediation = finding.get("remediation")
+        if isinstance(remediation, dict):
+            texts = [remediation.get(field) for field in ("note", ROUTE_UNCUT_NOTE_FIELD)]
+            failed = [_drop_failing_commands(finding, text) for text in texts if isinstance(text, str)]
+            rule = next((name for _kept, name in failed if name), "")
+            if rule:
+                first_rule = rule
+                note = RULE_FAILED_NOTES[rule]
+                kept, _ = _drop_failing_commands(finding, str(remediation.get("note") or ""))
+                remediation.pop(ROUTE_UNCUT_NOTE_FIELD, None)
+                if remediation.get("kind") != GCLOUD_REMEDIATION_KIND:
+                    remediation["note"] = _join_guard_text(note, kept)
+                elif _gcloud_commands(kept):
+                    remediation["note"] = f"{SHELL_COMMENT_PREFIX}{note}\n{kept}"
+                else:
+                    remediation["kind"] = MANUAL_REMEDIATION_KIND
+                    remediation["note"] = _join_guard_text(note, _prose_lines(kept))
+        recommendation = finding.get("recommendation")
+        if isinstance(recommendation, dict):
+            for field in COMMAND_BEARING_RECOMMENDATION_FIELDS:
+                text = recommendation.get(field)
+                if not isinstance(text, str):
+                    continue
+                kept, rule = _drop_failing_commands(finding, text)
+                if not rule:
+                    continue
+                first_rule = first_rule or rule
+                if field == RECOMMENDATION_ACTION_FIELD:
+                    recommendation[field] = _join_guard_text(RULE_FAILED_NOTES[rule], kept)
+                else:
+                    said = RULE_FAILED_RISK.format(reason=RULE_FAILED_REASONS[rule])
+                    recommendation[field] = _join_guard_text(kept, said)
+        if first_rule:
+            changed.append((str(finding.get("id") or ""), first_rule))
+    return changed
+
+
+def _evidence_for_carry_comparison(evidence: object) -> object:
+    """Return a redacted copy of `evidence` with volatile `corroboration.monthly_saving` stripped."""
+    redacted = _redact_document(evidence)
+    if not isinstance(redacted, dict) or CORROBORATION_KEY not in redacted:
+        return redacted
+    corroboration = redacted[CORROBORATION_KEY]
+    if isinstance(corroboration, dict):
+        redacted[CORROBORATION_KEY] = {
+            key: value
+            for key, value in corroboration.items()
+            if key != CORROBORATION_SAVING_KEY
+        }
+    elif isinstance(corroboration, list):
+        redacted[CORROBORATION_KEY] = [
+            {
+                key: value
+                for key, value in item.items()
+                if key != CORROBORATION_SAVING_KEY
+            }
+            if isinstance(item, dict)
+            else item
+            for item in corroboration
+        ]
+    return redacted
 
 
 def carry_unchanged_findings(findings: list[dict], previous: dict | None) -> list[str]:
@@ -7332,13 +9712,26 @@ def carry_unchanged_findings(findings: list[dict], previous: dict | None) -> lis
     and keeps `CARRIED_REMEDIATION_FIELDS` (`recommendation` and `remediation`)
     together when `_remediation_may_carry` allows it.
 
-    "Evidence did not change" is a full comparison of the `evidence` object,
-    command and excerpt. `adopt_collector_evidence` runs first and puts the
-    collector's text in both, so on an unchanged fleet the two runs agree.
-    The store keeps a redacted copy, so this run's evidence is redacted the
-    same way before the comparison. A change in severity stops the carry: the
-    collector calculates severity, so a new severity is a new observation,
-    and the old impact can give the old reason.
+    "Evidence did not change" compares the redacted `evidence` object —
+    `command`, `excerpt`, and any `corroboration` entry's stable identity
+    (`recommendation`/`insight`/`name`, `recommender`, `subtype`,
+    `description`) — while ignoring Cloud Recommender's daily-recomputed
+    `corroboration.monthly_saving`. `adopt_collector_evidence` runs first and
+    puts the collector's text in `evidence`, so on an unchanged fleet the two
+    runs agree even when the rolling saving drifts; the SOP forbids carried
+    wording from citing `monthly_saving`, while a change in `command`,
+    `excerpt`, or stable `corroboration` identity (or adding/removing
+    corroboration) still stops the carry. The store keeps a redacted copy, so
+    both sides are redacted the same way before the comparison. A change in
+    severity stops the carry: the collector calculates severity, so a new
+    severity is a new observation, and the old impact can give the old reason.
+
+    Evidence says nothing about the remediation, so a wrong one would stay
+    for as long as the evidence does. The previous `recommendation` and
+    `remediation` are not kept when they fail a `CARRY_RULES` rule, whether
+    or not this run's pass: `withhold_rule_failing_remediations`, which runs
+    next, takes out this run's failing text, so a wrong previous
+    pair is never what the run publishes.
 
     The copied text did not go through `validate_findings` in this run, so
     `normalise_finding_commands` runs on it again.
@@ -7358,13 +9751,21 @@ def carry_unchanged_findings(findings: list[dict], previous: dict | None) -> lis
         before = before_by_id.get(fid)
         if before is None:
             continue
-        if before.get("evidence") != _redact_document(finding.get("evidence")):
+        if _evidence_for_carry_comparison(before.get("evidence")) != _evidence_for_carry_comparison(
+            finding.get("evidence")
+        ):
             continue
         if before.get("severity") != finding.get("severity"):
             continue
         fields = list(CARRIED_FINDING_FIELDS)
-        if _remediation_may_carry(before.get("remediation"), finding.get("remediation")):
-            fields.extend(CARRIED_REMEDIATION_FIELDS)
+        if _remediation_may_carry(
+            before.get("remediation"), finding.get("remediation")
+        ) and not _holds_rule_failed_text(before):
+            failed = _carry_rule_failed(finding, before)
+            if failed:
+                log(f"{fid}: the previous run's remediation is not carried forward ({failed}).")
+            else:
+                fields.extend(CARRIED_REMEDIATION_FIELDS)
         changed = False
         for field in fields:
             if field in before and before[field] != finding.get(field):
@@ -7382,7 +9783,8 @@ def _strip_route_notes(remediation: object) -> None:
 
     `disclose_manual_remediation_routes` writes them again from this run's
     manifest after the carry, and calls this for a finding in its `skip` set,
-    which gets no route note. When the previous run cut the worker's note to give the route notes room,
+    which gets no route note. The Config Connector note of
+    `disclose_stalled_kcc_remediations` goes too, for the same reason. When the previous run cut the worker's note to give the route notes room,
     the note before the cut (`ROUTE_UNCUT_NOTE_FIELD`) comes back in its place.
     """
     if not isinstance(remediation, dict):
@@ -7391,6 +9793,11 @@ def _strip_route_notes(remediation: object) -> None:
     note = uncut if isinstance(uncut, str) else str(remediation.get("note") or "")
     if ROUTE_NOTE_PATTERN.search(note):
         note = ROUTE_NOTE_SPACED_PATTERN.sub("", note).strip()
+    # The Config Connector note is stripped and written again the same way
+    # (`disclose_stalled_kcc_remediations`), so a carried note never keeps a
+    # stall that this run's manifest does not show.
+    if KCC_STALLED_NOTE_PATTERN.search(note):
+        note = KCC_STALLED_NOTE_PATTERN.sub("", note).strip()
     if isinstance(uncut, str) or note != remediation.get("note"):
         remediation["note"] = note
 
@@ -7439,7 +9846,7 @@ def _declared_ids(data: dict) -> set[str]:
     }
 
 
-def still_flagged_ids(manifest: dict | None, data: dict) -> set[str]:
+def still_flagged_ids(manifest: dict | None, data: dict, carried: Iterable[str] = ()) -> set[str]:
     """The finding ids the collector still flags that the document has not declared.
 
     The one set both `finish` branches subtract, built from the manifest and
@@ -7453,7 +9860,11 @@ def still_flagged_ids(manifest: dict | None, data: dict) -> set[str]:
     release a still-flagged finding: that entry claims the object is gone, and
     the collector says it is not.
     """
-    return collector_flagged_ids(manifest) - _declared_ids(data)
+    # A noted object that a previous finding carries (`carried`, the previous
+    # ledger ids) is held the same way: the collector could not see it, so
+    # the run cannot say that its finding went away (`noted_ids`).
+    noted = noted_ids(manifest) & set(carried)
+    return (collector_flagged_ids(manifest) | noted) - _declared_ids(data)
 
 
 def collector_held_entries(
@@ -7463,6 +9874,7 @@ def collector_held_entries(
     exclude: set[str],
     previous_body: str | None,
     preview_from_candidates: bool = False,
+    carried_ids: Iterable[str] = (),
 ) -> list[dict]:
     """The findings the collector still flags that this run must carry, sorted by id.
 
@@ -7502,7 +9914,11 @@ def collector_held_entries(
     purposes of the close whatever the document says. `data` is what releases
     one: an entry under `declared`, per `still_flagged_ids`.
     """
-    flagged = still_flagged_ids(manifest, data) - set(exclude)
+    # A noted id is held only where the previous ledger's marker carries it,
+    # which the intersection below checks. The dry run reads no ledger, so
+    # it previews no noted id.
+    carried = () if preview_from_candidates else noted_ids(manifest)
+    flagged = still_flagged_ids(manifest, data, carried) - set(exclude)
     if not flagged:
         return []
     if preview_from_candidates:
@@ -7514,6 +9930,10 @@ def collector_held_entries(
         clusters = {str(entry.get("name") or "") for entry in _manifest_clusters(manifest)}
         marker_ids, _ = previous_marker_ids(previous_body, flagged, clusters)
         held_ids = [fid for fid in marker_ids if fid in flagged]
+        # A noted id the ledger carried without a rendered row: the body cut
+        # it for space, and `carried_ids` (every id the ledger carried) still
+        # names it. Its identity comes from `noted_objects` below.
+        held_ids += sorted((set(carried_ids) & noted_ids(manifest) & flagged) - set(held_ids))
         respelled = _respelled_rows(previous_body, flagged, clusters)
         # Titles from the rows that recorded a location, not from every
         # heading. `held_row_from_id` renders a heading too -- "<id> (carried
@@ -7552,6 +9972,24 @@ def collector_held_entries(
             "object": str(candidate.get("object") or ""),
             "commands": [command or COLLECTOR_COMMAND_UNRECORDED],
         }
+    # A noted object has no candidate. Its identity is the note's, and its
+    # command is its own read; the check's joined record, which can be
+    # clipped before that read, only when the entry carries none.
+    for entry, identity, own_command in _noted_objects(manifest):
+        commands = [
+            str(command.get("command") or "")
+            for command in entry.get("commands") or []
+            if isinstance(command, dict) and command.get("rc") == 0 and command.get("check") == identity["check"]
+        ]
+        command = own_command or (commands[0] if commands else "").strip()
+        by_ledger_id.setdefault(
+            published_id(identity),
+            {
+                **identity,
+                "commands": [command or COLLECTOR_COMMAND_UNRECORDED],
+                NOTED_HELD_KEY: True,
+            },
+        )
     held: list[dict] = []
     for fid in held_ids:
         identity = by_ledger_id.get(fid)
@@ -7577,8 +10015,14 @@ def cap_held_entries(entries: list[dict]) -> tuple[list[dict], list[dict]]:
     return entries[:MAX_HELD_IDS], entries[MAX_HELD_IDS:]
 
 
-def uncorroborated_findings(findings: list[dict], manifest: dict | None) -> set[str]:
+def uncorroborated_findings(
+    findings: list[dict], manifest: dict | None, carried: Iterable[str] = ()
+) -> set[str]:
     """Findings published under a slug the collector ran and did not flag them for.
+
+    `carried` is the ids the previous ledger carried (`published_id`
+    spelling): a noted object's finding is exempt only when it is one of
+    them — see the note at the bottom.
 
     The inverse of `unpublished_candidates`, and the direction nothing was
     watching. That one asks what the collector saw and the document did not
@@ -7624,11 +10068,25 @@ def uncorroborated_findings(findings: list[dict], manifest: dict | None) -> set[
             if isinstance(command, dict) and command.get("rc") == 0
         )
     flagged = _flagged_identities(manifest)
+    # A noted object was read but not seen, so its check did not pass it: a
+    # finding CARRIED on one is not uncorroborated (`noted_ids`). Only a
+    # carried one — the previous ledger's ids, as the caller read them. A
+    # new finding the model wrote about a noted object is a verdict nothing
+    # observed, and it is disclosed as uncorroborated like any other; the
+    # sweep already passes over it through `not_visible`, so this changes
+    # what is said, not what is opened. With no carried ids (a dry run reads
+    # no ledger), no noted id is exempt.
+    carried_ids = {str(fid) for fid in carried}
+    noted = {
+        derive_finding_id(identity)
+        for _entry, identity, _command in _noted_objects(manifest)
+        if published_id(identity) in carried_ids
+    }
     return {
         str(finding.get("id") or "")
         for finding in findings
         if str(finding.get("check") or "") in ran.get(str(finding.get("cluster") or ""), set())
-        and derive_finding_id(finding) not in flagged
+        and derive_finding_id(finding) not in flagged | noted
     }
 
 
@@ -7844,8 +10302,9 @@ def withhold_unsearched_postures(data: dict, record: dict | None) -> list[dict]:
     record names. A partial list is no search, per the SOP.
 
     What goes: every finding whose check is declarable, the dangling-target
-    `hpa-cannot-scale` fault included, because it shares its slug with the
-    `min == max` posture and this side cannot tell them apart; the allow-all
+    `hpa-cannot-scale` fault and the at-ceiling `single-zone-nodepool` arm
+    included, because each shares its slug with a posture and this side
+    does not read the excerpt to tell them apart; the allow-all
     `NetworkPolicy/` fault of `netpol-missing` stays, because its object does
     tell it apart (`_is_namespace_object`). What stays: the
     faults, and every `declared[]` entry, each of which cites the file it
@@ -7929,98 +10388,12 @@ def _declared_intent_gap(data: dict) -> str | None:
             f"; a dangling-target {DUAL_SHAPE_CHECK} shares its slug with the "
             "min == max posture and is held back with the postures"
         )
+    if any(str(f.get("check", "")) == ZONE_ARM_CHECK and _is_ceiling_arm(f) for f in findings):
+        tail += (
+            f"; a {ZONE_ARM_CHECK} at its autoscaling ceiling shares its slug with the "
+            "zone-locked posture and is held back with the postures"
+        )
     return f"declared intent: {what} — {where}{tail}"
-
-
-def _split_note(text: str) -> tuple[str, str] | None:
-    """`(frontmatter, body)` of a note that opens with `---`, or None when it does not.
-
-    None for a file that does not open with the delimiter, or opens one and
-    never closes it: neither is an OKF note, and neither declares anything.
-    A leading UTF-8 byte-order mark is not part of the first line: without
-    this a note saved by an editor that writes one would be read, counted
-    as searched and declare nothing, with no warning anywhere.
-
-    A delimiter starts at column 0. YAML's document markers do, and an
-    indented `---` or `...` inside a block scalar (`notes: |` holding a
-    horizontal rule) is content; closing the frontmatter there would hand
-    PyYAML a truncated prefix and drop every `declares:` item after it,
-    with the note read and the repository counted as searched.
-    """
-    lines = normalise_newlines(text).lstrip(UTF8_BOM).split("\n")
-    if not lines or lines[0].rstrip() != FRONTMATTER_DELIMITER:
-        return None
-    for index in range(1, len(lines)):
-        if lines[index].rstrip() in FRONTMATTER_END_DELIMITERS:
-            return "\n".join(lines[1:index]), "\n".join(lines[index + 1 :])
-    return None
-
-
-def split_frontmatter(text: str) -> str | None:
-    """The YAML between a leading `---` line and the next `---`/`...` line, or None."""
-    split = _split_note(text)
-    return split[0] if split is not None else None
-
-
-def _note_excerpt(front: dict, text: str, path: str) -> str:
-    """What the ledger's Declaration cell shows: the note's title, else its first heading, else its path."""
-    title = front.get(OKF_TITLE_KEY)
-    if isinstance(title, str) and title.strip():
-        return clip_text(title, MAX_TITLE_CHARS)
-    split = _split_note(text)
-    body = split[1] if split is not None else text
-    for heading in HEADING_RE.finditer(strip_fenced_blocks(body)):
-        # A heading that is nothing but its closing sequence (`# ###`) is
-        # empty once trimmed, and an empty excerpt names nothing.
-        text = heading.group("text").rstrip(HEADING_TRAILER_CHARS)
-        if text:
-            return clip_text(text, MAX_TITLE_CHARS)
-    return clip_text(path, MAX_TITLE_CHARS)
-
-
-def _read_declares(text: str, *, where: str | None) -> tuple[dict | None, list | None, str | None]:
-    """`(frontmatter, declares, reason)`: the note's `declares` list, or why there is none.
-
-    The one ladder every reader of a note walks. `parse_declarations` walks it
-    with `where` set and logs the two shapes the SOP promises a WARNING for
-    (frontmatter that is not YAML, a `declares` that is not a list); the pool
-    verifier walks it with `where` None to print the reason to an operator, so
-    the explanation it gives is this function's and cannot drift from the
-    parser's. `reason` is None when `declares` is a non-empty list, which may
-    still yield nothing once each item is checked.
-    """
-    import yaml
-
-    front_text = split_frontmatter(text)
-    if front_text is None:
-        return None, None, "it has no frontmatter: the first line must be `---` and a `---` or `...` line must close it"
-    try:
-        front = yaml.safe_load(front_text)
-    except (yaml.YAMLError, ValueError, RecursionError) as exc:
-        # The other two are PyYAML's own, raised outside the `YAMLError`
-        # tree: an unquoted `2026-02-30` or `T25:00` is resolved as a
-        # timestamp and built with `datetime`, which raises `ValueError`,
-        # and the pure-Python loader composes nested flow collections
-        # recursively, so a few hundred nested `[` raise `RecursionError`.
-        # Left uncaught either would cost the repository its entry, not the
-        # note its declaration.
-        if where is not None:
-            log(f"WARNING: {where}: frontmatter is not valid YAML ({exc}); no declaration read from it.")
-        return None, None, f"its frontmatter is not valid YAML ({type(exc).__name__})"
-    if not isinstance(front, dict):
-        return None, None, f"its frontmatter is a YAML {type(front).__name__}, not a mapping, so it is not an OKF note"
-    if OKF_TYPE_KEY not in front:
-        return None, None, f"its frontmatter has no `{OKF_TYPE_KEY}`, so it is not an OKF note"
-    declares = front.get(DECLARES_KEY)
-    if declares is None:
-        return front, None, f"its frontmatter has no `{DECLARES_KEY}` list"
-    if not isinstance(declares, list):
-        if where is not None:
-            log(f"WARNING: {where}: `{DECLARES_KEY}` must be a list of items; none read.")
-        return front, None, f"its `{DECLARES_KEY}` is not a list"
-    if not declares:
-        return front, [], f"its `{DECLARES_KEY}` list is empty"
-    return front, declares, None
 
 
 def explain_empty_declarations(text: str) -> str | None:
@@ -8035,306 +10408,57 @@ def explain_empty_declarations(text: str) -> str | None:
     return reason
 
 
-def parse_declarations(
-    text: str, *, repo: str, path: str, declarable: frozenset[str]
-) -> list[dict]:
-    """The declarations one note carries, each as the entry `finish` joins on.
+def _today_utc() -> date:
+    """The calendar day a declaration's `expires` is held against."""
+    return datetime.now(timezone.utc).date()
 
-    A note counts when it is an OKF document — frontmatter carrying `type` —
-    whose `declares` is a list. Each item needs `check` (a declarable slug),
-    `namespace` (a string, empty for a cluster-scoped object) and `object` as
-    `Kind/name`; `cluster` is optional and, when present, a non-empty string.
-    An item that fails any of that is skipped with a warning naming the file
-    and the item, and the rest of the note still counts: one typo silences one
-    declaration, not the file.
 
-    Frontmatter that PyYAML cannot parse yields nothing for the file, with a
-    warning; a file with no frontmatter, no `type` or no `declares` yields
-    nothing and says nothing, because most notes are not declarations.
+def declaration_expired(entry: dict, today: date | None = None) -> bool:
+    """Whether `entry`'s `expires` names a day before `today` (UTC).
+
+    A declaration stands through the day it names: an owner who writes the
+    last day of a review period means that day. An entry without the field,
+    or with one that is not a date, is not expired by this test; the filed
+    shape is `split_expired_declarations`' to refuse.
     """
-    where = f"{repo}:{path}"
-    front, declares, _reason = _read_declares(text, where=where)
-    if not declares:
-        return []
-    excerpt = _note_excerpt(front, text, path)
-    out: list[dict] = []
-    for index, item in enumerate(declares):
-        item_where = f"{where} {DECLARES_KEY}[{index}]"
-        if not isinstance(item, dict):
-            log(f"WARNING: {item_where}: expected an object; skipped.")
-            continue
-        missing = [
-            field
-            for field in DECLARATION_ITEM_FIELDS
-            if not isinstance(item.get(field), str)
-        ]
-        if missing:
-            log(f"WARNING: {item_where}: missing or non-string {', '.join(missing)}; skipped.")
-            continue
-        check = item["check"].strip()
-        if check not in declarable:
-            if any(check in spec.declarable for spec in AUDITS.values()):
-                # Another stream's posture: the note is read by every stream
-                # and each takes its own items, so this is not a malformed item.
-                log(f"NOTE: {item_where}: {check!r} is another stream's posture; not this one's to move.")
-            else:
-                log(
-                    f"WARNING: {item_where}: {check!r} is not a check a declaration may "
-                    "justify; skipped."
-                )
-            continue
-        raw_object = item["object"].strip()
-        # Each side of the slash on its own: `Deployment / api` is a hand-typed
-        # spelling of `Deployment/api`. The join would fold the spacing anyway,
-        # since it reduces each field as the finding id does; stripping here
-        # keeps the filed entry, and the `Kind/name` the ledger prints from it,
-        # in the canonical spelling.
-        kind, _, name = (part.strip() for part in raw_object.partition("/"))
-        if not kind or not name or "/" in name:
-            log(f"WARNING: {item_where}: object must be Kind/name, got {raw_object!r}; skipped.")
-            continue
-        obj = f"{kind}/{name}"
-        scope_reason = _rollup_scope_reason(check, obj, item["namespace"])
-        if scope_reason:
-            # Said here, where every item passes: `finish` refuses the item
-            # on the join too, but only where a finding meets its key, and
-            # silently on the manifest route.
-            log(f"WARNING: {item_where}: {obj!r} {scope_reason}; a declaration names one object, never a roll-up; skipped.")
-            continue
-        namespace = item["namespace"].strip()
-        if namespace and check in UNNAMESPACED_CHECKS:
-            # The finding for these checks carries no namespace (the
-            # validator empties the worker's, `fold_unnamespaced_check`); an
-            # owner who wrote one here meant the same object, and an item
-            # filed as written would join nothing.
+    expires = parse_declaration_expiry(entry.get(DECLARATION_EXPIRES_FIELD))
+    if expires is None:
+        return False
+    return datetime.strptime(expires, DECLARATION_EXPIRES_FORMAT).date() < (today or _today_utc())
+
+
+def split_expired_declarations(
+    declarations: list[dict], today: date | None = None
+) -> tuple[list[dict], list[dict]]:
+    """`start`'s entries as `(standing, expired)`, each in the order filed.
+
+    The standing list is what every consumer of the file joins, shields or
+    declares from; the expired list is what `apply_declarations` reports
+    against a finding it would otherwise have moved. An entry whose filed
+    `expires` is not a date in the format is one `parse_declarations` never
+    wrote, so it is applied on neither side and said on stderr.
+    """
+    standing: list[dict] = []
+    expired: list[dict] = []
+    for entry in declarations:
+        raw = entry.get(DECLARATION_EXPIRES_FIELD)
+        if raw is not None and parse_declaration_expiry(raw) is None:
             log(
-                f"NOTE: {item_where}: {check!r} names an object outside any namespace; "
-                f"namespace {namespace!r} is read as empty."
+                f"WARNING: {entry.get('repo', '')}:{entry.get('path', '')}: filed "
+                f"{DECLARATION_EXPIRES_FIELD} {raw!r} is not a {DECLARATION_EXPIRES_FORMAT_HINT} "
+                "date; the entry is not applied."
             )
-            namespace = ""
-        entry = {
-            "check": check,
-            "namespace": namespace,
-            "object": obj,
-            "repo": repo,
-            "path": path,
-            "excerpt": excerpt,
-        }
-        if DECLARATION_CLUSTER_FIELD in item:
-            cluster = item[DECLARATION_CLUSTER_FIELD]
-            if not isinstance(cluster, str) or not cluster.strip():
-                log(
-                    f"WARNING: {item_where}: {DECLARATION_CLUSTER_FIELD} must be a "
-                    "non-empty string when present, or omitted for a fleet-wide "
-                    "declaration; skipped."
-                )
-                continue
-            entry[DECLARATION_CLUSTER_FIELD] = cluster.strip()
-        out.append(entry)
-    return out
-
-
-def _symlinked_component(tree: Path, relative: str) -> str | None:
-    """The first component of `relative` under `tree` that is a symlink, or None.
-
-    Repo-relative, for the warning that names it.
-    """
-    probe = Path(tree)
-    for part in PurePosixPath(relative).parts:
-        probe = probe / part
-        if probe.is_symlink():
-            return probe.relative_to(tree).as_posix()
-    return None
-
-
-def read_intent_paths(tree: Path, repo: str) -> list[str]:
-    """The repo-relative prefixes `.kube-agents/intent.yaml` bounds the search to.
-
-    An empty list means the whole tree, and stderr says why: the file (or its
-    directory) is a symlink, is absent, is not YAML, has no `paths` list, or
-    names a path the remediation-path rules or the broker's path validator
-    refuse. Any one bad path discards the whole bound rather than the one
-    path, because a bound that silently narrowed itself would read as the
-    owner's choice.
-    """
-    import yaml
-
-    # Lazy, as `gitops_workspace` is (the module comment on `sys.path`).
-    import workspace_paths
-
-    intent = tree / INTENT_FILE
-    where = f"{repo}:{INTENT_FILE}"
-    # Before `is_file`, which follows a link. A directory-mode tree is a real
-    # clone and git materialises a committed symlink, so the one file that
-    # sets the bound is held to the rule `note_paths` applies to every note:
-    # a link is a path out of the copy the bound is checked against.
-    linked = _symlinked_component(tree, INTENT_FILE)
-    if linked is not None:
-        log(
-            f"WARNING: {where}: `{linked}` is a symbolic link, which is never "
-            "followed; searching the whole tree."
-        )
-        return []
-    if not intent.is_file():
-        log(f"{where}: absent; searching the whole tree.")
-        return []
-    try:
-        data = yaml.safe_load(intent.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
-        # `ValueError`: an unquoted date PyYAML resolves and `datetime` refuses;
-        # `RecursionError`: a flow collection nested past the recursion limit.
-        # Both as in `parse_declarations`.
-        log(f"WARNING: {where}: unreadable ({exc}); searching the whole tree.")
-        return []
-    paths = data.get(INTENT_PATHS_KEY) if isinstance(data, dict) else None
-    if not isinstance(paths, list) or not paths:
-        log(
-            f"WARNING: {where}: `{INTENT_PATHS_KEY}` must be a non-empty list of "
-            "repo-relative prefixes; searching the whole tree."
-        )
-        return []
-    out: list[str] = []
-    for index, raw in enumerate(paths):
-        item = f"{INTENT_PATHS_KEY}[{index}]"
-        try:
-            if not isinstance(raw, str):
-                raise ValidationError(f"{item}: expected a string")
-            prefix = _require_repo_relative(raw.rstrip("/"), item)
-            # The broker's validator, on the spelling the copy is asked for.
-            # The remediation-path rules let surrounding whitespace (a quoted
-            # `"knowledge/ "`) and a control character through; a content-mode
-            # `clone --prefix` runs the prefix through `validate_path` and
-            # exits non-zero on them, which would leave the repository
-            # unsearched every run with the clone blamed, while directory
-            # mode read the whole tree. Refused here, in both modes, the
-            # bound falls to the whole tree with the reason named.
-            try:
-                workspace_paths.validate_path(prefix)
-            except workspace_paths.WorkspaceError as exc:
-                raise ValidationError(f"{item}: {exc}") from exc
-            out.append(prefix)
-        except ValidationError as exc:
-            log(f"WARNING: {where}: {exc}; searching the whole tree.")
-            return []
-    return out
-
-
-def _under_prefixes(path: str, prefixes: list[str]) -> bool:
-    return not prefixes or any(path == p or path.startswith(p + "/") for p in prefixes)
-
-
-def _unmatched_prefixes(tree: Path, prefixes: list[str], skipped: tuple[str, ...] = ()) -> list[str]:
-    """The prefixes in `prefixes` with nothing behind them in the copy at `tree`.
-
-    A prefix is matched when it names a file or directory in the copy — not
-    through a symlink at any component of it, which the walk never follows —
-    or when the broker reported skipping a file under it, which is a file
-    the repository has even though the copy does not. Git tracks no empty
-    directory, so a prefix that matches nothing names nothing at this commit.
-    """
-    out: list[str] = []
-    for prefix in prefixes:
-        # `Path.is_symlink` inspects the last component only; a prefix behind
-        # a linked directory exists through the link and the walk, which
-        # never enters one, would read nothing under it while the bound
-        # stood, and the repository would be credited with a search.
-        if _symlinked_component(tree, prefix) is not None or not (tree / prefix).exists():
-            if not any(_under_prefixes(path, [prefix]) for path in skipped):
-                out.append(prefix)
-    return out
-
-
-def _whole_tree_for_unmatched(repo: str, unmatched: list[str]) -> None:
-    log(
-        f"WARNING: {repo}:{INTENT_FILE}: {', '.join(f'`{p}`' for p in unmatched)} "
-        "names nothing in the repository at this commit; searching the whole tree."
-    )
-
-
-def _bounds_searched_notes(rel: str, prefixes: list[str]) -> bool:
-    """Whether a directory the walk could not enter may hold a searched note.
-
-    True for the tree root, for a directory at or under a prefix, and for an
-    ancestor of one; a directory the bound excludes cannot have held one.
-    """
-    if rel in ("", ".") or _under_prefixes(rel, prefixes):
-        return True
-    return any(prefix.startswith(rel + "/") for prefix in prefixes)
-
-
-def note_paths(tree: Path, prefixes: list[str]) -> tuple[list[str], list[str]]:
-    """`(notes, unlisted)`: every `.md` under `tree` within `prefixes`, and the directories the walk could not enter.
-
-    Both repo-relative and sorted. `.git` is never entered and a symlink —
-    file or directory — is never followed: the bound was checked against
-    paths inside the copy, and a link is a path out of it. A directory
-    `os.walk` could not list is reported when it lies where a searched note
-    could be, because the notes under it were never seen and the repository
-    must not be called read.
-    """
-    out: list[str] = []
-    unlisted: list[str] = []
-
-    def could_not_enter(exc: OSError) -> None:
-        failed = Path(str(exc.filename or tree))
-        try:
-            rel = failed.relative_to(tree).as_posix()
-        except ValueError:
-            rel = failed.as_posix()
-        if _bounds_searched_notes(rel, prefixes):
-            unlisted.append(rel)
-
-    for current, dirs, files in os.walk(tree, onerror=could_not_enter, followlinks=False):
-        here = Path(current)
-        dirs[:] = sorted(
-            d for d in dirs if d not in SKIPPED_TREE_DIRS and not (here / d).is_symlink()
-        )
-        for name in sorted(files):
-            if not name.endswith(NOTE_SUFFIX) or (here / name).is_symlink():
-                continue
-            rel = (here / name).relative_to(tree).as_posix()
-            if _under_prefixes(rel, prefixes):
-                out.append(rel)
-    return out, sorted(unlisted)
-
-
-def search_tree(
-    tree: Path,
-    *,
-    repo: str,
-    declarable: frozenset[str],
-    prefixes: list[str] | None = None,
-) -> tuple[list[dict], list[str], list[str]]:
-    """Read one repository copy: `(declarations, prefixes applied, paths not read)`.
-
-    `prefixes` is the bound when the caller already read the intent file (a
-    content-mode copy fetched it first); None reads it from the tree. The
-    third element names every note under the bound the harness could not read
-    — not UTF-8, unreadable, or in a directory it could not list. It is the
-    local twin of a note the broker withheld, and the caller treats it the
-    same way: a repository with one is not searched, because a declaration in
-    that note would go unhonoured while the record said the repository was
-    read.
-    """
-    if prefixes is None:
-        prefixes = read_intent_paths(tree, repo)
-        # A content-mode copy checked this before it fetched; a whole tree
-        # is checked here, against the same copy the walk will read.
-        unmatched = _unmatched_prefixes(tree, prefixes)
-        if unmatched:
-            _whole_tree_for_unmatched(repo, unmatched)
-            prefixes = []
-    notes, unread = note_paths(tree, prefixes)
-    found: list[dict] = []
-    for rel in notes:
-        try:
-            text = (tree / rel).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            log(f"WARNING: {repo}:{rel}: unreadable ({exc}).")
-            unread.append(rel)
             continue
-        found.extend(parse_declarations(text, repo=repo, path=rel, declarable=declarable))
-    return found, prefixes, unread
+        (expired if declaration_expired(entry, today) else standing).append(entry)
+    return standing, expired
+
+
+def _declaration_pointer_fields(match: dict) -> dict[str, str]:
+    """The `declaration` object a moved entry carries: `repo`, `path`, `excerpt`, and `expires` when the note has one."""
+    pointer = {field: str(match.get(field, "")) for field in DECLARATION_FIELDS}
+    if match.get(DECLARATION_EXPIRES_FIELD):
+        pointer[DECLARATION_EXPIRES_FIELD] = str(match[DECLARATION_EXPIRES_FIELD])
+    return pointer
 
 
 def _declaration_key(entry: dict, *, with_cluster: bool) -> tuple:
@@ -8392,16 +10516,6 @@ def fold_searched_record(data: dict, record: dict | None) -> None:
     data[DECLARED_INTENT_SEARCHED_KEY] = current
 
 
-def _object_kind_segment(obj: str) -> str:
-    """The kind of `Kind/name`, folded as the join folds the whole object.
-
-    `_id_segment` squeezes every run outside `[a-z0-9]` to one `-`, so
-    `Namespace/x`, `Namespace x` and `namespace-x` are all `namespace-x` to
-    the join; the kind is what stands before the first `-` of that.
-    """
-    return _id_segment(obj).partition("-")[0]
-
-
 def _declaration_lookup(declarations: list[dict]) -> tuple[dict, dict]:
     """`start`'s declarations keyed as the join compares them: cluster-scoped, then fleet-wide."""
     scoped: dict[tuple, dict] = {}
@@ -8413,12 +10527,79 @@ def _declaration_lookup(declarations: list[dict]) -> tuple[dict, dict]:
     return scoped, fleet_wide
 
 
+def _item_excerpt(item: dict) -> str:
+    """The collector's excerpt on a finding (`evidence.excerpt`, either stored shape) or a candidate (`excerpt`)."""
+    return _evidence_excerpt(item) or str(item.get("excerpt") or "")
+
+
+def _is_ceiling_arm(item: dict) -> bool:
+    """Whether a `single-zone-nodepool` finding or candidate carries 3.9's at-ceiling arm.
+
+    Read off the excerpt the collector wrote (`CEILING_ARM_MARK`), the one field
+    that names the arm: a pool matching both arms carries the mark too and is
+    judged a fault, since the headroom it reports is live whatever the zone
+    span was chosen for.
+    """
+    return CEILING_ARM_MARK in _item_excerpt(item)
+
+
+def _is_zone_locked_arm(item: dict) -> bool:
+    """Whether a `single-zone-nodepool` finding or candidate is the zone-locked posture alone.
+
+    The excerpt opens with `ZONE_LOCKED_ARM_MARK` (the collector writes the
+    zone-locked clause first) and carries no at-ceiling clause anywhere. An
+    excerpt that opens any other way — a worker's own wording on a cluster
+    the collector could not read, even one that mentions a single zone later
+    on — names no arm, and a declaration moves nothing it cannot place: the
+    finding publishes.
+    """
+    return _item_excerpt(item).startswith(ZONE_LOCKED_ARM_MARK) and not _is_ceiling_arm(item)
+
+
+def reject_declared_ceiling_pools(data: dict, manifest: dict | None) -> None:
+    """Exit 2 on a worker-written `declared[]` entry for a pool the collector reports at its ceiling.
+
+    The validator holds a `declared[]` entry to the slug and the object kind
+    and no further: the entry carries no excerpt, so nothing on it says which
+    arm of 3.9 the worker moved. The manifest does. A candidate for the same
+    identity whose excerpt carries the at-ceiling clause is the fault, and a
+    declared fault exits 2 and publishes nothing (SOP §5) — the same door
+    `apply_declarations` shuts on a finding, held here for the entry the worker
+    wrote by hand, which would otherwise take the candidate's identity into
+    `known` and keep it off the ledger. Run with the manifest before the join,
+    by `finish` and `remediate` alike; without a manifest there is nothing to
+    hold the entry to, as for every other manifest cross-check.
+    """
+    if manifest is None:
+        return
+    declared_pools = {
+        derive_finding_id(entry): entry
+        for entry in data.get("declared") or []
+        if isinstance(entry, dict) and str(entry.get("check", "")) == ZONE_ARM_CHECK
+    }
+    if not declared_pools:
+        return
+    for entry, candidate in _candidates(manifest):
+        if str(candidate.get("check", "")) != ZONE_ARM_CHECK or not _is_ceiling_arm(candidate):
+            continue
+        own = declared_pools.get(_candidate_identity(entry, candidate))
+        if own is None:
+            continue
+        raise ValidationError(
+            f"declared[]: {own.get('object', '')} on {own.get('cluster', '')} is at its autoscaling "
+            f"ceiling in the collector's manifest (`{CEILING_ARM_MARK}` in its excerpt), and that arm "
+            f"of {ZONE_ARM_CHECK} is a fault no declaration excuses (SOP §4a); a declaration covers the "
+            "zone-locked arm alone. Write the pool under `findings` and let `finish` judge the note."
+        )
+
+
 def _declaration_covers(item: dict, scoped: dict, fleet_wide: dict, declarable) -> dict | None:
     """The declaration that justifies `item` (a finding or a collector candidate), or None.
 
     The dual-shape rules of `apply_declarations`, without its stderr lines: a
-    declaration moves only the `min == max` shape of `hpa-cannot-scale` and
-    only the `Namespace/` shape of `netpol-missing`.
+    declaration moves only the `min == max` shape of `hpa-cannot-scale`,
+    only the `Namespace/` shape of `netpol-missing`, and only the zone-locked
+    arm of `single-zone-nodepool`.
     """
     check = str(item.get("check", ""))
     if check not in declarable:
@@ -8431,6 +10612,8 @@ def _declaration_covers(item: dict, scoped: dict, fleet_wide: dict, declarable) 
     if check == DUAL_SHAPE_CHECK and str(item.get("severity", "")) != DUAL_SHAPE_POSTURE_SEVERITY:
         return None
     if check == NAMESPACE_SHAPE_CHECK and not _is_namespace_object(str(item.get("object", ""))):
+        return None
+    if check == ZONE_ARM_CHECK and not _is_zone_locked_arm(item):
         return None
     if _rollup_scope_reason(check, str(item.get("object", "")), str(item.get("namespace") or "")):
         return None
@@ -8498,7 +10681,7 @@ def declare_collector_candidates(data: dict, declarations: list[dict], manifest:
                     if _is_cost_declarable(str(keyed.get("check", "")))
                     else f"{keyed.get('check', '')} on {keyed.get('object', '')}: a collector candidate the document did not report"
                 ),
-                "declaration": {field: str(match.get(field, "")) for field in DECLARATION_FIELDS},
+                "declaration": _declaration_pointer_fields(match),
             }
         )
         added.append(_shorten_id(identity))
@@ -8535,29 +10718,6 @@ def fold_unnamespaced_check(entry: dict) -> None:
         entry["namespace"] = ""
 
 
-def _rollup_scope_reason(check: str, obj: str, namespace: str = "") -> str | None:
-    """Why `obj` is not an object `check` names — a roll-up's scope, or a kind the check never files — or None.
-
-    A cost check with fixed object kinds accepts only those
-    (`COST_DECLARABLE_OBJECT_KINDS`). The two controller checks file whatever
-    kind owns the pod, so they refuse a namespace spelling always and a
-    `Cluster/` or `Project/` only with an empty namespace, the roll-up's
-    shape: a controller carries its namespace, a §5 collapse or the 3.5
-    roll-up does not. Another stream's check is not judged here.
-    """
-    kind = _object_kind_segment(obj)
-    if check in COST_CONTROLLER_CHECKS:
-        if kind in NAMESPACE_KIND_SPELLINGS:
-            return f"names a namespace (`{kind}/`), which owns no pod a {check} finding names"
-        if kind in UNNAMESPACED_SCOPE_SPELLINGS and not str(namespace or "").strip():
-            return f"names a roll-up's scope (`{kind}/` with no namespace), not a controller a {check} finding names"
-        return None
-    allowed = COST_DECLARABLE_OBJECT_KINDS.get(check)
-    if allowed is not None and kind not in allowed:
-        return f"names a `{kind}/`, not one of the kinds a {check} finding names ({', '.join(sorted(allowed))})"
-    return None
-
-
 def _is_cost_declarable(check: str) -> bool:
     return check in COST_CONTROLLER_CHECKS or check in COST_DECLARABLE_OBJECT_KINDS
 
@@ -8569,7 +10729,9 @@ def cost_declared_title(check: str, obj: str, severity: str, excerpt: str) -> st
     return f"{obj} — {check}, {grade}: {measured}" if measured else f"{obj} — {check}, {grade}"
 
 
-def apply_declarations(data: dict, declarations: list[dict]) -> list[dict]:
+def apply_declarations(
+    data: dict, declarations: list[dict], expired: list[dict] | None = None
+) -> list[dict]:
     """Move each finding a declaration covers into `declared[]`; return the moved.
 
     The lookup is on the fields the owner wrote, compared case-blind as the
@@ -8586,18 +10748,30 @@ def apply_declarations(data: dict, declarations: list[dict]) -> list[dict]:
 
     The moved entry is what the validator would have accepted from the model:
     the finding's identity and title, and the declaration's `repo`, `path`
-    and `excerpt`. Run after `validate_findings`, on a document whose findings
-    already carry their derived ids, so the caller can name what moved.
+    and `excerpt`, with its `expires` when the note carries one. Run after
+    `validate_findings`, on a document whose findings already carry their
+    derived ids, so the caller can name what moved.
+
+    An entry whose `expires` has passed moves nothing. A finding it would
+    have covered, and no standing entry does, stays a finding and gains
+    `EXPIRED_DECLARATION_FIELD` — the lapsed note's pointer and date — which
+    the ledger block prints beside it, so the owner renews the date in the
+    note or remediates; a standing note for the same posture wins outright,
+    and the lapsed one is not reported against it.
+
+    `declarations` is `start`'s file as read, and the split is made here; a
+    caller that has already split it (`join_harness_declarations`, which
+    hands the standing half on to the manifest route and the shields) passes
+    the standing half as `declarations` and the lapsed half as `expired`, so
+    the file is split, and the calendar read, once per run.
     """
-    if not declarations:
+    if expired is None:
+        declarations, expired = split_expired_declarations(declarations)
+    if not declarations and not expired:
         return []
     declarable = audit_declarable_checks(str(data.get("audit") or ""))
-    scoped: dict[tuple, dict] = {}
-    fleet_wide: dict[tuple, dict] = {}
-    for entry in declarations:
-        has_cluster = bool(entry.get(DECLARATION_CLUSTER_FIELD))
-        target = scoped if has_cluster else fleet_wide
-        target.setdefault(_declaration_key(entry, with_cluster=has_cluster), entry)
+    scoped, fleet_wide = _declaration_lookup(declarations)
+    expired_scoped, expired_fleet_wide = _declaration_lookup(expired)
     declared = list(data.get("declared") or [])
     already = {derive_finding_id(entry) for entry in declared}
     kept: list[dict] = []
@@ -8609,6 +10783,19 @@ def apply_declarations(data: dict, declarations: list[dict]) -> list[dict]:
             match = scoped.get(_declaration_key(finding, with_cluster=True)) or fleet_wide.get(
                 _declaration_key(finding, with_cluster=False)
             )
+        if match is None and expired and derive_finding_id(finding) not in already:
+            # The same shape rules as a standing match, applied silently: a
+            # lapsed note is reported only against a posture it did cover.
+            lapsed = _declaration_covers(finding, expired_scoped, expired_fleet_wide, declarable)
+            if lapsed is not None:
+                finding[EXPIRED_DECLARATION_FIELD] = _declaration_pointer_fields(lapsed)
+                log(
+                    f"DECLARATION EXPIRED: {finding.get('id', '')} — {check} on "
+                    f"{finding.get('cluster', '')}/{finding.get('namespace') or UNNAMESPACED_LOCATION_LABEL}/"
+                    f"{finding.get('object', '')} was declared at {lapsed.get('repo', '')}:"
+                    f"{lapsed.get('path', '')} until {lapsed.get(DECLARATION_EXPIRES_FIELD, '')}; "
+                    "the declaration has expired and the finding publishes."
+                )
         if (
             match is not None
             and check == DUAL_SHAPE_CHECK
@@ -8638,6 +10825,26 @@ def apply_declarations(data: dict, declarations: list[dict]) -> list[dict]:
                 f"{match.get('repo', '')}:{match.get('path', '')} stands and the finding publishes."
             )
             match = None
+        if match is not None and check == ZONE_ARM_CHECK and not _is_zone_locked_arm(finding):
+            # The slug names a posture (a pool kept in one zone) and a fault (a
+            # pool at its autoscaling ceiling), told apart by the collector's
+            # excerpt; a declaration justifies only the posture, a pool
+            # matching both arms keeps the fault, and an excerpt that names
+            # neither arm — a worker's own wording — moves nothing.
+            why = (
+                f"carries the `{CEILING_ARM_MARK}` arm (SOP §3.9), the pool's live headroom, which no "
+                "declaration excuses; the posture is the zone-locked arm alone"
+                if _is_ceiling_arm(finding)
+                else f"has an excerpt that opens neither 3.9 arm (`{ZONE_LOCKED_ARM_MARK}` or "
+                f"`{CEILING_ARM_MARK}`, as the collector writes them), so nothing says it is the "
+                "zone-locked posture"
+            )
+            log(
+                f"DECLARATION NOT APPLIED: {finding.get('id', '')} — {check} on "
+                f"{finding.get('object', '')} {why}. "
+                f"{match.get('repo', '')}:{match.get('path', '')} stands and the finding publishes."
+            )
+            match = None
         scope_reason = _rollup_scope_reason(check, str(finding.get("object", "")), str(finding.get("namespace") or "")) if match is not None else None
         if scope_reason:
             # A roll-up carries no object identity of its own; a note that
@@ -8662,9 +10869,7 @@ def apply_declarations(data: dict, declarations: list[dict]) -> list[dict]:
                     if _is_cost_declarable(check)
                     else str(finding.get("title", ""))
                 ),
-                "declaration": {
-                    field: str(match.get(field, "")) for field in DECLARATION_FIELDS
-                },
+                "declaration": _declaration_pointer_fields(match),
             }
         )
         moved.append(finding)
@@ -8939,7 +11144,7 @@ def commit_subject(audit_id: str, findings: list[dict]) -> str:
 def issue_title(audit_id: str, findings: list[dict]) -> str:
     counts = severity_counts(findings)
     return (
-        f"[audit] {audit_name(audit_id)} — {findings_phrase(len(findings))} "
+        f"[audit] {ledger_name(audit_id)} — {findings_phrase(len(findings))} "
         f"({counts['critical']} critical)"
     )
 
@@ -8953,7 +11158,7 @@ def coverage_issue_title(audit_id: str, gaps: list[str]) -> str:
     count = len(gaps)
     noun = "gap" if count == 1 else "gaps"
     return (
-        f"[audit] {audit_name(audit_id)} — coverage incomplete "
+        f"[audit] {ledger_name(audit_id)} — coverage incomplete "
         f"({count} {noun}, 0 findings)"
     )
 
@@ -9004,25 +11209,116 @@ def scheduled_published_baseline(memory: dict | None) -> list[str] | None:
     return [str(fid) for fid in stored] if isinstance(stored, list) else None
 
 
-def first_stored_record(directory: Path, trusted: Callable[[dict], bool]) -> dict | None:
+def scheduled_noted_baseline(memory: dict | None) -> list[str] | None:
+    """The noted ids of the last scheduled run, as `memory` shows them, or None.
+
+    `{}` is a store that holds no run of this stream: no scheduled run noted
+    anything, so the answer is the empty list. None is "not known": no
+    trusted record, or a record written before `finish` stored this key. A
+    record written under another `id_scheme` also gives None, because the
+    noted ids are ledger ids and a compare across schemes would call every
+    object new. The baseline is carried forward the way the published-ids
+    baseline is (`next_scheduled_value`), so an on-demand run between two
+    scheduled runs does not swallow the change.
+    """
+    if memory == {}:
+        return []
+    if (memory or {}).get("id_scheme") != ID_SCHEME:
+        return None
+    stored = (memory or {}).get(SCHEDULED_NOTED_IDS_KEY)
+    return [str(fid) for fid in stored] if isinstance(stored, list) else None
+
+
+def noted_set_changed(noted: set[str], memory: dict | None) -> bool:
+    """Whether this run's speak-once set (`speak_once_ids`: noted objects and
+    set-aside keys) is news to the channel.
+
+    The channel hears a noted object once: on the run where its note first
+    names it, and once more on the run where it clears. Between those runs
+    the set is the last scheduled run's set, and the notes alone do not keep
+    a scheduled run from `[SILENT]` — a fleet with one long-lived noted VM
+    would otherwise wake the channel every morning. The comparison is on the
+    objects' ledger ids (`noted_ids`) and the set-aside keys
+    (`set_aside_ids`), never on the note text: a reworded note about the
+    same objects is not a change.
+
+    With no record of the last scheduled run's set (None — a lost store, or
+    a record from before the key), a run with a noted object speaks, and a
+    run with none stays quiet: it has no note to relay, and a cleared set it
+    cannot know about is not announced.
+    """
+    return noted_set_changed_against(noted, scheduled_noted_baseline(memory))
+
+
+def noted_set_changed_against(noted: set[str], baseline: list[str] | None) -> bool:
+    """`noted_set_changed` against a baseline list already in hand."""
+    if baseline is None:
+        return bool(noted)
+    return set(noted) != set(baseline)
+
+
+def run_noted_baseline(baseline: "RunBaseline", scheduled_memory: dict | None) -> list[str] | None:
+    """The noted baseline this `finish` measures against.
+
+    What the run's first `finish` read and saved (`scheduled_context`,
+    `SCHEDULED_CONTEXT_NOTED_KEY`), when this is a later `finish` of the
+    same run or its re-run after a death: the earlier `finish` already
+    stored this run's set as `scheduled_noted_ids`, so reading the store
+    again would call the set unchanged and drop `noted_changed`,
+    `noted_cleared` and the Visible-again line. Otherwise this `finish`'s
+    own read (`scheduled_noted_baseline`). An entry saved by an image from
+    before the key falls back the same way.
+    """
+    saved = baseline.scheduled or {}
+    if baseline.from_entry and SCHEDULED_CONTEXT_NOTED_KEY in saved:
+        stored = saved.get(SCHEDULED_CONTEXT_NOTED_KEY)
+        return [str(fid) for fid in stored] if isinstance(stored, list) else None
+    return scheduled_noted_baseline(scheduled_memory)
+
+
+def noted_cleared_ids(noted: set[str], memory: dict | None) -> list[str]:
+    """The ids that left the noted set since the last scheduled run: in the
+    baseline (`scheduled_noted_baseline`) and not noted now. A run that
+    speaks because a note cleared would otherwise say nothing about it —
+    the notes list names only what is still noted — so the chat report and
+    the summaries name these under `VISIBLE_AGAIN_LEAD`, and the JSON line
+    carries them under `NOTED_CLEARED_KEY`."""
+    return noted_cleared_against(noted, scheduled_noted_baseline(memory))
+
+
+def noted_cleared_against(noted: set[str], baseline: list[str] | None) -> list[str]:
+    """`noted_cleared_ids` against a baseline list already in hand. A cleared
+    set-aside key (`set_aside_ids`) names no object, so it is left out: the
+    run speaks for it, and no object is called visible again."""
+    return sorted(
+        fid for fid in set(baseline or []) - set(noted) if not fid.startswith(SET_ASIDE_ID_PREFIX)
+    )
+
+
+def first_stored_record(directory, trusted: Callable[[dict], bool]) -> dict | None:
     """The newest stored envelope in `directory` that `trusted` accepts.
 
     `latest.json` first, then the `runs/` ring from newest to oldest: a
     failed write drops `latest.json` and leaves the ring. `{}` when the
     directory holds no envelope at all. None when it holds envelopes and
-    none can be read or `trusted` accepts none.
+    none can be read or `trusted` accepts none, and when the ring cannot be
+    listed and no `latest.json` was read and trusted: an unlisted ring may
+    hold envelopes, so it is never "no envelope at all". `directory` is a store
+    directory (report_store_dir) or the file store's Path.
     """
-    candidates = [directory / REPORT_LATEST_NAME]
+    store = _as_store_dir(directory)
+    candidates = [REPORT_LATEST_NAME]
+    listed = True
     try:
-        candidates.extend(sorted((directory / REPORT_RUNS_DIR).glob("*.json"), reverse=True))
+        candidates.extend(f"{REPORT_RUNS_DIR}/{name}" for name in sorted(store.ring(), reverse=True))
     except OSError:
-        pass
-    present = [path for path in candidates if path.exists()]
+        listed = False
+    present = [name for name in candidates if store.has(name)]
     if not present:
-        return {}
-    for path in present:
+        return {} if listed else None
+    for name in present:
         try:
-            envelope = json.loads(path.read_text(encoding="utf-8"))
+            envelope = json.loads(store.read(name))
         except (OSError, ValueError):
             continue
         if isinstance(envelope, dict) and trusted(envelope):
@@ -9047,7 +11343,7 @@ def newest_stored_record(audit_id: str, repo: str) -> dict | None:
     when the store holds only marked envelopes, the answer is None.
     """
     try:
-        directory = reports_dir_for(audit_id, repo)
+        directory = report_store_dir(audit_id, repo)
     except ValueError:
         return None
     key = _ledger_key(repo)
@@ -9680,6 +11976,81 @@ def unaccounted_previous_findings(previous_body: str | None, data: dict) -> list
     return sorted(held, key=lambda entry: entry["id"])
 
 
+def unlisted_previous_findings(
+    previous_body: str | None, data: dict, memory: dict | None = None
+) -> list[dict]:
+    """Previous findings on a cluster this run listed in neither scope list.
+
+    The clean close retires every finding the ledger carries. For one on a
+    cluster in `scope.clusters` the run looked (`unaccounted_previous_findings`
+    holds the close otherwise), and for one on a cluster in `scope.skipped`
+    the coverage gap holds it. One on a cluster in neither list nobody looked
+    at: the run's fleet listing has no such cluster, which is a cluster
+    deleted since the finding was filed, or one that another install audits
+    now, and the close cannot tell which. The close goes ahead, since a
+    deleted cluster is the common case and a ledger held open for it would
+    never close (`bench/tasks/fleet-audit-clean-close-reads-clean`), but it
+    names these findings, and they are not counted as resolved.
+
+    Reported again, explained under `resolved_because` or moved under
+    `declared`, a finding is accounted for and not listed here; the validator
+    admits such an entry only on a cluster the run lists, so in practice a
+    listed cluster's findings are the ones it exempts. Under an older identity
+    scheme a bare cluster name is matched to its qualified spelling, as
+    `unaccounted_previous_findings` does. Entries carry the id, title,
+    cluster, namespace and object from the body, or from the stored
+    document in `memory` for an id the body carries in its hidden block
+    with no row (a held id in the note tier; `unread_held_entries` reads
+    the same places), sorted by id.
+    """
+    in_block = set(parse_delta_block(previous_body))
+    previous = {
+        fid: {key: str(place.get(key, "")) for key in FINDING_PLACE_FIELDS}
+        for fid, place in _stored_finding_places(memory).items()
+        if fid in in_block
+    }
+    previous.update(parse_finding_locations(previous_body))
+    if not previous:
+        return []
+    explained = {
+        derive_finding_id(entry)
+        for key in ("resolved_because", "declared")
+        for entry in data.get(key) or []
+        if isinstance(entry, dict)
+    }
+    current = {
+        derive_finding_id(finding)
+        for finding in data.get("findings") or []
+        if isinstance(finding, dict)
+    }
+    scope = data.get("scope") or {}
+    listed_names = [
+        str(cluster.get("name", ""))
+        for cluster in scope.get("clusters") or []
+        if isinstance(cluster, dict)
+    ] + [
+        str(entry.get("cluster", ""))
+        for entry in scope.get("skipped") or []
+        if isinstance(entry, dict)
+    ]
+    listed = {_id_segment(name) for name in listed_names}
+    stale = parse_id_scheme(previous_body) != ID_SCHEME
+    qualified = (
+        _scope_qualified_names(normalise_newlines(previous_body), listed_names) if stale else {}
+    )
+    out: list[dict] = []
+    for fid, where in previous.items():
+        check = fid.split(".", 1)[0]
+        if derive_finding_id({"check": check, **where}) in explained | current:
+            continue
+        cluster = where["cluster"]
+        renamed = qualified.get(cluster)
+        if _id_segment(cluster) in listed or (renamed and _id_segment(renamed) in listed):
+            continue
+        out.append({"id": fid, "check": check, **where})
+    return sorted(out, key=lambda entry: entry["id"])
+
+
 def unread_target_reason(data: dict, check: str, cluster: str) -> str | None:
     """Why this run did not check `check` on the target `cluster`, or None if it did.
 
@@ -9999,6 +12370,22 @@ def group_branch_for(audit_id: str, group: list[dict]) -> str:
     return f"platform-agent/fix-{audit_id}-{suffix}"
 
 
+def scoped_group_branch_for(audit_id: str, group: list[dict]) -> str | None:
+    """The group's branch name with this install's scope digest, or None unscoped.
+
+    The name a scoped install falls back to when another install's open pull
+    request sits on `group_branch_for`'s name: two installs that stage the
+    same path in one repository then each keep a branch of their own. The
+    primary name stays in use everywhere else, so an install with no such
+    neighbour, and every pull request open today, is untouched. The digest
+    is the scope label's, so the name is stable across runs.
+    """
+    scope = ledger_scope()
+    if scope is None:
+        return None
+    return f"{group_branch_for(audit_id, group)}-{scope.label.rsplit('-', 1)[-1]}"
+
+
 def group_paths(group: list[dict]) -> list[str]:
     """Every path the group stages, sorted and de-duplicated."""
     paths: set[str] = set()
@@ -10010,59 +12397,6 @@ def group_paths(group: list[dict]) -> list[str]:
 # --------------------------------------------------------------------------- #
 # Pure helpers — /remediate commands
 # --------------------------------------------------------------------------- #
-
-
-def strip_fenced_blocks(text: str) -> str:
-    """Drop fenced code blocks so a `/remediate` quoted in evidence never fires.
-
-    A non-greedy ```…``` regex is the obvious implementation and it is wrong in
-    the direction that matters. Given three fences it pairs the first with the
-    second and leaves the third dangling, so text between fence 2 and fence 3 —
-    text that is *inside* a code block to every Markdown renderer, and to the
-    human who wrote it — survives stripping and its `/remediate` fires. Quoting
-    a command to discuss it is the single most likely thing to be written in
-    one of these issues.
-
-    So: CommonMark's actual rule. A fence opens on a run of three or more
-    backticks or tildes, indented at most three spaces; it closes on a run of
-    the same character, at least as long, indented at most three spaces, with
-    nothing else on the line. An unterminated fence runs to the end.
-
-    The indentation bound is the half that is easy to drop and expensive to
-    lose. Strip each line first and `    ``` ` — four spaces, which CommonMark
-    and GitHub both render as literal text inside the enclosing block — reads
-    as a closer, the block ends four lines early, and the `/remediate` the
-    author put inside it to talk *about* fires as a command.
-
-    Stripped lines are replaced with blank lines rather than deleted, preserving
-    line boundaries so that a code fence interrupts enclosing paragraphs and
-    subsequent commands are not swallowed by upstream paragraph continuation.
-    """
-    if not text:
-        return ""
-    out: list[str] = []
-    fence_char = ""
-    fence_len = 0
-    for line in text.split("\n"):
-        if fence_char:
-            closer = line.rstrip()
-            if (
-                len(closer) - len(closer.lstrip(" ")) <= 3
-                and set(closer.lstrip(" ")) == {fence_char}
-                and len(closer.lstrip(" ")) >= fence_len
-            ):
-                fence_char = ""
-                fence_len = 0
-            out.append("")
-            continue
-        match = FENCE_OPEN_RE.match(line)
-        if match:
-            fence_char = match.group(1)[0]
-            fence_len = len(match.group(1))
-            out.append("")
-            continue
-        out.append(line)
-    return "\n".join(out)
 
 
 def strip_block_quotes(text: str) -> str:
@@ -10293,6 +12627,21 @@ def collector_hold_reason(target: str, noun: str = DEFAULT_PROPOSAL_NOUN) -> str
     )
 
 
+def noted_hold_reason(target: str, noun: str = DEFAULT_PROPOSAL_NOUN) -> str:
+    """Why a `/remediate` on a finding held over a noted object is neither refused nor acted on.
+
+    The sibling of `collector_hold_reason` for an id a target's notes name
+    (`noted_ids`): the collector does not flag it, but it could not see the
+    result either.
+    """
+    return (
+        f"`{target}` is not in this run's document, and the ledger keeps it: "
+        f"{NOTED_HOLD_CAUSE}, and {NOTED_HOLD_END}. There is no finding in the "
+        f"document to open a {noun} from. The request stands: the first run "
+        "whose document carries the finding acts on it"
+    )
+
+
 def unread_hold_reason(target: str, noun: str = DEFAULT_PROPOSAL_NOUN) -> str:
     """Why a `/remediate` on a finding held over an unchecked target is neither refused nor acted on.
 
@@ -10388,6 +12737,7 @@ def parse_remediate_commands(
     collector_flagged: set[str] | None = None,
     noun: str = DEFAULT_PROPOSAL_NOUN,
     unread_held: set[str] | None = None,
+    collector_noted: set[str] | None = None,
 ) -> RemediateRequests:
     """Read `/remediate` requests off the ledger issue.
 
@@ -10439,6 +12789,8 @@ def parse_remediate_commands(
     covered = declared_by_id(declared)
     held_ids = set(collector_held or ())
     flagged_ids = set(collector_flagged or ()) - held_ids
+    # A noted id is held or still-flagged too; it gets its own reason.
+    noted_held = set(collector_noted or ()) & (held_ids | flagged_ids)
     # The collector's word first, as on the clean branch: an id the
     # collector still flags gets the collector's reason.
     unread_ids = set(unread_held or ()) - held_ids - flagged_ids
@@ -10539,6 +12891,9 @@ def parse_remediate_commands(
             target = raw.strip().strip("`")
             if target in withheld_ids:
                 deferred.append(deferral_reason(target))
+                continue
+            if target in noted_held:
+                deferred.append(noted_hold_reason(target, noun))
                 continue
             if target in held_ids:
                 deferred.append(collector_hold_reason(target, noun))
@@ -10699,7 +13054,19 @@ def pending_remediate_targets(comments: list[dict]) -> list[str]:
     the full `parse_remediate_commands` gate against the real finding set.
     `all` is not expanded here — it names no specific file to write.
     """
-    targets: set[str] = set()
+    return sorted(remediate_request_times(comments))
+
+
+def remediate_request_times(comments: list[dict]) -> dict[str, str]:
+    """Each id an authorized `/remediate` names, to its newest request's `createdAt`.
+
+    The same reading as `pending_remediate_targets`, with the time kept:
+    `plan_generated_fixes` lets a request newer than a pull request's close
+    or merge set that pull request aside, as `promotion_candidates` does for
+    a human close. An id whose comments carry no time maps to `""`, which
+    never counts as newer than anything (`timestamp_strictly_after`).
+    """
+    times: dict[str, str] = {}
     for comment in comments or []:
         if is_machine_author(comment):
             continue
@@ -10709,11 +13076,14 @@ def pending_remediate_targets(comments: list[dict]) -> list[str]:
         body = strip_block_quotes(
             strip_fenced_blocks(normalise_newlines(comment.get("body", "")))
         )
+        created_at = str(comment.get("createdAt", "") or "")
         for raw in REMEDIATE_RE.findall(body):
             target = raw.strip().strip("`")
-            if target and target != "all":
-                targets.add(target)
-    return sorted(targets)
+            if not target or target == "all":
+                continue
+            if target not in times or newer_timestamp(times[target], created_at):
+                times[target] = created_at
+    return times
 
 
 # --------------------------------------------------------------------------- #
@@ -10848,6 +13218,7 @@ def promotion_candidates(
     triage_marked: set[str] | None = None,
     vouched: set[str] | None = None,
     sweep_off: bool = False,
+    not_visible: set[str] | None = None,
 ) -> PromotionPlan:
     """Decide which findings become pull requests this run.
 
@@ -10949,6 +13320,21 @@ def promotion_candidates(
     for finding in sort_findings(findings) if auto_promote else []:
         fid = str(finding.get("id", ""))
         if fid in requested_set:
+            continue
+        # A finding on a noted object (`noted_finding_ids`) is carried from a
+        # previous run: the collector could not see its result, so nothing
+        # this run backs a fix opened unattended. A carried one is in no
+        # block; the ledger shows it, and `/remediate` still opens it. An
+        # INVENTED one — on a noted object no previous ledger carried
+        # (`uncorroborated_findings`) — is disclosed as uncorroborated
+        # first: this skip is the only exit before the uncorroborated
+        # block, and without the record here the dry run's warning, the
+        # per-finding stderr line and the ledger's uncorroborated block all
+        # stayed silent about it. The skip still keeps both out of the
+        # sweep.
+        if fid in (not_visible or set()):
+            if fid in uncorroborated_set:
+                unbacked.append(fid)
             continue
         if (finding.get("remediation") or {}).get("kind") != "manifest":
             continue
@@ -11131,8 +13517,8 @@ def _ident(value: str) -> str:
     Three things at once, because all three failed on the same fields.
 
     *Clipped*, because `cluster`, `namespace` and `object` were the last
-    free-text values the renderer interpolated raw, and `select_rendered_
-    findings` always renders the first finding whatever it costs — so one
+    free-text values the renderer interpolated raw, and `split_findings_for_body`
+    always renders the first finding in full whatever it costs — so one
     oversized identifier overflowed the body and published nothing at all.
 
     *Flattened*, because a newline ends an inline code span. *Backticks
@@ -11243,8 +13629,8 @@ def _anchor_id(fid: str) -> str:
 def _index_row(finding: dict, state: str, pr_url: str | None) -> str:
     """One row of the findings index.
 
-    Shared with `index_overhead` rather than duplicated, because that estimate
-    is what reserves this table's space out of the body budget: a row that
+    Shared with `_index_prefix_costs` rather than duplicated, because that table
+    cost is what budgets this index against the body limit: a row that
     renders wider than it was measured spends budget the findings were
     promised, and the two drifting apart is not visible until a body crosses
     GitHub's limit and publishes nothing.
@@ -11264,42 +13650,37 @@ def _index_row(finding: dict, state: str, pr_url: str | None) -> str:
     )
 
 
-def index_overhead(
-    findings: list[dict],
-    states: dict[str, str],
-    pr_urls: dict[str, str],
-) -> int:
-    """What the findings index will cost, measured rather than guessed.
+def _index_prefix_costs(
+    order: list[dict],
+    states: dict[str, str] | None,
+    pr_urls: dict[str, str] | None,
+) -> list[int]:
+    """State-index cost for each fair-share prefix `order[:k]` (`0 <= k <= len(order)`).
 
-    The index is not charged to any single finding, so it has to be reserved up
-    front — but the reservation cannot know the final selection, since selection
-    is what the reservation is an input to. The rendered set is always a prefix
-    of `_fair_share_order`, and the index shows the first `MAX_DELTA_ROWS` of
-    that set in display order. A prefix of the fair-share order is not a prefix
-    of the display order, so this walks every prefix and keeps the most
-    expensive table that any of them can show. That bounds the table whatever
-    the budget later admits.
-
-    This replaced a flat per-row allowance that a real finding id had already
-    outgrown — ids run to 100 characters and a state cell carries a full pull
-    request URL, so the table could quietly cost twice what was set aside.
+    `_render_findings` shows at most `MAX_DELTA_ROWS` full rows in display
+    order, and omits the table when no full row carries a state. Charging the
+    prefix that actually renders in full avoids reserving fifty index rows on
+    an overflowing body that keeps only a handful of full blocks.
     """
-    # (display key, row cost) of the rows the index shows for the current
-    # prefix, in display order.
+    if not states:
+        return [0] * (len(order) + 1)
+    urls = pr_urls or {}
     shown: list[tuple[tuple, int]] = []
     measured = 0
-    worst = 0
-    for finding in _fair_share_order(sort_findings(findings)):
-        fid = str(finding.get("id", ""))
-        row = _index_row(finding, states.get(fid, STATE_OPEN), pr_urls.get(fid))
+    has_state = False
+    costs = [0]
+    for finding in order:
+        fid = str(finding.get(FINDING_ID_FIELD, ""))
+        if states.get(fid):
+            has_state = True
+        row = _index_row(finding, states.get(fid, STATE_OPEN), urls.get(fid))
         cost = len(row) + 1  # + the newline joining it to the next row
         bisect.insort(shown, (_display_key(finding), cost))
         measured += cost
         if len(shown) > MAX_DELTA_ROWS:
             measured -= shown.pop()[1]
-        worst = max(worst, measured)
-    # Header, separator, the blank line above, and the overflow line below.
-    return worst + INDEX_OVERHEAD_MARGIN
+        costs.append(measured + INDEX_OVERHEAD_MARGIN if has_state else 0)
+    return costs
 
 
 def _blocked_note(fid: str, pr: dict, noun: str) -> str:
@@ -11400,13 +13781,29 @@ def render_finding(
         suffix = f" — {pr_url}" if pr_url else ""
         lines.append(f"- **State:** {label}{suffix}")
         if state == STATE_PR_MERGED_PERSISTS:
-            lines.append(
-                "  The proposed fix was merged and this finding still reproduces. "
-                "The remediation was incomplete, or something outside this "
-                f"repository reverted it — the merged {noun} is not reopened."
-            )
+            stalled = kcc_stalled_text(finding)
+            if stalled:
+                # The cause, when the collector saw it: a guess at two others
+                # sends the reader to look at the fix.
+                lines.append(KCC_STALLED_PERSISTS_LINE.format(objects=stalled, noun=noun))
+            else:
+                lines.append(
+                    "  The proposed fix was merged and this finding still reproduces. "
+                    "The remediation was incomplete, or something outside this "
+                    f"repository reverted it — the merged {noun} is not reopened."
+                )
         if blocked_by:
             lines.append(_blocked_note(fid, blocked_by, noun))
+    lapsed = finding.get(EXPIRED_DECLARATION_FIELD)
+    if isinstance(lapsed, dict):
+        # Beside the identity lines, where the reader decides what to do
+        # with the finding: the note that covered it, and until when.
+        _, where = _declared_pointer({"declaration": lapsed})
+        lines.append(
+            EXPIRED_DECLARATION_LINE.format(
+                where=where, expires=_cell(str(lapsed.get(DECLARATION_EXPIRES_FIELD, "")))
+            )
+        )
     lines.append("")
 
     evidence = finding.get("evidence") or {}
@@ -11419,6 +13816,13 @@ def render_finding(
     if excerpt:
         lines.append("")
         lines += _code_block(excerpt, "text")
+
+    corroboration = evidence.get(CORROBORATION_KEY)
+    if corroboration is not None:
+        formatted = _format_corroboration_lines(corroboration)
+        if formatted:
+            lines.append("")
+            lines += formatted
 
     recommendation = finding.get("recommendation") or {}
     lines.append("")
@@ -11455,6 +13859,11 @@ def render_finding(
             "bash",
             placeholder="# (no command supplied)",
         )
+        # The Config Connector paragraph of a `gcloud` fix, after the command
+        # block: inside it, prose would break the command.
+        paragraph = str(finding.get(KCC_STALLED_PARAGRAPH_FIELD) or "")
+        if paragraph:
+            lines += ["", clip_text(paragraph, MAX_NOTE_CHARS)]
     else:
         note = clip_text(remediation.get("note", ""), MAX_NOTE_CHARS)
         lines.append(f"- **Remediation (manual):** {note or '_none supplied_'}")
@@ -11518,59 +13927,6 @@ def _fair_share_order(ordered: list[dict]) -> list[dict]:
     return out
 
 
-def select_rendered_findings(
-    findings: list[dict],
-    budget: int,
-    *,
-    states: dict[str, str] | None = None,
-    pr_urls: dict[str, str] | None = None,
-    new_ids: set[str] | None = None,
-    noun: str = DEFAULT_PROPOSAL_NOUN,
-    blocked_by: dict[str, dict] | None = None,
-    file_url: str | None = None,
-    file_ref: str = DEFAULT_FILE_REF,
-    unlinked_paths: set[str] | frozenset[str] = frozenset(),
-) -> tuple[list[dict], list[dict]]:
-    """Split the sorted findings into (rendered, omitted) against a char budget.
-
-    Selection walks the severity bands in order and stops at the first finding
-    that does not fit, so truncation only ever eats the least-severe end, and
-    criticals are structurally safe. At least one finding always renders — a
-    body with a single oversized finding is still more useful than a body with
-    none.
-
-    In each band the walk follows `_fair_share_order`, not the display order, so
-    no target gets a second row before every target in the band has one. The rendered set is
-    a prefix of that order, which `index_overhead` relies on. Both lists return
-    in display order: the fair-share order decides which findings render, never
-    where they show.
-
-    Each finding is charged for its own rendered text *and* for the slot its id
-    occupies in the hidden delta block, because that block is itself unbounded:
-    1,250 ids render over 80,000 characters of marker alone.
-    """
-    candidates = _fair_share_order(sort_findings(findings))
-    used = 0
-    fitted = 0
-    for finding in candidates:
-        cost = _full_row_cost(
-            finding,
-            states=states,
-            pr_urls=pr_urls,
-            new_ids=new_ids,
-            noun=noun,
-            blocked_by=blocked_by,
-            file_url=file_url,
-            file_ref=file_ref,
-            unlinked_paths=unlinked_paths,
-        )
-        if fitted and used + cost > budget:
-            break
-        used += cost
-        fitted += 1
-    return sort_findings(candidates[:fitted]), sort_findings(candidates[fitted:])
-
-
 def _full_row_cost(
     finding: dict,
     *,
@@ -11603,17 +13959,30 @@ def _full_row_cost(
 
 
 def render_listed_finding(
-    finding: dict, *, state: str | None = None, pr_url: str | None = None
+    finding: dict,
+    *,
+    state: str | None = None,
+    pr_url: str | None = None,
+    new: bool = False,
 ) -> str:
     """One line naming a finding the body has no room to show in full.
 
-    A bullet, never a `FINDING_HEADING`: the readers that recover a finding's
-    detail from its heading (`FINDING_MARKER_RE`, the Slack card) must not
-    take a listed one for a finding whose detail is on the ledger.
+    A bullet, never a `FINDING_HEADING`: `FINDING_MARKER_RE`, which recovers a
+    finding's detail from its heading, must not take a listed one for a finding
+    whose detail is on the ledger. `parse_finding_locations` and the chat card
+    (`slack_audit_report.py`) read these bullets inside `LISTED_SECTION_BEGIN`
+    and `LISTED_SECTION_END`.
 
     A state other than open, and its pull request, follow the id: the state
     index covers full rows only, so a listed row is the one place a reader
     finds them.
+
+    When `new` is true, `NEW_MARKER` sits indented on the line beneath the
+    bullet so the chat card tags it like a full row. A finding the
+    shared-account shield made manual keeps the shield on an indented line
+    under the bullet: it is the instruction not to apply the namespace-wide
+    fix, and without it the row reads like any other 2.7 finding.
+    `LISTED_LINE_RE` reads the bullet line alone.
     """
     fid = str(finding.get("id", ""))
     suffix = ""
@@ -11622,11 +13991,36 @@ def render_listed_finding(
     namespace = _ident(str(finding.get("namespace", "")))
     where = f"`{_ident(str(finding.get('cluster', '')))}`"
     where += f" / `{namespace}`" if namespace else " / _cluster-scoped_"
-    return (
+    lines = [
         f"- **{_cell(str(finding.get('severity', '')))}** — "
         f"{_cell(str(finding.get('title', '')))} — {where} — "
         f"`{_ident(str(finding.get('object', '')))}` (`{fid}`){suffix}"
-    )
+    ]
+    if new:
+        lines.append(f"{LISTED_CONTINUATION_INDENT}{NEW_MARKER}")
+    shield = _shared_account_shield(finding)
+    if shield:
+        lines.append(f"{LISTED_CONTINUATION_INDENT}{shield}")
+    return LINE_JOINER.join(lines)
+
+
+def _shared_account_shield(finding: dict) -> str:
+    """The shield note at the head of a 2.7 finding's remediation note, or "".
+
+    Through `clip_text` like every other note bound for the body, and on one
+    line: the note's text is the harness's, but the names in it come from the
+    repository, and a newline or comment opener in them must not reach the
+    listed section's brackets.
+    """
+    if str(finding.get("check", "")) != SHARED_ACCOUNT_CHECK:
+        return ""
+    note = str((finding.get("remediation") or {}).get("note", ""))
+    if not note.startswith(SHARED_ACCOUNT_SHIELD_PREFIX):
+        return ""
+    end = SHARED_ACCOUNT_SHIELD_END_RE.search(note)
+    if end is None:
+        return ""
+    return " ".join(clip_text(note[: end.end()], MAX_NOTE_CHARS).split())
 
 
 def _listed_header(count: int) -> list[str]:
@@ -11677,114 +14071,107 @@ def _render_listed(
     listed: list[dict],
     states: dict[str, str] | None = None,
     pr_urls: dict[str, str] | None = None,
+    *,
+    new_ids: set[str] | None = None,
 ) -> list[str]:
     if not listed:
         return []
+    marked = new_ids or set()
     return _listed_header(len(listed)) + [
         render_listed_finding(
             finding,
-            state=(states or {}).get(str(finding.get("id", ""))),
-            pr_url=(pr_urls or {}).get(str(finding.get("id", ""))),
+            state=(states or {}).get(str(finding.get(FINDING_ID_FIELD, ""))),
+            pr_url=(pr_urls or {}).get(str(finding.get(FINDING_ID_FIELD, ""))),
+            new=str(finding.get(FINDING_ID_FIELD, "")) in marked,
         )
         for finding in sort_findings(listed)
     ] + [LISTED_SECTION_END]
 
 
 def split_findings_for_body(
-    findings: list[dict], budget: int, **render_args
+    findings: list[dict],
+    budget: int,
+    *,
+    states: dict[str, str] | None = None,
+    pr_urls: dict[str, str] | None = None,
+    new_ids: set[str] | None = None,
+    **render_args,
 ) -> tuple[list[dict], list[dict], list[dict]]:
     """Split the findings into (shown in full, listed on one line, omitted).
 
-    Band by band, most severe first. In the band where the full blocks stop
-    fitting, a name outranks a full block: the band shows as many full blocks
-    as still leave room to name the rest of it and every finding below it,
-    and when even that cannot fit, only its floor of full blocks. The
-    critical band reserves room for its own names only, so a critical never
-    loses its evidence to a less severe finding's name. Every band below is
-    names only, as many as fit, and a count for the rest. The first finding is always shown in full,
-    as `select_rendered_findings` guarantees. A listed finding's id rides the
-    delta block like a full one's, so every reader of that block treats it
-    as on the ledger.
+    Most severe first, fair-share across targets within each band. Once all
+    full blocks do not fit, a one-line row outranks a full block in every
+    severity band (critical included): the body shows as many full blocks from
+    the top down as still leave room to list every remaining finding on one
+    line, and when even one full block plus every remaining line cannot fit,
+    keeps the first finding in full and spends the rest of the budget listing
+    remaining findings down the severity bands, with a count for whatever
+    still cannot fit. State-index space (`_index_prefix_costs`) is charged
+    against the full-row prefix chosen whenever `states` carries a state. A
+    listed finding's id rides the delta block like a full one's, so every
+    reader of that block treats it as on the ledger.
     """
-    rendered, rest = select_rendered_findings(findings, budget, **render_args)
-    if not rest:
-        return rendered, [], []
     order = _fair_share_order(sort_findings(findings))
+    if not order:
+        return [], [], []
+    idx_costs = _index_prefix_costs(order, states, pr_urls)
+    full = [
+        _full_row_cost(
+            finding,
+            states=states,
+            pr_urls=pr_urls,
+            new_ids=new_ids,
+            **render_args,
+        )
+        for finding in order
+    ]
+    prefix_full = [0]
+    for cost in full:
+        prefix_full.append(prefix_full[-1] + cost)
+    if prefix_full[len(order)] + idx_costs[len(order)] <= budget:
+        return sort_findings(order), [], []
     # + 1 for the newline joining each line to the one before it, and the
     # id's slot in the hidden delta block.
+    marked = new_ids or set()
     line_costs = [
         len(
             render_listed_finding(
                 finding,
-                state=(render_args.get("states") or {}).get(str(finding.get("id", ""))),
-                pr_url=(render_args.get("pr_urls") or {}).get(str(finding.get("id", ""))),
+                state=(states or {}).get(str(finding.get(FINDING_ID_FIELD, ""))),
+                pr_url=(pr_urls or {}).get(str(finding.get(FINDING_ID_FIELD, ""))),
+                new=str(finding.get(FINDING_ID_FIELD, "")) in marked,
             )
         )
         + 1
-        + len(str(finding.get("id", "")))
+        + len(str(finding.get(FINDING_ID_FIELD, "")))
         + DELTA_SLOT_CHARS
         for finding in order
     ]
-    # Charged once, at its widest, when the first finding is listed.
-    header = len("\n".join(_listed_header(len(order)))) + len("\n" + LISTED_SECTION_END)
-    full_rows: list[dict] = []
+    # Charged once, at its widest, when at least one finding is listed.
+    header = len(LINE_JOINER.join(_listed_header(len(order)))) + len(
+        LINE_JOINER + LISTED_SECTION_END
+    )
+    tail = [0] * (len(order) + 1)
+    for index in range(len(order) - 1, -1, -1):
+        tail[index] = tail[index + 1] + line_costs[index]
+    fitted = next(
+        (
+            count
+            for count in range(len(order) - 1, 0, -1)
+            if prefix_full[count] + idx_costs[count] + header + tail[count] <= budget
+        ),
+        1,
+    )
+    left = budget - prefix_full[fitted] - idx_costs[fitted] - header
     listed: list[dict] = []
     omitted: list[dict] = []
-    left = budget
-    start = 0
-    while start < len(order):
-        end = start
-        while end < len(order) and _severity_band(order[end]) == _severity_band(order[start]):
-            end += 1
-        band = order[start:end]
-        lines = line_costs[start:end]
-        below = sum(line_costs[end:])
-        start = end
-        if listed or omitted:
-            for finding, cost in zip(band, lines):
-                if not omitted and cost <= left:
-                    listed.append(finding)
-                    left -= cost
-                else:
-                    omitted.append(finding)
-            continue
-        full = [_full_row_cost(finding, **render_args) for finding in band]
-        tail = [0] * (len(band) + 1)
-        for index in range(len(band) - 1, -1, -1):
-            tail[index] = tail[index + 1] + lines[index]
-        floor = 0 if full_rows else 1
-        # Room kept for naming every finding below this band, when that can
-        # fit at all.
-        critical = _severity_band(band[0]) == SEVERITY_RANK["critical"]
-        reserve = 0 if critical else below
-        # Below the critical band, a name outranks a full block whether or not
-        # every name fits: when they do not, this band keeps only its floor of
-        # full blocks and the rest of the budget names as many as it can.
-        names_first = not critical and sum(full[:floor]) + header + tail[floor] + below > left
-        if not names_first and sum(full) + (header + reserve if reserve else 0) <= left:
-            full_rows += band
-            left -= sum(full)
-            continue
-        fitted = floor
-        used = sum(full[:floor])
-        # A full block costs more than the line naming the same finding, so
-        # each extra full block raises the total and the first failure is final.
-        for index in range(floor, 0 if names_first else len(band)):
-            if used + full[index] + header + tail[index + 1] + reserve > left:
-                break
-            used += full[index]
-            fitted = index + 1
-        full_rows += band[:fitted]
-        # The header is paid by the first listed row; a band its floor of full
-        # blocks used up leaves it to the next band.
-        left -= used + (header if fitted < len(band) else 0)
-        for finding, cost in zip(band[fitted:], lines[fitted:]):
-            if not omitted and cost <= left:
-                listed.append(finding)
-                left -= cost
-            else:
-                omitted.append(finding)
-    return sort_findings(full_rows), sort_findings(listed), sort_findings(omitted)
+    for finding, cost in zip(order[fitted:], line_costs[fitted:]):
+        if not omitted and cost <= left:
+            listed.append(finding)
+            left -= cost
+        else:
+            omitted.append(finding)
+    return sort_findings(order[:fitted]), sort_findings(listed), sort_findings(omitted)
 
 
 def _dry_run_repo(audit_id: str, repo: str | None) -> str | None:
@@ -11819,11 +14206,24 @@ def _proposal_noun(repo: str | None) -> str:
 
 
 def _render_header(audit_id: str, noun: str = "pull request") -> list[str]:
+    scope = ledger_scope()
     return [
         f"This issue is the ledger for the `{audit_id}` audit. It is rewritten in "
         "full on every run — hand edits to this description will be lost, and the "
-        "audit will never open a second ledger for this stream. It closes when the "
-        "audit comes back clean.",
+        "audit will never open a second ledger for this stream"
+        + (" from this install" if scope else "")
+        + ". It closes when the audit comes back clean.",
+        *(
+            [
+                "",
+                f"It belongs to the install on `{_ident(scope.name)}` (label "
+                f"`{scope.label}`). Another install that audits another fleet into "
+                "this repository keeps a ledger of its own, and neither rewrites "
+                "or closes the other's.",
+            ]
+            if scope
+            else []
+        ),
         "",
         f"Fixes are proposed as separate remediation {noun}s, one per group of "
         "findings that share a file, linked from each finding below. **A human "
@@ -11887,6 +14287,7 @@ def _render_scope(
     """
     stamp = generated_at.strftime("%Y-%m-%d %H:%M UTC")
     show_limitations = any(str(c.get("limitations", "")).strip() for c in clusters)
+    show_notes = any(str(c.get(SCOPE_NOTES_KEY, "")).strip() for c in clusters)
     roster = audit_checks(audit_id)
 
     out = ["", "## Scope", "", f"Audited {scope_phrase(audit_id, clusters)} on {stamp}."]
@@ -11898,6 +14299,9 @@ def _render_scope(
     if show_limitations:
         header += " Limitations |"
         rule += " ----------- |"
+    if show_notes:
+        header += " Notes |"
+        rule += " ----- |"
     out += ["", header, rule]
     for cluster in clusters[:MAX_SCOPE_ROWS]:
         row = (
@@ -11923,10 +14327,18 @@ def _render_scope(
             row += f"| {complete}/{applicable}{note}{flag} "
         if show_limitations:
             row += f"| {_cell(cluster.get('limitations', '')) or '—'} "
+        if show_notes:
+            # Not a gap, so not in the Limitations column: the row's checks
+            # ran, and this says what one of them could not see.
+            # Clipped as the Limitations cell is: 60 rows of full notes do
+            # not fit in the body. The full note is in the body's own list
+            # under this table (`_render_body_notes`), in the stored
+            # document and in the clean comment.
+            row += f"| {_cell(cluster.get(SCOPE_NOTES_KEY, '')) or '—'} "
         out.append(row + "|")
     if len(clusters) > MAX_SCOPE_ROWS:
         remaining = len(clusters) - MAX_SCOPE_ROWS
-        columns = 3 + bool(roster) + bool(show_limitations)
+        columns = 3 + bool(roster) + bool(show_limitations) + bool(show_notes)
         out.append(f"| _…and {remaining} more_ " + "|  " * (columns - 1) + "|")
 
     if skipped:
@@ -12034,6 +14446,13 @@ def _render_declared_intent_search(data: dict) -> list[str]:
                     "",
                     f"_A dangling-target `{DUAL_SHAPE_CHECK}` is a fault, but it "
                     "shares its slug with the `min == max` posture and is held back "
+                    "with the postures._",
+                ]
+            if any(str(f.get("check", "")) == ZONE_ARM_CHECK and _is_ceiling_arm(f) for f in findings):
+                out += [
+                    "",
+                    f"_A `{ZONE_ARM_CHECK}` at its autoscaling ceiling is a fault, but it "
+                    "shares its slug with the zone-locked posture and is held back "
                     "with the postures._",
                 ]
         return out
@@ -12149,13 +14568,20 @@ def _render_findings(
                 unlinked_paths=unlinked_paths,
             )
 
-    out += _render_listed(listed, states, pr_urls)
+    out += _render_listed(listed, states, pr_urls, new_ids=new_ids)
     if omitted:
+        omitted_counts = severity_counts(omitted)
+        breakdown = SUMMARY_BREAKDOWN_SEPARATOR.join(
+            SUMMARY_BREAKDOWN_PART.format(count=count, severity=severity)
+            for severity, count in omitted_counts.items()
+            if count
+        )
+        detail = OMITTED_BREAKDOWN_WRAP.format(breakdown=breakdown) if breakdown else ""
         out += [
             "",
             f"_{len(omitted)} further finding(s) are omitted from this description to "
             "stay inside GitHub's body limit. The counts in the title and in the "
-            "summary above are the true totals; the omitted findings are the "
+            f"summary above are the true totals; the omitted findings{detail} are the "
             "least severe. They are kept in full in this run's stored report; ask "
             "the agent for that report to read them._",
         ]
@@ -12355,6 +14781,22 @@ def _held_identity_lines(entry: dict) -> list[str]:
     )
 
 
+def _held_reasons(held: list[dict]) -> str:
+    """Why the collector-held entries are held, when some are noted objects:
+    one sentence for the flagged ones, if any, and one for the noted ones."""
+    noted = sum(1 for entry in held if entry.get(NOTED_HELD_KEY))
+    flagged = len(held) - noted
+    out = []
+    if flagged:
+        out.append(
+            f"For {flagged} of them the collector still emits a candidate: the condition "
+            "is still observed, and each stays until the collector stops emitting it or "
+            "a `declared` entry covers it."
+        )
+    out.append(f"For {noted} of them the collector does not flag the object: {NOTED_HOLD_CAUSE}, and {NOTED_HOLD_END}.")
+    return " ".join(out)
+
+
 def _render_flagged_held(
     held: list[dict],
     *,
@@ -12388,7 +14830,7 @@ def _render_flagged_held(
             "does not carry it. Shown from the manifest; the real run intersects with "
             "the marker it reads back."
         )
-    else:
+    elif not any(entry.get(NOTED_HELD_KEY) for entry in held):
         out.append(
             f"{len(held)} previous {count_word} this run's document did not carry, kept on "
             "the ledger because the collector still emits a candidate for each: the "
@@ -12398,11 +14840,27 @@ def _render_flagged_held(
             "over these; a `/remediate <finding-id>` on one is held, not refused, "
             "until a document carries the finding again."
         )
+    else:
+        out.append(
+            f"{len(held)} previous {count_word} this run's document did not carry, kept on "
+            f"the ledger. {_held_reasons(held)} A `resolved_because` entry does not release "
+            "one. The automatic sweep passes over these; a `/remediate <finding-id>` on "
+            "one is held, not refused, until a document carries the finding again."
+        )
     for index, entry in enumerate(held):
         fid = str(entry.get("id", ""))
         out.append("")
         out += _held_identity_lines(entry)
         if not detail or index >= MAX_HELD_DETAIL_ROWS:
+            continue
+        if entry.get(NOTED_HELD_KEY) and not carried:
+            commands = [c for c in entry.get("commands") or [] if c != COLLECTOR_COMMAND_UNRECORDED]
+            out.append(
+                f"- **Check:** `{_ident(str(entry.get('check', '')))}` — the collector ran "
+                f"`{_code_span(commands[0]) if commands else COLLECTOR_COMMAND_UNRECORDED}` "
+                "there this run but could not see the result; the target's notes say why."
+            )
+            out.append(f"- **Finding id:** `{fid}`")
             continue
         commands = [c for c in entry.get("commands") or [] if c != COLLECTOR_COMMAND_UNRECORDED]
         if carried:
@@ -12485,7 +14943,7 @@ def _render_held_note(
             "not carry it. The body had no room for their rows; they are shown from the "
             "manifest, and the real run intersects them with the marker it reads back."
         )
-    else:
+    elif not any(entry.get(NOTED_HELD_KEY) for entry in held):
         opening = (
             f"{len(held)} previous finding(s) this run's document did not carry are "
             "kept on this ledger because the collector still emits a candidate for "
@@ -12493,6 +14951,13 @@ def _render_held_note(
             "block below, which is what the next run reads them back from, and each "
             "stays held until the collector stops emitting it or a `declared` entry "
             "covers it."
+        )
+    else:
+        opening = (
+            f"{len(held)} previous finding(s) this run's document did not carry are "
+            f"kept on this ledger. {_held_reasons(held)} The body had no room for their "
+            "rows; their ids are in the hidden block below, which is what the next run "
+            "reads them back from."
         )
     return [
         "",
@@ -12598,8 +15063,8 @@ def _render_withheld(
     if off:
         out += [
             "",
-            f"{len(off)} finding(s) qualify for an automatic remediation {noun}, and the automatic "
-            f"sweep is off on this install (`{AUTO_PROMOTE_ENV}={AUTO_PROMOTE_OFF}`), so none was "
+            f"{len(off)} finding(s) qualify for an automatic remediation {noun}, and "
+            f"{sweep_off_reason()}, so none was "
             "opened without a request. Comment `/remediate <finding-id>` to open any of them.",
             "",
             *rows(off),
@@ -12686,6 +15151,82 @@ def _declared_pointer(entry: dict) -> tuple[str, str]:
     return _cell(obj), _cell(where, limit=MAX_IDENT_CHARS)
 
 
+def _declared_until(entry: dict) -> str:
+    """` (until <date>)` for a `declared[]` entry whose declaration carries `expires`, else empty."""
+    expires = _cell(str((entry.get("declaration") or {}).get(DECLARATION_EXPIRES_FIELD, "") or ""))
+    return DECLARED_UNTIL_SUFFIX.format(expires=expires) if expires else ""
+
+
+def _format_corroboration_lines(corroboration: object) -> list[str]:
+    """Render `evidence.corroboration` (one object or a list) as concise ledger bullets."""
+    entries = corroboration if isinstance(corroboration, list) else [corroboration]
+    formatted: list[str] = []
+    shown = [e for e in entries if isinstance(e, dict)]
+    for item in shown[:MAX_CORROBORATION_ENTRIES]:
+        resource = next(
+            (
+                str(item[key]).strip()
+                for key in CORROBORATION_RESOURCE_KEYS
+                if isinstance(item.get(key), str) and str(item[key]).strip()
+            ),
+            "",
+        )
+        if not resource:
+            continue
+        details: list[str] = []
+        subtype = _cell(str(item.get(CORROBORATION_SUBTYPE_KEY) or ""), limit=MAX_CORROBORATION_TEXT_CHARS)
+        if subtype:
+            details.append(subtype)
+        saving = _cell(str(item.get(CORROBORATION_SAVING_KEY) or ""), limit=MAX_CORROBORATION_TEXT_CHARS)
+        if saving:
+            details.append(f"stated monthly saving: {saving}")
+        description = _cell(str(item.get(CORROBORATION_DESCRIPTION_KEY) or ""), limit=MAX_CORROBORATION_TEXT_CHARS)
+        if description and not saving:
+            details.append(description)
+        suffix = f" ({CORROBORATION_CLAUSE_SEPARATOR.join(details)})" if details else ""
+        formatted.append(
+            f"- **Corroboration (Cloud Recommender):** `{_ident(resource)}`{suffix}"
+        )
+    if len(shown) > MAX_CORROBORATION_ENTRIES:
+        formatted.append(f"- _…and {len(shown) - MAX_CORROBORATION_ENTRIES} more corroborating Recommender item(s)_")
+    return formatted
+
+
+def _render_uncovered_recommendations(entries: list[dict]) -> list[str]:
+    """Active Cloud Recommender recommendations with no matching audit finding.
+
+    Informational only: never promoted to findings, never carries an identity in
+    the hidden delta block, and never eligible for `/remediate`.
+    """
+    valid = [e for e in entries if isinstance(e, dict) and str(e.get("name") or "").strip()]
+    if not valid:
+        return []
+    out = [
+        "",
+        UNCOVERED_RECOMMENDATIONS_HEADING,
+        "",
+        f"{len(valid)} active Cloud Recommender recommendation(s) had no matching finding "
+        "in this audit. Listed for reference only (not promoted to findings and not eligible "
+        "for `/remediate`).",
+        "",
+        "| Recommendation | Type | Target | Stated monthly saving |",
+        "| -------------- | ---- | ------ | --------------------- |",
+    ]
+    for entry in valid[:MAX_UNCOVERED_RECOMMENDATIONS_ROWS]:
+        name = _cell(str(entry.get("name") or ""), limit=MAX_IDENT_CHARS)
+        subtype = _cell(
+            str(entry.get(CORROBORATION_SUBTYPE_KEY) or entry.get(CORROBORATION_RECOMMENDER_KEY) or "")
+        ) or CORROBORATION_EMPTY_CELL
+        target = _cell(str(entry.get(CORROBORATION_TARGET_KEY) or "")) or CORROBORATION_EMPTY_CELL
+        saving = _cell(str(entry.get(CORROBORATION_SAVING_KEY) or "")) or CORROBORATION_EMPTY_CELL
+        out.append(f"| `{name}` | `{subtype}` | `{target}` | {saving} |")
+    if len(valid) > MAX_UNCOVERED_RECOMMENDATIONS_ROWS:
+        out.append(
+            f"| _…and {len(valid) - MAX_UNCOVERED_RECOMMENDATIONS_ROWS} more_ |  |  |  |"
+        )
+    return out
+
+
 def _render_declared(declared: list[dict]) -> list[str]:
     """The postures a check would have flagged and a linked repository declares.
 
@@ -12718,6 +15259,7 @@ def _render_declared(declared: list[dict]) -> list[str]:
         what = _cell(str(entry.get("title", "")))
         if excerpt:
             what = f"{what}: `{excerpt}`"
+        what += _declared_until(entry)
         out.append(
             f"| `{_cell(str(entry.get('check', '')))}` "
             f"| `{_cell(str(entry.get('cluster', '')))}` "
@@ -12753,6 +15295,59 @@ class RenderedIssue(NamedTuple):
         return bool(self.omitted or self.listed)
 
 
+def _group_check_evidence(
+    clusters: list[dict], audit_id: str
+) -> tuple[dict[tuple[str, str], list[str]], dict[tuple[str, str], list[str]]]:
+    """Group `(check, command)` and `(check, reason)` across clusters in appearance order."""
+    if not audit_checks(audit_id):
+        return {}, {}
+    grouped: dict[tuple[str, str], list[str]] = {}
+    na_grouped: dict[tuple[str, str], list[str]] = {}
+    for cluster in clusters:
+        name = str(cluster.get("name", "")).strip() or UNNAMED_EVIDENCE_TARGET
+        for entry in cluster.get("checks_run") or []:
+            if not isinstance(entry, dict):
+                continue
+            check = str(entry.get("check", "")).strip()
+            command = str(entry.get("command", "")).strip()
+            if check and command:
+                grouped.setdefault((check, command), []).append(name)
+        for entry in cluster.get("checks_not_applicable") or []:
+            if not isinstance(entry, dict):
+                continue
+            check = str(entry.get("check", "")).strip()
+            reason = str(entry.get("reason", "")).strip()
+            if check and reason:
+                na_grouped.setdefault((check, reason), []).append(name)
+    return grouped, na_grouped
+
+
+def _format_check_evidence_notice(ran: int, declared: int) -> list[str]:
+    """One-line notice emitted when the check-evidence table is dropped for space."""
+    excluded = f" and the {declared} exclusion(s)" if declared else ""
+    return [
+        "",
+        f"_The commands behind this run's {ran} check(s){excluded} do not "
+        "fit GitHub's body limit and are omitted here. They are kept in full in "
+        "this run's stored report; ask the agent for that report to re-run any "
+        "of them._",
+    ]
+
+
+def _check_evidence_notice(clusters: list[dict], audit_id: str) -> list[str]:
+    """The dropped-table notice when check evidence exists, else `[]`.
+
+    Shared with `_render_check_evidence` and measured before finding selection
+    so an overflowing body never drops the check-evidence table silently.
+    """
+    grouped, na_grouped = _group_check_evidence(clusters, audit_id)
+    if not grouped and not na_grouped:
+        return []
+    ran = sum(len(names) for names in grouped.values())
+    declared = sum(len(names) for names in na_grouped.values())
+    return _format_check_evidence_notice(ran, declared)
+
+
 def _render_check_evidence(
     clusters: list[dict], audit_id: str, budget: int
 ) -> list[str]:
@@ -12778,29 +15373,7 @@ def _render_check_evidence(
     same words. The row names every cluster it answers for. A command that
     names its own cluster (`kubectl --context <cluster>`) collapses nothing.
     """
-    if not audit_checks(audit_id):
-        return []
-    # Keyed by (check, command) and (check, reason), in order of first
-    # appearance, so a run where each command is different gives the same
-    # rows as one row per cluster.
-    grouped: dict[tuple[str, str], list[str]] = {}
-    na_grouped: dict[tuple[str, str], list[str]] = {}
-    for cluster in clusters:
-        name = str(cluster.get("name", "")).strip() or UNNAMED_EVIDENCE_TARGET
-        for entry in cluster.get("checks_run") or []:
-            if not isinstance(entry, dict):
-                continue
-            check = str(entry.get("check", "")).strip()
-            command = str(entry.get("command", "")).strip()
-            if check and command:
-                grouped.setdefault((check, command), []).append(name)
-        for entry in cluster.get("checks_not_applicable") or []:
-            if not isinstance(entry, dict):
-                continue
-            check = str(entry.get("check", "")).strip()
-            reason = str(entry.get("reason", "")).strip()
-            if check and reason:
-                na_grouped.setdefault((check, reason), []).append(name)
+    grouped, na_grouped = _group_check_evidence(clusters, audit_id)
     # Counted before the rows collapse: the reader is owed the number of
     # (cluster, check) pairs, not the number of different commands.
     ran = sum(len(names) for names in grouped.values())
@@ -12861,14 +15434,7 @@ def _render_check_evidence(
     # runs whose findings crowded it out, which are the runs where a fabricated
     # check would matter most, and silence there leaves a document that looks
     # complete. Name the omission and say where the commands survive.
-    excluded = f" and the {declared} exclusion(s)" if na_grouped else ""
-    notice = [
-        "",
-        f"_The commands behind this run's {ran} check(s){excluded} do not "
-        "fit GitHub's body limit and are omitted here. They are kept in full in "
-        "this run's stored report; ask the agent for that report to re-run any "
-        "of them._",
-    ]
+    notice = _format_check_evidence_notice(ran, declared)
     return notice if len("\n".join(notice)) <= budget else []
 
 
@@ -12946,6 +15512,9 @@ def render_issue_body(
 
     fixed: list[str] = _render_header(audit_id, noun)
     fixed += _render_scope(clusters, skipped, generated_at, audit_id, extra_gaps=extra_gaps)
+    # The full notes, which the scope table's clipped Notes cell cannot
+    # carry; measured with the fixed sections and bounded by its own cap.
+    fixed += _render_body_notes(data)
     fixed += _render_declared_intent_search(data)
     withheld_section = _render_withheld(
         list(withheld or []),
@@ -12963,14 +15532,17 @@ def render_issue_body(
     # silently fell off the body would put the posture back in the reader's
     # mind as unexplained.
     declared_section = _render_declared(list(data.get("declared") or []))
+    uncovered_section = _render_uncovered_recommendations(
+        list(data.get(UNCOVERED_RECOMMENDATIONS_KEY) or [])
+    )
     held_entries = list(held or [])
     held_ids = [str(entry.get("id", "")) for entry in held_entries]
 
     # Measure the footer with the held ids in the block and an empty rendered
     # set: each finding is separately charged for its own id slot inside
-    # select_rendered_findings. The held *rows* are not charged here — they
+    # `split_findings_for_body`. The held *rows* are not charged here — they
     # are measured after the findings, below, so they can never displace one.
-    overhead = len("\n".join(fixed + declared_section + withheld_section))
+    overhead = len("\n".join(fixed + declared_section + uncovered_section + withheld_section))
     # The complete id list — the document's findings and the held ids, the
     # delta block's two halves at full width — rides only a truncated body,
     # and which findings are cut is not known until they are selected. So
@@ -12980,13 +15552,21 @@ def render_issue_body(
     all_block = all_findings_block(finding_ids(findings) + held_ids)
     overhead += len("\n".join(_render_footer(audit_id, generated_at, held_ids)))
     # And the held span's smallest form, so the list the next run carries
-    # from is never the thing the findings squeeze out.
+    # from is never the thing the findings squeeze out. The dropped
+    # check-evidence notice is reserved here too so a body that drops the
+    # evidence table always names where the commands survive. The state index
+    # is charged inside `_render_findings` against the full-row prefix
+    # `split_findings_for_body` chooses rather than reserved here for fifty
+    # full rows.
+    evidence_notice = _check_evidence_notice(clusters, audit_id)
+    evidence_notice_cost = (
+        len(LINE_JOINER) + len(LINE_JOINER.join(evidence_notice))
+        if evidence_notice
+        else 0
+    )
     overhead += len("\n".join(_render_held_ids_only(held_entries)))
-    overhead += len("\n".join(["", "## Findings", "", ""])) + 400  # section chrome
-    if states:
-        # The state index is one row per rendered finding, capped, and is not
-        # part of any single finding's charged cost.
-        overhead += index_overhead(findings, states, pr_urls)
+    overhead += evidence_notice_cost
+    overhead += len("\n".join(["", "## Findings", "", ""])) + SECTION_CHROME_CHARS
 
     def select(extra: int) -> tuple[list[str], list[dict], list[dict]]:
         return _render_findings(
@@ -13027,12 +15607,13 @@ def render_issue_body(
     # body that raised over them would fail the run with an input the SOP
     # cannot fix. Under every tier the ids ride the block above and the held
     # list, and the last tier was charged before the findings, so it fits.
-    spent = len("\n".join(fixed + findings_lines + declared_section + withheld_section + footer))
+    spent = len("\n".join(fixed + findings_lines + declared_section + uncovered_section + withheld_section + footer))
     # The fourth tier is the default, not a candidate: it was charged before
     # the findings were selected, so it is written whatever they left — the
     # first finding renders whatever it costs, and a tier that had to compete
     # for the remainder could lose to it and drop the hold.
     held_section: list[str] = _render_held_ids_only(held_entries)
+    held_room = max(BODY_BUDGET - spent - evidence_notice_cost - len(LINE_JOINER), 0)
     for candidate_section in (
         _render_collector_held(
             held_entries,
@@ -13060,20 +15641,30 @@ def render_issue_body(
             unread_overflow=unread_overflow,
         ),
     ):
-        if len("\n".join(candidate_section)) <= max(BODY_BUDGET - spent, 0):
+        if len(LINE_JOINER.join(candidate_section)) <= held_room:
             held_section = candidate_section
             break
-    spent += len("\n".join(held_section))
+    spent = len(
+        LINE_JOINER.join(
+            fixed + findings_lines + held_section + declared_section + uncovered_section + withheld_section + footer
+        )
+    )
     # Whatever the findings did not need. The evidence appendix is the last
     # claim on the budget, never a competitor for it — a run with 400 findings
-    # publishes the findings and drops the appendix, not the reverse.
-    evidence = _render_check_evidence(clusters, audit_id, max(BODY_BUDGET - spent, 0))
+    # publishes the findings and drops the appendix, not the reverse. Its
+    # dropped-table notice was reserved before finding selection so a dropped
+    # table always carries the notice.
+    evidence_budget = max(BODY_BUDGET - spent - len(LINE_JOINER), 0)
+    evidence = _render_check_evidence(clusters, audit_id, evidence_budget)
+    if not evidence and evidence_notice and spent + evidence_notice_cost <= MAX_BODY_CHARS:
+        evidence = evidence_notice
 
     body = "\n".join(
         fixed
         + findings_lines
         + held_section
         + declared_section
+        + uncovered_section
         + withheld_section
         + evidence
         + footer
@@ -13223,8 +15814,14 @@ def render_clean_comment(
     gaps: list[str] | None = None,
     noun: str = DEFAULT_PROPOSAL_NOUN,
     closed_prs: list[str] | None = None,
+    retired: list[dict] | None = None,
 ) -> str:
     """Comment posted when an audit that previously had findings comes back clean.
+
+    `retired` is `unlisted_previous_findings`' list: the previous findings on
+    a cluster this run listed nowhere, which the close retires unread. The
+    all-clear names them and their clusters, so "every finding is gone" is
+    not said of a finding nobody looked for.
 
     `gaps` is the caller's list when the caller has one. A waived collector
     manifest is a coverage gap `handle_finish` appends by hand, and
@@ -13300,20 +15897,43 @@ def render_clean_comment(
             "",
         ]
     else:
+        retired = list(retired or [])
+        if retired:
+            # The lead must not claim what the note below it takes back: a
+            # finding retired unread is not gone, nobody looked for it (#5229).
+            retired_noun = "finding" if len(retired) == 1 else "findings"
+            verb = "is" if len(retired) == 1 else "are"
+            lead = (
+                "Every finding previously reported here on a cluster this run listed "
+                f"is gone, so this ledger is being closed as completed. {len(retired)} "
+                f"{retired_noun} on a cluster this run listed nowhere {verb} not confirmed "
+                "fixed; the note below names them. The next run that finds anything "
+                "opens a fresh one."
+            )
+        else:
+            lead = (
+                "Every finding previously reported here is gone, so this ledger is being "
+                "closed as completed. The next run that finds anything opens a fresh one."
+            )
         out = [
             f"### `{audit_id}` is now clean — closing",
             "",
             f"The {audit_name(audit_id)} run on {stamp} found **0 findings** across "
             f"{scope_phrase(audit_id, clusters, 'audited')}: {names}.",
             "",
-            "Every finding previously reported here is gone, so this ledger is being "
-            "closed as completed. The next run that finds anything opens a fresh one.",
+            lead,
         ]
+        out += _comment_retired(retired)
 
     if gaps:
         out += [f"- {_cell(gap)}" for gap in gaps[:MAX_SCOPE_ROWS]]
         if len(gaps) > MAX_SCOPE_ROWS:
             out.append(f"- _…and {len(gaps) - MAX_SCOPE_ROWS} more_")
+
+    # What the run read but could not see, which is not a gap. On the
+    # ledger, the clean comment is the place a clean run says so, because a
+    # clean run does not rewrite the body's scope table.
+    out += _comment_scope_notes(data)
 
     # The postures held back for want of a declared-intent search, one per
     # line. A clean run over a withheld posture is a clean run only because
@@ -13340,6 +15960,39 @@ def render_clean_comment(
     out += _comment_declared(data)
     out += _comment_evidence(audit_id, clusters, out)
     return _clip_comment("\n".join(out))
+
+
+def _comment_retired(retired: list[dict]) -> list[str]:
+    """The previous findings a clean close retires unread, by cluster, for the all-clear.
+
+    One line per cluster, naming the finding ids on it, because the cluster
+    is what the reader has to recognise: the run's fleet listing had no such
+    cluster, and whether that is a deleted cluster or one another install
+    now audits is theirs to know.
+    """
+    if not retired:
+        return []
+    by_cluster: dict[str, list[str]] = {}
+    for entry in retired:
+        by_cluster.setdefault(str(entry.get("cluster", "")), []).append(str(entry.get("id", "")))
+    noun = "finding" if len(retired) == 1 else "findings"
+    out = [
+        "",
+        f"Not confirmed fixed: {len(retired)} previously reported {noun} on a cluster "
+        "this run listed in neither `scope.clusters` nor `scope.skipped`. The run's "
+        "fleet listing has no such cluster, so they are retired with the ledger, not "
+        "resolved. If the cluster still exists, the install that audits it reports "
+        "them on its own ledger.",
+        "",
+    ]
+    for cluster in sorted(by_cluster)[:MAX_SCOPE_ROWS]:
+        ids = ", ".join(f"`{_cell(fid)}`" for fid in sorted(by_cluster[cluster])[:MAX_DELTA_ROWS])
+        if len(by_cluster[cluster]) > MAX_DELTA_ROWS:
+            ids += f", _…and {len(by_cluster[cluster]) - MAX_DELTA_ROWS} more_"
+        out.append(f"- `{_cell(cluster)}`: {ids}")
+    if len(by_cluster) > MAX_SCOPE_ROWS:
+        out.append(f"- _…and {len(by_cluster) - MAX_SCOPE_ROWS} more cluster(s)_")
+    return out
 
 
 def _comment_resolved(data: dict) -> list[str]:
@@ -13395,7 +16048,7 @@ def _comment_declared(data: dict) -> list[str]:
         obj, where = _declared_pointer(entry)
         out.append(
             f"- `{_cell(str(entry.get('check', '')))}` on `{obj}` in "
-            f"`{_cell(str(entry.get('cluster', '')))}` — declared at `{where}`"
+            f"`{_cell(str(entry.get('cluster', '')))}` — declared at `{where}`{_declared_until(entry)}"
         )
     if len(declared) > MAX_DECLARED_ROWS:
         out.append(f"- _…and {len(declared) - MAX_DECLARED_ROWS} more_")
@@ -13438,7 +16091,10 @@ def render_held_comment(
     held and the shortfall listed under it, rather than the coverage comment
     going out alone and naming no finding.
     """
-    collector_held = set(collector or [])
+    # A noted object is held, but the collector does not flag it: it gets its
+    # own sentence and mark (`noted_ids`).
+    noted_held = {str(entry.get("id", "")) for entry in held if entry.get(NOTED_HELD_KEY)}
+    collector_held = set(collector or []) - noted_held
     # `carried`: held from a previous run's manifest by a run that passed none
     # and so cannot release them — said apart from `collector`, whose sentence
     # claims this run's manifest carries the candidate.
@@ -13487,6 +16143,13 @@ def render_held_comment(
             "owner's choice.",
             "",
         ]
+    if noted_held:
+        out += [
+            f"{len(noted_held)} of these the collector does not flag: {NOTED_HOLD_CAUSE}. "
+            f"For each of these, {NOTED_HOLD_END}. A `resolved_because` entry for one "
+            "is refused; report it again from the previous finding.",
+            "",
+        ]
     for entry in held[:MAX_DELTA_ROWS]:
         namespace = str(entry.get("namespace", ""))
         place = f"`{_cell(str(entry.get('cluster', '')))}`"
@@ -13503,6 +16166,8 @@ def render_held_comment(
             line += f" _(and {others} more)_"
         if str(entry.get("id", "")) in collector_held:
             line += " — _still flagged by the collector_"
+        if str(entry.get("id", "")) in noted_held:
+            line += " — _not visible to the collector_"
         if str(entry.get("id", "")) in carried_held:
             line += " — _held from a previous manifest run_"
         out.append(line)
@@ -13513,17 +16178,25 @@ def render_held_comment(
         out += [f"- {clip_text(gap, MAX_HOLD_LINE_CHARS)}" for gap in gaps[:MAX_SCOPE_ROWS]]
         if len(gaps) > MAX_SCOPE_ROWS:
             out.append(f"- _…and {len(gaps) - MAX_SCOPE_ROWS} more_")
+    # The notes say what the run could not see, so a reader does not take
+    # the instances they name as cleared.
+    out += _comment_scope_notes(data)
     out += _comment_resolved(data)
     out += _comment_declared(data)
     out += _comment_evidence(audit_id, clusters, out)
     return _clip_comment("\n".join(out))
 
 
-def _select_pr_by_head(prs: list[dict], branch: str) -> dict | None:
-    """The most recent pull request on `branch`, or None.
+def _select_pr_by_head(prs: list[dict], branch: str, alternate: str | None = None) -> dict | None:
+    """The most recent pull request on `branch`, else on `alternate`, or None.
 
     Highest number wins, so a branch that was merged and then re-opened
     reports its current pull request rather than the historical one.
+
+    `alternate` is the scoped branch name (`scoped_group_branch_for`) a
+    scoped install fell back to when another install's pull request held
+    the primary name; `prs` is already this install's own, so a pull request
+    on either name is its own.
 
     The comparison assumes the branch lives in the same repository, which is
     what `open_remediation_pr` does. `headRefName` is a bare branch name for a
@@ -13531,16 +16204,99 @@ def _select_pr_by_head(prs: list[dict], branch: str) -> dict | None:
     arrives qualified, so the suffix form is accepted too rather than having
     every lookup silently miss.
     """
-    matches = [
-        pr
-        for pr in prs or []
-        if str(pr.get("headRefName", "")) == branch
-        or str(pr.get("headRefName", "")).endswith(f":{branch}")
-    ]
-    if not matches:
+    for name in (branch, alternate):
+        if not name:
+            continue
+        matches = [
+            pr
+            for pr in prs or []
+            if str(pr.get("headRefName", "")) == name
+            or str(pr.get("headRefName", "")).endswith(f":{name}")
+        ]
+        if matches:
+            matches.sort(key=lambda p: int(p.get("number", 0)))
+            return matches[-1]
+    return None
+
+
+def _yaml_mapping_get(node: Any, key: str, yaml_mod: Any) -> Any:
+    """Last value node for `key` in a PyYAML MappingNode, or None."""
+    if not isinstance(node, yaml_mod.MappingNode):
         return None
-    matches.sort(key=lambda p: int(p.get("number", 0)))
-    return matches[-1]
+    found = None
+    for k_node, v_node in node.value:
+        if isinstance(k_node, yaml_mod.ScalarNode) and k_node.tag != YAML_NULL_TAG and k_node.value == key:
+            found = v_node
+    return found
+
+
+def _remediation_budget(finding: dict, snapshot: dict[str, bytes] | None) -> str:
+    """`metadata.name` of the single PodDisruptionBudget the finding's staged YAML writes, else ""."""
+    if not snapshot:
+        return ""
+    try:
+        import yaml  # noqa: PLC0415 -- optional; absence leaves budget empty
+    except ImportError:
+        return ""
+    finding_ns = str(finding.get("namespace") or "").strip()
+    names: set[str] = set()
+    for path in sorted(_finding_paths(finding)):
+        raw = snapshot.get(path)
+        if not isinstance(raw, bytes):
+            continue
+        try:
+            # compose_all preserves raw scalar strings so PyYAML's YAML 1.1
+            # resolver does not coerce valid Kubernetes names/namespaces like
+            # `on`, `no`, `123`, or `0123` into bool/int before validation.
+            docs = list(yaml.compose_all(raw.decode("utf-8", errors="replace"), Loader=yaml.SafeLoader))
+        except Exception:  # noqa: BLE001 -- malformed or non-YAML file leaves budget empty
+            continue
+        for doc in docs:
+            kind_node = _yaml_mapping_get(doc, YAML_KIND_KEY, yaml)
+            if not (
+                isinstance(kind_node, yaml.ScalarNode)
+                and kind_node.tag != YAML_NULL_TAG
+                and kind_node.value == PDB_RESOURCE_KIND
+            ):
+                continue
+            meta = _yaml_mapping_get(doc, YAML_METADATA_KEY, yaml)
+            if not isinstance(meta, yaml.MappingNode):
+                return ""
+            ns_node = _yaml_mapping_get(meta, YAML_NAMESPACE_KEY, yaml)
+            if ns_node is not None and not (isinstance(ns_node, yaml.ScalarNode) and ns_node.tag == YAML_NULL_TAG):
+                if not isinstance(ns_node, yaml.ScalarNode) or not PDB_NAMESPACE_RE.match(ns_node.value.strip()):
+                    return ""
+                doc_ns = ns_node.value.strip()
+                if finding_ns and doc_ns != finding_ns:
+                    continue
+            name_node = _yaml_mapping_get(meta, YAML_NAME_KEY, yaml)
+            if (
+                not isinstance(name_node, yaml.ScalarNode)
+                or name_node.tag == YAML_NULL_TAG
+                or not PDB_NAME_RE.match(name_node.value.strip())
+            ):
+                return ""
+            names.add(name_node.value.strip())
+    return next(iter(names)) if len(names) == 1 else ""
+
+
+def remediation_target(group: list[dict], snapshot: dict[str, bytes] | None = None) -> dict | None:
+    """The finding a group fixes, for the post-merge check, else None.
+
+    Only a group of one GENERATED_FIX_CHECK finding: the check re-checks one
+    workload, so a group fixing several is not followed. When `snapshot` holds
+    the fix's PodDisruptionBudget YAML, includes its `metadata.name` as
+    `budget`.
+    """
+    if len(group) != 1 or str(group[0].get("check", "")) != GENERATED_FIX_CHECK:
+        return None
+    finding = group[0]
+    target = {key: str(finding.get(field) or "") for key, field in
+              (("finding_id", "id"), ("cluster", "cluster"), ("namespace", "namespace"), ("object", "object"))}
+    budget = _remediation_budget(finding, snapshot)
+    if budget:
+        target[REMEDIATION_BUDGET_KEY] = budget
+    return target
 
 
 def remediation_pr_title(audit_id: str, group: list[dict]) -> str:
@@ -13565,6 +16321,7 @@ def render_remediation_pr_body(
     generated_at: datetime,
     noun: str = DEFAULT_PROPOSAL_NOUN,
     unlabelled: bool = False,
+    safety: str = "",
 ) -> str:
     """The body of one remediation pull request.
 
@@ -13575,6 +16332,8 @@ def render_remediation_pr_body(
 
     `unlabelled` is a forge with no labels: the body then also carries the
     stream marker, which is how the next run finds this pull request.
+
+    `safety` is `safety_section`'s answer, placed after the files.
     """
     ordered = sort_findings(group)
     ids = sorted(str(f.get("id", "")) for f in ordered if f.get("id"))
@@ -13599,6 +16358,8 @@ def render_remediation_pr_body(
     out += ["## Files", ""]
     for path in paths:
         out.append(f"- [`{path}`]({path})")
+    if safety:
+        out += ["", safety]
 
     out += [
         "",
@@ -13689,8 +16450,7 @@ def render_stale_close_comment(
         "",
         resolution
         or (
-            f"If the finding comes back: the automatic remediation sweep is off on this "
-            f"install (`{AUTO_PROMOTE_ENV}={AUTO_PROMOTE_OFF}`), so nothing is re-proposed "
+            f"If the finding comes back: {sweep_off_reason()}, so nothing is re-proposed "
             "without a request; `/remediate <finding-id>` re-opens it on this same branch."
             if sweep_off
             else f"If the finding comes back: a finding graded `{UNVOUCHED_PROMOTION_FLOOR}`, "
@@ -13707,17 +16467,26 @@ def render_stale_close_comment(
     return "\n".join(out)
 
 
+def kcc_stalled_text(finding: dict) -> str:
+    """The unready Config Connector objects `finish` matched to `finding`
+    (`KCC_STALLED_FINDING_FIELD`), redacted for a published body, or `""`."""
+    return clip_text(str(finding.get(KCC_STALLED_FINDING_FIELD) or ""), MAX_TEXT_CHARS)
+
+
 def render_persists_comment(
     audit_id: str, finding: dict, generated_at: datetime, noun: str = DEFAULT_PROPOSAL_NOUN
 ) -> str:
     """Said once, on a merged pull request whose finding still reproduces."""
     stamp = generated_at.strftime("%Y-%m-%d %H:%M UTC")
     evidence = finding.get("evidence") or {}
+    stalled = kcc_stalled_text(finding)
     out = [
         f"This fix merged, but as of {stamp} the `{audit_id}` audit still "
         f"reproduces `{finding.get('id', '')}` — {_cell(finding.get('title', ''))}.",
         "",
-        "Either the remediation was incomplete, or something outside this "
+        KCC_STALLED_PERSISTS_COMMENT.format(objects=stalled, noun=noun)
+        if stalled
+        else "Either the remediation was incomplete, or something outside this "
         f"repository reverted it. This {noun} is **not** reopened: it "
         "merged, and reopening it would misrepresent history. The finding "
         "stays on the ledger, flagged, until it stops reproducing.",
@@ -13997,8 +16766,11 @@ def broker_lost(exc: BaseException) -> bool:
 _LAST_REFUSAL: dict[str, str] = {}
 
 
-def forge(verb: str, repo: str, payload: dict) -> dict:
+def forge(verb: str, repo: str, payload: dict, target: dict | None = None) -> dict:
     """One forge verb against `repo`, through the broker. Raises ForgeError.
+
+    `target` names the finding a `proposal-create` fixes, for the record the
+    agent pod's hook reads (`vcs_client.TARGET_FIELD`); it is not sent.
 
     Issues, pull requests, comments and labels all go this way. There is no
     `gh` in the sandbox to run: the broker holds the credential and answers in
@@ -14020,6 +16792,8 @@ def forge(verb: str, repo: str, payload: dict) -> dict:
     # call it just made failed.
     _LAST_REFUSAL.pop(repo, None)
     try:
+        if target:
+            return vcs_client.forge(verb, dict(payload), repository=repo, target=target)
         return vcs_client.forge(verb, dict(payload), repository=repo)
     except vcs_client.VcsError as exc:
         _LAST_REFUSAL[repo] = exc.code or ""
@@ -14436,16 +17210,18 @@ def resolve_repo(
         gitops = gitops_workspace.get_gitops_repo(managed)
         if gitops:
             return gitops
-        raise NoGitOpsRepo(no_gitops_repo_message(managed))
+        raise NoGitOpsRepo(no_gitops_repo_message(managed, audit_id))
     return gitops_workspace.resolve_repo()
 
 
-def no_gitops_repo_message(managed: list[str]) -> str:
+def no_gitops_repo_message(managed: list[str], audit_id: str | None) -> str:
     """The refusal for several managed repositories and no usable `gitops_repo` key.
 
     It says why by the state of the key: absent or empty (no repository has
     role gitops), present but naming no registered repository, or not
-    readable. Only the first is fixed by giving a repository the role.
+    readable. Only the first is fixed by giving a repository the role. An
+    audit in `NO_ONE_RUN_REPO_AUDITS` gets the refusal without the `--repo`
+    remedy.
     """
     import gitops_workspace
 
@@ -14460,7 +17236,8 @@ def no_gitops_repo_message(managed: list[str]) -> str:
             if text
             else (NO_GITOPS_ROLE_WHY, NO_GITOPS_ROLE_REMEDY)
         )
-    return NO_GITOPS_ROLE_MESSAGE.format(repos=", ".join(managed), why=why, remedy=remedy)
+    template = NO_GITOPS_ROLE_REFUSAL if audit_id in NO_ONE_RUN_REPO_AUDITS else NO_GITOPS_ROLE_MESSAGE
+    return template.format(repos=", ".join(managed), why=why, remedy=remedy)
 
 
 def _utc_seconds(stamp: object) -> float | None:
@@ -14471,6 +17248,29 @@ def _utc_seconds(stamp: object) -> float | None:
         return datetime.strptime(stamp, RUN_TIMESTAMP_FORMAT).replace(tzinfo=timezone.utc).timestamp()
     except ValueError:
         return None
+
+
+def run_started_iso(audit_id: str, now: datetime) -> str | None:
+    """When the run now publishing opened, as ISO-8601 UTC, or None.
+
+    The stamp `start` wrote in the run record (`RUN_RECORD_STARTED_KEY`),
+    which outlives the in-flight note a harness or an operator may release
+    before the run's `finish`; else the note's `started_at`
+    (`inflight_started_at`). Like those two, it is the newest `start`'s: a
+    run whose `finish` lands after a later `start` names that later start.
+    The run record is stamped at the end of `start` and the `inspect_s`
+    timer reads the note, so `finished_at` less this is not that timer.
+    """
+    try:
+        data = json.loads(Path(run_record_path_for(audit_id)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if isinstance(data, dict) and data.get("audit") == audit_id:
+        recorded = _utc_seconds(data.get(RUN_RECORD_STARTED_KEY))
+        if recorded is not None:
+            return datetime.fromtimestamp(recorded, timezone.utc).isoformat()
+    started = inflight_started_at(audit_id, now.timestamp())
+    return datetime.fromtimestamp(started, timezone.utc).isoformat() if started is not None else None
 
 
 def written_in_this_run(audit_id: str, stamp: object) -> bool:
@@ -14949,6 +17749,18 @@ def ensure_labels(repo: str, audit_id: str, noun: str | None = None) -> None:
         ("severity:major", "D93F0B", "Highest audit finding severity: major"),
         ("severity:minor", "FBCA04", "Highest audit finding severity: minor"),
     ]
+    scope = ledger_scope()
+    if scope:
+        # Created before the lookup that adds it to an adopted ledger, for the
+        # reason `STALE_CLOSED_LABEL` gives: adding a label that does not exist
+        # is refused, and the adoption is best-effort.
+        labels.append(
+            (
+                scope.label,
+                "0052CC",
+                f"Audit ledgers of the install on {scope.name}"[:MAX_LABEL_DESCRIPTION_CHARS],
+            )
+        )
     for name, color, description in labels:
         _LAST_REFUSAL.pop(repo, None)
         made = try_forge(
@@ -14994,6 +17806,14 @@ def find_existing_issue(
     not read as "none": "none" opens a second ledger on every run. The design
     keeps such a forge's ledger in the report store (version-control-support.md
     §8); the decision that sends it there is not made here.
+
+    On an install with a scope (`ledger_scope`), the ledger is the open issue
+    that carries the stream label *and* the scope label. With none, an open
+    issue on the stream label with no scope label at all is the ledger from
+    before scopes, and the install adopts it: the scope label goes on it, so
+    the next lookup finds it the first way, and the install upgrades without
+    opening a second ledger. One that carries another install's scope label is
+    that install's, and is never read, rewritten or closed from here.
     """
     if not forge_has_labels(repo):
         raise GitHubLookupError(
@@ -15002,21 +17822,86 @@ def find_existing_issue(
             "`start` again: it reads the forge's capabilities and keeps the ledger "
             "of such a forge in the report store"
         )
+    scope = ledger_scope()
+    stream_label = f"audit:{audit_id}"
+    issues = _open_ledgers_labelled(repo, audit_id, [stream_label] + ([scope.label] if scope else []))
+    if not issues and scope:
+        # The stream listing less other installs' ledgers: one with no scope
+        # label is adopted below, and one already carrying this install's
+        # label is the ledger the two-label listing left out (the forge's
+        # label index can lag a write; `_ledger_the_listing_left_out`), used
+        # as it is.
+        issues = [
+            issue
+            for issue in _open_ledgers_labelled(repo, audit_id, [stream_label])
+            if belongs_to_scope(issue.get("labels"), scope)
+        ]
+    if not issues:
+        return _ledger_the_listing_left_out(repo, audit_id, scope)
+    issues.sort(key=lambda p: int(p.get("number", 0)))
+    chosen = issues[-1]
+    adopted = scope is not None and scope_label_of(chosen.get("labels")) is None
+    if len(issues) > 1:
+        others = ", ".join(f"#{i.get('number')}" for i in issues[:-1])
+        log(
+            f"WARNING: {len(issues)} open issues carry label audit:{audit_id}; "
+            f"updating #{chosen.get('number')} and leaving {others} alone. "
+            "Close the duplicates by hand — this harness will not close an issue "
+            "it cannot prove it opened."
+        )
+    if adopted and scope:
+        _adopt_ledger(repo, audit_id, int(chosen["number"]), scope)
+    body = chosen.get("body")
+    title = chosen.get("title")
+    return (
+        int(chosen["number"]),
+        chosen.get("url"),
+        body if isinstance(body, str) else None,
+        title if isinstance(title, str) else None,
+    )
+
+
+def _adopt_ledger(repo: str, audit_id: str, number: int, scope: LedgerScope) -> None:
+    """Put this install's scope label on an unscoped ledger it is taking over.
+
+    Best-effort, as every label write is: a refused write leaves the ledger
+    unscoped, and the next lookup adopts it again. Both lookups call it, the
+    label listing and the store fallback, so a ledger found either way
+    carries the label before `finish` rewrites it as this install's.
+    """
+    if try_forge("issue-update", repo, {"number": number, "labelsAdd": [scope.label]}) is None:
+        log(
+            f"WARNING: could not add {scope.label} to #{number}; it stays the "
+            "stream's unscoped ledger and the next run adopts it again."
+        )
+    else:
+        log(
+            f"Adopted #{number} as this install's audit:{audit_id} ledger: it "
+            f"carried no scope label, and now carries {scope.label}."
+        )
+
+
+def _open_ledgers_labelled(repo: str, audit_id: str, labels: list[str]) -> list[dict]:
+    """The open issues in `repo` that carry every label in `labels`.
+
+    Raises `GitHubLookupError` when the listing failed, carried no issues
+    field, or was truncated before any issue was found: each of those says
+    nothing about whether a ledger exists, and reading one as "none" opens a
+    duplicate.
+    """
     try:
         answer = forge(
             "issue-list",
             repo,
             # A full page, so the broker's paging past the remediation pull
             # requests on the same label reaches as far as `MAX_PR_PAGE`.
-            {"labels": [f"audit:{audit_id}"], "state": "open", "limit": MAX_PAGE},
+            {"labels": labels, "state": "open", "limit": MAX_PAGE},
         )
     except ForgeError as exc:
         raise GitHubLookupError(
             f"could not list issues for audit:{audit_id} in {repo}: {str(exc)[:200]}"
         ) from exc
     if not isinstance(answer.get("issues"), list):
-        # Not "no ledger": an answer this cannot read says nothing about
-        # whether one exists, and reading it as none opens a duplicate.
         raise GitHubLookupError(
             f"issue list for audit:{audit_id} in {repo} carried no issues field"
         )
@@ -15029,26 +17914,7 @@ def find_existing_issue(
             f"issue list for audit:{audit_id} in {repo} was truncated before any "
             "issue was found; merge or close the remediation backlog on this label"
         )
-    if not issues:
-        return _ledger_the_listing_left_out(repo, audit_id)
-    issues.sort(key=lambda p: int(p.get("number", 0)))
-    chosen = issues[-1]
-    if len(issues) > 1:
-        others = ", ".join(f"#{i.get('number')}" for i in issues[:-1])
-        log(
-            f"WARNING: {len(issues)} open issues carry label audit:{audit_id}; "
-            f"updating #{chosen.get('number')} and leaving {others} alone. "
-            "Close the duplicates by hand — this harness will not close an issue "
-            "it cannot prove it opened."
-        )
-    body = chosen.get("body")
-    title = chosen.get("title")
-    return (
-        int(chosen["number"]),
-        chosen.get("url"),
-        body if isinstance(body, str) else None,
-        title if isinstance(title, str) else None,
-    )
+    return issues
 
 
 def _stored_ledger_numbers(audit_id: str, repo: str) -> list[int]:
@@ -15062,12 +17928,12 @@ def _stored_ledger_numbers(audit_id: str, repo: str) -> list[int]:
     the list is short, and it usually has one number.
     """
     try:
-        directory = reports_dir_for(audit_id, repo)
+        store = report_store_dir(audit_id, repo)
     except ValueError:
         return []
-    envelopes = _ring_envelopes(directory / REPORT_RUNS_DIR)
+    envelopes = _ring_envelopes(store)
     try:
-        envelopes.append(json.loads((directory / REPORT_LATEST_NAME).read_text(encoding="utf-8")))
+        envelopes.append(json.loads(store.read(REPORT_LATEST_NAME)))
     except (OSError, ValueError):
         pass
     numbers: set[int] = set()
@@ -15084,7 +17950,7 @@ def _stored_ledger_numbers(audit_id: str, repo: str) -> list[int]:
 
 
 def _ledger_the_listing_left_out(
-    repo: str, audit_id: str
+    repo: str, audit_id: str, scope: LedgerScope | None = None
 ) -> tuple[int | None, str | None, str | None, str | None]:
     """The open ledger an empty label listing left out, or the four Nones.
 
@@ -15122,11 +17988,17 @@ def _ledger_the_listing_left_out(
         labels = [str(name).lower() for name in issue.get("labels") or []]
         if str(issue.get("state") or "").lower() != FORGE_ISSUE_OPEN or label not in labels:
             continue
+        if not belongs_to_scope(labels, scope):
+            # Another install's ledger for the stream, which this one never
+            # takes over; the store named it from before the installs parted.
+            continue
         log(
             f"WARNING: the label listing for audit:{audit_id} in {repo} left out #{number}, "
             "which the report store names and which is open and carries the label; "
             f"updating #{number}. The forge's label index can lag a label write."
         )
+        if scope and scope_label_of(labels) is None:
+            _adopt_ledger(repo, audit_id, number, scope)
         body = issue.get("body")
         title = issue.get("title")
         url = issue.get("url")
@@ -15172,9 +18044,11 @@ def refresh_coverage_ledger(
 ) -> str | None:
     """Rewrite the title and body of an open coverage ledger from this run.
 
-    Returns the body that the forge accepted, or None when this did not
-    rewrite the body. The caller stores the body that the issue really shows,
-    so it must know which one that is (the store's `body_untouched` rule).
+    Returns the body it sent, or None when this did not rewrite the body. The
+    caller stores the body the issue shows, so it must know which one that is
+    (the store's `body_untouched` rule). On GitLab the forge posts a line that
+    starts with `/` one space in; the store matches on the hidden id block, so
+    that space doesn't matter to it.
 
     A clean run with a coverage gap keeps its ledger open. Before this
     function, it only added a comment, so a ledger that a coverage gap opened
@@ -15218,7 +18092,12 @@ def refresh_coverage_ledger(
 
 
 def clean_close_banner(
-    audit_id: str, generated_at: datetime, *, had_findings: bool = True
+    audit_id: str,
+    generated_at: datetime,
+    *,
+    had_findings: bool = True,
+    retired_ids: Iterable[str] = (),
+    named: bool = True,
 ) -> str:
     """The paragraph at the top of a ledger that a clean run closes.
 
@@ -15235,6 +18114,14 @@ def clean_close_banner(
     ledger that a coverage gap opened. Its banner talks about the gap, because
     there are no findings below it.
 
+    `retired_ids` are the findings the close retires unread
+    (`unlisted_previous_findings`): on a cluster the run listed nowhere, so
+    nobody looked for them. The banner names them as not confirmed fixed
+    rather than saying every finding below is resolved, which the closing
+    comment's note already takes back (#5229). With `named` False the banner
+    counts them and leaves the ids to the closing comment: the caller's
+    fallback for a body the named list would push past the forge's limit.
+
     The banner does not say that a later run reopens this issue. A later run
     with findings finds no open ledger (`find_existing_issue` lists open
     issues only), so it opens a new one.
@@ -15248,19 +18135,40 @@ def clean_close_banner(
             "gap. The closing comment lists the clusters that this run "
             "checked. If a finding comes back, the next run opens a new ledger issue."
         )
+    retired = sorted({str(fid) for fid in retired_ids})
+    if retired:
+        ids = ", ".join(f"`{fid}`" for fid in retired[:MAX_DELTA_ROWS])
+        if len(retired) > MAX_DELTA_ROWS:
+            ids += f", and {len(retired) - MAX_DELTA_ROWS} more"
+        verb = "is" if len(retired) == 1 else "are"
+        lead = (
+            "found none of the findings below on the clusters it listed, so those "
+            f"are resolved. {len(retired)} of them {verb} not confirmed fixed"
+            + (f": {ids}. " if named else ", and the closing comment names them. ")
+            + "This run listed their cluster in neither `scope.clusters` nor "
+            "`scope.skipped`, so nobody looked for them; they are retired with the "
+            "ledger, and the closing comment names their clusters."
+        )
+    else:
+        lead = "found none of the findings below, so all of them are resolved."
     return (
         f"{CLEAN_CLOSE_MARKER}\n"
         f"> **Closed as clean on {stamp}.** The `{audit_id}` audit ran again and "
-        "found none of the findings below, so all of them are resolved. The rows "
-        "below still show the state from the last run that had findings. They "
-        "stay as the record of what the audit found. The closing comment lists "
-        "the clusters that this run checked. If a finding comes back, the next "
-        "run opens a new ledger issue."
+        f"{lead} The rows below still show the state from the last run that had "
+        "findings. They stay as the record of what the audit found. The closing "
+        "comment lists the clusters that this run checked. If a finding comes "
+        "back, the next run opens a new ledger issue."
     )
 
 
 def close_ledger_reads_clean(
-    repo: str, number: int, audit_id: str, live_body: str | None, now: datetime
+    repo: str,
+    number: int,
+    audit_id: str,
+    live_body: str | None,
+    now: datetime,
+    *,
+    retired_ids: Iterable[str] = (),
 ) -> bool:
     """Give a ledger a `0 findings` title and the clean-close banner.
 
@@ -15272,19 +18180,26 @@ def close_ledger_reads_clean(
 
     `live_body` is the body that `find_existing_issue` read, so this needs no
     read of its own. When it is None, or when the banner would make the body
-    too long for the forge, only the title changes.
+    too long for the forge, only the title changes. `retired_ids` are the
+    findings the close retired unread, for `clean_close_banner`; when the
+    banner that names them does not fit, the one that counts them is tried
+    before the body is left as it was.
     """
     payload: dict = {"number": number, "title": issue_title(audit_id, [])}
+    # Read twice below, so never a generator.
+    retired_ids = list(retired_ids)
     if live_body is not None:
-        body = (
-            live_body
-            if CLEAN_CLOSE_MARKER in live_body
-            else (
-                f"{clean_close_banner(audit_id, now, had_findings=bool(parse_delta_block(live_body)))}"
+        if CLEAN_CLOSE_MARKER in live_body:
+            candidates = [live_body]
+        else:
+            had_findings = bool(parse_delta_block(live_body))
+            candidates = [
+                f"{clean_close_banner(audit_id, now, had_findings=had_findings, retired_ids=retired_ids, named=named)}"
                 f"\n\n{live_body}"
-            )
-        )
-        if len(body) <= MAX_BODY_CHARS:
+                for named in ((True, False) if retired_ids else (True,))
+            ]
+        body = next((b for b in candidates if len(b) <= MAX_BODY_CHARS), None)
+        if body is not None:
             payload["body"] = body
     return try_forge("issue-update", repo, payload) is not None
 
@@ -15343,8 +18258,90 @@ def post_pr_comment(repo: str, number: int, text: str, *, what: str) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def list_remediation_prs(repo: str, audit_id: str) -> list[dict]:
-    """Every remediation pull request this audit has ever opened.
+def _list_labelled_remediation_prs_by_state(
+    repo: str, audit_id: str, state: str, *, source: str | None = None
+) -> list[dict]:
+    prs: list[dict] = []
+    page = 1
+    while True:
+        payload: dict[str, Any] = {
+            "labels": [f"audit:{audit_id}", REMEDIATION_LABEL],
+            "state": state,
+            "limit": MAX_PAGE,
+            "page": page,
+        }
+        if source is not None:
+            payload["source"] = source
+        try:
+            answer = forge(PROPOSAL_LIST_VERB, repo, payload)
+        except ForgeError as exc:
+            raise GitHubLookupError(
+                f"could not list remediation pull requests for audit:{audit_id} "
+                f"in {repo}: {str(exc)[:LOOKUP_ERROR_DETAIL_LIMIT]}"
+            ) from exc
+        prs += [pr_record(p) for p in answer.get("proposals") or [] if isinstance(p, dict)]
+        if not answer.get("truncated") or len(prs) >= MAX_PR_PAGE:
+            break
+        page += 1
+    return prs
+
+
+class _RemediationPRList(list):
+    """`list[dict]` carrying whether the labelled `state="all"` scan hit `MAX_PR_PAGE`."""
+
+    def __init__(self, items: Iterable[dict] = (), *, truncated: bool = False) -> None:
+        super().__init__(items)
+        self.truncated = truncated
+
+
+def _missing_remediation_branches(
+    audit_id: str, findings: list[dict], loaded_prs: list[dict]
+) -> set[str]:
+    """Branch names of live finding groups absent from `loaded_prs`."""
+    missing: set[str] = set()
+    for group in remediation_groups(findings):
+        primary = group_branch_for(audit_id, group)
+        alternate = scoped_group_branch_for(audit_id, group)
+        if _select_pr_by_head(loaded_prs, primary, alternate) is None:
+            if primary:
+                missing.add(primary)
+            if alternate:
+                missing.add(alternate)
+    return missing
+
+
+def _fill_missing_remediation_prs(
+    repo: str,
+    audit_id: str,
+    findings: list[dict],
+    remediation_prs: list[dict],
+) -> list[dict]:
+    """Fetch per-branch historical pull requests for live finding groups absent from a truncated listing."""
+    if not getattr(remediation_prs, "truncated", False) or not findings:
+        return remediation_prs
+    missing_branches = _missing_remediation_branches(audit_id, findings, remediation_prs)
+    if not missing_branches:
+        return remediation_prs
+    merged_by_num: dict[int, dict] = {
+        p["number"]: p for p in remediation_prs if p.get("number") is not None
+    }
+    scope = ledger_scope()
+    for branch in sorted(missing_branches):
+        for branch_pr in _list_labelled_remediation_prs_by_state(
+            repo, audit_id, PR_LIST_STATE_ALL, source=branch
+        ):
+            if not belongs_to_scope(branch_pr.get("labels"), scope):
+                continue
+            num = branch_pr.get("number")
+            if num is not None:
+                merged_by_num[num] = branch_pr
+    return _RemediationPRList(merged_by_num.values(), truncated=True)
+
+
+def list_remediation_prs(
+    repo: str, audit_id: str, findings: list[dict] | None = None
+) -> list[dict]:
+    """Open remediation pull requests plus historical closed/merged ones.
 
     `--state all` on purpose: a merged pull request whose finding still
     reproduces is a state the report has to be able to show, and a closed one
@@ -15360,50 +18357,54 @@ def list_remediation_prs(repo: str, audit_id: str) -> list[dict]:
     closed pull request claims (`_pr_covers`). All of them come back as
     `pr_record` names them.
 
-    Read to the last page. A page that is missing reads as "no pull request"
-    for every finding it would have covered, so a lookup that fails partway
-    raises rather than returning what it had.
+    Read to the last page up to `MAX_PR_PAGE`. A lookup that fails partway
+    raises rather than returning partial data. When total historical
+    closed/merged pull requests reach `MAX_PR_PAGE`, fetch `state="open"`
+    separately so an accumulated closed history never bricks future audits:
+    every open pull request is retained alongside the newest `MAX_PR_PAGE`
+    historical entries, and when `findings` is supplied, every live finding
+    group not found in that window is queried directly by branch (`source`,
+    `state="all"`) so older human-closed and merged pull requests stay visible
+    to the promotion guard. Only an open backlog at `MAX_PR_PAGE` aborts.
 
     A forge with no labels is read by `_list_unlabelled_remediation_prs`.
     """
     if not forge_has_labels(repo):
         return _list_unlabelled_remediation_prs(repo, audit_id)
-    prs: list[dict] = []
-    page = 1
-    while True:
-        try:
-            answer = forge(
-                "proposal-list",
-                repo,
-                {
-                    "labels": [f"audit:{audit_id}", "audit:remediation"],
-                    "state": "all",
-                    "limit": MAX_PAGE,
-                    "page": page,
-                },
-            )
-        except ForgeError as exc:
+    prs = _list_labelled_remediation_prs_by_state(repo, audit_id, PR_LIST_STATE_ALL)
+    truncated = len(prs) >= MAX_PR_PAGE
+    if truncated:
+        # Check whether the open backlog itself reached the ceiling. Closing or
+        # merging pull requests never reduces a `state="all"` listing, so only
+        # an open backlog at MAX_PR_PAGE should abort the run.
+        open_prs = _list_labelled_remediation_prs_by_state(repo, audit_id, PR_LIST_STATE_OPEN)
+        if len(open_prs) >= MAX_PR_PAGE:
             raise GitHubLookupError(
-                f"could not list remediation pull requests for audit:{audit_id} "
-                f"in {repo}: {str(exc)[:200]}"
-            ) from exc
-        prs += [pr_record(p) for p in answer.get("proposals") or [] if isinstance(p, dict)]
-        if not answer.get("truncated") or len(prs) >= MAX_PR_PAGE:
-            break
-        page += 1
-    if len(prs) >= MAX_PR_PAGE:
-        # A silently truncated page is the worst possible answer here: the
-        # missing pull requests read as "no pull request", so the harness
-        # re-opens fixes that already exist and re-closes ones already closed.
-        # Refuse instead — a stream with a thousand remediation pull requests
-        # needs a human, not another cron run.
-        raise GitHubLookupError(
-            f"audit:{audit_id} has at least {MAX_PR_PAGE} remediation pull "
-            "requests, so this listing is truncated and the finding-to-PR "
-            "mapping cannot be trusted. Merge or close the backlog before the "
-            "audit runs again."
+                f"audit:{audit_id} has at least {MAX_PR_PAGE} open remediation pull "
+                "requests, so this listing is truncated and the finding-to-PR "
+                "mapping cannot be trusted. Merge or close the backlog before the "
+                "audit runs again."
+            )
+        merged_by_num: dict[int, dict] = {p["number"]: p for p in prs if p.get("number") is not None}
+        for open_pr in open_prs:
+            num = open_pr.get("number")
+            if num is not None:
+                merged_by_num[num] = open_pr
+        log(
+            f"WARNING: audit:{audit_id} in {repo} reached {MAX_PR_PAGE} total historical "
+            f"remediation pull requests ({len(open_prs)} open); carrying all open pull "
+            f"requests plus the newest {len(prs)} historical entries."
         )
-    return prs
+        prs = list(merged_by_num.values())
+    # Another install's fixes are not this one's to refresh or retire: a
+    # clean run here would otherwise close them as stale over a fleet it never
+    # read. One with no scope label is from before scopes, and stays.
+    scope = ledger_scope()
+    scoped = _RemediationPRList(
+        (pr for pr in prs if belongs_to_scope(pr.get("labels"), scope)),
+        truncated=truncated,
+    )
+    return _fill_missing_remediation_prs(repo, audit_id, findings or [], scoped)
 
 
 def _list_unlabelled_remediation_prs(repo: str, audit_id: str) -> list[dict]:
@@ -15474,10 +18475,19 @@ def _list_unlabelled_remediation_prs(repo: str, audit_id: str) -> list[dict]:
             )
         page += 1
     if len(prs) >= MAX_PR_PAGE:
-        raise GitHubLookupError(
-            f"audit:{audit_id} has at least {MAX_PR_PAGE} remediation pull "
-            "requests, so the finding-to-PR mapping cannot be trusted. Merge or "
-            "close the backlog before the audit runs again."
+        open_count = sum(
+            1 for p in prs if str(p.get("state") or "").upper() == PR_RECORD_STATE_OPEN
+        )
+        if open_count >= MAX_PR_PAGE:
+            raise GitHubLookupError(
+                f"audit:{audit_id} has at least {MAX_PR_PAGE} open remediation pull "
+                "requests, so the finding-to-PR mapping cannot be trusted. Merge or "
+                "close the backlog before the audit runs again."
+            )
+        log(
+            f"WARNING: audit:{audit_id} in {repo} reached {MAX_PR_PAGE} total historical "
+            f"remediation pull requests ({open_count} open) on an unlabelled forge; "
+            f"carrying all {len(prs)} historical entries."
         )
     return prs
 
@@ -15526,7 +18536,9 @@ def reconcile_remediation_prs(
     pr_by_finding: dict[str, dict | None] = {}
     url_by_finding: dict[str, str] = {}
     for group in remediation_groups(findings):
-        pr = _select_pr_by_head(prs, group_branch_for(audit_id, group))
+        pr = _select_pr_by_head(
+            prs, group_branch_for(audit_id, group), scoped_group_branch_for(audit_id, group)
+        )
         for finding in group:
             fid = str(finding.get("id", ""))
             pr_by_finding[fid] = pr
@@ -15657,8 +18669,11 @@ def sync_remediation_labels(
 
 
 def remediation_labels(audit_id: str, highest: str) -> list[str]:
-    """The four labels every remediation pull request carries."""
-    return ["agent:audit", f"audit:{audit_id}", "audit:remediation", f"severity:{highest}"]
+    """The four labels every remediation pull request carries, and the scope label on a scoped install."""
+    scope = ledger_scope()
+    return ["agent:audit", f"audit:{audit_id}", "audit:remediation", f"severity:{highest}"] + (
+        [scope.label] if scope else []
+    )
 
 
 def sync_open_remediation_labels(
@@ -15666,6 +18681,7 @@ def sync_open_remediation_labels(
     audit_id: str,
     findings: list[dict],
     pr_by_finding: dict[str, dict | None],
+    listed: list[dict] | None = None,
 ) -> None:
     """Re-assert the labels on every open remediation pull request this run saw.
 
@@ -15714,6 +18730,22 @@ def sync_open_remediation_labels(
         counts = severity_counts(group)
         highest = next((s for s in SEVERITIES if counts[s]), SEVERITIES[-1])
         sync_remediation_labels(repo, number, audit_id, highest)
+        # The broker re-judges an open disruption-budget fix every run, so a
+        # label it applied comes off once the switch, the rules or the cluster
+        # no longer allow it.
+        if carries_practice_label(pr) or any(
+            str(f.get("check") or "") == GENERATED_FIX_CHECK for f in group
+        ):
+            request_practice_label(repo, number)
+    # A labelled fix whose finding is not a manifest group this run (left
+    # `manual`, or not re-planned) has no entry in `pr_by_finding`, so the
+    # run's listing (`listed`) is walked for it: the broker re-judges it and
+    # takes the label off itself.
+    for pr in listed or []:
+        number = str((pr or {}).get("number", "") or "")
+        if number and number not in seen and str(pr.get("state", "")).upper() == "OPEN" and carries_practice_label(pr):
+            seen.add(number)
+            request_practice_label(repo, number)
 
 
 class _GroupPush(NamedTuple):
@@ -16171,6 +19203,7 @@ def open_remediation_pr(
     existing: dict | None,
     generated_at: datetime,
     noun: str | None = None,
+    manifest: dict | None = None,
 ) -> str | None:
     """Land the group's files on their own branch, then open or refresh its PR.
 
@@ -16180,7 +19213,24 @@ def open_remediation_pr(
     """
     import gitops_workspace
 
-    branch = assert_pushable(group_branch_for(audit_id, group))
+    branch = group_branch_for(audit_id, group)
+    scoped_branch = scoped_group_branch_for(audit_id, group)
+    own_head = str((existing or {}).get("headRefName") or "").rsplit(":", 1)[-1]
+    if scoped_branch and own_head == scoped_branch:
+        # This install's pull request already sits on its scoped name: keep
+        # refreshing it there.
+        branch = scoped_branch
+    elif scoped_branch and existing is None and foreign_proposal_on(repo, branch):
+        # Another install's pull request holds the primary name. Its branch
+        # and pull request are not this install's to rewrite, so the fix goes
+        # on a name of this install's own; the primary name stays for every
+        # install and every pull request that has no such neighbour.
+        log(
+            f"{branch} carries another install's open pull request; this install's "
+            f"fix goes on {scoped_branch} instead."
+        )
+        branch = scoped_branch
+    branch = assert_pushable(branch)
     paths = group_paths(group)
     if content_mode():
         # The broker's copy reports its base, and an open pull request keeps
@@ -16221,6 +19271,8 @@ def open_remediation_pr(
     # Known from `ensure_labels`, which every run calls first; a forge not yet
     # known is taken to have labels, and the label write below corrects it.
     labelled = _LABELS.get(repo, True)
+    # Read once: the label fallback below re-renders the same body.
+    safety = safety_section(group, snapshot, manifest, noun or _proposal_noun(repo))
     body = render_remediation_pr_body(
         audit_id,
         group,
@@ -16228,6 +19280,7 @@ def open_remediation_pr(
         generated_at=generated_at,
         noun=noun or _proposal_noun(repo),
         unlabelled=not labelled,
+        safety=safety,
     )
     title = remediation_pr_title(audit_id, group)
     highest = next(
@@ -16239,6 +19292,7 @@ def open_remediation_pr(
                 "proposal-create",
                 repo,
                 {"source": branch, "target": base, "title": title, "body": body},
+                target=remediation_target(group, snapshot),
             ).get("proposal") or {}
         except ForgeError:
             # The forge refuses a second pull request from one branch. One is
@@ -16247,6 +19301,11 @@ def open_remediation_pr(
             # without this every later run is refused the same way. Adopt it --
             # but only one this install opened: a person who opened their own
             # pull request from the branch wrote its title and description.
+            # Never the one the broker's draft-mode refusal just reported: this
+            # create opened it, and adopting it would pass the refusal off as a
+            # remediation pull request.
+            if _LAST_REFUSAL.get(repo) == DRAFT_NOT_MADE_CODE:
+                raise
             existing = open_proposal_on(repo, branch)
             if existing is None:
                 raise
@@ -16258,6 +19317,8 @@ def open_remediation_pr(
             {"number": int(number), "title": title, "body": body},
         )
         sync_remediation_labels(repo, number, audit_id, highest)
+        if safety or carries_practice_label(existing):
+            request_practice_label(repo, number)
         return str(existing.get("url") or "")
     # Labelled in a second call because creating a proposal takes none; `gh pr
     # create --label` made the same two requests. Not best-effort: an unlabelled
@@ -16289,10 +19350,46 @@ def open_remediation_pr(
                         generated_at=generated_at,
                         noun=noun or _proposal_noun(repo),
                         unlabelled=True,
+                        safety=safety,
                     ),
                 },
             )
+    if safety and number is not None:
+        request_practice_label(repo, number)
     return str(created.get("url") or "") or None
+
+
+# The broker verb that judges a disruption-budget fix and applies the reserved
+# auto-merge label itself (vcs_broker.VcsBroker.proposal_practice_label), and
+# its labels (automerge_eligibility.RESERVED_LABELS).
+PRACTICE_LABEL_VERB = "proposal-practice-label"
+PRACTICE_LABELS = ("kube-agents:would-auto-merge", "kube-agents:auto-merge")
+
+
+def carries_practice_label(pr: dict | None) -> bool:
+    """Whether a pull request record carries one of the broker's auto-merge labels: a
+    refresh then asks the broker again even with no section to write, so a
+    label from an earlier `practice` or `on`, or from a group that has since
+    changed, comes off."""
+    return any(name.casefold() in PRACTICE_LABELS for name in pr_labels(pr))
+
+
+def request_practice_label(repo: str, number: int | str) -> None:
+    """Ask the broker to judge pull request `number` for the auto-merge label.
+
+    Called where `safety_section` wrote a section (the switch on, a group
+    holding a disruption-budget fix), and on a refresh of a pull request that
+    already carries the label. The broker reads everything itself and decides;
+    this sends the number and logs the answer. A refusal is logged and nothing
+    more: the pull request is open either way. A broker that does not answer
+    raises `BrokerUnavailable`, as every forge call here does.
+    """
+    try:
+        answer = forge(PRACTICE_LABEL_VERB, repo, {"number": int(number)})
+    except (ForgeError, ValueError) as exc:
+        log(f"WARNING: #{number}: the auto-merge label was not judged: {exc}")
+        return
+    log(f"PRACTICE LABEL: #{number}: labelled={answer.get('labelled')} ({answer.get('reason')})")
 
 
 def open_proposal_on(repo: str, branch: str) -> dict | None:
@@ -16300,20 +19397,46 @@ def open_proposal_on(repo: str, branch: str) -> dict | None:
 
     Labelled or not. One a person opened is not returned, and neither is any
     when the forge cannot say who this install is: adopting rewrites the title
-    and body, and those are not this harness's to overwrite on a guess.
+    and body, and those are not this harness's to overwrite on a guess. Nor
+    is one another install opened under the same credential (its scope
+    label, `belongs_to_scope`): two installs that stage the same path in one
+    repository share a branch name, and the second must not rewrite the
+    first's pull request as its own.
+    """
+    own, _foreign = _proposals_on(repo, branch)
+    return own[0] if own else None
+
+
+def foreign_proposal_on(repo: str, branch: str) -> bool:
+    """Whether another install's open pull request, under this credential, sits on `branch`.
+
+    What sends a scoped install to `scoped_group_branch_for`'s name: the
+    primary name is taken by a neighbour that stages the same path, and
+    opening on it would contend for one branch.
+    """
+    _own, foreign = _proposals_on(repo, branch)
+    return bool(foreign)
+
+
+def _proposals_on(repo: str, branch: str) -> tuple[list[dict], list[dict]]:
+    """This credential's open pull requests on `branch`: (this install's, another install's).
+
+    Both empty when the forge cannot say who this install is.
     """
     viewer = viewer_login(repo)
     if not viewer:
-        return None
+        return [], []
     answer = try_forge(
         "proposal-list", repo, {"source": branch, "state": "open", "limit": 1}
     )
-    found = [
-        pr_record(p)
-        for p in (answer or {}).get("proposals") or []
-        if isinstance(p, dict) and _login_key(str(p.get("author") or "")) == _login_key(viewer)
-    ]
-    return found[0] if found else None
+    scope = ledger_scope()
+    own: list[dict] = []
+    foreign: list[dict] = []
+    for p in (answer or {}).get("proposals") or []:
+        if not isinstance(p, dict) or _login_key(str(p.get("author") or "")) != _login_key(viewer):
+            continue
+        (own if belongs_to_scope(p.get("labels"), scope) else foreign).append(pr_record(p))
+    return own, foreign
 
 
 def close_stale_remediation_prs(
@@ -16332,8 +19455,28 @@ def close_stale_remediation_prs(
     shielded_namespaces: set[tuple[str, str]] | None = None,
     finding_places: dict[str, tuple[str, str, str]] | None = None,
     sweep_off: bool = False,
+    previous_ids: Iterable[str] | None = None,
 ) -> list[str]:
     """Close every open remediation PR the current findings no longer justify.
+
+    `previous_ids` are the ids the ledger carried before this run: the last
+    body's hidden block and the stored record behind it. On a scoped install,
+    on a forge with labels, they decide whether an open pull request with no
+    scope label is this install's at all. Such a pull request is from before
+    scopes, and in a mixed-version window every install that shares the
+    repository reads it as its own; one whose covered ids were never on this
+    install's ledger and are not among `current_ids` is another install's fix
+    for findings this run never looked for, so neither the finding rule nor
+    the branch rule touches it (#5229). The shield's close still does: a
+    namespace this install declared is this install's. Left as None, the
+    caller has no ledger to judge by and every listed pull request is read as
+    before; an empty list is a ledger that listed nothing, a lost memory
+    included, and reads the same as any other list. A fix of this install's
+    whose ids the shared pre-scope ledger happened not to carry is skipped
+    too, and logged: left open for a person, not closed over another
+    install's fleet. On a forge with no labels no pull request carries a
+    scope label and the listing proved each one this install's, so nothing
+    is skipped there.
 
     A third reason, `shielded_ids`: a pull request whose only persisting
     findings `shield_declared_account_siblings` demoted this run proposes the
@@ -16413,6 +19556,12 @@ def close_stale_remediation_prs(
             for key_cluster, key_namespace in shielded_namespaces
         )
     live_branches = set(branch_by_finding.values())
+    # Whose an unlabelled pull request is can only be asked on a forge with
+    # labels: without them no pull request carries a scope label, and the
+    # listing already proved each one this install's (`_proposal_is_own`).
+    labelled_forge = forge_has_labels(repo)
+    scope = ledger_scope() if labelled_forge else None
+    known = None if previous_ids is None else set(previous_ids) | set(current_ids)
     for pr in prs:
         if str(pr.get("state", "")).upper() != "OPEN":
             continue
@@ -16453,6 +19602,36 @@ def close_stale_remediation_prs(
             shielded_only or bool(persisting) or any(fid in shielded_ids for fid in shield_persisting)
         )
         if shielded_only and not only_shielded:
+            continue
+        # A pull request with no scope label on a scoped install is from
+        # before scopes, and in a mixed-version window every install that
+        # shares the repository reads it as its own (#5229). It is this
+        # install's when one of the ids it covers was on this install's
+        # ledger or is one this run sees, or when the shield matched it to a
+        # namespace this install declared; otherwise it is another install's
+        # fix for findings nobody here looked for, and neither rule below
+        # may close it.
+        if (
+            known is not None
+            and scope is not None
+            and not only_shielded
+            and scope_label_of(pr.get("labels")) is None
+            and not set(covered) & known
+        ):
+            # An old-scheme body names ids this ledger cannot be joined
+            # against, so "never listed" is not known of it; it is left open
+            # all the same, since the branch rule cannot say whose it is.
+            why = (
+                "they are written under another id scheme, which this install's ledger "
+                "cannot be joined against"
+                if covered and not joinable
+                else "this install's ledger never listed any of them"
+            )
+            log(
+                f"PR #{number} carries no scope label and covers "
+                f"{', '.join(covered) or 'no readable finding id'}; {why}, so it is "
+                "left to the install that opened it."
+            )
             continue
         if not orphaned:
             if not covered or not joinable or (persisting and not only_shielded):
@@ -16520,7 +19699,6 @@ def close_stale_remediation_prs(
         # reads as a considered rejection and retires the finding permanently.
         # A labelled pull request that is still open, by contrast, costs one
         # line of noise and is fixed on the next run.
-        labelled_forge = forge_has_labels(repo)
         if not labelled_forge:
             # No labels here: the description records the close instead,
             # under the same rule -- written first, and no close without it.
@@ -16737,6 +19915,8 @@ def write_run_record(
     searched: list[str] | None = None,
     sources: list[dict] | None = None,
     decision: LedgerDecision | None = None,
+    shadow: bool = False,
+    search_delegated: bool = False,
 ) -> str:
     """Record which repositories this run's declared-intent step must search.
 
@@ -16770,6 +19950,8 @@ def write_run_record(
                 RUN_RECORD_SEARCHED_KEY: list(searched or []),
                 RUN_RECORD_SOURCES_KEY: list(sources or []),
                 RUN_RECORD_STARTED_KEY: datetime.now(timezone.utc).strftime(RUN_TIMESTAMP_FORMAT),
+                **({RUN_RECORD_SHADOW_KEY: True} if shadow else {}),
+                **({RUN_RECORD_SEARCH_DELEGATED_KEY: True} if search_delegated else {}),
                 **(
                     {
                         RUN_RECORD_UNREACHABLE_KEY: {"repo": unreachable[0], "reason": unreachable[1]},
@@ -16853,7 +20035,10 @@ def unwritten_refusal_message(
     notes = notes or {}
     parts = [
         f"{len(unwritten)} finding(s) need their fix written before a `/remediate` "
-        "can open a pull request for them."
+        # The second sentence is #2953: a worker wrote the fixes and then opened them.
+        "can open a pull request for them. Writing a fix opens nothing unless a person's "
+        "`/remediate` already asks for it: it waits in the ledger as awaiting `/remediate`, "
+        "and you run `remediate` only when the request itself asks for fixes to be opened."
         if sweep_off
         else f"{len(unwritten)} finding(s) qualify for an automatic pull request, but "
         "their fix is not written."
@@ -16908,53 +20093,27 @@ def unwritten_refusal_message(
     return " ".join(parts)
 
 
+def _no_pdb_fix():
+    """The `no-pdb` recipe's generator (`fix_recipes/no-pdb/fix.py`).
+
+    Lazy, as `gitops_workspace` is (the module comment on `sys.path`)."""
+    from fix_recipes import registry
+
+    return registry.generator(GENERATED_FIX_CHECK)
+
+
 def _pdb_unbuildable_reason(candidate: dict) -> str:
     """Why `_pdb_manifest` builds nothing for `candidate`, in the refusal's words,
-    or "" where it builds one. The one place those refusals are decided, so the
-    note the worker reads names the refusal `_pdb_manifest` made."""
-    selector = candidate.get("pod_selector")
-    if not isinstance(selector, dict) or not selector:
-        return "the collector attached no selector to write it from"
-    if set(selector) - LABEL_SELECTOR_KEYS:
-        return "the collector's selector has keys `policy/v1` does not take"
-    if not any(selector.get(key) for key in LABEL_SELECTOR_KEYS):
-        return "the collector's selector is empty, and would select every pod in the namespace"
-    workload = str(candidate.get("object") or "").partition("/")[2]
-    if not KUBERNETES_NAME_PATTERN.match(f"{workload}{GENERATED_PDB_SUFFIX}"):
-        return "its name would not be a valid Kubernetes name"
-    if not KUBERNETES_NAME_PATTERN.match(str(candidate.get("namespace") or "")):
-        return "the collector named no valid namespace for it"
-    return ""
+    or "" where it builds one: the recipe's `unbuildable_reason`, so the note the
+    worker reads names the refusal `_pdb_manifest` made."""
+    return _no_pdb_fix().unbuildable_reason(candidate)
 
 
 def _pdb_manifest(candidate: dict, finding_id: str) -> tuple[str, str] | None:
-    """`(name, text)` of the PodDisruptionBudget §3.3 prescribes, or None.
-
-    `maxUnavailable: 1` and the workload's `spec.selector` verbatim, which the
-    collector carries as `pod_selector`. None where that cannot be written
-    safely (`_pdb_unbuildable_reason`): no selector, an empty one (which would
-    select every pod in the namespace), keys `policy/v1` does not take, or a
-    name or namespace Kubernetes refuses.
-    """
-    if _pdb_unbuildable_reason(candidate):
-        return None
-    selector = candidate["pod_selector"]
-    name = f"{str(candidate.get('object') or '').partition('/')[2]}{GENERATED_PDB_SUFFIX}"
-    namespace = str(candidate.get("namespace") or "")
-    # JSON is YAML, so the selector is written exactly as it was read.
-    text = (
-        f"# {candidate.get('cluster', '')}: {GENERATED_FIX_CHECK} on {candidate.get('object')} "
-        f"({finding_id})\n"
-        "apiVersion: policy/v1\n"
-        "kind: PodDisruptionBudget\n"
-        "metadata:\n"
-        f"  name: {name}\n"
-        f"  namespace: {namespace}\n"
-        "spec:\n"
-        "  maxUnavailable: 1\n"
-        f"  selector: {json.dumps(selector, sort_keys=True)}\n"
-    )
-    return name, text
+    """`(name, text)` of the PodDisruptionBudget §3.3 prescribes, or None: the
+    `no-pdb` recipe's `generate` (`fix_recipes/no-pdb/fix.py`), which says when
+    it refuses and pins the text byte for byte."""
+    return _no_pdb_fix().generate(candidate, finding_id)
 
 
 def _broker_outage(exc: BaseException) -> bool:
@@ -16991,7 +20150,9 @@ class _RepositoryProbe:
     """What the repository already holds, for the fixes `finish` writes.
 
     Directory mode reads the clone. Content mode takes one snapshot of the
-    repository's base for the whole run and reads it locally. An answer it
+    repository's base for the whole run and reads it locally; when the whole
+    tree is over the broker's snapshot ceiling, each question takes a
+    snapshot of only the part it asks about (narrow mode). An answer it
     cannot give -- no snapshot, an unreadable file -- is a yes, so `finish`
     never writes a file it could not check.
     """
@@ -17018,20 +20179,34 @@ class _RepositoryProbe:
         # Directory mode's answers to `committed`, filled by `ask_committed`.
         self._committed: dict[str, tuple[bool, str]] = {}
         self._unreadable = False
+        # Narrow mode: the whole tree was over the snapshot ceiling, so each
+        # question takes a snapshot of only the path it asks about. Each path's
+        # snapshot, None for a path the revision does not hold.
+        self.narrow = False
+        self._narrow: dict[str, RepositorySnapshot | None] = {}
+        # Paths whose narrow snapshot was refused as too large, a directory's or
+        # a file's, so neither is asked of the broker again this run.
+        self._narrow_refused: set[str] = set()
+        # The revision the first narrow answer was read at, a refusal's included.
+        self._narrow_revision = ""
 
     @property
     def base_sha(self) -> str:
         """The commit SHA of the snapshot already taken, or empty."""
-        return self._snapshot.revision if self._snapshot is not None else ""
+        if self._snapshot is not None:
+            return self._snapshot.revision
+        return self._narrow_revision
 
     def known_absent(self, path: str) -> bool:
         """Whether an earlier `has_path` call already found `path` absent."""
         return path in self._paths and not self._paths[path][0]
 
     def broker(self) -> RepositorySnapshot | None:
-        # Asked twice at most: once for the Config Connector scan and once
-        # more at planning, so one refused snapshot does not end generation.
-        if self._snapshot is None and self._attempts < PROBE_OPEN_ATTEMPTS:
+        import vcs_client
+
+        # Every attempt is made inside the first call that needs the snapshot,
+        # so the question that asked is answered from a retry that worked.
+        while self._snapshot is None and self._attempts < PROBE_OPEN_ATTEMPTS:
             self._attempts += 1
             self.unavailable = ""
             try:
@@ -17039,6 +20214,16 @@ class _RepositoryProbe:
                 # A retry that worked answers for the failed one before it.
                 self.outage = None
             except Exception as exc:  # noqa: BLE001 -- no snapshot: every question is a yes
+                if getattr(exc, "code", None) == vcs_client.SNAPSHOT_TOO_LARGE:
+                    # Not a failure to retry: the tree is over the ceiling, so
+                    # each question narrows its own snapshot (`_narrow_snapshot_for`).
+                    self.narrow = True
+                    self._attempts = PROBE_OPEN_ATTEMPTS
+                    log(
+                        f"WARNING: {self.repo} is too large for one snapshot ({exc}); "
+                        "each repository check takes a snapshot of only the path it asks about"
+                    )
+                    return None
                 self.unavailable = f"{type(exc).__name__}: {exc}"
                 self.note_outage(exc)
                 log(f"WARNING: could not take a snapshot of {self.repo} through the broker ({self.unavailable})")
@@ -17076,22 +20261,124 @@ class _RepositoryProbe:
         if not content_mode():
             return (self.root / path).exists()
         # Every finding in one cluster tree asks about the same ancestors. Only
-        # an answer the snapshot gave is kept: a default yes taken while there
-        # was none would outlive a retry that took one.
+        # an answer the snapshot gave is kept; a default yes is not cached.
         if path in self._paths:
             answer, self.unanswered = self._paths[path]
             return answer
         self.unanswered = ""
         answer = self._broker_has_path(path)
-        if self._snapshot is not None:
+        if (self._snapshot is not None or self.narrow) and not self.unanswered:
             self._paths[path] = (answer, self.unanswered)
         return answer
 
     def _broker_has_path(self, path: str) -> bool:
         snap = self.broker()
+        if snap is None and self.narrow:
+            try:
+                narrowed = self._narrow_snapshot_for(path)
+            except Exception as exc:  # noqa: BLE001 -- an unanswered check cannot rule the path out
+                self.unanswered = f"a snapshot of {path}: {type(exc).__name__}: {exc}"
+                self.note_outage(exc)
+                return True
+            return narrowed is not None and narrowed.has_file(path)
         if snap is None:
             return True
         return snap.has_file(path)
+
+    def narrow_unreadable(self, tree: str) -> str:
+        """In narrow mode, why the name search under `tree` cannot run; "" when it can.
+
+        "" outside narrow mode. The planner asks this before its other checks
+        of a generated fix, so a fix whose name search would fail anyway is
+        declined at once, without the per-file snapshots of the checks before it.
+        """
+        if not content_mode():
+            return ""
+        if self._snapshot is None and self._attempts == 0:
+            # The first question of the run: this is what finds narrow mode.
+            self.broker()
+        if not self.narrow:
+            return ""
+        if not tree:
+            return f"{self.repo} is too large to search whole for a name"
+        try:
+            self._narrow_snapshot_for(tree.rstrip("/"))
+        except Exception as exc:  # noqa: BLE001 -- the reason the fix is declined
+            return f"{type(exc).__name__}: {exc}"
+        return ""
+
+    @staticmethod
+    def _narrow_key(path: str) -> str:
+        """What narrow mode snapshots to answer a question about `path`.
+
+        The directory two levels down that holds it -- a `clusters/<name>`
+        tree in the GitOps layout -- so one snapshot answers every fix,
+        kustomization marker and name search in that tree. Nearer the top a
+        directory holds most of the repository, so the file alone is taken.
+        """
+        parts = PurePosixPath(path).parent.parts
+        return str(PurePosixPath(*parts[:CLUSTER_TREE_DEPTH])) if len(parts) >= CLUSTER_TREE_DEPTH else path
+
+    def _narrow_snapshot_for(self, path: str) -> "RepositorySnapshot | None":
+        """The narrow snapshot that answers for `path`; None when the revision does not hold it.
+
+        A snapshot already held of `path` or of a directory above it answers
+        first, so a run pays one snapshot per tree. Otherwise `_narrow_key`'s
+        directory is taken, and when that is over the ceiling, the file alone.
+        """
+        for key, held in self._narrow.items():
+            if path == key or path.startswith(f"{key}/"):
+                return held
+        key = self._narrow_key(path)
+        if key != path:
+            try:
+                return self._take_narrow(key, last=False)
+            except _NarrowTooLarge:
+                pass
+        return self._take_narrow(path, last=True)
+
+    def _take_narrow(self, key: str, *, last: bool) -> "RepositorySnapshot | None":
+        """A snapshot of only `key`, kept for the run; None when the revision does not hold it.
+
+        Past `PROBE_NARROW_SNAPSHOT_CAP` it takes none and raises, and a
+        snapshot over the ceiling with nothing narrower to try raises too; the
+        question reads either as unanswered, so the check is skipped and the
+        fix declined with that reason, as when no snapshot could be taken at
+        all. The run goes on and the report publishes.
+        """
+        import vcs_client
+
+        if len(self._narrow) + len(self._narrow_refused) >= PROBE_NARROW_SNAPSHOT_CAP:
+            raise RuntimeError(
+                f"this run already took {PROBE_NARROW_SNAPSHOT_CAP} narrow snapshots of "
+                f"{self.repo} (PROBE_NARROW_SNAPSHOT_CAP), so {key} was not checked"
+            )
+        too_large = (
+            f"{key} in {self.repo} is too large for one snapshot; an operator can raise "
+            f"the broker's {BROKER_SNAPSHOT_CEILING_ENV}"
+        )
+        if key in self._narrow_refused:
+            # Refused earlier this run: the broker's answer does not change.
+            if not last:
+                raise _NarrowTooLarge(key)
+            raise RuntimeError(too_large)
+        try:
+            snap: RepositorySnapshot | None = RepositorySnapshot(self.repo, paths=[key])
+        except vcs_client.VcsError as exc:
+            if exc.code == SNAPSHOT_PATH_NOT_FOUND:
+                snap = None
+                self._narrow_revision = self._narrow_revision or (exc.revision or "")
+            elif exc.code == vcs_client.SNAPSHOT_TOO_LARGE:
+                self._narrow_refused.add(key)
+                if not last:
+                    raise _NarrowTooLarge(key) from exc
+                raise RuntimeError(f"{too_large} ({exc})") from exc
+            else:
+                raise
+        if snap is not None:
+            self._narrow_revision = self._narrow_revision or snap.revision
+        self._narrow[key] = snap
+        return snap
 
     def committed(self, path: str) -> bool:
         """Whether `path` is a file at the audited commit, not only in the tree.
@@ -17157,10 +20444,15 @@ class _RepositoryProbe:
                 return None
             return shown.stdout or ""
         snap = self.broker()
-        if snap is None:
-            self.unanswered = self.unavailable or "the snapshot could not be taken"
-            return None
         try:
+            if snap is None and self.narrow:
+                snap = self._narrow_snapshot_for(path)
+                if snap is None or not snap.has_file(path):
+                    self.unanswered = f"{path} is not in the repository"
+                    return None
+            if snap is None:
+                self.unanswered = self.unavailable or "the snapshot could not be taken"
+                return None
             return snap.read_bytes(path).decode("utf-8")
         except Exception as exc:  # noqa: BLE001 -- an unread file cannot show the entry
             self.unanswered = f"reading {path}: {type(exc).__name__}: {exc}"
@@ -17196,10 +20488,18 @@ class _RepositoryProbe:
                 if path.startswith(prefix) and path not in self.ignored
             )
         snap = self.broker()
-        if snap is None:
-            return True
+        tree = prefix.rstrip("/")
         try:
-            found = snap.grep(expression, prefix=prefix.rstrip("/") or None, regex=True)
+            if snap is None and self.narrow:
+                if not tree:
+                    self.unanswered = f"{self.repo} is too large to search whole for {name}"
+                    return True
+                snap = self._narrow_snapshot_for(tree)
+                if snap is None:
+                    return False
+            if snap is None:
+                return True
+            found = snap.grep(expression, prefix=tree or None, regex=True)
         except Exception as exc:  # noqa: BLE001 -- an unanswered search cannot rule it out
             self.unanswered = f"searching for {name}: {type(exc).__name__}: {exc}"
             return True
@@ -17207,8 +20507,10 @@ class _RepositoryProbe:
 
     def close(self) -> None:
         snap, self._snapshot = self._snapshot, None
-        if snap is not None:
-            snap.close()
+        narrowed, self._narrow = self._narrow, {}
+        for held in (snap, *narrowed.values()):
+            if held is not None:
+                held.close()
 
 
 class _WorkingTreeProbe(_RepositoryProbe):
@@ -17252,6 +20554,7 @@ def plan_generated_fixes(
     probe: "_RepositoryProbe",
     audit_id: str = "",
     notes: dict[str, str] | None = None,
+    requested_at: dict[str, str] | None = None,
 ) -> tuple[dict[str, tuple[str, str]], set[str]]:
     """`(planned, answered)`: finding id to `(path, text)` for each fix
     `finish` can write itself, and the ids a pull request already answers.
@@ -17271,12 +20574,27 @@ def plan_generated_fixes(
     candidates with a script and this was the fix it kept leaving `manual`.
     Nothing is written here, so a run that is refused for another fix leaves
     nothing behind.
+
+    `requested_at` is each id a ledger `/remediate` names, to the time of its
+    newest request (`remediate_request_times`). A merged or closed pull
+    request does not answer a finding a person asked for after it closed: the
+    budget is planned again and `promotion_candidates` opens it. Without
+    this, a budget whose first pull request merged and was later removed from
+    the repository stayed `manual` for good, and every `/remediate` on it was
+    refused as not a `manifest` (#7013). A request older than the close
+    leaves the pull request answering, so an old comment never re-proposes
+    a budget a person merged and then removed.
     """
     candidates = {_candidate_identity(entry, candidate): (entry, candidate) for entry, candidate in _candidates(manifest)}
+    asked_at = requested_at or {}
     carried: dict[str, list[dict]] = {}
     for pr in prs:
         if not pr_closed_by_harness(pr):
             for fid in parse_delta_block(pr.get("body")):
+                if str(pr.get("state") or "").upper() != "OPEN" and timestamp_strictly_after(
+                    asked_at.get(fid), str(pr.get("closedAt") or "")
+                ):
+                    continue
                 carried.setdefault(fid, []).append(pr)
     planned: dict[str, tuple[str, str]] = {}
     answered: set[str] = set()
@@ -17345,6 +20663,10 @@ def plan_generated_fixes(
             reason = f"the namespace already has a PodDisruptionBudget named {name}"
         elif not ours and target.exists():
             reason = f"{path} already exists"
+        elif not ours and (unreadable := probe.narrow_unreadable(scope)):
+            # Narrow mode: the name search below would fail, so the per-file
+            # checks before it would be spent for nothing.
+            reason = f"the repository could not be checked ({unreadable})"
         elif not ours and probe.has_path(path):
             reason = unchecked(f"{path} already exists")
         elif any(probe.has_path(str(parent / marker)) for parent in (directory, *directory.parents) for marker in KUSTOMIZATION_FILE_NAMES):
@@ -17363,6 +20685,13 @@ def plan_generated_fixes(
     return planned, answered
 
 
+#: Finding id to the path `write_generated_fixes` wrote its budget at, in this
+#: process. The safety checks read only these: `plan_generated_fixes` put the
+#: file beside the declaration under the generated name and refused a path that
+#: already held a file, which a worker-supplied path never went through.
+GENERATED_THIS_RUN: dict[str, str] = {}
+
+
 def write_generated_fixes(findings: list[dict], planned: dict[str, tuple[str, str]], root: Path) -> None:
     """Write each planned fix and make it the finding's `manifest` remediation."""
     for finding in findings:
@@ -17378,6 +20707,7 @@ def write_generated_fixes(findings: list[dict], planned: dict[str, tuple[str, st
         remediation.update(
             {"kind": "manifest", "path": path, "note": GENERATED_FIX_NOTE + (f" {note}" if note else "")}
         )
+        GENERATED_THIS_RUN[fid] = path
         log(f"GENERATED: {fid}'s PodDisruptionBudget at {path}")
 
 
@@ -17530,6 +20860,10 @@ def read_run_record(audit_id: str, repo: str | None = None) -> dict | None:
             if isinstance(sources, list)
             else []
         ),
+        # A delegated search (#7950): the broker computed the record, and it
+        # is joined from the report store. Present only then,
+        # so every other run's record reads as it did.
+        **({RUN_RECORD_SEARCH_DELEGATED_KEY: True} if data.get(RUN_RECORD_SEARCH_DELEGATED_KEY) is True else {}),
     }
 
 
@@ -17555,14 +20889,196 @@ def join_harness_declarations(
     derived ones.
     """
     fold_searched_record(data, record)
-    declarations = read_declarations(audit_id, repo=repo)
-    moved = apply_declarations(data, declarations)
-    from_manifest = declare_collector_candidates(data, declarations, manifest)
-    shielded = shield_declared_account_siblings(data, declarations, manifest)
-    return [str(finding.get("id", "")) for finding in moved] + from_manifest, shielded, shield_filed_namespaces(declarations)
+    # A delegated search's result, from the report store (#7950): its
+    # `searched` joins as start's own does, and its declarations join start's
+    # file. Nothing joins when the run's record says the search was its own.
+    delegated = delegated_search_result(audit_id, record)
+    if delegated is not None:
+        fold_searched_record(data, {RUN_RECORD_SEARCHED_KEY: delegated[0]})
+    # Split once, against the day the run started — the same day the
+    # validator holds a hand-written `declaration.expires` to — so one
+    # `finish`, or a later `remediate`, gives a date one answer whichever
+    # route filed it, and a retry after midnight reads the run as the run.
+    # The join reports a lapsed entry against the finding it covered; the
+    # manifest route and the shields read only the standing ones.
+    filed = read_declarations(audit_id, repo=repo) + (delegated[1] if delegated is not None else [])
+    standing, expired = split_expired_declarations(filed, today=run_start_day(audit_id))
+    moved = apply_declarations(data, standing, expired=expired)
+    from_manifest = declare_collector_candidates(data, standing, manifest)
+    shielded = shield_declared_account_siblings(data, standing, manifest)
+    return [str(finding.get("id", "")) for finding in moved] + from_manifest, shielded, shield_filed_namespaces(standing)
 
 
-def load_findings(path: str, audit_id: str, command: str | None = None) -> dict:
+def search_is_delegated(shadow: bool) -> bool:
+    """Whether this `start` leaves its declared-intent search to the credential broker (#7950).
+
+    Decided by the task, not the model's command line, as shadow mode is: a
+    shadow run dispatched from a schedule (SHADOW_TRIGGER_STREAM_ENV set) is a
+    profile task, whose credential reads no repository, so its search is the
+    broker's, which admits a request only under the run's trigger. A shadow
+    run started by hand has no trigger and searches for itself, and a live
+    run's search is always its own.
+    """
+    return shadow and bool((os.environ.get(SHADOW_TRIGGER_STREAM_ENV) or "").strip())
+
+
+def request_delegated_search(audit_id: str) -> bool:
+    """Ask the broker to compute this run's declared-intent record (#7950); whether it answered with one.
+
+    A scheduled shadow run on a profile reads no repository, so its `start`
+    leaves the search to the credential broker (`search_is_delegated`): an empty PUT of
+    `runs/declared-<this task>` on the run's own stream (`shadow_stream`) and
+    the install's store key (`shadow_store_repo`, the key the broker admits),
+    and the broker searches the install's publish repository itself and
+    stores the result. Nothing here raises: a store that can't be reached, a refusal
+    or a failed search leaves no record, and `finish` then withholds every
+    declarable posture, as it does for a search of its own that failed.
+    """
+    # An install with no repository has nothing to search, so the step owes
+    # nothing and nothing is withheld; the broker would only refuse (409).
+    try:
+        store_repo = shadow_store_repo(audit_id)
+    except Exception:  # noqa: BLE001 - a list that can't be read is no request
+        store_repo = None
+    if store_repo == NO_FORGE_REPO:
+        log("Declared intent: the install has no repository to search; nothing is asked or owed.")
+        return False
+    store = _report_store_client()
+    run_id = _report_status().task_id_from_credential()
+    if store is None or run_id is None or store_repo is None:
+        log("Declared intent: the search is delegated, but no report store, task id or store key is available; withheld.")
+        return False
+    try:
+        store.request_declared(delegated_search_stream(audit_id), store_repo, run_id)
+    except Exception as exc:  # noqa: BLE001 - no record is the one answer
+        log(f"Declared intent: the broker computed no record for this run ({type(exc).__name__}); withheld.")
+        return False
+    log("Declared intent: the broker searched the publish repository for this run; finish reads its record.")
+    return True
+
+
+def delegated_search_result(audit_id: str, record: dict | None) -> tuple[list[str], list[dict]] | None:
+    """`(searched, declarations)` from this run's declared-intent record in the report store, or None.
+
+    Read only when the run's record says its search was delegated
+    (`search_is_delegated`, #7950), and only from the broker store, on
+    the run's own stream (`shadow_stream`) and the install's store key
+    (`shadow_store_repo`), under this task's own run id: the record the broker
+    computed itself when `start` asked for it (`request_delegated_search`).
+    Anything that isn't that record, for this run and repository, is no
+    record, and no record leaves every declarable posture withheld. A
+    `searched` entry is kept only when it names the record's own repository
+    with a commit, so the record can credit nothing else.
+    """
+    if not isinstance(record, dict) or record.get(RUN_RECORD_SEARCH_DELEGATED_KEY) is not True:
+        return None
+    store = _report_store_client()
+    run_id = _report_status().task_id_from_credential()
+    # The install's store key, as `start` asked under and as the broker
+    # names the record's repository: never the run record's word for it.
+    try:
+        repo = shadow_store_repo(audit_id)
+    except Exception:  # noqa: BLE001 - a list that can't be read is no record
+        repo = None
+    if store is None or run_id is None or not isinstance(repo, str) or not repo or repo == NO_FORGE_REPO:
+        log("Declared intent: the search was delegated, but no report store record can be read; withheld.")
+        return None
+    try:
+        raw = store.read_declared(delegated_search_stream(audit_id), repo, run_id)
+    except Exception as exc:  # noqa: BLE001 — an unreadable record is no record
+        log(f"Declared intent: the delegated search's record could not be read ({type(exc).__name__}); withheld.")
+        return None
+    if raw is None:
+        log("Declared intent: the delegated search wrote no record for this run; withheld.")
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        log("Declared intent: the delegated search's record is not JSON; withheld.")
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("run_id") != run_id
+        or not isinstance(data.get("repo"), str)
+        or _ledger_key(data["repo"].strip()) != _ledger_key(repo.strip())
+    ):
+        log("Declared intent: the delegated search's record names another run or repository; withheld.")
+        return None
+    own = _ledger_key(repo.strip())
+    searched = [
+        entry
+        for entry in data.get(RUN_RECORD_SEARCHED_KEY) or []
+        if isinstance(entry, str)
+        and _ledger_key(entry.partition("@")[0].strip()) == own
+        and _searched_entry(entry.partition("@")[0], entry.partition("@")[2]) == entry
+    ]
+    if not searched:
+        # No search credited: nothing the record declares is joined either.
+        return [], []
+    declarations = _revalidated_delegated_declarations(data.get(DECLARATIONS_KEY), audit_id, repo)
+    return searched, declarations
+
+
+def _revalidated_delegated_declarations(entries: object, audit_id: str, repo: str) -> list[dict]:
+    """The record's declarations, each rebuilt through `parse_declarations`' own rules.
+
+    A declaration silences a finding, and the record comes from outside this
+    run (the broker computed it), so none is taken as written: each is fed back through the parser as a
+    one-item note (a declarable check for this stream, `Kind/name`, no
+    roll-up, a valid cluster and expiry), keeps only the fields that parser
+    files, and must name the record's own repository and a plain
+    repository-relative path. The excerpt is kept as bounded text.
+    """
+    import yaml
+
+    declarable = audit_declarable_checks(audit_id)
+    own = _ledger_key(repo.strip())
+    out: list[dict] = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("path")
+        entry_repo = entry.get("repo")
+        if (
+            not isinstance(entry_repo, str)
+            or _ledger_key(entry_repo.strip()) != own
+            or not isinstance(path, str)
+            or not path
+            or path.startswith("/")
+            or ".." in Path(path).parts
+        ):
+            continue
+        item = {field: entry.get(field) for field in DECLARATION_ITEM_FIELDS}
+        for optional in (DECLARATION_CLUSTER_FIELD, DECLARATION_EXPIRES_FIELD):
+            if optional in entry:
+                item[optional] = entry[optional]
+        note = "---\n" + yaml.safe_dump({"type": "declaration", DECLARES_KEY: [item]}, sort_keys=True) + "---\n"
+        parsed = parse_declarations(note, repo=repo, path=path, declarable=declarable)
+        if len(parsed) != 1:
+            continue
+        rebuilt = parsed[0]
+        excerpt = entry.get("excerpt")
+        rebuilt["excerpt"] = clip_text(excerpt, MAX_EXCERPT_CHARS) if isinstance(excerpt, str) else ""
+        out.append(rebuilt)
+    return out
+
+
+def run_start_day(audit_id: str) -> date:
+    """The UTC day this stream's run started, from `start`'s record; today when there is none.
+
+    What `finish` holds a hand-written `declared[].declaration.expires`
+    against (`validate_findings`): the worker read the note on the run's
+    day, so that is the day a lapsed date is judged on, whatever day the
+    document is reopened.
+    """
+    record = read_run_record(audit_id)
+    started = parse_gh_timestamp(record.get(RUN_RECORD_STARTED_KEY)) if isinstance(record, dict) else None
+    return started.date() if started is not None else _today_utc()
+
+
+def load_findings(
+    path: str, audit_id: str, command: str | None = None, expiry_day: date | None = None
+) -> dict:
     findings_file = Path(path)
     if not findings_file.is_file():
         if command == "finish" and audit_id in COLLECTOR_AUDITS:
@@ -17588,7 +21104,7 @@ def load_findings(path: str, audit_id: str, command: str | None = None) -> dict:
             f"--manifest-file {path} --out <findings file>`, fill each recommendation, then give "
             "that file as --findings-file and the manifest as --manifest-file."
         )
-    return validate_findings(data, audit_id)
+    return validate_findings(data, audit_id, expiry_day=expiry_day)
 
 
 def remediation_file_problem(
@@ -17937,7 +21453,13 @@ def unwritten_sweep_fixes(
     floor_rank = SEVERITY_RANK[AUTO_PROMOTION_FLOOR]
     unvouched_rank = SEVERITY_RANK[UNVOUCHED_PROMOTION_FLOOR]
     vouched = collector_vouched_findings(findings, manifest)
-    excluded = uncorroborated_findings(findings, manifest) | set(triage_markers(findings, manifest))
+    # The sweep passes over a finding on a noted object too
+    # (`promotion_candidates` `not_visible`), so no file is owed for one.
+    excluded = (
+        uncorroborated_findings(findings, manifest)
+        | set(triage_markers(findings, manifest))
+        | noted_finding_ids(findings, manifest)
+    )
     declared_at = {
         _candidate_identity(entry, candidate): str(
             (candidate.get("declaration") or {}).get("path") or ""
@@ -17984,6 +21506,103 @@ def unwritten_sweep_fixes(
     return unwritten
 
 
+# How `plan_generated_fixes` ends the reason for a path a file already holds.
+ALREADY_EXISTS_SUFFIX = " already exists"
+
+
+def requested_generated_fixes(
+    findings: list[dict], manifest: dict | None, requested: list[str]
+) -> dict[str, UnwrittenFix]:
+    """Finding id to its declaration, for each named finding whose budget
+    `finish` writes itself: a `manual` `GENERATED_FIX_CHECK` finding whose
+    collector candidate carries a `declaration`.
+
+    The SOP tells the worker to leave such a finding `manual` and let `finish`
+    write its PodDisruptionBudget, so the worker's findings file never calls it
+    a `manifest`. `remediate` plans it the way `finish` does instead of
+    refusing it as not a `manifest`. Without that, a direct ask could not open
+    the budget on an install whose automatic sweep is off, past the sweep's
+    cap, or on a forge with no ledger to comment `/remediate` on. Only with
+    the collector manifest, which holds the selector the budget is written
+    from. The sweep's floor and corroboration tests do not apply: a person
+    named the finding.
+    """
+    if manifest is None:
+        return {}
+    named = set(requested)
+    declared_at = {
+        _candidate_identity(entry, candidate): str((candidate.get("declaration") or {}).get("path") or "")
+        for entry, candidate in _candidates(manifest)
+        if candidate.get("check") == GENERATED_FIX_CHECK
+        and isinstance(candidate.get("declaration"), dict)
+        # A budget whose selector reaches another controller's pods is one
+        # SOP §3.4 says must not exist; it stays `manual` and is refused.
+        and not candidate.get("pod_selector_withheld")
+    }
+    fixes: dict[str, UnwrittenFix] = {}
+    for finding in findings:
+        fid = str(finding.get("id", ""))
+        if fid not in named or (finding.get("remediation") or {}).get("kind") != "manual":
+            continue
+        declared = declared_at.get(derive_finding_id(finding), "")
+        if declared:
+            fixes[fid] = UnwrittenFix(declared, declared=True)
+    return fixes
+
+
+def generated_fix_gap(finding: dict, manifest: dict | None) -> str:
+    """Why `requested_generated_fixes` does not take a `manual` `no-pdb`
+    finding, in a refusal's words; empty for any other finding.
+
+    A direct ask that is refused as "not a `manifest`" leaves the worker
+    nothing to act on; naming the missing piece says whether the collector
+    attached no `declaration` to the candidate, withheld its selector, or never
+    produced a candidate the finding joins to."""
+    if str(finding.get("check") or "") != GENERATED_FIX_CHECK:
+        return ""
+    if (finding.get("remediation") or {}).get("kind") != "manual":
+        return ""
+    if manifest is None:
+        return "pass the collector's --manifest-file so this command can write the PodDisruptionBudget finish writes"
+    identity = derive_finding_id(finding)
+    candidate = next(
+        (c for entry, c in _candidates(manifest) if c.get("check") == GENERATED_FIX_CHECK and _candidate_identity(entry, c) == identity),
+        None,
+    )
+    if candidate is None:
+        return f"the collector manifest has no {GENERATED_FIX_CHECK} candidate for {identity}"
+    if candidate.get("pod_selector_withheld"):
+        return f"the collector withheld the workload's selector: {candidate['pod_selector_withheld']}"
+    if not isinstance(candidate.get("declaration"), dict):
+        return (
+            "the collector manifest's candidate for it carries no `declaration`, so there is no "
+            "directory to write its PodDisruptionBudget beside"
+        )
+    return ""
+
+
+def _generated_fix_branches(
+    findings: list[dict], manifest: dict | None, generated: dict[str, UnwrittenFix], audit_id: str
+) -> set[str]:
+    """The branches the budgets in `generated` would be opened on, in both the
+    plain and the install-scoped spelling, as `plan_generated_fixes` names them."""
+    candidates = {_candidate_identity(entry, candidate): candidate for entry, candidate in _candidates(manifest)}
+    branches: set[str] = set()
+    for finding in findings:
+        fid = str(finding.get("id", ""))
+        fix = generated.get(fid)
+        built = _pdb_manifest(candidates.get(derive_finding_id(finding)) or {}, fid) if fix else None
+        if built is None:
+            continue
+        path = str(PurePosixPath(fix.path).parent / f"{built[0]}{GENERATED_PDB_EXTENSION}")
+        as_written = [{"id": fid, "remediation": {"kind": "manifest", "path": path}}]
+        branches.add(group_branch_for(audit_id, as_written))
+        scoped = scoped_group_branch_for(audit_id, as_written)
+        if scoped:
+            branches.add(scoped)
+    return branches
+
+
 def _delta_carried_fixes(prs: list[dict], *, open_only: bool = False) -> set[str]:
     """Every finding id that the delta block of a pull request names, when the
     harness did not close that pull request: open, merged, or closed by a person.
@@ -18004,7 +21623,11 @@ def _promised_fix_carried(
     that the promised `path` names, as the sweep joins a fix to its branch.
     With `open_only`, only an open pull request counts."""
     as_written = {"id": fid, "remediation": {"kind": "manifest", "path": path}}
-    pr = _select_pr_by_head(prs, group_branch_for(audit_id, [as_written]))
+    pr = _select_pr_by_head(
+        prs,
+        group_branch_for(audit_id, [as_written]),
+        scoped_group_branch_for(audit_id, [as_written]),
+    )
     if pr is None:
         return False
     return _pr_is_open(pr) if open_only else not pr_closed_by_harness(pr)
@@ -18102,15 +21725,53 @@ def _shown_reconciler(candidate: dict) -> str:
     return RECONCILER_UNNAMED
 
 
-def route_evidence(manifest: dict | None) -> dict[str, RouteEvidence]:
+def take_assembled_locations(findings: list[dict], *, assembled: bool) -> dict[str, dict]:
+    """Remove LOCATION_KEY from every finding, and return it by finding id
+    when the document is one `--assembled` vouches for; `{}` otherwise.
+
+    Removed in both cases: the key is not part of the published finding, and
+    a document `assemble` did not write could carry one its worker wrote.
+    """
+    taken: dict[str, dict] = {}
+    for finding in findings:
+        location = finding.pop(LOCATION_KEY, None) if isinstance(finding, dict) else None
+        if assembled and isinstance(location, dict):
+            taken[derive_finding_id(finding)] = location
+    return taken
+
+
+def route_evidence(manifest: dict | None, locations: dict[str, dict] | None = None) -> dict[str, RouteEvidence]:
     """Finding id to the location fields of the candidate with that identity.
 
     The same join `adopt_collector_evidence` makes: a candidate keyed as the
     finding it vouches for. Only candidates that carry one of the fields are
     included.
+
+    `locations` is the second source, on the records route: what `assemble
+    --workspace` wrote from the parent's own checkout, by finding id
+    (`take_assembled_locations`). It carries only `declaration` and
+    `namespace_directory`. Not a partial manifest: nothing here feeds the
+    coverage or findings checks. Where a manifest candidate and an assembled
+    location name one finding, the candidate wins: the collector saw the
+    cluster as well as the repository, and adds the release and reconciler.
     """
     evidence: dict[str, RouteEvidence] = {}
+    for fid, location in (locations or {}).items():
+        directory = location.get("namespace_directory")
+        found = RouteEvidence(
+            declaration=_field_path(location, "declaration"),
+            release="",
+            renderer="",
+            namespace_directory=_field_path(location, "namespace_directory"),
+            namespace_source=str(directory.get("source") or "") if isinstance(directory, dict) else "",
+            reconciler="",
+        )
+        if found.declaration or found.namespace_directory:
+            evidence[fid] = found
     for entry, candidate in _candidates(manifest):
+        # The candidate wins even where it carries no field: the collector
+        # then resolved nothing, and that is its answer for this finding.
+        evidence.pop(_candidate_identity(entry, candidate), None)
         release = candidate.get("release_declaration")
         directory = candidate.get("namespace_directory")
         found = RouteEvidence(
@@ -18259,6 +21920,10 @@ def _fit_route_notes(worker_note: str, notes: list[str]) -> tuple[str, str]:
     if _is_kcc_reverted_note(worker_note):
         # All of it is text that `finish` wrote, so nothing in it is cut.
         head = KustomizeNoteHead(worker_note, None, True, "")
+    elif worker_note.startswith(GENERATED_FIX_NOTE):
+        # The text `finish` wrote at the start of a fix it derived, which the
+        # renderer reads with `startswith`: kept whole.
+        head = KustomizeNoteHead(GENERATED_FIX_NOTE, None, True, worker_note[len(GENERATED_FIX_NOTE) :].strip())
     else:
         head = _split_kustomize_head(worker_note)
     block = ""
@@ -18329,7 +21994,10 @@ def _cut_worker_note(body: str, tail: str, added: str, head: str = "") -> str | 
 
 
 def disclose_manual_remediation_routes(
-    findings: list[dict], manifest: dict | None, skip: set[str] | frozenset[str] = frozenset()
+    findings: list[dict],
+    manifest: dict | None,
+    skip: set[str] | frozenset[str] = frozenset(),
+    locations: dict[str, dict] | None = None,
 ) -> list[str]:
     """Add to each `manual` remediation where its fix belongs, as the collector
     found it. Returns the ids changed.
@@ -18358,6 +22026,11 @@ def disclose_manual_remediation_routes(
     `declaration` is not a claim that no file declares the object, so a note
     that says "not declared" would publish a claim that nobody measured.
 
+    On the records route there is no manifest; `locations` (what this
+    `finish` took off its assembled document, `take_assembled_locations`)
+    gives `declaration` and `namespace_directory` from the parent's own
+    checkout (`route_evidence`).
+
     A finding in `skip` gets no route note (`route_note_skip`): a fix that
     `finish` wrote, that the worker declined with a published reason, or that
     an open pull request carries. Only the route notes that its text copied
@@ -18376,7 +22049,7 @@ def disclose_manual_remediation_routes(
     The pass does not edit the worker's own words. A worker clause that
     contradicts a note stays, and the note beside it is the correction.
     """
-    evidence = route_evidence(manifest)
+    evidence = route_evidence(manifest, locations)
     disclosed: list[str] = []
     for finding in findings:
         fid = str(finding.get("id", ""))
@@ -18393,6 +22066,11 @@ def disclose_manual_remediation_routes(
         # The note before an earlier pass of this run cut it, when there was one.
         uncut = remediation.pop(ROUTE_UNCUT_NOTE_FIELD, None)
         worker_note = uncut if isinstance(uncut, str) else original.strip()
+        # A Config Connector paragraph that the worker copied from an earlier
+        # ledger is not the worker's text: removed here, before the note is
+        # kept as the uncut note, so no later pass brings it back.
+        # `disclose_stalled_kcc_remediations` writes it again from this run.
+        worker_note = _without_kcc_paragraph(worker_note)
         if ROUTE_NOTE_PATTERN.search(worker_note):
             worker_note = ROUTE_NOTE_SPACED_PATTERN.sub("", worker_note).strip()
         found = evidence.get(derive_finding_id(finding))
@@ -18407,15 +22085,20 @@ def disclose_manual_remediation_routes(
 
 
 def disclose_manual_routes_and_log(
-    findings: list[dict], manifest: dict | None, skip: set[str] | frozenset[str], prefix: str = ""
+    findings: list[dict],
+    manifest: dict | None,
+    skip: set[str] | frozenset[str],
+    prefix: str = "",
+    locations: dict[str, dict] | None = None,
 ) -> None:
     """Add the route notes, and log each finding that changed.
 
-    A run with no manifest writes no route note, but it still removes the
-    route notes that a worker copied from an earlier ledger.
+    A run with no manifest and no assembled location writes no route note,
+    but it still removes the route notes that a worker copied from an
+    earlier ledger.
     """
     by_id = {str(finding.get("id", "")): finding for finding in findings}
-    for fid in disclose_manual_remediation_routes(findings, manifest, skip):
+    for fid in disclose_manual_remediation_routes(findings, manifest, skip, locations):
         note = str((by_id[fid].get("remediation") or {}).get("note") or "")
         if ROUTE_NOTE_PATTERN.search(note):
             log(f"{prefix}{fid}: its manual remediation now names where the fix belongs, from the collector.")
@@ -18429,20 +22112,40 @@ class KccDeclaration(NamedTuple):
     `repo` is empty for the GitOps repository and the slug for a context
     repository; `fields` is the set of top-level `spec` keys, the only part of
     the declaration Config Connector holds against out-of-band changes.
+    `name` and `namespace` are the declaration's `metadata.name` and
+    `metadata.namespace` (empty when the file leaves the namespace to the
+    tool that applies it): the names Config Connector lists the live object
+    by, which `disclose_stalled_kcc_remediations` matches the collector's
+    `kcc_unready` objects on. `project` is the declaration's
+    `cnrm.cloud.google.com/project-id` annotation, else that annotation on
+    its Namespace when the same file declares the Namespace, or empty.
     """
 
     repo: str
     path: str
     fields: frozenset[str]
+    name: str = ""
+    namespace: str = ""
+    project: str = ""
+    # The declarations of the same key in other files, each with its own
+    # fields: the first declaration wins, and these say the object is
+    # declared more than once.
+    also: tuple["KccDeclaration", ...] = ()
 
 
-# `(kind, name, cluster, location)`: `cluster` is the bare GKE name the resource
+# `(kind, name, cluster, location, namespace, project)`: `cluster` is the bare GKE name the resource
 # belongs to (its own name for a `ContainerCluster`, the `clusterRef` for a
 # `ContainerNodePool`) and `location` is `spec.location`, empty when the spec
 # omits it. A node pool's name alone is not an identity -- every cluster has a
 # `default-pool` -- and a match on it alone sends one cluster's correct fix to
 # another cluster's file.
-KccKey = tuple[str, str, str, str]
+# `namespace` is the file's `metadata.namespace`, empty when the file leaves
+# it to the tool that applies it: two objects of one name in two namespaces
+# are two declarations, not one declared twice.
+# `project` is the declaration's project (`KccDeclaration.project`), empty
+# when the file gives none: `prod` for proj-a and `prod` for proj-b, in one
+# location, are two declarations, and each keeps its own project.
+KccKey = tuple[str, str, str, str, str, str]
 
 
 def kcc_declarations(root: Path, repo: str = "") -> dict[KccKey, KccDeclaration]:
@@ -18470,7 +22173,7 @@ def kcc_declarations(root: Path, repo: str = "") -> dict[KccKey, KccDeclaration]
         return {}
     index: dict[KccKey, KccDeclaration] = {}
     try:
-        paths = [path for pattern in _YAML_SUFFIXES for path in sorted(root.rglob(pattern))]
+        paths = [path for pattern in _KCC_MANIFEST_SUFFIXES for path in sorted(root.rglob(pattern))]
     except OSError:
         return {}
     for path in paths:
@@ -18509,11 +22212,15 @@ def _index_kcc_text(
     if KCC_API_GROUP_SUFFIX not in text:
         return
     try:
-        docs = list(yaml.safe_load_all(text))
+        # JSON is read as JSON: a tab is valid JSON whitespace, not valid YAML.
+        docs = [json.loads(text)] if path.endswith(_KCC_JSON_EXTENSION) else list(yaml.safe_load_all(text))
     except (yaml.YAMLError, ValueError, RecursionError):
         # A file this audit cannot parse is one it can make no claim
         # about; skipping leaves the finding's `gcloud` kind alone.
         return
+    # A declaration with no project annotation takes its namespace's, as
+    # Config Connector does, when the same file declares that Namespace.
+    namespace_projects = _namespace_projects_of(docs)
     for doc in docs:
         if not isinstance(doc, dict):
             continue
@@ -18530,20 +22237,42 @@ def _index_kcc_text(
         if not name or not cluster:
             continue
         location = str(spec.get("location") or "")
-        index.setdefault(
-            (kind, name, cluster, location),
-            KccDeclaration(repo, path, frozenset(str(k) for k in spec)),
+        entry = KccDeclaration(
+            repo,
+            path,
+            frozenset(str(k) for k in spec),
+            str(meta.get("name") or ""),
+            str(meta.get("namespace") or ""),
+            str((meta.get("annotations") if isinstance(meta.get("annotations"), dict) else {}).get(KCC_PROJECT_ANNOTATION) or "")
+            or namespace_projects.get(str(meta.get("namespace") or ""), ""),
         )
+        _add_kcc_declaration(index, (kind, name, cluster, location, entry.namespace, entry.project), entry)
+
+
+def _add_kcc_declaration(index: dict[KccKey, KccDeclaration], key: KccKey, entry: KccDeclaration) -> None:
+    """Add `entry` at `key`. The first declaration wins; a declaration of the
+    same key in another file is kept, whole, in the first one's `also`, so
+    the Config Connector paragraph can see that the object has two files
+    and match each file on its own fields."""
+    first = index.get(key)
+    if first is None:
+        index[key] = entry
+        return
+    others = (entry._replace(also=()), *entry.also)
+    known = {(first.repo, first.path), *((other.repo, other.path) for other in first.also)}
+    added = tuple(other for other in others if (other.repo, other.path) not in known)
+    if added:
+        index[key] = first._replace(also=first.also + added)
 
 
 def kcc_declarations_via_broker(
-    repo: str, snap: RepositorySnapshot | None = None
+    repo: str, snap: RepositorySnapshot | None = None, every_kind: bool = False
 ) -> dict[KccKey, KccDeclaration]:
     """Index the GitOps repository's Config Connector resources from a snapshot.
 
     Content mode's counterpart of `kcc_declarations`: there is no clone at
-    `finish`, so the YAML files of a snapshot of the base that name the API
-    group are parsed in memory. Nothing is written into the remediation
+    `finish`, so the manifest files of a snapshot of the base that name the
+    API group are parsed in memory. Nothing is written into the remediation
     workspace, whose every file `finish` publishes. Paths are the
     repository-relative names, the same names the clone walk produces.
 
@@ -18551,18 +22280,23 @@ def kcc_declarations_via_broker(
     disables the check exactly as an unreadable clone does; the run never
     fails over it. `snap` is the snapshot `_RepositoryProbe` already took, so
     one `finish` takes one snapshot.
+
+    The gcloud check reads the files that name the container group
+    (`KCC_CONTAINER_API_GROUP`). `every_kind` is the Config Connector
+    paragraph's read, of the files that name any Config Connector group, so
+    every kind is indexed. Both read YAML and JSON files.
     """
     try:
         import yaml  # noqa: PLC0415 -- optional; absence disables the check
     except ImportError:
         return {}
     index: dict[KccKey, KccDeclaration] = {}
-    marker = KCC_CONTAINER_API_GROUP.encode("utf-8")
+    marker = (KCC_API_GROUP_SUFFIX if every_kind else KCC_CONTAINER_API_GROUP).encode("utf-8")
     texts: dict[str, bytes] = {}
     try:
         with contextlib.nullcontext(snap) if snap is not None else RepositorySnapshot(repo) as taken:
             for path in taken.files():
-                if not path.endswith(_KCC_YAML_EXTENSIONS):
+                if not path.endswith(_KCC_MANIFEST_EXTENSIONS):
                     continue
                 data = taken.read_bytes(path)
                 if marker in data:
@@ -18629,6 +22363,12 @@ def _kcc_candidate(finding: dict) -> bool:
     return remediation.get("kind") == "gcloud" and prefix in _KCC_OBJECT_KINDS
 
 
+def _first_declaration(declarations: dict[KccKey, KccDeclaration], key: tuple[str, str, str, str]) -> KccDeclaration | None:
+    """The first declaration whose key starts with `key`, in any namespace
+    and for any project."""
+    return next((value for full, value in declarations.items() if full[:4] == key), None)
+
+
 def reverted_gcloud_problem(
     finding: dict, declarations: dict[KccKey, KccDeclaration]
 ) -> tuple[KccDeclaration, str] | None:
@@ -18656,8 +22396,10 @@ def reverted_gcloud_problem(
     cluster = parts[-1]
     location = parts[-2] if len(parts) > 2 else ""
     for kind in kinds:
-        entry = declarations.get((kind, name, cluster, location)) if location else None
-        entry = entry or declarations.get((kind, name, cluster, ""))
+        # The finding names no namespace, so the first declaration of the
+        # object in any namespace answers, as when the key had none.
+        entry = _first_declaration(declarations, (kind, name, cluster, location)) if location else None
+        entry = entry or _first_declaration(declarations, (kind, name, cluster, ""))
         if entry is None and not location:
             # A finding naming its cluster bare cannot say which location's
             # declaration it means; any one of them holds the field.
@@ -18678,6 +22420,19 @@ def reverted_gcloud_problem(
             if held:
                 return entry, held[0]
     return None
+
+
+def kcc_declaration_index(
+    roots: list[tuple[str, Path]], prebuilt: dict[KccKey, KccDeclaration] | None = None
+) -> dict[KccKey, KccDeclaration]:
+    """The Config Connector declarations `finish` can see: `prebuilt` (the
+    broker's index, in content mode) first, then each clone in `roots`, the
+    GitOps repository's before the context repositories'. First wins."""
+    declarations: dict[KccKey, KccDeclaration] = dict(prebuilt or {})
+    for repo, tree in roots:
+        for key, entry in kcc_declarations(tree, repo).items():
+            _add_kcc_declaration(declarations, key, entry)
+    return declarations
 
 
 def degrade_reverted_gcloud_remediations(
@@ -18703,10 +22458,7 @@ def degrade_reverted_gcloud_remediations(
         return []
     # The GitOps repository first, so its declaration wins a name both carry;
     # in content mode that is the broker's index, handed in as `prebuilt`.
-    declarations: dict[KccKey, KccDeclaration] = dict(prebuilt or {})
-    for repo, tree in roots:
-        for key, entry in kcc_declarations(tree, repo).items():
-            declarations.setdefault(key, entry)
+    declarations = kcc_declaration_index(roots, prebuilt)
     if not declarations:
         return []
     degraded: list[str] = []
@@ -18743,6 +22495,838 @@ def degrade_reverted_gcloud_remediations(
         remediation["note"] = f"{prose}\n\n```bash\n{note}\n```"
         degraded.append(str(finding.get("id", "")))
     return degraded
+
+
+class KccStall(NamedTuple):
+    """One Config Connector object whose `Ready` condition is `False`, as a
+    collector recorded it in `kcc_unready` (`kcc_health.py`).
+
+    `resource` is the object's `spec.resourceID` when it differs from its
+    name, and `cluster` a `ContainerNodePool`'s `clusterRef`; both are `""`
+    when the collector did not record them. `host` is the manifest entry the
+    object was read on: the cluster that runs that Config Connector.
+    `project` is the GCP project the object manages, as `kcc_health.py`
+    records it (the annotation, else `spec.projectRef`, else the namespace),
+    `""` when not known.
+    `location` is the object's `spec.location`, `""` when it has none.
+    `host_kinds` holds the kinds the host's read listed when it listed only
+    some (`kcc_kinds_read`), and `read` is False for an object that a
+    `DependencyNotReady` message names and that the read did not list.
+    """
+
+    kind: str
+    namespace: str
+    name: str
+    why: str
+    resource: str
+    cluster: str
+    host: str = ""
+    project: str = ""
+    location: str = ""
+    # The kinds the host's read listed, when it listed only some; empty when
+    # it listed every kind.
+    host_kinds: frozenset[str] = frozenset()
+    # False for an object the chain names that the read did not list.
+    read: bool = True
+
+
+class KccHealth(NamedTuple):
+    """What this run's manifest says about Config Connector.
+
+    `stalled` holds every unready object the collector recorded, and `unread`
+    the targets whose read gave no answer. An object on an unread cluster is
+    in neither list, so an empty `stalled` is never "everything is applying".
+    `hosts` counts the entries that ran Config Connector (that carry
+    `kcc_unready`, also empty) or may run it (that carry `kcc_unread`, or
+    that the collector never read, `_kcc_never_read`): with
+    more than one, the same object name can be ready on one host and not
+    ready on another. `targets` holds the name
+    of every manifest entry, so a match can see two clusters of one name in
+    two projects.
+    """
+
+    stalled: list[KccStall]
+    unread: list[str]
+    hosts: int = 0
+    targets: tuple[str, ...] = ()
+
+
+def kcc_health(manifest: dict | None) -> KccHealth:
+    """The `kcc_unready` and `kcc_unread` keys of every entry in `manifest`."""
+    stalled: list[KccStall] = []
+    unread: list[str] = []
+    hosts = 0
+    targets: list[str] = []
+    entries = [entry for entry in (manifest or {}).get("clusters") or [] if isinstance(entry, dict)]
+    # The manifest of a collector that reads Config Connector: some entry
+    # carries one of its keys. Only there is an entry never read a
+    # possible host; another stream's entries say nothing about it.
+    reads_kcc = any(KCC_UNREADY_FIELD in entry or KCC_UNREAD_FIELD in entry for entry in entries)
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        host = str(entry.get("name") or "")
+        targets.append(host)
+        if entry.get(KCC_UNREAD_FIELD):
+            unread.append(host)
+        # A failed read is a possible host: unknown is never "no Config
+        # Connector here", so two real hosts never count as one.
+        if isinstance(entry.get(KCC_UNREADY_FIELD), list) or entry.get(KCC_UNREAD_FIELD):
+            hosts += 1
+        elif reads_kcc and _kcc_never_read(entry):
+            hosts += 1
+        host_kinds = frozenset(str(kind) for kind in entry.get(KCC_KINDS_READ_FIELD) or [])
+        for record in entry.get(KCC_UNREADY_FIELD) or []:
+            if not isinstance(record, dict) or not record.get("kind") or not record.get("name"):
+                continue
+            why = " ".join(str(record.get("why") or "").split())
+            if why.partition(":")[0].strip() in KCC_TRANSIENT_REASONS:
+                continue
+            stalled.append(
+                KccStall(
+                    *(str(record.get(field) or "") for field in ("kind", "namespace", "name")),
+                    why,
+                    str(record.get("resource") or ""),
+                    str(record.get("cluster") or ""),
+                    host,
+                    str(record.get("project") or ""),
+                    str(record.get("location") or ""),
+                    host_kinds,
+                )
+            )
+    return KccHealth(stalled, unread, hosts, tuple(targets))
+
+
+def _kcc_never_read(entry: dict) -> bool:
+    """Whether `entry` stands for clusters the collector never read that can
+    run Config Connector: an `unreachable` or `gate-failed` cluster target
+    that is running, when the entry records its status, or an `unreachable`
+    or `gate-failed` `project/<id>` target, whose clusters list failed, so
+    its clusters are not known. Unknown is never "no Config Connector
+    here"."""
+    status = str(entry.get(KCC_CLUSTER_STATUS_FIELD) or "")
+    return str(entry.get("outcome") or "") not in KCC_READ_OR_EXCLUDED_OUTCOMES and (
+        not status or status in KCC_READABLE_STATUSES
+    )
+
+
+def _kcc_dependencies(stall: KccStall, stalled: list[KccStall]) -> list[KccStall]:
+    """The unready objects `stall` waits on, following each reference a
+    `DependencyNotReady` message names, and the ones those wait on in turn.
+
+    Only an object the collector also recorded on the same host cluster
+    counts: a reference to an object that is ready, or to an object of the
+    same name that another host's Config Connector holds, is not named. When
+    the host's read listed only some kinds and the reference is of another
+    kind, the referenced object ends the chain with `read` False: the note
+    names it and says that its state was not read.
+    """
+    found: list[KccStall] = []
+    current = stall
+    while current.why.startswith(KCC_DEPENDENCY_NOT_READY_REASON):
+        reference = KCC_DEPENDENCY_PATTERN.search(current.why)
+        if reference is None:
+            break
+        nxt = next(
+            (
+                other
+                for other in stalled
+                if other.host == current.host
+                and other.kind == reference.group("kind")
+                and other.name == reference.group("name")
+                and other.namespace == (reference.group("namespace") or current.namespace)
+            ),
+            None,
+        )
+        if nxt is None and current.host_kinds and reference.group("kind") not in current.host_kinds:
+            # The read did not list that kind on this host: name the object
+            # the message names, and say that its state was not read.
+            found.append(
+                KccStall(
+                    reference.group("kind"),
+                    reference.group("namespace") or current.namespace,
+                    reference.group("name"),
+                    "",
+                    "",
+                    "",
+                    current.host,
+                    read=False,
+                )
+            )
+            break
+        if nxt is None or nxt == stall or nxt in found:
+            break
+        found.append(nxt)
+        current = nxt
+    return found
+
+
+def _remediation_file_index(finding: dict, root: Path) -> dict[KccKey, KccDeclaration]:
+    """The Config Connector objects the file of `finding`'s `manifest` fix
+    declares, parsed as the Config Connector index parses a clone
+    (`_index_kcc_text`). Empty for another kind of fix, and for a file the
+    audit cannot read or parse."""
+    remediation = finding.get("remediation") or {}
+    if remediation.get("kind") != MANIFEST_REMEDIATION_KIND:
+        return {}
+    try:
+        import yaml  # noqa: PLC0415 -- optional; absence disables the note
+    except ImportError:
+        return {}
+    relative = str(remediation.get("path") or "")
+    if not relative:
+        return {}
+    try:
+        target = (root / relative).resolve()
+        if root.resolve() not in target.parents:
+            return {}
+        text = target.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    index: dict[KccKey, KccDeclaration] = {}
+    # `_index_kcc_text` gives a declaration with no project annotation the
+    # project of a Namespace that the same file declares.
+    _index_kcc_text(index, yaml, text, "", relative)
+    return index
+
+
+def _namespace_projects_of(docs: list) -> dict[str, str]:
+    """The `cnrm.cloud.google.com/project-id` annotation of each Namespace
+    that the parsed documents of one file declare, by namespace name."""
+    projects: dict[str, str] = {}
+    for doc in docs:
+        if not isinstance(doc, dict) or doc.get("kind") != KCC_NAMESPACE_KIND:
+            continue
+        meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
+        annotations = meta.get("annotations") if isinstance(meta.get("annotations"), dict) else {}
+        project = str(annotations.get(KCC_PROJECT_ANNOTATION) or "")
+        if meta.get("name") and project:
+            projects[str(meta["name"])] = project
+    return projects
+
+
+def _fix_declarations(finding: dict, index: dict[KccKey, KccDeclaration]) -> dict[KccKey, KccDeclaration]:
+    """The Config Connector objects of the fix's file that the fix is about.
+
+    Only the finding's own object, also when the file declares one object:
+    `NodePool/<n>` is the `ContainerNodePool` whose GKE name is `<n>` on the
+    finding's cluster, `Cluster/<n>` the `ContainerCluster` `<n>`, and
+    `<Kind>/<n>` the object of that Config Connector kind and that
+    `metadata.name`. A finding of another kind (a `Deployment`, a
+    `HorizontalPodAutoscaler`) has no Config Connector object of its own, even
+    when the file declares one of the same name: a `Deployment` fix in a file
+    that also declares its `IAMServiceAccount` did not change that account.
+    Empty when no object is the finding's own: then the fix gets no Config
+    Connector text.
+    """
+    prefix, _, name = str(finding.get("object") or "").partition("/")
+    if not name:
+        return {}
+    kinds = _KCC_OBJECT_KINDS.get(prefix)
+    cluster = str(finding.get("cluster") or "").rpartition("/")[2]
+    pool_kinds = _KCC_OBJECT_KINDS["NodePool"]
+    if kinds:
+        return {
+            key: declaration
+            for key, declaration in index.items()
+            if key[0] in kinds and key[1] == name and (key[0] not in pool_kinds or key[2] == cluster)
+        }
+    # Only a finding about a Config Connector object has one of another kind
+    # (`KCC_OBJECT_CHECKS`): a kind name alone can be a core Kubernetes kind
+    # that a Config Connector kind shares (`Service`).
+    if str(finding.get("check") or "") not in KCC_OBJECT_CHECKS:
+        return {}
+    return {key: declaration for key, declaration in index.items() if key[0] == prefix and declaration.name == name}
+
+
+def _finding_location(finding: dict) -> str:
+    """The location of `finding`'s `project/location/name` cluster, or `""`."""
+    parts = str(finding.get("cluster") or "").split("/")
+    return parts[1] if len(parts) == CLUSTER_TARGET_SEGMENTS else ""
+
+
+def _location_agrees(stall: KccStall, location: str) -> bool:
+    """A known location on the recorded object that differs from `location`
+    is never a match: `prod` in `us-central1` is not `prod` in
+    `europe-west1`, and every cluster has a `default-pool`."""
+    return not (stall.location and location and stall.location != location)
+
+
+def _finding_project(finding: dict) -> str:
+    """The project of `finding`'s `project/location/name` cluster, or `""`."""
+    parts = str(finding.get("cluster") or "").split("/")
+    return parts[0] if len(parts) == CLUSTER_TARGET_SEGMENTS else ""
+
+
+def _project_certain(stall: KccStall, project: str, kcc_hosts: int) -> bool:
+    """Whether `stall` can be the object of `project`.
+
+    A recorded project that is known and differs from `project` is never a
+    match, on any number of hosts: one management cluster can hold an object
+    of the same name for each project. With more than one host that runs
+    Config Connector, the same name can also be ready on one host and not
+    ready on another, and the list of unready objects cannot show that. Then
+    only a known project that agrees makes the match certain.
+    """
+    if stall.project and project and stall.project != project:
+        return False
+    if kcc_hosts <= 1:
+        return True
+    return bool(stall.project) and stall.project == project
+
+
+def _remediation_file_stalls(
+    finding: dict, index: dict[KccKey, KccDeclaration], stalled: list[KccStall], kcc_hosts: int
+) -> list[KccStall]:
+    """The unready objects that the file of `finding`'s `manifest` fix
+    declares (`index`, from `_remediation_file_index`).
+
+    An object matches on its kind, its `metadata.name`, and its namespace
+    when the file sets one. Where the file object and the recorded object
+    both name a `clusterRef`, the two must be equal. A match that is not
+    certain names nothing: objects that fit on more than one host cluster
+    (Config Controller puts every instance's objects in one namespace), or,
+    when the file sets no namespace, more than one object that fits. A
+    recorded project that is known must agree with the file object's
+    project annotation, or with the finding's project when the file has
+    none; with more than one host that runs Config Connector (`kcc_hosts`),
+    it must also be known (`_project_certain`).
+    """
+    matched: list[KccStall] = []
+    # Decided by the finding, not by the object: a `Cluster/` or `NodePool/`
+    # finding is about the managed cluster, so the finding's own project and
+    # location stand in when the file gives none. Any other finding,
+    # compliance's `kcc-object-wedged` on a `ContainerCluster/<n>` object
+    # included, is on the cluster that runs Config Connector, which says
+    # nothing about the project or the location its object manages: only the
+    # declaration can give those.
+    about_managed_cluster = str(finding.get("object") or "").partition("/")[0] in _KCC_OBJECT_KINDS
+    # A Config Connector object finding (`kcc-object-wedged` or
+    # `kcc-kubelet-cfs-quota-drift`) is raised on the cluster that holds the
+    # object, so only a stall read there is its object (`_on_finding_cluster`).
+    on_host = str(finding.get("cluster") or "") if str(finding.get("check") or "") in KCC_OBJECT_CHECKS else None
+    for (kind, _, cluster_ref, file_location, _, _), declaration in index.items():
+        # The index keys a node pool on its `clusterRef`, every other kind on
+        # its own name.
+        file_ref = cluster_ref if kind in _KCC_OBJECT_KINDS["NodePool"] else ""
+        project = declaration.project or (_finding_project(finding) if about_managed_cluster else "")
+        location = file_location or (_finding_location(finding) if about_managed_cluster else "")
+        fits = [
+            stall
+            for stall in stalled
+            if stall.kind == kind
+            and stall.name == declaration.name
+            and (on_host is None or _on_finding_cluster(stall, on_host))
+            and (not declaration.namespace or stall.namespace == declaration.namespace)
+            and not (file_ref and stall.cluster and stall.cluster != file_ref)
+            and _location_agrees(stall, location)
+            # On the finding's own cluster, the number of hosts does not matter.
+            and _project_certain(stall, project, kcc_hosts if on_host is None else 1)
+        ]
+        if len({stall.host for stall in fits}) > 1:
+            continue
+        if not declaration.namespace and len(fits) != 1:
+            continue
+        matched.extend(stall for stall in fits if stall not in matched)
+    return matched
+
+
+def _object_stalls(
+    finding: dict,
+    stalled: list[KccStall],
+    kcc_hosts: int,
+    targets: tuple[str, ...] = (),
+    namespaces: frozenset[str] = frozenset(),
+    declarations: "dict[KccKey, KccDeclaration] | None" = None,
+) -> list[KccStall]:
+    """The unready objects that are `finding`'s own object: a `Cluster/` or
+    `NodePool/` finding, matched on the name GKE reports (the object's
+    `resourceID`, else its name) and, for a node pool, on its cluster; or a
+    finding of a Config Connector kind (`<Kind>/<n>`), matched on that kind,
+    that name and the finding's namespace when it names one, which takes its
+    project and location only from the one declaration of that object in
+    `declarations` (`_generic_object_stalls`).
+    An object whose project is known must manage the finding's project, and
+    with more than one host that runs Config Connector the project must be
+    known (`_project_certain`). An object with no recorded project names
+    nothing when the manifest holds a cluster of the same name in another
+    project (`targets`): its name and `clusterRef` cannot tell the two
+    apart. Objects that fit on more than one host cluster name nothing, as
+    in `_remediation_file_stalls`: the match is not certain, and so do
+    objects in more than one namespace (`_one_object`). A known location
+    must be the finding's cluster location (`_location_agrees`), and when
+    the fix's file sets namespaces (`namespaces`), the object must be in one
+    of them."""
+    prefix, _, name = str(finding.get("object") or "").partition("/")
+    kinds = _KCC_OBJECT_KINDS.get(prefix)
+    if not name:
+        return []
+    if not kinds:
+        return _generic_object_stalls(finding, prefix, name, stalled, namespaces, declarations or {})
+    cluster = str(finding.get("cluster") or "").rpartition("/")[2]
+    project = _finding_project(finding)
+    pool_kinds = _KCC_OBJECT_KINDS["NodePool"]
+    namesakes = any(
+        len(parts) == CLUSTER_TARGET_SEGMENTS and parts[2] == cluster and parts[0] != project
+        for parts in (target.split("/") for target in targets)
+    )
+    fits = [
+        stall
+        for stall in stalled
+        if stall.kind in kinds
+        and (stall.resource or stall.name) == name
+        and (stall.kind not in pool_kinds or stall.cluster == cluster)
+        and _location_agrees(stall, _finding_location(finding))
+        and (not namespaces or stall.namespace in namespaces)
+        and not (stall.project and stall.project != project)
+        and _project_certain(stall, project, kcc_hosts)
+        and (stall.project or not namesakes)
+    ]
+    return fits if _one_object(fits) else []
+
+
+def _generic_object_stalls(
+    finding: dict,
+    kind: str,
+    name: str,
+    stalled: list[KccStall],
+    namespaces: frozenset[str],
+    declarations: "dict[KccKey, KccDeclaration]",
+) -> list[KccStall]:
+    """The unready objects that are the own object of a `<Kind>/<n>` finding.
+
+    Only a finding about a Config Connector object (`KCC_OBJECT_CHECKS`) has
+    one, and it is raised on the cluster that holds the object, so the stall
+    must be on that host: a kind name alone can be a core Kubernetes kind
+    (`Service`) that a Config Connector kind shares. The finding gives no
+    project or location, so the declarations give the evidence: when files
+    in `declarations` declare the object in the stall's namespace and every
+    one of them gives a known project or location that differs from the
+    stall's, the match is not certain. A finding that names a namespace
+    matches only that namespace. Because the stall is on the finding's
+    cluster, the number of hosts does not matter.
+    """
+    if str(finding.get("check") or "") not in KCC_OBJECT_CHECKS:
+        return []
+    cluster = str(finding.get("cluster") or "")
+    namespace = str(finding.get("namespace") or "")
+    fits = [
+        stall
+        for stall in stalled
+        if _on_finding_cluster(stall, cluster)
+        and stall.kind == kind
+        and stall.name == name
+        and (not namespace or stall.namespace == namespace)
+        and (not namespaces or stall.namespace in namespaces)
+    ]
+    certain: list[KccStall] = []
+    for stall in fits:
+        # The stall is on the finding's own cluster, in its namespace, with its
+        # name, so another host cannot hold it, and the number of hosts does
+        # not matter. The files that declare the same object in the same
+        # namespace are the evidence: when at least one does and every one of
+        # them gives a known project or location that differs from the
+        # stall's, the stall is not the object those files declare, and the
+        # match is not certain.
+        same = [
+            (key, declaration)
+            for key, declaration in _declarations_of(stall, declarations, place=False)
+            if declaration.namespace == stall.namespace
+        ]
+        if same and not any(_declaration_agrees(stall, key, declaration) for key, declaration in same):
+            continue
+        certain.append(stall)
+    return certain if _one_object(certain) else []
+
+
+def _declaration_agrees(stall: KccStall, key: KccKey, declaration: KccDeclaration) -> bool:
+    """Whether a declaration's known project and location agree with
+    `stall`'s, where both sides know them."""
+    if stall.project and declaration.project and stall.project != declaration.project:
+        return False
+    return _location_agrees(stall, key[3])
+
+
+def kcc_index_needed(findings: list[dict], manifest: dict | None) -> bool:
+    """Whether a finding's own object can be one that the manifest records as
+    not ready, so the Config Connector paragraph can need the declaration
+    index: a `Cluster/` or `NodePool/` finding whose object matches a stall
+    (`_object_stalls`), or a `kcc-object-wedged` / `kcc-kubelet-cfs-quota-drift`
+    finding with a stall of its kind and name on its cluster. A superset of the findings that get the
+    paragraph, decided before the index exists, so a run with no such
+    finding builds no index and makes no broker search for it."""
+    health = kcc_health(manifest)
+    if not health.stalled:
+        return False
+    for finding in findings:
+        prefix, _, name = str(finding.get("object") or "").partition("/")
+        if not name:
+            continue
+        if prefix in _KCC_OBJECT_KINDS:
+            if _object_stalls(finding, health.stalled, health.hosts, health.targets):
+                return True
+        elif str(finding.get("check") or "") in KCC_OBJECT_CHECKS:
+            cluster = str(finding.get("cluster") or "")
+            if any(
+                _on_finding_cluster(stall, cluster) and stall.kind == prefix and stall.name == name
+                for stall in health.stalled
+            ):
+                return True
+    return False
+
+
+def _on_finding_cluster(stall: KccStall, cluster: str) -> bool:
+    """Whether `stall` was read on the finding's cluster: the same
+    `project/location/name` target, or the same bare name when the finding
+    names its cluster bare."""
+    if "/" in cluster:
+        return stall.host == cluster
+    return stall.host.rpartition("/")[2] == cluster
+
+
+def _one_object(fits: list[KccStall]) -> bool:
+    """Whether `fits` is one object at most: on one host, in one namespace,
+    of one name. More is not certain, so it names nothing."""
+    return len({(stall.host, stall.namespace, stall.name) for stall in fits}) <= 1
+
+
+def _declarations_of(
+    stall: KccStall, declarations: "dict[KccKey, KccDeclaration]", place: bool = True
+) -> "list[tuple[KccKey, KccDeclaration]]":
+    """The declarations in the repository index that declare `stall`'s object:
+    the same kind and `metadata.name`, the same namespace when the file sets
+    one, the same `clusterRef` when both name one, and, as
+    `_remediation_file_stalls` asks, the same location and project when both
+    sides know them (`_location_agrees`). One per file. Without `place`,
+    the location and the project are not compared, so a caller can see the
+    declarations that disagree with the stall."""
+    found: list[tuple[KccKey, KccDeclaration]] = []
+    files: set[tuple[str, str]] = set()
+    for key, first in declarations.items():
+        if key[0] != stall.kind:
+            continue
+        if key[0] in _KCC_OBJECT_KINDS["NodePool"] and stall.cluster and key[2] != stall.cluster:
+            continue
+        if place and not _location_agrees(stall, key[3]):
+            continue
+        # Each file on its own fields: the first declaration's do not stand
+        # in for the files in its `also`.
+        for declaration in (first._replace(also=()), *first.also):
+            if declaration.name != stall.name:
+                continue
+            if declaration.namespace and declaration.namespace != stall.namespace:
+                continue
+            if place and stall.project and declaration.project and stall.project != declaration.project:
+                continue
+            where = (declaration.repo, declaration.path)
+            if where not in files:
+                files.add(where)
+                found.append((key, declaration))
+    return found
+
+
+def _kcc_declaration_path(declaration: KccDeclaration) -> str:
+    """A declaration's file, in a code span it cannot close."""
+    path = f"`{KCC_NAME_UNSAFE.sub(KCC_NAME_REPLACEMENT, declaration.path)}`"
+    if not declaration.repo:
+        return path
+    return KCC_DECLARATION_IN_REPO.format(path=path, repo=f"`{KCC_NAME_UNSAFE.sub(KCC_NAME_REPLACEMENT, declaration.repo)}`")
+
+
+def kcc_object_paragraph(
+    matched: list[KccStall],
+    objects: str,
+    declarations: "dict[KccKey, KccDeclaration]",
+    tail: bool = True,
+) -> str:
+    """The paragraph for a fix that is not a `manifest` fix of the object's
+    own file: it names the one declaration of the first matched object, or
+    says that the audit found more than one, or that it names none. Without
+    `tail`, only the core (`_fit_kcc_paragraph`)."""
+    found = _declarations_of(matched[0], declarations)
+    if len(found) == 1:
+        template = KCC_STALLED_DECLARED_NOTE if tail else KCC_STALLED_DECLARED_CORE
+        return template.format(path=_kcc_declaration_path(found[0][1]), objects=objects)
+    search = KCC_DECLARATION_SEARCH_MANY.format(count=len(found)) if found else KCC_DECLARATION_NOT_NAMED
+    return (KCC_STALLED_UNDECLARED_NOTE if tail else KCC_STALLED_UNDECLARED_CORE).format(search=search, objects=objects)
+
+
+def _kcc_name(stall: KccStall) -> str:
+    """`<kind> <namespace>/<name>`, in a code span, with only safe characters."""
+    kind = KCC_NAME_UNSAFE.sub(KCC_NAME_REPLACEMENT, stall.kind)
+    name = KCC_NAME_UNSAFE.sub(KCC_NAME_REPLACEMENT, "/".join(p for p in (stall.namespace, stall.name) if p))
+    return f"`{kind} {name}`"
+
+
+def _kcc_why(stall: KccStall) -> str:
+    """The controller's reason, clipped, in a code span it cannot close."""
+    why = stall.why.replace("`", "'")
+    if len(why) > KCC_STALLED_WHY_CHARS:
+        why = why[:KCC_STALLED_WHY_CHARS].rstrip() + _KCC_COMMAND_TRUNCATED
+    return f"`{why}`"
+
+
+def kcc_stalled_objects(
+    matched: list[KccStall], stalled: list[KccStall], named: int = KCC_STALLED_NAMED, chains: bool = True
+) -> str:
+    """The objects a note or a comment names, with what each waits on.
+
+    `Ready=False` on the first `KCC_STALLED_NAMED` matched objects, each with
+    the deepest unready object it waits on (`_kcc_dependencies`, the root
+    cause) and a count of the ones between them, within
+    `KCC_STALLED_OBJECTS_MAX_CHARS`; the rest are counted. The first object is
+    always named. A shorter list names `named` objects, and without
+    `chains` names no object they wait on (`_fit_kcc_paragraph`).
+    """
+    parts: list[str] = []
+    for count, stall in enumerate(matched):
+        text = KCC_STALLED_OBJECT.format(name=_kcc_name(stall), why=_kcc_why(stall))
+        chain = _kcc_dependencies(stall, stalled) if chains else []
+        if chain:
+            root = chain[-1]
+            text += f"{KCC_STALLED_WAITS_ON}{_kcc_name(root)} ({_kcc_why(root) if root.read else KCC_STALLED_NOT_READ})"
+            if len(chain) > 1:
+                text += KCC_STALLED_WAITS_MORE.format(rest=len(chain) - 1)
+        joined = KCC_STALLED_SEPARATOR.join([*parts, text])
+        if parts and (count >= named or len(joined) > KCC_STALLED_OBJECTS_MAX_CHARS):
+            break
+        parts.append(text)
+    rest = len(matched) - len(parts)
+    return KCC_STALLED_SEPARATOR.join(parts) + (KCC_STALLED_MORE.format(rest=rest) if rest > 0 else "")
+
+
+def _without_kcc_paragraph(note: str) -> str:
+    """`note` with either paragraph of `disclose_stalled_kcc_remediations`
+    removed."""
+    if KCC_STALLED_NOTE_PATTERN.search(note):
+        return KCC_STALLED_NOTE_PATTERN.sub("", note).strip()
+    return note
+
+
+def _strip_kcc_stalled_note(remediation: object) -> None:
+    """Remove either paragraph of `disclose_stalled_kcc_remediations` from a
+    remediation note. The pass writes it again from this run's manifest."""
+    if not isinstance(remediation, dict):
+        return
+    note = str(remediation.get("note") or "")
+    if KCC_STALLED_NOTE_PATTERN.search(note):
+        remediation["note"] = _without_kcc_paragraph(note)
+
+
+def _fit_kcc_paragraph(remediation: dict, paragraphs: list[str]) -> str:
+    """Put the first of `paragraphs` that fits on `remediation`'s note.
+
+    `paragraphs` go from the whole paragraph to its core with one object.
+    The fit is `_fit_route_notes`, the route-note pass's: it cuts only the
+    worker's own text and never the text `finish` wrote (the Kustomize note
+    and its copied file, the closing text of `degrade_missing_remediations`,
+    the note of `degrade_reverted_gcloud_remediations`, `GENERATED_FIX_NOTE`),
+    and never inside a code block. Every route note already on the note
+    stays: a paragraph step that would push one out (a location note or the
+    reconciler note) does not fit. When even the core does not fit beside the
+    text `finish` wrote and the note carries the Kustomize note's copied file,
+    that block is made shorter by whole lines, with its fences closed, to make
+    room for the core and the route notes, as
+    `_fit_route_notes` does for the reconciler note (`_sized_manifest_block`).
+    Only when that does not fit either does the core go after the text
+    `finish` wrote, past `MAX_NOTE_CHARS`. The worker's note before a cut goes
+    in `ROUTE_UNCUT_NOTE_FIELD`, as the route-note pass keeps it, so the carry
+    puts the whole note back once the stall is gone.
+
+    Returns how the paragraph went on: `KCC_FIT_WHOLE`, `KCC_FIT_SHORTER`
+    (a shorter step, or a shorter copied block) or `KCC_FIT_PAST_CAP`.
+    """
+    note = str(remediation.get("note") or "").strip()
+    uncut = remediation.get(ROUTE_UNCUT_NOTE_FIELD)
+    route = [found.group(0) for found in ROUTE_NOTE_PATTERN.finditer(note)]
+    worker = uncut if isinstance(uncut, str) else ROUTE_NOTE_SPACED_PATTERN.sub("", note).strip()
+    fitted, added = _fit_route_notes(worker, route)
+    outcome = KCC_FIT_PAST_CAP
+    for step, paragraph in enumerate(paragraphs):
+        # On a paragraph of its own after the route notes, so that a later
+        # strip of it (`KCC_STALLED_NOTE_PATTERN`) leaves them whole.
+        shown = ROUTE_PARAGRAPH_BREAK + paragraph if route else paragraph
+        candidate, candidate_added = _fit_route_notes(worker, [*route, shown])
+        # Every route note already on the note stays: a step that pushes one
+        # out (a location note or the reconciler note) does not fit.
+        if shown in candidate_added and all(text in candidate_added for text in route):
+            fitted, added = candidate, candidate_added.replace(NOTE_SEPARATOR + ROUTE_PARAGRAPH_BREAK, ROUTE_PARAGRAPH_BREAK)
+            outcome = KCC_FIT_WHOLE if step == 0 else KCC_FIT_SHORTER
+            break
+    else:
+        shortened = _kcc_core_with_shorter_block(worker, route, paragraphs[-1])
+        if shortened is not None:
+            fitted, added = shortened
+            outcome = KCC_FIT_SHORTER
+        else:
+            # No room even for the core: the text `finish` wrote stays whole,
+            # and so do the route notes, and the core goes after them.
+            added = ROUTE_PARAGRAPH_BREAK.join(part for part in (added, paragraphs[-1]) if part)
+    if fitted != worker:
+        remediation[ROUTE_UNCUT_NOTE_FIELD] = worker
+    else:
+        remediation.pop(ROUTE_UNCUT_NOTE_FIELD, None)
+    remediation["note"] = ROUTE_PARAGRAPH_BREAK.join(part for part in (fitted, added) if part)
+    return outcome
+
+
+def _kcc_core_with_shorter_block(worker: str, route: list[str], core: str) -> "tuple[str, str] | None":
+    """The worker's note with its Kustomize copied file made shorter by whole
+    lines (`_sized_manifest_block`, fences closed) so that every route note
+    already on the note (`route`) and the paragraph's `core` fit
+    `MAX_NOTE_CHARS`, as `(note, added)`;
+    None when the note has no copied file or even an empty block leaves no
+    room. Only the block is shortened; the Kustomize note's own text stays
+    whole, and the worker's text after it is cut as needed."""
+    head = _split_kustomize_head(worker)
+    if head.lines is None:
+        return None
+    shown = ROUTE_PARAGRAPH_BREAK + core if route else core
+    added = NOTE_SEPARATOR.join([*route, shown]).replace(NOTE_SEPARATOR + ROUTE_PARAGRAPH_BREAK, ROUTE_PARAGRAPH_BREAK)
+    block = _sized_manifest_block(
+        head.lines, head.whole, lambda shorter: _cut_worker_note(head.rest, "", added, head.prefix + shorter) is not None
+    )
+    fitted = _cut_worker_note(head.rest, "", added, head.prefix + block)
+    return (fitted, added) if fitted is not None else None
+
+
+def disclose_stalled_kcc_remediations(
+    findings: list[dict],
+    manifest: dict | None,
+    root: Path,
+    declarations: "dict[KccKey, KccDeclaration] | None" = None,
+    outcomes: "dict[str, str] | None" = None,
+) -> list[str]:
+    """Say so on any fix whose finding's own object Config Connector does not
+    apply. Returns the ids whose note or paragraph changed.
+
+    The mirror of `degrade_reverted_gcloud_remediations`. That pass catches a
+    fix Config Connector will undo; this one catches a fix Config Connector
+    does not apply at all. A merged pull request changes nothing on the cloud
+    resource while the object is stalled. On 2026-09-05 one `PubSubTopic`
+    failed with `UpdateFailed` on an IAM role and put fifteen
+    `ContainerCluster`s into `DependencyNotReady`; every manifest fix against
+    them would have merged into a controller that applied nothing.
+
+    The collectors read Config Connector (`kcc_health.py`) and record its
+    unready objects in the manifest as `kcc_unready`; this pass reads no
+    cluster. A `manifest` fix matches first through its file
+    (`_remediation_file_stalls`, the finding's own object only,
+    `_fix_declarations`). Every fix kind then falls back to the finding's own
+    object (`_object_stalls`: a `Cluster/` or `NodePool/` finding, or a
+    finding of a Config Connector kind), also when the file declares no
+    Config Connector object, as a fix to a `ComputeClass` file does. A
+    finding of another kind (a `Deployment`) has no Config Connector object
+    and gets no Config Connector text.
+
+    A `manifest` fix whose file declares the object gets the paragraph for
+    that file. Any other fix (`manual`, `gcloud`, degraded to `manual`, or a
+    `manifest` fix to another file) gets one that names the one file in
+    `declarations`, the repository's Config Connector index, that declares
+    the object, or says that the audit found more than one, or that it names
+    none (`kcc_object_paragraph`). It never says that no file declares the
+    object. A `gcloud` fix's
+    paragraph goes in `KCC_STALLED_PARAGRAPH_FIELD`, because its note is the
+    command. The note
+    is fitted by `_fit_kcc_paragraph`, which never cuts text `finish` wrote.
+    The paragraph names the object, the reason the controller gave, and the
+    deepest unready object it waits on when the reason is
+    `DependencyNotReady` (`_kcc_dependencies`).
+
+    Discloses, never degrades: the fix's kind stays, and the sweep and
+    `/remediate` treat it as before. The stall is usually gone by the time
+    someone reads the ledger. The paragraph does not say the change is
+    correct: the reason can reject the change itself, and the paragraph
+    tells the reader to correct the declaration then.
+
+    The pass first removes an earlier copy of either paragraph from every
+    remediation, which a worker that copies the previous ledger brings back,
+    then writes it again where this run's manifest still shows the stall. A
+    cluster whose read failed (`kcc_unread`) gives no stall, so no
+    paragraph: the pass never says that Config Connector applies a file.
+
+    It also writes `KCC_STALLED_FINDING_FIELD` on each finding it matches,
+    for the merged-but-persisting line and comment, which then state the
+    stall in place of their guess at a cause.
+    """
+    health = kcc_health(manifest)
+    stalled = health.stalled
+    changed: list[str] = []
+    for finding in findings:
+        fid = str(finding.get("id", ""))
+        remediation = finding.get("remediation")
+        before = remediation.get("note") if isinstance(remediation, dict) else None
+        _strip_kcc_stalled_note(remediation)
+        finding.pop(KCC_STALLED_FINDING_FIELD, None)
+        before_paragraph = finding.pop(KCC_STALLED_PARAGRAPH_FIELD, None)
+        index = _fix_declarations(finding, _remediation_file_index(finding, root)) if stalled else {}
+        in_file = _remediation_file_stalls(finding, index, stalled, health.hosts) if index else []
+        namespaces = frozenset(declaration.namespace for declaration in index.values() if declaration.namespace)
+        # The fix's own file is evidence for the own-object match too: a
+        # declaration of the object there that gives another project or
+        # location blocks it (`_generic_object_stalls`).
+        evidence = dict(declarations or {})
+        for key, declaration in index.items():
+            _add_kcc_declaration(evidence, key, declaration)
+        matched = in_file or (
+            _object_stalls(finding, stalled, health.hosts, health.targets, namespaces, evidence)
+            if stalled
+            else []
+        )
+        if matched:
+            finding[KCC_STALLED_FINDING_FIELD] = kcc_stalled_objects(matched, stalled)
+            # From the whole paragraph to its core with one object, for a note
+            # that has no room for more (`_fit_kcc_paragraph`).
+            paragraphs: list[str] = []
+            for named, chains, tail in KCC_PARAGRAPH_STEPS:
+                objects = kcc_stalled_objects(matched, stalled, named, chains)
+                if in_file:
+                    text = (KCC_STALLED_NOTE if tail else KCC_STALLED_NOTE_CORE).format(objects=objects)
+                else:
+                    text = kcc_object_paragraph(matched, objects, declarations or {}, tail)
+                if text not in paragraphs:
+                    paragraphs.append(text)
+            if isinstance(remediation, dict) and remediation.get("kind") == "gcloud":
+                finding[KCC_STALLED_PARAGRAPH_FIELD] = paragraphs[0]
+            elif isinstance(remediation, dict):
+                outcome = _fit_kcc_paragraph(remediation, paragraphs)
+                if outcomes is not None:
+                    outcomes[fid] = outcome
+        moved = isinstance(remediation, dict) and remediation.get("note") != before
+        if moved or finding.get(KCC_STALLED_PARAGRAPH_FIELD) != before_paragraph:
+            changed.append(fid)
+    return changed
+
+
+def disclose_stalled_kcc_and_log(
+    findings: list[dict],
+    manifest: dict | None,
+    root: Path,
+    prefix: str = "",
+    declarations: "dict[KccKey, KccDeclaration] | None" = None,
+) -> None:
+    """Add the Config Connector stall notes, and log what changed and what
+    the manifest could not tell."""
+    health = kcc_health(manifest)
+    if health.unread:
+        log(
+            f"{prefix}WARNING: the collector could not read Config Connector on "
+            f"{', '.join(sorted(health.unread))}; a manifest fix against an object there "
+            "publishes with no note about whether Config Connector applies it."
+        )
+    by_id = {str(finding.get("id", "")): finding for finding in findings}
+    outcomes: dict[str, str] = {}
+    for fid in disclose_stalled_kcc_remediations(findings, manifest, root, declarations, outcomes):
+        note = str((by_id[fid].get("remediation") or {}).get("note") or "")
+        if outcomes.get(fid) == KCC_FIT_PAST_CAP:
+            log(
+                f"{prefix}WARNING: {fid}: Config Connector is not applying the finding's own object, and the "
+                "paragraph that says so does not fit beside the text the audit wrote; the renderer cuts its end."
+            )
+        elif KCC_STALLED_NOTE_PATTERN.search(note) or by_id[fid].get(KCC_STALLED_PARAGRAPH_FIELD):
+            log(f"{prefix}{fid}: Config Connector is not applying the finding's own object; the fix says so.")
+        else:
+            log(f"{prefix}{fid}: removed a Config Connector note that its remediation copied from an earlier ledger.")
 
 
 # --------------------------------------------------------------------------- #
@@ -19336,9 +23920,20 @@ def _open_store_ledger(repo: str, audit_id: str) -> tuple[Path, list[dict[str, s
 
 def handle_start(args: argparse.Namespace) -> None:
     audit_id = validate_audit_id(args.audit)
-    claim_in_flight(audit_id)
+    shadow = shadow_mode(args, "start")
+    if shadow and getattr(args, "repo", None):
+        raise ValidationError(f"--repo: a shadow run ({STORE_ONLY_FLAG}) publishes to no repository.")
+    # Decided by this `start`'s own mode, not the record a previous run left.
+    report_only = not shadow and task_is_report_only()
+    if report_only and getattr(args, "repo", None):
+        raise ValidationError(f"--repo: a report-only run ({REPORT_ONLY_TASK_ENV}) publishes to no repository.")
+    run_id = new_run_id()
+    claim_in_flight(audit_id, run_id)
     try:
-        _start(args, audit_id)
+        if report_only:
+            _start(args, audit_id, run_id, report_only=True)
+        else:
+            _start(args, audit_id, run_id, shadow=shadow)
     except BaseException:
         # A `start` that raised left no run in flight, so the retry must not
         # be refused for its own failure. The refusal above sits outside this
@@ -19348,7 +23943,7 @@ def handle_start(args: argparse.Namespace) -> None:
         raise
 
 
-def _start(args: argparse.Namespace, audit_id: str) -> None:
+def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *, shadow: bool = False, report_only: bool = False) -> None:
     # Yesterday's run record goes first, before anything below can fail. Every
     # step from here to the write can raise, and a `start` that died between
     # them would otherwise leave the previous run's repository list for a
@@ -19360,21 +23955,59 @@ def _start(args: argparse.Namespace, audit_id: str) -> None:
     # Every findings or manifest file a worker wrote for this stream, under
     # any name: a later worker that skips a step finds an earlier run's
     # document beside it and publishes that as its own.
-    for pattern in (f"findings_{audit_id}*.json", f"manifest_{audit_id}*.json", f".manifest_{audit_id}*.partial"):
+    for pattern in (
+        f"findings_{audit_id}*.json",
+        f"findings_{audit_id}*.json{DRAFTED_SUFFIX}",
+        f"manifest_{audit_id}*.json",
+        f".manifest_{audit_id}*.partial",
+    ):
         for stale in Path(SCRATCH_DIR).glob(pattern):
             stale.unlink(missing_ok=True)
 
     opt_repo = getattr(args, "repo", None)
-    decision = resolve_reachable_repo(audit_id, opt_repo)
+    if shadow:
+        # A shadow run writes nothing to the forge and keeps no chat report: it
+        # runs the checks as an install with no forge does. The declared-intent
+        # search below still reads the context repositories, as a live run's
+        # does, so the two runs' findings compare.
+        decision = LedgerDecision(NO_FORGE_REPO, LEDGER_STORE, False, None)
+        log(f"SHADOW RUN: this run's report goes to the report store alone ({shadow_stream(audit_id)}).")
+    elif report_only:
+        # A report-only run is live on its own stream, but like a shadow run it
+        # asks the forge nothing: it decides as an install with no forge does.
+        decision = LedgerDecision(NO_FORGE_REPO, LEDGER_STORE, False, None)
+        log(f"REPORT-ONLY RUN: this run's report goes to the report store alone ({audit_id}).")
+    else:
+        decision = resolve_reachable_repo(audit_id, opt_repo)
     repo, unreachable = decision.publish_repo, decision.unreachable
+    # As soon as the stream's repository is known, before anything else here
+    # can fail: a run that dies from here on leaves a record with no done
+    # mark, which readers show as a run that did not finish (#6812). A shadow
+    # run records none: its report goes to its own stream, and a shadow run
+    # that died would otherwise read as an unfinished run of the live audit.
+    if run_id and not shadow:
+        record_run_start(
+            audit_id,
+            # A report-only run's envelope goes under the install's store key
+            # (`shadow_store_repo`), where `finish` marks the record done.
+            shadow_store_repo(audit_id) if report_only else repo,
+            run_id,
+            run_is_scheduled(bool(getattr(args, "scheduled", False))),
+            datetime.now(timezone.utc),
+        )
+        _restore_carry(audit_id)
     # The relay posts what this file holds instead of the run's final message,
     # so a run that dies before its `finish` must not leave the previous run's
     # report there.
-    open_chat_report(audit_id, repo, datetime.now(timezone.utc))
+    if not shadow:
+        open_chat_report(audit_id, repo, datetime.now(timezone.utc))
     no_forge = repo == NO_FORGE_REPO
     if no_forge:
         # The checks still run; only the ledger and the fixes have nowhere to go.
-        log(f"NO FORGE: {unreachable_note(unreachable, probe=decision.probe)}")
+        if report_only:
+            log(f"NO FORGE: {REPORT_ONLY_NOTE}")
+        else:
+            log(f"NO FORGE: {unreachable_note(unreachable, probe=decision.probe)}")
         root = no_forge_workspace(audit_id)
         existing_issue, pending, carried = None, [], []
     elif decision.store_ledger:
@@ -19400,6 +24033,22 @@ def _start(args: argparse.Namespace, audit_id: str) -> None:
     # not get this far leaves no record at all, and `finish` withholds rather
     # than measuring the document against yesterday's list.
     context_entries = context_repo_entries()
+    if shadow or report_only:
+        # A live run's search starts from the install's GitOps repository; a
+        # shadow run has no ledger repository, so that repository joins the
+        # search as a context repository (read, never written), and the two
+        # runs owe the same declared-intent search.
+        # As in a live run, a `ref` or a refused `ref` on a context entry
+        # naming that repository isn't honoured: the run reads its default
+        # branch. So any entry naming it, in any spelling, gives way to one
+        # with no pin (the search keys its pins on the lowercased slug).
+        gitops = shadow_store_repo(audit_id)
+        if gitops != NO_FORGE_REPO:
+            key = gitops.strip().lower()
+            context_entries = [
+                {"repo": gitops, "ref": None, REFUSED_REF_KEY: None},
+                *[entry for entry in context_entries if entry["repo"].strip().lower() != key],
+            ]
     context = [entry["repo"] for entry in context_entries]
     # The harness's half of the declared-intent step, before the record is
     # written so the record carries what it read: every repository the step
@@ -19407,13 +24056,29 @@ def _start(args: argparse.Namespace, audit_id: str) -> None:
     # `.kube-agents/intent.yaml` names, and each one read completely recorded
     # as `owner/name@sha`. Nothing in it raises; a repository it could not
     # read is left out and `finish` withholds that repository's postures.
-    declarations, searched, sources = discover_declarations(
-        audit_id, repo, root, context_entries
-    )
+    #
+    # A delegated search reads nothing here: the run's credential reads no
+    # repository, so the broker searches, and the record says so.
+    search_delegated = search_is_delegated(shadow or report_only)
+    if search_delegated:
+        declarations, searched, sources = [], [], []
+    else:
+        declarations, searched, sources = discover_declarations(
+            audit_id, repo, root, context_entries
+        )
     declarations_path = write_declarations(audit_id, repo, declarations)
     write_run_record(
-        audit_id, repo, context, searched=searched, sources=sources, decision=decision
+        audit_id,
+        repo,
+        context,
+        searched=searched,
+        sources=sources,
+        decision=decision,
+        shadow=shadow,
+        search_delegated=search_delegated,
     )
+    if search_delegated:
+        request_delegated_search(audit_id)
 
     print(
         json.dumps(
@@ -19431,10 +24096,11 @@ def _start(args: argparse.Namespace, audit_id: str) -> None:
                 # publishes the fixes, and the workspace is empty.
                 "mode": NO_FORGE_MODE if no_forge else ("content" if content_mode() else "directory"),
                 **(
-                    {"no_forge": unreachable_note(unreachable, probe=decision.probe)}
+                    {"no_forge": REPORT_ONLY_NOTE if report_only else unreachable_note(unreachable, probe=decision.probe)}
                     if no_forge
                     else {}
                 ),
+                **({REPORT_ONLY_KEY: True} if report_only else {}),
                 **diverted_marker(unreachable),
                 # The ledger is in the report store and chat; the fixes still
                 # open on the forge. There is no ledger issue, so `issue` is
@@ -19534,7 +24200,7 @@ def _start(args: argparse.Namespace, audit_id: str) -> None:
                     "reasons. A check you could have run and did not is not one "
                     "of those; it is a limitations note and a real gap."
                 ),
-                NEXT_STEPS_KEY: next_steps(audit_id, findings_path),
+                NEXT_STEPS_KEY: next_steps(audit_id, findings_path, store_only=shadow),
             }
         )
     )
@@ -19730,6 +24396,9 @@ def draft_findings(manifest: dict, audit_id: str) -> dict:
         limitations = "; ".join(part for part in (entry_limitations, unevaluated_note) if part)
         if limitations:
             cluster["limitations"] = limitations
+        note = str(entry.get(SCOPE_NOTES_KEY) or "").strip()
+        if note:
+            cluster[SCOPE_NOTES_KEY] = note
         clusters.append(cluster)
         for candidate in entry.get("candidates") or []:
             if not isinstance(candidate, dict):
@@ -19748,25 +24417,1816 @@ def draft_findings(manifest: dict, audit_id: str) -> dict:
                     "evidence": {
                         "command": str(candidate.get("command") or commands.get(check, "")),
                         "excerpt": str(candidate.get("excerpt") or ""),
+                        **(
+                            {CORROBORATION_KEY: candidate[CORROBORATION_KEY]}
+                            if candidate.get(CORROBORATION_KEY) is not None
+                            else {}
+                        ),
                     },
                     "impact": str(candidate.get("impact") or ""),
                     "recommendation": dict(DRAFT_RECOMMENDATION),
                     "remediation": dict(DRAFT_REMEDIATION),
                 }
             )
-    return {"audit": audit_id, "scope": {"clusters": clusters, "skipped": skipped}, "findings": findings}
+    draft: dict[str, object] = {
+        "audit": audit_id,
+        "scope": {"clusters": clusters, "skipped": skipped},
+        "findings": findings,
+    }
+    adopt_uncovered_recommendations(draft, manifest)
+    return draft
 
 
 def handle_draft(args: argparse.Namespace) -> None:
     """Write the findings document `draft_findings` builds from a manifest."""
     validate_audit_id(args.audit)
     manifest = load_manifest(args.manifest_file, args.audit, command="draft")
-    text = json.dumps(draft_findings(manifest, args.audit), indent=2) + "\n"
-    if args.out:
-        Path(args.out).write_text(text, encoding="utf-8")
-        log(f"draft: wrote {args.out}; fill each finding's recommendation and remediation")
-    else:
+    document = draft_findings(manifest, args.audit)
+    text = json.dumps(document, indent=2) + "\n"
+    if args.out == DRAFT_STDOUT:
         sys.stdout.write(text)
+        return
+    out = Path(args.out or findings_path_for(args.audit))
+    refusal = None if args.overwrite else _draft_refusal(out, text)
+    if refusal:
+        raise SystemExit(f"draft: {out} {refusal}")
+    _write_with_digest(out, text, DRAFTED_SUFFIX)
+    log(f"draft: wrote {out}: {len(document['findings'])} findings, each with an empty recommendation. {DRAFT_FILL_HINT}")
+
+
+def _draft_refusal(path: Path, fresh: str) -> str | None:
+    """Why a draft writing `fresh` must not replace `path`, or None when nothing would be lost.
+
+    The worker fills the drafted file in place, in any field: a recommendation, a remediation,
+    `declared`, `resolved_because`, a scope note. A file byte for byte what an earlier `draft`
+    wrote (the digest beside it) is an unfilled draft, of this manifest or an earlier one, and is
+    replaced. Any other difference is content a second draft would erase. `start` removes the
+    stream's findings file, so what is there is this run's work.
+    """
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    try:
+        if json.loads(raw) == json.loads(fresh):
+            return None
+    except ValueError:
+        if not raw.strip():
+            return None
+    try:
+        recorded = json.loads(Path(str(path) + DRAFTED_SUFFIX).read_text(encoding="utf-8")).get(DIGEST_KEY)
+    except (OSError, ValueError, AttributeError):
+        recorded = None
+    if not isinstance(recorded, str):
+        return (
+            "differs from this draft and has no record beside it of what `draft` wrote, so a second "
+            "draft could erase fields you filled. If you filled nothing, pass --overwrite; otherwise go on to `finish`."
+        )
+    if recorded == hashlib.sha256(raw).hexdigest():
+        return None
+    return (
+        "holds fields you filled since `draft` wrote it, which a second draft would erase. "
+        "Go on to `finish`, or pass --overwrite to start the document again."
+    )
+
+
+# Findings records (#9572). On the fleet-audit profile the parent used to
+# compose the whole findings document in its own model calls, and a long
+# enough call outlasts the gateway proxy's idle bound and is cut (#9058).
+# These commands take that job away from the model: each `cluster` child
+# seals its part with one command (`record --from-manifest ... --cluster ...
+# --seal`), whose record the worker returns from its stdout verbatim
+# (verbatim-results.json), with one small item per call (`record`, then
+# `record --seal`) as the fallback; the parent merges the results its worker
+# saved, from `--record-file <project>/<location>/<cluster>=<path>` pairs each
+# bound to the cluster it delegated (`assemble`), writes one finding's
+# recommendation per call (`fill`), and `finish --assembled` refuses a
+# document they did not produce. This generalises the upgrade retrospective's
+# sealed reviews (`upgrade_retrospective.py --cluster-review`,
+# `--merge-reviews`) to the findings document itself. The fleet-audit persona
+# and the compliance, ai-security, obtainability, drift and upgrade canaries use them.
+RECORD_KIND = "fleet-audit-findings-record"
+RECORD_VERSION = 1
+RECORD_PREFIX = "FLEET_AUDIT_RECORD "
+# One item per call: past this the call is the shape the commands exist to
+# end, so it is refused with how to split it, never cut.
+RECORD_ITEM_MAX_BYTES = 8 * 1024
+# A sealed record travels in the child's result, where the worker puts it
+# from the seal command's stdout, and the worker cuts that result at
+# lib.ChildResultTextCap (64 KiB). Held
+# under it with room for the reply's other lines. A real CI cluster (30-39
+# candidates, about 550 bytes a finding after compaction, an 8 KiB scope
+# entry) needs about 27 KiB; a busier one fills by severity and counts the
+# rest. Carrying records through the store, not the reply, is the fix that
+# scales (#9572).
+RECORD_MAX_BYTES = 48 * 1024
+# The document parts a record carries, in the order the document lists them.
+RECORD_PARTS = ("clusters", "skipped", "findings", "declared", "resolved_because", "declared_intent_searched")
+RECORD_KEYS = frozenset({"kind", "version", "audit", *RECORD_PARTS})
+# A record `record --collect --seal` drafted from its own collection carries
+# these two, sealed with the rest: who collected it and when the collection
+# began (#10252). Only that command writes them; `assemble --manifest-out`
+# counts a cluster as collected only from a record carrying them, and refuses
+# one collected before the run started. A record without them still
+# assembles, as every record did before.
+RECORD_COLLECTED_BY_KEY = "collected_by"
+RECORD_COLLECTED_AT_KEY = "collected_at"
+RECORD_COLLECTED_BY = "record --collect"
+RECORD_PROVENANCE_KEYS = frozenset({RECORD_COLLECTED_BY_KEY, RECORD_COLLECTED_AT_KEY})
+# `record`'s item flags, each naming the part its item goes to.
+RECORD_ITEM_PARTS = {
+    "scope": "clusters",
+    "skipped": "skipped",
+    "finding": "findings",
+    "declared": "declared",
+    "resolved": "resolved_because",
+    "searched": "declared_intent_searched",
+}
+# The scope-entry lists a second `record --scope` for the same cluster extends.
+RECORD_SCOPE_LISTS = ("checks_run", "checks_not_applicable")
+# The parts whose entries name a cluster, which validate_record holds to the
+# record's scope entry.
+RECORD_BOUND_PARTS = ("findings", "declared", "resolved_because")
+# Beside the assembled document: its sha256, which `fill` keeps current and
+# `finish --assembled` checks.
+ASSEMBLED_SUFFIX = ".assembled"
+FILL_FIELDS = ("action", "rationale", "risk")
+# Stands in for a recommendation field `fill` has not written yet, only while
+# a record or an assembled document is validated: everything else in it must
+# already pass.
+RECORD_PENDING_TEXT = "pending: the parent fills this recommendation with audit_report.py fill"
+RECORD_REASON_CHARS = 300
+# A delegated cluster no usable record covered: its pair named no saved
+# result, or the result's record was refused. Each refusal's reason is
+# logged with the saved path it was read from.
+RECORD_MISSING_REASON = "no usable findings record came back from its child task"
+# A cluster `--record-file` names twice: neither result is used.
+RECORD_CONTESTED_TEXT = "--record-file names {cluster!r} more than once, so neither result was used"
+# A project in scope whose clusters the delegate tool's page didn't list: the
+# page names it among the projects listed elsewhere, as it names every project
+# when the resolved scope has no cluster map (its count unknown: #9649). None
+# of its clusters was delegated. `assemble --listing-unavailable` gives it a
+# `project/<id>` scope entry with this as its limitation, which `finish`
+# publishes as a coverage gap, so the report names why rather than carrying a
+# generic limitation. A project the document already names (the manifest
+# gate-failed it, or the parent's own record skipped it) keeps that entry and
+# its own reason instead.
+CLUSTER_LISTING_UNAVAILABLE = (
+    "cluster listing unavailable: the delegate tool listed none of this project's clusters, "
+    "so none was delegated or audited"
+)
+# A project id, domain-scoped ones (`example.com:proj`) included.
+_PROJECT_ID = re.compile(r"\A(?:[a-z0-9][a-z0-9.-]*[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\Z")
+# `--record-file`'s cluster, spelled as the child's scope entry names it
+# (`<project>/<location>/<cluster>`, the delegate call's parameters), as
+# fleet_drift.py's --vote-records and upgrade_retrospective.py's
+# --merge-reviews take theirs.
+_RECORD_FILE_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+# The project may be domain-scoped (`example.com:proj`), as _PROJECT_ID and
+# the seal's allowlisted --cluster take it.
+RECORD_FILE_TARGET = re.compile(
+    rf"\A(?:[a-z0-9][a-z0-9.-]*[a-z0-9]:)?{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}\Z"
+)
+# A busy cluster's candidates past the sealed record's cap: `record
+# --from-manifest` leaves the least severe out and names how many, by check,
+# in the cluster's limitations; the reserve keeps room for that line.
+RECORD_LEFT_OUT_TEXT = (
+    "{by_severity} findings were left out of this cluster's findings record, over its size cap (by check: {checks})"
+)
+RECORD_LEFT_OUT_RESERVE = 2 * 1024
+# Marks an excerpt or impact `record --from-manifest` cut to fit one item.
+RECORD_CUT_MARK = " [cut to fit the findings record]"
+RECORD_SPLIT_HINT = (
+    "Split it: give a long scope entry's checks_run over more `record --scope` calls for the same "
+    "cluster (each extends the last), and keep each finding's excerpt to what shows the problem."
+)
+# `workspace` (#10462): the parent's own read-only checkout of the run's GitOps
+# repository, which `assemble --workspace` indexes for where each finding's
+# object is declared. The cluster children cannot read repositories, so on the
+# records route this checkout is the only source of those locations.
+#
+# Every failure is one line on stdout in this form, exit 0: the run goes on
+# without the locations, as a collector run without `--workspace` does.
+WORKSPACE_GAP = "no candidate will carry a declaration: {why}"
+# The vcs client's session key for the checkout, apart from any branch the
+# remediation path clones, so the two never take each other's copy, and per
+# run (`this_run_id`, else this process), so a concurrent run of the same
+# audit never replaces a checkout another run is indexing.
+WORKSPACE_CLONE_KEY_PREFIX = "fleet-audit-declarations-{audit}-"
+WORKSPACE_CLONE_KEY = WORKSPACE_CLONE_KEY_PREFIX + "{run}"
+WORKSPACE_PID_RUN = "pid{pid}"
+# A run id goes into a directory name: anything but these characters becomes
+# `-`, and it is cut to this length.
+WORKSPACE_RUN_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
+WORKSPACE_RUN_MAX_CHARS = 64
+# The most the checkout may hold on disk, history included. `vcs_client.clone`
+# takes no size argument, so the checkout is measured after it lands and
+# discarded when over. Twice the collector's mirror bound (collect.py's
+# MIRROR_MAX_BYTES) because a clone carries its history beside the tree; a
+# literal because collect.py is imported only on first use, and a test holds
+# it to that bound. The broker's refusal code for a clone over its own ceiling
+# and the knob that raises it are collect.py's (CLONE_TOO_LARGE_CODE,
+# BROKER_MAX_CLONE_BYTES_ENV), named in the gap line as `broker_mirror` names it.
+WORKSPACE_MAX_BYTES = 128 << 20
+# The key `assemble --workspace` writes on a finding of the assembled document:
+# where the parent's own checkout declares the finding's object
+# (`declaration`) and where a new object for its namespace belongs
+# (`namespace_directory`), each as the collector's candidate carries it. Only
+# `assemble` writes it, before the digest: a child's record that carries it
+# has it dropped, and `finish` reads it only from a document `--assembled`
+# vouches for.
+LOCATION_KEY = "gitops_location"
+LOCATION_DROPPED_TEXT = (
+    "dropped `{key}` from {count} finding(s): only the parent's own checkout "
+    "(`assemble --workspace`) writes it"
+)
+WORKSPACE_NOT_A_CHECKOUT_WHY = "--workspace {path} is not a git checkout"
+WORKSPACE_OUTSIDE_ROOT_WHY = "--workspace {path} is not under {root}, where `workspace` clones; pass the path it printed"
+# Why `_checkout_view` left an entry of the checkout out of the index.
+WORKSPACE_LINK_REASON = "a link out of the tree, into .git, or through another link"
+WORKSPACE_SPECIAL_REASON = "not a regular file"
+WORKSPACE_DANGLING_REASON = "a link to a file the index dropped"
+WORKSPACE_OVERSIZED_WHY = (
+    "the checkout of {repo} is {size} bytes, over WORKSPACE_MAX_BYTES ({limit} bytes); it was removed "
+    "(the broker's own limit is {knob})"
+)
+
+
+def _record_canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _record_digest(body: dict) -> str:
+    return hashlib.sha256(_record_canonical({k: v for k, v in body.items() if k != "digest"}).encode()).hexdigest()
+
+
+def empty_record(audit_id: str) -> dict:
+    return {"kind": RECORD_KIND, "version": RECORD_VERSION, "audit": audit_id, **{part: [] for part in RECORD_PARTS}}
+
+
+def _record_shape_problem(body: object, audit_id: str) -> str:
+    if not isinstance(body, dict) or set(body) not in (RECORD_KEYS, RECORD_KEYS | RECORD_PROVENANCE_KEYS):
+        return "its keys are not a findings record's"
+    if RECORD_COLLECTED_BY_KEY in body and (
+        body[RECORD_COLLECTED_BY_KEY] != RECORD_COLLECTED_BY or parse_gh_timestamp(body[RECORD_COLLECTED_AT_KEY]) is None
+    ):
+        return "its collection stamp is not one `record --collect` writes"
+    if body["kind"] != RECORD_KIND or body["version"] != RECORD_VERSION:
+        return f"it is not a version-{RECORD_VERSION} findings record"
+    if body["audit"] != audit_id:
+        return f"it is a record of {str(body['audit'])[:80]!r}, not {audit_id!r}"
+    for part in RECORD_PARTS:
+        if not isinstance(body[part], list):
+            return f"its {part} is not a list"
+    return ""
+
+
+def load_record_file(path: str, audit_id: str) -> dict:
+    """The working record at `path`, or an empty one when there is none yet."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return empty_record(audit_id)
+    try:
+        body = json.loads(text)
+    except ValueError as exc:
+        raise ValidationError(f"--file: {path} is not a findings record ({exc}); remove it and record again") from exc
+    problem = _record_shape_problem(body, audit_id)
+    if not problem and RECORD_PROVENANCE_KEYS & set(body):
+        problem = f"it carries a collection stamp, which only `{RECORD_COLLECTED_BY} --seal` writes, and only into a record it creates"
+    if problem:
+        raise ValidationError(f"--file: {path}: {problem}; remove it and record again")
+    return body
+
+
+def _record_commands(clusters: list) -> dict[str, dict[str, str]]:
+    """Each scope entry's command per check, by cluster name."""
+    return {
+        str(e.get("name")): {
+            str(c.get("check")): str(c.get("command") or "")
+            for c in (e.get("checks_run") if isinstance(e.get("checks_run"), list) else []) if isinstance(c, dict)
+        }
+        for e in clusters if isinstance(e, dict)
+    }
+
+
+def _draft_finding_id(finding: dict) -> str:
+    return f"{finding.get('check')}.{finding.get('cluster')}.{finding.get('namespace') or '_'}.{finding.get('object')}"
+
+
+def compact_record_finding(finding: dict, commands: dict[str, dict[str, str]]) -> dict:
+    """`finding` without what `expand_record_finding` restores exactly: the
+    draft's id and title, an evidence command equal to its cluster's scope
+    command for the check, and the empty recommendation and remediation the
+    parent fills. A record carries more findings in its cap this way, and the
+    document `assemble` writes is the same as from the full findings."""
+    out = copy.deepcopy(finding)
+    if out.get("id") == _draft_finding_id(out):
+        out.pop("id")
+    if out.get("title") == f"{out.get('check')} on {out.get('object')}":
+        out.pop("title")
+    evidence = out.get("evidence")
+    if isinstance(evidence, dict) and evidence.get("command") and evidence.get("command") == commands.get(str(out.get("cluster")), {}).get(str(out.get("check"))):
+        evidence.pop("command")
+    if out.get("recommendation") == DRAFT_RECOMMENDATION:
+        out.pop("recommendation")
+    if out.get("remediation") == DRAFT_REMEDIATION:
+        out.pop("remediation")
+    return out
+
+
+def expand_record_finding(finding: dict, commands: dict[str, dict[str, str]]) -> dict:
+    """A compacted finding whole again (`compact_record_finding`); a whole one unchanged."""
+    if not isinstance(finding, dict):
+        return finding
+    out = copy.deepcopy(finding)
+    if "title" not in out:
+        out["title"] = f"{out.get('check')} on {out.get('object')}"
+    evidence = out.get("evidence")
+    if isinstance(evidence, dict) and "command" not in evidence:
+        evidence["command"] = commands.get(str(out.get("cluster")), {}).get(str(out.get("check")), "")
+    if "id" not in out:
+        out["id"] = _draft_finding_id(out)
+    out.setdefault("recommendation", dict(DRAFT_RECOMMENDATION))
+    out.setdefault("remediation", dict(DRAFT_REMEDIATION))
+    return out
+
+
+def _record_as_document(record: dict) -> dict:
+    commands = _record_commands(record["clusters"])
+    return {
+        "audit": record["audit"],
+        "scope": {"clusters": record["clusters"], "skipped": record["skipped"]},
+        "findings": [expand_record_finding(f, commands) for f in record["findings"]],
+        "declared": record["declared"],
+        "resolved_because": record["resolved_because"],
+        "declared_intent_searched": record["declared_intent_searched"],
+    }
+
+
+def _with_pending_recommendations(document: dict) -> dict:
+    """A copy of `document` whose empty recommendation fields read as pending,
+    so validating it holds everything but what `fill` will write."""
+    out = copy.deepcopy(document)
+    for finding in out.get("findings") or []:
+        if not isinstance(finding, dict):
+            continue
+        recommendation = finding.setdefault("recommendation", {})
+        if isinstance(recommendation, dict):
+            for field in FILL_FIELDS:
+                if recommendation.get(field, "") == "":
+                    recommendation[field] = RECORD_PENDING_TEXT
+        finding.setdefault("remediation", dict(DRAFT_REMEDIATION))
+    return out
+
+
+def _skipped_problem(entry: object, where: str) -> str:
+    if not isinstance(entry, dict) or set(entry) != {"cluster", "reason"}:
+        return f"{where}: expected an object with 'cluster' and 'reason'"
+    if not all(isinstance(entry[k], str) and entry[k].strip() for k in ("cluster", "reason")):
+        return f"{where}: 'cluster' and 'reason' must be non-empty strings"
+    return ""
+
+
+def validate_record(record: dict, audit_id: str) -> None:
+    """Raise ValidationError unless `record` would pass as part of a findings
+    document, its recommendations aside. A record with no scope entry carries
+    only skipped clusters, or the parent's own parts, which `assemble` checks
+    in the whole document."""
+    in_scope = {e.get("name") for e in record["clusters"] if isinstance(e, dict) and isinstance(e.get("name"), str)}
+    named: set[str] = set()
+    for i, entry in enumerate(record["skipped"]):
+        problem = _skipped_problem(entry, f"skipped[{i}]")
+        if problem:
+            raise ValidationError(problem)
+        if entry["cluster"] in named or entry["cluster"] in in_scope:
+            raise ValidationError(f"skipped[{i}]: {entry['cluster']!r} is already in this record; a cluster is listed once")
+        named.add(entry["cluster"])
+    if record["clusters"]:
+        # Each finding, declared and resolved entry names a cluster the record
+        # covers: a child's record speaks for its own cluster, never a sibling's.
+        # A finding's id, when it carries one, is the one its fields derive:
+        # the parent restores a left-out id from them, so a supplied id that
+        # differs could stand for another finding than its fields describe.
+        for i, finding in enumerate(record["findings"]):
+            if isinstance(finding, dict) and "id" in finding and finding["id"] != _draft_finding_id(finding):
+                raise ValidationError(
+                    f"findings[{i}]: id {str(finding['id'])[:120]!r} is not the one its check, cluster, namespace and "
+                    "object derive; leave the id out, or give that one"
+                )
+        for part in RECORD_BOUND_PARTS:
+            for i, entry in enumerate(record[part]):
+                cluster = entry.get("cluster") if isinstance(entry, dict) else None
+                if not isinstance(cluster, str) or cluster not in in_scope:
+                    raise ValidationError(
+                        f"{part}[{i}]: names cluster {str(cluster)[:80]!r}, which has no scope entry in this record; "
+                        "a record's entries are for the cluster it covers"
+                    )
+        validate_findings(_with_pending_recommendations(_record_as_document(record)), audit_id)
+    elif record["findings"]:
+        raise ValidationError("a finding needs its cluster's scope entry first: record it with --scope")
+
+
+def add_record_item(record: dict, part: str, item: object) -> dict:
+    """A copy of `record` with `item` added to `part`. A scope entry for a
+    cluster already recorded extends that entry's check lists instead."""
+    out = copy.deepcopy(record)
+    if part == "declared_intent_searched":
+        if not isinstance(item, str) or not item.strip():
+            raise ValidationError("--searched: expected a JSON string, a repository at the commit searched")
+        if item not in out[part]:
+            out[part].append(item)
+        return out
+    if not isinstance(item, dict):
+        raise ValidationError(f"the item is a JSON {type(item).__name__}, not an object")
+    if part == "clusters":
+        for entry in out["clusters"]:
+            if isinstance(entry, dict) and entry.get("name") == item.get("name"):
+                for key, value in item.items():
+                    if key in RECORD_SCOPE_LISTS:
+                        if not isinstance(value, list):
+                            raise ValidationError(f"scope entry {key}: expected a list")
+                        entry.setdefault(key, []).extend(value)
+                    elif key not in entry:
+                        entry[key] = value
+                    elif entry[key] != value:
+                        raise ValidationError(
+                            f"scope entry {item.get('name')!r}: {key} differs from the one already recorded; "
+                            "a later call for the same cluster may only add checks"
+                        )
+                return out
+    out[part].append(item)
+    return out
+
+
+def seal_record(record: dict) -> str:
+    """The record as one line to print as the child's result."""
+    body = {**record, "digest": _record_digest(record)}
+    line = RECORD_PREFIX + _record_canonical(body)
+    size = len(line.encode("utf-8"))
+    if size > RECORD_MAX_BYTES:
+        raise ValidationError(
+            f"the sealed record is {size} bytes, over the {RECORD_MAX_BYTES}-byte cap a child's result carries. "
+            "Shorten excerpts and notes to what shows each problem, then seal again."
+        )
+    return line
+
+
+def parse_record(text: str, audit_id: str) -> tuple[dict | None, str]:
+    """A child's saved result's sealed record, or why it is refused. Nothing
+    in the text raises out of here: a shape not foreseen refuses the record."""
+    try:
+        return _parse_record(text, audit_id)
+    except Exception as exc:  # noqa: BLE001 - any shape refuses its own record
+        return None, f"the record could not be read ({type(exc).__name__})"
+
+
+def _parse_record(text: str, audit_id: str) -> tuple[dict | None, str]:
+    lines = [line.strip()[len(RECORD_PREFIX):] for line in text.splitlines() if line.strip().startswith(RECORD_PREFIX)]
+    if not lines:
+        return None, "the child's result carried no findings record"
+    if len(lines) > 1:
+        return None, f"the child's result carried {len(lines)} findings records, not one"
+    if len(lines[0].encode("utf-8")) > RECORD_MAX_BYTES:
+        return None, "the record is over the size cap"
+    try:
+        body = json.loads(lines[0])
+    except (ValueError, RecursionError):
+        return None, "the record is not JSON (cut short on the way?)"
+    if not isinstance(body, dict) or "digest" not in body:
+        return None, "the record carries no digest"
+    if body["digest"] != _record_digest(body):
+        return None, "the record failed its digest check (changed or cut short on the way)"
+    record = {k: v for k, v in body.items() if k != "digest"}
+    problem = _record_shape_problem(record, audit_id)
+    if problem:
+        return None, f"the record is refused: {problem}"
+    return record, ""
+
+
+def _record_clusters(record: dict) -> list[str]:
+    names = [str(e.get("name")) for e in record["clusters"] if isinstance(e, dict)]
+    return names + [str(e.get("cluster")) for e in record["skipped"] if isinstance(e, dict)]
+
+
+def parse_record_file_pairs(pairs: list[str]) -> list[tuple[str, str]]:
+    """`--record-file`'s `<project>/<location>/<cluster>=<path>` pairs, as
+    (cluster, path). An empty path is a delegated cluster whose child saved
+    no result (it never started), listed as skipped."""
+    out = []
+    for pair in pairs:
+        target, sep, path = pair.partition("=")
+        if not sep or not RECORD_FILE_TARGET.match(target):
+            raise ValidationError(f"--record-file takes PROJECT/LOCATION/CLUSTER=PATH, not {pair[:200]!r}")
+        out.append((target, path))
+    return out
+
+
+def assemble_document(
+    results: list[tuple[str, str, str]], own: dict | None, audit_id: str, collected: set[str] | None = None
+) -> tuple[dict, list[str]]:
+    """The findings document merged from the children's saved results
+    (`(cluster, path, text)`, one per delegated cluster) and the parent's own
+    record, plus one line per record refused or entry dropped.
+
+    Each result is bound to the cluster the parent delegated it: its record
+    must cover exactly that cluster, so a child can't stand in for a sibling.
+    A cluster named twice is taken from neither result. A refused record adds
+    nothing, and every delegated cluster no record covers goes to
+    `scope.skipped` with the reason. A record stamped as collected before
+    the run started is refused; `collected`, when given, gets the name of
+    each cluster whose accepted record carries the stamp."""
+    run_started = _run_started_stamp(audit_id)
+    merged = empty_record(audit_id)
+    refused: list[str] = []
+    accepted: list[tuple[str, str, dict]] = []
+    expected = list(dict.fromkeys(target for target, _, _ in results))
+    claims: dict[str, int] = {}
+    for target, _, _ in results:
+        claims[target] = claims.get(target, 0) + 1
+    contested = {target for target, n in claims.items() if n > 1}
+    for target, path, text in results:
+        if target in contested:
+            refused.append(f"{path}: {RECORD_CONTESTED_TEXT.format(cluster=target[:80])}")
+            continue
+        record, reason = parse_record(text, audit_id)
+        if record is not None:
+            try:
+                validate_record(record, audit_id)
+            except ValidationError as exc:
+                record, reason = None, f"the record is refused: {str(exc).splitlines()[0]}"
+            except (TypeError, ValueError, AttributeError):
+                # A shape validation did not foresee: the record is refused,
+                # and only its own cluster is lost, never the run.
+                record, reason = None, "the record is refused: a field has the wrong type"
+        if record is not None:
+            names = _record_clusters(record)
+            if len(names) != 1:
+                record, reason = None, f"the record names {len(names)} clusters, not the one its child was delegated"
+            elif not record["clusters"] and any(record[part] for part in RECORD_BOUND_PARTS):
+                # Validation binds these to the record's scope entry; a record
+                # with none could name any cluster in them.
+                record, reason = None, "the record skips its cluster but carries findings, declared or resolved entries"
+            elif names[0] != target:
+                record, reason = None, f"the record names {names[0][:80]!r}, not {target!r}, the cluster this result was delegated"
+            elif run_started is not None and RECORD_COLLECTED_AT_KEY in record and (
+                parse_gh_timestamp(record[RECORD_COLLECTED_AT_KEY]) < run_started
+            ):
+                record, reason = None, "the record was collected before this run started; it is an earlier run's"
+        if record is None:
+            refused.append(f"{path}: {reason[:RECORD_REASON_CHARS]}")
+            continue
+        # Not a refusal: the record and its cluster stand, without the key.
+        carried = sum(1 for f in record["findings"] if isinstance(f, dict) and f.pop(LOCATION_KEY, None) is not None)
+        if carried:
+            log(f"assemble: {path}: {LOCATION_DROPPED_TEXT.format(count=carried, key=LOCATION_KEY)}")
+        accepted.append((path, names[0], record))
+        if collected is not None and RECORD_COLLECTED_BY_KEY in record and record["clusters"]:
+            collected.add(names[0])
+    for _, _, record in accepted:
+        for part in RECORD_PARTS:
+            merged[part].extend(record[part])
+    covered = {name for _, name, _ in accepted}
+    own_skipped = {e["cluster"] for e in own["skipped"]} if own is not None else set()
+    for name in expected:
+        if name in contested:
+            merged["skipped"].append({"cluster": name, "reason": RECORD_CONTESTED_TEXT.format(cluster=name)})
+        elif name not in covered and name not in own_skipped:
+            merged["skipped"].append({"cluster": name, "reason": RECORD_MISSING_REASON})
+    for finding in merged["findings"]:
+        finding.setdefault("recommendation", dict(DRAFT_RECOMMENDATION))
+        finding.setdefault("remediation", dict(DRAFT_REMEDIATION))
+    document = _record_as_document(merged)
+    if own is not None:
+        refused += merge_own_record(document, own)
+    return document, refused
+
+
+def _run_started_stamp(audit_id: str) -> datetime | None:
+    """When this run's `start` opened it, or None when that can't be told."""
+    record = read_run_record(audit_id)
+    return parse_gh_timestamp(record.get(RUN_RECORD_STARTED_KEY)) if isinstance(record, dict) else None
+
+
+# `assemble --record-file ... --manifest-out` (#10252): the collector
+# manifest of the records `assemble` accepted, so a record-route run can run
+# `precheck` and `finish --manifest-file` as a collector route does. A check
+# in a record's `checks_run` is one its child's collector ran at rc 0
+# (`record_from_manifest` keeps no other), and every record a parent reads
+# was lifted by the worker from that collector command's stdout, never typed
+# by the model (a2a/worker-adapter verbatimCapture.compose), so the
+# manifest's rc 0 is the collector's own.
+ASSEMBLED_MANIFEST_GATE_FAILED = "gate-failed"
+ASSEMBLED_MANIFEST_UNEVALUATED = "its child's record shows no read for these checks"
+ASSEMBLED_MANIFEST_COLLECTOR = "assemble --record-file"
+# The outcome of a cluster whose record no `record --collect` stamped: the
+# record is the child's word, not its collector's, so the manifest vouches
+# for none of it. Not `collected`, so `finish` holds the document's claims
+# there to the manual-fallback rule, which the limitation below meets and
+# `coverage_gaps` reports as a gap. Its identity fields go under their own
+# key, which the digest counts and `finish` never reads as candidates.
+ASSEMBLED_MANIFEST_UNCOLLECTED = "record-not-collected"
+ASSEMBLED_MANIFEST_ATTESTED_KEY = "attested"
+ASSEMBLED_MANIFEST_UNCOLLECTED_LIMITATION = (
+    "its record was not drafted by `record --collect` from its own collection, "
+    "so no collector manifest vouches for the checks it lists"
+)
+
+
+def _unevaluated_checks(cluster: dict, roster: Iterable[str]) -> list[str]:
+    """The roster checks a scope entry neither ran nor found inapplicable."""
+    ran = {str(e.get("check")) for e in cluster.get("checks_run") or [] if isinstance(e, dict)}
+    na = {str(e.get("check")) for e in cluster.get("checks_not_applicable") or [] if isinstance(e, dict)}
+    return [c for c in roster if c not in ran and c not in na]
+
+
+def _add_limitation(cluster: dict, text: str) -> None:
+    existing = str(cluster.get("limitations") or "").strip()
+    if text not in existing:
+        cluster["limitations"] = "; ".join(p for p in (existing, text) if p)
+
+
+def mark_uncollected_records(document: dict, collected: set[str], audit_id: str) -> None:
+    """Give the document's record-covered clusters the limitations the
+    manifest will hold them to, in place: one whose record `collected`
+    doesn't name, and one whose record shows no read for a roster check.
+    Each is a gap `coverage_gaps` reports, and without it `finish`'s
+    cross-check would refuse the run."""
+    roster = audit_checks(audit_id)
+    for cluster in (document.get("scope") or {}).get("clusters") or []:
+        name = str(cluster.get("name") or "")
+        if not name or name.startswith("project/"):
+            continue
+        if name not in collected:
+            _add_limitation(cluster, ASSEMBLED_MANIFEST_UNCOLLECTED_LIMITATION)
+            continue
+        unevaluated = _unevaluated_checks(cluster, roster)
+        if unevaluated and not str(cluster.get("limitations") or "").strip():
+            _add_limitation(cluster, f"{ASSEMBLED_MANIFEST_UNEVALUATED}: {', '.join(unevaluated)}")
+
+
+def _collector_checks_revision() -> str | None:
+    """collect.CHECKS_REVISION, read without importing the collector: the
+    collector the children ran ships beside this file in the same image."""
+    try:
+        return hashlib.sha256((Path(__file__).resolve().parent / "collect.py").read_bytes()).hexdigest()[:12]
+    except OSError:
+        return None
+
+
+def assembled_manifest(document: dict, audit_id: str, started_at: str, collected: set[str] | None = None) -> dict:
+    """The collector manifest of an assembled document: one `collected`
+    entry per cluster a record covered, one `gate-failed` entry per
+    delegated cluster none did, with the reason the document gives it."""
+    roster = audit_checks(audit_id)
+    scope = document.get("scope") or {}
+    by_cluster: dict[str, list[dict]] = {}
+    for finding in document.get("findings") or []:
+        by_cluster.setdefault(str(finding.get("cluster") or ""), []).append(finding)
+    entries: list[dict] = []
+    for cluster in scope.get("clusters") or []:
+        name = str(cluster.get("name") or "")
+        if not name:
+            continue
+        if name.startswith("project/"):
+            # A project whose clusters were never listed, so never delegated:
+            # no child read it, and the digest must count the gap.
+            entries.append({"name": name, "outcome": ASSEMBLED_MANIFEST_GATE_FAILED, "error": str(cluster.get("limitations") or "")})
+            continue
+        ran = {str(e.get("check")): str(e.get("command") or "") for e in cluster.get("checks_run") or []}
+        not_applicable = [dict(e) for e in cluster.get("checks_not_applicable") or []]
+        na = {str(e.get("check")) for e in not_applicable}
+        limitations = str(cluster.get("limitations") or "").strip()
+        entry: dict = {
+            "name": name,
+            "outcome": MANIFEST_OUTCOME_COLLECTED,
+            "commands": [{"check": check, "command": command, "rc": 0} for check, command in sorted(ran.items())],
+        }
+        if not_applicable:
+            entry["checks_not_applicable"] = not_applicable
+        unevaluated = [c for c in roster if c not in ran and c not in na]
+        if unevaluated:
+            entry["checks_unevaluated"] = [
+                {"check": c, "reason": limitations or ASSEMBLED_MANIFEST_UNEVALUATED} for c in unevaluated
+            ]
+        if limitations:
+            entry["limitations"] = limitations
+        if cluster.get(CLUSTERS_LISTED_KEY) is not None:
+            entry[CLUSTERS_LISTED_KEY] = cluster[CLUSTERS_LISTED_KEY]
+        candidates = []
+        for finding in by_cluster.get(name, []):
+            evidence = finding.get("evidence") or {}
+            candidate = {
+                "check": str(finding.get("check") or ""),
+                "cluster": name,
+                "namespace": str(finding.get("namespace") or ""),
+                "object": str(finding.get("object") or ""),
+                "severity": str(finding.get("severity") or ""),
+                "command": str(evidence.get("command") or ""),
+                "excerpt": str(evidence.get("excerpt") or ""),
+                "impact": str(finding.get("impact") or ""),
+                # A record keeps no collector's mark of which impact names the
+                # check's arm, so every impact counts in the digest: a change
+                # of arm drafts the run in full rather than closing it as
+                # unchanged under the previous arm's text.
+                "impact_authoritative": True,
+            }
+            if evidence.get(CORROBORATION_KEY) is not None:
+                candidate[CORROBORATION_KEY] = evidence[CORROBORATION_KEY]
+            candidates.append(candidate)
+        if collected is not None and name not in collected:
+            # The child's word, not its collector's: nothing here vouches.
+            entry = {
+                "name": name,
+                "outcome": ASSEMBLED_MANIFEST_UNCOLLECTED,
+                "error": ASSEMBLED_MANIFEST_UNCOLLECTED_LIMITATION,
+                ASSEMBLED_MANIFEST_ATTESTED_KEY: {
+                    "checks_run": sorted(ran),
+                    "checks_not_applicable": sorted(na),
+                    "findings": sorted(
+                        ({k: v for k, v in c.items() if k not in ("excerpt", CORROBORATION_KEY)} for c in candidates),
+                        key=lambda c: json.dumps(c, sort_keys=True),
+                    ),
+                },
+            }
+            if limitations:
+                entry["limitations"] = limitations
+        else:
+            entry["candidates"] = candidates
+        entries.append(entry)
+    for skipped in scope.get("skipped") or []:
+        name = str(skipped.get("cluster") or "")
+        if name:
+            entries.append({"name": name, "outcome": ASSEMBLED_MANIFEST_GATE_FAILED, "error": str(skipped.get("reason") or "")})
+    manifest: dict = {
+        "audit": audit_id,
+        "collector": ASSEMBLED_MANIFEST_COLLECTOR,
+        "started_at": started_at,
+        "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "clusters": sorted(entries, key=lambda e: e["name"]),
+    }
+    revision = _collector_checks_revision()
+    if revision:
+        manifest["checks_revision"] = revision
+    return manifest
+
+
+def _create_manifest_out(path: str, manifest: dict) -> None:
+    """Create `--manifest-out` exclusively, as `record --file` is created:
+    an existing path, a symlink included, is refused rather than replaced."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError as exc:
+        raise ValidationError(f"--manifest-out: {path} already exists; assemble creates the run's manifest itself, once") from exc
+    except OSError as exc:
+        raise ValidationError(f"--manifest-out: {path} could not be created: {exc.strerror or exc}") from exc
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    except OSError as exc:
+        # A cut manifest left behind would refuse the retry as "already exists".
+        Path(path).unlink(missing_ok=True)
+        raise ValidationError(f"--manifest-out: {path} could not be written: {exc.strerror or exc}") from exc
+
+
+def add_listing_unavailable(document: dict, projects: list[str], more: str | None = None) -> None:
+    """Give each project the delegate tool's page didn't list its clusters for
+    a `project/<id>` scope entry carrying CLUSTER_LISTING_UNAVAILABLE, in place.
+    A project the document already names, in scope.clusters or scope.skipped,
+    keeps its entry and gets no second one.
+    `more` is the count the page folded into ", and N more" (or "unknown"),
+    named once, on the first entry added; when none is added, on the first
+    named project's existing entry, so those projects' gap isn't silent."""
+    first = True
+    scope = document.setdefault("scope", {})
+    clusters = scope.setdefault("clusters", [])
+    named = {str(e.get("name")) for e in clusters if isinstance(e, dict)}
+    # A project the manifest gate-failed, or the parent's own record skipped,
+    # already names its gap in scope.skipped; a second entry would put it in
+    # both lists, which the document's validation refuses.
+    skipped_by_name = {str(e.get("cluster")): e for e in scope.get("skipped") or [] if isinstance(e, dict)}
+    named |= set(skipped_by_name)
+    folded = ""
+    if more is not None:
+        count = "an unknown number of" if more == "unknown" else more
+        folded = f"plus {count} more projects not listed by name, whose clusters were not delegated either"
+    for project in projects:
+        name = f"project/{project}"
+        if name in named:
+            continue
+        limitation = CLUSTER_LISTING_UNAVAILABLE
+        if first and folded:
+            limitation += f"; {folded}"
+        first = False
+        clusters.append({"name": name, "project": project, "location": "global", "checks_run": [],
+                         "limitations": limitation})
+        named.add(name)
+    if first and folded:
+        # Every project named already had an entry, so none was added to carry
+        # the folded count: it goes on the first of those entries instead, a
+        # skipped one's reason or a scope entry's limitations, never dropped
+        # (#10826).
+        listed_by_name = {str(e.get("name")): e for e in clusters if isinstance(e, dict)}
+        for project in projects:
+            name = f"project/{project}"
+            entry, key = (skipped_by_name[name], "reason") if name in skipped_by_name else (listed_by_name.get(name), "limitations")
+            if entry is None:
+                continue
+            had = entry.get(key)
+            if had is None and key == "limitations":
+                entry[key] = folded
+                break
+            if isinstance(had, str) and had:
+                entry[key] = f"{had}; {folded}"
+                break
+
+
+def merge_own_record(document: dict, own: dict) -> list[str]:
+    """Add the parent's own record to `document`, in place: its skipped
+    clusters, and its declared and resolved entries for clusters the document
+    covers. What it can't add is dropped, one line each, rather than failing
+    the document: a child's refused record must cost its cluster, not the run."""
+    dropped: list[str] = []
+    scope = document["scope"]
+    listed = {str(e.get("name")) for e in scope["clusters"] if isinstance(e, dict)}
+    accepted = set(listed)
+    listed |= {str(e.get("cluster")) for e in scope.get("skipped") or [] if isinstance(e, dict)}
+    scope["skipped"] = list(scope.get("skipped") or [])
+    for entry in own["skipped"]:
+        if entry["cluster"] in listed:
+            dropped.append(f"--own-records: skipped {entry['cluster']!r} dropped: the document already lists it")
+            continue
+        scope["skipped"].append(entry)
+        listed.add(entry["cluster"])
+    for part in ("declared", "resolved_because"):
+        document[part] = list(document.get(part) or [])
+        for entry in own[part]:
+            cluster = entry.get("cluster") if isinstance(entry, dict) else None
+            if cluster in accepted:
+                document[part].append(entry)
+            else:
+                dropped.append(f"--own-records: a {part} entry for {str(cluster)[:80]!r} dropped: no accepted record covers that cluster")
+    document["declared_intent_searched"] = list(document.get("declared_intent_searched") or [])
+    for repo in own["declared_intent_searched"]:
+        if repo not in document["declared_intent_searched"]:
+            document["declared_intent_searched"].append(repo)
+    return dropped
+
+
+def _finding_fill_ids(finding: dict) -> tuple[str, str]:
+    full = derive_finding_id(finding)
+    return full, _shorten_id(full)
+
+
+def _pending_fills(document: dict) -> list[str]:
+    out = []
+    for finding in document.get("findings") or []:
+        recommendation = finding.get("recommendation") or {}
+        if any(not str(recommendation.get(field, "")).strip() for field in FILL_FIELDS):
+            out.append(_finding_fill_ids(finding)[1])
+    return out
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_assembled(path: Path, document: dict) -> None:
+    _write_with_digest(path, json.dumps(document, indent=2) + "\n", ASSEMBLED_SUFFIX)
+
+
+def _write_with_digest(path: Path, text: str, suffix: str) -> None:
+    """Write `text` to `path` and its digest beside it under `suffix`, each
+    through a temporary file so a reader never sees half of either. The old
+    digest goes first, so an interrupted write leaves no record, never a wrong one."""
+    digest = json.dumps({DIGEST_KEY: hashlib.sha256(text.encode("utf-8")).hexdigest()}) + "\n"
+    Path(str(path) + suffix).unlink(missing_ok=True)
+    for target, content in ((path, text), (Path(str(path) + suffix), digest)):
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, target)
+
+
+def _assembled_has_fills(path: Path) -> bool:
+    """Whether `path` is an assembled document with any recommendation written."""
+    try:
+        check_assembled(str(path))
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (ValidationError, OSError, ValueError):
+        return False
+    return any(
+        str((f.get("recommendation") or {}).get(field, "")).strip()
+        for f in document.get("findings") or []
+        if isinstance(f, dict)
+        for field in FILL_FIELDS
+    )
+
+
+def check_assembled(path: str) -> None:
+    """Refuse a findings document that `assemble` and `fill` did not write."""
+    doc = Path(path)
+    side = Path(path + ASSEMBLED_SUFFIX)
+    how = (
+        "On the fleet-audit profile the document is built only by `audit_report.py assemble` over the "
+        "children's saved records or a collector manifest, then `fill` once per finding; write nothing into it by hand."
+    )
+    try:
+        recorded = json.loads(side.read_text(encoding="utf-8")).get(DIGEST_KEY)
+    except (OSError, ValueError, AttributeError):
+        raise ValidationError(f"--assembled: {path} was not written by `assemble` (no {side.name} beside it). {how}") from None
+    try:
+        actual = _file_sha256(doc)
+    except OSError as exc:
+        raise ValidationError(f"--assembled: {path} can't be read: {exc}") from exc
+    if recorded != actual:
+        raise ValidationError(f"--assembled: {path} changed after `assemble` or `fill` wrote it. {how}")
+
+
+def _read_stdin_item(flag: str) -> object:
+    raw = sys.stdin.buffer.read(RECORD_ITEM_MAX_BYTES + 1)
+    if len(raw) > RECORD_ITEM_MAX_BYTES:
+        raise ValidationError(f"--{flag}: one item is at most {RECORD_ITEM_MAX_BYTES} bytes. {RECORD_SPLIT_HINT}")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValidationError(f"--{flag}: the item on stdin is not JSON: {exc}") from exc
+
+
+def _sealed_size(record: dict) -> int:
+    """The bytes `seal_record` would print for `record`, without refusing."""
+    body = {**record, "digest": _record_digest(record)}
+    return len((RECORD_PREFIX + _record_canonical(body)).encode("utf-8"))
+
+
+def _item_size(item: dict) -> int:
+    return len(json.dumps(item).encode("utf-8"))
+
+
+def _cut_text(text: str, over: int) -> str:
+    """`text` shortened by at least `over` encoded bytes, with RECORD_CUT_MARK."""
+    data = text.encode("utf-8")
+    keep = max(0, len(data) - over - len(RECORD_CUT_MARK.encode("utf-8")) - 8)
+    return data[:keep].decode("utf-8", errors="ignore") + RECORD_CUT_MARK
+
+
+def _redacted_candidate(finding: dict) -> dict:
+    """`finding` with its evidence excerpt and impact redacted, as `finish`
+    publishes them. Done before the seal, so the record the worker returns
+    verbatim carries no secret the child's scrub would then change, which
+    would break the seal's digest and lose the cluster."""
+    out = copy.deepcopy(finding)
+    if isinstance(out.get("evidence"), dict) and isinstance(out["evidence"].get("excerpt"), str):
+        out["evidence"]["excerpt"] = publishable_text(out["evidence"]["excerpt"])
+    if isinstance(out.get("impact"), str):
+        out["impact"] = publishable_text(out["impact"])
+    return out
+
+
+def _fit_item(finding: dict) -> dict | None:
+    """`finding`, or a copy with the longer of its evidence excerpt and its
+    impact cut, then the other if still needed, to fit the one-item cap,
+    marked as cut. Its id, check, object and
+    severity are kept, so a long excerpt can't take a finding out of the
+    record. None only when it can't fit with both cut to nothing."""
+    over = _item_size(finding) - RECORD_ITEM_MAX_BYTES
+    if over <= 0:
+        return finding
+    out = copy.deepcopy(finding)
+    # Redact before cutting, as trim_excerpt does: a cut through a secret's
+    # block would leave a fragment the redactor no longer recognises.
+    if isinstance(out.get("evidence"), dict) and isinstance(out["evidence"].get("excerpt"), str):
+        out["evidence"]["excerpt"] = publishable_text(out["evidence"]["excerpt"])
+    if isinstance(out.get("impact"), str):
+        out["impact"] = publishable_text(out["impact"])
+    over = _item_size(out) - RECORD_ITEM_MAX_BYTES
+    if over <= 0:
+        return out
+    def text_len(path: tuple[str, ...]) -> int:
+        holder = out.get(path[0]) if len(path) == 2 else out
+        value = holder.get(path[-1]) if isinstance(holder, dict) else None
+        return len(value.encode("utf-8")) if isinstance(value, str) else 0
+
+    # The longer field first, so a short excerpt isn't cut away when the
+    # impact alone is what overflows (the excerpt goes first on a tie).
+    for path in sorted((("evidence", "excerpt"), ("impact",)), key=lambda p: -text_len(p)):
+        holder = out.get(path[0]) if len(path) == 2 else out
+        key = path[-1]
+        if isinstance(holder, dict) and isinstance(holder.get(key), str) and holder[key]:
+            holder[key] = _cut_text(holder[key], over)
+            over = _item_size(out) - RECORD_ITEM_MAX_BYTES
+            if over <= 0:
+                return out
+    return None
+
+
+def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: str) -> dict:
+    """A copy of `record` with what the collector found on `cluster`, drafted
+    as `draft` drafts it: its scope entry and one finding per candidate, each
+    recommendation left for the parent's `fill`, or the cluster as skipped
+    with the collector's error. The manifest's other entries (a one-cluster
+    collection lists its project's other clusters as not read) are left out,
+    since a child's record covers the one cluster it was delegated.
+
+    A busy cluster's candidates can outgrow the sealed record's cap. Then the
+    findings go in by severity until the next would pass it. A candidate over
+    the one-item cap keeps its id, check, object and severity, with its
+    longer of its excerpt and impact cut first, and marked (`_fit_item`); every finding left out
+    is counted, by check, in the scope entry's limitations, which `finish`
+    publishes as a coverage gap. So the record always seals, and no candidate
+    is lost without a count."""
+    entries = [e for e in _manifest_clusters(manifest) if str(e.get("name") or "") == cluster]
+    if not entries:
+        # A project listing that failed leaves only the project's own entry,
+        # with the error that kept the cluster from being read.
+        project = cluster.split("/", 1)[0]
+        failed = [e for e in _manifest_clusters(manifest)
+                  if str(e.get("name") or "") == f"project/{project}" and e.get("outcome") != MANIFEST_OUTCOME_COLLECTED]
+        if len(failed) == 1:
+            reason = str(failed[0].get("error") or failed[0].get("outcome") or "not collected")
+            return add_record_item(record, "skipped", {"cluster": cluster, "reason": f"its project's listing failed: {reason}"[:RECORD_REASON_CHARS]})
+    if len(entries) != 1:
+        names = [str(e.get("name") or "")[:80] for e in _manifest_clusters(manifest)][:5]
+        raise ValidationError(
+            f"--from-manifest: the manifest holds {'no' if not entries else len(entries)} entries for {cluster[:80]!r}, "
+            f"not one (it names {names}). Pass the manifest of the collector run that read your cluster, and "
+            "--cluster spelled <project>/<location>/<cluster> as the collector names it."
+        )
+    document = draft_findings({**manifest, "clusters": entries}, audit_id)
+    out = record
+    for part, items in (("clusters", document["scope"]["clusters"]), ("skipped", document["scope"]["skipped"])):
+        for item in items:
+            out = add_record_item(out, part, item)
+    if _sealed_size(out) > RECORD_MAX_BYTES:
+        raise ValidationError(
+            f"--from-manifest: {cluster[:80]!r}'s scope entry alone is over the {RECORD_MAX_BYTES}-byte sealed record cap"
+        )
+    findings = sorted(document["findings"], key=lambda f: SEVERITY_RANK.get(str(f.get("severity")), len(SEVERITIES)))
+    left_out: dict[str, int] = {}
+    left_out_severity: dict[str, int] = {}
+
+    def leave_out(finding: dict) -> None:
+        left_out[finding["check"]] = left_out.get(finding["check"], 0) + 1
+        severity = str(finding.get("severity") or "unrated")
+        left_out_severity[severity] = left_out_severity.get(severity, 0) + 1
+
+    # Room for the limitation that counts what is left out.
+    budget = RECORD_MAX_BYTES - RECORD_LEFT_OUT_RESERVE
+    base = out
+    commands = _record_commands(out["clusters"])
+    kept: list[dict] = []
+    for drafted in findings:
+        finding = _fit_item(compact_record_finding(_redacted_candidate(drafted), commands))
+        if finding is None:
+            leave_out(drafted)
+            continue
+        trial = add_record_item(out, "findings", finding)
+        if _sealed_size(trial) > budget:
+            leave_out(finding)
+            continue
+        out = trial
+        kept.append(finding)
+    # The note can outgrow its reserve (a scope entry near the cap, or many
+    # checks left out): the least severe kept findings then go too, each
+    # counted in the note, until the record fits. One that can't fit even
+    # with none kept is refused, never sealed without its count.
+    while True:
+        result = copy.deepcopy(out)
+        if left_out and result["clusters"]:
+            entry = result["clusters"][-1]
+            parts = [f"{n} {sev}" for sev, n in sorted(left_out_severity.items(),
+                                                         key=lambda kv: SEVERITY_RANK.get(kv[0], len(SEVERITIES)))]
+            note = RECORD_LEFT_OUT_TEXT.format(
+                by_severity=parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1],
+                checks=", ".join(f"{check} {n}" for check, n in sorted(left_out.items(), key=lambda kv: (-kv[1], kv[0]))),
+            )
+            entry["limitations"] = "; ".join(part for part in (str(entry.get("limitations") or "").strip(), note) if part)
+        if _sealed_size(result) <= RECORD_MAX_BYTES:
+            return result
+        if not kept:
+            raise ValidationError(
+                f"--from-manifest: {cluster[:80]!r}'s scope entry and the count of its findings left out are over the "
+                f"{RECORD_MAX_BYTES}-byte sealed record cap; no record is sealed"
+            )
+        leave_out(kept.pop())
+        out = base
+        for finding in kept:
+            out = add_record_item(out, "findings", finding)
+
+
+def handle_record(args: argparse.Namespace) -> None:
+    """Add one item to a working findings record, or print it sealed."""
+    audit_id = validate_audit_id(args.audit)
+    if args.collect:
+        if not (args.cluster and args.seal):
+            raise ValidationError("--collect goes with --cluster and --seal: it collects the cluster you were delegated and prints its record sealed")
+        _record_and_seal_collected(args, audit_id)
+        return
+    if bool(args.from_manifest) != bool(args.cluster):
+        raise ValidationError("--from-manifest and --cluster go together: the manifest, and the cluster you were delegated")
+    items = [flag for flag in RECORD_ITEM_PARTS if getattr(args, flag)]
+    if args.seal and items:
+        raise ValidationError(f"--seal prints the record: give it alone, or with --from-manifest, not with --{items[0]}")
+    if not (args.seal or items or args.from_manifest):
+        raise ValidationError("record: give one item flag, --from-manifest, or --seal")
+    if args.seal and args.from_manifest:
+        _record_and_seal_from_manifest(args, audit_id)
+        return
+    record = load_record_file(args.file, audit_id)
+    if args.seal:
+        validate_record(record, audit_id)
+        if len(_record_clusters(record)) != 1:
+            raise ValidationError(
+                "--seal: a child's record covers the one cluster it was delegated: its --scope entry, "
+                f"or --skipped with why; this one names {len(_record_clusters(record))}"
+            )
+        sys.stdout.write(seal_record(record) + "\n")
+        return
+    if args.from_manifest:
+        manifest = load_manifest(args.from_manifest, audit_id, command="record")
+        updated = record_from_manifest(record, manifest, args.cluster, audit_id)
+    else:
+        flag = next(flag for flag in RECORD_ITEM_PARTS if getattr(args, flag))
+        updated = add_record_item(record, RECORD_ITEM_PARTS[flag], _read_stdin_item(flag))
+    validate_record(updated, audit_id)
+    target = Path(args.file)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    counts = ", ".join(f"{len(updated[p])} {p}" for p in RECORD_PARTS if updated[p])
+    log(f"record: {args.file} holds {counts}.")
+
+
+def _record_and_seal_from_manifest(args: argparse.Namespace, audit_id: str) -> None:
+    """`record --from-manifest ... --seal`: a cluster child's one command,
+    which the worker returns verbatim (verbatim-results.json). It drafts the
+    record from the manifest, creates `--file` itself and prints the record
+    sealed. The file is created exclusively (O_CREAT|O_EXCL|O_NOFOLLOW): a
+    path that already exists, a symlink included, is refused, so no earlier
+    call can place the record or point it elsewhere."""
+    _seal_from_manifest(args, audit_id, load_manifest(args.from_manifest, audit_id, command="record"))
+
+
+def _seal_from_manifest(args: argparse.Namespace, audit_id: str, manifest: dict, collected_at: str | None = None) -> None:
+    """Draft the record of `args.cluster` from `manifest`, create `--file`
+    exclusively, and print the record sealed; stamped as collected by
+    `record --collect` when `collected_at` is given."""
+    base = empty_record(audit_id)
+    if collected_at is not None:
+        # In the base, so the packer counts the stamp against the cap: added
+        # after, it could push a record packed to the cap over it.
+        base[RECORD_COLLECTED_BY_KEY] = RECORD_COLLECTED_BY
+        base[RECORD_COLLECTED_AT_KEY] = collected_at
+    record = record_from_manifest(base, manifest, args.cluster, audit_id)
+    validate_record({k: v for k, v in record.items() if k not in RECORD_PROVENANCE_KEYS}, audit_id)
+    line = seal_record(record)
+    body = json.dumps(record, indent=2) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    if collected_at is not None:
+        _replace_collected_record_file(args.file, flags, body)
+        sys.stdout.write(line + "\n")
+        return
+    try:
+        fd = os.open(args.file, flags, 0o600)
+    except FileExistsError as exc:
+        # The same command run again (a model re-running it to see its
+        # output) finds the file it wrote, holding the record this call drafts
+        # from the same manifest, and prints it again, so the worker's last
+        # run still returns the record. Any other file, or a symlink, is
+        # refused as before.
+        if _existing_record_file(args.file) == body:
+            sys.stdout.write(line + "\n")
+            return
+        raise ValidationError(f"--file: {args.file} already exists; the sealed record is created by this command alone") from exc
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    sys.stdout.write(line + "\n")
+
+
+def _replace_collected_record_file(path: str, flags: int, body: str) -> None:
+    """Create `path` holding `body` for `record --collect --seal`, replacing
+    what an earlier seal left there: last seal wins. A re-run collects again,
+    so its stamp is new and its record never the one on disk; that file is
+    removed unread (unlink removes a symlink itself, never its target) and
+    the path created again exclusively. Something that appears at the path
+    between the two is refused, with nothing printed; there is no retry."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise ValidationError(f"--file: {path} could not be replaced ({exc.strerror}); no record is sealed") from exc
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError as exc:
+        raise ValidationError(f"--file: {path} appeared again while this seal replaced it; no record is sealed") from exc
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
+
+
+COLLECTOR_SCRIPT = "collect.py"
+COLLECTED_MANIFEST_NAME = "manifest.json"
+COLLECTOR_OUTPUT_EXCERPT = 2000
+
+
+def _collector_argv(audit_id: str, cluster: str, out: Path) -> list[str]:
+    """The collector command for one delegated cluster, as the record route's
+    prompt named it: the cluster's project alone in scope."""
+    project, location, name = _split_cluster(cluster)
+    return [
+        sys.executable,
+        str(Path(__file__).resolve().parent / COLLECTOR_SCRIPT),
+        audit_id,
+        "--project", project,
+        "--cluster", f"{location}/{name}",
+        "--scope-projects", project,
+        "--out", str(out),
+    ]
+
+
+def _split_cluster(cluster: str) -> tuple[str, str, str]:
+    parts = cluster.split("/")
+    if len(parts) != 3 or not all(parts) or not _PROJECT_ID.match(parts[0]):
+        raise ValidationError(f"--cluster takes <project>/<location>/<cluster>, not {cluster[:100]!r}")
+    return parts[0], parts[1], parts[2]
+
+
+def _record_and_seal_collected(args: argparse.Namespace, audit_id: str) -> None:
+    """`record --collect --cluster ... --seal`: collect the delegated cluster
+    and seal its record in one process (#10252). The collector writes into a
+    directory this process creates (mkdtemp, 0700) and removes, so the record
+    is drafted only from what this call collected, never from a file the
+    agent placed. The collector's stdout goes to stderr, so this command's
+    stdout is the one record line the worker returns."""
+    cluster = str(args.cluster)
+    _split_cluster(cluster)
+    collected_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    scratch = Path(tempfile.mkdtemp(prefix="fleet-audit-collect-"))
+    try:
+        out = scratch / COLLECTED_MANIFEST_NAME
+        result = subprocess.run(_collector_argv(audit_id, cluster, out), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=None, check=False)
+        shown = (result.stdout or b"").decode("utf-8", "replace").strip()
+        if shown:
+            log(publishable_text(shown)[:COLLECTOR_OUTPUT_EXCERPT])
+        if not out.is_file():
+            raise ValidationError(
+                f"--collect: the collector wrote no manifest for {cluster} (exit {result.returncode}); no record is sealed"
+            )
+        # A failed run still writes its manifest, whose entry for the cluster
+        # says why it was not read; the record then lists the cluster skipped.
+        manifest = load_manifest(str(out), audit_id, command="record")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    _seal_from_manifest(args, audit_id, manifest, collected_at)
+
+
+def _collect_module():
+    """collect.py beside this file, imported on first use, as `_manifest_delta` is."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import collect
+
+    return collect
+
+
+class _CheckoutView(NamedTuple):
+    """What `_checkout_view` copied: the directory to index (None when the
+    checkout can't be indexed at all) and one line per gap."""
+
+    tree: Path | None
+    gaps: list[str]
+
+
+def _link_target(vcs_client, root: Path, link: Path, links: set[str]) -> str | None:
+    """The checkout-relative path a link names, or None when the snapshot
+    would not follow it: an absolute or empty target, one out of the tree,
+    one into `.git` (folded, as `vcs_client._is_dotgit` folds it), or one
+    whose walk passes through another link (`links`, every link in the
+    checkout). Walked one component at a time with the snapshot's own
+    `vcs_client._resolve_link`, so `alias/..` through a link is refused
+    where a lexical normpath would drop it. Read with `readlink` only;
+    nothing is opened."""
+    target = os.readlink(link)
+    if not target or target.startswith("/"):
+        return None
+    start = list(link.parent.relative_to(root).parts)
+    resolved, _reason = vcs_client._resolve_link(start, target, links)
+    # An empty path is the checkout's root (`self -> .`, `docs/top -> ..`),
+    # which the snapshot keeps: only None is a refusal.
+    if resolved is None or any(vcs_client._is_dotgit(part) for part in resolved):
+        return None
+    return "/".join(resolved)
+
+
+def _checkout_view(collect, vcs_client, root: Path, dest: Path) -> _CheckoutView:
+    """Copy the YAML the indexes read from the checkout at `root` into `dest`,
+    as collect.py's `broker_mirror` lays out a snapshot, so a clone is read
+    as the broker's snapshot would be.
+
+    A clone keeps what the snapshot leaves out: a link the snapshot will not
+    follow (`_link_target`), a directory laid out as a bare repository (the
+    snapshot's own test, BARE_LAYOUT_SKIPPED), and a special file (a FIFO, a
+    device). Each is skipped without being opened. Its region follows
+    `broker_mirror`'s rule: a YAML-named entry or a bare layout under
+    `clusters/<c>/` drops that cluster's YAML, a
+    link into a dropped file drops its own region too, and any entry left
+    out withholds every release and namespace answer
+    (MIRROR_RELEASES_WITHHELD_MARKER). A link inside the tree, or a chain of
+    them, is copied as the file at its end. More YAML than MIRROR_MAX_FILES,
+    or more bytes than WORKSPACE_MAX_BYTES, indexes nothing.
+    """
+    left_out: dict[str, str] = {}
+    files: dict[str, str] = {}
+    # Every link in the checkout, as the snapshot collects them before it
+    # resolves any: whether a walk passes through one does not depend on order.
+    every_link: list[Path] = []
+    # Links inside a bare-repository layout: never written, but still links
+    # another link's walk can pass through, as in the snapshot.
+    bare_links: list[Path] = []
+    bare: list[Path] = []
+    for directory, subdirs, names in os.walk(root):
+        here = Path(directory)
+        for name in [name for name in subdirs if vcs_client._is_dotgit(name)]:
+            # Packed objects, not manifests; workload_declarations skips them too.
+            subdirs.remove(name)
+        # The snapshot's test for a directory git would discover as a bare
+        # repository (`_check_snapshot_members`): it skips every entry in it.
+        held = {vcs_client._fold(name) for name in (*subdirs, *names)}
+        in_bare = any(here == layout or layout in here.parents for layout in bare)
+        if not in_bare and vcs_client.GIT_DIR_HEAD in held and (
+            {vcs_client.GIT_DIR_OBJECTS, vcs_client.GIT_DIR_REFS} <= held or vcs_client.GIT_DIR_COMMONDIR in held
+        ):
+            bare.append(here)
+            left_out[here.relative_to(root).as_posix()] = vcs_client.BARE_LAYOUT_SKIPPED
+            in_bare = True
+        for name in list(subdirs):
+            if (here / name).is_symlink():
+                # os.walk does not enter it.
+                subdirs.remove(name)
+                (bare_links if in_bare else every_link).append(here / name)
+        for name in names:
+            path = here / name
+            relative = path.relative_to(root).as_posix()
+            mode = path.lstat().st_mode
+            if in_bare:
+                if stat.S_ISLNK(mode):
+                    bare_links.append(path)
+            elif stat.S_ISLNK(mode):
+                every_link.append(path)
+            elif collect._mirrored(name):
+                if stat.S_ISREG(mode):
+                    files[relative] = relative
+                else:
+                    left_out[relative] = WORKSPACE_SPECIAL_REASON
+    link_names = {path.relative_to(root).as_posix() for path in (*every_link, *bare_links)}
+    targets: dict[str, str] = {}
+    for path in every_link:
+        relative = path.relative_to(root).as_posix()
+        target = _link_target(vcs_client, root, path, link_names)
+        if target is None:
+            left_out[relative] = WORKSPACE_LINK_REASON
+        else:
+            targets[relative] = target
+
+    def under_left_out(path: str) -> bool:
+        return any(path == entry or path.startswith(entry + "/") for entry in left_out)
+
+    # Each YAML-named link the snapshot keeps, with the paths its chain of
+    # links passes on the way to the file at its end (the last).
+    links: dict[str, list[str]] = {}
+    for relative, target in targets.items():
+        if not collect._mirrored(relative):
+            continue
+        chain = [target]
+        while chain[-1] in targets and chain[-1] not in chain[:-1] and chain[-1] != relative:
+            chain.append(targets[chain[-1]])
+        end = chain[-1]
+        if under_left_out(end) or any(under_left_out(hop) for hop in chain):
+            # Charged below, as a link into a dropped entry.
+            links[relative] = chain
+        elif end in targets or end == relative or end in link_names or not (root / end).exists():
+            # A cycle, or no target in the repository: a clone reads it the
+            # same way, so it costs nothing.
+            continue
+        elif not stat.S_ISREG((root / end).lstat().st_mode):
+            left_out[relative] = WORKSPACE_SPECIAL_REASON
+        else:
+            links[relative] = chain
+    # A YAML-named entry or a bare layout could each have held a declaration (`broker_mirror`).
+    withheld = {
+        relative
+        for relative, reason in left_out.items()
+        if collect._mirrored(relative) or reason == vcs_client.BARE_LAYOUT_SKIPPED
+    }
+    clusters = {collect._cluster_tree(f"{relative}/-") for relative in withheld} - {None}
+    while True:
+        # A hop the mirror drops: one left out, or a YAML-named one in a dropped cluster.
+        dangling = {
+            relative
+            for relative, chain in links.items()
+            if relative not in left_out
+            and any(under_left_out(hop) or (collect._mirrored(hop) and collect._cluster_tree(hop) in clusters) for hop in chain)
+        }
+        for relative in dangling:
+            left_out[relative] = WORKSPACE_DANGLING_REASON
+            links.pop(relative)
+        added = {collect._cluster_tree(relative) for relative in dangling} - {None} - clusters
+        if not added:
+            break
+        clusters |= added
+    links = {relative: chain[-1] for relative, chain in links.items()}
+    kept = {**files, **links}
+    kept = {relative: source for relative, source in kept.items() if collect._cluster_tree(relative) not in clusters}
+    gaps = []
+    for relative in sorted(left_out):
+        # A YAML-named entry (a dropped link into a dropped file is one) or a
+        # bare layout costs its cluster's tree.
+        region = collect._cluster_tree(f"{relative}/-") if collect._mirrored(relative) or relative in withheld else None
+        # Repository names go out quoted (JSON): a file name can hold a newline,
+        # which unquoted would forge a line of stdout, such as a checkout path.
+        costs = [f"no candidate on cluster {json.dumps(region)} will carry a declaration"] if region else []
+        costs.append("no candidate will carry a namespace_directory")
+        gaps.append(f"{json.dumps(relative)} was left out of the index ({left_out[relative]}); " + ", and ".join(costs))
+    if len(kept) > collect.MIRROR_MAX_FILES:
+        return _CheckoutView(None, [f"the checkout holds more YAML than the collector indexes ({collect.MIRROR_MAX_FILES} files)"])
+    copied = 0
+    for relative, source in sorted(kept.items()):
+        copied += (root / source).lstat().st_size
+        if copied > WORKSPACE_MAX_BYTES:
+            return _CheckoutView(None, [f"the checkout's YAML is over WORKSPACE_MAX_BYTES ({WORKSPACE_MAX_BYTES} bytes)"])
+        (dest / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / source, dest / relative, follow_symlinks=False)
+    if left_out:
+        marker = dest / collect.MIRROR_RELEASES_WITHHELD_MARKER
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    if clusters:
+        marker = dest / collect.MIRROR_CLUSTERS_WITHHELD_MARKER
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("".join(f"{c}\n" for c in sorted(clusters)), encoding="utf-8")
+    return _CheckoutView(dest, gaps)
+
+
+def annotate_locations(document: dict, workspace: str) -> tuple[int, list[str]]:
+    """Write LOCATION_KEY on each finding of `document` whose object the
+    checkout at `workspace` declares, in place, with the collector's own
+    indexes. The count annotated, and one line per gap: why nothing was
+    annotated, or which region of the checkout was left out.
+
+    Only a checkout under the vcs client's scratch root (`vcs_client.ROOT`,
+    where `workspace` clones) is read; any other path annotates nothing.
+
+    The indexes read a copy of the checkout's YAML (`_checkout_view`), never
+    the checkout itself. Any failure while building them (a file nested past
+    the recursion limit, say) annotates nothing: the locations are optional.
+
+    `declaration` and `namespace_directory` are computed as collect.py's
+    `emit()` computes them, keyed by the cluster's GKE name (the last segment
+    of `<project>/<location>/<cluster>`), which is what the repository's
+    `clusters/<name>/` tree is named for. `namespace_directory` is looked up
+    under the finding's namespace and, when that has none, under the cluster's
+    own entry (NAMESPACE_KEY_ANY), as `emit()` does: a namespaced finding can
+    fall back to it, and a cluster-scoped one (no namespace) reaches it on the
+    first lookup. `release_declaration` and
+    `reconciler` are left out: each needs a fact only the cluster shows (the
+    release that installed the workload, the controller holding its spec),
+    and a finding in a record carries neither.
+    """
+    try:
+        import vcs_client
+    except ImportError as exc:
+        return 0, [f"the vcs client is not importable here ({exc})"]
+    # Only where `workspace` clones: a path anywhere else is not the run's
+    # checkout of its GitOps repository, and is not read. Resolved first, so
+    # a link under the root that names a tree elsewhere is refused too.
+    root = Path(workspace).resolve()
+    scratch = Path(vcs_client.ROOT).resolve()
+    if scratch not in root.parents:
+        return 0, [WORKSPACE_OUTSIDE_ROOT_WHY.format(path=workspace, root=vcs_client.ROOT)]
+    if not (root / GIT_DIR_NAME).exists():
+        return 0, [WORKSPACE_NOT_A_CHECKOUT_WHY.format(path=workspace)]
+    try:
+        collect = _collect_module()
+    except Exception as exc:  # noqa: BLE001 -- the locations are optional; the document is not
+        return 0, [f"collect.py's indexes could not be imported ({type(exc).__name__}: {exc})"]
+    try:
+        with tempfile.TemporaryDirectory(prefix=collect.MIRROR_DIR_PREFIX) as holder:
+            view = _checkout_view(collect, vcs_client, root, Path(holder) / collect.MIRROR_TREE_NAME)
+            if view.tree is None:
+                return 0, view.gaps
+            declarations = collect.workload_declarations(view.tree)
+            releases = collect.release_declarations(view.tree)
+            namespaces = collect.namespace_directories(declarations, releases, view.tree)
+    except Exception as exc:  # noqa: BLE001 -- the locations are optional; the document is not
+        return 0, [f"the checkout's indexes could not be built ({type(exc).__name__})"]
+    annotated = 0
+    for finding in document.get("findings") or []:
+        if not isinstance(finding, dict):
+            continue
+        cluster, namespace, obj = (finding.get(field) for field in ("cluster", "namespace", "object"))
+        namespace = namespace if namespace is not None else ""
+        if not (isinstance(cluster, str) and cluster and isinstance(obj, str) and obj and isinstance(namespace, str)):
+            continue
+        name = cluster.rsplit(QUALIFIED_TARGET_SEPARATOR, 1)[-1]
+        location = {}
+        declaration = collect.declaration_for(declarations, name, namespace, obj)
+        if declaration:
+            location["declaration"] = declaration
+        directory = namespaces.get((name, namespace)) or namespaces.get((name, collect.NAMESPACE_KEY_ANY))
+        if directory:
+            location["namespace_directory"] = directory
+        if location:
+            finding[LOCATION_KEY] = location
+            annotated += 1
+    return annotated, view.gaps
+
+
+def discard_workspace(workspace: str, audit_id: str) -> None:
+    """Remove the checkout `workspace` cloned for this audit, once `assemble`
+    has indexed it, rather than leave it to the vcs client's TTL reaper.
+
+    Only a copy the vcs client recorded at `workspace`'s path, under this
+    audit's `workspace` key (WORKSPACE_CLONE_KEY_PREFIX), is discarded:
+    never a remediation branch's copy, and never a directory the client did
+    not make. A failure is logged; the document stands.
+    """
+    try:
+        import vcs_client
+
+        root = Path(workspace).resolve()
+        prefix = WORKSPACE_CLONE_KEY_PREFIX.format(audit=audit_id)
+        sessions = [
+            session
+            for session in vcs_client.all_sessions()
+            if vcs_client.key_of(session).startswith(prefix) and Path(str(session.get("path") or "")).resolve() == root
+        ]
+        for session in sessions:
+            vcs_client.discard(str(session.get("spec") or session["repo"]), key=vcs_client.key_of(session))
+            log(f"assemble: discarded {workspace}, the checkout `workspace` cloned; run `workspace` again to assemble again.")
+    except Exception as exc:  # noqa: BLE001 -- the document is written; the TTL reaper still removes the copy
+        log(f"WARNING: assemble: could not discard {workspace} ({type(exc).__name__}: {exc}); the vcs client's TTL reaper removes it later.")
+
+
+def _existing_record_file(path: str) -> str | None:
+    """The text of the regular file at path, opened without following a
+    symlink, or None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            return None
+        data = fh.read(RECORD_MAX_BYTES * 4 + 1)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def handle_assemble(args: argparse.Namespace) -> None:
+    """Write the findings document from the children's sealed records, or
+    from a collector manifest, and its digest beside it."""
+    audit_id = validate_audit_id(args.audit)
+    own = load_record_file(args.own_records, audit_id) if args.own_records else None
+    if own is not None and (own["clusters"] or own["findings"]):
+        raise ValidationError("--own-records: the parent's own record must carry no scope entry or finding; those come from the children's records")
+    pairs = parse_record_file_pairs(args.record_file) if args.record_file else []
+    unlisted = list(dict.fromkeys(args.listing_unavailable or []))
+    for project in unlisted:
+        if not _PROJECT_ID.match(project):
+            raise ValidationError(f"--listing-unavailable takes a project id, not {project[:100]!r}")
+    more = args.listing_unavailable_more
+    if more is not None and not unlisted:
+        raise ValidationError("--listing-unavailable-more: only beside --listing-unavailable, for the projects the page folded")
+    if more is not None and more != "unknown" and not re.fullmatch(r"[1-9][0-9]{0,9}", more):
+        raise ValidationError(f"--listing-unavailable-more takes a positive count or `unknown`, not {more[:40]!r}")
+    if not (pairs or args.manifest_file or unlisted):
+        raise ValidationError(
+            "assemble: give --record-file pairs, --manifest-file, or --listing-unavailable. With no cluster in scope "
+            "and no project listed elsewhere there is no document to build: an audit that enumerated no clusters is a "
+            "failure, not a clean run, so end the run saying no cluster was in scope, and write no document by hand."
+        )
+    if args.manifest_out is not None and not args.manifest_out.strip():
+        raise ValidationError("--manifest-out: give the path to create")
+    if args.manifest_out and args.manifest_file:
+        raise ValidationError("--manifest-out: only with --record-file; a --manifest-file run already has its collector's manifest")
+    started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    collected: set[str] = set()
+    out = Path(args.out or findings_path_for(audit_id))
+    if not args.overwrite and _assembled_has_fills(out):
+        raise SystemExit(
+            f"assemble: {out} holds recommendations `fill` wrote, which a second assemble would erase. "
+            "Go on with `fill` and `finish --assembled`, or pass --overwrite to start the document again."
+        )
+    if args.manifest_file:
+        document = draft_findings(load_manifest(args.manifest_file, audit_id, command="draft"), audit_id)
+        refused = merge_own_record(document, own) if own is not None else []
+    else:
+        results = []
+        for target, path in pairs:
+            if not path:
+                results.append((target, f"{target} (no saved result)", ""))
+                continue
+            try:
+                results.append((target, path, Path(path).read_text(encoding="utf-8")))
+            except (OSError, UnicodeDecodeError) as exc:
+                results.append((target, path, f"(unreadable: {exc})"))
+        document, refused = assemble_document(results, own, audit_id, collected)
+    add_listing_unavailable(document, unlisted, more)
+    # Before the digest is written, so `finish --assembled` vouches for the
+    # locations as for the rest of the document.
+    if args.workspace:
+        annotated, gaps = annotate_locations(document, args.workspace)
+        for why in gaps:
+            line = WORKSPACE_GAP.format(why=why)
+            log(f"assemble: {line}")
+            sys.stdout.write(line + "\n")
+        log(f"assemble: {annotated} finding(s) carry where {args.workspace} declares them.")
+    for line in refused:
+        log(f"assemble: {line}" if line.startswith("--own-records") else f"assemble: refused {line}")
+    validate_findings(_with_pending_recommendations(document), audit_id)
+    if args.manifest_out:
+        # Before the document, so a refused manifest leaves no document that
+        # a `finish` could publish without it.
+        mark_uncollected_records(document, collected, audit_id)
+        validate_findings(_with_pending_recommendations(document), audit_id)
+        _create_manifest_out(args.manifest_out, assembled_manifest(document, audit_id, started_at, collected))
+    try:
+        _write_assembled(out, document)
+    except BaseException:
+        if args.manifest_out:
+            Path(args.manifest_out).unlink(missing_ok=True)
+        raise
+    # After the write, so an assemble that fails can be run again on the same checkout.
+    if args.workspace:
+        discard_workspace(args.workspace, audit_id)
+    pending = _pending_fills(document)
+    log(
+        f"assemble: wrote {out}: {len(document['scope']['clusters'])} clusters, "
+        f"{len(document['scope']['skipped'])} skipped, {len(document['findings'])} findings. "
+        + (f"Fill each with `fill --finding <id>`: {', '.join(pending)}" if pending else "Nothing to fill; run `finish --assembled`.")
+    )
+
+
+def handle_fill(args: argparse.Namespace) -> None:
+    """Write one finding's recommendation, and its remediation if given, into the assembled document."""
+    audit_id = validate_audit_id(args.audit)
+    path = args.findings_file or findings_path_for(audit_id)
+    check_assembled(path)
+    document = json.loads(Path(path).read_text(encoding="utf-8"))
+    matches = [f for f in document.get("findings") or [] if args.finding in _finding_fill_ids(f)]
+    if len(matches) != 1:
+        pending = _pending_fills(document)
+        raise ValidationError(
+            f"--finding: {args.finding!r} names {'no' if not matches else 'more than one'} finding in {path}. "
+            + (f"Still to fill: {', '.join(pending)}" if pending else "Every finding is filled.")
+        )
+    finding = matches[0]
+    recommendation = finding.setdefault("recommendation", dict(DRAFT_RECOMMENDATION))
+    for field in FILL_FIELDS:
+        value = getattr(args, field)
+        if not value.strip():
+            raise ValidationError(f"--{field}: required, a non-empty sentence")
+        if len(value) > MAX_TEXT_CHARS:
+            raise ValidationError(f"--{field}: at most {MAX_TEXT_CHARS} characters, got {len(value)}")
+        recommendation[field] = value
+    remediation = finding.setdefault("remediation", dict(DRAFT_REMEDIATION))
+    for field, value in (("kind", args.remediation_kind), ("path", args.remediation_path), ("note", args.remediation_note)):
+        if value is not None:
+            if len(value) > MAX_NOTE_CHARS:
+                raise ValidationError(f"--remediation-{field}: at most {MAX_NOTE_CHARS} characters")
+            remediation[field] = value
+    validate_findings(_with_pending_recommendations(document), audit_id)
+    _write_assembled(Path(path), document)
+    pending = _pending_fills(document)
+    log(f"fill: {args.finding} filled. " + (f"Still to fill: {', '.join(pending)}" if pending else "Every finding is filled; run `finish --assembled`."))
+
+
+def _tree_bytes(root: Path) -> int:
+    """The bytes the regular files under `root` hold, links not followed."""
+    total = 0
+    for directory, _subdirs, names in os.walk(root):
+        for name in names:
+            path = Path(directory, name)
+            if not path.is_symlink():
+                total += path.stat().st_size
+    return total
+
+
+def _workspace_run(audit_id: str) -> str:
+    """This run's part of the checkout's key: its run id, made safe for a
+    directory name, or this process's id when the run can't be told."""
+    try:
+        run = this_run_id(audit_id)
+    except Exception:  # noqa: BLE001 -- an unknown run falls back to this process
+        run = None
+    return _workspace_run_part(run) or WORKSPACE_PID_RUN.format(pid=os.getpid())
+
+
+def _workspace_run_part(run: object) -> str:
+    """A run id made safe for the checkout's key; empty for no run id."""
+    return WORKSPACE_RUN_UNSAFE.sub("-", str(run or ""))[:WORKSPACE_RUN_MAX_CHARS]
+
+
+def discard_run_workspace(audit_id: str, run_id: object, step: str) -> None:
+    """Remove the checkout `workspace` cloned for this run, once the run has
+    ended: a `finish` that stored, or a `precheck` that closed the run as
+    unchanged. These are the ends of every route, including the ones that
+    never call `assemble` (a collector manifest's precheck and finish).
+
+    Only a copy the vcs client recorded under this run's exact `workspace`
+    key is discarded. A checkout keyed by process id (the run could not be
+    told) is left to the vcs client's TTL reaper. A failure is logged and
+    the run's outcome stands.
+    """
+    run = _workspace_run_part(run_id)
+    if not run:
+        return
+    try:
+        import vcs_client
+
+        key = WORKSPACE_CLONE_KEY.format(audit=audit_id, run=run)
+        for session in vcs_client.all_sessions():
+            if vcs_client.key_of(session) == key:
+                vcs_client.discard(str(session.get("spec") or session["repo"]), key=key)
+                log(f"{step}: discarded the checkout `workspace` cloned for this run.")
+    except Exception as exc:  # noqa: BLE001 -- the run has ended; the TTL reaper still removes the copy
+        log(f"WARNING: {step}: could not discard this run's `workspace` checkout ({type(exc).__name__}: {exc}); the vcs client's TTL reaper removes it later.")
+
+
+def declarations_workspace(audit_id: str) -> tuple[str, str]:
+    """The parent's checkout of the run's GitOps repository, as `(path, "")`,
+    or `("", why)` when there is none to give.
+
+    The repository is the one `start` recorded for this run. The broker
+    decides whether this run's credential may clone it: a refusal is a gap,
+    never something to work around. The checkout lands under the vcs client's
+    scratch root, never in the remediation workspace, whose every file
+    `finish` would publish as a fix.
+    """
+    record = read_run_record(audit_id)
+    if record is None:
+        return "", "this run has no run record to read its GitOps repository from; run `start` first"
+    repo = str(record.get("repo") or "")
+    if repo == NO_FORGE_REPO:
+        return "", "no GitOps repository is connected to this run"
+    try:
+        import vcs_client
+    except ImportError as exc:
+        return "", f"the vcs client is not importable here ({exc})"
+    try:
+        collect = _collect_module()
+    except Exception as exc:  # noqa: BLE001 -- without its indexes a checkout is of no use
+        return "", f"collect.py's indexes could not be imported ({type(exc).__name__}: {exc})"
+    if not proxy_endpoint():
+        return "", f"CREDENTIAL_PROXY_URL is unset, so {repo} cannot be cloned"
+    key = WORKSPACE_CLONE_KEY.format(audit=audit_id, run=_workspace_run(audit_id))
+    try:
+        # `force`: the copy under this key is only ever this command's, and it
+        # never holds a commit.
+        cloned = vcs_client.clone(repo, force=True, key=key)
+    except vcs_client.VcsError as exc:
+        if exc.code == collect.CLONE_TOO_LARGE_CODE:
+            return "", f"the broker refused to clone {repo} as too large; raise {collect.BROKER_MAX_CLONE_BYTES_ENV} on the broker"
+        code = f" [{exc.code}]" if exc.code else ""
+        return "", f"the broker did not clone {repo}{code}: {exc}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        # The client runs the sandbox's git with check=True and a timeout:
+        # CalledProcessError and TimeoutExpired are SubprocessErrors.
+        return "", f"cloning {repo} failed: {exc}"
+    path = Path(str(cloned.get("path") or ""))
+    try:
+        size = _tree_bytes(path)
+    except OSError as exc:
+        return "", f"the checkout of {repo} could not be measured: {exc}"
+    if size > WORKSPACE_MAX_BYTES:
+        try:
+            vcs_client.discard(repo, key=key)
+        except (vcs_client.VcsError, OSError):
+            shutil.rmtree(path, ignore_errors=True)
+        return "", WORKSPACE_OVERSIZED_WHY.format(
+            repo=repo, size=size, limit=WORKSPACE_MAX_BYTES, knob=collect.BROKER_MAX_CLONE_BYTES_ENV
+        )
+    return str(path), ""
+
+
+def handle_workspace(args: argparse.Namespace) -> None:
+    """Print the parent's checkout of the GitOps repository, or one gap line.
+
+    Exit 0 either way: the locations it feeds are optional, and the run must
+    not stop for want of them.
+    """
+    audit_id = validate_audit_id(args.audit)
+    path, why = declarations_workspace(audit_id)
+    if path:
+        log(f"workspace: cloned the GitOps repository to {path}; pass it to `assemble --workspace`.")
+        sys.stdout.write(path + "\n")
+        return
+    line = WORKSPACE_GAP.format(why=why)
+    log(f"workspace: {line}")
+    sys.stdout.write(line + "\n")
 
 
 def handle_grep(args: argparse.Namespace) -> None:
@@ -19830,6 +26290,7 @@ def _handle_finish_dry_run(
     manifest: dict | None = None,
     waiver: str = "",
     record: dict | None = None,
+    locations: dict[str, dict] | None = None,
 ) -> None:
     noun = _proposal_noun(_dry_run_repo(audit_id, repo))
     findings = list(data["findings"])
@@ -19900,6 +26361,14 @@ def _handle_finish_dry_run(
         if findings and manifest is not None
         else set(),
         prefix="DRY RUN: ",
+        locations=locations,
+    )
+    disclose_stalled_kcc_and_log(
+        findings,
+        manifest,
+        root,
+        prefix="DRY RUN: ",
+        declarations=kcc_declaration_index(kcc_roots) if kcc_index_needed(findings, manifest) else {},
     )
     paths = manifest_paths(findings)
 
@@ -19992,14 +26461,17 @@ def _handle_finish_dry_run(
 
     states = {str(f.get("id", "")): STATE_OPEN for f in findings}
     triage_reasons = triage_markers(findings, manifest)
-    sweep_on = auto_promotion_enabled()
+    sweep_on = sweep_enabled_for_run()
     if not sweep_on:
-        log(f"{AUTO_PROMOTE_ENV}={AUTO_PROMOTE_OFF} on this install: the automatic sweep opens nothing; only `/remediate` requests open a {noun}.")
+        log(f"{sweep_off_reason()}: {sweep_off_next_step(noun)}")
     plan = promotion_candidates(
         findings,
         {},
         sweep_off=not sweep_on,
+        # The dry run reads no ledger, so it cannot know that a noted
+        # object is carried; a finding on one previews as uncorroborated.
         uncorroborated=uncorroborated_findings(findings, manifest),
+        not_visible=noted_finding_ids(findings, manifest),
         triage_marked=set(triage_reasons),
         vouched=collector_vouched_findings(findings, manifest),
     )
@@ -20107,10 +26579,12 @@ def _open_promoted_prs(
     generated_at: datetime,
     noun: str | None = None,
     on_open: Callable[[], None] = lambda: None,
+    manifest: dict | None = None,
 ) -> list[str]:
     """Open (or refresh) one pull request per group holding a promoted finding.
 
-    `on_open` runs after each one, before the next is tried.
+    `on_open` runs after each one, before the next is tried. `manifest` is the
+    run's collector manifest, which `safety_section` needs.
 
     Groups are computed over the *whole* finding set, not just the promoted
     ids: if a critical finding shares its remediation file with a minor one,
@@ -20131,6 +26605,11 @@ def _open_promoted_prs(
     forge error, and lose the groups that came after the broken one.
     """
     if not promote:
+        return []
+    # An explain-only install refuses every publish; asking first saves a clone
+    # and a commit per group that could never be delivered.
+    if refused := write_mode_refusal(repo):
+        log(f"no remediation pull request opened: {refused}")
         return []
 
     promoted = set(promote)
@@ -20159,6 +26638,7 @@ def _open_promoted_prs(
                     existing=pr_by_finding.get(fid),
                     generated_at=generated_at,
                     noun=noun,
+                    manifest=manifest,
                 )
             except BrokerUnavailable:
                 # The broker is gone, not this group: the next group would fail
@@ -20281,6 +26761,28 @@ def _unserved_host_refusal(repo: str, host: str) -> str:
     )
 
 
+def write_mode_refusal(repo: str) -> str:
+    """Why `repo` takes no remediation proposal on this install's write mode, or "".
+
+    An explain-only install (`writeMode: none` in the broker's `capabilities`)
+    refuses every branch push and pull request, and no retry changes that. An
+    answer that cannot be read, or a broker too old to report the field,
+    refuses nothing here; the broker still refuses the publish itself. A
+    misspelt value carries the broker's `writeModeDetail`.
+    """
+    answer = capabilities_answer(repo)
+    if not isinstance(answer, dict) or answer.get("writeMode") != "none":
+        return ""
+    refusal = (
+        "this install is explain-only (writeMode: none): it does not push branches "
+        "or open pull requests, so a retry will not change this."
+    )
+    # The broker's reason when that `none` comes from a misspelt value.
+    if detail := answer.get("writeModeDetail"):
+        refusal += f" ({detail})"
+    return refusal
+
+
 def remediation_refusal(repo: str) -> str:
     """Why no remediation proposal can be published to `repo`, or "".
 
@@ -20312,6 +26814,7 @@ def handle_remediate(args: argparse.Namespace) -> None:
     findings a run on its own, but a human who asked for one by name gets it.
     """
     audit_id = validate_audit_id(args.audit)
+    refuse_remediate_in_shadow(args, audit_id)
     data = load_findings(args.findings_file, audit_id)
     opt_repo = getattr(args, "repo", None)
     # The same withhold `finish` applies, against the same record. A direct
@@ -20351,6 +26854,13 @@ def handle_remediate(args: argparse.Namespace) -> None:
             "wrote; an empty path is not the same as running without one."
         )
     manifest = load_manifest(manifest_file, audit_id) if manifest_file is not None else None
+    if manifest is not None:
+        # The same order as `finish`: the join reads the excerpt for 3.9's arm,
+        # so it must read the collector's wording, not the worker's, and a
+        # hand-written `declared[]` entry for a pool at its ceiling is refused
+        # here as it is there.
+        adopt_collector_evidence(data["findings"], manifest)
+        reject_declared_ceiling_pools(data, manifest)
     declared_ids = set(join_harness_declarations(data, record, audit_id, repo_hint, manifest=manifest)[0])
     withheld_ids = set(finding_ids(withhold_unsearched_postures(data, record)))
     findings = list(data["findings"])
@@ -20374,6 +26884,29 @@ def handle_remediate(args: argparse.Namespace) -> None:
 
     by_id = {str(f.get("id", "")): f for f in findings}
     still_flagged = still_flagged_ids(manifest, data) if manifest is not None else set()
+    noted = noted_ids(manifest)
+    # The noted hold protects a previous finding from being resolved unseen,
+    # so it applies only to an id the ledger carries (`noted_ids`: a noted
+    # id that no previous finding carries holds nothing). This command reads
+    # no ledger body; the store's newest record of it says what it carries.
+    # An id never filed falls through to the plain not-in-document error:
+    # "carry it forward" would tell the caller to carry a finding that does
+    # not exist.
+    store_repo = repo_hint or refusal_repo
+    carried_record = (
+        newest_stored_record(audit_id, store_repo) if noted and store_repo else {}
+    )
+    carried_ids = {str(fid) for fid in (carried_record or {}).get("current_ids") or []}
+    collector_noted = [
+        fid for fid in args.finding if fid not in by_id and fid in noted and fid in carried_ids
+    ]
+    if collector_noted:
+        raise ValidationError(
+            f"--finding: {', '.join(collector_noted)} not in {args.findings_file}: "
+            f"{NOTED_HOLD_CAUSE}, so finish does not resolve it, and {NOTED_HOLD_END}. "
+            "There is no finding here to open a pull request from: report it in the "
+            "document from the previous finding and run finish, then ask again"
+        )
     collector_held = [fid for fid in args.finding if fid not in by_id and fid in still_flagged]
     if collector_held:
         # This command reads no ledger body, so it cannot say whether the
@@ -20392,19 +26925,42 @@ def handle_remediate(args: argparse.Namespace) -> None:
             f"--finding: {', '.join(unknown)} not in {args.findings_file}; "
             f"known ids are {', '.join(sorted(by_id)) or '(none)'}"
         )
+    # A budget the worker named at the workload's own declaration would replace
+    # the Deployment on merge: demoted to `manual` as `finish` demotes it, so
+    # the planner below writes it beside the declaration instead.
+    on_declaration = demote_fixes_over_declarations(findings, manifest)
+    # A declared budget the worker left `manual` for `finish` to write is
+    # written here the same way, below, rather than refused.
+    generated = requested_generated_fixes(findings, manifest, args.finding)
+    for fid in sorted(set(on_declaration) & set(generated)):
+        log(
+            f"{'DRY RUN: ' if args.dry_run else ''}{fid} names its PodDisruptionBudget at the "
+            "workload's own declaration; "
+            + ("the real run writes the budget beside it instead." if args.dry_run else "the budget is planned beside it instead.")
+        )
     not_manifest = [
         fid
         for fid in args.finding
-        if (by_id[fid].get("remediation") or {}).get("kind") != "manifest"
+        if (by_id[fid].get("remediation") or {}).get("kind") != "manifest" and fid not in generated
     ]
     if not_manifest:
+        gaps = {fid: generated_fix_gap(by_id[fid], manifest) for fid in not_manifest}
+        hint = "".join(f"; {fid}: {gap}" for fid, gap in gaps.items() if gap)
         raise ValidationError(
             f"--finding: {', '.join(not_manifest)} do not have a 'manifest' "
             "remediation; only a fix that is a file in this repository can become "
-            "a pull request"
+            f"a pull request{hint}"
         )
+    # Asked only once the ids are known good, and never on a dry run, which
+    # sends nothing: an explain-only install refuses every publish, and a run
+    # that reached it would report REMEDIATED with nothing opened.
+    if not args.dry_run and (refused := write_mode_refusal(repo_hint)):
+        raise ValidationError(refused)
 
     now = datetime.now(timezone.utc)
+    # As `finish` does before it renders: a relative age in the finding's
+    # text is dated to this run, on the preview and on the pull request.
+    anchor_relative_ages(findings, now)
     if args.dry_run:
         log("DRY RUN: no branch is created, nothing is pushed, no PR is opened.")
         # The same missing-manifest question the real run asks, against the same
@@ -20414,7 +26970,16 @@ def handle_remediate(args: argparse.Namespace) -> None:
         # blank preview and no explanation.
         dry_root = dry_run_repo_root(audit_id, repo=opt_repo)
         log(f"DRY RUN: resolving remediation paths under {dry_root}.")
+        for fid in sorted(generated):
+            log(
+                f"DRY RUN: {fid}: the real run writes its PodDisruptionBudget beside "
+                f"{generated[fid].path}, as finish does, unless a file, a name, a "
+                "Kustomize root or a pull request stands in the way. No body is "
+                "previewed for it."
+            )
         for fid in args.finding:
+            if fid in generated:
+                continue
             if remediation_file_problem(by_id[fid], dry_root):
                 log(
                     f"WOULD REFUSE {fid}: its remediation path is not a readable "
@@ -20432,6 +26997,19 @@ def handle_remediate(args: argparse.Namespace) -> None:
             # that is a forge call. Say so rather than let the missing "Part of
             # #N" read as a defect in the rendering.
             log("DRY RUN: no --issue given, so the 'Part of #N' link is omitted.")
+        # The paragraph `finish` adds when Config Connector does not apply
+        # the object, so the preview shows what the pull request says. Also
+        # with no manifest, as in `finish`: the pass removes a paragraph the
+        # worker copied from an earlier ledger and claims no stall.
+        disclose_stalled_kcc_and_log(
+            findings,
+            manifest,
+            dry_root,
+            prefix="DRY RUN: ",
+            declarations=kcc_paragraph_index(repo_hint or "", None, kcc_declaration_roots(audit_id, dry_root, record))
+            if kcc_index_needed(findings, manifest)
+            else {},
+        )
         for group in groups:
             log(f"WOULD OPEN: {group_branch_for(audit_id, group)}")
             print(
@@ -20455,6 +27033,53 @@ def handle_remediate(args: argparse.Namespace) -> None:
     # a forge with no labels gets no label call.
     on_forge = ledger_on_forge(repo)
     ensure_labels(repo, audit_id, noun=noun)
+    # Read here only when a budget is to be planned, which needs it; otherwise
+    # after the refusals, as before, so a refused request makes no listing.
+    # Per-branch fallback runs below after `write_generated_fixes` turns
+    # planned budgets into `manifest` findings.
+    remediation_prs = list_remediation_prs(repo, audit_id) if generated else None
+
+    # A declared budget the worker left `manual`: written by the planner
+    # `finish` uses, under the same rules, so it becomes this finding's
+    # `manifest` remediation. One the planner will not write is refused by
+    # name with its reason, as an unwritten manifest is below.
+    ungenerated: dict[str, str] = {}
+    # One probe for every repository question below, as in `finish`. The
+    # worker's budget is still in the declaration files it was demoted from;
+    # it names nothing the repository holds, so the name search reads past it.
+    probe = _RepositoryProbe(repo, root)
+    probe.ignored = set(on_declaration.values())
+    atexit.register(probe.close)
+    if generated:
+        skipped: dict[str, str] = {}
+        # A pull request on the budget's own branch is this command's to judge,
+        # not the planner's: `promotion_candidates` below reports a human close
+        # as superseded and honours --override-human-close, as for any fix.
+        own = _generated_fix_branches(findings, manifest, generated, audit_id)
+        planned, answered = plan_generated_fixes(
+            findings,
+            manifest,
+            generated,
+            {},
+            [pr for pr in remediation_prs or [] if pr.get("headRefName") not in own],
+            root,
+            probe,
+            audit_id,
+            skipped,
+        )
+        write_generated_fixes(findings, planned, root)
+        for fid in sorted(set(generated) - set(planned)):
+            why = skipped.get(fid) or ""
+            if why.endswith(ALREADY_EXISTS_SUFFIX):
+                # A file at the budget's path: most often the budget a merged pull
+                # request already added. Still refused, but said as what it is.
+                why = f"already fixed: {why[: -len(ALREADY_EXISTS_SUFFIX)]} exists"
+            ungenerated[fid] = why or (
+                f"a {noun} the harness did not close already carries it"
+                if fid in answered
+                else "its PodDisruptionBudget could not be written beside its declaration"
+            )
+            log(f"REFUSED {fid}: {ungenerated[fid]}.")
 
     # A named finding whose manifest was never written cannot become a pull
     # request, so it is refused — but only it. `/remediate all` expands to
@@ -20462,9 +27087,9 @@ def handle_remediate(args: argparse.Namespace) -> None:
     # file would answer a request for thirty fixes with zero, which is both
     # the least useful outcome and the hardest to act on. Refuse by name,
     # proceed with the rest, and let the operator see exactly which is which.
-    degraded = set(degrade_missing_remediations(findings, root, noun))
+    degraded = set(degrade_missing_remediations(findings, root, noun)) - set(ungenerated)
     refused = [fid for fid in args.finding if fid in degraded]
-    requested = [fid for fid in args.finding if fid not in degraded]
+    requested = [fid for fid in args.finding if fid not in degraded and fid not in ungenerated]
     for fid in refused:
         log(
             f"REFUSED {fid}: its remediation path is not a readable file inside "
@@ -20474,9 +27099,20 @@ def handle_remediate(args: argparse.Namespace) -> None:
         )
     # A new file its kustomization does not list renders nothing, so a pull
     # request for it is refused the same way: by name, with the rest kept.
-    probe = _RepositoryProbe(repo, root)
     try:
         unlisted = set(degrade_unlisted_kustomize_additions(findings, probe, noun))
+        # A pull request that `remediate` opens carries the Config Connector
+        # paragraph, as one that `finish` opens does: `finish` does not
+        # revisit a finding whose pull request is open. Also with no
+        # manifest, so a paragraph the worker copied is removed.
+        disclose_stalled_kcc_and_log(
+            findings,
+            manifest,
+            root,
+            declarations=kcc_paragraph_index(repo, probe, kcc_declaration_roots(audit_id, root, record))
+            if kcc_index_needed(findings, manifest)
+            else {},
+        )
     finally:
         probe.close()
     for fid in [fid for fid in requested if fid in unlisted]:
@@ -20484,9 +27120,15 @@ def handle_remediate(args: argparse.Namespace) -> None:
         log(f"REFUSED {fid}: {why}")
     refused += [fid for fid in requested if fid in unlisted]
     requested = [fid for fid in requested if fid not in unlisted]
+    refused += [fid for fid in args.finding if fid in ungenerated]
     if refused and not requested:
         # Nothing survives, so there is no partial success to report and an
         # exit 0 with an empty list would read as "done".
+        if set(ungenerated) & set(refused):
+            raise ValidationError(
+                f"--finding: {', '.join(refused)} cannot become a {noun}: the "
+                "REFUSED lines above say why for each"
+            )
         if unlisted & set(refused):
             raise ValidationError(
                 f"--finding: {', '.join(refused)} cannot become a {noun}: the "
@@ -20513,9 +27155,12 @@ def handle_remediate(args: argparse.Namespace) -> None:
     if issue_number is None and on_forge:
         issue_number, _, _, _ = find_existing_issue(repo, audit_id)
 
-    pr_by_finding, _ = reconcile_remediation_prs(
-        audit_id, findings, list_remediation_prs(repo, audit_id)
+    listed = (
+        _fill_missing_remediation_prs(repo, audit_id, findings, remediation_prs)
+        if remediation_prs is not None
+        else list_remediation_prs(repo, audit_id, findings=findings)
     )
+    pr_by_finding, _ = reconcile_remediation_prs(audit_id, findings, listed)
     # Routed through the same gate as every other promotion, so an explicit
     # request cannot force-push over a pull request someone is reviewing.
     #
@@ -20555,7 +27200,7 @@ def handle_remediate(args: argparse.Namespace) -> None:
             f"{fid} already has an open remediation pull request "
             f"({pr.get('url') or '#' + str(pr.get('number', '?'))}); not replacing it."
         )
-    sync_open_remediation_labels(repo, audit_id, findings, pr_by_finding)
+    sync_open_remediation_labels(repo, audit_id, findings, pr_by_finding, listed)
     for fid in plan.superseded:
         pr = pr_by_finding.get(fid) or {}
         revival = (
@@ -20581,6 +27226,7 @@ def handle_remediate(args: argparse.Namespace) -> None:
         issue_number=issue_number,
         generated_at=now,
         noun=noun,
+        manifest=manifest,
     )
     print(
         json.dumps(
@@ -20614,7 +27260,7 @@ def _previous_store_envelope(
     path, which closes fixes, reads `_store_ledger_envelope` instead.
     """
     try:
-        directory = reports_dir_for(audit_id, store_repo)
+        directory = report_store_dir(audit_id, store_repo)
     except ValueError as exc:
         log(f"WARNING: no report store for {audit_id}: {exc}; {MEMORY_UNKNOWABLE}")
         return None, False
@@ -20639,7 +27285,7 @@ def _previous_store_envelope(
     return None, False
 
 
-def previous_no_forge_record(audit_id: str) -> dict | None:
+def previous_no_forge_record(audit_id: str, store_repo: str = NO_FORGE_REPO) -> dict | None:
     """The envelope the previous run with no forge stored; None when unknowable.
 
     `{}` when the store holds no envelope for this key at all: the run is
@@ -20651,7 +27297,7 @@ def previous_no_forge_record(audit_id: str) -> dict | None:
     (`NOT_RECHECKED_KEY`) are in it.
     """
     envelope, known = _previous_store_envelope(
-        audit_id, NO_FORGE_REPO, NO_FORGE_STATUS, "a run with no forge"
+        audit_id, store_repo, NO_FORGE_STATUS, "a run with no forge"
     )
     if not known:
         return None
@@ -20692,7 +27338,7 @@ def _store_ledger_envelope(
       one that failed; trusting it would miss what the failed run published.
     - A diverted `latest.json` (`is_diverted`) defers to the newest envelope in
       `runs/` that is not diverted (`_newest_published_envelope`). When there
-      is none, and the ring is shorter than `REPORT_HISTORY` and no fix of
+      is none in a ring read whole, and the ring is shorter than `REPORT_HISTORY` and no fix of
       this stream is open, no run ever stored a ledger here and nothing can
       close: the run is first, as when a run that could not reach the
       repository created the directory. Otherwise the memory stays lost: a
@@ -20709,7 +27355,7 @@ def _store_ledger_envelope(
       stored body of another scheme.
     """
     try:
-        directory = reports_dir_for(audit_id, repo)
+        directory = report_store_dir(audit_id, repo)
     except ValueError as exc:
         log(f"WARNING: no report store for {audit_id}: {exc}; {MEMORY_UNKNOWABLE}")
         return None, False
@@ -20727,9 +27373,8 @@ def _store_ledger_envelope(
             f"stream is open; {MEMORY_UNKNOWABLE}"
         )
         return None, False
-    path = directory / REPORT_LATEST_NAME
     try:
-        envelope = json.loads(path.read_text(encoding="utf-8"))
+        envelope = json.loads(directory.read(REPORT_LATEST_NAME))
     except FileNotFoundError:
         log(
             f"No stored ledger for {audit_id} in {repo}: latest.json is absent from a store "
@@ -20743,11 +27388,10 @@ def _store_ledger_envelope(
         )
         return None, False
     if is_diverted(envelope):
-        runs = directory / REPORT_RUNS_DIR
-        envelope = _newest_published_envelope(runs)
-        if envelope is None and open_fix is False:
+        envelope, known = _read_newest_published_envelope(directory)
+        if envelope is None and open_fix is False and known:
             try:
-                ring = len(list(runs.glob("*.json")))
+                ring = len(directory.ring())
             except OSError:
                 ring = REPORT_HISTORY
             if ring < REPORT_HISTORY:
@@ -20858,7 +27502,20 @@ def _row_namespace(finding: dict) -> str:
     return namespace
 
 
-def summary_row(finding: dict) -> str:
+# A stream's own phrase for a slug another stream phrases for its own meaning:
+# the onboarding inventory reports a setting that is off where drift reports
+# one that differs from its peers.
+CHECK_PHRASES_BY_AUDIT = {
+    "onboarding": {
+        "shielded-nodes": "Shielded Nodes are off",
+        "managed-prometheus": "Managed Prometheus is off",
+        "datapath-provider": "the cluster is not on Dataplane V2",
+        "no-autoupgrade": "{object} node pool has auto-upgrade off",
+    },
+}
+
+
+def summary_row(finding: dict, audit_id: str | None = None) -> str:
     """One finding as the chat summary lists it: "`critical` seeded-a: control plane is public".
 
     The cluster by its short name, after it the finding's namespace when it has
@@ -20873,7 +27530,8 @@ def summary_row(finding: dict) -> str:
     if namespace:
         where = SUMMARY_ROW_WHERE_NAMESPACE.format(cluster=where, namespace=namespace)
     obj = _object_name(finding)
-    phrase = CHECK_PHRASES.get(str(finding.get("check") or ""), "")
+    check = str(finding.get("check") or "")
+    phrase = CHECK_PHRASES_BY_AUDIT.get(audit_id or "", {}).get(check) or CHECK_PHRASES.get(check, "")
     if PHRASE_OBJECT in phrase:
         phrase = phrase.format(object=obj) if obj else ""
     elif phrase and obj:
@@ -20910,6 +27568,8 @@ def render_no_forge_summary(
     prs: dict | None = None,
     unaccounted: Iterable[str] = (),
     noun: str = DEFAULT_PROPOSAL_NOUN,
+    noted: Iterable[str] = (),
+    cleared: Iterable[str] = (),
 ) -> str:
     """The chat summary of a run with no ledger issue, which is the only report its operator gets.
 
@@ -20933,12 +27593,23 @@ def render_no_forge_summary(
     opened, found waiting and closed, and the refusal of their listing
     (`REMEDIATION_REFUSED_KEY`), and `unaccounted`, the previous findings that
     keep its ledger open. `noun` is the forge's word for them.
+
+    `noted` is `noted_ids`: a held id in it gets its own line, because the
+    collector does not flag it. The targets' notes (`scope_notes`) come
+    before the coverage gaps, because the worker sends this text verbatim
+    and it is the only place they reach the operator; capped
+    (`_capped_notes`), so sixty long notes do not flood chat. `cleared` is
+    the JSON line's `noted_cleared`: the objects visible again, which the
+    notes list cannot name.
     """
     findings = list(data.get("findings") or [])
+    noted = set(noted)
+    noted_held = [fid for fid in held if fid in noted]
+    held = [fid for fid in held if fid not in noted]
     lines = [findings_headline(audit_name(audit_id), findings, len(new_ids), len(resolved_ids), delta_known)]
     ordered = sort_findings(findings)
     shown = _summary_shown(ordered) if stored else ordered[:NO_FORGE_SUMMARY_FINDINGS]
-    lines.extend(summary_row(finding) for finding in shown)
+    lines.extend(summary_row(finding, audit_id) for finding in shown)
     left = severity_counts(ordered[len(shown):])
     more = sum(left.values())
     if more:
@@ -20958,6 +27629,14 @@ def render_no_forge_summary(
             "Still flagged by the collector but not in this run's document: "
             + shown_held
             + (SUMMARY_HELD_MORE.format(count=more_held) if more_held > 0 else "")
+        )
+    if noted_held:
+        shown_noted = ", ".join(noted_held[:NO_FORGE_SUMMARY_FINDINGS])
+        more_noted = len(noted_held) - NO_FORGE_SUMMARY_FINDINGS
+        lines.append(
+            f"Kept, because {NOTED_HOLD_CAUSE}; {NOTED_HOLD_END}: "
+            + shown_noted
+            + (SUMMARY_HELD_MORE.format(count=more_noted) if more_noted > 0 else "")
         )
     if unread:
         shown = ", ".join(unread[:NO_FORGE_SUMMARY_FINDINGS])
@@ -20992,6 +27671,28 @@ def render_no_forge_summary(
         lines.append(
             "Not accounted for, so the ledger keeps them and no fix was closed: "
             + ", ".join(unaccounted)
+        )
+    retired = [str(fid) for fid in (prs or {}).get(RETIRED_UNLISTED_KEY) or []]
+    if retired:
+        lines.append(
+            f"{len(retired)} finding(s) retired with the ledger, not confirmed fixed: their "
+            "cluster is no longer in the fleet listing: " + ", ".join(retired)
+        )
+    cleared = [str(fid) for fid in cleared]
+    if cleared:
+        shown_cleared, left_cleared = _capped_notes(cleared)
+        lines.append(
+            f"{VISIBLE_AGAIN_LEAD} ({len(cleared)}): "
+            + ", ".join(shown_cleared)
+            + (f", {MORE_NOTES_ROW.format(more=left_cleared)}" if left_cleared else "")
+        )
+    notes = scope_notes(data)
+    if notes:
+        shown_notes, left_notes = _capped_notes(notes)
+        lines.append(
+            f"{NOTES_LEAD}: "
+            + "; ".join(shown_notes)
+            + (f"; {MORE_NOTES_ROW.format(more=left_notes)}" if left_notes else "")
         )
     if gaps:
         lines.append("Coverage is incomplete: " + "; ".join(redact_secrets(gap) for gap in gaps))
@@ -21028,14 +27729,20 @@ def _finish_without_forge(
     data: dict,
     now: datetime,
     *,
+    run_started: str | None,
     manifest: dict | None,
     waiver: str,
     timers: Callable[[], dict],
     scheduled: bool = False,
     unreachable: tuple[str, str] | None = None,
     probe: str = REACHABILITY_PROBE_VERB,
-) -> None:
+    shadow_to: str | None = None,
+    shadow_repo: str | None = None,
+    report_only: bool = False,
+) -> dict | None:
     """Keep a run on an install with no forge in the report store, and print its line.
+
+    Returns the envelope the store kept, or None when the write failed.
 
     `unreachable` is the repository and the reason when a repository resolved
     but the broker cannot reach it (`resolve_reachable_repo`); the note then
@@ -21062,7 +27769,26 @@ def _finish_without_forge(
     the not-re-checked entries stay in the record that run reads. A document
     `finish` would refuse is refused the same way, since validation runs
     before this.
+
+    `shadow_to` is a shadow run's stream (`shadow_stream`) and `shadow_repo`
+    the install's store key (`shadow_store_repo`): the delta and the
+    baselines come from that stream's previous record under that key, and the
+    envelope goes there, marked `shadow` with the summary a live run would post, and
+    nothing goes to chat. The store is a shadow run's only output, so a write
+    that fails raises instead of returning None.
+
+    `report_only` is a report-only run (`run_report_only`): live on the
+    audit's own stream, with `shadow_repo` the install's store key and no
+    `shadow_to`. It is this path with the store key the broker lets a profile
+    write, its note says it is report-only, and its line is marked so.
     """
+    shadow = shadow_to is not None
+
+    def run_note(stored: bool) -> str:
+        if report_only:
+            return REPORT_ONLY_NOTE if stored else REPORT_ONLY_UNSTORED_NOTE
+        return unreachable_note(unreachable, stored=stored, probe=probe)
+    stream = shadow_to or audit_id
     findings = list(data["findings"])
     declared = [entry for entry in data.get("declared") or [] if isinstance(entry, dict)]
     gaps = coverage_gaps(data) + ([waiver_gap(waiver)] if waiver else [])
@@ -21080,18 +27806,24 @@ def _finish_without_forge(
     # includes the not-re-checked entries: with no record, none are kept. It also
     # reads no scheduled baseline, so a scheduled diverted run says that the
     # change since the last scheduled run is unknown.
-    record = None if unreachable is not None else previous_no_forge_record(audit_id)
+    record = (
+        None
+        if unreachable is not None
+        else previous_no_forge_record(stream, store_repo=shadow_repo or NO_FORGE_REPO)
+    )
     previous_ids = (
         None if record is None else [str(fid) for fid in record.get("current_ids") or []]
     )
     marker = diverted_marker(unreachable)
-    store_repo = unreachable[0] if unreachable and unreachable[0] else NO_FORGE_REPO
+    store_repo = shadow_repo or (unreachable[0] if unreachable and unreachable[0] else NO_FORGE_REPO)
     delta_known = previous_ids is not None
-    earlier = earlier_finish(audit_id, NO_FORGE_REPO, now)
+    # The chat record is the live stream's, keyed by the audit; a shadow run
+    # keeps none, so it has no earlier finish of its own to read there.
+    earlier = None if shadow else earlier_finish(audit_id, NO_FORGE_REPO, now)
     # A posture `finish` withheld is in the document, only not published,
     # which is how the ledger branch's `held_exclude` reads it too.
     held = sorted(
-        (set(previous_ids or []) & still_flagged_ids(manifest, data))
+        (set(previous_ids or []) & still_flagged_ids(manifest, data, previous_ids or []))
         - set(current_ids)
         - set(finding_ids(postures_withheld(data)))
     )
@@ -21144,6 +27876,13 @@ def _finish_without_forge(
     ids_moved = scheduled and (
         scheduled_ids is None or set(stored_ids) != set(scheduled_ids)
     )
+    # The speak-once set (noted objects and set-aside keys) speaks once when
+    # it changes, against the last scheduled run's set (`noted_set_changed`);
+    # an unchanged one does not wake the channel.
+    noted = noted_ids(manifest)
+    speak_once = speak_once_ids(manifest)
+    noted_moved = noted_set_changed(speak_once, record)
+    noted_cleared = noted_cleared_ids(speak_once, record) if noted_moved else []
     # An id that left under a gap is not resolved. An id that an on-demand
     # run with full coverage resolved is resolved, also when this run has a gap.
     since_scheduled = since_last_scheduled(
@@ -21161,12 +27900,19 @@ def _finish_without_forge(
         or new_ids
         or resolved_ids
         or ids_moved
+        or noted_moved
         or gaps
         or unpublished
         or wholly_dropped
     )
     payload = {
         "status": NO_FORGE_STATUS,
+        **precheck_payload(),
+        # The targets' notes, on every status: the line is what the worker
+        # relays, and on a clean run with no ledger it is the only place.
+        # No `report_notes` here: the report is `summary` verbatim,
+        # and `summary` already carries the notes.
+        **notes_payload(data),
         "issue_url": None,
         "new": len(new_ids),
         "resolved": len(resolved_ids),
@@ -21183,7 +27929,9 @@ def _finish_without_forge(
             {
                 UNPUBLISHED_CANDIDATES_KEY: unpublished,
                 WHOLLY_UNPUBLISHED_CHECKS_KEY: wholly_dropped,
-                UNCORROBORATED_FINDINGS_KEY: sorted(uncorroborated_findings(findings, manifest)),
+                UNCORROBORATED_FINDINGS_KEY: sorted(
+                    uncorroborated_findings(findings, manifest, previous_ids or [])
+                ),
             }
             if manifest is not None
             else {}
@@ -21191,17 +27939,20 @@ def _finish_without_forge(
         "findings": len(findings),
         "critical": severity_counts(findings)["critical"],
         **since_scheduled,
+        **({NOTED_CHANGED_KEY: True} if scheduled and noted_moved else {}),
+        **({NOTED_CLEARED_KEY: noted_cleared} if scheduled and noted_cleared else {}),
         **timers(),
     }
     apply_earlier_finish(payload, earlier)
-    save_chat_verdict(
-        audit_id,
-        NO_FORGE_REPO,
-        payload["silent_ok"],
-        [],
-        now,
-        news=not quiet or bool(payload.get(SILENT_FLOOR_KEY)),
-    )
+    if not shadow:
+        save_chat_verdict(
+            audit_id,
+            NO_FORGE_REPO,
+            payload["silent_ok"],
+            [],
+            now,
+            news=not quiet or bool(payload.get(SILENT_FLOOR_KEY)),
+        )
     envelope = report_envelope(
         audit_id,
         payload,
@@ -21218,40 +27969,94 @@ def _finish_without_forge(
         scheduled=scheduled,
         scheduled_coverage_gaps=next_scheduled_value(scheduled, gaps, scheduled_gaps_baseline(record)),
         scheduled_published_ids=next_scheduled_value(scheduled, stored_ids, scheduled_ids),
+        scheduled_noted_ids=next_scheduled_value(scheduled, speak_once, scheduled_noted_baseline(record)),
         not_rechecked=unread_entries,
+        started_at=run_started,
     )
     envelope.update(marker)
+    if shadow:
+        # What a live run would have sent to chat, kept rather than posted, so
+        # the shadow can be compared with the job it may replace.
+        envelope[SHADOW_KEY] = True
+        envelope[SHADOW_STREAM_KEY] = stream
+        envelope[SHADOW_SUMMARY_KEY] = render_no_forge_summary(
+            audit_id,
+            data,
+            gaps,
+            new_ids,
+            resolved_ids,
+            delta_known,
+            held,
+            run_note(True),
+            len(unpublished),
+            since_scheduled=since_scheduled_line(payload, delta_known),
+            unread=unread,
+            stored=True,
+            # As the line's `summary` below: a noted hold has its own line,
+            # and an object that is visible again is named.
+            noted=noted,
+            cleared=payload.get(NOTED_CLEARED_KEY) or [],
+        )
     # A diverted run wrote nothing to the ledger, so when its write fails the
     # stored record of the last published run is still correct.
-    stored = write_report(audit_id, envelope, now, ledger_unchanged=unreachable is not None)
-    # The store is the only record on this install, so the note says whether
-    # it holds this run rather than promising it.
-    note = unreachable_note(unreachable, stored=stored, probe=probe)
+    since_scheduled = since_scheduled_line(payload, delta_known)
+
+    def no_forge_summary(held_by_store: bool) -> str:
+        # The store is the only record on this install, so the note says
+        # whether it holds this run rather than promising it.
+        return render_no_forge_summary(
+            audit_id,
+            data,
+            gaps,
+            new_ids,
+            resolved_ids,
+            delta_known,
+            held,
+            run_note(held_by_store),
+            len(unpublished),
+            since_scheduled=since_scheduled,
+            unread=unread,
+            stored=held_by_store,
+            # A noted hold has its own line, and an object that is visible
+            # again is named.
+            noted=noted,
+            cleared=payload.get(NOTED_CLEARED_KEY) or [],
+        )
+
+    # The envelope's report is read only once the store holds it, so it is
+    # rendered as stored. A shadow run's report is kept, never posted, so its
+    # envelope carries none for the gateway to post.
+    if not shadow:
+        attach_chat_report(
+            envelope, lambda: no_forge_summary(True), bool(payload["silent_ok"]) and unreachable is None
+        )
+    stored = write_report(stream, envelope, now, ledger_unchanged=unreachable is not None)
+    if shadow and not stored:
+        raise RuntimeError(
+            f"the report store did not keep this shadow run's report ({stream}); the "
+            "store is its only output, so the run fails."
+        )
+    note = run_note(stored)
     payload["no_forge"] = note
     payload.update(marker)
+    if report_only:
+        payload[REPORT_ONLY_KEY] = True
     # For the same reason, a run the store does not hold is never quiet. A
     # run whose repository could not be reached is never quiet either, on
     # every run: the install is set up to publish, and nothing else tells the
     # operator that it does not.
     payload["silent_ok"] = bool(payload["silent_ok"]) and stored and unreachable is None
-    payload["summary"] = render_no_forge_summary(
-        audit_id,
-        data,
-        gaps,
-        new_ids,
-        resolved_ids,
-        delta_known,
-        held,
-        note,
-        len(unpublished),
-        since_scheduled=since_scheduled_line(payload, delta_known),
-        unread=unread,
-        stored=stored,
-    )
-    append_chat_report(
-        audit_id, NO_FORGE_REPO, payload["summary"], now, refinish=bool(payload.get(REFINISH_KEY))
-    )
+    payload["summary"] = no_forge_summary(stored)
+    if shadow:
+        payload[SHADOW_KEY] = True
+        payload[SHADOW_STREAM_KEY] = stream
+        payload["silent_ok"] = True
+    else:
+        append_chat_report(
+            audit_id, NO_FORGE_REPO, payload["summary"], now, refinish=bool(payload.get(REFINISH_KEY))
+        )
     print(json.dumps(payload))
+    return envelope if stored else None
 
 
 class _FixPlan(NamedTuple):
@@ -21281,6 +28086,9 @@ def _plan_remediation_files(
     degraded: list[str],
     unlisted: list[str],
     listing_may_refuse: bool = False,
+    kcc_index: dict[KccKey, KccDeclaration] | None = None,
+    requested_at: dict[str, str] | None = None,
+    locations: dict[str, dict] | None = None,
 ) -> _FixPlan:
     """`finish`'s last step before it publishes: refuse an unwritten fix, then write the fixes it derives.
 
@@ -21294,8 +28102,13 @@ def _plan_remediation_files(
     and no unwritten-fix refusal, because no fix can be told to exist. The
     store ledger asks for this: its store write is the only record of the run.
 
+    `requested_at` is the ledger's `/remediate` requests with their times, for
+    `plan_generated_fixes`; the store ledger has no thread and passes none.
+
     Last, it adds the route notes to each `manual` remediation
-    (`disclose_manual_routes_and_log`), because both ledgers publish them.
+    (`disclose_manual_routes_and_log`) and the Config Connector note to each
+    `manifest` fix whose file declares an object Config Connector does not
+    apply (`disclose_stalled_kcc_and_log`), because both ledgers publish them.
     """
     listing_refusal = None
     try:
@@ -21306,7 +28119,9 @@ def _plan_remediation_files(
         listing_refusal = str(exc)
         log(f"WARNING: {listing_refusal}; this run opens, syncs and closes no proposal.")
         remediation_prs = []
-    sweep_on = auto_promotion_enabled() and listing_refusal is None
+    sweep_on = sweep_enabled_for_run() and listing_refusal is None
+    if not sweep_on and listing_refusal is None:
+        log(f"{sweep_off_reason()}: {sweep_off_next_step('proposal')}")
     # The last point before anything is published. A fix the sweep would open
     # and the worker did not write is refused until it is written or declined
     # by name with a reason: refused once, a worker re-ran `finish` unchanged
@@ -21336,7 +28151,8 @@ def _plan_remediation_files(
     skipped: dict[str, str] = {}
     try:
         planned, answered = plan_generated_fixes(
-            findings, manifest, unwritten, declines, remediation_prs, root, probe, audit_id, skipped
+            findings, manifest, unwritten, declines, remediation_prs, root, probe, audit_id, skipped,
+            requested_at=requested_at,
         )
         # A decline of a budget `finish` can write is not taken: the worker's
         # reason was the shortcut the refusal exists to stop.
@@ -21373,6 +28189,20 @@ def _plan_remediation_files(
         )
     finally:
         probe.close()
+    # Run the per-branch historical fallback after `write_generated_fixes` so
+    # generated PodDisruptionBudget findings (which start `manual` and turn
+    # `manifest` above) have their branches checked against older human-closed
+    # and merged pull requests too.
+    if listing_refusal is None:
+        try:
+            remediation_prs = _fill_missing_remediation_prs(repo, audit_id, findings, remediation_prs)
+        except GitHubLookupError as exc:
+            if not listing_may_refuse:
+                raise
+            listing_refusal = str(exc)
+            log(f"WARNING: {listing_refusal}; this run opens, syncs and closes no proposal.")
+            remediation_prs = []
+            sweep_on = False
     # After every pass that changes a remediation, so the notes describe the
     # remediation that is published, on both ledgers. A fix that `finish`
     # wrote, that the worker declined, or that an open pull request carries
@@ -21383,7 +28213,12 @@ def _plan_remediation_files(
         findings,
         manifest,
         route_note_skip(unwritten, declines, planned, pr_carried_fixes(promised, degraded, audit_id, remediation_prs)),
+        locations=locations,
     )
+    # The same place, for the same reason: a `manifest` fix whose file
+    # declares an object Config Connector does not apply says so on both
+    # ledgers and in its pull request.
+    disclose_stalled_kcc_and_log(findings, manifest, root, declarations=kcc_index)
     return _FixPlan(remediation_prs, sweep_on, unlinked_paths, file_url, file_ref, listing_refusal)
 
 
@@ -21394,6 +28229,7 @@ def _finish_store_ledger(
     data: dict,
     now: datetime,
     *,
+    run_started: str | None,
     manifest: dict | None,
     record: dict | None,
     root: Path,
@@ -21412,8 +28248,12 @@ def _finish_store_ledger(
     noun: str,
     timers: Callable[[], dict],
     scheduled: bool = False,
-) -> None:
+    kcc_index: dict[KccKey, KccDeclaration] | None = None,
+    locations: dict[str, dict] | None = None,
+) -> dict | None:
     """Keep the ledger in the report store and chat, and open the fixes on the forge.
+
+    Returns the envelope the store kept, or None when the write failed.
 
     The run of a repository whose forge has no issue tracker, or no labels
     (version-control-support.md §8). `finish` has already validated the
@@ -21453,7 +28293,7 @@ def _finish_store_ledger(
         audit_id, repo, args, data, findings,
         manifest=manifest, record=record, root=root, probe=probe,
         promised=promised, degraded=degraded, unlisted=unlisted,
-        listing_may_refuse=True,
+        listing_may_refuse=True, kcc_index=kcc_index, locations=locations,
     )
     remediation_prs, sweep_on = fix_plan.remediation_prs, fix_plan.sweep_on
     # A refused listing leaves the fixes unknown: this run opens, syncs and
@@ -21470,6 +28310,9 @@ def _finish_store_ledger(
     )
     previous_ids = [str(fid) for fid in (memory or {}).get("current_ids") or []]
     previous_body = str((memory or {}).get("ledger_body") or "")
+    # A noted object a previous finding carries is held as a still-flagged
+    # one is (`noted_ids`).
+    still_flagged = still_flagged | still_flagged_ids(manifest, data, previous_ids)
     previous_titles = {**report_finding_titles(memory), **parse_finding_titles(previous_body)}
     finding_places = report_finding_places(memory, data)
     # The forge path's stale-scheme rule: ids stored under another identity
@@ -21507,7 +28350,7 @@ def _finish_store_ledger(
     if delta_known and manifest is not None:
         held_entries, held_dropped = cap_held_entries(
             collector_held_entries(
-                manifest, data, exclude=held_exclude, previous_body=previous_body
+                manifest, data, exclude=held_exclude, previous_body=previous_body, carried_ids=previous_ids
             )
         )
     elif delta_known:
@@ -21586,7 +28429,11 @@ def _finish_store_ledger(
             unaccounted + [e for e in held_entries if e["id"] not in already_held],
             key=lambda entry: entry["id"],
         )
+        noted_held = {e["id"] for e in held_entries if e.get(NOTED_HELD_KEY)}
         for fid in sorted(held_ids):
+            if fid in noted_held:
+                log(f"NOT VISIBLE: {fid} is on the stored ledger and {NOTED_HOLD_CAUSE}; no fix is closed over it.")
+                continue
             log(
                 f"STILL FLAGGED: {fid} is on the stored ledger and the collector still "
                 "flags it, so it is not resolved whatever the document says; no fix is "
@@ -21601,6 +28448,21 @@ def _finish_store_ledger(
             f"stored ledger and this run says `{entry['check']}` ran there again, but it is "
             "neither reported nor in resolved_because; no fix is closed over it."
         )
+    # As the forge path's close: a previous finding on a cluster this run
+    # listed nowhere leaves the stored ledger, but is not resolved, its fix
+    # stays open, and the JSON line names it.
+    retired = (
+        unlisted_previous_findings(previous_body, data, memory)
+        if not findings and delta_known and not gaps and not unaccounted
+        else []
+    )
+    retired_ids = {entry["id"] for entry in retired}
+    for entry in retired:
+        log(
+            f"RETIRED UNLISTED: {entry['id']} ({entry['object']} in {entry['cluster']}) is on "
+            "the stored ledger and this run listed its cluster in neither scope.clusters nor "
+            "scope.skipped; it leaves the ledger, not confirmed fixed, and its fix stays open."
+        )
     # A clean run that did not account for the stored ledger leaves it as it
     # was, as the forge path leaves an issue it holds open. Over a lost memory
     # it holds a ledger it cannot read: the envelope then carries no ledger
@@ -21613,9 +28475,10 @@ def _finish_store_ledger(
         set(previous_ids) if held_open else set(current_ids) | set(held) | unread_ids
     )
     new_ids = sorted(set(current_ids) - set(previous_ids)) if delta_known else []
-    # Over a coverage gap an absence means "not checked", not fixed.
+    # Over a coverage gap an absence means "not checked", not fixed; nor is
+    # a finding retired unread.
     resolved_ids = (
-        sorted(set(previous_ids) - set(stored_ids))
+        sorted(set(previous_ids) - set(stored_ids) - retired_ids)
         if delta_known and not gaps and not (stale_scheme and findings)
         else []
     )
@@ -21626,6 +28489,13 @@ def _finish_store_ledger(
     # a scheduled run speaks.
     scheduled_memory = memory if memory else ({} if delta_known else None)
     scheduled_ids = scheduled_published_baseline(scheduled_memory)
+    # The speak-once set (noted objects and set-aside keys) speaks once when
+    # it changes, against the last scheduled run's set (`noted_set_changed`);
+    # an unchanged one does not wake the channel.
+    noted = noted_ids(manifest)
+    speak_once = speak_once_ids(manifest)
+    noted_moved = noted_set_changed(speak_once, scheduled_memory)
+    noted_cleared = noted_cleared_ids(speak_once, scheduled_memory) if noted_moved else []
     # As on the forge path, an id stays under `reported_under_gap` until a run
     # publishes it again or a run with full coverage does not find it.
     if gaps or stale_scheme:
@@ -21683,7 +28553,9 @@ def _finish_store_ledger(
         scheduled_memory,
         scheduled_ids,
         published_ids,
-        not_resolved=reported_under_gap if gaps else (),
+        # An id that left under a gap, or that the close retired unread, is
+        # not resolved.
+        not_resolved=sorted(set(reported_under_gap if gaps else ()) | retired_ids),
     )
 
     pr_by_finding, _ = reconcile_remediation_prs(audit_id, findings, remediation_prs)
@@ -21698,7 +28570,8 @@ def _finish_store_ledger(
         cap=0 if silent_floor(earlier) else AUTO_PROMOTION_CAP,
         requested_at={},
         sweep_off=not sweep_on,
-        uncorroborated=uncorroborated_findings(findings, manifest),
+        uncorroborated=uncorroborated_findings(findings, manifest, previous_ids),
+        not_visible=noted_finding_ids(findings, manifest),
         triage_marked=set(triage_reasons),
         vouched=collector_vouched_findings(findings, manifest),
     )
@@ -21716,7 +28589,7 @@ def _finish_store_ledger(
     for fid in plan.already_open:
         log(f"{fid} already has an open remediation {noun}; not replacing it.")
     if findings and listing_refusal is None:
-        sync_open_remediation_labels(repo, audit_id, findings, pr_by_finding)
+        sync_open_remediation_labels(repo, audit_id, findings, pr_by_finding, remediation_prs)
         comment_on_merged_but_persisting(repo, audit_id, findings, claimed, now, noun=noun)
 
     # Retiring a fix asserts that its finding no longer reproduces: not over a
@@ -21737,16 +28610,22 @@ def _finish_store_ledger(
             audit_id,
             remediation_prs,
             # And every previous finding on a target this run did not check,
-            # the ones past `MAX_HELD_IDS` too: absence there is not evidence
-            # of a fix.
-            set(current_ids) | still_flagged | unchecked_ids,
+            # the ones past `MAX_HELD_IDS` too, and every one retired unread:
+            # absence there is not evidence of a fix.
+            set(current_ids) | still_flagged | unchecked_ids | retired_ids,
             previous_titles,
             {},
             now,
             noun=noun,
             sweep_off=not sweep_on,
+            # The branch a finding's fix is on: its own pull request's when
+            # it has one (the scoped name after a collision), else the
+            # primary name.
             branch_by_finding={
-                str(finding.get("id", "")): group_branch_for(audit_id, group)
+                str(finding.get("id", "")): (
+                    str((pr_by_finding.get(str(finding.get("id", ""))) or {}).get("headRefName") or "")
+                    or group_branch_for(audit_id, group)
+                )
                 for group in remediation_groups(findings)
                 for finding in group
             },
@@ -21754,6 +28633,7 @@ def _finish_store_ledger(
             shielded_namespaces=shielded_namespaces,
             finding_places=finding_places,
             shielded_only=hold_closes,
+            previous_ids=previous_ids,
         )
 
     prs_opened = _open_promoted_prs(
@@ -21769,10 +28649,11 @@ def _finish_store_ledger(
         # As each opens: a `finish` that dies after one is re-run, and the
         # re-run must not sweep again.
         on_open=lambda: save_chat_verdict(audit_id, repo, False, [], now, news=True),
+        manifest=manifest,
     )
     if prs_opened:
         pr_by_finding, _ = reconcile_remediation_prs(
-            audit_id, findings, list_remediation_prs(repo, audit_id)
+            audit_id, findings, list_remediation_prs(repo, audit_id, findings=findings)
         )
     claimed, pr_urls = claimed_prs(pr_by_finding)
     prs_still_open = [
@@ -21851,6 +28732,7 @@ def _finish_store_ledger(
     quiet = not (
         not delta_known
         or ids_moved
+        or noted_moved
         or reported_new
         or reported_resolved
         or coverage_moved
@@ -21858,11 +28740,18 @@ def _finish_store_ledger(
         or prs_opened
         or prs_closed
         or unaccounted
+        or retired
         or collector_speaks
         or listing_refusal
     )
     payload = {
         "status": STORE_LEDGER_STATUS,
+        **precheck_payload(),
+        # The targets' notes, on every status: the line is what the worker
+        # relays, and on a clean run with no ledger it is the only place.
+        # No `report_notes` here: the report is `summary` verbatim,
+        # and `summary` already carries the notes.
+        **notes_payload(data),
         "issue_url": None,
         "new": reported_new,
         "resolved": reported_resolved,
@@ -21877,7 +28766,10 @@ def _finish_store_ledger(
         UNACCOUNTED_KEY: unaccounted_ids,
         **({REMEDIATION_REFUSED_KEY: listing_refusal} if listing_refusal else {}),
         **({UNREPORTED_UNDER_GAP_KEY: unreported_under_gap} if unreported_under_gap else {}),
+        **({RETIRED_UNLISTED_KEY: sorted(retired_ids)} if retired else {}),
         **since_scheduled,
+        **({NOTED_CHANGED_KEY: True} if scheduled and noted_moved else {}),
+        **({NOTED_CLEARED_KEY: noted_cleared} if scheduled and noted_cleared else {}),
         **collector_payload(plan.uncorroborated),
         "findings": len(findings),
         "critical": severity_counts(findings)["critical"],
@@ -21911,49 +28803,70 @@ def _finish_store_ledger(
         scheduled=scheduled,
         scheduled_coverage_gaps=next_scheduled_value(scheduled, gaps, scheduled_gaps_baseline(memory)),
         scheduled_published_ids=next_scheduled_ids,
+        scheduled_noted_ids=next_scheduled_value(
+            scheduled, speak_once, scheduled_noted_baseline(scheduled_memory)
+        ),
         scheduled_reported_under_gap=next_scheduled_reported,
         not_rechecked=not_rechecked,
+        started_at=run_started,
     )
     envelope[LEDGER_KEY] = LEDGER_STORE
     if listing_refusal:
         envelope[REMEDIATION_REFUSED_KEY] = listing_refusal
+    since_scheduled = since_scheduled_line(payload, delta_known)
+
+    def store_ledger_summary(held_by_store: bool) -> str:
+        return render_no_forge_summary(
+            audit_id,
+            data,
+            gaps,
+            new_ids,
+            resolved_ids,
+            delta_known,
+            held,
+            store_ledger_note(decision, stored=held_by_store, noun=noun),
+            len(payload.get(UNPUBLISHED_CANDIDATES_KEY) or []),
+            since_scheduled=since_scheduled,
+            unread=sorted(unread_ids),
+            stored=held_by_store,
+            prs=payload,
+            unaccounted=unaccounted_ids,
+            noun=noun,
+            noted=noted,
+            cleared=payload.get(NOTED_CLEARED_KEY) or [],
+        )
+
+    # The envelope's report is read only once the store holds it, so it is
+    # rendered as stored.
+    attach_chat_report(envelope, lambda: store_ledger_summary(True), bool(payload["silent_ok"]))
     stored = write_report(audit_id, envelope, now, ledger_unchanged=held_open)
     note = store_ledger_note(decision, stored=stored, noun=noun)
     payload[LEDGER_NOTE_KEY] = note
     # The store is the only record of this ledger, so a run it does not hold
     # is never quiet.
     payload["silent_ok"] = bool(payload["silent_ok"]) and stored
-    payload["summary"] = render_no_forge_summary(
-        audit_id,
-        data,
-        gaps,
-        new_ids,
-        resolved_ids,
-        delta_known,
-        held,
-        note,
-        len(payload.get(UNPUBLISHED_CANDIDATES_KEY) or []),
-        since_scheduled=since_scheduled_line(payload, delta_known),
-        unread=sorted(unread_ids),
-        stored=stored,
-        prs=payload,
-        unaccounted=unaccounted_ids,
-        noun=noun,
-    )
+    payload["summary"] = store_ledger_summary(stored)
     append_chat_report(
         audit_id, repo, payload["summary"], now, refinish=bool(payload.get(REFINISH_KEY))
     )
     print(json.dumps(payload))
+    return envelope if stored else None
 
 
 def handle_finish(args: argparse.Namespace) -> None:
     audit_id = validate_audit_id(args.audit)
+    if shadow_mode(args, "finish") and getattr(args, "repo", None):
+        raise ValidationError(f"--repo: a shadow run ({STORE_ONLY_FLAG}) publishes to no repository.")
+    if getattr(args, "repo", None) and run_report_only(audit_id):
+        raise ValidationError(f"--repo: a report-only run ({REPORT_ONLY_TASK_ENV}) publishes to no repository.")
     if getattr(args, "dry_run", False):
         # A preview taken mid-run: the run is still in flight and keeps its note.
         _finish(args, audit_id)
         return
+    # Before the note is released below: in the shell it holds the run id.
+    run_id = this_run_id(audit_id)
     try:
-        _finish(args, audit_id)
+        stored = _finish(args, audit_id)
     except ValidationError:
         # The validator rejected the document and nothing was published. Every
         # SOP's next step is "fix the findings file and re-run `finish`", so
@@ -21964,11 +28877,7 @@ def handle_finish(args: argparse.Namespace) -> None:
     except Exception as exc:
         # A lost broker that reached here raw is the same outage `forge`
         # names, and keeps the note for the re-run the skill prescribes.
-        if broker_lost(exc):
-            raise BrokerUnavailable(
-                f"the broker at {proxy_endpoint()} did not answer: {exc}. "
-                "Check the credential-proxy pod and re-run `finish`."
-            ) from exc
+        raise_if_broker_lost(exc, "finish")
         release_in_flight(audit_id)
         raise
     except BaseException:
@@ -21981,7 +28890,628 @@ def handle_finish(args: argparse.Namespace) -> None:
         # cannot tell whose it is; run identity decides this and is not here.
         release_in_flight(audit_id)
         raise
+    # Only a published run is marked done: a `finish` that raised leaves its
+    # record unfinished, and readers say the last run did not finish.
+    _mark_finished(audit_id, run_id, stored)
     release_in_flight(audit_id)
+    discard_run_workspace(audit_id, run_id, "finish")
+    if getattr(args, "store_only", False):
+        # The gate's record is the live stream's; a shadow run leaves it alone.
+        return
+    _record_scheduled_digest(args, audit_id, stored)
+
+
+def raise_if_broker_lost(exc: BaseException, command: str) -> None:
+    """Raise `exc` again as `BrokerUnavailable` when it is a lost broker; otherwise return."""
+    if broker_lost(exc):
+        raise BrokerUnavailable(
+            f"the broker at {proxy_endpoint()} did not answer: {exc}. "
+            f"Check the credential-proxy pod and re-run `{command}`."
+        ) from exc
+
+
+# The upgrade retrospective keeps its own state records (ledger and guards,
+# upgrade_retrospective.save_broker_records); its streams carry nothing else, so
+# `finish` never writes a carry record there.
+CARRY_EXCLUDED_AUDITS = frozenset({"upgrade-retrospective"})
+# A project's served order is dropped from the carry once its newest stamp is
+# this old: a project gone from the fleet stops growing the record.
+CARRY_PROJECT_MAX_AGE = timedelta(days=60)
+
+
+def _carry_target(audit_id: str):
+    """(store client, stream, store repo, run id) for this run's carry (#7466), or None.
+
+    Profile work only: the broker store, a task credential, and this audit's
+    own builtin schedule trigger. The shell, a run with no such trigger, a
+    canary (a shadow run, which neither restores nor records), and the
+    retrospective have none: the shell keeps its scratch, which persists.
+    """
+    if audit_id in CARRY_EXCLUDED_AUDITS:
+        return None
+    client = _report_store_client()
+    if client is None:
+        return None
+    status = _report_status()
+    run = status.task_id_from_credential()
+    trigger = status.task_trigger_stream()
+    if not run or trigger != audit_id:
+        return None
+    try:
+        repo = shadow_store_repo(audit_id)
+    except Exception as exc:  # noqa: BLE001 -- no key, no carry: the run goes on as a first run would
+        log(f"NOTE: no store key for {audit_id}'s carry ({exc}); this run reads and writes none.")
+        return None
+    return client, trigger, repo, run
+
+
+# patch_readiness's per-project served-order file under scratch
+# (READINESS_STATE_SUBDIR/<project>/READINESS_LAST_RUN_FILE there); a test
+# holds the two equal.
+READINESS_STATE_SUBDIR = "upgrade-readiness-state"
+READINESS_LAST_RUN_FILE = "last-run.json"
+# A GCP project id, with a legacy `<domain>:` prefix allowed, as collect.py's
+# KCC_TARGET_PROJECT_RE: the only directory name a restored served order is
+# written under. One path segment, never `.` or `..`.
+CARRY_PROJECT_RE = re.compile(r"(?:[a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?")
+# Where `start` keeps the carry it read, for this run's `finish`: read before
+# `finish` publishes, when the store's current record is still the previous
+# run's, so `finish` needs no store read of its own.
+CARRY_READ_TEMPLATE = "carry_read_{audit_id}.json"
+
+
+def _carry_read_path(audit_id: str) -> Path:
+    return Path(SCRATCH_DIR) / CARRY_READ_TEMPLATE.format(audit_id=audit_id)
+
+
+def _keep_carry_read(audit_id: str, run: str | None, carry: dict) -> None:
+    try:
+        _carry_read_path(audit_id).write_text(json.dumps({"run": run, "carry": carry}, sort_keys=True), encoding="utf-8")
+    except OSError:
+        return
+
+
+def _kept_carry_read(audit_id: str) -> tuple[str | None, dict] | None:
+    """(run, carry) as `start` read it; None when `start` read none (an outage) or it can't be read."""
+    try:
+        kept = json.loads(_carry_read_path(audit_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(kept, dict) or not isinstance(kept.get("carry"), dict):
+        return None
+    run = kept.get("run")
+    return (run if isinstance(run, str) else None), kept["carry"]
+
+
+def _readiness_last_run_files() -> dict[str, Path]:
+    """Every project's served-order file this scratch holds, by project."""
+    root = Path(SCRATCH_DIR) / READINESS_STATE_SUBDIR
+    return {path.parent.name: path for path in root.glob(f"*/{READINESS_LAST_RUN_FILE}")}
+
+
+def _restore_carry(audit_id: str) -> None:
+    """On profile work, put the stream's carry (#7466) back where this run's steps read it. Best-effort.
+
+    The gate's record (manifest_delta's scratch file, read by `precheck`) and
+    each project's served order (patch_readiness's `last-run.json`), from the
+    current state record. A file already in scratch stands: it is this
+    task's. No carry, or none readable, leaves scratch as it is, and the run
+    is a first run, as every run on profile work was before.
+    """
+    target = _carry_target(audit_id)
+    if target is None:
+        return
+    client, stream, repo, _ = target
+    status = _report_status()
+    try:
+        current_run, carry = status.read_carry_record(client, stream, repo)
+    except status.SeedSuperseded as exc:
+        # A carry an earlier run saved and none reachable (#10820): a full
+        # run, which suppresses nothing; the save below writes none over it.
+        log(f"WARNING: {stream}'s carry could not be read ({exc}); this run starts as a first run, and saves none.")
+        return
+    except status.ReportStoreUnavailable as exc:
+        log(f"NOTE: {stream}'s carry could not be read ({exc}); this run starts as a first run.")
+        return
+    _keep_carry_read(audit_id, current_run, carry)
+    if not carry:
+        return
+    try:
+        digest = _manifest_delta().usable_record(carry.get(status.CARRY_MANIFEST_DIGEST), audit_id)
+        path = _manifest_delta().digest_path_for(audit_id, SCRATCH_DIR)
+        if digest is not None and not path.exists():
+            path.write_text(json.dumps(digest, sort_keys=True), encoding="utf-8")
+        last_run = carry.get(status.CARRY_READINESS_LAST_RUN)
+        for project, stamps in (last_run.items() if isinstance(last_run, dict) else ()):
+            if not isinstance(stamps, dict) or not CARRY_PROJECT_RE.fullmatch(str(project)):
+                continue
+            path = Path(SCRATCH_DIR) / READINESS_STATE_SUBDIR / project / READINESS_LAST_RUN_FILE
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({str(k): str(v) for k, v in stamps.items()}, sort_keys=True), encoding="utf-8")
+        log(f"carry: restored {stream}'s carry from the store")
+    except OSError as exc:
+        log(f"WARNING: {stream}'s carry was not restored ({exc}); this run starts as a first run.")
+
+
+def _save_carry(audit_id: str, stored: dict | None) -> None:
+    """Write this scheduled profile run's carry as its state record (#7466). Best-effort: never fails the run.
+
+    The pieces: the gate's record `_record_scheduled_digest_file` just left in
+    scratch (or none, when it removed it), and each project's served order
+    patch_readiness left there, over the projects of the current record this
+    run did not serve. Only a published run writes one, so the record sits
+    beside a ring entry of its own run, where `current_run_record` finds it.
+    """
+    if not stored or is_diverted(stored) or stored.get(RUN_SCHEDULED_KEY) is not True:
+        return
+    target = _carry_target(audit_id)
+    if target is None:
+        return
+    client, stream, repo, run = target
+    status = _report_status()
+    kept = _kept_carry_read(audit_id)
+    if kept is not None:
+        current_run, carry = kept
+    else:
+        try:
+            current_run, carry = status.read_carry_record(client, stream, repo)
+        except (status.ReportStoreUnavailable, status.SeedSuperseded) as exc:
+            # An outage is not an empty carry: writing now would drop every
+            # project this run didn't serve. The record before stays current.
+            log(f"WARNING: {stream}'s carry could not be read ({exc}); this run saves none, and the next starts from the one before.")
+            return
+    if current_run == run:
+        # A `finish` again in the same task: the record is written once.
+        log(f"carry: {stream}'s carry for this run is already saved")
+        return
+    try:
+        carry = dict(carry)
+        last_run = carry.get(status.CARRY_READINESS_LAST_RUN)
+        last_run = dict(last_run) if isinstance(last_run, dict) else {}
+        for project, path in _readiness_last_run_files().items():
+            try:
+                stamps = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(stamps, dict):
+                last_run[project] = {str(k): str(v) for k, v in stamps.items()}
+        # Only what `_restore_carry` would put back, and not a project the
+        # fleet stopped serving: the newest stamp under the age limit.
+        oldest = (datetime.now(timezone.utc) - CARRY_PROJECT_MAX_AGE).strftime("%Y-%m-%dT%H:%M:%SZ")
+        last_run = {
+            project: stamps
+            for project, stamps in last_run.items()
+            if CARRY_PROJECT_RE.fullmatch(str(project)) and isinstance(stamps, dict) and max(map(str, stamps.values()), default="") >= oldest
+        }
+        if last_run:
+            carry[status.CARRY_READINESS_LAST_RUN] = last_run
+        else:
+            carry.pop(status.CARRY_READINESS_LAST_RUN, None)
+        digest = _manifest_delta().read_record(audit_id, SCRATCH_DIR)
+        if digest is not None:
+            carry[status.CARRY_MANIFEST_DIGEST] = digest
+        else:
+            carry.pop(status.CARRY_MANIFEST_DIGEST, None)
+        client.write_run_record(status.STATE_RECORD_PREFIX, stream, repo, run, status.carry_record(run, carry))
+        # A `finish` again in this task then reads its own record as current.
+        _keep_carry_read(audit_id, run, carry)
+        log(f"carry: saved this run's carry for {stream} as {status.STATE_RECORD_PREFIX}{run}")
+    except Exception as exc:  # noqa: BLE001 -- the carry is for the next run; this one has published
+        log(f"WARNING: this run's carry for {stream} was not saved ({exc}); the next scheduled run starts from the one before.")
+
+
+def _record_scheduled_digest(args: argparse.Namespace, audit_id: str, stored: dict | None) -> None:
+    """Leave the gate's record, and on profile work the run's carry, after a scheduled `finish` published."""
+    _record_scheduled_digest_file(args, audit_id, stored)
+    if getattr(args, "scheduled", False):
+        _save_carry(audit_id, stored)
+
+
+def _record_scheduled_digest_file(args: argparse.Namespace, audit_id: str, stored: dict | None) -> None:
+    """Leave the gate's record after a scheduled `finish` published. Best-effort: never fails the run.
+
+    `stored` is what `_finish` handed back: the envelope the store kept of
+    this run, or None when the store did not keep it. Only a scheduled run
+    with a manifest records one: the digest is what the next scheduled run's
+    `precheck` compares its manifest with, and a run that waived the manifest
+    leaves nothing to compare, so its record is removed and the next run is
+    a first run. A `finish` that `precheck` ran from the stored document
+    keeps the previous `last_full_run_at`.
+    """
+    if not getattr(args, "scheduled", False):
+        return
+    delta = _manifest_delta()
+    manifest_file = str(getattr(args, "manifest_file", None) or "").strip()
+    record_path = delta.digest_path_for(audit_id, SCRATCH_DIR)
+    try:
+        if not manifest_file:
+            record_path.unlink(missing_ok=True)
+            return
+        manifest = json.loads(Path(manifest_file).read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            return
+        # The record names the envelope this run stored, and only a published
+        # scheduled one: a run that was diverted (its repository unreachable)
+        # published nothing, so the next run must not read its digest as the
+        # ledger's state, and a run the store did not keep leaves nothing for
+        # `precheck` to republish. What this run stored is what `_finish`
+        # handed back, never read back from the store: after a failed write
+        # the store's newest envelope is an earlier run's, and a record naming
+        # it would pair this run's digest with that run's document.
+        if not stored or is_diverted(stored) or stored.get(RUN_SCHEDULED_KEY) is not True:
+            record_path.unlink(missing_ok=True)
+            log(
+                f"precheck: no manifest digest recorded for {audit_id}; the store holds no published "
+                "scheduled run of this finish, so the next scheduled run drafts its findings in full."
+            )
+            return
+        path = delta.record_scheduled_digest(
+            audit_id,
+            manifest,
+            time.time(),
+            full_run=_PRECHECK_VERDICT is None,
+            scratch_dir=SCRATCH_DIR,
+            envelope_finished_at=str(stored.get("finished_at") or ""),
+        )
+        log(f"precheck: recorded this scheduled run's manifest digest at {path}")
+    except Exception as exc:  # noqa: BLE001 -- the record is for the next run; this one has published
+        record_path.unlink(missing_ok=True)
+        log(
+            f"WARNING: the manifest digest for {audit_id} was not recorded: {exc}; "
+            "the next scheduled run drafts its findings in full."
+        )
+
+
+def stored_scheduled_document(audit_id: str, repo: str | None, record: dict | None = None) -> tuple[dict | None, str]:
+    """The findings document of the last scheduled run of the ledger this run publishes to, or why not.
+
+    The newest published envelope of that ledger's store (`first_stored_record`,
+    skipping a diverted one) has to be a scheduled run's (`RUN_SCHEDULED_KEY`),
+    one that did not hold the ledger open (`ledger_held_open`: its document
+    is the empty set the ledger's findings were held against, and replaying
+    it would hold the ledger again, with another comment, instead of the full
+    run the comment asks for), under this id scheme, with a `document` that
+    has a findings list, and the run the digest `record` names
+    (`envelope_finished_at`), so the digest and the document are one run's.
+    The ledger must carry no `/remediate` request
+    still owed an answer (`pending_ledger_requests`): the stored document
+    answers none, and `finish` opens a fix only for a `manifest` remediation,
+    so a request on a `manual` finding would wait until the fleet changed. A
+    newer on-demand run, a store that holds nothing, a document from another
+    scheme, a mismatched record, a pending request or a ledger that cannot be
+    read is a reason to run the audit in full, never an error: the gate costs
+    a full run when it cannot vouch for a close.
+    """
+    # A report-only run reads its envelopes under the install's store key
+    # (`shadow_store_repo`), where it writes them, and is otherwise a run with
+    # no forge: its run record and declarations are `NO_FORGE_REPO`'s, and it
+    # has no ledger issue to carry requests.
+    report_only = run_report_only(audit_id)
+    try:
+        store_repo = shadow_store_repo(audit_id) if report_only else resolve_repo_or_no_forge(audit_id, repo)
+    except Exception as exc:  # noqa: BLE001 -- a resolver failure is a reason to run in full
+        return None, f"the repository could not be resolved ({exc})"
+    run_repo = NO_FORGE_REPO if report_only else store_repo
+    try:
+        directory = report_store_dir(audit_id, store_repo)
+    except ValueError as exc:
+        return None, f"no report store for {store_repo} ({exc})"
+    key = _ledger_key(store_repo)
+    newest = first_stored_record(
+        directory, lambda envelope: _ledger_key(envelope.get("repo")) == key and not is_diverted(envelope)
+    )
+    if not newest:
+        return None, f"the report store holds no published run of {audit_id} for {store_repo}"
+    if newest.get(RUN_SCHEDULED_KEY) is not True:
+        return None, "the newest stored run of this ledger was not a scheduled run"
+    if newest.get("ledger_held_open"):
+        return None, PRECHECK_HELD_OPEN_REASON
+    if newest.get("id_scheme") != ID_SCHEME:
+        return None, "the newest stored run was written under another id scheme"
+    recorded = str((record or {}).get(_manifest_delta().RECORD_ENVELOPE_KEY) or "")
+    stored = str(newest.get("finished_at") or "")
+    if recorded and recorded != stored:
+        return None, PRECHECK_RECORD_MISMATCH_REASON.format(recorded=recorded, stored=stored)
+    document = newest.get("document")
+    if not isinstance(document, dict) or not isinstance(document.get("findings"), list):
+        return None, "the newest stored run carries no usable findings document"
+    unreplayable = stored_document_replay_problem(document, audit_id, run_repo)
+    if unreplayable:
+        return None, unreplayable
+    pending, unread = pending_ledger_requests(audit_id, run_repo)
+    if unread:
+        return None, PRECHECK_LEDGER_UNREAD_REASON.format(error=unread)
+    if pending:
+        return None, PRECHECK_PENDING_REQUESTS_REASON.format(ids=", ".join(pending))
+    return document, f"the document of the scheduled run that finished at {stored}"
+
+
+def stored_document_replay_problem(document: dict, audit_id: str, store_repo: str) -> str | None:
+    """Why `finish` cannot be run again on a stored document, or None when it can.
+
+    The store keeps the document as `finish` left it, after the passes that
+    write on it, and a close runs those passes again on a workspace `start`
+    has reset. Two kinds of state do not survive that. A remediation the carry
+    would not copy either (`_remediation_may_carry`): one that names a file
+    (the worker's `manifest` fix, or a generated one, which this run has not
+    written, so the pass would degrade it or refuse the close) or one `finish`
+    wrote a note on (a declined fix, which the pass would refuse again for
+    want of the decline; a shield, which it would write a second time). And
+    the previous run's reading of the repositories: postures it withheld
+    because a repository went unsearched, which the pass would empty; a
+    `declared[]` entry whose declaration this run's `start` did not file
+    again, which the close would keep silent; and a search record of its own
+    that would hide a repository this run's `start` did not search. Each is
+    a reason to run in full: the gate costs a full run when it cannot vouch
+    for a close.
+    """
+    unreplayable = [
+        str(finding.get("id", ""))
+        for finding in document.get("findings") or []
+        if isinstance(finding, dict)
+        and (
+            _remediation_is_file_backed(finding.get("remediation"))
+            or _harness_wrote_note(finding.get("remediation"))
+        )
+    ]
+    if unreplayable:
+        return PRECHECK_REMEDIATION_REASON.format(ids=", ".join(unreplayable))
+    if isinstance(document.get(POSTURES_WITHHELD_KEY), dict):
+        return PRECHECK_WITHHELD_REASON
+    declared = [entry for entry in document.get("declared") or [] if isinstance(entry, dict)]
+    if declared:
+        filed = read_declarations(audit_id, repo=store_repo)
+        scoped = {
+            _declaration_key(entry, with_cluster=True)
+            for entry in filed
+            if entry.get(DECLARATION_CLUSTER_FIELD)
+        }
+        fleet_wide = {
+            _declaration_key(entry, with_cluster=False)
+            for entry in filed
+            if not entry.get(DECLARATION_CLUSTER_FIELD)
+        }
+        gone = [
+            published_id(entry)
+            for entry in declared
+            if _declaration_key(entry, with_cluster=True) not in scoped
+            and _declaration_key(entry, with_cluster=False) not in fleet_wide
+        ]
+        if gone:
+            return PRECHECK_DECLARATION_GONE_REASON.format(ids=", ".join(gone))
+    if declared_intent_applies(document):
+        record = read_run_record(audit_id, repo=store_repo)
+        if record is None:
+            return PRECHECK_NO_RUN_RECORD_REASON
+        # The harness's own search, without the document's: the stored
+        # document's entries are the previous run's, and would hide a
+        # repository this run's `start` could not read.
+        own = {DECLARED_INTENT_SEARCHED_KEY: list(record.get(RUN_RECORD_SEARCHED_KEY) or [])}
+        missing = unsearched_repositories(own, record)
+        if missing:
+            return PRECHECK_UNSEARCHED_REASON.format(slugs=", ".join(missing))
+    return None
+
+
+def pending_ledger_requests(audit_id: str, store_repo: str) -> tuple[list[str], str | None]:
+    """The `/remediate` targets still owed an answer on the stream's open ledger issue, or why they are unknown.
+
+    A request a writer made that no acked or refused marker has answered
+    (`unanswered_remediate_comments`, which reads the markers and keeps
+    `all`): those are the requests a full run acts on and the stored document
+    answers none of; one already answered holds nothing, since the markers
+    are permanent and the comment is never edited, and a non-writer's is
+    refused the same on either path. A ledger that is not an issue (no
+    forge, or a forge with no issue tracker) carries no requests. A
+    repository `start` could not reach (`LedgerDecision.unreachable`) keeps
+    its ledger in the store too, but its issue could not be read at all, so
+    its requests are unknown and the reason is the probe's. The
+    conversation is read, not fetched: `read_comments` answers None for one
+    it could not read whole (a refusal, a truncated thread, an identity or a
+    standing it could not get), and that is unknown, as any other lookup
+    failure is, so the caller runs in full rather than close over a request.
+    A lost broker is neither: it is raised as from any command, so the SOP
+    waits for the broker and runs the same `precheck` again.
+    """
+    if _ledger_key(store_repo) == _ledger_key(NO_FORGE_REPO):
+        return [], None
+    try:
+        decision = finish_target(audit_id, store_repo)
+        if decision.unreachable is not None:
+            return [], decision.unreachable[1]
+        if decision.ledger != LEDGER_FORGE:
+            return [], None
+        refresh_credentials(store_repo)
+        number, _, _, _ = find_existing_issue(store_repo, audit_id)
+        if number is None:
+            return [], None
+        comments = read_comments("issue-view", store_repo, number, standing=True)
+    except BrokerUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- unknown requests are a reason to run in full
+        raise_if_broker_lost(exc, "precheck")
+        return [], str(exc)
+    if comments is None:
+        return [], PRECHECK_CONVERSATION_UNREAD
+    standing_of = {
+        str(comment.get("id", "") or ""): str(comment.get("authorAssociation", "") or "").upper()
+        for comment in comments
+        if isinstance(comment, dict)
+    }
+    pending = {
+        target
+        for request in unanswered_remediate_comments(comments)
+        if standing_of.get(str(request.get("comment_id", "") or "")) in WRITE_ASSOCIATIONS
+        for target in request.get("targets") or []
+    }
+    return sorted(pending), None
+
+
+def _close_from_stored_document(
+    args: argparse.Namespace, audit_id: str, document: dict, verdict: str, manifest_file: str, source: str
+) -> str | None:
+    """Run `finish --scheduled` on the stored document and this run's manifest.
+
+    None when `finish` published (it printed its own JSON line, with
+    `PRECHECK_KEY`); otherwise the reason the SOP continues. The document
+    goes in with each remediation's note as the worker wrote it
+    (`_strip_route_notes`): the route notes and the Config Connector
+    paragraph are `finish`'s to write again from this run's manifest; and
+    without the previous run's search record and with each `declared[]`
+    entry's declaration as this run's `start` filed it, so the ledger's
+    search line and Declared intent rows are this run's. On
+    every outcome but a publish the findings file is put back as it was, so
+    a `draft` the collector command wrote is still the one the worker fills.
+    A rejected
+    document is that reason: the manifest digested the same, but `finish` is
+    the judge of whether the document still fits it. A broker outage, and any
+    other failure of the close, is raised as it is from any command; the same
+    `precheck` is re-run once the broker answers. The stream's in-flight note
+    is released only by a close that published: after any failure the run is
+    still under way, and the SOP's own `finish` releases it.
+    """
+    path = Path(findings_path_for(audit_id))
+    previous = path.read_bytes() if path.is_file() else None
+    document = copy.deepcopy(document)
+    # This run's reading of the repositories, not the previous run's. The
+    # stored search record goes: `fold_searched_record` unions by slug, so
+    # its `owner/name@sha` would keep this run's sha out of the ledger's
+    # search line, and the gate has already held this run's own record to
+    # every repository the step names. Each `declared[]` entry takes its
+    # declaration's `repo`, `path` and `excerpt` from the file this run's
+    # `start` filed, joined as `apply_declarations` joins, so a note the
+    # owner edited or moved publishes as it stands today; the gate has
+    # already refused an entry no filed declaration matches.
+    document.pop(DECLARED_INTENT_SEARCHED_KEY, None)
+    declared = [entry for entry in document.get("declared") or [] if isinstance(entry, dict)]
+    if declared:
+        # A report-only run's `start` filed its declarations as a run with no forge.
+        store_repo = (
+            NO_FORGE_REPO
+            if run_report_only(audit_id)
+            else resolve_repo_or_no_forge(audit_id, getattr(args, "repo", None))
+        )
+        scoped, fleet_wide = _declaration_lookup(read_declarations(audit_id, repo=store_repo))
+        for entry in declared:
+            match = scoped.get(_declaration_key(entry, with_cluster=True)) or fleet_wide.get(
+                _declaration_key(entry, with_cluster=False)
+            )
+            if match is not None:
+                entry["declaration"] = {field: str(match.get(field, "")) for field in DECLARATION_FIELDS}
+    for finding in document.get("findings") or []:
+        if isinstance(finding, dict):
+            # The note as the worker wrote it, before the route notes and the
+            # cut `finish` made to fit them (`ROUTE_UNCUT_NOTE_FIELD`), as the
+            # carry puts it back: `validate_findings` drops the field, and a
+            # finding whose evidence moved is not carried, so the cut text
+            # would otherwise pass for the worker's own and the uncut note
+            # would leave the store for good.
+            _strip_route_notes(finding.get("remediation"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    close = argparse.Namespace(
+        audit=audit_id,
+        findings_file=str(path),
+        repo=getattr(args, "repo", None),
+        dry_run=False,
+        scheduled=True,
+        no_promote=False,
+        decline_fix=None,
+        manifest_file=manifest_file,
+        no_collector_manifest=None,
+    )
+    def put_back() -> None:
+        if previous is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(previous)
+
+    log(f"PRECHECK: {verdict}: closing the run from {source}")
+    set_precheck_verdict(verdict)
+    # `_finish` rather than `handle_finish`: the in-flight note is this run's,
+    # and on every failure the run goes on (the SOP's next step is the same
+    # `precheck` once more, then the rest of the SOP, whose own `finish`
+    # releases it), so only a close that published releases it here.
+    run_id = this_run_id(audit_id)
+    try:
+        stored = _finish(close, audit_id)
+    except BrokerUnavailable:
+        put_back()
+        raise
+    except ValidationError as exc:
+        put_back()
+        return f"finish did not take the stored document ({exc}){PRECHECK_CONTINUES_SUFFIX}"
+    except Exception as exc:
+        put_back()
+        raise_if_broker_lost(exc, "precheck")
+        raise
+    except BaseException:
+        # A close that died on anything else: the worker continues from the
+        # draft it had, and `main` reports the failure as for any command.
+        put_back()
+        raise
+    else:
+        # While the verdict is still set: the record keeps `last_full_run_at`.
+        _mark_finished(audit_id, run_id, stored)
+        release_in_flight(audit_id)
+        _record_scheduled_digest(close, audit_id, stored)
+        discard_run_workspace(audit_id, run_id, "precheck")
+    finally:
+        set_precheck_verdict(None)
+    return None
+
+
+def handle_precheck(args: argparse.Namespace) -> None:
+    """The delta gate between the SOP's collector command and the drafting by hand.
+
+    Reads the manifest the collector just wrote, digests it
+    (`manifest_delta.manifest_digest`) and compares it with the digest the
+    last scheduled `finish` recorded. On a scheduled run whose fleet is
+    `unchanged`, it writes the last scheduled run's stored document to
+    `findings_path` and runs `finish --scheduled` on it with this run's
+    manifest, so the cross-check, the ledger comparison and the `silent_ok`
+    rule are `finish`'s own; the JSON line is then `finish`'s, plus
+    `precheck: unchanged`. In every other case it prints one JSON line with
+    the `verdict`, `closed: false` and the `reason`, and the SOP continues.
+    """
+    audit_id = validate_audit_id(args.audit)
+    scheduled = bool(getattr(args, "scheduled", False))
+    manifest_file = str(getattr(args, "manifest_file", None) or "").strip()
+    if not manifest_file:
+        raise ValidationError("--manifest-file: give the path of the manifest the collector wrote.")
+    manifest = load_manifest(manifest_file, audit_id, command="precheck")
+    delta = _manifest_delta()
+    run_llm, verdict = delta.should_run_llm_synthesis(
+        audit_id, manifest, datetime.now(timezone.utc).timestamp(), scratch_dir=SCRATCH_DIR
+    )
+    reasons = {
+        delta.VERDICT_FIRST_RUN: PRECHECK_REASON_FIRST_RUN,
+        delta.VERDICT_FINDINGS_CHANGED: PRECHECK_REASON_FINDINGS_CHANGED,
+        delta.VERDICT_PERIODIC_REFRESH: PRECHECK_REASON_PERIODIC_REFRESH,
+    }
+    line: dict[str, Any] = {PRECHECK_VERDICT_KEY: verdict, PRECHECK_CLOSED_KEY: False}
+    if not scheduled:
+        line[PRECHECK_REASON_KEY] = PRECHECK_NOT_SCHEDULED_REASON
+    elif run_llm:
+        line[PRECHECK_REASON_KEY] = reasons.get(verdict, verdict)
+    elif run_shadow(audit_id):
+        # The stored document is the live stream's; a shadow run publishes
+        # only through its own `finish --store-only`.
+        line[PRECHECK_REASON_KEY] = PRECHECK_SHADOW_REASON + PRECHECK_CONTINUES_SUFFIX
+    else:
+        document, source = stored_scheduled_document(
+            audit_id, getattr(args, "repo", None), delta.read_record(audit_id, SCRATCH_DIR)
+        )
+        if document is None:
+            line[PRECHECK_REASON_KEY] = f"{source}{PRECHECK_CONTINUES_SUFFIX}"
+        else:
+            reason = _close_from_stored_document(args, audit_id, document, verdict, manifest_file, source)
+            if reason is None:
+                return
+            line[PRECHECK_REASON_KEY] = reason
+    log(f"PRECHECK: {verdict}: {line[PRECHECK_REASON_KEY]}")
+    print(json.dumps(line))
 
 
 def findings_predate_run(path: str, audit_id: str) -> str | None:
@@ -22000,12 +29530,75 @@ def findings_predate_run(path: str, audit_id: str) -> str | None:
     return str(started_raw)
 
 
-def _finish(args: argparse.Namespace, audit_id: str) -> None:
+def kcc_paragraph_index(
+    repo: str, probe: "_RepositoryProbe | None", roots: list[tuple[str, Path]]
+) -> dict[KccKey, KccDeclaration]:
+    """The index the Config Connector paragraph names a declaration from:
+    the clones in `roots`, and in content mode first the paragraph's own read
+    of the probe's snapshot (every kind, `every_kind`), apart from the gcloud
+    check's. `finish` and `remediate` build it the same way. With no `probe`
+    (a dry run), only the clones are read."""
+    if probe is None or not content_mode():
+        return kcc_declaration_index(roots)
+    scanned = _kcc_paragraph_scan(repo, probe)
+    if scanned is None and probe.narrow:
+        # The whole tree is over the ceiling, so no snapshot is held, and the
+        # paragraph reads every declaration, which no narrow snapshot holds.
+        log(
+            f"WARNING: the Config Connector paragraph names no declaration file: {repo} is too "
+            f"large for one snapshot; an operator can raise the broker's {BROKER_SNAPSHOT_CEILING_ENV}"
+        )
+    elif scanned is None:
+        log(
+            f"WARNING: the Config Connector paragraph could not take a snapshot of {repo} "
+            f"({probe.unavailable}); a paragraph can name no declaration file that the repository has."
+        )
+    return kcc_declaration_index(roots, scanned)
+
+
+def _kcc_paragraph_scan(repo: str, probe: _RepositoryProbe) -> "dict[KccKey, KccDeclaration] | None":
+    """The declarations that the Config Connector paragraph names a file
+    from, over every kind (`every_kind`), or None with no snapshot.
+
+    It uses the probe's snapshot when the probe already took one. Otherwise
+    the probe takes it, with its retry (`_RepositoryProbe.broker`), and a
+    probe that has used its attempts takes none."""
+    snap = probe.broker()
+    if snap is None:
+        return None
+    return kcc_declarations_via_broker(repo, snap, every_kind=True)
+
+
+def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
+    """Publish the run and hand back the envelope the store kept of it, or None.
+
+    None after a dry run, and after a publish whose store write failed:
+    `_record_scheduled_digest` reads it as "no envelope of this run to
+    record", since reading the store back would find an earlier run's.
+    """
     # Only a scheduled run can be silent. The cron prompt passes
     # `--scheduled`; an on-demand run does not, so its `silent_ok` is always
     # False and the person who asked gets an answer.
     scheduled = bool(getattr(args, "scheduled", False))
-    data = load_findings(args.findings_file, audit_id, command="finish")
+    # The shadow gate, here and not only in `handle_finish`: `precheck`'s
+    # close calls this directly, and a shadow task must not publish live by
+    # any path.
+    if run_shadow(audit_id) and not args.dry_run and not getattr(args, "store_only", False):
+        raise ValidationError(
+            f"this task is a shadow run ({SHADOW_TASK_ENV}=true): it publishes only with "
+            f"{STORE_ONLY_FLAG}, which keeps the report in the store and nothing else."
+        )
+    set_sweep_waived(getattr(args, "no_promote", False))
+    # Read before the checks below tie this run to its `start`: a later
+    # `start` can rewrite the run record while this run publishes.
+    run_started = run_started_iso(audit_id, datetime.now(timezone.utc))
+    assembled = bool(getattr(args, "assembled", False))
+    if assembled:
+        check_assembled(args.findings_file)
+    data = load_findings(args.findings_file, audit_id, command="finish", expiry_day=run_start_day(audit_id))
+    # The route notes' second source (`route_evidence`), only from a document
+    # the check above vouches for, and off every published finding.
+    locations = take_assembled_locations(data["findings"], assembled=assembled)
     stale_since = findings_predate_run(args.findings_file, audit_id)
     if stale_since:
         raise ValidationError(
@@ -22035,6 +29628,10 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
         # Before anything reads `evidence` — the dry-run preview and the ledger
         # body both do — so what renders is what the collector observed.
         adopted = adopt_collector_evidence(data["findings"], manifest)
+        adopt_collector_notes(data, manifest)
+        adopt_uncovered_recommendations(data, manifest)
+        # Before the dry-run split, so the preview refuses what the real run refuses.
+        refuse_resolved_over_notes(data, manifest)
         if adopted:
             shown = ", ".join(adopted[:MANIFEST_LOG_IDS])
             if len(adopted) > MANIFEST_LOG_IDS:
@@ -22043,6 +29640,9 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
                 f"evidence: adopted the collector's command and excerpt for "
                 f"{len(adopted)} of {len(data['findings'])} finding(s) — {shown}"
             )
+        # Before the join: a hand-written `declared[]` entry for a pool the
+        # collector reports at its ceiling is a declared fault, and exits 2.
+        reject_declared_ceiling_pools(data, manifest)
     # The marker lifts a coverage gap only as the collector's word, which only
     # `cross_check_manifest` can hold the document to; without a manifest it
     # would be the worker's own claim that the fleet holds no clusters.
@@ -22099,7 +29699,11 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
     # when `--repo` was given.
     unreachable: tuple[str, str] | None = None
     decision: LedgerDecision | None = None
-    if args.dry_run:
+    store_only = bool(getattr(args, "store_only", False))
+    # A report-only run (#11071), decided by the task; a shadow run wins.
+    report_only = not store_only and run_report_only(audit_id)
+    if args.dry_run or store_only or report_only:
+        # A shadow run and a report-only run, like a dry run, ask the forge nothing.
         repo_hint = opt_repo
     else:
         decision = finish_target(audit_id, opt_repo)
@@ -22114,9 +29718,27 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
     # issue, and a dry run does not ask the forge for it. `_dry_run_repo`
     # gives the real run its resolved repository, and a dry run the same
     # repository on a best-effort basis.
-    previous_document = previous_run_document(audit_id, _dry_run_repo(audit_id, repo_hint))
+    # A shadow run reads its own stream under the install's key, so its
+    # wording never comes from the live stream's record or a forge lookup.
+    # The preview of a shadow run (`--dry-run` in a shadow task) reads what
+    # the shadow run will, so the two publish the same words.
+    # A report-only run reads its own stream under the install's key, which
+    # is the key it writes.
+    is_shadow = store_only or run_shadow(audit_id)
+    shadow_repo = shadow_store_repo(audit_id) if is_shadow or report_only else None
+    previous_document = (
+        previous_run_document(shadow_stream(audit_id), shadow_repo)
+        if is_shadow
+        else previous_run_document(audit_id, shadow_repo)
+        if report_only
+        else previous_run_document(audit_id, _dry_run_repo(audit_id, repo_hint))
+    )
     for fid in carry_unchanged_findings(data["findings"], previous_document):
         log(f"{fid}: unchanged since the previous run; its wording is carried forward.")
+    # After the carry, so a kept command is judged too; before the passes that
+    # write notes, so they write on what the run publishes.
+    for fid, rule in withhold_rule_failing_remediations(data["findings"]):
+        log(f"{fid}: a command in its remediation or recommendation is not published ({rule}).")
     # After the carry: an impact sentence that tells which arm of a check
     # fired is an observation, not wording, so a corrected one must replace
     # a carried one.
@@ -22151,6 +29773,16 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
     findings = list(data["findings"])
     declared = list(data.get("declared") or [])
     now = datetime.now(timezone.utc)
+    # Before anything renders a finding's text: the ledger body and the
+    # stored document both carry it, and a relative age in it is read for as
+    # long as the finding stands.
+    dated = anchor_relative_ages(findings, now)
+    if dated:
+        log(
+            f"dated {len(dated)} relative age(s) in finding text to this run "
+            f"({now.strftime(RELATIVE_AGE_DATE_FORMAT)}): {', '.join(dated[:MANIFEST_LOG_IDS])}"
+            + (", …" if len(dated) > MANIFEST_LOG_IDS else "")
+        )
     # The phase timers. `inspect_s` is from `start` to here, `publish_s` is
     # from here to the JSON line, and `collect_s` is the collector's own run.
     # They are report data only and cannot make the run fail.
@@ -22169,16 +29801,47 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
 
     if args.dry_run:
         _handle_finish_dry_run(
-            audit_id, data, now, repo=opt_repo, manifest=manifest, waiver=waiver, record=record
+            audit_id, data, now, repo=opt_repo, manifest=manifest, waiver=waiver, record=record, locations=locations
         )
         return
 
-    repo = repo_hint
-    if repo == NO_FORGE_REPO:
-        _finish_without_forge(
+    if store_only:
+        return _finish_without_forge(
             audit_id,
             data,
             now,
+            run_started=run_started,
+            manifest=manifest,
+            waiver=waiver,
+            timers=timer_payload,
+            scheduled=scheduled,
+            shadow_to=shadow_stream(audit_id),
+            shadow_repo=shadow_repo,
+        )
+
+    if report_only:
+        # Live on the audit's own stream, under the key the broker lets a
+        # profile write; the store is all it writes.
+        return _finish_without_forge(
+            audit_id,
+            data,
+            now,
+            run_started=run_started,
+            manifest=manifest,
+            waiver=waiver,
+            timers=timer_payload,
+            scheduled=scheduled,
+            shadow_repo=shadow_repo,
+            report_only=True,
+        )
+
+    repo = repo_hint
+    if repo == NO_FORGE_REPO:
+        return _finish_without_forge(
+            audit_id,
+            data,
+            now,
+            run_started=run_started,
             manifest=manifest,
             waiver=waiver,
             timers=timer_payload,
@@ -22186,7 +29849,6 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
             unreachable=unreachable,
             probe=decision.probe if decision is not None else REACHABILITY_PROBE_VERB,
         )
-        return
     earlier = earlier_finish(audit_id, repo, now)
     noun = _proposal_noun(repo)
     refresh_credentials(repo)
@@ -22218,8 +29880,8 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
     # has none and reads a snapshot, and only when a finding could match, so
     # a run with no such fix costs no round trip.
     kcc_prebuilt: dict[KccKey, KccDeclaration] = {}
-    # One snapshot for the run's repository questions; deleted after the
-    # generated fixes are planned below.
+    # The run's repository questions share one snapshot, or in narrow mode a
+    # few kept for the run; deleted after the generated fixes are planned below.
     probe = _RepositoryProbe(repo, root)
     # The worker's budget is still in those files; it names nothing the
     # repository holds, so the name search reads past it.
@@ -22227,28 +29889,49 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
     # Closed after planning below, and at exit if anything between raises, so
     # a failed `finish` does not leave its snapshot on the disk.
     atexit.register(probe.close)
-    if content_mode() and any(_kcc_candidate(finding) for finding in findings):
-        # The probe's snapshot is the scan's, and a failed one is retried once
-        # on the probe's count: the backstop keeps its retry, and planning,
-        # which fails safe without the snapshot, takes none.
-        snap = probe.broker() or probe.broker()
-        if snap is None:
+    # The Config Connector paragraph names the declaration of a stalled
+    # object (`disclose_stalled_kcc_remediations`), so a finding whose own
+    # object can be stalled needs a declaration index (below).
+    kcc_index_wanted = kcc_index_needed(findings, manifest)
+    gcloud_check_wanted = any(_kcc_candidate(finding) for finding in findings)
+    if content_mode() and gcloud_check_wanted:
+        # The probe's snapshot is the scan's; `broker` makes its retry itself.
+        snap = probe.broker()
+        if snap is None and probe.narrow:
+            # The scan reads every declaration in the tree, which no narrow
+            # snapshot holds.
+            log(
+                f"WARNING: the Config Connector scan was skipped: {repo} is too large for one "
+                "snapshot; gcloud fixes publish as written"
+            )
+        elif snap is None:
             log(
                 f"WARNING: the Config Connector scan could not take a snapshot of "
                 f"{repo} through the broker ({probe.unavailable}); gcloud fixes "
                 "publish as written"
             )
-        else:
+        elif not kcc_index_wanted:
             kcc_prebuilt = kcc_declarations_via_broker(repo, snap)
+    kcc_roots = kcc_declaration_roots(audit_id, root, record)
+    kcc_index = kcc_paragraph_index(repo, probe, kcc_roots) if kcc_index_wanted else {}
+    # When both need an index, the gcloud check takes the paragraph's, which
+    # holds every kind from the same snapshot and clones in the same order;
+    # it looks up only the container kinds (`_first_declaration`), so its
+    # answer is the same, and the snapshot and each clone are read once.
+    # With no possible stall, the gcloud check reads only its own kinds.
+    gcloud_roots = kcc_roots
+    if kcc_index_wanted and gcloud_check_wanted:
+        gcloud_roots, kcc_prebuilt = [], kcc_index
     for fid in degrade_reverted_gcloud_remediations(
-        findings, kcc_declaration_roots(audit_id, root, record), prebuilt=kcc_prebuilt
+        findings, gcloud_roots, prebuilt=kcc_prebuilt
     ):
         log(
             f"WARNING: {fid}'s gcloud remediation changes a field a Config "
             "Connector declaration holds, so it would be reverted on the next "
             "reconcile; it is published as manual, naming the file to change."
         )
-    # After the Config Connector scan, which keeps both of the probe's opens.
+    # After the Config Connector scan, whose one call may use both of the
+    # probe's attempts.
     # A new file in a Kustomize root that its kustomization does not list
     # renders nothing, so the fix publishes as `manual` and names the
     # `resources:` line to add. The worker cannot fix this in one file, so
@@ -22342,12 +30025,13 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
     if decision is not None and decision.store_ledger:
         # The forge has no issue tracker, or no labels: the ledger goes to the
         # report store and chat, and the fixes still open on the forge.
-        _finish_store_ledger(
+        return _finish_store_ledger(
             audit_id,
             decision,
             args,
             data,
             now,
+            run_started=run_started,
             manifest=manifest,
             record=record,
             root=root,
@@ -22366,8 +30050,9 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
             noun=noun,
             timers=timer_payload,
             scheduled=scheduled,
+            kcc_index=kcc_index,
+            locations=locations,
         )
-        return
     existing_issue, existing_url, existing_body, existing_title = find_existing_issue(
         repo, audit_id
     )
@@ -22404,6 +30089,19 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
             "a rename as a fix."
         )
     filed_cut = previous_filed_ids(memory, previous_body, existing_issue, stale_scheme)
+    # Every id the ledger carried, for the stale close's reading of an
+    # unlabelled pull request: the body's block, the stored document behind
+    # it, and the complete block of a body that cut findings for space. The
+    # block is read off the body itself, not only through `filed_cut`: a
+    # memory seeded from the issue, or the empty document a held-open run
+    # stored over that seed, has no document that names the cut ids.
+    ledger_ids_known = sorted(
+        set(previous_ids) | set(_stored_finding_places(memory)) | filed_cut | body_filed_ids(previous_body)
+    )
+    # A noted object a previous finding carries is held as a still-flagged one
+    # is (`noted_ids`). Every id the ledger carried, not only the body's
+    # block: a finding the body cut for space has a fix to keep open too.
+    still_flagged |= still_flagged_ids(manifest, data, ledger_ids_known)
     # Where the last scheduled run's ids are read from (see `scheduled_ids`
     # below). Read here, so the run's first `finish` saves what it read with
     # the baseline.
@@ -22469,7 +30167,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
     if manifest is not None and not memory_lost:
         held_entries, held_dropped = cap_held_entries(
             collector_held_entries(
-                manifest, data, exclude=held_exclude, previous_body=previous_body
+                manifest, data, exclude=held_exclude, previous_body=previous_body, carried_ids=ledger_ids_known
             )
         )
     elif manifest is None and not memory_lost:
@@ -22553,6 +30251,21 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
     # The partial all-clear comment goes on the issue, which every run
     # writes to, so it compares with the last stored run of either kind.
     coverage_moved_on_issue = coverage_changed(gaps, memory)
+    # Whether the speak-once set (`speak_once_ids`: the noted objects and the
+    # set-aside keys) changed since the last scheduled run. Both silence
+    # verdicts below use it: the set speaks once when it changes
+    # (`noted_set_changed`) — a new noted object or set-aside, or one that
+    # cleared — and an unchanged one does not wake the channel. The notes
+    # themselves stay on the JSON line, the ledger and the stored report on
+    # every run.
+    # Against the run's first read on a later `finish` of the same run or
+    # its re-run after a death (`run_noted_baseline`): the earlier `finish`
+    # stored this run's set, and reading it back would drop the change and
+    # the Visible-again line.
+    noted_baseline = run_noted_baseline(baseline, scheduled_memory)
+    speak_once = speak_once_ids(manifest)
+    noted_moved = noted_set_changed_against(speak_once, noted_baseline)
+    noted_cleared = noted_cleared_against(speak_once, noted_baseline) if noted_moved else []
     # A gap holds `resolved` at 0, so a finding that the stored run listed
     # and this run does not publish would leave the ledger with nothing said.
     # Such a run speaks, also when its gaps did not change. Published means
@@ -22650,6 +30363,14 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
                 "unchanged. A hold is released only by a manifest run that no longer "
                 "emits the id, a `declared` entry, or the document carrying it."
             )
+        elif entry.get(NOTED_HELD_KEY):
+            # The noted wording, as the clean branch and the store path say
+            # it: the collector does not flag this object, it could not see
+            # it, so "still emits a candidate" would be false.
+            log(
+                f"NOT VISIBLE: {entry['id']} is on the ledger, absent from this "
+                f"document, and {NOTED_HOLD_CAUSE}; protected rather than resolved."
+            )
         else:
             log(
                 f"HELD: {entry['id']} is on the ledger, absent from this document, and "
@@ -22674,10 +30395,23 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
     held_collector_ids = [] if carried_without_manifest else [e["id"] for e in held_entries]
     held_carried_ids = [e["id"] for e in held_entries] if carried_without_manifest else []
 
+    # Read ahead of the plan, so a budget a person asked for is planned even
+    # when an earlier pull request for it merged or closed
+    # (`plan_generated_fixes`); the requests below parse the same comments.
+    # Only with a manifest, which every budget `finish` writes is built from:
+    # a run without one reads them where it always did. A clean run reads its
+    # own, so nothing is fetched for one.
+    early_comments = (
+        fetch_issue_comments(repo, existing_issue)
+        if findings and existing_issue and answers_remediate and manifest is not None
+        else None
+    )
     fix_plan = _plan_remediation_files(
         audit_id, repo, args, data, findings,
         manifest=manifest, record=record, root=root, probe=probe,
-        promised=promised, degraded=degraded, unlisted=unlisted,
+        promised=promised, degraded=degraded, unlisted=unlisted, kcc_index=kcc_index,
+        requested_at=remediate_request_times(early_comments or []),
+        locations=locations,
     )
     remediation_prs, sweep_on = fix_plan.remediation_prs, fix_plan.sweep_on
     unlinked_paths, file_url, file_ref = fix_plan.unlinked_paths, fix_plan.file_url, fix_plan.file_ref
@@ -22712,6 +30446,13 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
         collector_held = held_entries if existing_issue else []
         collector_held_ids = [entry["id"] for entry in collector_held]
         already_held = {entry["id"] for entry in unaccounted}
+        # The held comment marks a noted object as one: keep the mark on an
+        # entry the document's own check also left unaccounted.
+        noted_held = {e["id"] for e in collector_held if e.get(NOTED_HELD_KEY)}
+        unaccounted = [
+            {**entry, NOTED_HELD_KEY: True} if entry["id"] in noted_held else entry
+            for entry in unaccounted
+        ]
         unaccounted = sorted(
             unaccounted + [e for e in collector_held if e["id"] not in already_held],
             key=lambda entry: entry["id"],
@@ -22723,6 +30464,8 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
                     "collector manifest and this run passed none, so it is not "
                     "resolved whatever the document says; the ledger stays open."
                 )
+            elif fid in noted_held:
+                log(f"NOT VISIBLE: {fid} is on the ledger and {NOTED_HOLD_CAUSE}; the ledger stays open.")
             else:
                 log(
                     f"STILL FLAGGED: {fid} is on the ledger and the collector still "
@@ -22738,6 +30481,29 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
                 f"`{entry['check']}` ran there again, but it is neither reported "
                 "nor in resolved_because; the ledger stays open."
             )
+        # The previous findings on a cluster this run listed nowhere, when
+        # the close is otherwise going ahead. It retires them with the
+        # ledger, since the run's fleet listing has no such cluster, but it
+        # says so, keeps their fixes open and does not count them as
+        # resolved: nobody read them this run (#4901). Emptied below when the
+        # conversation could not be read, because then nothing closes.
+        retired = (
+            unlisted_previous_findings(previous_body, data, memory)
+            if existing_issue and delta_known and not gaps and not unaccounted
+            else []
+        )
+        retired_ids = {entry["id"] for entry in retired}
+        if retired:
+            # Said again with the retired ids out of `resolved`: the entry
+            # was computed before the clean branch knew them.
+            since_scheduled = since_last_scheduled(
+                ids_moved,
+                scheduled_memory,
+                scheduled_ids,
+                published_ids,
+                not_resolved=sorted(retired_ids),
+                counted_against_record=bool(existing_issue),
+            )
         prs_closed = (
             []
             if (gaps or unaccounted) and not shielded_namespaces
@@ -22748,7 +30514,9 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
                 # body budget dropped — is still a fix for a live condition.
                 # Nor is a previous finding on a target this run did not
                 # check (`unread_ids`): absence there is not evidence of a fix.
-                repo, audit_id, remediation_prs, still_flagged | unread_ids, previous_titles, {}, now,
+                # Nor is one retired unread (`retired_ids`): its close would
+                # say the finding no longer reproduces, which nobody checked.
+                repo, audit_id, remediation_prs, still_flagged | unread_ids | retired_ids, previous_titles, {}, now,
                 # Over a gap or an unaccounted finding the close acts on the
                 # namespaces `start`'s file declares and on nothing the
                 # worker wrote; a complete run keeps the shield's ids too.
@@ -22760,6 +30528,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
                 shielded_only=bool(gaps or unaccounted),
                 noun=noun,
                 sweep_off=not sweep_on,
+                previous_ids=ledger_ids_known,
             )
         )
         conversation_unread = False
@@ -22814,8 +30583,16 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
                     for t in targets
                     if t in unread_ids and t not in withheld_ids and t not in flagged
                 ]
+                # And one naming a finding the close retires unread: its
+                # cluster is in neither scope list, so "no longer reproduces"
+                # is a claim nobody checked, and the all-clear says so.
+                retired_asked = [
+                    t
+                    for t in targets
+                    if t in retired_ids and t not in withheld_ids and t not in flagged
+                ]
                 covered = [t for t in targets if t in covered_by_id]
-                if held or flagged or unread:
+                if held or flagged or unread or retired_asked:
                     reply_to_deferrals(
                         repo,
                         existing_issue,
@@ -22825,12 +30602,18 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
                                 "author": request.get("author", "someone"),
                                 "reasons": [deferral_reason(t) for t in held]
                                 + [
-                                    collector_hold_reason(t, noun)
+                                    noted_hold_reason(t, noun)
+                                    if t in noted_ids(manifest)
+                                    else collector_hold_reason(t, noun)
                                     if t in held_ids
                                     else collector_candidate_reason(t, noun)
                                     for t in flagged
                                 ]
-                                + [unread_hold_reason(t, noun) for t in unread],
+                                + [unread_hold_reason(t, noun) for t in unread]
+                                + [
+                                    RETIRED_HOLD_REASON.format(target=t, noun=noun)
+                                    for t in retired_asked
+                                ],
                             }
                         ],
                         clean_comments,
@@ -22876,6 +30659,16 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
         # The body `refresh_coverage_ledger` wrote, when it wrote one.
         refreshed_body: str | None = None
         held_unread = bool(existing_issue and conversation_unread)
+        if held_unread:
+            # Nothing closes, so nothing is retired.
+            retired = []
+        for entry in retired:
+            log(
+                f"RETIRED UNLISTED: {entry['id']} ({entry['object']} in {entry['cluster']}) "
+                "is on the ledger and this run listed its cluster in neither "
+                "scope.clusters nor scope.skipped; it is retired with the ledger, "
+                "not confirmed fixed, and its fix stays open."
+            )
         if held_unread and not gaps and not unaccounted:
             # A clean run that could not read the ledger's conversation cannot
             # tell whether a `/remediate` stands on it, and closing would leave
@@ -22980,7 +30773,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
             post_comment(
                 repo,
                 existing_issue,
-                render_clean_comment(audit_id, data, now, gaps=gaps, noun=noun),
+                render_clean_comment(audit_id, data, now, gaps=gaps, noun=noun, retired=retired),
                 what="all-clear comment",
             )
             # Completed, not "not planned": a closed ledger means the fleet is
@@ -22999,7 +30792,9 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
             # with it. Without this, the closed issue still counts the findings
             # in its title and shows each one as `open`. After and not before:
             # if the close fails, an open ledger must not show an all-clear.
-            if not close_ledger_reads_clean(repo, existing_issue, audit_id, existing_body, now):
+            if not close_ledger_reads_clean(
+                repo, existing_issue, audit_id, existing_body, now, retired_ids=retired_ids
+            ):
                 log(
                     f"WARNING: issue #{existing_issue} is closed, but its title and body "
                     "could not be changed; it still shows its findings as open. The "
@@ -23027,7 +30822,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
                 {
                     "title": coverage_issue_title(audit_id, gaps),
                     "body": rendered.body,
-                    "labels": ["agent:audit", f"audit:{audit_id}"],
+                    "labels": ledger_labels(audit_id),
                 },
             ).get("issue") or {}
             existing_url = str(opened.get("url") or "") or None
@@ -23056,12 +30851,18 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
         # about is gone whatever it was called. The coverage guard still
         # applies, because "nothing found" over an unchecked fleet is not the
         # same as "nothing there".
-        clean_resolved = 0 if (gaps or unaccounted or held_unread) else len(previous_ids)
+        # Less the findings retired unread: a close over them is news, and
+        # "resolved" is not the word for it.
+        clean_resolved = (
+            0 if (gaps or unaccounted or held_unread) else len(previous_ids) - len(retired)
+        )
         # Whether a scheduled run would be quiet. An on-demand run is never
         # silent, but when this is True it is no news (`silent_floor`).
         clean_quiet = not (
             clean_resolved
+            or retired
             or ids_moved
+            or noted_moved
             or coverage_moved
             or unreported_under_gap
             or prs_closed
@@ -23075,6 +30876,11 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
             # account for. A distinct word because the worker relays
             # this line, and "clean" is the one thing it is not.
             "status": "HELD" if unaccounted or held_unread else "CLEAN",
+            **precheck_payload(),
+            # The targets' notes, on every status: the line is what the worker
+            # relays, and on a clean run with no ledger it is the only place.
+            **notes_payload(data),
+            **report_notes_payload(data),
             "issue_url": existing_url,
             "new": 0,
             "resolved": clean_resolved,
@@ -23109,9 +30915,15 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
             # Only when not empty, so a run without it prints the line it
             # printed before.
             **({UNREPORTED_UNDER_GAP_KEY: unreported_under_gap} if unreported_under_gap else {}),
+            # The previous findings the close retired unread, on clusters this
+            # run listed nowhere; only when there are some.
+            **({RETIRED_UNLISTED_KEY: [entry["id"] for entry in retired]} if retired else {}),
             # Only on a scheduled run that speaks because its ids moved
             # (`SINCE_SCHEDULED_KEY`).
             **since_scheduled,
+            # Only when the run speaks because the noted set changed.
+            **({NOTED_CHANGED_KEY: True} if scheduled and noted_moved else {}),
+            **({NOTED_CLEARED_KEY: noted_cleared} if scheduled and noted_cleared else {}),
             # No findings, so no sweep and nothing for it to pass over.
             **collector_payload([]),
             **timer_payload(),
@@ -23179,62 +30991,75 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
             now,
             news=not clean_quiet or bool(payload.get(SILENT_FLOOR_KEY)),
         )
-        write_report(
+        envelope = report_envelope(
             audit_id,
-            report_envelope(
-                audit_id,
-                payload,
-                data,
-                now,
-                repo=repo,
-                issue_number=stored_issue,
-                ledger_body=stored_body,
-                new_ids=[],
-                resolved_ids=[] if body_untouched or gaps or unaccounted else previous_ids,
-                rendered_ids=stored_ids,
-                ledger_document=ledger_document,
-                ledger_held_open=body_untouched,
-                delta_known=delta_known,
-                reported_under_gap=reported_under_gap,
-                scheduled=scheduled,
-                scheduled_coverage_gaps=next_scheduled_value(scheduled, gaps, scheduled_gaps_baseline(memory)),
-                # A body left untouched still publishes the previous ids, so
-                # a scheduled run stores those as the scheduled baseline,
-                # with what the run published: the postures it withheld are
-                # in no body block.
-                scheduled_published_ids=(
-                    sorted(set(stored_ids) | published_ids)
-                    if scheduled and body_untouched
-                    else next_scheduled_ids
-                ),
-                scheduled_reported_under_gap=next_scheduled_reported,
-                open_issue_number=open_issue,
-                not_rechecked=not_rechecked,
-            ),
+            payload,
+            data,
             now,
-            ledger_unchanged=body_untouched,
+            repo=repo,
+            issue_number=stored_issue,
+            ledger_body=stored_body,
+            new_ids=[],
+            resolved_ids=(
+                []
+                if body_untouched or gaps or unaccounted
+                else sorted(set(previous_ids) - retired_ids)
+            ),
+            rendered_ids=stored_ids,
+            ledger_document=ledger_document,
+            ledger_held_open=body_untouched,
+            delta_known=delta_known,
+            reported_under_gap=reported_under_gap,
+            scheduled=scheduled,
+            scheduled_coverage_gaps=next_scheduled_value(scheduled, gaps, scheduled_gaps_baseline(memory)),
+            # A body left untouched still publishes the previous ids, so
+            # a scheduled run stores those as the scheduled baseline,
+            # with what the run published: the postures it withheld are
+            # in no body block.
+            scheduled_published_ids=(
+                sorted(set(stored_ids) | published_ids)
+                if scheduled and body_untouched
+                else next_scheduled_ids
+            ),
+            scheduled_noted_ids=next_scheduled_value(
+                scheduled, speak_once, scheduled_noted_baseline(scheduled_memory)
+            ),
+            scheduled_reported_under_gap=next_scheduled_reported,
+            open_issue_number=open_issue,
+            not_rechecked=not_rechecked,
+            started_at=run_started,
         )
         # A HELD line prints no counts, so it keeps its own label.
         whole_run = baseline.from_entry and payload["status"] == "CLEAN"
-        run_resolved = 0 if gaps else len(baseline.ids)
-        append_chat_report(
-            audit_id,
-            repo,
-            render_chat_report(
+        run_resolved = 0 if gaps else len(set(baseline.ids) - retired_ids)
+        whole_run_payload = whole_run_chat_payload(
+            payload, baseline, scheduled, published_ids, gaps, reported_under_gap, retired_ids
+        )
+        def render_text() -> str:
+            return render_chat_report(
                 audit_id,
-                whole_run_chat_payload(payload, baseline, scheduled, published_ids, gaps, reported_under_gap)
-                if whole_run
-                else payload,
+                whole_run_payload if whole_run else payload,
                 data,
                 baseline.known if whole_run else delta_known,
                 (0, run_resolved) if whole_run else None,
-            ),
+            )
+
+        chat_text = attach_chat_report(envelope, render_text, bool(payload["silent_ok"]))
+        stored = write_report(audit_id, envelope, now, ledger_unchanged=body_untouched)
+        # A render that failed above fails here again, after the store write,
+        # as it did before the envelope carried the report.
+        chat_text = render_text() if chat_text is None else chat_text
+        append_chat_report(
+            audit_id,
+            repo,
+            chat_text,
             now,
             refinish=bool(payload.get(REFINISH_KEY)),
             whole_run=whole_run,
         )
+        log_report_notes_reminder(payload)
         print(json.dumps(payload))
-        return
+        return envelope if stored else None
 
     # --- Findings: publish the ledger, then propose fixes separately. ---
     # Every finding in the document reproduces by definition — the resolved ones
@@ -23282,7 +31107,9 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
         )
 
     ledger_comments = (
-        fetch_issue_comments(repo, existing_issue)
+        early_comments
+        if early_comments is not None
+        else fetch_issue_comments(repo, existing_issue)
         if existing_issue and answers_remediate
         else []
     )
@@ -23295,10 +31122,11 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
         collector_flagged=candidate_only,
         noun=noun,
         unread_held=unchecked_ids,
+        collector_noted=noted_ids(manifest),
     )
     triage_reasons = triage_markers(findings, manifest)
     if not sweep_on:
-        log(f"{AUTO_PROMOTE_ENV}={AUTO_PROMOTE_OFF} on this install: the automatic sweep opens nothing; only `/remediate` requests open a {noun}.")
+        log(f"{AUTO_PROMOTE_ENV}={AUTO_PROMOTE_OFF} on this install: {sweep_off_next_step(noun)}")
     plan = promotion_candidates(
         findings,
         pr_by_finding,
@@ -23308,7 +31136,8 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
         cap=0 if silent_floor(earlier) else AUTO_PROMOTION_CAP,
         requested_at=requests.requested_at,
         sweep_off=not sweep_on,
-        uncorroborated=uncorroborated_findings(findings, manifest),
+        uncorroborated=uncorroborated_findings(findings, manifest, previous_ids),
+        not_visible=noted_finding_ids(findings, manifest),
         triage_marked=set(triage_reasons),
         vouched=collector_vouched_findings(findings, manifest),
     )
@@ -23316,24 +31145,26 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
         log(
             f"{fid}: the collector ran this check on this cluster and emitted no "
             "candidate for this object, so the sweep will not open a pull request "
-            f"on it. Comment `/remediate {fid}` if you have read it and want one."
+            f"on it. A person who has read it and wants one comments `/remediate {fid}`; never you. "
+            "A request that itself asks for fixes to be opened runs `remediate` instead."
         )
     for fid in plan.needs_triage:
         log(
             f"{fid}: the collector flagged this and stands behind it, and marked "
             f"the fix `{triage_reasons.get(fid, '?')}` as needing a judgement it could not make, so the sweep will "
-            f"not open a pull request on it. Comment `/remediate {fid}` once you "
-            "have decided."
+            f"not open a pull request on it. A person comments `/remediate {fid}` once they "
+            "have decided; never you. A request that itself asks for fixes to be opened runs "
+            "`remediate` instead."
         )
     for fid in plan.already_open:
         log(f"{fid} already has an open remediation pull request; not replacing it.")
-    sync_open_remediation_labels(repo, audit_id, findings, pr_by_finding)
+    sync_open_remediation_labels(repo, audit_id, findings, pr_by_finding, remediation_prs)
     for fid in plan.superseded:
         pr = pr_by_finding.get(fid) or {}
         log(
             f"{fid} was requested by a `/remediate` older than the close of "
-            f"#{pr.get('number', '?')}; the close answers the request. Comment "
-            "`/remediate " + fid + "` again to re-open it."
+            f"#{pr.get('number', '?')}; the close answers the request. A person comments "
+            "`/remediate " + fid + "` again to re-open it; never you."
         )
 
     title = issue_title(audit_id, findings)
@@ -23447,7 +31278,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
             {
                 "title": title,
                 "body": rendered.body,
-                "labels": ["agent:audit", f"audit:{audit_id}"],
+                "labels": ledger_labels(audit_id),
             },
         ).get("issue") or {}
         status = "OPENED"
@@ -23507,8 +31338,13 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
             now,
             noun=noun,
             sweep_off=not sweep_on,
+            # As on the store path: the branch a finding's own pull request
+            # is on, else the primary name.
             branch_by_finding={
-                str(finding.get("id", "")): group_branch_for(audit_id, group)
+                str(finding.get("id", "")): (
+                    str((pr_by_finding.get(str(finding.get("id", ""))) or {}).get("headRefName") or "")
+                    or group_branch_for(audit_id, group)
+                )
                 for group in remediation_groups(findings)
                 for finding in group
             },
@@ -23516,6 +31352,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
             shielded_namespaces=shielded_namespaces,
             finding_places=finding_places,
             shielded_only=bool(gaps),
+            previous_ids=ledger_ids_known,
         )
 
     prs_opened = _open_promoted_prs(
@@ -23531,6 +31368,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
         # As each opens, and not only before the store write: a `finish` that
         # dies after one is re-run, and the re-run must not sweep again.
         on_open=lambda: save_chat_verdict(audit_id, repo, False, new_marked or [], now, news=True),
+        manifest=manifest,
     )
 
     # What the live ledger renders once this branch is done, for the store.
@@ -23538,7 +31376,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
     if prs_opened:
         # The ledger was written before those pull requests existed, so it does
         # not yet link them, and neither would the acknowledgement below.
-        refreshed = list_remediation_prs(repo, audit_id)
+        refreshed = list_remediation_prs(repo, audit_id, findings=findings)
         pr_by_finding, _ = reconcile_remediation_prs(
             audit_id, findings, refreshed
         )
@@ -23595,7 +31433,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
                 pr_by_finding,
                 prs_opened,
                 noun,
-                remediation_refusal(repo),
+                remediation_refusal(repo) or write_mode_refusal(repo),
             ),
             ledger_comments,
             now,
@@ -23640,6 +31478,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
     quiet = not (
         not delta_known
         or ids_moved
+        or noted_moved
         or reported_new
         or reported_resolved
         or coverage_moved
@@ -23650,6 +31489,11 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
     )
     payload = {
         "status": status,
+        **precheck_payload(),
+        # The targets' notes, on every status: the line is what the worker
+        # relays, and on a clean run with no ledger it is the only place.
+        **notes_payload(data),
+        **report_notes_payload(data),
         "issue_url": issue_url,
         "new": reported_new,
         "resolved": reported_resolved,
@@ -23726,6 +31570,8 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
         # Same key as the CLEAN branch; see the note there.
         **({UNREPORTED_UNDER_GAP_KEY: unreported_under_gap} if unreported_under_gap else {}),
         **since_scheduled,
+        **({NOTED_CHANGED_KEY: True} if scheduled and noted_moved else {}),
+        **({NOTED_CLEARED_KEY: noted_cleared} if scheduled and noted_cleared else {}),
         **collector_payload(plan.uncorroborated),
         **timer_payload(),
     }
@@ -23738,31 +31584,31 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
         now,
         news=not quiet or bool(payload.get(SILENT_FLOOR_KEY)),
     )
-    write_report(
+    envelope = report_envelope(
         audit_id,
-        report_envelope(
-            audit_id,
-            payload,
-            data,
-            now,
-            repo=repo,
-            issue_number=number,
-            ledger_body=ledger_body,
-            new_ids=new_ids if delta_known else [],
-            resolved_ids=[] if (gaps or stale_scheme or not delta_known) else resolved_ids,
-            # The block as published, held ids included, so the stored set
-            # is the one the next run's memory parses out of `ledger_body`.
-            rendered_ids=parse_delta_block(ledger_body),
-            delta_known=delta_known,
-            reported_under_gap=reported_under_gap,
-            scheduled=scheduled,
-            scheduled_coverage_gaps=next_scheduled_value(scheduled, gaps, scheduled_gaps_baseline(memory)),
-            scheduled_published_ids=next_scheduled_ids,
-            scheduled_reported_under_gap=next_scheduled_reported,
-            # Their places, which the note and id-only tiers do not render.
-            not_rechecked=unread_entries,
-        ),
+        payload,
+        data,
         now,
+        repo=repo,
+        issue_number=number,
+        ledger_body=ledger_body,
+        new_ids=new_ids if delta_known else [],
+        resolved_ids=[] if (gaps or stale_scheme or not delta_known) else resolved_ids,
+        # The block as published, held ids included, so the stored set
+        # is the one the next run's memory parses out of `ledger_body`.
+        rendered_ids=parse_delta_block(ledger_body),
+        delta_known=delta_known,
+        reported_under_gap=reported_under_gap,
+        scheduled=scheduled,
+        scheduled_coverage_gaps=next_scheduled_value(scheduled, gaps, scheduled_gaps_baseline(memory)),
+        scheduled_published_ids=next_scheduled_ids,
+        scheduled_noted_ids=next_scheduled_value(
+            scheduled, speak_once, scheduled_noted_baseline(scheduled_memory)
+        ),
+        scheduled_reported_under_gap=next_scheduled_reported,
+        # Their places, which the note and id-only tiers do not render.
+        not_rechecked=unread_entries,
+        started_at=run_started,
     )
     run_counts = None
     if baseline.from_entry and baseline.known:
@@ -23774,10 +31620,8 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
         if gaps or baseline.stale_scheme:
             run_resolved = []
         run_counts = (len(run_new), len(run_resolved))
-    append_chat_report(
-        audit_id,
-        repo,
-        render_chat_report(
+    def render_text() -> str:
+        return render_chat_report(
             audit_id,
             whole_run_chat_payload(payload, baseline, scheduled, published_ids, gaps, reported_under_gap)
             if baseline.from_entry
@@ -23785,12 +31629,24 @@ def _finish(args: argparse.Namespace, audit_id: str) -> None:
             data,
             baseline.known if baseline.from_entry else delta_known,
             run_counts,
-        ),
+        )
+
+    chat_text = attach_chat_report(envelope, render_text, bool(payload["silent_ok"]))
+    stored = write_report(audit_id, envelope, now)
+    # A render that failed above fails here again, after the store write, as
+    # it did before the envelope carried the report.
+    chat_text = render_text() if chat_text is None else chat_text
+    append_chat_report(
+        audit_id,
+        repo,
+        chat_text,
         now,
         refinish=bool(payload.get(REFINISH_KEY)),
         whole_run=baseline.from_entry,
     )
+    log_report_notes_reminder(payload)
     print(json.dumps(payload))
+    return envelope if stored else None
 
 
 # --------------------------------------------------------------------------- #
@@ -23860,6 +31716,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--repo",
         help="Optional target GitOps repository (defaults to ConfigMap registered repo).",
     )
+    start_parser.add_argument(
+        "--scheduled",
+        action="store_true",
+        help=(
+            "Mark the run's run-start record scheduled. Optional: start already marks a Hermes "
+            "cron run, or a profile task under a builtin schedule's trigger, scheduled by itself. "
+            "Do not pass it on a run a person asked for."
+        ),
+    )
+    start_parser.add_argument(
+        STORE_ONLY_FLAG,
+        dest="store_only",
+        action="store_true",
+        help=(
+            "A shadow run: no forge, ledger or chat; finish keeps the report in the "
+            f"store alone. Required when {SHADOW_TASK_ENV}=true, refused when it is false."
+        ),
+    )
 
     finish_parser = subparsers.add_parser(
         "finish", help="Validate findings and publish/refresh/close the ledger issue."
@@ -23879,12 +31753,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate and render to stdout; perform zero git or forge side effects.",
     )
     finish_parser.add_argument(
+        STORE_ONLY_FLAG,
+        dest="store_only",
+        action="store_true",
+        help=(
+            "A shadow run: write the report to the report store (the shadow stream) "
+            "and nothing else: no ledger, no forge or git write, no remediation, no "
+            f"chat. Required when {SHADOW_TASK_ENV}=true, refused when it is false. "
+            "A store write that fails fails the run."
+        ),
+    )
+    finish_parser.add_argument(
         "--scheduled",
         action="store_true",
         help=(
             "The run is a scheduled run: the cron prompt passes this flag. Only a "
             "scheduled run can get silent_ok true. Do not pass it on a run a person "
             "asked for."
+        ),
+    )
+    finish_parser.add_argument(
+        NO_PROMOTE_FLAG,
+        dest="no_promote",
+        action="store_true",
+        help=(
+            "Publish the ledger and open no automatic remediation pull request on this "
+            "run. Pass it when the card says not to open a pull request (the Planning "
+            "Agent's propose-only line); the ledger says the fixes await `/remediate`. "
+            "The install's switch is not changed."
         ),
     )
     finish_parser.add_argument(
@@ -23898,6 +31794,15 @@ def build_parser() -> argparse.ArgumentParser:
             "manual, or a pull request already carries it. REASON is published on "
             "the finding's ledger row. For a PodDisruptionBudget `finish` writes itself, "
             "only a REASON carrying that pull request's URL is taken. Repeat for more than one."
+        ),
+    )
+    finish_parser.add_argument(
+        "--assembled",
+        action="store_true",
+        help=(
+            "The document was built by `assemble` and `fill` (#9572): refuse it if it changed "
+            "after they wrote it. For the fleet-audit profile's routes, over the children's saved records or a "
+            "collector manifest."
         ),
     )
     # One or the other, never both: a waiver says the collector produced no
@@ -23931,6 +31836,32 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    precheck_parser = subparsers.add_parser(
+        "precheck",
+        help="After the SOP's collector command: compare its manifest with the last "
+        "scheduled run's digest and, on a scheduled run whose fleet did not change, "
+        "close the run from that run's stored document (its JSON line is then "
+        "finish's, plus precheck: unchanged). Otherwise print the verdict and continue the SOP.",
+    )
+    precheck_parser.usage_hint = PRECHECK_USAGE_HINT
+    precheck_parser.add_argument("--audit", required=True, help="Audit id.")
+    precheck_parser.add_argument(
+        "--manifest-file", required=True, metavar="PATH", help="The manifest the collector wrote this run."
+    )
+    precheck_parser.add_argument(
+        "--repo",
+        help="Optional target GitOps repository, as for finish (defaults to leased workspace repo or ConfigMap registered repo).",
+    )
+    precheck_parser.add_argument(
+        "--scheduled",
+        action="store_true",
+        help=(
+            "The run is a scheduled run: the cron prompt passes this flag, to precheck and to "
+            "finish. Only a scheduled run is closed from the stored document; without the flag "
+            "precheck only prints its verdict. Do not pass it on a run a person asked for."
+        ),
+    )
+
     fetch_parser = subparsers.add_parser(
         "fetch",
         help="Copy repository files into the workspace so a fix can edit them "
@@ -23948,15 +31879,126 @@ def build_parser() -> argparse.ArgumentParser:
 
     draft_parser = subparsers.add_parser(
         "draft",
-        help="Write a findings document from the collector manifest: scope, "
-        "checks_run, and one finding per candidate with its evidence. The "
-        "recommendation fields are left empty and each remediation `manual`, "
-        "for you to fill before `finish`.",
+        help="Write the findings document from the collector manifest to the run's "
+        "findings path: scope, checks_run, and one finding per candidate with its "
+        "evidence. The recommendation fields are left empty and each remediation "
+        "`manual`, for you to fill in that file before `finish`.",
     )
     draft_parser.usage_hint = DRAFT_USAGE_HINT
     draft_parser.add_argument("--audit", required=True, help="Audit id.")
     draft_parser.add_argument("--manifest-file", required=True, help="The manifest the collector wrote.")
-    draft_parser.add_argument("--out", default=None, help="Write the document here rather than to stdout.")
+    draft_parser.add_argument(
+        "--out",
+        default=None,
+        help="Write the document here rather than to the run's findings path; `-` prints it instead.",
+    )
+    draft_parser.add_argument(
+        "--overwrite", action="store_true", help="Replace a findings document that differs from a fresh draft."
+    )
+
+    record_parser = subparsers.add_parser(
+        "record",
+        help="A cluster child's findings record (#9572): add one item, read as JSON on stdin, to the "
+        "working record --file, draft it from a collector manifest with --from-manifest and --cluster (with "
+        "--seal, the child's one command), or print the record sealed with --seal as the task's result.",
+    )
+    record_parser.add_argument("--audit", required=True, help="Audit id.")
+    record_parser.add_argument("--file", required=True, help="The working record, created on the first item.")
+    record_item = record_parser.add_mutually_exclusive_group()
+    record_item.add_argument("--scope", action="store_true", help="One cluster's scope entry; a second for the same cluster adds checks.")
+    record_item.add_argument("--finding", action="store_true", help="One finding, after its cluster's scope entry.")
+    record_item.add_argument("--skipped", action="store_true", help='A cluster not inspected: {"cluster": ..., "reason": ...}.')
+    record_item.add_argument("--declared", action="store_true", help="One declared posture.")
+    record_item.add_argument("--resolved", action="store_true", help="One resolved_because entry.")
+    record_item.add_argument("--searched", action="store_true", help="One declared_intent_searched repository, as a JSON string.")
+    record_parser.add_argument(
+        "--seal",
+        action="store_true",
+        help="Print the record as one sealed line, the task's result. With --from-manifest, a cluster child's one "
+        "command: draft the record, create --file (refused if it exists) and print it sealed.",
+    )
+    record_item.add_argument(
+        "--from-manifest",
+        metavar="PATH",
+        help="Add what the collector found on --cluster, from the manifest it wrote: the scope entry and one finding "
+        "per candidate, drafted as `draft` does, each recommendation left for the parent's `fill`.",
+    )
+    record_item.add_argument(
+        "--collect",
+        action="store_true",
+        help="With --cluster and --seal, a cluster child's one command: run the collector on --cluster into a "
+        "private file this process creates, then draft, create --file and print the record sealed, so the record "
+        "is drafted only from what its own process collected (#10252).",
+    )
+    record_parser.add_argument(
+        "--cluster", metavar="PROJECT/LOCATION/CLUSTER", help="With --from-manifest or --collect: the cluster you were delegated."
+    )
+
+    assemble_parser = subparsers.add_parser(
+        "assemble",
+        help="The profile parent's findings document (#9572): merge the children's sealed records from "
+        "the files the worker saved their results to, or draft it from a collector manifest, and write "
+        "it with its digest beside it for `fill` and `finish --assembled`; with --record-file, "
+        "--manifest-out also writes the collector manifest of the records it took.",
+    )
+    assemble_parser.add_argument("--audit", required=True, help="Audit id.")
+    assemble_source = assemble_parser.add_mutually_exclusive_group()
+    assemble_source.add_argument("--record-file", action="append", metavar="PROJECT/LOCATION/CLUSTER=PATH", help="A cluster the parent delegated and its child's saved result (the delivery's `Saved verbatim to` path); the record must cover that cluster, and a delegated cluster with no usable record is listed as skipped. Repeat per delegated cluster, a failed child's included.")
+    assemble_source.add_argument("--manifest-file", metavar="PATH", help="A collector manifest, drafted as `draft` does.")
+    assemble_parser.add_argument(
+        "--listing-unavailable",
+        action="append",
+        metavar="PROJECT",
+        help="A project in scope whose clusters the delegate tool's page didn't list: one it names among the projects "
+        "listed elsewhere. Each gets a scope entry naming the gap, `cluster listing unavailable`, unless the document "
+        "already names that project (skipped or gate-failed), whose entry stands. Repeat per project; with "
+        "--record-file or --manifest-file, or alone when no cluster was listed.",
+    )
+    assemble_parser.add_argument(
+        "--listing-unavailable-more",
+        metavar="N",
+        help="The count the delegate tool's page folded into \", and N more\" projects listed elsewhere, or `unknown`: "
+        "named in the gap beside the --listing-unavailable projects.",
+    )
+    assemble_parser.add_argument("--own-records", metavar="PATH", help="The parent's own working record (skipped, declared, resolved, searched), built with `record`.")
+    assemble_parser.add_argument(
+        "--workspace",
+        metavar="PATH",
+        help="The checkout `workspace` printed: each finding whose object it declares gets "
+        f"`{LOCATION_KEY}`, which `finish` turns into the manual remediation's location note. Pass "
+        "nothing when `workspace` printed a gap line. Once the document is written the checkout is "
+        "removed; run `workspace` again to assemble again.",
+    )
+    assemble_parser.add_argument("--out", default=None, help="Write here rather than to the run's findings path.")
+    assemble_parser.add_argument(
+        "--manifest-out",
+        default=None,
+        metavar="PATH",
+        help="With --record-file: also create this collector manifest of the accepted records (refused if it exists), "
+        "for `precheck --manifest-file` and `finish --manifest-file`.",
+    )
+    assemble_parser.add_argument("--overwrite", action="store_true", help="Replace an assembled document whose recommendations `fill` already wrote.")
+
+    fill_parser = subparsers.add_parser(
+        "fill",
+        help="Write one finding's recommendation (and remediation, if given) into the assembled document (#9572).",
+    )
+    fill_parser.add_argument("--audit", required=True, help="Audit id.")
+    fill_parser.add_argument("--finding", required=True, help="The finding's id, as `assemble` listed it.")
+    fill_parser.add_argument("--action", required=True)
+    fill_parser.add_argument("--rationale", required=True)
+    fill_parser.add_argument("--risk", required=True)
+    fill_parser.add_argument("--remediation-kind", choices=REMEDIATION_KINDS, default=None)
+    fill_parser.add_argument("--remediation-path", default=None)
+    fill_parser.add_argument("--remediation-note", default=None)
+    fill_parser.add_argument("--findings-file", default=None, help="The assembled document, if not at the run's findings path.")
+
+    workspace_parser = subparsers.add_parser(
+        "workspace",
+        help="Clone the run's GitOps repository for `assemble --workspace` and print its path, "
+        "or one `no candidate will carry a declaration: <why>` line; exit 0 either way.",
+    )
+    workspace_parser.add_argument("--audit", required=True, help="Audit id.")
 
     list_parser = subparsers.add_parser(
         "list",
@@ -24040,13 +32082,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Render the pull-request bodies to stdout; zero git or forge side effects.",
     )
     remediate_parser.add_argument(
+        STORE_ONLY_FLAG,
+        dest="store_only",
+        action="store_true",
+        help="Refused: a shadow run opens no remediation.",
+    )
+    remediate_parser.add_argument(
         "--manifest-file",
         default=None,
         metavar="PATH",
         help=(
             "The collector manifest finish was given. Optional; with it an id the "
             "document lacks that the collector still flags is refused as held on "
-            "the ledger rather than as unknown."
+            "the ledger rather than as unknown, and a declared no-pdb finding left "
+            "manual gets the PodDisruptionBudget finish writes."
         ),
     )
     return parser
@@ -24065,6 +32114,16 @@ def main(argv: list[str] | None = None) -> int:
             handle_grep(args)
         elif args.subcommand == "draft":
             handle_draft(args)
+        elif args.subcommand == "record":
+            handle_record(args)
+        elif args.subcommand == "assemble":
+            handle_assemble(args)
+        elif args.subcommand == "fill":
+            handle_fill(args)
+        elif args.subcommand == "workspace":
+            handle_workspace(args)
+        elif args.subcommand == "precheck":
+            handle_precheck(args)
         elif args.subcommand == "remediate":
             handle_remediate(args)
         else:

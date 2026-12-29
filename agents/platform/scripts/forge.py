@@ -76,8 +76,10 @@ import logging
 import re
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, Protocol
 
 import repo_ref
@@ -86,12 +88,12 @@ import vcs_client
 
 LOGGER = logging.getLogger(__name__)
 
-#: How many proposals, comments or commits one read asks for. The verbs cap a
+#: How many proposals or commits one paged read asks for. The verbs cap a
 #: page at 100 and report `truncated` rather than silently cutting the list.
-#: For the conversation that is the ceiling — see `list_comments`, which
-#: refuses a truncated one. For the two listings the sweep has to read to the
-#: end, the proposals and a proposal's commits, a truncated page is followed by
-#: the next: see `BrokerProvider._pages`.
+#: For the two listings the sweep has to read to the end, the proposals and a
+#: proposal's commits, a truncated page is followed by the next: see
+#: `BrokerProvider._pages`. Conversation reads use `MAX_CONVERSATION_SIZE`
+#: instead — see `list_comments`.
 PAGE_SIZE = 100
 
 #: How many pages `_pages` will walk before it stops and says so. Ten pages of
@@ -104,6 +106,17 @@ MAX_PAGES = 10
 
 #: The most items one listing reads, in the words the operator warning uses.
 LISTING_CEILING = PAGE_SIZE * MAX_PAGES
+
+#: How many comments one `proposal-view` conversation read asks for. Matches
+#: `providers.validate.MAX_CONVERSATION_SIZE` on the broker side, which pages
+#: the forge's comment endpoints up to this ceiling and sets
+#: `commentsTruncated` if any endpoint fills it — see `list_comments`, which
+#: refuses a truncated conversation rather than reading a partial thread.
+#: Declared here rather than imported from `providers.validate` because this
+#: module is staged into `/opt/vcs/libexec/platform/` in the sandbox image
+#: without the broker's `providers` package; `test_forge.py` pins the two
+#: values equal.
+MAX_CONVERSATION_SIZE = 1000
 
 #: The branch prefix the agent's own pull requests carry. Only one place writes
 #: it in code — `audit_report.group_branch_for` — and `submit-suggestion`'s
@@ -165,17 +178,18 @@ SANDBOX_FORGE = "/opt/vcs/libexec/platform/forge.py"
 #: Bounds the ssh hop around a forwarded verb. Not the broker's ceiling plus
 #: room -- the broker allows 300s per forge call and a verb may make several, so
 #: no single number here can sit above it. It is a bound on the verbs this
-#: module forwards, which are reads that answer in seconds, chosen so that a
+#: module forwards, which answer in seconds, chosen so that a
 #: hung hop fails the tick instead of holding the cron's slot. A verb that
 #: legitimately runs longer than this belongs on a route of its own, not on a
 #: larger constant.
 FORWARD_TIMEOUT_S = 90
 
-#: A conversation that does not fit one page. Its own code because it is not a
-#: fault anywhere -- the forge answered, the credential worked, the pull request
-#: is fine -- and an operator reading `REPO_UNREACHABLE` would go looking in the
-#: wrong three places. What it means is that this thread has outgrown what one
-#: verb call can read, and the sweep is holding rather than guessing.
+#: A conversation that exceeds `MAX_CONVERSATION_SIZE`. Its own code because
+#: it is not a fault anywhere -- the forge answered, the credential worked, the
+#: pull request is fine -- and an operator reading `REPO_UNREACHABLE` would go
+#: looking in the wrong three places. What it means is that this thread has
+#: outgrown what one verb call can read, and the sweep is holding rather than
+#: guessing.
 REASON_CONVERSATION_TRUNCATED = "CONVERSATION_TRUNCATED"
 
 #: The verb did not come back: ssh could not connect, the hop timed out, or the
@@ -198,11 +212,24 @@ REASON_SANDBOX_UNREACHABLE = "SANDBOX_UNREACHABLE"
 #: `SANDBOX_UNREACHABLE` is deliberately not here. It is the transport, not the
 #: forge, and the timeout it usually means has already spent the budget once.
 TRANSIENT_CODES = frozenset({"FORGE_UNAVAILABLE", "FORGE_CALL_FAILED"})
+# The verbs `call_install` sends: those the broker answers for the whole
+# install from what it keeps, with no repository named. The sandbox copy of
+# this file answers them under its own subcommand (`INSTALL_CALL_COMMAND`).
+INSTALL_VERBS = frozenset({"proposal-listing"})
+INSTALL_CALL_COMMAND = "call-install"
+# What an install-wide call is called where a repository's name would stand in
+# an error.
+INSTALL_CALL_LABEL = "the install"
 
 #: How much of a refusal's detail reaches the operator warning. The warnings go
 #: into a Chat card, and a forge that answers a rejected write with a page of
 #: JSON would otherwise push everything else in the card out of sight.
 MAX_DETAIL_CHARS = 200
+
+_MEMORY_BRANCH_PREFIX = "platform-agent/memory/"
+_MEMORY_RECORD_ID_RE = re.compile(r"^(?:DEC|LES)-\d{4}-\d{3,}$")
+_MEMORY_SLUG_RE = re.compile(r"^[a-z0-9-]+$")
+_MEMORY_REL_DIRS = frozenset({"decisions", "lessons", "decision", "lesson"})
 
 
 class ForgeError(Exception):
@@ -215,10 +242,23 @@ class ForgeError(Exception):
     because both are quoting the same source.
     """
 
-    def __init__(self, reason: str, value: str = ""):
+    def __init__(
+        self,
+        reason: str,
+        value: str = "",
+        *,
+        revision: Optional[str] = None,
+        entries: Optional[list[dict]] = None,
+    ):
         super().__init__(f"{reason}: {value}" if value else reason)
         self.reason = reason
         self.value = value
+        self.revision: Optional[str] = (
+            revision if isinstance(revision, str) and revision else None
+        )
+        self.entries: Optional[list[dict]] = (
+            entries if isinstance(entries, list) else None
+        )
 
 
 class RepoUnparseable(ForgeError):
@@ -377,7 +417,7 @@ def normalise_login(login: str) -> str:
     return text
 
 
-def is_agent_pull_request(pr: PullRequest, repo: str, viewer: str) -> bool:
+def is_agent_pull_request(pr: PullRequest, repo: str, viewer: str, *, hostless: bool = False) -> bool:
     """Did the agent open this pull request, from a branch it wrote, here?
 
     All three conditions, because each one alone is something a stranger can
@@ -405,13 +445,18 @@ def is_agent_pull_request(pr: PullRequest, repo: str, viewer: str) -> bool:
     the fork a proposal came from has been deleted: the branch is then nobody's
     that anyone can name, and the agent's own is something it must be able to
     name before it pushes to it.
+
+    ``hostless`` says ``repo`` is already the forge's own path (the broker's
+    bound repository), so it is compared as given. Running repository_path on
+    it would take a dotted top-level group (``my.org/sub/project``) for a host
+    and strip it, and no proposal would then match.
     """
     if not viewer or not pr.head_repo:
         return False
     return (
         normalise_login(pr.author) == normalise_login(viewer)
         and pr.head_ref.startswith(AGENT_BRANCH_PREFIX)
-        and pr.head_repo.lower() == repository_path(repo).lower()
+        and pr.head_repo.lower() == (repo if hostless else repository_path(repo)).lower()
     )
 
 
@@ -452,7 +497,12 @@ def _as_forge_error(repo: str):
         detail = (refusal.detail or str(refusal)).strip()[:MAX_DETAIL_CHARS]
         if refusal.code == BROKER_UNSUPPORTED:
             raise UnknownForgeHost(_host_of(repo) or repo) from refusal
-        raise ForgeError(refusal.code or REASON_UNREACHABLE, detail) from refusal
+        raise ForgeError(
+            refusal.code or REASON_UNREACHABLE,
+            detail,
+            revision=refusal.revision,
+            entries=refusal.entries,
+        ) from refusal
 
 
 def _host_of(repo: str) -> str:
@@ -463,12 +513,20 @@ def _host_of(repo: str) -> str:
         return ""
 
 
-def call(verb: str, payload: dict, repo: str, *, retry_transient: bool = False) -> dict:
+def call(
+    verb: str,
+    payload: dict,
+    repo: str,
+    *,
+    retry_transient: bool = False,
+    timeout_s: Optional[float] = None,
+) -> dict:
     """One version-control verb against one repository, wherever this is running.
 
-    Every forge call in this module and its consumers goes through here, so
-    there is one place that knows how the broker is reached and one exception
-    type — `ForgeError`, with the broker's own reason code — above it.
+    Every forge call on one repository in this module and its consumers goes
+    through here; `call_install` is the same for a verb that names none. So
+    the two share one place that knows how the broker is reached and one
+    exception type — `ForgeError`, with the broker's own reason code.
 
     **The hop.** `vcs_client` reaches the broker over `CREDENTIAL_PROXY_URL`,
     and the agent pod does not have one. That is deliberate and permanent: the
@@ -500,44 +558,75 @@ def call(verb: str, payload: dict, repo: str, *, retry_transient: bool = False) 
     safe to repeat: `proposal-comment` that failed after the forge accepted it
     would post the reviewer's answer twice, and there is no idempotency key on
     that route to make the second call a no-op.
+
+    **`timeout_s` is a ceiling on the whole call, for a caller with a deadline.**
+    `None` keeps `FORWARD_TIMEOUT_S` on the sandbox hop. A caller that must
+    answer inside its own budget passes what is left of it, so one slow verb
+    cannot outlast that budget. The ceiling is read as a deadline when the call
+    starts: with `retry_transient` the retry gets what is left of it, not a
+    second helping. Zero or less, at the start or before the retry, means
+    nothing is left: the attempt is not started and fails as
+    `SANDBOX_UNREACHABLE`, the code a timed-out hop carries, on either path. The
+    ceiling itself is enforced on the sandbox hop only. The direct path
+    (`vcs_client.forge`) has no timeout to set: the broker opener clears the
+    socket timeout after connecting, on purpose, because a clone runs for
+    minutes.
     """
     attempts = 2 if retry_transient else 1
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
     for attempt in range(1, attempts + 1):
+        # The first attempt gets the ceiling as given; a retry gets what is left of it.
+        ceiling = timeout_s if attempt == 1 or deadline is None else deadline - time.monotonic()
+        if ceiling is not None and ceiling <= 0:
+            raise ForgeError(
+                REASON_SANDBOX_UNREACHABLE,
+                f"{verb} on {repo} was not started: no time left of its {timeout_s}s ceiling",
+            )
         try:
             with _as_forge_error(repo):
                 if sandbox_exec.sandbox_enabled():
-                    return _forward(verb, payload, repo)
+                    return _forward(verb, payload, repo, ceiling)
                 return vcs_client.forge(verb, dict(payload), repository=repo)
         except ForgeError as error:
             if attempt == attempts or error.reason not in TRANSIENT_CODES:
                 raise
+            if deadline is not None and deadline - time.monotonic() <= 0:
+                raise ForgeError(
+                    REASON_SANDBOX_UNREACHABLE,
+                    f"{verb} on {repo} failed with {error.reason} and was not retried: "
+                    f"no time left of its {timeout_s}s ceiling",
+                ) from error
             LOGGER.warning(
                 "%s on %s failed with %s; retrying once", verb, repo, error.reason
             )
     raise AssertionError("unreachable")  # pragma: no cover -- the loop returns or raises
 
 
-def _forward(verb: str, payload: dict, repo: str) -> dict:
-    """Ask a copy of this file inside the sandbox, and read its answer back.
+def call_install(verb: str, payload: dict, *, timeout_s: Optional[float] = None) -> dict:
+    """One verb the broker answers for the whole install, with no repository named (`INSTALL_VERBS`).
 
-    The payload travels as JSON on fd 0 rather than as arguments. A comment body
-    is a reviewer's own words quoted back at them and runs to thousands of
-    characters, and there is no path both ends can see — so it is neither a
-    command line nor a file.
-
-    A refusal is carried across as a refusal and re-raised here with its code
-    intact. Flattening it into "the far side exited 1" would lose exactly the
-    distinction the callers act on: `FORGE_RATE_LIMITED` is a wait,
-    `FORGE_NOT_FOUND` is a misconfiguration, and an operator is sent to a
-    different place by each.
-
-    The forwarded process cannot forward again. `sandbox_enabled()` reads the
-    agent pod's managed Hermes config, and the sandbox image does not carry it.
+    The same hop as `call`: across to the sandbox when there is one, and the
+    broker directly otherwise. The broker answers these from what it keeps and
+    calls no forge, so there is nothing transient to retry. `timeout_s` is the
+    ceiling on the sandbox hop; `None` is `FORWARD_TIMEOUT_S`.
     """
+    if verb not in INSTALL_VERBS:
+        raise ValueError(f"{verb} is not a verb the broker answers for the whole install")
+    with _as_forge_error(INSTALL_CALL_LABEL):
+        if sandbox_exec.sandbox_enabled():
+            ceiling = FORWARD_TIMEOUT_S if timeout_s is None else timeout_s
+            return _run_sandbox_forge([INSTALL_CALL_COMMAND, verb], verb, INSTALL_CALL_LABEL, payload, ceiling)
+        return vcs_client.call(verb, dict(payload))
+
+
+def _run_sandbox_forge(
+    cmd_args: list[str], label: str, repo: str, payload: dict, ceiling: float
+) -> dict:
+    """Run ``SANDBOX_FORGE`` inside the sandbox and unwrap its JSON envelope."""
     try:
         completed = sandbox_exec.run(
-            ["python3", SANDBOX_FORGE, "call", verb, "--repository", repo],
-            timeout=FORWARD_TIMEOUT_S,
+            ["python3", SANDBOX_FORGE, *cmd_args],
+            timeout=ceiling,
             stdin=json.dumps(payload),
         )
     except sandbox_exec.SandboxUnavailable as unreachable:
@@ -549,7 +638,7 @@ def _forward(verb: str, payload: dict, repo: str) -> dict:
         ) from unreachable
     except subprocess.TimeoutExpired as expired:
         raise vcs_client.VcsError(
-            f"{verb} on {repo} did not answer within {FORWARD_TIMEOUT_S}s",
+            f"{label} on {repo} did not answer within {ceiling}s",
             code=REASON_SANDBOX_UNREACHABLE,
         ) from expired
     if completed.returncode != 0:
@@ -569,7 +658,7 @@ def _forward(verb: str, payload: dict, repo: str) -> dict:
         # to the fallback above, which names the broker, and would send an
         # operator to a component that answered fine.
         raise vcs_client.VcsError(
-            f"{verb} on {repo} answered with something that is not JSON: {exc}",
+            f"{label} on {repo} answered with something that is not JSON: {exc}",
             code=REASON_SANDBOX_UNREACHABLE,
         ) from exc
     # `null`, a list, a number and a bare string are all valid JSON and none of
@@ -578,22 +667,196 @@ def _forward(verb: str, payload: dict, repo: str) -> dict:
     # side printing the wrong shape crashes the sweep instead of naming it.
     if not isinstance(answer, dict):
         raise vcs_client.VcsError(
-            f"{verb} on {repo} answered with {type(answer).__name__}, not an "
+            f"{label} on {repo} answered with {type(answer).__name__}, not an "
             "envelope",
             code=REASON_SANDBOX_UNREACHABLE,
         )
     refusal = answer.get("refusal")
     if refusal:
+        if not isinstance(refusal, dict):
+            raise vcs_client.VcsError(
+                f"{label} on {repo} answered with an unreadable refusal envelope",
+                code=REASON_SANDBOX_UNREACHABLE,
+            )
         raise vcs_client.VcsError(
-            str(refusal.get("message") or f"{verb} was refused"),
+            str(refusal.get("message") or f"{label} was refused"),
             code=refusal.get("code"),
             detail=refusal.get("detail"),
+            revision=refusal.get("revision"),
+            entries=refusal.get("entries"),
         )
     return answer.get("answer") or {}
 
 
+def _forward(
+    verb: str, payload: dict, repo: str, timeout_s: Optional[float] = None
+) -> dict:
+    """Ask a copy of this file inside the sandbox, and read its answer back.
+
+    The payload travels as JSON on fd 0 rather than as arguments. A comment body
+    is a reviewer's own words quoted back at them and runs to thousands of
+    characters, and there is no path both ends can see — so it is neither a
+    command line nor a file.
+
+    A refusal is carried across as a refusal and re-raised here with its code
+    intact. Flattening it into "the far side exited 1" would lose exactly the
+    distinction the callers act on: `FORGE_RATE_LIMITED` is a wait,
+    `FORGE_NOT_FOUND` is a misconfiguration, and an operator is sent to a
+    different place by each.
+
+    The forwarded process cannot forward again. `sandbox_enabled()` reads the
+    agent pod's managed Hermes config, and the sandbox image does not carry it.
+
+    `timeout_s` is the caller's ceiling on the hop; `None` is `FORWARD_TIMEOUT_S`.
+    """
+    ceiling = FORWARD_TIMEOUT_S if timeout_s is None else timeout_s
+    return _run_sandbox_forge(
+        ["call", verb, "--repository", repo], verb, repo, payload, ceiling
+    )
+
+
+def validate_memory_proposal_target(
+    rec_id: str, branch: str, rel_path: str, pr_markdown: str
+) -> bool:
+    """Return True when ``rec_id``, ``branch``, ``rel_path``, and ``pr_markdown`` are safe OKF PR inputs."""
+    if not _MEMORY_RECORD_ID_RE.fullmatch(rec_id):
+        return False
+    if branch != f"{_MEMORY_BRANCH_PREFIX}{rec_id}":
+        return False
+    if not str(pr_markdown or "").strip():
+        return False
+    rel = str(rel_path or "")
+    if "\\" in rel or rel.startswith("/"):
+        return False
+    parts = rel.split("/")
+    if len(parts) != 3 or parts[0] != "knowledge" or parts[1] not in _MEMORY_REL_DIRS:
+        return False
+    filename = parts[2]
+    if filename != f"{rec_id}.md":
+        prefix = f"{rec_id}-"
+        if not (filename.startswith(prefix) and filename.endswith(".md")):
+            return False
+        if not _MEMORY_SLUG_RE.fullmatch(filename[len(prefix) : -3]):
+            return False
+    return True
+
+
+def open_memory_proposal_pr_local(
+    *,
+    repo: str,
+    branch: str,
+    rel_path: str,
+    pr_markdown: str,
+    title: str,
+    body: str,
+) -> dict:
+    """Clone ``repo``, write ``rel_path`` on ``branch``, commit, publish, and open the PR via ``vcs_client``."""
+    if not branch.startswith(_MEMORY_BRANCH_PREFIX):
+        raise vcs_client.VcsError(f"invalid memory proposal branch: {branch!r}")
+    rec_id = branch[len(_MEMORY_BRANCH_PREFIX) :]
+    if not validate_memory_proposal_target(rec_id, branch, rel_path, pr_markdown):
+        raise vcs_client.VcsError(
+            f"invalid memory proposal target ({rec_id!r}, {branch!r}, {rel_path!r})"
+        )
+    if not str(title or "").strip():
+        raise vcs_client.VcsError("memory proposal PR title must not be empty")
+
+    try:
+        vcs_client.discard(repo, key=branch)
+    except Exception:  # noqa: BLE001 — ignore absent scratch copy before clone
+        pass
+
+    cloned = vcs_client.clone(repo, key=branch)
+    try:
+        ws_path = Path(cloned["path"])
+        ws_real = ws_path.resolve()
+        base_branch = cloned.get("baseBranch") or cloned.get("branch")
+        branch_res = vcs_client.branch(repo, name=branch, key=branch)
+        if isinstance(branch_res, dict) and branch_res.get("exitCode", 0) != 0:
+            raise vcs_client.VcsError(
+                f"could not create branch {branch}: {branch_res.get('stderr') or ''}"
+            )
+
+        cur = ws_path
+        parts = rel_path.split("/")
+        for part in parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise vcs_client.VcsError(f"refusing symlink directory in path: {cur}")
+        target = ws_path / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink() or not target.resolve().is_relative_to(ws_real):
+            raise vcs_client.VcsError(f"memory proposal path escapes workspace: {rel_path}")
+        target.write_text(pr_markdown.rstrip() + "\n", encoding="utf-8")
+
+        vcs_client.commit(title, paths=[rel_path], spec=repo, key=branch)
+        pub = vcs_client.publish(repo, target=base_branch, key=branch)
+
+        final_body = str(body or "").strip()
+        dm_md = str((pub or {}).get("decisionMemoryMarkdown") or "").strip()
+        if dm_md and vcs_client.DECISION_MEMORY_HEADING not in final_body:
+            final_body = f"{final_body}\n\n{dm_md}".strip() if final_body else dm_md
+
+        create_payload = {
+            "repository": repo,
+            "source": branch,
+            "title": title,
+            "body": final_body,
+        }
+        if base_branch:
+            create_payload["target"] = base_branch
+        created = vcs_client.call("proposal-create", create_payload)
+        proposal = (created or {}).get("proposal") or {}
+        return {
+            "url": str(proposal.get("url") or ""),
+            "number": int(proposal.get("number") or 0),
+            "revision": str((pub or {}).get("revision") or ""),
+        }
+    finally:
+        try:
+            vcs_client.discard(repo, key=branch)
+        except Exception:  # noqa: BLE001 — best-effort scratch cleanup
+            pass
+
+
+def open_memory_proposal_pr(
+    *,
+    repo: str,
+    branch: str,
+    rel_path: str,
+    pr_markdown: str,
+    title: str,
+    body: str,
+    timeout_s: Optional[float] = None,
+) -> dict:
+    """Open a deterministic ``knowledge/`` PR locally or inside the shell sandbox."""
+    if sandbox_exec.sandbox_enabled():
+        ceiling = FORWARD_TIMEOUT_S if timeout_s is None else timeout_s
+        return _run_sandbox_forge(
+            ["open-memory-pr", "--repository", repo],
+            "open-memory-pr",
+            repo,
+            {
+                "branch": branch,
+                "rel_path": rel_path,
+                "pr_markdown": pr_markdown,
+                "title": title,
+                "body": body,
+            },
+            ceiling,
+        )
+    return open_memory_proposal_pr_local(
+        repo=repo,
+        branch=branch,
+        rel_path=rel_path,
+        pr_markdown=pr_markdown,
+        title=title,
+        body=body,
+    )
+
+
 def main(argv: Optional[list[str]] = None) -> int:
-    """Answer one forwarded verb. This is the far side of `_forward`.
+    """Answer one forwarded verb or deterministic memory PR publication.
 
     Reached only as a subprocess inside the sandbox; nothing a person or a
     model runs comes through here. It exists so the forwarding hop needs no
@@ -604,9 +867,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     payload; making it an exit status would leave the code nowhere to go.
     """
     parser = argparse.ArgumentParser(description=main.__doc__)
-    parser.add_argument("command", choices=["call"])
-    parser.add_argument("verb", help="the version-control verb to send")
-    parser.add_argument("--repository", required=True)
+    sub = parser.add_subparsers(dest="command", required=True)
+    call_parser = sub.add_parser("call")
+    call_parser.add_argument("verb", help="the version-control verb to send")
+    call_parser.add_argument("--repository", required=True)
+    mem_parser = sub.add_parser("open-memory-pr")
+    mem_parser.add_argument("--repository", required=True)
+    install_parser = sub.add_parser(INSTALL_CALL_COMMAND)
+    install_parser.add_argument("verb", choices=sorted(INSTALL_VERBS), help="the install-wide verb to send")
     args = parser.parse_args(argv)
 
     try:
@@ -618,11 +886,30 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     try:
-        answer = vcs_client.forge(args.verb, payload, repository=args.repository)
+        if args.command == "open-memory-pr":
+            answer = open_memory_proposal_pr_local(
+                repo=args.repository,
+                branch=str(payload.get("branch") or ""),
+                rel_path=str(payload.get("rel_path") or ""),
+                pr_markdown=str(payload.get("pr_markdown") or ""),
+                title=str(payload.get("title") or ""),
+                body=str(payload.get("body") or ""),
+            )
+        elif args.command == INSTALL_CALL_COMMAND:
+            answer = vcs_client.call(args.verb, payload)
+        else:
+            answer = vcs_client.forge(args.verb, payload, repository=args.repository)
     except vcs_client.VcsError as refusal:
-        print(json.dumps({"refusal": {
-            "message": str(refusal), "code": refusal.code, "detail": refusal.detail,
-        }}))
+        refusal_payload: dict = {
+            "message": str(refusal),
+            "code": refusal.code,
+            "detail": refusal.detail,
+        }
+        if refusal.revision is not None:
+            refusal_payload["revision"] = refusal.revision
+        if refusal.entries is not None:
+            refusal_payload["entries"] = refusal.entries
+        print(json.dumps({"refusal": refusal_payload}))
         return 0
     print(json.dumps({"answer": answer}))
     return 0
@@ -933,15 +1220,15 @@ class BrokerProvider:
         """
         answer = self._verb(
             "proposal-view",
-            {"number": pr.number, "comments": True, "limit": PAGE_SIZE},
+            {"number": pr.number, "comments": True, "limit": MAX_CONVERSATION_SIZE},
             repo,
             retry_transient=True,
         )
         if answer.get("commentsTruncated"):
             raise ForgeError(
                 REASON_CONVERSATION_TRUNCATED,
-                f"{repo}#{pr.number} has more comments than one page of "
-                f"{PAGE_SIZE} and cannot be read completely",
+                f"{repo}#{pr.number} has more comments than the "
+                f"{MAX_CONVERSATION_SIZE}-comment ceiling and cannot be read completely",
             )
         out: list[Comment] = []
         for node in answer.get("comments") or []:

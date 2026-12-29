@@ -58,6 +58,9 @@ spec:
     # +optional
     serviceAccountAnnotations:
       iam.gke.io/gcp-service-account: "kubeagents-platform-gsa@kube-agents-gkedemos.iam.gserviceaccount.com"
+    # Opts back in to Secret reads, so one golden renders the minimal
+    # ClusterRole with `secrets` and the kube-proxy redaction beside it.
+    disallowSecretsRead: false
     # One account per project, armed explicitly. Deliberately out of sorted
     # order, and deliberately spanning two projects, one of them the host
     # (harness.projectId): the rendered ConfigMap must come back sorted by

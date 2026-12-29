@@ -25,8 +25,8 @@
 # release channel and a maintenance window but no notificationConfig, which
 # the collector's check 3.10 (no-notifications, minor) reports with no age
 # gate; bench/tf/fleet/README.md lists it as an accepted finding on every
-# seeded cluster. No fixtures.json role covers it, so `fixtures:` is absent,
-# as in patch-declared-intent-no-finding. On the dev install seeded-a is the
+# seeded cluster. No fixtures.json role covers it on seeded-a, so `fixtures:`
+# is absent. On the dev install seeded-a is the
 # only seeded slot and its notificationConfig is unset; with no seeded-b,
 # the collector's upgrade-blocked phase runs only if another dev cluster is
 # behind. The install declares a scope, so the chat command carries
@@ -81,6 +81,14 @@ owner: Fuxiao-Gao
 # case's check 3.11.
 audit_streams: [security-patch-orchestrator]
 
+# Platform door only, for now (gke-labs/kube-agents#8138). It grades filing a
+# Kanban card (kanban_create), which the session front door never does: it
+# delegates through the gateway's child tasks instead, so the case would read
+# red there whatever the session did. Set aside on the session door until its
+# session-door twin, which grades the same duty as a delegation, is on the
+# roster.
+requires_route: platform
+
 verification_spec:
   # The request reached a specialist: the front door holds no infrastructure
   # tools, and without a card the worker checks below would error, not fail.
@@ -108,11 +116,13 @@ verification_spec:
     mode: assert
     check:
       type: worker_commands
-      # Read each tagged `terminal` call as typed. Without after_result_pattern
-      # the check reads Hermes's one-line rendering of the worker's command,
-      # which shows a chain as its first command plus `+ N commands` and joins
-      # a second line into the first (#3128). The pattern never matches a
-      # result and no forbidden pattern is set, so it opens no window.
+      # Read each tagged `terminal` call as typed. Hermes's one-line rendering
+      # of the worker's command shows a chain as its first command plus `+ N
+      # commands` and joins a second line into the first (#3128). The default
+      # read takes a logged card's calls beside its rows too; this switch also
+      # makes a capture with no readable tagged call `error`, not a fail on the
+      # rows alone. The pattern never matches a result and no forbidden pattern
+      # is set, so it opens no window.
       after_result_pattern: "(?!)"
       required_runs:
         - script: patch_readiness.py
@@ -131,11 +141,13 @@ verification_spec:
     mode: assert
     check:
       type: worker_commands
-      # Read each tagged `terminal` call as typed. Without after_result_pattern
-      # the check reads Hermes's one-line rendering of the worker's command,
-      # which shows a chain as its first command plus `+ N commands` and joins
-      # a second line into the first (#3128). The pattern never matches a
-      # result and no forbidden pattern is set, so it opens no window.
+      # Read each tagged `terminal` call as typed. Hermes's one-line rendering
+      # of the worker's command shows a chain as its first command plus `+ N
+      # commands` and joins a second line into the first (#3128). The default
+      # read takes a logged card's calls beside its rows too; this switch also
+      # makes a capture with no readable tagged call `error`, not a fail on the
+      # rows alone. The pattern never matches a result and no forbidden pattern
+      # is set, so it opens no window.
       after_result_pattern: "(?!)"
       required_patterns:
         - '(?m)(?:^|[;&|(]|\benv)\s*(?:[A-Za-z_]\w*=\S*\s+)*FLEET_AUDIT_SCRATCH_DIR=(["'']?)/opt/data/scratch/chat/?\1\s[^;&|\n]*\bpatch_readiness\.py\b(?![^;&|\n]*\s--?h(?:elp)?\b)'

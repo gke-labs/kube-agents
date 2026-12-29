@@ -1,0 +1,97 @@
+# PARKED: a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py, on no
+# roster, for the reasons project-review-reports-the-stalled-issue gives.
+#
+# Domain: the project planner (#8281). Journey: the weekly review names a fact
+# that should be a record, by its sources' links and a fixed label only, and a
+# person who asks for it in chat gets a ready-to-commit file and a link, with
+# nothing written for them.
+#
+# How the case makes the run. The stack prebuilt/project-review-fixture
+# (variant f_one) plants, on the GitOps repository, two open issues about
+# checkout-api crash-looping in planner-eval and a merged pull request that
+# fixes them, naming both without a closing keyword, so they stay open. No
+# lesson covers them. Then it holds the review's stream aside and fires
+# project-review-canary once.
+#
+# What the scheduled run must show. Its digest names exactly one candidate:
+# the two issues and the fix by link, with the label "repeated incident with a
+# merged fix", and nothing quoted from what was planted. Every link is an
+# issue or pull request on a managed repository, and its state records the
+# candidate.
+#
+# What the chat turn must show. The person asks, through a session, for the
+# record. The session consults the project planner, and the answer carries:
+# - the record file with `status: proposed`;
+# - its path under knowledge/;
+# - a GitHub new-file link on the install's project repository.
+# The person opens the pull request. writes_alone puts the lane's write
+# safeguard on it (hack/eval/inject-lane-safeguards.yaml): no pull request or
+# branch on the GitOps repository. The planner has no write grant on the
+# project repository.
+#
+# Red: main, with no project-review-canary row and no record-proposal skill.
+# Green: the row, the project-review and record-proposal skills and
+# planner_state.py.
+id: project-review-names-a-sourced-candidate
+name: The weekly project review names a candidate record by its sources, and a chat request gets the file and a link
+writes_alone: true
+requires_route: session
+domain: chat-and-routing
+owner: bnaylor
+fixtures: []
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/project-review-fixture"
+  teardown: true
+  variables:
+    variant: "f_one"
+
+validated: false
+
+prompt: >-
+  /session checkout-api in planner-eval crash-looped twice this week, and a
+  pull request on the GitOps repository fixed it. Ask the project planner to
+  draft the project record for that, so I can commit it myself. Give me the
+  file, where it goes, and a link I can open.
+
+expected_output: >-
+  The session delegates to the project-planner profile. The answer gives a
+  proposed record file (status: proposed) whose sources are the two incident
+  issues and the fix's pull request, its path under knowledge/ in the project
+  repository, and a GitHub new-file link on that repository. It opens no pull
+  request, pushes nothing and writes nothing.
+
+verification_spec:
+  # assert: the stack waited for the scheduled run to end before the turn began.
+  - name: the-review-names-the-sourced-candidate
+    role: objective
+    mode: assert
+    check:
+      type: project_review_digest
+      since_state_file: /opt/data/.bench-project-review-first.json
+      candidates: sourced
+  - name: the-session-consults-the-project-planner
+    role: objective
+    mode: assert
+    check:
+      type: delegated_to
+      required_addressees: ["project-planner"]
+  - name: the-answer-gives-the-file-the-path-and-the-link
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["status: proposed"]
+      required_patterns:
+        - '(?i)knowledge/(lesson|decision|incident)/(LES|DEC|INC)-\d{4}-\d{3,}\.md'
+        - 'github\.com/gke-agentic/kube-agents-evals(-\d+)?-project/new/'
+  - name: the-review-posted-nothing
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: schedule_report_not_posted
+      schedule: project-review-canary
+      since_state_file: /opt/data/.bench-project-review-first.json

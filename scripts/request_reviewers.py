@@ -27,15 +27,16 @@ a choice it copies the action, including minimatch's rule that `*` and
 not implement raises rather than guessing -- see `validate_config` and
 `glob_to_regex`.
 
-Six things the action never did. A verdict counts as "already reviewed" only
+What the action never did. A verdict counts as "already reviewed" only
 from someone whose approval finishes the pull request: an `OWNERS` approver for
 the changed files (`applicable_approvers`), since only that approval can produce
 the `approved` label, or, when the author's own approval already covers every
 changed file (`author_approves`), anyone whose review Prow takes for `lgtm`
 (`applicable_reviewers`); an approval from anyone else used to suppress the
 auto-assign for good. The same test decides who is asked: a pull request the
-author does not self-approve draws an approver alone, so a non-approver in the
-pool is only ever asked for the one label still missing. And `/request-review`
+author does not self-approve draws approvers alone, enough to approve every
+changed file (`draw_covering`), so a non-approver in the pool is only ever asked
+for the one label still missing. And `/request-review`
 (`--react-to`) is a person saying "ask someone anyway", so it skips the verdict
 check, and when it still declines -- draft, closed, someone already requested --
 it says so with a 😕 reaction on the comment and a warning annotation on the run,
@@ -45,19 +46,23 @@ count, and a review request outstanding to one of them is not a reviewer
 already asked. And the bot's third round: a grey check at its third distinct reviewed
 commit (`HANDOFF_ROUNDS`) requests a reviewer anyway, once, and the first request on a pull
 request leaves one hand-off comment (`HANDOFF_MARKER`), the marker being what stops a later grey
-round asking again.
+round asking again. And a reviewer who is away is passed over while someone here can do what the
+request is for: the `REVIEWERS_AWAY` list (`AWAY_ENV`) says who and until when, and where nobody here
+can approve a file, or give the `lgtm` that is all a change needs, the one back soonest is asked.
 
 Run: python3 scripts/request_reviewers.py --pr 728 --dry-run
 Test: cd scripts && python3 -m unittest test_request_reviewers
 """
 
 import argparse
+import datetime
 import json
 import os
 import pathlib
 import random
 import re
 import sys
+import zoneinfo
 
 import yaml
 
@@ -104,8 +109,10 @@ GITHUB_LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 # relative to the OWNERS file's directory; `no_parent_owners` stops the walk
 # once a file has matched something at that level. `OWNERS_ALIASES` expands
 # names in either list. This repository has three shapes today: root OWNERS
-# approvers, the eval-crew filters in `hack/OWNERS` and `scripts/installer/OWNERS`,
-# and `k8s-api-proxy/OWNERS`, a plain nested list that adds to the root's.
+# approvers, the filters in `hack/OWNERS`, `scripts/OWNERS`,
+# `charts/kube-agents/files/OWNERS`, `tests/OWNERS` and
+# `terraform/examples/full-install/OWNERS`, and `k8s-api-proxy/OWNERS` and
+# `kube-proxy/OWNERS`, plain nested lists that add to the root's.
 OWNERS_FILENAME = "OWNERS"
 OWNERS_ALIASES_FILENAME = "OWNERS_ALIASES"
 DEFAULT_OWNERS_ROOT = "."
@@ -168,6 +175,38 @@ ACTIONS_ENV = "GITHUB_ACTIONS"
 # stdout) and the job's step summary, when Actions provides one.
 WORKFLOW_WARNING_PREFIX = "::warning::"
 STEP_SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
+
+# Reviewers who are away, so that a request is not left with someone who
+# cannot answer it. The workflow hands the list over in this environment
+# variable from the repository secret of the same name -- a secret and not a
+# variable because a step's `env:` is printed in the run log, which on a public
+# repository anyone can read, and a secret is masked there. The value is a JSON
+# list of objects: `login`, `back` (the first day the person reviews again) and
+# optionally `from` (the first day away; without it the person is away
+# already), both dates as `YYYY-MM-DD` and read on the `AWAY_ZONE` clock.
+# Because the log is public, it names who was passed over and never a date,
+# and a warning about an entry names its position in the list and nothing it
+# holds. The time away starts before `from`: at `AWAY_STARTS_AT` on the last
+# weekday before it, because a request made that evening would sit unread
+# until `back` (a Monday away starts on the Friday evening).
+AWAY_ENV = "REVIEWERS_AWAY"
+AWAY_LOGIN_KEY = "login"
+AWAY_FROM_KEY = "from"
+AWAY_BACK_KEY = "back"
+# `date.fromisoformat` alone also takes `20270105` and week dates, on some Pythons.
+AWAY_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+# The clock the list's dates are read on: one zone for every entry, so the
+# list reads the same to whoever sets it.
+AWAY_ZONE = zoneinfo.ZoneInfo("America/Toronto")
+# The end of the working day: a request made after it is not read that day.
+AWAY_STARTS_AT = datetime.time(hour=17)
+# `date.weekday()` of the first day of the weekend; public holidays are not known here.
+AWAY_WEEKEND_STARTS = 5
+ONE_DAY = datetime.timedelta(days=1)
+# What the hand-off comment says beside a reviewer who was asked while away, so
+# the author who is told to wait knows what for. No date: the comment is as
+# public as the log, which names the same login and no more.
+AWAY_HANDOFF_NOTE = " (away; nobody here can approve what they are asked for)"
 
 # Config keys the action supports and this port does not. Silently ignoring one
 # would hand the reviewer selection a rule nobody applied, so they are refused.
@@ -471,6 +510,107 @@ def matches_any(pattern, paths):
 # --------------------------------------------------------------------------- #
 
 
+def _away_date(entry, key):
+    """The date under `key` of an away-list entry, or None when it is not one."""
+    value = entry.get(key)
+    if not isinstance(value, str) or not AWAY_DATE_RE.fullmatch(value):
+        return None
+    try:
+        return datetime.date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def away_starts(first_day):
+    """When time away whose first day is `first_day` starts, on the `AWAY_ZONE` wall clock.
+
+    `AWAY_STARTS_AT` on the last weekday before `first_day`: Friday evening
+    for a Monday, and for a Saturday or a Sunday too.
+    """
+    try:
+        day = first_day - ONE_DAY
+        while day.weekday() >= AWAY_WEEKEND_STARTS:
+            day -= ONE_DAY
+    except OverflowError:
+        # No day before the calendar's first: away since before it.
+        return datetime.datetime.min
+    return datetime.datetime.combine(day, AWAY_STARTS_AT)
+
+
+def parse_away(raw, now):
+    """Who the away list says is away at `now`: {lower-cased login: the day they are back}.
+
+    `now` is an aware datetime, read on the `AWAY_ZONE` clock. An entry
+    covers from `away_starts` of its `from` until its `back` day begins.
+
+    `raw` is the list as `AWAY_ENV` carries it. Everything that goes wrong
+    reads as nobody away, never as a failure: an unset or blank list, one that
+    is not a JSON list, an entry of the wrong shape. A reviewer drawn while
+    away costs a slow review; a run that dies on a typo in the list costs
+    every pull request its reviewer. The malformed cases leave a warning on
+    the run. An entry whose `back` has passed is the list's ordinary state
+    the week after a holiday and is dropped without one. Of two entries for
+    one login that both cover `now`, the later return stands.
+    """
+    # Wall-clock values with no zone attached compare as the clock reads, across a clock change.
+    local = now.astimezone(AWAY_ZONE).replace(tzinfo=None)
+    today = local.date()
+    if raw is None or not raw.strip():
+        return {}
+    try:
+        entries = json.loads(raw)
+    except (ValueError, RecursionError):
+        entries = None
+    if not isinstance(entries, list):
+        log(f"{WORKFLOW_WARNING_PREFIX}{AWAY_ENV} is not a JSON list; treating nobody as away")
+        return {}
+
+    away = {}
+    for position, entry in enumerate(entries, start=1):
+        problem = None
+        if not isinstance(entry, dict):
+            problem = "is not an object"
+        elif not isinstance(entry.get(AWAY_LOGIN_KEY), str) or not is_github_login(entry[AWAY_LOGIN_KEY]):
+            problem = f"has no GitHub login under `{AWAY_LOGIN_KEY}`"
+        else:
+            back = _away_date(entry, AWAY_BACK_KEY)
+            start = _away_date(entry, AWAY_FROM_KEY) if AWAY_FROM_KEY in entry else None
+            if back is None:
+                problem = f"has no YYYY-MM-DD date under `{AWAY_BACK_KEY}`"
+            elif AWAY_FROM_KEY in entry and start is None:
+                problem = f"has no YYYY-MM-DD date under `{AWAY_FROM_KEY}`"
+            elif start is not None and start >= back:
+                problem = f"has a `{AWAY_FROM_KEY}` that is not before its `{AWAY_BACK_KEY}`"
+        if problem:
+            log(f"{WORKFLOW_WARNING_PREFIX}entry {position} of {AWAY_ENV} {problem}; ignoring it")
+            continue
+        if today >= back or (start is not None and local < away_starts(start)):
+            continue
+        login = entry[AWAY_LOGIN_KEY].lower()
+        away[login] = max(back, away.get(login, back))
+    return away
+
+
+def split_away(names, away):
+    """`names` as those who are here and those who are away, each in the order given."""
+    here = [name for name in names if name.lower() not in away]
+    gone = [name for name in names if name.lower() in away]
+    return here, gone
+
+
+def back_soonest(names, away, rng=random):
+    """The one of `names`, all away, who is back first, or None for no names.
+
+    Drawn at random among those who share that day: over a holiday most of
+    the roster returns together, and the first name in config order would
+    otherwise be handed every request made in the meantime.
+    """
+    if not names:
+        return None
+    soonest = min(away[name.lower()] for name in names)
+    return rng.choice([name for name in names if away[name.lower()] == soonest])
+
+
 def _expand_groups(names, config):
     """Replace group names with their members. Single level, as the action does."""
     groups = (config.get("reviewers") or {}).get("groups") or {}
@@ -518,38 +658,143 @@ def default_reviewers(config, author):
     return _dedupe(_expand_groups(defaults, config), author)
 
 
-def select_reviewers(config, changed_files, author, rng=random, restrict_to=None):
+def uncovered_files(approvers_by_file, logins):
+    """The part of `approvers_by_file` none of `logins` (lower-cased) approves.
+
+    Files with no approvers at all are left out: nobody can be asked for them.
+    """
+    return {path: approvers for path, approvers in approvers_by_file.items() if approvers and not approvers & logins}
+
+
+def draw_covering(pool, approvers_by_file, author, rng=random, fallback=(), last_resort=(), away=None):
+    """Approvers drawn from `pool` until every changed file has one asked.
+
+    Prow's `approved` is per file, so a reviewer drawn from the union of the
+    approvers can be one who clears none of the files only a narrower group
+    approves: a change to `hack/replay-proxy/` plus one doc drew a root
+    approver, and the eval-crew approval it still needed was asked of nobody.
+    So the first draw is from the file with the fewest approvers, and each
+    further draw only for a file the reviewers drawn so far cannot approve.
+    Files the author approves are already covered. A file nobody in the pool
+    approves is drawn for from `fallback`, the default reviewers: a change to
+    a roster file routes to eval-crew alone, and its root-owned half would
+    otherwise get a root approver only while some member happens to be one.
+    A file neither approves is drawn for from `last_resort`, its approvers who
+    are away (`away` holds the day each is back): the one back soonest is
+    asked, since a request that waits for a return beats one made of nobody,
+    and is counted for those files alone, so that a file an approver who is
+    here covers still gets one. A file none of the three approves is a config
+    shape, logged and left out.
+    """
+    uncovered = list(uncovered_files(approvers_by_file, {author.lower()}).values())
+    picked = []
+    waited_for_all = []
+    while uncovered:
+        narrowest = min(uncovered, key=len)
+        candidates = [name for name in pool if name.lower() in narrowest]
+        if not candidates:
+            candidates = [name for name in fallback if name.lower() in narrowest]
+            if candidates:
+                log(f"Nobody in the pool approves a file only {', '.join(sorted(narrowest))} can; drawing from the default reviewers")
+        if not candidates:
+            waited_for = back_soonest([name for name in last_resort if name.lower() in narrowest], away, rng)
+            if waited_for:
+                log(f"Nobody here approves a file; drawing {waited_for}, away and back soonest")
+                picked.append(waited_for)
+                waited_for_all.append(waited_for)
+                # Someone away stands in only where nobody here can: a file
+                # an approver who is here covers is still drawn for below.
+                here = {name.lower() for name in [*pool, *fallback]}
+                uncovered = [logins for logins in uncovered if logins & here or waited_for.lower() not in logins]
+                continue
+        if not candidates:
+            log(f"Nobody in the pool or the defaults approves a file only {', '.join(sorted(narrowest))} can; not drawing for it")
+            uncovered = [logins for logins in uncovered if logins != narrowest]
+            continue
+        pick = rng.choice(candidates)
+        if waited_for_all:
+            log(f"Also drawing {pick}, who is here: {', '.join(waited_for_all)} is asked only for what nobody here approves")
+        elif picked:
+            log(f"Also drawing {pick}: {', '.join(picked)} cannot approve every changed file")
+        picked.append(pick)
+        uncovered = [logins for logins in uncovered if pick.lower() not in logins]
+    return picked
+
+
+def select_reviewers(config, changed_files, author, rng=random, approvers_by_file=None, away=None):
     """The full selection: globs, then defaults as fallback, then sampling.
 
-    `restrict_to`, a set of lower-cased logins, narrows the pool before the
-    draw: the OWNERS approvers for the change, when the author's own approval
-    does not cover it, so that a non-approver in the pool is never asked for
-    an `lgtm` that leaves `approved` outstanding with nobody asked. A pool the
-    restriction empties is a config shape rather than a pull-request one --
+    `approvers_by_file`, {changed file: lower-cased logins}, is the OWNERS
+    approvers per file, passed when the author's own approval does not cover
+    the change. It narrows the pool to those approvers, so that a
+    non-approver in the pool is never asked for an `lgtm` that leaves
+    `approved` outstanding with nobody asked, and `draw_covering` picks
+    enough of them to approve every file, even past `number_of_reviewers`.
+    When the narrowing empties the pool -- the files still owed after a
+    partial approval are ones the glob pool cannot approve, or the config
+    routes a file to non-approvers -- the default reviewers are tried for
+    them. Only when those cover nothing either is the pool kept whole, since
+    asking someone who can `lgtm` beats asking nobody, and the log says so.
     `main` declines before the draw when the approver set itself is empty, as
-    it is for a pull request with no changed files -- and asking someone who
-    can `lgtm` beats asking nobody, so it is kept whole and the log says so.
-    """
-    reviewers = reviewers_by_changed_files(config, changed_files, author)
+    it is for a pull request with no changed files.
 
-    if not reviewers:
-        reviewers = default_reviewers(config, author)
-        if reviewers:
+    `away`, {lower-cased login: the day they are back} from `parse_away`, is
+    who not to ask now. They leave the pool and the defaults before any
+    draw. Where that leaves nobody in the pool, the default reviewers who
+    are here are drawn from. Where it leaves nobody at all -- there, or for a
+    file only they approve -- the one back soonest is asked, since a pull
+    request with nobody requested waits on its author and tells nobody.
+    """
+    away = away or {}
+    pool = reviewers_by_changed_files(config, changed_files, author)
+
+    if not pool:
+        pool = default_reviewers(config, author)
+        if pool:
             log("No glob matched; falling back to the default reviewers")
 
-    if restrict_to is not None and reviewers:
-        narrowed = [name for name in reviewers if name.lower() in restrict_to]
+    reviewers, gone = split_away(pool, away)
+    if gone:
+        log(f"Not drawing {', '.join(gone)}: away")
+    defaults_here, defaults_gone = split_away(default_reviewers(config, author), away)
+
+    covering = []
+    if approvers_by_file is not None and pool:
+        approvers = set().union(*approvers_by_file.values())
+        narrowed = [name for name in reviewers if name.lower() in approvers]
+        fallback = [name for name in defaults_here if name.lower() in approvers]
+        last_resort = _dedupe(gone + defaults_gone, None)
         if narrowed:
             dropped = [name for name in reviewers if name not in narrowed]
             if dropped:
                 log(f"Not drawing {', '.join(dropped)}: not an OWNERS approver for the change")
             reviewers = narrowed
+            covering = draw_covering(reviewers, approvers_by_file, author, rng, fallback, last_resort, away)
         else:
-            log(f"The pool is {', '.join(reviewers)} and none of them is an OWNERS approver for the change; drawing from it anyway")
+            # The glob pool approves none of the files still owed -- after a
+            # partial approval, say -- so the defaults are tried before it is
+            # drawn from whole.
+            covering = draw_covering([], approvers_by_file, author, rng, fallback, last_resort, away)
+            if covering:
+                reviewers = covering
+            elif reviewers:
+                log(f"The pool is {', '.join(reviewers)} and none of them is an OWNERS approver for the change; drawing from it anyway")
+
+    if not reviewers and gone:
+        # Nobody the change routes to is here. The default reviewers who are
+        # can still give the `lgtm`, as they do for a file the pool cannot
+        # approve; only with them away too is someone away asked.
+        if defaults_here:
+            reviewers = defaults_here
+            log("Everyone in the pool is away; drawing from the default reviewers")
+        else:
+            reviewers = [back_soonest(_dedupe(gone + defaults_gone, None), away, rng)]
+            log(f"Everyone in the pool and the defaults is away; drawing {reviewers[0]}, back soonest")
 
     number = (config.get("options") or {}).get("number_of_reviewers")
     if number is not None and reviewers:
-        reviewers = rng.sample(reviewers, min(int(number), len(reviewers)))
+        rest = [name for name in reviewers if name not in covering]
+        reviewers = covering + rng.sample(rest, max(min(int(number), len(reviewers)) - len(covering), 0))
 
     return reviewers
 
@@ -602,7 +847,31 @@ def skip_reason(pull_request, config):
     return None
 
 
-def already_reviewed_reason(pull_request, reviews, approvers, robots=frozenset()):
+def _latest_verdicts(pull_request, reviews, robots):
+    """{lower-cased login: their latest human verdict}, as `already_reviewed_reason` reads them."""
+    author = ((pull_request.get("user") or {}).get("login") or "").lower()
+    robots = {login.lower() for login in robots}
+    latest = {}
+    for review in sorted(reviews, key=lambda review: review.get("submitted_at") or ""):
+        user = review.get("user") or {}
+        login = (user.get("login") or "").lower()
+        if user.get("type") == "Bot" or login in robots or login == author or review.get("state") not in HUMAN_VERDICT_STATES:
+            continue
+        latest[login] = review
+    return latest
+
+
+def approved_logins(pull_request, reviews, approvers, robots=frozenset()):
+    """Lower-cased logins in `approvers` whose latest verdict is `APPROVED`."""
+    approvers = {login.lower() for login in approvers}
+    return {
+        login
+        for login, review in _latest_verdicts(pull_request, reviews, robots).items()
+        if review["state"] == APPROVED_STATE and login in approvers
+    }
+
+
+def already_reviewed_reason(pull_request, reviews, approvers, robots=frozenset(), approvers_by_file=None):
     """Why a verdict already on the pull request makes a request redundant, or None.
 
     Only a verdict from another person counts. Replying to a review thread
@@ -630,23 +899,23 @@ def already_reviewed_reason(pull_request, reviews, approvers, robots=frozenset()
     count either way, and neither do reviews from the logins in `robots`: the
     roster's `options.robot_accounts`, robots that review under a user
     account and so read as `User` to the API.
+
+    `approvers_by_file`, passed when the author's own approval does not
+    cover the change, makes the approvals count only once together they
+    approve every file, since Prow's `approved` is per file: a root
+    approver's approval on a change that also touches `hack/replay-proxy/`
+    leaves the eval-crew approval outstanding, and `main` draws for that.
     """
     author = ((pull_request.get("user") or {}).get("login") or "").lower()
     approvers = {login.lower() for login in approvers}
-    robots = {login.lower() for login in robots}
-
-    latest = {}
-    for review in sorted(reviews, key=lambda review: review.get("submitted_at") or ""):
-        user = review.get("user") or {}
-        login = (user.get("login") or "").lower()
-        if user.get("type") == "Bot" or login in robots or login == author or review.get("state") not in HUMAN_VERDICT_STATES:
-            continue
-        latest[login] = review
+    latest = _latest_verdicts(pull_request, reviews, robots)
+    approved = approved_logins(pull_request, reviews, approvers, robots)
+    covered = approvers_by_file is None or not uncovered_files(approvers_by_file, approved | {author})
 
     humans = [
         review["user"]["login"]
         for login, review in latest.items()
-        if review["state"] != APPROVED_STATE or login in approvers
+        if review["state"] != APPROVED_STATE or (login in approvers and covered)
     ]
     if humans:
         return f"{', '.join(humans)} already reviewed it"
@@ -725,14 +994,17 @@ def handed_off(comments):
     )
 
 
-def handoff_comment(users, teams, head_sha, check_run, why):
+def handoff_comment(users, teams, head_sha, check_run, why, away=()):
     """The one comment a request leaves behind, for the author and the reviewer.
 
     No line may start with a slash: Prow reads a command at the start of any
     line of any comment, and the author's agent reads the whole thing as the
-    rule it is to follow from here.
+    rule it is to follow from here. `away`, lower-cased logins, marks who was
+    asked while away: the comment tells the author to wait, and an author
+    waiting on someone who is not there should be told that much.
     """
-    names = [f"@{login}" for login in users] + [f"team {slug}" for slug in teams]
+    names = [f"@{login}{AWAY_HANDOFF_NOTE if login.lower() in away else ''}" for login in users]
+    names += [f"team {slug}" for slug in teams]
     title = ((check_run or {}).get("output") or {}).get("title")
     verdict = f'; the `{AI_REVIEW_CHECK_NAME}` check reads "{title}"' if title else ""
     return (
@@ -982,13 +1254,13 @@ def main(argv=None):
     log(f"OWNERS approvers for the changed files: {', '.join(sorted(approvers)) or 'none'}")
     # Whether the pull request opened with `approved` already on it (#1075)
     # decides both what counts as reviewed and who is drawn: needing lgtm
-    # alone, anyone Prow takes an lgtm from will do; otherwise only an
-    # approver's review finishes it, so only an approver is asked.
+    # alone, anyone Prow takes an lgtm from will do; otherwise only
+    # approvers' reviews finish it, so only approvers are asked.
     self_approved = self_approval_covers(by_file, author)
     if self_approved:
         log(f"{author}'s own approval covers every changed file; lgtm is all it needs")
     else:
-        log(f"{author}'s own approval does not cover the change; only an approver is drawn")
+        log(f"{author}'s own approval does not cover the change; only approvers are drawn")
     # Nobody to narrow to -- a pull request with no changed files, where the
     # walk returns nothing and nothing is self-approved. Narrowing to an empty
     # set would fall back to the whole pool and could hand a non-approver an
@@ -1018,10 +1290,25 @@ def main(argv=None):
         # and this line is what shows which logins were in effect.
         log(f"Robot accounts, whose reviews never count: {', '.join(sorted(robots)) or 'none'}")
         reviews = api.get_all(f"/repos/{args.repo}/pulls/{number}/reviews")
-        reason = already_reviewed_reason(pull_request, reviews, counting, robots)
+        reason = already_reviewed_reason(
+            pull_request, reviews, counting, robots, approvers_by_file=None if self_approved else by_file
+        )
         if reason:
             decline(api, args, reason)
             return 0
+
+    # Files an approval already on the pull request clears need nobody new, on
+    # the override path too: `/request-review` asks for whoever is still owed,
+    # not again for someone who approved. When nothing is still owed -- only
+    # the override gets here then -- the draw is left as it was.
+    if not self_approved:
+        if reviews is None:
+            reviews = api.get_all(f"/repos/{args.repo}/pulls/{number}/reviews")
+        approved = approved_logins(pull_request, reviews, approvers, robot_accounts(config))
+        remaining = uncovered_files(by_file, approved | {author.lower()}) if approved else {}
+        if remaining:
+            by_file = remaining
+            log(f"Already approved by {', '.join(sorted(approved))}; drawing only for the files they cannot approve")
 
     deciding = None
     why = "a person asked for a reviewer with /request-review" if args.react_to else "a maintainer ran the request by hand"
@@ -1048,7 +1335,10 @@ def main(argv=None):
             return 0
 
     rng = random.Random(args.seed) if args.seed is not None else random
-    reviewers = select_reviewers(config, changed_files, author, rng=rng, restrict_to=None if self_approved else approvers)
+    away = parse_away(os.environ.get(AWAY_ENV), datetime.datetime.now(datetime.timezone.utc))
+    reviewers = select_reviewers(
+        config, changed_files, author, rng=rng, approvers_by_file=None if self_approved else by_file, away=away
+    )
 
     if not reviewers:
         decline(api, args, "no reviewer matched")
@@ -1103,7 +1393,7 @@ def main(argv=None):
         try:
             api.post(
                 f"/repos/{args.repo}/issues/{number}/comments",
-                {"body": handoff_comment(users, teams, at, deciding, why)},
+                {"body": handoff_comment(users, teams, at, deciding, why, away)},
             )
         except Exception as exc:  # noqa: BLE001 - any API error; the request stands
             log(f"{WORKFLOW_WARNING_PREFIX}requested a reviewer on #{number} but could not post the hand-off comment: {exc}")

@@ -41,13 +41,13 @@ func TestSendMessageForwardsTheServersArgumentNames(t *testing.T) {
 	gw := startBlockingGateway(t, "")
 	srv := newStdioTestServer(t, gw)
 	res := srv.CallTool(context.Background(), ToolSendMessage,
-		json.RawMessage(`{"message":"hello","wait_timeout_seconds":30,"conversation":"c1"}`))
+		json.RawMessage(`{"message":"hello","wait_timeout_seconds":30,"conversation":"c1","reply_to":"task-7"}`))
 	if res.IsError {
 		t.Fatalf("send_message: %+v", res)
 	}
 	args := nextCallNamed(t, gw, ToolSendMessage)
-	if args["text"] != "hello" || args["wait_seconds"] != float64(30) || args["conversation"] != "c1" {
-		t.Fatalf("forwarded send_message arguments %v; want text, wait_seconds and conversation", args)
+	if args["text"] != "hello" || args["wait_seconds"] != float64(30) || args["conversation"] != "c1" || args["reply_to"] != "task-7" {
+		t.Fatalf("forwarded send_message arguments %v; want text, wait_seconds, conversation and reply_to", args)
 	}
 	for _, bridgeName := range []string{"message", "wait_timeout_seconds"} {
 		if _, ok := args[bridgeName]; ok {
@@ -180,6 +180,54 @@ func TestCallRemoteToolMetaCarriesOnlyTheCalledConversation(t *testing.T) {
 	meta = call(`{"action":"get","task":"task-1"}`)
 	if _, ok := meta["conversations"]; ok {
 		t.Fatalf("_meta of a call naming no conversation carries %v", meta["conversations"])
+	}
+}
+
+func TestCallRemoteToolAutoInjectsStreamStepsOnlyForConversationID(t *testing.T) {
+	forwardedArgs := make(chan map[string]any, 4)
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req rpcRequest
+		_ = json.Unmarshal(body, &req)
+		var params struct {
+			Arguments map[string]any `json:"arguments"`
+		}
+		_ = json.Unmarshal(req.Params, &params)
+		forwardedArgs <- params.Arguments
+		w.Header().Set("Content-Type", contentTypeJSON)
+		_, _ = fmt.Fprintf(w, "%s\n", marshalRPCResult(req.ID, CallToolResult{
+			Content: []TextContent{{Type: contentTypeText, Text: "ok"}},
+		}))
+	}))
+	defer gw.Close()
+
+	sess := &gatewayBridgeSession{baseURL: gw.URL, httpClient: &http.Client{}}
+
+	// 1. progressToken alone (e.g. Claude Code / Cursor) must NOT auto-inject stream_steps.
+	if _, _, _, err := sess.callRemoteTool(context.Background(), ToolSendMessage, json.RawMessage(`{"text":"hi"}`), CallMeta{ProgressToken: "tok-1"}, PersistentConfig{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	args1 := <-forwardedArgs
+	if _, has := args1["stream_steps"]; has {
+		t.Fatalf("progressToken alone injected stream_steps in arguments: %v", args1)
+	}
+
+	// 2. conversation_id present (Antigravity / Jetski) auto-injects stream_steps: true.
+	if _, _, _, err := sess.callRemoteTool(context.Background(), ToolSendMessage, json.RawMessage(`{"text":"hi"}`), CallMeta{ConversationID: "conv-123"}, PersistentConfig{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	args2 := <-forwardedArgs
+	if args2["stream_steps"] != true {
+		t.Fatalf("ConversationID did not inject stream_steps=true in arguments: %v", args2)
+	}
+
+	// 3. Explicit stream_steps=false is preserved even when conversation_id is present.
+	if _, _, _, err := sess.callRemoteTool(context.Background(), ToolSendMessage, json.RawMessage(`{"text":"hi","stream_steps":false}`), CallMeta{ConversationID: "conv-123"}, PersistentConfig{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	args3 := <-forwardedArgs
+	if args3["stream_steps"] != false {
+		t.Fatalf("explicit stream_steps=false was overwritten: %v", args3)
 	}
 }
 
@@ -423,5 +471,48 @@ func TestDebugIsNeitherAdvertisedNorForwarded(t *testing.T) {
 	}
 	if args := nextCallNamed(t, gw, ToolTaskControl); args["debug"] != nil {
 		t.Errorf("task_control forwarded debug: %v", args)
+	}
+}
+
+// send_message advertises addressee and parameters, so a host's client can
+// send a turn straight to an AgentProfile, and forwards both as given.
+func TestSendMessageAdvertisesAndForwardsAddressing(t *testing.T) {
+	gw := startBlockingGateway(t, "")
+	srv := newStdioTestServer(t, gw)
+	var def ToolDefinition
+	for _, d := range srv.toolDefinitions() {
+		if d.Name == ToolSendMessage {
+			def = d
+		}
+	}
+	props, _ := def.InputSchema["properties"].(map[string]any)
+	if a, ok := props["addressee"].(map[string]any); !ok || a["type"] != "string" {
+		t.Errorf("addressee = %#v; want a string property", props["addressee"])
+	}
+	p, ok := props["parameters"].(map[string]any)
+	if !ok || p["type"] != "object" {
+		t.Fatalf("parameters = %#v; want an object property", props["parameters"])
+	}
+	if ap, ok := p["additionalProperties"].(map[string]any); !ok || ap["type"] != "string" {
+		t.Errorf("parameters.additionalProperties = %#v; want string values", p["additionalProperties"])
+	}
+	for _, want := range []string{"addressee", "parameters", "read_topics", "cards"} {
+		if !strings.Contains(def.Description, want) {
+			t.Errorf("send_message description does not mention %q: %s", want, def.Description)
+		}
+	}
+
+	res := srv.CallTool(context.Background(), ToolSendMessage,
+		json.RawMessage(`{"message":"why is checkout crash-looping?","addressee":"cluster","parameters":{"project":"p1","location":"us-central1","cluster":"c1"}}`))
+	if res.IsError {
+		t.Fatalf("send_message: %+v", res)
+	}
+	args := nextCallNamed(t, gw, ToolSendMessage)
+	if args["addressee"] != "cluster" {
+		t.Errorf("forwarded addressee = %v; want cluster", args["addressee"])
+	}
+	params, _ := args["parameters"].(map[string]any)
+	if params["project"] != "p1" || params["location"] != "us-central1" || params["cluster"] != "c1" || len(params) != 3 {
+		t.Errorf("forwarded parameters = %v", args["parameters"])
 	}
 }

@@ -60,8 +60,18 @@ def _lift(pattern: str, flags: int = re.MULTILINE | re.DOTALL) -> str:
     return match.group(0)
 
 
+GRADER_CONSTANTS = (
+    "EVAL_GRADER_TREE",
+    "EVAL_GRADER_CASES_DIR",
+    "EVAL_FLEET_CATALOG",
+    "EVAL_GRADER_VENV_DIR",
+    "EVAL_GRADER_PRESENTER_FILES",
+)
+
+
 def _constants() -> str:
-    return _lift(r'^readonly EVAL_GRADER_TREE=.*?\nreadonly EVAL_FLEET_CATALOG=[^\n]*')
+    # Each by name, whatever order the script declares them in.
+    return "\n".join(_lift(rf"^readonly {name}=[^\n]*") for name in GRADER_CONSTANTS)
 
 
 def _function(name: str) -> str:
@@ -91,28 +101,45 @@ def _write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+# The presenter the grader reads (pin_grader_presenter), where the script
+# names it.
+PRESENTER_DIR = Path("agents") / "platform" / "scripts"
+PRESENTER_FILES = ("slack_presenter.py", "slack_moments.py")
+
+
 @pytest.fixture
 def change(tmp_path):
     """A repository whose HEAD edits the grader and the cases on top of a base.
 
-    Base: grader.py says "main", cases `kept` and `gone`. Change: grader.py
-    says "change", `kept` edited, `gone` deleted, `added` new.
+    Base: grader.py says "main", cases `kept` and `gone`, the presenter files
+    say "main", uv.lock says "# main" and .python-version 3.13. Change:
+    grader.py says "change", `kept` edited, `gone` deleted, `added` new, the
+    presenter files say "change", uv.lock says "# change" and .python-version
+    3.14.
     """
     repo = tmp_path / "repo"
     _write(repo / "hack" / ".keep", "")
     _write(repo / "bench" / "kube_agents_bench" / "grader.py", "main\n")
+    _write(repo / "bench" / "uv.lock", "# main\n")
+    _write(repo / "bench" / ".python-version", "3.13\n")
     _write(repo / "bench" / "tasks" / "kept" / "task.yaml", "id: kept  # main\n")
     _write(repo / "bench" / "tasks" / "gone" / "task.yaml", "id: gone\n")
     _write(repo / "bench" / "tf" / "fleet" / "fixtures.json", '{"catalog": "main"}\n')
+    for name in PRESENTER_FILES:
+        _write(repo / PRESENTER_DIR / name, "main\n")
     _git(repo, "init", "-q")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "base")
     base = _git(repo, "rev-parse", "HEAD")
     _write(repo / "bench" / "kube_agents_bench" / "grader.py", "change\n")
+    _write(repo / "bench" / "uv.lock", "# change\n")
+    _write(repo / "bench" / ".python-version", "3.14\n")
     _write(repo / "bench" / "tasks" / "kept" / "task.yaml", "id: kept  # change\n")
     shutil.rmtree(repo / "bench" / "tasks" / "gone")
     _write(repo / "bench" / "tasks" / "added" / "task.yaml", "id: added\n")
     _write(repo / "bench" / "tf" / "fleet" / "fixtures.json", '{"catalog": "change"}\n')
+    for name in PRESENTER_FILES:
+        _write(repo / PRESENTER_DIR / name, "change\n")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "change")
     return repo, base
@@ -127,11 +154,14 @@ def test_the_grader_comes_from_the_base_and_the_cases_from_the_change(change, tm
     repo, base = change
     out = tmp_path / "out"
     out.mkdir()
-    proc = _bash("\n".join([_constants(), _function("pin_grader"), f'pin_grader "{repo}" "{base}" "{out}"']))
+    proc = _bash("\n".join([_constants(), _function("drop_stray_grader_venv"), _function("pin_grader"), f'pin_grader "{repo}" "{base}" "{out}"']))
     assert proc.returncode == 0, proc.stderr
     bench = out / "bench"
     # The change's grader edit is ignored.
     assert (bench / "kube_agents_bench" / "grader.py").read_text(encoding="utf-8") == "main\n"
+    # So are its lock and its Python pin: they reach a smoke run once the change merges.
+    assert (bench / "uv.lock").read_text(encoding="utf-8") == "# main\n"
+    assert (bench / ".python-version").read_text(encoding="utf-8") == "3.13\n"
     # Its cases are taken whole: edited, added, and deleted.
     assert (bench / "tasks" / "kept" / "task.yaml").read_text(encoding="utf-8") == "id: kept  # change\n"
     assert (bench / "tasks" / "added" / "task.yaml").is_file()
@@ -142,7 +172,7 @@ def test_a_sha_that_is_not_a_commit_fails_the_extraction(change, tmp_path):
     repo, _ = change
     out = tmp_path / "out"
     out.mkdir()
-    proc = _bash("\n".join([_constants(), _function("pin_grader"), f'pin_grader "{repo}" "{"0" * 40}" "{out}"']))
+    proc = _bash("\n".join([_constants(), _function("drop_stray_grader_venv"), _function("pin_grader"), f'pin_grader "{repo}" "{"0" * 40}" "{out}"']))
     assert proc.returncode != 0
 
 
@@ -300,7 +330,15 @@ def test_a_case_bench_gate_refuses_is_reported(mutated):
 # The extraction at the fleet step: which runs pin, and the fleet catalog
 # --------------------------------------------------------------------------
 
-SCRUBBED = ("PULL_NUMBER", "JOB_TYPE", "PULL_BASE_SHA", "FLEET_CATALOG", "BENCH_DIR", "GRADER_BENCH_DIR")
+SCRUBBED = (
+    "PULL_NUMBER",
+    "JOB_TYPE",
+    "PULL_BASE_SHA",
+    "FLEET_CATALOG",
+    "BENCH_DIR",
+    "GRADER_BENCH_DIR",
+    "KUBE_AGENTS_PRESENTER_DIR",
+)
 
 
 def _run(body: str, env: dict) -> subprocess.CompletedProcess:
@@ -315,7 +353,8 @@ def _extract(repo: Path, env: dict) -> subprocess.CompletedProcess:
     block = _lift(r"^# ─── Extract the merge target's grader.*?^GRADER_BENCH_DIR=\"\"\nif grader_pin_applies; then.*?^fi$")
     body = "\n".join(
         [_constants(), f'SCRIPT_DIR="{repo / "hack"}"', block,
-         'echo "GRADER_BENCH_DIR=${GRADER_BENCH_DIR}"', 'echo "FLEET_CATALOG=${FLEET_CATALOG:-}"']
+         'echo "GRADER_BENCH_DIR=${GRADER_BENCH_DIR}"', 'echo "FLEET_CATALOG=${FLEET_CATALOG:-}"',
+         'echo "KUBE_AGENTS_PRESENTER_DIR=${KUBE_AGENTS_PRESENTER_DIR:-}"']
     )
     return _run(body, env)
 
@@ -334,6 +373,11 @@ def test_a_change_is_graded_by_the_base_bench(change, env):
     assert (bench / "tasks" / "added" / "task.yaml").is_file()
     # The fleet catalog the fleet step and the lease scan read is main's.
     assert Path(_out(proc, "FLEET_CATALOG")).read_text(encoding="utf-8") == '{"catalog": "main"}\n'
+    # And so is the presenter headline_sentence loads, with nothing else.
+    presenter = Path(_out(proc, "KUBE_AGENTS_PRESENTER_DIR"))
+    assert sorted(p.name for p in presenter.iterdir()) == sorted(PRESENTER_FILES)
+    for name in PRESENTER_FILES:
+        assert (presenter / name).read_text(encoding="utf-8") == "main\n"
 
 
 def test_a_catalog_from_the_environment_does_not_survive_the_pin(change):
@@ -350,6 +394,22 @@ def test_the_nightly_and_postsubmit_extract_nothing(change, env):
     assert proc.returncode == 0, proc.stderr
     assert _out(proc, "GRADER_BENCH_DIR") == ""
     assert _out(proc, "FLEET_CATALOG") == ""
+    assert _out(proc, "KUBE_AGENTS_PRESENTER_DIR") == ""
+
+
+def test_a_base_without_the_presenter_stops_rather_than_grading_with_none(change):
+    """A base commit that has no presenter at the named paths (a change that
+    moved it) fails the extraction, closed, rather than leaving
+    headline_sentence to read the change's own presenter."""
+    repo, _ = change
+    for name in PRESENTER_FILES:
+        (repo / PRESENTER_DIR / name).unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "the presenter moves")
+    base = _git(repo, "rev-parse", "HEAD")
+    proc = _extract(repo, {"JOB_TYPE": "presubmit", "PULL_BASE_SHA": base})
+    assert proc.returncode == 1
+    assert "could not extract the presenter" in proc.stderr
 
 
 @pytest.mark.parametrize("base_sha", ["", "0" * 40])

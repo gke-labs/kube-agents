@@ -18,13 +18,10 @@ untested. This suite reads the output side instead:
                                                emit (golden_test.go keeps these
                                                equal to the operator's output)
 
-The golden half reaches only what the golden cases render. All eight set
-`spec.mode: default`, so the `mode: next` stack is in none of them: the A2A
-gateway's strategy is asserted by `TestBuildA2AGatewayIdentityAndOwnerWiring`
-in `k8s-operator/internal/controller/`, and the two surge-first pairs -- the
-A2A auth callout and the capability verifier, two replicas each -- are asserted
-by nothing here. A `mode: next` golden case would bring all three into this
-sweep.
+The golden half reaches only what the golden cases render. Every case renders
+the A2A stack, so the A2A gateway, the console and the two surge-first pairs --
+the A2A auth callout and the capability verifier, two replicas each -- are in
+this sweep.
 
 Every Deployment in both must be `Recreate` or resolve `maxUnavailable >= 1`,
 unless its name is in `_SURGE_FIRST_BY_DESIGN`, where the entry carries the
@@ -39,6 +36,7 @@ fails on a runner. A skip there would let the chart half of this suite vanish
 from every pull request while the sweep reports green around it.
 """
 
+import copy
 import functools
 import os
 import pathlib
@@ -52,6 +50,7 @@ from test_deployments_rollout_quota import _resolve_max_unavailable
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 _CHART = _ROOT / "charts" / "kube-agents"
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _GOLDEN_DIR = (
     _ROOT
     / "k8s-operator"
@@ -78,15 +77,20 @@ _HELM_SET_VALUES = (
 # offenders", so the count is asserted, and a new chart Deployment fails here
 # until its author looks at its strategy and bumps the number.
 _EXPECTED_RENDERED_DEPLOYMENTS = 4
-# Eight golden cases, each emitting an agent gateway and a credential proxy.
-_EXPECTED_GOLDEN_DEPLOYMENTS = 16
+# Sixteen golden cases, each emitting an agent gateway, a credential proxy, a
+# kube-proxy, the A2A callout, verifier, MCP server and profile dispatcher; the
+# settled case the A2A gateway as well (the callout gate holds it on a first
+# pass), and the three cases with the exec tier on (the two exec-tier cases
+# and the external MCP server case) the exec tier's Deployment.
+_EXPECTED_GOLDEN_DEPLOYMENTS = 116
 
-# Single-replica workloads that deliberately keep `maxUnavailable: 0` and so
-# stall under a zero-headroom quota. The reasons are the ones
-# `test_deployments_rollout_quota.py` documents; the chart exposes
-# `operator.rollingUpdate.maxUnavailable` and
-# `hindsight.api.rollingUpdate.maxUnavailable` as the override for installs
-# that would rather take the outage. Keys are rendered names, so the operator's
+# Workloads that deliberately keep `maxUnavailable: 0` and so need a surge Pod
+# to roll, which a zero-headroom quota refuses. The two chart workloads are
+# single-replica; their reasons are the ones `test_deployments_rollout_quota.py`
+# documents, and the chart exposes `operator.rollingUpdate.maxUnavailable` and
+# `hindsight.api.rollingUpdate.maxUnavailable` as the override for installs that
+# would rather take the outage. The two operator-rendered A2A workloads run
+# two replicas and have no override. Keys are rendered names, so the operator's
 # is bound to `_RELEASE_NAME`.
 _SURGE_FIRST_BY_DESIGN = {
     "hindsight-api": (
@@ -98,13 +102,26 @@ _SURGE_FIRST_BY_DESIGN = {
         "maxUnavailable 1 terminates the only webhook server before its replacement "
         "is Ready, and every guarded write in the namespace fails until it is"
     ),
+    # Operator-rendered, so these are golden names. The quota
+    # preflight's patch leaves room for one surge Pod of either (footprint.yaml marks
+    # both `surges`, and kube-agents.quotaRequirements sizes the room from them).
+    "platformagent-a2a-callout": (
+        "two replicas that never drop below the running count: a moment with zero "
+        "ready callouts is a moment nothing new can connect to the bus, and the "
+        "clients see an Authorization Violation they cannot tell from a bad token"
+    ),
+    "platformagent-a2a-verifier": (
+        "two replicas that never drop below the running count: a moment with zero "
+        "ready verifiers refuses every task submission, and the executor does not "
+        "retry the refusal"
+    ),
 }
 
 
-def _deployments(text):
-    """Every Deployment document in a multi-document YAML string, by name."""
+def _parse_deployments(text):
+    """Parse every Deployment document in a multi-document YAML string, by name."""
     found = {}
-    for doc in yaml.safe_load_all(text):
+    for doc in yaml.load_all(text, Loader=_YAML_LOADER):  # noqa: S506 - CSafeLoader with SafeLoader fallback
         if not isinstance(doc, dict) or doc.get("kind") != "Deployment":
             continue
         spec = doc.get("spec")
@@ -112,6 +129,17 @@ def _deployments(text):
             continue
         found[(doc.get("metadata") or {}).get("name")] = doc
     return found
+
+
+@functools.lru_cache(maxsize=1)
+def _cached_deployments(text):
+    """Cached Deployment index for the most recently parsed multi-document YAML."""
+    return _parse_deployments(text)
+
+
+def _deployments(text):
+    """Every Deployment document in a multi-document YAML string, by name."""
+    return copy.deepcopy(_cached_deployments(text))
 
 
 @functools.lru_cache(maxsize=1)
@@ -135,13 +163,19 @@ def _render_chart():
     return subprocess.run(args, check=True, capture_output=True, text=True).stdout
 
 
-def _golden_deployments():
-    """Every Deployment across the operator's golden files, keyed by file and name."""
+@functools.lru_cache(maxsize=1)
+def _cached_golden_deployments():
+    """Parse every Deployment across the operator's golden files once."""
     found = {}
     for path in sorted(_GOLDEN_DIR.glob("*.yaml")):
-        for name, doc in _deployments(path.read_text()).items():
+        for name, doc in _parse_deployments(path.read_text()).items():
             found[f"{path.name}:{name}"] = doc
     return found
+
+
+def _golden_deployments():
+    """Every Deployment across the operator's golden files, keyed by file and name."""
+    return copy.deepcopy(_cached_golden_deployments())
 
 
 class RenderedDeploymentsRollUnderAFullQuota(unittest.TestCase):
@@ -195,21 +229,24 @@ class RenderedDeploymentsRollUnderAFullQuota(unittest.TestCase):
     def test_every_exception_is_still_rendered_surge_first(self):
         """An entry whose workload no longer surges first is stale; drop it.
 
-        Only the chart render carries the two listed workloads today, so a
-        missing helm skips this the same way; with CI set the render raises.
+        The chart render carries two of the listed workloads and the operator
+        goldens the other two, so both are read; a missing helm skips this the
+        same way; with CI set the render raises.
         """
         rendered = _render_chart()
         if rendered is None:
             self.skipTest("helm not installed and CI is unset")
         deployments = _deployments(rendered)
+        for doc in _golden_deployments().values():
+            deployments.setdefault((doc.get("metadata") or {}).get("name"), doc)
         for name, reason in sorted(_SURGE_FIRST_BY_DESIGN.items()):
             with self.subTest(deployment=name):
                 self.assertIn(
                     name,
                     deployments,
-                    f"_SURGE_FIRST_BY_DESIGN names {name!r} but the chart renders no "
-                    "such Deployment: the workload was renamed or removed, so the entry "
-                    "shields nothing",
+                    f"_SURGE_FIRST_BY_DESIGN names {name!r} but neither the chart nor a "
+                    "golden renders such a Deployment: the workload was renamed or "
+                    "removed, so the entry shields nothing",
                 )
                 self.assertEqual(
                     _resolve_max_unavailable(deployments[name]),

@@ -34,6 +34,12 @@ from credential_proxy import (  # noqa: E402
     Policy,
 )
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
+# Around each client call: the ambient KUBECONFIG is not the test's input, and
+# the shim refuses a file that names no current-context.
+_NO_AMBIENT_KUBECONFIG = mock.patch.dict("os.environ", {"KUBECONFIG": ""})
+
 
 class CredentialProxyPairTest(unittest.TestCase):
     """The real handler, the real client, one TCP socket between them."""
@@ -65,7 +71,7 @@ class CredentialProxyPairTest(unittest.TestCase):
         )
         CredentialProxyHandler.max_request_bytes = 65536
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.endpoint = f"http://127.0.0.1:{self.server.server_port}"
@@ -75,7 +81,7 @@ class CredentialProxyPairTest(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         run_dir = cwd or str(CredentialProxyHandler.executor.workspace_dir)
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            with contextlib.chdir(run_dir):
+            with contextlib.chdir(run_dir), _NO_AMBIENT_KUBECONFIG:
                 code = credential_proxy_client.execute(self.endpoint, argv)
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -122,12 +128,12 @@ class CredentialProxyPairTest(unittest.TestCase):
                 pass
 
         envoy = ThreadingHTTPServer(("127.0.0.1", 0), HtmlErrorHandler)
-        threading.Thread(target=envoy.serve_forever, daemon=True).start()
+        threading.Thread(target=envoy.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(envoy.server_close)
         self.addCleanup(envoy.shutdown)
 
         stdout, stderr = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), _NO_AMBIENT_KUBECONFIG:
             code = credential_proxy_client.execute(
                 f"http://127.0.0.1:{envoy.server_port}", ["kubectl", "get", "pods"]
             )

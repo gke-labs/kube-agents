@@ -45,6 +45,7 @@ func (p *recordingPoster) count() int {
 const notifyTestHome = "spaces/HOME"
 
 func TestTheNotifyRouteWorksForTheAgentAndNobodyElse(t *testing.T) {
+	t.Parallel()
 	h, _ := startHarnessWithServerLogMap(t, capMap(t), capTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -153,6 +154,7 @@ func TestTheNotifyRouteWorksForTheAgentAndNobodyElse(t *testing.T) {
 // notifier answers on the shared reply namespace, and no other principal can
 // send a Slack notify or read the requests.
 func TestTheSlackNotifyRouteWorksForTheAgentAndNobodyElse(t *testing.T) {
+	t.Parallel()
 	h, _ := startHarnessWithServerLogMap(t, capMap(t), capTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -222,6 +224,42 @@ func TestTheSlackNotifyRouteWorksForTheAgentAndNobodyElse(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 		if poster.count() != before {
 			t.Errorf("%s's Slack notify reached the gateway and was posted", o.name)
+		}
+	}
+}
+
+// TestTheInjectNotifyRouteIsShutOnTheDefaultRender measures the default half
+// of the inject notify gate against a real server: under the render with the
+// operator's eval flag (A2A_INJECT_BACKEND) off, which is what the fixtures
+// are, the agent may not publish chat.notify.inject, the gateway may not
+// subscribe to it, and no other principal reaches it either. The operator's
+// TestInjectNotifyGrant* hold the render; this holds the server to it.
+func TestTheInjectNotifyRouteIsShutOnTheDefaultRender(t *testing.T) {
+	t.Parallel()
+	h, _ := startHarnessWithServerLogMap(t, capMap(t), capTokens())
+
+	gw, gwViolations := connectStatic(t, h, "gateway", renderedGatewayPassword)
+	if !subscribeRefused(t, gw, gwViolations, lib.NotifySubjectInject) {
+		t.Error("the gateway could subscribe to chat.notify.inject under the default render")
+	}
+
+	agent, agentViolations := h.connectAs(t, "agent", agentToken)
+	checkPublish(t, agent, agentViolations, map[string]bool{lib.NotifySubjectInject: true})
+
+	type principal struct {
+		name string
+		nc   *nats.Conn
+		v    chan error
+	}
+	bridge, bv := connectStatic(t, h, "bridge", "pw-bridge")
+	web, wv := connectStatic(t, h, "web", "pw-web")
+	session, sv := h.connectAs(t, podA, tokenPodA)
+	provision, pv := h.connectAs(t, "provision", tokenProvision)
+	verifier, vv := h.connectAs(t, "verifier", tokenVerifier)
+	for _, o := range []principal{{"bridge", bridge, bv}, {"web", web, wv}, {"session", session, sv}, {"provision", provision, pv}, {"verifier", verifier, vv}} {
+		checkPublish(t, o.nc, o.v, map[string]bool{lib.NotifySubjectInject: true})
+		if !subscribeRefused(t, o.nc, o.v, lib.NotifySubjectInject) {
+			t.Errorf("%s could subscribe to chat.notify.inject", o.name)
 		}
 	}
 }

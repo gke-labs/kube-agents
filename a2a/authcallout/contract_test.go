@@ -2,7 +2,10 @@ package authcallout
 
 import (
 	"os"
+	"slices"
 	"testing"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
 // The other half of the cross-module contract.
@@ -23,6 +26,7 @@ import (
 const fixturePath = "testdata/rendered-identity-map.json"
 
 func TestTheOperatorsRenderedMapParses(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatalf("reading the operator's rendered map: %v", err)
@@ -53,18 +57,40 @@ func TestTheOperatorsRenderedMapParses(t *testing.T) {
 	// retired), and the capability verifier Deployment. Each has a rendered
 	// workload that mounts an a2a-bus token.
 	//
-	// The Hermes bridge sidecar is deliberately NOT here and cannot be. The
-	// callout keys on the username TokenReview returns, which names a
-	// ServiceAccount; the sidecar shares the agent pod's ServiceAccount, so a
-	// token would resolve it to the `agent` entry below and hand each of them
-	// the union of the two grant sets — `worker` reborn under a new name. The
-	// bridge stays a static principal for that reason, and the static-residue
-	// check below is what holds it there.
+	// The Hermes bridge sidecar is deliberately NOT here. The callout keys on
+	// the ServiceAccount TokenReview returns and the token's audience; the
+	// sidecar shares the agent pod's ServiceAccount, so a token for the bus
+	// audience would resolve it to the `agent` entry below and hand each of
+	// them the union of the two grant sets — `worker` reborn under a new
+	// name. A principal of its own would need an audience projected into the
+	// sidecar alone, which nothing renders for it. The bridge stays a static
+	// principal for that reason, and the static-residue check below is what
+	// holds it there.
 	//
 	// `verifier` is the one entry here whose grants include a read that no
 	// other principal on the bus holds, so its arrival or departure from this
 	// list is worth a deliberate edit rather than a fixture regeneration.
-	want := map[string]bool{"provision": true, "session": true, "agent": true, "verifier": true}
+	// `dispatcher`, the AgentProfile dispatcher, which the operator renders by
+	// default: its grants name each profile durable it reads on PROFILE_SUBMITS.
+	//
+	// `gateway` is its token entry (#5301), rendered beside its static user
+	// for a bounded window: the gateway's A2A_GATEWAY_BUS_AUTH picks the
+	// password or the token, so the two are keyed apart and neither path
+	// can be taken by the other's credential. Its static user goes a
+	// release after the flip; this entry stays.
+	//
+	// `kv-compact`, the hourly session-state compact Job: the one principal
+	// holding a purge, on that one bucket.
+	// `broker` is the credential broker's one bus identity,
+	// keyed on the broker's ServiceAccount: its revocation process
+	// subscribes to session turn ends, and the schedule relay publishes on
+	// credential.schedule.ask.* and reads credential.schedule.reply.>
+	// (TestOnlyTheGatewayReachesTheBrokerPrincipal,
+	// TestTheBrokerAsksTheGatewayOnTheScheduleSubjectAlone).
+	// `web-console` is the web console server's (#9208), keyed on the console
+	// pod's ServiceAccount, in CONSOLE: a console turn, a read request to the
+	// gateway and its own inbox, and no read of the bus.
+	want := map[string]bool{"provision": true, "kv-compact": true, "session": true, "agent": true, "verifier": true, "dispatcher": true, "gateway": true, "broker": true, "web-console": true}
 	for _, id := range m.Identities {
 		if !want[id.User] {
 			t.Errorf("the operator renders a principal this package did not expect: %q", id.User)
@@ -79,13 +105,10 @@ func TestTheOperatorsRenderedMapParses(t *testing.T) {
 	// callout and nats.conf's auth_users exemption is authenticated by
 	// whichever path the client happened to take.
 	//
-	// gateway is on this list rather than the one above on purpose: it has a
-	// ServiceAccount and will move, but its client program lands separately
-	// from the render, so the identity may not move before the program that
-	// presents a token for it.
+	// gateway is the one static principal that is also mapped, above.
 	for _, id := range m.Identities {
 		switch id.User {
-		case "gateway", "bridge", "seed", "web", "sys":
+		case "bridge", "seed", "web", "sys":
 			t.Errorf("%q is a static principal and must not appear in the callout's map", id.User)
 		}
 	}
@@ -95,6 +118,7 @@ func TestTheOperatorsRenderedMapParses(t *testing.T) {
 // actually looks up — the TokenReview username — and must carry the inbox grant
 // its client will set a prefix for.
 func TestEveryRenderedPrincipalIsUsable(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatalf("reading the operator's rendered map: %v", err)
@@ -105,7 +129,7 @@ func TestEveryRenderedPrincipalIsUsable(t *testing.T) {
 	}
 
 	for _, id := range m.Identities {
-		found, ok := m.Lookup(id.ServiceAccount)
+		found, ok := m.Lookup(id.ServiceAccount, "")
 		if !ok {
 			t.Errorf("%q does not resolve by its own ServiceAccount %q", id.User, id.ServiceAccount)
 			continue
@@ -114,6 +138,17 @@ func TestEveryRenderedPrincipalIsUsable(t *testing.T) {
 			t.Errorf("%q resolves to %q", id.ServiceAccount, found.User)
 		}
 
+		if id.Narrowing == NarrowingDispatcher {
+			// The dispatcher's entry keeps its control connection's
+			// grants as written, inbox included; its per-profile grants
+			// are derived per bucket connection (dispatcherBucketGrants),
+			// each of which holds its own inbox.
+			inbox := "_INBOX." + id.User + ".>"
+			if !contains(id.Grants.Subscribe, inbox) {
+				t.Errorf("%q cannot subscribe to %s on its control connection", id.User, inbox)
+			}
+			continue
+		}
 		if id.Narrowing != "" {
 			// A narrowed entry is usable by construction rather than by
 			// its rendered lists: it has none, and the callout builds
@@ -135,6 +170,18 @@ func TestEveryRenderedPrincipalIsUsable(t *testing.T) {
 			continue
 		}
 
+		if id.User == "broker" {
+			// The broker's one identity holds no inbox: the revocation
+			// process reads the turn-end subject, and the schedule relay
+			// asks on lib.ScheduleAskWildcard and reads the gateway's answer
+			// under lib.ScheduleReplyWildcard, a namespace of its own. The
+			// live tests measure both.
+			if !contains(id.Grants.Subscribe, lib.SessionTurnEndSubject) || !contains(id.Grants.Subscribe, lib.ScheduleReplyWildcard) ||
+				!contains(id.Grants.Publish, lib.ScheduleAskWildcard) {
+				t.Errorf("%q grants %+v: want the turn-end and schedule-answer subscriptions and the schedule-ask publish", id.User, id.Grants)
+			}
+			continue
+		}
 		inbox := "_INBOX." + id.User + ".>"
 		if !contains(id.Grants.Subscribe, inbox) {
 			t.Errorf("%q cannot subscribe to %s; every reply it waits on would time out", id.User, inbox)
@@ -147,6 +194,7 @@ func TestEveryRenderedPrincipalIsUsable(t *testing.T) {
 // implement is refused wholesale at parse — correct, and it takes the whole bus
 // dark to new connections, so it is worth failing in CI instead.
 func TestEveryRenderedNarrowingIsOneThisCalloutImplements(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatalf("reading the operator's rendered map: %v", err)
@@ -161,7 +209,7 @@ func TestEveryRenderedNarrowingIsOneThisCalloutImplements(t *testing.T) {
 			continue
 		}
 		found = true
-		if id.Narrowing != NarrowingPod {
+		if id.Narrowing != NarrowingPod && id.Narrowing != NarrowingDispatcher {
 			t.Errorf("%q names narrowing %q, which this callout does not implement", id.User, id.Narrowing)
 		}
 	}
@@ -177,4 +225,36 @@ func contains(list []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// The gateway's token entry (#5301) is a plain mapped entry: no narrowing, the
+// control account, and the publish deny that keeps its consumer-create
+// wildcard on TASKS off the pre-created durables. That deny is the reason
+// callout grants carry deny lists at all; an entry that lost it would mint a
+// gateway able to create over, or delete, the relay it binds.
+func TestTheGatewaysTokenEntryKeepsItsDurableDeny(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := ParseIdentityMap(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range m.Identities {
+		if id.User != "gateway" {
+			continue
+		}
+		if id.Narrowing != "" || id.Account != AccountControl {
+			t.Errorf("gateway narrows on %q in account %q, want no narrowing in %q", id.Narrowing, id.Account, AccountControl)
+		}
+		for _, subject := range []string{"$JS.API.CONSUMER.CREATE.TASKS.gateway-relay", "$JS.API.CONSUMER.DELETE.TASKS.gateway-relay"} {
+			if !slices.Contains(id.Grants.DenyPublish, subject) {
+				t.Errorf("gateway's publish deny %v lacks %q", id.Grants.DenyPublish, subject)
+			}
+		}
+		return
+	}
+	t.Fatal("the rendered map has no gateway entry")
 }

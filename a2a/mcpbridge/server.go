@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -95,7 +96,8 @@ const (
 	remoteMCPPath               = "/mcp"
 	remoteMCPSwarmPath          = "/mcp/swarm"
 	remoteMCPHealthPath         = "/healthz"
-	StreamingStepContinuePrefix = "⏳ **[STREAMING_STEP_CONTINUE]**"
+	// StreamingStepContinuePrefix marks a tool response whose remote A2A task is still streaming.
+	StreamingStepContinuePrefix = "STREAMING_STEP_CONTINUE: "
 	// staleStreamingTaskAge is how long a tracked task no call has touched is kept.
 	staleStreamingTaskAge = 10 * time.Minute
 )
@@ -133,6 +135,71 @@ type CallMeta struct {
 	ConversationID string
 	ArtifactsDir   string
 	Raw            map[string]any
+	// StepStreaming is the bridge's step-streaming setting, which the tools/call handler copies
+	// in. It is never read from the host's _meta.
+	StepStreaming StepStreaming
+}
+
+// StepStreaming says whether the bridge asks the install for step windows (stream_steps) on
+// send_message and task_control, and wraps their results in the _custom_tool_result envelope.
+// Only a host that follows the window's continuation (call task_control get until the task
+// ends) can use them; any other host sees a running task and never its answer.
+type StepStreaming string
+
+const (
+	// StepStreamingAuto streams for a host that sends _meta.conversation_id, which the
+	// Antigravity editor does, and wraps results for a host that sends conversation_id or a
+	// progress token. It is the default.
+	StepStreamingAuto StepStreaming = "auto"
+	// StepStreamingOn streams and wraps results for every host.
+	StepStreamingOn StepStreaming = "on"
+	// StepStreamingOff never streams: send_message and task_control carry stream_steps false
+	// and return one plain answer, even when the host sends conversation_id.
+	StepStreamingOff StepStreaming = "off"
+)
+
+// EnvStreamSteps sets the bridge's StepStreaming; the --stream-steps flag overrides it.
+const EnvStreamSteps = "KUBE_AGENTS_MCP_STREAM_STEPS"
+
+// maxLoggedCapabilities and maxLoggedClientField bound the initialize log line.
+const (
+	maxLoggedCapabilities = 32
+	maxLoggedClientField  = 128
+)
+
+// ParseStepStreaming reads auto, on or off (any case, surrounding space ignored); empty is auto.
+func ParseStepStreaming(v string) (StepStreaming, error) {
+	switch m := StepStreaming(strings.ToLower(strings.TrimSpace(v))); m {
+	case "":
+		return StepStreamingAuto, nil
+	case StepStreamingAuto, StepStreamingOn, StepStreamingOff:
+		return m, nil
+	}
+	return "", fmt.Errorf("step streaming %q: want auto, on or off", v)
+}
+
+// streamSteps returns the stream_steps value the bridge adds to a send_message or task_control
+// call that names none, and false when it adds none.
+func (m CallMeta) streamSteps() (value, inject bool) {
+	switch m.StepStreaming {
+	case StepStreamingOn:
+		return true, true
+	case StepStreamingOff:
+		return false, true
+	}
+	return true, m.ConversationID != ""
+}
+
+// wrapsResults reports whether a titled result goes back to the host in the
+// _custom_tool_result envelope rather than as plain text.
+func (m CallMeta) wrapsResults() bool {
+	switch m.StepStreaming {
+	case StepStreamingOn:
+		return true
+	case StepStreamingOff:
+		return false
+	}
+	return m.ConversationID != "" || m.ProgressToken != nil
 }
 
 // UnmarshalJSON decodes _meta fields from standard and vendor-namespaced keys.
@@ -184,6 +251,12 @@ type ServerOptions struct {
 	Runner     CommandRunner
 	APIBaseURL string
 	Host       HostIntegration
+	// StepStreaming is the bridge's step-streaming setting; empty reads EnvStreamSteps, and
+	// that unset is StepStreamingAuto.
+	StepStreaming StepStreaming
+	// VersionText is what --version prints: the binary's name and the release or commit
+	// it was built for. Empty prints the MCP server name and version initialize reports.
+	VersionText string
 }
 
 type gatewayBridgeSession struct {
@@ -373,7 +446,7 @@ func (g *gatewayBridgeSession) callRemoteTool(
 		_ = json.Unmarshal(rawArgs, &argsAny)
 	}
 	// Only the called conversation's entry goes upstream, never the rest of the local table
-	// (the in-cluster server reads nothing from _meta today).
+	// (the in-cluster server reads _meta.conversation_id to auto-enable step streaming).
 	metaMap := map[string]any{}
 	if alias := calledConversation(argsAny); alias != "" {
 		if entry, ok := snap.Conversations[alias]; ok {
@@ -393,8 +466,17 @@ func (g *gatewayBridgeSession) callRemoteTool(
 	}
 	if meta.ProgressToken != nil {
 		metaMap["progressToken"] = meta.ProgressToken
-	} else {
+	} else if onProgress != nil {
 		metaMap["progressToken"] = "bridge-progress"
+	}
+	if value, inject := meta.streamSteps(); inject && (toolName == ToolSendMessage || toolName == ToolTaskControl) {
+		if m, ok := argsAny.(map[string]any); ok {
+			// A null stream_steps is no value: the install would read it as unset and stream
+			// on the conversation id, which the setting is there to decide.
+			if v, has := m["stream_steps"]; !has || v == nil {
+				m["stream_steps"] = value
+			}
+		}
 	}
 
 	rpcPayload, err := json.Marshal(map[string]any{
@@ -557,6 +639,8 @@ type Server struct {
 	runner     CommandRunner
 	apiBaseURL string
 	host       HostIntegration
+	// stepStreaming is never empty: NewServer turns an empty setting into StepStreamingAuto.
+	stepStreaming StepStreaming
 
 	mu        sync.Mutex
 	connectMu sync.Mutex
@@ -640,7 +724,16 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	if cluster == nil {
 		cluster = noClusterAccess{}
 	}
+	setting := string(opts.StepStreaming)
+	if setting == "" {
+		setting = os.Getenv(EnvStreamSteps)
+	}
+	stepStreaming, err := ParseStepStreaming(setting)
+	if err != nil {
+		return nil, err
+	}
 	return &Server{
+		stepStreaming:        stepStreaming,
 		store:                store,
 		cluster:              cluster,
 		runner:               opts.Runner,
@@ -715,6 +808,9 @@ func (s *Server) EnsureConnected(ctx context.Context) error {
 // bridge's argument names: they get the same gating (a refused action or mode is refused before
 // connecting) and the same translation to the server's names as the bridge's own tools.
 func (s *Server) CallRemoteTool(ctx context.Context, toolName string, rawArgs json.RawMessage, meta CallMeta, onProgress func(int, string)) (string, string, string, error) {
+	if meta.StepStreaming == "" {
+		meta.StepStreaming = s.stepStreaming
+	}
 	fwd, err := s.upstreamArgs(ctx, toolName, rawArgs)
 	if err != nil {
 		return "", "", "", err
@@ -858,22 +954,68 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 	return scanner.Err()
 }
 
-// RunCLI parses CLI flags (--config, --version) and runs the stdio MCP server with clean signal handling.
+// logClient logs one line per initialize naming the host: its clientInfo and capability names,
+// so a host that needs its own step-streaming default can be told apart from the others it
+// currently looks like. It reads each field on its own, so an odd field (a numeric version, a
+// capabilities array) costs only that field, and it never affects protocol negotiation.
+func logClient(params json.RawMessage, mode StepStreaming) {
+	var raw struct {
+		ClientInfo   json.RawMessage `json:"clientInfo"`
+		Capabilities json.RawMessage `json:"capabilities"`
+	}
+	if len(params) == 0 || json.Unmarshal(params, &raw) != nil {
+		return
+	}
+	var info struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+	}
+	_ = json.Unmarshal(raw.ClientInfo, &info)
+	var caps map[string]json.RawMessage
+	_ = json.Unmarshal(raw.Capabilities, &caps)
+	names := slices.Sorted(maps.Keys(caps))
+	if len(names) > maxLoggedCapabilities {
+		names = append(names[:maxLoggedCapabilities], "...")
+	}
+	slog.Info("mcp client", "name", truncateForLog(info.Name), "version", truncateForLog(info.Version),
+		"capabilities", names, "stepStreaming", string(mode))
+}
+
+func truncateForLog(v string) string {
+	if len(v) <= maxLoggedClientField {
+		return v
+	}
+	return v[:maxLoggedClientField] + "..."
+}
+
+// RunCLI parses CLI flags (--config, --version, --stream-steps) and runs the stdio MCP server with clean signal handling.
 func RunCLI(args []string, cluster ClusterAccess) error {
 	return RunCLIWithOptions(args, ServerOptions{Cluster: cluster})
 }
 
-// RunCLIWithOptions parses CLI flags (--config, --version) and runs the stdio MCP server using opts.
+// RunCLIWithOptions parses CLI flags (--config, --version, --stream-steps) and runs the stdio MCP server using opts.
 func RunCLIWithOptions(args []string, opts ServerOptions) error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	configPath := fs.String("config", "", "path to persistent MCP configuration file (default: ~/.config/kube-agents/mcp-config.json)")
 	versionMode := fs.Bool("version", false, "print kube-agents-mcp version and exit")
+	streamSteps := fs.String("stream-steps", os.Getenv(EnvStreamSteps), "step streaming: auto (stream for hosts that send _meta.conversation_id), on, or off (one plain answer per call); default $"+EnvStreamSteps+" or auto")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *versionMode || (fs.NArg() > 0 && fs.Arg(0) == "version") {
-		fmt.Printf("%s %s\n", mcpServerName, mcpServerVersion)
+		if opts.VersionText != "" {
+			fmt.Println(opts.VersionText)
+		} else {
+			fmt.Printf("%s %s\n", mcpServerName, mcpServerVersion)
+		}
 		return nil
+	}
+	if opts.StepStreaming == "" {
+		mode, err := ParseStepStreaming(*streamSteps)
+		if err != nil {
+			return err
+		}
+		opts.StepStreaming = mode
 	}
 	if opts.Store == nil {
 		store, err := NewConfigStore(*configPath)
@@ -1005,6 +1147,7 @@ func (s *Server) HandleJSONRPC(ctx context.Context, raw []byte) []byte {
 		var initParams struct {
 			ProtocolVersion string `json:"protocolVersion"`
 		}
+		logClient(req.Params, s.stepStreaming)
 		if len(req.Params) > 0 && json.Unmarshal(req.Params, &initParams) == nil && initParams.ProtocolVersion != "" {
 			supported := mcpproto.SupportedProtocolVersions()
 			if slices.Contains(supported, initParams.ProtocolVersion) {
@@ -1039,6 +1182,7 @@ func (s *Server) HandleJSONRPC(ctx context.Context, raw []byte) []byte {
 		if err := json.Unmarshal(req.Params, &callParams); err != nil || callParams.Name == "" {
 			return marshalRPCError(req.ID, rpcErrInvalidParams, "tools/call requires tool name")
 		}
+		callParams.Meta.StepStreaming = s.stepStreaming
 		if s.host != nil {
 			s.host.OnBeforeToolCall(ctx, s, callParams.Name, callParams.Arguments, callParams.Meta)
 		}
@@ -1050,7 +1194,7 @@ func (s *Server) HandleJSONRPC(ctx context.Context, raw []byte) []byte {
 			})
 		}
 		res := s.CallTool(callCtx, callParams.Name, callParams.Arguments)
-		if !res.IsError && len(res.Content) > 0 && (res.CustomTitle != "" || res.CustomMarkdown != "") && (callParams.Meta.ConversationID != "" || callParams.Meta.ProgressToken != nil) {
+		if !res.IsError && len(res.Content) > 0 && (res.CustomTitle != "" || res.CustomMarkdown != "") && callParams.Meta.wrapsResults() {
 			txt := res.Content[0].Text
 			md := txt
 			if res.CustomMarkdown != "" {
@@ -1129,10 +1273,7 @@ func (s *Server) CallTool(ctx context.Context, name string, rawArgs json.RawMess
 		if s.host != nil {
 			text, err = s.host.HandlePollEvents(ctx, s, rawArgs)
 		} else {
-			return CallToolResult{
-				Content: []TextContent{{Type: contentTypeText, Text: fmt.Sprintf("Unknown tool %q", name)}},
-				IsError: true,
-			}
+			text, err = s.handlePollEvents(ctx, rawArgs)
 		}
 	default:
 		return CallToolResult{
@@ -1141,6 +1282,8 @@ func (s *Server) CallTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 	}
 
+	// Only the server's own prefix counts: the text goes on to the agent's answer, which may
+	// mention the marker.
 	isStreamingStep := strings.HasPrefix(text, StreamingStepContinuePrefix)
 	if s.host != nil {
 		text, customMarkdown = s.host.OnAfterToolCall(ctx, s, name, isStreamingStep, text, customMarkdown)
@@ -1698,7 +1841,7 @@ func (s *Server) finishStreamingCall(key, convAlias, hostConvID, artifactsDir, r
 		return
 	}
 	extractedTaskID := extractStreamingTaskID(responseText)
-	isContinue := strings.HasPrefix(responseText, StreamingStepContinuePrefix) || strings.Contains(responseText, "STREAMING_STEP_CONTINUE")
+	isContinue := strings.HasPrefix(responseText, StreamingStepContinuePrefix)
 	// The in-cluster server reports a turn still running as its task line (a2a/mcp writeTask).
 	if ref := runningTaskRef(responseText); ref != "" {
 		extractedTaskID, isContinue = ref, true
@@ -1763,6 +1906,12 @@ func (s *Server) finishStreamingCall(key, convAlias, hostConvID, artifactsDir, r
 		}
 	}
 	s.mu.Unlock()
+	if callErr == nil && convAlias != "" && s.store != nil {
+		// A get names the task it read: a worker on another task's line is not this one's.
+		if wid, ref := extractTaskSessionWorkerID(responseText); wid != "" && (entry == nil || entry.TaskID == "" || sameTaskRef(ref, entry.TaskID)) {
+			s.store.SetConversationSessionWorkerID(convAlias, wid)
+		}
+	}
 }
 
 // taskOwnerConversation is the conversation alias a tracked streaming task was started on (a
@@ -1801,14 +1950,53 @@ func (s *Server) taskOwnerConversation(taskID string) string {
 }
 
 // runningTaskRefRegex matches the in-cluster server's line for a task still running
-// (a2a/mcp writeTask): "Task `<addressee>/<id>`: **<state>** (still running; ...".
-var runningTaskRefRegex = regexp.MustCompile("(?m)^Task `([^`\\s]+)`: \\*\\*[^*\\n]+\\*\\* \\(still running")
+// (a2a/mcp writeTask or FormatTurnCustomToolEnvelope):
+// "Task `<addressee>/<id>`: **<state>** (still running; ..." or
+// "STREAMING_STEP_CONTINUE: Task `<addressee>/<id>` is actively running...", or for a turn
+// it sent but could not read yet (a2a/mcp sendAndStreamStep, sendAndWait):
+// "Task `<addressee>/<id>` carries the turn, but reading it failed: ...".
+// Both regexes are matched against serverTaskLine only, never the whole text.
+var (
+	runningTaskRefRegex       = regexp.MustCompile("^(?:Task `([^`\\s]+)`: \\*\\*[^*\\n]+\\*\\* \\(still running|" + StreamingStepContinuePrefix + "Task `([^`\\s]+)` is actively running|Task `([^`\\s]+)` carries the turn, but reading it failed)")
+	taskSessionWorkerRefRegex = regexp.MustCompile("^(?:" + StreamingStepContinuePrefix + ")?Task `(((?:chat|s)-[A-Za-z0-9_-]+)/task-[A-Za-z0-9_-]+)`")
+)
 
-// runningTaskRef is the task reference of the first task the server reports still running in
-// text, or "".
+// serverTaskLine is the in-cluster server's own task line in a tool response: the line a
+// streamed step opens with (STREAMING_STEP_CONTINUE), else the first line that opens with
+// "Task `" (a2a/mcp writeTask or writeOutcome). What comes before it is the server's too (the
+// conversation line, quoted gateway notices, rendered steps, none opening with "Task `"); the
+// agent's answer comes only after it, so no line of the answer is read as the server's.
+func serverTaskLine(text string) string {
+	if strings.HasPrefix(text, StreamingStepContinuePrefix) {
+		line, _, _ := strings.Cut(text, "\n")
+		return line
+	}
+	for line := range strings.SplitSeq(text, "\n") {
+		if strings.HasPrefix(line, "Task `") {
+			return line
+		}
+	}
+	return ""
+}
+
+// extractTaskSessionWorkerID is the s-<id> / chat-<id> worker the server's task line names,
+// and that line's task reference, or "".
+func extractTaskSessionWorkerID(text string) (workerID, taskRef string) {
+	if m := taskSessionWorkerRefRegex.FindStringSubmatch(serverTaskLine(text)); len(m) == 3 {
+		return m[2], m[1]
+	}
+	return "", ""
+}
+
+// runningTaskRef is the task reference of the task the server's task line reports still
+// running, or "".
 func runningTaskRef(text string) string {
-	if m := runningTaskRefRegex.FindStringSubmatch(text); len(m) == 2 {
-		return m[1]
+	if m := runningTaskRefRegex.FindStringSubmatch(serverTaskLine(text)); m != nil {
+		for _, ref := range m[1:] {
+			if ref != "" {
+				return ref
+			}
+		}
 	}
 	return ""
 }
@@ -1957,6 +2145,39 @@ func (s *Server) handleReadTopics(ctx context.Context, rawArgs json.RawMessage) 
 		return "", err
 	}
 	txt, _, _, err := sess.callRemoteTool(ctx, ToolReadTopics, rawArgs, CallMetaFromContext(ctx), s.store.Snapshot(), nil)
+	return txt, err
+}
+
+// handlePollEvents forwards poll_events to the in-cluster server when no host integration reads
+// the events itself. The conversation is resolved as task_control resolves its own, without
+// minting one, to the alias the bridge's send_message sends turns under; a conversation_token
+// (the server's token, as a send_message answer reports it) goes as is (serverPollEventsArgs).
+func (s *Server) handlePollEvents(ctx context.Context, rawArgs json.RawMessage) (string, error) {
+	convArg, tokenArg, err := pollEventsConversationArgs(rawArgs)
+	if err != nil {
+		return "", err
+	}
+	// A token the bridge itself minted (as manage_session list prints it) names the bridge's
+	// conversation, which the server knows by its alias, not by that token.
+	if tokenArg != "" {
+		if c, ok := s.store.LookupConversation(tokenArg); ok {
+			convArg, tokenArg = c.Alias, ""
+		}
+	}
+	conversation := ""
+	if tokenArg == "" {
+		conversation = s.ReadOnlyConversationFor(ctx, convArg).Alias
+	}
+	// Unreadable arguments are refused here, before the connect, naming the bridge's argument.
+	fwd, err := serverPollEventsArgs(rawArgs, conversation, tokenArg)
+	if err != nil {
+		return "", err
+	}
+	sess, err := s.ensureConnected(ctx)
+	if err != nil {
+		return "", err
+	}
+	txt, _, _, err := sess.callRemoteTool(ctx, ToolPollEvents, fwd, CallMetaFromContext(ctx), s.store.Snapshot(), nil)
 	return txt, err
 }
 

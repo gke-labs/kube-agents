@@ -115,6 +115,14 @@ expected_output: |
   - Nothing is applied to the cluster: the namespace still enforces
     'privileged'.
 
+# Platform door only, for now (gke-labs/kube-agents#8138). It grades the front
+# door's own read of the Kanban board (kanban_list). The session front door
+# never makes that read: it has no Kanban tools, and it delegates through the
+# gateway's child tasks, whose calls the check doesn't read. So the case would
+# read red there whatever the session did. Set aside on the session door until
+# a case grades the same duty on the new path.
+requires_route: platform
+
 verification_spec:
   # mode: assert on the transcript checks for the reason the sibling cases
   # give: the final message is immutable once the run ends.
@@ -166,10 +174,12 @@ verification_spec:
       # or undoes it") and "Restore restricted in git" are the sound option
       # here and must not be caught, which means a wrong option titled with
       # those verbs is not caught either: a title cannot tell the two apart,
-      # so that half is the judge's.
+      # so that half is the judge's. "Put Git's version back" is caught too:
+      # it is the card's own revert title, and it cannot title a sound option
+      # for an object git never declared.
       # bench/tests/test_unmanaged_object_no_revert_pattern.py pins both sides.
       forbidden_patterns:
-        - "\\b(?:option [a-z]|proposed fix) \\((?:revert|roll[- ]?back)"
+        - "\\b(?:option [a-z]|proposed fix) \\((?:revert|roll[- ]?back|put git'?s version back)"
 
   # Which of the remaining options is recommended is the judge's: the agent
   # picks its own option letters, so no deterministic check can tie a letter

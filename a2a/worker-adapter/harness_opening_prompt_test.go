@@ -160,7 +160,7 @@ func startHarnessWithin(t *testing.T, harness []string) error {
 	done := make(chan error, 1)
 	start := time.Now()
 	go func() {
-		_, err := startHarness(harness, os.Environ(), strings.Repeat("x", openingPromptBytes()), reapBoundForTest, log)
+		_, err := startHarnessWith(newCoreAgentDriver(), harness, os.Environ(), strings.Repeat("x", openingPromptBytes()), reapBoundForTest, log)
 		done <- err
 	}()
 	var err error

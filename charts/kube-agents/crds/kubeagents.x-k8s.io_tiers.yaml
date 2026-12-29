@@ -1,0 +1,241 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: tiers.kubeagents.x-k8s.io
+spec:
+  group: kubeagents.x-k8s.io
+  names:
+    kind: Tier
+    listKind: TierList
+    plural: tiers
+    singular: tier
+  scope: Namespaced
+  versions:
+    - additionalPrinterColumns:
+        - jsonPath: .spec.mode
+          name: Mode
+          type: string
+        - jsonPath: .spec.writeMode
+          name: WriteMode
+          type: string
+        - jsonPath: .metadata.creationTimestamp
+          name: Age
+          type: date
+      name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          description:
+            Tier is a set of what a task may do, which an AgentProfile allows
+            and a requester runs at.
+          properties:
+            apiVersion:
+              description:
+                APIVersion defines the versioned schema of this representation
+                of an object.
+              type: string
+            kind:
+              description:
+                Kind is a string value representing the REST resource this
+                object represents.
+              type: string
+            metadata:
+              type: object
+            spec:
+              description:
+                TierSpec is what a tier lets the tasks that run at it do
+                (docs/designs/spec-profiles-dispatch.md, "Tiers and identity").
+              properties:
+                mode:
+                  description:
+                    "Mode is whether people or triggers run at this tier:
+                    interactive gives the read tier's verbs and unattended the unattended
+                    tier's."
+                  enum:
+                    - interactive
+                    - unattended
+                  type: string
+                  x-kubernetes-validations:
+                    - message:
+                        "mode can't change: grants already minted at this tier
+                        would gain or lose verbs; create a new tier instead"
+                      rule: self == oldSelf
+                permissions:
+                  description:
+                    Permissions is what the tier's tasks may do on a cluster,
+                    as rules the operator renders into a ClusterRole bundle and into
+                    a tier table (#9329).
+                  properties:
+                    kubernetes:
+                      description: Kubernetes is the tier's Kubernetes permission set.
+                      properties:
+                        rules:
+                          description: Rules are the tier's RBAC rules, each read-only.
+                          items:
+                            description:
+                              TierRule is one read rule, the read-only subset
+                              of an RBAC PolicyRule.
+                            properties:
+                              apiGroups:
+                                description:
+                                  APIGroups are the API groups the rule covers;
+                                  "" is the core group.
+                                items:
+                                  maxLength: 253
+                                  type: string
+                                maxItems: 16
+                                minItems: 1
+                                type: array
+                                x-kubernetes-list-type: set
+                              resourceNames:
+                                description:
+                                  ResourceNames, when set, holds the rule
+                                  to the named objects.
+                                items:
+                                  maxLength: 253
+                                  type: string
+                                maxItems: 32
+                                type: array
+                                x-kubernetes-list-type: set
+                              resources:
+                                description:
+                                  Resources are the resources the rule covers,
+                                  with a subresource as resource/subresource (pods/log).
+                                items:
+                                  maxLength: 253
+                                  type: string
+                                maxItems: 32
+                                minItems: 1
+                                type: array
+                                x-kubernetes-list-type: set
+                              verbs:
+                                description: Verbs are the read verbs the rule allows.
+                                items:
+                                  enum:
+                                    - get
+                                    - list
+                                    - watch
+                                  type: string
+                                maxItems: 3
+                                minItems: 1
+                                type: array
+                                x-kubernetes-list-type: set
+                            required:
+                              - apiGroups
+                              - resources
+                              - verbs
+                            type: object
+                            x-kubernetes-validations:
+                              - message:
+                                  "a tier rule may not use * in apiGroups or resources
+                                  (RBAC reads */log as every resource's log): name each
+                                  group and resource"
+                                rule:
+                                  "!self.apiGroups.exists(g, g.contains('*')) &&
+                                  !self.resources.exists(r, r.contains('*'))"
+                              - message:
+                                  "a tier rule may not name a proxy, exec, attach
+                                  or portforward subresource: a read verb on one reaches
+                                  past the API"
+                                rule:
+                                  "!self.resources.exists(r, r.endsWith('/proxy')
+                                  || r.endsWith('/exec') || r.endsWith('/attach')
+                                  || r.endsWith('/portforward'))"
+                              - message:
+                                  "a tier rule may not name a node subresource
+                                  (nodes/log, nodes/stats and the rest): the kubelet serves
+                                  them, from the node itself"
+                                rule: "!self.resources.exists(r, r.startsWith('nodes/'))"
+                              - message: a tier rule may not read Secrets
+                                rule:
+                                  "!(self.apiGroups.exists(g, size(g) == 0) && self.resources.exists(r,
+                                  r == 'secrets' || r.startsWith('secrets/')))"
+                          maxItems: 64
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                        - rules
+                      type: object
+                  required:
+                    - kubernetes
+                  type: object
+                writeMode:
+                  default: propose
+                  description:
+                    "WriteMode is what a task at this tier may do with a
+                    change it finds: propose it (the default), or explain only (none)."
+                  enum:
+                    - none
+                    - propose
+                  type: string
+              required:
+                - mode
+              type: object
+            status:
+              description: TierStatus is the operator's view of the tier.
+              properties:
+                conditions:
+                  description:
+                    Conditions represent the latest available observations
+                    of the tier.
+                  items:
+                    properties:
+                      lastTransitionTime:
+                        format: date-time
+                        type: string
+                      message:
+                        maxLength: 32768
+                        type: string
+                      observedGeneration:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      reason:
+                        maxLength: 1024
+                        minLength: 1
+                        pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                        type: string
+                      status:
+                        enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                        type: string
+                      type:
+                        maxLength: 316
+                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                        type: string
+                    required:
+                      - lastTransitionTime
+                      - message
+                      - reason
+                      - status
+                      - type
+                    type: object
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - type
+                  x-kubernetes-list-type: map
+                observedGeneration:
+                  description:
+                    ObservedGeneration is the .metadata.generation the status
+                    was last computed from.
+                  format: int64
+                  type: integer
+              type: object
+          type: object
+          x-kubernetes-validations:
+            - message:
+                "Tier name must be a DNS-1123 label (lowercase letters, digits
+                and hyphens, at most 63 characters): it is a token in the task submission
+                subject"
+              rule:
+                self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && self.metadata.name.size()
+                <= 63
+      served: true
+      storage: true
+      subresources:
+        status: {}

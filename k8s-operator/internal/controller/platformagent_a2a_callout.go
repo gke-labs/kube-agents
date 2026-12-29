@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -84,8 +85,8 @@ const a2aIdentityMapSchemaAnnotation = "a2a.kubeagents.x-k8s.io/identity-map-sch
 // What rolling buys is not that the new pods can read the map -- with a
 // mutable tag they pull a binary that can, but that is the registry's doing,
 // not ours. It is that a pod which refuses its FIRST map has no previous one to
-// fall back on, so Store.Ready is false, /readyz answers 503 `no identity map:
-// ...`, the Deployment never goes Available and the rollout stops with the
+// fall back on, so Store.Ready is false, /readyz answers 503 `no identity map;
+// the last one was refused: ...`, the Deployment never goes Available and the rollout stops with the
 // reason on the pod. The silent case only exists because the refusing replica
 // was already serving something. Rolling removes the fallback, and with it the
 // silence.
@@ -104,7 +105,27 @@ const a2aIdentityMapSchemaAnnotation = "a2a.kubeagents.x-k8s.io/identity-map-sch
 //	2 -> adds narrowing
 //	3 -> adds profile and topics (the AgentProfile entry)
 //	4 -> adds tier (one AgentProfile entry per tier, #3655)
-const a2aIdentityMapSchema = "4"
+//	5 -> adds shard and shards (the map is cut into numbered ConfigMaps;
+//	     a callout from before it watches a name no longer rendered)
+//	6 -> adds draining, and the narrowing value "dispatcher" (#5381,
+//	     behind A2A_DISPATCHER_BUCKETED_GRANTS); a callout from before it
+//	     refuses both
+//	7 -> adds notAfter (the bus migration's per-run principals)
+//	8 -> adds denyPublish and denySubscribe to grants (the gateway's token
+//	     entry, #5301); a callout from before it refuses them
+//	9 -> adds held (the profiles the profile hold keeps out of the
+//	     dispatcher, which a bucket's grants skip; #5935); a callout from
+//	     before it refuses an entry that carries it
+//	10 -> the account value "CONSOLE" on an unnarrowed entry (the web
+//	     console server's principal, #9208): no new key, but a callout from
+//	     before it refuses the whole map, so the callout must roll with it
+//	     even where its image reference doesn't change
+//	11 -> adds audience (an entry for an extra token audience, keyed on
+//	     (serviceAccount, audience): the agent-api-auth container's
+//	     triage-watchers, rendered only with
+//	     spec.harness.tuning.triage.watcherSubmit on); a callout from
+//	     before it refuses an entry that carries it
+const a2aIdentityMapSchema = "11"
 
 const (
 	// Release surface, resolved by a2aReleaseImage like the gateway and the
@@ -127,6 +148,17 @@ const (
 	// callout, which honours no task connection without it, and refused
 	// there if malformed (authcallout.ParseTaskSigningKeys).
 	a2aCalloutTaskSigningKeysEnvVar = "A2A_TASK_SIGNING_PUBLIC_KEYS"
+
+	// a2aCalloutAuthMapNameEnvVar carries the stem of the identity map's
+	// shard names (a2aAuthMapName) and a2aCalloutAuthMapShardsEnvVar the
+	// shard count; the callout watches <stem>-0 through <stem>-<count-1>
+	// by name and refuses to start without the count, so a callout image
+	// from after sharding never runs against an operator from before it on
+	// a guess. The count is rendered from the same render that cut the
+	// shards and wrote the Role's resourceNames, so the three agree by
+	// construction and a change in the count rolls the callout once.
+	a2aCalloutAuthMapNameEnvVar   = "A2A_AUTHMAP_NAME"
+	a2aCalloutAuthMapShardsEnvVar = "A2A_AUTHMAP_SHARDS"
 
 	// a2aReservedAddresseesSeparator joins the list. The callout's
 	// authcallout.ParseReservedAddressees splits on a bare comma.
@@ -258,9 +290,8 @@ func a2aBusTokenVolumeMount() corev1.VolumeMount {
 // wearing the `agent` identity, and one that also holds bridge-password holds
 // the union of the two grant sets -- `worker` rebuilt out of a volumeMount.
 // Reachable in an ordinary CR: spec.deployment.sidecars and .initContainers are
-// copied verbatim, the volume is in the pod under `next`, and the bridge image
-// is built FROM the platform-agent image (a2a/docs/hermes-bridge.md) so it
-// already ships the client that would read it.
+// copied verbatim, the volume is in the pod under `next`, and a sidecar on the
+// platform-agent image already ships the client that would read it.
 //
 // Stripped rather than rejected, for the reason SensitiveEnvVars gives one
 // field over: the validating webhook's chart default failurePolicy is Ignore,
@@ -314,12 +345,37 @@ func a2aStripBusTokenVolume(volumes []corev1.Volume) []corev1.Volume {
 	return stripMatching(volumes, func(v corev1.Volume) bool { return v.Name == a2aBusTokenVolume })
 }
 
+// a2aStripCABundleVolume removes a user-supplied volume that shadows the bus CA
+// bundle's name. The agent pod always carries the operator's bundle volume, so
+// a second one under the name is a Deployment the API server refuses, wedging
+// every reconcile of the CR with nothing in status (#3698). Only the volume:
+// the bundle is public, and a container mounting it by name keeps that mount
+// and gets the operator's bundle (agentv1alpha1.A2ANATSCAVolumeName says why
+// this is reserved differently from the bus token).
+func a2aStripCABundleVolume(volumes []corev1.Volume) []corev1.Volume {
+	return stripMatching(volumes, func(v corev1.Volume) bool { return v.Name == a2aNATSCABundleVolumeName })
+}
+
+// a2aStripCABundleMountPath removes a user-authored mount at the bundle's mount
+// path: a spec.deployment.extraVolumeMounts entry, or the mount a
+// spec.deployment.storages entry renders. Both reach the platform-agent
+// container, which already mounts the bundle there, and two mounts at one path
+// in one container is a Deployment the API server refuses (#3698).
+//
+// At, under or above the path: agentv1alpha1.A2ANATSCAMountPathOverlaps says
+// why a nested or parent mount is as bad as a duplicate one.
+func a2aStripCABundleMountPath(mounts []corev1.VolumeMount) []corev1.VolumeMount {
+	return stripMatching(mounts, func(m corev1.VolumeMount) bool { return agentv1alpha1.A2ANATSCAMountPathOverlaps(m.MountPath) })
+}
+
 // a2aBusCredentialVolumeNames is the set of user-authored volumes, on both of
 // the CR's volume lists, whose SOURCE would deliver the bus credential to
 // whichever container mounts them: a projected serviceAccountToken for the
-// bus audience under any name, or one of the Secrets the operator renders
-// with bus credentials in them (agentv1alpha1.BusCredentialRoutes has the two
-// routes, the three Secrets, and why env is not among them). It is
+// bus audience under any name, or a Secret with the name of one that the
+// operator writes for its own workloads: the bus credentials and the
+// inference gateway's caller keys, by the form of the name
+// (agentv1alpha1.BusCredentialRoutes has the two routes, the name rule, and
+// why env is not among them). It is
 // what the mount strips below key on, and it is empty for a CR that carries
 // neither, in which case every strip below returns its input unchanged. A
 // pure function of the CR, so buildBaseContainers recomputes it rather than
@@ -327,12 +383,25 @@ func a2aStripBusTokenVolume(volumes []corev1.Volume) []corev1.Volume {
 //
 // This is a guard against a misconfiguration by the CR's author, who is the
 // platform operator, and not a boundary against a hostile sidecar: KSA tokens
-// are pod-scoped and the callout cannot tell which container presented one.
+// are pod-scoped and the callout cannot tell which container presented a
+// bus-audience one.
 // Reading the reservation as stronger than that was the defect in the
 // name-only version above (gke-labs#1667).
 //
 // Silent, like a2aStripBusTokenVolume: the webhook's field.Forbidden is what
 // tells the author why, and this is what holds when admission did not run.
+// A volume with the name of an inference key Secret is also named by the
+// VolumesDropped condition (InferenceKeySources).
+func a2aHasBusCredentialRoute(v corev1.Volume) bool {
+	for _, route := range agentv1alpha1.BusCredentialRoutes(v) {
+		switch route.Kind {
+		case agentv1alpha1.BusCredentialRouteAudience, agentv1alpha1.BusCredentialRouteAgentAPIAuthAudience, agentv1alpha1.BusCredentialRouteSecret:
+			return true
+		}
+	}
+	return false
+}
+
 func a2aBusCredentialVolumeNames(agent *agentv1alpha1.PlatformAgent) map[string]bool {
 	if agent.Spec.Deployment == nil {
 		return nil
@@ -340,7 +409,7 @@ func a2aBusCredentialVolumeNames(agent *agentv1alpha1.PlatformAgent) map[string]
 	var names map[string]bool
 	for _, list := range [][]corev1.Volume{agent.Spec.Deployment.SidecarVolumes, agent.Spec.Deployment.ExtraVolumes} {
 		for _, v := range list {
-			if len(agentv1alpha1.BusCredentialRoutes(v, agent.Name)) == 0 {
+			if !a2aHasBusCredentialRoute(v) {
 				continue
 			}
 			if names == nil {
@@ -357,10 +426,8 @@ func a2aBusCredentialVolumeNames(agent *agentv1alpha1.PlatformAgent) map[string]
 // never passes through here -- buildPodTemplateSpec appends
 // a2aBusTokenVolumeSource to the pod separately -- so the only volumes this
 // can drop are the author's.
-func a2aStripBusCredentialSources(volumes []corev1.Volume, agentName string) []corev1.Volume {
-	return stripMatching(volumes, func(v corev1.Volume) bool {
-		return len(agentv1alpha1.BusCredentialRoutes(v, agentName)) > 0
-	})
+func a2aStripBusCredentialSources(volumes []corev1.Volume) []corev1.Volume {
+	return stripMatching(volumes, a2aHasBusCredentialRoute)
 }
 
 // The two mount strips that used to live here -- one over a bare mount list,
@@ -444,13 +511,19 @@ func a2aExecutorSidecarEnv(containers []corev1.Container) []corev1.Container {
 			{Name: a2aCapabilityRequiredEnvVar, Value: a2aCapabilityRequired()},
 			a2aNATSCAFileEnvVar(),
 		}
+		// A declared bridge binds its intake durable as the rendered one does:
+		// the provision Job creates it, and the bridge principal is refused
+		// creating it (#4173).
+		if a2aIsBridgeSidecar(c) {
+			switchOverride = append(switchOverride, corev1.EnvVar{Name: a2aBridgeDurablePrecreatedEnvVar, Value: "true"})
+		}
 		// mergeEnvVars' second argument wins, so the nesting IS the
 		// precedence: the container's own env beats the namespace default,
 		// and the switch beats both.
 		c.Env = mergeEnvVars(mergeEnvVars(namespaceDefault, c.Env), switchOverride)
 		mount := a2aNATSCABundleMount()
 		if !slices.ContainsFunc(c.VolumeMounts, func(m corev1.VolumeMount) bool {
-			return m.Name == mount.Name || m.MountPath == mount.MountPath
+			return m.Name == mount.Name || agentv1alpha1.IsA2ANATSCAMountPath(m.MountPath)
 		}) {
 			c.VolumeMounts = append(slices.Clone(c.VolumeMounts), mount)
 		}
@@ -467,16 +540,24 @@ func a2aExecutorSidecarEnv(containers []corev1.Container) []corev1.Container {
 // reply subjects. A pod named after an addressee is handed that addressee's
 // subjects, so it can read the prompts sent to it and publish its events.
 //
-// On this render the set is one name. The gateway's A2A_DEFAULT_ADDRESSEE is
-// not rendered, so it keeps its own default, and the bridge's grants name
-// a2aBridgeAddressee and nothing else, which is also the bridge's
-// BRIDGE_PROFILE default. TestTheCalloutReservesTheConfiguredAddressees holds
-// this list to every addressee the bridge's grants name and to both defaults in
-// the a2a module, so widening the grant means adding the name here. Session pods are addressees
-// too, but under gateway-minted names, which are not reserved because each is
-// the name of the pod that is that addressee.
+// On this render the set is two names. The gateway's A2A_DEFAULT_ADDRESSEE is
+// rendered from spec.harness.tuning.defaultRoute, a2aBridgeAddressee unless
+// the field says `session`, and the bridge's grants name a2aBridgeAddressee
+// and nothing else, which is also the bridge's BRIDGE_PROFILE default.
+// TestTheCalloutReservesTheConfiguredAddressees holds this list to every
+// addressee the bridge's grants name and to both defaults in the a2a module,
+// so widening the grant means adding the name here. Session pods are
+// addressees too, but under gateway-minted names, which are not reserved
+// because each is the name of the pod that is that addressee.
+//
+// The second name is the session route, DefaultRouteSession: a sentinel the
+// gateway routes on rather than an addressee it publishes to, reserved so that
+// nothing holds the name an A2A_DEFAULT_ADDRESSEE value means something else
+// by. A pod named `session` was already refused, as the identity map's
+// narrowed user; the AgentProfile CRD refuses a new profile of that name, and
+// a2aCanDrainAs keeps it out of the dispatcher's draining names.
 func a2aReservedAddressees() []string {
-	return []string{a2aBridgeAddressee}
+	return []string{a2aBridgeAddressee, agentv1alpha1.DefaultRouteSession}
 }
 
 // renderA2AReservedAddressees is the callout's A2A_RESERVED_ADDRESSEES value.
@@ -599,14 +680,24 @@ func buildA2ACalloutClusterRoleBinding(agent *agentv1alpha1.PlatformAgent) *rbac
 // serves a map and its readiness probe stays red. That is a loud failure with
 // BusCredentialsReady false and a named error in the log, not a silent one —
 // which is the reason this is acceptable rather than hedged with a wider grant.
-func buildA2ACalloutRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
+//
+// authMapShards is how many shards the map was cut into this pass: one
+// resourceName per shard, and nothing wider. A label selector over the
+// namespace's ConfigMaps would discover the shards without re-rendering the
+// Role when the count changes, and would also hand the callout every ConfigMap
+// in the namespace; the count is one number from the same render, so the Role
+// names each shard instead. On the pass where the count grows, the new shard is
+// applied before this Role is, and the callout's watch of it is forbidden until
+// the Role lands moments later; the informer retries, and the callout serves
+// its previous map meanwhile.
+func buildA2ACalloutRole(agent *agentv1alpha1.PlatformAgent, authMapShards int) *rbacv1.Role {
 	return &rbacv1.Role{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "Role"},
 		ObjectMeta: metav1.ObjectMeta{Name: a2aCalloutName(agent), Namespace: agent.Namespace, Labels: a2aLabels(agent, "callout")},
 		Rules: []rbacv1.PolicyRule{{
 			APIGroups:     []string{""},
 			Resources:     []string{"configmaps"},
-			ResourceNames: []string{a2aAuthMapName(agent)},
+			ResourceNames: a2aAuthMapShardNames(agent, authMapShards),
 			Verbs:         []string{"get", "list", "watch"},
 		}},
 	}
@@ -643,7 +734,9 @@ func a2aCalloutPodSelector(agent *agentv1alpha1.PlatformAgent) map[string]string
 // task-signing public key (ensureA2ATaskSigningKeySecret), rendered as a value:
 // the callout gets the public half and never a reference to the Secret holding
 // the seed.
-func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPublic string) *appsv1.Deployment {
+// authMapShards is the shard count the identity map was cut into this pass,
+// handed to the callout beside the name stem (a2aCalloutAuthMapShardsEnvVar).
+func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPublic string, authMapShards int) *appsv1.Deployment {
 	name := a2aCalloutName(agent)
 	labels := a2aLabels(agent, "callout")
 	selector := a2aCalloutPodSelector(agent)
@@ -652,7 +745,7 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 		podLabels[k] = v
 	}
 
-	return &appsv1.Deployment{
+	dep := &appsv1.Deployment{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace, Labels: labels},
 		Spec: appsv1.DeploymentSpec{
@@ -683,6 +776,7 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 					},
 				},
 				Spec: corev1.PodSpec{
+					ImagePullSecrets:   resolveImagePullSecrets(agent.Spec.Deployment),
 					ServiceAccountName: name,
 					// Two replicas on two nodes, so that the drain the budget
 					// rate-limits is a drain of one of them. Advisory
@@ -725,7 +819,11 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 						// callout writes nothing - it needs to enter its cwd,
 						// not write to it.
 						WorkingDir: "/",
-						Env: []corev1.EnvVar{
+						// The agent-api-auth audience is last, and only with
+						// spec.harness.tuning.triage.watcherSubmit on
+						// (triageWatchersCalloutEnv), so an install that
+						// leaves it off renders the callout it had.
+						Env: append([]corev1.EnvVar{
 							{Name: "NATS_URL", Value: a2aNATSClientURL(agent)},
 							a2aNATSCAFileEnvVar(),
 							{Name: "NATS_USER", Value: a2aCalloutConfUser},
@@ -736,7 +834,8 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 							{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{
 								FieldPath: "metadata.namespace",
 							}}},
-							{Name: "A2A_AUTHMAP_NAME", Value: a2aAuthMapName(agent)},
+							{Name: a2aCalloutAuthMapNameEnvVar, Value: a2aAuthMapName(agent)},
+							{Name: a2aCalloutAuthMapShardsEnvVar, Value: strconv.Itoa(authMapShards)},
 							{Name: "A2A_AUTHMAP_KEY", Value: a2aAuthMapKey},
 							{Name: "A2A_TOKEN_AUDIENCE", Value: a2aBusTokenAudience},
 							// The longest a profile task's credential may live
@@ -744,7 +843,7 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 							// clamps task deadlines with, so the dispatcher never
 							// issues a credential this callout refuses. A callout
 							// from before #3889 ignores it.
-							{Name: "A2A_TASK_CREDENTIAL_MAX_LIFETIME", Value: resolveProfileMaxTaskDeadline(agent).String()},
+							a2aTaskCredentialMaxLifetimeEnv(agent),
 							// The static nats.conf users, which no identity map
 							// carries: a narrowed pod named after one would
 							// hold its inbox. Plain names, no password.
@@ -781,9 +880,13 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 								LocalObjectReference: corev1.LocalObjectReference{Name: a2aCalloutKeysName(agent)},
 								Key:                  a2aCalloutXKeySeedKey,
 							}}},
-						},
+						}, triageWatchersCalloutEnv(agent)...),
 						VolumeMounts: []corev1.VolumeMount{a2aNATSCABundleMount()},
-						Ports:        []corev1.ContainerPort{{Name: "status", ContainerPort: a2aCalloutStatusPort}},
+						// The operator GETs /status on this port by pod IP, from
+						// every Ready replica, for A2AIdentityMapApplied (#4487):
+						// a NetworkPolicy added here later must admit the
+						// operator, or the condition turns StatusUnreadable.
+						Ports: []corev1.ContainerPort{{Name: "status", ContainerPort: a2aCalloutStatusPort}},
 						ReadinessProbe: &corev1.Probe{
 							ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
 								Path: "/readyz", Port: intstr.FromInt32(a2aCalloutStatusPort),
@@ -825,6 +928,9 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 			},
 		},
 	}
+	withA2ATiersFile(agent, &dep.Spec.Template.Spec, "callout")
+	busMigrationFreezeCallout(agent, dep)
+	return dep
 }
 
 // buildA2ACalloutService fronts the status endpoints. The bus reaches the
@@ -881,9 +987,10 @@ func buildA2ACalloutPDB(agent *agentv1alpha1.PlatformAgent) *policyv1.PodDisrupt
 			MaxUnavailable: ptr.To(intstr.FromInt32(a2aCalloutPDBMaxUnavailable)),
 			Selector:       &metav1.LabelSelector{MatchLabels: a2aCalloutPodSelector(agent)},
 			// AlwaysAllow rather than the IfHealthyBudget default, for the
-			// verifier's reason. /readyz needs the bus connection, and the
-			// bus is a one-replica StatefulSet, so while it is down, or its
-			// PVC is Pending, BOTH callouts are Running and NotReady. Under
+			// verifier's reason. /readyz needs the bus connection, so while
+			// the bus is down (a single-server bus restarting, or every
+			// server of a cluster gone), or its PVC is Pending, BOTH
+			// callouts are Running and NotReady. Under
 			// the default that is currentHealthy 0 against desiredHealthy
 			// 1, zero disruptions allowed, and every eviction of either pod
 			// refused until the bus returns: a budget holding a node's drain
@@ -905,24 +1012,30 @@ func buildA2ACalloutPDB(agent *agentv1alpha1.PlatformAgent) *policyv1.PodDisrupt
 // informer later in the same pass, and the apply's response is the one
 // number that says whether the copy it gets is the object this pass wrote
 // or the one before it (a2aGatewayWaitsForCallout).
-func (r *PlatformAgentReconciler) reconcileA2ACallout(ctx context.Context, agent *agentv1alpha1.PlatformAgent, taskSigningPublic string) (int64, error) {
-	callout := buildA2ACalloutDeployment(agent, taskSigningPublic)
+//
+// authMapShards is the shard count of the identity map this pass applied,
+// which the Role and the Deployment's environment both carry.
+func (r *PlatformAgentReconciler) reconcileA2ACallout(ctx context.Context, agent *agentv1alpha1.PlatformAgent, taskSigningPublic string, authMapShards int) (int64, error) {
+	callout := buildA2ACalloutDeployment(agent, taskSigningPublic, authMapShards)
 	// Namespaced objects get an owner reference so they are reclaimed with
 	// the CR. The one cluster-scoped object cannot: a cluster-scoped object
 	// owned by a namespaced one is treated as an orphan by the garbage
 	// collector, which deletes it immediately. It is reclaimed by name
-	// instead, from both the mode flip and the deletion path.
+	// instead, from the deletion path.
 	owned := []client.Object{
 		buildA2ACalloutServiceAccount(agent),
 		// The provision Job's identity, applied here so it exists before the
 		// Job that mounts a token for it.
 		buildA2AProvisionServiceAccount(agent),
+		// The session-state compact Job's identity, for the same reason
+		// (platformagent_a2a_kv_compact.go).
+		buildA2AKVCompactServiceAccount(agent),
 		// The session identity, applied here so it exists before the gateway
 		// can spawn a pod that names it. A pod naming a missing ServiceAccount
 		// is rejected by the API server, which the gateway would surface as a
 		// failed spawn rather than as a misconfiguration.
 		buildA2ASessionServiceAccount(agent),
-		buildA2ACalloutRole(agent),
+		buildA2ACalloutRole(agent, authMapShards),
 		buildA2ACalloutRoleBinding(agent),
 		callout,
 		// The budget after the Deployment whose pods it selects, as the
@@ -950,7 +1063,7 @@ func (r *PlatformAgentReconciler) reconcileA2ACallout(ctx context.Context, agent
 
 	// Cluster-scoped: no owner reference, because the garbage collector
 	// treats a cluster-scoped object owned by a namespaced one as an orphan
-	// and deletes it immediately. cleanupA2A removes it by name.
+	// and deletes it immediately. handleDeletion removes it by name.
 	for _, obj := range []client.Object{
 		buildA2ACalloutClusterRoleBinding(agent),
 	} {

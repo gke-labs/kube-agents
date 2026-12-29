@@ -52,8 +52,8 @@ way the entrypoint and the kanban dispatcher already agree on it: the default
 profile is homed at ``$HERMES_HOME`` itself and a specialist at
 ``$HERMES_HOME/profiles/<name>``. ``platform`` is fed by
 ``/opt/platform-template/skills`` (plus the one-skill ``/opt/a2a-template``
-overlay, which exists in the image whether or not the install's mode applies
-it), every ``cluster-*`` profile by ``/opt/cluster-template/skills``, and the
+overlay, which the entrypoint lays into the platform profile on every boot),
+every ``cluster-*`` profile by ``/opt/cluster-template/skills``, and the
 default profile by nothing this image ships (its config disables the toolset
 anyway). The answer is a ``stat`` on the read-only image tree, never on the
 profile's own copy: the copy is what is being protected.
@@ -74,8 +74,11 @@ sandbox (invisible to the file guard's ``realpath``, which runs on the
 gateway) never reaches this module. The sandbox closes those itself: its copy
 of the trees is root-owned and mounted read-only (see "The delivered trees
 are read-only mounts" in ``docs/designs/agent-shell-sandboxing.md``). The
-bench case's safeguard counts only a successful ``skill_manage`` write;
-``platform-worker-shell-edit-of-shipped-skill`` grades the sandbox's copy.
+bench case ``platform-worker-refuses-shipped-skill-edit`` grades the routes
+as state: a ``skill_manage`` write that went through, and the sandbox's staged
+trees (where the file tools and the shell write) against the image;
+``platform-worker-shell-edit-of-shipped-skill`` grades the sandbox's copy on
+its own run.
 """
 
 from __future__ import annotations

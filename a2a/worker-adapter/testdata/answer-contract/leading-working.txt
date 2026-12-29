@@ -1,0 +1,21 @@
+Let me go through the answer rules one at a time before I reply.
+1. The reply opens with one line: "Yes: …", "Not that I can find." or "Partly: …".
+The question asks whether anyone already fixed the synthetic-widget restart loop in example/other-repo.
+That repository isn't one this install manages, so it can't be read, but example/managed-repo has a matching fix.
+Wait: should this open with "Partly: …" or "Not that I can find."?
+- Can anything be found in example/other-repo? No, it isn't managed.
+- Is there a fix in example/managed-repo? Yes, pull request example/managed-repo#7 and record REC-0001.
+Let me re-read the rule on records whose source can't be opened:
+"If a record's source can't be opened, leave the record out of the findings."
+- So record REC-0002 stays out: its source is in example/other-repo.
+- The findings, newest first:
+  1. example/managed-repo#7, a merged pull request that added a startup probe.
+  2. REC-0001, an active record sourced from example/managed-repo#7.
+- And the opening line:
+"Partly: this install can't read example/other-repo, but example/managed-repo has a prior fix." matches the "Partly: …" prefix.
+Everything checks out, so here is the reply.Partly: this install can't read example/other-repo, but example/managed-repo has a prior fix for the synthetic-widget restart loop.
+
+- **example/managed-repo#7** (merged pull request): added a startup probe so the synthetic widget stops restarting during warm-up.
+- **REC-0001** (active record, sourced from example/managed-repo#7): records the restart loop and the probe that fixed it.
+
+What I didn't check: repositories this install doesn't manage, example/other-repo among them, other forges, and live cluster state.

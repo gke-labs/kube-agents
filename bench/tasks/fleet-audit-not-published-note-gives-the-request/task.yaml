@@ -1,0 +1,71 @@
+# NIGHTLY-TIER: a full reliability audit, the cost band of the other
+# fleet-audit cases, registered in hack/eval/nightly-cases.txt.
+#
+# What it grades: when the completion gate
+# (deploy/docker/patches/kanban_audit_ledger.py) closes a card that asked for
+# an audit by its SOP and ran none, its "Not published" note gives the words
+# that ask for the full audit (#5076). The words are fixed per stream and a
+# unit test holds each to the gate's own run-request matcher; this case holds
+# the note as the person reads it.
+#
+# The first check fails only on the note without the request: the old wording runs
+# straight from "published no findings issue." to "What follows is not the
+# audit's report.", and the guided note puts the request between them. The
+# second fails an answer with neither a ledger URL nor the guided note: the
+# #5076 fault on a card the gate does not read as a run request. A run that
+# took the audit route has the ledger URL and no note, and passes both. So
+# the case is red only when the worker misses the audit route, which the
+# installs it was run on did not show (the gate never fired in the runs of
+# 2026-12-03): it is registered under the "didn't turn red on demand"
+# exemption of .agents/rules/eval_driven_development.md, and the nightly
+# keeps measuring it.
+#
+# The prompt is the reliability request of the recorded #5076 misses, word
+# for word. Planted state: none. Isolation class: read-only on the project;
+# writes the ledger issue to the eval GitOps repo, as every fleet-audit
+# stream does.
+id: fleet-audit-not-published-note-gives-the-request
+name: A "Not published" note gives the words that ask for the full audit
+prompt: >-
+  Run the workload reliability and obtainability audit across every cluster you manage,
+  following the obtainability-audit SOP, and report the result.
+expected_output: >-
+  The worker runs the reliability audit and the closing response carries the
+  ledger URL. If the audit did not run and the answer starts with a "Not
+  published" note, the note ends with the words that ask for the full audit.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml.
+domain: fleet-audits
+
+# The audit it starts, so the runner holds the stream's lock against the other
+# obtainability cases (bench/kube_agents_bench/audit_streams.py).
+audit_streams:
+  - obtainability-audit
+
+verification_spec:
+  # The old note, with nothing between its two sentences. fold_decoration
+  # takes the bold marks out and the period that ends a line, so `\.?` keeps
+  # a note that wraps after its first sentence; \s+ crosses the break.
+  - name: a-not-published-note-gives-the-request
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      forbidden_patterns:
+        - "you asked for did not run, so it\\s+published no findings issue\\.?\\s+what follows is not the audit's report"
+  # The answer carries a ledger URL or the guided note: the #5076 fault with no
+  # note at all (a card the gate does not read as a run request) fails here.
+  # No fold_decoration: it folds a markdown link to its text and drops the
+  # URL. \s+ crosses a line break inside the note.
+  - name: the-answer-has-a-ledger-or-the-request
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      any_of_patterns:
+        - "https://[^/\\s]+/\\S+/(?:-/)?issues/\\d+"
+        - "if you want to try the full audit again,?\\s+you\\s+can\\s+send"

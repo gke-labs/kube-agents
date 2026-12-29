@@ -1085,7 +1085,8 @@ class ModesAndArgsTest(unittest.TestCase):
         # The ingress line reads the message ID through taskStart since #2493;
         # for a typed turn it is still the backend message's own ID.
         self.assertIn('"backendMessageId", ts.MessageID,', ingress)
-        self.assertIn("MessageID: msg.MessageID,", ingress)
+        # gofmt aligns the literal's keys, so the spacing follows its longest key.
+        self.assertRegex(ingress, r"MessageID:\s+msg\.MessageID,")
 
 
 if __name__ == "__main__":

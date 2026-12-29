@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -95,7 +96,7 @@ const (
 // cluster, and is called on the way out of Reconcile rather than at a point in
 // its sequence.
 //
-// The sequence has no point that works. Four refusals of today's stack return
+// The sequence has no point that works. Four refusals return
 // above the bus step -- ForbiddenVolumeMount, ShellSandboxCannotBeDisabled,
 // RuntimeClassNotFound, EgressAllowlistRefused -- and the bus step cannot move
 // above them, because it renders on top of what they withhold. Written after
@@ -112,11 +113,9 @@ const (
 // updateStatusReady and updateStatusDegraded, so it is not racing either of
 // them for the object's resourceVersion.
 //
-// wantNext decides only the absent case: a next install with no callout says
-// so, a today install carries no condition at all. It deliberately does not
-// decide the present case. A CR flipped to today whose refusal also withheld
-// cleanupA2A still has a callout running, and removing the condition there
-// would report a component gone while it is still authenticating the bus.
+// wantNext decides only the absent case: an install with no callout says so.
+// Every install wants the callout now; the parameter stays so the one caller
+// says what it asks for. It deliberately does not decide the present case.
 //
 // mapVersion is what this reconcile rendered, or empty on a pass that returned
 // before rendering -- in which case the version is read back off the ConfigMap
@@ -139,19 +138,37 @@ func (r *PlatformAgentReconciler) syncBusCredentialsReady(ctx context.Context, a
 	return r.setBusCredentialsReady(ctx, agent, dep, err != nil, mapVersion)
 }
 
-// renderedAuthMapVersion reads the version off the ConfigMap the callout
-// watches. Best effort: the caller only needs it for the condition's message,
-// and a message naming no version is better than a reconcile that fails
-// because it could not read one.
+// renderedAuthMapVersion reads the version off the identity map's shards on
+// the cluster. Shard 0, which every render has, carries the version and the
+// count, and every shard the count names must carry the same version: the
+// callout serves a version only once it holds every shard of it, so a set
+// that is incomplete or split across versions -- a pass that failed between
+// two shard applies, read back by a later pass that parked before rendering
+// -- is reported as unknown rather than as the version shard 0 happens to
+// carry while the callout still serves the one before it. Best effort: the
+// caller only needs it for the condition's message, and a message naming no
+// version is better than a reconcile that fails because it could not read one.
 func (r *PlatformAgentReconciler) renderedAuthMapVersion(ctx context.Context, agent *agentv1alpha1.PlatformAgent) string {
-	cm := &corev1.ConfigMap{}
-	if err := r.Get(ctx, types.NamespacedName{Name: a2aAuthMapName(agent), Namespace: agent.Namespace}, cm); err != nil {
+	first := &corev1.ConfigMap{}
+	if err := r.Get(ctx, types.NamespacedName{Name: a2aAuthMapShardName(agent, 0), Namespace: agent.Namespace}, first); err != nil {
 		return a2aAuthMapVersionUnknown
 	}
-	if v := cm.Annotations[a2aAuthMapVersionAnnotation]; v != "" {
-		return v
+	version := first.Annotations[a2aAuthMapVersionAnnotation]
+	count := first.Annotations[a2aAuthMapShardsAnnotation]
+	shards, err := strconv.Atoi(count)
+	if version == "" || err != nil || shards < 1 {
+		return a2aAuthMapVersionUnknown
 	}
-	return a2aAuthMapVersionUnknown
+	for i := 1; i < shards; i++ {
+		shard := &corev1.ConfigMap{}
+		if err := r.Get(ctx, types.NamespacedName{Name: a2aAuthMapShardName(agent, i), Namespace: agent.Namespace}, shard); err != nil {
+			return a2aAuthMapVersionUnknown
+		}
+		if shard.Annotations[a2aAuthMapVersionAnnotation] != version || shard.Annotations[a2aAuthMapShardsAnnotation] != count {
+			return a2aAuthMapVersionUnknown
+		}
+	}
+	return version
 }
 
 // setBusCredentialsReady writes the condition from the callout Deployment's
@@ -169,10 +186,8 @@ func (r *PlatformAgentReconciler) setBusCredentialsReady(ctx context.Context, ag
 	// being precisely what keeps the ready count from dropping -- and reports
 	// serving on half a callout. Spec.Replicas is the question being asked;
 	// nil is one, the API's default.
-	desired := int32(1)
-	if dep.Spec.Replicas != nil {
-		desired = *dep.Spec.Replicas
-	}
+	rollout := readA2ADeploymentRollout(dep)
+	desired := rollout.desired
 	// Status describes whichever spec the Deployment controller has acted on.
 	// While ObservedGeneration lags Generation the counts below are true of a
 	// Deployment that no longer exists, so a spec change that will take pods
@@ -180,7 +195,7 @@ func (r *PlatformAgentReconciler) setBusCredentialsReady(ctx context.Context, ag
 	// notice it. That is the stale-reads-as-healthy failure the rest of this
 	// file is written against, arriving through the Deployment instead of
 	// through the reconcile.
-	observed := dep.Status.ObservedGeneration >= dep.Generation
+	observed := rollout.observed
 	// Ready is not enough: a ready replica may be ready on the PREVIOUS pod
 	// template, still serving the previous map. UpdatedReplicas counts the
 	// ones running the current template, so requiring both is the difference
@@ -202,7 +217,13 @@ func (r *PlatformAgentReconciler) setBusCredentialsReady(ctx context.Context, ag
 	// still serving the old map, so "serving identity map <new>" is not yet
 	// true of the callout as a whole. The ObservedGeneration branch below
 	// already reports a roll that way; this extends it to the rest of one.
-	updated := dep.Status.UpdatedReplicas >= desired
+	//
+	// An old surge pod still draining doesn't count against it
+	// (TestBusCredentialsReadyReadsTheDesiredReplicaCountNotThePodsThatExist):
+	// the desired count serves the current map. The key rotation asks more
+	// of the same reader (a2aDeploymentRollout.complete), since an old
+	// verifier pod refuses what the new key signs.
+	updated := rollout.updated >= desired
 
 	condition := metav1.Condition{Type: busCredentialsReadyCondition, LastTransitionTime: metav1.Now()}
 	switch {
@@ -251,9 +272,70 @@ func (r *PlatformAgentReconciler) setBusCredentialsReady(ctx context.Context, ag
 	return r.Status().Update(ctx, agent)
 }
 
-// clearBusCredentialsReady removes the condition. A today install must not
-// carry a condition that describes a component it does not have — the darkness
-// property reaches status, not just objects.
+// clearBusCredentialsReady removes the condition: an install must not carry a
+// condition that describes a component it does not have.
 func (r *PlatformAgentReconciler) clearBusCredentialsReady(agent *agentv1alpha1.PlatformAgent) bool {
 	return meta.RemoveStatusCondition(&agent.Status.Conditions, busCredentialsReadyCondition)
+}
+
+// a2aDeploymentRollout is where a Deployment's rollout stands, read from its
+// spec and status: the reader BusCredentialsReady and the key rotation
+// (platformagent_a2a_keyrotation.go) share.
+type a2aDeploymentRollout struct {
+	// desired is Spec.Replicas, nil being one (the API's default).
+	desired int32
+	// observed: the Deployment controller has acted on this generation, so
+	// the counts below describe the current spec.
+	observed bool
+	// updated counts replicas on the current template; total, every
+	// non-terminated replica the Deployment selects; terminating, those
+	// shutting down (nil when the server doesn't report it).
+	updated, ready, total int32
+	terminating           *int32
+}
+
+func readA2ADeploymentRollout(dep *appsv1.Deployment) a2aDeploymentRollout {
+	ro := a2aDeploymentRollout{
+		desired:     1,
+		observed:    dep.Status.ObservedGeneration >= dep.Generation,
+		updated:     dep.Status.UpdatedReplicas,
+		ready:       dep.Status.ReadyReplicas,
+		total:       dep.Status.Replicas,
+		terminating: dep.Status.TerminatingReplicas,
+	}
+	if dep.Spec.Replicas != nil {
+		ro.desired = *dep.Spec.Replicas
+	}
+	return ro
+}
+
+// earlier is how many replicas of an earlier template are still up or
+// shutting down.
+func (ro a2aDeploymentRollout) earlier() int32 {
+	n := max(ro.total-ro.updated, 0)
+	if ro.terminating != nil {
+		n += *ro.terminating
+	}
+	return n
+}
+
+// onlyCurrent: the desired count runs the current template and nothing of an
+// earlier one is left.
+func (ro a2aDeploymentRollout) onlyCurrent() bool {
+	return ro.updated >= ro.desired && ro.earlier() == 0
+}
+
+// complete: observed, only the current template running, and the desired
+// count of it ready.
+func (ro a2aDeploymentRollout) complete() bool {
+	return ro.observed && ro.onlyCurrent() && ro.ready > 0 && ro.ready >= ro.desired
+}
+
+// earlierText is ", and N of an earlier spec still up or shutting down" when
+// there are any, for a message that gives the counts.
+func (ro a2aDeploymentRollout) earlierText() string {
+	if n := ro.earlier(); n > 0 {
+		return fmt.Sprintf(", and %d of an earlier spec still up or shutting down", n)
+	}
+	return ""
 }

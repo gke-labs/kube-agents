@@ -1,0 +1,23 @@
+{
+  "version": "namespace-bound-fixture",
+  "namespace": "kubeagents-system",
+  "profileNamespace": "kube-agents-profiles",
+  "ceiling": 6,
+  "interactiveReserve": 2,
+  "childReserve": 2,
+  "leaseSeconds": 3,
+  "renewSeconds": 1,
+  "restartGraceSeconds": 2,
+  "acceptTimeoutSeconds": 1,
+  "profiles": [
+    {
+      "name": "devteam",
+      "tiers": ["read"],
+      "concurrency": 2,
+      "queueTimeoutSeconds": 3600,
+      "activeDeadlineSeconds": 60,
+      "parameters": [{ "name": "namespace", "required": true }],
+      "targetShape": "namespace"
+    }
+  ]
+}

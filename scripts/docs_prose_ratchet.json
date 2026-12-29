@@ -1,32 +1,16 @@
 {
   "concepts/autonomous-watchdogs.md": {
-    "long-sentence": 36
-  },
-  "concepts/chatops.md": {
-    "long-paragraph": 33,
-    "long-sentence": 83
+    "long-sentence": 35
   },
   "concepts/cluster-agents.md": {
     "long-paragraph": 4,
     "long-sentence": 10
   },
-  "concepts/declarative-workflow.md": {
-    "long-paragraph": 17,
-    "long-sentence": 31
-  },
   "concepts/governance-sops.md": {
-    "long-sentence": 16
-  },
-  "concepts/inference-gateway.md": {
-    "long-paragraph": 9,
-    "long-sentence": 18
+    "long-sentence": 15
   },
   "concepts/observability.md": {
-    "long-sentence": 24
-  },
-  "concepts/skills.md": {
-    "long-paragraph": 2,
-    "long-sentence": 3
+    "long-sentence": 23
   },
   "deploy/kustomize.md": {
     "long-paragraph": 2,
@@ -47,12 +31,9 @@
     "long-paragraph": 1,
     "long-sentence": 5
   },
-  "index.mdx": {
-    "long-sentence": 2
-  },
   "install/first-prompts.md": {
-    "long-paragraph": 2,
-    "long-sentence": 4
+    "long-paragraph": 1,
+    "long-sentence": 3
   },
   "install/gitlab.md": {
     "long-paragraph": 2,
@@ -62,13 +43,13 @@
     "long-sentence": 1
   },
   "install/prerequisites.md": {
-    "long-paragraph": 4,
+    "long-paragraph": 3,
     "long-table-cell": 1,
-    "long-sentence": 15
+    "long-sentence": 13
   },
   "install/slack-app.md": {
     "long-paragraph": 3,
-    "long-sentence": 3
+    "long-sentence": 2
   },
   "install/uninstall.md": {
     "long-paragraph": 3,
@@ -82,36 +63,13 @@
     "long-sentence": 9
   },
   "operator/platformagent-crd.md": {
-    "long-sentence": 119
+    "long-sentence": 111
   },
   "overview/architecture.mdx": {
-    "long-paragraph": 2,
-    "long-sentence": 8
-  },
-  "overview/day-in-the-life.md": {
-    "long-paragraph": 2,
-    "long-sentence": 2
-  },
-  "overview/what-is-kube-agents.md": {
-    "long-sentence": 1
+    "long-sentence": 3
   },
   "reference/admin-console.md": {
     "long-sentence": 4
-  },
-  "reference/config.md": {
-    "long-paragraph": 8,
-    "long-sentence": 24
-  },
-  "reference/credential-isolation.md": {
-    "banned-word": 1,
-    "antithesis": 1,
-    "long-paragraph": 16,
-    "long-sentence": 41
-  },
-  "reference/cron-jobs.md": {
-    "banned-word": 1,
-    "long-paragraph": 5,
-    "long-sentence": 13
   },
   "reference/examples.md": {
     "long-sentence": 1
@@ -123,10 +81,5 @@
   "reference/resource-labels.md": {
     "long-paragraph": 3,
     "long-sentence": 7
-  },
-  "reference/security-and-iam.md": {
-    "banned-word": 1,
-    "long-paragraph": 36,
-    "long-sentence": 91
   }
 }

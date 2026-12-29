@@ -71,9 +71,10 @@ func TestDecodeGchatLegacyClick(t *testing.T) {
 	}
 	check("as captured", ev)
 	// The clicked message's own buttons name the clicked one, and its link.
-	links, label := gchatMessageButtons(ev.Message, 1, "fallback")
-	if label != "platform-agent-host" || len(links) != 1 || links[0].Text != "Cloud Console" {
-		t.Errorf("buttons read back: label %q links %v", label, links)
+	label, _ := gchatMessageButtons(ev.Message, 1, "fallback")
+	links := gchatEventLayout(ev.Message).Widgets
+	if label != "platform-agent-host" || len(links) != 1 || !strings.Contains(fmt.Sprint(links), "Cloud Console") {
+		t.Errorf("buttons read back: label %q widgets %v", label, links)
 	}
 	// Without common, action alone carries the function and parameters.
 	var wire map[string]any
@@ -110,12 +111,13 @@ func TestGchatClickIsATurnOnce(t *testing.T) {
 	if reason != "" {
 		t.Fatalf("click dropped: %s", reason)
 	}
-	// The bot's top-level DM post is not a thread reply, so the click
-	// lands in the DM's one conversation, as a typed reply there would.
+	// The click binds to the remembered question's conversation, the DM's
+	// thread-less key the card was posted under, not to the event's surface.
 	// The click's id is the message and the event time, so two clicks on
 	// one message are two ids in the ingress log.
 	if msg.Conversation != "gchat:dm/spaces/_c2fixtureAA" || msg.Kind != "dm" || msg.AuthorID != "sender@example.com" ||
-		!strings.HasPrefix(msg.MessageID, "spaces/_c2fixtureAA/messages/BOT1.BOT1#2026-10-29T20:01:") || msg.Text != "Look at the first one: prod-eu" || !msg.Click {
+		!strings.HasPrefix(msg.MessageID, "spaces/_c2fixtureAA/messages/BOT1.BOT1#2026-10-29T20:01:") || msg.Text != "Look at the first one: prod-eu" || !msg.Click ||
+		msg.Clicked != "spaces/_c2fixtureAA/messages/BOT1.BOT1" {
 		t.Errorf("click turn = %+v", msg)
 	}
 	if _, reason := a.classify(gchatClickEvent(t)); !strings.Contains(reason, "already waiting") {
@@ -309,8 +311,8 @@ func TestGchatEditNotifyMessagePatchesAHomePost(t *testing.T) {
 	a.mu.Lock()
 	q, open := a.uxLocked().questions["spaces/S1/messages/M1"]
 	a.mu.Unlock()
-	if !open || q.conversation != "" || q.thread != "spaces/S1/threads/M1" {
-		t.Fatalf("question = %+v, %v; want it open, bound to no conversation and to its thread", q, open)
+	if !open || q.conversation != "" {
+		t.Fatalf("question = %+v, %v; want it open and bound to no conversation", q, open)
 	}
 	if err := a.EditNotifyMessage("spaces/S1", "spaces/S1/threads/M1", "spaces/S1/messages/M1", OutMessage{Text: "settled: prod"}); err != nil {
 		t.Fatal(err)
@@ -406,15 +408,15 @@ func TestGchatTypedReplyAnswersAndEditsClose(t *testing.T) {
 		t.Errorf("a click after a typed answer: %q", reason)
 	}
 
-	// Asked again on the side thread: a click's event names the top-level
-	// DM (the bot's message is no thread reply to Chat), but the question
-	// binds its click to the conversation it was posted in.
+	// Asked again in the DM thread: a click's event surface names the
+	// message's thread, and the click binds to the conversation the
+	// remembered question was posted in.
 	if err := a.EditMessage(side, "spaces/_c2fixtureAA/messages/BOT1.BOT1", OutMessage{Text: "fallback", Chat: question}); err != nil {
 		t.Fatal(err)
 	}
 	msg, reason := a.classify(gchatClickEvent(t))
 	if reason != "" || msg.Conversation != side {
-		t.Errorf("click on a side-thread question = %+v (%s)", msg, reason)
+		t.Errorf("click on a question asked again in its DM thread = %+v (%s)", msg, reason)
 	}
 	a.InboundVerified(msg.Conversation, msg.MessageID, true)
 
@@ -455,8 +457,9 @@ func TestGchatTypedReplyAnswersAndEditsClose(t *testing.T) {
 	}
 
 	// Laid out again without choices, the question is closed: a late click
-	// is still a turn, rewritten from the event's own message, never from
-	// the old layout.
+	// is still a turn, and its line goes under what the message shows now
+	// (the layout record the edit left), never under the old question or
+	// the stale copy the client's click carries.
 	if err := a.EditMessage(side, "spaces/_c2fixtureAA/messages/BOT1.BOT1", OutMessage{Text: "settled", Chat: &chatmsg.Message{Schema: chatmsg.Schema, Headline: "Settled."}}); err != nil {
 		t.Fatal(err)
 	}
@@ -466,8 +469,8 @@ func TestGchatTypedReplyAnswersAndEditsClose(t *testing.T) {
 		t.Fatal(reason)
 	}
 	a.InboundVerified(msg.Conversation, msg.MessageID, true)
-	if body := f.call(calls).arguments["body"].(map[string]any); !strings.HasPrefix(body["text"].(string), "*Which cluster?*\n\nTwo clusters run one.") {
-		t.Errorf("late click rewrote from the old layout: %q", body["text"])
+	if body := f.call(calls).arguments["body"].(map[string]any); body["text"] != "*Settled.*\n\n✓ Test Sender: Look at the first one" {
+		t.Errorf("late click rewrote from something other than the settled layout: %q", body["text"])
 	}
 }
 
@@ -633,11 +636,11 @@ func TestGchatWidgetsRoundTrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"accessoryWidgets":`+string(raw)+`}`), &m); err != nil {
 		t.Fatal(err)
 	}
-	links, label := gchatMessageButtons(m, 1, "fallback")
-	if label != "B" || len(links) != 1 || links[0].URL != "https://x.example/d" || links[0].Text != "docs" {
-		t.Errorf("round trip: label %q links %v", label, links)
+	label, _ := gchatMessageButtons(m, 1, "fallback")
+	if widgets := fmt.Sprint(gchatEventLayout(m).Widgets); label != "B" || !strings.Contains(widgets, "https://x.example/d") || !strings.Contains(widgets, "docs") {
+		t.Errorf("round trip: label %q widgets %s", label, widgets)
 	}
-	if _, label := gchatMessageButtons(m, gchatChoiceUnknown, "fallback"); label != "fallback" {
+	if label, _ := gchatMessageButtons(m, gchatChoiceUnknown, "fallback"); label != "fallback" {
 		t.Errorf("an unknown index names no button: %q", label)
 	}
 }
@@ -658,7 +661,7 @@ func TestGchatSettlingAnUnrememberedQuestionForgetsItsPendingClick(t *testing.T)
 	if pending != 1 || !waiting {
 		t.Fatalf("pending = %d, waiting = %v; want the click held", pending, waiting)
 	}
-	a.trackQuestion(ev.Message.Name, "", "", &chatmsg.Message{Schema: chatmsg.Schema, Headline: "Settled"}, gchatChatLayout{Text: "*Settled*"})
+	a.trackQuestion(ev.Message.Name, "", &chatmsg.Message{Schema: chatmsg.Schema, Headline: "Settled"})
 	a.mu.Lock()
 	pending, waiting = len(a.uxLocked().pending), a.uxLocked().waiting[ev.Message.Name]
 	a.mu.Unlock()
@@ -667,10 +670,11 @@ func TestGchatSettlingAnUnrememberedQuestionForgetsItsPendingClick(t *testing.T)
 	}
 }
 
-// A click on a home card in a DM home space binds to the card's thread,
-// not the DM's root: the alert edited into its triage is the head of its
-// thread, and Chat marks no threadReply on a click on a head, so the
-// event's surface alone would bind the turn top-level.
+// A click in a DM binds to the remembered question's conversation, else to
+// its card's thread. A home card's question is remembered under no
+// conversation, so its click binds to the card's thread before and after a
+// restart. The home mark stays on a home card's buttons, because cards
+// already posted carry it.
 func TestGchatClickOnAHomeCardInADMBindsToItsThread(t *testing.T) {
 	f := newFakeChatRelay(t)
 	f.responses["spaces.messages/create"] = map[string]any{"name": "spaces/_c2fixtureAA/messages/BOT1.BOT1", "thread": map[string]any{"name": "spaces/_c2fixtureAA/threads/BOT1"}}
@@ -703,8 +707,8 @@ func TestGchatClickOnAHomeCardInADMBindsToItsThread(t *testing.T) {
 	if ps := params(f.call(1)); len(ps) != 2 {
 		t.Fatalf("conversation button parameters = %v; want no home mark", ps)
 	}
-	// After a restart the adapter remembers nothing; the mark on the
-	// clicked button binds the click to the thread all the same.
+	// After a restart the adapter remembers nothing; the click binds to the
+	// card's thread, with the mark or without it.
 	restarted := newTestGchatAdapterWithRelay(t, f)
 	later := gchatClickEvent(t)
 	later.click.Parameters[gchatChatParamHome] = gchatChatParamHomeValue
@@ -713,18 +717,44 @@ func TestGchatClickOnAHomeCardInADMBindsToItsThread(t *testing.T) {
 		t.Fatalf("click after a restart = %+v (%q); want it bound to the card's thread", msg, reason)
 	}
 	unmarked := gchatClickEvent(t)
-	if msg, reason := newTestGchatAdapterWithRelay(t, f).classifyClick(unmarked); reason != "" || msg.Conversation != "gchat:dm/spaces/_c2fixtureAA" {
-		t.Fatalf("an unmarked click after a restart = %+v (%q); want the event's surface, the DM root", msg, reason)
+	if msg, reason := newTestGchatAdapterWithRelay(t, f).classifyClick(unmarked); reason != "" || msg.Conversation != "gchat:dm/spaces/_c2fixtureAA/threads/BOT1" {
+		t.Fatalf("an unmarked click after a restart = %+v (%q); want the card's thread", msg, reason)
 	}
-	// Edited into the head by its key, the question keeps the thread.
+	// Edited into the head by its key, the question stays bound to no
+	// conversation.
 	if err := a.EditNotifyMessage("spaces/_c2fixtureAA", "spaces/_c2fixtureAA/threads/BOT1", "spaces/_c2fixtureAA/messages/BOT1.BOT1", ask); err != nil {
 		t.Fatal(err)
 	}
 	a.mu.Lock()
 	q := a.uxLocked().questions["spaces/_c2fixtureAA/messages/BOT1.BOT1"]
 	a.mu.Unlock()
-	if q.thread != "spaces/_c2fixtureAA/threads/BOT1" || q.conversation != "" {
+	if q.conversation != "" {
 		t.Errorf("question after the edit = %+v", q)
+	}
+}
+
+// Where the adapter clears a DM's thread (an unthreaded space, or a click
+// event with no thread name), a home card's click binds the shared space
+// conversation, as a typed message there does.
+func TestGchatClickOnAHomeCardInAnUnthreadedDMBindsTheSpace(t *testing.T) {
+	f := newFakeChatRelay(t)
+	f.responses["spaces.messages/create"] = map[string]any{"name": "spaces/_c2fixtureAA/messages/BOT1.BOT1", "thread": map[string]any{"name": "spaces/_c2fixtureAA/threads/BOT1"}}
+	ask := OutMessage{Text: "which?", Chat: &chatmsg.Message{Schema: chatmsg.Schema, Headline: "Which cluster?", Choices: []chatmsg.Choice{{Text: "Look at the first one", Reply: "Look at the first one: prod-eu"}}}}
+	unthreaded := gchatClickEvent(t)
+	unthreaded.Space.SpaceThreadingState = gchatThreadingUnthreaded
+	threadless := gchatClickEvent(t)
+	threadless.Message.Thread.Name = ""
+	// One adapter per click: a second click on the same question is held as
+	// already waiting.
+	for name, ev := range map[string]*gchatEvent{"unthreaded space": unthreaded, "no thread name": threadless} {
+		a := newTestGchatAdapterWithRelay(t, f)
+		if _, _, err := a.PostNotifyMessage("spaces/_c2fixtureAA", "", ask); err != nil {
+			t.Fatal(err)
+		}
+		msg, reason := a.classifyClick(ev)
+		if reason != "" || msg.Conversation != "gchat:dm/spaces/_c2fixtureAA" || msg.Kind != sessionKindDM {
+			t.Errorf("%s: click = %+v (%q); want it bound to the shared space", name, msg, reason)
+		}
 	}
 }
 
@@ -762,5 +792,95 @@ func TestGchatReAskKeepsTheAnswerUnlessTheLayoutIsRefused(t *testing.T) {
 	}
 	if ok, line := answered(); ok || line != "" {
 		t.Fatalf("after a refused re-ask answered=%v line=%q; want the answer forgotten", ok, line)
+	}
+}
+
+// A gateway-owned choice (chatmsg.Choice.Gateway, #8959) is the gateway's
+// to answer: its button says so, and a click on it is the clicker's message
+// and nothing more. The adapter claims nothing, so a bystander's click and
+// the asker's both reach the gateway. It never draws the message answered,
+// whatever the verdict, and a typed reply is not read as its answer. The
+// parameter rides in the click, so it is no authority: whoever clicks, the
+// gateway decides, and the message is left for the gateway to edit.
+func TestGchatGatewayOwnedClickPassesThroughUnclaimed(t *testing.T) {
+	f := newFakeChatRelay(t)
+	f.responses["spaces.messages/create"] = map[string]any{"name": "spaces/_c2fixtureAA/messages/BOT1.BOT1"}
+	f.responses["spaces.messages/patch"] = map[string]any{"name": "spaces/_c2fixtureAA/messages/BOT1.BOT1"}
+	a := newTestGchatAdapterWithRelay(t, f)
+	a.syncRewrites = true
+	prompt := &chatmsg.Message{Schema: chatmsg.Schema, Headline: "Start a fresh conversation?",
+		Choices: []chatmsg.Choice{{Text: "Start fresh", Reply: "Start fresh", Primary: true, Gateway: true},
+			{Text: "Keep this conversation", Gateway: true}}}
+	if _, err := a.PostMessage("gchat:dm/spaces/_c2fixtureAA", OutMessage{Text: "fallback", Chat: prompt}); err != nil {
+		t.Fatal(err)
+	}
+	posted, _ := json.Marshal(f.call(0).arguments["body"])
+	if strings.Count(string(posted), `"key":"`+gchatChatParamGateway+`","value":"`+gchatChatParamGatewayValue+`"`) != 2 {
+		t.Errorf("each gateway-owned button carries the gateway parameter: %s", posted)
+	}
+
+	click := func(email string) InboundMessage {
+		t.Helper()
+		ev := gchatClickEvent(t)
+		ev.click.Parameters[gchatChatParamGateway] = gchatChatParamGatewayValue
+		ev.click.User.Email = email
+		ev.click.User.Name = "users/" + strings.Split(email, "@")[0]
+		msg, reason := a.classify(ev)
+		if reason != "" {
+			t.Fatalf("click by %s dropped: %s", email, reason)
+		}
+		return msg
+	}
+	bystander := click("bystander@example.com")
+	if bystander.Viewer != "users/bystander" || bystander.GatewayPressOn != "spaces/_c2fixtureAA/messages/BOT1.BOT1" {
+		t.Errorf("bystander's press names viewer %q on %q; want the clicker and the card", bystander.Viewer, bystander.GatewayPressOn)
+	}
+	if bystander.AuthorID != "bystander@example.com" || bystander.Text != "Look at the first one: prod-eu" || !bystander.Click ||
+		bystander.Conversation != "gchat:dm/spaces/_c2fixtureAA" {
+		t.Errorf("bystander's click turn = %+v", bystander)
+	}
+	// The gateway refuses the bystander, or a verdict refuses the sender:
+	// either way the adapter writes nothing on the message.
+	a.InboundVerified(bystander.Conversation, bystander.MessageID, true)
+	asker := click("sender@example.com")
+	a.InboundVerified(asker.Conversation, asker.MessageID, false)
+	a.InboundVerified(asker.Conversation, asker.MessageID, true)
+	// A click whose parameters lost their mark is still the gateway's: who
+	// owns the message is the adapter's record, not the click's word.
+	stripped := gchatClickEvent(t)
+	stripped.click.User.Email = "third@example.com"
+	msg, reason := a.classify(stripped)
+	if reason != "" || msg.AuthorID != "third@example.com" {
+		t.Fatalf("a stripped click on a gateway-owned message: %+v (%s)", msg, reason)
+	}
+	a.InboundVerified(msg.Conversation, msg.MessageID, true)
+	// A redelivered click is one turn, and a click with no event time, which
+	// the ring cannot dedupe and no claim stands in for, is no turn.
+	if _, reason := a.classify(stripped); !strings.Contains(reason, "duplicate") {
+		t.Errorf("a redelivered gateway-owned click: %q", reason)
+	}
+	timeless := gchatClickEvent(t)
+	timeless.click.EventTime = ""
+	if _, reason := a.classify(timeless); !strings.Contains(reason, "no event time") {
+		t.Errorf("a gateway-owned click with no event time: %q", reason)
+	}
+	f.mu.Lock()
+	calls := len(f.calls)
+	f.mu.Unlock()
+	if calls != 1 {
+		t.Errorf("the adapter edited a gateway-owned message: %d relay calls, want the post alone", calls)
+	}
+	a.mu.Lock()
+	open := a.uxLocked().open["gchat:dm/spaces/_c2fixtureAA"]
+	a.mu.Unlock()
+	if open != "" {
+		t.Errorf("a gateway-owned message is the conversation's open question %q: a typed reply would answer it", open)
+	}
+
+	// A message whose choices are partly the gateway's has two owners: not drawn.
+	mixed := &chatmsg.Message{Schema: chatmsg.Schema, Headline: "h",
+		Choices: []chatmsg.Choice{{Text: "Yes", Gateway: true}, {Text: "No"}}}
+	if _, err := renderGchatChat(mixed); err == nil {
+		t.Error("mixed gateway-owned and adapter-settled choices must not render")
 	}
 }

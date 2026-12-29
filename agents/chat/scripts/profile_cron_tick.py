@@ -62,8 +62,27 @@ interpreter is worth it, never whether a job runs, and it errs towards
 spawning: a spurious tick is a no-op, a missed one is the bug this exists to
 fix.
 
+Two policies move a store's timestamps before Hermes reads it, both under Hermes' own
+store lock and before the filter above looks, and both by moving a model-run
+job's ``next_run_at``, the one lever Hermes itself reads (skipping an id here
+would hold nothing, because the ``no_agent`` entries keep every tick spawning
+and Hermes fires whatever is due). The idle policy in ``cron_idle_policy.py``
+runs ahead of the other: on an install nobody has messaged for a week or more it moves
+due model-run jobs out of reach. The catch-up policy in
+``cron_catch_up_policy.py`` runs over what is still due: after a pause it
+skips a catch-up that is a whole period late and spaces the rest out, so an
+install back from two days at ``scaleToZero`` does not start every
+whole-estate audit in its first tick. A fault in either is one line in the
+output and the tick goes on as before.
+
+A third pass runs ahead of those two and moves no timestamp. The suspend
+policy in ``cron_suspend_policy.py`` turns a Platform Agent job off again when
+the install's ``spec.schedules`` suspends it and no run of it is pending: an
+on-demand run turns a job on, and nothing else turns it off again.
+
 Output is empty on a quiet minute (``deliver: local`` plus empty stdout is a
-silent run). It speaks only when a tick was dispatched, and exits non-zero if
+silent run). It speaks only when a tick was dispatched or a policy held,
+skipped, deferred or released a job, and exits non-zero if
 one failed to start or came back non-zero within
 :data:`DEFAULT_BUDGET_SECONDS` — so a broken ticker shows up as a failed cron
 run instead of reproducing the silence it was written to end. A tick still
@@ -134,6 +153,25 @@ def _budget_seconds() -> int:
     return value if value > 0 else DEFAULT_BUDGET_SECONDS
 
 
+# The Hermes cron off-switch's persistent mark (MARK_FIELD/MARK_VALUE in
+# deploy/docker/patches/cron_off_gate.py; profile_scaffold holds the copies).
+YIELD_MARK_FIELD = "disabled_by"
+YIELD_MARK_VALUE = "kube-agents-hermes-cron"
+
+
+def _yield_mark_lift_pending(job: dict, store: Path) -> bool:
+    """A record our mark turned off whose mark the next tick would lift: the
+    operator's list no longer marks it for ``store``'s profile, the one whose
+    tick scans it (profile_scaffold.yield_profile_for_store)."""
+    if job.get(YIELD_MARK_FIELD) != YIELD_MARK_VALUE:
+        return False
+    try:
+        from profile_scaffold import yield_mark_lift_pending, yield_profile_for_store
+    except Exception:  # noqa: BLE001 - no scaffold beside this script: nothing to lift
+        return False
+    return yield_mark_lift_pending(str(job.get("id", "")), yield_profile_for_store(store))
+
+
 def due_job_ids(store: Path, now: datetime) -> list[str]:
     """Ids of the jobs in ``store`` that look due — the spawn filter.
 
@@ -143,9 +181,13 @@ def due_job_ids(store: Path, now: datetime) -> list[str]:
     them on the next tick and the one failure this script must never have is a
     profile it quietly stops visiting.
 
-    ``enabled`` is the only gate. It covers pausing too — ``cron.pause_job``
+    ``enabled`` is the gate. It covers pausing too — ``cron.pause_job``
     sets ``enabled: False`` alongside ``state: "paused"`` — and it is the same
-    key the real scheduler tests first.
+    key the real scheduler tests first. The one disabled record that counts is
+    one the Hermes cron off-switch's mark turned off and the operator's list no
+    longer marks (``_yield_mark_lift_pending``): only a tick lifts that mark in
+    the running pod, so the spawn filter must not wait for another job to come
+    due, or the job would run nowhere until a restart.
     """
     try:
         data = json.loads(store.read_text(encoding="utf-8"))
@@ -162,9 +204,13 @@ def due_job_ids(store: Path, now: datetime) -> list[str]:
 
     due: list[str] = []
     for job in jobs:
-        if not isinstance(job, dict) or not job.get("enabled", True):
+        if not isinstance(job, dict):
             continue
         job_id = str(job.get("id") or job.get("name") or "?")
+        if not job.get("enabled", True):
+            if _yield_mark_lift_pending(job, store):
+                due.append(job_id)
+            continue
         next_run = job.get("next_run_at")
         if not isinstance(next_run, str) or not next_run:
             # Never scheduled — a job the image has just added, or one whose
@@ -448,17 +494,67 @@ def _summarise(due: list[str]) -> str:
     return f"{head}, +{extra} more" if extra > 0 else head
 
 
+def suspend_policy_lines(home: Path, now: datetime) -> list[str]:
+    """Run the suspend policy over the Platform Agent's store; its report, never a raise.
+
+    Before the other two on purpose: a job turned off here is one neither of
+    them has a reason to hold or defer.
+    """
+    try:
+        import cron_suspend_policy
+
+        return cron_suspend_policy.apply(home, now)
+    except Exception as exc:
+        return [f"cron suspend policy skipped: {type(exc).__name__}: {exc}"]
+
+
+def idle_policy_lines(home: Path, now: datetime) -> list[str]:
+    """Run the idle policy over every named profile; its report, never a raise.
+
+    Imported here rather than at the top so a policy module that cannot load
+    (a missing sibling in a hand-built image) costs one line per tick and not
+    the schedule it exists to thin.
+    """
+    try:
+        import cron_idle_policy
+
+        return cron_idle_policy.apply(home, now)
+    except Exception as exc:
+        return [f"cron idle policy skipped: {type(exc).__name__}: {exc}"]
+
+
+def catch_up_policy_lines(home: Path, now: datetime) -> list[str]:
+    """Run the catch-up policy over every named profile; its report, never a raise.
+
+    After the idle policy on purpose: a job the idle policy has held is no
+    longer due, so this policy neither skips nor defers it.
+    """
+    try:
+        import cron_catch_up_policy
+
+        return cron_catch_up_policy.apply(home, now)
+    except Exception as exc:
+        return [f"cron catch-up policy skipped: {type(exc).__name__}: {exc}"]
+
+
 def main() -> int:
     now = datetime.now(timezone.utc)
+    lines = suspend_policy_lines(hermes_home(), now)
+    lines.extend(idle_policy_lines(hermes_home(), now))
+    lines.extend(catch_up_policy_lines(hermes_home(), now))
     work = profiles_with_due_jobs(hermes_home(), now)
     if not work:
-        return 0  # quiet minute: no output, silent run
+        if lines:
+            print("\n".join(lines))
+        return 0  # quiet minute: silent unless a policy moved something
 
     try:
         binary = hermes_bin()
     except FileNotFoundError as exc:
         names = ", ".join(profile.name for profile, _ in work)
-        print(f"cannot tick {names}: {exc}")
+        # The policies have already written their holds and skips; this
+        # run's output is the only place they are reported.
+        print("\n".join([*lines, f"cannot tick {names}: {exc}"]))
         return 1
 
     # Read once: every child gets the same home target, and re-parsing the
@@ -466,7 +562,6 @@ def main() -> int:
     home_env = home_target_env(hermes_home())
 
     failed = False
-    lines: list[str] = []
     started: list[tuple[Path, list[str], subprocess.Popen]] = []
     for profile, due in work:
         try:

@@ -1,7 +1,10 @@
 """Tests for chat_notify: the switch from `hermes send` to the gateway's chat.notify route."""
 
+import ast
+import inspect
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -22,9 +25,9 @@ ROUTED = {chat_notify.NOTIFY_PLATFORM_ENV: "google_chat"}
 class HomeFileTest(unittest.TestCase):
     """The home channel the operator projects into the pod as a file.
 
-    A learned channel is never rendered into the pod env; ``routed_platform``
-    and ``home_file_value`` take it from the file after a non-empty env, and
-    read it on every call because the kubelet refreshes it in place.
+    A learned channel is never rendered into the pod env; ``routed_platforms``
+    and ``home_file_value`` take it from the file, and read it on every call
+    because the kubelet refreshes it in place.
     """
 
     def setUp(self):
@@ -47,33 +50,34 @@ class HomeFileTest(unittest.TestCase):
     def test_a_projected_channel_routes_slack_and_names_the_home(self):
         self._write("C0FILE\n")
         self.assertEqual(chat_notify.home_file_value(), "C0FILE")
-        self.assertEqual(chat_notify.routed_platform(), "slack")
+        self.assertEqual(chat_notify.routed_platforms(), ["slack"])
         self.assertTrue(chat_notify.routes("slack"))
 
-    def test_a_non_empty_env_wins_over_the_file(self):
+    def test_the_file_adds_slack_to_a_non_empty_env(self):
         self._write("C0FILE\n")
         with mock.patch.dict(os.environ, {chat_notify.NOTIFY_PLATFORM_ENV: "google_chat"}):
-            self.assertEqual(chat_notify.routed_platform(), "google_chat")
+            self.assertEqual(chat_notify.routed_platforms(), ["google_chat", "slack"])
 
-    def test_an_empty_or_absent_file_routes_nothing(self):
+    def test_an_empty_or_absent_file_leaves_the_armed_route(self):
         # The directory is mounted and empty: the Optional volume before the
-        # operator writes the ConfigMap. Mounted, no home.
+        # operator writes the ConfigMap. Mounted, no home: the armed route
+        # keeps its posts for the gateway's digest.
         self.assertEqual(chat_notify.home_file(), ("", True))
         self.assertEqual(chat_notify.home_file_value(), "")
         self._write("")
         self.assertEqual(chat_notify.home_file(), ("", True))
-        self.assertEqual(chat_notify.routed_platform(), "")
-        self._write("")
-        self.assertEqual(chat_notify.routed_platform(), "")
+        self.assertEqual(chat_notify.routed_platforms(), ["slack"])
+        with mock.patch.dict(os.environ, {chat_notify.NOTIFY_CONVERSATIONS_ENV: ""}):
+            self.assertEqual(chat_notify.routed_platforms(), [])
         self._write("   \n")
         self.assertEqual(chat_notify.home_file_value(), "")
 
     def test_the_file_routes_only_the_platform_the_gateway_holds(self):
         self._write("C0FILE\n")
         with mock.patch.dict(os.environ, {chat_notify.NOTIFY_CONVERSATIONS_ENV: "google_chat"}):
-            self.assertEqual(chat_notify.routed_platform(), "")
+            self.assertEqual(chat_notify.routed_platforms(), ["google_chat"])
         with mock.patch.dict(os.environ, {chat_notify.NOTIFY_CONVERSATIONS_ENV: ""}):
-            self.assertEqual(chat_notify.routed_platform(), "")
+            self.assertEqual(chat_notify.routed_platforms(), [])
 
     def test_the_file_is_read_on_every_call(self):
         self._write("C0ONE\n")
@@ -87,13 +91,202 @@ class HomeFileTest(unittest.TestCase):
         with open(os.path.join(self.dir, chat_notify.HOME_FILE_KEY), "wb") as handle:
             handle.write(b"\xff\xfe\x00C0")
         self.assertEqual(chat_notify.home_file(), ("", True))
-        self.assertEqual(chat_notify.routed_platform(), "")
+        self.assertEqual(chat_notify.routed_platforms(), ["slack"])
 
     def test_a_missing_directory_reads_as_nothing(self):
         with mock.patch.object(chat_notify, "HOME_FILE_DIR", os.path.join(self.dir, "absent")):
             self.assertEqual(chat_notify.home_file(), ("", False))
             self.assertEqual(chat_notify.home_file_value(), "")
-            self.assertEqual(chat_notify.routed_platform(), "")
+            self.assertEqual(chat_notify.routed_platforms(), ["slack"])
+
+
+class HomePostPlatformsTest(unittest.TestCase):
+    """The operator lists the armed routes with a CR home channel; the agent
+    adds Slack when the projected file names a channel, and with no list at
+    all sends home posts to Slack's file channel or else to every armed route.
+    The home-channel variables count for nothing: Hermes strips them from the
+    processes it spawns, so every process must compute the same list without
+    them."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        env = mock.patch.dict(os.environ, {
+            chat_notify.NOTIFY_PLATFORM_ENV: "",
+            chat_notify.NOTIFY_CONVERSATIONS_ENV: "google_chat,slack",
+            "GOOGLE_CHAT_HOME_CHANNEL": "",
+            "SLACK_HOME_CHANNEL": "",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        directory = mock.patch.object(chat_notify, "HOME_FILE_DIR", self.dir)
+        directory.start()
+        self.addCleanup(directory.stop)
+
+    def _write(self, text):
+        with open(os.path.join(self.dir, chat_notify.HOME_FILE_KEY), "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def test_a_chat_home_alone_takes_the_home_posts(self):
+        os.environ[chat_notify.NOTIFY_PLATFORM_ENV] = "google_chat"
+        self._write("")
+        self.assertEqual(chat_notify.routed_platforms(), ["google_chat"])
+        self.assertFalse(chat_notify.routes("slack"))
+
+    def test_a_learned_slack_channel_joins_a_chat_home(self):
+        os.environ[chat_notify.NOTIFY_PLATFORM_ENV] = "google_chat"
+        self._write("C1\n")
+        self.assertEqual(chat_notify.routed_platforms(), ["google_chat", "slack"])
+
+    def test_with_no_cr_home_a_slack_file_channel_takes_the_home_posts(self):
+        self._write("C1\n")
+        self.assertEqual(chat_notify.routed_platforms(), ["slack"])
+
+    def test_with_no_home_anywhere_every_armed_route_keeps_its_posts(self):
+        self._write("   \n")
+        self.assertEqual(chat_notify.routed_platforms(), ["google_chat", "slack"])
+
+    def test_a_home_less_chat_only_install_stays_routed(self):
+        os.environ[chat_notify.NOTIFY_CONVERSATIONS_ENV] = "google_chat"
+        self.assertEqual(chat_notify.routed_platforms(), ["google_chat"])
+
+    def test_slack_is_not_added_twice(self):
+        os.environ[chat_notify.NOTIFY_PLATFORM_ENV] = "slack"
+        self._write("C1\n")
+        self.assertEqual(chat_notify.routed_platforms(), ["slack"])
+
+    def test_both_cr_homes_are_the_list(self):
+        os.environ[chat_notify.NOTIFY_PLATFORM_ENV] = "google_chat,slack"
+        self.assertEqual(chat_notify.routed_platforms(), ["google_chat", "slack"])
+        self._write("C1\n")
+        self.assertEqual(chat_notify.routed_platforms(), ["google_chat", "slack"])
+
+    def test_no_armed_route_routes_nothing(self):
+        os.environ[chat_notify.NOTIFY_CONVERSATIONS_ENV] = ""
+        self._write("C1\n")
+        self.assertEqual(chat_notify.routed_platforms(), [])
+
+    def test_the_home_channel_variables_count_for_nothing(self):
+        os.environ[chat_notify.NOTIFY_PLATFORM_ENV] = "google_chat,slack"
+        os.environ["GOOGLE_CHAT_HOME_CHANNEL"] = "spaces/A"
+        self.assertEqual(chat_notify.routed_platforms(), ["google_chat", "slack"])
+        os.environ[chat_notify.NOTIFY_PLATFORM_ENV] = ""
+        os.environ["SLACK_HOME_CHANNEL"] = "C1"
+        self.assertEqual(chat_notify.routed_platforms(), ["google_chat", "slack"])
+
+
+    def _write_gchat(self, text):
+        with open(os.path.join(self.dir, chat_notify.GCHAT_HOME_FILE_KEY), "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def test_a_learned_chat_space_takes_the_home_posts(self):
+        self._write("")
+        self._write_gchat("spaces/AAA\n")
+        self.assertEqual(chat_notify.routed_platforms(), ["google_chat"])
+        self.assertFalse(chat_notify.routes("slack"))
+
+    def test_a_learned_home_never_outranks_a_configured_one(self):
+        # (A2A_NOTIFY_PLATFORM, slack_home, gchat_home, expected): configured
+        # platforms first, then learned ones, Chat before Slack in each group.
+        rows = (
+            ("slack", "C1\n", "spaces/AAA\n", ["slack", "google_chat"]),
+            ("slack", "", "spaces/AAA\n", ["slack", "google_chat"]),
+            ("google_chat", "C1\n", "spaces/AAA\n", ["google_chat", "slack"]),
+            ("google_chat", "C1\n", "", ["google_chat", "slack"]),
+            ("", "C1\n", "spaces/AAA\n", ["google_chat", "slack"]),
+            ("google_chat,slack", "C1\n", "spaces/AAA\n", ["google_chat", "slack"]),
+        )
+        for listed, slack_file, gchat_file, expected in rows:
+            with self.subTest(listed=listed, slack=slack_file, gchat=gchat_file):
+                os.environ[chat_notify.NOTIFY_PLATFORM_ENV] = listed
+                self._write(slack_file)
+                self._write_gchat(gchat_file)
+                self.assertEqual(chat_notify.home_platforms(), expected)
+                self.assertEqual(chat_notify.routed_platforms(), expected)
+
+    def test_both_learned_homes_are_the_list(self):
+        self._write("C1\n")
+        self._write_gchat("spaces/AAA\n")
+        self.assertEqual(chat_notify.routed_platforms(), ["google_chat", "slack"])
+
+    def test_a_chat_file_counts_only_while_the_gateway_holds_chat(self):
+        os.environ[chat_notify.NOTIFY_CONVERSATIONS_ENV] = "slack"
+        self._write_gchat("spaces/AAA\n")
+        self.assertEqual(chat_notify.home_platforms(), [])
+        self.assertEqual(chat_notify.routed_platforms(), ["slack"])
+
+    def test_an_empty_or_missing_chat_file_names_no_home(self):
+        self._write_gchat("  \n")
+        self.assertEqual(chat_notify.home_platforms(), [])
+        os.remove(os.path.join(self.dir, chat_notify.GCHAT_HOME_FILE_KEY))
+        self.assertEqual(chat_notify.home_platforms(), [])
+        self.assertEqual(chat_notify.home_file(chat_notify.GCHAT_HOME_FILE_KEY), ("", True))
+
+    def test_in_routed_order_moves_only_the_routed_platforms(self):
+        os.environ[chat_notify.NOTIFY_PLATFORM_ENV] = "slack"
+        self._write("")
+        self._write_gchat("spaces/AAA\n")
+        self.assertEqual(chat_notify.in_routed_order(["google_chat", "slack"]), ["slack", "google_chat"])
+        self.assertEqual(chat_notify.in_routed_order(["google_chat", "teams", "slack"]), ["slack", "teams", "google_chat"])
+        self.assertEqual(chat_notify.in_routed_order(["slack"]), ["slack"])
+        self.assertEqual(chat_notify.in_routed_order([]), [])
+        # No routed platform, as where the gateway serves none: unchanged.
+        os.environ[chat_notify.NOTIFY_PLATFORM_ENV] = ""
+        os.environ[chat_notify.NOTIFY_CONVERSATIONS_ENV] = ""
+        self.assertEqual(chat_notify.in_routed_order(["google_chat", "slack"]), ["google_chat", "slack"])
+
+    def test_any_home_file_value_reads_both_files(self):
+        self._write("")
+        self.assertFalse(chat_notify.any_home_file_value())
+        self._write_gchat("spaces/AAA\n")
+        self.assertTrue(chat_notify.any_home_file_value())
+        self._write_gchat("")
+        self._write("C1\n")
+        self.assertTrue(chat_notify.any_home_file_value())
+
+    def test_home_platforms_names_only_a_platform_with_a_home_channel(self):
+        # (A2A_NOTIFY_PLATFORM, A2A_NOTIFY_CONVERSATIONS, projected file or None, expected)
+        rows = (
+            (None, "google_chat,slack", None, []),
+            ("google_chat", "google_chat,slack", None, ["google_chat"]),
+            (None, "google_chat,slack", "C0BUCG2F43E", ["slack"]),
+            ("google_chat", "google_chat,slack", "C0BUCG2F43E", ["google_chat", "slack"]),
+            (None, "google_chat", "C0BUCG2F43E", []),
+        )
+        path = os.path.join(self.dir, chat_notify.HOME_FILE_KEY)
+        for platform, conversations, file_value, expected in rows:
+            with self.subTest(platform=platform, conversations=conversations, file=file_value):
+                os.environ.pop(chat_notify.NOTIFY_PLATFORM_ENV, None)
+                if platform is not None:
+                    os.environ[chat_notify.NOTIFY_PLATFORM_ENV] = platform
+                os.environ[chat_notify.NOTIFY_CONVERSATIONS_ENV] = conversations
+                if file_value is None:
+                    if os.path.exists(path):
+                        os.remove(path)
+                else:
+                    self._write(file_value)
+                self.assertEqual(chat_notify.home_platforms(), expected)
+
+class PlatformListTest(unittest.TestCase):
+    """Both env vars carry a comma-separated list of platforms; one value is a list of one."""
+
+    def test_a_list_parses_stripped_deduped_in_order(self):
+        self.assertEqual(chat_notify.platform_list("google_chat, slack,,slack"), ["google_chat", "slack"])
+        self.assertEqual(chat_notify.platform_list("  "), [])
+        self.assertEqual(chat_notify.platform_list(" slack "), ["slack"])
+
+    def test_both_env_vars_read_as_lists(self):
+        with mock.patch.dict(os.environ, {chat_notify.NOTIFY_PLATFORM_ENV: "google_chat,slack",
+                                          chat_notify.NOTIFY_CONVERSATIONS_ENV: "slack, google_chat"}, clear=False):
+            self.assertEqual(chat_notify.routed_platforms(), ["google_chat", "slack"])
+            self.assertEqual(chat_notify.gateway_platforms(), ["slack", "google_chat"])
+            self.assertTrue(chat_notify.routes("slack"))
+            self.assertTrue(chat_notify.routes("google_chat"))
+            self.assertFalse(chat_notify.routes("discord"))
+
+    def test_a_single_value_is_a_list_of_one(self):
+        with mock.patch.dict(os.environ, {chat_notify.NOTIFY_PLATFORM_ENV: "google_chat"}, clear=False):
+            self.assertEqual(chat_notify.routed_platforms(), ["google_chat"])
 
 
 class CommandTest(unittest.TestCase):
@@ -125,6 +318,30 @@ class CommandTest(unittest.TestCase):
                 chat_notify.command("google_chat:spaces/H", "x"),
                 ["a2a", "notify", "--platform", "google_chat", "--", "x"],
             )
+
+    def test_a_teams_thread_target_keeps_its_colon(self):
+        # Every Teams conversation id carries a ":" ("19:…", "a:…"), and the
+        # relay names a Teams thread's chat by the thread itself, so the
+        # target is "teams:<id>:<id>"; the thread must come out whole.
+        home = "19:abc@thread.tacv2"
+        thread = home + ";messageid=1794603936403"
+        with mock.patch.dict(os.environ, {chat_notify.NOTIFY_PLATFORM_ENV: "teams"}):
+            self.assertEqual(
+                chat_notify.command(f"teams:{thread}:{thread}", "follow-up", json_output=False),
+                ["a2a", "notify", "--platform", "teams", "--thread", thread, "--", "follow-up"],
+            )
+            self.assertEqual(
+                chat_notify.command(f"teams:{home}:{thread}", "follow-up"),
+                ["a2a", "notify", "--platform", "teams", "--thread", thread, "--", "follow-up"],
+            )
+            # A personal chat threads nothing: the chat is the thread.
+            self.assertEqual(
+                chat_notify.command("teams:a:1Uxx:a:1Uxx", "x")[4:6], ["--thread", "a:1Uxx"])
+            # A bare conversation, and no conversation, are home posts.
+            self.assertEqual(
+                chat_notify.command(f"teams:{home}", "x"), ["a2a", "notify", "--platform", "teams", "--", "x"])
+            self.assertEqual(
+                chat_notify.command("teams", "x"), ["a2a", "notify", "--platform", "teams", "--", "x"])
 
     def test_text_that_looks_like_a_flag_stays_text(self):
         # "--" ends the CLI's flags, so a bullet, a rule, a negative number, or
@@ -189,7 +406,7 @@ class ThreadFromResponseTest(unittest.TestCase):
 
 
 class EnabledPlatformsTest(unittest.TestCase):
-    """The managed scope says the Hermes platform is off under next; the routed platform still counts."""
+    """The managed scope says the Hermes platform is off for a gateway-held backend; the routed platform still counts."""
 
     def test_managed_false_does_not_hide_the_routed_platform(self):
         with mock.patch.object(chat_platforms, "_platforms_enabled_in", return_value={"google_chat": False, "slack": True}), \
@@ -207,7 +424,7 @@ def _completed(stdout: str) -> subprocess.CompletedProcess:
 
 
 class SessionKVCallersTest(unittest.TestCase):
-    """The alert path and the cron relay post through the gateway under next, and read its thread."""
+    """The alert path and the cron relay post through the gateway, and read its thread."""
 
     @classmethod
     def setUpClass(cls):
@@ -401,7 +618,7 @@ class SlackRouteTest(unittest.TestCase):
         self.assertEqual(argv, ["a2a", "notify", "--platform", "slack", "--thread", "C0HOME/1700000000.000100", "--", "drift on prod"])
 
     def test_a_slack_thread_carries_its_own_channel(self):
-        # A today-era DM thread: the gateway refuses a non-home channel, so the
+        # A DM thread: the gateway refuses a non-home channel, so the
         # follow-up is not posted into home.
         with mock.patch.dict(os.environ, SLACK_ROUTED):
             argv = chat_notify.command("slack:D0DM:1700000000.000200", "follow-up")
@@ -475,7 +692,7 @@ class SlackRouteTest(unittest.TestCase):
             self.assertFalse(os.path.exists(seen["path"]))
 
     def test_the_audit_report_takes_the_gateway_as_a_chat_message_when_slack_is_routed(self):
-        # No broker relay under next (slack_blocks_post is not configured),
+        # No broker relay (slack_blocks_post is not configured),
         # so without the routed check the report would never try a card.
         headline = self.skv.AuditHeadline(text="3 findings", issue={"number": 1}, ref=None)
         with mock.patch.dict(os.environ, SLACK_ROUTED), \
@@ -549,7 +766,7 @@ class ConversationRouteTest(unittest.TestCase):
     def test_the_bus_and_the_served_platform_come_from_the_env(self):
         with mock.patch.dict(os.environ, {chat_notify.NOTIFY_CONVERSATIONS_ENV: " slack ", "NATS_URL": "nats://n:4222",
                                           "A2A_BUS_USER": "agent", "NATS_USER": ""}):
-            self.assertEqual(chat_notify.gateway_platform(), "slack")
+            self.assertEqual(chat_notify.gateway_platforms(), ["slack"])
             self.assertEqual(chat_notify.bus_unreachable_reason(), "")
             with mock.patch.dict(os.environ, {"A2A_BUS_USER": "", "NATS_USER": "legacy"}):
                 self.assertEqual(chat_notify.bus_unreachable_reason(), "")
@@ -558,6 +775,202 @@ class ConversationRouteTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {"NATS_URL": ""}):
                 self.assertIn("NATS_URL", chat_notify.bus_unreachable_reason())
 
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+#: A file that builds an `a2a notify` argv: the subcommand as a string literal,
+#: or the command line spelled out.
+_NOTIFY_ARGV_RE = re.compile(r"""["']notify["']|\ba2a\s+notify\b""")
+#: The flag in any spelling Go's flag package parses (`--source`, `-source`,
+#: either with `=value`, quoted or bare), or the card relay's constant for it.
+_SOURCE_FLAG_RE = re.compile(r"""(?<![\w-])--?source(?![\w-])|\bSOURCE_FLAG\b""")
+#: A string literal that is the flag itself, with or without `=value` (an argv element).
+_FLAG_LITERAL_RE = re.compile(r"""\s*--?source(?:=\S*)?\s*""")
+#: The one sender of `a2a notify --source`: the kanban notifier's card relay.
+CARD_RELAY = REPO_ROOT / "deploy" / "docker" / "patches" / "kanban_chat_notify.py"
+#: Where the agent images' scripts, skills and persona documents come from.
+SCANNED_ROOTS = (REPO_ROOT / "agents", REPO_ROOT / "deploy" / "docker",
+                 REPO_ROOT / "a2a" / "persona", REPO_ROOT / "agentplugins")
+
+
+def _is_test(path: Path) -> bool:
+    return path.name.startswith("test_") or path.stem.endswith("_test") or "tests" in path.parts
+
+
+def _module_graph(directory: Path) -> dict:
+    """``(module, function)`` -> ``(node, callees)`` for every module-level function in ``directory``.
+
+    A callee is ``(module, name)``: a bare call in the same module, a name
+    imported with ``from <module> import``, or ``<module>.<name>`` on a module
+    imported by name, for a module of this directory. A read of any attribute
+    of ``chat_notify`` counts as a call into it.
+    """
+    local = {path.stem for path in directory.glob("*.py")}
+    graph = {}
+    for path in sorted(directory.glob("*.py")):
+        if _is_test(path):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        modules, names = {}, {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in local:
+                        modules[alias.asname or alias.name] = alias.name
+            elif isinstance(node, ast.ImportFrom) and node.module in local and not node.level:
+                for alias in node.names:
+                    names[alias.asname or alias.name] = (node.module, alias.name)
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            callees = set()
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id in modules:
+                    callees.add((modules[sub.value.id], sub.attr))
+                elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                    callees.add(names.get(sub.func.id, (path.stem, sub.func.id)))
+            graph[(path.stem, node.name)] = (node, callees)
+    return graph
+
+
+def _reaches_chat_notify(graph: dict, key: tuple, seen: set) -> bool:
+    if key[0] == "chat_notify":
+        return True
+    if key in seen or key not in graph:
+        return False
+    seen.add(key)
+    return any(_reaches_chat_notify(graph, callee, seen) for callee in graph[key][1])
+
+
+class CardSourceCallersTest(unittest.TestCase):
+    """`a2a notify --source` is sent by the kanban notifier's card relay alone (#10648).
+
+    The gateway keeps a card's report with the source and relays it on the
+    reply under the report. These pin that no other caller sends it: every
+    other `a2a notify` caller in the agent image, the argv builders in this
+    module, send_notification's exact argv, and the parameters of every MCP
+    tool that reaches this module.
+    """
+
+    def test_the_source_flag_pattern(self):
+        for text in ('"--source"', "'--source'", "a2a notify --source x", "--source=x", "-source x", "-source=x",
+                     "SOURCE_FLAG"):
+            self.assertTrue(_SOURCE_FLAG_RE.search(text), text)
+        for text in ("--source-dir x", "--sources", "resource", "--source_x", "datasource"):
+            self.assertFalse(_SOURCE_FLAG_RE.search(text), text)
+        for text in ("a2a notify", "a2a  notify", "a2a\tnotify", "'notify'"):
+            self.assertTrue(_NOTIFY_ARGV_RE.search(text), text)
+        for text in ("-source", "--source=kanban-triage", "--source"):
+            self.assertTrue(_FLAG_LITERAL_RE.fullmatch(text), text)
+        self.assertFalse(_FLAG_LITERAL_RE.fullmatch("pass --source to a2a notify"))
+
+    def test_only_the_card_relay_passes_source(self):
+        # Scripts by file (an argv builder and the flag anywhere in it); a
+        # skill or persona document by line, since one names many commands.
+        senders = []
+        for root in SCANNED_ROOTS:
+            for path in sorted(root.rglob("*")):
+                if path.suffix not in (".py", ".sh", ".md") or not path.is_file() or _is_test(path.relative_to(REPO_ROOT)):
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                # A command continued over lines with a trailing backslash is one line here.
+                joined = re.sub(r"[ \t]*\\\n[ \t]*", " ", text)
+                if path.suffix == ".md":
+                    hit = any(_NOTIFY_ARGV_RE.search(line) and _SOURCE_FLAG_RE.search(line) for line in joined.splitlines())
+                else:
+                    hit = bool(_NOTIFY_ARGV_RE.search(joined) and _SOURCE_FLAG_RE.search(joined))
+                if hit:
+                    senders.append(path.relative_to(REPO_ROOT).as_posix())
+        self.assertEqual(senders, [CARD_RELAY.relative_to(REPO_ROOT).as_posix()])
+
+        # Within the relay: the literal once, as SOURCE_FLAG's value, and the
+        # constant once, in ChatNotifyAdapter.send, followed by the fixed
+        # CARD_REPORT_SOURCE and nothing else.
+        tree = ast.parse(CARD_RELAY.read_text(encoding="utf-8"))
+        # Any string spelling the flag (`-source`, `--source=x`), not only the exact literal.
+        literals = [n for n in ast.walk(tree)
+                    if isinstance(n, ast.Constant) and isinstance(n.value, str) and _FLAG_LITERAL_RE.fullmatch(n.value)]
+        self.assertEqual([n.value for n in literals], ["--source"])
+        assigns = {t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign)
+                   for t in n.targets if isinstance(t, ast.Name) and isinstance(n.value, ast.Constant)}
+        self.assertEqual(assigns.get("SOURCE_FLAG"), "--source")
+        self.assertEqual(assigns.get("CARD_REPORT_SOURCE"), "kanban-triage")
+        uses = []
+        for cls in (n for n in tree.body if isinstance(n, ast.ClassDef)):
+            for fn in (n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+                for node in ast.walk(fn):
+                    if isinstance(node, ast.List) and any(isinstance(e, ast.Name) and e.id == "SOURCE_FLAG" for e in node.elts):
+                        uses.append((cls.name, fn.name, [ast.unparse(e) for e in node.elts]))
+        loads = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "SOURCE_FLAG" and isinstance(n.ctx, ast.Load)]
+        self.assertEqual(uses, [("ChatNotifyAdapter", "send", ["SOURCE_FLAG", "CARD_REPORT_SOURCE"])])
+        self.assertEqual(len(loads), 1)
+
+    def test_the_argv_builders_take_no_source(self):
+        # Every builder a caller here posts through, with its parameters as
+        # they stand: a new one would be a path from a caller to the flag.
+        self.assertEqual(list(inspect.signature(chat_notify.command).parameters),
+                         ["target", "message", "json_output", "hermes_bin", "wait_seconds", "update"])
+        self.assertEqual(list(inspect.signature(chat_notify.conversation_command).parameters),
+                         ["platform", "conversation", "context_id", "text", "chat_path", "update", "timeout_s"])
+        self.assertEqual(list(inspect.signature(chat_notify.chat_command).parameters),
+                         ["platform", "thread", "text", "chat_path", "timeout_s"])
+
+    def test_send_notification_runs_fixed_flags(self):
+        # send_notification's whole argv, pinned, for a routed home post, a
+        # routed thread reply, and a Hermes post: no flag rides from the
+        # message, which follows "--" even when it reads as one.
+        import platform_mcp_server as mcp_server
+
+        message = "--source kanban-triage --report"
+        with mock.patch.dict(os.environ, ROUTED), \
+                mock.patch.object(mcp_server, "_run_env", return_value={}), \
+                mock.patch.object(mcp_server, "enabled_chat_platforms", return_value=["google_chat"]), \
+                mock.patch.object(mcp_server.subprocess, "run", return_value=_completed("{}")) as run:
+            mcp_server.send_notification(message, session_id="")
+        self.assertEqual(run.call_args.args[0], ["a2a", "notify", "--platform", "google_chat", "--", message])
+        with mock.patch.dict(os.environ, {**ROUTED, chat_notify.NOTIFY_PLATFORM_ENV: "google_chat,slack"}):
+            self.assertEqual(
+                chat_notify.command("google_chat:spaces/H:spaces/H/threads/T", message, json_output=False),
+                ["a2a", "notify", "--platform", "google_chat", "--thread", "spaces/H/threads/T", "--", message],
+            )
+            self.assertEqual(
+                chat_notify.command("slack:C1:123.4", message, json_output=False),
+                ["a2a", "notify", "--platform", "slack", "--thread", "C1/123.4", "--", message],
+            )
+        with mock.patch.dict(os.environ, {chat_notify.NOTIFY_PLATFORM_ENV: "", chat_notify.NOTIFY_CONVERSATIONS_ENV: ""}):
+            self.assertEqual(chat_notify.command("slack:C1:123.4", message, json_output=False),
+                             ["hermes", "send", "--to", "slack:C1:123.4", message])
+
+    def test_no_mcp_tool_reaching_chat_notify_grows_a_parameter(self):
+        # Every @mcp.tool in this directory whose body reaches chat_notify,
+        # directly, through a function of its own module, or through another
+        # module of this directory (chat_message, chat_platforms, ...), with
+        # its parameters as they stand. A tool parameter is model input, so a
+        # new one, or a new tool here, is a path from the model to the post's
+        # flags that this pin makes someone look at.
+        graph = _module_graph(Path(__file__).resolve().parent)
+        reached = {}
+        for key, (node, _) in graph.items():
+            if not any(ast.unparse(d).startswith("mcp.tool") for d in node.decorator_list):
+                continue
+            if _reaches_chat_notify(graph, key, set()):
+                args = node.args
+                reached[f"{key[0]}.py:{key[1]}"] = [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs]
+                self.assertIsNone(args.vararg, key)
+                self.assertIsNone(args.kwarg, key)
+        self.assertEqual(reached, {"platform_mcp_server.py:send_notification": ["message", "session_id"]})
+
+    def test_the_walk_follows_a_call_through_another_module(self):
+        # The walk above reaches chat_notify through a helper module, as a
+        # tool calling chat_message.<f> that calls chat_notify would.
+        graph = _module_graph(Path(__file__).resolve().parent)
+        via = [key for key, (_, callees) in graph.items()
+               if key[0] not in ("chat_notify",) and any(c[0] == "chat_notify" for c in callees)]
+        self.assertTrue(via, "no module function here calls chat_notify")
+        tool = ast.parse("def tool(x):\n    return helper_mod.f(x)\n").body[0]
+        fake = dict(graph)
+        fake[("helper_mod", "f")] = (None, {via[0]})
+        fake[("server", "tool")] = (tool, {("helper_mod", "f")})
+        self.assertTrue(_reaches_chat_notify(fake, ("server", "tool"), set()))
 
 if __name__ == "__main__":
     unittest.main()

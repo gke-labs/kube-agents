@@ -12,9 +12,12 @@ ignore the label; splitting one flake across several issues because the
 fingerprint drifted; and doubling a row when the same event is handled twice.
 """
 
+import http.client
 import io
 import json
+import re
 import sys
+import tempfile
 import time
 import unittest
 import urllib.error
@@ -307,12 +310,184 @@ class FingerprintTest(unittest.TestCase):
         ]
         self.assertEqual(reporter.keys(jobs), {"m.A": ["test_1 (m.A.test_1)"], "validate / step 2": []})
 
+    def test_a_join_that_names_no_test_drops_out_beside_the_shard_that_did(self):
+        """One flaky Python test fails its shard and the join over the shards.
+        The join's log names no test; filing it would open two more issues,
+        one per failed join step, on every Python flake (#4033)."""
+        shard_steps = job("x", "failure", ("success", "failure"))["steps"]
+        join_steps = job("x", "failure", ("failure", "failure"))["steps"]
+        jobs = [
+            {"name": "Run Python Unit Tests (shard 2/3)", "steps": shard_steps, "test_ids": ["test_1 (m.A.test_1)"]},
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(reporter.keys(jobs), {"m.A": ["test_1 (m.A.test_1)"]})
+
+    def test_a_join_that_fails_alone_still_files_under_its_steps(self):
+        """A broken coverage merge with every shard green is the join's own failure."""
+        join_steps = job("x", "failure", ("success", "failure"))["steps"]
+        jobs = [{"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []}]
+        self.assertEqual(reporter.keys(jobs), {"Run Python Unit Tests / step 2": []})
+
+    def test_a_join_drops_out_beside_a_shard_that_failed_without_naming_a_test(self):
+        """A shard that died installing names no test; it files, and the join does not."""
+        shard_steps = job("x", "failure", ("failure",))["steps"]
+        join_steps = job("x", "failure", ("success", "failure", "failure"))["steps"]
+        jobs = [
+            {"name": "Run Python Unit Tests (shard 2/3)", "steps": shard_steps, "test_ids": []},
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(reporter.keys(jobs), {"Run Python Unit Tests / step 1": []})
+
+    def test_a_join_drops_out_beside_a_failed_bench_job_with_test_ids(self):
+        """A flaky bench test fails `Run Bench Harness Tests` and the gate step
+        on `Run Python Unit Tests`; only the bench test container files."""
+        bench_steps = [{"name": "Run the bench harness tests", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {
+                "name": "Run Bench Harness Tests",
+                "steps": bench_steps,
+                "test_ids": ["bench/tests/test_inject_transport.py::test_timeout"],
+            },
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"bench/tests/test_inject_transport.py": ["bench/tests/test_inject_transport.py::test_timeout"]},
+        )
+
+    def test_a_join_drops_out_beside_a_failed_bench_job_without_test_ids(self):
+        """A bench job that died before running pytest files under its step; the join drops out."""
+        bench_steps = [{"name": "Install bench and its test runner", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {"name": "Run Bench Harness Tests", "steps": bench_steps, "test_ids": []},
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"Run Bench Harness Tests / Install bench and its test runner": []},
+        )
+
+    def test_a_join_drops_out_beside_a_failed_bench_job_past_the_container_cap(self):
+        """Past MAX_CONTAINERS_PER_ATTEMPT the bench job files by job/step and the join still drops out."""
+        many = [f"bench/tests/test_f{i:03}.py::test_x" for i in range(reporter.MAX_CONTAINERS_PER_ATTEMPT + 1)]
+        bench_steps = [{"name": "Run the bench harness tests", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {"name": "Run Bench Harness Tests", "steps": bench_steps, "test_ids": many},
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"Run Bench Harness Tests / Run the bench harness tests": many},
+        )
+
+    def test_a_join_that_names_its_own_test_ids_still_files_beside_a_failed_bench_job(self):
+        """Only a test-less join is suppressed as an upstream consequence."""
+        bench_steps = [{"name": "Run the bench harness tests", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {
+                "name": "Run Bench Harness Tests",
+                "steps": bench_steps,
+                "test_ids": ["bench/tests/test_inject_transport.py::test_timeout"],
+            },
+            {
+                "name": "Run Python Unit Tests",
+                "steps": join_steps,
+                "test_ids": ["test_j (m.J.test_j)"],
+            },
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {
+                "bench/tests/test_inject_transport.py": ["bench/tests/test_inject_transport.py::test_timeout"],
+                "m.J": ["test_j (m.J.test_j)"],
+            },
+        )
+
+    def test_a_join_still_files_beside_an_unrelated_failed_job(self):
+        """An unrelated failed job is not in JOIN_INPUTS and must not suppress the join."""
+        failed = [{"name": "step 1", "conclusion": "failure"}]
+        jobs = [
+            {"name": "lint", "steps": failed, "test_ids": []},
+            {"name": "Run Python Unit Tests", "steps": failed, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"Run Python Unit Tests / step 1": [], "lint / step 1": []},
+        )
+
+    def test_a_join_cannot_suppress_itself_via_join_inputs(self):
+        """A solo join failure still files even if JOIN_INPUTS listed its own name."""
+        failed = [{"name": "step 1", "conclusion": "failure"}]
+        jobs = [{"name": "Foo", "steps": failed, "test_ids": []}]
+        with mock.patch.dict(reporter.JOIN_INPUTS, {"Foo": frozenset({"Foo"})}):
+            self.assertEqual(reporter.keys(jobs), {"Foo / step 1": []})
+
+    def test_a_job_of_another_name_that_names_no_test_still_files(self):
+        shard_steps = job("x", "failure", ("failure",))["steps"]
+        jobs = [
+            {"name": "Run Python Unit Tests (shard 1/3)", "steps": shard_steps, "test_ids": ["test_1 (m.A.test_1)"]},
+            {"name": "lint", "steps": shard_steps, "test_ids": []},
+        ]
+        self.assertEqual(reporter.keys(jobs), {"m.A": ["test_1 (m.A.test_1)"], "lint / step 1": []})
+
     def test_past_the_container_cap_the_job_keeps_the_ids_it_named(self):
         many = [f"test_x (m.C{i:03}.test_x)" for i in range(reporter.MAX_CONTAINERS_PER_ATTEMPT + 1)]
         steps = job("x", "failure", ("failure",))["steps"]
         found = reporter.keys([{"name": "unit", "steps": steps, "test_ids": many}])
         self.assertEqual(list(found), ["unit / step 1"])
         self.assertEqual(found["unit / step 1"], many)
+
+    def test_a_join_drops_out_beside_a_shard_past_the_container_cap(self):
+        """A broken dependency fails every shard in more classes than the cap,
+        the join and the gate step behind it as consequences, and the
+        agent-image job of another name. The shards file by job and step; the
+        join's two steps do not, as they would not below the cap (#8431)."""
+        many = [f"test_x (m.C{i:03}.test_x)" for i in range(reporter.MAX_CONTAINERS_PER_ATTEMPT + 1)]
+        failed = [{"name": "step 1", "conclusion": "failure"}]
+        join_steps = [
+            {"name": "Join the shards' coverage", "conclusion": "failure"},
+            {"name": "Every shard and the bench job succeeded", "conclusion": "failure"},
+        ]
+        jobs = [
+            {"name": "Run Python Unit Tests on the agent image's Python", "steps": failed, "test_ids": many[:2]},
+            {"name": "Run Python Unit Tests (shard 1/3)", "steps": failed, "test_ids": many[:1]},
+            {"name": "Run Python Unit Tests (shard 2/3)", "steps": failed, "test_ids": many},
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {
+                "Run Python Unit Tests on the agent image's Python / step 1": many[:2],
+                "Run Python Unit Tests / step 1": many,
+            },
+        )
+
+    def test_past_the_cap_a_job_beside_no_failed_leg_of_its_name_still_files(self):
+        """Only a failed leg of the same name makes a job a join's consequence."""
+        many = [f"test_x (m.C{i:03}.test_x)" for i in range(reporter.MAX_CONTAINERS_PER_ATTEMPT + 1)]
+        failed = [{"name": "step 1", "conclusion": "failure"}]
+        jobs = [
+            {"name": "unit", "steps": failed, "test_ids": many},
+            {"name": "Run Python Unit Tests", "steps": failed, "test_ids": []},
+        ]
+        self.assertEqual(reporter.signature(jobs), ["Run Python Unit Tests / step 1", "unit / step 1"])
+
+    def test_past_the_cap_a_job_that_names_a_test_files_beside_a_failed_leg_of_its_name(self):
+        """Only a job that names no test is a join's consequence."""
+        many = [f"test_x (m.C{i:03}.test_x)" for i in range(reporter.MAX_CONTAINERS_PER_ATTEMPT + 1)]
+        failed = [{"name": "step 1", "conclusion": "failure"}]
+        own = [{"name": "its own step", "conclusion": "failure"}]
+        jobs = [
+            {"name": "Run Python Unit Tests (shard 1/3)", "steps": failed, "test_ids": many},
+            {"name": "Run Python Unit Tests", "steps": own, "test_ids": ["test_j (m.J.test_j)"]},
+        ]
+        self.assertEqual(
+            reporter.signature(jobs), ["Run Python Unit Tests / its own step", "Run Python Unit Tests / step 1"]
+        )
 
     def test_a_job_name_with_a_line_break_stays_on_one_line(self):
         """Job and step names come from the pull request's own workflow file."""
@@ -384,7 +559,7 @@ class FingerprintTest(unittest.TestCase):
 class OccurrenceTest(unittest.TestCase):
     def test_the_row_names_the_re_runner_not_the_actor(self):
         """`actor` on a dependabot pull request is dependabot, and on `main`
-        it is Tide. The person who clicked re-run is `triggering_actor` of the
+        it is the merge queue's bot. The person who clicked re-run is `triggering_actor` of the
         green attempt, and is who a reader would want to ask."""
         record = reporter.occurrence(attempt(2, "success"), attempt(1, "failure"), 1321)
         self.assertEqual(record["rerun_by"], "bradhoekstra")
@@ -717,6 +892,860 @@ class IssueListingTest(unittest.TestCase):
         self.assertIn("page=2", calls[1])
 
 
+class LaggingListingTest(unittest.TestCase):
+    """The issue list can trail a write. On 2026-11-25 one sweep opened #7236
+    for a `CodeQL` flake, listed again seven seconds later for the next run
+    with the same fingerprint, was not shown the new issue, and opened #7237.
+    The real client against a list that never shows this process's writes."""
+
+    LINES = ["Analyze / Analyze"]
+
+    def _api(self, listed_open=(), gone=False, moved=False):
+        writes = []
+        state = {"next": 900}
+        listed = [dict(issue) for issue in listed_open]
+        held = {}
+
+        class API(reporter.GitHubAPI):
+            def request(self, method, path, payload=None, tolerate=()):
+                single = re.search(r"/issues/(\d+)$", path)
+                if method == "GET" and single:
+                    # Current, unlike the list. None is a tolerated 404; a
+                    # transfer is followed to a copy under another number.
+                    number = int(single.group(1))
+                    return None if gone else dict(held[number], number=4 if moved else number)
+                if method == "GET":
+                    # Stale: the state before any write of this process.
+                    return [dict(issue) for issue in listed] if "state=open" in path and "page=1" in path else []
+                if method == "POST" and path.endswith("/issues"):
+                    state["next"] += 1
+                    writes.append(("create", state["next"]))
+                    held[state["next"]] = {"number": state["next"], "state": "open", **payload}
+                    return dict(held[state["next"]])
+                if method == "PATCH":
+                    number = int(single.group(1))
+                    writes.append(("update", number))
+                    held[number] = {"number": number, "state": "open", **payload}
+                    return dict(held[number])
+                writes.append((method, path))
+                return None
+
+        return API(REPO, "tok"), writes
+
+    def _record(self, run_id):
+        current = dict(attempt(2, "success"), id=run_id)
+        return reporter.occurrence(current, attempt(1, "failure"), 1321)
+
+    def _reconcile(self, api, run_id):
+        return reporter.reconcile(api, REPO, WORKFLOW_ID, "CodeQL", self.LINES, [self._record(run_id)])
+
+    def test_a_second_run_finds_the_issue_the_list_does_not_show_yet(self):
+        api, writes = self._api()
+        self.assertEqual(self._reconcile(api, 45649615878), "opened #901")
+        self.assertEqual(self._reconcile(api, 45649651190), "updated #901 (2 occurrences)")
+        self.assertEqual([kind for kind, _ in writes if kind in ("create", "update")], ["create", "update"])
+
+    def test_a_third_run_builds_on_the_body_the_second_wrote(self):
+        """A listed copy that trails an update would rebuild the body without
+        the row the update added."""
+        api, _ = self._api()
+        for run_id in (1, 2, 3):
+            self._reconcile(api, run_id)
+        (issue,) = api.issues_for_workflow(WORKFLOW_ID, "open")
+        self.assertEqual([record["run_id"] for record in reporter.occurrences_in(issue["body"])], [1, 2, 3])
+
+    def test_a_written_issue_replaces_its_stale_listed_copy_and_is_listed_once(self):
+        stale = existing_issue(77, self.LINES, [self._record(1)], workflow_id=WORKFLOW_ID)
+        api, _ = self._api([stale])
+        self.assertEqual(self._reconcile(api, 2), "updated #77 (2 occurrences)")
+        listed = api.issues_for_workflow(WORKFLOW_ID, "open")
+        self.assertEqual([issue["number"] for issue in listed], [77])
+        self.assertEqual([record["run_id"] for record in reporter.occurrences_in(listed[0]["body"])], [1, 2])
+
+    def test_an_open_issue_this_process_wrote_is_not_listed_as_closed(self):
+        api, _ = self._api()
+        self._reconcile(api, 1)
+        self.assertEqual(api.issues_for_workflow(WORKFLOW_ID, "closed"), [])
+
+    def test_a_written_issue_that_is_gone_is_left_out_and_does_not_raise(self):
+        api, _ = self._api(gone=True)
+        self._reconcile(api, 1)
+        self.assertEqual(api.issues_for_workflow(WORKFLOW_ID, "open"), [])
+
+    def test_a_transferred_issue_answering_under_another_number_is_left_out(self):
+        api, _ = self._api(moved=True)
+        self._reconcile(api, 1)
+        self.assertEqual(api.issues_for_workflow(WORKFLOW_ID, "open"), [])
+
+    def _server(self):
+        """One consistent GitHub, and a factory for clients of it: the sweep,
+        and whoever else writes beside it."""
+        issues = {}
+
+        class API(reporter.GitHubAPI):
+            def request(self, method, path, payload=None, tolerate=()):
+                single = re.search(r"/issues/(\d+)$", path)
+                if method == "GET" and single:
+                    return dict(issues[int(single.group(1))])
+                if method == "GET":
+                    wanted = "closed" if "state=closed" in path else "open"
+                    held = [dict(issue) for issue in issues.values() if issue["state"] == wanted]
+                    return held if "page=1" in path else []
+                if method == "POST" and path.endswith("/issues"):
+                    number = 901 + len(issues)
+                    issues[number] = {"number": number, "state": "open", **payload}
+                    return dict(issues[number])
+                if method == "PATCH":
+                    issues[int(single.group(1))].update(payload)
+                    return dict(issues[int(single.group(1))])
+                return None
+
+        return issues, lambda: API(REPO, "tok")
+
+    def test_a_row_another_writer_added_after_this_process_wrote_is_kept(self):
+        """A `run_id` dispatch runs beside a sweep. The sweep reads the issue
+        again and must not rebuild the body from what it wrote before."""
+        issues, client = self._server()
+        sweep, dispatch = client(), client()
+        self._reconcile(sweep, 1)
+        self._reconcile(dispatch, 2)
+        self.assertEqual(self._reconcile(sweep, 3), "updated #901 (3 occurrences)")
+        self.assertEqual([record["run_id"] for record in reporter.occurrences_in(issues[901]["body"])], [1, 2, 3])
+
+    def test_an_issue_closed_after_this_process_wrote_it_is_not_reopened_from_memory(self):
+        issues, client = self._server()
+        sweep = client()
+        self._reconcile(sweep, 1)
+        issues[901].update(state="closed")
+        self.assertEqual(self._reconcile(sweep, 2), "opened #902 (recurrence of #901)")
+        self.assertEqual([record["run_id"] for record in reporter.occurrences_in(issues[901]["body"])], [1])
+
+
+class _FakeGitHub:
+    """One GitHub for several processes, at the level of `request`: the runs
+    the sweep lists, the issues it writes, and an issue LIST that is separate
+    from the issues, so a test decides what the list shows. A read of one
+    issue by number is always current, which is what was measured."""
+
+    WORKFLOW_NAME = "CodeQL"
+    NOW = datetime(2026, 12, 2, 17, 0, tzinfo=timezone.utc)
+    COUNTED = object()
+
+    def __init__(self, runs=(), list_is_current=False):
+        self.workflows = {name: 100 + index for index, name in enumerate(reporter.WATCHED_WORKFLOWS)}
+        self.workflow_id = self.workflows[self.WORKFLOW_NAME]
+        self.runs = list(runs)
+        self.issues = {}
+        # What the LIST answers when it is not current: nothing, the state
+        # before the tracker ever wrote.
+        self.list_is_current = list_is_current
+        self.answer_under = {}
+        # An HTTP status to raise for a read of this issue by number, as the
+        # client raises once its retries are spent.
+        self.fail_reads = {}
+        # The Actions cache: (key, ref) of each entry. The list endpoint
+        # counts the entries whose key starts with the `key` asked for and
+        # whose ref is the `ref` asked for. Or a status to raise instead, or
+        # a body to answer with whatever was asked.
+        self.cache = []
+        self.cache_status = None
+        self.cache_body = self.COUNTED
+        # A (method, path fragment) the fake raises RuntimeError on: a defect
+        # in the script, which the sweep does not survive.
+        self.crash_on = None
+        self.requests = []
+        self.clock = 0
+        self.logged = []
+
+    def _stamp(self):
+        self.clock += 1
+        return (self.NOW + timedelta(seconds=self.clock)).strftime(reporter.TIMESTAMP_FORMAT)
+
+    def seed(self, number, key, state="open", workflow_id=None, closed_at=None):
+        """An issue the tracker wrote before the test starts."""
+        workflow_id = workflow_id or self.workflow_id
+        marker = reporter.issue_marker(workflow_id, reporter.digest(workflow_id, [key]))
+        self.issues[number] = {
+            "number": number,
+            "state": state,
+            "body": marker,
+            "labels": [{"name": reporter.LABEL}],
+            "updated_at": self._stamp(),
+            "closed_at": closed_at,
+        }
+        return number
+
+    def close(self, number, closed_at=None):
+        self.issues[number].update(state="closed", closed_at=closed_at or self._stamp(), updated_at=self._stamp())
+
+    def reads_by_number(self):
+        return [int(path.rsplit("/", 1)[1]) for method, path in self.requests if method == "GET" and re.search(r"/issues/\d+$", path)]
+
+    def listings(self):
+        return [path for method, path in self.requests if method == "GET" and "/issues?" in path]
+
+    def created(self):
+        return [path for method, path in self.requests if method == "POST" and path.endswith("/issues")]
+
+    def _run(self, run_id, number):
+        return dict(
+            attempt(number, "failure" if number == 1 else "success"),
+            id=run_id,
+            name=self.WORKFLOW_NAME,
+            workflow_id=self.workflow_id,
+        )
+
+    def request(self, method, path, payload=None, tolerate=()):
+        self.requests.append((method, path))
+        if self.crash_on and self.crash_on[0] == method and self.crash_on[1] in path:
+            raise RuntimeError(f"crash on {method} {path}")
+        if method == "GET" and "/actions/caches?" in path:
+            if isinstance(self.cache_status, Exception):
+                raise self.cache_status
+            if self.cache_status:
+                raise urllib.error.HTTPError(path, self.cache_status, "cache list", {}, None)
+            if self.cache_body is not self.COUNTED:
+                return self.cache_body
+            asked = dict(urllib.parse.parse_qsl(path.split("?", 1)[1]))
+            held = [{"key": key, "ref": ref} for key, ref in self.cache if key.startswith(asked["key"]) and ref == asked["ref"]]
+            return {"total_count": len(held), "actions_caches": held[: int(asked["per_page"])]}
+        single = re.search(r"/issues/(\d+)$", path)
+        if method == "GET" and single:
+            number = int(single.group(1))
+            if number in self.fail_reads:
+                raise urllib.error.HTTPError(path, self.fail_reads[number], "read by number", {}, None)
+            if number not in self.issues:
+                return None
+            return dict(self.issues[number], number=self.answer_under.get(number, number))
+        if method == "GET" and "/issues?" in path:
+            if not self.list_is_current or "page=1" not in path:
+                return []
+            state = "closed" if "state=closed" in path else "open"
+            return [dict(issue) for issue in self.issues.values() if issue["state"] == state]
+        if method == "GET" and "/actions/workflows?" in path:
+            listed = [{"id": workflow_id, "name": name, "path": "x"} for name, workflow_id in self.workflows.items()]
+            return {"total_count": len(listed), "workflows": listed}
+        listing = re.search(r"/actions/workflows/(\d+)/runs\?", path)
+        if method == "GET" and listing:
+            mine = int(listing.group(1)) == self.workflow_id
+            runs = [dict(listed_run(run_id, 2)) for run_id in self.runs] if mine else []
+            return {"total_count": len(runs), "workflow_runs": runs}
+        one = re.search(r"/actions/runs/(\d+)(?:/attempts/(\d+))?(/jobs)?", path)
+        if method == "GET" and one and one.group(3):
+            return {"jobs": [job("Analyze", "failure", ("failure",), job_id=7)]}
+        if method == "GET" and one:
+            return self._run(int(one.group(1)), int(one.group(2) or 2))
+        if method == "GET" and "/pulls" in path:
+            return []
+        if method == "POST" and path.endswith("/issues"):
+            number = 901 + len([n for n in self.issues if n > 900])
+            labels = [{"name": name} for name in payload.get("labels", [])]
+            self.issues[number] = {"number": number, "state": "open", "closed_at": None, "updated_at": self._stamp(), **payload, "labels": labels}
+            return dict(self.issues[number])
+        if method == "PATCH" and single:
+            self.issues[int(single.group(1))].update(payload, updated_at=self._stamp())
+            return dict(self.issues[int(single.group(1))])
+        if method == "POST" and (path.endswith("/labels") or path.endswith("/comments")):
+            return None
+        raise AssertionError(f"the fake GitHub has no answer for {method} {path}")
+
+    def client(self):
+        server = self
+
+        class API(reporter.GitHubAPI):
+            def request(self, method, path, payload=None, tolerate=()):
+                return server.request(method, path, payload, tolerate)
+
+            def job_log(self, job_id):
+                return ""
+
+        return API
+
+    def cache_questions(self):
+        """Each question put to the cache list, as (path, parameters)."""
+        asked = [path.split("?", 1) for method, path in self.requests if "/actions/caches?" in path]
+        return [(path, dict(urllib.parse.parse_qsl(query))) for path, query in asked]
+
+    def main(self, *argv, now=None, env=None):
+        """One process: `main` with a client of its own, as each workflow run
+        is. Returns the exit status; `logged` holds every process's lines."""
+        with mock.patch.object(reporter, "GitHubAPI", self.client()), mock.patch.object(
+            reporter, "log", self.logged.append
+        ), mock.patch.object(reporter, "_utcnow", return_value=now or self.NOW), mock.patch.dict(
+            "os.environ", {"GITHUB_TOKEN": "t", **(env or {})}, clear=True
+        ):
+            return reporter.main(list(argv))
+
+
+class IssueIndexTest(unittest.TestCase):
+    """The issue list can trail a write by longer than the gap between two
+    sweeps. On 2026-12-02 it did not show the tracker its earlier issues for
+    about 95 minutes, nor the runs on an issue closed that hour, and six
+    sweeps in a row each opened a new issue for the same two runs (#7972). A
+    later sweep is a new process: what it knows of the earlier ones' issues
+    is the index file, and it reads each indexed issue by number.
+
+    The real client and the real `main`, one call per process, against a
+    GitHub whose list shows none of the tracker's issues unless a test says
+    it is current."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "index" / "index.json"
+
+    def _index(self):
+        return {int(number): entry for number, entry in json.loads(self.path.read_text())["issues"].items()}
+
+    def _write_index(self, numbers, workflow_id=None, **fields):
+        entry = {"workflow": workflow_id, "state": "open", "closed_at": None, **fields}
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps({"version": 1, "issues": {str(number): entry for number in numbers}}))
+
+    def _sweep(self, github, **kwargs):
+        return github.main("--sweep", "--index-file", str(self.path), **kwargs)
+
+    def test_the_next_sweep_updates_the_issue_the_list_never_shows(self):
+        """2026-12-02 end to end: sweep 1 opens an issue, sweep 2 is a new
+        process that the list shows nothing."""
+        github = _FakeGitHub(runs=[46681607669])
+        self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(sorted(github.issues), [901])
+        self.assertEqual(sorted(self._index()), [901])
+        self.assertEqual(self._index()[901], {"workflow": github.workflow_id, "state": "open", "closed_at": None})
+
+        github.runs.append(46686720688)
+        self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(sorted(github.issues), [901], "the second sweep opened no issue")
+        rows = reporter.occurrences_in(github.issues[901]["body"])
+        self.assertEqual([row["run_id"] for row in rows], [46681607669, 46686720688])
+        self.assertTrue(any("run 46681607669 attempt 2 is already on an issue" in line for line in github.logged))
+        self.assertTrue(any(line == "updated #901 (2 occurrences)" for line in github.logged))
+
+        self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(sorted(github.issues), [901], "nor did a third, with nothing new")
+
+    def test_without_the_index_the_next_sweep_opens_a_second_issue(self):
+        """The control for the test above, and the defect: the same two
+        sweeps with no index file."""
+        github = _FakeGitHub(runs=[46681607669])
+        self.assertEqual(github.main("--sweep"), 0)
+        github.runs.append(46686720688)
+        self.assertEqual(github.main("--sweep"), 0)
+        self.assertEqual(sorted(github.issues), [901, 902])
+
+    def test_a_run_on_an_issue_closed_since_is_not_recorded_again(self):
+        """#7069 was closed with two runs on it, the closed list did not show
+        it, and the next sweep opened #7861 for those runs."""
+        github = _FakeGitHub(runs=[46681607669])
+        self._sweep(github)
+        github.close(901)
+        self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(sorted(github.issues), [901])
+        self.assertEqual(github.created(), ["/repos/gke-labs/kube-agents/issues"], "one create, by the first sweep")
+        self.assertEqual(self._index()[901]["state"], "closed")
+        self.assertEqual(self._index()[901]["closed_at"], github.issues[901]["closed_at"])
+
+    def test_a_new_run_after_the_close_opens_an_issue_that_links_back(self):
+        github = _FakeGitHub(runs=[46681607669])
+        self._sweep(github)
+        github.close(901)
+        github.runs.append(46686720688)
+        self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(sorted(github.issues), [901, 902])
+        self.assertTrue(any(line == "opened #902 (recurrence of #901)" for line in github.logged))
+        self.assertIn("Previously tracked in #901", github.issues[902]["body"])
+        self.assertEqual([row["run_id"] for row in reporter.occurrences_in(github.issues[902]["body"])], [46686720688])
+        self.assertEqual([row["run_id"] for row in reporter.occurrences_in(github.issues[901]["body"])], [46681607669])
+        self.assertEqual(sorted(self._index()), [901, 902])
+
+    def test_a_missing_empty_or_corrupt_file_is_an_empty_index_and_says_so(self):
+        cases = {
+            "missing": (None, "does not exist"),
+            "empty": ("", "is empty"),
+            "whitespace": (" \n", "is empty"),
+            "not JSON": ("{\"version\": 1, \"issues\": {", "is not JSON"),
+            "not UTF-8": (b"\xff\xfe\x00", "cannot be read"),
+            "a list": ("[901]", "is not a version 1 index"),
+            "issues not an object": ("{\"version\": 1, \"issues\": [901]}", "is not a version 1 index"),
+            "another version": ("{\"version\": 2, \"issues\": {\"901\": {}}}", "is not a version 1 index"),
+        }
+        for name, (content, said) in cases.items():
+            with self.subTest(name):
+                github = _FakeGitHub(runs=[1])
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                if content is None:
+                    self.path.unlink(missing_ok=True)
+                elif isinstance(content, bytes):
+                    self.path.write_bytes(content)
+                else:
+                    self.path.write_text(content)
+                self.assertEqual(self._sweep(github), 0)
+                lines = [line for line in github.logged if line.startswith("index: ")]
+                self.assertEqual(len(lines), 1, lines)
+                self.assertIn(said, lines[0])
+                self.assertEqual(github.reads_by_number(), [], "no issue was read by number")
+                self.assertEqual(sorted(github.issues), [901], "and the run recorded its flake as before")
+                self.assertEqual(sorted(self._index()), [901], "and left a good index behind")
+
+    def test_entries_a_hand_edit_broke_are_skipped_and_the_rest_are_read(self):
+        github = _FakeGitHub(runs=[1])
+        kept = github.seed(700, "Analyze / other")
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(json.dumps({"version": 1, "issues": {"700": {"workflow": "x", "state": 7}, "0": {}, "-3": {}, "abc": {}, "701": 5}}))
+        self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(github.reads_by_number().count(kept), 1)
+        self.assertEqual(sorted(self._index()), [700, 901])
+        self.assertEqual(self._index()[700]["workflow"], github.workflow_id, "the read filled in what the entry lacked")
+
+    def test_an_indexed_issue_that_is_gone_leaves_the_index(self):
+        github = _FakeGitHub(runs=[1])
+        self._write_index([650], workflow_id=github.workflow_id)
+        self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(github.reads_by_number().count(650), 1)
+        self.assertEqual(sorted(github.issues), [901])
+        self.assertEqual(sorted(self._index()), [901])
+
+    def test_an_indexed_issue_answering_under_another_number_leaves_the_index(self):
+        """A transferred issue: the read follows it to its new repository.
+        Its rows are another repository's now, so the run is recorded here."""
+        github = _FakeGitHub(runs=[1])
+        self._sweep(github)
+        github.answer_under[901] = 4
+        self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(sorted(github.issues), [901, 902])
+        self.assertEqual(sorted(self._index()), [902])
+
+    def test_an_indexed_issue_whose_marker_was_removed_leaves_the_index(self):
+        github = _FakeGitHub(runs=[1])
+        self._sweep(github)
+        github.issues[901]["body"] = "someone replaced the body"
+        self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(sorted(self._index()), [902])
+
+    def test_an_indexed_issue_whose_label_was_removed_leaves_the_index(self):
+        """The list filters on the label, and the issue body tells its reader
+        the label is how the next occurrence finds it. By number is the same."""
+        github = _FakeGitHub(runs=[1])
+        self._sweep(github)
+        github.issues[901]["labels"] = [{"name": "needs-triage"}]
+        self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(sorted(self._index()), [902])
+
+    def test_a_closed_issue_leaves_the_index_once_no_swept_run_can_be_on_it(self):
+        github = _FakeGitHub(runs=[1])
+        self._sweep(github)
+        github.close(901, closed_at="2026-12-02T16:44:00Z")
+        keep = timedelta(days=reporter.SWEEP_WINDOW_DAYS + reporter.INDEX_CLOSED_MARGIN_DAYS)
+        closed = datetime(2026, 12, 2, 16, 44, tzinfo=timezone.utc)
+        github.runs.clear()
+        github.runs.append(2)
+        self._sweep(github, now=closed + keep - timedelta(seconds=1))
+        self.assertEqual(sorted(self._index()), [901, 902], "still inside the window: kept, and read")
+        reads = len(github.reads_by_number())
+        github.runs.clear()
+        self._sweep(github, now=closed + keep)
+        self.assertEqual(sorted(self._index()), [902], "the open one stays")
+        github.runs.append(3)
+        self._sweep(github, now=closed + keep)
+        self.assertNotIn(901, github.reads_by_number()[reads:], "and a pruned issue costs no read")
+
+    def test_an_open_issue_stays_however_old(self):
+        entries = {5: {"workflow": 1, "state": "open", "closed_at": None}}
+        self.assertEqual(reporter.prune_index(entries, datetime(2036, 1, 1, tzinfo=timezone.utc)), entries)
+
+    def test_a_close_with_no_readable_time_is_kept_as_though_just_closed(self):
+        now = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        kept = reporter.prune_index({5: {"workflow": 1, "state": "closed", "closed_at": "yesterday"}}, now)
+        self.assertEqual(kept[5]["closed_at"], "2026-12-02T00:00:00Z")
+        entry = reporter.index_entry({"number": 5, "state": "closed", "body": ""}, {"closed_at": "2026-12-01T00:00:00Z"}, now)
+        self.assertEqual(entry["closed_at"], "2026-12-01T00:00:00Z", "the time the index already had")
+
+    def test_the_index_is_bounded_and_drops_closed_issues_first_then_the_oldest_open(self):
+        now = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        bound = reporter.MAX_INDEX_ISSUES
+        self.assertEqual(bound, 100)
+        entries = {number: {"workflow": 1, "state": "open", "closed_at": None} for number in range(1, bound + 1)}
+        # The longer closed of the two has the higher number, so the order
+        # they go in is the close time's and not the number's.
+        entries[5000] = {"workflow": 1, "state": "closed", "closed_at": "2026-12-01T11:00:00Z"}
+        entries[5001] = {"workflow": 1, "state": "closed", "closed_at": "2026-12-01T10:00:00Z"}
+        self.assertEqual(sorted(reporter.prune_index(entries, now)), list(range(1, bound + 1)), "both closed ones went")
+        del entries[1], entries[2]
+        self.assertEqual(len(reporter.prune_index(entries, now)), bound, "at the bound nothing goes")
+        entries[6000] = {"workflow": 1, "state": "open", "closed_at": None}
+        kept = reporter.prune_index(entries, now)
+        self.assertEqual(len(kept), bound)
+        self.assertNotIn(5001, kept, "the longer closed of the two went")
+        self.assertIn(5000, kept)
+        for number in (6001, 6002):
+            entries[number] = {"workflow": 1, "state": "open", "closed_at": None}
+        kept = reporter.prune_index(entries, now)
+        self.assertEqual(len(kept), bound)
+        self.assertNotIn(5000, kept)
+        self.assertNotIn(3, kept, "then the lowest-numbered open issue")
+        self.assertIn(4, kept)
+
+    def test_a_dry_run_reads_the_index_and_leaves_the_file_untouched(self):
+        github = _FakeGitHub(runs=[1])
+        self._sweep(github)
+        before = self.path.read_bytes(), self.path.stat().st_mtime_ns
+        github.runs.append(2)
+        github.close(901)
+        github.list_is_current = True
+        self.assertEqual(github.main("--sweep", "--dry-run", "--index-file", str(self.path)), 0)
+        self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), before)
+        self.assertEqual(github.reads_by_number().count(901), 1, "the dry run did read the indexed issue")
+        self.assertEqual(sorted(path.name for path in self.path.parent.iterdir()), ["index.json"])
+
+    def test_a_dry_run_does_not_create_the_file(self):
+        github = _FakeGitHub(runs=[1], list_is_current=True)
+        github.seed(700, "Analyze / other")
+        self.assertEqual(github.main("--sweep", "--dry-run", "--index-file", str(self.path)), 0)
+        self.assertFalse(self.path.parent.exists())
+
+    def test_the_path_can_come_from_the_environment(self):
+        with mock.patch.dict("os.environ", {reporter.INDEX_FILE_ENV: "/x/index.json"}, clear=True):
+            self.assertEqual(reporter.parse_args(["--sweep"]).index_file, "/x/index.json")
+            self.assertEqual(reporter.parse_args(["--sweep", "--index-file", "/y"]).index_file, "/y")
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(reporter.parse_args(["--sweep"]).index_file)
+
+    def test_an_index_of_n_issues_costs_n_reads_a_run_not_n_a_listing(self):
+        """Each indexed issue is read by number once and reused by every
+        listing of the run; only an issue this run wrote is read again."""
+        github = _FakeGitHub(runs=[1, 2])
+        indexed = [github.seed(number, f"Analyze / other {number}") for number in range(700, 712)]
+        self._write_index(indexed, workflow_id=github.workflow_id)
+        self.assertEqual(self._sweep(github), 0)
+        self.assertGreaterEqual(len(github.listings()), 6, "the sweep and each of two runs list open and closed")
+        reads = github.reads_by_number()
+        self.assertEqual(sorted(number for number in reads if number in indexed), indexed, "one read each")
+        self.assertEqual(sorted(github.issues), indexed + [901], "the two runs share one new issue")
+        self.assertEqual(sorted(self._index()), indexed + [901])
+
+    def test_an_indexed_issue_of_a_workflow_with_no_candidate_is_not_read_and_stays(self):
+        github = _FakeGitHub(runs=[1])
+        other = github.workflows["Docker Build"]
+        github.seed(650, "build / Set up Docker Buildx", workflow_id=other)
+        self._write_index([650], workflow_id=other)
+        self.assertEqual(self._sweep(github), 0)
+        self.assertNotIn(650, github.reads_by_number())
+        self.assertEqual(sorted(self._index()), [650, 901])
+
+    def test_a_healthy_list_starts_the_index_and_restores_a_lost_one(self):
+        """No setup, and two runs side by side each save a file of their own:
+        whatever one of them lacks, the next run that lists the issue adds."""
+        github = _FakeGitHub(runs=[1], list_is_current=True)
+        github.seed(700, "Analyze / other")
+        github.seed(600, "Analyze / old", state="closed", closed_at="2026-01-01T00:00:00Z")
+        github.seed(601, "Analyze / recent", state="closed", closed_at="2026-12-02T16:44:00Z")
+        self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(sorted(self._index()), [601, 700, 901], "the long-closed one is not worth keeping")
+        self.assertEqual([n for n in github.reads_by_number() if n != 901], [], "and nothing the list showed was read by number")
+        self.path.unlink()
+        self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(sorted(self._index()), [601, 700, 901])
+
+    def test_the_file_is_written_at_each_issue_write_not_only_at_the_end(self):
+        """A run that dies after opening an issue has still told the next
+        run its number."""
+        github = _FakeGitHub()
+        with mock.patch.object(reporter, "log", github.logged.append):
+            api = github.client()(REPO, "tok")
+            api.use_index(str(self.path), writable=True)
+            created = api.create_issue("t", reporter.issue_marker(github.workflow_id, "abc"))
+        self.assertEqual(sorted(self._index()), [created["number"]])
+
+    def test_an_unchanged_index_is_not_rewritten(self):
+        github = _FakeGitHub(runs=[1])
+        self._sweep(github)
+        before = self.path.stat().st_mtime_ns, self.path.stat().st_ino
+        self._sweep(github)
+        self.assertEqual((self.path.stat().st_mtime_ns, self.path.stat().st_ino), before)
+
+    def test_an_index_that_cannot_be_written_does_not_fail_the_run(self):
+        github = _FakeGitHub(runs=[1])
+        self.path.mkdir(parents=True)
+        self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(sorted(github.issues), [901])
+        self.assertTrue(any("cannot be read" in line for line in github.logged))
+        self.assertTrue(any("could not be written" in line for line in github.logged))
+        self.assertEqual(list(self.path.iterdir()), [], "and no temporary file is left")
+
+    CACHE_ENV = {"FLAKY_CHECK_INDEX_CACHE_PREFIX": "flaky-check-index-", "GITHUB_REF": "refs/heads/main"}
+    # An entry as the workflow saves one: the prefix, then the run and attempt.
+    SAVED = ("flaky-check-index-46929116788-1", "refs/heads/main")
+
+    def test_a_failed_restore_does_not_replace_the_entry_it_did_not_get(self):
+        """No file and an entry in the cache: the restore failed. A file from
+        this run would be saved as the newest entry and restored from then on
+        in place of the fuller one, so the run writes none, whether it opened
+        an issue or not, and the workflow's save step has nothing to save."""
+        for runs in ([], [1]):
+            with self.subTest(runs=runs):
+                github = _FakeGitHub(runs=runs, list_is_current=True)
+                github.seed(700, "Analyze / other")
+                github.cache = [self.SAVED, ("flaky-check-index-46930842941-1", "refs/heads/main")]
+                self.assertEqual(self._sweep(github, env=self.CACHE_ENV), 0)
+                self.assertFalse(self.path.exists(), "no file, so nothing for the workflow to save")
+                self.assertEqual(len([n for n in github.issues if n > 900]), len(runs), "the flake was still recorded")
+                ((path, asked),) = github.cache_questions()
+                self.assertEqual(path, "/repos/gke-labs/kube-agents/actions/caches")
+                # The prefix, which every saved key starts with, and not this
+                # run's own key, which no entry has yet; this branch's entries
+                # only, since no other branch's can be restored here; and one
+                # entry, since the count is the answer.
+                self.assertEqual(asked, {"key": "flaky-check-index-", "ref": "refs/heads/main", "per_page": "1"})
+                self.assertTrue(any("none was restored" in line for line in github.logged))
+
+    def test_an_entry_of_another_branch_or_another_cache_is_not_a_failed_restore(self):
+        """Neither could have been restored by this run, so a run that finds
+        no file beside them is a first run and starts the index."""
+        github = _FakeGitHub(runs=[1])
+        github.cache = [("flaky-check-index-1-1", "refs/heads/some-branch"), ("envtest-Linux-1.36.0", "refs/heads/main")]
+        self.assertEqual(self._sweep(github, env=self.CACHE_ENV), 0)
+        self.assertEqual(len(github.cache_questions()), 1)
+        self.assertEqual(sorted(self._index()), [901])
+
+    def test_a_cache_answer_that_is_not_a_count_saves_nothing(self):
+        """Only a count of zero is a first run. An answer that cannot be read
+        leaves the question open, and a file saved on a guess would be the
+        newest entry."""
+        for body in (None, {}, [], {"total_count": None}, {"total_count": "0"}, {"total_count": False}, {"actions_caches": []}):
+            with self.subTest(body=body):
+                github = _FakeGitHub(runs=[1])
+                github.cache_body = body
+                self.assertEqual(self._sweep(github, env=self.CACHE_ENV), 0)
+                self.assertFalse(self.path.exists())
+                self.assertEqual(sorted(github.issues), [901], "the flake was still recorded")
+                self.assertTrue(any("answered without a count" in line for line in github.logged))
+
+    def test_a_run_with_a_prefix_and_no_ref_cannot_ask_and_saves_nothing(self):
+        """A runner always sets the ref. Without one the question cannot be
+        put, so the run cannot tell a first run from a failed restore."""
+        github = _FakeGitHub(runs=[1])
+        github.cache = [self.SAVED]
+        env = {"FLAKY_CHECK_INDEX_CACHE_PREFIX": "flaky-check-index-"}
+        self.assertEqual(self._sweep(github, env=env), 0)
+        self.assertEqual(github.cache_questions(), [])
+        self.assertFalse(self.path.exists())
+        self.assertEqual(sorted(github.issues), [901])
+        self.assertTrue(any("$GITHUB_REF is not set" in line for line in github.logged))
+
+    def test_a_first_run_with_no_entry_in_the_cache_starts_the_index(self):
+        github = _FakeGitHub(runs=[1], list_is_current=True)
+        github.seed(700, "Analyze / other")
+        self.assertEqual(self._sweep(github, env=self.CACHE_ENV), 0)
+        self.assertEqual(len(github.cache_questions()), 1)
+        self.assertEqual(sorted(self._index()), [700, 901])
+
+    def test_a_restored_file_or_a_dry_run_asks_the_cache_nothing(self):
+        github = _FakeGitHub(runs=[1])
+        github.cache = [self.SAVED]
+        self.assertEqual(github.main("--sweep", "--dry-run", "--index-file", str(self.path), env=self.CACHE_ENV), 0)
+        self._write_index([])
+        self.assertEqual(self._sweep(github, env=self.CACHE_ENV), 0)
+        self.assertEqual(github.cache_questions(), [])
+        self.assertEqual(sorted(self._index()), [901], "a file that was restored is saved again")
+
+    def test_a_cache_list_that_fails_saves_nothing_and_one_github_refuses_saves_as_a_first_run(self):
+        """A failure that may pass: the next run asks again, and this one
+        must not risk the entry. A refusal will not pass: a token that may
+        not ask would otherwise never save an index at all."""
+        for transient in (503, http.client.RemoteDisconnected("Remote end closed connection without response")):
+            with self.subTest(transient=transient):
+                github = _FakeGitHub(runs=[1])
+                github.cache_status = transient
+                self.assertEqual(self._sweep(github, env=self.CACHE_ENV), 0)
+                self.assertFalse(self.path.exists())
+                self.assertEqual(sorted(github.issues), [901])
+                self.assertTrue(any("does not save its index" in line for line in github.logged))
+
+        github = _FakeGitHub(runs=[1])
+        github.cache_status = 403
+        self.assertEqual(self._sweep(github, env=self.CACHE_ENV), 0)
+        self.assertEqual(sorted(self._index()), [901])
+        self.assertTrue(any("refused the cache list" in line for line in github.logged))
+
+    def test_a_run_with_no_issue_to_index_creates_no_file(self):
+        """An empty file would be saved to the cache, and carries nothing a
+        miss does not."""
+        github = _FakeGitHub()
+        self.assertEqual(self._sweep(github), 0)
+        self.assertFalse(self.path.exists())
+        self._write_index([650], workflow_id=github.workflow_id, state="closed", closed_at="2026-01-01T00:00:00Z")
+        self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(self._index(), {}, "a file that is there is still brought up to date")
+
+    def test_a_read_by_number_that_fails_opens_nothing_and_keeps_the_entry(self):
+        """Going on without an indexed issue is how a second issue gets
+        opened. A read that fails past the client's retries leaves the
+        workflow to the next sweep, which reads the issue and finds the run
+        on it; a read GitHub refuses reds the run as well."""
+        for status, code in ((500, 0), (403, 1)):
+            with self.subTest(status=status):
+                github = _FakeGitHub(runs=[46681607669])
+                self.path.unlink(missing_ok=True)
+                self._sweep(github)
+                github.fail_reads[901] = status
+                self.assertEqual(self._sweep(github), code)
+                self.assertEqual(sorted(github.issues), [901], "no second issue")
+                self.assertEqual(sorted(self._index()), [901], "and the entry is still there")
+                del github.fail_reads[901]
+                self.assertEqual(self._sweep(github), 0)
+                self.assertEqual(sorted(github.issues), [901])
+                self.assertTrue(any("run 46681607669 attempt 2 is already on an issue" in line for line in github.logged))
+
+    def test_an_indexed_issue_whose_read_failed_is_read_at_the_next_listing(self):
+        """The number stays unread: the next listing in the same run asks
+        again, and does not answer without the issue."""
+        github = _FakeGitHub()
+        github.seed(700, "Analyze / Analyze")
+        self._write_index([700], workflow_id=github.workflow_id)
+        with mock.patch.object(reporter, "log", github.logged.append):
+            api = github.client()(REPO, "tok")
+            api.use_index(str(self.path), writable=True)
+            github.fail_reads[700] = 502
+            with self.assertRaises(urllib.error.HTTPError):
+                api.issues_for_workflow(github.workflow_id, "open")
+            del github.fail_reads[700]
+            self.assertEqual([issue["number"] for issue in api.issues_for_workflow(github.workflow_id, "open")], [700])
+            api.save_index()
+        self.assertEqual(github.reads_by_number(), [700, 700])
+        self.assertEqual(sorted(self._index()), [700])
+
+    def test_a_file_that_breaks_the_parser_is_an_empty_index_and_is_replaced(self):
+        """A run that died on its index would leave the file as it was, and
+        every later run would restore it and die the same way. Each of these
+        is read as an empty index, and the file the run leaves is a good one
+        even when the run had nothing to record."""
+        long_number = "9" * 5000
+        cases = {
+            "a number past Python's digit limit": (json.dumps({"version": 1, "issues": {long_number: {}}}), "0 issue(s)"),
+            "nesting past the parser's stack": ("[" * 200000, "is not JSON"),
+            "a file past the size bound": (" " * (reporter.INDEX_MAX_BYTES + 1), "is larger than"),
+        }
+        for name, (content, said) in cases.items():
+            with self.subTest(name):
+                github = _FakeGitHub()
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self.path.write_text(content)
+                self.assertEqual(self._sweep(github), 0)
+                lines = [line for line in github.logged if line.startswith("index: ")]
+                self.assertEqual(len(lines), 1, lines)
+                self.assertIn(said, lines[0])
+                self.assertEqual(self._index(), {})
+
+    def test_whatever_else_the_load_raises_does_not_reach_the_run(self):
+        github = _FakeGitHub(runs=[1])
+        self._write_index([650])
+        with mock.patch.object(reporter.json, "loads", side_effect=MemoryError("as an example")):
+            self.assertEqual(reporter.load_index(str(self.path)), ({}, True))
+        with mock.patch.object(reporter, "_read_index", side_effect=RuntimeError("as an example")):
+            self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(sorted(github.issues), [901])
+        self.assertTrue(any("could not be loaded (RuntimeError: as an example)" in line for line in github.logged))
+        self.assertEqual(sorted(self._index()), [901])
+
+    def test_a_sweep_that_raises_still_writes_what_the_lists_showed(self):
+        """The write at the end of the run is the only one that carries the
+        issues the lists showed, and it runs when the sweep dies."""
+        github = _FakeGitHub(runs=[1], list_is_current=True)
+        github.seed(700, "Analyze / other")
+        github.crash_on = ("GET", "/attempts/1/jobs")
+        with self.assertRaises(RuntimeError):
+            self._sweep(github)
+        self.assertEqual(sorted(github.issues), [700], "the sweep died before it wrote an issue")
+        self.assertEqual(sorted(self._index()), [700])
+
+    def test_an_issue_this_run_wrote_that_is_gone_since_leaves_the_index(self):
+        github = _FakeGitHub()
+        with mock.patch.object(reporter, "log", github.logged.append):
+            api = github.client()(REPO, "tok")
+            api.use_index(str(self.path), writable=True)
+            created = api.create_issue("t", reporter.issue_marker(github.workflow_id, "abc"))["number"]
+            kept = api.create_issue("t", reporter.issue_marker(github.workflow_id, "def"))["number"]
+            self.assertEqual(sorted(self._index()), [created, kept])
+            del github.issues[created]
+            self.assertEqual([issue["number"] for issue in api.issues_for_workflow(github.workflow_id, "open")], [kept])
+            api.save_index()
+        self.assertEqual(sorted(self._index()), [kept])
+
+    def test_an_indexed_number_that_is_a_pull_request_leaves_the_index(self):
+        """The issue endpoints answer for pull requests too, and one can
+        carry the label and a marker in its body."""
+        github = _FakeGitHub(runs=[1])
+        github.seed(650, "Analyze / Analyze")
+        github.issues[650]["pull_request"] = {}
+        self._write_index([650], workflow_id=github.workflow_id)
+        self.assertEqual(self._sweep(github), 0)
+        self.assertEqual(sorted(self._index()), [901])
+        self.assertEqual(github.reads_by_number().count(650), 1)
+
+    def test_an_entry_the_bound_dropped_mid_run_is_not_read_later(self):
+        """The file is written, and so pruned, at each issue write. An entry
+        that leaves that way before its workflow was listed is gone, not a
+        number the next listing looks up in an index that no longer has it."""
+        github = _FakeGitHub()
+        other = github.workflows["Docker Build"]
+        numbers = list(range(500, 500 + reporter.MAX_INDEX_ISSUES))
+        for number in numbers:
+            github.seed(number, f"build / {number}", workflow_id=other)
+        github.close(numbers[0])
+        self._write_index(numbers[1:], workflow_id=other)
+        document = json.loads(self.path.read_text())
+        document["issues"][str(numbers[0])] = {"workflow": other, "state": "closed", "closed_at": github.issues[numbers[0]]["closed_at"]}
+        self.path.write_text(json.dumps(document))
+        with mock.patch.object(reporter, "log", github.logged.append), mock.patch.object(reporter, "_utcnow", return_value=github.NOW):
+            api = github.client()(REPO, "tok")
+            api.use_index(str(self.path), writable=True)
+            created = api.create_issue("t", reporter.issue_marker(github.workflow_id, "abc"))["number"]
+            self.assertEqual(sorted(self._index()), numbers[1:] + [created], "the closed one made room")
+            listed = api.issues_for_workflow(other, "open")
+        self.assertEqual(sorted(issue["number"] for issue in listed), numbers[1:])
+        self.assertNotIn(numbers[0], github.reads_by_number())
+
+    def test_a_write_that_fails_part_way_leaves_the_earlier_file(self):
+        """The text goes to a temporary file that is renamed over the index,
+        so a failed write cannot leave half a file for the next run."""
+        github = _FakeGitHub(runs=[1])
+        self._sweep(github)
+        before = self.path.read_bytes()
+        github.runs.append(2)
+        github.close(901)
+        with mock.patch.object(reporter.os, "replace", side_effect=OSError("no space left")) as replace:
+            self.assertEqual(self._sweep(github), 0)
+        self.assertTrue(replace.called, "the index is renamed into place, not written in place")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(sorted(path.name for path in self.path.parent.iterdir()), ["index.json"])
+        self.assertTrue(any("could not be written (no space left)" in line for line in github.logged))
+
+    def test_of_a_listed_copy_and_the_indexed_read_the_later_update_is_used(self):
+        """An indexed issue is read once, at the first listing; a row another
+        writer adds after that shows in a current list, and the body must not
+        be rebuilt from the older read."""
+        github = _FakeGitHub(list_is_current=True)
+        github.seed(700, "Analyze / Analyze")
+        self._write_index([700], workflow_id=github.workflow_id)
+        with mock.patch.object(reporter, "log", github.logged.append):
+            api = github.client()(REPO, "tok")
+            api.use_index(str(self.path), writable=True)
+            (first,) = api.issues_for_workflow(github.workflow_id, "open")
+            github.issues[700].update(body=first["body"] + "\nadded since", updated_at=github._stamp())
+            (second,) = api.issues_for_workflow(github.workflow_id, "open")
+            self.assertTrue(second["body"].endswith("added since"))
+            # A list that trails: the same issue as it was before the edit.
+            stale = dict(github.issues[700], body=first["body"], updated_at=first["updated_at"])
+            with mock.patch.object(github, "request", wraps=github.request) as request:
+                request.side_effect = lambda method, path, payload=None, tolerate=(): (
+                    ([stale] if "state=open" in path and "page=1" in path else []) if "/issues?" in path else None
+                )
+                (third,) = api.issues_for_workflow(github.workflow_id, "open")
+            self.assertTrue(third["body"].endswith("added since"), "the stale listed copy did not win")
+        self.assertEqual(github.reads_by_number(), [700])
+
+
 class JobLogTest(unittest.TestCase):
     """The two-step log fetch: GitHub 302s to a pre-signed blob URL that
     refuses the GitHub token, so the redirect is taken without it."""
@@ -825,6 +1854,43 @@ class JobLogTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(len(slept), 1)
 
+    def test_a_dropped_connection_on_either_hop_is_retried_and_falls_back_when_spent(self):
+        """`RemoteDisconnected` escapes `urllib.request` without a `URLError`
+        wrapper and without `.reason`. Both hops retry it and fall back to
+        `""` once attempts are spent."""
+        first, second = [], []
+
+        def redirect_opener(request):
+            first.append(1)
+            if len(first) < 2:
+                raise http.client.RemoteDisconnected("Remote end closed connection without response")
+            raise urllib.error.HTTPError(request.full_url, 302, "redirect", {"Location": "https://blob.example/l"}, None)
+
+        def opener(request):
+            second.append(1)
+            if len(second) < 2:
+                raise http.client.RemoteDisconnected("Remote end closed connection without response")
+            return self._Response(b"log body")
+
+        slept = []
+        api = reporter.GitHubAPI(REPO, "tok", opener=opener, redirect_opener=redirect_opener, sleep=slept.append)
+        self.assertEqual(api.job_log(5), "log body")
+        self.assertEqual((len(first), len(second), len(slept)), (2, 2, 2))
+
+        dropped = lambda request: (_ for _ in ()).throw(http.client.RemoteDisconnected("dropped"))  # noqa: E731
+        api = reporter.GitHubAPI(REPO, "tok", opener=None, redirect_opener=dropped, sleep=lambda s: None)
+        self.assertEqual(api.job_log(5), "")
+        api = reporter.GitHubAPI(
+            REPO,
+            "tok",
+            opener=dropped,
+            redirect_opener=lambda request: (_ for _ in ()).throw(
+                urllib.error.HTTPError(request.full_url, 302, "redirect", {"Location": "https://blob.example/l"}, None)
+            ),
+            sleep=lambda s: None,
+        )
+        self.assertEqual(api.job_log(5), "")
+
 
 class PullRequestLookupTest(unittest.TestCase):
     """Every pull request here comes from a fork, and neither the run's own
@@ -863,12 +1929,18 @@ class PullRequestLookupTest(unittest.TestCase):
         self.assertEqual(api.pull_requests_for(run), [9])
 
     def test_a_lookup_that_fails_costs_the_number_not_the_record(self):
-        class API(reporter.GitHubAPI):
-            def get(self, path, tolerate=()):
-                raise urllib.error.HTTPError(path, 502, "bad gateway", {}, None)
+        for failure in (
+            urllib.error.HTTPError("/pulls", 502, "bad gateway", {}, None),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+        ):
+            with self.subTest(failure=type(failure).__name__):
 
-        run = {**attempt(2, "success", branch="b"), "head_repository": {"owner": {"login": "o"}}}
-        self.assertEqual(API(REPO, "tok").pull_requests_for(run), [])
+                class API(reporter.GitHubAPI):
+                    def get(self, path, tolerate=()):
+                        raise failure
+
+                run = {**attempt(2, "success", branch="b"), "head_repository": {"owner": {"login": "o"}}}
+                self.assertEqual(API(REPO, "tok").pull_requests_for(run), [])
 
     def test_a_run_without_a_head_repository_falls_back_to_the_commit(self):
         run = {**attempt(2, "success"), "head_repository": None}
@@ -924,6 +1996,185 @@ class FailedJobsTest(unittest.TestCase):
         jobs = reporter.failed_jobs_with_ids(API(), 1, 1)
         self.assertEqual([j["name"] for j in jobs], ["hung"])
         self.assertEqual(reporter.signature(jobs), ["hung / step 2"])
+
+    def test_a_timed_out_bench_job_is_recovered_beside_the_failing_join(self):
+        """A bench job hitting timeout-minutes reads `cancelled` while the
+        `if: always()` join concludes `failure`. Recovering the cancelled
+        upstream job lets `keys()` file the bench timeout and drop the join."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Run Python Unit Tests (shard 1/5)", "success", job_id=1),
+                    {
+                        "id": 2,
+                        "name": "Run Bench Harness Tests",
+                        "conclusion": "cancelled",
+                        "steps": [
+                            {"name": "Checkout code", "conclusion": "success"},
+                            {"name": "Run the bench harness tests", "conclusion": "cancelled"},
+                        ],
+                    },
+                    {
+                        "id": 3,
+                        "name": "Run Python Unit Tests",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"name": "Every shard and the bench job succeeded", "conclusion": "failure"},
+                        ],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return "2026-12-23T01:04:59Z ##[error]The operation was canceled.\n"
+
+        api = API()
+        jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+        self.assertEqual(set(api.read), {2, 3})
+        self.assertEqual(
+            reporter.signature(jobs),
+            ["Run Bench Harness Tests / Run the bench harness tests"],
+        )
+
+    def test_a_timed_out_shard_is_recovered_beside_the_failing_join(self):
+        """A shard hitting timeout-minutes reads `cancelled` while the join
+        concludes `failure`; the shard is recovered and the join drops out."""
+
+        class API:
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Run Python Unit Tests (shard 1/5)", "success", job_id=1),
+                    {
+                        "id": 2,
+                        "name": "Run Python Unit Tests (shard 2/5)",
+                        "conclusion": "cancelled",
+                        "steps": [
+                            {"name": "Run Python unit tests under coverage", "conclusion": "cancelled"},
+                        ],
+                    },
+                    job("Run Bench Harness Tests", "success", job_id=3),
+                    {
+                        "id": 4,
+                        "name": "Run Python Unit Tests",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"name": "Every shard and the bench job succeeded", "conclusion": "failure"},
+                        ],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                return "2026-12-23T01:04:59Z ##[error]The operation was canceled.\n"
+
+        jobs = reporter.failed_jobs_with_ids(API(), 1, 1)
+        self.assertEqual(
+            reporter.signature(jobs),
+            ["Run Python Unit Tests / Run Python unit tests under coverage"],
+        )
+
+    def test_a_fail_fast_cancelled_shard_is_not_recovered_when_another_shard_failed(self):
+        """When another leg of the same matrix already concluded `failure`, a
+        `cancelled` sibling is a fail-fast victim and its log is not read."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Run Python Unit Tests (shard 1/5)", "failure", ("failure",), job_id=1),
+                    job("Run Python Unit Tests (shard 2/5)", "cancelled", ("cancelled",), job_id=2),
+                    job("Run Python Unit Tests", "failure", ("failure",), job_id=3),
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return ""
+
+        api = API()
+        jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+        self.assertEqual(api.read, [1, 3])
+        self.assertEqual(reporter.signature(jobs), ["Run Python Unit Tests / step 1"])
+
+    def test_a_fail_fast_cancelled_join_input_matrix_leg_is_not_recovered(self):
+        """When a differently named matrix upstream listed in `JOIN_INPUTS`
+        already has a failing leg, a `cancelled` sibling is a fail-fast victim
+        and is not pulled in."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    {
+                        "id": 1,
+                        "name": "Matrix Upstream (leg 1)",
+                        "conclusion": "failure",
+                        "steps": [{"name": "Run tests", "conclusion": "failure"}],
+                    },
+                    {
+                        "id": 2,
+                        "name": "Matrix Upstream (leg 2)",
+                        "conclusion": "cancelled",
+                        "steps": [{"name": "Run cancelled step", "conclusion": "cancelled"}],
+                    },
+                    {
+                        "id": 3,
+                        "name": "Join Job",
+                        "conclusion": "failure",
+                        "steps": [{"name": "Every upstream succeeded", "conclusion": "failure"}],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return ""
+
+        api = API()
+        with mock.patch.dict(reporter.JOIN_INPUTS, {"Join Job": frozenset({"Matrix Upstream"})}):
+            jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+            self.assertEqual(api.read, [1, 3])
+            self.assertEqual(reporter.signature(jobs), ["Matrix Upstream / Run tests"])
+
+    def test_a_timed_out_join_input_matrix_leg_is_recovered_when_no_sibling_failed(self):
+        """When a differently named matrix upstream listed in `JOIN_INPUTS`
+        has no failing leg, a `cancelled` (timed-out) leg is recovered."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Matrix Upstream (leg 1)", "success", job_id=1),
+                    {
+                        "id": 2,
+                        "name": "Matrix Upstream (leg 2)",
+                        "conclusion": "cancelled",
+                        "steps": [{"name": "Run slow tests", "conclusion": "cancelled"}],
+                    },
+                    {
+                        "id": 3,
+                        "name": "Join Job",
+                        "conclusion": "failure",
+                        "steps": [{"name": "Every upstream succeeded", "conclusion": "failure"}],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return ""
+
+        api = API()
+        with mock.patch.dict(reporter.JOIN_INPUTS, {"Join Job": frozenset({"Matrix Upstream"})}):
+            jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+            self.assertEqual(set(api.read), {2, 3})
+            self.assertEqual(reporter.signature(jobs), ["Matrix Upstream / Run slow tests"])
 
 
 class MainTest(unittest.TestCase):
@@ -1129,6 +2380,24 @@ class MainTest(unittest.TestCase):
         creates = [a for a in actions if a != "label"]
         self.assertEqual([a[1][-3:] for a in creates], ["m.B"])
         self.assertTrue(any("not recorded" in line for line in logged))
+
+    def test_a_dropped_write_does_not_block_the_other_keys(self):
+        logs = {1: "2026-09-09T01:04:59Z FAIL: test_1 (m.A.test_1)\n2026-09-09T01:04:59Z FAIL: test_2 (m.B.test_2)\n"}
+        attempts = {1: attempt(1, "failure"), 2: attempt(2, "success")}
+        with mock.patch.object(
+            reporter,
+            "reconcile",
+            side_effect=[http.client.RemoteDisconnected("Remote end closed connection without response"), "opened #1"],
+        ):
+            code, _, logged = self._run(
+                attempts,
+                ["--run-id", "1", "--attempt", "2"],
+                jobs=[job("red", "failure", job_id=2)],
+                log_for_attempt=logs,
+            )
+        self.assertEqual(code, 1)
+        self.assertTrue(any("not recorded" in line for line in logged))
+        self.assertIn("opened #1", logged)
 
     def test_dry_run_writes_nothing(self):
         attempts = {1: attempt(1, "failure"), 2: attempt(2, "success")}
@@ -1412,10 +2681,15 @@ class SweepTest(unittest.TestCase):
         self.assertIn(555, [call.args[0] for call in api.successful_runs_between.call_args_list])
 
     def test_the_workflow_list_failing_past_retries_leaves_the_sweep_to_the_next_one(self):
-        status, _, record = self._sweep(urllib.error.URLError("down"), {})
-        self.assertEqual(status, 0)
-        self.assertEqual(record.call_args_list, [])
-        self.assertTrue(any("next" in line for line in self.logged))
+        for transient in (
+            urllib.error.URLError("down"),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+        ):
+            with self.subTest(transient=type(transient).__name__):
+                status, _, record = self._sweep(transient, {})
+                self.assertEqual(status, 0)
+                self.assertEqual(record.call_args_list, [])
+                self.assertTrue(any("next" in line for line in self.logged))
 
     def test_a_refused_workflow_list_reds_the_sweep(self):
         refused = urllib.error.HTTPError("/workflows", 403, "forbidden", {}, None)
@@ -1424,16 +2698,21 @@ class SweepTest(unittest.TestCase):
 
     def test_one_workflows_failed_read_does_not_stop_the_rest(self):
         names_to_ids = self._ids()
+        for transient in (
+            urllib.error.URLError("reset"),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+        ):
+            with self.subTest(transient=type(transient).__name__):
 
-        def runs(workflow_id, start, end):
-            if workflow_id == 100:
-                raise urllib.error.URLError("reset")
-            return [listed_run(workflow_id, 2)] if workflow_id == 101 else []
+                def runs(workflow_id, start, end, error=transient):
+                    if workflow_id == 100:
+                        raise error
+                    return [listed_run(workflow_id, 2)] if workflow_id == 101 else []
 
-        status, _, record = self._sweep(self._workflows(names_to_ids), runs)
-        self.assertEqual(status, 0)
-        self.assertEqual([call.args[2] for call in record.call_args_list], [101])
-        self.assertTrue(any("next sweep" in line for line in self.logged))
+                status, _, record = self._sweep(self._workflows(names_to_ids), runs)
+                self.assertEqual(status, 0)
+                self.assertEqual([call.args[2] for call in record.call_args_list], [101])
+                self.assertTrue(any("next sweep" in line for line in self.logged))
 
     def test_a_request_github_refused_reds_the_sweep_after_the_rest_ran(self):
         def runs(workflow_id, start, end):
@@ -1585,6 +2864,78 @@ class WorkflowShapeTest(unittest.TestCase):
         job = self.document["jobs"]["notify"]
         self.assertEqual(job["permissions"], {"contents": "read", "actions": "read", "issues": "write"})
 
+    def test_the_index_is_restored_before_both_entry_points_and_saved_after(self):
+        """The index of issue numbers travels between runs in the Actions
+        cache (#7972). Both the sweep and the `run_id` dispatch read and
+        write it, so the restore comes before both and the save after both,
+        on one file the script is told about through its environment."""
+        steps = self.document["jobs"]["notify"]["steps"]
+        names = [step.get("name") for step in steps]
+        restore = names.index("Restore the index of tracker issues")
+        noted = names.index("Note the restored index")
+        save = names.index("Save the index of tracker issues")
+        scripts = [index for index, step in enumerate(steps) if "notify_flaky_check.py" in step.get("run", "")]
+        self.assertLess(restore, noted)
+        self.assertLess(noted, min(scripts))
+        self.assertGreater(save, max(scripts))
+        self.assertTrue(all("if" not in steps[index] for index in (restore, noted)), "restored on every path")
+
+        path = self.document["env"][reporter.INDEX_FILE_ENV]
+        self.assertFalse(Path(path).is_absolute(), "relative to the checkout, where hashFiles can see it")
+        reference = "${{ env.%s }}" % reporter.INDEX_FILE_ENV
+        self.assertEqual(steps[restore]["with"]["path"], reference)
+        self.assertEqual(steps[save]["with"]["path"], reference)
+
+        # A cache entry cannot be overwritten: the key is unique to the run
+        # and attempt, and the restore falls back to the newest under the prefix.
+        prefix = "${{ env.%s }}" % reporter.INDEX_CACHE_PREFIX_ENV
+        key = steps[save]["with"]["key"]
+        self.assertEqual(key, prefix + "${{ github.run_id }}-${{ github.run_attempt }}")
+        self.assertEqual(steps[restore]["with"]["key"], key)
+        self.assertEqual(steps[restore]["with"]["restore-keys"], prefix)
+
+        # Saved after a failed script step, never on a dry run, and only a
+        # file that exists and differs from the one restored.
+        condition = " ".join(steps[save]["if"].split())
+        digest = "hashFiles(env.%s)" % reporter.INDEX_FILE_ENV
+        self.assertEqual(
+            condition,
+            f"always() && inputs.dry_run != true && {digest} != '' && {digest} != steps.restored.outputs.digest",
+        )
+        self.assertEqual(steps[noted]["id"], "restored")
+        self.assertEqual(steps[noted]["env"], {"DIGEST": "${{ %s }}" % digest})
+        self.assertEqual(steps[noted]["run"], 'echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"')
+
+    def test_a_failed_restore_cannot_become_the_newest_entry(self):
+        """A restore that fails leaves no file. The script is told the key
+        prefix, asks the cache API whether an entry exists for its branch,
+        and writes no file when one does; the save step saves only a file.
+        So the prefix the script asks about is the one the steps save under,
+        both script steps get it, and the token may ask."""
+        prefix = self.document["env"][reporter.INDEX_CACHE_PREFIX_ENV]
+        self.assertEqual(prefix, "flaky-check-index-")
+        job = self.document["jobs"]["notify"]
+        for step in job["steps"]:
+            # Nothing narrower shadows the two settings the script reads.
+            self.assertNotIn(reporter.INDEX_CACHE_PREFIX_ENV, step.get("env", {}))
+            self.assertNotIn(reporter.INDEX_FILE_ENV, step.get("env", {}))
+        self.assertNotIn("env", job)
+        self.assertEqual(job["permissions"]["actions"], "read", "what the cache list endpoint needs")
+        save = next(step for step in job["steps"] if step.get("name") == "Save the index of tracker issues")
+        self.assertIn("hashFiles(env.%s) != ''" % reporter.INDEX_FILE_ENV, " ".join(save["if"].split()))
+        self.assertEqual(self.document["env"]["SEGMENT_DOWNLOAD_TIMEOUT_MINS"], "1")
+
+    def test_the_cache_actions_carry_the_pin_the_other_workflows_use(self):
+        """One version of `actions/cache` across the repository, so one
+        Dependabot update moves them together."""
+        pins = set()
+        for path in (_HERE.parent / ".github" / "workflows").glob("*.yml"):
+            pins.update(re.findall(r"uses: actions/cache/(?:restore|save)@(\S+ # \S+)", path.read_text()))
+        self.assertEqual(len(pins), 1, pins)
+        steps = self.document["jobs"]["notify"]["steps"]
+        uses = [step["uses"] for step in steps if step.get("uses", "").startswith("actions/cache")]
+        self.assertEqual([use.split("@")[0] for use in uses], ["actions/cache/restore", "actions/cache/save"])
+
 
 class WatchListTest(unittest.TestCase):
     def test_the_watched_workflows_all_exist_under_that_name(self):
@@ -1597,6 +2948,129 @@ class WatchListTest(unittest.TestCase):
             names.add(document.get("name"))
         missing = sorted(set(reporter.WATCHED_WORKFLOWS) - names)
         self.assertEqual([], missing, "no workflow is named: " + ", ".join(missing))
+
+    def _expected_join_inputs(self, documents):
+        expected = {}
+        for source, document in documents:
+            jobs = document.get("jobs") or {}
+            for job_id, job_def in jobs.items():
+                if not isinstance(job_def, dict):
+                    continue
+                condition = str(job_def.get("if") or "")
+                needs = job_def.get("needs")
+                if "always()" not in condition or not needs:
+                    continue
+                if isinstance(needs, str):
+                    needs = [needs]
+                join_name = job_def.get("name") or job_id
+                if reporter.MATRIX_SUFFIX.search(join_name):
+                    self.fail(
+                        f"{source}: if: always() join job {join_name!r} matches MATRIX_SUFFIX; "
+                        "keys() and _timed_out_join_inputs() skip names ending in `(...)`"
+                    )
+                if "${{" in join_name:
+                    self.fail(
+                        f"{source}: if: always() join job {join_name!r} contains an expression; "
+                        "JOIN_INPUTS cannot match an unexpanded `${{ ... }}` join name at runtime"
+                    )
+                for upstream_id in needs:
+                    upstream_def = jobs[upstream_id]
+                    upstream_raw = upstream_def.get("name") or upstream_id
+                    upstream_base = reporter.MATRIX_SUFFIX.sub("", upstream_raw)
+                    has_matrix = bool((upstream_def.get("strategy") or {}).get("matrix"))
+                    # GitHub Actions appends ` (<matrix values>)` automatically when a matrix
+                    # job's `name:` has no `${{ ... }}` expression; when it does include one,
+                    # `MATRIX_SUFFIX` matches only if the static name ends in `(...)`.
+                    matrix_matched = (
+                        has_matrix
+                        and (bool(reporter.MATRIX_SUFFIX.search(upstream_raw)) or "${{" not in upstream_raw)
+                        and upstream_base == join_name
+                    )
+                    if not matrix_matched:
+                        if "${{" in upstream_base:
+                            self.fail(
+                                f"{source}: upstream {upstream_raw!r} of join {join_name!r} leaves "
+                                "an unexpanded `${{ ... }}` expression in its base name; "
+                                "JOIN_INPUTS cannot match it at runtime"
+                            )
+                        expected.setdefault(join_name, set()).add(upstream_base)
+        return {join_name: frozenset(upstreams) for join_name, upstreams in expected.items()}
+
+    def test_join_inputs_matches_always_join_jobs_in_watched_workflows(self):
+        """Every `if: always()` job with `needs:` in `WATCHED_WORKFLOWS` must have
+        each upstream job covered by matrix-name matching or `JOIN_INPUTS`, with
+        no stale entries left behind in `JOIN_INPUTS`."""
+        watched = set(reporter.WATCHED_WORKFLOWS)
+        documents = []
+        for path in sorted((_HERE.parent / ".github" / "workflows").glob("*.yml")):
+            document = yaml.safe_load(path.read_text()) or {}
+            if document.get("name") in watched:
+                documents.append((path.name, document))
+        self.assertEqual(reporter.JOIN_INPUTS, self._expected_join_inputs(documents))
+
+    def test_join_inputs_contract_rejects_unmatchable_names(self):
+        """Names that `keys()` and `_timed_out_join_inputs()` can never match at
+        runtime fail the contract check instead of demanding dead `JOIN_INPUTS`
+        entries."""
+        unmatchable = [
+            (
+                "parenthesized join name",
+                {
+                    "jobs": {
+                        "upstream": {"name": "Run Bench"},
+                        "join": {"name": "Run Checks (required)", "if": "always()", "needs": ["upstream"]},
+                    }
+                },
+                "MATRIX_SUFFIX",
+            ),
+            (
+                "expression in join name",
+                {
+                    "jobs": {
+                        "upstream": {"name": "Run Bench"},
+                        "join": {"name": "Run Checks ${{ inputs.env }}", "if": "always()", "needs": ["upstream"]},
+                    }
+                },
+                "unexpanded",
+            ),
+            (
+                "matrix upstream expression outside parens",
+                {
+                    "jobs": {
+                        "suite": {"name": "Run Suite ${{ matrix.os }}", "strategy": {"matrix": {"os": ["ubuntu"]}}},
+                        "join": {"name": "Run Suite", "if": "always()", "needs": ["suite"]},
+                    }
+                },
+                "unexpanded",
+            ),
+            (
+                "non-matrix upstream expression",
+                {
+                    "jobs": {
+                        "build": {"name": "Build ${{ inputs.x }}"},
+                        "join": {"name": "Run Checks", "if": "always()", "needs": ["build"]},
+                    }
+                },
+                "unexpanded",
+            ),
+        ]
+        for label, document, message in unmatchable:
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(AssertionError, message):
+                    self._expected_join_inputs([("synthetic.yml", document)])
+
+        # A matrix upstream whose expression sits inside trailing `(...)` strips to a
+        # matchable static base name at runtime.
+        matchable = {
+            "jobs": {
+                "suite": {"name": "Run Suite (${{ matrix.os }})", "strategy": {"matrix": {"os": ["ubuntu"]}}},
+                "join": {"name": "Run Checks", "if": "always()", "needs": ["suite"]},
+            }
+        }
+        self.assertEqual(
+            self._expected_join_inputs([("synthetic.yml", matchable)]),
+            {"Run Checks": frozenset({"Run Suite"})},
+        )
 
 
 if __name__ == "__main__":

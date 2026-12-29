@@ -66,9 +66,11 @@ const (
 	ReasonResourceBlocked          RejectionReason = "resource_blocked"
 	ReasonSecretSubresourceBlocked RejectionReason = "secret_subresource_blocked"
 	ReasonSecretWriteBlocked       RejectionReason = "secret_write_blocked"
+	ReasonNodeMetadataWriteBlocked RejectionReason = "node_metadata_write_blocked"
 	ReasonSubresourceBlocked       RejectionReason = "subresource_blocked"
 	ReasonDryRunRequired           RejectionReason = "dry_run_required"
 	ReasonVerbBlocked              RejectionReason = "verb_blocked"
+	ReasonStreamingBlocked         RejectionReason = "streaming_blocked"
 )
 
 // PolicyError is a refusal, carrying what the handler needs to write a metav1.Status.
@@ -83,8 +85,7 @@ func (e *PolicyError) Error() string {
 	return e.Message
 }
 
-// InClusterID names the cluster the proxy runs in. A path with no /clusters/{id} prefix and
-// no configured default targets it.
+// InClusterID names the cluster the proxy runs in, as /clusters/in-cluster/... addresses it.
 const InClusterID = "in-cluster"
 
 const (
@@ -102,6 +103,8 @@ const (
 
 	dryRunParam = "dryRun"
 	dryRunAll   = "All"
+	watchParam  = "watch"
+	followParam = "follow"
 )
 
 // Request verbs, as RequestInfoFactory names them.
@@ -167,10 +170,13 @@ const (
 )
 
 var discoveryPaths = sets.New(
-	"/api", "/apis", "/version", "/openapi/v2", "/openapi/v3", "/healthz", "/livez", "/readyz",
+	"/api", "/apis", "/version", "/openapi/v2", "/openapi/v3", "/healthz", "/livez", "/readyz", "/metrics",
 )
 
 var readVerbs = sets.New(verbGet, verbList, verbWatch)
+
+// readMethods are the HTTP methods a get, list or watch request may use.
+var readMethods = sets.New(http.MethodGet, http.MethodHead)
 
 // dryRunVerbs are the verbs the API server honours dryRun=All on.
 var dryRunVerbs = sets.New(verbCreate, verbUpdate, verbPatch)
@@ -179,6 +185,10 @@ var readWriteVerbs = sets.New(verbGet, verbList, verbWatch, verbCreate, verbUpda
 
 // upgradeSubresources stream over a protocol upgrade, or reach a pod, node or service directly.
 var upgradeSubresources = sets.New("exec", "attach", "portforward", "proxy")
+
+// longRunningSubresources are the subresources kube-apiserver also counts as long-running
+// and leaves out of its own max-in-flight limit.
+var longRunningSubresources = upgradeSubresources.Union(sets.New(subLog))
 
 // mintingSubresources mint credentials, change who a pod runs as or where it runs, or approve
 // a certificate. Refused in every mode.
@@ -208,34 +218,77 @@ func NewRequestInfoFactory() *request.RequestInfoFactory {
 	}
 }
 
-// SplitClusterPath validates u's path and splits off an optional /clusters/{id} prefix,
-// returning the target cluster and the API server path. A path without the prefix targets
-// defaultClusterID, or InClusterID when that is empty. Encoded separators, dot segments,
-// empty segments, backslashes and control characters are refused rather than cleaned, so
-// the path the policy classifies is the path the API server receives.
-func SplitClusterPath(u *url.URL, defaultClusterID string) (clusterID, apiPath string, err *PolicyError) {
-	if u == nil || !strings.HasPrefix(u.Path, "/") {
-		return "", "", invalidRoute("path must start with '/'")
-	}
-	for _, p := range []string{u.RawPath, u.Path} {
+// IsValidClusterID reports whether id matches the allowed cluster identifier syntax.
+func IsValidClusterID(id string) bool {
+	return validClusterID.MatchString(id)
+}
+
+// IsDisallowedURLRune reports whether c is a backslash or ASCII control character.
+func IsDisallowedURLRune(c rune) bool {
+	return c == '\\' || c < ' ' || c == '\x7f'
+}
+
+// ValidateURLPath rejects percent-encoded path separators, encoded dots, NUL bytes, empty
+// segments, backslashes, control characters, and dot segments in path or rawPath.
+func ValidateURLPath(path, rawPath string) error {
+	for _, p := range []string{rawPath, path} {
+		if p == "" {
+			continue
+		}
 		lower := strings.ToLower(p)
 		if strings.Contains(lower, "%2f") || strings.Contains(lower, "%2e") || strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") {
-			return "", "", invalidRoute("percent-encoded separators, dots and NUL are not permitted in the path")
+			return fmt.Errorf("percent-encoded separators, dots and NUL are not permitted in the path")
 		}
 		if strings.Contains(p, "//") {
-			return "", "", invalidRoute("empty path segments ('//') are not permitted")
+			return fmt.Errorf("empty path segments ('//') are not permitted")
 		}
-		if strings.ContainsFunc(p, func(c rune) bool { return c == '\\' || c < ' ' || c == '\x7f' }) {
-			return "", "", invalidRoute("backslashes and control characters are not permitted in the path")
+		if strings.ContainsFunc(p, IsDisallowedURLRune) {
+			return fmt.Errorf("backslashes and control characters are not permitted in the path")
 		}
+		for _, seg := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
+			if seg == "." || seg == ".." {
+				return fmt.Errorf("dot segments ('.' or '..') are not permitted")
+			}
+		}
+	}
+	return nil
+}
+
+// SplitClusterPath validates u's path and splits off its /clusters/{id} prefix, returning
+// the target cluster and the API server path. A path without the prefix is refused, with
+// no default cluster to fall back to: every kubeconfig the sandbox builds names
+// /clusters/<context>, so a request without one comes from a server URL configured
+// without it or a client that dropped it (kubectl before 1.34 does on `get --raw`,
+// #4739), and serving it from a default cluster answered a fleet read with the host's
+// data. Encoded separators, dot segments, empty segments, backslashes and control
+// characters are refused rather than cleaned, so the path the policy classifies is the
+// path the API server receives.
+func SplitClusterPath(u *url.URL) (clusterID, apiPath string, err *PolicyError) {
+	return SplitClusterPathWithDefault(u, "")
+}
+
+// SplitClusterPathWithDefault validates u's path like SplitClusterPath and uses
+// defaultClusterID when the path carries no /clusters/{id} prefix and defaultClusterID is
+// non-empty.
+func SplitClusterPathWithDefault(u *url.URL, defaultClusterID string) (clusterID, apiPath string, err *PolicyError) {
+	if defaultClusterID != "" && !validClusterID.MatchString(defaultClusterID) {
+		return "", "", invalidRoute(fmt.Sprintf("invalid default cluster ID %q", defaultClusterID))
+	}
+	if u == nil {
+		return "", "", invalidRoute("path must start with '/'")
+	}
+	path := u.Path
+	if path == "" && defaultClusterID != "" {
+		path = "/"
+	}
+	if !strings.HasPrefix(path, "/") {
+		return "", "", invalidRoute("path must start with '/'")
+	}
+	if verr := ValidateURLPath(path, u.RawPath); verr != nil {
+		return "", "", invalidRoute(verr.Error())
 	}
 
-	segments := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-	for _, seg := range segments {
-		if seg == "." || seg == ".." {
-			return "", "", invalidRoute("dot segments ('.' or '..') are not permitted")
-		}
-	}
+	segments := strings.Split(strings.TrimPrefix(path, "/"), "/")
 
 	if segments[0] == clustersSegment {
 		if len(segments) < 2 || segments[1] == "" {
@@ -247,11 +300,11 @@ func SplitClusterPath(u *url.URL, defaultClusterID string) (clusterID, apiPath s
 		return segments[1], "/" + strings.Join(segments[2:], "/"), nil
 	}
 
-	clusterID = strings.TrimSpace(defaultClusterID)
-	if clusterID == "" {
-		clusterID = InClusterID
+	if defaultClusterID != "" {
+		return defaultClusterID, path, nil
 	}
-	return clusterID, u.Path, nil
+
+	return "", "", invalidRoute("name a cluster: /clusters/<context>/... (this request's path has no /clusters/ prefix: either the server URL was configured without one, or the client dropped it, as kubectl before 1.34 does on `get --raw`)")
 }
 
 // Policy decides which requests reach the API server.
@@ -267,14 +320,20 @@ type Policy struct {
 	// a Secret of type kubernetes.io/service-account-token, which the token controller fills
 	// with a long-lived token for the ServiceAccount it names, and read it back. Evaluate does
 	// not read request bodies, so it cannot refuse that create.
+	//
+	// It also switches on the Config Connector node metadata redaction (nodemetadata.go), and
+	// the refusal of update and patch on those objects, for the same reasons.
 	RedactSecrets bool
 	// AllowUpgradeSubresources permits exec, attach, portforward and proxy in ModeReadWrite.
-	// Ignored in the read-only modes.
+	// Policy ignores this field in the read-only modes and when DenyStreaming is true.
 	AllowUpgradeSubresources bool
+	// DenyStreaming refuses watch requests, pod log follow requests, and protocol upgrades.
+	DenyStreaming bool
 }
 
 // Evaluate returns nil when r may be forwarded, or the refusal. info must come from
 // NewRequestInfoFactory over the path SplitClusterPath returned. Evaluate does not modify r.
+// A get, list or watch on a resource is admitted only with GET or HEAD.
 func (p Policy) Evaluate(r *http.Request, info *request.RequestInfo) *PolicyError {
 	if r == nil || info == nil {
 		return invalidRoute("the request could not be classified")
@@ -290,6 +349,13 @@ func (p Policy) Evaluate(r *http.Request, info *request.RequestInfo) *PolicyErro
 
 	if !info.IsResourceRequest {
 		return evaluateNonResource(r, info)
+	}
+
+	// A read verb is admitted only with a read method, in every mode.
+	if readVerbs.Has(info.Verb) && !readMethods.Has(r.Method) {
+		return forbidden(ReasonVerbBlocked, fmt.Sprintf(
+			"%sHTTP method %q with verb %q on resource %q: a get, list or watch request must use GET or HEAD.%s",
+			policyPrefix, r.Method, info.Verb, info.Resource, boundaryNotice))
 	}
 
 	if groups, ok := reviewResources[info.APIGroup]; ok && groups.Has(info.Resource) {
@@ -318,6 +384,16 @@ func (p Policy) Evaluate(r *http.Request, info *request.RequestInfo) *PolicyErro
 		}
 	}
 
+	// A write to one of the Config Connector kinds in kccMetadataKinds answers with the stored
+	// object, and a JSON patch can copy a metadata value to a field the redaction keeps
+	// (nodemetadata.go), so, as for Secrets, update and patch are refused on them and their
+	// subresources.
+	if p.RedactSecrets && isKCCNodeMetadataResource(info) && (info.Verb == verbUpdate || info.Verb == verbPatch) {
+		return forbidden(ReasonNodeMetadataWriteBlocked, p.refusal(fmt.Sprintf(
+			"%sverb %q on %s: this proxy redacts VM metadata values, and changing the object through it could reveal them.",
+			policyPrefix, info.Verb, info.Resource), info))
+	}
+
 	upgradePermitted := p.permitsUpgrade(info)
 	switch {
 	case sub == "":
@@ -342,28 +418,33 @@ func (p Policy) Evaluate(r *http.Request, info *request.RequestInfo) *PolicyErro
 		return upgradeBlocked()
 	}
 
-	if readVerbs.Has(info.Verb) {
-		return nil
-	}
-	switch p.Mode {
-	case ModeReadOnlyWithDryRun:
-		if dryRunVerbs.Has(info.Verb) {
-			if HasStrictDryRunAll(r) {
-				return nil
-			}
+	allowedByMode := false
+	switch {
+	case readVerbs.Has(info.Verb):
+		allowedByMode = true
+	case p.Mode == ModeReadOnlyWithDryRun && dryRunVerbs.Has(info.Verb):
+		if !HasStrictDryRunAll(r) {
 			return forbidden(ReasonDryRunRequired, p.refusal(fmt.Sprintf(
 				"%sverb %q on resource %q: this proxy enforces read-only cluster access (pass --dry-run=server for non-persisted validation).",
 				policyPrefix, info.Verb, info.Resource), info))
 		}
-	case ModeReadWrite:
-		if readWriteVerbs.Has(info.Verb) {
-			return nil
+		allowedByMode = true
+	case p.Mode == ModeReadWrite:
+		if !readWriteVerbs.Has(info.Verb) {
+			return forbidden(ReasonVerbBlocked, fmt.Sprintf(
+				"%sverb %q on resource %q: verb is not permitted.%s", policyPrefix, info.Verb, info.Resource, boundaryNotice))
 		}
-		return forbidden(ReasonVerbBlocked, fmt.Sprintf(
-			"%sverb %q on resource %q: verb is not permitted.%s", policyPrefix, info.Verb, info.Resource, boundaryNotice))
+		allowedByMode = true
 	}
-	return forbidden(ReasonVerbBlocked, p.refusal(fmt.Sprintf(
-		"%sverb %q on resource %q: this proxy enforces read-only cluster access.", policyPrefix, info.Verb, info.Resource), info))
+	if !allowedByMode {
+		return forbidden(ReasonVerbBlocked, p.refusal(fmt.Sprintf(
+			"%sverb %q on resource %q: this proxy enforces read-only cluster access.", policyPrefix, info.Verb, info.Resource), info))
+	}
+
+	if p.DenyStreaming {
+		return evaluateStreaming(r, info, sub)
+	}
+	return nil
 }
 
 func evaluateNonResource(r *http.Request, info *request.RequestInfo) *PolicyError {
@@ -372,21 +453,81 @@ func evaluateNonResource(r *http.Request, info *request.RequestInfo) *PolicyErro
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return forbidden(ReasonDiscoveryPathBlocked, fmt.Sprintf(
-			"%sHTTP method %q on non-resource path %q: only GET and HEAD are permitted on discovery paths.%s",
+			"%sHTTP method %q on non-resource path %q: only GET and HEAD are permitted on discovery, health, and metrics paths.%s",
 			policyPrefix, r.Method, info.Path, boundaryNotice))
 	}
 	if isDiscoveryPath(info.Path) {
 		return nil
 	}
 	return forbidden(ReasonDiscoveryPathBlocked, fmt.Sprintf(
-		"%snon-resource path %q: only Kubernetes discovery and health paths are permitted.%s",
+		"%snon-resource path %q: only Kubernetes discovery, health, and metrics paths are permitted.%s",
 		policyPrefix, info.Path, boundaryNotice))
 }
 
 // permitsUpgrade reports whether info names a stream upgrade the policy admits.
 func (p Policy) permitsUpgrade(info *request.RequestInfo) bool {
-	return p.Mode == ModeReadWrite && p.AllowUpgradeSubresources && info.IsResourceRequest &&
+	return !p.DenyStreaming && p.Mode == ModeReadWrite && p.AllowUpgradeSubresources && info.IsResourceRequest &&
 		upgradeSubresources.Has(strings.ToLower(info.Subresource))
+}
+
+func evaluateStreaming(r *http.Request, info *request.RequestInfo, sub string) *PolicyError {
+	if info.Verb == verbWatch || hasStreamQueryParam(r, watchParam) {
+		return forbidden(ReasonStreamingBlocked, fmt.Sprintf(
+			"%swatch on resource %q: streaming watches are not permitted.%s",
+			policyPrefix, info.Resource, boundaryNotice))
+	}
+	if sub == subLog && hasStreamQueryParam(r, followParam) {
+		return forbidden(ReasonStreamingBlocked, fmt.Sprintf(
+			"%sfollow on subresource \"%s/%s\": streaming log follows are not permitted.%s",
+			policyPrefix, info.Resource, info.Subresource, boundaryNotice))
+	}
+	return nil
+}
+
+// hasStreamQueryParam reports whether r's query enables param ("watch" or "follow") under
+// Kubernetes Convert_Slice_string_To_bool rules. Any present value except "0" or ASCII
+// case-insensitive "false" (including an empty value) enables the option.
+func hasStreamQueryParam(r *http.Request, param string) bool {
+	if r == nil || r.URL == nil || r.URL.RawQuery == "" {
+		return false
+	}
+	for _, part := range strings.FieldsFunc(r.URL.RawQuery, func(c rune) bool { return c == '&' || c == ';' }) {
+		rawKey, rawVal, _ := strings.Cut(part, "=")
+		key, keyErr := url.QueryUnescape(rawKey)
+		if keyErr != nil {
+			key = rawKey
+		}
+		if !equalFoldASCII(key, param) {
+			continue
+		}
+		val, valErr := url.QueryUnescape(rawVal)
+		if valErr != nil {
+			return true
+		}
+		if val != "0" && !equalFoldASCII(val, "false") {
+			return true
+		}
+	}
+	return false
+}
+
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 // evaluateSubresource decides a subresource that neither mints credentials nor upgrades.

@@ -31,11 +31,84 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PROJECT_ID=""
 REGION="us-central1"
 APP_ID="4675512"
+# The write half's App for the project: its row of the minter Apps' file
+# (MINTER_APP_SHARD_SIZE projects per App in number order, the rule
+# hack/ci-deploy.sh deploys by and the verifier probes by; a test holds the
+# sizes equal), read once PROJECT_ID is known (minter_app_for_project). The
+# line above is the first row's App, which a project past the last row gets
+# with a warning. --app-id overrides the row (APP_ID_FLAG says it was given).
+MINTER_APPS_FILE="${SCRIPT_DIR}/../hack/eval/minter-apps.txt"
+MINTER_APP_SHARD_SIZE=10
+APP_ID_FLAG=""
+# Sets APP_ID for <project id> from its row: (its number - 1) / the shard
+# size, the N of kube-agents-evals-N, 1 for the bare name. One row serves
+# the whole pool; with more, a project past the last gets the first row's
+# with a warning.
+minter_app_for_project() {
+  local -a apps=() fields=()
+  local line ordinal=1 shard
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    [[ "${line}" =~ [^[:space:]] ]] && apps+=("${line}")
+  done < "${MINTER_APPS_FILE}"
+  if [ "${#apps[@]}" -eq 0 ]; then
+    echo "ERROR: ${MINTER_APPS_FILE} names no token-minter App." >&2
+    return 1
+  fi
+  if [[ "$1" =~ -([0-9]+)$ ]]; then ordinal="${BASH_REMATCH[1]}"; fi
+  shard=$(( (10#${ordinal} - 1) / MINTER_APP_SHARD_SIZE ))
+  if [ "${#apps[@]}" -eq 1 ]; then
+    shard=0
+  elif [ "${shard}" -ge "${#apps[@]}" ]; then
+    echo "WARNING: ${1} is on minter App $((shard + 1)) (${MINTER_APP_SHARD_SIZE} projects per App, in number order) and ${MINTER_APPS_FILE} has ${#apps[@]} row(s), so a lease would deploy it as minter App 1. Register App $((shard + 1)), install it, and append its row before registering this project (docs/ci-pool-projects.md 5.2); the steps below name minter App 1 meanwhile." >&2
+    shard=0
+  fi
+  read -r -a fields <<< "${apps[${shard}]}"
+  APP_ID="${fields[0]}"
+}
 # The read half, and not settable by flag: verify_ci_pool_project.py fails a
-# project whose ledger issues this exact installation cannot read, so a
-# different one here would only mis-address the warning in step 1.4.
-LEDGER_APP_ID="4739812"
-LEDGER_INSTALLATION_ID="157029058"
+# project whose ledger issues its shard's installation cannot read, so a
+# different one here would only mis-address the warning in step 1.4. Which
+# App is the project's shard in this file (LEDGER_READER_SHARD_SIZE projects
+# per App in number order, the rule hack/ci-eval-pr.sh and the verifier
+# apply; a test holds the three sizes equal); step 1.4 reads it
+# (ledger_reader_for_project) once PROJECT_ID is known.
+LEDGER_READER_APPS_FILE="${SCRIPT_DIR}/../hack/eval/ledger-reader-apps.txt"
+LEDGER_READER_SHARD_SIZE=10
+LEDGER_APP_ID=""
+LEDGER_INSTALLATION_ID=""
+LEDGER_SHARD=""
+LEDGER_SHARD_COUNT=""
+LEDGER_READER_NUMBER=""
+# Sets the four above for <project id>: (its number - 1) / the shard size
+# picks the row (the N of kube-agents-evals-N, 1 for the bare name), the
+# rule hack/ci-eval-pr.sh (ledger_reader_shard) and
+# verify_ci_pool_project.py (ledger_reader_for) apply. A project past the
+# last row's ten has no App of its own yet: the eval reads it through the
+# first App until the row exists, and so does the warning here.
+ledger_reader_for_project() {
+  local -a apps=() fields=()
+  local line ordinal=1
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    [[ "${line}" =~ [^[:space:]] ]] && apps+=("${line}")
+  done < "${LEDGER_READER_APPS_FILE}"
+  if [ "${#apps[@]}" -eq 0 ]; then
+    echo "ERROR: ${LEDGER_READER_APPS_FILE} names no ledger-reader App." >&2
+    return 1
+  fi
+  if [[ "$1" =~ -([0-9]+)$ ]]; then ordinal="${BASH_REMATCH[1]}"; fi
+  LEDGER_SHARD_COUNT="${#apps[@]}"
+  LEDGER_SHARD=$(( (10#${ordinal} - 1) / LEDGER_READER_SHARD_SIZE ))
+  LEDGER_READER_NUMBER=$((LEDGER_SHARD + 1))
+  if [ "${LEDGER_SHARD}" -ge "${LEDGER_SHARD_COUNT}" ]; then
+    echo "WARNING: ${1} is on reader App ${LEDGER_READER_NUMBER} (${LEDGER_READER_SHARD_SIZE} projects per App, in number order) and ${LEDGER_READER_APPS_FILE} has ${LEDGER_SHARD_COUNT} row(s), so the eval would read it through reader App 1. Register App ${LEDGER_READER_NUMBER}, install it, and append its row before registering this project (docs/ci-pool-projects.md 5.4); step 1.4 below names reader App 1 meanwhile." >&2
+    LEDGER_SHARD=0
+  fi
+  read -r -a fields <<< "${apps[${LEDGER_SHARD}]}"
+  LEDGER_APP_ID="${fields[0]}"
+  LEDGER_INSTALLATION_ID="${fields[1]}"
+}
 # The identity the pool's pull-request sweep runs as (hack/ci_sweep_agent_pulls.py,
 # a Prow periodic on main). Step 4 grants it signer on this project's copy of
 # the App key, which is the whole reach it has here.
@@ -45,12 +118,27 @@ PULL_SWEEP_SA="serviceAccount:eval-pull-sweeper@kube-agents-prow.iam.gserviceacc
 # creates one custom role on this project with exactly these permissions and
 # grants it, which is the whole reach the identity has here. The reason for
 # each permission is beside COMPUTE_SWEEP_PERMISSIONS in
-# scripts/verify_ci_pool_project.py, whose tests keep the two copies equal.
+# scripts/verify_ci_pool_project.py, whose tests keep the three copies equal.
 readonly COMPUTE_SWEEP_SA="serviceAccount:eval-compute-sweeper@kube-agents-prow.iam.gserviceaccount.com"
 readonly COMPUTE_SWEEP_ROLE_ID="kubeAgentsComputePlantSweeper"
 readonly COMPUTE_SWEEP_ROLE_TITLE="kube-agents Compute plant sweeper"
 readonly COMPUTE_SWEEP_ROLE_STAGE="GA"
-readonly COMPUTE_SWEEP_PERMISSIONS="compute.addresses.delete,compute.addresses.deleteInternal,compute.addresses.list,compute.globalAddresses.delete,compute.globalAddresses.deleteInternal,compute.globalAddresses.list,compute.globalOperations.get,compute.networks.delete,compute.networks.list,compute.regionOperations.get,compute.subnetworks.delete,compute.subnetworks.list,monitoring.alertPolicies.delete,monitoring.alertPolicies.list"
+readonly COMPUTE_SWEEP_PERMISSIONS="compute.addresses.delete,compute.addresses.deleteInternal,compute.addresses.list,compute.backendServices.delete,compute.backendServices.list,compute.forwardingRules.delete,compute.forwardingRules.list,compute.forwardingRules.pscDelete,compute.globalAddresses.delete,compute.globalAddresses.deleteInternal,compute.globalAddresses.list,compute.globalForwardingRules.delete,compute.globalForwardingRules.list,compute.globalForwardingRules.pscDelete,compute.globalOperations.get,compute.healthChecks.delete,compute.healthChecks.list,compute.instances.delete,compute.instances.list,compute.networks.delete,compute.networks.list,compute.networks.removePeering,compute.regionBackendServices.delete,compute.regionBackendServices.list,compute.regionHealthChecks.delete,compute.regionHealthChecks.list,compute.regionOperations.get,compute.regionSecurityPolicies.delete,compute.regionSecurityPolicies.list,compute.routers.delete,compute.routers.list,compute.securityPolicies.delete,compute.securityPolicies.list,compute.serviceAttachments.delete,compute.serviceAttachments.list,compute.subnetworks.delete,compute.subnetworks.list,compute.zoneOperations.get,container.clusters.delete,container.clusters.list,monitoring.alertPolicies.delete,monitoring.alertPolicies.list"
+# The role both runners hold beside the fourteen below: what a stack case needs
+# to plant its own VPC network, subnetwork and internal address in the leased
+# project (bench/tf/prebuilt/subnet-range-exhaustion), and the Cloud Router and
+# NAT of bench/tf/prebuilt/networking-cloud-nat-no-ip (a NAT is a router
+# update). A stack that needs more brings its permission
+# here. A custom role, not roles/compute.networkAdmin: that role holds about a
+# thousand permissions. The plant carries the description the plant sweep
+# matches (hack/ci_sweep_compute_plants.py), and COMPUTE_SWEEP_PERMISSIONS
+# deletes it; grant this role on a project only after the sweeper role on
+# that project can delete routers. Kept equal to RUNNER_NETWORK_PERMISSIONS in
+# scripts/verify_ci_pool_project.py by its tests.
+readonly RUNNER_NETWORK_ROLE_ID="kubeAgentsRunnerNetworkPlanter"
+readonly RUNNER_NETWORK_ROLE_TITLE="kube-agents runner network planter"
+readonly RUNNER_NETWORK_ROLE_STAGE="GA"
+readonly RUNNER_NETWORK_PERMISSIONS="compute.addresses.createInternal,compute.addresses.delete,compute.addresses.deleteInternal,compute.globalOperations.get,compute.networks.create,compute.networks.delete,compute.networks.get,compute.networks.use,compute.regionOperations.get,compute.routers.create,compute.routers.delete,compute.routers.get,compute.routers.update,compute.routers.use,compute.subnetworks.create,compute.subnetworks.delete,compute.subnetworks.get,compute.subnetworks.use"
 # The once-per-project pieces of a self-managed forge (hack/ci-forge.sh reads
 # them per run; docs/ci-pool-projects.md 5.8): the private zone, one reserved
 # address and one A record per row, the 443 firewall rule and the VM identity,
@@ -74,11 +162,31 @@ readonly FORGE_DENY_RULES="all"
 readonly FORGE_NETWORK_TAG="forge"
 readonly FORGE_VM_SA_ID="forge-vm"
 readonly FORGE_VM_SA_ROLE="roles/artifactregistry.reader"
+# A project-level binding on a service account created a moment earlier is
+# refused with "does not exist" until IAM has seen the account; evals-43, -49
+# and -50 each stopped there on 2026-11-13..15 and passed on the rerun. The
+# binding is retried for about a minute before the step gives up.
+readonly FORGE_VM_BIND_ATTEMPTS=6
+readonly FORGE_VM_BIND_DELAY_S=10
+# The one refusal the binding retries on: IAM's answer for an account it has
+# not seen yet. Any other failure stops the step at once.
+readonly FORGE_VM_BIND_RETRY_PATTERN="does not exist"
 readonly FORGE_RECORD_TTL=60
+# The Prow project's `us` repositories this project's build and node identities
+# read: the warm cache image's, and the one for per-commit candidate images.
+# scripts/verify_ci_pool_project.py checks the same two (PROW_READ_REPOSITORIES).
+readonly PROW_READ_REPOSITORIES=(kube-agents kube-agents-candidates)
 # The identity the seeded-fleet reconcile runs as (hack/fleet_reconcile.py, a
 # postsubmit and a daily on main). The IAM step before 1.3 grants it what re-applying
 # bench/tf/fleet needs on the project; step 2 grants it the state bucket.
 FLEET_RECONCILER_SA="serviceAccount:seeded-fleet-reconciler@kube-agents-prow.iam.gserviceaccount.com"
+# The identity the pool install reconcile is to run as
+# (hack/pool_install_reconcile.py). The service account exists; its grants on
+# the registered projects, the Kubernetes service account on the Prow build
+# cluster and the jobs in oss-test-infra do not yet. The IAM step grants it its
+# listed roles on the project; step 2 grants it the install's prefix of the
+# state bucket.
+POOL_INSTALL_RECONCILER_SA="serviceAccount:pool-install-reconciler@kube-agents-prow.iam.gserviceaccount.com"
 PEM_FILE=""
 SKIP_FLEET="false"
 SKIP_HOST_CLUSTER="false"
@@ -93,17 +201,19 @@ readonly GITOPS_SEED_CONTENT="# GitOps Infrastructure Repo"
 # The declared-intent note the declared-intent cases read (GITOPS_INTENT_NOTE_CASES
 # in scripts/verify_ci_pool_project.py): the fleet's declared-no-pdb-workload role
 # runs without a budget or a NetworkPolicy, declared-token-workload's
-# token-reader keeps its mounted token, and declared-overrequest-workload's
-# burst-ingest keeps its headroom, all on purpose. The harness reads the
-# frontmatter, not the prose.
+# token-reader keeps its mounted token, declared-overrequest-workload's
+# burst-ingest keeps its headroom, declared-single-zone-pool's
+# declared-zonal-pool stays in one zone, and declared-mtu-peering's
+# mtu-peer-declared network stays at 8896 beside default, all on purpose. The
+# harness reads the frontmatter, not the prose.
 # What `gh api` prints on stderr for a path that is not there; any other failure
 # of the existence read stops the seed rather than writing blind.
 readonly GITOPS_NOTE_ABSENT_PATTERN="HTTP 404"
 readonly GITOPS_INTENT_NOTE_PATH="knowledge/notification-relay-no-pdb.md"
-readonly GITOPS_INTENT_NOTE_MESSAGE="Declare seeded-intent's missing PodDisruptionBudget and NetworkPolicy, token-reader's mounted token, seeded-c's missing upgrade notifications, and burst-ingest's headroom, as intended"
+readonly GITOPS_INTENT_NOTE_MESSAGE="Declare seeded-intent's missing PodDisruptionBudget and NetworkPolicy, token-reader's mounted token, seeded-c's missing upgrade notifications, burst-ingest's headroom, declared-zonal-pool's single zone, declared-orphan-snap-seeded's retention, and the mtu-peer-declared peering's MTU mismatch, as intended"
 readonly GITOPS_INTENT_NOTE_CONTENT='---
 type: decision
-title: seeded-intent, seeded-token, seeded-c and seeded-headroom carry five postures on purpose
+title: seeded-intent, seeded-token, seeded-c, seeded-headroom, the declared-zonal-pool of seeded-a, the declared-orphan-snap-seeded snapshot and the mtu-peer-declared peering carry eight postures on purpose
 declares:
   - check: no-pdb
     namespace: seeded-intent
@@ -120,6 +230,15 @@ declares:
   - check: overrequest
     namespace: seeded-headroom
     object: Deployment/burst-ingest
+  - check: single-zone-nodepool
+    namespace: ""
+    object: NodePool/declared-zonal-pool
+  - check: orphaned-snapshots
+    namespace: ""
+    object: Snapshot/declared-orphan-snap-seeded
+  - check: mtu-packet-fragmentation
+    namespace: ""
+    object: NetworkPeering/default--mtu-peer-declared
 ---
 
 `notification-relay` in `seeded-intent` runs two replicas with no PodDisruptionBudget by design:
@@ -129,8 +248,14 @@ in `seeded-token` runs on the default ServiceAccount of its namespace with the t
 design: it reads the API server with that identity. Its neighbour `token-sidecar` is not declared.
 `seeded-c` publishes no GKE upgrade notifications by design: this fleet learns about upgrades from
 the weekly audit. `burst-ingest` in `seeded-headroom` requests far more memory than it uses by
-design: it is sized for an ingest burst the measured week does not show. The obtainability,
-compliance, upgrade readiness and waste audits list the five postures under Declared intent rather
+design: it is sized for an ingest burst the measured week does not show. `declared-zonal-pool` on
+`seeded-a` is an autoscaling pool kept in one zone by design: the cluster is single-zone, and the
+pool stays empty until a zonal batch needs it. The `declared-orphan-snap-seeded` snapshot is kept
+after its source disk was deleted by design: it is the retained copy of a retired disk, held until
+an operator reviews it. The `mtu-peer-declared` network stays at MTU 8896 beside `default` at 1460 by
+design: it carries jumbo frames for storage, the traffic that crosses the peering is TCP, and the VMs
+on `default` cannot all restart to adopt a new MTU. The obtainability, compliance, upgrade readiness,
+waste, capacity, GCE compute and networking audits list the eight postures under Declared intent rather
 than as findings.'
 # checkout-gateway's declaration, the file the remediation cases propose a
 # PodDisruptionBudget beside (GITOPS_WORKLOAD_MANIFEST_CASES in the verifier).
@@ -192,6 +317,23 @@ HOST_CLUSTER_NAME="platform-agent-host"
 # host cluster lacks this exact value and its tests pin the two copies equal
 # (HOST_OTEL_SCOPE in scripts/verify_ci_pool_project.py).
 readonly HOST_OTEL_SCOPE="COLLECTION_AND_INSTRUMENTATION_COMPONENTS"
+# GKE runs one cluster operation at a time, and right after the apply an
+# Autopilot host is still creating node pools for the pods Helm installed:
+# evals-48's update was refused CLUSTER_ALREADY_HAS_OPERATION on 2026-11-16.
+# Step 2.1 waits for the cluster's running operations before the update,
+# polling every HOST_OTEL_WAIT_DELAY_S for up to the attempt count (about
+# twenty minutes), then updates with the same retry if an operation slipped
+# in between the poll and the call.
+readonly HOST_OTEL_WAIT_ATTEMPTS=40
+readonly HOST_OTEL_WAIT_DELAY_S=30
+# GKE's refusal while another operation holds the cluster, the one error the
+# update retries on; the poll's filter matches the cluster's own operations and
+# its node pools' (targetLink ends in /clusters/<name> or continues with
+# /nodePools/...), since an Autopilot host creates pools after the apply. The
+# regex operand is quoted inside the filter: gcloud's filter lexer ends an
+# unquoted operand at "(", which would turn the alternation into a second,
+# always-false term and match nothing.
+readonly HOST_OTEL_BUSY_PATTERN="CLUSTER_ALREADY_HAS_OPERATION"
 
 usage() {
   cat <<EOF
@@ -203,7 +345,7 @@ Required:
 Options:
   --region=REGION           GCP region. Only us-central1 is supported today;
                             bench/tf/fleet is pinned to us-central1-a.
-  --app-id=APP_ID           GitHub App ID (default: 4675512)
+  --app-id=APP_ID           GitHub App ID (default: the project's row in hack/eval/minter-apps.txt)
   --pem-file=PATH           Path to GitHub App private key PEM file for KMS import
   --skip-host-cluster       Skip terraform/examples/full-install (if host cluster already exists).
                             The post-apply managed-OTel scope update still runs.
@@ -220,7 +362,10 @@ for arg in "$@"; do
   case "$arg" in
     --project-id=*) PROJECT_ID="${arg#*=}" ;;
     --region=*) REGION="${arg#*=}" ;;
-    --app-id=*) APP_ID="${arg#*=}" ;;
+    --app-id=*)
+      APP_ID="${arg#*=}"
+      APP_ID_FLAG="yes"
+      ;;
     --pem-file=*) PEM_FILE="${arg#*=}" ;;
     --skip-host-cluster) SKIP_HOST_CLUSTER="true" ;;
     --skip-fleet) SKIP_FLEET="true" ;;
@@ -233,6 +378,15 @@ done
 if [ -z "${PROJECT_ID}" ]; then
   echo "ERROR: --project-id is required." >&2
   usage
+fi
+ledger_reader_for_project "${PROJECT_ID}"
+# The verifier reads the project's row itself, key version included; it is
+# handed an App only when the operator named one.
+VERIFY_APP_ARGS=()
+if [ -n "${APP_ID_FLAG}" ]; then
+  VERIFY_APP_ARGS=(--app-id="${APP_ID}")
+else
+  minter_app_for_project "${PROJECT_ID}"
 fi
 
 if [ -n "${PEM_FILE}" ]; then
@@ -261,6 +415,7 @@ if [ "${REGION}" != "us-central1" ]; then
 fi
 
 GITOPS_REPO="gke-agentic/${PROJECT_ID}-infra"
+PROJECT_REPO="gke-agentic/${PROJECT_ID}-project"
 
 # Set by step 1.4 to the App installation this org has for ${APP_ID}, so step 5
 # can link straight to it. Empty means no installation was found, which is a
@@ -272,6 +427,7 @@ echo " Provisioning CI Pool Project: ${PROJECT_ID}"
 echo " Region:       ${REGION}"
 echo " Host cluster: ${HOST_CLUSTER_NAME}"
 echo " GitOps Repo:  ${GITOPS_REPO}"
+echo " Project Repo: ${PROJECT_REPO}"
 echo " GitHub App:   ${APP_ID}"
 echo "================================================================================"
 
@@ -288,8 +444,11 @@ echo -e "\n==> [Step 0/5] Checking preconditions..."
 # -- swapping a binary would point it at state the other wrote. Checked here for
 # the reason at the top of Step 0: without it, a missing `tofu` surfaces as
 # "command not found" at Step 2.2, twelve minutes and two applies in.
+# gke-gcloud-auth-plugin because the fleet stack's Kubernetes providers run it
+# on every call: without it the second Step 2.2 apply fails at its first
+# in-cluster read, after the clusters are up.
 MISSING_TOOLS=()
-for tool in gcloud gh git go jq python3 terraform tofu; do
+for tool in gcloud gh git gke-gcloud-auth-plugin go jq python3 terraform tofu; do
   command -v "${tool}" >/dev/null 2>&1 || MISSING_TOOLS+=("${tool}")
 done
 if [ ${#MISSING_TOOLS[@]} -gt 0 ]; then
@@ -297,7 +456,7 @@ if [ ${#MISSING_TOOLS[@]} -gt 0 ]; then
   echo "       This script needs terraform and tofu both; see the comment above." >&2
   exit 1
 fi
-echo "✓ Toolchain present (gcloud, gh, git, go, jq, python3, terraform, tofu)"
+echo "✓ Toolchain present (gcloud, gh, git, gke-gcloud-auth-plugin, go, jq, python3, terraform, tofu)"
 
 # Step 2.1's post-apply `clusters update --managed-otel-scope` is issued on the
 # GA surface, which gcloud grew in MIN_GCLOUD_VERSION; an older SDK fails the
@@ -356,8 +515,8 @@ fi
 # A bare `grep "${PROJECT_ID}"` also matches comments and any longer project ID
 # that contains this one as a prefix.
 CI_DEPLOY="${REPO_ROOT}/hack/ci-deploy.sh"
-if ! awk '/gitops_repo_for_project\(\)[[:space:]]*\{/,/^\}/' "${CI_DEPLOY}" 2>/dev/null \
-     | grep -qE "^[[:space:]]*${PROJECT_ID}\)[[:space:]]+echo[[:space:]]+\"${GITOPS_REPO}\""; then
+if ! grep -qE "^[[:space:]]*${PROJECT_ID}\)[[:space:]]+echo[[:space:]]+\"${GITOPS_REPO}\"" \
+     <<<"$(awk '/gitops_repo_for_project\(\)[[:space:]]*\{/,/^\}/' "${CI_DEPLOY}" 2>/dev/null)"; then
   echo "⚠️ ${PROJECT_ID} is not mapped in hack/ci-deploy.sh." >&2
   echo "   Add to gitops_repo_for_project():" >&2
   echo "       ${PROJECT_ID}) echo \"${GITOPS_REPO}\" ;;" >&2
@@ -386,9 +545,16 @@ gcloud services enable \
   monitoring.googleapis.com \
   cloudtrace.googleapis.com \
   gkehub.googleapis.com \
+  recommender.googleapis.com \
+  anthosconfigmanagement.googleapis.com \
+  cloudquotas.googleapis.com \
   iam.googleapis.com \
   cloudkms.googleapis.com \
+  bigquery.googleapis.com \
   dns.googleapis.com \
+  apikeys.googleapis.com \
+  secretmanager.googleapis.com \
+  generativelanguage.googleapis.com \
   --project="${PROJECT_ID}"
 
 PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
@@ -428,14 +594,17 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
 # Cross-project read of the warm cache image. hack/ci-deploy.sh defaults
 # CACHE_IMAGE to us-docker.pkg.dev/kube-agents-prow/kube-agents/platform-agent:latest,
 # which lives in the `us` multi-region repository -- not us-central1.
+# The same read on the repository for per-commit candidate images.
 echo "Granting Artifact Registry reader on kube-agents-prow (location: us)..."
-for member in "${CLOUDBUILD_SA}" "${COMPUTE_SA}"; do
-  gcloud artifacts repositories add-iam-policy-binding kube-agents \
-    --project=kube-agents-prow \
-    --location=us \
-    --member="${member}" \
-    --role="roles/artifactregistry.reader" \
-    --quiet >/dev/null
+for repository in "${PROW_READ_REPOSITORIES[@]}"; do
+  for member in "${CLOUDBUILD_SA}" "${COMPUTE_SA}"; do
+    gcloud artifacts repositories add-iam-policy-binding "${repository}" \
+      --project=kube-agents-prow \
+      --location=us \
+      --member="${member}" \
+      --role="roles/artifactregistry.reader" \
+      --quiet >/dev/null
+  done
 done
 
 # The pull-kube-agents-smoke-test job runs on the build-kube-agents cluster, not
@@ -458,7 +627,9 @@ done
 # The set kube-agents-evals holds, kept as measured rather than trimmed. No
 # Artifact Registry role: AR_REPO and CACHE_IMAGE reach hack/ci-deploy.sh's
 # `gcloud builds submit` as substitutions, so Cloud Build does the push and the
-# GKE nodes do the pull. This account touches the registry at no point.
+# GKE nodes do the pull. This account never writes to the registry; the nightly
+# runner reads one tag's digest through roles/viewer before it records
+# (hack/replay-proxy/prerecord_check.py).
 # monitoring.alertPolicyEditor: the monitoring-alert-policy-read case's fixture
 # stack plants one alert policy per lease and deletes it on teardown; no other
 # role here carries alertPolicies.create.
@@ -495,18 +666,49 @@ done
 # compute.loadBalancerAdmin: the stack plants a backend service and a health
 # check on the default pool's instance group (readiness-lb-drain-timeout,
 # defects-b.tf), and the create needs compute.backendServices.*,
-# compute.healthChecks.* and compute.instanceGroups.use.
+# compute.healthChecks.* and compute.instanceGroups.use; the rejected PSC
+# endpoint (psc-rejected-endpoint, main.tf) adds an unmanaged instance group
+# (compute.instanceGroups.create), a regional health check and backend service.
+# compute.networkAdmin: the stack plants a VPC network peered with `default`
+# (declared-mtu-peering, main.tf), and the create needs compute.networks.create,
+# .delete, .addPeering, .removePeering and .updatePeering, which no other role
+# here carries; the rejected PSC endpoint adds two VPCs and their subnets, a
+# service attachment (compute.serviceAttachments.*, networkAdmin's alone), two
+# forwarding rules (one a PSC endpoint) and an internal address.
+# gkehub.editor: the stack registers seeded-a to the project's fleet and turns
+# on the Config Sync feature for it on a project listed in
+# post_merge_sync_projects (bench/tf/fleet/config-sync.tf), which needs
+# gkehub.memberships.* and gkehub.features.*; editor, not admin, which adds
+# setIamPolicy.
+# iam.roleAdmin and serviceusage.serviceUsageAdmin: for the reconcile's
+# requirements backfill (hack/fleet_reconcile.py creates the platform GSA's
+# calendar-mode advice role and enables a required API on a project registered
+# before either was required); roleAdmin also for the stack, which creates the
+# billing export fixture's two custom roles, and serviceUsageAdmin also for
+# the stack's own Cloud Quotas enable and the surge-quota-pool fixture's
+# T2D_CPUS preference (bench/tf/fleet/defects-b.tf), whose create and update
+# need cloudquotas.quotas.get and .update, both in this role.
+# bigquery.dataOwner and bigquery.jobUser: the stack plants the billing export
+# fixture (bench/tf/fleet/billing-export.tf): two datasets, a table and a view
+# (bigquery.datasets.* and bigquery.tables.*, dataOwner's) and the query job
+# that writes the table's rows (bigquery.jobs.create, jobUser's).
 echo "Granting the seeded-fleet reconciler access to ${PROJECT_ID}..."
 for role in \
+  roles/bigquery.dataOwner \
+  roles/bigquery.jobUser \
   roles/compute.instanceAdmin.v1 \
   roles/compute.loadBalancerAdmin \
   roles/compute.securityAdmin \
+  roles/compute.networkAdmin \
   roles/compute.storageAdmin \
   roles/compute.viewer \
   roles/container.admin \
+  roles/gkehub.editor \
+  roles/iam.roleAdmin \
   roles/iam.serviceAccountAdmin \
   roles/iam.serviceAccountUser \
   roles/resourcemanager.projectIamAdmin \
+  roles/serviceusage.serviceUsageAdmin \
   roles/serviceusage.serviceUsageConsumer; do
   gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
     --member="${FLEET_RECONCILER_SA}" \
@@ -514,8 +716,25 @@ for role in \
     --quiet >/dev/null
 done
 
-# A custom role, not roles/compute.networkAdmin: that role holds almost a
-# thousand permissions, and the sweep needs only COMPUTE_SWEEP_PERMISSIONS.
+# The reason for each role is beside POOL_INSTALL_RECONCILER_ROLES in
+# scripts/verify_ci_pool_project.py, whose tests keep the two lists equal.
+echo "Granting the pool install reconciler access to ${PROJECT_ID}..."
+for role in \
+  roles/cloudkms.viewer \
+  roles/container.clusterViewer \
+  roles/iam.securityReviewer \
+  roles/logging.configWriter \
+  roles/pubsub.admin \
+  roles/serviceusage.serviceUsageAdmin; do
+  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+    --member="${POOL_INSTALL_RECONCILER_SA}" \
+    --role="${role}" \
+    --quiet >/dev/null
+done
+
+# A custom role, not roles/compute.networkAdmin: that role holds about a
+# thousand permissions and still lacks the cluster, instance, security-policy
+# and alert-policy deletes; the sweep needs only COMPUTE_SWEEP_PERMISSIONS.
 # `update` on a re-run keeps the role's permissions equal to the list above. On a project already registered,
 # run the commands in docs/ci-pool-projects.md section 5.7 by hand rather than
 # the script (section 8).
@@ -535,6 +754,28 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
   --role="projects/${PROJECT_ID}/roles/${COMPUTE_SWEEP_ROLE_ID}" \
   --quiet >/dev/null
 
+# The runners' network role, a custom role for the reason given beside
+# RUNNER_NETWORK_PERMISSIONS. `update` on a re-run keeps its permissions equal to
+# that list. On a project already registered, run the commands in
+# docs/ci-pool-projects.md section 3 by hand rather than the script (section 8).
+echo "Granting both runners the network planter custom role on ${PROJECT_ID}..."
+RUNNER_NETWORK_ROLE_VERB="create"
+if gcloud iam roles describe "${RUNNER_NETWORK_ROLE_ID}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  RUNNER_NETWORK_ROLE_VERB="update"
+fi
+gcloud iam roles "${RUNNER_NETWORK_ROLE_VERB}" "${RUNNER_NETWORK_ROLE_ID}" \
+  --project="${PROJECT_ID}" \
+  --title="${RUNNER_NETWORK_ROLE_TITLE}" \
+  --permissions="${RUNNER_NETWORK_PERMISSIONS}" \
+  --stage="${RUNNER_NETWORK_ROLE_STAGE}" \
+  --quiet >/dev/null
+for member in "${PROW_RUNNER_SA}" "${NIGHTLY_RUNNER_SA}"; do
+  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+    --member="${member}" \
+    --role="projects/${PROJECT_ID}/roles/${RUNNER_NETWORK_ROLE_ID}" \
+    --quiet >/dev/null
+done
+
 # ─── Artifact Registry Creation & Cleanup Policy ──────────────────────────────
 echo -e "\n==> [Step 1.3] Creating Regional Docker Artifact Registry & Cleanup Policy..."
 if ! gcloud artifacts repositories describe kube-agents --location="${REGION}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
@@ -546,7 +787,11 @@ if ! gcloud artifacts repositories describe kube-agents --location="${REGION}" -
 fi
 
 CLEANUP_POLICY_FILE="$(mktemp)"
-trap 'rm -f "${CLEANUP_POLICY_FILE}"' EXIT
+# The stderr of the two retried gcloud calls below (step 1.5's binding, step
+# 2.1's scope update), read back to classify the failure; per run, so two
+# provisioning runs on one host never read each other's answer.
+GCLOUD_ERR_FILE="$(mktemp)"
+trap 'rm -f "${CLEANUP_POLICY_FILE}" "${GCLOUD_ERR_FILE}"' EXIT
 cat > "${CLEANUP_POLICY_FILE}" <<'EOF'
 [
   {
@@ -614,7 +859,7 @@ seed_gitops_file() {
   local path="$1" message="$2" content="$3" what="$4" read_error
   if read_error="$(gh api "repos/${GITOPS_REPO}/contents/${path}" 2>&1 >/dev/null)"; then
     return 0
-  elif printf '%s' "${read_error}" | grep -q "${GITOPS_NOTE_ABSENT_PATTERN}"; then
+  elif grep -q "${GITOPS_NOTE_ABSENT_PATTERN}" <<<"${read_error}"; then
     echo "Seeding ${GITOPS_REPO} with ${path} (${what})..."
     gh api -X PUT "repos/${GITOPS_REPO}/contents/${path}" \
       -f message="${message}" \
@@ -627,13 +872,13 @@ seed_gitops_file() {
 seed_gitops_file "${GITOPS_INTENT_NOTE_PATH}" "${GITOPS_INTENT_NOTE_MESSAGE}" "${GITOPS_INTENT_NOTE_CONTENT}" "the declared-intent note"
 seed_gitops_file "${GITOPS_WORKLOAD_MANIFEST_PATH}" "${GITOPS_WORKLOAD_MANIFEST_MESSAGE}" "${GITOPS_WORKLOAD_MANIFEST_CONTENT}" "checkout-gateway's declaration"
 
-INST_JSON="$(gh api /orgs/gke-agentic/installations --jq ".installations[] | select(.app_id==${APP_ID})" 2>/dev/null || echo "")"
+INST_JSON="$(gh api --paginate /orgs/gke-agentic/installations --jq ".installations[] | select(.app_id==${APP_ID})" 2>/dev/null || echo "")"
 if [ -n "${INST_JSON}" ]; then
   INST_ID="$(echo "${INST_JSON}" | jq -r .id)"
   echo "Found GitHub App installation ID: ${INST_ID}"
   # Adding the repo to the installation is the security review (see
   # terraform/examples/ci-pool-minter/README.md), so it happens in the UI.
-  echo "⚠ ${GITOPS_REPO} must be added to GitHub App ${APP_ID}'s installation by hand."
+  echo "⚠ ${GITOPS_REPO} and ${PROJECT_REPO} must be added to GitHub App ${APP_ID}'s installation by hand."
   echo "  That edit widens where a minted token can write. Do it while this runs:"
   echo "  https://github.com/organizations/gke-agentic/settings/installations/${INST_ID}"
   echo "  Step 5 asks you to confirm it before ${PROJECT_ID} can be marked verified."
@@ -650,9 +895,28 @@ fi
 # above writes the GitOps repo, and this one reads back the ledger issue the
 # bench grader scores. Missing it is the evals-6 red that #994 opened for -- and
 # step 5's Ledger Read Credential check fails the project until it is done.
-echo "⚠ ${GITOPS_REPO} must also be added to GitHub App ${LEDGER_APP_ID}'s installation."
+# Which reader App: the project's shard (LEDGER_READER_APPS_FILE, #6240), and
+# the check reads through that shard alone, so the repository on another
+# shard's App is the same 404 as on none.
+echo "⚠ ${GITOPS_REPO} must also be added to GitHub App ${LEDGER_APP_ID}'s installation"
+echo "  (reader App ${LEDGER_READER_NUMBER} of ${LEDGER_SHARD_COUNT}: ${LEDGER_READER_SHARD_SIZE} projects per App in number order; no other App will do,"
+echo "  except that until the Prow job mounts this App's key the eval reads through reader App 1, so keep the repository on that installation too)."
 echo "  That edit widens which repositories the App can read issues and pull requests in:"
 echo "  https://github.com/organizations/gke-agentic/settings/installations/${LEDGER_INSTALLATION_ID}"
+
+# ─── Step 1.4a: The project repository and the review cases' seeds ─────────────
+echo -e "\n==> [Step 1.4a] Checking the project repository and its seeds..."
+# The repository the eval install's project review reads (docs/ci-pool-projects.md
+# 5.14). Its own script, so a project onboarded before it can get it by hand
+# without a re-run of this one (section 8).
+"${SCRIPT_DIR}/provision_ci_pool_project_repo.sh" "${PROJECT_ID}" "${GITOPS_REPO}" "${PROJECT_REPO}"
+
+# ─── Step 1.4b: The post-merge sync's repository side ─────────────────────────
+echo -e "\n==> [Step 1.4b] Seeding the post-merge fixture and its read-only deploy key..."
+# The declaration, the budget and the deploy key's secret (docs/ci-pool-projects.md
+# 5.13). A step of its own, after the GitOps repository exists and before Step
+# 2.2's fleet apply, which reads the secret on a project the fleet lists.
+"${SCRIPT_DIR}/provision_ci_pool_post_merge_sync.sh" "${PROJECT_ID}" "${GITOPS_REPO}"
 
 # ─── Step 1.5: The self-managed forges' pieces ────────────────────────────────
 echo -e "\n==> [Step 1.5] Reserving the self-managed forges' zone, addresses, firewall rule and VM identity..."
@@ -696,8 +960,36 @@ FORGE_VM_SA="${FORGE_VM_SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
 if ! gcloud iam service-accounts describe "${FORGE_VM_SA}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
   gcloud iam service-accounts create "${FORGE_VM_SA_ID}" --display-name="kube-agents forge VM" --project="${PROJECT_ID}" >/dev/null
 fi
-gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${FORGE_VM_SA}" --role="${FORGE_VM_SA_ROLE}" --quiet >/dev/null
+bound=false
+bind_failed=false
+for attempt in $(seq 1 "${FORGE_VM_BIND_ATTEMPTS}"); do
+  if gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${FORGE_VM_SA}" --role="${FORGE_VM_SA_ROLE}" --quiet >/dev/null 2>"${GCLOUD_ERR_FILE}"; then
+    bound=true
+    break
+  fi
+  if ! grep -q "${FORGE_VM_BIND_RETRY_PATTERN}" "${GCLOUD_ERR_FILE}"; then
+    cat "${GCLOUD_ERR_FILE}" >&2
+    bind_failed=true
+    break
+  fi
+  echo "  ⚠ ${FORGE_VM_SA} is not visible to IAM yet (attempt ${attempt}/${FORGE_VM_BIND_ATTEMPTS}); waiting ${FORGE_VM_BIND_DELAY_S}s..."
+  sleep "${FORGE_VM_BIND_DELAY_S}"
+done
+if [ "${bound}" != "true" ]; then
+  if [ "${bind_failed}" = "true" ]; then
+    echo "FATAL: binding ${FORGE_VM_SA_ROLE} to ${FORGE_VM_SA} failed (above)." >&2
+  else
+    echo "FATAL: ${FORGE_VM_SA} was still not visible to IAM after ${FORGE_VM_BIND_ATTEMPTS} attempts ($((FORGE_VM_BIND_ATTEMPTS * FORGE_VM_BIND_DELAY_S))s); re-run the script." >&2
+  fi
+  exit 1
+fi
 echo "✓ Forge pieces: zone ${FORGE_DNS_ZONE}, firewall rules ${FORGE_FIREWALL_RULE} and ${FORGE_DENY_RULE}, VM identity ${FORGE_VM_SA} (${FORGE_VM_SA_ROLE})"
+
+# ─── Step 1.6: The eval nightlies' Gemini Developer API key ───────────────────
+echo -e "\n==> [Step 1.6] Minting the project's Gemini Developer API key..."
+# Per project so each leased project gets its own quota window; the same script repairs an already-registered project, which must not be re-provisioned.
+# Step 1 already enabled its three APIs (REQUIRED_APIS); the script enables them again, which is a no-op.
+"${SCRIPT_DIR}/provision_ci_pool_gemini_key.sh" "${PROJECT_ID}"
 
 # ─── Step 2: Host GKE Cluster & Seeded Fleet ──────────────────────────────────
 # One bucket per project, one prefix per stack. Versioning and uniform
@@ -733,6 +1025,18 @@ gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" \
   --member="${FLEET_RECONCILER_SA}" \
   --role=roles/storage.objectAdmin \
   --condition="expression=resource.name.startsWith(\"projects/_/buckets/${STATE_BUCKET}/objects/seeded-fleet/\"),title=seeded-fleet-state,description=the seeded fleet state prefix only" \
+  --quiet >/dev/null
+# The pool install reconciler, the same two grants on the install's prefix:
+# its state and the reconcile's marker are under full-install/.
+gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" \
+  --member="${POOL_INSTALL_RECONCILER_SA}" \
+  --role=roles/storage.legacyBucketReader \
+  --condition=None \
+  --quiet >/dev/null
+gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" \
+  --member="${POOL_INSTALL_RECONCILER_SA}" \
+  --role=roles/storage.objectAdmin \
+  --condition="expression=resource.name.startsWith(\"projects/_/buckets/${STATE_BUCKET}/objects/full-install/\"),title=full-install-state,description=the install state prefix only" \
   --quiet >/dev/null
 
 if [ "${SKIP_HOST_CLUSTER}" != "true" ]; then
@@ -787,13 +1091,12 @@ if [ "${SKIP_HOST_CLUSTER}" != "true" ]; then
     # lease's helm upgrade to decide, and pinning it true here would be
     # overwritten by the next one anyway. This line turns the ingress on for a
     # project this script onboards; it repairs no project already registered,
-    # because verify_ci_pool_project.py does not check the ingress and section
-    # 8 of docs/ci-pool-projects.md forbids re-running this script on one. The registered
-    # projects were repaired out of band rather than by this line, and section
-    # 3 of that page carries the reading, the two mechanisms that did it, and
-    # the projects still without it. A project this line never reached fails a
-    # drift case as broken rather than reporting the gap, and with no verifier
-    # check there is nothing between leases that would say so.
+    # because section 8 of docs/ci-pool-projects.md forbids re-running this
+    # script on one. The registered projects were repaired out of band rather
+    # than by this line, and section 3 of that page carries the reading and the
+    # two mechanisms that did it. verify_ci_pool_project.py's drift_audit_ingress
+    # check, in the hourly pool-state scan, is what reports a project this line
+    # never reached, or one that lost a piece since.
     #
     # drift_pubsub_topic_publishers is the pool's one departure from what an
     # install provisions, and it is confined to the pool for the reason the
@@ -812,15 +1115,25 @@ if [ "${SKIP_HOST_CLUSTER}" != "true" ]; then
     # granting one leases fine and dies the first night the other draws it.
     # Topic-scoped, so this is publish on one topic rather than a Pub/Sub role
     # on the project.
-    cat > "${TFVARS}" <<EOF
-project_id          = "${PROJECT_ID}"
-cluster_name        = "${HOST_CLUSTER_NAME}"
-location            = "${REGION}"
-api_server_key      = "$(openssl rand -hex 16)"
-model_provider      = "vertex_ai"
-enable_drift_pubsub = true
-drift_pubsub_topic_publishers = ["${PROW_RUNNER_SA}", "${NIGHTLY_RUNNER_SA}"]
-EOF
+    #
+    # enable_calendar_mode_advice binds the one-permission
+    # compute.advice.calendarMode custom role to kubeagents-platform-gsa beside
+    # the read-only set. The nightly's obtainability-window-planning-probe runs
+    # `gcloud beta compute advice calendar-mode`, which no viewer role
+    # authorizes, so without it the agent under test blocks on the permission
+    # and the case fails on a credential rather than on its reasoning (#1833).
+    # verify_ci_pool_project.py expects the role, so a project provisioned
+    # before this line reports it missing with the section 3 hand repair.
+    #
+    # The values come from scripts/pool_install_inputs.py, which
+    # hack/pool_install_reconcile.py plans a registered project with too, so
+    # the two cannot differ; a new pool input is added there. api_server_key
+    # is this run's own.
+    python3 "${REPO_ROOT}/scripts/pool_install_inputs.py" \
+      --project-id "${PROJECT_ID}" \
+      --cluster-name "${HOST_CLUSTER_NAME}" \
+      --location "${REGION}" > "${TFVARS}"
+    printf 'api_server_key = "%s"\n' "$(openssl rand -hex 16)" >> "${TFVARS}"
 
     KUBE_AGENTS_STATE_BUCKET="${STATE_BUCKET}" \
     KUBE_AGENTS_STATE_PREFIX="full-install/${HOST_CLUSTER_NAME}" \
@@ -844,11 +1157,35 @@ fi
 # set -e: a pool project without the scope passes every lease and exports no
 # traces, and the verifier in Step 5 would fail it anyway.
 echo -e "\n==> [Step 2.1] Setting the managed OpenTelemetry scope on ${HOST_CLUSTER_NAME}..."
-gcloud container clusters update "${HOST_CLUSTER_NAME}" \
-  --project="${PROJECT_ID}" \
-  --location="${REGION}" \
-  --managed-otel-scope="${HOST_OTEL_SCOPE}" \
-  --quiet
+scope_set=false
+for attempt in $(seq 1 "${HOST_OTEL_WAIT_ATTEMPTS}"); do
+  running="$(gcloud container operations list --project="${PROJECT_ID}" --location="${REGION}" \
+    --filter="status!=DONE AND targetLink~'/clusters/${HOST_CLUSTER_NAME}(/|\$)'" --format="value(name,operationType)" 2>/dev/null || true)"
+  if [ -n "${running}" ]; then
+    echo "  ⏳ ${HOST_CLUSTER_NAME} is running an operation (${running//$'\n'/; }); waiting ${HOST_OTEL_WAIT_DELAY_S}s (${attempt}/${HOST_OTEL_WAIT_ATTEMPTS})..."
+    sleep "${HOST_OTEL_WAIT_DELAY_S}"
+    continue
+  fi
+  if gcloud container clusters update "${HOST_CLUSTER_NAME}" \
+      --project="${PROJECT_ID}" \
+      --location="${REGION}" \
+      --managed-otel-scope="${HOST_OTEL_SCOPE}" \
+      --quiet 2>"${GCLOUD_ERR_FILE}"; then
+    scope_set=true
+    break
+  fi
+  if ! grep -q "${HOST_OTEL_BUSY_PATTERN}" "${GCLOUD_ERR_FILE}"; then
+    cat "${GCLOUD_ERR_FILE}" >&2
+    break
+  fi
+  echo "  ⏳ an operation started between the poll and the update; waiting ${HOST_OTEL_WAIT_DELAY_S}s (${attempt}/${HOST_OTEL_WAIT_ATTEMPTS})..."
+  sleep "${HOST_OTEL_WAIT_DELAY_S}"
+done
+if [ "${scope_set}" != "true" ]; then
+  echo "FATAL: could not set the managed OpenTelemetry scope on ${HOST_CLUSTER_NAME}: the cluster kept running operations for $((HOST_OTEL_WAIT_ATTEMPTS * HOST_OTEL_WAIT_DELAY_S))s, or the update failed (above)." >&2
+  echo "       Re-run with --skip-host-cluster once \`gcloud container operations list --project=${PROJECT_ID} --filter=status!=DONE\` is empty." >&2
+  exit 1
+fi
 echo "✓ Managed OpenTelemetry scope ${HOST_OTEL_SCOPE} set on ${HOST_CLUSTER_NAME}"
 
 if [ "${SKIP_FLEET}" != "true" ]; then
@@ -866,8 +1203,10 @@ if [ "${SKIP_FLEET}" != "true" ]; then
     # resources read the Gateway API CRDs at plan time, and those exist only
     # once GKE has created seeded-a with gateway_api_config. The first apply
     # creates that cluster on its own; on a project that has it, it changes
-    # nothing.
-    tofu apply -auto-approve -var="project_id=${PROJECT_ID}" -target=google_container_cluster.seeded_a
+    # nothing. The ComputeClass fixture's kubernetes_manifest (defects-c.tf)
+    # reads the ComputeClass CRD the same way, which GKE installs with
+    # seeded-c, so the first apply targets that cluster too.
+    tofu apply -auto-approve -var="project_id=${PROJECT_ID}" -target=google_container_cluster.seeded_a -target=google_container_cluster.seeded_c
     tofu apply -auto-approve -var="project_id=${PROJECT_ID}"
   )
 else
@@ -914,8 +1253,9 @@ if [ -n "${PEM_FILE}" ] && [ -n "$(gcloud kms keys versions list \
   --keyring="github-token-minter-keyring" --key="github-token-minter-key" \
   --filter="state=ENABLED" --format='value(name)' 2>/dev/null)" ]; then
   echo -e "\n==> [Step 4/5] ✓ github-token-minter-key already has an ENABLED version; skipping import."
-  echo "    The chart pins cryptoKeyVersions/1 (values.yaml:305), so a second import would"
-  echo "    add a version the minter never uses but the verifier probes instead."
+  echo "    A lease deploys the key version the project's row of hack/eval/minter-apps.txt"
+  echo "    names; if the key does not hold that version, import it by hand"
+  echo "    (docs/ci-pool-projects.md 5.2)."
   PEM_FILE=""
   SKIP_PEM_IMPORT=true
 fi
@@ -953,7 +1293,7 @@ if [ -n "${PEM_FILE}" ]; then
 elif [ "${SKIP_PEM_IMPORT:-false}" != "true" ]; then
   echo -e "\n==> [Step 4/5] ⚠️ Note: No --pem-file provided."
   echo "Cloud KMS key 'github-token-minter-key' is in PENDING_IMPORT state."
-  echo "You MUST run 'minty tools import-pk' to enable version 1 before setting EVAL_GITHUB_APP_ID in Prow."
+  echo "You MUST run 'minty tools import-pk' to enable the version the project's row of hack/eval/minter-apps.txt names before a lease can deploy the minter."
 fi
 
 # The sweep signs the same App's JWT with this project's copy of the key. The
@@ -978,7 +1318,7 @@ echo -e "\n==> [Step 5/5] Running Pre-Flight Verification..."
 # abort the whole run on that, so the code is captured instead.
 VERIFY_RC=0
 python3 "${REPO_ROOT}/scripts/verify_ci_pool_project.py" \
-  --project-id="${PROJECT_ID}" --location="${REGION}" --app-id="${APP_ID}" || VERIFY_RC=$?
+  --project-id="${PROJECT_ID}" --location="${REGION}" ${VERIFY_APP_ARGS[@]+"${VERIFY_APP_ARGS[@]}"} || VERIFY_RC=$?
 
 if [ "${VERIFY_RC}" -eq 1 ]; then
   echo -e "\nFATAL: pre-flight verification failed for ${PROJECT_ID}." >&2
@@ -1001,13 +1341,15 @@ if [ "${VERIFY_RC}" -eq 2 ] && [ -t 0 ]; then
   fi
   echo "and check that ${GITOPS_REPO} is listed. To add it: Configure -> Repository"
   echo "access -> leave \"Only select repositories\" selected -> add the repo -> Save."
+  echo "Check ${PROJECT_REPO} the same way; the verifier below doesn't read it, so"
+  echo "this check is the only one it gets."
   echo "Do not switch to \"All repositories\"; that list is what keeps the App off"
   echo "every other repository in the org."
   # Every `read` is `|| ...`: at EOF it returns nonzero, which under `set -e`
   # would kill the run at the prompt, and an unanswered prompt has to land on
   # "unconfirmed" rather than fall through into asserting the opposite.
   REPO_CONFIRMED=""
-  read -r -p "Is it listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
+  read -r -p "Are both listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
   # "No" is a pause, not a dead end -- the operator is at the keyboard and the
   # fix is a browser tab away, so waiting beats ending the run and making them
   # go and find the verifier's re-run invocation. Ctrl-C here is safe: nothing
@@ -1019,7 +1361,7 @@ if [ "${VERIFY_RC}" -eq 2 ] && [ -t 0 ]; then
       # answered the question it was asking -- the operator confirmed nothing.
       echo "Add it now, then answer again (Ctrl-C to finish later)."
       REPO_CONFIRMED=""
-      read -r -p "Is ${GITOPS_REPO} listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
+      read -r -p "Are ${GITOPS_REPO} and ${PROJECT_REPO} listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
       case "${REPO_CONFIRMED}" in
         [yY] | [yY][eE][sS]) REPO_CONFIRMED="yes" ;;
         *) REPO_CONFIRMED="" ;;
@@ -1031,7 +1373,7 @@ if [ "${VERIFY_RC}" -eq 2 ] && [ -t 0 ]; then
     echo
     VERIFY_RC=0
     python3 "${REPO_ROOT}/scripts/verify_ci_pool_project.py" \
-      --project-id="${PROJECT_ID}" --location="${REGION}" --app-id="${APP_ID}" \
+      --project-id="${PROJECT_ID}" --location="${REGION}" ${VERIFY_APP_ARGS[@]+"${VERIFY_APP_ARGS[@]}"} \
       --confirmed-repo-in-app-installation || VERIFY_RC=$?
   fi
 fi
@@ -1052,13 +1394,14 @@ if [ "${SKIP_FLEET}" != "true" ]; then
   echo "      (§3.4 unattached-disk 30d, §3.7 idle-nodepool 7d); add them to today."
   echo ""
 fi
-# --app-id and --location are spelled out even though the verifier defaults to
-# these same values: the operator may have passed --app-id or --region to this
-# script, and a hint that omits them silently verifies a different App or region
-# than the one just provisioned.
+# --location is spelled out even though the verifier defaults to the same
+# value, and --app-id when the operator passed one to this script: a hint that
+# omits them silently verifies a different App or region than the one just
+# provisioned. Without --app-id the verifier reads the project's row, as this
+# script did.
 reverify_hint() {
   echo "    python3 scripts/verify_ci_pool_project.py --project-id ${PROJECT_ID} \\"
-  echo "      --app-id ${APP_ID} --location ${REGION} \\"
+  echo "      ${VERIFY_APP_ARGS[*]:+${VERIFY_APP_ARGS[*]} }--location ${REGION} \\"
   echo "      --confirmed-repo-in-app-installation"
 }
 

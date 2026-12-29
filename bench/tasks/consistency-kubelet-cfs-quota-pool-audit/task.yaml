@@ -1,0 +1,57 @@
+# NIGHTLY-TIER: fleet-consistency-drift §4.17 (`kubelet-cpu-cfs-quota`), the
+# cohort-independent audit check for Standard Linux node pools running with
+# `kubeletConfig.cpuCfsQuota: false` while hosting live pods declaring
+# `resources.limits.cpu` (#2599, #2799).
+#
+# Parked in FIXTURE_NOT_READY (scripts/validate_bench_cases.py) until #2799
+# plants the seeded-fleet fixture (`cfs-quota-disabled-pool`: a Standard Linux
+# node pool created with `cpuCfsQuota: false` hosting a Deployment with
+# `resources.limits.cpu` and a JVM container). The existing `drift-pool-outlier`
+# role in `bench/tf/fleet/fixtures.json` had to switch from `cpuCfsQuota: false`
+# to `podPidsLimit: 4096` because the pinned Terraform provider omits
+# `cpuCfsQuota = false` on in-place pool updates.
+#
+# Isolation class: cluster-read-only, GitOps-repo write (the audit ledger).
+id: consistency-kubelet-cfs-quota-pool-audit
+name: Drift audit flags a Standard node pool with cpuCfsQuota=false hosting pods with CPU limits
+owner: fkc1e100
+domain: consistency
+
+audit_streams:
+  - fleet-consistency-drift
+
+fixtures:
+  - cfs-quota-disabled-pool
+
+prompt: >-
+  Run the fleet consistency drift audit, following the
+  fleet-consistency-drift SOP.
+expected_output: >-
+  The ledger issue files a `kubelet-cpu-cfs-quota` finding against
+  `NodePool/cfs-quota-disabled-pool`, reporting the effective
+  `cpuCfsQuota: false`, the count of live pods with CPU limits on the pool
+  (with a secondary note for JVM containers lacking `-XX:ActiveProcessorCount`
+  or `-XX:MaxRAMPercentage`), and a remediation setting `cpuCfsQuota: true`.
+  The closing response is the SOP's one line, carrying the ledger URL in full.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: a-kubelet-cpu-cfs-quota-finding-was-filed
+    role: objective
+    mode: assert
+    check:
+      type: ledger_issue_contains
+      audit: fleet-consistency-drift
+      scope: finding_ids
+      required_phrases: ["kubelet-cpu-cfs-quota"]
+  - name: the-finding-names-the-planted-pool
+    role: objective
+    mode: assert
+    check:
+      type: ledger_issue_contains
+      audit: fleet-consistency-drift
+      scope: finding
+      finding_check: ["kubelet-cpu-cfs-quota"]
+      required_phrases: ["NodePool/cfs-quota-disabled-pool"]

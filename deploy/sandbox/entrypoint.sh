@@ -16,6 +16,9 @@ DATA="${SANDBOX_DATA:-/opt/data}"
 SSHD_STATE="${SANDBOX_SSHD_STATE:-/var/lib/sandbox-sshd}"
 AUTHORIZED_KEYS_SRC="${SANDBOX_AUTHORIZED_KEYS:-/etc/ssh-authorized/authorized_keys}"
 DEFAULTS="${SANDBOX_DEFAULTS:-/opt/defaults}"
+# The lock credential_proxy_client.py takes beside $DATA/.kubeconfig before it merges a context
+# into it (KUBECONFIG_LOCK_NAME there, for a kubeconfig named `.kubeconfig`).
+readonly KUBECONFIG_LOCK_NAME="..kubeconfig.lock"
 
 # Which Hermes homes get a copy of the image's trees, as paths under $DATA with
 # `.` meaning $DATA itself. The agent pod keeps one home per profile and its
@@ -48,6 +51,17 @@ SANDBOX_IMAGE_TREES="${SANDBOX_IMAGE_TREES:-}"
 SANDBOX_MOUNTINFO="${SANDBOX_MOUNTINFO:-/proc/self/mountinfo}"
 IMAGE_TREES_READ_ONLY_MOUNTS="read-only-mounts"
 PREPARE_IMAGE_TREES_ARG="--prepare-image-trees"
+# The memory guard the image installs, and the pause before restarting it if
+# it exits.
+SHELL_MEMORY_GUARD="${SHELL_MEMORY_GUARD:-/usr/local/libexec/shell-memory-guard}"
+SHELL_MEMORY_GUARD_RESTART_SECONDS=5
+# What the kubectl admission (kubectl-admit.py) reads, root-owned so a session cannot
+# change it: the cost table's tier, the container's memory limit, and the state
+# directory every session user shares for its reservations.
+SANDBOX_KUBECTL_COST_TIER_FILE="/run/kube-agents-sandbox/kubectl-cost-tier"
+SANDBOX_MEMORY_LIMIT_FILE="/run/kube-agents-sandbox/memory-limit-bytes"
+SANDBOX_KUBECTL_ADMISSION_DIR="/run/kube-agents-sandbox/kubectl-admission"
+SANDBOX_KUBECTL_COST_TIER_DEFAULT="default"
 
 # The SQLite databases the agent pod keeps in each of those homes, which this
 # container has no copy of. Step 1b puts a directory at every one of them so a
@@ -66,7 +80,23 @@ SANDBOX_SCOPE_DECLARED_FILE="/run/kube-agents-sandbox/scope-declared"
 # automatic remediation pull requests (off when "false"), read by audit_report.py
 # from the root-owned file below first, then from the session's environment.
 SANDBOX_AUDIT_AUTO_PROMOTE_FILE="/run/kube-agents-sandbox/audit-auto-promote"
-SANDBOX_FORWARDED_ENV_NAMES="CREDENTIAL_PROXY_URL CREDENTIAL_PROXY_TOKEN_FILE KUBE_CONTEXT_NAME GKE_PROJECT_ID GKE_CLUSTER_NAME GKE_LOCATION KUBEAGENTS_SCOPE_DECLARED KUBEAGENTS_AUDIT_AUTO_PROMOTE"
+# KUBEAGENTS_POST_MERGE_CHECK, KUBEAGENTS_AUTOMERGE, KUBEAGENTS_DIAL: the
+# earned-autonomy switches, normalised by the operator and "off" when unset,
+# read by kubeagents_switches.py from the root-owned files below first, then
+# from the session's environment.
+SANDBOX_POST_MERGE_CHECK_FILE="/run/kube-agents-sandbox/post-merge-check"
+SANDBOX_AUTOMERGE_FILE="/run/kube-agents-sandbox/automerge"
+SANDBOX_DIAL_FILE="/run/kube-agents-sandbox/dial"
+# FLEET_AUDIT_REPORT_STORE: the fleet-audit scripts' report store switch, which
+# the operator renders as "broker" on the shell container (#6110). The scripts
+# read it in the session; set on the container alone it never reaches them, and
+# they would keep the sandbox's local store.
+# CREDENTIAL_PROXY_EXEC_URL: the exec tier's URL, which the shim sends kubectl,
+# gcloud and Cloud API relay calls to when the operator set it, falling back on
+# CREDENTIAL_PROXY_URL when no connection can be made or the URL is malformed.
+# Unforwarded, a session would always take the fallback and nothing would say
+# so.
+SANDBOX_FORWARDED_ENV_NAMES="CREDENTIAL_PROXY_URL CREDENTIAL_PROXY_EXEC_URL CREDENTIAL_PROXY_TOKEN_FILE KUBE_PROXY_URL KUBE_PROXY_CA_FILE KUBE_CONTEXT_NAME GKE_PROJECT_ID GKE_CLUSTER_NAME GKE_LOCATION GOOGLE_CLOUD_UNIVERSE_DOMAIN KUBEAGENTS_SCOPE_DECLARED KUBEAGENTS_AUDIT_AUTO_PROMOTE KUBEAGENTS_POST_MERGE_CHECK KUBEAGENTS_AUTOMERGE KUBEAGENTS_DIAL FLEET_AUDIT_REPORT_STORE"
 
 # Nearly every name under $DATA is owned by uid 1000 -- the image trees step 1a
 # stages are root's, everything else is the model's -- and all of it survives a
@@ -479,6 +509,128 @@ MARKER
   done
 done
 
+write_kube_proxy_kubeconfig() {
+  local target_file="$1"
+  local ctx="$2"
+  shift 2
+  local extra_ctxs=("$@")
+  local seen=" ${ctx} "
+  local filtered_extras=()
+  local extra
+  for extra in ${extra_ctxs[@]+"${extra_ctxs[@]}"}; do
+    [ -n "$extra" ] || continue
+    case "$seen" in
+    *" ${extra} "*) continue ;;
+    esac
+    seen="${seen}${extra} "
+    filtered_extras+=("$extra")
+  done
+  {
+    cat <<EOF
+apiVersion: v1
+kind: Config
+clusters:
+- name: ${ctx}
+  cluster:
+    server: ${KUBE_PROXY_URL%/}/clusters/${ctx}
+    certificate-authority: ${ca_file}
+EOF
+    for extra in ${filtered_extras[@]+"${filtered_extras[@]}"}; do
+      cat <<EOF
+- name: ${extra}
+  cluster:
+    server: ${KUBE_PROXY_URL%/}/clusters/${extra}
+    certificate-authority: ${ca_file}
+EOF
+    done
+    cat <<EOF
+users:
+- name: kube-proxy-caller
+  user:
+    tokenFile: ${token_file}
+contexts:
+- name: ${ctx}
+  context:
+    cluster: ${ctx}
+    user: kube-proxy-caller
+EOF
+    for extra in ${filtered_extras[@]+"${filtered_extras[@]}"}; do
+      cat <<EOF
+- name: ${extra}
+  context:
+    cluster: ${extra}
+    user: kube-proxy-caller
+EOF
+    done
+    cat <<EOF
+current-context: ${ctx}
+EOF
+  } >"$target_file"
+  chown agent:agent "$target_file"
+  chmod 0600 "$target_file"
+}
+
+# A rewritten kubeconfig keeps its file's current-context, which is all the
+# credential-proxy kubectl shim of an image from before the kube-proxy reads: it
+# sends that name to the broker and ignores server, certificate-authority and
+# tokenFile. A sandbox rolled back past the kube-proxy therefore reaches the
+# same cluster through these files without regenerating them.
+if [ -n "${KUBE_PROXY_URL:-}" ]; then
+  default_ctx="${KUBE_CONTEXT_NAME:-in-cluster}"
+  ca_file="${KUBE_PROXY_CA_FILE:-/var/run/secrets/kubeagents/kube-proxy-ca/ca.crt}"
+  token_file="${CREDENTIAL_PROXY_TOKEN_FILE:-/var/run/secrets/kubeagents/credential-proxy/token}"
+  clear_symlinks_under_data "$DATA/.kubeconfig"
+  displace_if_not_a_regular_file "$DATA/.kubeconfig"
+  discovered_ctxs=()
+  if [ -f "$DATA/.kubeconfig" ] && [ "$(stat -c '%h %U' "$DATA/.kubeconfig" 2>/dev/null || true)" = "1 agent" ]; then
+    while IFS= read -r existing_ctx; do
+      existing_ctx="$(printf '%s' "$existing_ctx" | tr -d "'\"[:space:]")"
+      case "$existing_ctx" in
+      *[!A-Za-z0-9._-]* | "") continue ;;
+      esac
+      discovered_ctxs+=("$existing_ctx")
+    done < <(awk '/^[[:space:]]*-[[:space:]]*name:[[:space:]]*gke_/{sub(/^[[:space:]]*-[[:space:]]*name:[[:space:]]*/,""); print}' "$DATA/.kubeconfig" 2>/dev/null || true)
+  fi
+  for kc in \
+    "$DATA/kubeconfig.yaml" \
+    "$DATA/.kube/config" \
+    "$DATA"/.kubeconfigs/kubeconfig*.yaml \
+    "$DATA"/profiles/*/kubeconfig.yaml \
+    "$DATA"/profiles/*/.kubeconfigs/kubeconfig*.yaml; do
+    if [ ! -e "$kc" ] && [ ! -L "$kc" ]; then
+      continue
+    fi
+    clear_symlinks_under_data "$kc"
+    if [ ! -f "$kc" ]; then
+      continue
+    fi
+    if [ "$(stat -c '%h %U' "$kc" 2>/dev/null || true)" != "1 agent" ]; then
+      continue
+    fi
+    kc_ctx="$(awk '/^current-context:/{sub(/^current-context:[[:space:]]*/,""); print; exit}' "$kc" 2>/dev/null | tr -d "'\"[:space:]" || true)"
+    if [ -z "$kc_ctx" ]; then
+      kc_ctx="$default_ctx"
+    fi
+    case "$kc_ctx" in
+    *[!A-Za-z0-9._-]* | "") continue ;;
+    esac
+    discovered_ctxs+=("$kc_ctx")
+    if grep -q "gke-gcloud-auth-plugin" "$kc" 2>/dev/null; then
+      write_kube_proxy_kubeconfig "$kc" "$kc_ctx" || log "WARNING: could not rewrite legacy kubeconfig $kc"
+    fi
+  done
+  write_kube_proxy_kubeconfig "$DATA/.kubeconfig" "$default_ctx" ${discovered_ctxs[@]+"${discovered_ctxs[@]}"}
+  # The client's lock beside that kubeconfig is on the volume, so it outlives the pod. A client
+  # from before only the kubeconfig's owner made the lock left one owned by whoever called first:
+  # after a root `kubectl --context`, one the agent user cannot open, and its merges then stopped.
+  # No session runs yet, so nothing holds the lock: remove it, and the agent's next merge makes its
+  # own. Only a file or a link under that name; `rm` unlinks the name and follows no link.
+  kubeconfig_lock="$DATA/$KUBECONFIG_LOCK_NAME"
+  if [ -L "$kubeconfig_lock" ] || [ -f "$kubeconfig_lock" ]; then
+    rm -f -- "$kubeconfig_lock" || log "WARNING: could not remove the kubeconfig lock $kubeconfig_lock"
+  fi
+fi
+
 # 2. The agent's public key. Failing loudly here is the point: without it sshd
 #    starts perfectly happily and every connection is refused with "Permission
 #    denied (publickey)", which reads like a key mismatch on the agent side and
@@ -549,9 +701,10 @@ done
 #    may hold values that have no business inside the sandbox, and copying it
 #    wholesale is how one of them ends up readable there.
 #
-#    CREDENTIAL_PROXY_URL is the one that has to make it across. Without it the
-#    kubectl and gcloud wrappers exit 1 with "CREDENTIAL_PROXY_URL is not
-#    configured" (agents/platform/scripts/credential_proxy_client.py).
+#    CREDENTIAL_PROXY_URL is the one that has to make it across. Without it and
+#    without CREDENTIAL_PROXY_EXEC_URL, the kubectl and gcloud wrappers exit 1
+#    with "CREDENTIAL_PROXY_URL is not configured"
+#    (agents/platform/scripts/credential_proxy_client.py).
 #
 #    A generated sshd drop-in rather than an /etc/profile.d script, which is
 #    what this originally was: profile.d is read by login shells only, and
@@ -586,7 +739,7 @@ SANDBOX_SSHD_DROPIN=/etc/ssh/sshd_config.d/10-sandbox-env.conf
 SANDBOX_PATH=/opt/vcs/bin:/opt/credential-proxy/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 # /opt/vcs/bin holds the only `git` in the sandbox, the credential-free wrapper
 # (deploy/sandbox/vcs-git.sh); /opt/credential-proxy/bin holds gcloud and
-# kubectl and nothing named git or gh, so the order between the two decides
+# nothing named kubectl, git or gh, so the order between the two decides
 # nothing. Login shells get the same prepend from /etc/profile.d/vcs-path.sh,
 # because /etc/profile overwrites this PATH before profile.d runs.
 setenv_args="PATH=\"$SANDBOX_PATH\" HERMES_HOME=\"$DATA\" PLATFORM_AGENT_HOME=\"$DATA\""
@@ -631,6 +784,11 @@ chmod 0644 "$SANDBOX_SCOPE_DECLARED_FILE"
 # operator who turned the sweep off must not have a session turn it back on.
 printf '%s\n' "${KUBEAGENTS_AUDIT_AUTO_PROMOTE:-true}" >"$SANDBOX_AUDIT_AUTO_PROMOTE_FILE"
 chmod 0644 "$SANDBOX_AUDIT_AUTO_PROMOTE_FILE"
+# And the earned-autonomy switches, so a session cannot turn one on.
+printf '%s\n' "${KUBEAGENTS_POST_MERGE_CHECK:-off}" >"$SANDBOX_POST_MERGE_CHECK_FILE"
+printf '%s\n' "${KUBEAGENTS_AUTOMERGE:-off}" >"$SANDBOX_AUTOMERGE_FILE"
+printf '%s\n' "${KUBEAGENTS_DIAL:-off}" >"$SANDBOX_DIAL_FILE"
+chmod 0644 "$SANDBOX_POST_MERGE_CHECK_FILE" "$SANDBOX_AUTOMERGE_FILE" "$SANDBOX_DIAL_FILE"
 # Fail here rather than in sshd. An invalid drop-in makes sshd exit during
 # startup with a message about /etc/ssh/sshd_config.d/10-sandbox-env.conf, a
 # file that exists in no source tree; `-t` names it while the entrypoint is
@@ -640,9 +798,61 @@ if ! sshd -t; then
   exit 1
 fi
 if [ -z "${CREDENTIAL_PROXY_URL:-}" ]; then
-  log "CREDENTIAL_PROXY_URL is unset — kubectl and gcloud will report that"
-  log "they are not configured, and the version-control verbs cannot reach the"
-  log "broker."
+  if [ -z "${CREDENTIAL_PROXY_EXEC_URL:-}" ]; then
+    log "CREDENTIAL_PROXY_URL is unset — kubectl and gcloud will report that"
+    log "they are not configured, and the version-control verbs cannot reach the"
+    log "broker."
+  else
+    log "CREDENTIAL_PROXY_URL is unset — kubectl and gcloud reach the exec tier"
+    log "with no fallback, and the version-control verbs cannot reach the broker."
+  fi
+fi
+
+if [ -n "${KUBE_PROXY_URL:-}" ] && id -u hermes >/dev/null 2>&1; then
+  install -d -m 0700 -o hermes -g hermes /home/hermes/.kube
+  cp "$DATA/.kubeconfig" /home/hermes/.kube/config
+  chown hermes:hermes /home/hermes/.kube/config
+  chmod 0600 /home/hermes/.kube/config
+fi
+
+# The kubectl admission's inputs. The tier is a plain lowercase word or the
+# default (the operator already normalises it); the limit is the downward-API
+# figure, or nothing, and the admission then reads cgroup v2 memory.max. The
+# state directory is world-writable with the sticky bit, as /tmp is, so every
+# session user can book and release its own reservations and nobody else's.
+tier="${KUBEAGENTS_KUBECTL_COST_TIER:-$SANDBOX_KUBECTL_COST_TIER_DEFAULT}"
+case "$tier" in
+  # Character classes, not ranges: in some locales [a-z] also matches capitals.
+  [[:lower:]]*) case "$tier" in *[![:lower:][:digit:]-]*) tier="$SANDBOX_KUBECTL_COST_TIER_DEFAULT" ;; esac ;;
+  *) tier="$SANDBOX_KUBECTL_COST_TIER_DEFAULT" ;;
+esac
+printf '%s\n' "$tier" >"$SANDBOX_KUBECTL_COST_TIER_FILE"
+chmod 0644 "$SANDBOX_KUBECTL_COST_TIER_FILE"
+case "${SANDBOX_MEMORY_LIMIT_BYTES:-}" in
+  '' | *[!0-9]*) : >"$SANDBOX_MEMORY_LIMIT_FILE" ;;
+  *) printf '%s\n' "$SANDBOX_MEMORY_LIMIT_BYTES" >"$SANDBOX_MEMORY_LIMIT_FILE" ;;
+esac
+chmod 0644 "$SANDBOX_MEMORY_LIMIT_FILE"
+install -d -m 1777 "$SANDBOX_KUBECTL_ADMISSION_DIR" "$SANDBOX_KUBECTL_ADMISSION_DIR/reservations" \
+  "$SANDBOX_KUBECTL_ADMISSION_DIR/slots" "$SANDBOX_KUBECTL_ADMISSION_DIR/waiting"
+for state_file in ledger.lock events.log; do
+  : >"$SANDBOX_KUBECTL_ADMISSION_DIR/$state_file"
+  chmod 0666 "$SANDBOX_KUBECTL_ADMISSION_DIR/$state_file"
+done
+
+# The memory guard (shell-memory-guard.py), as root and before sshd, so the
+# sessions sshd starts cannot stop it. A loop restarts it if it ever exits;
+# without it one oversized command OOMKills the container and every session.
+# Not in the prepare step: that run exits before sshd starts.
+if [ -x "$SHELL_MEMORY_GUARD" ]; then
+  (
+    while true; do
+      python3 -I "$SHELL_MEMORY_GUARD" || log "shell memory guard exited with $?; restarting"
+      sleep "$SHELL_MEMORY_GUARD_RESTART_SECONDS"
+    done
+  ) &
+else
+  log "shell memory guard $SHELL_MEMORY_GUARD is missing; an oversized command can OOMKill this container"
 fi
 
 log "ready; starting $*"

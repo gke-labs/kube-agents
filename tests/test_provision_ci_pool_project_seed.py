@@ -75,7 +75,7 @@ case "$1 $2" in
     [ "${FAKE_MANIFEST_PRESENT:-0}" = "1" ] && { echo '{"sha":"def"}'; exit 0; }
     [ "${FAKE_MANIFEST_READ_FAILS:-0}" = "1" ] && { echo "gh: HTTP 502" >&2; exit 1; }
     echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
-  "api /orgs/gke-agentic/installations") exit 0 ;;
+  "api --paginate") exit 0 ;;
   "api -X") echo '{}'; exit 0 ;;
 esac
 echo "fake gh: unexpected call: $*" >&2
@@ -124,6 +124,12 @@ class ProvisionGitopsRepoSeedTest(unittest.TestCase):
                 "APP_ID": "4675512",
                 "LEDGER_APP_ID": "4739812",
                 "LEDGER_INSTALLATION_ID": "1",
+                # Set beside the two above by ledger_reader_for_project, which
+                # runs after the arguments are parsed, outside this section.
+                "LEDGER_SHARD": "0",
+                "LEDGER_SHARD_COUNT": "1",
+                "LEDGER_READER_SHARD_SIZE": "10",
+                "LEDGER_READER_NUMBER": "1",
             }
         )
         proc = subprocess.run(

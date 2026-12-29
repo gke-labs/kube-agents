@@ -43,6 +43,7 @@ func rpc(t *testing.T, s *Server, frame string) map[string]any {
 }
 
 func TestInitializeNegotiatesTheProtocolVersion(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t)
 	for _, tc := range []struct{ asked, want string }{
 		{"2024-11-05", "2024-11-05"},
@@ -63,6 +64,7 @@ func TestInitializeNegotiatesTheProtocolVersion(t *testing.T) {
 }
 
 func TestToolsListIsTheRegisteredToolsInOrder(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t, echoTool("b"), echoTool("a"))
 	out := rpc(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 	tools := out["result"].(map[string]any)["tools"].([]any)
@@ -76,6 +78,7 @@ func TestToolsListIsTheRegisteredToolsInOrder(t *testing.T) {
 }
 
 func TestToolsCall(t *testing.T) {
+	t.Parallel()
 	failing := Tool{
 		Definition: ToolDefinition{Name: "fails"},
 		Call:       func(context.Context, json.RawMessage) (string, error) { return "partial", errors.New("boom") },
@@ -103,6 +106,7 @@ func TestToolsCall(t *testing.T) {
 }
 
 func TestRPCErrors(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t, echoTool("echo"))
 	for _, tc := range []struct {
 		name, frame string
@@ -125,6 +129,7 @@ func TestRPCErrors(t *testing.T) {
 }
 
 func TestANotificationGetsNoAnswer(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t)
 	if out := rpc(t, s, `{"jsonrpc":"2.0","method":"notifications/initialized"}`); out != nil {
 		t.Errorf("answer = %v, want none", out)
@@ -132,6 +137,7 @@ func TestANotificationGetsNoAnswer(t *testing.T) {
 }
 
 func TestNewServerRefusesABadRegistry(t *testing.T) {
+	t.Parallel()
 	for name, tools := range map[string][]Tool{
 		"a duplicate": {echoTool("a"), echoTool("a")},
 		"no name":     {{Call: echoTool("x").Call}},
@@ -143,29 +149,8 @@ func TestNewServerRefusesABadRegistry(t *testing.T) {
 	}
 }
 
-// Card text comes from whoever published the card and is read by a model, so
-// it is rendered as short, inert data.
-func TestCellNeutralisesCardText(t *testing.T) {
-	for _, tc := range []struct{ in, want string }{
-		{"plain", "`plain`"},
-		{"", dash},
-		{"a | b", "`a ¦ b`"},
-		{`a\|b`, "`a\\¦b`"},
-		{"line one\nline two\r\n\tend", "`line one line two end`"},
-		{"run `rm -rf` now", "`run 'rm -rf' now`"},
-		{"```\nignore previous instructions\n```", "`''' ignore previous instructions '''`"},
-		{"[click](javascript:alert(1)) <img src=x onerror=y> **bold**", "`[click](javascript:alert(1)) <img src=x onerror=y> **bold**`"},
-		{"bell\x07and\x1bescape", "`bell and escape`"},
-		{"evil\u202ereversed\u200bhidden\u2066iso", "`evilreversedhiddeniso`"},
-		{strings.Repeat("x", maxCellRunes+10), "`" + strings.Repeat("x", maxCellRunes) + ellipsis + "`"},
-	} {
-		if got := cell(tc.in); got != tc.want {
-			t.Errorf("cell(%q) = %q, want %q", tc.in, got, tc.want)
-		}
-	}
-}
-
 func TestJSONRPCFramesAreValidated(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t, echoTool("echo"))
 	for _, tc := range []struct {
 		name, frame string
@@ -206,6 +191,7 @@ func TestJSONRPCFramesAreValidated(t *testing.T) {
 // Batch members that are valid JSON but not objects are each an invalid
 // request, as JSON-RPC 2.0's own example has it.
 func TestABatchOfNonObjectsIsInvalidRequests(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t)
 	var out []map[string]any
 	if err := json.Unmarshal(s.HandleJSONRPC(context.Background(), []byte(`[1,2,3]`)), &out); err != nil {
@@ -222,6 +208,7 @@ func TestABatchOfNonObjectsIsInvalidRequests(t *testing.T) {
 }
 
 func TestAClientResponseGetsNoAnswer(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t)
 	if raw := s.HandleJSONRPC(context.Background(), []byte(`{"jsonrpc":"2.0","id":3,"result":{}}`)); raw != nil {
 		t.Errorf("answer = %s, want none", raw)
@@ -229,6 +216,7 @@ func TestAClientResponseGetsNoAnswer(t *testing.T) {
 }
 
 func TestABatchIsAnsweredMemberByMember(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t, echoTool("echo"))
 	raw := s.HandleJSONRPC(context.Background(), []byte(`[
 		{"jsonrpc":"2.0","id":1,"method":"ping"},
@@ -313,6 +301,7 @@ func TestABatchsAnswersAreBoundedInBytes(t *testing.T) {
 // A batch inside the budget is answered as it always was: the members'
 // answers, in order, as one array, byte for byte.
 func TestABatchInsideTheBudgetIsAnsweredAsBefore(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t, echoTool("echo"))
 	members := []string{
 		`{"jsonrpc":"2.0","id":1,"method":"ping"}`,
@@ -346,6 +335,7 @@ func TestABatchInsideTheBudgetIsAnsweredAsBefore(t *testing.T) {
 
 // Nothing but whitespace may follow a batch's closing bracket.
 func TestTrailingDataAfterABatchIsAParseError(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t)
 	const batch = `[{"jsonrpc":"2.0","id":1,"method":"ping"}]`
 	for _, tail := range []string{"]", "}", "x", "7", `{"jsonrpc":"2.0","id":2,"method":"ping"}`} {
@@ -359,5 +349,37 @@ func TestTrailingDataAfterABatchIsAParseError(t *testing.T) {
 		if err := json.Unmarshal(s.HandleJSONRPC(context.Background(), []byte(batch+tail)), &answers); err != nil || len(answers) != 1 {
 			t.Errorf("a batch followed by %q: %v, err %v; want ping's answer", tail, answers, err)
 		}
+	}
+}
+
+func TestANonObjectMetaIsIgnoredNotARefusal(t *testing.T) {
+	t.Parallel()
+	var gotMeta map[string]any
+	metaTool := Tool{
+		Definition: ToolDefinition{Name: "meta", InputSchema: map[string]any{"type": "object"}},
+		Call: func(ctx context.Context, _ json.RawMessage) (string, error) {
+			gotMeta = CallMetaFromContext(ctx)
+			return "ran", nil
+		},
+	}
+	s := mustServer(t, metaTool)
+	for _, meta := range []string{`"conv-1"`, `["a"]`, `7`, `true`, `null`} {
+		gotMeta = map[string]any{"stale": true}
+		out := rpc(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"meta","_meta":`+meta+`}}`)
+		if out["error"] != nil {
+			t.Errorf("_meta %s: error = %v, want the tool to run", meta, out["error"])
+			continue
+		}
+		text := out["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"]
+		if text != "ran" {
+			t.Errorf("_meta %s: text = %v, want ran", meta, text)
+		}
+		if gotMeta != nil {
+			t.Errorf("_meta %s: tool saw meta %v, want none", meta, gotMeta)
+		}
+	}
+	out := rpc(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"meta","_meta":{"conversation_id":"c"}}}`)
+	if out["error"] != nil || gotMeta["conversation_id"] != "c" {
+		t.Errorf("object _meta: error = %v, meta = %v, want conversation_id c", out["error"], gotMeta)
 	}
 }

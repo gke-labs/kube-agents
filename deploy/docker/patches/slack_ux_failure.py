@@ -1,12 +1,14 @@
 """Lead a failure reply with its fact in bold, and offer its closing question as a Try again button.
 
 Installed into the image at ``/opt/hermes/gateway/slack_ux_failure.py``.
-``apply_slack_ux_failure.py`` wires five calls: the kanban notifier's
+``apply_slack_ux_failure.py`` wires four calls: the kanban notifier's
 ``build_wake_text`` calls :func:`note_wake`, ``_process_message_background``
 calls :func:`start`, ``send_final_ledgered`` brackets its send with
-:func:`begin` and :func:`end`, ``SlackAdapter._maybe_blocks`` hands its
-rendering to :func:`maybe_blocks`, and ``_run_agent_queued_followup`` calls
-:func:`drop`. With ``KAGE_SLACK_UX`` off :func:`note_wake` records nothing, so
+:func:`begin` and :func:`end`, and ``_run_agent_queued_followup`` calls
+:func:`drop`. No patch wires this module into Hermes' own Slack adapter, which an
+operator install does not run, so nothing in the image calls
+:func:`maybe_blocks`; the chat.notify stand-in asks :func:`chat_for`. With
+``KAGE_SLACK_UX`` off :func:`note_wake` records nothing, so
 no reply is marked and every call returns what upstream would have.
 
 Upstream, and why it changes
@@ -59,7 +61,7 @@ A reply that arrives as edits to a streamed message, rather than through
 ``send_final_ledgered``, is drawn as upstream draws it, and its claim is
 dropped as an unsent one is.
 
-Under ``spec.mode: next`` a wake's reply in an alert's thread is sent by the
+Where the gateway holds the platform, a wake's reply in an alert's thread is sent by the
 kanban notifier's chat.notify stand-in (``kanban_chat_notify``), which has no
 blocks to hand :func:`maybe_blocks`. It asks :func:`chat_for` instead, under
 the same mark: the reply's first sentence as the headline, the rest as the
@@ -184,7 +186,7 @@ def _wake_note() -> str:
 
 def note_wake(sub: dict, wake_kinds: Iterable[str], text: str) -> None:
     """Mark ``sub``'s thread when this wake announces a failure on a platform whose
-    replies are laid out: Slack, or Google Chat under ``spec.mode: next``
+    replies are laid out: Slack, or Google Chat where the gateway serves it
     (``kanban_notifier.chat_ux_on``)."""
     try:
         if not _chat_ux_on(sub.get("platform")):
@@ -291,8 +293,8 @@ def _slack_key(source: Any) -> Optional[tuple[str, str, str]]:
 
 def _chat_ux_on(platform: Any) -> bool:
     """Whether ``platform``'s failure replies are laid out: Slack with the flag on, or Google
-    Chat with the flag on where the gateway serves it (``spec.mode: next``, where the A2A
-    gateway lays the reply out; under ``today`` Google Chat takes text). Anything wrong
+    Chat with the flag on where the gateway serves it (the A2A gateway lays the reply
+    out; Hermes's own Google Chat adapter takes text). Anything wrong
     reads as off."""
     name = str(platform or "").strip().lower()
     if not enabled():
@@ -516,8 +518,10 @@ def layout(content: str, in_thread: bool) -> Optional[dict]:
     step = (step or _held.get()) if in_thread else ""
     content = _moments.visible_text(content) or content if _moments is not None else content
     _bolded, offer = present(content)
-    if step and _chat.command_word(step):
+    if step and _chat.command_word(_chat._button_text(step)):
         # A step the gateway would act on as a command is no choice; the question's Try again stands.
+        # Read as its button reads it, format characters gone, so a command hidden by a zero-width
+        # character falls back to Try again here rather than leaving the reply with no button.
         step = ""
     return _chat.failure_message(content, bool((step or offer) and in_thread), step)
 

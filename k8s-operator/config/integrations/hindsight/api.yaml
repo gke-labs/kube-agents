@@ -95,10 +95,10 @@ spec:
               value: http://inference-gateway/v1
             - name: HINDSIGHT_API_LLM_MODEL
               value: model-default
-            # LiteLLM runs with no master key — the agents authenticate to it the
-            # same way, with the literal string "none" (deploy/shared/defaults/
-            # config.yaml). The client library insists on a non-empty value, so
-            # this is a placeholder rather than a credential.
+            # A placeholder rather than a credential, as the agents send
+            # (deploy/shared/defaults/config.yaml): the client library insists on
+            # a non-empty value, and the gateway admits "none" as a keyless caller
+            # (config/integrations/litellm/base/litellm_caller_auth.py).
             - name: HINDSIGHT_API_LLM_API_KEY
               value: none
             # Omit `temperature` from every LLM call rather than send a value.
@@ -147,16 +147,21 @@ spec:
             # scored.
             - name: HINDSIGHT_API_RERANKER_LOCAL_BUCKET_BATCHING
               value: "true"
-          # The request covers steady state: at rest the API sits near 9m of
-          # CPU, and the request is what the scheduler places, what Autopilot
-          # bills and what a ResourceQuota counts, so it stays small. The limit
-          # is the ceiling recall may burst to: recall is CPU-bound on the
-          # cross-encoder reranker, which runs a transformer forward pass per
-          # candidate in-process (see docs/designs/memory.md, "What a recall
-          # costs"). CPU above the request is best-effort, so on a node shared
-          # with other CPU-heavy tenants the request is the number to raise,
-          # and an Autopilot cluster without Pod bursting resets the limit to
-          # the request, so raise the request there too if recall is slow.
+          # The memory request is sized to be livable as the limit: an
+          # Autopilot cluster without Pod bursting sets each limit equal to
+          # its request, and this container loads 1.4 GB of embedding and
+          # reranking model weights in process, which a 1Gi request clamped
+          # to 1Gi could not hold. 2Gi holds them with room to serve. The CPU
+          # request is above steady state (at rest the API sits near 9m) for
+          # the same clamp, so recall keeps half a core there; the request is
+          # what the scheduler places, what Autopilot bills and what a
+          # ResourceQuota counts, so it stays under one core. The limit is
+          # the ceiling recall may burst to where bursting is on: recall is
+          # CPU-bound on the cross-encoder reranker, which runs a transformer
+          # forward pass per candidate in-process (see docs/designs/memory.md,
+          # "What a recall costs"). CPU above the request is best-effort, so
+          # on a node shared with other CPU-heavy tenants the request is the
+          # number to raise.
           #
           # Do not raise the limit expecting a speedup — that experiment has
           # been run. Going from 500m/2 to 2/4 left recall latency unchanged. The
@@ -173,8 +178,8 @@ spec:
           # would leave this pod Pending forever.
           resources:
             requests:
-              cpu: 250m
-              memory: 1Gi
+              cpu: 500m
+              memory: 2Gi
             limits:
               cpu: "4"
               memory: 4Gi
@@ -212,9 +217,20 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 60
+          # Liveness reads /metrics, which the API serves in-process without
+          # the database, not /health, which fails while hindsight-postgresql
+          # is unavailable (#8439). A database move then takes the API out of
+          # rotation through readiness, which still reads /health, instead of
+          # restarting it: on GKE Autopilot the autoscaler moves the one
+          # postgres pod during scale-down, and each move had restarted the
+          # API. Measured on a dev install with postgres scaled to zero for 3
+          # minutes: /metrics answered 200 throughout, readiness took the pod
+          # out, and it came back about 25s after postgres did, with no restart.
+          # An HTTP path rather than a bare TCP check, so a process that still
+          # accepts connections but no longer answers is restarted.
           livenessProbe:
             httpGet:
-              path: /health
+              path: /metrics
               port: 8888
             periodSeconds: 10
             timeoutSeconds: 5

@@ -30,8 +30,12 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 import command_policy
+import forge_budget
 import credential_proxy
+import task_confinement
 import scoped_sa_pool
 import vcs_readings
 from credential_proxy import (
@@ -41,6 +45,8 @@ from credential_proxy import (
     Policy,
     ProxyMetrics,
 )
+
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
 
 # The vocabulary every label value must come from: lower-case words and
 # hyphens for tool, subcommand and status; a route prefix or `other` for the
@@ -52,6 +58,17 @@ _STATUS_CODE_LABEL = re.compile(r"^[0-9]{3}$")
 _SERIES = re.compile(r"^(?P<name>[a-z_]+)(?:\{(?P<labels>[^}]*)\})? (?P<value>-?[0-9.]+(?:e[+-]?[0-9]+)?)$")
 _LABEL_PAIR = re.compile(r'([a-z_]+)="((?:[^"\\]|\\.)*)"')
 _STUB_FAILING_EXIT = 3
+# The host serve() is handed for the metrics and health listeners: not the
+# loopback address, so an assertion that the listener bound on it cannot be
+# satisfied by a hard-coded loopback bind.
+_PROBE_HOST = "10.96.0.9"
+# The role shares `serve` installs on CredentialProxyHandler, whose class
+# default is None (unbounded). A test that calls `serve` puts them back: a later
+# class left with serve's bounded shares (session 2, scope 1 by default) gets
+# 503 busy when its next request beats the previous release.
+_SERVE_SHARES = (
+    "session_slots", "profile_slots", "scope_slots", "lifecycle", "readings_sweep", "proposal_listings",
+)
 
 
 def _parse(exposition):
@@ -126,7 +143,7 @@ class _BrokerFixture(unittest.TestCase):
         CredentialProxyHandler.authenticator = credential_proxy.NullAuthenticator()
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.endpoint = f"http://127.0.0.1:{self.server.server_port}"
@@ -305,7 +322,7 @@ class AbandonedCommandTest(unittest.TestCase):
         CredentialProxyHandler.enforce_read_only = True
         CredentialProxyHandler.authenticator = credential_proxy.NullAuthenticator()
         server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
@@ -380,7 +397,6 @@ def _budgeted_executor(case, admits, metrics, max_output_bytes=1024):
     )
     limit = (
         credential_proxy.BROKER_RESIDENT_RESERVE_BYTES
-        + credential_proxy.CONTENT_WORKSPACE_RESERVE_BYTES
         + admits * per_request
     )
     floor = min(admits, credential_proxy.BUDGET_MINIMUM_ADMITTED_REQUESTS)
@@ -738,10 +754,349 @@ class BrokerFailureLabelsTest(unittest.TestCase):
         self.assertEqual(1, _series(families, self.FAMILY, kind="exec_timeout", tool="other"))
 
 
+class ForgeBudgetSeriesTest(unittest.TestCase):
+    """The forge-call budget's series: calls sent by priority and provider,
+    calls held by priority, and the quota a provider last reported."""
+
+    CALLS = "kubeagents_vcs_forge_calls_total"
+    HELD = "kubeagents_vcs_forge_calls_held_total"
+    LIMIT = "kubeagents_vcs_forge_quota_limit"
+    REMAINING = "kubeagents_vcs_forge_quota_remaining"
+    LAG = "kubeagents_vcs_forge_job_lag_seconds"
+    LISTING_AGE = "kubeagents_vcs_forge_proposal_listing_oldest_age_seconds"
+    LISTING_NONE = "kubeagents_vcs_forge_proposal_listing_counted_none"
+    LISTING_UNKNOWN = "kubeagents_vcs_forge_proposal_listing_unknown_answers_total"
+
+    def test_no_budget_renders_no_series(self):
+        families = _parse(ProxyMetrics().render())
+        for family in (self.CALLS, self.HELD, self.LIMIT, self.REMAINING):
+            self.assertNotIn(family, families)
+
+    def test_calls_holds_and_the_least_remaining_quota_are_rendered(self):
+        metrics = ProxyMetrics()
+        budget = metrics.forge_budget = forge_budget.ForgeBudget(clock=lambda: 1_800_000_000.0)
+        acme = forge_budget.QuotaKey("github.com", "acme")
+        for _ in range(3):
+            budget.admit(acme, "github")
+        budget.admit(forge_budget.QuotaKey("gogs.example.com"), "gogs")
+        budget.observe(acme, "github", types.SimpleNamespace(limit=5000, remaining=400, reset_at=1_800_000_600.0))
+        budget.observe(
+            forge_budget.QuotaKey("github.com", "other"), "github",
+            types.SimpleNamespace(limit=12500, remaining=9000, reset_at=1_800_000_600.0),
+        )
+        with budget.named("readings-sweep"), self.assertRaises(Exception):
+            budget.admit(acme, "github")
+        families = _parse(metrics.render())
+        self.assertEqual(3, _series(families, self.CALLS, priority="1", provider="github"))
+        self.assertEqual(1, _series(families, self.CALLS, priority="1", provider="other"))
+        self.assertEqual(1, _series(families, self.HELD, priority="4"))
+        self.assertEqual(0, _series(families, self.HELD, priority="2"))
+        self.assertEqual(3, len(families[self.HELD]))
+        self.assertEqual(5000, _series(families, self.LIMIT, provider="github", resource="core"))
+        self.assertEqual(400, _series(families, self.REMAINING, provider="github", resource="core"))
+        self.assertEqual(1, len(families[self.REMAINING]))
+
+    def test_the_proposal_listing_s_lag_and_oldest_age_are_rendered(self):
+        metrics = ProxyMetrics()
+        self.assertNotIn(self.LAG, _parse(metrics.render()))
+        listing = metrics.proposal_listings = types.SimpleNamespace(
+            lag=lambda: 0.0, oldest_age=lambda: None, counted_none=lambda: {"not_found": 2},
+            unknown_answers=lambda: {"too_old": 7, "never_listed": 1},
+        )
+        families = _parse(metrics.render())
+        self.assertEqual(0, _series(families, self.LAG, job="proposal-listing"))
+        # Absent until a repository is listed.
+        self.assertEqual({}, families.get(self.LISTING_AGE, {}))
+        listing.lag, listing.oldest_age = (lambda: 75.5), (lambda: 640.25)
+        families = _parse(metrics.render())
+        self.assertEqual(75.5, _series(families, self.LAG, job="proposal-listing"))
+        self.assertEqual(640.25, _series(families, self.LISTING_AGE))
+        self.assertEqual(2, _series(families, self.LISTING_NONE, reason="not_found"))
+        self.assertEqual(0, _series(families, self.LISTING_NONE, reason="failed_refreshes"))
+        self.assertEqual(2, len(families[self.LISTING_NONE]))
+        # One series for each reason a repository is answered unknown, 0 included.
+        self.assertEqual(7, _series(families, self.LISTING_UNKNOWN, reason="too_old"))
+        self.assertEqual(1, _series(families, self.LISTING_UNKNOWN, reason="never_listed"))
+        self.assertEqual(0, _series(families, self.LISTING_UNKNOWN, reason="too_many_open"))
+        self.assertEqual(len(credential_proxy.proposal_listing.UNKNOWN_REASONS), len(families[self.LISTING_UNKNOWN]))
+        self.assertIn(f"# TYPE {self.LISTING_UNKNOWN} counter", metrics.render())
+
+    def test_each_quota_a_provider_counts_apart_is_its_own_series(self):
+        metrics = ProxyMetrics()
+        budget = metrics.forge_budget = forge_budget.ForgeBudget(clock=lambda: 1_800_000_000.0)
+        for resource, limit, remaining in (("core", 5000, 4812), ("search", 30, 0), ("graphql", 5000, 4990)):
+            budget.observe(
+                forge_budget.QuotaKey("github.com", "acme", resource), "github",
+                types.SimpleNamespace(limit=limit, remaining=remaining, reset_at=1_800_000_600.0),
+            )
+        # A second owner's search quota with more left: the least remaining is the one shown.
+        budget.observe(
+            forge_budget.QuotaKey("github.com", "other", "search"), "github",
+            types.SimpleNamespace(limit=30, remaining=29, reset_at=1_800_000_600.0),
+        )
+        families = _parse(metrics.render())
+        self.assertEqual(4812, _series(families, self.REMAINING, provider="github", resource="core"))
+        self.assertEqual(0, _series(families, self.REMAINING, provider="github", resource="search"))
+        self.assertEqual(30, _series(families, self.LIMIT, provider="github", resource="search"))
+        self.assertEqual(4990, _series(families, self.REMAINING, provider="github", resource="graphql"))
+        self.assertEqual(3, len(families[self.REMAINING]))
+        self.assertEqual(3, len(families[self.LIMIT]))
+
+    def test_a_quota_name_no_shipped_provider_declares_is_labelled_other(self):
+        metrics = ProxyMetrics()
+        budget = metrics.forge_budget = forge_budget.ForgeBudget(clock=lambda: 1_800_000_000.0)
+        for name, remaining in (("made-up-1", 7), ("made-up-2", 5)):
+            budget.observe(
+                forge_budget.QuotaKey("github.com", "acme", name), "github",
+                types.SimpleNamespace(limit=10, remaining=remaining, reset_at=1_800_000_600.0),
+            )
+        families = _parse(metrics.render())
+        self.assertEqual(5, _series(families, self.REMAINING, provider="github", resource="other"))
+        self.assertEqual(1, len(families[self.REMAINING]))
+
+
+class ForgePaceSeriesTest(unittest.TestCase):
+    """The pace series: a forge that reports no quota, the figure it is paced
+    at, what its repositories need, and the two warnings."""
+
+    WATCHED = "kubeagents_vcs_forge_pace_watched_seconds"
+    CALLS = "kubeagents_vcs_forge_pace_calls_per_hour"
+    REPOSITORIES = "kubeagents_vcs_forge_pace_repositories"
+    NEEDED = "kubeagents_vcs_forge_pace_needed_calls_per_hour"
+    REFUSALS = "kubeagents_vcs_forge_pace_refusals"
+    WARNING = "kubeagents_vcs_forge_pace_warning"
+    PER_PROVIDER = (CALLS, REPOSITORIES, NEEDED, REFUSALS, WARNING)
+
+    def setUp(self):
+        self.now = 1_800_000_000.0
+        self.metrics = ProxyMetrics()
+        self.budget = self.metrics.forge_budget = forge_budget.ForgeBudget(
+            clock=lambda: self.now, monotonic=lambda: self.now, calls_configured=True, calls_per_window=5000
+        )
+        self.budget.repositories = lambda: {
+            ("gitlab.example.com", ""): 2000,
+            ("gitlab.other.example", ""): 3000,
+            ("gitea.example.com", ""): 2000,
+            ("gogs.example.com", ""): 7,
+        }
+
+    def held_runs(self, host: str, provider: str, count: int = 3) -> None:
+        key = forge_budget.QuotaKey(host)
+        for _ in range(count):
+            with self.budget.named("issue-poll"):
+                for _ in range(10_000):
+                    try:
+                        self.budget.admit(key, provider)
+                    except Exception:
+                        break
+                    self.budget.answered(key, provider)
+            self.now += forge_budget.PACE_SLOT_SECONDS
+
+    def families(self):
+        return _parse(self.metrics.render())
+
+    def test_no_budget_renders_no_series(self):
+        families = _parse(ProxyMetrics().render())
+        for family in (self.WATCHED, *self.PER_PROVIDER):
+            self.assertNotIn(family, families)
+
+    def test_a_forge_that_reports_its_quota_has_the_watched_gauge_alone(self):
+        key = forge_budget.QuotaKey("github.com", "acme")
+        self.budget.admit(key, "github")
+        self.budget.observe(key, "github", types.SimpleNamespace(limit=5000, remaining=4000, reset_at=self.now + 600))
+        self.budget.answered(key, "github")
+        self.now += 90
+        families = self.families()
+        self.assertEqual(90, _series(families, self.WATCHED))
+        for family in self.PER_PROVIDER:
+            self.assertNotIn(family, families)
+
+    def test_a_forge_behind_its_figure_is_rendered_with_the_figure_it_needs(self):
+        # Gitea counts its limit over the hour, where a figure is named; GitLab's minute names none.
+        self.held_runs("gitea.example.com", "gitea")
+        families = self.families()
+        self.assertEqual(5000, _series(families, self.CALLS, provider="gitea", source="configured"))
+        self.assertEqual(2000, _series(families, self.REPOSITORIES, provider="gitea"))
+        # Two requests a listing on Gitea: 12 an hour a repository for the issue poll, not 6.
+        self.assertEqual(26666, _series(families, self.NEEDED, provider="gitea"))
+        self.assertEqual(0, _series(families, self.REFUSALS, provider="gitea"))
+        self.assertEqual(1, _series(families, self.WARNING, provider="gitea", warning="behind"))
+        self.assertEqual(0, _series(families, self.WARNING, provider="gitea", warning="refused"))
+        for family in self.PER_PROVIDER[:4]:
+            self.assertEqual(1, len(families[family]), family)
+
+    def test_a_refusing_forge_is_rendered_with_its_refusals(self):
+        key = forge_budget.QuotaKey("gitlab.example.com")
+        for _ in range(4):
+            self.budget.admit(key, "gitlab")
+            self.budget.refused(key, "gitlab")
+            self.now += 60
+        families = self.families()
+        self.assertEqual(4, _series(families, self.REFUSALS, provider="gitlab"))
+        self.assertEqual(1, _series(families, self.WARNING, provider="gitlab", warning="refused"))
+        self.assertEqual(0, _series(families, self.WARNING, provider="gitlab", warning="behind"))
+
+    def test_of_two_hosts_of_a_provider_the_one_with_a_warning_is_rendered_and_another_provider_beside_it(self):
+        quiet = forge_budget.QuotaKey("gitlab.other.example")
+        with self.budget.named("issue-poll"):
+            self.budget.admit(quiet, "gitlab")
+        self.budget.answered(quiet, "gitlab")
+        self.held_runs("gitlab.example.com", "gitlab")
+        # A provider the image does not ship is folded into `other`.
+        gogs = forge_budget.QuotaKey("gogs.example.com")
+        self.budget.admit(gogs, "gogs")
+        self.budget.answered(gogs, "gogs")
+        families = self.families()
+        # The quiet host needs more (3,000 repositories) and has no warning: the one behind is shown.
+        self.assertEqual(2000, _series(families, self.REPOSITORIES, provider="gitlab"))
+        self.assertEqual(1, _series(families, self.WARNING, provider="gitlab", warning="behind"))
+        self.assertEqual(7, _series(families, self.REPOSITORIES, provider="other"))
+        self.assertEqual(0, _series(families, self.WARNING, provider="other", warning="behind"))
+        # No job with a known cost asked on it, so no figure is needed.
+        self.assertIsNone(_series(families, self.NEEDED, provider="other"))
+        self.assertEqual(2, len(families[self.CALLS]))
+
+    def test_of_two_warned_hosts_of_a_provider_the_refusing_one_is_rendered(self):
+        # In host order the one behind comes first; the one that refuses is not hidden by it.
+        self.held_runs("a.gitlab.example", "gitlab")
+        refusing = forge_budget.QuotaKey("b.gitlab.example")
+        for _ in range(3):
+            self.budget.admit(refusing, "gitlab")
+            self.budget.refused(refusing, "gitlab")
+            self.now += 60
+        families = self.families()
+        self.assertEqual(1, _series(families, self.WARNING, provider="gitlab", warning="refused"))
+        self.assertEqual(0, _series(families, self.WARNING, provider="gitlab", warning="behind"))
+        self.assertEqual(3, _series(families, self.REFUSALS, provider="gitlab"))
+
+    def test_the_default_figure_says_so(self):
+        budget = self.metrics.forge_budget = forge_budget.ForgeBudget(clock=lambda: self.now, monotonic=lambda: self.now)
+        key = forge_budget.QuotaKey("gitlab.example.com")
+        budget.admit(key, "gitlab")
+        budget.answered(key, "gitlab")
+        families = self.families()
+        self.assertEqual(1000, _series(families, self.CALLS, provider="gitlab", source="default"))
+        # Nobody counts the repositories for this budget.
+        self.assertNotIn(self.REPOSITORIES, families)
+
+
+class ForgePaceRepositoriesTest(unittest.TestCase):
+    """The managed repositories counted by the host and scope the budget keeps a quota under."""
+
+    def setUp(self):
+        self.addCleanup(setattr, credential_proxy, "_pace_repository_cache", None)
+        credential_proxy._pace_repository_cache = None
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        token = Path(tmp.name) / "token"
+        token.write_text("tok\n", encoding="utf-8")
+        self.registry = credential_proxy.providers.Registry(
+            {
+                "forges": [
+                    {"provider": provider, "host": host, "token_path": str(token), "allowed_paths": ()}
+                    for provider, host in (("gitlab", "gitlab.example.com"), ("gitea", "gitea.example.com"))
+                ]
+            }
+        )
+
+    def count(self, keys):
+        with mock.patch.object(credential_proxy, "sweep_repositories", return_value=frozenset(keys)):
+            return credential_proxy.forge_pace_repositories(self.registry)
+
+    def test_each_repository_counts_under_its_forges_host(self):
+        counts = self.count(
+            {
+                "gitlab:gitlab.example.com/platform/infra",
+                "gitlab:gitlab.example.com/platform/apps/web",
+                "gitea:gitea.example.com/ops/tools",
+                # Registered for one provider on a host another serves, and a host nobody serves: not counted.
+                "gitea:gitlab.example.com/ops/tools",
+                "gitlab:gitlab.elsewhere.example/a/b",
+            }
+        )
+        self.assertEqual({("gitlab.example.com", ""): 2, ("gitea.example.com", ""): 1}, counts)
+        key = forge_budget.quota_key(self.registry.resolve("gitlab.example.com/platform/infra")[0], "platform/infra")
+        self.assertIn((key.host, key.scope), counts)
+
+    def test_where_the_quota_is_per_owner_each_repository_counts_under_its_owner(self):
+        scope = next(cls for cls in credential_proxy.providers.AVAILABLE if cls.name == "github").quota_scope
+        github = types.SimpleNamespace(name="github", hosts=("github.example.com",), quota_scope=scope)
+        registry = types.SimpleNamespace(resolve=lambda locator: (github, locator.split("/", 1)[1]))
+        keys = {"github:github.example.com/Acme/infra", "github:github.example.com/acme/apps", "github:github.example.com/other/tools"}
+        with mock.patch.object(credential_proxy, "sweep_repositories", return_value=frozenset(keys)):
+            counts = credential_proxy.forge_pace_repositories(registry)
+        self.assertEqual({("github.example.com", "acme"): 2, ("github.example.com", "other"): 1}, counts)
+
+    def test_the_count_is_kept_for_the_lists_cache_time(self):
+        host = ("gitlab.example.com", "")
+        self.assertEqual({host: 1}, self.count({"gitlab:gitlab.example.com/a/b"}))
+        self.assertEqual({host: 1}, self.count({"gitlab:gitlab.example.com/a/b", "gitlab:gitlab.example.com/a/c"}))
+        credential_proxy._pace_repository_cache = None
+        self.assertEqual({host: 2}, self.count({"gitlab:gitlab.example.com/a/b", "gitlab:gitlab.example.com/a/c"}))
+
+    def test_an_unreadable_list_raises_and_the_budget_reports_no_count(self):
+        budget = forge_budget.ForgeBudget()
+        key = forge_budget.QuotaKey("gitlab.example.com")
+        budget.admit(key, "gitlab")
+        budget.answered(key, "gitlab")
+        with mock.patch.object(credential_proxy, "sweep_repositories", side_effect=OSError("unreadable")):
+            budget.repositories = lambda: credential_proxy.forge_pace_repositories(self.registry)
+            with self.assertLogs(forge_budget.LOGGER, "WARNING"):
+                self.assertIsNone(budget.pace()[0].repositories)
+
+
+class TaskConfinementLabelsTest(unittest.TestCase):
+    """kubeagents_task_confinement_total's closed label sets (#11217): a word
+    outside them folds, so no value opens a series of its own. The broker's
+    counting is tested end to end in test_credential_proxy_profile."""
+
+    FAMILY = credential_proxy.TASK_CONFINEMENT_METRIC
+
+    def test_each_outcome_and_flag_is_its_own_series(self):
+        metrics = ProxyMetrics()
+        metrics.record_confinement("gcloud", "container", "refused", "--location")
+        metrics.record_confinement("gcloud", "container", "refused", "--location")
+        metrics.record_confinement("gcloud", "container", "admitted", "none")
+        families = _parse(metrics.render())
+        self.assertEqual(
+            2, _series(families, self.FAMILY, tool="gcloud", subcommand="container", outcome="refused", flag="--location")
+        )
+        self.assertEqual(
+            1, _series(families, self.FAMILY, tool="gcloud", subcommand="container", outcome="admitted", flag="none")
+        )
+        self.assertEqual(2, len(families[self.FAMILY]))
+
+    def test_an_unknown_flag_counts_as_other(self):
+        metrics = ProxyMetrics()
+        metrics.record_confinement("gcloud", "container", "refused", "--some-new-flag")
+        metrics.record_confinement("gcloud", "container", "refused", "us-east1")
+        families = _parse(metrics.render())
+        self.assertEqual(
+            2, _series(families, self.FAMILY, tool="gcloud", subcommand="container", outcome="refused", flag="other")
+        )
+        self.assertNotIn("--some-new-flag", metrics.render())
+        self.assertNotIn("us-east1", metrics.render())
+
+    def test_an_unknown_outcome_counts_as_a_refusal(self):
+        metrics = ProxyMetrics()
+        metrics.record_confinement("kubectl", "get", None, "none")
+        metrics.record_confinement("kubectl", "get", "weird", "none")
+        families = _parse(metrics.render())
+        self.assertEqual(2, _series(families, self.FAMILY, tool="kubectl", subcommand="get", outcome="refused", flag="none"))
+        self.assertNotIn("weird", metrics.render())
+
+    def test_every_confinement_flag_is_a_flag(self):
+        # The flag label's vocabulary is task_confinement's constant set.
+        self.assertTrue(task_confinement.CONFINEMENT_FLAGS)
+        for flag in task_confinement.CONFINEMENT_FLAGS:
+            self.assertRegex(flag, r"^--?[a-z][a-z-]*$")
+
+
 class VcsProviderLabelsTest(unittest.TestCase):
     """The version-control family carries a provider beside verb and status:
     the built forge a request resolved to, `none` on every exit before one
-    did (the ungated capabilities verb included), so a query by provider
+    did (the ungated capabilities verb included, for every caller but a
+    profile), so a query by provider
     finds which forge is failing and a query by verb and status alone sums
     the forges."""
 
@@ -762,10 +1117,10 @@ class VcsProviderLabelsTest(unittest.TestCase):
 
     def test_a_provider_outside_the_known_set_is_folded_to_other(self):
         metrics = ProxyMetrics()
-        metrics.record_vcs("proposal-create", "success", "bitbucket")
+        metrics.record_vcs("proposal-create", "success", "gogs")
         families = _parse(metrics.render())
         self.assertEqual(1, _series(families, self.FAMILY, verb="proposal-create", status="success", provider="other"))
-        self.assertNotIn("bitbucket", metrics.render())
+        self.assertNotIn("gogs", metrics.render())
 
     def test_a_status_outside_the_closed_set_is_folded_to_error(self):
         # An exit that named no outcome (a bare return) or an unlisted word
@@ -874,10 +1229,12 @@ class BrokerFailureCountingTest(_BrokerFixture):
             ("/v1/chat/post", "502", None),
             ("/v1/chat/api/x", "500", None),
             ("/v1/chat/a2a/events", "502", None),
-            ("/v1/workspace/lease", "500", "other_failed"),
+            ("/v1/chat/teams/events", "502", None),
+            ("/v1/chat/teams/socket", "502", None),
+            ("/v1/chat/teams/socket", "500", None),
             ("/v1/feedback/report", "502", "other_failed"),
             ("/no/such/route", "500", "other_failed"),
-            ("/v1/workspace/lease", "404", None),
+            ("/no/such/route", "404", None),
         ]
         for path, status, want in cases:
             with self.subTest(path=path, status=status):
@@ -1000,6 +1357,42 @@ class VcsRequestCountingTest(_BrokerFixture):
         self.assertEqual(200, status)
         self.assert_vcs_count("proposal-create", "success", provider="github")
         self.assertIsNone(_series(self.families(), "kubeagents_vcs_requests_total", verb="proposal-create", status="success", provider="none"))
+
+    def test_the_job_header_names_the_job_of_the_routes_forge_calls_and_a_hold_is_answered_with_its_time(self):
+        budget = forge_budget.ForgeBudget()
+        seen = []
+
+        def route(payload):
+            seen.append(budget.current_job())
+            if budget.current_job():
+                raise forge_budget.held(1_800_000_600.0)
+            return {"number": 7}
+
+        def post(headers):
+            request = urllib.request.Request(
+                self.endpoint + "/v1/vcs/proposal-list",
+                data=json.dumps({"repository": "github:example.com/o/r"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", **headers},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request) as response:
+                    return response.status, json.loads(response.read())
+            except urllib.error.HTTPError as error:
+                return error.code, json.loads(error.read())
+
+        with self.gated_route("proposal-list", route):
+            CredentialProxyHandler.vcs.forge_budget = budget
+            self.assertEqual(200, post({})[0])
+            status, answer = post({forge_budget.JOB_HEADER: "Issue-Poll"})
+            self.assertEqual(429, status)
+            self.assertEqual("FORGE_RATE_LIMITED", answer["code"])
+            self.assertEqual(1_800_000_600, answer["retry_at"])
+            self.assertEqual("broker", answer["held_by"])
+            # A name off the list is counted as the last priority's, never refused for it.
+            self.assertEqual(429, post({forge_budget.JOB_HEADER: "made-up"})[0])
+        self.assertEqual(["", "issue-poll", "other"], seen)
+        self.assertEqual("", budget.current_job())
 
     def test_a_request_refused_before_a_forge_resolved_carries_provider_none(self):
         # A body that is not an object is refused before the resolve; a host no
@@ -1165,8 +1558,9 @@ class VcsRequestCountingTest(_BrokerFixture):
         for cls in credential_proxy.providers.AVAILABLE:
             with self.subTest(provider=cls.name):
                 host = cls.default_hosts[0] if cls.default_hosts else f"{cls.name}.example.com"
+                repo_path = "acme/proj/_git/infra" if cls.name == "azure-devops" else "acme/infra"
                 with self.real_registry_route([{"provider": cls.name, "host": host}], "proposal-view", lambda payload: {"proposal": {}}, True):
-                    status, _ = self.post_vcs("proposal-view", {"repository": f"https://{host}/acme/infra", "number": 1})
+                    status, _ = self.post_vcs("proposal-view", {"repository": f"https://{host}/{repo_path}", "number": 1})
                 self.assertEqual(200, status)
                 self.assert_vcs_count("proposal-view", "success", provider=cls.name)
 
@@ -1204,6 +1598,149 @@ class VcsRequestCountingTest(_BrokerFixture):
         self.assertEqual(set(credential_proxy.vcs_broker.route_table(mock.Mock())), set(credential_proxy.vcs_broker.VCS_VERBS))
 
 
+class ForgeHealthMetricTest(unittest.TestCase):
+    """The sweep's forge health, as the broker renders it."""
+
+    CONNECTED = "kubeagents_vcs_forge_connected"
+    REPOSITORIES = "kubeagents_vcs_forge_repositories"
+    AGE = "kubeagents_vcs_forge_checked_age_seconds"
+
+    def forge(self, provider="github", checked_at=None, **states):
+        repositories = tuple((state, states[state]) for state in vcs_readings.CONNECTION_STATES if states.get(state))
+        return vcs_readings.ForgeHealth(provider, repositories, time.time() if checked_at is None else checked_at)
+
+    def samples(self, text, family):
+        return [line for line in text.splitlines() if line.startswith(family + "{")]
+
+    def test_no_family_before_the_first_sweep_or_with_no_forge(self):
+        metrics = ProxyMetrics()
+        self.assertNotIn("kubeagents_vcs_forge_", metrics.render())
+        metrics.set_forge_health(())
+        self.assertNotIn("kubeagents_vcs_forge_", metrics.render())
+
+    def test_a_connected_provider_renders_one_and_every_state_from_zero(self):
+        metrics = ProxyMetrics()
+        metrics.set_forge_health([self.forge(ok=3)])
+        text = metrics.render()
+        self.assertIn(f"# TYPE {self.CONNECTED} gauge", text)
+        self.assertIn(f"# TYPE {self.REPOSITORIES} gauge", text)
+        self.assertIn(f"# TYPE {self.AGE} gauge", text)
+        self.assertEqual([f'{self.CONNECTED}{{provider="github"}} 1'], self.samples(text, self.CONNECTED))
+        states = {
+            line.split('state="')[1].split('"')[0]: line.rsplit(" ", 1)[1]
+            for line in self.samples(text, self.REPOSITORIES)
+        }
+        self.assertEqual(set(vcs_readings.CONNECTION_STATES), set(states))
+        self.assertEqual("3", states.pop("ok"))
+        self.assertEqual({"0"}, set(states.values()))
+
+    def test_a_provider_with_a_failing_repository_renders_zero_and_the_count(self):
+        metrics = ProxyMetrics()
+        metrics.set_forge_health([self.forge(provider="gitlab", ok=2, unauthorized=1)])
+        text = metrics.render()
+        self.assertIn(f'{self.CONNECTED}{{provider="gitlab"}} 0', text)
+        self.assertIn(f'{self.REPOSITORIES}{{provider="gitlab",state="unauthorized"}} 1', text)
+        self.assertIn(f'{self.REPOSITORIES}{{provider="gitlab",state="ok"}} 2', text)
+
+    def test_the_only_labels_are_the_provider_and_the_state(self):
+        """Closed vocabularies only: nothing a managed key or a configuration spells reaches a label."""
+        metrics = ProxyMetrics()
+        metrics.set_forge_health([self.forge(ok=1), self.forge(provider="gitlab", unreachable=2)])
+        text = metrics.render()
+        names = set()
+        for family in (self.CONNECTED, self.REPOSITORIES, self.AGE):
+            for line in self.samples(text, family):
+                names.update(re.findall(r'([a-z_]+)="', line))
+        self.assertEqual({"provider", "state"}, names)
+
+    def test_a_new_report_replaces_the_last(self):
+        metrics = ProxyMetrics()
+        metrics.set_forge_health([self.forge(unreachable=1)])
+        metrics.set_forge_health([self.forge(provider="gitlab", ok=1)])
+        text = metrics.render()
+        self.assertEqual([f'{self.CONNECTED}{{provider="gitlab"}} 1'], self.samples(text, self.CONNECTED))
+        metrics.set_forge_health(())
+        self.assertNotIn("kubeagents_vcs_forge_", metrics.render())
+
+    def test_providers_this_image_does_not_ship_are_one_other_series(self):
+        metrics = ProxyMetrics()
+        metrics.set_forge_health([
+            self.forge(provider="not-a-forge", other=1, checked_at=1000.0),
+            self.forge(provider='bad"provider', other=2, checked_at=time.time()),
+            self.forge(provider="other", ok=1, checked_at=2000.0),
+        ])
+        text = metrics.render()
+        self.assertEqual([f'{self.CONNECTED}{{provider="other"}} 0'], self.samples(text, self.CONNECTED))
+        self.assertIn(f'{self.REPOSITORIES}{{provider="other",state="other"}} 3', text)
+        self.assertIn(f'{self.REPOSITORIES}{{provider="other",state="ok"}} 1', text)
+        self.assertEqual(1, len(self.samples(text, self.AGE)), "the newest check of the merged providers")
+        self.assertNotIn("not-a-forge", text)
+        self.assertNotIn("bad", text)
+
+    def test_every_sample_line_is_distinct(self):
+        metrics = ProxyMetrics()
+        metrics.set_forge_health([self.forge(provider=name, other=1) for name in ("a", "b", "c")] + [self.forge(ok=1)])
+        lines = [line for line in metrics.render().splitlines() if line.startswith("kubeagents_vcs_forge_")]
+        keys = [line.rsplit(" ", 1)[0] for line in lines]
+        self.assertEqual(len(keys), len(set(keys)))
+
+    def test_the_age_moves_with_the_clock_and_an_old_attempt_keeps_its_value_series_while_the_sweep_reports(self):
+        """A repository whose credential cannot name itself is not attempted
+        again. Its provider's last attempt grows old, the sweep still reports
+        it, and it stays not connected rather than going unknown."""
+        metrics = ProxyMetrics()
+        stale = vcs_readings.VCS_READINGS_STALE_SECONDS
+        metrics.set_forge_health([
+            self.forge(ok=1, checked_at=time.time() - 30),
+            self.forge(provider="gitlab", identity=1, checked_at=time.time() - stale - 60),
+        ])
+        text = metrics.render()
+        self.assertEqual(
+            [f'{self.CONNECTED}{{provider="github"}} 1', f'{self.CONNECTED}{{provider="gitlab"}} 0'],
+            self.samples(text, self.CONNECTED),
+        )
+        self.assertIn(f'{self.REPOSITORIES}{{provider="gitlab",state="identity"}} 1', text)
+        self.assertEqual(2 * len(vcs_readings.CONNECTION_STATES), len(self.samples(text, self.REPOSITORIES)))
+        ages = {line.split('provider="')[1].split('"')[0]: float(line.rsplit(" ", 1)[1]) for line in self.samples(text, self.AGE)}
+        self.assertEqual({"github", "gitlab"}, set(ages))
+        self.assertGreaterEqual(ages["github"], 30)
+        self.assertLess(ages["github"], 90)
+        self.assertGreater(ages["gitlab"], stale)
+
+    def test_a_sweep_that_stopped_reporting_leaves_the_ages_alone(self):
+        metrics = ProxyMetrics()
+        stale = vcs_readings.VCS_READINGS_STALE_SECONDS
+        reported = time.time()
+        metrics.set_forge_health([self.forge(ok=1, checked_at=reported), self.forge(provider="gitlab", identity=1, checked_at=reported)])
+        with mock.patch.object(credential_proxy.time, "time", return_value=reported + stale - 5):
+            self.assertEqual(2, len(self.samples(metrics.render(), self.CONNECTED)))
+        with mock.patch.object(credential_proxy.time, "time", return_value=reported + stale + 5):
+            text = metrics.render()
+        self.assertNotIn(self.CONNECTED, text)
+        self.assertNotIn(self.REPOSITORIES, text)
+        ages = [float(line.rsplit(" ", 1)[1]) for line in self.samples(text, self.AGE)]
+        self.assertEqual(2, len(ages))
+        self.assertTrue(all(age > stale for age in ages), ages)
+
+    def test_a_new_report_makes_the_series_fresh_again(self):
+        metrics = ProxyMetrics()
+        stale = vcs_readings.VCS_READINGS_STALE_SECONDS
+        first = time.time()
+        with mock.patch.object(credential_proxy.time, "time", return_value=first):
+            metrics.set_forge_health([self.forge(identity=1, checked_at=first)])
+        with mock.patch.object(credential_proxy.time, "time", return_value=first + stale + 5):
+            self.assertNotIn(self.CONNECTED, metrics.render())
+            metrics.set_forge_health([self.forge(identity=1, checked_at=first)])
+            self.assertEqual([f'{self.CONNECTED}{{provider="github"}} 0'], self.samples(metrics.render(), self.CONNECTED))
+
+    def test_the_other_families_are_unchanged_by_a_report(self):
+        metrics = ProxyMetrics()
+        before = metrics.render()
+        metrics.set_forge_health([self.forge(ok=1)])
+        after = "\n".join(line for line in metrics.render().splitlines() if "kubeagents_vcs_forge_" not in line) + "\n"
+        self.assertEqual(before, after)
+
+
 class ReadingsMetricTest(_BrokerFixture):
     """The sweep's two readings and its failure counter, as the broker renders them."""
 
@@ -1226,18 +1763,29 @@ class ReadingsMetricTest(_BrokerFixture):
             },
             ignored=1,
             taken_at=time.time() if taken_at is None else taken_at,
+            stockout_proposals={"open": 1, "merged": 3, "closed": 1},
         )
 
     def test_set_readings_renders_the_outcomes_and_details_families_as_gauges(self):
         metrics = CredentialProxyHandler.metrics
         before = metrics.render()
-        for name in ("kubeagents_vcs_proposals", "kubeagents_vcs_readings_age_seconds", "kubeagents_vcs_readings_failures_total"):
+        for name in (
+            "kubeagents_vcs_proposals",
+            "kubeagents_vcs_stockout_proposals",
+            "kubeagents_vcs_readings_age_seconds",
+            "kubeagents_vcs_readings_failures_total",
+        ):
             self.assertNotIn(name, before, "a family rendered before its first reading")
         metrics.set_readings(self.outcomes(), self.details())
         text = metrics.render()
         families = _parse(text)
         for state, value in (("open", 3), ("merged", 5), ("closed", 2)):
             self.assertEqual(value, _series(families, "kubeagents_vcs_proposals", state=state))
+        for state, value in (("open", 1), ("merged", 3), ("closed", 1)):
+            self.assertEqual(value, _series(families, "kubeagents_vcs_stockout_proposals", state=state))
+        # Closed label set: only `state` appears on kubeagents_vcs_stockout_proposals.
+        for label_pairs in families["kubeagents_vcs_stockout_proposals"]:
+            self.assertEqual({"state"}, set(dict(label_pairs).keys()))
         for actor, value in (("install", 1), ("human", 1), ("bot", 0)):
             self.assertEqual(value, _series(families, "kubeagents_vcs_proposals_closed_by", actor=actor))
         self.assertEqual(4, _series(families, "kubeagents_vcs_proposal_touches", kind="review_approved", actor="human"))
@@ -1260,6 +1808,7 @@ class ReadingsMetricTest(_BrokerFixture):
             "kubeagents_vcs_proposal_touches",
             per,
             "kubeagents_vcs_proposals_ignored",
+            "kubeagents_vcs_stockout_proposals",
             "kubeagents_vcs_readings_age_seconds",
         ):
             self.assertIn(f"# TYPE {name} gauge", text)
@@ -1273,6 +1822,7 @@ class ReadingsMetricTest(_BrokerFixture):
         families = self.families()
         self.assertEqual(6, _series(families, "kubeagents_vcs_proposals", state="merged"))
         self.assertEqual(1, _series(families, "kubeagents_vcs_proposals_ignored"), "a withheld details reading was dropped")
+        self.assertEqual(3, _series(families, "kubeagents_vcs_stockout_proposals", state="merged"), "a withheld details reading dropped stockout counts")
 
     def test_a_withheld_outcomes_reading_keeps_the_previous_one(self):
         # The other half of the rule: a sweep whose tally failed publishes the
@@ -1300,7 +1850,12 @@ class ReadingsMetricTest(_BrokerFixture):
         self.assertEqual(5, _series(families, "kubeagents_vcs_proposals", state="merged"))
         self.assertIsNotNone(_series(families, "kubeagents_vcs_readings_age_seconds", reading="outcomes"))
         self.assertIsNone(_series(families, "kubeagents_vcs_readings_age_seconds", reading="details"))
-        for name in ("kubeagents_vcs_proposals_closed_by", "kubeagents_vcs_proposal_touches", "kubeagents_vcs_proposals_ignored"):
+        for name in (
+            "kubeagents_vcs_proposals_closed_by",
+            "kubeagents_vcs_proposal_touches",
+            "kubeagents_vcs_proposals_ignored",
+            "kubeagents_vcs_stockout_proposals",
+        ):
             self.assertNotIn(name, families)
 
     def test_a_stale_reading_is_omitted_and_its_age_gauge_is_not(self):
@@ -1311,6 +1866,7 @@ class ReadingsMetricTest(_BrokerFixture):
         age = _series(families, "kubeagents_vcs_readings_age_seconds", reading="outcomes")
         self.assertGreaterEqual(age, vcs_readings.VCS_READINGS_STALE_SECONDS)
         self.assertEqual(1, _series(families, "kubeagents_vcs_proposals_ignored"), "a fresh details reading went with the stale one")
+        self.assertEqual(3, _series(families, "kubeagents_vcs_stockout_proposals", state="merged"))
 
         CredentialProxyHandler.metrics.set_readings(None, self.details(taken_at=stale))
         families = self.families()
@@ -1319,13 +1875,16 @@ class ReadingsMetricTest(_BrokerFixture):
             "kubeagents_vcs_proposal_touches",
             "kubeagents_vcs_proposal_touches_per_proposal",
             "kubeagents_vcs_proposals_ignored",
+            "kubeagents_vcs_stockout_proposals",
         ):
             self.assertNotIn(name, families)
         self.assertIsNotNone(_series(families, "kubeagents_vcs_readings_age_seconds", reading="details"))
 
     def test_the_failure_counter_carries_every_reason(self):
         metrics = CredentialProxyHandler.metrics
-        reasons = ("forge", "identity", "truncated", "detail_truncated", "rate_limited", "warming")
+        reasons = (
+            "forge", "identity", "truncated", "detail_truncated", "rate_limited", "warming", "quota_floor", "held",
+        )
         for reason in reasons:
             metrics.record_reading_failure(reason)
         metrics.record_reading_failure("rate_limited")
@@ -1352,13 +1911,26 @@ class ReadingsMetricTest(_BrokerFixture):
             self.assertFalse(hasattr(broker, name), name)
 
 
+class ForgePaceWiringTest(_BrokerFixture):
+    """The broker's budget is handed the repository counter and where its figure came from."""
+
+    def test_the_broker_is_built_with_the_counter_and_the_figures_source(self):
+        for value, source in (("5000", "configured"), ("", "default")):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {forge_budget.CALLS_PER_HOUR_ENV: value}):
+                broker = credential_proxy.build_vcs_broker(CredentialProxyHandler.executor)
+            self.assertEqual(source, broker.forge_budget._source)
+            with mock.patch.object(credential_proxy, "forge_pace_repositories", return_value={"h": 3}) as counter:
+                self.assertEqual({"h": 3}, broker.forge_budget.repositories())
+            counter.assert_called_once_with(broker.registry)
+
+
 class MetricsListenerTest(unittest.TestCase):
     def setUp(self):
         previous = CredentialProxyHandler.__dict__.get("metrics")
         self.addCleanup(setattr, CredentialProxyHandler, "metrics", previous)
         CredentialProxyHandler.metrics = ProxyMetrics()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.endpoint = f"http://127.0.0.1:{self.server.server_port}"
@@ -1622,11 +2194,15 @@ class OperatorContractTest(unittest.TestCase):
         # args.port has to be the port Envoy binds in front of the socket. The
         # operator sets it from credentialProxyPort, Envoy's config carries the
         # literal, and the runtime's default is the fallback for a hand run:
-        # one number, or the refusal guards the wrong port.
+        # one number, or the refusal guards the wrong port. The config has two
+        # listeners, so the number is read off the credentialed one by name
+        # rather than off whichever port_value comes first.
         manifests = _OPERATOR_MANIFESTS.read_text()
         self.assertRegex(manifests, r'credentialProxyPortEnv\s*=\s*"CREDENTIAL_PROXY_PORT"')
         operator_port = int(re.search(r"^\s*credentialProxyPort\s*=\s*(\d+)", manifests, re.MULTILINE).group(1))
-        envoy_port = int(re.search(r"port_value:\s*(\d+)", _ENVOY_CONFIG.read_text()).group(1))
+        listeners = yaml.safe_load(_ENVOY_CONFIG.read_text())["static_resources"]["listeners"]
+        credentialed = next(listener for listener in listeners if listener["name"] == "credential_proxy")
+        envoy_port = int(credentialed["address"]["socket_address"]["port_value"])
         with mock.patch.object(sys, "argv", ["credential_proxy.py"]), mock.patch.dict(os.environ):
             os.environ.pop("CREDENTIAL_PROXY_PORT", None)
             runtime_default = credential_proxy.parse_args().port
@@ -1672,11 +2248,14 @@ class LabelDerivationTest(unittest.TestCase):
             "/v1/chat/events": "/v1/chat",
             "/v1/chat/a2a/events": "/v1/chat/a2a",
             "/v1/chat/api": "/v1/chat/api",
+            "/v1/chat/teams/events": "/v1/chat/teams/events",
+            "/v1/chat/teams/events/ack": "/v1/chat/teams/events",
+            "/v1/chat/teams/socket": "/v1/chat/teams/socket",
+            "/v1/chat/teams/api": "/v1/chat/teams",
             "/v1/gcp/monitoring.googleapis.com/v3/x?y=z": "/v1/gcp",
             "/v1/watcher/gcp/pubsub.googleapis.com/v1/projects/p/subscriptions/s:pull": "/v1/watcher/gcp",
             "/v1/pubsub/gcp/pubsub.googleapis.com/v1/projects/p/subscriptions/s:pull": "/v1/pubsub/gcp",
             "/v1/vcs/push": "/v1/vcs",
-            "/v1/workspace/acquire": "/v1/workspace",
             "/v1/forge/refresh": "/v1/forge",
             "/healthz": "/healthz",
             "/metrics": "other",
@@ -1753,7 +2332,7 @@ class NeverStartedCommandTest(unittest.TestCase):
         CredentialProxyHandler.authenticator = credential_proxy.NullAuthenticator()
         CredentialProxyHandler._request_slot = lambda handler, klass=None: _refusing_slot(exc)
         server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return urllib.request.Request(
@@ -1813,7 +2392,7 @@ class FaultOutcomeTest(unittest.TestCase):
         CredentialProxyHandler.enforce_read_only = True
         CredentialProxyHandler.authenticator = credential_proxy.NullAuthenticator()
         server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         request = urllib.request.Request(
@@ -1866,11 +2445,9 @@ class PolicyReadCoverageTest(unittest.TestCase):
         self.assertFalse(vocabulary & command_policy._GCLOUD_RELEASE_TRACKS, "a release track is never a label")
 
     def test_every_git_verb_a_gate_reads_labels_as_itself(self):
-        # The lease gate's list and the workspace's list are the vocabulary's
+        # The lease gate's list and the vcs door's list are the vocabulary's
         # sources, so a verb either refuses or runs under its own name.
-        import content_workspace
-
-        verbs = (credential_proxy.GIT_MUTATING_SUBCOMMANDS | content_workspace.WORKSPACE_GIT_SUBCOMMANDS
+        verbs = (credential_proxy.GIT_MUTATING_SUBCOMMANDS
                  | credential_proxy.VCS_GIT_SUBCOMMANDS | credential_proxy.GIT_READ_SUBCOMMANDS)
         for verb in sorted(verbs):
             with self.subTest(verb=verb):
@@ -1896,14 +2473,18 @@ class ServeWiringTest(unittest.TestCase):
     class _Stop(Exception):
         pass
 
-    def _serve(self, metrics_port, env_value=None, started=None, unix_server=None):
+    def setUp(self):
+        for attribute in _SERVE_SHARES:
+            self.addCleanup(setattr, CredentialProxyHandler, attribute, getattr(CredentialProxyHandler, attribute))
+
+    def _serve(self, metrics_port, env_value=None, started=None, unix_server=None, health_port=0, health_started=None, host="127.0.0.1"):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         policy_path = Path(tmp.name) / "policy.json"
         policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
         args = types.SimpleNamespace(
             policy=str(policy_path),
-            host="127.0.0.1",
+            host=host,
             port=0,
             unix_socket=str(Path(tmp.name) / "backend.sock"),
             timeout_seconds=5,
@@ -1912,6 +2493,7 @@ class ServeWiringTest(unittest.TestCase):
             state_dir=str(Path(tmp.name) / "state"),
             role="full",
             metrics_port=metrics_port,
+            health_port=health_port,
         )
         environment = {
             "API_SERVER_EXTERNAL_KEY": "external",
@@ -1935,6 +2517,7 @@ class ServeWiringTest(unittest.TestCase):
                 pass
 
         started = started if started is not None else mock.MagicMock(return_value=None)
+        health_started = health_started if health_started is not None else mock.MagicMock(return_value=None)
         unix_server = unix_server if unix_server is not None else credential_proxy.ThreadingUnixHTTPServer
         try:
             with mock.patch.dict(os.environ, environment, clear=True), \
@@ -1943,6 +2526,7 @@ class ServeWiringTest(unittest.TestCase):
                     mock.patch.object(credential_proxy.threading, "Thread", FakeThread), \
                     mock.patch.object(credential_proxy.ThreadingUnixHTTPServer, "serve_forever", stop), \
                     mock.patch.object(credential_proxy, "start_metrics_listener", started), \
+                    mock.patch.object(credential_proxy, "start_health_listener", health_started), \
                     self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
                 with self.assertRaises(self._Stop):
                     credential_proxy.serve(args)
@@ -1952,8 +2536,8 @@ class ServeWiringTest(unittest.TestCase):
         return started, logs.output
 
     def test_the_parsed_port_reaches_the_listener(self):
-        started, _ = self._serve(8766)
-        started.assert_called_once_with("127.0.0.1", 8766)
+        started, _ = self._serve(8766, host=_PROBE_HOST)
+        started.assert_called_once_with(_PROBE_HOST, 8766)
 
     def test_a_value_that_is_no_port_is_refused_by_name_and_never_bound(self):
         started, logs = self._serve(70000)
@@ -1981,12 +2565,31 @@ class ServeWiringTest(unittest.TestCase):
         # The harness serves on the socket, where Envoy holds port 8765 in the
         # shipped layout; the refusal has to hold there too.
         args_port = 8765
-        refusal = credential_proxy._metrics_port_refusal(args_port, types.SimpleNamespace(port=args_port, unix_socket="/run/backend.sock"))
+        envoy = {8765: "credential_proxy", 8768: "credential_health"}
+        refusal = credential_proxy._metrics_port_refusal(args_port, types.SimpleNamespace(port=args_port, unix_socket="/run/backend.sock"), envoy)
         self.assertIn("8765", refusal)
         self.assertIn("credentialed", refusal)
-        self.assertIsNone(credential_proxy._metrics_port_refusal(8766, types.SimpleNamespace(port=args_port, unix_socket="")))
-        self.assertIn("credentialed", credential_proxy._metrics_port_refusal(args_port, types.SimpleNamespace(port=args_port, unix_socket="")))
-        self.assertIn("1-65535", credential_proxy._metrics_port_refusal(70000, types.SimpleNamespace(port=args_port, unix_socket="")))
+        self.assertIsNone(credential_proxy._metrics_port_refusal(8766, types.SimpleNamespace(port=args_port, unix_socket=""), envoy))
+        self.assertIn("credentialed", credential_proxy._metrics_port_refusal(args_port, types.SimpleNamespace(port=args_port, unix_socket=""), envoy))
+        self.assertIn("1-65535", credential_proxy._metrics_port_refusal(70000, types.SimpleNamespace(port=args_port, unix_socket=""), envoy))
+        # Envoy's other listener, the readiness probe's: refused by Envoy's
+        # name for it, and not refused when no config told the broker of it.
+        refusal = credential_proxy._metrics_port_refusal(8768, types.SimpleNamespace(port=args_port, unix_socket=""), envoy)
+        self.assertIn("Envoy", refusal)
+        self.assertIn("credential_health", refusal)
+        self.assertIsNone(credential_proxy._metrics_port_refusal(8768, types.SimpleNamespace(port=args_port, unix_socket=""), {}))
+
+    def test_a_metrics_port_envoy_holds_is_refused_by_name_and_never_bound(self):
+        # serve() reads the ports off the shipped config itself; 8768 is the
+        # readiness probe's listener there, which the operator never gives the
+        # metrics listener, so this is the hand-edit case the refusal is for.
+        with mock.patch.object(credential_proxy, "ENVOY_CONFIG_PATHS", (_ENVOY_CONFIG,)):
+            started, logs = self._serve(8768)
+        started.assert_not_called()
+        self.assertTrue(
+            any("ALERT" in line and credential_proxy.METRICS_PORT_ENV in line and "credential_health" in line and "8768" in line for line in logs),
+            logs,
+        )
 
     def test_a_zero_or_refused_port_is_reported_as_what_it_is(self):
         # Three ways to arrive at 0, three different things an operator
@@ -1997,7 +2600,51 @@ class ServeWiringTest(unittest.TestCase):
                 started.assert_not_called()
                 self.assertTrue(any("metrics listener disabled" in line and expected in line for line in logs), logs)
                 if env_value is not None:
-                    self.assertFalse(any("is unset" in line for line in logs), logs)
+                    self.assertFalse(any("metrics listener disabled" in line and "is unset" in line for line in logs), logs)
+
+    def test_the_health_port_reaches_its_listener_after_the_credentialed_server(self):
+        order = []
+
+        class _Recording(credential_proxy.ThreadingUnixHTTPServer):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                order.append("credentialed")
+
+        health_started = mock.MagicMock(side_effect=lambda *args: order.append("health"))
+        # A host that is not loopback: the listener binds on the metrics
+        # host, the pod IP in the operator's layout, which is what a kubelet
+        # probe reaches; a regression to a hard-coded loopback bind would
+        # pass an assertion made with the loopback address.
+        self._serve(8766, unix_server=_Recording, health_port=8767, health_started=health_started, host=_PROBE_HOST)
+        health_started.assert_called_once_with(_PROBE_HOST, 8767)
+        self.assertEqual(["credentialed", "health"], order)
+
+    def test_a_health_port_the_other_listeners_hold_is_refused_by_name_and_never_bound(self):
+        for health_port, named in ((8766, "metrics"), (8768, "credential_health"), (0, None), (70000, "1-65535")):
+            with self.subTest(health_port=health_port):
+                health_started = mock.MagicMock()
+                with mock.patch.object(credential_proxy, "ENVOY_CONFIG_PATHS", (_ENVOY_CONFIG,)):
+                    started, logs = self._serve(8766, health_port=health_port, health_started=health_started)
+                health_started.assert_not_called()
+                if named is None:
+                    self.assertTrue(any("health listener disabled" in line for line in logs), logs)
+                else:
+                    self.assertTrue(
+                        any("ALERT" in line and credential_proxy.HEALTH_PORT_ENV in line and named in line for line in logs),
+                        logs,
+                    )
+
+    def test_serve_sets_the_thread_cap_and_leaves_the_stack_size_alone(self):
+        # _serve clears the environment, so the reader is stood in for; the
+        # reader itself is ThreadCapTest's. The stack size stays the
+        # platform's: a smaller one overflows under the C recursion the
+        # shipped interpreter permits on a nested JSON body.
+        with mock.patch.object(credential_proxy.threading, "stack_size") as stack_size, \
+                mock.patch.object(credential_proxy, "thread_cap_from_env", return_value=12):
+            self.addCleanup(setattr, credential_proxy.ThreadCap, "max_threads", credential_proxy.ThreadCap.max_threads)
+            self._serve(8766)
+        stack_size.assert_not_called()
+        self.assertEqual(12, credential_proxy.ThreadCap.max_threads)
 
 
 if __name__ == "__main__":

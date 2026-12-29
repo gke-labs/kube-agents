@@ -1,0 +1,46 @@
+```
+kube-agents usage & feedback summary (2026-10-21)
+environment:
+  version: 0.14.0
+  mode: next
+  model: vertex_ai/claude-opus-5
+  reasoning effort: unset
+  kubernetes: v1.33.4-gke.1234000
+  installed: 19 days; ready: true
+  interfaces: googlechat, slack
+usage:
+  clustersRegistered: 3
+  clustersMonitored: 2
+  chatMessagesInboundTotal: 41
+  sessionsTotal: 7
+  chatSessionsTotal: 4
+  toolExecutionsTotal: 19127
+  toolExecutionsBlockedTotal: 142
+  brokerFailuresTotal: 3
+  eventsIngestedTotal: 10
+  chatTurnsErroredTotal: 2
+  backgroundTasksGaveUpTotal: 1
+  negativeFeedbackTotal: 0
+  remediationsProposedTotal: 4
+  remediationsMergedTotal: 1 (as the forge reports)
+  proposalsAuthored: 6 (as the forge reports)
+  remediationsOpen: 2 (as the forge reports)
+  remediationsClosedUnmergedTotal: 3 (as the forge reports)
+  proposalHumanTouches: 5 (as the forge reports)
+  proposalsMergedUntouched: no reading (as the forge reports)
+  peopleSeen7d: 3 (as the gateway reports)
+  peopleSeen30d: 11 (as the gateway reports)
+  proposals by origin: chat 3, drift 1 (as the agent reports)
+  lastActive: 2026-10-21T11:34:06Z
+  lastHumanActive: 2026-10-20T09:15:00Z
+tools (top 5, since broker start): unavailable
+performance:
+  tokens (since install): in 1200100 / out 34000
+  spend (since install): 3.03 USD
+  latency: in scripts/feedback-summary.sh's block
+gateway tasks (14 days): unavailable
+feedback:
+  Rating: [ 👍 / 👎 / 😐 ]
+  What worked well:
+  What failed or was slow:
+```

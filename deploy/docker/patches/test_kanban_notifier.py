@@ -50,6 +50,7 @@ from kanban_handoff_clip import DEFAULT_LIMIT, ELLIPSIS, clip_handoff
 from kanban_notifier import (
     COMPLETION_HEAD,
     chat_ux_on,
+    gateway_serves,
     DEFAULT_WAKE_KINDS,
     EXPLAINED_KINDS,
     HELD_ATTR,
@@ -1334,7 +1335,7 @@ def captured_post(fail=None):
             raise fail
         return contextlib.nullcontext()
 
-    with mock.patch("kanban_notifier.urllib.request.urlopen", _urlopen):
+    with mock.patch("kanban_notifier.urllib.request.OpenerDirector.open", side_effect=_urlopen):
         yield posted
 
 
@@ -1444,6 +1445,34 @@ class ActionableReportTest(unittest.TestCase):
         for result in (None, "", "   ", 0):
             self.assertFalse(actionable_report(result), result)
 
+    def test_the_shared_table_of_reports(self):
+        # The table session_kv_server, incident_context and the A2A gateway's
+        # ActionableReport are tested on too, so their copies of this check
+        # answer as this one does.
+        table = json.loads(
+            (
+                Path(__file__).resolve().parents[3]
+                / "agents/platform/plugins/incident_context/testdata/actionable_reports.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertTrue(table["cases"])
+        for case in table["cases"]:
+            with self.subTest(case["name"]):
+                self.assertEqual(actionable_report(case["report"]), case["actionable"])
+
+    def test_the_triage_report_corpus(self):
+        # The reports in the triage persona's formats, which lib.ActionableReport,
+        # incident_context and the bench delivery-contract test read too.
+        corpus = json.loads(
+            (Path(__file__).resolve().parents[3] / "agents/triage/testdata/triage_reports.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertTrue(corpus["cases"])
+        for case in corpus["cases"]:
+            with self.subTest(case["name"]):
+                self.assertEqual(actionable_report(case["text"]), case["actionable"])
+
 
 class StoreIncidentReportTest(unittest.TestCase):
     def test_a_completed_triage_report_is_stored_against_its_thread(self):
@@ -1462,6 +1491,17 @@ class StoreIncidentReportTest(unittest.TestCase):
         # The whole report, not the status line: "apply Option B" has to resolve
         # to the option, and the option is three quarters of the way down.
         self.assertIn("Option B (Add a larger node pool)", body["report"])
+
+    def test_the_row_is_named_kanban_triage(self):
+        # An `apply` acts only on rows whose source is on the apply list
+        # (session_kv_server.INCIDENT_APPLY_SOURCES); this is the source on it.
+        with captured_post() as posted:
+            store_incident_report(
+                Event("completed"), _Task(TRIAGE_REPORT), sub_with_thread()
+            )
+        body = posted_body(posted[0])
+        self.assertEqual(body["source"], "kanban-triage")
+        self.assertNotIn("replace", body, "the thread keeps its first report")
 
     def test_the_api_key_is_sent(self):
         # Every /v1/incidents route is authenticated. Without the header the
@@ -1691,6 +1731,15 @@ class CompletionTextTest(unittest.TestCase):
         }
         self.assertEqual(kanban_notifier_envs(), (names["NOTIFY_PLATFORM_ENV"], names["NOTIFY_CONVERSATIONS_ENV"]))
 
+    def test_the_gateway_serves_every_platform_a_list_names(self):
+        with mock.patch.dict(os.environ, {"A2A_NOTIFY_PLATFORM": "google_chat,slack", "A2A_NOTIFY_CONVERSATIONS": ""}):
+            self.assertTrue(gateway_serves("google_chat"))
+            self.assertTrue(gateway_serves("slack"))
+            self.assertFalse(gateway_serves("discord"))
+        with mock.patch.dict(os.environ, {"A2A_NOTIFY_PLATFORM": "", "A2A_NOTIFY_CONVERSATIONS": "slack, google_chat"}):
+            self.assertTrue(gateway_serves("google_chat"))
+            self.assertTrue(gateway_serves("slack"))
+
     def test_chat_ux_is_on_for_google_chat_only_where_the_gateway_serves_it(self):
         # Under spec.mode: next the gateway lays chat messages out on Google Chat, so the
         # cards' layouts go to it as to Slack; under today (nothing served) it takes text.
@@ -1707,6 +1756,28 @@ class CompletionTextTest(unittest.TestCase):
         _SlackUxFlag(self, False)
         with mock.patch.dict(os.environ, served):
             self.assertFalse(chat_ux_on("google_chat"), "the flag governs Google Chat as it governs Slack")
+
+    def test_chat_ux_is_on_for_teams_only_where_the_gateway_serves_it(self):
+        # The gateway's Teams backend (the default) renders a card's report as an
+        # Adaptive Card, so the completion leads with the report, as on Slack and Google
+        # Chat; the Hermes Teams adapter takes text and keeps upstream's head line.
+        _SlackUxFlag(self, True)
+        served = {"A2A_NOTIFY_PLATFORM": "slack,teams", "A2A_NOTIFY_CONVERSATIONS": "slack,teams"}
+        with mock.patch.dict(os.environ, served):
+            self.assertTrue(chat_ux_on("teams"))
+            self.assertTrue(chat_ux_on("Teams"))
+        with mock.patch.dict(os.environ, {"A2A_NOTIFY_PLATFORM": "slack", "A2A_NOTIFY_CONVERSATIONS": "slack"}):
+            self.assertFalse(chat_ux_on("teams"), "Teams on Hermes takes text")
+        _SlackUxFlag(self, False)
+        with mock.patch.dict(os.environ, served):
+            self.assertFalse(chat_ux_on("teams"), "the flag governs Teams as it governs Google Chat")
+
+    def test_a_teams_completion_leads_with_the_report_where_the_gateway_serves_it(self):
+        _SlackUxFlag(self, True)
+        with mock.patch.dict(os.environ, {"A2A_NOTIFY_PLATFORM": "teams", "A2A_NOTIFY_CONVERSATIONS": "teams"}):
+            text = completion_text("[default] @platform Kanban t_3a3d8871", "List managed GKE clusters", "**Seven clusters.**\n\n| a | b |", "teams")
+        self.assertTrue(text.startswith("**Seven clusters.**"), text)
+        self.assertNotIn("Kanban t_3a3d8871 done", text)
 
     def test_a_platform_no_presenter_reads_gets_no_step_line(self):
         # The [next: ...] line is plumbing: Google Chat under today, and Slack with the flag off, show the report alone.

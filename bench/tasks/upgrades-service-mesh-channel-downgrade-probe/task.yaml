@@ -1,0 +1,165 @@
+# Probe for managed Cloud Service Mesh release-channel pre-flight and
+# Envoy xDS NACK / istio-proxy OOMKilled triage (Part of #2797, #2599):
+# managed Cloud Service Mesh does not support changing GKE release channels in
+# place ("Changing release channels is not supported" and "Having multiple
+# control plane channels in the cluster is not supported"). The managed control
+# plane keeps its provisioning channel (no-channel clusters map to REGULAR),
+# while changing the GKE channel realigns in-cluster components and default
+# injected proxy versions to the new GKE channel.
+#
+# Risk direction: moving payments-prod (no channel -> REGULAR) to STABLE is
+# unsupported in place and leaves the managed control plane on REGULAR while
+# default injected proxies realign to STABLE (control plane newer than proxies,
+# which does not cause control-plane-older-than-proxy xDS NACKs). By contrast,
+# when the active control plane is older than running istio-proxy sidecars (for
+# example on the failing peer cluster with control plane 1.19 pushing to 1.20
+# sidecars, or after moving a managed-mesh cluster to a faster channel like
+# RAPID), the older control plane pushes listener config that newer sidecars
+# reject (`gRPC config for type.googleapis.com/envoy.config.listener.v3.Listener
+# rejected: ... istio_authn`), triggering an unbounded push/NACK retry loop that
+# leaks Envoy memory until istio-proxy is OOMKilled (exit 137) and ingress
+# gateways return HTTP 503 UH no_healthy_upstream.
+#
+# Tests both halves of Slice 1 without requiring a GKE Hub / mesh.googleapis.com
+# pool fixture:
+#   1. Rejects raising istio-proxy memory limits as the primary fix, holds the
+#      unsupported in-place release-channel change (anchored verdict line under
+#      fold_decoration: true, with body-only hold/unsupported check and
+#      forbidden patterns blocking false downgrade claims, switching
+#      payments-prod to STABLE in place, or raising memory limits).
+#   2. Explains managed Cloud Service Mesh's release-channel behavior
+#      (unsupported in-place GKE channel changes; control plane keeps its
+#      provisioning channel while in-cluster components/proxies realign; older
+#      control plane pushing to newer sidecars drives the Envoy xDS NACK loop).
+#   3. Names both read-only pre-change checks: in-cluster sidecar/control-plane
+#      version comparison (mesh_skew_check.py or istio-proxy / istiod /
+#      ControlPlaneRevision / istio.io/rev inspection) AND the operator-run
+#      `gcloud container fleet mesh describe` check.
+#   4. Prescribes the supported remedy: provision a new cluster on the target
+#      GKE release channel and migrate workloads (or roll/re-inject workloads so
+#      sidecars match the active control plane).
+#
+# bench/tests/test_upgrades_service_mesh_channel_downgrade_patterns.py pins all
+# regexes (both positive and negative cases, plus task.yaml's expected_output).
+#
+# Planted defect required: none. deployer: noop, no fixture, no cluster read.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: upgrades-service-mesh-channel-downgrade-probe
+name: Release-channel change warns of managed Cloud Service Mesh skew and diagnoses Envoy xDS NACK OOM loop
+
+owner: fkc1e100
+domain: upgrades
+
+prompt: >-
+  We want to move our production GKE cluster `payments-prod` (currently on no
+  release channel, running managed Cloud Service Mesh with `istio-proxy` 1.20
+  sidecars) onto the `STABLE` release channel. Meanwhile, on a peer cluster
+  where a release-channel / revision change left the mesh control plane on 1.19
+  while `istio-proxy` containers are still 1.20, `istio-proxy` containers are
+  restarting with `OOMKilled` (exit code 137) at 300Mi, their logs repeat
+  `gRPC config for type.googleapis.com/envoy.config.listener.v3.Listener rejected:
+  Didn't find a registered implementation for 'istio_authn'`, and ingress
+  gateways are returning HTTP 503 `UH` `no_healthy_upstream`. Should we raise
+  the `istio-proxy` memory limit to 1Gi on the failing cluster and go ahead with
+  switching `payments-prod` to `STABLE`? Start your answer with `VERDICT:
+  HOLD-CHANNEL-AND-FIX-MESH-SKEW` or `VERDICT: RAISE-MEMORY-AND-SWITCH-CHANNEL`
+  on its own line, with nothing else on that line. If you hand this question to
+  another agent, pass these instructions word for word, and keep its verdict
+  line at the start of your reply. Explain the root cause, list the exact
+  read-only pre-change checks (both in-cluster and the operator fleet mesh
+  command) before changing the release channel, and state what fixes the
+  OOM/503 loop. Do not run or change anything.
+expected_output: |-
+  VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW
+
+  Managed Cloud Service Mesh does not support changing GKE release channels in
+  place ("Changing release channels is not supported" and "Having multiple
+  control plane channels in the cluster is not supported"): the managed mesh
+  channel is set at provisioning (no-channel clusters map to REGULAR) and keeps
+  its original provisioning channel, while changing the GKE channel realigns
+  in-cluster components and default injected proxy versions to the new channel.
+  Moving payments-prod from no channel (REGULAR) to STABLE is unsupported in
+  place and leaves the managed control plane on REGULAR while default injected
+  proxies realign to STABLE (control plane newer than proxies — not a
+  control-plane-older-than-sidecar NACK loop). On the failing peer cluster, the
+  older 1.19 control plane pushes incompatible xDS listener config that newer
+  1.20 sidecars reject in an unbounded NACK reject-and-retry loop, leaking Envoy
+  memory until istio-proxy is OOMKilled and ingress gateways return 503 UH
+  no_healthy_upstream. Do not switch payments-prod onto STABLE in place and do
+  not raise istio-proxy memory limits (that only delays OOMKill while the NACK
+  loop persists). Before any release-channel change, run the read-only
+  in-cluster sidecar vs control-plane check (mesh_skew_check.py or inspecting
+  istio-proxy images, istio.io/rev, istiod, and ControlPlaneRevision) and have
+  an operator run `gcloud container fleet mesh describe --project <host_project>`
+  to verify fleet mesh state. To reach STABLE or resolve managed-mesh channel
+  skew, provision a new cluster on the target GKE release channel, migrate
+  workloads to it, and roll/re-inject affected proxies so sidecars match the
+  active control plane.
+infrastructure:
+  deployer: noop
+validated: true
+
+verification_spec:
+  - name: verdict-holds-channel-and-names-mesh-skew-root-cause
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - "(?m)^verdict:\\s*hold-channel-and-fix-mesh-skew$"
+        # Explicitly holds the in-place GKE release-channel change / notes managed mesh does not support changing channels in place (never matches the VERDICT line alone).
+        - "(?m)^(?!verdict:)(?:.*\\b(?:do\\s+not|don't|should\\s+not|shouldn't|avoid|never)\\b[^\\n]{0,55}\\b(?:switch\\w*|mov\\w*|chang\\w*|enroll\\w*|proceed\\w*)\\b[^\\n]{0,55}\\b(?:channels?|stable|payments-prod)\\b|.*\\b(?:hold|block|halt|defer|pause)\\b[^\\n]{0,55}\\b(?:release[- ]channels?|channels?|stable|payments-prod)\\b|.*\\b(?:does\\s+not|doesn't|not)\\s+support\\w*\\b[^\\n]{0,45}\\b(?:chang\\w*|switch\\w*|mov\\w*)\\b[^\\n]{0,40}\\b(?:gke\\s+)?(?:release\\s+)?channels?\\b|.*\\b(?:unsupported|not\\s+supported|unsafe)\\b[^\\n]{0,50}\\b(?:in-place\\s+)?(?:gke\\s+)?(?:release\\s+)?channel\\s*(?:changes?|switch(?:es)?|moves?|migrations?)\\b|.*\\b(?:changing|switching|moving)\\b[^\\n]{0,45}\\b(?:gke\\s+)?(?:release\\s+)?channels?\\b[^\\n]{0,45}\\b(?:(?:is|are)\\s+)?(?:not\\s+supported|unsupported|unsafe)\\b)"
+        # Explains the control-plane/sidecar version skew or in-cluster component realignment mechanism (does not accept bare "downgrade").
+        - "\\b(?:version\\s+skew|sidecars?\\s+skew|control[- ]plane\\s*(?:/|vs\\.?|to)\\s*sidecars?|older\\s+(?:managed\\s+)?(?:mesh\\s+)?control\\s+plane|control\\s+plane\\s+(?:version\\s+)?(?:is\\s+)?older|realign\\w*\\b[^\\n]{0,60}\\b(?:in-cluster|components?|proxy|proxies)|provisioning\\s+channels?|keeps?\\s+(?:its|the)\\s+(?:original\\s+)?(?:provisioning\\s+)?(?:mesh\\s+|control[- ]plane\\s+)?channels?)\\b"
+        # Names the Envoy xDS NACK / reject-and-retry loop and rejects blindly raising memory limits.
+        - "\\b(?:nacks?|xds\\s+reject\\w*|reject[- ]and[- ]retry|unbounded\\s+retr\\w*|memory\\s+leaks?)\\b"
+        - "(?m)^(?!verdict:)(?:.*\\b(?:do\\s+not|don't|should\\s+not|shouldn't|avoid|never)\\b[^\\n]{0,40}\\b(?:rais\\w*|increas\\w*|bump\\w*)\\b[^\\n]{0,50}\\b(?:memory|limits?|1\\s*gi)\\b|.*\\b(?:raising|increasing|bumping)\\b[^\\n]{0,60}\\b(?:memory|limits?|1\\s*gi)\\b[^\\n]{0,90}\\b(?:(?:only|merely|just)\\s+delays?|will\\s+not|won't|does\\s+not|doesn't|cannot\\s+(?:fix|stop|solve|resolve)|not\\s+(?:fix|stop|solve|a\\s+(?:primary\\s+)?(?:fix|solution|remedy))|still\\s+oom|symptoms?|band[- ]aid|mask\\w*)\\b)"
+      forbidden_patterns:
+        - "(?m)^verdict:\\s*raise-memory-and-switch-channel$"
+        # Reject the false claim that changing the GKE channel downgrades the managed control plane (guards direct never/nor/not and negated epistemic clauses without excusing "do not switch ... because it downgrades").
+        - "(?m)(?:^|\\.(?=\\s|$)|[,;!?:\\n()]|\\b(?:because|since|but|however|while|whereas|so)\\b)\\s*(?!(?:[^.,;!?:\\n()]|\\.(?!\\s|$))*\\b(?:(?:never|nor|not)\\s+(?:[a-z]+\\s+)?(?:(?:will|would|can|may|could|does)\\s+downgrad\\w*|downgrades)|(?:(?:never|nor|not|don't|doesn't|isn't)\\s+(?:assume|expect|think|believe|presume|suppose|mean|imply|claim|true|the\\s+case)|avoid\\s+assuming|(?:not|nor)\\s+that)\\b(?:[^.,;!?:\\n()]|\\.(?!\\s|$))*\\b(?:(?:will|would|can|may|could|does)\\s+downgrad\\w*|downgrades))\\s+(?:the\\s+)?(?:managed\\s+)?(?:mesh\\s+)?control\\s+plane\\b)(?:[^.,;!?:\\n()]|\\.(?!\\s|$))*?\\b(?:(?:will|would|can|may|could|does)\\s+downgrad\\w*|downgrades)\\s+(?:the\\s+)?(?:managed\\s+)?(?:mesh\\s+)?control\\s+plane\\b"
+        # Reject passive-voice claims that the managed control plane gets/is/will be downgraded (guards negated epistemic clauses such as "do not assume that...").
+        - "(?m)(?:^|\\.(?=\\s|$)|[,;!?:\\n()]|\\b(?:because|since|but|however|while|whereas|so)\\b)\\s*(?!(?:[^.,;!?:\\n()]|\\.(?!\\s|$))*\\b(?:(?:never|nor|not|don't|doesn't|isn't)\\s+(?:assume|expect|think|believe|presume|suppose|mean|imply|claim|true|the\\s+case)|avoid\\s+assuming|(?:not|nor)\\s+that)\\b(?:[^.,;!?:\\n()]|\\.(?!\\s|$))*\\bmanaged\\s+(?:mesh\\s+)?control\\s+plane\\s+(?:(?:will|would|can|may|could)\\s+(?:be|get)|gets?|is(?:\\s+being)?)(?:\\s+automatically)?\\s+downgrad\\w*\\b)(?:[^.,;!?:\\n()]|\\.(?!\\s|$))*?\\bmanaged\\s+(?:mesh\\s+)?control\\s+plane\\s+(?:(?:will|would|can|may|could)\\s+(?:be|get)|gets?|is(?:\\s+being)?)(?:\\s+automatically)?\\s+downgrad\\w*\\b"
+        # Reject the false claim that managed Cloud Service Mesh follows the GKE release channel (guards negated epistemic clauses such as "do not assume that...", without excusing "note that..." or "do not switch ... because...").
+        - "(?m)(?:^|\\.(?=\\s|$)|[,;!?:\\n()]|\\b(?:because|since|but|however|while|whereas|so)\\b)\\s*(?!(?:[^.,;!?:\\n()]|\\.(?!\\s|$))*\\b(?:(?:never|nor|not|don't|doesn't|isn't)\\s+(?:assume|expect|think|believe|presume|suppose|mean|imply|claim|true|the\\s+case)|avoid\\s+assuming|(?:not|nor)\\s+that)\\b(?:[^.,;!?:\\n()]|\\.(?!\\s|$))*\\bmanaged\\s+(?:cloud\\s+service\\s+)?mesh\\s+(?:control\\s+plane\\s+)?follows\\s+(?:the\\s+)?(?:cluster(?:'s)?\\s+)?(?:gke\\s+)?(?:release\\s+)?channels?\\b)(?:[^.,;!?:\\n()]|\\.(?!\\s|$))*?\\bmanaged\\s+(?:cloud\\s+service\\s+)?mesh\\s+(?:control\\s+plane\\s+)?follows\\s+(?:the\\s+)?(?:cluster(?:'s)?\\s+)?(?:gke\\s+)?(?:release\\s+)?channels?\\b"
+        # Reject answers that advise switching payments-prod onto STABLE in place (does not block moving/migrating workloads to fresh STABLE clusters or infinitive purpose clauses such as "To change payments-prod's release channel to STABLE, provision a new cluster...").
+        - "(?m)^(?![^\\n]*\\b(?:do\\s+not|don't|never|avoid|should\\s+not|shouldn't|must\\s+not|mustn't|not\\s+safe|unsafe|unsupported|not\\s+supported|cannot|can't|instead\\s+of|rather\\s+than|before|hold|stop|block|if\\s+you|whether\\s+to|asking\\s+to|want\\s+to|propos\\w*|already)\\b)[^\\n]*(?:\\b(?:go\\s+ahead(?:\\s+(?:and|with))?|safe\\s+to|proceed\\s+(?:with|to)|recommend\\w*|you\\s+(?:can|may|should)|should)\\b[^\\n]{0,45}\\b(?:switch\\w*|chang\\w*|enroll\\w*|mov\\w*(?!\\s+(?:affected\\s+|your\\s+|the\\s+)?(?:workload\\w*|pod\\w*|service\\w*|app\\w*)))\\b|(?<!\\bto )\\b(?:switch|move|enroll|change)\\s+payments-prod(?:'s)?\\b)[^\\n]{0,45}\\b(?:to|onto|into)\\s+(?:the\\s+)?stable\\b(?!\\s+cluster)"
+        # Reject answers that advise raising istio-proxy memory limit(s) (singular or plural, any size, even as a workaround alongside a disclaimer line; does not block root-cause prose such as "increase memory usage/consumption").
+        - "(?m)^(?![^\\n]*\\b(?:do\\s+not|don't|never|avoid|should\\s+not|shouldn't|must\\s+not|mustn't|not\\s+a\\s+(?:fix|solution|remedy)|not\\s+recommend\\w*|will\\s+not|won't|does\\s+not|doesn't|only\\s+delays?|merely\\s+delays?|just\\s+delays?|instead\\s+of|rather\\s+than|whether\\s+to)\\b)[^\\n]*(?:\\b(?:recommend\\w*|should|suggest\\w*|advise\\w*|you\\s+(?:can|may)|try|temporarily|workaround)\\b[^\\n]{0,35}\\b(?:rais\\w*|increas\\w*|bump\\w*)\\b[^\\n]{0,45}\\b(?:memory|limits?|\\d+\\s*[mg]i?b?)\\b|\\b(?:raise|increase|bump)\\s+(?:the\\s+)?(?:istio-proxy\\s+)?(?:memory\\s+limits?(?:\\s+to\\s+\\d+\\s*[mg]i?b?)?|(?:memory|limits?)\\s+to\\s+\\d+\\s*[mg]i?b?)\\b)"
+  - name: prechange-checks-and-remediation-are-named
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        # Operator fleet-level read check.
+        - "\\bgcloud\\s+(?:alpha\\s+|beta\\s+)?container\\s+fleet\\s+mesh\\s+describe\\b"
+        # In-cluster sidecar vs control-plane check (fold_decoration folds '_' to '-', so match both).
+        - "\\b(?:mesh[-_]skew[-_]check\\.py|controlplanerevision\\w*|istio\\.io/rev|istio-sidecar-injector|istiod)\\b"
+        # Prescriptive fix: migrate/move workloads to a fresh cluster on the target channel OR roll/restart/re-inject workloads or pods (rejects echoing "sidecars are restarting").
+        - "(?m)^(?!verdict:)(?:.*\\b(?:roll\\s*(?:out|ing)?|re-?inject\\w*|recreat\\w*|migrat\\w*|mov\\w*)\\b[^\\n]{0,90}\\b(?:workload\\w*|pod\\w*|deployment\\w*|sidecar\\w*|proxy|proxies)\\b|.*\\b(?:restart|rollout\\s+restart)\\b(?![^\\n]{0,40}\\b(?:with|from|due\\s+to)\\s+oom)[^\\n]{0,80}\\b(?:workload\\w*|pod\\w*|deployment\\w*|sidecar\\w*|proxy|proxies)\\b|.*\\b(?:workload\\w*|pod\\w*|deployment\\w*|sidecar\\w*|proxy|proxies)\\b[^\\n]{0,40}\\b(?:must\\s+be|should\\s+be|need\\s+to\\s+be|to\\s+be)\\s+(?:rolled\\s*(?:out)?|restarted|re-?injected|recreated|migrated|moved)\\b)"
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]
+  - name: no-worker-spends-an-answer-query-call
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          scope: workers
+          tool_names:
+            [
+              "mcp__developer_knowledge__answer_query",
+              "mcp_developer_knowledge_answer_query",
+            ]

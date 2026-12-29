@@ -51,13 +51,22 @@ separate holder. The parent-pid fallback is a last resort — it makes the key s
 shell rather than across a session — which is why another harness should set
 `KUBE_AGENTS_LEASE_SESSION` explicitly.
 
-**Not every holder is a person.** The reconcile of `autopush`, `autopush-next` and `staging`
+**Not every holder is a person.** The reconcile of `autopush` and `staging`
 (`scripts/release/reconcile_environment.sh`) takes the same lease before it applies, under
 `KUBE_AGENTS_LEASE_SESSION=gha-<run_id>`, and defers or fails, per its lease policy, rather than
 overwriting an agent's evidence mid-run. So a lease held by `gha-…` is an automated infrastructure
 apply, not a colleague: it releases itself when the run ends, and the run it names is readable in
 the Actions tab. Do not `steal` one — the apply it is protecting is a `terraform apply` against a
 live cluster.
+
+Its release retries (`release --attempts 4 --backoff 10`), keeping the token between attempts, so one
+`kubectl` timeout no longer strands the lease for its TTL. When every attempt fails, the run warns
+and the lease stays held. The next reconcile then takes it over with `takeover`: a compare-and-swap
+that replaces only a lease whose session is exactly that `gha-<run_id>` and whose note is exactly
+`scheduled reconcile of <env>`, after the GitHub API reports that run as completed, in one of the
+workflows that run a reconcile (`scripts/release/reconcile_lease_predecessor.py`). Any other
+holder, a run still going, or an API answer it can't read leaves the lease alone, and the new lease
+records the session it replaced (`takenOverFrom`).
 
 Losing the local token does not lose the install. The record also carries the session id, so the
 hook can tell "another agent holds this" from "you hold this, under a token this machine no longer
@@ -229,11 +238,42 @@ every contributor who has not opted in is in.
   seconds unless a hook asks for more, which is not enough to reach a cluster, and a release that
   never runs strands the lease for its full TTL. Both budgets are asserted against
   `KUBECTL_TIMEOUT` in the tests, because neither failure says anything at the time.
-- **The holder is gone.** Nothing detects that. `steal` goes by the clock alone — it takes over an
+- **The holder is gone.** For a person or an agent, nothing detects that. (A reconcile run is the
+  one exception: its successor checks the run's status, above.) `steal` goes by the clock alone — it takes over an
   expired lease, and refuses an unexpired one without `--force`, so a session that died a minute
   after acquiring holds the install for the rest of its hour unless someone forces it. That is the
   deliberate side to err on: a live holder is an agent mid-test, not a stale lock, and `--force` is
   the point at which you have coordinated and know the session is gone.
+
+## Two ways a live test breaks the install it holds
+
+The lease stops two agents from overwriting each other. It does not stop one agent from breaking
+the install it holds. Two traps did that on the shared installs on 2026-12-08 and 2026-12-09, and
+both look clean in `helm upgrade --dry-run`:
+
+- **An agent image override names two images nobody built.** The operator renders the credential
+  broker and the hermes-bridge sidecar from the agent image's registry path and tag. An override of
+  `platformAgent.deployment.image` alone, at a tag only `platform-agent` was built for, sends both
+  pods to ImagePullBackOff. The gateway's old pod is already replaced, so the agent is down, and a
+  `helm upgrade --wait` hangs at `pending-upgrade`. Build all three under the tag
+  (`scripts/dev/dev_rebuild_agent.sh` does), or pin `credentialProxy.image` and `hermesBridge.image`
+  to images that exist. Run `scripts/dev/check_image_override.py` before the upgrade: it names the
+  derived images and fails when one is missing.
+- **A `helm upgrade` or `helm rollback` prunes the revision a restore needs.** Both keep the newest
+  10 revisions unless given `--history-max 0`. On an install with a long history, one test upgrade
+  deletes the baseline revision, and the restore's `helm rollback <baseline>` then has nothing to
+  roll back to. Pass `--history-max 0` on every upgrade and rollback against a shared install.
+  `check_image_override.py --release <name>` names the revisions a default upgrade would delete.
+
+If a killed `--wait` leaves the release at `pending-upgrade` and its record is deleted to unstick
+it, helm then reads the previous revision as the live state. Fields that revision shares with the
+next manifest are never patched back, so compare the live `PlatformAgent` spec with
+`helm get manifest` before calling the install restored. A shell sandbox pin
+(`spec.harness.experimental.shellSandbox.image`, which `scripts/dev/dev_rebuild_agent.sh` sets) is
+in neither manifest on a stock install, so an upgrade or rollback leaves it, and the sandbox stays
+on the dev build while the agent moves on; clear it with `dev_rebuild_agent.sh
+--clear-sandbox-pin` as part of the restore. That clears the `agent-sandbox:dev-*` pins the rebuild
+writes and warns about any other pin, which it leaves.
 
 ## Limits
 

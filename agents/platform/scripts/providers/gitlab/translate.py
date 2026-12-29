@@ -108,6 +108,11 @@ def proposal(node: dict[str, Any], repo: str = "") -> dict[str, Any]:
 
     `closed` is when it merged or closed (GitLab leaves `closed_at` empty on a
     merge), `""` while open.
+
+    `mergeCommit` is `merge_commit_sha`, or `squash_commit_sha` when a squash
+    landed without a merge commit; `None` unless merged, and `None` for a
+    fast-forward merge, which puts the source commits on the target as they
+    are and leaves no single commit that is the merge.
     """
     raw_state = str(node.get("state") or "")
     if raw_state == "merged":
@@ -141,6 +146,11 @@ def proposal(node: dict[str, Any], repo: str = "") -> dict[str, Any]:
         "created": node.get("created_at") or "",
         "updated": node.get("updated_at") or "",
         "closed": node.get("merged_at") or node.get("closed_at") or "",
+        "mergeCommit": (
+            node.get("merge_commit_sha") or node.get("squash_commit_sha") or None
+        )
+        if state == "merged"
+        else None,
         "body": node.get("description") or "",
     }
 
@@ -158,6 +168,51 @@ def issue(node: dict[str, Any]) -> dict[str, Any]:
         "created": node.get("created_at") or "",
         "updated": node.get("updated_at") or "",
         "body": node.get("description") or "",
+    }
+
+
+def _batch_number(node: dict[str, Any]) -> int | None:
+    """An `iid` as the GraphQL API gives it: a string of digits."""
+    raw = node.get("iid")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return int(raw) if isinstance(raw, str) and raw.isascii() and raw.isdigit() else None
+
+
+def _batch_labels(node: dict[str, Any]) -> list[str]:
+    titles = ((node.get("labels") or {}).get("nodes") or []) if isinstance(node.get("labels"), dict) else []
+    return [str(item.get("title")) for item in titles if isinstance(item, dict) and isinstance(item.get("title"), str)]
+
+
+def batch_issue(node: dict[str, Any]) -> dict[str, Any]:
+    """An issue of a batch listing, from the GraphQL API, in `issue`'s names."""
+    raw_state = str(node.get("state") or "")
+    return {
+        "number": _batch_number(node),
+        "title": node.get("title") or "",
+        "state": "open" if raw_state == "opened" else raw_state,
+        "labels": _batch_labels(node),
+        "updated": node.get("updatedAt") or "",
+    }
+
+
+def batch_proposal(node: dict[str, Any], repo: str, author: str) -> dict[str, Any]:
+    """An open merge request of a batch listing, from the GraphQL API, in `proposal`'s names.
+
+    `sourceRepo` is `repo` when the source and target project are the same,
+    and `""` for a fork, as in `proposal`. `author` is the login the listing
+    was filtered on.
+    """
+    same_project = (
+        node.get("sourceProjectId") is not None and node.get("sourceProjectId") == node.get("targetProjectId")
+    )
+    return {
+        "number": _batch_number(node),
+        "source": node.get("sourceBranch") or "",
+        "sourceRepo": repo if same_project else "",
+        "labels": _batch_labels(node),
+        "updated": node.get("updatedAt") or "",
+        "author": author,
     }
 
 

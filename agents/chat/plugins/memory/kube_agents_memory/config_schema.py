@@ -5,12 +5,14 @@ it writes to, the two tags that are the isolation boundary, the retain
 strategies provisioned onto the bank, and the two profile-config reads that
 decide what a session is allowed to do.
 
-Three consumers outside the plugin restate these values and must be kept in
-step: `agents/chat/scripts/memory_file_import.py`,
-`agents/chat/scripts/memory_ttl_curator.py`, and the tests under
-`tests/memory/`. The scripts say so at the top of their own constant blocks and
-run as bare subprocesses with no Hermes profile on the path, which is why they
-copy rather than import.
+External consumers restate these values and must be kept in step:
+`agents/chat/scripts/memory_file_import.py`,
+`agents/chat/scripts/memory_ttl_curator.py`, `a2a/usermemory/hindsight.go`
+(held to `a2a/usermemory/testdata/hindsight_bank_config.json` alongside this
+module by Go and Python parity tests), and the tests under `tests/memory/`.
+The two Python scripts say so at the top of their own constant blocks and run
+as bare subprocesses with no Hermes profile on the path, which is why they copy
+rather than import.
 """
 
 import logging
@@ -23,6 +25,7 @@ DEFAULT_BANK_ID = "kube-agents-memory"
 # The tag every organisation-wide fact carries. Anything without it is only ever
 # returned to the one user whose tag it bears.
 SHARED_TAG = "scope:shared"
+HANDOFF_TAG = "kind:handoff"
 USER_TAG_PREFIX = "user:"
 
 # Excludes untagged rows. See the package docstring — `any` would not.
@@ -155,3 +158,4 @@ def thread_sessions_are_per_user() -> bool:
     except Exception as e:
         logger.debug("Could not read thread_sessions_per_user, assuming shared: %s", e)
     return False
+

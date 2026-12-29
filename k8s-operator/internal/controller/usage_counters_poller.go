@@ -45,13 +45,49 @@ const (
 	// usageNewerFieldGauges names the two cluster gauges' shared pruning
 	// record: they arrived in one release and a CRD serves both or neither.
 	usageNewerFieldGauges = "clustersRegistered and clustersMonitored"
+	// usageNewerFieldFleetShape names the five fleet-shape gauges' shared
+	// pruning record.
+	usageNewerFieldFleetShape = "fleetNodes, fleetNodePools, fleetControllers, fleetPods and fleetMaxClusterPods"
 	// usageNewerFieldReadings names the six proposal readings' shared pruning
 	// record: they arrived in one release, the two kept fields changing from
 	// counters to readings, and a CRD serves all six or none of the four new.
 	usageNewerFieldReadings = "the six proposal readings"
+	// usageNewerFieldPeople names the two people readings' shared pruning
+	// record: they arrived in one release and a CRD serves both or neither.
+	usageNewerFieldPeople = "the two people readings"
+	// usageNewerFieldOrigins names the nine origin readings' shared pruning
+	// record: they arrived in one release and a CRD serves all nine or none.
+	usageNewerFieldOrigins = "the nine origin readings"
+	// usageNewerFieldStockoutProposals names the four stockout proposal
+	// readings' shared pruning record: they arrived in one release and a CRD
+	// serves all four or none.
+	usageNewerFieldStockoutProposals = "the four stockout proposal readings"
 	// usageNewerFieldLastHumanActive is lastHumanActiveTime's pruning record
 	// key, the status field's name.
 	usageNewerFieldLastHumanActive = "lastHumanActiveTime"
+	// usageNewerFieldTopTools is topTools' pruning record key, the status
+	// field's name: it arrived after the people readings, so a served CRD can
+	// carry every reading and prune it.
+	usageNewerFieldTopTools = "topTools"
+	// usageTopToolsShown is how many tool and subcommand pairs topTools
+	// carries, the summary block's "top 5"; the CRD caps the list at the same
+	// number.
+	usageTopToolsShown = 5
+	// usageNewerFieldInference names the three inference totals' shared
+	// pruning record (inputTokensTotal, outputTokensTotal and
+	// spendMicrosUSDTotal): they arrived in one release and a CRD serves all
+	// three or none.
+	usageNewerFieldInference = "the three inference totals"
+	// usageNewerFieldStockoutReports names the two stockout report totals'
+	// shared pruning record (stockoutReportsPostedTotal and
+	// stockoutReportsStoredNoHomeTotal): they arrived in one release and a CRD
+	// serves both or neither.
+	usageNewerFieldStockoutReports = "the two stockout report totals"
+	// usageNewerFieldEnvScale names the spec- and sizing-derived environment
+	// scale fields' shared pruning record (repositoriesCount, sizingTier and
+	// sizingCappedByQuota): they arrived in one release and a CRD serves all
+	// three or none.
+	usageNewerFieldEnvScale = "repositoriesCount, sizingTier and sizingCappedByQuota"
 	// gatewayLeaderLabel is the label leader_elect.py stamps on the gateway pod
 	// that holds the lease and runs Hermes, the one the gateway Service selects
 	// (platformagent_manifests.go); the chat listener lives in that process.
@@ -61,11 +97,18 @@ const (
 	// and, when a total moved, writes the status: the interval the controller
 	// already uses for the RBAC re-probe and the pruned-status re-probe, on
 	// the same reasoning that one status write per interval is a cost nobody
-	// notices. The first poll runs one interval after the manager elects this
-	// replica, by which time the initial reconcile pass has rendered the
-	// policies admitting the operator; a CR it reaches before that costs one
-	// failed poll, under the streak that records no event.
+	// notices.
 	usageCountersPollInterval = 5 * time.Minute
+	// usageCountersFirstPollDelay is how long after the manager elects this
+	// replica the first poll runs, the later polls following at the interval
+	// above. Long enough on a warm install for the initial reconcile pass to
+	// have rendered the policies admitting the operator, and short enough
+	// that a CR under spec.deployment.sizingProfile auto has its cluster
+	// count, and so its tier, within a minute of an operator start rather
+	// than a full interval later. A CR the first poll reaches before its
+	// policies admit the operator costs one failed poll, under the streak
+	// that records no event.
+	usageCountersFirstPollDelay = 30 * time.Second
 	// usageCountersConfigMapSuffix names the ConfigMap that holds the
 	// document, in the CR's namespace: <name>-usage-counters.
 	usageCountersConfigMapSuffix = "-usage-counters"
@@ -115,14 +158,23 @@ const (
 
 // UsageCounterPoller produces status.usage's toolExecutionsTotal,
 // eventsIngestedTotal, remediationsProposedTotal, chatMessagesInboundTotal,
-// sessionsTotal, toolExecutionsBlockedTotal, brokerFailuresTotal,
-// chatTurnsErroredTotal, backgroundTasksGaveUpTotal, negativeFeedbackTotal,
-// lastActiveTime and lastHumanActiveTime on every PlatformAgent, the two
-// cluster gauges and the six proposal readings, from the broker's, the
-// watcher's, the chat plugin's and the A2A gateway's metrics listeners, as a
-// manager Runnable on the leader, off the reconcile path. docs/designs/usage-counters-producer.md is
-// the design; the rules the counters follow are in usage_counters_fold.go, the
-// scrape in usage_counters_scrape.go. This file is the loop and the two
+// sessionsTotal, chatSessionsTotal, toolExecutionsBlockedTotal,
+// brokerFailuresTotal, chatTurnsErroredTotal, backgroundTasksGaveUpTotal,
+// negativeFeedbackTotal, positiveFeedbackTotal,
+// autonomousNegativeFeedbackTotal, autonomousPositiveFeedbackTotal,
+// inputTokensTotal, outputTokensTotal, spendMicrosUSDTotal,
+// stockoutReportsPostedTotal, stockoutReportsStoredNoHomeTotal, lastActiveTime and
+// lastHumanActiveTime on every PlatformAgent, the two cluster gauges, the six
+// proposal readings, the two people readings (peopleSeen7d, peopleSeen30d),
+// the broker's top tools (topTools), the nine origin readings
+// (proposalsFromChat to proposalsFromOther) and the four stockout proposal
+// readings (stockoutProposalsAuthored to stockoutProposalsClosed), from the
+// broker's, the
+// watcher's, the chat plugin's, the A2A gateway's and LiteLLM's metrics
+// listeners, as a manager Runnable on the leader, off the reconcile path.
+// docs/designs/usage-counters-producer.md is the design; the rules the
+// counters follow are in usage_counters_fold.go, the scrape in
+// usage_counters_scrape.go. This file is the loop and the two
 // objects it writes: the ConfigMap that holds the document, first, and the
 // status, after it and only when it is behind.
 type UsageCounterPoller struct {
@@ -134,6 +186,16 @@ type UsageCounterPoller struct {
 	// past it, so an unreachable listener holding a dial open does not freeze
 	// the CRs behind it. A seam so a test need not wait a real interval.
 	pollBudget func() time.Duration
+	// firstPollDelay and pollInterval are Start's schedule,
+	// usageCountersFirstPollDelay and usageCountersPollInterval from the
+	// constructor; seams so a test of Start need not wait either.
+	firstPollDelay time.Duration
+	pollInterval   time.Duration
+	// polled picks the CRs a poll reads from the cluster's list; nil is
+	// activeAgentKeys, the cluster's active agent alone. A seam so a test of
+	// the cursor, the budget and the per-CR streaks can poll more than one CR,
+	// which one PlatformAgent per cluster never does.
+	polled func([]agentv1alpha1.PlatformAgent) map[types.NamespacedName]bool
 
 	// streaks is the in-memory failure record per listener (pod and port), for the one log line
 	// when a listener first fails, the one when it recovers, and the Warning
@@ -145,20 +207,39 @@ type UsageCounterPoller struct {
 	// The per-field pruning records are the reconciler's (prunedNewerFields
 	// there): the poller writes and reads them, and the usage gauges' publish
 	// reads them on every reconcile.
-	// gatewayMisses counts, per CR, the consecutive polls in which no gateway
-	// replica's body was read while the watcher is on: listeners failing, pods
-	// Pending or without an IP, or none running. At usageScrapeFailureEventStreak
-	// the poll clears the gauges to absent, the no current reading it is,
-	// rather than holding one that reads as current. In
+	// gatewayMisses counts, per CR, the consecutive polls with no fleet
+	// reading while the watcher is on: listeners failing, pods Pending or
+	// without an IP, none running, or every answering replica still building its
+	// initial watch set (k8s_event_watcher_watch_set_ready below 1). At
+	// usageScrapeFailureEventStreak the poll clears the gauges to absent, the no
+	// current reading it is, rather than holding one that reads as current. In
 	// memory, like streaks: a leader change delays the clear by one streak and
 	// never advances it.
 	gatewayMisses map[string]int
-	// readingMisses counts, per CR and per proposal reading, the consecutive
-	// polls in which no broker body carried that reading: the broker
+	// fleetShapeMisses counts, per CR, consecutive polls in which the watcher is
+	// up with registered clusters (> 0) and no scraped replica exported a counted
+	// fleet-shape reading (every cluster's fleet-shape probe failed, or the first
+	// probe has not completed yet). At usageScrapeFailureEventStreak the poll
+	// clears the fleet* fields to absent rather than holding stale values and
+	// pinning the proactive sizing floor indefinitely.
+	fleetShapeMisses map[string]int
+	// readingMisses counts, per CR and per reading, the consecutive polls in
+	// which no body of the reading's target carried it: the target
 	// unreadable, or read without the reading's series. The cluster gauges'
 	// rule, one streak per reading, because a warming sweep serves the
-	// outcomes without the details. In memory, like gatewayMisses.
+	// outcomes without the details, and the people reading's target is the
+	// A2A gateway rather than the broker. In memory, like gatewayMisses.
 	readingMisses map[string]map[usageReadingKind]int
+	// slackConnectedMisses counts, per CR, consecutive polls in which Slack is
+	// armed and no scraped A2A gateway pod exported
+	// kubeagents_a2a_gateway_slack_connected. At usageScrapeFailureEventStreak
+	// the poller removes SlackConnected rather than holding a stale reading.
+	slackConnectedMisses map[string]int
+	// slackConnectedDown counts, per CR, consecutive polls in which Slack is
+	// armed and every reporting A2A gateway pod exported 0. Requiring
+	// usageScrapeFailureEventStreak consecutive down polls prevents transient
+	// Socket Mode reconnects and startup handshakes from flapping Degraded.
+	slackConnectedDown map[string]int
 
 	// cursor is the namespace/name of the last CR a poll finished. The next
 	// poll sorts the CRs and resumes after it, wrapping, so a poll the budget
@@ -195,35 +276,49 @@ func (t usageTarget) streakKey() usageStreakKey {
 	return usageStreakKey{uid: t.uid, port: t.port}
 }
 
-// usageTarget is a running pod whose listener the poll reads, and the counters
-// its body feeds.
+// usageTarget is a running pod whose listener the poll reads, the counters
+// its body feeds, the readings it serves, none for most, and the path its
+// exposition is served at.
 type usageTarget struct {
 	uid      types.UID
 	name     string
 	created  time.Time
 	counters []string
+	readings []usageReadingKind
 	port     string
 	addr     string
+	path     string
 }
 
 // NewUsageCounterPoller returns the poller for r's PlatformAgents, reading
 // the pods' listeners over the pod network.
 func NewUsageCounterPoller(r *PlatformAgentReconciler) *UsageCounterPoller {
 	return &UsageCounterPoller{
-		r:          r,
-		source:     newPodUsageSource(),
-		now:        time.Now,
-		pollBudget: func() time.Duration { return usageCountersPollInterval },
-		streaks:    map[usageStreakKey]*usageScrapeStreak{},
-		sweepSeen:  map[string]bool{},
-		sweptKeys:  map[string]bool{},
+		r:              r,
+		source:         newPodUsageSource(),
+		now:            time.Now,
+		pollBudget:     func() time.Duration { return usageCountersPollInterval },
+		firstPollDelay: usageCountersFirstPollDelay,
+		pollInterval:   usageCountersPollInterval,
+		streaks:        map[usageStreakKey]*usageScrapeStreak{},
+		sweepSeen:      map[string]bool{},
+		sweptKeys:      map[string]bool{},
 	}
 }
 
-// Start polls every interval until ctx is cancelled. It satisfies
-// manager.Runnable; main.go adds the poller to the manager.
+// Start polls once after firstPollDelay and then every pollInterval until
+// ctx is cancelled. It satisfies manager.Runnable; main.go adds the poller to
+// the manager, which starts it on election.
 func (p *UsageCounterPoller) Start(ctx context.Context) error {
-	ticker := time.NewTicker(usageCountersPollInterval)
+	first := time.NewTimer(p.firstPollDelay)
+	defer first.Stop()
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-first.C:
+		p.pollOnce(ctx)
+	}
+	ticker := time.NewTicker(p.pollInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -295,10 +390,33 @@ func (p *UsageCounterPoller) noteGatewayReading(agent *agentv1alpha1.PlatformAge
 	return p.gatewayMisses[key] >= usageScrapeFailureEventStreak
 }
 
-// noteBrokerReadings records, per reading, whether this poll's broker bodies
-// carried it for the CR, and returns each reading's run of misses: a reading
-// read ends its run.
-func (p *UsageCounterPoller) noteBrokerReadings(agent *agentv1alpha1.PlatformAgent, scraped []usageScrapedPod) map[usageReadingKind]int {
+// noteFleetShapeReading records whether this poll had a fleet-shape reading (or
+// an immediate-clear state: watcher off, watcher down, or zero registered
+// clusters) and reports whether consecutive misses have reached
+// usageScrapeFailureEventStreak.
+func (p *UsageCounterPoller) noteFleetShapeReading(agent *agentv1alpha1.PlatformAgent, read bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := usagePollKey(agent)
+	if read {
+		delete(p.fleetShapeMisses, key)
+		return false
+	}
+	if p.fleetShapeMisses == nil {
+		p.fleetShapeMisses = map[string]int{}
+	}
+	p.fleetShapeMisses[key]++
+	return p.fleetShapeMisses[key] >= usageScrapeFailureEventStreak
+}
+
+// noteReadings records, per reading, whether this poll's bodies carried it for
+// the CR, and returns each reading's run of misses: a reading read ends its
+// run. The people reading is not counted, and any run it had is dropped,
+// while peopleReadingEnabled is false (a chat platform on Hermes): its kind is then absent from the map returned, and
+// usageReadingsForPoll clears its fields without a miss. With the gate open,
+// a poll that reads no A2A gateway body, its pod missing or unreadable, is a
+// miss like any other.
+func (p *UsageCounterPoller) noteReadings(agent *agentv1alpha1.PlatformAgent, scraped []usageScrapedPod) map[usageReadingKind]int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	key := usagePollKey(agent)
@@ -310,6 +428,10 @@ func (p *UsageCounterPoller) noteBrokerReadings(agent *agentv1alpha1.PlatformAge
 	}
 	misses := map[usageReadingKind]int{}
 	for _, kind := range usageReadingKinds {
+		if kind == usageReadingPeople && !peopleReadingEnabled(agent) {
+			delete(p.readingMisses[key], kind)
+			continue
+		}
 		read := slices.ContainsFunc(scraped, func(s usageScrapedPod) bool { return s.ReadingsPresent[kind] })
 		if read {
 			delete(p.readingMisses[key], kind)
@@ -339,9 +461,24 @@ func (p *UsageCounterPoller) forgetDepartedNewerFieldRecords(swept map[string]bo
 			delete(p.gatewayMisses, key)
 		}
 	}
+	for key := range p.fleetShapeMisses {
+		if !swept[key] {
+			delete(p.fleetShapeMisses, key)
+		}
+	}
 	for key := range p.readingMisses {
 		if !swept[key] {
 			delete(p.readingMisses, key)
+		}
+	}
+	for key := range p.slackConnectedMisses {
+		if !swept[key] {
+			delete(p.slackConnectedMisses, key)
+		}
+	}
+	for key := range p.slackConnectedDown {
+		if !swept[key] {
+			delete(p.slackConnectedDown, key)
 		}
 	}
 }
@@ -385,9 +522,18 @@ func (p *UsageCounterPoller) pollOnce(parent context.Context) {
 	// order with a cursor is what lets a standing budget cut make deterministic
 	// progress through the list instead of reading the CRs behind the blockage
 	// by chance.
-	ordered := make([]*agentv1alpha1.PlatformAgent, len(list.Items))
+	// A parked agent (a newer one beside an older, in its namespace or in
+	// another) runs no pods to read counters from, so it isn't polled.
+	pick := p.polled
+	if pick == nil {
+		pick = activeAgentKeys
+	}
+	active := pick(list.Items)
+	ordered := make([]*agentv1alpha1.PlatformAgent, 0, len(list.Items))
 	for i := range list.Items {
-		ordered[i] = &list.Items[i]
+		if active[client.ObjectKeyFromObject(&list.Items[i])] {
+			ordered = append(ordered, &list.Items[i])
+		}
 	}
 	sort.Slice(ordered, func(i, j int) bool { return usagePollKey(ordered[i]) < usagePollKey(ordered[j]) })
 	start := 0
@@ -491,7 +637,7 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 	scraped := make([]usageScrapedPod, 0, len(targets))
 	var failing []usageScrapeFailure
 	for _, target := range targets {
-		reading, err := p.source.Scrape(ctx, target.addr, target.counters)
+		reading, err := p.source.Scrape(ctx, target.addr, target.path, target.counters, target.readings)
 		if err != nil {
 			if ctx.Err() != nil {
 				// A poll cut short by shutdown, a leader change, or the poll
@@ -516,16 +662,26 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 				Sample:          reading.Samples[counter],
 				StartTime:       reading.StartTime,
 				Clusters:        reading.Clusters,
+				FleetShape:      reading.FleetShape,
 				Readings:        reading.Readings,
 				ReadingsPresent: reading.ReadingsPresent,
 				// DataVolume rides with Clusters: both come from the
 				// watcher's body alone.
-				DataVolume: reading.DataVolume,
+				DataVolume:     reading.DataVolume,
+				Dispatcher:     reading.Dispatcher,
+				ToolPairs:      reading.ToolPairs,
+				SlackConnected: reading.SlackConnected,
+				Forges:         reading.Forges,
+				Pace:           reading.Pace,
 			})
 		}
 	}
-	// Whether any gateway replica's body was read this poll: a watcher body
-	// always carries a cluster reading, zero or not, and no other body does.
+	// Whether any gateway replica's body carried a fleet reading this poll: a
+	// watcher body carries a cluster reading once its watch set is built (zero
+	// or not), and no other body does. A watcher scraped while still building
+	// its watch set leaves Clusters nil, so it counts as a missed poll and
+	// holds prior readings until buildWatchSet finishes or the miss streak
+	// clears them.
 	gatewayRead := !eventWatcherEnabled(cached)
 	for _, s := range scraped {
 		if s.Clusters != nil {
@@ -535,8 +691,28 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 	}
 	watcherDown := p.noteGatewayReading(cached, gatewayRead)
 	gauges, gaugesKnown := usageClusterGaugesForPoll(cached, scraped, watcherDown)
+	fleetShapeRead := !eventWatcherEnabled(cached) || watcherDown || (gaugesKnown && gauges != nil && gauges.Registered == 0)
+	if !fleetShapeRead {
+		for _, s := range scraped {
+			if s.FleetShape != nil {
+				fleetShapeRead = true
+				break
+			}
+		}
+	}
+	fleetShapeDown := p.noteFleetShapeReading(cached, fleetShapeRead)
+	fleetShape, fleetShapeKnown := usageFleetShapeForPoll(cached, scraped, watcherDown || fleetShapeDown)
 	volume, volumeKnown := usageDataVolumeForPoll(cached, scraped, gatewayRead, watcherDown)
-	readings, readingsKnown := usageReadingsForPoll(scraped, p.noteBrokerReadings(cached, scraped))
+	dispatcher := usageDispatcherForPoll(scraped)
+	forges := usageForgesForPoll(scraped)
+	pace := usageForgePaceForPoll(scraped)
+	clusterRefs, clusterRefsKnown := usageClusterRefsForPoll(cached, scraped, gatewayRead, watcherDown)
+	misses := p.noteReadings(cached, scraped)
+	readings, readingsKnown := usageReadingsForPoll(cached, scraped, misses)
+	topTools, topToolsKnown := usageTopToolsForPoll(scraped, misses[usageReadingTopTools])
+	slackSample := usageSlackConnectedSample(scraped)
+	slackMisses, slackDown := p.noteSlackConnected(cached, slackSample)
+	slackConnected, slackConnectedKnown := usageSlackConnectedForPoll(cached, slackSample, slackMisses, slackDown)
 	// The scrape and ConfigMap causes are not recorded here: both are standing
 	// failures that would each spend one of the CR's event-bucket tokens every
 	// poll, and two per poll drains the bucket and starves one of them. They are
@@ -585,10 +761,25 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 	if ctx.Err() == nil {
 		p.recordStandingFailures(cached, failing, nil)
 	}
-	if err := p.projectStatus(ctx, agent, result.Document, gauges, gaugesKnown, readings, readingsKnown); err != nil {
+	if err := p.projectStatus(ctx, agent, result.Document, gauges, gaugesKnown, fleetShape, fleetShapeKnown, readings, readingsKnown, topTools, topToolsKnown); err != nil {
 		return err
 	}
-	return p.projectDataVolume(ctx, agent, volume, volumeKnown)
+	if err := p.projectDataVolume(ctx, agent, volume, volumeKnown); err != nil {
+		return err
+	}
+	if err := p.projectKanbanDispatcher(ctx, agent, dispatcher); err != nil {
+		return err
+	}
+	if err := p.projectForgeConnection(ctx, agent, forges); err != nil {
+		return err
+	}
+	if err := p.projectForgePace(ctx, agent, pace); err != nil {
+		return err
+	}
+	if err := p.projectScope(ctx, agent, clusterRefs, clusterRefsKnown); err != nil {
+		return err
+	}
+	return p.projectSlackConnected(ctx, agent, slackConnected, slackConnectedKnown)
 }
 
 // usageClusterGaugesForPoll is the fleet reading this poll projects, and
@@ -621,22 +812,72 @@ func usageClusterGaugesForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usa
 	return reading, reading != nil
 }
 
-// usageReadingsForPoll is the proposal readings this poll projects, by status
-// field, and which readings it projects at all, on the cluster gauges' rules
-// with one streak per reading (misses, from noteBrokerReadings). known false
-// for a reading is a poll that says nothing about its fields: no broker body
+// usageFleetShapeForPoll is the fleet-shape reading this poll projects, on the
+// same rules as usageClusterGaugesForPoll: clears to nil when the watcher is off
+// or down for the event streak, when fleet-shape probes have missed for the
+// event streak, or immediately when the watcher is ready with zero registered
+// clusters (so stale fleet* readings and their proactive sizing floor clear).
+// Otherwise takes the largest of each figure across gateway replicas that have
+// completed at least one fleet-shape probe.
+func usageFleetShapeForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usageScrapedPod, clearNow bool) (reading *usageFleetShape, known bool) {
+	if !eventWatcherEnabled(agent) || clearNow {
+		return nil, true
+	}
+	sawClusterGauge := false
+	maxRegistered := int64(0)
+	for _, s := range scraped {
+		if s.Clusters != nil {
+			sawClusterGauge = true
+			maxRegistered = max(maxRegistered, s.Clusters.Registered)
+		}
+		if s.FleetShape == nil {
+			continue
+		}
+		if reading == nil {
+			reading = &usageFleetShape{}
+		}
+		reading.Nodes = max(reading.Nodes, s.FleetShape.Nodes)
+		reading.NodePools = max(reading.NodePools, s.FleetShape.NodePools)
+		reading.NodePoolsSeen = reading.NodePoolsSeen || s.FleetShape.NodePoolsSeen
+		reading.Controllers = max(reading.Controllers, s.FleetShape.Controllers)
+		reading.Pods = max(reading.Pods, s.FleetShape.Pods)
+		reading.MaxClusterPods = max(reading.MaxClusterPods, s.FleetShape.MaxClusterPods)
+	}
+	if reading == nil && sawClusterGauge && maxRegistered == 0 {
+		return nil, true
+	}
+	return reading, reading != nil
+}
+
+func usageFleetShapeFields(reading *usageFleetShape) (nodes, nodePools, controllers, pods, maxClusterPods *int64) {
+	if reading == nil {
+		return nil, nil, nil, nil, nil
+	}
+	if reading.NodePoolsSeen {
+		nodePools = ptr.To(reading.NodePools)
+	}
+	return ptr.To(reading.Nodes), nodePools, ptr.To(reading.Controllers), ptr.To(reading.Pods), ptr.To(reading.MaxClusterPods)
+}
+
+// usageReadingsForPoll is the readings this poll projects, by status field,
+// and which readings it projects at all, on the cluster gauges' rules with
+// one streak per reading (misses, from noteReadings). known false for a
+// reading is a poll that says nothing about its fields: no body of its target
 // carried it, for fewer polls in a row than the event streak, so the fields
 // keep their last values. known true with nil values clears the reading's
-// fields to absent: no broker body has carried it for the event streak. known
-// true with values is the largest of each field across the broker bodies
-// that carried the reading; the broker is one pod by design, so the rule is
-// for form. A zero is a reading, and is written as one.
-func usageReadingsForPoll(scraped []usageScrapedPod, misses map[usageReadingKind]int) (values map[string]*int64, known map[usageReadingKind]bool) {
+// fields to absent: no body has carried it for the event streak, or, for the
+// people reading, peopleReadingEnabled is false. known true with values is
+// the largest of each field across the bodies that carried the reading: the
+// broker is one pod by design, every A2A gateway replica counts from the
+// one shared bucket, and the chat listener is read on the gateway leader
+// alone. A zero is a reading, and is written as one.
+func usageReadingsForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usageScrapedPod, misses map[usageReadingKind]int) (values map[string]*int64, known map[usageReadingKind]bool) {
 	values = map[string]*int64{}
 	known = map[usageReadingKind]bool{}
+	peopleOpen := peopleReadingEnabled(agent)
 	for _, s := range scraped {
 		for _, spec := range usageReadingSpecs {
-			if !s.ReadingsPresent[spec.reading] {
+			if !s.ReadingsPresent[spec.reading] || (spec.reading == usageReadingPeople && !peopleOpen) {
 				continue
 			}
 			known[spec.reading] = true
@@ -651,12 +892,102 @@ func usageReadingsForPoll(scraped []usageScrapedPod, misses map[usageReadingKind
 			known[kind] = true
 		}
 	}
+	if !peopleOpen {
+		known[usageReadingPeople] = true
+	}
 	return values, known
 }
 
+// usageTopToolsForPoll is the top-tools reading this poll projects, on the
+// proposal readings' rules: known false is a poll that says nothing about the
+// field, no broker body read for fewer polls in a row than the event streak,
+// so the rows keep their last values; known true with nil rows clears the
+// field to absent, after the streak of misses or when the broker pods read
+// have run nothing; known true with rows is the sum of each pair's counts
+// across the broker pods read, since the broker's pods never run the same
+// command twice, cut to the usageTopToolsShown largest totals, ties broken by
+// tool then subcommand ascending, so the status is byte-stable across polls
+// in which nothing ran. The table is per pod: a pod's entries, one per
+// counter its body fed, carry the one table, which is summed once.
+func usageTopToolsForPoll(scraped []usageScrapedPod, misses int) (rows []agentv1alpha1.ToolUsageSummary, known bool) {
+	summed := map[usageToolPair]usageToolCounts{}
+	seen := map[string]bool{}
+	for _, s := range scraped {
+		if !s.ReadingsPresent[usageReadingTopTools] || seen[s.UID] {
+			continue
+		}
+		seen[s.UID] = true
+		known = true
+		for pair, counts := range s.ToolPairs {
+			if summed[pair] == nil {
+				summed[pair] = usageToolCounts{}
+			}
+			for status, count := range counts {
+				summed[pair][status] += count
+			}
+		}
+	}
+	if !known {
+		return nil, misses >= usageScrapeFailureEventStreak
+	}
+	for pair, counts := range summed {
+		row := agentv1alpha1.ToolUsageSummary{Tool: pair.Tool, Subcommand: pair.Subcommand}
+		for _, status := range toolInvocationsStatusOrder {
+			count := counts[status]
+			row.Total += count
+			switch status {
+			case toolStatusSuccess:
+				row.Success = count
+			case toolStatusError:
+				row.Error = count
+			case toolStatusBlocked:
+				row.Blocked = count
+			case toolStatusBusy:
+				row.Busy = count
+			case toolStatusAbandoned:
+				row.Abandoned = count
+			}
+		}
+		if row.Total > 0 {
+			rows = append(rows, row)
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Total != rows[j].Total {
+			return rows[i].Total > rows[j].Total
+		}
+		if rows[i].Tool != rows[j].Tool {
+			return rows[i].Tool < rows[j].Tool
+		}
+		return rows[i].Subcommand < rows[j].Subcommand
+	})
+	if len(rows) > usageTopToolsShown {
+		rows = rows[:usageTopToolsShown]
+	}
+	if len(rows) == 0 {
+		return nil, true
+	}
+	return rows, true
+}
+
+// usageTopToolsEqual reports whether two topTools values are the same rows in
+// the same order; nil and empty are the same absent field.
+func usageTopToolsEqual(a, b []agentv1alpha1.ToolUsageSummary) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // usageReadingStatusField is the status field a reading spec's field names, nil
-// for a name that is none; TestUsageGauges_PointerRowsForTheSixReadings and
-// the poller's tests reach every spec.
+// for a name that is none; TestUsageGauges_PointerRowsForTheSixReadings,
+// TestUsageGauges_PointerRowsForTheNineOriginReadings and the poller's tests
+// reach every spec.
 func usageReadingStatusField(u *agentv1alpha1.AgentUsageStatus, field string) **int64 {
 	switch field {
 	case usageExportRemediationsMerged:
@@ -671,8 +1002,54 @@ func usageReadingStatusField(u *agentv1alpha1.AgentUsageStatus, field string) **
 		return &u.ProposalHumanTouches
 	case usageExportProposalsMergedUntouched:
 		return &u.ProposalsMergedUntouched
+	case usageExportPeopleSeen7d:
+		return &u.PeopleSeen7d
+	case usageExportPeopleSeen30d:
+		return &u.PeopleSeen30d
+	case usageExportProposalsFromChat:
+		return &u.ProposalsFromChat
+	case usageExportProposalsFromConsole:
+		return &u.ProposalsFromConsole
+	case usageExportProposalsFromApi:
+		return &u.ProposalsFromApi
+	case usageExportProposalsFromEvent:
+		return &u.ProposalsFromEvent
+	case usageExportProposalsFromDrift:
+		return &u.ProposalsFromDrift
+	case usageExportProposalsFromAudit:
+		return &u.ProposalsFromAudit
+	case usageExportProposalsFromScheduled:
+		return &u.ProposalsFromScheduled
+	case usageExportProposalsFromIssue:
+		return &u.ProposalsFromIssue
+	case usageExportProposalsFromOther:
+		return &u.ProposalsFromOther
+	case usageExportStockoutProposalsAuthored:
+		return &u.StockoutProposalsAuthored
+	case usageExportStockoutProposalsOpen:
+		return &u.StockoutProposalsOpen
+	case usageExportStockoutProposalsMerged:
+		return &u.StockoutProposalsMerged
+	case usageExportStockoutProposalsClosed:
+		return &u.StockoutProposalsClosed
 	}
 	return nil
+}
+
+// usageReadingRecord is the newer-fields record a reading's fields share: the
+// people readings arrived at a later release than the six proposal readings,
+// the origin readings later again, and the stockout proposal readings later
+// again, so a served CRD can carry earlier readings and prune newer ones.
+func usageReadingRecord(kind usageReadingKind) string {
+	switch kind {
+	case usageReadingPeople:
+		return usageNewerFieldPeople
+	case usageReadingOrigins:
+		return usageNewerFieldOrigins
+	case usageReadingStockoutProposals:
+		return usageNewerFieldStockoutProposals
+	}
+	return usageNewerFieldReadings
 }
 
 // usageGaugeFields is a reading as the status carries it: nil pointers for
@@ -718,7 +1095,14 @@ func (p *UsageCounterPoller) reader() client.Reader {
 // start that is going well. A listener this poll decided not to read has
 // its streak closed, since a count left open behind a leadership change or
 // a restart would meet the next cold start's one failed read and make it a
-// Warning.
+// Warning. The LiteLLM pods, the chart's rather than this CR's, are read on
+// the same terms from their litellm-container alone once it is Ready: the
+// container declares its port by number and no name, so the group names the
+// port the operator pins for LiteLLM's NetworkPolicy (litellmPort) rather
+// than looking one up, and reads it at usageLiteLLMMetricsPath; a pod under
+// the same app label without that container, the replay-shadow proxy the
+// chart can run in front of LiteLLM, is left unread, since its answer would
+// be whichever LiteLLM pod it forwarded to.
 // usagePollGatewayReplicas is the gateway replica count targets reads the leader
 // rule against: the rendered count, which the operator caps at one
 // (supportedGatewayReplicas). It is a variable so the multi-replica tests can
@@ -736,22 +1120,44 @@ func (p *UsageCounterPoller) targets(ctx context.Context, agent *agentv1alpha1.P
 		return leads && usageContainerReady(pod, platformAgentContainerName)
 	}
 	everyPod := func(*corev1.Pod) bool { return true }
+	servesLiteLLM := func(pod *corev1.Pod) bool {
+		return usagePodHasContainer(pod, litellmContainerName) && usageContainerReady(pod, litellmContainerName)
+	}
 	groups := []struct {
 		selector  map[string]string
 		counters  []string
+		readings  []usageReadingKind
 		container string
 		port      string
 		read      bool
 		// podRead narrows read to the pods whose container serves the port.
 		podRead func(*corev1.Pod) bool
+		// fixedPort, when set, is the listener's port by number, for a
+		// container that declares its port without a name; port is then the
+		// streak key's label for it rather than a name to look up.
+		fixedPort int32
+		// path is where the listener serves its exposition.
+		path string
 	}{
-		{gatewayPodSelector(agent), usageGatewayCounters, agentAPIAuthContainerName, eventWatcherMetricsPortName, eventWatcherEnabled(agent), everyPod},
-		{gatewayPodSelector(agent), usageChatCounters, platformAgentContainerName, chatMetricsPortName, true, runsGateway},
-		// The A2A gateway, a pod a next-mode install runs and a today install
-		// does not: the chat counter again, from the gateway that owns Chat
-		// ingress there. The selector matches no pod elsewhere.
-		{a2aGatewayPodSelector(agent), usageA2AChatCounters, a2aGatewayContainerName, a2aGatewayMetricsPortName, true, everyPod},
-		{credentialProxySelector(agent), usageBrokerCounters, credentialProxyContainerName, credentialProxyMetricsPortName, true, everyPod},
+		{gatewayPodSelector(agent), usageGatewayCounters, nil, agentAPIAuthContainerName, eventWatcherMetricsPortName, eventWatcherEnabled(agent), everyPod, 0, usageMetricsPath},
+		// The chat listener also serves the origins reading, from the proposals
+		// ledger, on the same gate as its counters.
+		{gatewayPodSelector(agent), usageChatCounters, []usageReadingKind{usageReadingOrigins}, platformAgentContainerName, chatMetricsPortName, true, runsGateway, 0, usageMetricsPath},
+		// The A2A gateway: the chat counter again, from the gateway that owns Chat
+		// ingress there, and the people reading. The selector matches no pod
+		// elsewhere.
+		{a2aGatewayPodSelector(agent), usageA2AChatCounters, []usageReadingKind{usageReadingPeople}, a2aGatewayContainerName, a2aGatewayMetricsPortName, true, everyPod, 0, usageMetricsPath},
+		{credentialProxySelector(agent), usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals, usageReadingTopTools}, credentialProxyContainerName, credentialProxyMetricsPortName, true, everyPod, 0, usageMetricsPath},
+		// The exec tier's pods, which run the commands the callers send there.
+		// Its selector matches no pod while the tier is off. An exec pod serves
+		// the tool counter, so its pairs join topTools, but none of the
+		// broker's proposal readings.
+		{credentialProxyExecTierSelector(agent), usageExecTierCounters, []usageReadingKind{usageReadingTopTools}, credentialProxyContainerName, credentialProxyMetricsPortName, true, everyPod, 0, usageMetricsPath},
+		// LiteLLM, the chart's inference gateway in the CR's namespace: the
+		// three inference totals, from every pod that runs the LiteLLM
+		// container, on the fixed port its NetworkPolicy admits the
+		// namespace's pods on, at the slashed path its router serves.
+		{litellmPodSelector(), usageLiteLLMCounters, nil, litellmContainerName, strconv.Itoa(int(litellmPort)), true, servesLiteLLM, litellmPort, usageLiteLLMMetricsPath},
 	}
 	live := map[string]bool{}
 	var targets []usageTarget
@@ -794,21 +1200,42 @@ func (p *UsageCounterPoller) targets(ctx context.Context, agent *agentv1alpha1.P
 			if !group.read || pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" {
 				continue
 			}
-			port, ok := usagePodPort(pod, group.container, group.port)
-			if !ok {
-				continue
+			port := group.fixedPort
+			if port == 0 {
+				var ok bool
+				if port, ok = usagePodPort(pod, group.container, group.port); !ok {
+					continue
+				}
 			}
 			targets = append(targets, usageTarget{
 				uid:      pod.UID,
 				name:     pod.Name,
 				created:  pod.CreationTimestamp.Time,
 				counters: group.counters,
+				readings: group.readings,
 				port:     group.port,
 				addr:     net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(int(port))),
+				path:     group.path,
 			})
 		}
 	}
 	return targets, live, nil
+}
+
+// usagePodHasContainer reports whether pod declares a container of that name,
+// among its containers or its native sidecars.
+func usagePodHasContainer(pod *corev1.Pod, container string) bool {
+	for _, candidate := range pod.Spec.InitContainers {
+		if candidate.Name == container {
+			return true
+		}
+	}
+	for _, candidate := range pod.Spec.Containers {
+		if candidate.Name == container {
+			return true
+		}
+	}
+	return false
 }
 
 // usageContainerReady reports whether the named container of pod has passed
@@ -840,6 +1267,14 @@ func a2aGatewayPodSelector(agent *agentv1alpha1.PlatformAgent) map[string]string
 // covers and the watcher's listener runs in.
 func gatewayPodSelector(agent *agentv1alpha1.PlatformAgent) map[string]string {
 	return map[string]string{"app": agent.Name + gatewayAppSuffix}
+}
+
+// litellmPodSelector selects the LiteLLM pods: the chart's label, the one
+// LiteLLM's NetworkPolicy and the agent's egress rules select on, in the CR's
+// namespace. The chart runs one LiteLLM per namespace, so several CRs in one
+// namespace would each count the same pods.
+func litellmPodSelector() map[string]string {
+	return map[string]string{podLabelApp: litellmAppName}
 }
 
 // usagePodPort finds the port named name on the container named container,
@@ -975,7 +1410,12 @@ func usageDocumentInvalid(doc *usageDocument, cm *corev1.ConfigMap, agent *agent
 			return "a total is below the status it projects to"
 		}
 	}
-	if usageSessionsTotal(doc.Totals) < floors[usageCounterSessionsChat] {
+	if usageSessionsTotal(doc.Totals) < usageFieldFloor(floors, usageCounterSessionsChat) {
+		return "a total is below the status it projects to"
+	}
+	// Under a split seed the chat half has a status of its own,
+	// chatSessionsTotal, and is held to it as well.
+	if usageStatusFloor(agent.Status.Usage.ChatSessionsTotal) > 0 && doc.Totals[usageCounterSessionsChat] < floors[usageCounterSessionsChat] {
 		return "a total is below the status it projects to"
 	}
 	for _, counter := range doc.Unfolded {
@@ -1008,19 +1448,31 @@ func usageDocumentInvalid(doc *usageDocument, cm *corev1.ConfigMap, agent *agent
 // invalid, and taken as a seed it would be written into one that the next
 // poll refuses, re-seeding the CR, and adding nothing, on every poll.
 func usageStatusSeed(agent *agentv1alpha1.PlatformAgent, now time.Time) usageSeed {
+	chatSessions, triageSessions := usageStatusSessionsSeed(&agent.Status.Usage)
 	seed := usageSeed{Totals: map[string]int64{
 		usageCounterToolExecutions:        usageStatusFloor(agent.Status.Usage.ToolExecutionsTotal),
 		usageCounterEventsIngested:        usageStatusFloor(agent.Status.Usage.EventsIngestedTotal),
 		usageCounterRemediationsProposed:  usageStatusFloor(agent.Status.Usage.RemediationsProposedTotal),
 		usageCounterChatMessagesInbound:   usageStatusFloor(agent.Status.Usage.ChatMessagesInboundTotal),
 		usageCounterBrokerFailures:        usageStatusFloor(agent.Status.Usage.BrokerFailuresTotal),
+		usageCounterPRsScannedForMemory:   usageStatusFloor(agent.Status.Usage.PRsScannedForMemoryTotal),
 		usageCounterChatTurnsErrored:      usageStatusFloor(agent.Status.Usage.ChatTurnsErroredTotal),
 		usageCounterBackgroundTasksGaveUp: usageStatusFloor(agent.Status.Usage.BackgroundTasksGaveUpTotal),
 		usageCounterNegativeFeedback:      usageStatusFloor(agent.Status.Usage.NegativeFeedbackTotal),
-		// One status value for two halves: it seeds the chat half, and the
-		// read-back bound holds the pair's sum to it (usageDocumentInvalid).
-		usageCounterSessionsTriage:        0,
-		usageCounterSessionsChat:          usageStatusFloor(agent.Status.Usage.SessionsTotal),
+		usageCounterPositiveFeedback:      usageStatusFloor(agent.Status.Usage.PositiveFeedbackTotal),
+		usageCounterInputTokens:           usageStatusFloor(agent.Status.Usage.InputTokensTotal),
+		usageCounterOutputTokens:          usageStatusFloor(agent.Status.Usage.OutputTokensTotal),
+		usageCounterSpendMicros:           usageStatusFloor(agent.Status.Usage.SpendMicrosUSDTotal),
+		// The ratings of the posts the agent made on its own.
+		usageCounterAutonomousNegativeFeedback: usageStatusFloor(agent.Status.Usage.AutonomousNegativeFeedbackTotal),
+		usageCounterAutonomousPositiveFeedback: usageStatusFloor(agent.Status.Usage.AutonomousPositiveFeedbackTotal),
+		// The ComputeClass stockout report totals.
+		usageCounterStockoutReportsPosted:       usageStatusFloor(agent.Status.Usage.StockoutReportsPostedTotal),
+		usageCounterStockoutReportsStoredNoHome: usageStatusFloor(agent.Status.Usage.StockoutReportsStoredNoHomeTotal),
+		// sessionsTotal split between the halves (usageStatusSessionsSeed);
+		// the read-back bound holds the pair's sum to it (usageDocumentInvalid).
+		usageCounterSessionsTriage:        triageSessions,
+		usageCounterSessionsChat:          chatSessions,
 		usageCounterToolExecutionsBlocked: usageStatusFloor(agent.Status.Usage.ToolExecutionsBlockedTotal),
 	}}
 	if last := agent.Status.Usage.LastActiveTime; last != nil && !last.Time.After(now) {
@@ -1031,6 +1483,22 @@ func usageStatusSeed(agent *agentv1alpha1.PlatformAgent, now time.Time) usageSee
 		seed.LastHumanMoved = last.DeepCopy()
 	}
 	return seed
+}
+
+// usageStatusSessionsSeed splits sessionsTotal between the two halves. A
+// status carrying chatSessionsTotal seeds the chat half with it, clamped to
+// the total, and the triage half with the rest. A status without it, or with
+// it at zero, which the omitempty field cannot tell apart, seeds the whole
+// total into the chat half, so a re-seed never hides past chat sessions in
+// the triage half.
+func usageStatusSessionsSeed(usage *agentv1alpha1.AgentUsageStatus) (chat, triage int64) {
+	total := usageStatusFloor(usage.SessionsTotal)
+	chat = usageStatusFloor(usage.ChatSessionsTotal)
+	if chat == 0 {
+		return total, 0
+	}
+	chat = min(chat, total)
+	return chat, total - chat
 }
 
 func usageStatusFloor(value int64) int64 {
@@ -1165,57 +1633,98 @@ func (p *UsageCounterPoller) writeDocument(ctx context.Context, agent *agentv1al
 // carries everything accumulated since. A difference in a newer field alone, a
 // gauge or a later counter, is likewise skipped while the newer-fields record
 // is fresh, the served CRD at a previous schema, so the first counters that
-// CRD serves keep landing every poll. The proposal readings follow the gauges'
-// rule, per reading: a field of a reading readingsKnown names is written as
-// readings holds it, nil included, and differs in either direction; a
-// reading readingsKnown does not name leaves its fields as they are. No
-// reading moves lastActiveTime or lastHumanActiveTime.
-func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, doc *usageDocument, gauges *usageClusterGauges, gaugesKnown bool, readings map[string]*int64, readingsKnown map[usageReadingKind]bool) error {
+// CRD serves keep landing every poll. The proposal readings, the people
+// readings, the origin readings and the stockout proposal readings, each under
+// its own record, follow the gauges' rule, per reading: a field of a reading readingsKnown names is
+// written as readings holds it, nil included, and differs in either
+// direction; a reading readingsKnown does not name leaves its fields as they
+// are. topTools follows the same rule under its own record: written as
+// topTools holds it, nil included, when topToolsKnown. No reading moves
+// lastActiveTime or lastHumanActiveTime.
+func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, doc *usageDocument, gauges *usageClusterGauges, gaugesKnown bool, fleetShape *usageFleetShape, fleetShapeKnown bool, readings map[string]*int64, readingsKnown map[usageReadingKind]bool, topTools []agentv1alpha1.ToolUsageSummary, topToolsKnown bool) error {
 	tool := doc.Totals[usageCounterToolExecutions]
 	events := doc.Totals[usageCounterEventsIngested]
 	proposed := doc.Totals[usageCounterRemediationsProposed]
 	chat := doc.Totals[usageCounterChatMessagesInbound]
 	failures := doc.Totals[usageCounterBrokerFailures]
+	prsScanned := doc.Totals[usageCounterPRsScannedForMemory]
 	errored := doc.Totals[usageCounterChatTurnsErrored]
 	background := doc.Totals[usageCounterBackgroundTasksGaveUp]
 	negative := doc.Totals[usageCounterNegativeFeedback]
+	positive := doc.Totals[usageCounterPositiveFeedback]
+	postNegative := doc.Totals[usageCounterAutonomousNegativeFeedback]
+	postPositive := doc.Totals[usageCounterAutonomousPositiveFeedback]
+	tokensIn := doc.Totals[usageCounterInputTokens]
+	tokensOut := doc.Totals[usageCounterOutputTokens]
+	spend := doc.Totals[usageCounterSpendMicros]
+	stockoutPosted := doc.Totals[usageCounterStockoutReportsPosted]
+	stockoutStored := doc.Totals[usageCounterStockoutReportsStoredNoHome]
 	sessions := usageSessionsTotal(doc.Totals)
+	chatSessions := doc.Totals[usageCounterSessionsChat]
 	blocked := doc.Totals[usageCounterToolExecutionsBlocked]
 	usage := &agent.Status.Usage
 	wantRegistered, wantMonitored := usageGaugeFields(gauges)
+	wantFleetNodes, wantFleetNodePools, wantFleetControllers, wantFleetPods, wantFleetMaxClusterPods := usageFleetShapeFields(fleetShape)
 	// The first-schema counters are in every served CRD that has status.usage;
 	// the gauges, the chat counter, the blocked counter, the failures
-	// counter, the errored counter, the background-tasks counter, the
-	// feedback counter and the proposal readings arrived later, each at its
-	// own release, and a CRD at a previous schema prunes some or all of them,
-	// so a difference in one of them alone waits while that field's record is
+	// counter, the errored counter, the background-tasks counter, the four
+	// feedback counters, the chat sessions, the proposal readings, the people
+	// readings, the origin readings and the stockout proposal readings arrived
+	// later, each at its own release, and a CRD at a previous schema prunes some or all of them, so
+	// a difference in one of them alone waits while that field's record is
 	// fresh rather than re-patching every poll, and the others keep landing.
 	gaugesPruned := p.newerFieldPruned(agent, usageNewerFieldGauges)
-	readingsPruned := p.newerFieldPruned(agent, usageNewerFieldReadings)
+	fleetShapePruned := p.newerFieldPruned(agent, usageNewerFieldFleetShape)
+	readingRecordPruned := map[string]bool{
+		usageNewerFieldReadings:          p.newerFieldPruned(agent, usageNewerFieldReadings),
+		usageNewerFieldPeople:            p.newerFieldPruned(agent, usageNewerFieldPeople),
+		usageNewerFieldOrigins:           p.newerFieldPruned(agent, usageNewerFieldOrigins),
+		usageNewerFieldStockoutProposals: p.newerFieldPruned(agent, usageNewerFieldStockoutProposals),
+	}
 	chatPruned := p.newerFieldPruned(agent, usageCounterChatMessagesInbound)
 	blockedPruned := p.newerFieldPruned(agent, usageCounterToolExecutionsBlocked)
 	failuresPruned := p.newerFieldPruned(agent, usageCounterBrokerFailures)
+	prsScannedPruned := p.newerFieldPruned(agent, usageCounterPRsScannedForMemory)
 	erroredPruned := p.newerFieldPruned(agent, usageCounterChatTurnsErrored)
 	backgroundPruned := p.newerFieldPruned(agent, usageCounterBackgroundTasksGaveUp)
 	feedbackPruned := p.newerFieldPruned(agent, usageCounterNegativeFeedback)
+	positivePruned := p.newerFieldPruned(agent, usageCounterPositiveFeedback)
+	postNegativePruned := p.newerFieldPruned(agent, usageCounterAutonomousNegativeFeedback)
+	postPositivePruned := p.newerFieldPruned(agent, usageCounterAutonomousPositiveFeedback)
+	chatSessionsPruned := p.newerFieldPruned(agent, usageStatusFieldChatSessions)
+	inferencePruned := p.newerFieldPruned(agent, usageNewerFieldInference)
+	stockoutReportsPruned := p.newerFieldPruned(agent, usageNewerFieldStockoutReports)
 	humanPruned := p.newerFieldPruned(agent, usageNewerFieldLastHumanActive)
+	topToolsPruned := p.newerFieldPruned(agent, usageNewerFieldTopTools)
+	topToolsMoved := topToolsKnown && !topToolsPruned && !usageTopToolsEqual(usage.TopTools, topTools)
 	humanBehind := !humanPruned && doc.LastHumanMoved != nil && (usage.LastHumanActiveTime == nil || !usage.LastHumanActiveTime.Equal(doc.LastHumanMoved))
 	gaugesMoved := gaugesKnown && !gaugesPruned &&
 		(!usageGaugeEqual(usage.ClustersRegistered, wantRegistered) || !usageGaugeEqual(usage.ClustersMonitored, wantMonitored))
+	fleetShapeMoved := fleetShapeKnown && !fleetShapePruned &&
+		(!usageGaugeEqual(usage.FleetNodes, wantFleetNodes) ||
+			!usageGaugeEqual(usage.FleetNodePools, wantFleetNodePools) ||
+			!usageGaugeEqual(usage.FleetControllers, wantFleetControllers) ||
+			!usageGaugeEqual(usage.FleetPods, wantFleetPods) ||
+			!usageGaugeEqual(usage.FleetMaxClusterPods, wantFleetMaxClusterPods))
 	readingsMoved := false
 	for _, spec := range usageReadingSpecs {
-		if field := usageReadingStatusField(usage, spec.field); field != nil && readingsKnown[spec.reading] && !readingsPruned && !usageGaugeEqual(*field, readings[spec.field]) {
+		if field := usageReadingStatusField(usage, spec.field); field != nil && readingsKnown[spec.reading] && !readingRecordPruned[usageReadingRecord(spec.reading)] && !usageGaugeEqual(*field, readings[spec.field]) {
 			readingsMoved = true
 		}
 	}
 	newerBehind := (!chatPruned && usage.ChatMessagesInboundTotal < chat) ||
 		(!blockedPruned && usage.ToolExecutionsBlockedTotal < blocked) || (!failuresPruned && usage.BrokerFailuresTotal < failures) ||
+		(!prsScannedPruned && usage.PRsScannedForMemoryTotal < prsScanned) ||
 		(!erroredPruned && usage.ChatTurnsErroredTotal < errored) || (!backgroundPruned && usage.BackgroundTasksGaveUpTotal < background) ||
-		(!feedbackPruned && usage.NegativeFeedbackTotal < negative) || readingsMoved
+		(!feedbackPruned && usage.NegativeFeedbackTotal < negative) || (!positivePruned && usage.PositiveFeedbackTotal < positive) ||
+		(!postNegativePruned && usage.AutonomousNegativeFeedbackTotal < postNegative) || (!postPositivePruned && usage.AutonomousPositiveFeedbackTotal < postPositive) ||
+		(!chatSessionsPruned && usage.ChatSessionsTotal < chatSessions) ||
+		(!inferencePruned && (usage.InputTokensTotal < tokensIn || usage.OutputTokensTotal < tokensOut || usage.SpendMicrosUSDTotal < spend)) ||
+		(!stockoutReportsPruned && (usage.StockoutReportsPostedTotal < stockoutPosted || usage.StockoutReportsStoredNoHomeTotal < stockoutStored)) || readingsMoved || topToolsMoved
 	// sessionsTotal is in the first schema beside the first three counters
 	// (every CRD with status.usage has carried it), so it has no record of
 	// its own: a served CRD prunes it only with status.usage whole.
-	behind := usage.ToolExecutionsTotal < tool || usage.EventsIngestedTotal < events || usage.RemediationsProposedTotal < proposed || usage.SessionsTotal < sessions || newerBehind || gaugesMoved || humanBehind ||
+	behind := usage.ToolExecutionsTotal < tool || usage.EventsIngestedTotal < events || usage.RemediationsProposedTotal < proposed || usage.SessionsTotal < sessions || newerBehind || gaugesMoved || fleetShapeMoved || humanBehind ||
 		(doc.LastMoved != nil && (usage.LastActiveTime == nil || !usage.LastActiveTime.Equal(doc.LastMoved)))
 	if !behind || p.r.usageStatusPruned(agent) {
 		return nil
@@ -1226,10 +1735,35 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	usage.RemediationsProposedTotal = proposed
 	usage.ChatMessagesInboundTotal = chat
 	usage.BrokerFailuresTotal = failures
+	if !prsScannedPruned {
+		usage.PRsScannedForMemoryTotal = prsScanned
+	}
 	usage.ChatTurnsErroredTotal = errored
 	usage.BackgroundTasksGaveUpTotal = background
 	usage.NegativeFeedbackTotal = negative
+	usage.PositiveFeedbackTotal = positive
+	usage.AutonomousNegativeFeedbackTotal = postNegative
+	usage.AutonomousPositiveFeedbackTotal = postPositive
 	usage.SessionsTotal = sessions
+	// Written only while unpruned, so a patch for another counter does not
+	// carry it and refresh a fresh pruning record.
+	if !chatSessionsPruned {
+		usage.ChatSessionsTotal = chatSessions
+	}
+	// The three inference totals share one record and are written on the
+	// same terms as the chat half: only while unpruned.
+	if !inferencePruned {
+		usage.InputTokensTotal = tokensIn
+		usage.OutputTokensTotal = tokensOut
+		usage.SpendMicrosUSDTotal = spend
+	}
+	// The two stockout report totals share one record and are written only
+	// while unpruned, so a patch for another field does not refresh a fresh
+	// pruning record.
+	if !stockoutReportsPruned {
+		usage.StockoutReportsPostedTotal = stockoutPosted
+		usage.StockoutReportsStoredNoHomeTotal = stockoutStored
+	}
 	usage.ToolExecutionsBlockedTotal = blocked
 	if doc.LastMoved != nil {
 		usage.LastActiveTime = doc.LastMoved.DeepCopy()
@@ -1241,17 +1775,34 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 		usage.ClustersRegistered = wantRegistered
 		usage.ClustersMonitored = wantMonitored
 	}
-	// The readings written as values, the ones whose echo says whether the
-	// served CRD carries them.
-	written := map[string]int64{}
+	if fleetShapeKnown && !fleetShapePruned {
+		usage.FleetNodes = wantFleetNodes
+		usage.FleetNodePools = wantFleetNodePools
+		usage.FleetControllers = wantFleetControllers
+		usage.FleetPods = wantFleetPods
+		usage.FleetMaxClusterPods = wantFleetMaxClusterPods
+	}
+	// Written only while unpruned, as chatSessionsTotal is, so a patch for
+	// another field does not carry it and refresh a fresh record.
+	if topToolsKnown && !topToolsPruned {
+		usage.TopTools = topTools
+	}
+	// The readings written as values, by record, the ones whose echo says
+	// whether the served CRD carries them. Written only while unpruned so a
+	// patch for another field does not carry them and refresh a fresh record.
+	written := map[string]map[string]int64{}
 	for _, spec := range usageReadingSpecs {
 		field := usageReadingStatusField(usage, spec.field)
-		if field == nil || !readingsKnown[spec.reading] {
+		record := usageReadingRecord(spec.reading)
+		if field == nil || !readingsKnown[spec.reading] || readingRecordPruned[record] {
 			continue
 		}
 		*field = readings[spec.field]
 		if *field != nil {
-			written[spec.field] = **field
+			if written[record] == nil {
+				written[record] = map[string]int64{}
+			}
+			written[record][spec.field] = **field
 		}
 	}
 	if err := p.r.Status().Patch(ctx, agent, client.MergeFrom(base)); err != nil {
@@ -1271,14 +1822,25 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	if gauges != nil {
 		p.noteNewerFieldEcho(ctx, agent, usageNewerFieldGauges, usageGaugeEqual(agent.Status.Usage.ClustersRegistered, wantRegistered) && usageGaugeEqual(agent.Status.Usage.ClustersMonitored, wantMonitored))
 	}
-	if len(written) > 0 {
+	if fleetShape != nil && !fleetShapePruned {
+		p.noteNewerFieldEcho(ctx, agent, usageNewerFieldFleetShape,
+			usageGaugeEqual(agent.Status.Usage.FleetNodes, wantFleetNodes) &&
+				usageGaugeEqual(agent.Status.Usage.FleetNodePools, wantFleetNodePools) &&
+				usageGaugeEqual(agent.Status.Usage.FleetControllers, wantFleetControllers) &&
+				usageGaugeEqual(agent.Status.Usage.FleetPods, wantFleetPods) &&
+				usageGaugeEqual(agent.Status.Usage.FleetMaxClusterPods, wantFleetMaxClusterPods))
+	}
+	for _, record := range []string{usageNewerFieldReadings, usageNewerFieldPeople, usageNewerFieldOrigins, usageNewerFieldStockoutProposals} {
+		if len(written[record]) == 0 {
+			continue
+		}
 		echoed := true
-		for name, want := range written {
+		for name, want := range written[record] {
 			if got := *usageReadingStatusField(&agent.Status.Usage, name); got == nil || *got != want {
 				echoed = false
 			}
 		}
-		p.noteNewerFieldEcho(ctx, agent, usageNewerFieldReadings, echoed)
+		p.noteNewerFieldEcho(ctx, agent, record, echoed)
 	}
 	if chat > 0 {
 		p.noteNewerFieldEcho(ctx, agent, usageCounterChatMessagesInbound, agent.Status.Usage.ChatMessagesInboundTotal == chat)
@@ -1288,6 +1850,9 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	}
 	if failures > 0 {
 		p.noteNewerFieldEcho(ctx, agent, usageCounterBrokerFailures, agent.Status.Usage.BrokerFailuresTotal == failures)
+	}
+	if prsScanned > 0 && !prsScannedPruned {
+		p.noteNewerFieldEcho(ctx, agent, usageCounterPRsScannedForMemory, agent.Status.Usage.PRsScannedForMemoryTotal == prsScanned)
 	}
 	if doc.LastHumanMoved != nil {
 		p.noteNewerFieldEcho(ctx, agent, usageNewerFieldLastHumanActive, agent.Status.Usage.LastHumanActiveTime != nil && agent.Status.Usage.LastHumanActiveTime.Equal(doc.LastHumanMoved))
@@ -1300,6 +1865,38 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	}
 	if negative > 0 {
 		p.noteNewerFieldEcho(ctx, agent, usageCounterNegativeFeedback, agent.Status.Usage.NegativeFeedbackTotal == negative)
+	}
+	if positive > 0 {
+		p.noteNewerFieldEcho(ctx, agent, usageCounterPositiveFeedback, agent.Status.Usage.PositiveFeedbackTotal == positive)
+	}
+	if postNegative > 0 {
+		p.noteNewerFieldEcho(ctx, agent, usageCounterAutonomousNegativeFeedback, agent.Status.Usage.AutonomousNegativeFeedbackTotal == postNegative)
+	}
+	if postPositive > 0 {
+		p.noteNewerFieldEcho(ctx, agent, usageCounterAutonomousPositiveFeedback, agent.Status.Usage.AutonomousPositiveFeedbackTotal == postPositive)
+	}
+	// Gated on !chatSessionsPruned as well, unlike the counters above, so a
+	// fresh pruning record is not refreshed by a patch for another field.
+	if !chatSessionsPruned && chatSessions > 0 {
+		p.noteNewerFieldEcho(ctx, agent, usageStatusFieldChatSessions, agent.Status.Usage.ChatSessionsTotal == chatSessions)
+	}
+	// Rows written that come back absent are the field's own record; a patch
+	// that cleared the field says nothing either way.
+	if topToolsKnown && !topToolsPruned && len(topTools) > 0 {
+		p.noteNewerFieldEcho(ctx, agent, usageNewerFieldTopTools, usageTopToolsEqual(agent.Status.Usage.TopTools, topTools))
+	}
+	// One echo for the three inference totals: a CRD serves all three or
+	// none, so the record is theirs together, and a patch that wrote any of
+	// them non-zero says whether the served CRD carries them.
+	if !inferencePruned && (tokensIn > 0 || tokensOut > 0 || spend > 0) {
+		p.noteNewerFieldEcho(ctx, agent, usageNewerFieldInference,
+			agent.Status.Usage.InputTokensTotal == tokensIn && agent.Status.Usage.OutputTokensTotal == tokensOut && agent.Status.Usage.SpendMicrosUSDTotal == spend)
+	}
+	// One echo for the two stockout report totals: a CRD serves both or
+	// neither, so the record is theirs together.
+	if !stockoutReportsPruned && (stockoutPosted > 0 || stockoutStored > 0) {
+		p.noteNewerFieldEcho(ctx, agent, usageNewerFieldStockoutReports,
+			agent.Status.Usage.StockoutReportsPostedTotal == stockoutPosted && agent.Status.Usage.StockoutReportsStoredNoHomeTotal == stockoutStored)
 	}
 	return nil
 }

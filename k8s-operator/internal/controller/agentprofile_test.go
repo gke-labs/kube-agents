@@ -20,8 +20,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -54,13 +56,15 @@ const (
 	// The fixtures the a2a module's callout suite reads: the identity map with
 	// the operator and two profiles in it, and the card and tombstone the
 	// operator publishes.
-	profilesMapFixturePath  = "../../../a2a/authcallout/testdata/rendered-identity-map-profiles.json"
-	agentCardFixturePath    = "../../../a2a/authcallout/testdata/rendered-agent-card.json"
-	agentClosedFixturePath  = "../../../a2a/authcallout/testdata/rendered-agent-closed.json"
-	specDocPath             = "../../../docs/designs/spec-subagent-profiles.md"
-	chatProfileExamplePath  = "../../examples/agentprofile-chat.yaml"
-	tseProfileExamplePath   = "../../examples/agentprofile-tse.yaml"
-	agentProfileCRDBasePath = "../../config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml"
+	profilesMapFixturePath     = "../../../a2a/authcallout/testdata/rendered-identity-map-profiles.json"
+	agentCardFixturePath       = "../../../a2a/authcallout/testdata/rendered-agent-card.json"
+	agentClosedFixturePath     = "../../../a2a/authcallout/testdata/rendered-agent-closed.json"
+	specDocPath                = "../../../docs/designs/spec-subagent-profiles.md"
+	chatProfileExamplePath     = "../../examples/agentprofile-chat.yaml"
+	tseProfileExamplePath      = "../../examples/agentprofile-tse.yaml"
+	clusterProfileExamplePath  = "../../examples/agentprofile-cluster.yaml"
+	clusterPersonaManifestPath = "../../../agents/cluster/persona/persona.yaml"
+	agentProfileCRDBasePath    = "../../config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml"
 )
 
 func testAgentProfile(namespace, name string, mutate ...func(*agentv1alpha1.AgentProfile)) agentv1alpha1.AgentProfile {
@@ -170,6 +174,10 @@ func agentProfileSpecPaths() []string {
 		p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "jq", Image: "registry.example/jq:1"}}
 		p.Spec.AllowedTiers = []string{agentv1alpha1.AgentProfileTierRead}
 		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "cluster", Required: true}}
+		p.Spec.YieldToPinned = true
+		p.Spec.Delegates = true
+		p.Spec.Harness.Type = agentv1alpha1.AgentProfileHarnessClaudeCode
+		p.Spec.TargetShape = agentv1alpha1.AgentProfileTargetShapeNamespace
 	})
 	raw, _ := json.Marshal(p.Spec)
 	var top map[string]json.RawMessage
@@ -431,7 +439,7 @@ func TestAForeignServiceAccountIsNotAdopted(t *testing.T) {
 	if sa.Annotations[agentProfileUIDAnnotation] != "" {
 		t.Errorf("the foreign ServiceAccount was adopted: %v", sa.Annotations)
 	}
-	bound, err := boundAgentProfiles(context.Background(), h.c, agent)
+	bound, err := boundAgentProfiles(context.Background(), h.c, agent, false)
 	if err != nil || len(bound) != 0 {
 		t.Errorf("boundAgentProfiles = %v, %v; want the profile left out of the map", bound, err)
 	}
@@ -526,9 +534,17 @@ func TestAMalformedOperatorPrincipalRendersNoEntryAndFailsNothing(t *testing.T) 
 	}
 }
 
-// With them, its entry is the directory and its inbox, nothing else.
+// With them, its entry is the directory, TOPICS-STATE subject convergence, and
+// its inbox, nothing else.
 func TestTheOperatorsBusIdentityIsTheDirectoryAndNothingElse(t *testing.T) {
 	withOperatorBusPrincipal(t)
+	// With the dispatcher off: on, the operator also syncs the profiles'
+	// durables, which the dispatcher's tests hold.
+	t.Setenv(a2aProfileDispatcherEnvVar, "false")
+	// And with schedules off: on, the operator is also the schedule source
+	// on trigger ingress, which TestTheTriggerGrantsFollowTheScheduleSwitch
+	// holds.
+	t.Setenv(AgentSchedulesEnvVar, "false")
 	agent := a2aTestAgent()
 	e, ok := renderedMapEntries(t, agent, nil)[a2aOperatorBusUser]
 	if !ok {
@@ -537,7 +553,12 @@ func TestTheOperatorsBusIdentityIsTheDirectoryAndNothingElse(t *testing.T) {
 	if e.ServiceAccount != "system:serviceaccount:"+testOperatorNamespace+":"+testOperatorSA {
 		t.Errorf("serviceAccount = %q", e.ServiceAccount)
 	}
-	wantPub := []string{"a2a.agents.*", "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*"}
+	wantPub := []string{
+		"a2a.agents.*",
+		"$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
+		"$JS.API.STREAM.INFO.TOPICS-STATE",
+		"$JS.API.STREAM.UPDATE.TOPICS-STATE",
+	}
 	wantSub := []string{"_INBOX.operator.>"}
 	if !slices.Equal(e.Grants.Publish, wantPub) || !slices.Equal(e.Grants.Subscribe, wantSub) {
 		t.Errorf("grants = %+v, want publish %v subscribe %v", e.Grants, wantPub, wantSub)
@@ -573,16 +594,13 @@ func TestTheNATSFenceAdmitsTheOperatorFromItsOwnNamespace(t *testing.T) {
 func TestRenderedProfilesAuthMapMatchesTheCalloutFixture(t *testing.T) {
 	withOperatorBusPrincipal(t)
 	agent := authMapTestAgent()
-	cm, _, err := buildA2AAuthMapConfigMap(agent, []agentv1alpha1.AgentProfile{
+	cm, _ := singleA2AAuthMapShard(t, agent, []agentv1alpha1.AgentProfile{
 		testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Bus.PublishTopics = []string{"agent.auditor.findings"}
 			p.Spec.Bus.SubscribeTopics = []string{"shared.blueprint"}
 		}),
 		testAgentProfile(agent.Namespace, "cluster-a"),
 	})
-	if err != nil {
-		t.Fatalf("buildA2AAuthMapConfigMap: %v", err)
-	}
 	checkFixture(t, profilesMapFixturePath, cm.Data[a2aAuthMapKey])
 }
 
@@ -613,10 +631,16 @@ func checkFixture(t *testing.T, path, rendered string) {
 // holds its hand-built envelope to the protocol.
 func TestTheAgentCardFixtureIsWhatTheOperatorRenders(t *testing.T) {
 	at := time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC)
-	// With declared parameters, so the a2a contract test can hold the
-	// routing fields' names to lib.AgentCard's.
+	// With declared parameters, yieldToPinned, delegates, scriptsOnly,
+	// scripts and concurrency, so the a2a contract test can hold the routing
+	// fields' names to lib.AgentCard's.
 	card := desiredAgentCard(ptr.To(testAgentProfile("ns", "auditor", func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "project", Required: true}, {Name: "location", Required: true}, {Name: "cluster", Required: true}}
+		p.Spec.YieldToPinned = true
+		p.Spec.Delegates = true
+		p.Spec.ScriptsOnly = true
+		p.Spec.Lifecycle.ActiveDeadlineSeconds = 600
+		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{{Name: "stall-scan", Path: "/opt/kube-agents/scripts/stall_scan.py", TimeoutSeconds: 300}}
 	})))
 	body, err := renderDirectoryEnvelope("auditor", &card, at, "000000000000000000000000")
 	if err != nil {
@@ -628,6 +652,40 @@ func TestTheAgentCardFixtureIsWhatTheOperatorRenders(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkFixture(t, agentClosedFixturePath, string(body))
+}
+
+// The card names a profile's scripts and carries nothing else of them: the
+// gateway holds a script child's ref to these names, and a path or a timeout
+// is the dispatcher's alone. A profile with no scripts has no scripts key.
+func TestTheCardCarriesTheScriptsNamesAndNothingElseOfThem(t *testing.T) {
+	p := testAgentProfile("ns", "helpers-cluster", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Lifecycle.ActiveDeadlineSeconds = 600
+		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{
+			{Name: "stall-scan", Path: "/opt/kube-agents/scripts/stall_scan.py", TimeoutSeconds: 300},
+			{Name: "leeway-scan", Path: "/opt/kube-agents/scripts/leeway_scan.py", TimeoutSeconds: 120},
+		}
+	})
+	card := desiredAgentCard(&p)
+	if want := []string{"stall-scan", "leeway-scan"}; !slices.Equal(card.Scripts, want) {
+		t.Errorf("scripts = %v, want the names in spec order %v", card.Scripts, want)
+	}
+	raw, err := json.Marshal(card)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"/opt/kube-agents", "stall_scan.py", "timeoutSeconds", "path"} {
+		if strings.Contains(string(raw), leak) {
+			t.Errorf("the card carries %q of a script entry: %s", leak, raw)
+		}
+	}
+	none := testAgentProfile("ns", "auditor")
+	raw, err = json.Marshal(desiredAgentCard(&none))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"scripts"`) {
+		t.Errorf("a profile with no scripts has a scripts key: %s", raw)
+	}
 }
 
 func TestADirectoryEntryIsCurrentOnlyWhenItIsTheSameCard(t *testing.T) {
@@ -664,6 +722,126 @@ func TestADirectoryEntryIsCurrentOnlyWhenItIsTheSameCard(t *testing.T) {
 	}
 }
 
+// A card carrying a key this operator doesn't render, as a newer operator
+// writes one before a rollback, is stale even when every key it does render
+// matches, at the top level or nested: republishing it clears the field, which
+// a newer gateway would otherwise go on reading (#9485). The same card without
+// the key is current, so nothing republishes in a loop.
+func TestACardWithAKeyThisOperatorDoesNotRenderIsStale(t *testing.T) {
+	p := testAgentProfile("ns", "auditor", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+	})
+	want := desiredAgentCard(&p)
+	rendered, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withKey := func(key string, value any) []byte {
+		var card map[string]any
+		if err := json.Unmarshal(rendered, &card); err != nil {
+			t.Fatal(err)
+		}
+		if parent, field, nested := strings.Cut(key, "."); nested {
+			card[parent].(map[string]any)[field] = value
+		} else {
+			card[key] = value
+		}
+		payload, err := json.Marshal(card)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(a2aCardEnvelope{Kind: a2aKindAgentCard, Payload: payload})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	plain, err := json.Marshal(a2aCardEnvelope{Kind: a2aKindAgentCard, Payload: rendered})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		raw  []byte
+		want bool
+	}{
+		"the rendered card":          {plain, true},
+		"a top-level unrendered key": {withKey("scheduledChildren", "Accept"), false},
+		"an unrendered key, as null": {withKey("scheduledChildren", nil), false},
+		"a nested unrendered key":    {withKey("clusterRef.zone", "us-east1-b"), false},
+	} {
+		entry, err := parseDirectoryEntry(tc.raw)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := entry.current(want); got != tc.want {
+			t.Errorf("%s: current = %v, want %v", name, got, tc.want)
+		}
+	}
+
+	withOperatorBusPrincipal(t)
+	agent := a2aTestAgent()
+	q := testAgentProfile(agent.Namespace, "auditor")
+	h := newProfileHarness(t, agent, &q)
+	h.reconcile(agent.Namespace, "auditor")
+	stale, err := json.Marshal(desiredAgentCard(&q))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var card map[string]any
+	if err := json.Unmarshal(stale, &card); err != nil {
+		t.Fatal(err)
+	}
+	card["scheduledChildren"] = "Accept"
+	payload, _ := json.Marshal(card)
+	raw, _ := json.Marshal(a2aCardEnvelope{Kind: a2aKindAgentCard, Payload: payload})
+	entry, err := parseDirectoryEntry(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.dir.entries["auditor"] = entry
+	before := len(h.dir.publishes)
+	h.reconcile(agent.Namespace, "auditor")
+	if len(h.dir.publishes) != before+1 || !h.dir.entries["auditor"].current(desiredAgentCard(&q)) {
+		t.Fatalf("the card with an unrendered key was not republished (publishes %v)", h.dir.publishes)
+	}
+	h.reconcile(agent.Namespace, "auditor")
+	if len(h.dir.publishes) != before+1 {
+		t.Errorf("the republished card was published again: publishes %v", h.dir.publishes)
+	}
+}
+
+// A profile with scripts: the card it publishes reads back as current, so a
+// reconcile doesn't republish it, and a card without them (an operator from
+// before the field) is stale, so the upgraded operator republishes it with
+// the names the gateway checks a script child against.
+func TestACardWithScriptsIsCurrentOnlyWithThem(t *testing.T) {
+	p := testAgentProfile("ns", "helpers-cluster", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Lifecycle.ActiveDeadlineSeconds = 600
+		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{
+			{Name: "stall-scan", Path: "/opt/kube-agents/scripts/stall_scan.py", TimeoutSeconds: 300},
+			{Name: "leeway-scan", Path: "/opt/kube-agents/scripts/leeway_scan.py", TimeoutSeconds: 120},
+		}
+	})
+	want := desiredAgentCard(&p)
+	at := time.Now()
+	cardBytes, _ := renderDirectoryEnvelope("helpers-cluster", &want, at, "a")
+	noScripts := want
+	noScripts.Scripts = nil
+	noScriptsBytes, _ := renderDirectoryEnvelope("helpers-cluster", &noScripts, at, "b")
+	for name, tc := range map[string]struct {
+		raw  []byte
+		want bool
+	}{"card with the scripts": {cardBytes, true}, "card without scripts": {noScriptsBytes, false}} {
+		entry, err := parseDirectoryEntry(tc.raw)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := entry.current(want); got != tc.want {
+			t.Errorf("%s: current = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
 // --- the reconciler ---------------------------------------------------------
 
 // fakeDirectory is the directory as a map, with a switch to fail every call.
@@ -678,13 +856,19 @@ type fakeDirectory struct {
 	// it fail as a connection opened under an older map would.
 	durables        map[string][]profileDurable
 	durablesRefused bool
+	// durablesRechecking makes it answer as a durable held back for a
+	// re-check does (errDurableAwaitingRecheck).
+	durablesRechecking bool
 }
 
 func (f *fakeDirectory) forget(namespace string) { f.forgets = append(f.forgets, namespace) }
 
-func (f *fakeDirectory) SyncDurables(_ context.Context, _ *agentv1alpha1.PlatformAgent, profile string, want []profileDurable) error {
+func (f *fakeDirectory) SyncDurables(_ context.Context, _ *agentv1alpha1.PlatformAgent, profile string, want []profileDurable, _ []string) error {
 	if f.down || f.durablesRefused {
 		return errors.New("permissions violation")
+	}
+	if f.durablesRechecking {
+		return errors.Join(errors.New("durable profile-"+profile+"-read-top"), errDurableAwaitingRecheck)
 	}
 	if f.durables == nil {
 		f.durables = map[string][]profileDurable{}
@@ -783,32 +967,6 @@ func condition(p *agentv1alpha1.AgentProfile, typ string) metav1.Condition {
 		return *c
 	}
 	return metav1.Condition{}
-}
-
-// On a today install the same CR renders nothing: no ServiceAccount, no card,
-// and conditions that say why.
-func TestAnAgentProfileOnATodayInstallRendersNothing(t *testing.T) {
-	withOperatorBusPrincipal(t)
-	agent := a2aTestAgent()
-	agent.Spec.Mode = ptr.To("today")
-	p := testAgentProfile(agent.Namespace, "auditor")
-	h := newProfileHarness(t, agent, &p)
-
-	h.reconcile(agent.Namespace, "auditor")
-
-	if _, ok := h.serviceAccount(profileNamespaceName(agent), "agentprofile-auditor-read"); ok {
-		t.Error("a today install created the profile's ServiceAccount")
-	}
-	if len(h.dir.publishes) != 0 {
-		t.Errorf("a today install published %v", h.dir.publishes)
-	}
-	got := h.profile(agent.Namespace, "auditor")
-	if c := condition(got, agentv1alpha1.AgentProfileConditionIdentityReady); c.Status != metav1.ConditionFalse || c.Reason != reasonAgentProfileNotNext {
-		t.Errorf("IdentityReady = %s/%s, want False/%s", c.Status, c.Reason, reasonAgentProfileNotNext)
-	}
-	if slices.Contains(got.Finalizers, agentProfileFinalizer) {
-		t.Error("a today install holds the profile with a finalizer it will never need")
-	}
 }
 
 // On a next install: the ServiceAccount (owned, no automount), the card, the
@@ -955,38 +1113,10 @@ func TestARefusedProfileRendersNothingAndWithdrawsItsCard(t *testing.T) {
 	}
 }
 
-// A flip to today removes the operator-created ServiceAccount and nothing it
-// does not own.
-func TestAFlipToTodayRemovesTheProfilesServiceAccount(t *testing.T) {
-	withOperatorBusPrincipal(t)
-	agent := a2aTestAgent()
-	p := testAgentProfile(agent.Namespace, "auditor")
-	h := newProfileHarness(t, agent, &p)
-	h.reconcile(agent.Namespace, "auditor")
-	if _, ok := h.serviceAccount(profileNamespaceName(agent), "agentprofile-auditor-read"); !ok {
-		t.Fatal("precondition: no ServiceAccount on next")
-	}
-
-	var live agentv1alpha1.PlatformAgent
-	if err := h.c.Get(context.Background(), types.NamespacedName{Namespace: agent.Namespace, Name: agent.Name}, &live); err != nil {
-		t.Fatal(err)
-	}
-	live.Spec.Mode = ptr.To("today")
-	if err := h.c.Update(context.Background(), &live); err != nil {
-		t.Fatal(err)
-	}
-	h.reconcile(agent.Namespace, "auditor")
-	if _, ok := h.serviceAccount(profileNamespaceName(agent), "agentprofile-auditor-read"); ok {
-		t.Error("the profile's ServiceAccount survived a flip to today")
-	}
-	// today tears the bus down, so the connection held for it goes too.
-	if !slices.Contains(h.dir.forgets, agent.Namespace) {
-		t.Errorf("the bus connection was kept after a flip to today: forgets = %v", h.dir.forgets)
-	}
-}
-
-// With no PlatformAgent, or two, a profile cannot bind and renders nothing.
-func TestAProfileWithNoSinglePlatformAgentRendersNothing(t *testing.T) {
+// With no PlatformAgent a profile cannot bind and renders nothing. With two,
+// it binds to the active (oldest) one, and the parked newer agent renders
+// none of it (#9261).
+func TestAProfileBindsToTheNamespacesActivePlatformAgent(t *testing.T) {
 	withOperatorBusPrincipal(t)
 	p := testAgentProfile("lonely", "auditor")
 	h := newProfileHarness(t, &p)
@@ -995,23 +1125,32 @@ func TestAProfileWithNoSinglePlatformAgentRendersNothing(t *testing.T) {
 		t.Errorf("reason = %q, want %q", c.Reason, reasonAgentProfileNoAgent)
 	}
 
+	// The newer agent's name sorts first, so only the timestamp makes a1
+	// the active one.
 	a1, a2 := a2aTestAgent(), a2aTestAgent()
-	a2.Name = "second"
+	a1.UID, a2.UID = "uid-older", "uid-newer"
+	a1.CreationTimestamp = metav1.NewTime(time.Unix(1_700_000_000, 0))
+	a2.CreationTimestamp = metav1.NewTime(time.Unix(1_700_000_600, 0))
+	a2.Name = "aaa-newer"
 	p2 := testAgentProfile(a1.Namespace, "auditor")
 	h2 := newProfileHarness(t, a1, a2, &p2)
 	h2.reconcile(a1.Namespace, "auditor")
-	if c := condition(h2.profile(a1.Namespace, "auditor"), agentv1alpha1.AgentProfileConditionIdentityReady); c.Reason != reasonAgentProfileManyAgents {
-		t.Errorf("reason = %q, want %q", c.Reason, reasonAgentProfileManyAgents)
+	if c := condition(h2.profile(a1.Namespace, "auditor"), agentv1alpha1.AgentProfileConditionIdentityReady); c.Reason == reasonAgentProfileNoAgent {
+		t.Errorf("a profile beside two agents reads as unbound: %+v", c)
 	}
-	if _, ok := h2.serviceAccount(a1.Namespace, "agentprofile-auditor"); ok {
-		t.Error("a profile that cannot choose between two PlatformAgents created a ServiceAccount")
+	if _, ok := h2.serviceAccount(profileNamespaceName(a1), "agentprofile-auditor-read"); !ok {
+		t.Error("a parked newer agent stopped the profile rendering its ServiceAccount for the active one")
 	}
-	if entries := renderedMapEntries(t, a1, nil); len(entries) == 0 {
-		t.Fatal("precondition")
+	if got := h2.profile(a1.Namespace, "auditor"); got.Status.AgentRef != a1.Name {
+		t.Errorf("status.agentRef = %q, want the active agent %q", got.Status.AgentRef, a1.Name)
 	}
-	profiles, err := boundAgentProfiles(context.Background(), h2.c, a1)
+	profiles, err := boundAgentProfiles(context.Background(), h2.c, a1, false)
+	if err != nil || len(profiles) != 1 {
+		t.Errorf("boundAgentProfiles for the active agent = %v, %v; want the profile", profiles, err)
+	}
+	profiles, err = boundAgentProfiles(context.Background(), h2.c, a2, false)
 	if err != nil || len(profiles) != 0 {
-		t.Errorf("boundAgentProfiles with two agents = %v, %v; want none", profiles, err)
+		t.Errorf("boundAgentProfiles for the parked agent = %v, %v; want none", profiles, err)
 	}
 }
 
@@ -1072,7 +1211,7 @@ func TestEnsureServiceAccountSettlesACreateCollisionUncached(t *testing.T) {
 			},
 		})
 		r := &AgentProfileReconciler{Client: cached, APIReader: base, Scheme: scheme, Cards: newFakeDirectory()}
-		err := r.ensureServiceAccount(context.Background(), &p, profileNamespaceName(agent), agentProfileTierIdentity{tier: agentv1alpha1.AgentProfileTierRead, serviceAccount: landed.Name})
+		err := r.ensureServiceAccount(context.Background(), &p, profileNamespaceName(agent), agentProfileTierIdentity{tier: agentv1alpha1.AgentProfileTierRead, serviceAccount: landed.Name}, tierModeInteractive)
 		switch {
 		case !created:
 			t.Error("the Create path was never reached; the test is not exercising the race")
@@ -1229,42 +1368,6 @@ func TestAMalformedProfileIsReportedAsInvalid(t *testing.T) {
 	}
 }
 
-// Under version skew the bus is frozen, not torn down: a deleting profile
-// still gets its tombstone and its finalizer released.
-func TestAProfileDeletedUnderVersionSkewIsStillFinalized(t *testing.T) {
-	withOperatorBusPrincipal(t)
-	agent := a2aTestAgent()
-	p := testAgentProfile(agent.Namespace, "auditor")
-	h := newProfileHarness(t, agent, &p)
-	h.reconcile(agent.Namespace, "auditor")
-
-	var live agentv1alpha1.PlatformAgent
-	if err := h.c.Get(context.Background(), types.NamespacedName{Namespace: agent.Namespace, Name: agent.Name}, &live); err != nil {
-		t.Fatal(err)
-	}
-	live.Spec.Mode = ptr.To("later")
-	if err := h.c.Update(context.Background(), &live); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.c.Delete(context.Background(), h.profile(agent.Namespace, "auditor")); err != nil {
-		t.Fatal(err)
-	}
-	h.dir.forgets = nil
-	h.reconcile(agent.Namespace, "auditor")
-	if e := h.dir.entries["auditor"]; e.kind != a2aKindAgentClosed {
-		t.Errorf("no tombstone under skew: %+v", e)
-	}
-	// The frozen bus is still running and the tombstone needs it, so the
-	// connection is kept; dropping it here redials on every retry.
-	if len(h.dir.forgets) != 0 {
-		t.Errorf("the bus connection was dropped under skew: %v", h.dir.forgets)
-	}
-	var gone agentv1alpha1.AgentProfile
-	if err := h.c.Get(context.Background(), types.NamespacedName{Namespace: agent.Namespace, Name: "auditor"}, &gone); !apierrors.IsNotFound(err) {
-		t.Errorf("the profile is still held under skew: %v", err)
-	}
-}
-
 // With no profile left in a namespace, an event there enqueues the
 // namespace-only request that drops the bus connection.
 func TestAnEmptyNamespaceEnqueuesTheConnectionDrop(t *testing.T) {
@@ -1390,24 +1493,12 @@ func TestEnabledAgentProfileNamesAndPodEnvWiring(t *testing.T) {
 		t.Errorf("heldEnabledProfiles = %v, %v; want [tse], nil", held, err)
 	}
 
-	// 2. Delete the `tse` AgentProfile from the fake client, then verify both hold branches
-	// (mode skew and agentProfilesUnreadable) preserve KUBE_AGENTS_ENABLED_PROFILES=tse on
-	// the live gateway Deployment before the healthy removal pass clears it.
+	// 2. Delete the `tse` AgentProfile from the fake client, then verify the hold branch
+	// (agentProfilesUnreadable) preserves KUBE_AGENTS_ENABLED_PROFILES=tse on the live
+	// gateway Deployment before the healthy removal pass clears it.
 	if err := h.c.Delete(context.Background(), &tse); err != nil {
 		t.Fatalf("deleting tse AgentProfile: %v", err)
 	}
-	skewedAgent := agent.DeepCopy()
-	skewedAgent.Spec.Mode = ptr.To("quantum")
-	if err := reconciler.reconcileWorkload(context.Background(), skewedAgent, "cfg", "fb", "set", "pol", nil, "", false); err != nil {
-		t.Fatalf("reconcileWorkload under mode skew: %v", err)
-	}
-	if err := h.c.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: agent.Name + gatewayAppSuffix}, &liveDep); err != nil {
-		t.Fatalf("getting applied gateway Deployment after skew reconcile: %v", err)
-	}
-	if got, _ := envValue(containerNamed(t, &liveDep, appNamePlatformAgent), enabledProfilesEnvVar); got != "tse" {
-		t.Errorf("gateway Deployment %s after mode-skew reconcileWorkload = %q, want %q", enabledProfilesEnvVar, got, "tse")
-	}
-
 	reconciler.agentProfilesUnreadable = true
 	if err := reconciler.reconcileWorkload(context.Background(), agent, "cfg", "fb", "set", "pol", nil, "", false); err != nil {
 		t.Fatalf("reconcileWorkload under agentProfilesUnreadable: %v", err)
@@ -1476,6 +1567,46 @@ func TestAProfileServiceAccountChangeWakesItsProfile(t *testing.T) {
 		if got := profileServiceAccountRequest(other); len(got) != 0 {
 			t.Errorf("%s/%v mapped to %v, want nothing", other.Namespace, other.Labels, got)
 		}
+	}
+}
+
+// A ServiceAccount in a profile namespace named like a profile's may be one a
+// profile would land on and doesn't own, whatever its labels say, which
+// refuses that profile and moves the dispatcher ceiling's cut for every newer
+// one: its event re-reconciles every profile in the agent's namespace. One
+// with another name wakes only its labelled profile, or none.
+func TestAProfileNamedServiceAccountWakesEveryProfile(t *testing.T) {
+	agent := a2aTestAgent()
+	a, b := testAgentProfile(agent.Namespace, "auditor"), testAgentProfile(agent.Namespace, "triage")
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(&a, &b).Build()
+	sa := func(name, ns string, labels map[string]string) *corev1.ServiceAccount {
+		return &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: labels}}
+	}
+	woke := func(obj *corev1.ServiceAccount) []string {
+		names := []string{}
+		for _, r := range profileServiceAccountRequests(context.Background(), c, obj) {
+			names = append(names, r.Name)
+		}
+		slices.Sort(names)
+		return names
+	}
+	profilesNS := agent.Namespace + "-profiles"
+	// Named like a profile's, it may be foreign whatever its labels say: a
+	// stale copy labelled with the profile's name but an old UID, or one
+	// labelled with another profile's name.
+	for _, labels := range []map[string]string{nil, {agentProfileNameLabel: "auditor"}, {agentProfileNameLabel: "triage"}} {
+		if got := woke(sa("agentprofile-auditor-read", profilesNS, labels)); !slices.Equal(got, []string{"auditor", "triage"}) {
+			t.Errorf("a profile-named ServiceAccount labelled %v woke %v, want every profile", labels, got)
+		}
+	}
+	if got := woke(sa("default", profilesNS, map[string]string{agentProfileNameLabel: "auditor"})); !slices.Equal(got, []string{"auditor"}) {
+		t.Errorf("a labelled ServiceAccount with another name woke %v, want its own profile", got)
+	}
+	if got := woke(sa("default", profilesNS, nil)); len(got) != 0 {
+		t.Errorf("an unlabelled ServiceAccount with another name woke %v, want none", got)
+	}
+	if got := woke(sa("agentprofile-auditor-read", agent.Namespace, nil)); len(got) != 0 {
+		t.Errorf("a ServiceAccount outside a profile namespace woke %v", got)
 	}
 }
 
@@ -1625,15 +1756,34 @@ func TestAProfileServiceAccountChangeWakesTheAgentBesideIt(t *testing.T) {
 	}
 }
 
-// The card carries the profile's tiers, its pinned cluster and its declared
-// parameters, which is what the gateway routes on.
+// The card carries the profile's tiers, its pinned cluster, its declared
+// parameters and whether it yields to pinned profiles, which is what the
+// gateway routes on.
 func TestTheCardCarriesWhatTheGatewayRoutesOn(t *testing.T) {
 	p := testAgentProfile("ns", "prod-a", func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.AllowedTiers = []string{agentv1alpha1.AgentProfileTierRead, agentv1alpha1.AgentProfileTierUnattended}
 		p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p", Location: "us-central1", Cluster: "a"}
 		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "namespace"}}
+		p.Spec.YieldToPinned = true
+		p.Spec.Delegates = true
 	})
 	card := desiredAgentCard(&p)
+	if !card.YieldToPinned {
+		t.Error("yieldToPinned didn't reach the card")
+	}
+	if !card.Delegates {
+		t.Error("delegates didn't reach the card")
+	}
+	if desiredAgentCard(ptr.To(testAgentProfile("ns", "plain"))).Delegates {
+		t.Error("a profile without spec.delegates has a card that delegates")
+	}
+	if card.ScriptsOnly || desiredAgentCard(ptr.To(testAgentProfile("ns", "plain"))).ScriptsOnly {
+		t.Error("a profile without spec.scriptsOnly has a card that says scriptsOnly")
+	}
+	scriptsOnly := testAgentProfile("ns", "helpers", func(p *agentv1alpha1.AgentProfile) { p.Spec.ScriptsOnly = true })
+	if !desiredAgentCard(&scriptsOnly).ScriptsOnly {
+		t.Error("scriptsOnly didn't reach the card")
+	}
 	if !slices.Equal(card.Tiers, []string{"read", "unattended"}) {
 		t.Errorf("tiers = %v", card.Tiers)
 	}
@@ -1643,9 +1793,12 @@ func TestTheCardCarriesWhatTheGatewayRoutesOn(t *testing.T) {
 	if len(card.Parameters) != 1 || card.Parameters[0] != (a2aCardParameter{Name: "namespace"}) {
 		t.Errorf("parameters = %+v", card.Parameters)
 	}
+	if card.Concurrency != 2 {
+		t.Errorf("concurrency = %d, want spec.concurrency (2)", card.Concurrency)
+	}
 	// A profile with neither: read alone, no pin, no parameters.
 	bare := desiredAgentCard(ptr.To(testAgentProfile("ns", "bare")))
-	if !slices.Equal(bare.Tiers, []string{"read"}) || bare.ClusterRef != nil || bare.Parameters != nil {
+	if !slices.Equal(bare.Tiers, []string{"read"}) || bare.ClusterRef != nil || bare.Parameters != nil || bare.YieldToPinned {
 		t.Errorf("bare card = %+v", bare)
 	}
 }
@@ -1669,5 +1822,255 @@ func TestAFailedDurableSyncDropsTheBusConnection(t *testing.T) {
 	h.reconcile(agent.Namespace, "auditor")
 	if got := h.dir.durables["auditor"]; len(got) != 2 {
 		t.Errorf("after the reconnect the durables = %+v, want read top and child", got)
+	}
+}
+
+// A durable held back for a re-check keeps the bus connection, which
+// answered: only a refused sync drops it (#6283). The pass comes back on the
+// bus retry.
+func TestADurableReCheckKeepsTheBusConnection(t *testing.T) {
+	withOperatorBusPrincipal(t)
+	t.Setenv(a2aDispatcherImageEnvVar, "registry.example/a2a-dispatcher:test")
+	agent := a2aTestAgent()
+	p := testAgentProfile(agent.Namespace, "auditor")
+	h := newProfileHarness(t, agent, &p)
+	h.dir.durablesRechecking = true
+	res := h.reconcile(agent.Namespace, "auditor")
+	if slices.Contains(h.dir.forgets, agent.Namespace) {
+		t.Errorf("a durable re-check dropped the connection: forgets = %v", h.dir.forgets)
+	}
+	if res.RequeueAfter != agentProfileBusRetry {
+		t.Errorf("RequeueAfter %s, want the bus retry %s", res.RequeueAfter, agentProfileBusRetry)
+	}
+}
+
+// status.durableTiers is written by a pass whose durable sync succeeded,
+// and left as it was by one the bus refused, as during a bus migration's
+// write freeze: a refused pass must not erase the record that the durables
+// existed (#6283).
+func TestDurableTiersAreWrittenOnlyBySuccessfulSync(t *testing.T) {
+	withOperatorBusPrincipal(t)
+	t.Setenv(a2aDispatcherImageEnvVar, "registry.example/a2a-dispatcher:test")
+	agent := a2aTestAgent()
+	p := testAgentProfile(agent.Namespace, "auditor")
+	h := newProfileHarness(t, agent, &p)
+	h.reconcile(agent.Namespace, "auditor")
+	if got := h.profile(agent.Namespace, "auditor").Status.DurableTiers; !slices.Equal(got, []string{"read"}) {
+		t.Fatalf("after a successful sync durableTiers = %v, want [read]", got)
+	}
+	h.dir.durablesRefused = true
+	h.reconcile(agent.Namespace, "auditor")
+	if got := h.profile(agent.Namespace, "auditor").Status.DurableTiers; !slices.Equal(got, []string{"read"}) {
+		t.Errorf("after a refused sync durableTiers = %v, want [read] kept", got)
+	}
+}
+
+// A profile reconciled before the upgrade has every compared status field
+// already current, so a status write that skipped on "nothing changed" would
+// never record durableTiers: it is part of the comparison (#6283).
+func TestDurableTiersAreWrittenOnAnOtherwiseUnchangedStatus(t *testing.T) {
+	withOperatorBusPrincipal(t)
+	t.Setenv(a2aDispatcherImageEnvVar, "registry.example/a2a-dispatcher:test")
+	agent := a2aTestAgent()
+	p := testAgentProfile(agent.Namespace, "auditor")
+	h := newProfileHarness(t, agent, &p)
+	h.reconcile(agent.Namespace, "auditor")
+	// As an older operator left it: everything else current, no record.
+	live := h.profile(agent.Namespace, "auditor")
+	live.Status.DurableTiers = nil
+	if err := h.c.Status().Update(context.Background(), live); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile(agent.Namespace, "auditor")
+	if got := h.profile(agent.Namespace, "auditor").Status.DurableTiers; !slices.Equal(got, []string{"read"}) {
+		t.Errorf("durableTiers = %v after a pass that changed nothing else, want [read]", got)
+	}
+}
+
+// A card withdrawn with the dispatcher on deletes the profile's durables, so
+// it clears durableTiers: a profile that recovers gets its durables at once,
+// not after a re-check of durables the operator deleted itself (#6283).
+func TestAWithdrawnCardClearsDurableTiers(t *testing.T) {
+	withOperatorBusPrincipal(t)
+	t.Setenv(a2aDispatcherImageEnvVar, "registry.example/a2a-dispatcher:test")
+	agent := a2aTestAgent()
+	p := testAgentProfile(agent.Namespace, "auditor")
+	h := newProfileHarness(t, agent, &p)
+	h.reconcile(agent.Namespace, "auditor")
+	if got := h.profile(agent.Namespace, "auditor").Status.DurableTiers; !slices.Equal(got, []string{"read"}) {
+		t.Fatalf("precondition: durableTiers = %v", got)
+	}
+	// Refused: an identity naming the session ServiceAccount.
+	live := h.profile(agent.Namespace, "auditor")
+	live.Spec.Identity.ServiceAccountName = a2aSessionServiceAccountName(agent)
+	if err := h.c.Update(context.Background(), live); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile(agent.Namespace, "auditor")
+	got := h.profile(agent.Namespace, "auditor")
+	if c := condition(got, agentv1alpha1.AgentProfileConditionCardPublished); c.Reason != reasonAgentProfileIdentityMissing {
+		t.Fatalf("card reason = %q, want %q (the withdraw path)", c.Reason, reasonAgentProfileIdentityMissing)
+	}
+	if len(got.Status.DurableTiers) != 0 {
+		t.Errorf("durableTiers = %v after the withdraw deleted the durables, want none", got.Status.DurableTiers)
+	}
+}
+
+// Dropping the unattended tier deletes the profile's unattended
+// ServiceAccount, and keeps its read one. The dispatcher Job policy's params
+// can be frozen by an upstream bug (kubernetes/kubernetes#141015); an index
+// frozen with the dropped account in it then admits a Job as an account that
+// no longer exists, which can't run.
+func TestDroppingTheUnattendedTierDeletesItsServiceAccount(t *testing.T) {
+	withOperatorBusPrincipal(t)
+	agent := a2aTestAgent()
+	p := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.AllowedTiers = []string{agentv1alpha1.AgentProfileTierRead, agentv1alpha1.AgentProfileTierUnattended}
+	})
+	h := newProfileHarness(t, agent, &p)
+	h.reconcile(agent.Namespace, "auditor")
+	pns := profileNamespaceName(agent)
+	for _, sa := range []string{"agentprofile-auditor-read", "agentprofile-auditor-unattended"} {
+		if _, ok := h.serviceAccount(pns, sa); !ok {
+			t.Fatalf("precondition: %s not created", sa)
+		}
+	}
+	live := h.profile(agent.Namespace, "auditor")
+	live.Spec.AllowedTiers = []string{agentv1alpha1.AgentProfileTierRead}
+	if err := h.c.Update(context.Background(), live); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile(agent.Namespace, "auditor")
+	if _, ok := h.serviceAccount(pns, "agentprofile-auditor-unattended"); ok {
+		t.Error("the unattended ServiceAccount outlived the profile's unattended tier")
+	}
+	if _, ok := h.serviceAccount(pns, "agentprofile-auditor-read"); !ok {
+		t.Error("dropping the unattended tier deleted the read ServiceAccount")
+	}
+}
+
+// The cluster agent's example (#3658) holds the generic profile and a pinned
+// variant. Both run the cluster persona, so both must declare its parameters
+// exactly and in its order (the design has the worker refuse a mismatch); only
+// the pinned one names a cluster, and it names all three parts of it.
+func TestTheClusterProfileExampleIsAGenericAndAPinnedProfile(t *testing.T) {
+	raw, err := os.ReadFile(clusterProfileExamplePath)
+	if err != nil {
+		t.Fatalf("reading the cluster profile example: %v", err)
+	}
+	personaRaw, err := os.ReadFile(clusterPersonaManifestPath)
+	if err != nil {
+		t.Fatalf("reading the cluster persona: %v", err)
+	}
+	var persona struct {
+		Parameters []struct {
+			Name     string `json:"name"`
+			Required bool   `json:"required"`
+		} `json:"parameters"`
+	}
+	if err := yaml.Unmarshal(personaRaw, &persona); err != nil {
+		t.Fatalf("parsing the cluster persona: %v", err)
+	}
+	// Ordered: nothing says the worker's planned comparison ignores order.
+	type param struct {
+		name     string
+		required bool
+	}
+	var want []param
+	for _, p := range persona.Parameters {
+		want = append(want, param{p.Name, p.Required})
+	}
+	if len(want) == 0 {
+		t.Fatal("the cluster persona declares no parameters; the comparison below would be vacuous")
+	}
+
+	docs := strings.Split(string(raw), "\n---\n")
+	if len(docs) != 2 {
+		t.Fatalf("the example holds %d documents, want 2 (generic and pinned)", len(docs))
+	}
+	var pinned int
+	for i, doc := range docs {
+		var p agentv1alpha1.AgentProfile
+		if err := yaml.UnmarshalStrict([]byte(doc), &p); err != nil {
+			t.Fatalf("document %d is not a strict AgentProfile: %v", i, err)
+		}
+		var got []param
+		for _, declared := range p.Spec.Parameters {
+			got = append(got, param{declared.Name, declared.Required})
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s declares parameters %v, want the persona's %v", p.Name, got, want)
+		}
+		if p.Spec.Identity.ServiceAccountName != "" {
+			t.Errorf("%s names ServiceAccount %q; it runs with operator-created ones", p.Name, p.Spec.Identity.ServiceAccountName)
+		}
+		if !reflect.DeepEqual(p.Spec.AllowedTiers, []string{"read"}) {
+			t.Errorf("%s allows tiers %v, want read alone", p.Name, p.Spec.AllowedTiers)
+		}
+		if ref := p.Spec.ClusterRef; ref != nil {
+			pinned++
+			if ref.ProjectID == "" || ref.Location == "" || ref.Cluster == "" {
+				t.Errorf("%s pins half a cluster: %+v", p.Name, *ref)
+			}
+		}
+	}
+	if pinned != 1 {
+		t.Errorf("%d documents set clusterRef, want exactly the pinned one", pinned)
+	}
+}
+
+// The finalizer is written as a merge patch of metadata alone, never as an
+// Update of the whole profile: an Update sends the spec back as this
+// operator's Go type knows it, which drops any field a newer CRD added (an
+// older operator stripped yieldToPinned from a profile created in the same
+// upgrade, #5435). Both the add and the release are checked.
+func TestTheFinalizerIsPatchedWithoutTouchingTheSpec(t *testing.T) {
+	withOperatorBusPrincipal(t)
+	agent := a2aTestAgent()
+	p := testAgentProfile(agent.Namespace, "auditor")
+	h := newProfileHarness(t, agent, &p)
+	var updates int
+	var patches []map[string]json.RawMessage
+	inner := h.c
+	h.c = interceptor.NewClient(inner.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentProfile); ok {
+				updates++
+			}
+			return cl.Update(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentProfile); ok && patch.Type() == types.MergePatchType {
+				data, err := patch.Data(obj)
+				if err != nil {
+					return err
+				}
+				var top map[string]json.RawMessage
+				if err := json.Unmarshal(data, &top); err != nil {
+					return err
+				}
+				patches = append(patches, top)
+			}
+			return cl.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	h.r.Client = h.c
+
+	h.reconcile(agent.Namespace, "auditor")
+	if err := h.c.Delete(context.Background(), h.profile(agent.Namespace, "auditor")); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile(agent.Namespace, "auditor")
+
+	if updates != 0 {
+		t.Errorf("the profile was written with Update %d time(s); a finalizer change must not send the spec", updates)
+	}
+	if len(patches) != 2 {
+		t.Fatalf("got %d merge patch(es) on the profile, want the finalizer's add and release", len(patches))
+	}
+	for i, top := range patches {
+		if _, ok := top["spec"]; ok || len(top) != 1 || top["metadata"] == nil {
+			t.Errorf("patch %d touches more than metadata: %v", i, slices.Sorted(maps.Keys(top)))
+		}
 	}
 }

@@ -33,15 +33,15 @@ const (
 	// readMaxBytes is the most one read passes to its caller, counted per
 	// message as payload, subject and header keys and values (msgBytes): a
 	// drain, a task watch (over its whole life, since the watch keeps what
-	// it folds) and a DIRECTORY read each stop at it. The pod has 128 MiB
+	// it folds) and a DIRECTORY read each stop at it. The pod has 256 MiB
 	// (a2aMCPMemoryLimit in the operator), with GOMEMLIMIT at 85% of it,
-	// about 108 MiB. A reader has one Fetch in flight at a time and hands
+	// about 217 MiB. A reader has one Fetch in flight at a time and hands
 	// its messages out before it sends the next, so it holds at worst one
 	// pull's pullMaxBytes, 1.1 MiB, plus what it passed on, 4 MiB, plus a
 	// task watch's parsed copy of that, 4 MiB more: about 9.1 MiB. The
 	// eight reader slots (maxTaskReaders) and the one DIRECTORY read the
 	// status cache keeps in flight, all at their worst at once, come to
-	// about 82 MiB, leaving some 26 MiB of the GOMEMLIMIT for the server
+	// about 82 MiB, leaving some 135 MiB of the GOMEMLIMIT for the server
 	// itself. That leaves out per-message overhead (msgBytes counts
 	// content only), the cached status the next refresh replaces, and each
 	// response's encoding; a read's raw messages can be collected once
@@ -171,30 +171,26 @@ func fetchWait(ctx context.Context, wait time.Duration) time.Duration {
 // drainConsumer reads what one plain pull consumer on s has pending when it
 // is created, and stops: no acks, in memory, reaped by the server once idle
 // (taskConsumerIdle), never an ordered consumer, whose reset deletes a
-// consumer the console grant cannot. It takes one reader slot, held until the
-// consumer it creates is reaped, or handed back at once when the server
-// refused to create one (consumerMayExist). It reads through a budgetReader,
+// consumer the console grant cannot. It takes a reader slot per create
+// attempt (createReadConsumer): the consumer's is held until it is reaped, a
+// timed-out attempt's until the consumer it may have left would be, and a
+// refused attempt's goes back at once. It reads through a budgetReader,
 // waits for each message no longer than ctx's deadline, and reads at most
 // limit messages, failing after them if more were pending. It passes at most
 // readMaxBytes to each, and stops with ErrReadByteBudget before the message
 // that would pass it, or at one the server will not send under pullMaxBytes;
 // messages already passed to each stay passed, as when the deadline stops it.
 func (b *NATSBus) drainConsumer(ctx context.Context, s jetstream.Stream, cfg jetstream.ConsumerConfig, limit int, each func(jetstream.Msg)) (int, error) {
-	release, err := b.readerSlot()
-	if err != nil {
-		return 0, err
-	}
 	cfg.AckPolicy = jetstream.AckNonePolicy
 	cfg.MemoryStorage = true
 	cfg.InactiveThreshold = taskConsumerIdle
-	cons, err := s.CreateConsumer(ctx, cfg)
+	cons, release, err := b.createReadConsumer(ctx, s, s.CachedInfo().Config.Name, cfg)
 	if err != nil {
-		release(consumerMayExist(err))
 		return 0, err
 	}
 	defer release(true)
 	pending := cons.CachedInfo().NumPending
-	want := min(pending, uint64(limit))
+	want := min(pending, uint64(limit)) // #nosec G115 -- limit is a caller's positive count
 	var seen uint64
 	if want > 0 {
 		r, err := b.newBudgetReader(cons, int(min(want, drainFetchBatch)), readMaxBytes)

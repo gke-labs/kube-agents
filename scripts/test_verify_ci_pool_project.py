@@ -4,6 +4,7 @@
 import argparse
 import base64
 import builtins
+import importlib.util
 import inspect
 import io
 import fnmatch
@@ -22,7 +23,33 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
+import eval_rosters
 import verify_ci_pool_project as checker
+
+# The repository root, for `tests.testing`: a direct run has only this directory on the path.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from tests.testing import no_live_gcloud  # noqa: E402
+
+
+def setUpModule():
+    # No test here runs the real gcloud: a gcloud call that a test leaves
+    # unstubbed goes to a stand-in, and the stand-in fails the module.
+    global _NO_GCLOUD
+    _NO_GCLOUD = no_live_gcloud.install()
+
+
+def tearDownModule():
+    _NO_GCLOUD.uninstall()
+
+
+class TestNoLiveGcloud(unittest.TestCase):
+    def test_no_test_in_this_module_can_run_the_real_gcloud(self):
+        no_live_gcloud.assert_in_force(self, _NO_GCLOUD)
 
 
 def _ok(stdout: str):
@@ -69,6 +96,11 @@ class DenialClassifierTest(unittest.TestCase):
     """
 
     REFUSALS = (
+        # Captured 2026-12-09 from a project the reading account holds nothing on.
+        "ERROR: (gcloud.pubsub.topics.list) [x@example.com] does not have permission to access projects instance "
+        "[p] (or it may not exist): User not authorized to perform this action.",
+        "ERROR: (gcloud.logging.sinks.list) [x@example.com] does not have permission to access projects instance "
+        "[p] (or it may not exist): Permission 'logging.sinks.list' denied on resource '//logging.googleapis.com/projects/p' (or it may not exist).",
         "ERROR: (gcloud.artifacts.repositories.describe) PERMISSION_DENIED: Permission "
         "'artifactregistry.repositories.get' denied on resource '...' (or it may not exist).",
         "ERROR: (gcloud.container.clusters.list) ResponseError: code=403, message=Required "
@@ -88,6 +120,13 @@ class DenialClassifierTest(unittest.TestCase):
         # either refusal, so these are the stubs and not observed lines.
         "ERROR: (gcloud.kms.keys.versions.list) PERMISSION_DENIED: Permission denied on resource",
         "ERROR: (gcloud.services.list) PERMISSION_DENIED: Permission denied to list services",
+        # The Secret Manager and API Keys refusals check_gemini_api_key reads
+        # through; the same gRPC form, stubbed, not observed.
+        "ERROR: (gcloud.secrets.versions.list) PERMISSION_DENIED: Permission "
+        "'secretmanager.versions.list' denied for resource "
+        "'projects/kube-agents-evals-6/secrets/kube-agents-eval-gemini-api-key' (or it may not exist).",
+        "ERROR: (gcloud.services.api-keys.list) PERMISSION_DENIED: Permission 'apikeys.keys.list' "
+        "denied on resource '//apikeys.googleapis.com/projects/kube-agents-evals-6/locations/global' (or it may not exist).",
         "ERROR: (gcloud.projects.describe) User [x] does not have permission to access projects "
         "instance [y] (or it may not exist)",
         # Observed on 2026-08-27 against an existing SA in kube-agents-evals-6.
@@ -161,6 +200,45 @@ class DenialClassifierTest(unittest.TestCase):
         "ERROR: gcloud crashed (SSLError): [SSL: DECRYPTION_FAILED_OR_BAD_RECORD_MAC] decryption failed",
         "ERROR: gcloud crashed (ReadTimeout): HTTPSConnectionPool(host='container.googleapis.com', port=443): Read timed out.",
     )
+    # A disabled API: gcloud's PERMISSION_DENIED with reason SERVICE_DISABLED.
+    # The general classifier keeps it a refusal; check_gemini_api_key alone
+    # reads it as absence (GEMINI_KEY_SERVICE_DISABLED): on a project the key
+    # script never ran against, these two APIs are off.
+    SERVICE_DISABLED = (
+        "ERROR: (gcloud.services.api-keys.list) PERMISSION_DENIED: API Keys API has not been used in "
+        "project 123456789012 before or it is disabled. Enable it by visiting "
+        "https://console.developers.google.com/apis/api/apikeys.googleapis.com/overview?project=123456789012 "
+        "then retry. If you enabled this API recently, wait a few minutes for the action to propagate to "
+        "our systems and retry. This command is authenticated as x@y.iam.gserviceaccount.com using the "
+        "credentials in ..., specified by the [auth/credential_file_override] property.\n"
+        "- '@type': type.googleapis.com/google.rpc.ErrorInfo\n"
+        "  domain: googleapis.com\n"
+        "  metadata:\n"
+        "    consumer: projects/123456789012\n"
+        "    service: apikeys.googleapis.com\n"
+        "  reason: SERVICE_DISABLED",
+        "ERROR: (gcloud.secrets.versions.list) PERMISSION_DENIED: Secret Manager API has not been used in "
+        "project 123456789012 before or it is disabled. Enable it by visiting "
+        "https://console.developers.google.com/apis/api/secretmanager.googleapis.com/overview?project=123456789012 "
+        "then retry. If you enabled this API recently, wait a few minutes for the action to propagate to "
+        "our systems and retry.\n"
+        "- '@type': type.googleapis.com/google.rpc.ErrorInfo\n"
+        "  domain: googleapis.com\n"
+        "  metadata:\n"
+        "    consumer: projects/123456789012\n"
+        "    service: secretmanager.googleapis.com\n"
+        "  reason: SERVICE_DISABLED",
+    )
+
+    def test_a_disabled_api_is_a_refusal_and_only_the_gemini_check_reads_it_as_absence(self):
+        for err in self.SERVICE_DISABLED:
+            with self.subTest(err=err[:60]):
+                self.assertIsNotNone(checker._denial_reason(err), err)
+                self.assertTrue(checker.GEMINI_KEY_SERVICE_DISABLED.search(err), err)
+        for err in self.REFUSALS + self.ABSENCES + self.TRANSIENTS:
+            with self.subTest(err=err[:60]):
+                self.assertIsNone(checker.GEMINI_KEY_SERVICE_DISABLED.search(err), err)
+
     # A status code inside a resource name is not a status.
     NUMBERED_ABSENCES = (
         "ERROR: (gcloud.storage.buckets.describe) gs://kube-agents-evals-500-tf-state not found: 404.",
@@ -268,6 +346,14 @@ class RequiredApisTest(unittest.TestCase):
         # off fails it with SERVICE_DISABLED, which this check exists to catch.
         self.assertIn("cloudtrace.googleapis.com", checker.REQUIRED_APIS)
 
+    def test_the_gemini_key_apis_are_required(self):
+        # The runs under MODEL_PROVIDER=gemini call the Gemini Developer API
+        # with a key held in Secret Manager. With Secret Manager off the deploy
+        # stops at its FATAL line before Helm; with the Generative Language
+        # API off the first agent call fails.
+        for api in ("apikeys.googleapis.com", "secretmanager.googleapis.com", "generativelanguage.googleapis.com"):
+            self.assertIn(api, checker.REQUIRED_APIS)
+
     def test_all_apis_enabled_passes(self):
         with mock.patch.object(checker, "run_cmd") as run:
             run.side_effect = [
@@ -351,13 +437,15 @@ class RequiredApisTest(unittest.TestCase):
 
 
 class GkeAndCmekTest(unittest.TestCase):
-    # The listing is `value(name,databaseEncryption.state,managedOpentelemetryConfig.scope)`:
+    # The listing is `value(name,databaseEncryption.state,managedOpentelemetryConfig.scope,autopilot.enabled)`:
     # tab-separated, an unset column empty. The fleet clusters carry no scope,
-    # as bench/tf/fleet creates them.
-    def _clusters(self, host_state: str, host_scope: str = checker.HOST_OTEL_SCOPE) -> str:
+    # as bench/tf/fleet creates them, and are not held to a cluster mode.
+    def _clusters(
+        self, host_state: str, host_scope: str = checker.HOST_OTEL_SCOPE, host_autopilot: str = checker.HOST_AUTOPILOT_ENABLED
+    ) -> str:
         return "\n".join(
             [
-                f"{checker.HOST_CLUSTER}\t{host_state}\t{host_scope}",
+                f"{checker.HOST_CLUSTER}\t{host_state}\t{host_scope}\t{host_autopilot}",
                 "seeded-a\tENCRYPTED\t",
                 "seeded-b\tENCRYPTED\t",
                 "seeded-c\tENCRYPTED\t",
@@ -412,6 +500,78 @@ class GkeAndCmekTest(unittest.TestCase):
         )
         self.assertNotIn("gke/host-cmek", [f.id for f in result.findings])
 
+    def test_an_autopilot_host_cluster_passes_the_mode_check(self):
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(self._clusters("ENCRYPTED")), _ok("bucket")]
+            result = checker.check_gke_and_state("kube-agents-evals-4")
+        self.assertTrue(result.passed, result.details)
+        self.assertIn("autopilot.enabled", " ".join(run.call_args_list[0].args[0]))
+        self.assertNotIn("gke/host-autopilot", [f.id for f in result.findings])
+        self.assertIn("Autopilot mode", result.message)
+
+    def test_a_standard_host_cluster_fails_with_the_autopilot_finding(self):
+        # Three pool projects on 2026-11-11 (#5612): CMEK and scope in place,
+        # `autopilot.enabled` unset, an e2-standard-4 node pool. A case leased
+        # there grades on other capacity than on the other 37.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(self._clusters("ENCRYPTED", host_autopilot="")), _ok("bucket")]
+            result = checker.check_gke_and_state("kube-agents-evals")
+        self.assertFalse(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["gke/host-autopilot"])
+        finding = result.findings[0]
+        self.assertIn("Standard", finding.observed)
+        self.assertIn("'unset'", finding.observed)
+        self.assertIn("Autopilot", finding.observed)
+        self.assertTrue(finding.repair.startswith(checker.REPAIR_CONFIRM_PREFIX), finding.repair)
+        self.assertIn("docs/ci-pool-projects.md section 2", finding.repair)
+        # A recreated host comes back without the scope full-install cannot set.
+        self.assertIn("managed-OTel scope", finding.repair)
+        self.assertEqual(result.message, "GKE/state resources missing")
+
+    def test_a_host_cluster_reading_false_is_standard_too(self):
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(self._clusters("ENCRYPTED", host_autopilot="False")), _ok("bucket")]
+            result = checker.check_gke_and_state("kube-agents-evals")
+        self.assertFalse(result.passed)
+        finding = next(f for f in result.findings if f.id == "gke/host-autopilot")
+        self.assertIn("'False'", finding.observed)
+
+    def test_fleet_clusters_are_not_held_to_a_cluster_mode(self):
+        # bench/tf/fleet builds the seeded clusters as it likes; only the host
+        # is held to Autopilot. The fixtures' fleet rows carry no mode column.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(self._clusters("ENCRYPTED")), _ok("bucket")]
+            result = checker.check_gke_and_state("kube-agents-evals-4")
+        self.assertEqual(result.findings, [])
+
+    def test_an_unreadable_cluster_listing_leaves_the_mode_unchecked_not_failed(self):
+        # The same refusal the issue's survey met on five projects: a 403 is
+        # an unperformed read, so the mode is "not checked" (exit 2), never a
+        # Standard finding.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _fail('ERROR: (gcloud.container.clusters.list) ResponseError: code=403, message='
+                      'Required "container.clusters.list" permission(s) for "projects/p".'),
+                _ok("bucket"),
+            ]
+            result = checker.check_gke_and_state("kube-agents-evals-36")
+        self.assertTrue(result.passed, result.details)
+        self.assertNotIn("gke/host-autopilot", [f.id for f in result.findings])
+        unread = [w for w in result.warnings if isinstance(w, checker.Unread)]
+        self.assertTrue(any("cluster mode" in w for w in unread), result.warnings)
+        self.assertIn("not checked", result.message)
+
+    def test_the_mode_the_verifier_requires_is_the_one_provisioning_builds(self):
+        # provision_ci_pool_project.sh writes no cluster_mode into its tfvars,
+        # so full-install's default decides the host's mode. A pinned
+        # "standard" in either place would make every new project fail here.
+        script = (pathlib.Path(__file__).resolve().parent / "provision_ci_pool_project.sh").read_text()
+        self.assertNotIn("cluster_mode", script)
+        variables = (checker._ROOT / "terraform" / "examples" / "full-install" / "variables.tf").read_text()
+        block = re.search(r'variable "cluster_mode" \{(.*?)\n\}', variables, re.S)
+        self.assertIsNotNone(block, "full-install declares cluster_mode")
+        self.assertRegex(block.group(1), r'default\s*=\s*"autopilot"')
+
     def test_a_host_cluster_with_the_scope_set_to_none_fails(self):
         # The API's enum is SCOPE_UNSPECIFIED, NONE and the collection scope,
         # and `--managed-otel-scope=NONE` is how an operator turns the pipeline
@@ -430,7 +590,7 @@ class GkeAndCmekTest(unittest.TestCase):
         # on the scope side.
         clusters = "\n".join(
             [
-                f"{checker.HOST_CLUSTER}\t\t{checker.HOST_OTEL_SCOPE}",
+                f"{checker.HOST_CLUSTER}\t\t{checker.HOST_OTEL_SCOPE}\t{checker.HOST_AUTOPILOT_ENABLED}",
                 "seeded-a\tENCRYPTED\t",
                 "seeded-b\tENCRYPTED\t",
                 "seeded-c\tENCRYPTED\t",
@@ -454,21 +614,101 @@ class GkeAndCmekTest(unittest.TestCase):
         # effect on a run, made here beside the finding that emits it.
         self.assertEqual(checker.FINDING_HOST_OTEL_SCOPE, "gke/host-otel-scope")
         self.assertEqual(checker.FINDING_COMPUTE_SWEEPER_MISSING, "iam/compute-sweeper/missing")
+        self.assertEqual(checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE, "iam/platform-gsa/missing/calendar-mode-advice-role")
         # The Compute plant sweeper holds nothing a leased run uses, so a
-        # missing grant fails only the hourly sweep.
+        # missing grant fails only the hourly sweep. The calendar-mode advice
+        # role reds only a nightly-only case: the test below pins that no
+        # presubmit case runs the probe.
         self.assertEqual(
             checker.LEASE_SILENT_FINDINGS,
-            frozenset({checker.FINDING_HOST_OTEL_SCOPE, checker.FINDING_COMPUTE_SWEEPER_MISSING, checker.FINDING_DNS_API}) | checker.FORGE_FINDINGS,
+            frozenset({
+                checker.FINDING_HOST_OTEL_SCOPE,
+                checker.FINDING_HOST_AUTOPILOT,
+                checker.FINDING_COMPUTE_SWEEPER_MISSING,
+                checker.FINDING_DNS_API,
+                checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE,
+                "iam/prow-runner/missing/network-planter-role",
+                "iam/nightly-runner/missing/network-planter-role",
+            })
+            | checker.FORGE_FINDINGS
+            | {checker.FINDING_CONFIG_MANAGEMENT_API, checker.FINDING_FLEET_RECONCILER_GKEHUB}
+            | {"iam/fleet-reconciler/missing/roles/iam.roleAdmin", "iam/fleet-reconciler/missing/roles/serviceusage.serviceUsageAdmin"}
+            | {"apis/cloudquotas.googleapis.com"}
+            # The drift ingress feeds only the drift detector, which no seated
+            # case reads (test_no_drift_case_is_on_the_presubmit_roster).
+            | checker.DRIFT_INGRESS_FINDINGS,
         )
+        # The reconciler's two backfill roles: no leased run uses them, so a
+        # leased run passes without them.
+        self.assertLessEqual(checker.FLEET_RECONCILER_BACKFILL_ROLES, checker.FLEET_RECONCILER_ROLES)
+        # The seeded fleet's Config Sync needs the API and the reconciler's
+        # gkehub grant; only the reconcile reads them, so a leased run passes
+        # without them. The ids are the ones the API and IAM checks emit.
+        self.assertEqual(checker.FINDING_CONFIG_MANAGEMENT_API, "apis/anthosconfigmanagement.googleapis.com")
+        self.assertIn("anthosconfigmanagement.googleapis.com", checker.REQUIRED_APIS)
+        self.assertEqual(checker.FINDING_FLEET_RECONCILER_GKEHUB, "iam/fleet-reconciler/missing/roles/gkehub.editor")
+        self.assertIn("roles/gkehub.editor", checker.FLEET_RECONCILER_ROLES)
         # The forge pieces serve the self-managed lanes alone (docs 5.8): the two
         # public lanes read none of them, so a leased run passes with any of them.
+        # The Gemini key findings red runs (GeminiApiKeyCheckTest).
+
+    def test_no_drift_case_is_on_the_presubmit_roster(self):
+        # What makes the drift ingress findings lease-silent: a case that reads
+        # the drift detector's output is a gitops-drift case, and none is seated.
+        # If one ever is, those findings red presubmit leases and leave the set.
+        seated = set(eval_rosters.presubmit_cases()) | set(eval_rosters.blocking_roster())
+        self.assertTrue(seated, "no presubmit cases found")
+        self.assertFalse([case for case in seated if "gitops-drift" in case], sorted(seated))
+
+    def test_the_calendar_mode_role_is_not_on_the_presubmit_roster(self):
+        # What makes its finding lease-silent: the presubmit runs the blocking
+        # roster, and no case there runs `advice calendar-mode`. If one ever
+        # does, the finding reds presubmit leases and leaves the silent set.
+        # The parse the shell uses, so a roster note cannot make the two
+        # disagree; the blocking roster is a subset of the presubmit file by
+        # construction, and both are read so the record shows it.
+        seated = set(eval_rosters.presubmit_cases()) | set(eval_rosters.blocking_roster())
+        self.assertTrue(seated, "no presubmit cases found")
+        # A tripwire for the spellings a case can name the probe by, on the
+        # prompt side (the API's name, the phrase the skill section uses) and
+        # the check side (the gcloud verb, its flags). It pins the condition
+        # as far as text can: a prompt that reaches the probe through the
+        # skill's own trigger without any of these words is an eval-crew
+        # judgment at seating time, not something a grep can see.
+        spellings = ("calendar-mode", "calendarmode", "calendar mode", "future window", "--duration-range", "--start-time-range")
+        # The fields a case reaches the probe through, read as YAML: a comment
+        # is gone and a `#` inside a value stays text (a seated prompt carries
+        # `## ...` headings), and whitespace is collapsed so a folded prompt
+        # that wraps between two words of a spelling still matches.
+        probe_fields = ("prompt", "goal", "input", "expected_output", "verification_spec")
+
+        def strings(node):
+            if isinstance(node, str):
+                yield node
+            elif isinstance(node, dict):
+                for value in node.values():
+                    yield from strings(value)
+            elif isinstance(node, list):
+                for value in node:
+                    yield from strings(value)
+
+        for case_id in sorted(seated):
+            case = checker._ROOT / "bench" / "tasks" / case_id / "task.yaml"
+            self.assertTrue(case.is_file(), case_id)
+            doc = yaml.safe_load(case.read_text()) or {}
+            text = " ".join(" ".join(s.split()) for field in probe_fields for s in strings(doc.get(field))).lower()
+            hits = [s for s in spellings if s in text]
+            self.assertEqual(
+                hits, [], f"{case_id} names the calendar-mode probe in its prompt or checks ({hits}); the finding can no longer be lease-silent"
+            )
+        self.assertNotIn("obtainability-window-planning-probe", seated)
 
     def test_fleet_clusters_are_not_held_to_the_otel_scope(self):
         # Nothing reads the seeded clusters' traces, and bench/tf/fleet does not
         # set the scope; a fleet cluster with any value, or none, is not drift.
         clusters = "\n".join(
             [
-                f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}",
+                f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}\t{checker.HOST_AUTOPILOT_ENABLED}",
                 "seeded-a\tENCRYPTED\t",
                 "seeded-b\tENCRYPTED\tNONE",
                 "seeded-c\tENCRYPTED",
@@ -494,8 +734,20 @@ class GkeAndCmekTest(unittest.TestCase):
         self.assertIn('. "${SCRIPT_DIR}/installer/min_versions.sh"', script)
         self.assertIn('version_lt "${GCLOUD_VERSION}" "${MIN_GCLOUD_VERSION}"', script)
 
+    def test_the_installer_reads_a_disabled_api_refusal_with_the_verifiers_grammar(self):
+        # Two readers of one gcloud message: the verifier's Gemini-key check and
+        # the tfvars generator's cluster probe (installer_common.sh) both take
+        # the project a SERVICE_DISABLED refusal names and compare it with the
+        # target. A gcloud rewording fixed in one and not the other would let
+        # the two disagree about the same project, so the extraction pattern is
+        # pinned equal here.
+        common = (pathlib.Path(__file__).resolve().parents[1] / "scripts" / "installer" / "installer_common.sh").read_text()
+        match = re.search(r'^readonly GKE_API_DISABLED_PROJECT_PATTERN="(.*)"$', common, re.MULTILINE)
+        self.assertIsNotNone(match, "installer_common.sh declares GKE_API_DISABLED_PROJECT_PATTERN")
+        self.assertEqual(match.group(1), checker.GEMINI_KEY_DISABLED_IN.pattern)
+
     def test_missing_seeded_cluster_fails(self):
-        clusters = f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}\nseeded-a\tENCRYPTED\t\nseeded-b\tENCRYPTED\t"
+        clusters = f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}\t{checker.HOST_AUTOPILOT_ENABLED}\nseeded-a\tENCRYPTED\t\nseeded-b\tENCRYPTED\t"
         with mock.patch.object(checker, "run_cmd") as run:
             run.side_effect = [_ok(clusters), _ok("bucket")]
             result = checker.check_gke_and_state("kube-agents-evals-3")
@@ -546,7 +798,7 @@ class GkeAndCmekTest(unittest.TestCase):
     def test_a_partial_cluster_listing_is_unread_not_missing_clusters(self):
         # gcloud lists the zones that answered and warns about the one that did
         # not, exit 0; a cluster absent from that list was not seen missing.
-        clusters = f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}\nseeded-a\tENCRYPTED\t"
+        clusters = f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}\t{checker.HOST_AUTOPILOT_ENABLED}\nseeded-a\tENCRYPTED\t"
         with mock.patch.object(checker, "run_cmd") as run:
             run.side_effect = [
                 (0, clusters, "WARNING: The following zones did not respond: us-central1-a. List results may be incomplete."),
@@ -609,12 +861,12 @@ class SeededFleetFixturesTest(unittest.TestCase):
     def _roles(self) -> int:
         return len(json.loads(checker._FLEET_CATALOG.read_text(encoding="utf-8"))["roles"])
 
-    def _state(self, converged: int, drifted: int = 0, unchecked: int = 0) -> str:
+    def _state(self, converged: int, drifted: int = 0, unchecked: int = 0, not_ready: int = 0) -> str:
         """The line hack/fleet-fixture-state.py prints; the third call when the
         presence pass published at least one role (#1544)."""
         return (
             f"Seeded-fleet fixture state: {converged} role(s) in their designed state, "
-            f"{drifted} drifted, {unchecked} not checked (project kube-agents-evals-5)"
+            f"{drifted} drifted, {unchecked} not checked, {not_ready} not yet ready (project kube-agents-evals-5)"
         )
 
     def test_every_role_written_passes(self):
@@ -628,6 +880,44 @@ class SeededFleetFixturesTest(unittest.TestCase):
         self.assertTrue(result.passed, result.details)
         self.assertEqual([], result.warnings)
         self.assertIn("in their designed state", result.message)
+
+    def test_a_role_the_project_does_not_plant_by_design_is_not_expected(self):
+        # A role with projects_var (post-merge-sync-workload) on a project its
+        # list leaves out: the runner writes it nowhere and counts it apart, so
+        # every other role written is a full pass, not a fleet incomplete.
+        gated_line = self._summary(self._roles() - 1).replace(
+            " (project kube-agents-evals-5)", ", 1 not planted on this project by design (project kube-agents-evals-5)"
+        )
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok("v1.30.0"),
+                (0, "", gated_line),
+                (0, "", self._state(self._roles() - 1)),
+            ]
+            result = checker.check_seeded_fleet_fixtures("kube-agents-evals-5")
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual([], result.warnings)
+        self.assertIn(f"All {self._roles() - 1} fixture roles planted", checker._fleet_presence_result("n", "p", self._roles(), 0, gated_line).message)
+
+    def test_an_assertion_the_script_had_no_credential_for_is_advice_not_an_unread(self):
+        # The declared-intent note with no `gh` login: the roles were read and
+        # are in shape, the note was not asserted. The script's own line is
+        # carried as advice, so the pass does not say more than the script did.
+        warning = (
+            "WARNING: repository/knowledge/notification-relay-no-pdb.md was not asserted in kube-agents-evals-5 "
+            "(no credential to read it with: gh auth login); roles declared-no-pdb-workload are judged on their other assertions"
+        )
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok("v1.30.0"),
+                (0, "", self._summary(self._roles())),
+                (0, "", warning + "\n" + self._state(self._roles())),
+            ]
+            result = checker.check_seeded_fleet_fixtures("kube-agents-evals-5")
+        self.assertTrue(result.passed, result.details)
+        self.assertIn("in their designed state", result.message)
+        self.assertEqual([warning], result.warnings)
+        self.assertFalse(any(isinstance(w, checker.Unread) for w in result.warnings))
 
     def test_project_is_passed_to_the_script(self):
         # FLEET_PROJECT_ID is the only thing pointing the script at the project
@@ -872,10 +1162,32 @@ class SeededFleetFixturesTest(unittest.TestCase):
         start = text.index("SUMMARY_FORMAT = (")
         end = text.index("\n)", start)
         literal = ast.literal_eval("(" + text[start + len("SUMMARY_FORMAT = ("):end] + ")")
-        rendered = literal.format(converged=7, drifted=0, unchecked=0, project="p")
+        rendered = literal.format(converged=7, drifted=0, unchecked=0, not_ready=2, project="p")
         match = checker._FLEET_STATE_SUMMARY.search(rendered)
         self.assertIsNotNone(match, rendered)
+        # And the warning the pass branch carries as advice, read the same way.
+        start = text.index("UNASSERTED_WARNING = (")
+        end = text.index("\n)", start)
+        warning = ast.literal_eval("(" + text[start + len("UNASSERTED_WARNING = ("):end] + ")")
+        self.assertIn(checker.FLEET_STATE_UNASSERTED_MARK, warning.format(subject="s", project="p", reason="r", roles="a, b"))
         self.assertEqual("7", match.group("converged"))
+        self.assertEqual("2", match.group("not_ready"))
+
+    def test_a_role_that_is_not_yet_ready_passes_and_is_named(self):
+        # The orphaned-snapshot roles report not ready, not drifted, for the 91
+        # days the compute audit ignores a snapshot: a project whose only
+        # shortfall is that clock is registrable, and the message says so.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok("v1.30.0"),
+                (0, "", self._summary(self._roles())),
+                (0, "", self._state(self._roles() - 2, not_ready=2)),
+            ]
+            result = checker.check_seeded_fleet_fixtures("kube-agents-evals-5")
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual([], result.warnings)
+        self.assertIn("2 planted and not yet ready", result.message)
+        self.assertIn(f"{self._roles() - 2} in their designed state", result.message)
 
     def test_unplanted_fixture_fails_and_names_the_role(self):
         # The clusters are up and labelled; the objects were never created.
@@ -2115,6 +2427,200 @@ class GitopsDeclarationNoteTest(unittest.TestCase):
         self.assertIsNone(checker._note_declaration_problem(checker.GITOPS_INTENT_NOTE_CONTENT + "\n", "gke-agentic/x-infra"))
 
 
+class GitopsSeededFileStateTest(unittest.TestCase):
+    """What hack/fleet-fixture-state.py reads the declared-intent note through (#5827).
+
+    The seeded-fleet scan's `repository/<path>` subject asks this module two
+    things: the git blob sha of the file provisioning seeds at a path, and the
+    blob sha the pool repository carries there now. One contents read; a 404
+    is absence only once the repository itself answered, since gh and the API
+    answer 404 alike for a private repository the credential cannot see.
+    `gh` reads it where `gh` is on PATH (a laptop, the GitHub Actions runner);
+    the presubmit's image has none, so a token in GH_TOKEN is used directly.
+    """
+
+    _PROJECT = "kube-agents-evals-29"
+    _REPO = "gke-agentic/kube-agents-evals-29-infra"
+    _PATH = checker.GITOPS_INTENT_NOTE_PATH
+
+    def test_the_seeded_blob_is_what_git_would_store_for_the_seed_commands_file(self):
+        # The seed command writes the content through `printf '%s\n'`; the
+        # blob the repository then carries is git's hash of that file.
+        for path in (checker.GITOPS_INTENT_NOTE_PATH, checker.GITOPS_WORKLOAD_MANIFEST_PATH):
+            with self.subTest(path=path):
+                data = checker.gitops_seeded_bytes(path)
+                self.assertTrue(data.endswith(b"\n"))
+                self.assertEqual(data.decode(), checker.GITOPS_SEEDED_FILES[path] + "\n")
+                hashed = subprocess.run(["git", "hash-object", "--stdin"], input=data, capture_output=True, check=True)
+                self.assertEqual(hashed.stdout.decode().strip(), checker.gitops_seeded_blob_sha(path))
+        # The eight-item note (the compute snapshot item made seven on 2026-11-19,
+        # the networking peering item eight); the repositories carry the seven-item
+        # blob 3d3a1388, or the six-item cd9d2500, until the pre-merge re-seed
+        # replaces it with this one.
+        self.assertTrue(checker.gitops_seeded_blob_sha(checker.GITOPS_INTENT_NOTE_PATH).startswith("b53da76d"))
+        with self.assertRaises(KeyError):
+            checker.gitops_seeded_bytes("knowledge/other.md")
+
+    def test_the_repair_line_prints_the_replace_command_for_the_live_sha(self):
+        # The line is meant to be pasted: run it, and what it prints is the
+        # seed command for this repository with the live sha (a PUT without
+        # the sha conflicts on an existing file). Not the declaration check:
+        # that check passes a note that differs from the seed by bytes alone.
+        hint = checker.gitops_seeded_file_repair(self._PROJECT, self._PATH, "3c5790d5")
+        command = hint[hint.index("python3 -c"):hint.rindex("' prints the command") + 1]
+        printed = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=True, cwd=str(Path(__file__).resolve().parents[1]))
+        self.assertEqual(printed.stdout, checker.gitops_note_seed_command(self._REPO, "3c5790d5") + "\n")
+        self.assertIn("-f sha=3c5790d5", printed.stdout)
+        manifest = checker.gitops_seeded_file_repair(self._PROJECT, checker.GITOPS_WORKLOAD_MANIFEST_PATH)
+        self.assertIn(f'gitops_manifest_seed_command("{self._REPO}", "")', manifest)
+
+    @staticmethod
+    def _contents(sha: str) -> str:
+        return json.dumps({"sha": sha, "path": "knowledge/notification-relay-no-pdb.md", "type": "file", "encoding": "none", "content": ""})
+
+    def _with_gh(self, *answers):
+        return mock.patch.object(checker.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(checker, "run_cmd", side_effect=list(answers))
+
+    def test_through_gh_a_present_file_is_its_blob_sha(self):
+        which, run = self._with_gh(_ok(self._contents("abc123")))
+        with which, run as calls:
+            self.assertEqual((checker.GITHUB_PATH_PRESENT, "abc123"), checker.gitops_seeded_file_state(self._PROJECT, self._PATH))
+        self.assertEqual(1, calls.call_count)
+        self.assertIn(f"repos/{self._REPO}/contents/{self._PATH}", " ".join(calls.call_args.args[0]))
+
+    def test_through_gh_a_404_is_absence_only_when_the_repository_answers(self):
+        which, run = self._with_gh(_fail("gh: Not Found (HTTP 404)"), _ok('{"full_name": "x", "default_branch": "main"}'))
+        with which, run as calls:
+            self.assertEqual((checker.GITHUB_PATH_ABSENT, ""), checker.gitops_seeded_file_state(self._PROJECT, self._PATH))
+        self.assertEqual(f"repos/{self._REPO}", calls.call_args_list[1].args[0][-1])
+        which, run = self._with_gh(_fail("gh: Not Found (HTTP 404)"), _fail("gh: Not Found (HTTP 404)"))
+        with which, run:
+            state, reason = checker.gitops_seeded_file_state(self._PROJECT, self._PATH)
+        self.assertEqual(checker.GITHUB_PATH_UNREAD, state)
+        self.assertIn("not visible to this credential", reason)
+
+    def test_through_gh_a_refusal_and_a_transient_are_unread(self):
+        for err in ("gh: HTTP 502", "gh: Must have admin rights to Repository. (HTTP 403)"):
+            with self.subTest(err=err):
+                which, run = self._with_gh(_fail(err))
+                with which, run:
+                    state, reason = checker.gitops_seeded_file_state(self._PROJECT, self._PATH)
+                self.assertEqual(checker.GITHUB_PATH_UNREAD, state, reason)
+                self.assertTrue(reason)
+
+    def test_a_gh_with_no_login_is_an_unread_for_every_gh_read(self):
+        # Before, a GitHub check on a machine with no `gh` login failed the
+        # project; the read never left the machine, so it is unverified.
+        self.assertIsNotNone(checker._unread_reason("To get started with GitHub CLI, please run:  gh auth login\n"))
+
+    def test_through_gh_no_credential_is_its_own_answer(self):
+        # The hourly scan's case: gh with nothing to authenticate as. Not a
+        # failed read but a read never attempted, which the scan leaves out
+        # of a role's verdict rather than counting it as unread.
+        which, run = self._with_gh((4, "", "To get started with GitHub CLI, please run:  gh auth login"))
+        with which, run:
+            state, reason = checker.gitops_seeded_file_state(self._PROJECT, self._PATH)
+        self.assertEqual(checker.GITHUB_PATH_NO_CREDENTIAL, state)
+        self.assertIn("gh auth login", reason)
+
+    def test_through_gh_no_credential_in_a_workflow_is_the_same_answer(self):
+        # Inside GitHub Actions gh words it differently and names no login
+        # command; read as a failure, the hourly scan counted every role with
+        # a repository assertion as not checked.
+        message = "gh: To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable. Example:\n  env:\n    GH_TOKEN: ${{ github.token }}"
+        which, run = self._with_gh((4, "", message))
+        with which, run:
+            state, reason = checker.gitops_seeded_file_state(self._PROJECT, self._PATH)
+        self.assertEqual(checker.GITHUB_PATH_NO_CREDENTIAL, state)
+        self.assertIn("GH_TOKEN", reason)
+
+    def test_through_gh_a_directory_at_the_path_is_a_failure_not_a_blob(self):
+        which, run = self._with_gh(_ok('[{"name": "a.md", "type": "file"}]'))
+        with which, run:
+            state, _ = checker.gitops_seeded_file_state(self._PROJECT, self._PATH)
+        self.assertEqual(checker.GITHUB_PATH_FAILED, state)
+
+    def _without_gh(self, token="ghs_narrowed"):
+        # An empty value is no token, whatever the developer's shell exports.
+        return mock.patch.object(checker.shutil, "which", return_value=None), mock.patch.dict(os.environ, {checker.GITOPS_READ_TOKEN_ENV: token})
+
+    @staticmethod
+    def _http_error(code):
+        return urllib.error.HTTPError("https://api.github.com/x", code, "err", {}, io.BytesIO(b""))
+
+    def test_without_gh_the_token_reads_the_contents_api_directly(self):
+        which, env = self._without_gh()
+        with which, env, mock.patch.object(checker.urllib.request, "urlopen", return_value=_Response({"sha": "abc123", "type": "file"})) as opened:
+            self.assertEqual((checker.GITHUB_PATH_PRESENT, "abc123"), checker.gitops_seeded_file_state(self._PROJECT, self._PATH))
+        request = opened.call_args.args[0]
+        self.assertEqual(f"https://api.github.com/repos/{self._REPO}/contents/{self._PATH}", request.full_url)
+        self.assertEqual("Bearer ghs_narrowed", request.get_header("Authorization"))
+
+    def test_without_gh_a_404_is_absence_only_when_the_repository_answers(self):
+        which, env = self._without_gh()
+        answers = [self._http_error(404), _Response({"full_name": self._REPO})]
+        with which, env, mock.patch.object(checker.urllib.request, "urlopen", side_effect=answers) as opened:
+            self.assertEqual((checker.GITHUB_PATH_ABSENT, ""), checker.gitops_seeded_file_state(self._PROJECT, self._PATH))
+        self.assertEqual(f"https://api.github.com/repos/{self._REPO}", opened.call_args_list[1].args[0].full_url)
+        with which, env, mock.patch.object(checker.urllib.request, "urlopen", side_effect=[self._http_error(404), self._http_error(404)]):
+            state, reason = checker.gitops_seeded_file_state(self._PROJECT, self._PATH)
+        self.assertEqual(checker.GITHUB_PATH_UNREAD, state)
+        self.assertIn("not visible to this credential", reason)
+
+    def test_without_gh_refusals_transients_and_no_answer_are_unread(self):
+        which, env = self._without_gh()
+        for exc in (self._http_error(401), self._http_error(403), self._http_error(429), self._http_error(503), urllib.error.URLError("dial tcp: i/o timeout"), TimeoutError("timed out")):
+            with self.subTest(exc=exc), which, env, mock.patch.object(checker.urllib.request, "urlopen", side_effect=exc):
+                state, reason = checker.gitops_seeded_file_state(self._PROJECT, self._PATH)
+                self.assertEqual(checker.GITHUB_PATH_UNREAD, state, reason)
+                self.assertTrue(reason)
+        with which, env, mock.patch.object(checker.urllib.request, "urlopen", side_effect=self._http_error(422)):
+            self.assertEqual(checker.GITHUB_PATH_FAILED, checker.gitops_seeded_file_state(self._PROJECT, self._PATH)[0])
+
+    def test_a_credential_with_a_line_break_is_refused_before_any_request_and_never_echoed(self):
+        # http.client refuses a header value with a line break by quoting the
+        # whole value; a credential file with a second line would otherwise
+        # put the credential in the scan's report. Refused up front, and the
+        # refusal names nothing of it.
+        first, second = "ghs_firstline0123", "ghs_secondline4567"
+        for shape in (f"{first}\n{second}", f"{first}\r{second}", f"{first} {second}", f"{first}\t{second}"):
+            with self.subTest(shape=shape):
+                which, env = self._without_gh(token=shape)
+                with which, env, mock.patch.object(checker.urllib.request, "urlopen") as opened:
+                    state, reason = checker.gitops_seeded_file_state(self._PROJECT, self._PATH)
+                self.assertEqual(checker.GITHUB_PATH_UNREAD, state)
+                self.assertNotIn(first, reason)
+                self.assertNotIn(second, reason)
+                self.assertIn(checker.GITOPS_READ_TOKEN_ENV, reason)
+                opened.assert_not_called()
+        # And should http.client ever refuse a header anyway, its message is
+        # not repeated.
+        which, env = self._without_gh()
+        refusal = ValueError(f"Invalid header value b'Bearer {first}\\n{second}'")
+        with which, env, mock.patch.object(checker.urllib.request, "urlopen", side_effect=refusal):
+            state, reason = checker.gitops_seeded_file_state(self._PROJECT, self._PATH)
+        self.assertEqual(checker.GITHUB_PATH_UNREAD, state)
+        self.assertNotIn(second, reason)
+        self.assertIn("malformed", reason)
+
+    def test_without_gh_and_without_a_token_nothing_is_read(self):
+        which, env = self._without_gh(token="")
+        with which, env, mock.patch.object(checker.urllib.request, "urlopen") as opened:
+            state, reason = checker.gitops_seeded_file_state(self._PROJECT, self._PATH)
+        self.assertEqual(checker.GITHUB_PATH_NO_CREDENTIAL, state)
+        self.assertIn(checker.GITOPS_READ_TOKEN_ENV, reason)
+        opened.assert_not_called()
+
+    def test_the_seeded_content_lives_in_its_own_module(self):
+        # bench/kube_agents_bench/fixture_drift.py lists that module, not this
+        # script, as what decides note drift; the names here are re-exports.
+        import gitops_seed_files
+
+        self.assertIs(checker.GITOPS_SEEDED_FILES, gitops_seed_files.GITOPS_SEEDED_FILES)
+        self.assertIs(checker.gitops_seeded_blob_sha, gitops_seed_files.gitops_seeded_blob_sha)
+        self.assertEqual(set(gitops_seed_files.GITOPS_SEEDED_FILES), {checker.GITOPS_INTENT_NOTE_PATH, checker.GITOPS_WORKLOAD_MANIFEST_PATH})
+
+
 class GitlabWorkloadManifestTest(unittest.TestCase):
     """The GitLab lane's twin of the workload check reads gke-agentic/<project>-infra on gitlab.com (#3145, 3145-F1)."""
 
@@ -3009,6 +3515,48 @@ class TokenMinterTest(unittest.TestCase):
         self._run(versions=_ok(self._versions(ids=(1, 2))))
         self.assertEqual(self.probe_mock.call_args.args[2], "1")
 
+    def test_a_rows_key_version_is_probed_in_place_of_the_charts_pin(self):
+        # A project moved to another minter App holds that App's key as a
+        # later version; its row names it, and the chart's pin is not read.
+        with mock.patch.object(checker, "run_cmd") as run, \
+             mock.patch.object(checker, "_chart_pinned_key_version", return_value=("1", "")), \
+             mock.patch.object(checker, "_probe_github_app_identity", return_value=("ok", "accepted")) as probe:
+            run.side_effect = [_ok(self._versions(ids=(1, 2))), _ok(self._key()), _ok(self._key_policy()), _ok(self._gsa_policy())]
+            result = checker.check_token_minter("kube-agents-evals-3", key_version="2")
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(probe.call_args.args[2], "2")
+
+    def test_a_moved_projects_first_app_version_is_not_one_to_disable(self):
+        # A project on a later row keeps the first row's version: a checkout
+        # older than its row still deploys the first App with it. Any other
+        # extra ENABLED version is still one to disable.
+        for ids, warned in (((1, 2), False), ((1, 2, 3), True)):
+            with self.subTest(ids=ids), mock.patch.object(checker, "run_cmd") as run, \
+                 mock.patch.object(checker, "_chart_pinned_key_version", return_value=("1", "")):
+                run.side_effect = [_ok(self._versions(ids=ids)), _ok(self._key()), _ok(self._key_policy()), _ok(self._gsa_policy())]
+                result = checker.check_token_minter("kube-agents-evals-3", probe_app=False, key_version="2")
+                self.assertTrue(result.passed, result.details)
+                self.assertEqual(warned, any("ENABLED versions" in w for w in result.warnings), result.warnings)
+                if warned:
+                    # The advice names the version to disable, never the kept one.
+                    self.assertTrue(any(w.endswith("so disable 3") for w in result.warnings), result.warnings)
+
+    def test_a_rows_missing_or_unusable_version_is_repaired_in_the_row_not_the_chart(self):
+        # The deploy sets the row's version over the chart's, so the chart's
+        # values file is not where an operator fixes it.
+        for versions, finding in (
+            (self._versions(ids=(1,)), "token-minter/pinned-version/missing"),
+            (json.dumps([{"name": ".../cryptoKeyVersions/1", "state": "ENABLED"},
+                         {"name": ".../cryptoKeyVersions/2", "state": "DESTROYED"}]), "token-minter/pinned-version/not-enabled"),
+        ):
+            with self.subTest(finding=finding), mock.patch.object(checker, "run_cmd") as run, \
+                 mock.patch.object(checker, "_chart_pinned_key_version", return_value=("1", "")):
+                run.side_effect = [_ok(versions), _ok(self._key()), _ok(self._key_policy()), _ok(self._gsa_policy())]
+                result = checker.check_token_minter("kube-agents-evals-3", probe_app=False, key_version="2")
+                repairs = {f.id: f.repair for f in result.findings}
+                self.assertEqual(repairs[finding], checker.REPAIR_MINTER_ROW_ROTATION)
+                self.assertNotIn("values.yaml", repairs[finding])
+
     def test_rotation_that_disables_the_pinned_version_fails(self):
         # import v2, disable v1 -- the rotation token-minter.md describes. The
         # old highest-ENABLED probe greened here while every lease deployed a
@@ -3049,6 +3597,176 @@ class TokenMinterTest(unittest.TestCase):
         self.assertIn("v1", self._run().message)
 
 
+class MinterAppsTest(unittest.TestCase):
+    """The App and key version the check probes are the ones a lease deploys:
+    the project's row of hack/eval/minter-apps.txt, by the rule
+    hack/ci-deploy.sh, hack/ci_sweep_agent_pulls.py and
+    scripts/provision_ci_pool_project.sh apply."""
+
+    APPS = (checker.MinterApp(111, 9001, "1"), checker.MinterApp(222, 9002, "2"))
+
+    def test_the_first_row_is_the_default_app(self):
+        self.assertEqual(checker.MINTER_APPS[0].app_id, checker.DEFAULT_GITHUB_APP_ID)
+
+    def test_a_project_reads_the_row_of_its_ten_and_the_first_past_the_last(self):
+        with mock.patch.object(checker, "MINTER_APPS", self.APPS):
+            for project, app in (
+                ("kube-agents-evals", 111),
+                ("kube-agents-evals-10", 111),
+                ("kube-agents-evals-11", 222),
+                ("kube-agents-evals-20", 222),
+                ("kube-agents-evals-21", 111),
+            ):
+                with self.subTest(project=project):
+                    self.assertEqual(checker.minter_app_for(project).app_id, app)
+
+    def _minter_call(self, project, **kwargs):
+        with mock.patch.object(checker, "MINTER_APPS", self.APPS), \
+             mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)) as minter:
+            checker.run_checks(project, checks=[checker.CHECK_TOKEN_MINTER], **kwargs)
+        return minter.call_args
+
+    def test_the_check_probes_the_rows_app_with_the_rows_key_version(self):
+        call = self._minter_call("kube-agents-evals-12")
+        self.assertEqual(call.args[1], 222)
+        self.assertEqual(call.kwargs["key_version"], "2")
+
+    def test_an_app_named_by_the_caller_keeps_the_charts_pin(self):
+        call = self._minter_call("kube-agents-evals-12", app_id=333)
+        self.assertEqual(call.args[1], 333)
+        self.assertIsNone(call.kwargs["key_version"])
+
+    def test_a_malformed_or_empty_table_names_its_line(self):
+        for text, where in (("4675512 155534965\n", ":1:"), ("# only a comment\n", "names no token-minter App"), ("1 2 v1\n", ":1:")):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                table = Path(tmp) / "minter-apps.txt"
+                table.write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError) as raised:
+                    checker._parse_minter_apps(table)
+                self.assertIn(where, str(raised.exception))
+
+    def test_the_three_rules_agree_on_every_project(self):
+        """minter_app_for_project in hack/ci-deploy.sh, the one in
+        scripts/provision_ci_pool_project.sh, and minter_app_for here."""
+        function = re.compile(r"^minter_app_for_project\(\) \{.*?^\}", re.M | re.S)
+        deploy_fn = function.search((checker._ROOT / "hack" / "ci-deploy.sh").read_text(encoding="utf-8"))
+        provision_fn = function.search((checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text(encoding="utf-8"))
+        self.assertIsNotNone(deploy_fn, "could not find minter_app_for_project in hack/ci-deploy.sh")
+        self.assertIsNotNone(provision_fn, "could not find minter_app_for_project in scripts/provision_ci_pool_project.sh")
+        size = f"MINTER_APP_SHARD_SIZE={checker.MINTER_APP_SHARD_SIZE}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            table = Path(tmp) / "eval" / "minter-apps.txt"
+            table.parent.mkdir()
+            table.write_text("# two Apps\n111 9001 1\n\n222 9002 2  # the second ten\n", encoding="utf-8")
+            for project in ("kube-agents-evals", "kube-agents-evals-0", "kube-agents-evals-2", "kube-agents-evals-10",
+                            "kube-agents-evals-11", "kube-agents-evals-20", "kube-agents-evals-21"):
+                with self.subTest(project=project):
+                    with mock.patch.object(checker, "MINTER_APPS", self.APPS):
+                        expected = checker.minter_app_for(project)
+                    past = project == "kube-agents-evals-21"
+                    deploy = subprocess.run(
+                        ["bash", "-c", "set -euo pipefail\n" + f'SCRIPT_DIR="{tmp}"\nEVAL_MINTER_APPS_FILE="eval/minter-apps.txt"\n' + size
+                         + deploy_fn.group(0) + f'\nminter_app_for_project "{project}"'],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(0, deploy.returncode, deploy.stderr)
+                    self.assertEqual(f"{expected.app_id} {expected.key_version}", deploy.stdout.strip())
+                    provision = subprocess.run(
+                        ["bash", "-c", "set -euo pipefail\n" + f'MINTER_APPS_FILE="{table}"\n' + size
+                         + provision_fn.group(0) + f'\nminter_app_for_project "{project}"\necho "${{APP_ID}}"'],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(0, provision.returncode, provision.stderr)
+                    self.assertEqual(str(expected.app_id), provision.stdout.strip())
+                    for shell in (deploy, provision):
+                        self.assertEqual(past, "is on minter App 3" in shell.stderr, shell.stderr)
+                    said = io.StringIO()
+                    with mock.patch.object(sys, "stderr", said):
+                        swept = self._sweeper().minter_app_for(project, [("111", "9001", "1"), ("222", "9002", "2")])
+                    self.assertEqual((str(expected.app_id), expected.key_version), swept)
+                    self.assertEqual(past, "is on minter App 3" in said.getvalue(), said.getvalue())
+
+    @staticmethod
+    def _sweeper():
+        spec = importlib.util.spec_from_file_location("ci_sweep_agent_pulls", checker._ROOT / "hack" / "ci_sweep_agent_pulls.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_one_row_serves_the_whole_pool_without_a_warning(self):
+        """Until a second App is registered there is nothing to append a row
+        for, so no reader warns about the projects past the first ten."""
+        function = re.compile(r"^minter_app_for_project\(\) \{.*?^\}", re.M | re.S)
+        size = f"MINTER_APP_SHARD_SIZE={checker.MINTER_APP_SHARD_SIZE}\n"
+        project = "kube-agents-evals-21"
+        said = io.StringIO()
+        with mock.patch.object(checker, "MINTER_APPS", self.APPS[:1]), mock.patch.object(sys, "stderr", said):
+            self.assertEqual(checker.minter_app_for(project), self.APPS[0])
+            self.assertEqual(self._sweeper().minter_app_for(project, [("111", "9001", "1")]), ("111", "1"))
+        self.assertEqual("", said.getvalue())
+        with tempfile.TemporaryDirectory() as tmp:
+            table = Path(tmp) / "eval" / "minter-apps.txt"
+            table.parent.mkdir()
+            table.write_text("111 9001 1\n", encoding="utf-8")
+            for path, preamble, tail in (
+                ("hack/ci-deploy.sh", f'SCRIPT_DIR="{tmp}"\nEVAL_MINTER_APPS_FILE="eval/minter-apps.txt"\n', ""),
+                ("scripts/provision_ci_pool_project.sh", f'MINTER_APPS_FILE="{table}"\n', '\necho "${APP_ID} 1"'),
+            ):
+                with self.subTest(path=path):
+                    body = function.search((checker._ROOT / path).read_text(encoding="utf-8")).group(0)
+                    ran = subprocess.run(
+                        ["bash", "-c", "set -euo pipefail\n" + preamble + size + body + f'\nminter_app_for_project "{project}"' + tail],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual((0, "111 1", ""), (ran.returncode, ran.stdout.strip(), ran.stderr))
+
+    def test_the_installation_lookups_read_every_page(self):
+        """The organisation's installation list is paged, and a minter App
+        on a later page would read as not installed."""
+        verifier = (checker._ROOT / "scripts" / "verify_ci_pool_project.py").read_text(encoding="utf-8")
+        provision = (checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text(encoding="utf-8")
+        self.assertIn('"gh", "api", "--paginate", "/orgs/gke-agentic/installations",', verifier)
+        self.assertEqual(1, verifier.count('"/orgs/gke-agentic/installations"'))
+        self.assertIn("gh api --paginate /orgs/gke-agentic/installations ", provision)
+        self.assertNotIn("gh api /orgs/gke-agentic/installations", provision)
+
+    def test_the_check_warns_past_the_last_row_as_the_deploy_does(self):
+        said = io.StringIO()
+        with mock.patch.object(checker, "MINTER_APPS", self.APPS), mock.patch.object(sys, "stderr", said):
+            self.assertEqual(checker.minter_app_for("kube-agents-evals-21"), self.APPS[0])
+        self.assertIn("kube-agents-evals-21 is on minter App 3", said.getvalue())
+
+    def test_provisioning_names_an_app_to_the_check_only_when_the_operator_did(self):
+        """Without --app-id the check resolves the project's row itself and
+        probes the row's key version; handed --app-id it probes the chart's
+        pin, so the script must not pass the flag on its own."""
+        script = (checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text(encoding="utf-8")
+        calls = re.findall(r'^\s*python3 "\$\{REPO_ROOT\}/scripts/verify_ci_pool_project\.py" \\\n(.*)$', script, re.M)
+        self.assertEqual(2, len(calls), calls)
+        for call in calls:
+            self.assertIn('${VERIFY_APP_ARGS[@]+"${VERIFY_APP_ARGS[@]}"}', call)
+            self.assertNotIn("--app-id", call)
+        self.assertEqual(1, script.count("--app-id=\"${APP_ID}\""))
+        self.assertRegex(script, r'VERIFY_APP_ARGS=\(\)\nif \[ -n "\$\{APP_ID_FLAG\}" \]; then\n  VERIFY_APP_ARGS=\(--app-id="\$\{APP_ID\}"\)\nelse\n  minter_app_for_project "\$\{PROJECT_ID\}"\nfi')
+
+    def test_the_shard_size_and_the_table_are_the_other_scripts(self):
+        root = checker._ROOT
+        sizes = {
+            "hack/ci-deploy.sh": r"^readonly MINTER_APP_SHARD_SIZE=(\d+)$",
+            "hack/ci_sweep_agent_pulls.py": r"^MINTER_APP_SHARD_SIZE = (\d+)$",
+            "scripts/provision_ci_pool_project.sh": r"^MINTER_APP_SHARD_SIZE=(\d+)$",
+        }
+        for path, pattern in sizes.items():
+            with self.subTest(path=path):
+                found = re.search(pattern, (root / path).read_text(encoding="utf-8"), re.M)
+                self.assertIsNotNone(found, f"could not find MINTER_APP_SHARD_SIZE in {path}")
+                self.assertEqual(int(found.group(1)), checker.MINTER_APP_SHARD_SIZE)
+        # A project's reader App and minter App have the same number.
+        self.assertEqual(checker.MINTER_APP_SHARD_SIZE, checker.LEDGER_READER_SHARD_SIZE)
+        self.assertIn('readonly EVAL_MINTER_APPS_FILE="eval/minter-apps.txt"', (root / "hack" / "ci-deploy.sh").read_text(encoding="utf-8"))
+        self.assertEqual(checker._MINTER_APPS_FILE, root / "hack" / "eval" / "minter-apps.txt")
+
+
 class ChartKeyVersionPinTest(unittest.TestCase):
     """The pin is only authoritative if it is read correctly and not overridden."""
 
@@ -3063,12 +3781,15 @@ class ChartKeyVersionPinTest(unittest.TestCase):
         self.assertEqual(detail, "")
         self.assertTrue(version and version.isdigit(), f"unreadable pin {version!r}: {detail}")
 
-    def test_ci_deploy_does_not_override_the_pin(self):
-        # The chart's value is what the pool signs with only because nothing
-        # overrides it at deploy time. An override added to GITHUB_MINTER_ARGS
-        # later would make this whole check verify the wrong version again, so
-        # it fails here rather than in a fifteen-minute helm timeout.
-        self.assertNotIn("kms.keyVersion", checker._CI_DEPLOY.read_text(encoding="utf-8"))
+    def test_ci_deploy_sets_the_version_from_the_minter_apps_row_and_nowhere_else(self):
+        # A pool project signs with the version in its row of the minter
+        # Apps' file, which the check is handed (MinterAppsTest). A second
+        # override in hack/ci-deploy.sh would make this whole check verify
+        # the wrong version again, so it fails here rather than in a
+        # fifteen-minute helm timeout.
+        deploy = checker._CI_DEPLOY.read_text(encoding="utf-8")
+        self.assertEqual(deploy.count("kms.keyVersion"), 1)
+        self.assertIn('--set-string "githubMinter.kms.keyVersion=${MINTER_KEY_VERSION}"', deploy)
 
     def test_a_pin_outside_the_githubminter_block_is_not_read(self):
         with self._values('other:\n  kms:\n    keyVersion: "9"\ngithubMinter:\n  kms:\n    keyVersion: "3"\n'):
@@ -3380,7 +4101,7 @@ class LedgerTokenMintTest(unittest.TestCase):
 
     def test_a_refused_permission_fails_because_the_eval_preflight_would(self):
         # The pinned body makes 422 possible: the installation no longer holds
-        # one of the three reads. hack/ci-eval-pr.sh sends the same body at
+        # one of the four reads. hack/ci-eval-pr.sh sends the same body at
         # preflight and exits on this answer, so it is a pool-wide failure,
         # not an "unknown" to re-run later.
         token, status, message = self._mint(urlopen=self._http_error(422, "Unprocessable Entity"))
@@ -3411,6 +4132,66 @@ class LedgerTokenMintTest(unittest.TestCase):
 
 class LedgerReadCredentialTest(unittest.TestCase):
     """The grading credential, which is not the minter App and not the operator's own login."""
+
+    def test_reads_through_the_projects_own_shard(self):
+        """#6240: the key, the mint and the 404's advice are the shard's the
+        project's number maps to, not shard 0's. A repository ticked into
+        another shard's App is exactly the 404 the lease would hit."""
+        readers = tuple(checker.LedgerReader(1000 + k, 5000 + k, f"secret-{k}") for k in range(3))
+        read = mock.Mock(return_value=("PEM", ""))
+        minted = mock.Mock(return_value=("ghs_fake", "ok", ""))
+
+        def not_found(*a, **kw):
+            raise urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+
+        with mock.patch.object(checker, "LEDGER_READERS", readers), \
+             mock.patch.object(checker, "_read_ledger_app_key", read), \
+             mock.patch.object(checker, "_mint_ledger_token", minted), \
+             mock.patch.object(checker.urllib.request, "urlopen", not_found):
+            result = checker.check_ledger_read_credential("kube-agents-evals-25")
+        self.assertEqual("secret-2", read.call_args.kwargs["key_holder"])
+        self.assertEqual(readers[2], minted.call_args.kwargs["reader"])
+        self.assertFalse(result.passed)
+        detail = " ".join(result.details)
+        self.assertIn("App 1002 (reader App 3 of 3, by the project's number) cannot see gke-agentic/kube-agents-evals-25-infra", detail)
+        self.assertIn("installation 5002", detail)
+        self.assertIn("keep it on reader App 1's installation as well", detail)
+
+    def test_a_project_past_the_tables_last_row_keeps_its_warning_when_the_check_is_not_checked(self):
+        """An operator without the build cluster's kubectl still has to be
+        told the App to register: the rollout warning rides on the
+        "Not checked" result beside the unread reason."""
+        readers = tuple(checker.LedgerReader(1000 + k, 5000 + k, f"secret-{k}") for k in range(3))
+        with mock.patch.object(checker, "LEDGER_READERS", readers), \
+             mock.patch.object(checker, "_read_ledger_app_key", return_value=(None, "kubectl is not on PATH")):
+            result = checker.check_ledger_read_credential("kube-agents-evals-31")
+        self.assertTrue(result.passed)
+        self.assertEqual("Not checked", result.message)
+        warning = " ".join(str(w) for w in result.warnings)
+        self.assertIn("kube-agents-evals-31 is on reader App 4", warning)
+        self.assertIn("Register App 4", warning)
+        self.assertIn("kubectl is not on PATH", warning)
+
+    def test_a_project_past_the_tables_last_row_is_checked_through_the_first_app_with_a_warning(self):
+        """The rollout state: hack/ci-eval-pr.sh reads such a project through
+        the first App, so that is what is attested, and the warning names the
+        App still to register."""
+        readers = tuple(checker.LedgerReader(1000 + k, 5000 + k, f"secret-{k}") for k in range(3))
+        read = mock.Mock(return_value=("PEM", ""))
+        minted = mock.Mock(return_value=("ghs_fake", "ok", ""))
+        with mock.patch.object(checker, "LEDGER_READERS", readers), \
+             mock.patch.object(checker, "_read_ledger_app_key", read), \
+             mock.patch.object(checker, "_mint_ledger_token", minted), \
+             mock.patch.object(checker.urllib.request, "urlopen", lambda *a, **kw: _Response([])):
+            result = checker.check_ledger_read_credential("kube-agents-evals-31")
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual("secret-0", read.call_args.kwargs["key_holder"])
+        self.assertEqual(readers[0], minted.call_args.kwargs["reader"])
+        self.assertIn("App 1000 (reader App 1 of 3, by the project's number) can read", result.message)
+        warning = " ".join(str(w) for w in result.warnings)
+        self.assertIn("kube-agents-evals-31 is on reader App 4", warning)
+        self.assertIn("has 3 row(s)", warning)
+        self.assertIn("Register App 4", warning)
 
     def _check(self, urlopen, pem=_FAKE_PEM, key_reason="kubectl is not on PATH",
                mint=("ghs_fake", "ok", ""), project="kube-agents-evals-7"):
@@ -3546,16 +4327,125 @@ class LedgerCredentialMatchesCiEvalPrTest(unittest.TestCase):
         self.assertIsNotNone(m, f"could not find {name} in hack/ledger_token_mint.py")
         return m.group(1)
 
-    def _default(self, name):
-        m = re.search(rf'^export {name}="\$\{{{name}:-([^}}]+)\}}"', self.script, re.M)
-        self.assertIsNotNone(m, f"could not find the {name} default in hack/ci-eval-pr.sh")
-        return m.group(1)
+    def _table(self):
+        """hack/eval/ledger-reader-apps.txt parsed here, apart from the verifier's own parse."""
+        rows = []
+        for line in (checker._ROOT / "hack" / "eval" / "ledger-reader-apps.txt").read_text(encoding="utf-8").splitlines():
+            fields = line.split("#", 1)[0].split()
+            if fields:
+                rows.append(tuple(fields))
+        return rows
 
-    def test_the_app_and_installation_match_the_script(self):
-        self.assertEqual(str(checker.LEDGER_APP_ID), self._default("EVAL_LEDGER_APP_ID"))
+    def test_the_apps_are_the_scripts_table(self):
+        """Both read hack/eval/ledger-reader-apps.txt (#6240): the script names
+        the file in EVAL_LEDGER_READER_APPS_FILE and the verifier parses the
+        same rows, shard 0 first. Shard 0 is the App of before the split,
+        pinned as a literal so the table cannot drift under both at once."""
+        m = re.search(r'^readonly EVAL_LEDGER_READER_APPS_FILE="([^"]+)"$', self.script, re.M)
+        self.assertIsNotNone(m, "could not find EVAL_LEDGER_READER_APPS_FILE in hack/ci-eval-pr.sh")
         self.assertEqual(
-            str(checker.LEDGER_INSTALLATION_ID), self._default("EVAL_LEDGER_INSTALLATION_ID")
+            (checker._ROOT / "hack" / m.group(1)).resolve(), checker._LEDGER_READER_APPS_FILE.resolve()
         )
+        self.assertEqual(
+            [(str(r.app_id), str(r.installation_id), r.key_holder) for r in checker.LEDGER_READERS],
+            self._table(),
+        )
+        self.assertEqual(("4739812", "157029058", "kube-agents-evals-ledger-app-key"), self._table()[0])
+        self.assertEqual(checker.LEDGER_READERS[0].app_id, checker.LEDGER_APP_ID)
+        self.assertEqual(checker.LEDGER_READERS[0].installation_id, checker.LEDGER_INSTALLATION_ID)
+        self.assertEqual(checker.LEDGER_READERS[0].key_holder, checker.LEDGER_KEY_SECRET)
+        for row in self._table():
+            self.assertEqual(3, len(row), row)
+            self.assertTrue(row[0].isdigit() and row[1].isdigit(), row)
+
+    def test_a_malformed_row_names_its_line(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as table:
+            table.write("# ok\n4739812 157029058 kube-agents-evals-ledger-app-key\n1 2\n")
+        self.addCleanup(os.unlink, table.name)
+        with self.assertRaises(ValueError) as caught:
+            checker._parse_ledger_readers(Path(table.name))
+        self.assertIn(":3: expected `<App id> <installation id> <Secret holding its key>`", str(caught.exception))
+
+    def test_every_pool_project_in_the_mapping_has_a_row(self):
+        """The ten-per-App discipline, enforced where it is cheap: a project
+        mapped in hack/ci-deploy.sh whose shard has no row would be read
+        through the first App with a warning on every lease. Register the
+        App and append its row in the pull request that maps the project."""
+        mapping = re.findall(r'^\s*(kube-agents-evals(?:-\d+)?)\) echo "gke-agentic/', (checker._ROOT / "hack" / "ci-deploy.sh").read_text(encoding="utf-8"), re.M)
+        self.assertGreaterEqual(len(mapping), 50, "the GitHub mapping in hack/ci-deploy.sh was not found")
+        missing = sorted({project for project in mapping if checker.ledger_reader_for(project)[1] is None}, key=checker.pool_project_number)
+        self.assertEqual([], missing, f"these projects' shards have no row in hack/eval/ledger-reader-apps.txt: {missing}")
+
+    def test_the_shard_size_is_the_scripts(self):
+        """Ten projects per App, written in three files: the size here, in
+        hack/ci-eval-pr.sh and in scripts/provision_ci_pool_project.sh, held
+        equal and pinned as the literal the pool was split by."""
+        script = re.search(r"^readonly LEDGER_READER_SHARD_SIZE=(\d+)$", self.script, re.M)
+        self.assertIsNotNone(script, "could not find LEDGER_READER_SHARD_SIZE in hack/ci-eval-pr.sh")
+        provisioner = (checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text(encoding="utf-8")
+        provision = re.search(r"^LEDGER_READER_SHARD_SIZE=(\d+)$", provisioner, re.M)
+        self.assertIsNotNone(provision, "could not find LEDGER_READER_SHARD_SIZE in scripts/provision_ci_pool_project.sh")
+        self.assertEqual(10, checker.LEDGER_READER_SHARD_SIZE)
+        self.assertEqual(checker.LEDGER_READER_SHARD_SIZE, int(script.group(1)))
+        self.assertEqual(checker.LEDGER_READER_SHARD_SIZE, int(provision.group(1)))
+
+    def test_the_shard_rule_is_the_scripts(self):
+        """ledger_reader_shard in hack/ci-eval-pr.sh, ledger_reader_for_project
+        in scripts/provision_ci_pool_project.sh and ledger_reader_for here send
+        a project to the same shard, or the verifier passes a repository the
+        lease will 404 on. Ten per App in number order: the bare project is
+        1, the boundaries at 10/11 and 20/21 are the cases, and a project
+        past the table's last row has no App."""
+        shard_fn = re.search(r"^ledger_reader_shard\(\) \{.*?^\}", self.script, re.S | re.M)
+        self.assertIsNotNone(shard_fn, "could not find ledger_reader_shard in hack/ci-eval-pr.sh")
+        # The provisioner's own copy (it names the App a new project's
+        # repository goes to) is held to the same answers over a three-row
+        # table of its own.
+        provisioner = (checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text(encoding="utf-8")
+        provision_fn = re.search(r"^ledger_reader_for_project\(\) \{.*?^\}", provisioner, re.S | re.M)
+        self.assertIsNotNone(provision_fn, "could not find ledger_reader_for_project in scripts/provision_ci_pool_project.sh")
+        table = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False)
+        self.addCleanup(os.unlink, table.name)
+        table.write("# three shards\n1000 5000 secret-0\n\n1001 5001 secret-1  # one\n1002 5002 secret-2\n")
+        table.close()
+        readers = tuple(checker.LedgerReader(1000 + k, 5000 + k, f"secret-{k}") for k in range(3))
+        size = f"LEDGER_READER_SHARD_SIZE={checker.LEDGER_READER_SHARD_SIZE}\n"
+        for project, expected in (
+            ("kube-agents-evals", 0),
+            ("kube-agents-evals-0", 0),
+            ("kube-agents-evals-2", 0),
+            ("kube-agents-evals-10", 0),
+            ("kube-agents-evals-11", 1),
+            ("kube-agents-evals-20", 1),
+            ("kube-agents-evals-21", 2),
+            ("kube-agents-evals-30", 2),
+            ("kube-agents-evals-31", 3),
+        ):
+            with self.subTest(project=project):
+                with mock.patch.object(checker, "LEDGER_READERS", readers):
+                    shard, reader = checker.ledger_reader_for(project)
+                self.assertEqual(expected, shard)
+                self.assertEqual(readers[expected] if expected < 3 else None, reader)
+                shell = subprocess.run(
+                    ["bash", "-c", size + shard_fn.group(0) + f'\nledger_reader_shard "{project}"'],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(0, shell.returncode, shell.stderr)
+                self.assertEqual(expected, int(shell.stdout.strip()))
+                provision = subprocess.run(
+                    ["bash", "-c", "set -euo pipefail\n" + f'LEDGER_READER_APPS_FILE="{table.name}"\n' + size + provision_fn.group(0)
+                     + f'\nledger_reader_for_project "{project}"\necho "${{LEDGER_SHARD}} ${{LEDGER_SHARD_COUNT}} ${{LEDGER_APP_ID}} ${{LEDGER_INSTALLATION_ID}}"'],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(0, provision.returncode, provision.stderr)
+                if expected < 3:
+                    self.assertEqual(f"{expected} 3 {1000 + expected} {5000 + expected}", provision.stdout.strip())
+                    self.assertNotIn("WARNING", provision.stderr)
+                else:
+                    # Past the table: the provisioner names the first App and warns.
+                    self.assertEqual("0 3 1000 5000", provision.stdout.strip())
+                    self.assertIn(f"WARNING: {project} is on reader App 4", provision.stderr)
+                    self.assertIn("has 3 row(s)", provision.stderr)
 
     def test_the_app_and_installation_match_the_mint_modules_defaults(self):
         self.assertEqual(str(checker.LEDGER_APP_ID), self._module_default("DEFAULT_LEDGER_APP_ID"))
@@ -3586,7 +4476,7 @@ class LedgerCredentialMatchesCiEvalPrTest(unittest.TestCase):
         mint = re.search(r"^mint_ledger_token\(\) \{.*?^\}", self.script, re.S | re.M)
         self.assertIsNotNone(mint, "could not find mint_ledger_token in hack/ci-eval-pr.sh")
         body = mint.group(0)
-        failure = re.search(r'^    if \[ "\$\{rc\}" -ne .*?^    fi', body, re.S | re.M)
+        failure = re.search(r'^(    |      )if \[ "\$\{rc\}" -ne .*?^\1fi', body, re.S | re.M)
         self.assertIsNotNone(failure, "could not find the branch that gives up on the mint")
         self.assertNotIn("BENCH_GITHUB_TOKEN", failure.group(0))
         # Non-zero rather than `exit`: the unit call site holds two locks by the
@@ -3660,6 +4550,23 @@ class LedgerCredentialMatchesCiEvalPrTest(unittest.TestCase):
         self.assertEqual(1, len(sites), sites)
 
 
+
+def _calendar_role(project_id="kube-agents-evals-3", permissions=None, deleted=False, stage="GA"):
+    """`gcloud iam roles describe` of the calendar-mode advice role: the one
+    permission, live, unless a test says otherwise."""
+    doc = {
+        "name": f"projects/{project_id}/roles/{checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_ID}",
+        "title": "Calendar Mode Advice (read-only)",
+        "stage": stage,
+        "includedPermissions": sorted(
+            {checker.PLATFORM_GSA_CALENDAR_MODE_PERMISSION} if permissions is None else permissions
+        ),
+    }
+    if deleted:
+        doc["deleted"] = True
+    return json.dumps(doc)
+
+
 class IamGrantsTest(unittest.TestCase):
     def _wi_policy(self, project_id):
         member = f"serviceAccount:{project_id}.svc.id.goog[kubeagents-system/kubeagents-platform-agent]"
@@ -3690,6 +4597,7 @@ class IamGrantsTest(unittest.TestCase):
         bot_roles=None,
         reconciler_roles=None,
         compute_sweep_role=True,
+        network_role_holders=None,
         conditional_roles=(),
         extra_bindings=(),
     ):
@@ -3697,7 +4605,12 @@ class IamGrantsTest(unittest.TestCase):
         reconciler = checker.FLEET_RECONCILER_ROLES if reconciler_roles is None else reconciler_roles
         prow = checker.PROW_RUNNER_ROLES if prow_roles is None else prow_roles
         nightly = checker.PROW_RUNNER_ROLES if nightly_roles is None else nightly_roles
-        platform = checker.PLATFORM_GSA_ROLES if platform_roles is None else platform_roles
+        if platform_roles is None:
+            platform = checker.PLATFORM_GSA_ROLES | {
+                checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE.format(project_id=project_id)
+            }
+        else:
+            platform = platform_roles
         litellm = checker.LITELLM_GSA_ROLES if litellm_roles is None else litellm_roles
         bot = checker.POOL_STATE_READER_ROLES if bot_roles is None else bot_roles
         platform_member = checker.PLATFORM_GSA_MEMBER_TEMPLATE.format(project_id=project_id)
@@ -3714,6 +4627,10 @@ class IamGrantsTest(unittest.TestCase):
         if compute_sweep_role:
             role = checker.COMPUTE_SWEEP_ROLE_TEMPLATE.format(project_id=project_id)
             bindings.append({"role": role, "members": [checker.COMPUTE_SWEEP_MEMBER]})
+        holders = [checker.PROW_RUNNER_MEMBER, checker.NIGHTLY_RUNNER_MEMBER] if network_role_holders is None else network_role_holders
+        if holders:
+            role = checker.RUNNER_NETWORK_ROLE_TEMPLATE.format(project_id=project_id)
+            bindings.append({"role": role, "members": list(holders)})
         bindings += [
             {
                 "role": r,
@@ -3732,6 +4649,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy("kube-agents-evals-3")),
                 _ok(self._project_policy(reconciler_roles=checker.FLEET_RECONCILER_ROLES - {"roles/container.admin"})),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertFalse(result.passed)
@@ -3744,6 +4662,70 @@ class IamGrantsTest(unittest.TestCase):
             {f.id: f.repair for f in result.findings},
             {"iam/fleet-reconciler/missing/roles/container.admin": checker._project_binding("kube-agents-evals-3", checker.FLEET_RECONCILER_MEMBER, "roles/container.admin")},
         )
+        self.assertIn("re-apply of bench/tf/fleet fails here", named[0])
+
+    def test_a_stack_role_missing_beside_a_backfill_role_still_says_the_apply_fails(self):
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy(reconciler_roles=checker.FLEET_RECONCILER_ROLES - {"roles/container.admin", "roles/iam.roleAdmin"})),
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        named = [d for d in result.details if "seeded-fleet reconciler" in d]
+        self.assertEqual(len(named), 1, result.details)
+        self.assertIn("re-apply of bench/tf/fleet fails here", named[0])
+        self.assertNotIn("requirements backfill cannot", named[0])
+
+    def test_the_calendar_mode_role_title_is_the_one_the_module_and_the_runbook_use(self):
+        module = (checker._ROOT / "terraform" / "modules" / "kube-agents-iam" / "main.tf").read_text()
+        page = (checker._ROOT / "docs" / "ci-pool-projects.md").read_text()
+        self.assertRegex(module, r'title\s*=\s*"%s"' % re.escape(checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE))
+        self.assertIn(f'--title="{checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE}"', page)
+
+    def test_a_missing_service_usage_admin_says_the_fleet_apply_fails_and_stays_lease_silent(self):
+        """serviceUsageAdmin reads the surge-quota fixture's T2D quota preference
+        on every plan (cloudquotas.quotas.get), so the fleet's re-apply fails
+        without it; a leased run still passes."""
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy(reconciler_roles=checker.FLEET_RECONCILER_ROLES - {"roles/serviceusage.serviceUsageAdmin"})),
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        named = [d for d in result.details if "seeded-fleet reconciler" in d]
+        self.assertEqual(len(named), 1, result.details)
+        self.assertIn("re-apply of bench/tf/fleet fails", named[0])
+        self.assertEqual({f.id for f in result.findings}, {"iam/fleet-reconciler/missing/roles/serviceusage.serviceUsageAdmin"})
+        self.assertLessEqual({f.id for f in result.findings}, checker.LEASE_SILENT_FINDINGS)
+
+    def test_a_missing_role_admin_says_the_fleet_apply_fails_and_stays_lease_silent(self):
+        """roleAdmin creates the billing export fixture's two custom roles, so
+        the fleet's re-apply fails without it; a leased run still passes."""
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy(reconciler_roles=checker.FLEET_RECONCILER_ROLES - checker.FLEET_RECONCILER_BACKFILL_ROLES)),
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        self.assertFalse(result.passed)
+        named = [d for d in result.details if "seeded-fleet reconciler" in d]
+        self.assertEqual(len(named), 1, result.details)
+        self.assertIn("re-apply of bench/tf/fleet fails", named[0])
+        self.assertNotIn("requirements backfill cannot", named[0])
+        self.assertEqual(
+            {f.id for f in result.findings},
+            {"iam/fleet-reconciler/missing/roles/iam.roleAdmin", "iam/fleet-reconciler/missing/roles/serviceusage.serviceUsageAdmin"},
+        )
+        self.assertLessEqual({f.id for f in result.findings}, checker.LEASE_SILENT_FINDINGS)
 
     def test_a_missing_compute_sweeper_role_fails_and_names_the_one_off_grant(self):
         # A project registered before the Compute plant sweep existed has no
@@ -3758,6 +4740,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy(project)),
                 _ok(self._project_policy(compute_sweep_role=False)),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role(project)),
             ]
             result = checker.check_iam_and_service_accounts(project, "123456")
         self.assertFalse(result.passed)
@@ -3771,6 +4754,66 @@ class IamGrantsTest(unittest.TestCase):
         self.assertIn(f"--permissions={','.join(sorted(checker.COMPUTE_SWEEP_PERMISSIONS))} ", create)
         self.assertEqual(bind, checker._project_binding(project, checker.COMPUTE_SWEEP_MEMBER, role))
 
+    def _run_iam(self, project_policy, project="kube-agents-evals-3"):
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy(project)),
+                _ok(self._litellm_wi_policy(project)),
+                project_policy,
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role(project)),
+            ]
+            result = checker.check_iam_and_service_accounts(project, "123456")
+        result.status = "PASS" if result.passed else "FAIL"
+        return result
+
+    def test_a_runner_without_the_network_planter_role_fails_and_names_the_one_off_grant(self):
+        project = "kube-agents-evals-3"
+        role = f"projects/{project}/roles/{checker.RUNNER_NETWORK_ROLE_ID}"
+        for holders, slugs, members in (
+            ([checker.NIGHTLY_RUNNER_MEMBER], ["prow-runner"], [checker.PROW_RUNNER_MEMBER]),
+            ([checker.PROW_RUNNER_MEMBER], ["nightly-runner"], [checker.NIGHTLY_RUNNER_MEMBER]),
+            ([], ["prow-runner", "nightly-runner"], [checker.PROW_RUNNER_MEMBER, checker.NIGHTLY_RUNNER_MEMBER]),
+        ):
+            with self.subTest(slugs=slugs):
+                result = self._run_iam(_ok(self._project_policy(network_role_holders=holders)))
+                self.assertEqual(result.status, "FAIL")
+                ids = [f.id for f in result.findings]
+                self.assertEqual(ids, [f"iam/{slug}/missing/network-planter-role" for slug in slugs])
+                for finding_id in ids:
+                    self.assertIn(finding_id, checker.LEASE_SILENT_FINDINGS)
+                for finding, member in zip(result.findings, members):
+                    ensure, bind = finding.repair.split("\n")
+                    role_id = checker.RUNNER_NETWORK_ROLE_ID
+                    permissions = ",".join(sorted(checker.RUNNER_NETWORK_PERMISSIONS))
+                    undelete, describe_or_create, update = ensure.split("; ")
+                    self.assertTrue(undelete.startswith(f"gcloud iam roles undelete {role_id} --project={project} "), undelete)
+                    self.assertTrue(describe_or_create.startswith(f"gcloud iam roles describe {role_id} --project={project} "), describe_or_create)
+                    self.assertIn(f"|| gcloud iam roles create {role_id} --project={project} ", describe_or_create)
+                    self.assertIn(f"--permissions={permissions} ", describe_or_create)
+                    self.assertTrue(update.startswith(f"gcloud iam roles update {role_id} --project={project} "), update)
+                    self.assertIn(f"--permissions={permissions} ", update)
+                    self.assertEqual(bind, checker._project_binding(project, member, role))
+
+    def test_the_network_planter_role_must_be_this_projects_own_and_not_conditional(self):
+        project = "kube-agents-evals-3"
+        both = [checker.PROW_RUNNER_MEMBER, checker.NIGHTLY_RUNNER_MEMBER]
+        foreign = {"role": f"projects/kube-agents-evals-4/roles/{checker.RUNNER_NETWORK_ROLE_ID}", "members": both}
+        wide = {"role": "roles/compute.networkAdmin", "members": both}
+        conditional = {
+            "role": checker.RUNNER_NETWORK_ROLE_TEMPLATE.format(project_id=project),
+            "members": both,
+            "condition": {"title": "expires", "expression": "request.time < timestamp('2020-01-01T00:00:00Z')"},
+        }
+        result = self._run_iam(
+            _ok(self._project_policy(network_role_holders=[], extra_bindings=(foreign, wide, conditional)))
+        )
+        self.assertEqual(result.status, "FAIL")
+        self.assertEqual(
+            [f.id for f in result.findings],
+            ["iam/prow-runner/missing/network-planter-role", "iam/nightly-runner/missing/network-planter-role"],
+        )
+
     def test_the_compute_sweeper_role_must_be_this_projects_own(self):
         # The custom role is project-level: the same id bound from another
         # pool project grants nothing here, and a predefined network role is
@@ -3783,6 +4826,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy("kube-agents-evals-3")),
                 _ok(self._project_policy(compute_sweep_role=False, extra_bindings=(foreign, wide))),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertFalse(result.passed)
@@ -3798,11 +4842,67 @@ class IamGrantsTest(unittest.TestCase):
 
     def test_both_build_identities_granted_passes(self):
         with mock.patch.object(checker, "run_cmd") as run:
-            run.side_effect = [_ok(self._both_build_identities())]
+            run.side_effect = [_ok(self._both_build_identities()), _ok(self._both_build_identities())]
             result = checker.check_warm_cache_readers("kube-agents-evals-3", "123456")
         self.assertTrue(result.passed, result.details)
-        self.assertEqual(result.message, "Cloud Build and Compute SAs hold reader on the warm cache repository")
+        self.assertEqual(result.message, "Cloud Build and Compute SAs hold reader on the warm cache and candidate image repositories")
         self.assertTrue(result.read)
+        # One read per repository, each named: the warm cache, then the candidates.
+        self.assertEqual([call.args[0][4] for call in run.call_args_list], ["kube-agents", "kube-agents-candidates"])
+
+    def test_a_missing_candidate_image_reader_is_its_own_finding(self):
+        """Reader on the warm cache says nothing about the candidate images:
+        each repository's policy is its own, and the repair names the one
+        that is short."""
+        project_number = "123456"
+        compute_only = self._reader_policy([f"serviceAccount:{project_number}-compute@developer.gserviceaccount.com"])
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(self._both_build_identities()), _ok(compute_only)]
+            result = checker.check_warm_cache_readers("kube-agents-evals-3", project_number)
+        self.assertFalse(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["warm_cache/candidates-reader/cloudbuild"])
+        self.assertIn("add-iam-policy-binding kube-agents-candidates ", result.findings[0].repair)
+
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(self._both_build_identities()), _ok(self._reader_policy([]))]
+            result = checker.check_warm_cache_readers("kube-agents-evals-3", project_number)
+        self.assertEqual(
+            [f.id for f in result.findings],
+            ["warm_cache/candidates-reader/cloudbuild", "warm_cache/candidates-reader/compute"],
+        )
+
+    def test_the_repositories_checked_are_the_ones_the_provisioner_grants(self):
+        """The list is written twice, here and in scripts/provision_ci_pool_project.sh:
+        a repository on one side only is a grant nothing verifies, or a check
+        that fails every project the script provisions. Pinned as the literal
+        pair too, so the two cannot drift together."""
+        provisioner = (checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text(encoding="utf-8")
+        granted = re.search(r"^readonly PROW_READ_REPOSITORIES=\(([^)]*)\)$", provisioner, re.M)
+        self.assertIsNotNone(granted, "could not find PROW_READ_REPOSITORIES in scripts/provision_ci_pool_project.sh")
+        checked = [repository for repository, _, _ in checker.PROW_READ_REPOSITORIES]
+        self.assertEqual(["kube-agents", "kube-agents-candidates"], checked)
+        self.assertEqual(checked, granted.group(1).split())
+        # The grant loop is the one that walks the list.
+        self.assertIn('for repository in "${PROW_READ_REPOSITORIES[@]}"; do', provisioner)
+        self.assertIn('gcloud artifacts repositories add-iam-policy-binding "${repository}"', provisioner)
+
+    def test_one_unreadable_repository_leaves_the_other_checked(self):
+        """A refused read of one policy is not a missing grant, and it does not
+        hide what the other policy showed."""
+        denied = _fail("ERROR: PERMISSION_DENIED: Permission 'artifactregistry.repositories.getIamPolicy' denied on resource")
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(self._both_build_identities()), denied]
+            result = checker.check_warm_cache_readers("kube-agents-evals-3", "123456")
+        self.assertTrue(result.passed, result.details)
+        self.assertTrue(result.read)
+        self.assertEqual(result.message, "Reader held on the repository whose policy was read; the other could not be read")
+        self.assertEqual(len([w for w in result.warnings if isinstance(w, checker.Unread)]), 1)
+        self.assertIn("kube-agents-candidates", str(result.warnings[0]))
+
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [denied, _ok(self._reader_policy([]))]
+            result = checker.check_warm_cache_readers("kube-agents-evals-3", "123456")
+        self.assertFalse(result.passed, "the policy that was read shows both grants missing")
 
     def test_the_one_read_that_happened_keeps_the_check_read(self):
         # Four reads, any one of which is a read: the platform GSA, project
@@ -3837,8 +4937,8 @@ class IamGrantsTest(unittest.TestCase):
         return result
 
     def test_the_warm_cache_read_is_its_own_check_and_not_the_scans(self):
-        # The IAM check as the bot must read in full: the one read outside the
-        # project lives here, outside POOL_STATE_CHECKS, so a healthy `iam`
+        # The IAM check as the bot must read in full: the reads outside the
+        # project live here, outside POOL_STATE_CHECKS, so a healthy `iam`
         # carries no warning and rule 6's exit can see a repair.
         self.assertIn(checker.CHECK_WARM_CACHE, checker.CHECK_IDS)
         self.assertNotIn(checker.CHECK_WARM_CACHE, checker.POOL_STATE_CHECKS)
@@ -3849,11 +4949,15 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy("kube-agents-evals-3")),
                 _ok(self._project_policy()),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertTrue(result.passed, result.details)
         self.assertEqual(result.warnings, [])
-        self.assertEqual(run.call_count, 4, "four reads, all on the project")
+        # Five reads, all on the project: the two Workload Identity policies,
+        # the project policy, the fleet reader's policy, and the calendar-mode
+        # advice role the project policy held.
+        self.assertEqual(run.call_count, 5, "five reads, all on the project")
 
     def test_missing_legacy_cloudbuild_reader_fails(self):
         # This is exactly the drift found on kube-agents-evals-2.
@@ -3861,6 +4965,7 @@ class IamGrantsTest(unittest.TestCase):
         with mock.patch.object(checker, "run_cmd") as run:
             run.side_effect = [
                 _ok(self._reader_policy([f"serviceAccount:{project_number}-compute@developer.gserviceaccount.com"])),
+                _ok(self._both_build_identities()),
             ]
             result = checker.check_warm_cache_readers("kube-agents-evals-2", project_number)
         self.assertFalse(result.passed)
@@ -3881,6 +4986,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy("kube-agents-evals-3")),
                 _ok(self._project_policy()),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertFalse(result.passed)
@@ -3890,13 +4996,14 @@ class IamGrantsTest(unittest.TestCase):
         # The gap every pool project provisioned before model_provider =
         # "vertex_ai" landed in provision_ci_pool_project.sh's tfvars carries:
         # the deploy annotates the kubeagents-litellm KSA, no binding backs
-        # it, and every leased presubmit reds at the model-call gate (#1097).
+        # it, and every leased run on Vertex AI reds at the model-call gate (#1097).
         with mock.patch.object(checker, "run_cmd") as run:
             run.side_effect = [
                 _ok(self._wi_policy("kube-agents-evals-3")),
                 _ok(json.dumps({"bindings": []})),
                 _ok(self._project_policy()),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertFalse(result.passed)
@@ -3913,6 +5020,7 @@ class IamGrantsTest(unittest.TestCase):
                       "service account."),
                 _ok(self._project_policy()),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertFalse(result.passed)
@@ -3931,6 +5039,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy("kube-agents-evals-3")),
                 _ok(self._project_policy(litellm_roles=set())),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertFalse(result.passed)
@@ -3949,6 +5058,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._project_policy(
                     litellm_roles=checker.LITELLM_GSA_ROLES | {"roles/container.viewer"})),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertFalse(result.passed)
@@ -3967,6 +5077,7 @@ class IamGrantsTest(unittest.TestCase):
                       "iam.serviceAccounts.getIamPolicy is required to perform this operation"),
                 _ok(self._project_policy("kube-agents-evals-6")),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-6", "123456")
         self.assertTrue(result.passed, result.details)
@@ -3980,6 +5091,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy("kube-agents-evals-6")),
                 _ok(self._project_policy("kube-agents-evals-6")),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-6", "123456")
         self.assertTrue(result.passed, result.details)
@@ -4007,21 +5119,23 @@ class IamGrantsTest(unittest.TestCase):
         self.assertEqual(
             "the Workload Identity binding, the LiteLLM gateway's Workload Identity binding, "
             "the fleet reader's token-creator binding verified; "
-            "the runners' and platform GSA project roles not checked",
+            "the runners' and platform GSA project roles, the calendar-mode advice role's permissions not checked",
             result.message,
         )
 
-        # The one read outside the project, denied: unread, not missing,
+        # The reads outside the project, denied: unread, not missing,
         # and now a check of its own rather than a warning on the IAM check.
         with mock.patch.object(checker, "run_cmd") as run:
             run.side_effect = [
+                _fail("ERROR: PERMISSION_DENIED: Permission 'artifactregistry.repositories.getIamPolicy' "
+                      "denied on resource"),
                 _fail("ERROR: PERMISSION_DENIED: Permission 'artifactregistry.repositories.getIamPolicy' "
                       "denied on resource"),
             ]
             result = checker.check_warm_cache_readers("kube-agents-evals-6", "123456")
         self.assertTrue(result.passed, result.details)
         self.assertFalse(result.read)
-        self.assertEqual(result.message, "Not checked: the warm cache repository's policy could not be read")
+        self.assertEqual(result.message, "Not checked: the Prow project's repository policies could not be read")
         self.assertEqual(checker.report_status(result), checker.REPORT_STATUS_UNCHECKED)
 
     def test_gsa_policy_failing_for_another_reason_still_fails(self):
@@ -4035,6 +5149,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy("kube-agents-evals-3")),
                 _ok(self._project_policy("kube-agents-evals-3")),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertFalse(result.passed)
@@ -4050,6 +5165,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy("kube-agents-evals-6")),
                 _ok(self._project_policy("kube-agents-evals-6", prow_roles=without_container_admin)),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-6", "123456")
         self.assertFalse(result.passed)
@@ -4065,6 +5181,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy("kube-agents-evals-10")),
                 _ok(self._project_policy("kube-agents-evals-10", nightly_roles=set())),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-10", "123456")
         self.assertFalse(result.passed)
@@ -4093,6 +5210,7 @@ class IamGrantsTest(unittest.TestCase):
                     )
                 ),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-6", "123456")
         self.assertFalse(result.passed)
@@ -4107,6 +5225,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy("kube-agents-evals-3")),
                 _ok(self._project_policy(prow_roles=checker.PROW_RUNNER_ROLES | {"roles/artifactregistry.writer"})),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertTrue(result.passed, result.details)
@@ -4140,6 +5259,237 @@ class IamGrantsTest(unittest.TestCase):
         self.assertFalse(result.passed)
         self.assertTrue(any("roles/container.admin" in d for d in result.details), result.details)
 
+    def test_platform_gsa_missing_the_calendar_mode_role_fails_with_the_create_then_bind_repair(self):
+        # A project provisioned before enable_calendar_mode_advice existed: the
+        # nine read-only roles are there and the custom role is not. The
+        # repair creates the role before binding it, because add-iam-policy-binding
+        # on a role that does not exist fails.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy(platform_roles=set(checker.PLATFORM_GSA_ROLES))),
+                _ok(self._fleet_reader_policy()),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        self.assertFalse(result.passed)
+        role = "projects/kube-agents-evals-3/roles/kubeAgentsCalendarModeAdvice"
+        # One id for every project: the pool-state scan groups by it.
+        finding = next(f for f in result.findings if f.id == checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE)
+        self.assertNotIn("kube-agents-evals-3", finding.id)
+        self.assertIn(role, finding.observed)
+        member = checker.PLATFORM_GSA_MEMBER_TEMPLATE.format(project_id="kube-agents-evals-3")
+        # Idempotent across the three states: a soft-deleted role is undeleted
+        # first, an existing one skips the create, and the binding always runs.
+        self.assertTrue(finding.repair.startswith("gcloud iam roles undelete kubeAgentsCalendarModeAdvice --project=kube-agents-evals-3 >/dev/null 2>&1; "), finding.repair)
+        self.assertIn("gcloud iam roles describe kubeAgentsCalendarModeAdvice --project=kube-agents-evals-3 >/dev/null 2>&1 || gcloud iam roles create kubeAgentsCalendarModeAdvice --project=kube-agents-evals-3", finding.repair)
+        self.assertIn("--permissions=compute.advice.calendarMode", finding.repair)
+        self.assertIn(f'; gcloud projects add-iam-policy-binding kube-agents-evals-3 --member="{member}" --role={role}', finding.repair)
+        # What the role grants and its stage are set before the binding goes
+        # live, so an undeleted or existing role that was widened or disabled
+        # is bound narrow and live: the finding never described it.
+        update = "gcloud iam roles update kubeAgentsCalendarModeAdvice --project=kube-agents-evals-3 --stage=GA --permissions=compute.advice.calendarMode"
+        self.assertIn(update, finding.repair)
+        self.assertLess(finding.repair.index(update), finding.repair.index("gcloud projects add-iam-policy-binding"))
+        self.assertNotIn("&&", finding.repair)
+        self.assertNotIn(checker.REPAIR_CONFIRM_PREFIX, finding.repair)
+        # Pasteable as the pool-drift issue carries it: the runbook pointer is
+        # a shell comment, not a parenthesised tail bash stops on.
+        self.assertTrue(finding.repair.endswith("# docs/ci-pool-projects.md section 3"), finding.repair)
+        self.assertNotIn("(docs/", finding.repair)
+
+    def test_platform_gsa_holding_the_calendar_mode_role_is_not_an_extra(self):
+        # The default policy carries it, so the closed-set check must read it
+        # as expected rather than as a role beyond the read-only set.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy()),
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        self.assertTrue(result.passed, result.details)
+        self.assertFalse([f for f in result.findings if f.id.startswith("iam/platform-gsa/extra/")], result.findings)
+
+    def test_platform_gsa_holding_the_billing_export_job_role_is_not_an_extra(self):
+        # The fleet stack binds it for the billing export fixture
+        # (bench/tf/fleet/billing-export.tf). A project the reconcile has not
+        # reached yet does not hold it, and the other tests cover that side.
+        project = "kube-agents-evals-3"
+        held = checker.PLATFORM_GSA_ROLES | {
+            checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE.format(project_id=project),
+            checker.PLATFORM_GSA_BILLING_EXPORT_JOBS_ROLE_TEMPLATE.format(project_id=project),
+        }
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy(project)),
+                _ok(self._litellm_wi_policy(project)),
+                _ok(self._project_policy(platform_roles=held)),
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
+            ]
+            result = checker.check_iam_and_service_accounts(project, "123456")
+        self.assertTrue(result.passed, result.details)
+        self.assertFalse([f for f in result.findings if f.id.startswith("iam/platform-gsa/extra/")], result.findings)
+
+    def test_the_billing_export_job_role_of_another_project_is_an_extra(self):
+        project = "kube-agents-evals-3"
+        other = checker.PLATFORM_GSA_BILLING_EXPORT_JOBS_ROLE_TEMPLATE.format(project_id="kube-agents-evals-4")
+        held = checker.PLATFORM_GSA_ROLES | {checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE.format(project_id=project), other}
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy(project)),
+                _ok(self._litellm_wi_policy(project)),
+                _ok(self._project_policy(platform_roles=held)),
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
+            ]
+            result = checker.check_iam_and_service_accounts(project, "123456")
+        self.assertFalse(result.passed)
+        self.assertTrue([f for f in result.findings if f.id == f"iam/platform-gsa/extra/{other}"], result.findings)
+
+    def test_the_calendar_mode_roles_permissions_are_read_when_it_is_held(self):
+        # Admitted by name, checked by contents: a custom role carries whatever
+        # iam.roles.update last made it, and nothing else on a registered
+        # project reconciles it.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy()),
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role(permissions={"compute.advice.calendarMode", "compute.reservations.create"})),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        self.assertFalse(result.passed)
+        describe = [c for c in run.call_args_list if c.args[0][:3] == ["gcloud", "iam", "roles"]]
+        self.assertEqual(len(describe), 1, run.call_args_list)
+        self.assertEqual(describe[0].args[0][3:], ["describe", "kubeAgentsCalendarModeAdvice", "--project=kube-agents-evals-3", "--format=json"])
+        finding = next(f for f in result.findings if f.id == checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE_PERMISSIONS)
+        self.assertIn("compute.reservations.create", finding.observed)
+        self.assertTrue(finding.repair.startswith("gcloud iam roles update kubeAgentsCalendarModeAdvice --project=kube-agents-evals-3 --permissions=compute.advice.calendarMode"), finding.repair)
+        self.assertTrue(finding.repair.endswith("# docs/ci-pool-projects.md section 3"), finding.repair)
+        # Widened, not absent: this is the extra-role kind of drift, so it is
+        # not in the set a leased run passes with.
+        self.assertNotIn(checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE_PERMISSIONS, checker.LEASE_SILENT_FINDINGS)
+
+    def test_a_soft_deleted_calendar_mode_role_is_reported_as_missing_with_undelete(self):
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy()),
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role(deleted=True)),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        self.assertFalse(result.passed)
+        finding = next(f for f in result.findings if f.id == checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE)
+        self.assertIn("soft-deleted", finding.observed)
+        self.assertTrue(finding.repair.startswith("gcloud iam roles undelete kubeAgentsCalendarModeAdvice --project=kube-agents-evals-3; "), finding.repair)
+        self.assertIn("--stage=GA --permissions=compute.advice.calendarMode", finding.repair)
+
+    def test_a_disabled_calendar_mode_role_is_reported_as_missing_with_the_enable(self):
+        # stage DISABLED keeps the permission list and drops the grant: the
+        # third field that decides whether the binding is live.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy()),
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role(stage="DISABLED")),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        self.assertFalse(result.passed)
+        finding = next(f for f in result.findings if f.id == checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE)
+        self.assertIn("disabled", finding.observed)
+        self.assertTrue(finding.repair.startswith("gcloud iam roles update kubeAgentsCalendarModeAdvice --project=kube-agents-evals-3 --stage=GA --permissions=compute.advice.calendarMode"), finding.repair)
+
+    def test_a_disabled_and_widened_calendar_mode_role_is_both_findings(self):
+        # State and contents are independent: the enable repair must not bring
+        # the extra permission back live, and the widened finding must be loud.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy()),
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role(stage="DISABLED", permissions={"compute.advice.calendarMode", "compute.reservations.create"})),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        ids = {f.id for f in result.findings}
+        self.assertIn(checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE, ids)
+        self.assertIn(checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE_PERMISSIONS, ids)
+        enable = next(f for f in result.findings if f.id == checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE)
+        self.assertIn("--stage=GA --permissions=compute.advice.calendarMode", enable.repair)
+        self.assertIn("compute.reservations.create", next(f for f in result.findings if f.id == checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE_PERMISSIONS).observed)
+
+    def test_a_refused_calendar_mode_role_read_is_unchecked_not_failed(self):
+        # Like every other read: a 403 on the describe names what went
+        # unchecked and the check keeps passing, so the run exits 2.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy()),
+                _ok(self._fleet_reader_policy()),
+                _fail("ERROR: (gcloud.iam.roles.describe) PERMISSION_DENIED: denied"),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        self.assertTrue(result.passed, result.details)
+        self.assertTrue(any("calendar-mode advice role's permissions" in w or "kubeAgentsCalendarModeAdvice" in w for w in result.warnings), result.warnings)
+        self.assertIn("not checked", result.message)
+        self.assertFalse([f for f in result.findings if "calendar-mode" in f.id], result.findings)
+
+    def test_a_bound_calendar_mode_role_that_does_not_exist_is_the_missing_finding(self):
+        # NOT_FOUND on a role the policy still binds: absent, with the
+        # create-then-bind repair, not the generic failed id.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy()),
+                _ok(self._fleet_reader_policy()),
+                _fail("ERROR: (gcloud.iam.roles.describe) NOT_FOUND: The role named projects/kube-agents-evals-3/roles/kubeAgentsCalendarModeAdvice was not found."),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        self.assertFalse(result.passed)
+        finding = next(f for f in result.findings if f.id == checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE)
+        self.assertIn("gcloud iam roles create kubeAgentsCalendarModeAdvice", finding.repair)
+
+    def test_an_empty_calendar_mode_role_read_fails_the_check_without_a_traceback(self):
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy()),
+                _ok(self._fleet_reader_policy()),
+                _ok(""),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        self.assertFalse(result.passed)
+        self.assertTrue(any("Failed parsing" in d for d in result.details), result.details)
+
+    def test_the_calendar_mode_role_is_not_read_when_the_policy_lacks_it(self):
+        # Four reads, not five: the missing finding carries the repair, and a
+        # role that is not bound may not exist to describe.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy(platform_roles=set(checker.PLATFORM_GSA_ROLES))),
+                _ok(self._fleet_reader_policy()),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        self.assertEqual(run.call_count, 4, run.call_args_list)
+        # And the detail names the one case the gap reds, not every eval case.
+        line = next(d for d in result.details if "kubeAgentsCalendarModeAdvice" in d)
+        self.assertIn("obtainability-window-planning-probe", line)
+        self.assertNotIn("eval cases on this project fail", line)
+
     def test_a_public_binding_fails(self):
         # Neither identity check would see this: both scan for one literal
         # member, and allUsers is not either of them.
@@ -4150,6 +5500,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._project_policy(
                     extra_bindings=[{"role": "roles/storage.objectViewer", "members": ["allUsers"]}])),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertFalse(result.passed)
@@ -4168,6 +5519,7 @@ class IamGrantsTest(unittest.TestCase):
                     "condition": {"title": "t", "expression": "request.time < timestamp('2030-01-01T00:00:00Z')"},
                 }])),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertFalse(result.passed)
@@ -4180,6 +5532,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy("kube-agents-evals-3")),
                 _ok(self._project_policy()),
                 _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertTrue(result.passed, result.details)
@@ -4199,6 +5552,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy("kube-agents-evals-3")),
                 _ok(self._project_policy()),
                 _ok(self._fleet_reader_policy(members=[])),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertFalse(result.passed)
@@ -4220,6 +5574,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy("kube-agents-evals-3")),
                 _ok(self._project_policy()),
                 _ok(self._fleet_reader_policy(members=others)),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertFalse(result.passed)
@@ -4239,6 +5594,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy("kube-agents-evals-3")),
                 _ok(self._project_policy()),
                 _ok(self._fleet_reader_policy(members=runners)),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertFalse(result.passed)
@@ -4260,6 +5616,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._project_policy()),
                 _fail("ERROR: (gcloud.iam.service-accounts.get-iam-policy) NOT_FOUND: Unknown "
                       "service account."),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertFalse(result.passed)
@@ -4275,6 +5632,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._litellm_wi_policy("kube-agents-evals-3")),
                 _ok(self._project_policy()),
                 _ok("Updates are available for some Google Cloud CLI components."),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertFalse(result.passed)
@@ -4290,6 +5648,7 @@ class IamGrantsTest(unittest.TestCase):
                 _ok(self._project_policy()),
                 _fail("ERROR: (gcloud.iam.service-accounts.get-iam-policy) PERMISSION_DENIED: "
                       "Permission iam.serviceAccounts.getIamPolicy is required"),
+                _ok(_calendar_role()),
             ]
             result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
         self.assertTrue(result.passed, result.details)
@@ -4299,7 +5658,7 @@ class IamGrantsTest(unittest.TestCase):
         )
         self.assertEqual(
             "the Workload Identity binding, the LiteLLM gateway's Workload Identity binding, "
-            "the runners' and platform GSA project roles verified; "
+            "the runners' and platform GSA project roles, the calendar-mode advice role's permissions verified; "
             "the fleet reader's token-creator binding not checked",
             result.message,
         )
@@ -4336,6 +5695,17 @@ class PlatformGsaRolesMatchTerraformTest(unittest.TestCase):
         )
         self.assertEqual(applied, checker.PLATFORM_GSA_ROLES)
 
+    def test_the_calendar_mode_role_id_matches_the_module(self):
+        # The custom role is the module's, keyed on a fixed role_id; the
+        # verifier names a pool project's role by that id.
+        main = (checker._ROOT / "terraform" / "modules" / "kube-agents-iam" / "main.tf").read_text()
+        declared = re.search(r'calendar_mode_advice_role_id\s*=\s*"([^"]+)"', main)
+        self.assertIsNotNone(declared, "could not find calendar_mode_advice_role_id in the module")
+        self.assertEqual(declared.group(1), checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_ID)
+        permissions = re.search(r'permissions\s*=\s*\[([^\]]*)\]', main)
+        self.assertIsNotNone(permissions, "could not find the custom role's permissions")
+        self.assertEqual(re.findall(r'"([^"]+)"', permissions.group(1)), [checker.PLATFORM_GSA_CALENDAR_MODE_PERMISSION])
+
     def test_the_module_default_matches_the_composition(self):
         tf = (checker._ROOT / "terraform" / "modules" / "kube-agents-iam" / "variables.tf").read_text()
         declared = self._roles(
@@ -4344,6 +5714,78 @@ class PlatformGsaRolesMatchTerraformTest(unittest.TestCase):
             "the project_roles default in variables.tf",
         )
         self.assertEqual(declared, checker.PLATFORM_GSA_ROLES)
+
+
+class ComputeSweepRoleCoversTheSweepTest(unittest.TestCase):
+    """The role must let the sweep list and delete every kind it sweeps."""
+
+    # The permissions each list the sweep issues is checked under, by the words
+    # of the gcloud command between `gcloud` and `list`. `gcloud compute <kind>
+    # list` aggregates both scopes of a kind that has a regional or global
+    # twin, and the delete of an object is checked under its own scope.
+    _LIST_PERMISSION_STEMS = {
+        ("container", "clusters"): ("container.clusters",),
+        ("compute", "networks"): ("compute.networks",),
+        ("compute", "networks", "subnets"): ("compute.subnetworks",),
+        ("compute", "addresses"): ("compute.addresses", "compute.globalAddresses"),
+        ("compute", "forwarding-rules"): ("compute.forwardingRules", "compute.globalForwardingRules"),
+        ("compute", "service-attachments"): ("compute.serviceAttachments",),
+        ("compute", "backend-services"): ("compute.backendServices", "compute.regionBackendServices"),
+        ("compute", "health-checks"): ("compute.healthChecks", "compute.regionHealthChecks"),
+        ("compute", "instances"): ("compute.instances",),
+        ("compute", "routers"): ("compute.routers",),
+        ("compute", "security-policies"): ("compute.securityPolicies", "compute.regionSecurityPolicies"),
+        ("monitoring", "policies"): ("monitoring.alertPolicies",),
+    }
+    # The deletes that are checked under a verb of their own beside `delete`:
+    # an internal address, and a forwarding rule that is a PSC endpoint.
+    _OWN_DELETE_VERBS = {
+        ("compute", "addresses"): ("deleteInternal",),
+        ("compute", "forwarding-rules"): ("pscDelete",),
+    }
+
+    def _lists_the_sweep_issues(self):
+        """The words of every list command a sweep of an empty project runs."""
+        spec = importlib.util.spec_from_file_location(
+            "ci_sweep_compute_plants", checker._ROOT / "hack" / "ci_sweep_compute_plants.py")
+        sweep = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sweep)
+        commands_run = []
+
+        def runner(cmd, capture_output=True, text=True, check=False):
+            commands_run.append(cmd)
+            return mock.Mock(returncode=0, stdout="[]", stderr="")
+
+        with mock.patch("sys.stdout", io.StringIO()):
+            sweep.sweep_project("p", runner=runner, now=datetime(2026, 11, 10, tzinfo=timezone.utc))
+        self.assertTrue(all("list" in cmd for cmd in commands_run), commands_run)
+        return {tuple(cmd[1:cmd.index("list")]) for cmd in commands_run}
+
+    def test_the_role_lists_and_deletes_every_kind_the_sweep_lists(self):
+        # A kind the sweep lists is listed on every project from the first run,
+        # so it fails here until it has a row and the role its permissions. A
+        # kind deleted off another kind's list (a peering, off the networks)
+        # issues no list: its permission is held by name in the test below.
+        issued = self._lists_the_sweep_issues()
+        self.assertEqual(issued, set(self._LIST_PERMISSION_STEMS))
+        held = checker.COMPUTE_SWEEP_PERMISSIONS
+        for words in sorted(issued):
+            for stem in self._LIST_PERMISSION_STEMS[words]:
+                for verb in ("list", "delete", *self._OWN_DELETE_VERBS.get(words, ())):
+                    with self.subTest(command=" ".join(words), permission=f"{stem}.{verb}"):
+                        self.assertIn(f"{stem}.{verb}", held)
+
+    def test_the_role_removes_a_peering_and_reads_the_zonal_delete_operation(self):
+        self.assertIn("compute.networks.removePeering", checker.COMPUTE_SWEEP_PERMISSIONS)
+        self.assertIn("compute.zoneOperations.get", checker.COMPUTE_SWEEP_PERMISSIONS)
+
+    def test_the_role_holds_only_list_delete_and_operation_reads(self):
+        # An allowlist, so a later create, update, patch, set or add fails here.
+        verbs = {permission.rsplit(".", 1)[1] for permission in checker.COMPUTE_SWEEP_PERMISSIONS}
+        self.assertEqual(verbs, {"list", "delete", "deleteInternal", "pscDelete", "removePeering", "get"})
+        reads = {p for p in checker.COMPUTE_SWEEP_PERMISSIONS if p.endswith(".get")}
+        self.assertEqual(
+            reads, {"compute.globalOperations.get", "compute.regionOperations.get", "compute.zoneOperations.get"})
 
 
 class ProwRunnerRolesMatchGrantersTest(unittest.TestCase):
@@ -4418,32 +5860,131 @@ class ProwRunnerRolesMatchGrantersTest(unittest.TestCase):
 FLEET_RESOURCE_ROLES = {
     "google_container_cluster": {"roles/container.admin", "roles/compute.viewer", "roles/iam.serviceAccountUser"},
     "google_container_node_pool": {"roles/container.admin", "roles/compute.viewer", "roles/iam.serviceAccountUser"},
+    # The surge-quota-pool fixture's T2D_CPUS preference (defects-b.tf).
+    "google_cloud_quotas_quota_preference": {"roles/serviceusage.serviceUsageAdmin"},
     "google_compute_disk": {"roles/compute.storageAdmin"},
     "google_compute_firewall": {"roles/compute.securityAdmin", "roles/compute.viewer"},
     "google_compute_instance": {"roles/compute.instanceAdmin.v1", "roles/compute.viewer"},
+    # The declared-mtu-peering fixture: a VPC network and its two one-way peerings
+    # with `default` (compute.networks.create/.delete/.addPeering/.removePeering/
+    # .updatePeering are networkAdmin's; no other role in the set holds them).
+    "google_compute_network": {"roles/compute.networkAdmin", "roles/compute.viewer"},
+    "google_compute_network_peering": {"roles/compute.networkAdmin", "roles/compute.viewer"},
     # The lb-drain fixture: a health check and a backend service on the default pool's instance
     # group (compute.instanceGroups.use is in loadBalancerAdmin; the GKE provider's refresh of the
     # pool's group is compute.viewer's, above).
     "google_compute_health_check": {"roles/compute.loadBalancerAdmin"},
     "google_compute_backend_service": {"roles/compute.loadBalancerAdmin"},
+    # The psc-rejected-endpoint fixture: a producer VPC's subnets, an empty
+    # unmanaged instance group, a regional health check and backend service, an
+    # internal forwarding rule published by a service attachment, and a consumer
+    # VPC's address and endpoint. subnetworks.create, serviceAttachments.create
+    # and .use (the endpoint targets the attachment) are networkAdmin's alone;
+    # instanceGroups.create is loadBalancerAdmin's (and instanceAdmin.v1's);
+    # the regional health check and backend service, forwardingRules.create and
+    # .pscCreate, and addresses.createInternal are in both (role definitions
+    # read 2026-11-30).
+    "google_compute_subnetwork": {"roles/compute.networkAdmin"},
+    "google_compute_instance_group": {"roles/compute.loadBalancerAdmin"},
+    "google_compute_region_health_check": {"roles/compute.loadBalancerAdmin"},
+    "google_compute_region_backend_service": {"roles/compute.loadBalancerAdmin"},
+    "google_compute_forwarding_rule": {"roles/compute.networkAdmin"},
+    "google_compute_service_attachment": {"roles/compute.networkAdmin"},
+    "google_compute_address": {"roles/compute.networkAdmin"},
     "google_service_account": {"roles/iam.serviceAccountAdmin"},
     "google_service_account_iam_member": {"roles/iam.serviceAccountAdmin"},
+    "google_project_service": {"roles/serviceusage.serviceUsageAdmin"},
     "google_project_iam_member": {"roles/resourcemanager.projectIamAdmin"},
+    # The billing export fixture (billing-export.tf): two datasets, a table and
+    # a view, the view's authorisation on the table's dataset and the read
+    # grant on the view's dataset are bigquery.datasets.* and bigquery.tables.*,
+    # dataOwner's; the job that writes the rows is bigquery.jobs.create,
+    # jobUser's, and its write to the table is dataOwner's. The two custom
+    # roles are iam.roles.create, roleAdmin's, which the backfill holds too.
+    "google_bigquery_dataset": {"roles/bigquery.dataOwner"},
+    "google_bigquery_table": {"roles/bigquery.dataOwner"},
+    "google_bigquery_dataset_access": {"roles/bigquery.dataOwner"},
+    "google_bigquery_job": {"roles/bigquery.jobUser", "roles/bigquery.dataOwner"},
+    "google_project_iam_custom_role": {"roles/iam.roleAdmin"},
     # terraform_data.scaled_zero_status's local-exec runs
     # bench/tf/fleet/gateway_status.py, which writes the Gateway and HTTPRoute
-    # status subresources on seeded-a as the reconciler.
-    "terraform_data": {"roles/container.admin"},
+    # status subresources on seeded-a as the reconciler, and
+    # terraform_data.config_connector's runs config_connector.py, which applies
+    # seeded-a's ConfigConnector object the same way.
+    # terraform_data.orphan_snapshots's runs orphan_snapshot.py, whose calls are
+    # `gcloud compute disks create|snapshot|delete` and `snapshots describe`:
+    # compute.storageAdmin's, the role the orphan-pd disks already need.
+    "terraform_data": {"roles/container.admin", "roles/compute.storageAdmin"},
     # Data sources: reads the plan makes before anything is created. external
     # runs bench/tf/fleet/seeded_b_pin.py, whose reads are `gcloud container
-    # get-server-config` and `clusters describe` as the reconciler.
-    "external": {"roles/container.admin"},
-    "google_client_config": set(),
+    # get-server-config` and `clusters describe` as the reconciler, and
+    # orphan_snapshot.py's probe, whose reads are `gcloud compute snapshots
+    # describe` and `disks list`: compute.storageAdmin's, held already.
+    "external": {"roles/container.admin", "roles/compute.storageAdmin"},
+    # seeded-a's fleet membership and its Config Sync (config-sync.tf). The
+    # membership's create also reads the cluster, which container.admin covers.
+    "google_gke_hub_membership": {"roles/gkehub.editor", "roles/container.admin"},
+    "google_gke_hub_feature": {"roles/gkehub.editor"},
+    "google_gke_hub_feature_membership": {"roles/gkehub.editor"},
+    # The post-merge sync's deploy key: no project role. The provisioning
+    # script grants secretAccessor on that one secret
+    # (scripts/provision_ci_pool_post_merge_sync.sh), so the reconciler reads
+    # no other secret in the project.
+    "google_secret_manager_secret_version_access": set(),
 }
 # Every kubernetes_* resource is an in-cluster write, which container.admin
 # grants through the GKE IAM webhook.
 FLEET_KUBERNETES_ROLES = {"roles/container.admin"}
 # Needed by every google_* call regardless of type.
 FLEET_PROVIDER_ROLES = {"roles/serviceusage.serviceUsageConsumer"}
+# Held for the reconcile's requirements backfill: creating the platform GSA's
+# calendar-mode advice role and enabling a required API
+# (hack/fleet_reconcile.py `backfill_requirements`). The stack's custom roles
+# need roleAdmin as well, and serviceUsageAdmin is also google_project_service's
+# and the quota preference's, mapped above.
+FLEET_BACKFILL_ROLES = set(checker.FLEET_RECONCILER_BACKFILL_ROLES)
+
+
+class FleetKubernetesProvidersUseExecAuthTest(unittest.TestCase):
+    """Every `provider "kubernetes"` block in the fleet stack authenticates
+    through gke-gcloud-auth-plugin on each call and carries no `token`.
+
+    hack/fleet_reconcile.py saves the plan and applies it, so a token read at
+    plan time travels inside the plan and is dead an hour later; a project
+    whose node pools roll before its in-cluster fixtures then fails every
+    Kubernetes write with Unauthorized. Read through the HCL tokenizer the
+    next class loads, so a commented-out `exec` or a brace inside a comment
+    is read as HCL reads it.
+    """
+
+    _FLEET = checker._ROOT / "bench" / "tf" / "fleet"
+    _PLUGIN = "gke-gcloud-auth-plugin"
+    _PROVIDER_BLOCK, _PROVIDER_LABELS, _KUBERNETES = "provider", 1, "kubernetes"
+    _TOKEN_ATTRIBUTE, _EXEC_BLOCK = "token", "exec"
+    _API_VERSION_ATTRIBUTE, _COMMAND_ATTRIBUTE = "api_version", "command"
+
+    @classmethod
+    def _kubernetes_providers(cls, fleet):
+        """(file name, attributes, [exec block attributes]) per kubernetes provider."""
+        hcl, providers = FleetResourceTypesAreCoveredByReconcilerRolesTest._tokenizer(), []
+        for path in sorted(fleet.glob("*.tf")):
+            for labels, body in hcl._blocks(hcl._tokens(path.read_text()), cls._PROVIDER_BLOCK, cls._PROVIDER_LABELS):
+                if labels[0] == cls._KUBERNETES:
+                    execs = [hcl._attributes(block) for block in hcl._nested_blocks(body, cls._EXEC_BLOCK)]
+                    providers.append((path.name, hcl._attributes(body), execs))
+        return providers
+
+    def test_every_kubernetes_provider_runs_the_plugin_and_bakes_no_token(self):
+        providers = self._kubernetes_providers(self._FLEET)
+        self.assertTrue(providers, 'no provider "kubernetes" block under %s' % self._FLEET)
+        for name, attributes, execs in providers:
+            with self.subTest(file=name):
+                self.assertNotIn(self._TOKEN_ATTRIBUTE, attributes, "%s: a kubernetes provider reads a token at plan time" % name)
+                self.assertEqual(len(execs), 1, "%s: a kubernetes provider without one exec block" % name)
+                self.assertIn(self._API_VERSION_ATTRIBUTE, execs[0], "%s: the exec block sets no api_version" % name)
+                command = execs[0].get(self._COMMAND_ATTRIBUTE)
+                self.assertIsNotNone(command, "%s: the exec block sets no command" % name)
+                self.assertEqual(command[1].strip('"'), self._PLUGIN, "%s: the exec command is not the plugin" % name)
 
 
 class FleetResourceTypesAreCoveredByReconcilerRolesTest(unittest.TestCase):
@@ -4459,10 +6000,11 @@ class FleetResourceTypesAreCoveredByReconcilerRolesTest(unittest.TestCase):
     # to load no provider, and a read block whose header the scan cannot read.
     # The names tofu's loader skips are skipped here too, so a parked file
     # neither demands a role nor keeps one accounted for.
-    # seeded_b_pin.py is the program data.external runs, and gateway_status.py
-    # the one a terraform_data local-exec runs, not something tofu loads; their
-    # calls are accounted for on the external and terraform_data types above.
-    _INERT_FILES = {"README.md", ".terraform.lock.hcl", "fixtures.json", "reconcile-allow.json", "seeded_b_pin.py", "gateway_status.py"}
+    # seeded_b_pin.py is the program data.external runs, and gateway_status.py,
+    # config_connector.py and orphan_snapshot.py the ones the terraform_data
+    # local-execs run, not something tofu loads; their calls are accounted for
+    # on the external and terraform_data types above.
+    _INERT_FILES = {"README.md", ".terraform.lock.hcl", "fixtures.json", "reconcile-allow.json", "seeded_b_pin.py", "gateway_status.py", "config_connector.py", "orphan_snapshot.py", "repo_sync.py"}
     _READ_BLOCKS = {"resource", "data"}
     # moved renames a state address and declares no resource: the type it
     # names is read from the resource block it points at.
@@ -4552,9 +6094,9 @@ class FleetResourceTypesAreCoveredByReconcilerRolesTest(unittest.TestCase):
         # The reverse direction: a role in the reconciler's set that no type
         # and not the provider needs is either a stale grant or a type the
         # table maps too thinly (the leg that would miss compute.viewer gone).
-        accounted = set().union(FLEET_PROVIDER_ROLES, FLEET_KUBERNETES_ROLES, *FLEET_RESOURCE_ROLES.values())
+        accounted = set().union(FLEET_PROVIDER_ROLES, FLEET_BACKFILL_ROLES, FLEET_KUBERNETES_ROLES, *FLEET_RESOURCE_ROLES.values())
         self.assertEqual(sorted(checker.FLEET_RECONCILER_ROLES - accounted), [], "a reconciler role no mapped type needs: map the type that needs it, or drop the grant")
-        self.assertLessEqual(FLEET_PROVIDER_ROLES, checker.FLEET_RECONCILER_ROLES)
+        self.assertLessEqual(FLEET_PROVIDER_ROLES | FLEET_BACKFILL_ROLES, checker.FLEET_RECONCILER_ROLES)
 
 
 class FleetReconcilerRolesMatchGrantersTest(unittest.TestCase):
@@ -4621,6 +6163,55 @@ class ComputeSweeperGrantMatchesGrantersTest(unittest.TestCase):
         self.assertIn(f"--stage={checker.COMPUTE_SWEEP_ROLE_STAGE}", block)
         self.assertIn(f"--member={checker.COMPUTE_SWEEP_MEMBER}", block)
         self.assertIn(f'--role="projects/${{PROJECT_ID}}/roles/{checker.COMPUTE_SWEEP_ROLE_ID}"', block)
+
+
+class RunnerNetworkRoleMatchesGrantersTest(unittest.TestCase):
+    """The runners' network planter role must be the same in the verifier, the provisioning script and the runbook."""
+
+    def _assigned(self, script, name):
+        found = re.search(rf'^readonly {name}="([^"]+)"$', script, re.MULTILINE)
+        self.assertIsNotNone(found, f"{name} in provision_ci_pool_project.sh")
+        return found.group(1)
+
+    def test_matches_the_provisioning_script(self):
+        script = (checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text()
+        self.assertEqual(self._assigned(script, "RUNNER_NETWORK_ROLE_ID"), checker.RUNNER_NETWORK_ROLE_ID)
+        self.assertEqual(self._assigned(script, "RUNNER_NETWORK_ROLE_TITLE"), checker.RUNNER_NETWORK_ROLE_TITLE)
+        self.assertEqual(self._assigned(script, "RUNNER_NETWORK_ROLE_STAGE"), checker.RUNNER_NETWORK_ROLE_STAGE)
+        self.assertEqual(set(self._assigned(script, "RUNNER_NETWORK_PERMISSIONS").split(",")), checker.RUNNER_NETWORK_PERMISSIONS)
+        self.assertIn('--permissions="${RUNNER_NETWORK_PERMISSIONS}"', script)
+        self.assertIn('for member in "${PROW_RUNNER_SA}" "${NIGHTLY_RUNNER_SA}"; do\n  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \\\n    --member="${member}" \\\n    --role="projects/${PROJECT_ID}/roles/${RUNNER_NETWORK_ROLE_ID}"', script)
+
+    def test_matches_the_repair_block_on_the_prerequisites_page(self):
+        page = (checker._ROOT / "docs" / "ci-pool-projects.md").read_text()
+        create = re.search(
+            rf"```bash\n((?:(?!```).)*?gcloud iam roles undelete {checker.RUNNER_NETWORK_ROLE_ID} .*?)\n\s*```", page, re.S
+        )
+        self.assertIsNotNone(create, "the hand repair in docs/ci-pool-projects.md section 3")
+        block = create.group(1)
+        for verb in ("describe", "create", "update"):
+            self.assertIn(f"gcloud iam roles {verb} {checker.RUNNER_NETWORK_ROLE_ID} ", block)
+        granted = re.findall(r"--permissions=([\w.,]+)", block)
+        self.assertEqual(len(granted), 2, "one on create, one on update")
+        for each in granted:
+            self.assertEqual(set(each.split(",")), checker.RUNNER_NETWORK_PERMISSIONS)
+        # The block runs on its own, so it reads both members itself.
+        for name in ("PROW_RUNNER_SA", "NIGHTLY_RUNNER_SA"):
+            self.assertIn(f'{name}="$(sed -n \'s/^{name}="\\(.*\\)"$/\\1/p\' scripts/provision_ci_pool_project.sh)"', block)
+        self.assertIn('for member in "${PROW_RUNNER_SA}" "${NIGHTLY_RUNNER_SA}"; do', block)
+        self.assertIn('--member="${member}"', block)
+        self.assertIn(f'--title="{checker.RUNNER_NETWORK_ROLE_TITLE}"', block)
+        self.assertIn(f"--stage={checker.RUNNER_NETWORK_ROLE_STAGE}", block)
+        self.assertIn(f'--role="projects/${{PROJECT_ID}}/roles/{checker.RUNNER_NETWORK_ROLE_ID}"', block)
+
+    def test_is_exactly_the_approved_set_and_no_wider(self):
+        self.assertEqual(
+            checker.RUNNER_NETWORK_PERMISSIONS,
+            {f"compute.{kind}.{verb}" for kind in ("networks", "subnetworks", "routers") for verb in ("create", "delete", "get", "use")}
+            | {"compute.routers.update"}
+            | {"compute.addresses.createInternal", "compute.addresses.delete", "compute.addresses.deleteInternal"}
+            | {"compute.regionOperations.get", "compute.globalOperations.get"},
+        )
 
 
 class RequiredApisMatchEnableSitesTest(unittest.TestCase):
@@ -5005,6 +6596,11 @@ class RunChecksTest(unittest.TestCase):
              mock.patch.object(checker, "check_gitops_workload_manifest", return_value=checker.CheckResult("w", True)), \
              mock.patch.object(checker, "check_gitlab_workload_manifest", return_value=checker.CheckResult("gl", True)), \
              mock.patch.object(checker, "check_ledger_read_credential", return_value=checker.CheckResult("l", True)), \
+             mock.patch.object(checker, "check_gemini_api_key", return_value=checker.CheckResult("gk", True)), \
+             mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
+             mock.patch.object(checker, "check_forge_pieces", return_value=checker.CheckResult("fp", True)), \
+             mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
+             mock.patch.object(checker, "check_pool_install_reconcile", return_value=checker.CheckResult("pi", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-3")
         # IAM, Artifact Registry and the warm-cache readers all need the
@@ -5031,7 +6627,11 @@ class RunChecksTest(unittest.TestCase):
              mock.patch.object(checker, "check_gitops_workload_manifest", return_value=checker.CheckResult("w", True)), \
              mock.patch.object(checker, "check_gitlab_workload_manifest", return_value=checker.CheckResult("gl", True)), \
              mock.patch.object(checker, "check_ledger_read_credential", return_value=checker.CheckResult("l", True)), \
+             mock.patch.object(checker, "check_gemini_api_key", return_value=checker.CheckResult("gk", True)), \
+             mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
              mock.patch.object(checker, "check_forge_pieces", return_value=checker.CheckResult("fp", True)), \
+             mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
+             mock.patch.object(checker, "check_pool_install_reconcile", return_value=checker.CheckResult("pi", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-6")
         dependent = [c for c in results if c.name in
@@ -5049,7 +6649,7 @@ class ChecksSelectionTest(unittest.TestCase):
     def _mocks(self):
         return {
             name: mock.patch.object(checker, name, return_value=checker.CheckResult(name, True))
-            for name in ("check_codebase_mapping", "check_gke_and_state", "check_seeded_fleet_fixtures", "check_github_repo_and_app", "check_gitops_default_branch", "check_gitops_declaration", "check_gitops_workload_manifest", "check_gitlab_workload_manifest", "check_ledger_read_credential", "check_warm_cache_readers", "check_forge_pieces")
+            for name in ("check_codebase_mapping", "check_gke_and_state", "check_seeded_fleet_fixtures", "check_github_repo_and_app", "check_gitops_default_branch", "check_gitops_declaration", "check_gitops_workload_manifest", "check_gitlab_workload_manifest", "check_ledger_read_credential", "check_gemini_api_key", "check_post_merge_sync", "check_warm_cache_readers", "check_forge_pieces", "check_drift_audit_ingress", "check_pool_install_reconcile", "check_pool_install_marker")
         }
 
     def test_parse_checks_orders_and_refuses_unknown_ids(self):
@@ -5075,7 +6675,7 @@ class ChecksSelectionTest(unittest.TestCase):
         # run_checks and verify_project used to each compute "every check", and
         # differed by the KMS half, so a --report's key set depended on whether
         # the toolchain check passed.
-        self.assertEqual(set(checker.DEFAULT_CHECKS), set(checker.CHECK_IDS) - {checker.CHECK_TOKEN_MINTER_KMS, checker.CHECK_GITLAB_WORKLOAD_MANIFEST})
+        self.assertEqual(set(checker.DEFAULT_CHECKS), set(checker.CHECK_IDS) - {checker.CHECK_TOKEN_MINTER_KMS, checker.CHECK_GITLAB_WORKLOAD_MANIFEST, checker.CHECK_POST_MERGE_SYNC, checker.CHECK_POOL_INSTALL_RECONCILE, checker.CHECK_POOL_INSTALL_MARKER})
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.json"
             with mock.patch.object(checker, "check_toolchain", return_value=["gcloud has no active credential"]), mock.patch("builtins.print"):
@@ -5088,24 +6688,39 @@ class ChecksSelectionTest(unittest.TestCase):
 
     def test_only_the_selected_checks_run_and_the_default_is_every_check_once(self):
         mocks = self._mocks()
+        # Started here: the statement below is at Python's limit of nested blocks.
+        pool_install = mocks["check_pool_install_reconcile"].start()
+        self.addCleanup(mocks["check_pool_install_reconcile"].stop)
+        pool_marker = mocks["check_pool_install_marker"].start()
+        self.addCleanup(mocks["check_pool_install_marker"].stop)
         with mock.patch.object(checker, "check_project_and_apis", return_value=("123", checker.CheckResult("p", True))) as apis, \
              mock.patch.object(checker, "check_iam_and_service_accounts", return_value=checker.CheckResult("i", True)) as iam, \
              mock.patch.object(checker, "check_artifact_registry", return_value=checker.CheckResult("a", True)) as ar, \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)) as minter, \
              mocks["check_codebase_mapping"] as mapping, mocks["check_gke_and_state"] as gke, mocks["check_seeded_fleet_fixtures"] as fleet, \
-             mocks["check_github_repo_and_app"] as app, mocks["check_gitops_default_branch"] as branch, mocks["check_gitops_declaration"] as note, mocks["check_gitops_workload_manifest"] as manifest, mocks["check_gitlab_workload_manifest"] as gitlab_manifest, mocks["check_ledger_read_credential"] as ledger, \
-             mocks["check_warm_cache_readers"] as warm, mocks["check_forge_pieces"] as forge, mock.patch.object(checker, "run_cmd", side_effect=AssertionError("a check ran a real command")):
+             mocks["check_github_repo_and_app"] as app, mocks["check_gitops_default_branch"] as branch, mocks["check_gitops_declaration"] as note, mocks["check_gitops_workload_manifest"] as manifest, mocks["check_gitlab_workload_manifest"] as gitlab_manifest, mocks["check_ledger_read_credential"] as ledger, mocks["check_gemini_api_key"] as gemini, mocks["check_post_merge_sync"] as post_merge, \
+             mocks["check_warm_cache_readers"] as warm, mocks["check_forge_pieces"] as forge, mocks["check_drift_audit_ingress"] as drift_ingress, \
+             mock.patch.object(checker, "run_cmd", side_effect=AssertionError("a check ran a real command")):
             results = checker.run_checks("kube-agents-evals-3", checks=list(checker.POOL_STATE_CHECKS))
+            drift_ingress.assert_called_once_with("kube-agents-evals-3")
+            pool_install.assert_called_once_with("kube-agents-evals-3")
+            pool_marker.assert_not_called()
             self.assertEqual(warm.call_count, 0, "the warm-cache check is not in the scan's set")
             branch.assert_called_once_with("kube-agents-evals-3")
             forge.assert_called_once_with("kube-agents-evals-3", "us-central1")
             self.assertEqual([r.check_id for r in results], list(checker.POOL_STATE_CHECKS))
-            for never in (mapping, fleet, app, note, manifest, gitlab_manifest, ledger):
+            gemini.assert_called_once_with("kube-agents-evals-3")
+            for never in (mapping, fleet, app, note, manifest, gitlab_manifest, ledger, post_merge):
                 never.assert_not_called()
-            minter.assert_called_once_with("kube-agents-evals-3", checker.DEFAULT_GITHUB_APP_ID, "us-central1", probe_app=False)
+            minter.assert_called_once_with(
+                "kube-agents-evals-3", checker.DEFAULT_GITHUB_APP_ID, "us-central1", probe_app=False, key_version=checker.MINTER_APPS[0].key_version
+            )
             everything = checker.run_checks("kube-agents-evals-3")
-            self.assertEqual([r.check_id for r in everything], [c for c in checker.CHECK_IDS if c not in (checker.CHECK_TOKEN_MINTER_KMS, checker.CHECK_GITLAB_WORKLOAD_MANIFEST)])
-            self.assertEqual(minter.call_args_list[-1], mock.call("kube-agents-evals-3", checker.DEFAULT_GITHUB_APP_ID, "us-central1"))
+            self.assertEqual([r.check_id for r in everything], [c for c in checker.CHECK_IDS if c not in (checker.CHECK_TOKEN_MINTER_KMS, checker.CHECK_GITLAB_WORKLOAD_MANIFEST, checker.CHECK_POST_MERGE_SYNC, checker.CHECK_POOL_INSTALL_RECONCILE, checker.CHECK_POOL_INSTALL_MARKER)])
+            self.assertEqual(
+                minter.call_args_list[-1],
+                mock.call("kube-agents-evals-3", checker.DEFAULT_GITHUB_APP_ID, "us-central1", key_version=checker.MINTER_APPS[0].key_version),
+            )
             # iam alone still needs the project number, and reports only iam.
             alone = checker.run_checks("kube-agents-evals-3", checks=[checker.CHECK_IAM])
             self.assertEqual([r.check_id for r in alone], [checker.CHECK_IAM])
@@ -5120,7 +6735,7 @@ class ChecksSelectionTest(unittest.TestCase):
         # check alone runs on a machine with neither tool.
         with mock.patch.object(checker, "run_cmd", side_effect=AssertionError("no tool was asked for")):
             self.assertEqual(checker.check_toolchain(needs_gh=False, needs_gcloud=False), [])
-        self.assertEqual(checker.GCP_CHECKS, frozenset(checker.CHECK_IDS) - {checker.CHECK_CODEBASE_MAPPING, checker.CHECK_GITOPS_DEFAULT_BRANCH} - checker.GITHUB_CHECKS - checker.GITLAB_CHECKS)
+        self.assertEqual(checker.GCP_CHECKS, (frozenset(checker.CHECK_IDS) - {checker.CHECK_CODEBASE_MAPPING, checker.CHECK_GITOPS_DEFAULT_BRANCH} - checker.GITHUB_CHECKS - checker.GITLAB_CHECKS) | {checker.CHECK_POST_MERGE_SYNC})
         seen = {}
         with mock.patch.object(checker, "check_toolchain", side_effect=lambda **kw: seen.update(kw) or ["stop here"]), mock.patch("sys.stdout", io.StringIO()):
             checker.verify_project("kube-agents-evals-3", checks=[checker.CHECK_CODEBASE_MAPPING])
@@ -5140,7 +6755,7 @@ class ChecksSelectionTest(unittest.TestCase):
         # KMS over gcloud, and the default-branch check, which the scan selects,
         # files its own unread when gh or its credential is missing so the GCP
         # checks run.
-        self.assertEqual(checker.GITHUB_CHECKS, {checker.CHECK_GITHUB_REPO_AND_APP, checker.CHECK_GITOPS_DECLARATION, checker.CHECK_GITOPS_WORKLOAD_MANIFEST})
+        self.assertEqual(checker.GITHUB_CHECKS, {checker.CHECK_GITHUB_REPO_AND_APP, checker.CHECK_GITOPS_DECLARATION, checker.CHECK_GITOPS_WORKLOAD_MANIFEST, checker.CHECK_POST_MERGE_SYNC})
         self.assertIn(checker.CHECK_GITOPS_DEFAULT_BRANCH, checker.POOL_STATE_CHECKS)
         self.assertNotIn(checker.CHECK_GITOPS_DEFAULT_BRANCH, checker.GCP_CHECKS)
 
@@ -5204,7 +6819,12 @@ class ReportDocumentTest(unittest.TestCase):
              mock.patch.object(checker, "check_iam_and_service_accounts", return_value=checker.CheckResult("i", True)) as iam, \
              mock.patch.object(checker, "check_artifact_registry", return_value=checker.CheckResult("a", True)), \
              mock.patch.object(checker, "check_gke_and_state", return_value=checker.CheckResult("g", True)), \
+             mock.patch.object(checker, "check_forge_pieces", return_value=checker.CheckResult("fp", True)), \
              mock.patch.object(checker, "check_gitops_default_branch", return_value=checker.CheckResult("d", True)), \
+             mock.patch.object(checker, "check_gemini_api_key", return_value=checker.CheckResult("gk", True)), \
+             mock.patch.object(checker, "check_post_merge_sync", return_value=checker.CheckResult("pm", True)), \
+             mock.patch.object(checker, "check_drift_audit_ingress", return_value=checker.CheckResult("di", True)), \
+             mock.patch.object(checker, "check_pool_install_reconcile", return_value=checker.CheckResult("pi", True)), \
              mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)):
             results = checker.run_checks("kube-agents-evals-3", checks=list(checker.POOL_STATE_CHECKS), deadline=time.monotonic() + 60)
         self.assertEqual(iam.call_count, 1)
@@ -5387,8 +7007,8 @@ class ReportDocumentTest(unittest.TestCase):
         finally:
             checker._RUN_DEADLINE = None
         source = inspect.getsource(checker)
-        self.assertEqual(source.count("urlopen("), 3, "the three probes, and no other urlopen")
-        self.assertEqual(source.count("urlopen(request, timeout=_net_timeout(timeout))"), 3, "every urlopen goes through the deadline")
+        self.assertEqual(source.count("urlopen("), 4, "the three probes and the seeded-file read, and no other urlopen")
+        self.assertEqual(source.count("urlopen(request, timeout=_net_timeout("), 4, "every urlopen goes through the deadline")
 
     def test_a_subset_runs_banner_says_it_is_not_the_registration_verdict(self):
         passing = [checker.CheckResult("IAM", True)]
@@ -5459,14 +7079,18 @@ class FindingsCarryRepairsTest(unittest.TestCase):
     """The console detail and the report finding are written together: every
     drift a scan can act on names a stable id and the command that closes it."""
 
-    def _iam(self, project_policy):
+    def _iam(self, project_policy, calendar_role=None):
+        reads = [
+            _ok(self._wi_policy("kube-agents-evals-3")),
+            _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+            _ok(project_policy),
+            _ok(self._fleet_reader_policy()),
+        ]
+        # The role's own read happens only when the policy holds it.
+        if checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_ID in project_policy:
+            reads.append(_ok(calendar_role if calendar_role is not None else _calendar_role()))
         with mock.patch.object(checker, "run_cmd") as run:
-            run.side_effect = [
-                _ok(self._wi_policy("kube-agents-evals-3")),
-                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
-                _ok(project_policy),
-                _ok(self._fleet_reader_policy()),
-            ]
+            run.side_effect = reads
             return checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
 
     def test_a_healthy_project_reads_true_with_no_findings(self):
@@ -5548,6 +7172,7 @@ class FindingsCarryRepairsTest(unittest.TestCase):
                 "gke/cluster/seeded-b": checker.REPAIR_FLEET_APPLY.format(project_id="kube-agents-evals-3"),
                 "gke/host-cmek": checker.REPAIR_HOST_CMEK,
                 "gke/host-otel-scope": checker.REPAIR_HOST_OTEL_SCOPE.format(project_id="kube-agents-evals-3"),
+                "gke/host-autopilot": checker.REPAIR_HOST_AUTOPILOT,
                 "gke/state-bucket": checker.REPAIR_STATE_BUCKET.format(project_id="kube-agents-evals-3"),
             },
         )
@@ -5878,6 +7503,791 @@ class ForgePiecesTest(unittest.TestCase):
         forge = (pathlib.Path(__file__).resolve().parent.parent / "hack" / "ci-forge.sh").read_text()
         for name, value in (("FORGE_FIREWALL_RULE", checker.FORGE_FIREWALL_RULE), ("FORGE_DENY_RULE", checker.FORGE_DENY_RULE), ("FORGE_DNS_ZONE", checker.FORGE_DNS_ZONE), ("FORGE_VM_SERVICE_ACCOUNT_ID", checker.FORGE_VM_SA_ID), ("FORGE_NETWORK_TAG", checker.FORGE_NETWORK_TAG), ("FORGE_VM_NETWORK", checker.FORGE_NETWORK)):
             self.assertIn(f'readonly {name}="{value}"', forge, name)
+
+
+class GeminiApiKeyCheckTest(unittest.TestCase):
+    """The eval nightlies' Gemini Developer API key: minted and stored by
+    scripts/provision_ci_pool_gemini_key.sh, read back here from metadata and
+    IAM alone, never the key string or the secret's value."""
+
+    PROJECT = "kube-agents-evals-2"
+    KEY_NAME = "projects/123/locations/global/keys/abc"
+    ACCESSORS = (
+        "serviceAccount:prowjob-default-sa@kube-agents-prow.iam.gserviceaccount.com",
+        "serviceAccount:eval-baseline-recorder@kube-agents-prow.iam.gserviceaccount.com",
+    )
+    SCRIPT = pathlib.Path(__file__).resolve().parent / "provision_ci_pool_gemini_key.sh"
+
+    def _answers(self, targets=("generativelanguage.googleapis.com",), keys=1, version="ENABLED", accessors=ACCESSORS, keys_answer=None, clients=None):
+        restrictions = {"apiTargets": [{"service": t} for t in targets]}
+        restrictions.update(clients or {})
+        key = {"name": self.KEY_NAME, "displayName": "kube-agents-eval-gemini", "restrictions": restrictions}
+        probe = {"name": "projects/123/locations/global/keys/probe", "displayName": "kube-agents-eval-gemini-probe", "restrictions": {}}
+        out = [keys_answer or _ok(json.dumps([key] * keys + [probe]))]
+        out.append(_ok(json.dumps([{"name": "projects/123/secrets/kube-agents-eval-gemini-api-key/versions/1", "state": version}] if version else [])))
+        policy = {"bindings": [{"role": "roles/secretmanager.secretAccessor", "members": list(accessors)}]} if accessors else {}
+        out.append(_ok(json.dumps(policy)))
+        return out
+
+    def _check(self, answers):
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = answers
+            result = checker.check_gemini_api_key(self.PROJECT)
+        return result, [" ".join(c.args[0]) for c in run.call_args_list]
+
+    def test_a_project_with_key_secret_and_grants_passes(self):
+        result, argv = self._check(self._answers())
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        self.assertTrue(result.read)
+        self.assertEqual(result.warnings, [])
+        self.assertIn("gcloud services api-keys list", argv[0])
+        self.assertNotIn("--filter", argv[0])
+        self.assertIn("gcloud secrets versions list kube-agents-eval-gemini-api-key", argv[1])
+        self.assertIn("--limit=1", argv[1])
+        self.assertIn("gcloud secrets get-iam-policy kube-agents-eval-gemini-api-key", argv[2])
+        self.assertEqual(len(argv), 3)
+        # Metadata and IAM only: neither the key string nor the secret value.
+        for line in argv:
+            self.assertNotIn("get-key-string", line)
+            self.assertNotIn("versions access", line)
+            self.assertIn(f"--project={self.PROJECT}", line)
+
+    def test_a_key_whose_display_name_only_starts_with_the_name_is_ignored(self):
+        # _answers lists kube-agents-eval-gemini-probe, unrestricted, beside the key.
+        result, _ = self._check(self._answers())
+        self.assertTrue(result.passed, result.details)
+        self.assertFalse(any("probe" in d for d in result.details), result.details)
+        result, _ = self._check(self._answers(keys=0))
+        self.assertEqual([f.id for f in result.findings], [checker.FINDING_GEMINI_KEY_MISSING])
+
+    def test_a_missing_key_is_the_missing_finding_with_the_script_as_repair(self):
+        result, _ = self._check(self._answers(keys=0))
+        self.assertFalse(result.passed)
+        self.assertEqual([f.id for f in result.findings], [checker.FINDING_GEMINI_KEY_MISSING])
+        self.assertEqual(checker.FINDING_GEMINI_KEY_MISSING, "apikeys/gemini/missing")
+        self.assertIn(f"scripts/provision_ci_pool_gemini_key.sh {self.PROJECT}", result.findings[0].repair)
+
+    def test_a_key_with_an_extra_api_target_is_the_restriction_finding(self):
+        result, _ = self._check(self._answers(targets=("generativelanguage.googleapis.com", "aiplatform.googleapis.com")))
+        self.assertFalse(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["apikeys/gemini/restriction"])
+        finding = result.findings[0]
+        self.assertIn("aiplatform.googleapis.com", finding.observed)
+        self.assertIn(f"gcloud services api-keys update {self.KEY_NAME} --project={self.PROJECT} --api-target=service=generativelanguage.googleapis.com", finding.repair)
+        # A key with no restriction at all is the same finding.
+        result, _ = self._check(self._answers(targets=()))
+        self.assertEqual([f.id for f in result.findings], ["apikeys/gemini/restriction"])
+
+    def test_a_missing_secret_version_is_the_secret_missing_finding(self):
+        for version in ("", "DISABLED"):
+            with self.subTest(version=version):
+                result, _ = self._check(self._answers(version=version))
+                self.assertFalse(result.passed)
+                self.assertEqual([f.id for f in result.findings], [checker.FINDING_GEMINI_KEY_SECRET_MISSING])
+                self.assertIn(f"scripts/provision_ci_pool_gemini_key.sh {self.PROJECT}", result.findings[0].repair)
+        # An absent secret is the same finding, and its policy is not read.
+        answers = self._answers()
+        answers[1] = _fail("ERROR: (gcloud.secrets.versions.list) NOT_FOUND: Secret [projects/123/secrets/kube-agents-eval-gemini-api-key] not found or has no versions.")
+        result, argv = self._check(answers[:2])
+        self.assertEqual([f.id for f in result.findings], [checker.FINDING_GEMINI_KEY_SECRET_MISSING])
+        self.assertEqual(len(argv), 2)
+
+    def test_a_runner_without_accessor_is_an_accessor_finding_per_member(self):
+        result, _ = self._check(self._answers(accessors=self.ACCESSORS[:1]))
+        self.assertFalse(result.passed)
+        self.assertEqual([f.id for f in result.findings], [checker.FINDING_GEMINI_KEY_SECRET_ACCESSOR_PREFIX + self.ACCESSORS[1]])
+        self.assertTrue(result.findings[0].id.endswith(self.ACCESSORS[1]))
+        self.assertEqual(checker.FINDING_GEMINI_KEY_SECRET_ACCESSOR_PREFIX, "secrets/gemini-api-key/accessor/")
+        result, _ = self._check(self._answers(accessors=()))
+        self.assertEqual({f.id for f in result.findings}, {checker.FINDING_GEMINI_KEY_SECRET_ACCESSOR_PREFIX + m for m in self.ACCESSORS})
+
+    def test_a_denied_api_keys_list_is_unread_not_failed(self):
+        denied = _fail(next(e for e in DenialClassifierTest.REFUSALS if "(gcloud.services.api-keys.list)" in e))
+        result, _ = self._check(self._answers(keys_answer=denied))
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        self.assertTrue(any(isinstance(w, checker.Unread) and "PERMISSION_DENIED" in w for w in result.warnings), result.warnings)
+        self.assertIn("not checked", result.message)
+        # Every read refused: nothing read at all.
+        result, _ = self._check([denied] * 3)
+        self.assertTrue(result.passed)
+        self.assertFalse(result.read)
+        self.assertEqual(result.message, "Not checked")
+
+    # The target's number as `projects describe --format=value(projectNumber)`
+    # prints it; DenialClassifierTest.SERVICE_DISABLED names this number.
+    TARGET_NUMBER = _ok("123456789012\n")
+    OTHER_NUMBER = _ok("999999999999\n")
+
+    def test_a_project_the_key_script_never_ran_on_is_the_missing_findings_not_unread(self):
+        # The key script enables both APIs, so an unrepaired project answers
+        # SERVICE_DISABLED to both reads; that is the drift this check reports.
+        keys_off, secrets_off = DenialClassifierTest.SERVICE_DISABLED
+        self.assertIn("(gcloud.services.api-keys.list)", keys_off)
+        self.assertIn("(gcloud.secrets.versions.list)", secrets_off)
+        result, argv = self._check([_fail(keys_off), self.TARGET_NUMBER, _fail(secrets_off)])
+        self.assertFalse(result.passed)
+        self.assertTrue(result.read)
+        self.assertEqual([f.id for f in result.findings], [checker.FINDING_GEMINI_KEY_MISSING, checker.FINDING_GEMINI_KEY_SECRET_MISSING])
+        for finding in result.findings:
+            self.assertEqual(finding.repair, f"scripts/provision_ci_pool_gemini_key.sh {self.PROJECT}")
+        self.assertEqual(result.warnings, [])
+        # The number is read once, and the secret is absent, so its policy is not read.
+        self.assertEqual(len(argv), 3)
+        self.assertEqual(argv[1], f"gcloud projects describe {self.PROJECT} --format=value(projectNumber)")
+        # Each read alone: the other half still reads normally.
+        result, _ = self._check([_fail(keys_off), self.TARGET_NUMBER] + self._answers()[1:])
+        self.assertEqual([f.id for f in result.findings], [checker.FINDING_GEMINI_KEY_MISSING])
+        answers = self._answers()
+        result, _ = self._check([answers[0], _fail(secrets_off), self.TARGET_NUMBER])
+        self.assertEqual([f.id for f in result.findings], [checker.FINDING_GEMINI_KEY_SECRET_MISSING])
+
+    def test_a_service_disabled_that_names_the_project_by_id_needs_no_number(self):
+        keys_off = DenialClassifierTest.SERVICE_DISABLED[0].replace("123456789012", self.PROJECT)
+        result, argv = self._check([_fail(keys_off)] + self._answers()[1:])
+        self.assertEqual([f.id for f in result.findings], [checker.FINDING_GEMINI_KEY_MISSING])
+        self.assertFalse(any("projects describe" in line for line in argv), argv)
+
+    def test_a_service_disabled_that_names_another_project_is_unread(self):
+        # The caller's quota project (kube-agents-prow has no API Keys API)
+        # answers SERVICE_DISABLED for a project whose key is fine.
+        keys_off = DenialClassifierTest.SERVICE_DISABLED[0]
+        result, _ = self._check([_fail(keys_off), self.OTHER_NUMBER] + self._answers()[1:])
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        self.assertIn("the API key not checked", result.message)
+        self.assertTrue(
+            any(isinstance(w, checker.Unread) and "names project 123456789012, not kube-agents-evals-2 (999999999999)" in w for w in result.warnings),
+            result.warnings,
+        )
+        # A number that could not be read leaves it unread too.
+        denied = _fail(next(e for e in DenialClassifierTest.REFUSALS if "PERMISSION_DENIED" in e))
+        result, _ = self._check([_fail(keys_off), denied] + self._answers()[1:])
+        self.assertEqual(result.findings, [])
+        self.assertTrue(any(isinstance(w, checker.Unread) and "number could not be read" in w for w in result.warnings), result.warnings)
+
+    def test_a_bare_service_disabled_naming_no_project_is_unread(self):
+        bare = "ERROR: (gcloud.services.api-keys.list) PERMISSION_DENIED: The caller does not have permission.\n  reason: SERVICE_DISABLED"
+        result, argv = self._check([_fail(bare)] + self._answers()[1:])
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        self.assertTrue(any(isinstance(w, checker.Unread) and "names no project" in w for w in result.warnings), result.warnings)
+        self.assertFalse(any("projects describe" in line for line in argv), argv)
+
+    def test_a_failed_policy_read_leaves_the_accessors_unverified(self):
+        answers = self._answers()
+        answers[2] = _fail("boom")
+        result, _ = self._check(answers)
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        self.assertIn("the secret's accessors not checked", result.message)
+        self.assertTrue(any(isinstance(w, checker.Unread) and "accessors are unverified" in w for w in result.warnings), result.warnings)
+
+    def test_the_check_is_in_the_default_set_and_the_pool_state_checks(self):
+        self.assertEqual(checker.CHECK_GEMINI_KEY, "gemini_api_key")
+        self.assertEqual(checker.CHECK_DISPLAY_NAMES[checker.CHECK_GEMINI_KEY], "Gemini Developer API Key")
+        self.assertIn(checker.CHECK_GEMINI_KEY, checker.CHECK_IDS)
+        self.assertIn(checker.CHECK_GEMINI_KEY, checker.DEFAULT_CHECKS)
+        self.assertIn(checker.CHECK_GEMINI_KEY, checker.GCP_CHECKS)
+        self.assertIn(checker.CHECK_GEMINI_KEY, checker.POOL_STATE_CHECKS)
+        with mock.patch.object(checker, "check_gemini_api_key", return_value=checker.CheckResult("Gemini Developer API Key", True)) as check:
+            results = checker.run_checks(self.PROJECT, checks=[checker.CHECK_GEMINI_KEY])
+        check.assert_called_once_with(self.PROJECT)
+        self.assertEqual([r.check_id for r in results], [checker.CHECK_GEMINI_KEY])
+
+    def test_no_gemini_finding_is_lease_silent(self):
+        for finding_id in (
+            checker.FINDING_GEMINI_KEY_MISSING,
+            checker.FINDING_GEMINI_KEY_RESTRICTION,
+            checker.FINDING_GEMINI_KEY_SECRET_MISSING,
+            *(checker.FINDING_GEMINI_KEY_SECRET_ACCESSOR_PREFIX + m for m in self.ACCESSORS),
+        ):
+            self.assertIn(finding_id, checker.GEMINI_KEY_FINDINGS)
+            self.assertNotIn(finding_id, checker.LEASE_SILENT_FINDINGS)
+        # And every id the check can emit, so a new one cannot slip past.
+        cases = (self._answers(keys=0), self._answers(targets=()), self._answers(version="", accessors=()))
+        for answers in cases:
+            result, _ = self._check(answers)
+            self.assertTrue(result.findings)
+            for finding in result.findings:
+                self.assertIn(finding.id, checker.GEMINI_KEY_FINDINGS)
+                self.assertNotIn(finding.id, checker.LEASE_SILENT_FINDINGS)
+
+    def test_the_names_match_the_key_script(self):
+        script = self.SCRIPT.read_text()
+
+        def value(name):
+            match = re.search(rf'^readonly {name}="(.*)"$', script, re.M)
+            self.assertIsNotNone(match, f"{name} is gone from {self.SCRIPT.name}")
+            return match.group(1)
+
+        self.assertEqual(checker.GEMINI_KEY_DISPLAY_NAME, value("GEMINI_KEY_DISPLAY_NAME"))
+        self.assertEqual(checker.GEMINI_KEY_SECRET_NAME, value("GEMINI_KEY_SECRET_NAME"))
+        self.assertEqual(checker.GEMINI_KEY_API_TARGET, value("GEMINI_KEY_API_TARGET"))
+        self.assertEqual(checker.GEMINI_KEY_ACCESSOR_ROLE, value("GEMINI_KEY_ACCESSOR_ROLE"))
+        self.assertEqual(
+            list(checker.GEMINI_KEY_SECRET_ACCESSORS),
+            [f"serviceAccount:{email}" for email in value("GEMINI_KEY_SECRET_ACCESSORS").split()],
+        )
+        self.assertEqual(checker.GEMINI_KEY_SECRET_ACCESSORS, (checker.PROW_RUNNER_MEMBER, checker.NIGHTLY_RUNNER_MEMBER))
+        self.assertEqual(list(checker.GEMINI_KEY_CLIENT_RESTRICTIONS), value("GEMINI_KEY_CLIENT_RESTRICTIONS").split())
+        self.assertEqual(checker.GEMINI_KEY_SCRIPT, "scripts/provision_ci_pool_gemini_key.sh")
+        self.assertTrue((checker._ROOT / checker.GEMINI_KEY_SCRIPT).is_file())
+
+    def test_the_health_bot_reads_the_check_without_a_role_that_reads_key_strings(self):
+        # securityReviewer carries apikeys.keys.list, secretmanager.versions.list
+        # and secretmanager.secrets.getIamPolicy. apiKeysViewer carries
+        # apikeys.keys.getKeyString, so the bot never holds it.
+        self.assertNotIn("roles/serviceusage.apiKeysViewer", checker.POOL_STATE_READER_ROLES)
+        self.assertNotIn("roles/secretmanager.viewer", checker.POOL_STATE_READER_ROLES)
+        self.assertEqual(checker.GCLOUD_SURFACE_READ_ROLES["secrets"], ("roles/iam.securityReviewer",))
+        self.assertEqual(checker.GCLOUD_SURFACE_READ_ROLES["services"], ("roles/iam.securityReviewer",))
+        script = self.SCRIPT.read_text()
+        self.assertNotIn("roles/secretmanager.viewer", script)
+        self.assertNotIn(checker.CI_HEALTH_BOT_MEMBER.split(":", 1)[1], script)
+
+    def test_a_key_with_a_client_restriction_is_the_restriction_finding_with_two_commands(self):
+        for field in checker.GEMINI_KEY_CLIENT_RESTRICTIONS:
+            with self.subTest(field=field):
+                result, _ = self._check(self._answers(clients={field: {}}))
+                self.assertFalse(result.passed)
+                self.assertEqual([f.id for f in result.findings], [checker.FINDING_GEMINI_KEY_RESTRICTION])
+                finding = result.findings[0]
+                self.assertIn(field, finding.observed)
+                clear = f"gcloud services api-keys update {self.KEY_NAME} --project={self.PROJECT} --clear-restrictions"
+                target = f"gcloud services api-keys update {self.KEY_NAME} --project={self.PROJECT} --api-target=service=generativelanguage.googleapis.com"
+                self.assertEqual(finding.repair, f"{clear} && {target}")
+        self.assertEqual(
+            set(checker.GEMINI_KEY_CLIENT_RESTRICTIONS),
+            {"browserKeyRestrictions", "serverKeyRestrictions", "androidKeyRestrictions", "iosKeyRestrictions"},
+        )
+
+    def test_the_generative_language_api_is_the_project_checks_read_not_this_ones(self):
+        # REQUIRED_APIS carries it, so check_project_and_apis reports it off as
+        # apis/generativelanguage.googleapis.com; this check does not list services.
+        self.assertIn(checker.GEMINI_KEY_API_TARGET, checker.REQUIRED_APIS)
+        _, argv = self._check(self._answers())
+        self.assertFalse(any("gcloud services list" in line for line in argv), argv)
+        enabled = checker.REQUIRED_APIS - {checker.GEMINI_KEY_API_TARGET}
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(json.dumps({"projectNumber": "123456"})), _ok("\n".join(sorted(enabled)))]
+            _, result = checker.check_project_and_apis(self.PROJECT)
+        self.assertFalse(result.passed)
+        self.assertEqual([f.id for f in result.findings], [f"apis/{checker.GEMINI_KEY_API_TARGET}"])
+
+
+class PostMergeSyncCheckTest(unittest.TestCase):
+    """check_post_merge_sync: the deploy key's secret, the reconciler's grant on it, and the two seeded files."""
+
+    _DECL, _BUDGET = checker.POST_MERGE_SYNC_SEEDED_PATHS
+    _ENABLED = _ok(json.dumps([{"state": "ENABLED"}]))
+    _GRANTED = _ok(json.dumps({"bindings": [{"role": "roles/secretmanager.secretAccessor", "members": [checker.FLEET_RECONCILER_MEMBER]}]}))
+    _PRESENT = (checker.GITHUB_PATH_PRESENT, "{}")
+
+    def _run(self, versions=None, policy=None, paths=None):
+        answers = {"versions": versions or self._ENABLED, "get-iam-policy": policy or self._GRANTED}
+        files = {self._DECL: self._PRESENT, self._BUDGET: self._PRESENT, **(paths or {})}
+        calls = []
+
+        def run_cmd(cmd, *args, **kwargs):
+            calls.append(cmd)
+            return answers[cmd[2]]
+
+        with mock.patch.object(checker, "run_cmd", side_effect=run_cmd), mock.patch.object(
+            checker, "_gitops_path_state", side_effect=lambda repo, path, raw=False: files[path]
+        ), mock.patch.object(checker, "_gitops_repo_slug", return_value="gke-agentic/p-infra"):
+            return checker.check_post_merge_sync("p"), calls
+
+    def test_everything_in_place_passes(self):
+        result, calls = self._run()
+        self.assertTrue(result.passed, result.message)
+        self.assertTrue(all("access" not in cmd for cmd in calls), "never reads the key")
+
+    def test_a_missing_secret_fails_with_the_script_as_repair(self):
+        result, calls = self._run(versions=_fail("ERROR: NOT_FOUND: Secret not found"))
+        self.assertFalse(result.passed)
+        self.assertIn(checker.POST_MERGE_SYNC_SCRIPT, result.message)
+        self.assertFalse(any(cmd[2] == "get-iam-policy" for cmd in calls))
+
+    def test_a_disabled_latest_version_fails(self):
+        result, _ = self._run(versions=_ok(json.dumps([{"state": "DISABLED"}])))
+        self.assertFalse(result.passed)
+        self.assertIn("DISABLED", result.message)
+
+    def test_a_missing_accessor_grant_fails(self):
+        result, _ = self._run(policy=_ok(json.dumps({"bindings": []})))
+        self.assertFalse(result.passed)
+        self.assertIn("lacks roles/secretmanager.secretAccessor", result.message)
+
+    def test_a_missing_seeded_file_fails(self):
+        for path in (self._DECL, self._BUDGET):
+            with self.subTest(path=path):
+                result, _ = self._run(paths={path: (checker.GITHUB_PATH_ABSENT, "")})
+                self.assertFalse(result.passed)
+                self.assertIn(path, result.message)
+
+    def test_a_partial_read_passes_with_warnings_not_unchecked(self):
+        result, _ = self._run(paths={self._BUDGET: (checker.GITHUB_PATH_UNREAD, "HTTP 403")})
+        self.assertTrue(result.passed)
+        self.assertIs(result.read, True)
+        self.assertNotEqual(checker.report_status(result), checker.REPORT_STATUS_UNCHECKED)
+
+    def test_nothing_read_is_unchecked(self):
+        refused = _fail("ERROR: PERMISSION_DENIED: Permission 'secretmanager.versions.list' denied")
+        unread = (checker.GITHUB_PATH_UNREAD, "HTTP 403")
+        result, _ = self._run(versions=refused, policy=refused, paths={self._DECL: unread, self._BUDGET: unread})
+        self.assertTrue(result.passed)
+        self.assertIs(result.read, False)
+
+    def test_a_policy_read_error_is_unverified_not_a_missing_grant(self):
+        result, _ = self._run(policy=_fail("ERROR: (gcloud.secrets.get-iam-policy) INVALID_ARGUMENT: unexpected"))
+        self.assertTrue(result.passed, result.message)
+        self.assertTrue(any("grant is unverified" in w for w in result.warnings))
+
+    def test_a_refused_version_read_still_reads_the_grant(self):
+        result, calls = self._run(versions=_fail("ERROR: PERMISSION_DENIED: Permission 'secretmanager.versions.list' denied"))
+        self.assertTrue(any(cmd[2] == "get-iam-policy" for cmd in calls))
+
+    def test_a_missing_secret_is_reported_once(self):
+        result, _ = self._run(versions=_fail("ERROR: NOT_FOUND: Secret not found"))
+        self.assertEqual(sum(f"secret {checker.POST_MERGE_SYNC_SECRET}" in line for line in result.details), 1)
+
+    def test_a_404_names_both_readings(self):
+        result, _ = self._run(paths={self._BUDGET: (checker.GITHUB_PATH_ABSENT, "")})
+        self.assertIn("or this token cannot read the repository", result.message)
+
+    def test_the_constants_are_the_provisioning_scripts(self):
+        script = (checker._ROOT / checker.POST_MERGE_SYNC_SCRIPT).read_text()
+        self.assertIn(f'readonly DEPLOY_KEY_SECRET_NAME="{checker.POST_MERGE_SYNC_SECRET}"', script)
+        self.assertIn(f'readonly DEPLOY_KEY_ACCESSOR_ROLE="{checker.POST_MERGE_SYNC_ACCESSOR_ROLE}"', script)
+        self.assertIn(f'readonly DECLARATION_PATH="{self._DECL}"', script)
+        self.assertIn(f'readonly BUDGET_PATH="{self._BUDGET}"', script)
+
+    def test_it_is_opt_in_and_needs_gh(self):
+        self.assertNotIn(checker.CHECK_POST_MERGE_SYNC, checker.DEFAULT_CHECKS)
+        self.assertIn(checker.CHECK_POST_MERGE_SYNC, checker.CHECK_IDS)
+        self.assertIn(checker.CHECK_POST_MERGE_SYNC, checker.GITHUB_CHECKS)
+
+
+class DriftAuditIngressTest(unittest.TestCase):
+    """check_drift_audit_ingress: the topic and the runners' publish grant, the
+    subscription and the detector's grants, the sink and its writer's grant
+    (#2424, #2616 step 4)."""
+
+    PROJECT = "kube-agents-evals-9"
+    TOPIC = f"projects/{PROJECT}/topics/{checker.DRIFT_INGRESS_TOPIC}"
+    SUB = f"projects/{PROJECT}/subscriptions/{checker.DRIFT_INGRESS_SUBSCRIPTION}"
+    WRITER = "serviceAccount:service-123@gcp-sa-logging.iam.gserviceaccount.com"
+    GSA = f"serviceAccount:kubeagents-platform-gsa@{PROJECT}.iam.gserviceaccount.com"
+    DENIED = "ERROR: (gcloud.pubsub.topics.list) PERMISSION_DENIED: User not authorized to perform this action."
+    DISABLED = (
+        "ERROR: (gcloud.pubsub.topics.list) PERMISSION_DENIED: Cloud Pub/Sub API has not been used in project "
+        f"{PROJECT} before or it is disabled. reason: SERVICE_DISABLED"
+    )
+
+    def answers(self, topics=True, sub_topic=True, sink=True, destination=True, disabled=False, writer_granted=True,
+                publishers=None, detector_roles=None, refuse=(), errors=None):
+        """A fake run_cmd for the reads. `refuse` names reads (by argv text) that
+        are denied; `errors` maps argv text to a stderr to fail with."""
+        publishers = checker.DRIFT_INGRESS_TOPIC_PUBLISHERS if publishers is None else publishers
+        detector_roles = checker.DRIFT_INGRESS_DETECTOR_ROLES if detector_roles is None else detector_roles
+        def run(cmd, *args, **kwargs):
+            what = " ".join(cmd[1:4])
+            for denied in refuse:
+                if denied in " ".join(cmd):
+                    return 1, "", self.DENIED
+            for key, err in (errors or {}).items():
+                if key in " ".join(cmd):
+                    return 1, "", err
+            if what == "pubsub topics list":
+                return 0, json.dumps([{"name": self.TOPIC}] if topics else [{"name": f"projects/{self.PROJECT}/topics/other"}]), ""
+            if what == "pubsub subscriptions list":
+                return 0, json.dumps([{"name": self.SUB, "topic": self.TOPIC if sub_topic else "_deleted-topic_"}]), ""
+            if what == "logging sinks list":
+                if not sink:
+                    return 0, "[]", ""
+                entry = {"name": checker.DRIFT_INGRESS_SINK, "destination": f"pubsub.googleapis.com/{self.TOPIC}" if destination else "storage.googleapis.com/b", "writerIdentity": self.WRITER}
+                if disabled:
+                    entry["disabled"] = True
+                return 0, json.dumps([entry]), ""
+            if what == "pubsub topics get-iam-policy":
+                members = list(publishers) + ([self.WRITER] if writer_granted else [])
+                return 0, json.dumps({"bindings": [{"role": checker.DRIFT_INGRESS_PUBLISHER_ROLE, "members": members}]}), ""
+            if what == "pubsub subscriptions get-iam-policy":
+                return 0, json.dumps({"bindings": [{"role": role, "members": [self.GSA]} for role in detector_roles]}), ""
+            raise AssertionError(f"unexpected command {cmd}")
+        return run
+
+    def check(self, **kwargs):
+        with mock.patch.object(checker, "run_cmd", side_effect=self.answers(**kwargs)):
+            return checker.check_drift_audit_ingress(self.PROJECT)
+
+    def ids(self, result):
+        return sorted(f.id for f in result.findings)
+
+    def test_a_complete_ingress_passes(self):
+        result = self.check()
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual((result.findings, result.read, result.message), ([], True, "Topic, subscription, sink and their grants in place"))
+
+    def test_each_missing_or_wrong_piece_is_its_own_finding(self):
+        prow, nightly = checker.DRIFT_INGRESS_TOPIC_PUBLISHERS
+        cases = {
+            "topic": ([checker.FINDING_DRIFT_INGRESS_TOPIC_MISSING], dict(topics=False)),
+            "subscription topic": ([checker.FINDING_DRIFT_INGRESS_SUBSCRIPTION_TOPIC], dict(sub_topic=False)),
+            "sink": ([checker.FINDING_DRIFT_INGRESS_SINK_MISSING], dict(sink=False)),
+            "destination": ([checker.FINDING_DRIFT_INGRESS_SINK_DESTINATION], dict(destination=False)),
+            "disabled sink": ([checker.FINDING_DRIFT_INGRESS_SINK_DISABLED], dict(disabled=True)),
+            "writer grant": ([checker.FINDING_DRIFT_INGRESS_SINK_WRITER], dict(writer_granted=False)),
+            "runner grant": ([checker.FINDING_DRIFT_INGRESS_PUBLISHER_PREFIX + nightly], dict(publishers=(prow,))),
+            "detector grant": ([checker.FINDING_DRIFT_INGRESS_DETECTOR_PREFIX + "roles/pubsub.subscriber"], dict(detector_roles=("roles/pubsub.viewer",))),
+        }
+        for label, (expected, kwargs) in cases.items():
+            with self.subTest(label):
+                result = self.check(**kwargs)
+                self.assertFalse(result.passed)
+                self.assertEqual(self.ids(result), expected)
+                for finding in result.findings:
+                    self.assertIn("enable_drift_pubsub", finding.repair)
+                    self.assertIn(finding.id, checker.LEASE_SILENT_FINDINGS)
+                    self.assertIn(finding.id, checker.DRIFT_INGRESS_FINDINGS)
+
+    def test_the_partial_apply_2616_found_is_a_missing_sink(self):
+        """Topic, subscription and grants made, the apply died before the sink:
+        the state six pool projects were left in, which a subscription-only
+        check read as done."""
+        self.assertEqual(self.ids(self.check(sink=False)), [checker.FINDING_DRIFT_INGRESS_SINK_MISSING])
+
+    def test_pubsub_disabled_here_is_the_topic_and_subscription_absent(self):
+        """The drift module enables Pub/Sub; a project it never reached refuses
+        both lists with SERVICE_DISABLED, which is absence, not a refused read."""
+        result = self.check(sink=False, errors={"pubsub topics list": self.DISABLED, "pubsub subscriptions list": self.DISABLED.replace("topics", "subscriptions")})
+        self.assertEqual(
+            self.ids(result),
+            sorted([checker.FINDING_DRIFT_INGRESS_TOPIC_MISSING, checker.FINDING_DRIFT_INGRESS_SUBSCRIPTION_MISSING, checker.FINDING_DRIFT_INGRESS_SINK_MISSING]),
+        )
+        self.assertEqual(result.warnings, [])
+
+    def test_a_refused_read_leaves_its_piece_unverified_not_missing(self):
+        result = self.check(refuse=("logging",))
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        self.assertTrue(any("Log Router sinks" in w for w in result.warnings))
+        self.assertIn("the sink", result.message.split("verified;")[1])
+
+    def test_a_list_call_failing_in_an_unknown_way_is_unverified_not_missing(self):
+        """A list call reports an empty project as `[]`, so an unknown failure,
+        an empty reply or a reply that is not a list says nothing about absence
+        (lapis2002's review of #8859): no finding, the piece unverified."""
+        unknown = "ERROR: (gcloud.pubsub.topics.list) INVALID_ARGUMENT: bad request"
+        replies = {
+            "unknown failure": (1, "", unknown),
+            "exit 127": (127, "", "gcloud: not found"),
+            "empty stderr": (1, "", ""),
+            "empty reply": (0, "", ""),
+            "null": (0, "null", ""),
+            "an object": (0, "{}", ""),
+        }
+        for label, reply in replies.items():
+            with self.subTest(label):
+                base = self.answers()
+                def run(cmd, *args, **kwargs):
+                    return reply if " ".join(cmd[1:4]).endswith(" list") else base(cmd, *args, **kwargs)
+                with mock.patch.object(checker, "run_cmd", side_effect=run):
+                    result = checker.check_drift_audit_ingress(self.PROJECT)
+                self.assertEqual(result.findings, [])
+                self.assertTrue(result.passed, result.details)
+                self.assertFalse(result.read)
+                self.assertEqual(result.message, "Not checked")
+
+    def test_an_unread_list_does_not_claim_the_writer_grant_verified(self):
+        for refused in ("pubsub topics list", "logging sinks list"):
+            with self.subTest(refused=refused):
+                result = self.check(refuse=(refused,))
+                self.assertTrue(result.passed)
+                self.assertIn("the topic's publish grants", result.message.split("verified;")[-1], result.message)
+
+    def test_a_refused_policy_read_is_unverified(self):
+        result = self.check(refuse=("get-iam-policy",))
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        unchecked = result.message.split("verified;")[-1]
+        self.assertIn("the topic's publish grants", unchecked)
+        self.assertIn("the detector's grants", unchecked)
+
+    def test_a_policy_read_that_fails_otherwise_is_unverified_not_missing(self):
+        """The resource was just listed, so a policy read that fails for another
+        reason, or answers nothing, is the grants unverified, never all missing."""
+        for label, errors in (
+            ("invalid argument", {"get-iam-policy": "ERROR: (gcloud.pubsub.topics.get-iam-policy) INVALID_ARGUMENT: bad request"}),
+            ("not found", {"get-iam-policy": "ERROR: (gcloud.pubsub.topics.get-iam-policy) NOT_FOUND: Resource not found"}),
+        ):
+            with self.subTest(label):
+                result = self.check(errors=errors)
+                self.assertTrue(result.passed, result.details)
+                self.assertEqual(result.findings, [])
+                self.assertIn("the detector's grants", result.message.split("verified;")[-1])
+        for out in ("", "null"):
+            with self.subTest(empty=out):
+                base = self.answers()
+                def run(cmd, *args, **kwargs):
+                    return (0, out, "") if "get-iam-policy" in cmd else base(cmd, *args, **kwargs)
+                with mock.patch.object(checker, "run_cmd", side_effect=run):
+                    result = checker.check_drift_audit_ingress(self.PROJECT)
+                self.assertTrue(result.passed, result.details)
+                self.assertEqual(result.findings, [])
+
+    def test_every_read_refused_is_not_checked(self):
+        result = self.check(refuse=("pubsub", "logging"))
+        self.assertEqual((result.passed, result.read, result.message), (True, False, "Not checked"))
+
+    def test_the_scan_runs_it_and_its_reads_need_no_new_role(self):
+        self.assertIn(checker.CHECK_DRIFT_INGRESS, checker.POOL_STATE_CHECKS)
+        for surface in ("pubsub", "logging"):
+            self.assertEqual(checker.GCLOUD_SURFACE_READ_ROLES[surface], ("roles/iam.securityReviewer",))
+        self.assertIn("roles/iam.securityReviewer", checker.POOL_STATE_READER_ROLES)
+
+    def test_the_names_and_grants_are_the_composition_s(self):
+        root = Path(__file__).resolve().parents[1]
+        variables = (root / "terraform" / "examples" / "full-install" / "variables.tf").read_text()
+        for var, value in (("drift_pubsub_topic", checker.DRIFT_INGRESS_TOPIC), ("drift_pubsub_subscription", checker.DRIFT_INGRESS_SUBSCRIPTION), ("drift_pubsub_sink", checker.DRIFT_INGRESS_SINK)):
+            block = variables.split(f'variable "{var}" {{', 1)[1].split("\n}", 1)[0]
+            self.assertIn(f'default     = "{value}"', block, var)
+        self.assertIn(f'EVAL_DRIFT_SUBSCRIPTION="{checker.DRIFT_INGRESS_SUBSCRIPTION}"', (root / "hack" / "ci-deploy.sh").read_text())
+        module = (root / "terraform" / "modules" / "drift-pubsub" / "main.tf").read_text()
+        for role in checker.DRIFT_INGRESS_DETECTOR_ROLES:
+            self.assertIn(f'"{role}"', module, role)
+        provision = (root / "scripts" / "provision_ci_pool_project.sh").read_text()
+        # The provisioner writes its tfvars from scripts/pool_install_inputs.py.
+        self.assertIn('python3 "${REPO_ROOT}/scripts/pool_install_inputs.py"', provision)
+        self.assertEqual(checker.pool_install_inputs.inputs("p")["drift_pubsub_topic_publishers"], list(checker.DRIFT_INGRESS_TOPIC_PUBLISHERS))
+
+
+class PoolInstallReconcileCheckTest(unittest.TestCase):
+    """check_pool_install_reconcile and check_pool_install_marker: the
+    reconciler's exact roles and the marker, each finding a warning on a
+    check that never fails."""
+
+    PROJECT = "kube-agents-evals-3"
+    NOW = 1_800_000_000.0
+
+    def _run(self, roles=None, marker="current", check="roles", changed_days_ago=10, policy_err=None, marker_err="ERROR: (gcloud.storage.cat) The following URLs matched no objects or files", conditional=()):
+        roles = checker.POOL_INSTALL_RECONCILER_ROLES if roles is None else roles
+        bindings = [{"role": role, "members": [checker.POOL_INSTALL_RECONCILER_MEMBER]} for role in sorted(roles)]
+        bindings.extend({"role": role, "members": [checker.POOL_INSTALL_RECONCILER_MEMBER], "condition": {"title": "until 2030"}} for role in conditional)
+        bindings.append({"role": "roles/owner", "members": ["user:someone@example.com"], "condition": {"title": "until 2030"}})
+        bindings.append({"role": "roles/editor", "members": ["user:someone@example.com"]})
+        if marker == "current":
+            marker = json.dumps({"schema_version": 1, "targets_hash": checker.pool_install_inputs.targets_hash(self.PROJECT)})
+
+        def run_cmd(cmd, *args, **kwargs):
+            if cmd[:3] == ["gcloud", "projects", "get-iam-policy"]:
+                return _fail(policy_err) if policy_err else _ok(json.dumps({"bindings": bindings}))
+            if cmd[:3] == ["gcloud", "storage", "cat"]:
+                self.assertEqual(cmd[3], f"gs://{self.PROJECT}-tf-state/full-install/applied.json")
+                return _fail(marker_err) if marker is None else _ok(marker)
+            if cmd[0] == "git":
+                pathspec = cmd[cmd.index("--") + 1:]
+                self.assertEqual(pathspec, checker.pool_install_inputs.tree_pathspecs(), "the grace clock reads the files the hash covers, and no other")
+                return _fail("not a git repository") if changed_days_ago is None else _ok(f"{int(self.NOW - changed_days_ago * 86400)}\n")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with mock.patch.object(checker, "run_cmd", side_effect=run_cmd):
+            if check == "marker":
+                return checker.check_pool_install_marker(self.PROJECT, now=self.NOW)
+            return checker.check_pool_install_reconcile(self.PROJECT)
+
+    def test_the_listed_roles_and_a_current_marker_pass_clean(self):
+        for check, message in (("roles", "Reconciler roles as listed"), ("marker", "Marker current")):
+            result = self._run(check=check)
+            self.assertTrue(result.passed)
+            self.assertEqual((result.warnings, result.findings), ([], []))
+            self.assertEqual(result.message, message)
+            self.assertIs(result.read, True)
+
+    def test_each_check_makes_its_own_read_only(self):
+        seen = []
+
+        def run_cmd(cmd, *args, **kwargs):
+            seen.append(cmd[:3])
+            return _ok("{}")
+
+        with mock.patch.object(checker, "run_cmd", side_effect=run_cmd):
+            checker.check_pool_install_reconcile(self.PROJECT)
+            self.assertEqual(seen, [["gcloud", "projects", "get-iam-policy"]], "the scan's role check reads no object in the state bucket")
+
+    def test_a_missing_role_is_a_warning_with_its_grant_and_never_a_failure(self):
+        result = self._run(roles=checker.POOL_INSTALL_RECONCILER_ROLES - {"roles/pubsub.admin"})
+        self.assertTrue(result.passed, "the grants are made after this check merges, so it must not read as drift on every project")
+        self.assertEqual(
+            {f.id: f.repair for f in result.findings},
+            {"iam/pool-install-reconciler/missing/roles/pubsub.admin": checker._project_binding(self.PROJECT, checker.POOL_INSTALL_RECONCILER_MEMBER, "roles/pubsub.admin")},
+        )
+        self.assertEqual(len(result.warnings), 1)
+        self.assertNotIsInstance(result.warnings[0], checker.Unread)
+        self.assertEqual(checker.report_status(result), checker.REPORT_STATUS_PASS)
+
+    def test_no_grant_at_all_names_every_role_and_still_passes(self):
+        result = self._run(roles=set())
+        self.assertTrue(result.passed)
+        self.assertEqual({f.id for f in result.findings}, {f"iam/pool-install-reconciler/missing/{role}" for role in checker.POOL_INSTALL_RECONCILER_ROLES})
+
+    def test_an_extra_role_is_a_warning_with_its_removal(self):
+        result = self._run(roles=checker.POOL_INSTALL_RECONCILER_ROLES | {"roles/container.admin"})
+        self.assertTrue(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["iam/pool-install-reconciler/extra/roles/container.admin"])
+        self.assertEqual(result.findings[0].repair, checker._project_binding(self.PROJECT, checker.POOL_INSTALL_RECONCILER_MEMBER, "roles/container.admin", remove=True))
+
+    def test_a_conditional_extra_role_is_a_warning_too(self):
+        result = self._run(conditional=["roles/owner"])
+        self.assertTrue(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["iam/pool-install-reconciler/extra/roles/owner"])
+
+    def test_a_conditional_grant_of_a_listed_role_is_missing_and_not_extra(self):
+        result = self._run(roles=checker.POOL_INSTALL_RECONCILER_ROLES - {"roles/pubsub.admin"}, conditional=["roles/pubsub.admin"])
+        self.assertTrue(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["iam/pool-install-reconciler/missing/roles/pubsub.admin"])
+
+    def test_a_missing_marker_warns_only_after_two_daily_passes(self):
+        fresh = self._run(check="marker", marker=None, changed_days_ago=1)
+        self.assertEqual((fresh.passed, fresh.warnings, fresh.findings), (True, [], []))
+        stale = self._run(check="marker", marker=None, changed_days_ago=3)
+        self.assertTrue(stale.passed)
+        self.assertEqual([f.id for f in stale.findings], [checker.FINDING_POOL_INSTALL_MARKER_MISSING])
+        unknown = self._run(check="marker", marker=None, changed_days_ago=None)
+        self.assertEqual([f.id for f in unknown.findings], [checker.FINDING_POOL_INSTALL_MARKER_MISSING], "git could not say when the targets changed")
+
+    def test_a_marker_behind_warns_only_after_two_daily_passes(self):
+        behind = json.dumps({"schema_version": 1, "targets_hash": "an older hash"})
+        self.assertEqual(self._run(check="marker", marker=behind, changed_days_ago=1).findings, [])
+        current = checker.pool_install_inputs.targets_hash(self.PROJECT)
+        no_schema = json.dumps({"targets_hash": current})
+        other_schema = json.dumps({"schema_version": 2, "targets_hash": current})
+        for body in (behind, "not json", "[]", no_schema, other_schema):
+            stale = self._run(check="marker", marker=body, changed_days_ago=3)
+            self.assertTrue(stale.passed)
+            self.assertEqual([f.id for f in stale.findings], [checker.FINDING_POOL_INSTALL_MARKER_BEHIND], body)
+
+    def test_a_refused_read_is_unread_and_not_a_finding(self):
+        for result in (
+            self._run(check="marker", marker=None, marker_err="ERROR: (gcloud.storage.cat) HTTPError 403: caller does not have storage.objects.get access"),
+            self._run(policy_err="ERROR: (gcloud.projects.get-iam-policy) PERMISSION_DENIED"),
+        ):
+            self.assertEqual(result.findings, [])
+            self.assertEqual([type(w) for w in result.warnings], [checker.Unread])
+            self.assertEqual((result.passed, result.message, result.read), (True, "Not checked", False))
+            self.assertEqual(checker.report_status(result), checker.REPORT_STATUS_UNCHECKED)
+
+    def test_the_marker_is_behind_once_a_tracked_install_file_changes(self):
+        # A marker written at another tree: a change inside a listed target.
+        old = checker.pool_install_inputs.targets_hash(self.PROJECT, tree="0" * 64)
+        self.assertNotEqual(old, checker.pool_install_inputs.targets_hash(self.PROJECT))
+        stale = self._run(check="marker", marker=json.dumps({"schema_version": 1, "targets_hash": old}), changed_days_ago=3)
+        self.assertEqual([f.id for f in stale.findings], [checker.FINDING_POOL_INSTALL_MARKER_BEHIND])
+        with mock.patch.object(checker.pool_install_inputs, "targets_hash", side_effect=checker.pool_install_inputs.TreeError("git ls-tree HEAD exited 128")):
+            unread = self._run(check="marker", marker=json.dumps({"schema_version": 1, "targets_hash": old}))
+        self.assertEqual((unread.passed, unread.message, unread.read, unread.findings), (True, "Not checked", False, []))
+        self.assertEqual([type(w) for w in unread.warnings], [checker.Unread])
+
+    def test_a_readme_only_commit_under_the_stack_does_not_move_the_clock(self):
+        inputs = checker.pool_install_inputs
+        stack = Path(inputs.STACK_SUBDIR)
+
+        def git(repo, *args, when=None):
+            env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+            if when is not None:
+                env.update(GIT_AUTHOR_DATE=f"{when} +0000", GIT_COMMITTER_DATE=f"{when} +0000")
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=env)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / stack).mkdir(parents=True)
+            git(repo, "init", "-q")
+            (repo / stack / "main.tf").write_text("# stack\n")
+            (repo / stack / inputs.TARGETS_FILE_NAME).write_text("[]\n")
+            git(repo, "add", ".")
+            git(repo, "commit", "-q", "-m", "stack", when=1_700_000_000)
+            with mock.patch.object(inputs, "REPO_ROOT", repo), mock.patch.object(checker, "_ROOT", repo):
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_700_000_000.0)
+                (repo / stack / "README.md").write_text("words\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "readme", when=1_700_500_000)
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_700_000_000.0, "a README is not in the hash, so it does not restart the grace")
+                (repo / stack / "main.tf").write_text("# stack, changed\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "tf", when=1_700_900_000)
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_700_900_000.0)
+                # A terraform test file is in no plan and not in the hash.
+                (repo / stack / "tftests").mkdir()
+                (repo / stack / "tftests" / "x.tftest.hcl").write_text("run {}\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "tftest", when=1_701_000_000)
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_700_900_000.0)
+                # A commit that only deletes a covered file moves the hash, and the clock.
+                (repo / stack / "extra.tf").write_text("# extra\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "extra", when=1_701_100_000)
+                before = inputs.tree_hash(subprocess.run(["git", "-C", str(repo), *inputs.ls_tree_args("HEAD")], capture_output=True, text=True, check=True).stdout)
+                git(repo, "rm", "-q", str(stack / "extra.tf"))
+                git(repo, "commit", "-q", "-m", "delete only", when=1_701_200_000)
+                after = inputs.tree_hash(subprocess.run(["git", "-C", str(repo), *inputs.ls_tree_args("HEAD")], capture_output=True, text=True, check=True).stdout)
+                self.assertNotEqual(before, after)
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_701_200_000.0, "a deletion-only commit restarts the grace")
+                (repo / stack / "README.md").write_text("more words\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "readme again", when=1_701_300_000)
+                self.assertEqual(checker._pool_install_inputs_changed_at(), 1_701_200_000.0)
+            with mock.patch.object(checker, "_ROOT", repo / "absent"):
+                self.assertIsNone(checker._pool_install_inputs_changed_at(), "git cannot say")
+
+    def test_the_role_check_is_in_the_scan_and_the_marker_check_is_hand_run_only(self):
+        self.assertIn(checker.CHECK_POOL_INSTALL_RECONCILE, checker.POOL_STATE_CHECKS)
+        self.assertNotIn(checker.CHECK_POOL_INSTALL_MARKER, checker.POOL_STATE_CHECKS, "the scan's identity cannot read an object in the state bucket")
+        for check in (checker.CHECK_POOL_INSTALL_RECONCILE, checker.CHECK_POOL_INSTALL_MARKER):
+            self.assertNotIn(check, checker.DEFAULT_CHECKS)
+        self.assertEqual(checker.parse_checks("pool_install_reconcile,pool_install_marker"), ["pool_install_reconcile", "pool_install_marker"])
+
+    def test_the_marker_and_the_identity_are_the_reconciles(self):
+        script = (checker._ROOT / "hack" / "pool_install_reconcile.py").read_text()
+        self.assertIn('MARKER_OBJECT_TEMPLATE = "%s"' % checker.POOL_INSTALL_MARKER_OBJECT_TEMPLATE.replace("{project_id}", "{project}"), script)
+        self.assertIn('MARKER_KEY_HASH = "%s"' % checker.POOL_INSTALL_MARKER_HASH_KEY, script)
+        self.assertIn('MARKER_KEY_SCHEMA = "%s"' % checker.POOL_INSTALL_MARKER_SCHEMA_KEY, script)
+        self.assertIn("MARKER_SCHEMA_VERSION = %d" % checker.POOL_INSTALL_MARKER_SCHEMA_VERSION, script)
+        for path in checker.pool_install_inputs.TREE_PATHS:
+            self.assertTrue((checker._ROOT / path).exists(), path)
+
+
+class PoolInstallReconcilerRolesMatchGrantersTest(unittest.TestCase):
+    """POOL_INSTALL_RECONCILER_ROLES and its member must equal the provisioning loop and the runbook's block."""
+
+    _VAR = "POOL_INSTALL_RECONCILER_SA"
+
+    def _loop_roles(self, text, what):
+        loops = [m for m in re.finditer(r"for role in(.*?);\s*do(.*?)done", text, re.S) if self._VAR in m.group(2)]
+        self.assertEqual(len(loops), 1, f"expected exactly one pool install reconciler grant loop in {what}")
+        return set(re.findall(r"roles/[\w.]+", loops[0].group(1)))
+
+    def _bucket_grants(self, text):
+        self.assertRegex(text, rf'--member="\$\{{{self._VAR}\}}" \\?\s*--role={re.escape(checker.POOL_INSTALL_RECONCILER_BUCKET_LIST_ROLE)} \\?\s*--condition=None')
+        self.assertRegex(text, rf'--member="\$\{{{self._VAR}\}}" \\?\s*--role={re.escape(checker.POOL_INSTALL_RECONCILER_BUCKET_ROLE)} \\\s*--condition="expression=resource\.name\.startsWith\([^)]*/objects/{re.escape(checker.POOL_INSTALL_RECONCILER_STATE_PREFIX)}')
+
+    def test_matches_the_loop_the_provisioning_script_runs(self):
+        script = (checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text()
+        self.assertEqual(self._loop_roles(script, "provision_ci_pool_project.sh"), checker.POOL_INSTALL_RECONCILER_ROLES)
+        self.assertEqual(re.search(rf'^{self._VAR}="([^"]+)"$', script, re.MULTILINE).group(1), checker.POOL_INSTALL_RECONCILER_MEMBER)
+        self._bucket_grants(script)
+
+    def test_matches_the_block_on_the_prerequisites_page(self):
+        page = (checker._ROOT / "docs" / "ci-pool-projects.md").read_text()
+        self.assertEqual(self._loop_roles(page, "docs/ci-pool-projects.md"), checker.POOL_INSTALL_RECONCILER_ROLES)
+        self._bucket_grants(page)
+
+    def test_the_identity_holds_no_cluster_api_or_secret_role(self):
+        for role in checker.POOL_INSTALL_RECONCILER_ROLES:
+            self.assertNotRegex(role, r"roles/(container\.(admin|developer|clusterAdmin)|secretmanager\.|owner|editor|resourcemanager\.projectIamAdmin)", role)
+        self.assertNotEqual(checker.POOL_INSTALL_RECONCILER_MEMBER, checker.FLEET_RECONCILER_MEMBER)
+        self.assertNotEqual(checker.POOL_INSTALL_RECONCILER_STATE_PREFIX, checker.FLEET_RECONCILER_STATE_PREFIX)
 
 
 if __name__ == "__main__":

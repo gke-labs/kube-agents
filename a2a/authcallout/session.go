@@ -38,11 +38,22 @@ const (
 	// profile_narrowing.go.
 	NarrowingProfile = "profile"
 
+	// NarrowingDispatcher marks the A2A profile dispatcher's entry (#5381).
+	// The entry's own grants are its control connection's, the fixed set
+	// that names no profile. Each per-profile grant is derived at mint time,
+	// on a bucket connection, from the map's profile entries. See
+	// dispatcher_narrowing.go.
+	NarrowingDispatcher = "dispatcher"
+
 	// The Extra keys the API server writes onto a TokenReview of a
 	// pod-bound token. Written by the authenticator from the token's own
 	// bound-object claim, never by the client.
 	extraPodName = "authentication.kubernetes.io/pod-name"
 	extraPodUID  = "authentication.kubernetes.io/pod-uid"
+
+	// sessionToolReplySubSuffix bounds a session pod's tool-call reply
+	// subscription to a single request-id token under its own pod prefix.
+	sessionToolReplySubSuffix = ".*"
 )
 
 // sessionGrants is what one session incarnation may do on the bus, derived
@@ -138,6 +149,22 @@ func sessionGrants(pod string) (Grants, error) {
 	g.Publish = append(g.Publish, verify)
 	g.Subscribe = append(g.Subscribe, reply)
 
+	// The turn-credential path (#7878): the same ask-and-answer shape, for a
+	// turn whose pod started after its submission and so carried no session
+	// turn credential. The ask names this pod as its last token, exactly, so
+	// the gateway reads its caller off the subject and no pod asks in another
+	// pod's name; the answer, which carries a credential, comes only on this
+	// pod's own reply namespace. Both are outside a2a.*, beyond every a2a.>
+	// grant (web and console hold one), as credential.session.turnend is.
+	g.Publish = append(g.Publish, lib.SessionTurnCredentialAskSubject(pod))
+	g.Subscribe = append(g.Subscribe, lib.SessionTurnCredentialReplyPrefix+pod+".>")
+
+	// The session tool-call path: same per-pod ask-and-answer shape outside
+	// a2a.* and _INBOX. The ask carries this pod as its exact final token, and
+	// answers arrive only under this pod's single-token reply prefix.
+	g.Publish = append(g.Publish, lib.SessionToolAskSubject(pod))
+	g.Subscribe = append(g.Subscribe, lib.SessionToolReplyPrefix+pod+sessionToolReplySubSuffix)
+
 	g.Publish = append(g.Publish, inbox)
 	return g, nil
 }
@@ -206,6 +233,15 @@ func validSessionName(pod string) error {
 	}
 	if !lib.ValidSubjectToken(pod) {
 		return fmt.Errorf("pod name %q is not a single subject token (a dot-free DNS-1123 label)", pod)
+	}
+	// "p" marks a profile task's six-token supervisor subject
+	// (a2a.tasks.p.<profile>.<task>.supervisor, #5301). A session's grants
+	// are keyed on its name in the addressee token. They are five-token
+	// today, so none would reach the marker's six-token subjects, but a
+	// future grant shaped like a2a.tasks.<addressee>.> would. Defence in
+	// depth: real pod names carry hyphens and never collide.
+	if pod == lib.TaskProfileSupervisorToken {
+		return fmt.Errorf("pod name %q is the profile supervisor marker and can't be a session's addressee", pod)
 	}
 	return nil
 }

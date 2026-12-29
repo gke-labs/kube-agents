@@ -32,14 +32,18 @@ Usage::
 ``--check`` is what CI runs: if regenerating would change a file, the committed
 documentation no longer matches its source. Naming blocks, or a prefix,
 restricts a run to those regions; ``make -C k8s-operator manifests`` uses the
-prefix to refresh the CRD field pages beside the CRD YAML.
+prefix to refresh the CRD field pages and the conditions table beside the CRD
+YAML.
 
 Standard library only, deliberately -- this must run in CI and in a bare clone
-without installing anything. The one tool it calls out to is ``go``: the CRD
-field pages are read from the operator's Go API types by
-``scripts/gen_crd_docs.go``, itself standard library and run with the
-installed toolchain. Without ``go`` on PATH a write run skips those pages and
-says so, so the other regions still refresh; ``--check`` fails, since a check
+without installing anything. The two tools it calls out to are ``go`` and
+``helm``. The CRD field pages are read from the operator's Go API types by
+``scripts/gen_crd_docs.go``, and the PlatformAgent conditions table from the
+controller package by ``scripts/gen_condition_docs.go``, both standard library,
+reading syntax, and run with the installed toolchain. The install footprint is
+rendered from the chart by ``helm`` (``scripts/install_footprint.py``). Without
+``go`` or ``helm`` on PATH a write run skips the blocks that need it and says
+so, so the other regions still refresh; ``--check`` fails, since a check
 that cannot read the pages cannot vouch for them.
 """
 
@@ -47,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import importlib
 import json
 import os
 import re
@@ -56,6 +61,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+import install_footprint
 from generate_sop_geography import SOP_REF_RE
 
 REPO = Path(__file__).resolve().parent.parent
@@ -111,6 +117,20 @@ SKILLS_CONCEPT_PAGE = REPO / "docs/site/src/content/docs/concepts/skills.md"
 SKILLS_PAGE = REPO / "docs/site/src/content/docs/skills/index.mdx"
 IMAGES_PAGE = REPO / "docs/site/src/content/docs/deploy/docker-images.md"
 README = REPO / "README.md"
+# The replay baseline report's metric definitions, read from the script that
+# computes them (METRICS and CASE_METRICS).
+REPLAY_PROXY_DIR = REPO / "hack/replay-proxy"
+REPLAY_BASELINE_MODULE = "baseline_report"
+REPLAY_PROXY_README = REPLAY_PROXY_DIR / "README.md"
+REPLAY_METRICS_HEADER = (
+    "| Metric | Unit | Headline | Definition |",
+    "| ------ | ---- | -------- | ---------- |",
+)
+REPLAY_CASE_METRICS_HEADER = (
+    "| Case metric | Unit | Definition |",
+    "| ----------- | ---- | ---------- |",
+)
+HEADLINE_MARK = "yes"
 # A governance audit is a Platform Agent job that carries the fleet-audit skill;
 # that skill's tests hold this set equal to its audit catalogue. The prompt names
 # the audit's SOP by a path relative to the profile home.
@@ -132,36 +152,75 @@ CRD_KINDS: dict[str, Path] = {
     "PlatformAgent": OPERATOR_DOCS_DIR / "platformagent-fields.md",
     "AgentProfile": OPERATOR_DOCS_DIR / "agentprofile-fields.md",
     "AgentPlugin": OPERATOR_DOCS_DIR / "agentplugin-fields.md",
+    "Tier": OPERATOR_DOCS_DIR / "tier-fields.md",
+    "AgentSchedule": OPERATOR_DOCS_DIR / "agentschedule-fields.md",
+    "TeamBinding": OPERATOR_DOCS_DIR / "teambinding-fields.md",
+    "ScheduleRunners": OPERATOR_DOCS_DIR / "schedulerunners-fields.md",
 }
 # The narrative guide each field page points its reader at, as a site route.
 CRD_GUIDES = {
-    "PlatformAgent": "/kube-agents/operator/platformagent-crd/",
-    "AgentProfile": "/kube-agents/operator/agentprofile-crd/",
-    "AgentPlugin": "/kube-agents/operator/agentplugin-crd/",
+    "PlatformAgent": "/operator/platformagent-crd/",
+    "AgentProfile": "/operator/agentprofile-crd/",
+    "AgentPlugin": "/operator/agentplugin-crd/",
+    "Tier": "/operator/tier-crd/",
+    "AgentSchedule": "/operator/agentschedule-crd/",
+    "TeamBinding": "/operator/teambinding-crd/",
+    "ScheduleRunners": "/operator/schedulerunners-crd/",
 }
 CRD_BLOCK_PREFIX = "crd-fields-"
+# Every block read from the operator's Go source, the field pages above and the
+# conditions table below; the family `make -C k8s-operator manifests` refreshes
+# and the one that needs `go`.
+CRD_FAMILY_PREFIX = "crd-"
+# The PlatformAgent conditions table on the CRD guide, read from the slice the
+# controller package keeps beside the constants it writes, by the Go program
+# beside this script. The controller's own test holds the slice complete
+# against every condition type it writes.
+CONDITION_DOCS_GENERATOR = REPO / "scripts/gen_condition_docs.go"
+CONDITION_DOCS_DIR = REPO / "k8s-operator/internal/controller"
+CONDITIONS_BLOCK = "crd-conditions-platformagent"
+CONDITIONS_PAGE = OPERATOR_DOCS_DIR / "platformagent-crd.md"
+CONDITIONS_TABLE_HEADER = (
+    "| Type | Written | Meaning |",
+    "| ---- | ------- | ------- |",
+)
+CONDITIONS_REASONS_PLACEHOLDER = "{reasons}"
+# The install footprint, rendered from the chart by helm (scripts/install_footprint.py):
+# the tables on the prerequisites page, and the same profiles' totals as JSON for the
+# installer's summary test. Both blocks need helm, as the CRD blocks need go.
+FOOTPRINT_BLOCK_PREFIX = "install-footprint"
+FOOTPRINT_PAGE = REPO / "docs/site/src/content/docs/install/prerequisites.md"
+FOOTPRINT_PROFILES_JSON = REPO / "tests/data/footprint_profiles.json"
+HELM_BINARY = install_footprint.HELM_BINARY
 # The paragraph above the tables, rendered once here rather than kept by hand
-# on each page, so the three pages cannot drift apart. It states what the
+# on each page, so the field pages cannot drift apart. It states what the
 # tables leave out: standard metadata, the inside of upstream Kubernetes
-# types, every paragraph of a field's documentation after the first other
-# than its deprecation notice, and the CEL rules the Constraints column does
-# not carry.
+# types (which the CRD itself leaves undescribed: k8s-operator/cmd/crd-trim),
+# every paragraph of a field's documentation after the first other than its
+# deprecation notice, what the trimmed CRD itself keeps for kubectl explain,
+# and the CEL rules the Constraints column does not carry.
 CRD_GROUP = "kubeagents.x-k8s.io"
 CRD_INTRO = (
     "Every field of the `{kind}` resource's `spec` and `status`, generated from the "
     "operator's Go API types. The standard Kubernetes `apiVersion`, `kind` and "
     "`metadata` are not listed. A field whose type comes from the Kubernetes API "
     "(`corev1`, `metav1`, `networkingv1`, `resource.Quantity`) names that type and is "
-    "not expanded; the Kubernetes API reference describes it. Paths read "
+    "not expanded; the Kubernetes API reference describes it. The CRD leaves the "
+    "inside of those types undescribed too, to stay small, so `kubectl explain` prints "
+    "no text below such a field; run it on the built-in resource that uses the type "
+    "instead (`kubectl explain pod.spec.volumes` for `corev1.Volume`). Paths read "
     "`parent.child`, with `[]` for each item of a list and `{{}}` for each value of a "
     "map. Each description is the opening paragraph of the field's documentation, "
     "plus its deprecation notice when it has one, and names other fields in their Go "
-    "spelling (`MaxSessions` for `maxSessions`); `kubectl explain "
+    "spelling (`MaxSessions` for `maxSessions`). To keep the CRD and Helm release "
+    "record under Kubernetes' size limits, `kubectl explain "
     "{resource}.spec.<field>` (`{resource}.status.<field>` for a row of the Status "
-    "table) prints the whole text. The Constraints column lists the "
+    "table) prints a shortened, length-capped one-sentence summary plus the opening "
+    "sentence of any deprecation notice rather than the full field documentation. "
+    "The Constraints column lists the "
     "schema bounds on a field: allowed values, ranges, lengths and patterns. The API "
     "server also enforces CEL rules on these fields and on whole sections, which the "
-    "column does not show; `kubectl get crd {resource}s.{group} -o yaml` lists them "
+    "column does not show; `kubectl get crd {plural}.{group} -o yaml` lists them "
     "under `x-kubernetes-validations`, each with the message the API server returns "
     "when a value breaks it. For what the fields do together, read the "
     "[{kind} CRD]({guide}) guide."
@@ -236,6 +295,7 @@ SKILL_GROUPS: dict[str, list[str]] = {
     "Workloads": [
         "gke-app-onboarding",
         "gke-batch-hpc",
+        "gke-kueue-troubleshooting",
         "gke-workload-scaling",
         "gke-workload-security",
         "gke-workload-troubleshooting",
@@ -264,11 +324,18 @@ SKILL_GROUPS: dict[str, list[str]] = {
     "AI and inference": [
         "gke-ai-troubleshooting-handle-disruption-gpu-tpu",
         "gke-ai-troubleshooting-jobset-interruption",
+        "gke-ai-troubleshooting-node-unresponsive-timeout",
+        "gke-ai-troubleshooting-tpu-dynamic-slices-monitoring",
+        "gke-ai-troubleshooting-tpu-metrics-monitoring",
+        "gke-ai-troubleshooting-tpu-mxla-hang",
+        "gke-ai-troubleshooting-tpu-partition-overlap",
+        "gke-ai-troubleshooting-tpu-performance-degradation",
+        "gke-ai-troubleshooting-tpu-reservation-stockout",
+        "gke-ai-troubleshooting-tpu-slice-mig-stuck-updating",
         "gke-ai-troubleshooting-tpu-vbar-oom",
+        "gke-ai-troubleshooting-tpu-vm-repair-stuck",
         "gke-golden-path",
         "gke-inference",
-        "gke-tpu-dynamic-slices-monitoring",
-        "gke-tpu-metrics-monitoring",
     ],
     "Observability": [
         "gke-alert-configuration",
@@ -281,6 +348,7 @@ SKILL_GROUPS: dict[str, list[str]] = {
         "gke-reliability",
         "gke-upgrades",
         "topology-drift",
+        "upgrade-preflight-check",
         "upgrade-readiness-brief",
     ],
     "Manifests and remediation": [
@@ -291,6 +359,11 @@ SKILL_GROUPS: dict[str, list[str]] = {
         "submit-suggestion",
     ],
     "Meta": [
+        "alert-history",
+        "chat-delivery",
+        "cron-runs",
+        "decision-memory",
+        "first-run-report",
         "fleet-audit",
         "fleet-audit-reports",
         "github-issue-resolver",
@@ -326,6 +399,7 @@ CRON_CADENCE = {
     "50 8 * * *": "Daily 08:50",
     "45 7 * * *": "Daily 07:45",
     "0 8 * * *": "Daily 08:00",
+    "30 8 * * *": "Daily 08:30",
     "10 10 * * *": "Daily 10:10",
     "0 9 * * *": "Daily 09:00",
     "20 9 * * *": "Daily 09:20",
@@ -337,7 +411,9 @@ CRON_CADENCE = {
     "0 * * * *": "Hourly",
     "11 * * * *": "Hourly at :11",
     "25 * * * *": "Hourly at :25",
+    "*/5 * * * *": "Every 5 minutes",
     "*/10 * * * *": "Every 10 minutes",
+    "7,22,37,52 * * * *": "Four times an hour (:07, :22, :37, :52)",
     "*/30 * * * *": "Every 30 minutes",
     "0 21 * * 1-5": "Weekdays 21:00",
     "0 6 * * 6": "Weekly, Saturday 06:00",
@@ -725,18 +801,28 @@ ORIGIN_SECTIONS: list[tuple[str, str, str]] = [
     (
         "first-party",
         "Built and published by this repo",
-        "Tagged with the release version; `:latest` on every push to `main`.",
+        "Tagged with the release version; `:latest` is the newest release.",
     ),
     (
         "third-party",
         "Pulled by an install, built elsewhere",
-        "Pinned here so `make mirror-images` and the install ask for the same version.",
+        "Pinned here so `make mirror-images` and the install ask for the same version. "
+        "Each pin is a tag and a digest together (`<tag>@sha256:<digest>`), so an install that pulls "
+        "from the upstream registries gets the image the pin names even if the tag later moves. "
+        "If a digest no longer resolves upstream, set that image's `image.tag` chart value to the tag alone. "
+        "The Terraform composition gives the cert-manager chart its five pins only when the install is "
+        "not mirrored and `cert_manager_version` is the version they name. In any other case the chart "
+        "pulls its own tags, so the ways out for cert-manager are a mirror (`third_party_image_registry`) "
+        "or another `cert_manager_version`.",
     ),
     (
         "build-time",
         "Base images",
         "Needed only to rebuild the images above from source, not to run an install. "
-        "Each is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference.",
+        "Each entry with an Override is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference. "
+        "Each pin is a tag and a digest together (`<tag>@sha256:<digest>`), the digest of the "
+        "multi-platform index, so a rebuild starts from the image the pin names even if upstream "
+        "builds the tag again.",
     ),
 ]
 
@@ -781,28 +867,52 @@ def gen_container_images() -> str:
     return "\n".join(out).rstrip()
 
 
-def run_crd_generator(api_dir: Path, kinds: tuple[str, ...]) -> dict:
-    """Run ``gen_crd_docs.go`` over ``api_dir`` and return its JSON model.
+def load_replay_baseline_module():
+    """Import baseline_report.py from its own directory, where its sibling modules are."""
+    sys.path.insert(0, str(REPLAY_PROXY_DIR))
+    try:
+        return importlib.import_module(REPLAY_BASELINE_MODULE)
+    finally:
+        sys.path.remove(str(REPLAY_PROXY_DIR))
 
-    A missing ``go`` and a generator that refuses the package are both hard
+
+def gen_replay_baseline_metrics() -> str:
+    module = load_replay_baseline_module()
+    out = list(REPLAY_METRICS_HEADER)
+    for metric in module.METRICS:
+        out.append(
+            f"| `{metric.name}` | {metric.unit} | {HEADLINE_MARK if metric.headline else ''} |"
+            f" {escape_cell(metric.definition)} |"
+        )
+    out.append("")
+    out.extend(REPLAY_CASE_METRICS_HEADER)
+    for metric in module.CASE_METRICS:
+        out.append(f"| `{metric.name}` | {metric.unit} | {escape_cell(metric.definition)} |")
+    return "\n".join(out)
+
+
+def run_crd_generator(api_dir: Path, kinds: tuple[str, ...]) -> dict:
+    """Run ``gen_crd_docs.go`` over ``api_dir`` and return its JSON model."""
+    return run_go_generator(
+        CRD_DOCS_GENERATOR,
+        ["-dir", str(api_dir), "-kinds", ",".join(kinds)],
+        "the CRD field pages are read from the Go API types",
+    )
+
+
+def run_go_generator(program: Path, args: list[str], reads: str) -> dict:
+    """Run a standard-library Go program beside this script; return its JSON.
+
+    A missing ``go`` and a generator that refuses its input are both hard
     failures with the reason: a page silently rendered from nothing would
     pass ``--check`` while saying nothing.
     """
     if shutil.which(GO_BINARY) is None:
         raise SystemExit(
-            f"{CRD_DOCS_GENERATOR.relative_to(REPO)}: the CRD field pages are read "
-            f"from the Go API types, which needs a Go toolchain; `{GO_BINARY}` is "
-            "not on PATH."
+            f"{program.relative_to(REPO)}: {reads}, which needs a Go toolchain; "
+            f"`{GO_BINARY}` is not on PATH."
         )
-    command = [
-        GO_BINARY,
-        "run",
-        str(CRD_DOCS_GENERATOR),
-        "-dir",
-        str(api_dir),
-        "-kinds",
-        ",".join(kinds),
-    ]
+    command = [GO_BINARY, "run", str(program), *args]
     result = subprocess.run(
         command,
         cwd=REPO,
@@ -815,7 +925,7 @@ def run_crd_generator(api_dir: Path, kinds: tuple[str, ...]) -> dict:
     )
     if result.returncode != 0:
         raise SystemExit(
-            f"{CRD_DOCS_GENERATOR.relative_to(REPO)} failed "
+            f"{program.relative_to(REPO)} failed "
             f"(exit {result.returncode}):\n{result.stderr.strip()}"
         )
     return json.loads(result.stdout)
@@ -857,12 +967,34 @@ def render_crd_row(field: dict) -> str:
     )
 
 
+CRD_BASES_DIR = REPO / "k8s-operator" / "config" / "crd" / "bases"
+
+
+@functools.cache
+def crd_plural(kind: str) -> str:
+    """The kind's CRD plural, read from its generated base CRD (spec.names.plural).
+
+    Appending "s" to the lowercased kind is wrong for a kind that already ends
+    in "s" (ScheduleRunners); the generated CRD carries the name the API server
+    serves. Falls back to the lowercased kind plus "s" when no base CRD names it.
+    """
+    for path in sorted(CRD_BASES_DIR.glob("*.yaml")):
+        text = path.read_text(encoding="utf-8")
+        names = re.search(r"^  names:\n((?:    .*\n)+)", text, re.MULTILINE)
+        if not names or not re.search(rf"^    kind: {re.escape(kind)}$", names.group(1), re.MULTILINE):
+            continue
+        plural = re.search(r"^    plural: (\S+)$", names.group(1), re.MULTILINE)
+        if plural:
+            return plural.group(1)
+    return kind.lower() + "s"
+
+
 def gen_crd_fields(kind: str) -> str:
     """Render one kind's page body: the intro paragraph, then a spec and a status table."""
     entry = crd_model()[kind]
     out: list[str] = [
         CRD_INTRO.format(
-            kind=kind, resource=kind.lower(), group=CRD_GROUP, guide=CRD_GUIDES[kind]
+            kind=kind, resource=kind.lower(), plural=crd_plural(kind), group=CRD_GROUP, guide=CRD_GUIDES[kind]
         ),
         "",
     ]
@@ -876,6 +1008,31 @@ def gen_crd_fields(kind: str) -> str:
             out.extend(render_crd_row(field) for field in fields)
         out.append("")
     return "\n".join(out).rstrip()
+
+
+def code_span_list(names: list[str]) -> str:
+    """Render names as "`A`, `B` or `C`"."""
+    spans = [f"`{name}`" for name in names]
+    if len(spans) < 2:
+        return "".join(spans)
+    return f"{', '.join(spans[:-1])} or {spans[-1]}"
+
+
+def render_condition_row(condition: dict) -> str:
+    meaning = condition["meaning"]
+    if condition["reasons"]:
+        meaning = meaning.replace(CONDITIONS_REASONS_PLACEHOLDER, code_span_list(condition["reasons"]))
+    return f"| `{condition['type']}` | {escape_cell(condition['written'])} | {escape_cell(meaning)} |"
+
+
+def gen_platformagent_conditions() -> str:
+    """Render the PlatformAgent conditions table, in the slice's order."""
+    model = run_go_generator(
+        CONDITION_DOCS_GENERATOR,
+        ["-dir", str(CONDITION_DOCS_DIR)],
+        "the conditions table is read from the controller package",
+    )
+    return "\n".join([*CONDITIONS_TABLE_HEADER, *(render_condition_row(c) for c in model["conditions"])])
 
 
 # Each region names every file it is spliced into. One generator, one body,
@@ -892,14 +1049,20 @@ BLOCKS: dict[str, tuple[tuple[Path, ...], Callable[[], str]]] = {
     "skill-catalog": ((SKILLS_PAGE,), gen_skill_catalog),
     "container-images": ((IMAGES_PAGE,), gen_container_images),
     "capabilities": ((README,), gen_capabilities),
+    "replay-baseline-metrics": ((REPLAY_PROXY_README,), gen_replay_baseline_metrics),
     **{
         f"{CRD_BLOCK_PREFIX}{kind.lower()}": ((page,), functools.partial(gen_crd_fields, kind))
         for kind, page in CRD_KINDS.items()
     },
+    CONDITIONS_BLOCK: ((CONDITIONS_PAGE,), gen_platformagent_conditions),
+    FOOTPRINT_BLOCK_PREFIX: ((FOOTPRINT_PAGE,), install_footprint.render_tables),
+    f"{FOOTPRINT_BLOCK_PREFIX}-profiles": ((FOOTPRINT_PROFILES_JSON,), install_footprint.profiles_json),
 }
 
 # Generated artifacts that are a whole file rather than a region inside a
-# hand-written document, written verbatim from their generator.
+# hand-written document, written verbatim from their generator: a block whose
+# target has one of these suffixes replaces the file, markers and all.
+WHOLE_FILE_SUFFIXES = (".json",)
 
 
 # --------------------------------------------------------------------------- #
@@ -933,6 +1096,10 @@ def splice(path: Path, block_id: str, body: str, text: str | None = None) -> tup
     the text the previous one produced, so the last result carries them all.
     Left ``None``, the file is read from disk.
     """
+    if path.suffix in WHOLE_FILE_SUFFIXES:
+        if text is None:
+            text = path.read_text(encoding="utf-8") if path.exists() else ""
+        return body != text, body
     if text is None:
         text = path.read_text(encoding="utf-8")
     begin, end, notice = region_markers(path, block_id)
@@ -1022,8 +1189,21 @@ def select_blocks(names: list[str], prefixes: list[str] = (), blocks=BLOCKS) -> 
 
 
 def needs_go(block_id: str) -> bool:
-    """Whether a block's generator reads the Go API types."""
-    return block_id.startswith(CRD_BLOCK_PREFIX)
+    """Whether a block's generator reads the operator's Go source."""
+    return block_id.startswith(CRD_FAMILY_PREFIX)
+
+
+def needs_helm(block_id: str) -> bool:
+    """Whether a block's generator renders the chart."""
+    return block_id.startswith(FOOTPRINT_BLOCK_PREFIX)
+
+
+def missing_tool(block_id: str) -> str | None:
+    """The tool a block needs that is not on PATH, if any."""
+    for needed, binary in ((needs_go, GO_BINARY), (needs_helm, HELM_BINARY)):
+        if needed(block_id) and shutil.which(binary) is None:
+            return binary
+    return None
 
 
 def main(argv: list[str] | None = None, blocks=BLOCKS) -> int:
@@ -1049,13 +1229,15 @@ def main(argv: list[str] | None = None, blocks=BLOCKS) -> int:
     args = ap.parse_args(argv)
 
     selected = select_blocks(args.blocks, args.block_prefix, blocks)
-    # A write run on a machine without Go still refreshes every region that
-    # needs none; the CRD pages are reported skipped, not silently left. A
+    # A write run on a machine without Go or helm still refreshes every region
+    # that needs neither; the others are reported skipped, not silently left. A
     # block asked for by name is wanted, so it fails as it would in --check.
-    if not args.check and not args.blocks and not args.block_prefix and shutil.which(GO_BINARY) is None:
-        for block_id in [b for b in selected if needs_go(b)]:
-            print(f"  skipped  [{block_id}]: needs `{GO_BINARY}` on PATH; regions that need none are refreshed")
-            del selected[block_id]
+    if not args.check and not args.blocks and not args.block_prefix:
+        for block_id in list(selected):
+            binary = missing_tool(block_id)
+            if binary:
+                print(f"  skipped  [{block_id}]: needs `{binary}` on PATH; regions that need none are refreshed")
+                del selected[block_id]
 
     targets = collect_targets(selected)
 

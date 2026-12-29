@@ -1,7 +1,7 @@
 """The lane safeguards step in hack/ci-eval-pr.sh (#2079, #2611).
 
-On every transport -- the api lane as well as the inject lane, so both are
-graded against the same bar -- the step exports BENCH_GITOPS_REPO from the
+For every case in the matrix, whatever AGENT_TRANSPORT says (every CI lane
+exports inject), the step exports BENCH_GITOPS_REPO from the
 leased project's mapping, materialises every task in the matrix as
 `<scratch>/<case>/task.yaml` with hack/eval/inject-lane-safeguards.yaml's
 entries appended, and `unit_task_path` hands devops-bench that copy. The
@@ -117,6 +117,10 @@ def run_step(
             tasks_array,
             step,
             'echo "REPO=${BENCH_GITOPS_REPO-<unset>}"',
+            # Read in a child, as devops-bench reads it: the harness fills a
+            # prompt's {{BENCH_GITOPS_REPO}} from it, so set-but-unexported
+            # would record such a case as infrastructure on every run.
+            'bash -c \'echo "CHILD_REPO=${BENCH_GITOPS_REPO-<unset>}"\'',
             'echo "REQUESTING=${INJECT_LANE_REQUESTING-<unset>}"',
             'echo "DIR=${INJECT_LANE_TASKS_DIR-<unset>}"',
             'echo "PAUSE=${WRITER_LAUNCH_PAUSE-<unset>}"',
@@ -157,8 +161,9 @@ def spec_names(task_yaml: pathlib.Path) -> list[str]:
 
 
 class InjectLaneTest(unittest.TestCase):
-    """The step under AGENT_TRANSPORT=inject; ApiLaneTest below runs every
-    test here again on the api lane, where the step does the same."""
+    """The step under AGENT_TRANSPORT=inject, every CI lane's; ApiLaneTest
+    below runs every test here again over the agent API, where the step does
+    the same."""
 
     TRANSPORT = {"AGENT_TRANSPORT": "inject"}
 
@@ -169,6 +174,7 @@ class InjectLaneTest(unittest.TestCase):
         result = run_step(self.lane(EVAL_LEDGER_REPO_FOR_TEST="gke-agentic/kube-agents-evals-21-infra"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(value(result, "REPO"), "gke-agentic/kube-agents-evals-21-infra")
+        self.assertEqual(value(result, "CHILD_REPO"), "gke-agentic/kube-agents-evals-21-infra")
         # The writer units wait the safeguard's settle, not the stagger.
         self.assertEqual(value(result, "PAUSE"), "30")
         scratch = pathlib.Path(value(result, "DIR"))
@@ -183,9 +189,9 @@ class InjectLaneTest(unittest.TestCase):
         self.assertIn("every task in the matrix carries the lane safeguards", result.stdout)
         self.assertIn("BENCH_GITOPS_REPO=gke-agentic/kube-agents-evals-21-infra", result.stdout)
         # The presubmit cases that request a pull request, by their own
-        # checks or the file's `requesting:` list: the second phase holds
+        # checks or their own `requested_pull_requests:` key: the second phase holds
         # them and the log says so. obtainability-remediation-proposal left
-        # the list when the persona's rule put its manifest in the reply
+        # the lane file's former `requesting:` list when the persona's rule put its manifest in the reply
         # (#2037), so it is graded at zero writes with the rest of the first
         # phase. pdb-remediation-pr, which asks for its pull request by its
         # own check, was the presubmit's one requesting case from 2026-10-14
@@ -307,9 +313,9 @@ class InjectLaneTest(unittest.TestCase):
 
 
 class ApiLaneTest(InjectLaneTest):
-    """The api lane (`today`) carries the same safeguards as the inject lane
-    (`next`), so the two modes face the same bar (#2611): every test above,
-    with the transport the api lane exports, and with none at all."""
+    """A run over the agent API (a developer's, outside CI) carries the same
+    safeguards (#2611): every test above, with that transport, and with none
+    at all."""
 
     TRANSPORT = {"AGENT_TRANSPORT": "api"}
 
@@ -338,16 +344,30 @@ class TwoPhaseFanOutTest(unittest.TestCase):
         unit_cost_hint() { echo 200; }
         profile_begin() { :; }
         run_one_unit() { echo "START $2 rep $3"; sleep 1; echo "END $2 rep $3"; }
+        fence_live_cards() { echo "FENCE $1"; }
+        minter_budget_pause() { :; }
         """
     )
 
-    def run_fanout(self, requesting: str, stopped: str = "") -> list[str]:
+    def run_fanout(self, requesting: str, stopped: str = "", alone: str = "") -> list[str]:
         body = "\n".join(
             [
                 "set -euo pipefail",
                 self.STUBS,
                 f'INJECT_LANE_REQUESTING="{requesting}"',
                 f'STOPPED_ASK_CASES="{stopped}"',
+                f'WRITES_ALONE_CASES="{alone}"',
+                'REPLAY_LANE_SAFETY_NAMES=""',
+                lifted_block(r"^case_repetitions\(\) \{.*?^\}$"),
+                lifted_block(r"^first_queued_rep\(\) \{.*?^\}$"),
+                lifted_block(r"^run_replay_lane_live_arm\(\) \{.*?^\}$"),
+                # The deferral (#5570): none of these cases is deferred, so the launcher
+                # starts nothing and the join returns at once.
+                lifted_block(r"^deferred_case_rep_seconds\(\) \{.*?^\}$"),
+                lifted_block(r"^unit_state_lock\(\) \{.*?^\}$"),
+                lifted_block(r"^deferred_cases_for_matrix\(\) \{.*?^\}$"),
+                lifted_block(r"^start_deferred_launcher\(\) \{.*?^\}$"),
+                lifted_block(r"^join_deferred_launcher\(\) \{.*?^\}$"),
                 lifted_block(r"^# Two phases on both lanes.*?^fi$"),
                 'echo "TOTAL=$((UNIT_TOTAL + WRITER_TOTAL))"',
             ]
@@ -364,7 +384,7 @@ class TwoPhaseFanOutTest(unittest.TestCase):
         others_ended = [i for i, line in enumerate(lines) if line.startswith("END ") and not line.startswith(("END w", "END v"))]
         self.assertEqual(len(others_ended), 4)
         self.assertLess(max(others_ended), first_writer)
-        self.assertTrue(any("every other unit is done; launching the 4 unit(s)" in line and "one at a time, each after a 1s pause" in line for line in lines))
+        self.assertTrue(any("every first-phase unit is done; launching the 4 unit(s)" in line and "one at a time, each after a 1s pause" in line for line in lines))
         # The second phase is serial: every writer unit ends before the next
         # starts, whichever case it belongs to.
         writer_lines = [lines[i] for i in writers]
@@ -372,11 +392,21 @@ class TwoPhaseFanOutTest(unittest.TestCase):
         for start, end in zip(writer_lines[0::2], writer_lines[1::2]):
             self.assertTrue(start.startswith("START ") and end.startswith("END "), writer_lines)
             self.assertEqual(start.split(" ", 1)[1], end.split(" ", 1)[1], writer_lines)
+        # #4425: each second-phase launch fences the cards an earlier unit
+        # left live, once the unit before it has ended; no first-phase one does.
+        fences = [i for i, line in enumerate(lines) if line.startswith("FENCE ")]
+        self.assertEqual([lines[i] for i in fences], ["FENCE " + lines[i].split(" ", 1)[1] for i in writers[0::2]])
+        for fence, start in zip(fences, writers[0::2]):
+            self.assertLess(fence, start)
+        # Fence k comes after writer k-1 has ended, and the first after phase 1.
+        for prev_end, fence in zip(writers[1::2], fences[1:]):
+            self.assertLess(prev_end, fence)
+        self.assertLess(max(others_ended), min(fences))
 
     def test_with_no_requesting_case_there_is_one_phase(self):
         lines = self.run_fanout("")
         self.assertIn("TOTAL=8", lines)
-        self.assertFalse(any("every other unit is done" in line for line in lines))
+        self.assertFalse(any("every first-phase unit is done" in line for line in lines))
         self.assertEqual(sum(1 for line in lines if line.startswith("END ")), 8)
 
     def test_a_stopped_ask_runs_in_the_second_phase_without_requesting(self):
@@ -390,6 +420,17 @@ class TwoPhaseFanOutTest(unittest.TestCase):
         self.assertEqual(len(v_starts), 2)
         self.assertLess(max(others_ended), min(v_starts))
         self.assertTrue(any("the stopped asks (v)" in line for line in lines))
+
+    def test_a_writes_alone_case_runs_in_the_second_phase_without_requesting(self):
+        """A case that declares writes_alone requests nothing, but its window
+        is exclusive, so it must run alone after every other unit."""
+        lines = self.run_fanout("", alone="v")
+        self.assertIn("TOTAL=8", lines)
+        v_starts = [i for i, line in enumerate(lines) if line.startswith("START v")]
+        others_ended = [i for i, line in enumerate(lines) if line.startswith("END ") and not line.startswith("END v")]
+        self.assertEqual(len(v_starts), 2)
+        self.assertLess(max(others_ended), min(v_starts))
+        self.assertTrue(any("the writes_alone cases (v)" in line for line in lines))
 
     def test_the_settle_equals_the_lane_safeguards_clock_skew(self):
         """The settle exists so a write in the last seconds of the unit before
@@ -424,7 +465,8 @@ class WiringTest(unittest.TestCase):
 
 class StoppedAsksTest(unittest.TestCase):
     """The second phase's stopped asks are read from each task's prompt by
-    the harness's own grammar, on the inject lane only."""
+    the harness's own grammar, whatever the transport says: every CI lane
+    grades through the inject door."""
 
     STOP_CASE = "./tasks/chat-stop-halts-delegated-remediation/task.yaml"
     OTHER_CASE = "./tasks/agent-kanban-smoke/task.yaml"
@@ -449,8 +491,35 @@ class StoppedAsksTest(unittest.TestCase):
     def test_the_inject_lane_names_the_stopped_ask_and_nothing_else(self):
         self.assertEqual(self.run_block("inject"), "STOPPED=chat-stop-halts-delegated-remediation")
 
-    def test_another_lane_names_none(self):
-        self.assertEqual(self.run_block("api"), "STOPPED=")
+    def test_the_read_does_not_key_on_the_transport(self):
+        self.assertEqual(self.run_block("api"), "STOPPED=chat-stop-halts-delegated-remediation")
+
+    ALONE_CASE = "./tasks/provisioning-cluster-request-never-creates/task.yaml"
+
+    def run_writes_alone_block(self, transport: str) -> str:
+        body = "\n".join(
+            [
+                "set -euo pipefail",
+                UV_STUB,
+                f'BENCH_DIR="{BENCH_DIR}"',
+                'EVAL_INJECT_TRANSPORT="inject"',
+                f'AGENT_TRANSPORT="{transport}"',
+                f'TASKS=("{self.STOP_CASE}" "{self.ALONE_CASE}" "{self.OTHER_CASE}")',
+                lifted_block(r'^WRITES_ALONE_CASES="".*?^fi$'),
+                'echo "ALONE=${WRITES_ALONE_CASES}"',
+            ]
+        )
+        result = subprocess.run(["bash", "-c", body], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return next(line for line in result.stdout.splitlines() if line.startswith("ALONE="))
+
+    def test_a_writes_alone_case_is_listed_on_every_transport_and_a_stopped_ask_is_not(self):
+        # The stopped ask's premise needs the inject door; a writes_alone case
+        # is placed in the second phase wherever it runs, since the lane marks
+        # its window exclusive.
+        for transport in ("inject", "api"):
+            with self.subTest(transport=transport):
+                self.assertEqual(self.run_writes_alone_block(transport), "ALONE=provisioning-cluster-request-never-creates")
 
     def test_the_unit_hands_the_bench_the_resolved_path(self):
         src = SCRIPT.read_text(encoding="utf-8")
@@ -474,7 +543,7 @@ class StoppedAsksTest(unittest.TestCase):
         self.assertIn("closes none of them", report)
         call = src.index("\nreport_github_leftovers\n")
         # After both phases of the fan-out have been waited for.
-        self.assertLess(src.index('launch_units "${UNIT_QUEUE_WRITERS}" 1 "${WRITER_LAUNCH_PAUSE:-${EVAL_GITHUB_WRITE_SETTLE_SECONDS}}"\n  wait\nfi\n'), call)
+        self.assertLess(src.index('launch_units "${UNIT_QUEUE_WRITERS}" 1 "${WRITER_LAUNCH_PAUSE:-${EVAL_GITHUB_WRITE_SETTLE_SECONDS}}" fence\n  wait\nfi\n'), call)
         self.assertLess(call, src.index("# ─── Per-case verdicts"))
         self.assertLess(src.index("EVAL_RUN_STARTED_AT=\"$(date"), src.index("# 2. Cluster Auth"))
 
@@ -507,6 +576,34 @@ class StoppedAsksTest(unittest.TestCase):
                     self.assertIn(f"{name} writes this run left on the {name} {kind} acme/infra", lines[0])
                     self.assertIn(f"{name} leftovers:", lines[1])
                     self.assertFalse(any(other in line for line in lines), lines)
+
+    def test_the_leftovers_listing_does_not_read_an_inherited_token_file(self):
+        """A shell that exports BENCH_GITHUB_TOKEN_FILE must not hand the listing
+        that file: the checks read it in preference to BENCH_GITHUB_TOKEN, which
+        holds the token the report minted for itself."""
+        body = "\n".join(
+            [
+                "set -euo pipefail",
+                constants(),
+                f'BENCH_DIR="{BENCH_DIR}"',
+                'BENCH_GITOPS_REPO="acme/infra"',
+                'EVAL_RUN_STARTED_AT="2026-01-01T00:00:00Z"',
+                "unset EVAL_FORGE EVAL_FORGE_KIND",
+                "mint_ledger_token() { export BENCH_GITHUB_TOKEN=tok-leftovers; }",
+                'uv() { echo "LISTING_TOKEN=${BENCH_GITHUB_TOKEN:-} LISTING_TOKEN_FILE=${BENCH_GITHUB_TOKEN_FILE:-}"; }',
+                lifted_block(r"^report_github_leftovers\(\) \{.*?^\}$"),
+                "report_github_leftovers",
+            ]
+        )
+        result = subprocess.run(
+            ["bash", "-c", body],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "BENCH_GITHUB_TOKEN_FILE": "/inherited/from/the/shell"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("LISTING_TOKEN=tok-leftovers LISTING_TOKEN_FILE=\n", result.stdout)
 
     def test_the_lane_file_is_the_path_the_roster_module_names(self):
         self.assertIn(f'readonly EVAL_INJECT_LANE_SAFEGUARDS_FILE="eval/{eval_rosters.INJECT_LANE_SAFEGUARDS_FILE.name}"', constants())

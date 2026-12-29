@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/x509"
@@ -65,8 +66,9 @@ const (
 	// session, so this names who spoke rather than what for.
 	a2aCardSession = "operator"
 
-	// a2aEnvelopeIDPrefix starts every envelope id, as lib's constructors
-	// spell it; the id is also the JetStream dedup key.
+	// a2aEnvelopeIDPrefix starts every envelope id, the prefix lib's
+	// constructors use (their random part is longer than this file's); the
+	// id is also the JetStream dedup key.
 	a2aEnvelopeIDPrefix = "env-"
 
 	// a2aEnvelopeIDBytes is the random part of an envelope id, in bytes.
@@ -124,6 +126,19 @@ type a2aAgentCard struct {
 	Tiers       []string           `json:"tiers,omitempty"`
 	ClusterRef  *a2aCardClusterRef `json:"clusterRef,omitempty"`
 	Parameters  []a2aCardParameter `json:"parameters,omitempty"`
+	// YieldToPinned is lib.AgentCard.YieldToPinned, from spec.yieldToPinned.
+	YieldToPinned bool `json:"yieldToPinned,omitempty"`
+	// Delegates is lib.AgentCard.Delegates, from spec.delegates.
+	Delegates bool `json:"delegates,omitempty"`
+	// ScriptsOnly is lib.AgentCard.ScriptsOnly, from spec.scriptsOnly.
+	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
+	// Scripts is lib.AgentCard.Scripts: the names of spec.scripts, in its
+	// order, and nothing else of an entry (no path, no timeout).
+	Scripts []string `json:"scripts,omitempty"`
+	// Concurrency is lib.AgentCard.Concurrency, from spec.concurrency: the
+	// most of the profile's tasks of one kind (top-level or delegated) that
+	// run at once.
+	Concurrency int32 `json:"concurrency,omitempty"`
 }
 
 // a2aCardClusterRef is lib.ClusterRef.
@@ -146,12 +161,16 @@ func agentCardSubject(profile string) string {
 
 // desiredAgentCard is the card the profile's spec renders.
 func desiredAgentCard(p *agentv1alpha1.AgentProfile) a2aAgentCard {
-	card := a2aAgentCard{Name: p.Name, Description: p.Spec.Description, Tiers: p.AllowedTierList()}
+	card := a2aAgentCard{Name: p.Name, Description: p.Spec.Description, Tiers: liveTiersOf(p), YieldToPinned: p.Spec.YieldToPinned,
+		Delegates: p.Spec.Delegates, ScriptsOnly: p.Spec.ScriptsOnly, Concurrency: p.Spec.Concurrency}
 	if ref := p.Spec.ClusterRef; ref != nil {
 		card.ClusterRef = &a2aCardClusterRef{ProjectID: ref.ProjectID, Location: ref.Location, Cluster: ref.Cluster}
 	}
 	for _, param := range p.Spec.Parameters {
 		card.Parameters = append(card.Parameters, a2aCardParameter{Name: param.Name, Required: param.Required})
+	}
+	for _, s := range p.Spec.Scripts {
+		card.Scripts = append(card.Scripts, s.Name)
 	}
 	return card
 }
@@ -194,11 +213,17 @@ type directoryEntry struct {
 	present bool
 	kind    string
 	card    a2aAgentCard
+	// unrendered is a card carrying a key this operator doesn't render: one a
+	// newer operator wrote before a rollback (#9485).
+	unrendered bool
 }
 
 // current reports whether the entry is exactly the card the profile renders.
+// A card with a key this operator doesn't render is not, even when every key
+// it does render matches: republishing it clears a field the gateway would
+// otherwise go on reading after a rollback.
 func (d directoryEntry) current(want a2aAgentCard) bool {
-	return d.present && d.kind == a2aKindAgentCard && reflect.DeepEqual(d.card, want)
+	return d.present && d.kind == a2aKindAgentCard && !d.unrendered && reflect.DeepEqual(d.card, want)
 }
 
 // cardPublisher is the operator's view of the directory, behind an interface so
@@ -210,7 +235,7 @@ type cardPublisher interface {
 	Publish(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profile string, card *a2aAgentCard) error
 	// SyncDurables makes the profile's shared durables exactly want, and
 	// deletes the rest this operator made (agentprofile_durables.go).
-	SyncDurables(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profile string, want []profileDurable) error
+	SyncDurables(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profile string, want []profileDurable, probe []string) error
 }
 
 // natsCardPublisher holds one bus connection per PlatformAgent, opened on first
@@ -223,10 +248,12 @@ type natsCardPublisher struct {
 	// reader fetches the bus's CA bundle, which the operator trusts the bus
 	// by like every other client: the bus requires TLS.
 	reader client.Reader
+	// recheck holds back re-creating a durable that existed (#6283).
+	recheck *durableRecheck
 }
 
 func newNATSCardPublisher(reader client.Reader) *natsCardPublisher {
-	return &natsCardPublisher{conns: map[string]*nats.Conn{}, reader: reader}
+	return &natsCardPublisher{conns: map[string]*nats.Conn{}, reader: reader, recheck: newDurableRecheck()}
 }
 
 // busTLS is the operator's trust in this agent's bus: the CA bundle the
@@ -342,8 +369,18 @@ func parseDirectoryEntry(data []byte) (directoryEntry, error) {
 		if err := json.Unmarshal(env.Payload, &entry.card); err != nil {
 			return directoryEntry{present: true}, nil
 		}
+		entry.unrendered = hasUnrenderedKey(env.Payload)
 	}
 	return entry, nil
+}
+
+// hasUnrenderedKey reports whether payload, a card that decodes, carries a key
+// a2aAgentCard has no field for, at any depth.
+func hasUnrenderedKey(payload []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.DisallowUnknownFields()
+	var strict a2aAgentCard
+	return dec.Decode(&strict) != nil
 }
 
 // Publish writes through JetStream with the envelope id as the dedup key, as

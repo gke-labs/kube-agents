@@ -458,6 +458,12 @@ class SettlesAsTest(unittest.TestCase):
     def test_a_hard_wall_block_settles_as_a_give_up(self):
         self.assertEqual(kanban_progress_lines.settles_as("blocked", {"kind": "capability"}), "gave_up")
 
+    def test_a_capacity_refusal_settles_as_a_give_up(self):
+        # The dispatcher's own hard wall (kanban_admission): parked for a human like a give-up.
+        self.assertEqual(kanban_progress_lines.settles_as("blocked", {"kind": "capacity"}), "gave_up")
+        self.assertIn("capacity", kanban_progress_lines.HARD_WALL_BLOCK_KINDS)
+        self.assertIn("'capacity'", kanban_progress_lines.GAVE_UP_SQL)
+
     def test_every_other_event_settles_as_itself(self):
         for kind, payload in (
             ("blocked", {"kind": "needs_input"}),
@@ -850,6 +856,13 @@ GCHAT_SUB = {
     "thread_id": "spaces/H/threads/T",
     "delivery_mode": "notify+wake",
 }
+CONSOLE_SUB = {
+    "task_id": "t_e0c1",
+    "platform": "console",
+    "chat_id": "a2a-ctx-1",
+    "thread_id": "console:tab-1#task-7",
+    "delivery_mode": "notify+wake",
+}
 
 
 class SlackQuietTerminalTest(unittest.IsolatedAsyncioTestCase):
@@ -1036,6 +1049,8 @@ class ChatNotifyAnswerTest(SlackQuietTerminalTest):
             chat_route=lambda adapter: callable(getattr(adapter, "send_chat", None)),
             CHAT_METADATA_KEY="kage_chat",
             ANSWER_METADATA_KEY="kage_answer",
+            REPORT_METADATA_KEY="kage_report",
+            COMPLETED_REPORT_METADATA_KEY="kage_completed_report",
         )
         gateway = sys.modules["gateway"]
         gateway.kanban_chat_notify = notify
@@ -1049,6 +1064,19 @@ class ChatNotifyAnswerTest(SlackQuietTerminalTest):
         self.assertEqual(adapter.sent[-1][1], "Both pods are up. Seeded-a runs two.")
         self.assertEqual(adapter.metadata[-1]["kage_chat"],
                          {"schema": "kube-agents.chat/v1", "headline": "Both pods are up.", "detail": "Seeded-a runs two."})
+
+    async def test_the_report_post_alone_is_marked_as_the_report(self):
+        # The console stand-in cannot edit, so every progress note is a post of
+        # its own naming the same task; the gateway keeps only the marked one.
+        for sub in (CONSOLE_SUB, SLACK_SUB):
+            adapter = _ChatNotifyStandIn()
+            await self._run(adapter, sub, "completed", "Both pods are up. Seeded-a runs two.")
+            self.assertIs((adapter.metadata[-1] or {}).get("kage_report"), True, sub["platform"])
+            for earlier in adapter.metadata[:-1]:
+                self.assertNotIn("kage_report", earlier or {}, sub["platform"])
+        adapter = _ChatNotifyStandIn()
+        await self._run(adapter, CONSOLE_SUB, "gave_up", "The card gave up.")
+        self.assertNotIn("kage_report", adapter.metadata[-1] or {})
 
     async def test_a_google_chat_card_under_next_carries_its_answer_too(self):
         # The gateway lays the answer out on Google Chat under next; under today
@@ -1147,6 +1175,38 @@ class ChatNotifyAnswerTest(SlackQuietTerminalTest):
         self.assertEqual(adapter.sent[-1][1], "No cluster named seeded-z. It has seeded-a.")
         self.assertEqual(adapter.metadata[-1]["kage_chat"]["headline"], "No cluster named seeded-z.")
         self.assertEqual(self.calls, [("t_e0c1", "gave_up")])
+
+    async def test_a_completed_report_alone_is_marked_completed(self):
+        # The stand-in names a report's source only for a completed card's
+        # report (kanban_chat_notify.stored_card_report); a hard-wall block's
+        # reason is marked as the report but not as completed.
+        for sub in (CONSOLE_SUB, SLACK_SUB):
+            adapter = _ChatNotifyStandIn()
+            await self._run(adapter, sub, "completed", "Both pods are up. Seeded-a runs two.")
+            self.assertIs(adapter.metadata[-1].get("kage_completed_report"), True, sub["platform"])
+            for earlier in adapter.metadata[:-1]:
+                self.assertNotIn("kage_completed_report", earlier or {}, sub["platform"])
+
+        class Conversation(_ChatNotifyStandIn):
+            pass
+
+        sys.modules["gateway.kanban_chat_notify"].ConversationNotifyAdapter = Conversation
+        adapter = Conversation()
+        block = SimpleNamespace(id=3, kind="blocked", payload={"kind": "capability", "reason": "No cluster named seeded-z."})
+        await deliver(SimpleNamespace(), adapter, SLACK_SUB, "blocked", block, "⏸ blocked", None, HEADER)
+        self.assertIs(adapter.metadata[-1].get("kage_report"), True)
+        self.assertNotIn("kage_completed_report", adapter.metadata[-1])
+
+    async def test_a_chat_notify_without_the_completed_key_marks_the_report_alone(self):
+        # A kanban_chat_notify from before the key: the report is still marked
+        # as the report and posts, with no completed mark.
+        del sys.modules["gateway.kanban_chat_notify"].COMPLETED_REPORT_METADATA_KEY
+        adapter = _ChatNotifyStandIn()
+        await self._run(adapter, SLACK_SUB, "completed", "Both pods are up. Seeded-a runs two.")
+        self.assertEqual(adapter.sent[-1][1], "Both pods are up. Seeded-a runs two.")
+        self.assertIs(adapter.metadata[-1].get("kage_report"), True)
+        self.assertNotIn("kage_completed_report", adapter.metadata[-1])
+        self.assertNotIn(None, adapter.metadata[-1])
 
     async def test_a_give_up_on_a_conversation_posts_its_line_rather_than_holding_it(self):
         # The wake's reply goes nowhere on a conversation card, so a give-up held for it

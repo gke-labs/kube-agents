@@ -1,6 +1,7 @@
 package lib
 
 import (
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -41,6 +42,7 @@ func waitUntil(t *testing.T, what string, within time.Duration, cond func() bool
 // Deliveries arrive in stream order, with rising sequences, and stay held
 // after the handler returns until the caller settles them.
 func TestDeferredDeliveriesArriveInOrderAndAreSettledLater(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "relay")
 	var c deferredCollector
 	sub, err := worker.SubscribeDurableDeferred(h.ctx, h.cfg(), c.add)
@@ -76,6 +78,7 @@ func TestDeferredDeliveriesArriveInOrderAndAreSettledLater(t *testing.T) {
 
 // A Nak gives the delivery back, and it comes again with NumDelivered 2.
 func TestDeferredNakRedelivers(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "relay")
 	var c deferredCollector
 	sub, err := worker.SubscribeDurableDeferred(h.ctx, h.cfg(), c.add)
@@ -98,6 +101,7 @@ func TestDeferredNakRedelivers(t *testing.T) {
 // the durable gets them well inside AckWait, and one already settled stays
 // settled.
 func TestDeferredStopGivesUnsettledDeliveriesBack(t *testing.T) {
+	t.Parallel()
 	h, first := newHeldHarness(t, "relay")
 	var c1 deferredCollector
 	sub1, err := first.SubscribeDurableDeferred(h.ctx, h.cfg(), c1.add)
@@ -127,16 +131,19 @@ func TestDeferredStopGivesUnsettledDeliveriesBack(t *testing.T) {
 	// The durable's AckWait is the server default, 30s; a give-back that
 	// didn't happen would only arrive after it.
 	waitUntil(t, "the two unsettled deliveries on the second subscriber", 5*time.Second, func() bool { return len(c2.snapshot()) == 2 })
-	for i, want := range []string{"t2", "t3"} {
-		if got := c2.snapshot()[i].Envelope().TaskID; got != want {
-			t.Fatalf("second subscriber's delivery %d is %s, want %s", i, got, want)
-		}
+	// In either order: this subscriber binds after the stop, so the give-back
+	// can fall due before it is bound, and deferred.go promises the order
+	// only to a subscriber bound by then.
+	ids := taskIDs(c2.snapshot())
+	if got := slices.Sorted(slices.Values(ids)); !slices.Equal(got, []string{"t2", "t3"}) {
+		t.Fatalf("second subscriber got %v, want t2 and t3", ids)
 	}
 }
 
 // A delivery settled after the subscription stopped is a no-op, not an error
 // that sends a second disposition.
 func TestDeferredSettleAfterStopIsQuiet(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "relay")
 	var c deferredCollector
 	sub, err := worker.SubscribeDurableDeferred(h.ctx, h.cfg(), c.add)
@@ -170,10 +177,11 @@ func consumerInfo(t *testing.T, h *heldHarness) *jetstream.ConsumerInfo {
 }
 
 // Deliveries that reach the client while a stop is draining are held for the
-// give-back, not nak'd ahead of it, so the next subscriber gets every
-// delivery back in stream order: the one the handler had and the ones still
-// buffered behind it.
+// give-back, not nak'd ahead of it, so a subscriber bound when the give-back
+// falls due gets every delivery back in stream order: the one the handler had
+// and the ones still buffered behind it.
 func TestDeferredDeliveriesArrivingDuringTheDrainComeBackInOrder(t *testing.T) {
+	t.Parallel()
 	h, first := newHeldHarness(t, "relay")
 	release := make(chan struct{})
 	var c1 deferredCollector
@@ -190,12 +198,17 @@ func TestDeferredDeliveriesArrivingDuringTheDrainComeBackInOrder(t *testing.T) {
 		h.submit(id)
 	}
 	waitUntil(t, "the first delivery in the handler", 5*time.Second, func() bool { return len(c1.snapshot()) == 1 })
-	stopped := make(chan struct{})
-	go func() { sub1.Stop(); close(stopped) }()
-	time.Sleep(200 * time.Millisecond) // the stop is draining, behind the handler
-	close(release)
-	<-stopped
+	// The order covers only the deliveries the stopping subscriber holds: one
+	// the server hadn't sent it yet would reach the second subscriber as new.
+	waitUntil(t, "all three sent to the first subscriber", 5*time.Second, func() bool {
+		info := consumerInfo(t, h)
+		return info.NumPending == 0 && info.NumAckPending == 3
+	})
 
+	// And only a subscriber bound when the give-back falls due gets them in
+	// order (deferred.go), so the second binds before the stop, and the first
+	// stops only once the server holds the second's pull request.
+	waiting := consumerInfo(t, h).NumWaiting
 	second, err := Connect(h.ctx, h.url, WithName("second"))
 	if err != nil {
 		t.Fatal(err)
@@ -207,6 +220,13 @@ func TestDeferredDeliveriesArrivingDuringTheDrainComeBackInOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(sub2.Stop)
+	waitUntil(t, "the second subscriber's pull request on the server", 5*time.Second, func() bool { return consumerInfo(t, h).NumWaiting > waiting })
+
+	stopped := make(chan struct{})
+	go func() { sub1.Stop(); close(stopped) }()
+	time.Sleep(200 * time.Millisecond) // the stop is draining, behind the handler
+	close(release)
+	<-stopped
 	waitUntil(t, "all three back on the second subscriber", 5*time.Second, func() bool { return len(c2.snapshot()) == 3 })
 	for i, want := range []string{"t1", "t2", "t3"} {
 		if got := c2.snapshot()[i].Envelope().TaskID; got != want {
@@ -228,6 +248,7 @@ func taskIDs(ds []DeferredDelivery) []string {
 // the message after AckWait instead of a heartbeat renewing it for the life
 // of the subscription.
 func TestAFailedNakStillReleasesTheDelivery(t *testing.T) {
+	t.Parallel()
 	state := &deferredState{pending: map[*deferredDelivery]struct{}{}}
 	beatStopped := false
 	// No connection and no reply subject: the nak fails, as it does on a dead connection.
@@ -249,6 +270,7 @@ func TestAFailedNakStillReleasesTheDelivery(t *testing.T) {
 // release would have the server redeliver an event that may already have
 // rendered.
 func TestAFailedAckKeepsTheDeliveryHeld(t *testing.T) {
+	t.Parallel()
 	state := &deferredState{pending: map[*deferredDelivery]struct{}{}}
 	beatStopped := false
 	dd := &deferredDelivery{state: state, heldDelivery: &heldDelivery{c: &Client{}}, stopBeat: func() { beatStopped = true }}

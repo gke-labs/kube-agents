@@ -69,7 +69,7 @@ JOB_NAME = "pull-kube-agents-smoke-test"
 # way to enumerate builds: a recursive listing of pr-logs/pull/ takes seven
 # minutes and a wildcard over the per-build subdirectories takes two, against
 # under ten seconds to copy every object in here.
-GCS_BUCKET = "kube-agents-prow"
+GCS_BUCKET = "kube-agents-evals-presubmit-logs"
 GCS_BUILD_INDEX = f"gs://{GCS_BUCKET}/pr-logs/directory/{JOB_NAME}"
 BUILD_INDEX_SUFFIX = ".txt"
 # The index files, and only them. `latest-build.txt` sits under the same prefix
@@ -298,6 +298,7 @@ BOSKOS_JOB_OWNERS = (
     "fleet-reconcile",
     "ci-kube-agents-compute-sweep",
     "ci-kube-agents-pull-sweep",
+    "pool-install-reconcile",
 )
 
 # The policy in docs/ci-pool-projects.md. A breach
@@ -1504,7 +1505,13 @@ def _read_in_cluster(path: str) -> Tuple[Optional[dict], Optional[str]]:
         return None, f"no service-account token or CA: {exc}"
     request = urllib.request.Request(f"https://{host}:{port}{path}", headers={"Authorization": f"Bearer {token}"})
     try:
-        with urllib.request.urlopen(request, timeout=BOSKOS_TIMEOUT_SECONDS, context=context) as response:
+        # The API server is inside the cluster: a proxy from the environment must
+        # not be in the path of the read. The opener is built for each call, because
+        # it carries this call's TLS context.
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context)
+        )
+        with opener.open(request, timeout=BOSKOS_TIMEOUT_SECONDS) as response:
             return json.loads(response.read().decode("utf-8")), None
     except urllib.error.HTTPError as exc:
         return None, f"HTTP {exc.code} from the API server (the pod's service account may lack the boskos-crd-reader role)"
@@ -1785,8 +1792,8 @@ def summarise(
 
     # The cap and the pool size are set in two different repositories, so
     # nothing keeps them in step. A cap below the pool leaves the extra projects
-    # unreachable: they sit free while runs queue, which from outside reads
-    # exactly like a control-plane stall.
+    # to the other jobs: they sit free while presubmit runs queue, which from
+    # outside reads exactly like a control-plane stall.
     stranded = (
         max(0, pool_state.total - concurrency)
         if pool_state is not None and concurrency is not None
@@ -2095,7 +2102,7 @@ def render(summary: dict) -> str:
     if pool["stranded"] > 0:
         out.append(
             f"\n[!] The cap ({concurrency}) is below the pool ({pool['total']}): "
-            f"{pool['stranded']} project(s) can never be leased."
+            f"{pool['stranded']} project(s) are out of the presubmit's reach, the other jobs' room."
         )
 
     releasing = summary["releasing_leases"]
@@ -2249,7 +2256,7 @@ def cause(
     while the report prints the prose underneath.
 
     Three causes look identical from the outside -- runs queue, nothing fails --
-    and they have three different remedies, one of which costs a project.
+    and they call for three different things, one of which costs a project.
 
     Ordered by what can be ruled out cheapest. A full pool is unambiguous. A
     pool with free projects that nothing can reach is the concurrency cap, and
@@ -2316,9 +2323,9 @@ def _wait_cause(
             )
         lines += [
             "",
-            "Raise the cap in oss-test-infra's kube-agents presubmit to the number of",
-            "leasable projects before onboarding anything: the projects to absorb this",
-            "queue already exist and are being paid for.",
+            "The pool is shared: the gap between the cap and the pool is the share the",
+            "nightly, today, GitLab and reconcile jobs lease from. Moving the cap trades",
+            "presubmit throughput against their room, and is a human decision.",
         ]
         return CAUSE_CONCURRENCY_CAP, lines
 

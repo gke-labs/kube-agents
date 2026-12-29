@@ -1,9 +1,10 @@
 # GKE Stockout Investigator
 
 Diagnoses GKE scale-up failures. When the cluster autoscaler cannot place a workload, this
-judges whether the alert is a real, active stockout or a stale duplicate; if it is real, it
+judges whether the alert is a real, active capacity constraint or scale-up failure or a stale duplicate; if it is real, it
 inspects the live cluster — pending pods, ComputeClasses, quotas, capacity advice — and
-proposes a GitOps remediation PR.
+proposes a GitOps remediation PR, or posts a read-only diagnostic report in chat when no
+GitOps repository is configured.
 
 The diagnosis is not in the alert. The alert carries only a cluster, a namespace and a
 controller name; everything else comes from the agent looking at the cluster afterwards.
@@ -78,8 +79,11 @@ TARGET_CLUSTER_NAME=<cluster> ./verify.sh     # smoke test: does an alert reach 
 swallowed it — the filter, the threshold, or dedup. Each run uses a fresh workload name, so
 a second run is a second incident rather than a duplicate of the first.
 
-[`scenarios/`](scenarios/) holds one script per kind of capacity failure — GPU scarcity,
-quota, rare VM shapes, Hyperdisk, priority starvation, duplicate and false signals. Each
-wedges a real workload so there is something to diagnose. Use `--no-alert` to wait for the
-autoscaler's own alert instead of publishing one: that is the only mode that shows whether
-one real incident produces exactly one investigation.
+[`tests/e2e/stockout_scenarios/`](../../tests/e2e/stockout_scenarios/) holds one script per
+kind of capacity failure — GPU scarcity, quota, rare VM shapes, Hyperdisk, priority
+starvation, duplicate and false signals. Scenarios `01`–`09` wedge a real workload so there
+is something to diagnose (`10-false-signal.sh` sets `SKIP_WORKLOAD=1` and deploys no
+workload). On scenarios `01`–`08`, use `--no-alert` to wait for the autoscaler's own alert
+instead of publishing one (`09-duplicate-signal.sh` still publishes its two repeat alerts
+under `--no-alert` unless `--cleanup` or `--dry-run` is passed): that is the only mode that
+shows whether one real incident produces exactly one investigation.

@@ -64,6 +64,19 @@ readonly KUBE_AGENTS_RELEASE_BUNDLE_MARKER=".release-bundle"
 # The schema the re-tag modes filter the release's recorded values against,
 # relative to the sources this run applies.
 readonly KUBE_AGENTS_VALUES_SCHEMA="charts/kube-agents/values.schema.json"
+readonly SIZING_PROFILE_SCHEMA_JQ='.properties.platformAgent.properties.deployment.properties.sizingProfile != null'
+readonly RETAG_SIZING_PROFILE_JQ='.platformAgent.deployment.sizingProfile // ""'
+# The once-only notice for an install.env that records request redaction off
+# (#8467), and the file beside install.env that records it was given.
+readonly REDACTION_DEFAULT_NOTICE_ID="redaction-on-by-default-8467"
+readonly INSTALL_NOTICES_FILE_NAME=".install-notices"
+readonly PLATFORM_AGENT_SIZING_PROFILE_DEFAULT="auto"
+readonly UPGRADE_PLATFORM_AGENT_CRD_NAME="platformagents.kubeagents.x-k8s.io"
+readonly UPGRADE_CRD_SIZING_PROFILE_JQ='[.spec.versions[]? | select(.storage == true or .served == true) | .schema.openAPIV3Schema.properties.spec.properties.deployment.properties.sizingProfile] | map(select(. != null)) | length > 0'
+readonly UPGRADE_KUBECTL_PROBE_TIMEOUT="10s"
+readonly UPGRADE_CRD_PROBE_UNREADABLE_RC=2
+readonly UPGRADE_SIZING_PROFILE_VALUES="small medium fleet auto"
+readonly UPGRADE_SIZING_PROFILE_CHOICES="small | medium | fleet | auto"
 # What marks a commit as a breaking change: a `type!:` subject or a BREAKING
 # CHANGE footer. The same patterns as commit_messages_have_breaking_change in
 # scripts/release/common.sh, which picks the version bump, held here because
@@ -71,6 +84,9 @@ readonly KUBE_AGENTS_VALUES_SCHEMA="charts/kube-agents/values.schema.json"
 # helpers. tests/test_upgrade_script.py checks the two agree.
 readonly BREAKING_CHANGE_SUBJECT_REGEX='^[a-z]+(\([^)]+\))?!:'
 readonly BREAKING_CHANGE_FOOTER_REGEX='^[[:space:]]*BREAKING[ -]CHANGE:[[:space:]]+'
+# The site's rollback page, which a refused downgrade names: it has the steps a
+# breaking change asks for.
+readonly ROLLBACK_DOC="https://kubeagents.dev/deploy/rollback/"
 # The downgrade check reads commit messages and ancestry only, so a history it
 # has to fetch carries commits and no trees or file contents.
 readonly DOWNGRADE_HISTORY_FETCH_FILTER="--filter=tree:0"
@@ -83,6 +99,40 @@ readonly DOWNGRADE_AGENT_DEPLOYMENT_DEFAULT="platform-agent-gateway"
 readonly DOWNGRADE_AGENT_CONTAINER="platform-agent"
 readonly DOWNGRADE_OPERATOR_DEPLOYMENT_DEFAULT="kube-agents-controller-manager"
 readonly DOWNGRADE_OPERATOR_CONTAINER="manager"
+# The upgrade support window (#10344, #10346): an install
+# moves forward straight from a release published in the last
+# UPGRADE_WINDOW_DAYS days, and from an older one only through the stepping
+# stone. It applies to 0.x now, by decision, ahead of 1.0.0. The publish dates
+# are read from UPGRADE_RELEASE_DATES_FILE in the sources this run applies,
+# which the release job extends after each release
+# (scripts/release/open_upgrade_relabel_pr.sh); a release it does not list is
+# not checked. The site's upgrade page has the steps.
+readonly UPGRADE_WINDOW_DAYS=30
+readonly UPGRADE_RELEASE_DATES_FILE="scripts/release/release-dates.txt"
+readonly UPGRADE_DOC="https://kubeagents.dev/install/upgrade/"
+# The one stepping stone until the release job marks one each month (#10347),
+# when the check reads those tags instead: 0.63.0, the newest release when the
+# window was first enforced. An install older than it and outside the window
+# upgrades to it first.
+readonly UPGRADE_STEPPING_STONE="0.63.0"
+# A release's own script, which upgrades to that release: the stone's is the
+# step a refusal names, since this script refuses sources of another release.
+readonly UPGRADE_RELEASE_SCRIPT_URL_BASE="https://raw.githubusercontent.com/gke-labs/kube-agents"
+# Admission budget defaults matching the operator (platformagent_manifests.go);
+# used to flag live CRs whose overrides put memoryBudgetMiB below workerRssCapMiB.
+readonly ADMISSION_DEFAULT_MEMORY_BUDGET_MIB=4096
+readonly ADMISSION_DEFAULT_WORKER_RSS_CAP_MIB=1536
+readonly ADMISSION_MEMORY_BUDGET_FLOOR_MIB=512
+readonly DEFAULT_PLATFORM_AGENT_CR_NAME="platform-agent"
+readonly ADMISSION_BYTES_PER_MIB=$((1024 * 1024))
+readonly ADMISSION_QTY_RE='^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*([A-Za-z]*)\s*$'
+readonly ADMISSION_QTY_BIN_BASE=1024
+readonly ADMISSION_QTY_DEC_BASE=1000
+readonly ADMISSION_QTY_MILLI_SCALE="0.001"
+readonly ADMISSION_BIN_SUFFIXES="Ki,Mi,Gi,Ti,Pi,Ei"
+readonly ADMISSION_DEC_SUFFIXES="k,M,G,T,P,E"
+readonly ADMISSION_DEC_UPPER_K="K"
+readonly ADMISSION_MILLI_SUFFIX="m"
 
 # Default CLI Configuration
 PARAM_UPGRADE_MODE="full"
@@ -95,6 +145,10 @@ PARAM_DRY_RUN="false"
 # environment has drifted from the composition on main.
 PARAM_PLAN="false"
 PARAM_KEEP_IMAGE_TAG="false"
+# Off by default: the run asks the registry for the target's images before its
+# first write (check_target_images_exist). The flag is the way through for a
+# registry that answers "not found" for an image the cluster can still pull.
+PARAM_SKIP_IMAGE_CHECK="false"
 # Off by default: a key the target chart no longer declares is as often a
 # renamed setting as a newer release's addition, and dropping it silently would
 # take the setting off the release. A rollback to an older release passes it.
@@ -103,12 +157,15 @@ PARAM_DROP_UNDECLARED_VALUES="false"
 # the older release cannot read, so a rollback across one is refused unless
 # the operator has read the commits the refusal names and asks for it.
 PARAM_ALLOW_BREAKING_DOWNGRADE="false"
+PARAM_ALLOW_NODE_POOL_DESTROY="false"
 PARAM_PROJECT_ID=""
 PARAM_CLUSTER_NAME=""
 PARAM_REGION=""
 # Empty means "whatever the loaded configuration says", which is how this ran
 # before the flag existed: the namespace came from install.env alone.
 PARAM_AGENT_NAMESPACE=""
+PARAM_PLATFORM_AGENT_SIZING_PROFILE=""
+PARAM_PLATFORM_AGENT_SIZING_PROFILE_PASSED="false"
 PARAM_IMAGE_TAG="${IMAGE_TAG:-${BAKED_RELEASE_VERSION:-}}"
 # Whether that default came from the baked version alone: the one default a
 # release-line checkout past its stamp takes back (see
@@ -246,6 +303,9 @@ cleanup() {
   if [ -n "$DOWNGRADE_HISTORY_DIR" ] && [ -d "$DOWNGRADE_HISTORY_DIR" ]; then
     rm -rf -- "$DOWNGRADE_HISTORY_DIR"
   fi
+  if declare -F remove_run_kubeconfig >/dev/null; then
+    remove_run_kubeconfig
+  fi
 }
 trap cleanup EXIT
 
@@ -345,6 +405,9 @@ Options:
   --gcp-region REGION      GKE GCP Region
   --agent-namespace NS     Kubernetes namespace the release lives in
                            (default: the install's own, else kubeagents-system)
+  --sizing-profile PROFILE PlatformAgent spec.deployment.sizingProfile preset
+                           (auto | small | medium | fleet; defaults to
+                           PLATFORM_AGENT_SIZING_PROFILE in install.env or auto)
   --image-tag TAG          Validated immutable release tag or full commit SHA.
                            Developer and CI/CD testing only: an official release
                            bakes its own version into this script and upgrades to
@@ -355,6 +418,10 @@ Options:
                            baked release version already has one, and refuses it,
                            unless it runs from a release-line checkout past that
                            release, which carries no version of its own to keep.
+  --skip-image-check       Do not ask the registry for the target's images
+                           before the first write. By default an image the
+                           registry does not hold, and this install uses,
+                           stops the upgrade with nothing changed.
   --drop-undeclared-values With --upgrade-mode=operator or harness, drop the
                            release's recorded values the target chart's schema
                            does not declare, instead of refusing the upgrade
@@ -364,6 +431,11 @@ Options:
                            as a breaking change: a rollback to an older release,
                            or a commit build moved to a release that lacks it.
                            Without it the move is refused and each commit named.
+  --allow-node-pool-destroy
+                           Let a full upgrade destroy the gVisor node pool
+                           (ENABLE_GVISOR="false" on a Standard install that runs
+                           one). Without it the apply refuses, so a lost or
+                           wrong install.env line cannot take the pool away.
   --help, -h               Show this help message
 
 Examples:
@@ -677,8 +749,9 @@ harness_retag_keys() {
 # the whole upgrade (#2109).
 #
 # A key is dropped only where Helm would refuse it: under an object the schema
-# closes with `additionalProperties: false`. An open object keeps everything,
-# and a node using a keyword the walk does not model (`$ref`, `allOf`, ...) is
+# closes with `additionalProperties: false` (including through a local
+# `#/...` `$ref`). An open object keeps everything,
+# and a node using a keyword the walk does not model (`allOf`, `anyOf`, ...) is
 # left for Helm to judge. A chart without a schema drops nothing. Names are
 # printed, never values: the recorded values carry the install's credentials.
 # A name is printed through `echo -e`, so its backslashes and unprintable
@@ -687,35 +760,6 @@ harness_retag_keys() {
 # Assigns rather than prints, for the reasons recorded_plugin_image_tag_keys
 # gives. Arguments: release, namespace, schema path.
 RETAG_VALUES_JSON=""
-# refuse_full_apply_dropping_next <schema>: a full apply renders the CR from
-# the target tree's composition, and a chart that predates platformAgent.mode
-# renders no mode, so Helm takes spec.mode off the CR and the operator retires
-# the A2A stack. retag_values refuses the same drop on the other two arms; this
-# is the full arm's half, keyed on what the apply would render (install.env's
-# PLATFORM_AGENT_MODE), since a full apply does not reuse the recorded values.
-# Read inline for retag_values' reason: installer_common.sh is the target
-# tree's, and a target that predates the key predates its helpers too.
-refuse_full_apply_dropping_next() {
-  local schema="$1"
-  [ "${PLATFORM_AGENT_MODE:-}" = "next" ] || return 0
-  if [ "$(trap - ERR; python3 -c '
-import json, sys
-try:
-    with open(sys.argv[1], encoding="utf-8") as f:
-        schema = json.load(f)
-except (OSError, ValueError):
-    sys.stdout.write("unreadable")
-    sys.exit(0)
-props = ((schema.get("properties") or {}).get("platformAgent") or {}).get("properties") or {}
-sys.stdout.write("declared" if "mode" in props else "absent")
-' "$schema" 2>/dev/null || true)" != "absent" ]; then
-    return 0
-  fi
-  print_error "install.env sets PLATFORM_AGENT_MODE=next, and the chart this run applies predates spec.mode support (its values.schema.json does not declare platformAgent.mode). The apply would render no mode, take spec.mode off the PlatformAgent and switch the install back to today."
-  print_info "Upgrade to a release whose chart declares platformAgent.mode, or, to leave next on purpose, set PLATFORM_AGENT_MODE=today in install.env and run again."
-  return 1
-}
-
 retag_values() {
   local release="$1" namespace="$2" schema="$3" revision values stderr_file dropped_file key
   RETAG_VALUES_JSON=""
@@ -757,8 +801,23 @@ import json
 import re
 import sys
 
-UNMODELLED_KEYWORDS = ("$ref", "allOf", "anyOf", "oneOf", "not", "if", "patternProperties", "dependencies")
+UNMODELLED_KEYWORDS = ("allOf", "anyOf", "oneOf", "not", "if", "patternProperties", "dependencies")
+LOCAL_REF_PREFIX = "#/"
 BELOW_ASTRAL = re.compile("[\u007f-\uffff]")
+PLATFORM_AGENT_KEY = "platformAgent"
+DEPLOYMENT_KEY = "deployment"
+AVAILABILITY_KEY = "availability"
+HARNESS_KEY = "harness"
+EXPERIMENTAL_KEY = "experimental"
+SHELL_SANDBOX_KEY = "shellSandbox"
+RUNTIME_CLASS_KEY = "runtimeClassName"
+SHELL_SANDBOX_SCHEMA_PATH = (
+    PLATFORM_AGENT_KEY,
+    HARNESS_KEY,
+    EXPERIMENTAL_KEY,
+    SHELL_SANDBOX_KEY,
+    RUNTIME_CLASS_KEY,
+)
 
 values = json.loads(sys.stdin.buffer.read()) or {}
 try:
@@ -783,7 +842,22 @@ def visible(key):
     return "".join(out)
 
 
+def deref(node_schema):
+    if not isinstance(node_schema, dict) or "$ref" not in node_schema:
+        return node_schema
+    ref = node_schema.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith(LOCAL_REF_PREFIX):
+        return None
+    target = schema
+    for part in ref[len(LOCAL_REF_PREFIX) :].split("/"):
+        if not isinstance(target, dict):
+            return None
+        target = target.get(part)
+    return target if isinstance(target, dict) else None
+
+
 def prune(node, node_schema, path):
+    node_schema = deref(node_schema)
     if not isinstance(node_schema, dict) or any(k in node_schema for k in UNMODELLED_KEYWORDS):
         return
     if isinstance(node, dict):
@@ -803,7 +877,58 @@ def prune(node, node_schema, path):
             prune(item, node_schema.get("items"), f"{path}[{index}]")
 
 
+def schema_declares_path(node_schema, path_keys):
+    cur = node_schema
+    for part in path_keys:
+        if not isinstance(cur, dict):
+            return False
+        props = cur.get("properties")
+        if not isinstance(props, dict) or part not in props:
+            return False
+        cur = props[part]
+    return True
+
+
+def migrate_legacy_runtime_class(root, root_schema):
+    # Pre-shellSandbox releases recorded gVisor only under
+    # platformAgent.deployment.availability.runtimeClassName ("gvisor" or "").
+    # Migrate that legacy key onto shellSandbox.runtimeClassName when absent so
+    # staged re-tags neither inject the new "gvisor" default into non-gVisor
+    # Standard installs nor leave <agent>-gateway pinned under gVisor.
+    if not schema_declares_path(root_schema, SHELL_SANDBOX_SCHEMA_PATH):
+        return
+    pa = root.get(PLATFORM_AGENT_KEY)
+    if not isinstance(pa, dict):
+        return
+    deployment = pa.get(DEPLOYMENT_KEY)
+    if not isinstance(deployment, dict):
+        return
+    availability = deployment.get(AVAILABILITY_KEY)
+    if not isinstance(availability, dict) or RUNTIME_CLASS_KEY not in availability:
+        return
+    legacy_rc = availability[RUNTIME_CLASS_KEY]
+    if not isinstance(legacy_rc, str):
+        return
+    harness = pa.get(HARNESS_KEY)
+    experimental = harness.get(EXPERIMENTAL_KEY) if isinstance(harness, dict) else None
+    sandbox = experimental.get(SHELL_SANDBOX_KEY) if isinstance(experimental, dict) else None
+    if isinstance(sandbox, dict) and RUNTIME_CLASS_KEY in sandbox:
+        return
+    if not isinstance(harness, dict):
+        harness = {}
+        pa[HARNESS_KEY] = harness
+    if not isinstance(experimental, dict):
+        experimental = {}
+        harness[EXPERIMENTAL_KEY] = experimental
+    if not isinstance(sandbox, dict):
+        sandbox = {}
+        experimental[SHELL_SANDBOX_KEY] = sandbox
+    sandbox[RUNTIME_CLASS_KEY] = legacy_rc
+    availability[RUNTIME_CLASS_KEY] = ""
+
+
 prune(values, schema, "")
+migrate_legacy_runtime_class(values, schema)
 with open(sys.argv[2], "w", encoding="utf-8") as dropped_file:
     dropped_file.write("".join(f"{visible(key)}\n" for key in dropped))
 text = BELOW_ASTRAL.sub(lambda match: f"\\u{ord(match.group()):04x}", json.dumps(values, ensure_ascii=False))
@@ -818,25 +943,6 @@ sys.stdout.buffer.write(text.encode("utf-8"))
   if [ ! -s "$dropped_file" ]; then
     rm -f "$dropped_file"
     return 0
-  fi
-  # A recorded `next` on a chart that predates platformAgent.mode is never
-  # dropped, with the flag or without: the chart would render no mode, Helm
-  # would take spec.mode off the CR, and the operator would retire the A2A
-  # stack on a run that only re-tags images. A recorded `today` drops freely,
-  # since an absent mode is today. Read here, not through installer_common.sh's
-  # helpers: that file is the target tree's, and a target that predates the key
-  # predates them too.
-  if grep -qxF 'platformAgent.mode' "$dropped_file" &&
-    [ "$(printf '%s' "$values" | (trap - ERR; python3 -c '
-import json, sys
-values = json.loads(sys.stdin.buffer.read()) or {}
-sys.stdout.write(str((values.get("platformAgent") or {}).get("mode") or ""))
-' 2>/dev/null) || true)" = "next" ]; then
-    RETAG_VALUES_JSON=""
-    rm -f "$dropped_file"
-    print_error "The release records platformAgent.mode: next, and the chart this run applies predates spec.mode support (its values.schema.json does not declare the key). Dropping it would take spec.mode off the PlatformAgent and switch the install back to today on a re-tag."
-    print_info "Re-tag to a release whose chart declares platformAgent.mode, or, to leave next on purpose, set PLATFORM_AGENT_MODE=today in install.env and run --upgrade-mode=full first, then re-tag."
-    return 1
   fi
   if [ "$PARAM_DROP_UNDECLARED_VALUES" != "true" ]; then
     RETAG_VALUES_JSON=""
@@ -1038,10 +1144,14 @@ verify_local_source_clean() {
 #
 # Asked for the peeled form first: an annotated tag's own object is not the
 # commit, and comparing a checkout's HEAD against it would never match.
-# kube-agents' release tags are lightweight today, which is the second query.
+# The peeled entry is asked for by its own name, `<tag>^{}`: `git ls-remote`
+# lists a ref only when a pattern matches the end of its name, and
+# `refs/tags/<tag>^{}` does not end in `<tag>`, so the tag's name alone returns
+# only the tag object. kube-agents' release tags are annotated; a lightweight
+# tag has no peeled entry, which is the second lookup.
 remote_release_tag_commit() {
   local expected_ref="$1" listing="" commit=""
-  listing="$(git ls-remote --tags "$KUBE_AGENTS_REPO_URL" "$expected_ref" 2>/dev/null)" || return 1
+  listing="$(git ls-remote --tags "$KUBE_AGENTS_REPO_URL" "$expected_ref" "${expected_ref}^{}" 2>/dev/null)" || return 1
   commit="$(printf '%s\n' "$listing" | awk -v ref="refs/tags/${expected_ref}^{}" -F'\t' '$2 == ref {print $1; exit}')"
   if [ -z "$commit" ]; then
     commit="$(printf '%s\n' "$listing" | awk -v ref="refs/tags/${expected_ref}" -F'\t' '$2 == ref {print $1; exit}')"
@@ -1054,7 +1164,7 @@ remote_release_tag_commit() {
 # object name is self-verifying — a checkout cannot hold a different tree under
 # the same SHA — so it needs no second opinion from the remote.
 ref_is_commit_sha() {
-  printf '%s' "${1:-}" | grep -Eq '^[0-9a-fA-F]{40}$'
+  grep -Eq '^[0-9a-fA-F]{40}$' <<<"${1:-}"
 }
 
 verify_local_source_ref() {
@@ -1279,6 +1389,69 @@ breaking_commits_between() {
   rm -f -- "$log_file"
 }
 
+# Prints the day number (days since 1970-01-01) of a YYYY-MM-DD date, in shell
+# arithmetic alone: GNU and BSD date parse dates with different flags.
+civil_day_number() {
+  local y m d era yoe doy doe
+  [[ "${1:-}" =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})$ ]] || return 1
+  y=$((10#${BASH_REMATCH[1]}))
+  m=$((10#${BASH_REMATCH[2]}))
+  d=$((10#${BASH_REMATCH[3]}))
+  [ "$m" -ge 1 ] && [ "$m" -le 12 ] && [ "$d" -ge 1 ] && [ "$d" -le 31 ] || return 1
+  [ "$m" -gt 2 ] || y=$((y - 1))
+  era=$((y / 400))
+  yoe=$((y - era * 400))
+  if [ "$m" -gt 2 ]; then doy=$(((153 * (m - 3) + 2) / 5 + d - 1)); else doy=$(((153 * (m + 9) + 2) / 5 + d - 1)); fi
+  doe=$((yoe * 365 + yoe / 4 - yoe / 100 + doy))
+  printf '%s\n' "$((era * 146097 + doe - 719468))"
+}
+
+# Prints the publish date UPGRADE_RELEASE_DATES_FILE in $1 lists for release
+# $2, or nothing when the file or the release is not there.
+release_published_date() {
+  local file="$1/${UPGRADE_RELEASE_DATES_FILE}" version="" date="" rest=""
+  [ -f "$file" ] || return 0
+  # The `||` reads a last line that lost its newline to a hand edit.
+  while read -r version date rest || [ -n "$version" ]; do
+    if [ "$version" = "$2" ]; then
+      printf '%s\n' "$date"
+      return 0
+    fi
+  done <"$file"
+}
+
+# Refuses a forward move to $2 from a release $3 published more than
+# UPGRADE_WINDOW_DAYS days ago, naming the stepping stone, and exits before
+# anything changes. It says nothing inside the window, for a move to the stone
+# or older, from the stone or newer, across a major version (the window resets
+# there, and that move is verified on its own), for a tag that is not a GA
+# release, and for a release the dates file does not list. A plan warns.
+check_upgrade_window() {
+  local repo_dir="$1" target="$2" installed="$3" component="${4:-the install}"
+  local published="" published_day="" today="" age=""
+  is_ga_version "$target" && is_ga_version "$installed" || return 0
+  ga_version_is_older "$installed" "$target" || return 0
+  [ "${installed%%.*}" = "${target%%.*}" ] || return 0
+  ga_version_is_older "$installed" "$UPGRADE_STEPPING_STONE" || return 0
+  ga_version_is_older "$UPGRADE_STEPPING_STONE" "$target" || return 0
+  published="$(release_published_date "$repo_dir" "$installed")"
+  if ! published_day="$(civil_day_number "$published")"; then
+    print_info "${UPGRADE_RELEASE_DATES_FILE} gives no publish date for ${installed}, so the upgrade window is not checked for ${component}."
+    return 0
+  fi
+  today="$(($(date -u +%s) / 86400))"
+  age="$((today - published_day))"
+  [ "$age" -gt "$UPGRADE_WINDOW_DAYS" ] || return 0
+  if [ "$PARAM_PLAN" = "true" ]; then
+    print_warning "${component} runs ${installed}, published ${published}, ${age} days ago: outside the ${UPGRADE_WINDOW_DAYS}-day upgrade window."
+    print_info "A real run refuses to move it to ${target}. Upgrade to ${UPGRADE_STEPPING_STONE} first with that release's own upgrade.sh, then to ${target}."
+    return 0
+  fi
+  print_error "${component} runs ${installed}, published ${published}, ${age} days ago. That is outside the ${UPGRADE_WINDOW_DAYS}-day upgrade window, so it cannot move straight to ${target}."
+  print_info "Upgrade to ${UPGRADE_STEPPING_STONE} first with that release's own upgrade.sh (${UPGRADE_RELEASE_SCRIPT_URL_BASE}/${UPGRADE_STEPPING_STONE}/upgrade.sh, or the ${UPGRADE_STEPPING_STONE} release bundle), then run ${target}'s again. ${UPGRADE_DOC} has the steps."
+  exit 1
+}
+
 # Prints the tag a Deployment's named container runs, or nothing when it cannot
 # be read or carries no tag (an untagged image, or a registry port's colon).
 deployment_image_tag() {
@@ -1293,7 +1466,8 @@ deployment_image_tag() {
   printf '%s\n' "${image##*:}"
 }
 
-# Checks the move to $3 against the tag of each component the mode moves: the
+# Checks the move to $3, for a downgrade and against the upgrade window, against
+# the tag of each component the mode moves: the
 # operator in operator mode, the agent in harness mode, both in full mode. The
 # two run different tags between the steps of a mode-by-mode move, so reading
 # only the agent would let an operator-mode rollback through unchecked.
@@ -1305,14 +1479,182 @@ check_downgrade_for_mode() {
   if [ "$mode" != "operator" ]; then
     agent_tag="$(deployment_image_tag "$namespace" "$agent_deployment" "$DOWNGRADE_AGENT_CONTAINER")"
     check_downgrade "$repo_dir" "$target" "$agent_tag" "deployment/${agent_deployment}"
+    check_upgrade_window "$repo_dir" "$target" "$agent_tag" "deployment/${agent_deployment}"
   fi
   if [ "$mode" != "harness" ]; then
     local operator_tag=""
     operator_tag="$(deployment_image_tag "$namespace" "$operator_deployment" "$DOWNGRADE_OPERATOR_CONTAINER")"
     if [ "$mode" = "operator" ] || [ "$operator_tag" != "$agent_tag" ]; then
       check_downgrade "$repo_dir" "$target" "$operator_tag" "deployment/${operator_deployment}"
+      check_upgrade_window "$repo_dir" "$target" "$operator_tag" "deployment/${operator_deployment}"
     fi
   fi
+}
+
+# Inspects live PlatformAgent CR(s) in $1 and warns with exact remediation when
+# effective kanban.admission settings resolve memoryBudgetMiB < workerRssCapMiB.
+# Spec overrides under spec.deployment.resources have no Helm chart value and
+# survive upgrades untouched. Fails open when CR state cannot be read so offline
+# or un-CRD'd runs proceed.
+warn_live_cr_kanban_admission() {
+  local namespace="${1:-${NAMESPACE:-$DEFAULT_NAMESPACE}}"
+  local cr_json="${PLATFORM_AGENT_CR_JSON:-}"
+  if [ -z "$cr_json" ]; then
+    cr_json="$(trap - ERR; kubectl get "${PLATFORM_AGENT_CRD_NAME:-$UPGRADE_PLATFORM_AGENT_CRD_NAME}" -n "$namespace" -o json 2>/dev/null)" || cr_json=""
+  fi
+  [ -n "$cr_json" ] || return 0
+
+  local findings=""
+  findings="$(trap - ERR; printf '%s' "$cr_json" | python3 -c '
+from decimal import Decimal, InvalidOperation
+import json
+import re
+import sys
+
+default_budget_mib = int(sys.argv[1])
+default_rss_cap_mib = int(sys.argv[2])
+budget_floor_mib = int(sys.argv[3])
+default_cr_name = sys.argv[4]
+mib_bytes = int(sys.argv[5])
+qty_re = re.compile(sys.argv[6])
+bin_base = Decimal(sys.argv[7])
+dec_base = Decimal(sys.argv[8])
+milli_scale = Decimal(sys.argv[9])
+bin_suffixes = [s for s in sys.argv[10].split(",") if s]
+dec_suffixes = [s for s in sys.argv[11].split(",") if s]
+dec_upper_k = sys.argv[12]
+milli_suffix = sys.argv[13]
+
+bin_scales = {}
+acc = Decimal(1)
+for sfx in bin_suffixes:
+    acc *= bin_base
+    bin_scales[sfx] = acc
+
+dec_scales = {milli_suffix: milli_scale, "": Decimal(1)}
+acc = Decimal(1)
+for sfx in dec_suffixes:
+    acc *= dec_base
+    dec_scales[sfx] = acc
+dec_scales[dec_upper_k] = dec_base
+
+def parse_mib(raw):
+    if raw is None or not isinstance(raw, str):
+        return None
+    match = qty_re.match(raw)
+    if not match:
+        return None
+    num_str, suffix = match.group(1), match.group(2)
+    scale = bin_scales.get(suffix, dec_scales.get(suffix))
+    if scale is None:
+        return None
+    try:
+        total_bytes = int(Decimal(num_str) * scale)
+    except (InvalidOperation, ValueError):
+        return None
+    return total_bytes // mib_bytes
+
+try:
+    payload = json.loads(sys.stdin.read() or "{}")
+except ValueError:
+    sys.exit(0)
+if not isinstance(payload, dict):
+    sys.exit(0)
+items = payload.get("items") or []
+if not isinstance(items, list):
+    sys.exit(0)
+
+for cr in items:
+    if not isinstance(cr, dict):
+        continue
+    name = ((cr.get("metadata") or {}).get("name")) or default_cr_name
+    spec = cr.get("spec") or {}
+    deployment = spec.get("deployment") or {}
+    resources = deployment.get("resources") or {}
+    admission = ((spec.get("harness") or {}).get("tuning") or {}).get("admission") or {}
+    if not isinstance(admission, dict):
+        continue
+
+    try:
+        rss_cap_mib = default_rss_cap_mib if admission.get("workerRssCapMiB") is None else int(admission["workerRssCapMiB"])
+        explicit_budget = None if admission.get("memoryBudgetMiB") is None else int(admission["memoryBudgetMiB"])
+    except (TypeError, ValueError):
+        continue
+
+    req_mem = (resources.get("requests") or {}).get("memory")
+    lim_mem = (resources.get("limits") or {}).get("memory")
+    req_mib = parse_mib(str(req_mem)) if req_mem is not None else None
+    lim_mib = parse_mib(str(lim_mem)) if lim_mem is not None else None
+    if req_mib is not None:
+        res_budget_mib = max(budget_floor_mib, req_mib)
+        res_source_desc = f"spec.deployment.resources.requests.memory={req_mem}"
+    elif lim_mib is not None:
+        res_budget_mib = max(budget_floor_mib, lim_mib)
+        res_source_desc = f"spec.deployment.resources.limits.memory={lim_mem}"
+    else:
+        res_budget_mib = default_budget_mib
+        res_source_desc = f"default memoryBudgetMiB={default_budget_mib}"
+
+    if explicit_budget is not None:
+        budget_mib = explicit_budget
+        budget_source = "admission"
+        source_desc = f"spec.harness.tuning.admission.memoryBudgetMiB={budget_mib}"
+    else:
+        budget_mib = res_budget_mib
+        budget_source = "resources" if (req_mib is not None or lim_mib is not None) else "default"
+        source_desc = res_source_desc
+
+    if budget_mib < rss_cap_mib:
+        if budget_mib < default_rss_cap_mib:
+            blame = budget_source
+        elif budget_source == "admission":
+            blame = "cap-explicit-budget"
+        else:
+            blame = "cap"
+        if blame == "resources":
+            can_clear_override = default_budget_mib >= rss_cap_mib
+        else:
+            can_clear_override = res_budget_mib >= rss_cap_mib
+        has_admission = bool(admission)
+        print(f"{name}\t{budget_mib}\t{rss_cap_mib}\t{source_desc}\t{blame}\t{str(can_clear_override).lower()}\t{str(has_admission).lower()}")
+' "$ADMISSION_DEFAULT_MEMORY_BUDGET_MIB" "$ADMISSION_DEFAULT_WORKER_RSS_CAP_MIB" "$ADMISSION_MEMORY_BUDGET_FLOOR_MIB" "$DEFAULT_PLATFORM_AGENT_CR_NAME" "$ADMISSION_BYTES_PER_MIB" "$ADMISSION_QTY_RE" "$ADMISSION_QTY_BIN_BASE" "$ADMISSION_QTY_DEC_BASE" "$ADMISSION_QTY_MILLI_SCALE" "$ADMISSION_BIN_SUFFIXES" "$ADMISSION_DEC_SUFFIXES" "$ADMISSION_DEC_UPPER_K" "$ADMISSION_MILLI_SUFFIX" 2>/dev/null)" || return 0
+
+  [ -n "$findings" ] || return 0
+
+  local cr_name budget_mib cap_mib source blame can_clear_override has_admission
+  while IFS=$'\t' read -r cr_name budget_mib cap_mib source blame can_clear_override has_admission; do
+    [ -n "$cr_name" ] || continue
+    print_warning "PlatformAgent '${cr_name}' in '${namespace}' resolves kanban.admission to memoryBudgetMiB=${budget_mib}MiB < workerRssCapMiB=${cap_mib}MiB (${source}), so a single worker's RSS cap exceeds the pod's admission budget."
+    case "$blame" in
+      resources)
+        if [ "$can_clear_override" = "true" ]; then
+          print_info "Note: spec.deployment.resources has no Helm chart value, so Helm/Terraform upgrades preserve CR overrides untouched. Raise memory under spec.deployment.resources to at least ${cap_mib}Mi (or clear the sub-cap memory override, set spec.harness.tuning.admission.memoryBudgetMiB to at least ${cap_mib}, or lower workerRssCapMiB to at most ${budget_mib}) via kubectl edit platformagent ${cr_name} -n ${namespace}."
+        else
+          print_info "Note: spec.deployment.resources has no Helm chart value, so Helm/Terraform upgrades preserve CR overrides untouched. Raise memory under spec.deployment.resources to at least ${cap_mib}Mi (or set spec.harness.tuning.admission.memoryBudgetMiB to at least ${cap_mib}, or lower workerRssCapMiB to at most ${budget_mib}) via kubectl edit platformagent ${cr_name} -n ${namespace}."
+        fi
+        ;;
+      admission)
+        if [ "$can_clear_override" = "true" ]; then
+          print_info "Remediation: raise spec.harness.tuning.admission.memoryBudgetMiB to at least ${cap_mib} (or clear it to follow container memory request), or lower workerRssCapMiB to at most ${budget_mib} via kubectl edit platformagent ${cr_name} -n ${namespace}."
+        else
+          print_info "Remediation: raise spec.harness.tuning.admission.memoryBudgetMiB to at least ${cap_mib} (and raise spec.deployment.resources memory to at least ${cap_mib}Mi if you want to clear admission), or lower workerRssCapMiB to at most ${budget_mib} via kubectl edit platformagent ${cr_name} -n ${namespace}."
+        fi
+        ;;
+      cap-explicit-budget)
+        if [ "$can_clear_override" = "true" ]; then
+          print_info "Remediation: lower spec.harness.tuning.admission.workerRssCapMiB to at most ${budget_mib}, or raise spec.harness.tuning.admission.memoryBudgetMiB to at least ${cap_mib} (or clear it to follow container memory request) via kubectl edit platformagent ${cr_name} -n ${namespace}."
+        else
+          print_info "Remediation: lower spec.harness.tuning.admission.workerRssCapMiB to at most ${budget_mib}, or raise spec.harness.tuning.admission.memoryBudgetMiB to at least ${cap_mib} via kubectl edit platformagent ${cr_name} -n ${namespace}."
+        fi
+        ;;
+      *)
+        print_info "Remediation: lower spec.harness.tuning.admission.workerRssCapMiB to at most ${budget_mib}, raise spec.harness.tuning.admission.memoryBudgetMiB to at least ${cap_mib}, or set spec.deployment.resources memory to at least ${cap_mib}Mi via kubectl edit platformagent ${cr_name} -n ${namespace}."
+        ;;
+    esac
+    if [ "$blame" != "resources" ] || [ "$has_admission" = "true" ]; then
+      print_info "If platformAgent.harness.tuning.admission was set in Helm values or TF_VAR_extra_helm_values, update those values too (e.g., in install.env before --upgrade-mode=full; operator and harness modes replay recorded release values) so the upgrade does not fail template rendering or re-apply the old values."
+    fi
+  done <<< "$findings"
 }
 
 # Refuses a move that leaves behind a commit marked as a breaking change, naming
@@ -1385,6 +1727,7 @@ check_downgrade() {
     return 0
   fi
   print_info "Each can leave state on the cluster that ${target} cannot read. Read them, then re-run with --allow-breaking-downgrade to move anyway."
+  print_info "Rolling back a release (${ROLLBACK_DOC}) has the steps a breaking change can need."
   exit 1
 }
 
@@ -1528,8 +1871,10 @@ parse_args() {
       --non-interactive|-y) PARAM_NON_INTERACTIVE="true"; shift ;;
       --plan) PARAM_PLAN="true"; shift ;;
       --keep-image-tag) PARAM_KEEP_IMAGE_TAG="true"; shift ;;
+      --skip-image-check) PARAM_SKIP_IMAGE_CHECK="true"; shift ;;
       --drop-undeclared-values) PARAM_DROP_UNDECLARED_VALUES="true"; shift ;;
       --allow-breaking-downgrade) PARAM_ALLOW_BREAKING_DOWNGRADE="true"; shift ;;
+      --allow-node-pool-destroy) PARAM_ALLOW_NODE_POOL_DESTROY="true"; shift ;;
       --dry-run) PARAM_DRY_RUN="true"; shift ;;
       --gcp-project-id=*) PARAM_PROJECT_ID="${1#*=}"; shift ;;
       --gcp-project-id) PARAM_PROJECT_ID="$2"; shift 2 ;;
@@ -1539,6 +1884,15 @@ parse_args() {
       --gcp-region) PARAM_REGION="$2"; shift 2 ;;
       --agent-namespace=*) PARAM_AGENT_NAMESPACE="${1#*=}"; shift ;;
       --agent-namespace) PARAM_AGENT_NAMESPACE="$2"; shift 2 ;;
+      --sizing-profile=*)
+        PARAM_PLATFORM_AGENT_SIZING_PROFILE="${1#*=}"
+        PARAM_PLATFORM_AGENT_SIZING_PROFILE_PASSED="true"
+        shift ;;
+      --sizing-profile)
+        [ $# -ge 2 ] || { print_error "--sizing-profile requires a value (auto | small | medium | fleet)."; return 2; }
+        PARAM_PLATFORM_AGENT_SIZING_PROFILE="$2"
+        PARAM_PLATFORM_AGENT_SIZING_PROFILE_PASSED="true"
+        shift 2 ;;
       --image-tag=*) PARAM_IMAGE_TAG="${1#*=}"; IMAGE_TAG_DEFAULTED_FROM_BAKED="false"; shift ;;
       --image-tag) PARAM_IMAGE_TAG="$2"; IMAGE_TAG_DEFAULTED_FROM_BAKED="false"; shift 2 ;;
       --help|-h) show_help; exit 0 ;;
@@ -1549,7 +1903,8 @@ parse_args() {
 
 write_report() {
   local status="$1"
-  local report_file="/tmp/kube-agents-upgrade-report.json"
+  # KUBE_AGENTS_UPGRADE_REPORT_FILE is for tests.
+  local report_file="${KUBE_AGENTS_UPGRADE_REPORT_FILE:-/tmp/kube-agents-upgrade-report.json}"
   cat << EOF > "$report_file"
 {
   "status": "$(json_escape "$status")",
@@ -1579,6 +1934,10 @@ run_lifecycle() {
     KUBE_AGENTS_STATE_BUCKET="${KUBE_AGENTS_STATE_BUCKET:-$DEFAULT_KUBE_AGENTS_STATE_BUCKET}"
     KUBE_AGENTS_STATE_PREFIX="$(tf_state_prefix)"
     export KUBE_AGENTS_STATE_BUCKET KUBE_AGENTS_STATE_PREFIX
+    # lifecycle.sh's guard_gvisor_pool_teardown reads this; only the flag sets it.
+    if [ "$PARAM_ALLOW_NODE_POOL_DESTROY" = "true" ]; then
+      export KUBEAGENTS_ALLOW_NODE_POOL_DESTROY=true
+    fi
     ./lifecycle.sh "$@"
   )
 }
@@ -1729,6 +2088,63 @@ acquire_upgrade_sources() {
   printf -v "$checkout_var" '%s' "$found_checkout"
 }
 
+# Gateway request redaction has been on by default since #8467, but every
+# install.sh first run before it recorded LITELLM_REDACTION_ENABLED=false in
+# install.env, and this script renders from that file, so those installs stay
+# off. Say so once, and how to turn it on; change nothing in install.env (the
+# maintainers' decision on #8467). "Once" is a line in a notices file beside
+# install.env, not a key in it: install.env is the install's configuration,
+# and this is a record of what was said, not a setting. A preview says it
+# without recording it, so the real run says it too.
+# Whether the loaded install.env records LITELLM_REDACTION_ENABLED as a
+# spelling of off: what the tfvars generator would render as enabled = false.
+# A misspelling is not off; the generator refuses it.
+install_env_records_redaction_off() {
+  local file="$1"
+  grep -qE '^[[:space:]]*(export[[:space:]]+)?LITELLM_REDACTION_ENABLED=' "$file" 2>/dev/null || return 1
+  [ -n "${LITELLM_REDACTION_ENABLED:-}" ] || return 1
+  is_bool_spelling "$LITELLM_REDACTION_ENABLED" || return 1
+  ! is_truthy "$LITELLM_REDACTION_ENABLED"
+}
+
+# retag_keeps_redaction_off <install.env> <release values JSON>: a chart-only
+# retag sets litellm.redaction.enabled=false only when install.env records it
+# off and the release's own values don't set it (#8467). Read with python3,
+# which every mode requires (jq is not required for --upgrade-mode=operator).
+# Only a clean "not set" adds the off: values that don't parse, or a python3
+# that fails to run, leave the release's own value (or the chart default, on)
+# in place rather than overriding it.
+retag_keeps_redaction_off() {
+  install_env_records_redaction_off "$1" || return 1
+  local rc=0
+  printf '%s' "$2" | python3 -c '
+import json, sys
+try:
+    values = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+litellm = values.get("litellm") if isinstance(values, dict) else None
+redaction = litellm.get("redaction") if isinstance(litellm, dict) else None
+sys.exit(0 if isinstance(redaction, dict) and "enabled" in redaction else 1)
+' 2>/dev/null || rc=$?
+  [ "$rc" -eq 1 ]
+}
+
+notice_recorded_redaction_off() {
+  local file="$1"
+  install_env_records_redaction_off "$file" || return 0
+  local notices
+  notices="$(dirname "$file")/${INSTALL_NOTICES_FILE_NAME}"
+  if [ -f "$notices" ] && grep -qxF "$REDACTION_DEFAULT_NOTICE_ID" "$notices"; then
+    return 0
+  fi
+  print_info "Gateway request redaction is now on by default, but ${file} records LITELLM_REDACTION_ENABLED=${LITELLM_REDACTION_ENABLED}, so this install keeps it off. Nothing is changed."
+  print_info "To turn it on with the new defaults, empty LITELLM_REDACTION_ENABLED and LITELLM_REDACTION_IP_ACTION in ${file}, then run upgrade.sh again; LITELLM_REDACTION_ENABLED=true also turns it on but pseudonymises IP literals unless LITELLM_REDACTION_IP_ACTION names another action. This notice is shown once."
+  if [ "${PARAM_DRY_RUN:-false}" != "true" ] && [ "${PARAM_PLAN:-false}" != "true" ]; then
+    { printf '%s\n' "$REDACTION_DEFAULT_NOTICE_ID" >>"$notices"; } 2>/dev/null || true
+  fi
+}
+
 main() {
   parse_args "$@"
   print_banner
@@ -1742,7 +2158,7 @@ main() {
   # An UPGRADE can ask for the same thing, but only by saying so:
   # --keep-image-tag means "converge everything except the images". That is
   # what a scheduled reconcile of autopush wants, because autopush tracks
-  # main's tip through GHCR publishes and pinning it to whichever commit the
+  # main's tip through image publishes and pinning it to whichever commit the
   # reconcile ran from would roll its images BACKWARDS to that commit.
   #
   # A flag rather than "empty means keep", because empty already means
@@ -1791,8 +2207,16 @@ main() {
     full|harness|operator) ;;
     *) print_error "Unsupported upgrade mode '$PARAM_UPGRADE_MODE'. Use full, harness, or operator."; exit 1 ;;
   esac
+  if [ "$PARAM_ALLOW_NODE_POOL_DESTROY" = "true" ] && [ "$PARAM_UPGRADE_MODE" != "full" ]; then
+    print_error "--allow-node-pool-destroy applies to --upgrade-mode=full, the only mode that runs Terraform. Harness and operator upgrades touch no node pool."
+    exit 1
+  fi
   if [ "$PARAM_DROP_UNDECLARED_VALUES" = "true" ] && [ "$PARAM_UPGRADE_MODE" = "full" ]; then
     print_error "--drop-undeclared-values applies to --upgrade-mode=operator and harness, which reuse the release's recorded values. A full upgrade renders them from install.env."
+    exit 1
+  fi
+  if [ "$PARAM_PLATFORM_AGENT_SIZING_PROFILE_PASSED" = "true" ] && [ "$PARAM_UPGRADE_MODE" = "operator" ]; then
+    print_error "--sizing-profile does not apply to --upgrade-mode=operator (operator mode only applies CRDs and re-tags the operator image). Use --upgrade-mode=full or --upgrade-mode=harness."
     exit 1
   fi
 
@@ -1857,13 +2281,21 @@ main() {
   # preview reads its engine from a temporary copy, which has no install.env.
   local install_env_file
   install_env_file="$(resolve_install_env_file "$repo_dir" "$install_checkout")"
+  # Absolute now, as install.sh makes it: the chat checklist's re-run command
+  # names this path for a paste from any directory.
+  case "$install_env_file" in
+    /*) ;;
+    *) install_env_file="$(pwd)/${install_env_file}" ;;
+  esac
   # Clear any shell-exported coordinates before sourcing the file: load_install_env
   # only unsets NAMESPACE, so without this an install.env that omits REGION while
   # the caller's shell exports REGION=europe-west1 would make the cross-check
   # below blame install.env for a value the file never recorded.
   unset PROJECT_ID CLUSTER_NAME REGION
+  unset PROJECT_NUMBER
   if load_install_env "$install_env_file"; then
     print_success "Loaded install configuration from: ${install_env_file}"
+    notice_recorded_redaction_off "$install_env_file"
   else
     local searched="${repo_dir}"
     if [ -n "$install_checkout" ] && [ "$install_checkout" != "$repo_dir" ]; then
@@ -1890,6 +2322,39 @@ main() {
   # the chart and the generator read. Derived here, after the load and before
   # anything reads it.
   normalize_memory_vars
+  _upgrade_validate_sizing_profile() {
+    local val="${1:-}" item
+    if declare -F is_valid_platform_agent_sizing_profile >/dev/null; then
+      is_valid_platform_agent_sizing_profile "$val"
+      return $?
+    fi
+    for item in $UPGRADE_SIZING_PROFILE_VALUES; do
+      [ "$val" = "$item" ] && return 0
+    done
+    return 1
+  }
+
+  local sizing_profile_explicit="false"
+  local file_sizing_profile="${PLATFORM_AGENT_SIZING_PROFILE:-}"
+  if [ -n "$file_sizing_profile" ] || [ "$PARAM_PLATFORM_AGENT_SIZING_PROFILE_PASSED" = "true" ]; then
+    sizing_profile_explicit="true"
+  fi
+  if [ "$PARAM_PLATFORM_AGENT_SIZING_PROFILE_PASSED" = "true" ]; then
+    if ! _upgrade_validate_sizing_profile "${PARAM_PLATFORM_AGENT_SIZING_PROFILE:-}"; then
+      print_error "--sizing-profile='${PARAM_PLATFORM_AGENT_SIZING_PROFILE:-}' is not valid; use ${UPGRADE_SIZING_PROFILE_CHOICES}."
+      exit 1
+    fi
+    local default_profile="${DEFAULT_PLATFORM_AGENT_SIZING_PROFILE:-$PLATFORM_AGENT_SIZING_PROFILE_DEFAULT}"
+    if [ -n "$file_sizing_profile" ] && [ "$file_sizing_profile" != "$PARAM_PLATFORM_AGENT_SIZING_PROFILE" ]; then
+      print_warning "--sizing-profile='${PARAM_PLATFORM_AGENT_SIZING_PROFILE}' overrides PLATFORM_AGENT_SIZING_PROFILE='${file_sizing_profile}' in ${install_env_file:-install.env} for this run only; update ${install_env_file:-install.env} so future upgrades keep it."
+    elif [ -z "$file_sizing_profile" ] && [ "$PARAM_PLATFORM_AGENT_SIZING_PROFILE" != "$default_profile" ]; then
+      print_warning "--sizing-profile='${PARAM_PLATFORM_AGENT_SIZING_PROFILE}' applies for this run only (${install_env_file:-install.env} has no PLATFORM_AGENT_SIZING_PROFILE, so future upgrades default to '${default_profile}')."
+    fi
+    export PLATFORM_AGENT_SIZING_PROFILE="$PARAM_PLATFORM_AGENT_SIZING_PROFILE"
+  elif [ -n "$file_sizing_profile" ] && ! _upgrade_validate_sizing_profile "$file_sizing_profile"; then
+    print_error "PLATFORM_AGENT_SIZING_PROFILE='${file_sizing_profile}' in ${install_env_file:-install.env} is not valid; use ${UPGRADE_SIZING_PROFILE_CHOICES}."
+    exit 1
+  fi
   # A GITHUB_APP_ID that is a name rather than the App's number leaves the
   # token minter crash-looping behind Helm's rollout wait (#3076); refused here,
   # --dry-run included. Guarded: an older target's helpers lack it.
@@ -1956,6 +2421,11 @@ main() {
     print_step "2. Dry-Run Upgrade Plan Preview"
     echo -e "  • ${C_CYAN}Action:${C_RESET} Perform ${PARAM_UPGRADE_MODE} upgrade on cluster '${target_cluster}'"
     echo -e "  • ${C_CYAN}Image Overrides:${C_RESET} ${REGISTRY_PREFIX:-$DEFAULT_REGISTRY_PREFIX}/*:${PARAM_IMAGE_TAG}"
+    local dry_run_profile="${PLATFORM_AGENT_SIZING_PROFILE:-${DEFAULT_PLATFORM_AGENT_SIZING_PROFILE:-$PLATFORM_AGENT_SIZING_PROFILE_DEFAULT}}"
+    if [ "${PARAM_UPGRADE_MODE:-full}" = "operator" ]; then
+      dry_run_profile="${dry_run_profile} (not applied in --upgrade-mode=operator)"
+    fi
+    echo -e "  • ${C_CYAN}Runtime Sizing Profile:${C_RESET} ${dry_run_profile}"
     echo -e "  • ${C_CYAN}Secrets:${C_RESET} generate SESSION_KV_API_KEY / SESSION_KV_SALT into '${PLATFORM_AGENT_SECRET}' only if absent (existing values are never rewritten)"
     echo -e "  • ${C_CYAN}Secrets:${C_RESET} generate the shell sandbox SSH keypair into '${PLATFORM_AGENT_SECRET}' and '${PLATFORM_AGENT_SHELL_AUTHORIZED_KEYS_SECRET}' only if absent"
     write_report "DRY_RUN_COMPLETE"
@@ -1986,6 +2456,14 @@ main() {
   # Unquoted on purpose: empty must contribute no argument at all.
   # shellcheck disable=SC2086
   gcloud container clusters get-credentials "$target_cluster" --location="$target_region" --project="$target_project" $GKE_DNS_ENDPOINT_FLAG
+  # An older target tree's helpers have no isolate_kubeconfig: that run follows
+  # the kubeconfig's current context, as every run did before.
+  if ! declare -F isolate_kubeconfig >/dev/null; then
+    print_warning "The target revision's installer cannot pin this run to its cluster; it follows the kubeconfig's current context. Do not switch contexts until it finishes."
+  elif ! isolate_kubeconfig; then
+    print_error "Could not pin this run to context '$(gke_context_name)': kubectl is missing, has no such context, or could not copy it to a private kubeconfig under ${TMPDIR:-/tmp}; refusing to run against whichever cluster is current."
+    exit 1
+  fi
 
   # --agent-namespace beats the loaded configuration for this run, the way the
   # three coordinates above do. Empty falls through to install.env's NAMESPACE
@@ -2046,6 +2524,31 @@ main() {
     check_downgrade_for_mode "$target_namespace" "$PARAM_UPGRADE_MODE" "$PARAM_IMAGE_TAG" "$repo_dir"
   fi
 
+  # And the image check, on every run: a kept tag moves no tag, but a full
+  # apply renders the registry from the configuration, and that can move. A
+  # plan and a full apply render REGISTRY_PREFIX; operator and harness keep the
+  # registry the install serves for the image they move, and move the tag. A plan applies nothing, so
+  # the check speaks there and does not refuse. Guarded: an older target's
+  # installer_common.sh lacks it.
+  if [ "$PARAM_SKIP_IMAGE_CHECK" = "true" ]; then
+    print_warning "--skip-image-check: not asking the registry whether it holds the images at ${PARAM_IMAGE_TAG}."
+  elif declare -F check_target_images_exist >/dev/null; then
+    local image_check_registry="${REGISTRY_PREFIX:-$DEFAULT_REGISTRY_PREFIX}" image_check_mode="$IMAGE_CHECK_MODE_REFUSE" image_check_source=""
+    if [ "$PARAM_PLAN" = "true" ]; then
+      image_check_mode="$IMAGE_CHECK_MODE_WARN"
+    elif [ "$PARAM_UPGRADE_MODE" != "full" ]; then
+      local served_registry=""
+      served_registry="$(running_image_registry "$target_namespace" "$PARAM_UPGRADE_MODE")"
+      # A retag keeps the install's registry, so the refusal must not point at
+      # REGISTRY_PREFIX: the check is told whose registry it asks.
+      if [ -n "$served_registry" ]; then
+        image_check_registry="$served_registry"
+        image_check_source="${IMAGE_CHECK_REGISTRY_SERVED:-}"
+      fi
+    fi
+    check_target_images_exist "$repo_dir" "$image_check_registry" "$PARAM_IMAGE_TAG" "$target_namespace" "$image_check_mode" ${image_check_source:+"$image_check_source"} || exit 1
+  fi
+
   if [ "$PARAM_PLAN" = "true" ]; then
     # Both backfills PATCH a live Secret when a key is absent, which a plan may
     # not do. Skipping them costs the plan nothing: what they would add is not
@@ -2090,9 +2593,18 @@ main() {
     for set_key in "$@"; do
       set_args+=(--set "${set_key}=${PARAM_IMAGE_TAG}")
     done
+    # Request redaction is on by default since #8467, and a release rendered
+    # before it carries no litellm.redaction key when it was off, so a retag
+    # over the new chart would turn it on. An install.env that records it off
+    # keeps it off here, unless the release's own values set it (an
+    # extra_helm_values or a Helm change turned it on): those are re-applied
+    # above and win, as they do in --upgrade-mode=full.
+    if retag_keeps_redaction_off "${install_env_file:-}" "$RETAG_VALUES_JSON"; then
+      set_args+=(--set "litellm.redaction.enabled=false")
+    fi
     printf '%s\n' "$RETAG_VALUES_JSON" | helm upgrade "$KUBE_AGENTS_HELM_RELEASE" "${repo_dir}/charts/kube-agents" \
       --namespace "$target_namespace" --reset-values --values - \
-      "${set_args[@]}" --wait --timeout 10m
+      "${set_args[@]}" ${HARNESS_EXTRA_SET_ARGS[@]+"${HARNESS_EXTRA_SET_ARGS[@]}"} --wait --timeout 10m
   }
 
   # The release guard runs before the tfvars generation on purpose: a
@@ -2132,7 +2644,26 @@ main() {
   # deliberately does not opt in.
   NAMESPACE="$target_namespace" \
     KUBE_AGENTS_REQUIRE_MEMORY_ANSWER=true \
+    KUBE_AGENTS_REQUIRE_SECRET_ANSWER=true \
     write_tfvars_from_state "$tfvars_file" "$PARAM_IMAGE_TAG"
+
+  warn_live_cr_kanban_admission "$target_namespace"
+
+  if command -v gcloud >/dev/null 2>&1; then
+    local resolved_project_number=""
+    resolved_project_number="$(trap - ERR; gcloud projects describe "$target_project" --format='value(projectNumber)' 2>/dev/null || true)"
+    [ -z "$resolved_project_number" ] || export PROJECT_NUMBER="$resolved_project_number"
+  fi
+  if declare -F report_cluster_sizing_guidance >/dev/null; then
+    report_cluster_sizing_guidance "${SIZING_SCAN_CONTEXT_UPGRADE:-upgrade}" "$target_project" "${TFVARS_CLUSTER_MODE:-}" "false"
+  fi
+  local effective_operator_sizing="${PLATFORM_AGENT_SIZING_PROFILE:-${DEFAULT_PLATFORM_AGENT_SIZING_PROFILE:-$PLATFORM_AGENT_SIZING_PROFILE_DEFAULT}}"
+  if [ "$PARAM_UPGRADE_MODE" = "operator" ] && [ -n "$effective_operator_sizing" ]; then
+    if { [ -n "${LIVE_CR_SIZING_PROFILE:-}" ] && [ "${LIVE_CR_SIZING_PROFILE}" != "$effective_operator_sizing" ]; } || \
+       { [ "${LIVE_CR_PRESENT:-false}" = "true" ] && [ -z "${LIVE_CR_SIZING_PROFILE:-}" ]; }; then
+      print_info "Note: --upgrade-mode=operator only applies CRDs and re-tags the operator image; run --upgrade-mode=harness or --upgrade-mode=full to apply spec.deployment.sizingProfile='${effective_operator_sizing}'."
+    fi
+  fi
 
   if [ "$PARAM_PLAN" = "true" ]; then
     print_step "4. Planning (read-only)"
@@ -2151,24 +2682,17 @@ main() {
     if declare -F refuse_apply_dropping_live_gitops >/dev/null; then
       refuse_apply_dropping_live_gitops "$target_namespace" "${install_env_file:-install.env}" "$SCOPE_CHECK_MODE_WARN"
     fi
-    # Each mode call is guarded: installer_common.sh is the target tree's,
-    # and one from before spec.mode support (this script piped, or run with
-    # --image-tag onto an older release) defines neither the notice nor
-    # DEFAULT_PLATFORM_AGENT_MODE, so the run skips the notice rather than
-    # abort. retag_values' refusal of a dropped `next` lives in this file and
-    # still runs there.
-    if declare -F announce_platform_agent_mode_for_apply >/dev/null; then
-      announce_platform_agent_mode_for_apply "$target_namespace" "${PLATFORM_AGENT_MODE:-$DEFAULT_PLATFORM_AGENT_MODE}"
-    fi
-    # The Slack settings the full arm refuses when next hands Slack to the
-    # A2A gateway, warned here, as the scope check is.
-    if declare -F refuse_next_slack_gateway_settings_from_env >/dev/null; then
-      refuse_next_slack_gateway_settings_from_env "" "$SCOPE_CHECK_MODE_WARN"
+    # The Slack settings the full arm refuses when Slack moves to the A2A
+    # gateway, warned here, as the scope check is. Guarded: installer_common.sh
+    # is the target tree's, and an older one (this script piped, or run with
+    # --image-tag onto an older release) may not define the check.
+    if declare -F refuse_slack_gateway_settings_from_env >/dev/null; then
+      refuse_slack_gateway_settings_from_env "" "$SCOPE_CHECK_MODE_WARN"
     fi
     # A chat backend the gateway holds with no home channel (#3320): warned
     # on every run, applying or not, and again at the end.
-    if declare -F warn_next_home_channel_unset_from_env >/dev/null; then
-      warn_next_home_channel_unset_from_env
+    if declare -F warn_gateway_home_channel_unset_from_env >/dev/null; then
+      warn_gateway_home_channel_unset_from_env
     fi
     print_info "Comparing this checkout's composition against the install's Terraform state."
     local plan_status=0
@@ -2193,8 +2717,11 @@ main() {
         write_report "PLAN_FAILED"
         ;;
     esac
-    if declare -F print_next_home_channel_unset_summary >/dev/null; then
-      print_next_home_channel_unset_summary
+    if declare -F print_gateway_home_channel_unset_summary >/dev/null; then
+      print_gateway_home_channel_unset_summary
+    fi
+    if declare -F print_target_image_check_summary >/dev/null; then
+      print_target_image_check_summary
     fi
     exit "$plan_status"
   fi
@@ -2202,27 +2729,27 @@ main() {
   # UPGRADE_APPLY_STARTED is set inside each arm below rather than here, and
   # the difference is load-bearing. Both previews have exited above, so it is
   # tempting to read "past the previews" as "past the point of no return" — but
-  # every arm can still refuse after the dispatch and before it writes anything:
-  # full runs the scope check, the container preflight, the minter/KMS guard
-  # and the service-account 409 check, and operator and harness read the
-  # release's values to re-tag it (harness also takes from them which plugin
-  # tags to move). A run
+  # every arm can still refuse after the dispatch and before it applies any of
+  # the new release: full runs the scope check, the container preflight, the
+  # minter/KMS guard and the service-account 409 check, and operator and harness
+  # read the release's values to re-tag it (harness also takes from them which
+  # plugin tags to move). Operator and full then run the CRD step's spec.mode
+  # pin (pin_unset_platform_agent_mode): a read that can refuse, and a write
+  # that stores only the spec.mode the running operator already reads. A run
   # that stops on one of those has applied none of the new release, so the
   # checkout this run detached has to go back. Each arm therefore flips the gate
-  # on its own last line before its first mutating command, and
+  # on its own last line before its first write of the new release, and
   # UpgradeRunContractTest.test_the_apply_gate_sits_after_every_refusal_in_its_arm
   # pins that placement, which is otherwise unreachable from the test suite.
   case "$PARAM_UPGRADE_MODE" in
     operator)
       print_step "4. Upgrading Kubernetes Operator (CRDs & Controller Manager)"
       retag_values "$KUBE_AGENTS_HELM_RELEASE" "$target_namespace" "${repo_dir}/${KUBE_AGENTS_VALUES_SCHEMA}"
-      # The mode: a retag re-applies the recorded values, mode included, onto
-      # a chart that declares platformAgent.mode (retag_values refuses a
-      # recorded next the target chart does not declare, rather than drop it),
-      # and says when a full upgrade would move it (from the values just read).
-      # Guarded, as at the plan's notice: an older target's helpers lack it.
-      if declare -F note_platform_agent_mode_for_retag >/dev/null; then
-        note_platform_agent_mode_for_retag "$target_namespace" "${PLATFORM_AGENT_MODE:-$DEFAULT_PLATFORM_AGENT_MODE}" "$PARAM_UPGRADE_MODE" "$RETAG_VALUES_JSON"
+      # The pin is apply_crd_upgrades' first step; run here, its refusal comes
+      # before the gate, and the call there returns at once. Guarded: an older
+      # target's installer_common.sh lacks it.
+      if declare -F pin_unset_platform_agent_mode >/dev/null; then
+        pin_unset_platform_agent_mode || exit 1
       fi
       UPGRADE_APPLY_STARTED="true"
       apply_crd_upgrades "$repo_dir"
@@ -2244,9 +2771,71 @@ main() {
       # calls, not substitutions: a failed read stops the run here, once, with
       # its own message shown.
       retag_values "$KUBE_AGENTS_HELM_RELEASE" "$target_namespace" "${repo_dir}/${KUBE_AGENTS_VALUES_SCHEMA}"
-      # Guarded, as at the plan's notice: an older target's helpers lack it.
-      if declare -F note_platform_agent_mode_for_retag >/dev/null; then
-        note_platform_agent_mode_for_retag "$target_namespace" "${PLATFORM_AGENT_MODE:-$DEFAULT_PLATFORM_AGENT_MODE}" "$PARAM_UPGRADE_MODE" "$RETAG_VALUES_JSON"
+      HARNESS_EXTRA_SET_ARGS=()
+      local existing_retag_sizing crd_sizing_rc=0 target_harness_sizing schema_file schema_has_sizing="true" crd_name="${PLATFORM_AGENT_CRD_NAME:-$UPGRADE_PLATFORM_AGENT_CRD_NAME}"
+      existing_retag_sizing="$(jq -r "$RETAG_SIZING_PROFILE_JQ" <<<"$RETAG_VALUES_JSON" 2>/dev/null || echo "")"
+      target_harness_sizing="${PLATFORM_AGENT_SIZING_PROFILE:-${DEFAULT_PLATFORM_AGENT_SIZING_PROFILE:-$PLATFORM_AGENT_SIZING_PROFILE_DEFAULT}}"
+      schema_file="${repo_dir}/${KUBE_AGENTS_VALUES_SCHEMA}"
+      if [ -f "$schema_file" ] && ! jq -e "$SIZING_PROFILE_SCHEMA_JQ" "$schema_file" >/dev/null 2>&1; then
+        schema_has_sizing="false"
+      fi
+      if [ "$sizing_profile_explicit" = "true" ] || [ -z "$existing_retag_sizing" ]; then
+        if [ "$schema_has_sizing" != "true" ]; then
+          if [ "$sizing_profile_explicit" = "true" ]; then
+            print_error "Cannot apply sizingProfile='${target_harness_sizing}' in --upgrade-mode=harness: chart schema ${KUBE_AGENTS_VALUES_SCHEMA} does not declare platformAgent.deployment.sizingProfile."
+            print_info "Choose a target revision that declares platformAgent.deployment.sizingProfile, or drop PLATFORM_AGENT_SIZING_PROFILE for this rollback."
+            exit 1
+          fi
+          print_warning "Chart schema ${KUBE_AGENTS_VALUES_SCHEMA} does not declare platformAgent.deployment.sizingProfile; leaving sizingProfile unset in --upgrade-mode=harness."
+        else
+          if declare -F crd_supports_platform_agent_sizing_profile >/dev/null; then
+            crd_supports_platform_agent_sizing_profile || crd_sizing_rc=$?
+          else
+            # Target checkouts older than #6470 lack crd_supports_platform_agent_sizing_profile in
+            # installer_common.sh; probe the live CRD inline so supported profiles still apply and
+            # legacy CRDs still warn or refuse.
+            crd_sizing_rc="$UPGRADE_CRD_PROBE_UNREADABLE_RC"
+            if command -v kubectl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+              local _crd_ctx_args=() _crd_ctx="" _crd_json="" _crd_ctx_ok="true"
+              if [ -n "${PROJECT_ID:-}" ] && [ -n "${REGION:-}" ] && [ -n "${CLUSTER_NAME:-}" ]; then
+                if declare -F gke_context_name >/dev/null; then
+                  _crd_ctx="$(gke_context_name)"
+                else
+                  _crd_ctx="gke_${PROJECT_ID}_${REGION}_${CLUSTER_NAME}"
+                fi
+                if kubectl config get-contexts "$_crd_ctx" >/dev/null 2>&1; then
+                  _crd_ctx_args=(--context "$_crd_ctx")
+                else
+                  _crd_ctx_ok="false"
+                fi
+              fi
+              if [ "$_crd_ctx_ok" = "true" ] && _crd_json="$(trap - ERR; kubectl ${_crd_ctx_args[@]+"${_crd_ctx_args[@]}"} get crd "$crd_name" -o json --request-timeout="${KUBECTL_PROBE_REQUEST_TIMEOUT:-$UPGRADE_KUBECTL_PROBE_TIMEOUT}" 2>/dev/null)" && [ -n "$_crd_json" ]; then
+                if printf '%s' "$_crd_json" | jq -e "${CRD_SIZING_PROFILE_JQ:-$UPGRADE_CRD_SIZING_PROFILE_JQ}" >/dev/null 2>&1; then
+                  crd_sizing_rc=0
+                else
+                  crd_sizing_rc=1
+                fi
+              fi
+            fi
+          fi
+          if [ "$crd_sizing_rc" -eq 0 ]; then
+            HARNESS_EXTRA_SET_ARGS=(--set "platformAgent.deployment.sizingProfile=${target_harness_sizing}")
+          elif [ "$crd_sizing_rc" -eq 1 ]; then
+            if [ "$sizing_profile_explicit" = "true" ]; then
+              print_error "Cannot apply sizingProfile='${target_harness_sizing}' in --upgrade-mode=harness: the installed PlatformAgent CRD predates spec.deployment.sizingProfile."
+              print_info "Run ./upgrade.sh --upgrade-mode=operator or ./upgrade.sh --upgrade-mode=full to apply the updated CRDs first."
+              exit 1
+            fi
+            print_warning "Installed PlatformAgent CRD predates spec.deployment.sizingProfile; run ./upgrade.sh --upgrade-mode=operator or --upgrade-mode=full to update CRDs and wire sizingProfile='${target_harness_sizing}'."
+          else
+            if [ "$sizing_profile_explicit" = "true" ]; then
+              print_error "Cannot verify whether the installed PlatformAgent CRD supports spec.deployment.sizingProfile to apply '${target_harness_sizing}' in --upgrade-mode=harness."
+              print_info "Ensure kubectl can read CRD ${crd_name} (and its GKE context exists), or run ./upgrade.sh --upgrade-mode=operator or --upgrade-mode=full."
+              exit 1
+            fi
+            print_warning "Could not probe installed PlatformAgent CRD for spec.deployment.sizingProfile (leaving recorded sizingProfile unchanged); ensure cluster CRD access or run --upgrade-mode=operator or --upgrade-mode=full."
+          fi
+        fi
       fi
       harness_retag_keys "$RETAG_VALUES_JSON"
       # After the reads, not before them: they are the last things this arm
@@ -2277,53 +2866,23 @@ main() {
           exit 1
         fi
       fi
-      # install.env's next onto a chart that predates platformAgent.mode is
-      # refused, not dropped, as retag_values does on the other two arms. Ahead
-      # of the notice below, which an older target's helpers cannot print.
-      refuse_full_apply_dropping_next "${repo_dir}/${KUBE_AGENTS_VALUES_SCHEMA}" || exit 1
-      # If this apply moves Slack to the A2A gateway (next, Slack on, Chat
-      # off), the Slack settings the gateway cannot use are refused: an email
-      # in the allowlist, a home channel that is not a channel id, a list of
-      # bot tokens. The generator above has already recovered a token the
+      # With Slack on, the A2A gateway holds it, with Google Chat or without, and the
+      # Slack settings the gateway cannot use are refused: an email in the
+      # allowlist, a home channel that is not a channel id, a list of bot
+      # tokens. The generator above has already recovered a token the
       # live Secret holds. Guarded: a target tree whose installer_common.sh
       # predates the check does not define it.
       # A refusal removes the tfvars the generator just wrote, which render
       # the refused settings, as install.sh does; a moved checkout's previous
       # tfvars come back from restore_moved_checkout.
-      if declare -F refuse_next_slack_gateway_settings_from_env >/dev/null; then
-        if ! refuse_next_slack_gateway_settings_from_env; then
+      if declare -F refuse_slack_gateway_settings_from_env >/dev/null; then
+        if ! refuse_slack_gateway_settings_from_env; then
           rm -f "$tfvars_file"
           exit 1
         fi
       fi
-      if declare -F warn_next_home_channel_unset_from_env >/dev/null; then
-        warn_next_home_channel_unset_from_env
-      fi
-      # The mode. A full apply carries PLATFORM_AGENT_MODE forward from
-      # install.env, so a key edited since the last apply switches the install
-      # here, and the run says so first, from the reads the scope check made.
-      # Nothing asks between here and the apply, so the notice says that.
-      # Guarded, as at the plan's notice: an older target's helpers lack it.
-      if declare -F announce_platform_agent_mode_for_apply >/dev/null; then
-        announce_platform_agent_mode_for_apply "$target_namespace" "${PLATFORM_AGENT_MODE:-$DEFAULT_PLATFORM_AGENT_MODE}" "$PLATFORM_AGENT_MODE_NOTICE_UNGATED"
-      fi
-      # A switch out of an install.env that names no mode was chosen by
-      # nobody: such a file (one copied from install.env.example onto a
-      # running install) reads as today here, and nothing asks before the
-      # apply, so a next install would move back. So the file must assign the
-      # key (load_install_env unset it, and assigned empty is a chosen today)
-      # unless the reads showed no install that runs next: a read that failed
-      # is not today, nor is a hand-deleted CR whose release records next,
-      # and the notice names neither as a switch. An older target's helpers
-      # define neither check.
-      if [ -z "${PLATFORM_AGENT_MODE+set}" ] && {
-        [ "${PLATFORM_AGENT_MODE_SWITCH_ANNOUNCED:-false}" = "true" ] ||
-          { declare -F platform_agent_install_may_run_next >/dev/null && platform_agent_install_may_run_next; }
-      }; then
-        rm -f "$tfvars_file"
-        print_error "Refusing to render spec.mode today when install.env names no PLATFORM_AGENT_MODE and the install may run next: nothing asked for a switch."
-        print_info "Set PLATFORM_AGENT_MODE in install.env to the mode the install runs, or run install.sh once, which records it, and run again. To switch, set the mode you want there."
-        exit 1
+      if declare -F warn_gateway_home_channel_unset_from_env >/dev/null; then
+        warn_gateway_home_channel_unset_from_env
       fi
       # And the container preflight: the apply binds a declared folder or
       # organisation with this identity and enables the Asset API in the host
@@ -2347,7 +2906,12 @@ main() {
           "${KMS_KEYRING:-$DEFAULT_KMS_KEYRING}" "$(derive_kms_location "${REGION}")" "${PROJECT_ID}")"
         if [ -z "$minter_enabled_version" ]; then
           print_error "The GitHub minter is enabled in the generated configuration, but its KMS signing key has no ENABLED version — the apply would wait on a minter that can never become ready."
-          print_info "Import the App key with install.sh (which runs the import before its apply), or unset GITHUB_APP_ID in install.env to upgrade without the minter."
+          # Guarded: installer_common.sh is the target tree's, and an older
+          # one lacks the helper; the import advice then stands alone.
+          { declare -F print_minter_restore_advice >/dev/null &&
+            print_minter_restore_advice "${KMS_KEY:-$DEFAULT_KMS_KEY}" "${KMS_KEYRING:-$DEFAULT_KMS_KEYRING}" \
+              "$(derive_kms_location "${REGION}")" "${PROJECT_ID}"; } ||
+            print_info "Import the App key with install.sh (which runs the import before its apply), or unset GITHUB_APP_ID in install.env to upgrade without the minter."
           exit 1
         fi
       fi
@@ -2355,8 +2919,12 @@ main() {
       # new fixed-name GSA on an install that has been running without one, so
       # the 409 check install.sh runs before its apply runs here too.
       check_service_account_ownership || exit 1
+      # And the CRD step's spec.mode pin, as in the operator arm.
+      if declare -F pin_unset_platform_agent_mode >/dev/null; then
+        pin_unset_platform_agent_mode || exit 1
+      fi
       # Every guard above is a refusal, and apply_crd_upgrades is the first
-      # write this arm makes, so the gate belongs between them.
+      # write of the new release this arm makes, so the gate belongs between them.
       UPGRADE_APPLY_STARTED="true"
       apply_crd_upgrades "$repo_dir"
       # A full terraform apply against the regenerated tfvars: both image tags
@@ -2385,6 +2953,54 @@ main() {
     fi
   fi
 
+  verify_post_upgrade_health "$target_namespace" "$restarted_agent" "$repo_dir"
+
+  write_report "SUCCESS"
+
+  print_step "🎉 Upgrade Complete!"
+  # A full apply renders the chat keys from install.env, so a key edited since
+  # the last apply turns a chat platform on, or moves it between the agent and
+  # the A2A gateway, with nothing after it to say what the chat app still
+  # needs. The retag arms reuse the recorded values and change neither.
+  # Guarded: an older target's installer_common.sh lacks the helper. The DM
+  # link in the Google Chat checklist is the project's number, which
+  # install.env never records. The topic is the one the generator rendered: a
+  # file that names none renders the default, which the helper must be handed,
+  # since the generator keeps it local.
+  if [ "$PARAM_UPGRADE_MODE" = "full" ] && declare -F print_chat_setup_checklists >/dev/null; then
+    local project_number="${PROJECT_NUMBER:-}"
+    local chat_project_number="${CHAT_PROJECT_NUMBER:-}"
+    if is_truthy "${GOOGLE_CHAT_ENABLED:-}"; then
+      if [ -n "${CHAT_PROJECT_ID:-}" ] && [ "${CHAT_PROJECT_ID}" != "${PROJECT_ID:-}" ]; then
+        if [ -z "$chat_project_number" ]; then
+          chat_project_number="$(gcloud projects describe "$CHAT_PROJECT_ID" --format="value(projectNumber)" 2>/dev/null || echo "")"
+        fi
+      elif [ -z "$project_number" ]; then
+        project_number="$(gcloud projects describe "$PROJECT_ID" --format="value(projectNumber)" 2>/dev/null || echo "")"
+      fi
+    fi
+    # A temporary engine is gone when the prompt returns, so its re-run remedy
+    # names a checkout at the release rather than a path under it. A full
+    # upgrade that found an install checkout ran its engine from there.
+    local checklist_temp_engine_release=""
+    if [ -n "$TEMP_REPO_DIR" ]; then
+      checklist_temp_engine_release="$PARAM_IMAGE_TAG"
+    fi
+    CHAT_TOPIC_NAME="${CHAT_TOPIC_NAME:-$DEFAULT_CHAT_TOPIC_NAME}" \
+      PROJECT_NUMBER="$project_number" CHAT_PROJECT_NUMBER="$chat_project_number" INSTALL_ENV_FILE="$install_env_file" \
+      CHAT_CHECKLIST_TEMP_ENGINE_RELEASE="$checklist_temp_engine_release" \
+      print_chat_setup_checklists
+  fi
+  if declare -F print_gateway_home_channel_unset_summary >/dev/null; then
+    print_gateway_home_channel_unset_summary
+  fi
+}
+
+verify_post_upgrade_health() {
+  local target_namespace="$1"
+  local restarted_agent="${2:-false}"
+  local repo_dir="${3:-}"
+
   print_step "5. Post-Upgrade Health Verification"
   kubectl get ns "$target_namespace" >/dev/null
   if [ "$PARAM_UPGRADE_MODE" = "operator" ] || [ "$PARAM_UPGRADE_MODE" = "full" ]; then
@@ -2404,23 +3020,23 @@ main() {
   # every credentialed one through the proxy. Verifying only the gateway
   # reported an upgrade that succeeded while the agent could not run kubectl.
   #
-  # Guarded on the object existing, because the operator creates both and an
-  # operator-mode upgrade can reach here before its PlatformAgent has
-  # reconciled. A missing object is that, not a failed rollout.
-  if kubectl get statefulset "$PLATFORM_AGENT_SHELL_STATEFULSET" -n "$target_namespace" >/dev/null 2>&1; then
-    kubectl rollout status "statefulset/${PLATFORM_AGENT_SHELL_STATEFULSET}" -n "$target_namespace" --timeout="$SANDBOX_ROLLOUT_TIMEOUT"
+  # Scoped to harness and full modes: an operator-only upgrade leaves workload
+  # images on the previous revision, so a newer operator can render a probe or
+  # spec an older broker or sandbox image cannot answer until --upgrade-mode=harness
+  # rolls them. Guarded on the object existing, because the operator creates both
+  # and a fresh install can reach here before its PlatformAgent has reconciled.
+  if [ "$PARAM_UPGRADE_MODE" = "harness" ] || [ "$PARAM_UPGRADE_MODE" = "full" ]; then
+    if kubectl get statefulset "$PLATFORM_AGENT_SHELL_STATEFULSET" -n "$target_namespace" >/dev/null 2>&1; then
+      kubectl rollout status "statefulset/${PLATFORM_AGENT_SHELL_STATEFULSET}" -n "$target_namespace" --timeout="$SANDBOX_ROLLOUT_TIMEOUT"
+    fi
+    if kubectl get deployment "$PLATFORM_AGENT_CREDENTIAL_PROXY_DEPLOYMENT" -n "$target_namespace" >/dev/null 2>&1; then
+      kubectl rollout status "deployment/${PLATFORM_AGENT_CREDENTIAL_PROXY_DEPLOYMENT}" -n "$target_namespace" --timeout="$SANDBOX_ROLLOUT_TIMEOUT"
+    fi
   fi
-  if kubectl get deployment "$PLATFORM_AGENT_CREDENTIAL_PROXY_DEPLOYMENT" -n "$target_namespace" >/dev/null 2>&1; then
-    kubectl rollout status "deployment/${PLATFORM_AGENT_CREDENTIAL_PROXY_DEPLOYMENT}" -n "$target_namespace" --timeout="$SANDBOX_ROLLOUT_TIMEOUT"
+  if [ "$PARAM_UPGRADE_MODE" = "operator" ]; then
+    print_info "Skipping ${PLATFORM_AGENT_SHELL_STATEFULSET} and ${PLATFORM_AGENT_CREDENTIAL_PROXY_DEPLOYMENT} rollout waits in operator mode; their images stay on the previous revision until --upgrade-mode=harness verifies them."
   fi
   print_success "Upgraded deployments verified healthy."
-
-  write_report "SUCCESS"
-
-  print_step "🎉 Upgrade Complete!"
-  if declare -F print_next_home_channel_unset_summary >/dev/null; then
-    print_next_home_channel_unset_summary
-  fi
 }
 
 if [ "${KUBE_AGENTS_SOURCE_ONLY:-false}" != "true" ]; then

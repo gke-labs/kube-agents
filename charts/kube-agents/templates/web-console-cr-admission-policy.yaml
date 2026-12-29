@@ -1,0 +1,189 @@
+{{- if include "kube-agents.webConsoleCRPolicyEnabled" . }}
+# GENERATED from k8s-operator/config/admission/web-console-cr-policy.yaml — do not edit by hand; run `make chart-sync`.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-web-console-cr
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["platformagents"]
+  matchConditions:
+    - name: is-the-web-console
+      expression: >-
+        request.userInfo.username.startsWith('system:serviceaccount:') &&
+        request.userInfo.username.split(':').size() == 4 &&
+        request.userInfo.username.split(':')[2] == request.namespace &&
+        request.userInfo.username.split(':')[3].endsWith('-web-console')
+  variables:
+    - name: consoleAnnotations
+      expression: >-
+        ['kubeagents.x-k8s.io/active-model', 'kubeagents.x-k8s.io/active-model-target',
+         'kubeagents.x-k8s.io/reasoning-level', 'kubeagents.x-k8s.io/applied-prs',
+         'kubeagents.x-k8s.io/repository-topology', 'kubeagents.x-k8s.io/repository-metadata']
+    - name: oldSpec
+      expression: "has(oldObject.spec) ? oldObject.spec : {}"
+    - name: newSpec
+      expression: "has(object.spec) ? object.spec : {}"
+    - name: consoleIntegrationKeys
+      expression: "['forges', 'repositories', 'github']"
+    - name: oldIntegration
+      expression: "'integration' in variables.oldSpec ? variables.oldSpec.integration : {}"
+    - name: newIntegration
+      expression: "'integration' in variables.newSpec ? variables.newSpec.integration : {}"
+    - name: oldForges
+      expression: "'forges' in variables.oldIntegration ? variables.oldIntegration.forges : []"
+    - name: newForges
+      expression: "'forges' in variables.newIntegration ? variables.newIntegration.forges : []"
+    - name: providerHosts
+      expression: >-
+        {'github': ['github.com', 'www.github.com', 'ssh.github.com'],
+         'gitlab': ['gitlab.com', 'www.gitlab.com'],
+         'bitbucket': ['bitbucket.org', 'www.bitbucket.org'],
+         'azure-devops': ['dev.azure.com']}
+    - name: oldForgeHosts
+      expression: >-
+        variables.oldForges.map(f, {
+          'name': string(f.name),
+          'provider': has(f.provider) && string(f.provider).trim() != '' ? string(f.provider).trim().lowerAscii() : 'github',
+          'host': (has(f.provider) && string(f.provider).trim() != '' ? string(f.provider).trim().lowerAscii() : 'github') in variables.providerHosts &&
+              (!has(f.host) || string(f.host).trim().lowerAscii() == '' ||
+               string(f.host).trim().lowerAscii() in variables.providerHosts[has(f.provider) && string(f.provider).trim() != '' ? string(f.provider).trim().lowerAscii() : 'github']) ?
+            variables.providerHosts[has(f.provider) && string(f.provider).trim() != '' ? string(f.provider).trim().lowerAscii() : 'github'][0] :
+            (has(f.host) ? string(f.host).trim().lowerAscii() : ''),
+          'namespace': has(f.namespace) ? string(f.namespace) : '',
+          'providerNamed': has(f.provider) && string(f.provider).trim() != '' || !has(f.host) ||
+            string(f.host).trim().lowerAscii() in [''] + variables.providerHosts['github'] ? 'yes' : 'no'})
+    - name: newForgeHosts
+      expression: >-
+        variables.newForges.map(f, {
+          'name': string(f.name),
+          'provider': has(f.provider) && string(f.provider).trim() != '' ? string(f.provider).trim().lowerAscii() : 'github',
+          'host': (has(f.provider) && string(f.provider).trim() != '' ? string(f.provider).trim().lowerAscii() : 'github') in variables.providerHosts &&
+              (!has(f.host) || string(f.host).trim().lowerAscii() == '' ||
+               string(f.host).trim().lowerAscii() in variables.providerHosts[has(f.provider) && string(f.provider).trim() != '' ? string(f.provider).trim().lowerAscii() : 'github']) ?
+            variables.providerHosts[has(f.provider) && string(f.provider).trim() != '' ? string(f.provider).trim().lowerAscii() : 'github'][0] :
+            (has(f.host) ? string(f.host).trim().lowerAscii() : ''),
+          'namespace': has(f.namespace) ? string(f.namespace) : '',
+          'providerNamed': has(f.provider) && string(f.provider).trim() != '' || !has(f.host) ||
+            string(f.host).trim().lowerAscii() in [''] + variables.providerHosts['github'] ? 'yes' : 'no'})
+    - name: oldGitHubForges
+      expression: "variables.oldForgeHosts.filter(f, f.provider == 'github')"
+    - name: newGitHubForges
+      expression: "variables.newForgeHosts.filter(f, f.provider == 'github')"
+    - name: oldGitHubHost
+      expression: "size(variables.oldGitHubForges) == 0 ? 'github.com' : variables.oldGitHubForges[0].host"
+    - name: newGitHubHost
+      expression: "size(variables.newGitHubForges) == 0 ? 'github.com' : variables.newGitHubForges[0].host"
+    - name: oldGitHubHosts
+      expression: >-
+        size(variables.oldGitHubForges) == 0 ? ['github.com'] : variables.oldGitHubForges.map(g, g.host)
+    - name: oldGitHubCABundles
+      expression: >-
+        variables.oldForges.filter(f, has(f.caBundleRef) &&
+          (has(f.provider) && string(f.provider).trim() != '' ? string(f.provider).trim().lowerAscii() : 'github') == 'github')
+        .map(f, string(f.caBundleRef.name).trim() + '/' + (has(f.caBundleRef.key) ? string(f.caBundleRef.key).trim() : ''))
+    - name: oldForgesAtOneHost
+      expression: >-
+        variables.oldForgeHosts.filter(f, f.provider != 'github' && variables.oldForgeHosts.exists(o,
+          o.name != f.name && o.provider != 'github' && o.host == f.host)).map(f, f.name)
+    - name: oldRepositories
+      expression: "'repositories' in variables.oldIntegration ? variables.oldIntegration.repositories : []"
+    - name: newRepositories
+      expression: "'repositories' in variables.newIntegration ? variables.newIntegration.repositories : []"
+    - name: oldForgesRefused
+      expression: >-
+        size(variables.oldForgesAtOneHost) > 0 ||
+        variables.oldGitHubCABundles.exists(b, b != variables.oldGitHubCABundles[0]) ||
+        variables.oldGitHubForges.exists(g, g.host != variables.oldGitHubForges[0].host) ||
+        variables.oldGitHubForges.exists(g, variables.oldForgeHosts.exists(o, o.provider != 'github' && o.host == g.host)) ||
+        variables.oldForges.exists(f, (!has(f.provider) || f.provider.trim() == '') && has(f.host) &&
+          f.host.trim() != '' && !(f.host.trim().lowerAscii() in variables.providerHosts['github']))
+    - name: oldAnnotations
+      expression: "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: newAnnotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+  validations:
+    - expression: >-
+        variables.newSpec.all(k, k == 'integration' ||
+          (k in variables.oldSpec && variables.newSpec[k] == variables.oldSpec[k])) &&
+        variables.oldSpec.all(k, k == 'integration' || k in variables.newSpec)
+      message: "the web console may change only spec.integration on a PlatformAgent"
+      reason: Forbidden
+    - expression: >-
+        variables.newIntegration.all(k, k in variables.consoleIntegrationKeys ||
+          (k in variables.oldIntegration && variables.newIntegration[k] == variables.oldIntegration[k])) &&
+        variables.oldIntegration.all(k, k in variables.consoleIntegrationKeys || k in variables.newIntegration)
+      message: "the web console may change only spec.integration.forges, repositories and github on a PlatformAgent"
+      reason: Forbidden
+    - expression: "!variables.oldForgesRefused || variables.newForgeHosts == variables.oldForgeHosts"
+      message: "the web console may not add, remove, reorder or re-point forges while the declaration has a forge the operator refuses (GitHub forges at two hosts or naming two CA bundles, a GitHub forge at another provider's host, two forges of other providers at one host, or a forge with no provider at a non-GitHub host); an administrator must fix it first"
+      reason: Forbidden
+    - expression: >-
+        size(variables.oldForgesAtOneHost) == 0 ||
+        variables.newRepositories.filter(r, has(r.forge) && string(r.forge) in variables.oldForgesAtOneHost) ==
+        variables.oldRepositories.filter(r, has(r.forge) && string(r.forge) in variables.oldForgesAtOneHost)
+      message: "the web console may not change the repositories of forges that declare one host; an administrator must declare one forge for the host first"
+      reason: Forbidden
+    - expression: >-
+        variables.newForgeHosts.all(f, variables.oldForgeHosts.all(o, o.name != f.name ||
+          (o.provider == f.provider && o.host == f.host))) &&
+        variables.newForges.all(f, variables.oldForges.all(o, o.name != f.name || (
+          (has(o.port) ? o.port : 0) == (has(f.port) ? f.port : 0) &&
+          (has(o.scheme) ? o.scheme : '') == (has(f.scheme) ? f.scheme : '') &&
+          has(o.credentialsRef) == has(f.credentialsRef) &&
+          (!has(o.credentialsRef) || o.credentialsRef == f.credentialsRef) &&
+          has(o.caBundleRef) == has(f.caBundleRef) &&
+          (!has(o.caBundleRef) || o.caBundleRef == f.caBundleRef) &&
+          (has(o.identity) ? o.identity : '') == (has(f.identity) ? f.identity : '') &&
+          (!has(o.credentialsRef) || (has(o.namespace) ? o.namespace : '') == (has(f.namespace) ? f.namespace : '')))))
+      message: "the web console may not change where an existing forge's credential goes or whose account it acts as: its host, port, scheme, provider, credentialsRef, caBundleRef or identity, or the namespace of a forge with a credentialsRef"
+      reason: Forbidden
+    - expression: >-
+        variables.newForges.all(f, variables.oldForges.exists(o, o.name == f.name) ||
+          (!has(f.credentialsRef) && !has(f.caBundleRef)))
+      message: "a forge the web console adds may not carry a credentialsRef or a caBundleRef"
+      reason: Forbidden
+    - expression: >-
+        variables.newGitHubForges.all(f, variables.oldForges.exists(o, o.name == f.name) ||
+          f.host in variables.oldGitHubHosts)
+      message: "a GitHub forge the web console adds must sit at a host a GitHub forge already uses"
+      reason: Forbidden
+    - expression: "variables.newGitHubHost == variables.oldGitHubHost"
+      messageExpression: >-
+        'the web console may not change the install\'s GitHub host (' + variables.oldGitHubHost + ')'
+      reason: Forbidden
+    - expression: >-
+        variables.newAnnotations.all(k, k in variables.consoleAnnotations ||
+          (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&
+        variables.oldAnnotations.all(k, k in variables.consoleAnnotations || k in variables.newAnnotations)
+      message: "the web console may change only its own annotations on a PlatformAgent"
+      reason: Forbidden
+    - expression: >-
+        (has(object.metadata.labels) ? object.metadata.labels : {}) ==
+          (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+        (has(object.metadata.finalizers) ? object.metadata.finalizers : []) ==
+          (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
+        (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ==
+          (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
+      message: "the web console may not change the labels, finalizers or owner references of a PlatformAgent"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-web-console-cr
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-web-console-cr
+  validationActions: ["Deny"]
+{{- end }}

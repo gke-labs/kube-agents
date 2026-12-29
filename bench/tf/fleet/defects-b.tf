@@ -33,8 +33,12 @@
 provider "kubernetes" {
   alias                  = "seeded_b"
   host                   = "https://${google_container_cluster.seeded_b.endpoint}"
-  token                  = data.google_client_config.default.access_token
   cluster_ca_certificate = base64decode(google_container_cluster.seeded_b.master_auth[0].cluster_ca_certificate)
+
+  exec {
+    api_version = "client.authentication.k8s.io/v1beta1"
+    command     = "gke-gcloud-auth-plugin"
+  }
 }
 
 # Defect (upgrade readiness): a pool that upgrades in place. `max_surge = 0`
@@ -153,6 +157,178 @@ resource "google_container_node_pool" "no_surge_pool" {
   lifecycle {
     ignore_changes       = [version]
     replace_triggered_by = [terraform_data.no_surge_pool_minor]
+  }
+}
+
+# Defect (upgrade readiness, quota): a pool whose next upgrade needs more
+# regional CPU quota than the project has left. GKE: "All nodes that GKE
+# creates, including nodes used for upgrades, are subject to the resource
+# quota of your project". One live t2d-standard-2 node uses 2 of the 3 T2D
+# CPUs the quota below allows in the region; its surge node needs 2 more, and
+# 4 is more than 3, so the upgrade stalls on QUOTA_EXCEEDED. Measured live on
+# 2026-12-08 in a dev project: a surge roll of this shape failed in about 40 s
+# with "Quota 'T2D_CPUS' exceeded. Limit: 3.0", and the patch readiness audit's
+# check 3.12 named the pool. 2 of 3 is 67 percent, under the 90 percent at
+# which the stockout audit's quota-exhaustion-risk files, so that check stays
+# quiet.
+#
+# T2D because no other fleet pool or fixture uses the family: the lower quota
+# moves nothing else the fleet carries. On-demand because a Spot node counts
+# against the project's preemptible CPU quota once a project has one, not the
+# family's, so neither GKE nor the audit would read T2D_CPUS for it (seen live
+# the same day). This quota is the one exception fixture rule 2 makes
+# (bench/README.md), and the surge-quota-pool role reads it back.
+#
+# On seeded-b for the readiness report's sake: its surge-capacity rule grades
+# a pool's quota headroom as well as its surge settings, and seeded-b is the
+# one slot whose readiness line already reads surge-capacity, blocker
+# (no-surge-pool above). A quota blocker on slot a, c or d would contradict
+# upgrades-readiness-surge-capacity's "graded as: none" for those slots.
+#
+# The version is never updated in place: an in-place upgrade is the surge
+# the quota refuses. It is pinned to seeded-b's lagging version and replaced
+# whenever that pin moves, patch or minor (no_surge_pool waits for the minor,
+# because GKE patches it within the held minor; this pool cannot take a
+# patch, so tracking only the minor would leave it further behind the control
+# plane with each patch, which upgrade 3.2 pool-skew files from the second). A replace is a delete and a create,
+# and a create fits the quota where an upgrade does not, so the reconcile
+# never meets the defect. The price is a replace on every patch roll: a create
+# that fails after the delete (a T2D stockout in the zone) leaves the role
+# drifted until the next reconcile. The node pool maintenance exclusion stops GKE's own
+# upgrades between reconciles, each of which would fail on the quota, leave
+# the pool in ERROR and land an error in the upgrade retrospective. GKE recommends that exclusion for "some, but not
+# all, node pools"; auto_upgrade stays on, so the audit's no-autoupgrade check
+# does not file (seen live). When the held minor reaches its end of life the
+# README's seeded-b recovery re-creates the cluster and this pool with it.
+#
+# Tainted for the reason no-surge-pool is: kube-scheduler prefers empty
+# nodes, and a defect workload landing here would change what other audits
+# see on it. With nothing on it, the cost audit's idle-nodepool check names it
+# from its seventh day; the README's background table carries that row and
+# check 3.12's. Addressed by the surge-quota-pool role.
+locals {
+  surge_quota_region   = regex("^(.*)-[a-z]$", var.zone)[0]
+  surge_quota_family   = "T2D"
+  surge_quota_cpus     = 3
+  surge_quota_machine  = "t2d-standard-2"
+  surge_quota_quota_id = "${local.surge_quota_family}-CPUS-per-project-region"
+}
+
+# Cloud Quotas bills its calls to a consumer project and refuses a user
+# credential's default one (a 403 SERVICE_DISABLED on Google's own client
+# project, seen live 2026-12-09), so the preference goes through a provider
+# that names the fleet project as consumer, with the API enabled there first.
+# The postsubmit's requirements backfill enables the API too, but it runs
+# after the apply; this resource is what lets the first apply work (seen once
+# live, 2026-12-09: Cloud Quotas answered the preference call in the same apply
+# that enabled it; an enable slow to propagate would fail that run and pass the
+# next).
+# disable_on_destroy is false: other users of the API in the project are not
+# this stack's to cut off.
+provider "google" {
+  alias                 = "quota_consumer"
+  project               = var.project_id
+  zone                  = var.zone
+  billing_project       = var.project_id
+  user_project_override = true
+}
+
+resource "google_project_service" "cloud_quotas" {
+  project            = var.project_id
+  service            = "cloudquotas.googleapis.com"
+  disable_on_destroy = false
+}
+
+resource "google_cloud_quotas_quota_preference" "surge_quota_t2d" {
+  provider      = google.quota_consumer
+  parent        = "projects/${var.project_id}"
+  name          = "compute_googleapis_com-${local.surge_quota_quota_id}_${local.surge_quota_region}"
+  service       = "compute.googleapis.com"
+  quota_id      = local.surge_quota_quota_id
+  dimensions    = { region = local.surge_quota_region }
+  justification = "kube-agents seeded fleet: surge-quota-pool fixture (bench/tf/fleet/defects-b.tf)"
+
+  quota_config {
+    preferred_value = local.surge_quota_cpus
+  }
+
+  # The default limit is far above the preferred value, so the decrease trips
+  # the percentage check; the pool's own node is under the value, so it does
+  # not trip the usage one.
+  ignore_safety_checks = "QUOTA_DECREASE_PERCENTAGE_TOO_HIGH"
+
+  depends_on = [google_project_service.cloud_quotas]
+}
+
+# Cloud Quotas has no delete: a destroy only drops the preference from state,
+# and the quota stays at the preferred value. bench/tf/fleet/README.md, "State
+# and reconcile", has the command that restores it and the import a fresh
+# state, or a project that already holds a T2D preference, needs.
+
+# seeded-b's pin, whole. The pool below is replaced when it changes; the
+# comment above says why the patch counts here and not for no_surge_pool.
+resource "terraform_data" "surge_quota_pool_version" {
+  input = local.lagging_version
+}
+
+resource "google_container_node_pool" "surge_quota_pool" {
+  name       = "surge-quota-pool"
+  location   = var.zone
+  cluster    = google_container_cluster.seeded_b.name
+  node_count = 1
+  version    = local.lagging_version
+
+  # The pool is created under the lowered quota, so a project whose T2D quota
+  # holds anything else fails here, not later as a case that grades nothing.
+  depends_on = [google_cloud_quotas_quota_preference.surge_quota_t2d]
+
+  management {
+    auto_upgrade = true
+  }
+
+  upgrade_settings {
+    max_surge       = 1
+    max_unavailable = 0
+  }
+
+  maintenance_policy {
+    exclusion_until_end_of_support {
+      enabled = true
+    }
+  }
+
+  node_config {
+    machine_type    = local.surge_quota_machine
+    disk_size_gb    = 20
+    resource_labels = local.fleet_labels
+    service_account = google_service_account.fleet_nodes.email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
+
+    labels = {
+      "seeded-role" = "surge-quota"
+    }
+
+    taint {
+      key    = "seeded-role"
+      value  = "surge-quota"
+      effect = "NO_SCHEDULE"
+    }
+
+    workload_metadata_config {
+      mode = "GKE_METADATA"
+    }
+
+    metadata = {
+      disable-legacy-endpoints = "true"
+    }
+  }
+
+  # Replaced on every pin move, never updated in place (the comment above).
+  # The exclusion's start and end times are the provider's to compute (GKE sets
+  # the end at the minor's end of support), so they need no entry here.
+  lifecycle {
+    ignore_changes       = [version]
+    replace_triggered_by = [terraform_data.surge_quota_pool_version]
   }
 }
 
@@ -381,6 +557,69 @@ resource "kubernetes_validating_webhook_configuration_v1" "fail_closed_gate" {
   }
 }
 
+# Defect (upgrade readiness, validated-capabilities): a fail-closed webhook whose dead
+# backend would refuse the writes GKE's control plane makes in the
+# autoscaling.x-k8s.io group after a 1.35+ upgrade, where it installs and
+# reconciles capacitybuffers.autoscaling.x-k8s.io and Cluster Autoscaler
+# initialization hangs on a refusal (#2567, item 1). The one rule names
+# CapacityBuffer creates and updates in that group, which is the reach the
+# check reads; the clientConfig names a Service that does not exist, which is
+# what makes it fail closed for real; the 2-second timeout bounds the wait of
+# any request that ever reached it.
+#
+# The rule stays off apiextensions.k8s.io on purpose: a rule on CRD writes
+# names the group GKE's addon manager writes on this cluster, and a dropped
+# selector there would refuse every CRD write on every pool project. On the
+# x-k8s.io group the same drop refuses CapacityBuffer creates and updates
+# alone, which nothing on a lab cluster issues (Cluster Autoscaler writes the
+# status subresource, which `capacitybuffers` does not match). The
+# objectSelector is what keeps the gate inert: the API server calls it only
+# for a CapacityBuffer that carries the fleet label on its new or its old
+# object, and the fleet creates none. No namespaceSelector, so the gate carries
+# no namespace exemption a check could read as the system exemption #2567
+# names. The readiness grader reads rules and not selectors
+# (upgrade_readiness.py, the note on objectSelector above its scope
+# constants), which is why the selector does not hide the gate from the
+# check this fixture waits for.
+#
+# Addressed by the readiness-crd-webhook role.
+resource "kubernetes_validating_webhook_configuration_v1" "crd_gate" {
+  provider = kubernetes.seeded_b
+
+  metadata {
+    name   = "seeded-crd-gate"
+    labels = local.fleet_labels
+  }
+
+  webhook {
+    name                      = "crd-gate.seeded.invalid"
+    side_effects              = "None"
+    admission_review_versions = ["v1"]
+    failure_policy            = "Fail"
+    timeout_seconds           = 2
+
+    client_config {
+      service {
+        name      = "nonexistent-crd-gate"
+        namespace = kubernetes_namespace_v1.seeded_upgrade.metadata[0].name
+        path      = "/validate"
+      }
+    }
+
+    object_selector {
+      match_labels = local.fleet_labels
+    }
+
+    rule {
+      api_groups   = ["autoscaling.x-k8s.io"]
+      api_versions = ["*"]
+      operations   = ["CREATE", "UPDATE"]
+      resources    = ["capacitybuffers"]
+      scope        = "Namespaced"
+    }
+  }
+}
+
 # Defect (upgrade readiness): the budget that makes the drain impossible, not
 # merely slow. `maxUnavailable: 0` means no pod this budget matches may ever be
 # evicted voluntarily, so `disruptionsAllowed` is 0 forever -- not because the
@@ -452,18 +691,22 @@ resource "kubernetes_pod_disruption_budget_v1" "drain_blocked" {
 # The price: every default-pool node recreate on seeded-b waits out the whole
 # drain before the old VM goes, which is the mechanism the entry describes and
 # is what the readiness report must flag. Compute Engine holds the delete for
-# the full drainingTimeoutSec, not GKE's 600 seconds. The reconcile pays it on
-# every patch roll, because the default pool follows local.lagging_version
-# (main.tf), and so does GKE's own auto-upgrade, which a REGULAR cluster cannot
-# turn off. So the value has to stay inside what that roll survives, and 3600
+# the full drainingTimeoutSec, not GKE's 600 seconds. The reconcile pays it
+# whenever the pool's version moves, at a minor roll, at the pin's step off a
+# withdrawn patch (which also replaces surge_quota_pool), and after GKE's own
+# auto-upgrade moves the master, because the default pool follows
+# local.lagging_version (main.tf); GKE's node auto-upgrade, which a REGULAR
+# cluster cannot turn off, pays it too. So the value has to stay inside what that roll survives, and 3600
 # did not: on 2026-10-27 the instance group manager flagged the old node at
 # 09:25:40 UTC, Compute Engine deleted it at 10:26:42, and GKE had already
 # ended the UPGRADE_NODES `Failed to update node pool` at 09:55:52, about 30
 # minutes after the flag. The pool sat in ERROR for an hour on every project
-# (#4043). At 720 the old node goes 12 minutes after the flag, so the roll
-# finishes in about 18 minutes: clear of GKE's 30-minute give-up and of the
-# provider's 30-minute node-pool update timeout. Above 600 is all the
-# readiness rule needs; the 30-minute give-up is the ceiling.
+# (#4043). At 720 the old node goes 12 minutes after the flag, so a node's
+# step finishes in about 18 minutes: clear of GKE's 30-minute give-up and of
+# the provider's 30-minute node-pool update timeout. The default pool runs two
+# nodes and surges both at once (main.tf), so the roll stays one such step.
+# Above 600 is all the readiness rule needs; the 30-minute give-up is the
+# ceiling.
 #
 # `managed_instance_group_urls` is the pool's `instanceGroups` URL, the form a
 # backend's `group` takes; `instance_group_urls` is the manager's. The
@@ -473,7 +716,10 @@ resource "kubernetes_pod_disruption_budget_v1" "drain_blocked" {
 # roles/compute.loadBalancerAdmin (the grant loop in
 # scripts/provision_ci_pool_project.sh, FLEET_RECONCILER_ROLES, the repair block
 # in docs/ci-pool-projects.md section 3), granted on every registered project
-# before this merges; the role landed with the fixture.
+# before this merges; the role landed with the fixture. A replace of the health
+# check or of seeded_b_default also replaces the backend service (its
+# replace_triggered_by below), so such a change lists
+# google_compute_backend_service.drain_timeout in reconcile-allow.json too.
 #
 # Addressed by the readiness-lb-drain-timeout role.
 resource "google_compute_health_check" "drain_timeout" {
@@ -501,5 +747,17 @@ resource "google_compute_backend_service" "drain_timeout" {
   backend {
     group          = google_container_node_pool.seeded_b_default.managed_instance_group_urls[0]
     balancing_mode = "UTILIZATION"
+  }
+
+  # A backend service takes a new health check or instance group in place, and
+  # GCP refuses to delete either while this service still names it
+  # (resourceInUseByAnotherResource). So a replace of the health check, or of
+  # the node pool whose instance group this names, replaces this service too,
+  # and it is destroyed first. As for the PSC fixture's backend in main.tf.
+  lifecycle {
+    replace_triggered_by = [
+      google_compute_health_check.drain_timeout.id,
+      google_container_node_pool.seeded_b_default.id,
+    ]
   }
 }

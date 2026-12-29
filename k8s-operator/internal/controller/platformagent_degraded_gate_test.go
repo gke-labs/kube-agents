@@ -101,8 +101,12 @@ func TestAParkedRefusalDoesNotWriteStatusEveryPass(t *testing.T) {
 	if _, err := r.Reconcile(ctx, req); err != nil {
 		t.Fatalf("first Reconcile failed: %v", err)
 	}
-	if counter.writes != 1 {
-		t.Fatalf("the parking pass made %d status writes, want 1", counter.writes)
+	// Three writes: the park itself, the deferred BusCredentialsReady
+	// condition the A2A stack writes once on a namespace with no callout yet,
+	// and the ProvenancePolicy condition, written once when it first appears
+	// (it runs before the refusals, and writes only when it changes).
+	if counter.writes != 3 {
+		t.Fatalf("the parking pass made %d status writes, want 3", counter.writes)
 	}
 	parked := &agentv1alpha1.PlatformAgent{}
 	if err := r.Get(ctx, req.NamespacedName, parked); err != nil {

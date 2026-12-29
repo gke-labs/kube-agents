@@ -20,8 +20,11 @@ exec with no image present — which makes the honest test available, and a
 regex over the file the weaker substitute.
 """
 
+import fnmatch
 import importlib.util
+import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -31,11 +34,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ENTRYPOINT = REPO_ROOT / "deploy" / "shared" / "docker-entrypoint.sh"
+CLUSTER_AGENT_PROFILE = (
+    REPO_ROOT / "agents" / "platform" / "scripts" / "cluster_agent_profile.py"
+)
 START_SERVICES = REPO_ROOT / "deploy" / "shared" / "start-services.sh"
+ENVOY_CONFIG = REPO_ROOT / "deploy" / "shared" / "envoy-credential-proxy.yaml"
 DOCKERFILE = REPO_ROOT / "deploy" / "docker" / "Dockerfile"
 SANDBOX_DOCKERFILE = REPO_ROOT / "deploy" / "sandbox" / "Dockerfile"
+WORKER_DOCKERFILE = REPO_ROOT / "a2a" / "Dockerfile.worker"
 MANIFESTS_GO = (
     REPO_ROOT
     / "k8s-operator"
@@ -55,6 +65,51 @@ DEFAULT_AGENT_HOME = "/opt/data"
 # back to compiling from source on every import. Matches both separated (-o 1,
 # --optimize 1, --optimize=1) and attached (-o1, -qo1) flag forms.
 OPTIMIZE_FLAG_RE = r"\s-[a-z]*o\d*|\s--optimize\b"
+
+# Stages that build the shipped platform-agent image, and Dockerfile
+# instructions that can pull files from the repository build context.
+PLATFORM_CHAIN_STAGES = ("agent-base", "platform")
+PLATFORM_STAGE_NAME = "platform"
+BUILD_CONTEXT_COPY_KEYWORDS = frozenset({"COPY", "ADD"})
+COPY_HEREDOC_MARKER = "<<"
+COPY_OPTION_PREFIX = "--"
+COPY_FROM_PREFIX = "--from="
+COPY_CHMOD_PREFIX = "--chmod="
+COPY_JSON_OPEN = "["
+COPY_LEADING_OPTION_RE = re.compile(r"^(--\S+)(?:\s+(.*))?$", re.DOTALL)
+MIN_COPY_OPERANDS = 2
+PATH_SEP = "/"
+CURRENT_DIR = "."
+GLOBSTAR_SEGMENT = "**"
+GLOB_CLASS_OPEN = "["
+GLOB_CLASS_CLOSE = "]"
+GLOB_GO_NEGATE = "^"
+GLOB_FNMATCH_NEGATE = "!"
+GLOB_CLASS_NEGATORS = (GLOB_GO_NEGATE, GLOB_FNMATCH_NEGATE)
+
+# Specialist templates baked into platform-agent: (profile, source tree,
+# in-image template dir, sibling AgentProfile persona tree left out of the
+# platform-agent image because it ships in its own persona-* image).
+EXCLUDED_PERSONA_SUBDIR = "persona"
+SKILLS_SUBDIR = "skills"
+IGNORED_DISK_ENTRIES = frozenset({"__pycache__"})
+OVERLAY_ITEMS_RE = re.compile(r"OVERLAY_ITEMS\s*=\s*\(([^)]*)\)")
+QUOTED_ITEM_RE = re.compile(r'"([^"]+)"')
+OPTIONAL_SYNC_ITEMS_RE = re.compile(r'OPTIONAL_SYNC_ITEMS="([^"]+)"')
+SPECIALIST_TEMPLATE_SPECS = (
+    (
+        "cluster",
+        "agents/cluster",
+        "/opt/cluster-template",
+        "agents/cluster/persona",
+    ),
+    (
+        "tse",
+        "agents/tse",
+        "/opt/tse-template",
+        "agents/tse/persona",
+    ),
+)
 
 
 def stage_body(dockerfile_text: str, target: str) -> str:
@@ -456,6 +511,184 @@ class EventWatcherMetricsPortContractTest(unittest.TestCase):
         )
 
 
+PEER_HEADER_VALUE = "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%"
+
+
+def envoy_peer_header_gaps(config, header):
+    """Every place an Envoy config can reach a Unix-socket cluster without stamping ``header``.
+
+    A cluster is a socket cluster if any endpoint is a pipe. A listener reaches
+    one through a tcp_proxy (never allowed: no header can be set) or through an
+    HTTP connection manager whose inline route table has a route to it. Such a
+    route table must set ``header`` to the downstream direct address with
+    OVERWRITE_IF_EXISTS_OR_ADD at the route-table level, and no virtual host or
+    route beneath it may add or remove the same header. Returns the gaps found,
+    empty when there are none.
+    """
+    header = header.lower()
+    resources = config.get("static_resources") or {}
+    socket_clusters = set()
+    for cluster in resources.get("clusters") or []:
+        for locality in (cluster.get("load_assignment") or {}).get("endpoints") or []:
+            for endpoint in locality.get("lb_endpoints") or []:
+                if "pipe" in ((endpoint.get("endpoint") or {}).get("address") or {}):
+                    socket_clusters.add(cluster["name"])
+    gaps = []
+    if not socket_clusters:
+        gaps.append("no cluster reaches a Unix socket; the check would prove nothing")
+
+    def names_header(options):
+        return [o for o in options or [] if str((o.get("header") or {}).get("key", "")).lower() == header]
+
+    def removes_header(level):
+        return header in [str(h).lower() for h in level.get("request_headers_to_remove") or []]
+
+    for listener in resources.get("listeners") or []:
+        lname = listener.get("name", "?")
+        for chain in listener.get("filter_chains") or []:
+            for flt in chain.get("filters") or []:
+                cfg = flt.get("typed_config") or {}
+                kind = cfg.get("@type", "")
+                if kind.endswith("TcpProxy"):
+                    if cfg.get("cluster") in socket_clusters or "weighted_clusters" in cfg:
+                        gaps.append(f"{lname}: a tcp_proxy reaches the socket, where no header can be set")
+                    continue
+                if not kind.endswith("HttpConnectionManager"):
+                    continue
+                if "rds" in cfg or "scoped_routes" in cfg:
+                    gaps.append(f"{lname}: routes not inline, so the header cannot be checked")
+                    continue
+                table = cfg.get("route_config") or {}
+                forwards = False
+                for vhost in table.get("virtual_hosts") or []:
+                    if names_header(vhost.get("request_headers_to_add")) or removes_header(vhost):
+                        gaps.append(f"{lname}/{vhost.get('name')}: a virtual host changes {header}")
+                    for route in vhost.get("routes") or []:
+                        action = route.get("route") or {}
+                        target = action.get("cluster")
+                        if target in socket_clusters or "weighted_clusters" in action or "cluster_header" in action:
+                            forwards = True
+                        if names_header(route.get("request_headers_to_add")) or removes_header(route):
+                            gaps.append(f"{lname}/{vhost.get('name')}: a route changes {header}")
+                if not forwards:
+                    continue
+                stamped = names_header(table.get("request_headers_to_add"))
+                good = [
+                    o for o in stamped
+                    if o["header"].get("value") == PEER_HEADER_VALUE
+                    and o.get("append_action") == "OVERWRITE_IF_EXISTS_OR_ADD"
+                ]
+                if len(stamped) != 1 or len(good) != 1:
+                    gaps.append(f"{lname}: forwards to the socket without overwriting {header} with the direct peer")
+                if removes_header(table):
+                    gaps.append(f"{lname}: the route table removes {header}")
+    return gaps
+
+
+class EnvoyListenerRewriteContractTest(unittest.TestCase):
+    """Every Envoy listener moves off loopback, or Envoy does not start.
+
+    The baked config binds loopback; in a Pod of its own the broker's listeners
+    have to accept the Pod IP (the operator passes 0.0.0.0), so start-services.sh
+    rewrites every loopback listener address before launching Envoy. There are two listeners now, the
+    credentialed one and the readiness probe's, and a render that moved one
+    and not the other starts an Envoy whose callers, or whose probe, reach a
+    port bound to loopback: a hang, or a pod that is never Ready, with nothing
+    in any log. So the render counts: as many listener addresses name the Pod
+    IP afterwards as named loopback before, and at least one did. The real
+    functions are extracted from the script and run, as the gates above are.
+    """
+
+    ADDRESS = "10.8.0.21"
+
+    def setUp(self):
+        script = START_SERVICES.read_text()
+        parts = []
+        for pattern, what in (
+            (r"^readonly ENVOY_LOOPBACK_ADDRESS=[^\n]*$", "the loopback constant"),
+            (r"^count_listener_addresses\(\) \{.*?^\}$", "count_listener_addresses"),
+            (r"^render_envoy_config\(\) \{.*?^\}$", "render_envoy_config"),
+        ):
+            found = re.search(pattern, script, flags=re.M | re.S)
+            self.assertIsNotNone(found, f"start-services.sh no longer defines {what}")
+            parts.append(found.group(0))
+        self.functions = "\n".join(parts)
+        self.assertIn(
+            "render_envoy_config",
+            re.search(r"^start_envoy\(\) \{.*?^\}$", script, flags=re.M | re.S).group(0),
+            "start_envoy no longer renders through render_envoy_config",
+        )
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.rendered = Path(self.directory.name) / "rendered.yaml"
+
+    def render(self, source, address):
+        """Run the real render for `source`; return (returncode, stderr)."""
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'set -euo pipefail\n{self.functions}\nrender_envoy_config "$1" "$2" "$3"',
+                "_",
+                str(source),
+                str(self.rendered),
+                address,
+            ],
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            capture_output=True,
+            text=True,
+        )
+        return result.returncode, result.stderr
+
+    def test_the_shipped_config_moves_every_listener(self):
+        code, log = self.render(ENVOY_CONFIG, self.ADDRESS)
+        self.assertEqual(code, 0, log)
+        rendered = self.rendered.read_text()
+        self.assertNotIn("127.0.0.1", rendered)
+        listeners = yaml.safe_load(rendered)["static_resources"]["listeners"]
+        self.assertGreaterEqual(len(listeners), 2, "the shipped config no longer carries both listeners")
+        for listener in listeners:
+            with self.subTest(listener=listener["name"]):
+                self.assertEqual(listener["address"]["socket_address"]["address"], self.ADDRESS)
+
+    def test_the_rendered_config_stamps_the_peer_on_every_path_to_the_socket(self):
+        # The config Envoy actually runs in the broker Pod is the render, so
+        # the peer header the broker binds callers by is checked on it, per
+        # listener and per route (envoy_peer_header_gaps).
+        code, log = self.render(ENVOY_CONFIG, self.ADDRESS)
+        self.assertEqual(code, 0, log)
+        rendered = yaml.safe_load(self.rendered.read_text())
+        self.assertEqual([], envoy_peer_header_gaps(rendered, "X-Kube-Agents-Peer-Address"))
+
+    def test_loopback_as_the_address_is_a_render_that_changes_nothing(self):
+        code, log = self.render(ENVOY_CONFIG, "127.0.0.1")
+        self.assertEqual(code, 0, log)
+        self.assertEqual(self.rendered.read_text(), ENVOY_CONFIG.read_text())
+
+    def test_a_render_that_leaves_a_listener_on_loopback_is_refused(self):
+        # The one shape the substitution leaves behind: two listeners on one
+        # line, of which it rewrites the first. The guard, not the substitution,
+        # is what refuses it.
+        source = Path(self.directory.name) / "flow.yaml"
+        source.write_text(
+            "static_resources:\n"
+            "  listeners: ["
+            "{name: a, address: {socket_address: {address: 127.0.0.1, port_value: 8765}}}, "
+            "{name: b, address: {socket_address: {address: 127.0.0.1, port_value: 8768}}}]\n"
+        )
+        code, log = self.render(source, self.ADDRESS)
+        self.assertNotEqual(code, 0, "a partial rewrite started Envoy")
+        self.assertIn("rewrote 1 of 2", log)
+        self.assertIn("still bound to loopback", log)
+
+    def test_a_config_with_no_loopback_listener_is_refused(self):
+        source = Path(self.directory.name) / "none.yaml"
+        source.write_text("admin:\n  address:\n    pipe:\n      path: /var/run/x.sock\n")
+        code, log = self.render(source, self.ADDRESS)
+        self.assertNotEqual(code, 0, "a config the substitution never touched started Envoy")
+        self.assertIn("rewrote 0 of 0", log)
+
+
 class DriftDetectorStartGateTest(unittest.TestCase):
     """The switch that starts drift detection, and its opposite default.
 
@@ -615,14 +848,14 @@ class BytecodeIsBakedAtBuildTimeTest(unittest.TestCase):
 
 
 class SandboxBytecodeIsBakedAtBuildTimeTest(unittest.TestCase):
-    """The sandbox image must precompile Python standard library bytecode (#4027).
+    """The sandbox image must precompile Python stdlib and purelib bytecode (#4027).
 
     The sandbox image sets PYTHONDONTWRITEBYTECODE=1 (so root-run scripts do not
     leave caches in /opt/defaults) and the non-root agent shell cannot write to
-    the root-owned standard library under /usr/local/lib/python3.14. Without a
-    build-time compileall pass, every python3 and credential-proxy-exec invocation
-    recompiles standard library modules from source, wasting ~0.85s of shell CPU
-    per command.
+    the root-owned standard library under /usr/lib/python3.14 or installed
+    packages under /usr/local/lib/python3.14/dist-packages. Without a build-time
+    compileall pass, every python3 and credential-proxy-exec invocation
+    recompiles modules from source, wasting ~0.85s of shell CPU per command.
     """
 
     def setUp(self):
@@ -664,6 +897,71 @@ class SandboxBytecodeIsBakedAtBuildTimeTest(unittest.TestCase):
         # never loads. This exclusion is the one guard that covers every route
         # to them (-o, -oN, -O, PYTHONOPTIMIZE), not only the flag the regex sees.
         self.assertIn("! -name '*.opt-*.pyc'", cmd)
+
+
+class TheShimStartsFromBytecodeTest(unittest.TestCase):
+    """The sandbox and worker images start the credential proxy client from
+    bytecode compiled in the build.
+
+    Every brokered `gcloud` and `kubectl` call starts the client as a new
+    process. A script is compiled at every start, so the images install a
+    launcher (deploy/shared/credential-proxy-exec.py) that imports the client
+    as a module, with the module's bytecode beside it. No run-time user can
+    write that bytecode: the folder is root's.
+    """
+
+    LIBEXEC = "/opt/credential-proxy/libexec"
+    MODULE = f"{LIBEXEC}/credential_proxy_client.py"
+    LAUNCHER = f"{LIBEXEC}/credential-proxy-exec"
+
+    def instructions(self, dockerfile):
+        return joined_instructions(dockerfile.read_text())
+
+    def compile_step(self, dockerfile):
+        steps = [i for i in self.instructions(dockerfile) if "compileall" in i and self.MODULE in i]
+        self.assertEqual(1, len(steps), f"{dockerfile.name} compiles the client module once")
+        return steps[0]
+
+    def test_both_images_install_the_launcher_beside_the_module(self):
+        for dockerfile in (SANDBOX_DOCKERFILE, WORKER_DOCKERFILE):
+            with self.subTest(dockerfile.name):
+                copies = [i.split() for i in self.instructions(dockerfile) if i.startswith("COPY ")]
+                self.assertIn(["deploy/shared/credential-proxy-exec.py", self.LAUNCHER], [c[-2:] for c in copies])
+                self.assertIn(["agents/platform/scripts/credential_proxy_client.py", self.MODULE], [c[-2:] for c in copies])
+                self.assertNotIn(
+                    "agents/platform/scripts/credential_proxy_client.py",
+                    [c[-2] for c in copies if c[-1].endswith("/credential-proxy-exec")],
+                    "the client's source is not installed as the command: it would be compiled at every start",
+                )
+
+    def test_the_module_is_compiled_so_that_the_bytecode_loads_unchecked(self):
+        for dockerfile in (SANDBOX_DOCKERFILE, WORKER_DOCKERFILE):
+            with self.subTest(dockerfile.name):
+                step = self.compile_step(dockerfile)
+                self.assertIn("python3 -m compileall", step)
+                self.assertIn("--invalidation-mode unchecked-hash", step)
+                self.assertNotRegex(step, OPTIMIZE_FLAG_RE)
+
+    def test_the_build_fails_when_the_launcher_does_not_load_the_bytecode(self):
+        for dockerfile in (SANDBOX_DOCKERFILE, WORKER_DOCKERFILE):
+            with self.subTest(dockerfile.name):
+                step = self.compile_step(dockerfile)
+                compiled, _, guard = step.partition("python3 -v ")
+                self.assertIn("compileall", compiled, "the guard runs after the compile")
+                self.assertIn("credential-proxy-exec --help", guard)
+                self.assertRegex(guard, r"\|\s+grep \"code object from '" + self.LIBEXEC + r"/__pycache__/credential_proxy_client")
+                self.assertNotIn("||", step, "nothing swallows a failed guard")
+
+    def test_the_sandbox_keeps_the_command_on_its_old_path(self):
+        step = self.compile_step(SANDBOX_DOCKERFILE)
+        self.assertIn(f"ln -s {self.LAUNCHER} /usr/local/bin/credential-proxy-exec", step)
+
+    def test_the_sandbox_step_comes_after_the_standard_library_step(self):
+        """`SandboxBytecodeIsBakedAtBuildTimeTest` reads the first compileall
+        step as the standard library's."""
+        steps = [i for i in self.instructions(SANDBOX_DOCKERFILE) if "compileall" in i]
+        self.assertIn("stdlib", steps[0])
+        self.assertIn(self.MODULE, steps[-1])
 
 
 class BytecodePremiseTest(unittest.TestCase):
@@ -895,7 +1193,7 @@ class SkillProvenanceContractTest(unittest.TestCase):
     def test_the_barrier_reaches_the_sidecars_copy_of_the_shared_scripts(self):
         # /opt/defaults/scripts exists twice. The platform stage's copy is
         # root-owned by the chown above; the credential-proxy stage builds FROM
-        # agent-base and fills its own, so nothing above reaches it. Leaving that
+        # the Ubuntu base and fills its own, so nothing above reaches it. Leaving that
         # one hermes-owned would put the weaker copy in the container holding the
         # credentials — credential_proxy.py, github_token_refresh.py and
         # gke_endpoint.py all run out of it as uid 10000 — and would quietly
@@ -989,7 +1287,7 @@ class SkillProvenanceContractTest(unittest.TestCase):
         # scripts; the entrypoint hard-codes that path rather than the PVC copy,
         # which `cp -ru` can leave older than the image.
         self.assertIn("/opt/defaults/scripts/verify_skills_provenance.py", self.entrypoint)
-        self.assertIn("agents/platform/scripts/ /opt/defaults/scripts/", self.stage)
+        self.assertRegex(self.stage, r"COPY [^\n]*agents/platform/scripts/ [^\n]*/opt/defaults/scripts/\n")
 
 
 # The tree no normalization loop walks, so every write into it has to carry its
@@ -1024,26 +1322,74 @@ def grants_world_read(mode: str) -> bool:
     )
 
 
-def copy_destination_and_mode(argument: str):
-    """(destination, --chmod value or None) for a COPY, or (None, None).
+def _parse_copy(argument: str):
+    """(sources, destination, --chmod value or None, --from value or None), or None.
 
-    Heredoc COPYs are skipped — the repository has none, and guessing at one
-    would be a false failure rather than a caught bug.
+    Supports both shell-form arguments and Docker JSON exec-form lists
+    (``COPY --chown=... ["src", "/dst"]``). Raises ValueError on malformed
+    JSON lists so a broken JSON-form COPY/ADD cannot silently bypass a guard.
+    Heredoc COPY/ADD instructions are skipped — the repository has none, and
+    guessing at one would be a false failure rather than a caught bug.
     """
-    if "<<" in argument:
-        return None, None
-    try:
-        tokens = shlex.split(argument)
-    except ValueError:
-        return None, None
+    rest = argument.strip()
     mode = None
-    while tokens and tokens[0].startswith("--"):
-        flag = tokens.pop(0)
-        if flag.startswith("--chmod="):
-            mode = flag.split("=", 1)[1]
-    if len(tokens) < 2:
+    from_stage = None
+    while rest.startswith(COPY_OPTION_PREFIX):
+        match = COPY_LEADING_OPTION_RE.match(rest)
+        if match is None:
+            break
+        flag = match.group(1)
+        rest = (match.group(2) or "").lstrip()
+        if flag.startswith(COPY_CHMOD_PREFIX):
+            mode = flag[len(COPY_CHMOD_PREFIX) :]
+        elif flag.startswith(COPY_FROM_PREFIX):
+            from_stage = flag[len(COPY_FROM_PREFIX) :]
+    if rest.startswith(COPY_JSON_OPEN):
+        try:
+            items = json.loads(rest)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"malformed JSON-form COPY/ADD arguments: {rest!r}"
+            ) from exc
+        if (
+            not isinstance(items, list)
+            or len(items) < MIN_COPY_OPERANDS
+            or not all(isinstance(item, str) for item in items)
+        ):
+            raise ValueError(
+                f"JSON-form COPY/ADD must be a list of at least "
+                f"{MIN_COPY_OPERANDS} strings: {rest!r}"
+            )
+        return items[:-1], items[-1], mode, from_stage
+    if COPY_HEREDOC_MARKER in rest:
+        return None
+    try:
+        tokens = shlex.split(rest)
+    except ValueError:
+        return None
+    if len(tokens) < MIN_COPY_OPERANDS:
+        return None
+    return tokens[:-1], tokens[-1], mode, from_stage
+
+
+def copy_destination_and_mode(argument: str):
+    """(destination, --chmod value or None) for a COPY, or (None, None)."""
+    parsed = _parse_copy(argument)
+    if parsed is None:
         return None, None
-    return tokens[-1], mode
+    _, destination, mode, _ = parsed
+    return destination, mode
+
+
+def copy_sources_and_destination(argument: str):
+    """(sources, destination) for a build-context COPY/ADD, or ([], None)."""
+    parsed = _parse_copy(argument)
+    if parsed is None:
+        return [], None
+    sources, destination, _, from_stage = parsed
+    if from_stage is not None:
+        return [], None
+    return sources, destination
 
 
 def install_mode(tokens):
@@ -1109,10 +1455,8 @@ class HermesCliPatchesShipWorldReadableTest(unittest.TestCase):
     patch destination no normalization loop walks, so a write into it is the one
     that has to carry its own mode. The other destinations are swept by the
     `platform` stage's loop, which is checked below — but only in the `platform`
-    image. `credential-proxy` builds from `agent-base` and never runs that loop,
-    so the unmoded COPYs into /opt/hermes/{tools,gateway} reach it as-is; that is
-    latent rather than live, since the sidecar runs only
-    /opt/defaults/scripts/credential_proxy.py and imports none of them.
+    image. `credential-proxy` does not build from `agent-base` and holds none of
+    /opt/hermes, so those COPYs do not reach it.
 
     These read the Dockerfile, so they pin what the build is told to do and not
     what a layer ends up holding, and they see only `COPY` and the `cp`/`mv`/
@@ -1206,6 +1550,268 @@ class HermesCliPatchesShipWorldReadableTest(unittest.TestCase):
                 f"{tree} is written by COPY instructions that set no mode, so it has to "
                 "stay in the platform stage's normalization loop",
             )
+
+
+def _top_level_template_entries(source_dir: str) -> set[str]:
+    """Top-level entries under `source_dir` excluding the AgentProfile persona subdir."""
+    prefix = f"{source_dir}{PATH_SEP}"
+    try:
+        listed = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "ls-files", "--", source_dir],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        listed = []
+    if listed:
+        entries = {
+            path[len(prefix) :].split(PATH_SEP, 1)[0]
+            for path in listed
+            if path.startswith(prefix)
+        }
+    else:
+        entries = {
+            child.name
+            for child in (REPO_ROOT / source_dir).iterdir()
+            if not child.name.startswith(CURRENT_DIR)
+            and child.name not in IGNORED_DISK_ENTRIES
+        }
+    return entries - {EXCLUDED_PERSONA_SUBDIR}
+
+
+def _translate_go_glob_segment(segment: str) -> str:
+    """Translate BuildKit/Go `[^...]` character classes to fnmatch `[!...]`."""
+    out: list[str] = []
+    index = 0
+    length = len(segment)
+    while index < length:
+        if segment[index] != GLOB_CLASS_OPEN:
+            out.append(segment[index])
+            index += 1
+            continue
+        cursor = index + 1
+        negated_caret = False
+        if cursor < length and segment[cursor] in GLOB_CLASS_NEGATORS:
+            negated_caret = segment[cursor] == GLOB_GO_NEGATE
+            cursor += 1
+        if cursor < length and segment[cursor] == GLOB_CLASS_CLOSE:
+            cursor += 1
+        while cursor < length and segment[cursor] != GLOB_CLASS_CLOSE:
+            cursor += 1
+        if cursor >= length:
+            out.append(segment[index])
+            index += 1
+            continue
+        if negated_caret:
+            out.append(
+                GLOB_CLASS_OPEN
+                + GLOB_FNMATCH_NEGATE
+                + segment[index + 2 : cursor + 1]
+            )
+        else:
+            out.append(segment[index : cursor + 1])
+        index = cursor + 1
+    return "".join(out)
+
+
+def _source_reaches_path(src: str, target: str) -> bool:
+    """Whether build-context source `src` can copy any file at or under `target`."""
+    norm_src = posixpath.normpath(src).lstrip(PATH_SEP)
+    norm_target = posixpath.normpath(target).lstrip(PATH_SEP)
+    if not norm_src or norm_src == CURRENT_DIR:
+        return True
+    src_parts = norm_src.split(PATH_SEP)
+    tgt_parts = norm_target.split(PATH_SEP)
+    for tgt_part, src_part in zip(tgt_parts, src_parts):
+        if src_part == GLOBSTAR_SEGMENT:
+            return True
+        if not fnmatch.fnmatchcase(tgt_part, _translate_go_glob_segment(src_part)):
+            return False
+    return True
+
+
+def _runtime_template_items(profile_name: str) -> set[str]:
+    """Derive the Hermes template item names the runtime actually scaffolds."""
+    if profile_name == "cluster":
+        text = CLUSTER_AGENT_PROFILE.read_text(encoding="utf-8")
+        match = OVERLAY_ITEMS_RE.search(text)
+        if match is None:
+            raise AssertionError("OVERLAY_ITEMS not found in cluster_agent_profile.py")
+        return set(QUOTED_ITEM_RE.findall(match.group(1)))
+    if profile_name == "tse":
+        text = ENTRYPOINT.read_text(encoding="utf-8")
+        match = OPTIONAL_SYNC_ITEMS_RE.search(text)
+        if match is None:
+            raise AssertionError("OPTIONAL_SYNC_ITEMS not found in docker-entrypoint.sh")
+        return set(match.group(1).split()) | {SKILLS_SUBDIR}
+    raise AssertionError(f"unsupported specialist profile: {profile_name!r}")
+
+
+class SpecialistTemplateCopyScopeTest(unittest.TestCase):
+    """The platform-agent image copies only Hermes template items, not persona/.
+
+    agents/cluster/persona/ and agents/tse/persona/ ship in their own
+    persona-cluster and persona-tse images. Copying agents/cluster/ or
+    agents/tse/ whole into /opt/{cluster,tse}-template bakes ~344 KB of unused
+    files into platform-agent, lets persona-only edits bust the platform-agent
+    layer cache and cluster boot stamp, and dumps persona/ onto a freshly
+    scaffolded tse profile home.
+    """
+
+    def setUp(self):
+        text = DOCKERFILE.read_text(encoding="utf-8")
+        self.stage_copies: dict[str, list[tuple[list[str], str]]] = {}
+        for stage in PLATFORM_CHAIN_STAGES:
+            entries = [
+                copy_sources_and_destination(argument)
+                for keyword, argument in keyed_instructions(stage_body(text, stage))
+                if keyword in BUILD_CONTEXT_COPY_KEYWORDS
+            ]
+            self.stage_copies[stage] = [
+                (srcs, dst) for srcs, dst in entries if dst is not None
+            ]
+        self.assertTrue(
+            self.stage_copies[PLATFORM_STAGE_NAME],
+            "the platform stage has no build-context COPY/ADD",
+        )
+
+    def test_hermes_template_entries_match_disk_and_runtime_item_lists(self):
+        platform_copies = self.stage_copies[PLATFORM_STAGE_NAME]
+        for profile_name, source_dir, template_dir, _ in SPECIALIST_TEMPLATE_SPECS:
+            copied_entries: set[str] = set()
+            source_prefix = f"{source_dir}{PATH_SEP}"
+            template_prefix = f"{template_dir}{PATH_SEP}"
+            for sources, destination in platform_copies:
+                norm_dest = posixpath.normpath(destination)
+                for src in sources:
+                    norm_src = posixpath.normpath(src)
+                    if norm_dest == template_dir and norm_src.startswith(source_prefix):
+                        rel = norm_src[len(source_prefix) :]
+                        if PATH_SEP not in rel:
+                            copied_entries.add(rel)
+                    elif norm_dest.startswith(template_prefix):
+                        dest_entry = norm_dest[len(template_prefix) :]
+                        if (
+                            PATH_SEP not in dest_entry
+                            and norm_src == f"{source_prefix}{dest_entry}"
+                        ):
+                            copied_entries.add(dest_entry)
+            with self.subTest(template=template_dir):
+                expected_disk = _top_level_template_entries(source_dir)
+                self.assertTrue(expected_disk, f"no entries found under {source_dir}")
+                self.assertEqual(
+                    copied_entries,
+                    expected_disk,
+                    f"{template_dir} COPY list drifted from non-{EXCLUDED_PERSONA_SUBDIR} "
+                    f"entries in {source_dir}/",
+                )
+                self.assertEqual(
+                    copied_entries,
+                    _runtime_template_items(profile_name),
+                    f"{template_dir} COPY list drifted from runtime scaffold items for "
+                    f"{profile_name}",
+                )
+
+    def test_unused_persona_trees_are_not_copied_into_platform_image(self):
+        for _, _, _, persona_dir in SPECIALIST_TEMPLATE_SPECS:
+            with self.subTest(persona=persona_dir):
+                for stage, copies in self.stage_copies.items():
+                    for sources, destination in copies:
+                        for src in sources:
+                            self.assertFalse(
+                                _source_reaches_path(src, persona_dir),
+                                f"{stage} stage COPY/ADD of {src} into {destination} "
+                                f"reaches unused {persona_dir}/",
+                            )
+
+    def test_source_reaches_path_catches_ancestors_prefixes_and_globs(self):
+        target = "agents/cluster/persona"
+        for reaching in (
+            ".",
+            "./",
+            "agents",
+            "agents/",
+            "agents/cluster",
+            "agents/cluster/",
+            "agents/cluster/./",
+            "agents/cluster/persona",
+            "agents/cluster/persona/",
+            "agents/cluster/persona/skills/",
+            "agents/cluster/*",
+            "agents/*/persona",
+            "agents/cluster/per*/*",
+            "agents/**/persona",
+            "agents/cluster/[^x]ersona",
+            "agents/cluster/[^]x]ersona",
+            "agents/cluster/[^^]ersona",
+            "agents/cluster/[!x]ersona",
+        ):
+            with self.subTest(reaching=reaching):
+                self.assertTrue(_source_reaches_path(reaching, target))
+        for disjoint in (
+            "agents/cluster/SOUL.md",
+            "agents/cluster/skills/",
+            "agents/cluster/persona-other",
+            "agents/cluster/[^p]ersona",
+            "agents/cluster/[a^b]ersona",
+            "agents/cluster/[^x",
+            "agents/tse/persona",
+            "agents/platform/skills/",
+            "https://example.com/agents/cluster/persona.tar.gz",
+        ):
+            with self.subTest(disjoint=disjoint):
+                self.assertFalse(_source_reaches_path(disjoint, target))
+
+    def test_parse_copy_handles_json_form_and_rejects_malformed_json(self):
+        cases = (
+            (
+                '["agents/cluster/persona", "/opt/cluster-template/persona"]',
+                (["agents/cluster/persona"], "/opt/cluster-template/persona"),
+            ),
+            (
+                '["agents/cluster/","/opt/cluster-template/"]',
+                (["agents/cluster/"], "/opt/cluster-template/"),
+            ),
+            (
+                '--chown=hermes:hermes ["agents/cluster/persona", "/opt/cluster-template/persona"]',
+                (["agents/cluster/persona"], "/opt/cluster-template/persona"),
+            ),
+            (
+                '--chmod=0644 --chown=hermes:hermes ["agents/cluster/SOUL.md","agents/cluster/config.yaml","/opt/cluster-template/"]',
+                (
+                    ["agents/cluster/SOUL.md", "agents/cluster/config.yaml"],
+                    "/opt/cluster-template/",
+                ),
+            ),
+        )
+        for argument, expected in cases:
+            with self.subTest(argument=argument):
+                self.assertEqual(copy_sources_and_destination(argument), expected)
+
+        self.assertEqual(
+            copy_destination_and_mode(
+                '--chmod=0644 ["agents/cluster/SOUL.md","/opt/hermes/hermes_cli/x.py"]'
+            ),
+            ("/opt/hermes/hermes_cli/x.py", "0644"),
+        )
+        self.assertEqual(
+            copy_sources_and_destination('--from=builder ["/out/a", "/dst/a"]'),
+            ([], None),
+        )
+
+        for malformed in (
+            '["agents/cluster/persona", "/opt/cluster-template/persona"',
+            '--chown=hermes:hermes ["only-one"]',
+            "[]",
+            '[123, "/opt/cluster-template/"]',
+            '["agents/cluster/persona", "/opt/cluster-template/"] trailing',
+        ):
+            with self.subTest(malformed=malformed):
+                with self.assertRaises(ValueError):
+                    copy_sources_and_destination(malformed)
+                with self.assertRaises(ValueError):
+                    copy_destination_and_mode(malformed)
 
 
 if __name__ == "__main__":

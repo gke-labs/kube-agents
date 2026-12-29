@@ -26,7 +26,7 @@ variable "create_cluster" {
 }
 
 variable "accept_no_network_policy" {
-  description = "With create_cluster = false, install onto a cluster that enforces no NetworkPolicy instead of refusing the plan. The cluster is left as it is; every NetworkPolicy the install ships — the agent's ingress and egress confinement, the shell sandbox's deny-all, LiteLLM's, the minter's, Hindsight's, the web console's — is accepted by the API server and enforced by nothing (and web_console_enabled = true is refused when NetworkPolicy is not enforced). The choice is stamped onto the PlatformAgent as the kubeagents.x-k8s.io/network-policy-enforcement annotation so it outlives the run. install.sh sets this from --accept-no-network-policy. No effect on a created cluster or one that already enforces."
+  description = "With create_cluster = false, install onto a cluster that enforces no NetworkPolicy instead of refusing the plan. The cluster is left as it is; every NetworkPolicy the install ships — the agent's ingress and egress confinement, the shell sandbox's deny-all, LiteLLM's, the minter's, Hindsight's, the web console's — is accepted by the API server and enforced by nothing (and web_console_enabled = true is refused when NetworkPolicy is not enforced). The choice is stamped onto the PlatformAgent as the kubeagents.x-k8s.io/network-policy-enforcement annotation so it outlives the run. The operator doesn't act on it. install.sh sets this from --accept-no-network-policy. No effect on a created cluster or one that already enforces."
   type        = bool
   default     = false
 }
@@ -48,10 +48,70 @@ variable "gvisor_pool_name" {
   default     = "gvisor-pool"
 }
 
-variable "agent_runtime_class" {
-  description = "RuntimeClass for the agent pod, overriding what enable_gvisor_node_pool implies. Autopilot ships the gvisor RuntimeClass with no node pool to manage — and enable_gvisor_node_pool fails the plan there — so \"gvisor\" here is how an Autopilot install asks for the sandbox without reaching for extra_helm_values. Empty derives the value from enable_gvisor_node_pool."
+variable "sizing_profile" {
+  description = "Shape of the Standard cluster's node pools when no explicit machine type or disk size is given: \"small\" (today's rendering), \"medium\" or \"fleet\"; null (the default) and \"\" (a blanked TF_VAR_ line) are \"small\" in the module; the gke-cluster module's README, \"Sizing the node pools\", has each profile's machine types and disks. An explicit standard_* or gvisor_* value wins over the profile. Null rather than \"small\" here so lifecycle.sh's guard_node_pool_shape can tell a profile the operator named from a lost TF_VAR_ line. Passed through to the gke-cluster module; Standard mode only."
   type        = string
-  default     = ""
+  default     = null
+}
+
+variable "standard_machine_type" {
+  description = "Machine type for the Standard cluster's default node pool; null takes the sizing_profile's. Passed through to the gke-cluster module."
+  type        = string
+  default     = null
+}
+
+variable "standard_node_count" {
+  description = "Node count per zone the Standard cluster's default node pool is created with: the cluster's initial_node_count, ForceNew on the cluster itself, so a changed value on a live cluster plans the cluster's destruction and recreation, which lifecycle.sh's guard_standard_node_count refuses. Passed through to the gke-cluster module."
+  type        = number
+  default     = 1
+}
+
+variable "standard_disk_size_gb" {
+  description = "Boot disk size in GB for the Standard cluster's default node pool; null takes the sizing_profile's. Passed through to the gke-cluster module."
+  type        = number
+  default     = null
+}
+
+variable "standard_disk_type" {
+  description = "Boot disk type for the Standard cluster's default node pool (pd-standard, pd-balanced, pd-ssd or hyperdisk-balanced); null is pd-balanced. Passed through to the gke-cluster module."
+  type        = string
+  default     = null
+}
+
+variable "gvisor_machine_type" {
+  description = "Machine type for the gVisor node pool; null takes the sizing_profile's. Passed through to the gke-cluster module."
+  type        = string
+  default     = null
+}
+
+variable "gvisor_min_node_count" {
+  description = "Lower autoscaling bound of the gVisor node pool, per zone, and the size it is created at. Passed through to the gke-cluster module."
+  type        = number
+  default     = 1
+}
+
+variable "gvisor_max_node_count" {
+  description = "Upper autoscaling bound of the gVisor node pool, per zone; equal to gvisor_min_node_count keeps the pool at a fixed size. Passed through to the gke-cluster module."
+  type        = number
+  default     = 2
+}
+
+variable "gvisor_disk_size_gb" {
+  description = "Boot disk size in GB for the gVisor node pool; null takes the sizing_profile's. Passed through to the gke-cluster module."
+  type        = number
+  default     = null
+}
+
+variable "gvisor_disk_type" {
+  description = "Boot disk type for the gVisor node pool (pd-standard, pd-balanced, pd-ssd or hyperdisk-balanced); null is pd-balanced. Passed through to the gke-cluster module."
+  type        = string
+  default     = null
+}
+
+variable "agent_runtime_class" {
+  description = "RuntimeClass for model-executing workloads (the shell sandbox <agent>-shell, AgentProfile workers, and A2A session pods), overriding what enable_gvisor_node_pool and cluster_mode imply. Null (the default) resolves to \"gvisor\" when creating an Autopilot cluster (create_cluster = true, cluster_mode = \"autopilot\") and whenever enable_gvisor_node_pool = true on Standard, and to \"\" on Standard without a gVisor pool or adopted clusters (create_cluster = false, where cluster_mode is not authoritative — set \"gvisor\" explicitly when adopting an Autopilot cluster by hand). Set \"\" explicitly to opt out (requires enable_gvisor_node_pool = false). When the kube-agents-a2a-gateway-pod ValidatingAdmissionPolicy is enabled, A2A session pods only admit unset or \"gvisor\"; custom runtime classes require disabling or customizing that policy."
+  type        = string
+  default     = null
 }
 
 variable "deletion_protection" {
@@ -96,6 +156,18 @@ variable "namespace" {
   default     = "kubeagents-system"
 }
 
+variable "card_stop_enabled" {
+  description = "Whether a chat `stop`, or Slack's Stop button, also stops the kanban cards the conversation filed: the chart's operator.cardStop.enabled, which sets A2A_CARD_STOP=true on the operator for the A2A gateway. Off by default; it needs a hermes-bridge sidecar and agent image that answer the stop."
+  type        = bool
+  default     = false
+}
+
+variable "helm_upgrade_install" {
+  description = "Install the kube-agents release with `helm upgrade --install` semantics (opt-in), so an apply whose state lost a live release adopts it instead of failing with \"cannot re-use a name that is still in use\" (#4108). It also silently takes over a release of the same name that another Terraform state or a manual `helm install` owns in the namespace, so set it only on a long-lived environment whose own state owns the release."
+  type        = bool
+  default     = false
+}
+
 # With one bundle left, this no longer selects between bundles: `read-only` takes
 # local.read_only_roles and `custom` requires project_roles, which wins on its own.
 # It stays because it is still load-bearing in two places — installer_common.sh
@@ -118,6 +190,75 @@ variable "project_roles" {
   description = "Project-level IAM roles granted to the agent's service account. Leave null to take the bundle permission_set names; set explicitly (including []) to manage the roles yourself, which overrides permission_set."
   type        = list(string)
   default     = null
+}
+
+variable "enable_calendar_mode_advice" {
+  description = "Create a project-level custom role carrying compute.advice.calendarMode alone (kubeAgentsCalendarModeAdvice) and bind it to the agent's service account beside its permission set. The permission is what `gcloud beta compute advice calendar-mode`, the capacity-obtainability skill's future-window probe, needs; no viewer role carries it, and the predefined roles that do carry reservation writes with it. Off by default: an install that never plans a future capacity window gets no new role."
+  type        = bool
+  default     = false
+}
+
+variable "billing_export" {
+  description = <<-EOT
+    Turn on the billing export queries: the agent's shell can then read the
+    install's own Cloud Billing export in BigQuery by named query, through the
+    credential broker (the PlatformAgent's spec.integration.billingExport).
+    This one input sets the chart value and has the kube-agents-iam module
+    create and bind the two custom roles the queries need, so both are set
+    together. Null, the default, sets neither.
+
+    job_project is where the query jobs run and are billed; location is the
+    BigQuery location of the export's dataset. standard_table and
+    detailed_table name the export tables as project.dataset.table; a table
+    that is a view lists every table it reads in view_sources and names its
+    partition column in partition_column. max_bytes_billed_per_query and
+    max_bytes_billed_per_day are byte quantities (for example "1Gi", "50Gi").
+    A table with no view_sources is the whole billing account's export, and
+    acknowledge_whole_account must then be true.
+
+    manage_iam_in_projects names the projects this apply administers for the
+    roles; null is every project the tables and the job project name. For a
+    project left out, the billing_export_grants_to_make output lists what its
+    owner must create and bind.
+  EOT
+  type = object({
+    job_project = string
+    location    = string
+    standard_table = object({
+      table            = string
+      view_sources     = optional(list(string), [])
+      partition_column = optional(string)
+    })
+    detailed_table = optional(object({
+      table            = string
+      view_sources     = optional(list(string), [])
+      partition_column = optional(string)
+    }))
+    max_bytes_billed_per_query = string
+    max_bytes_billed_per_day   = string
+    acknowledge_whole_account  = optional(bool, false)
+    manage_iam_in_projects     = optional(list(string))
+  })
+  default = null
+
+  # The two rules of the PlatformAgent's setting an operator most easily
+  # misses, held here so a value the CR would refuse does not bind IAM first.
+  # The setting's patterns and byte bounds stay the chart's to check.
+  validation {
+    condition = var.billing_export == null ? true : alltrue([
+      for table in concat([var.billing_export.standard_table], var.billing_export.detailed_table == null ? [] : [var.billing_export.detailed_table]) :
+      (length(table.view_sources) > 0) == (table.partition_column != null)
+    ])
+    error_message = "A billing_export table that is a view sets both view_sources and partition_column; a table that is the export itself sets neither."
+  }
+
+  validation {
+    condition = var.billing_export == null ? true : var.billing_export.acknowledge_whole_account || alltrue([
+      for table in concat([var.billing_export.standard_table], var.billing_export.detailed_table == null ? [] : [var.billing_export.detailed_table]) :
+      length(table.view_sources) > 0
+    ])
+    error_message = "A billing_export table with no view_sources is the whole billing account's export: set acknowledge_whole_account = true, or name a view with its view_sources."
+  }
 }
 
 variable "scoped_pool_enabled" {
@@ -287,10 +428,36 @@ variable "github_minter_service_account_id" {
   default     = null
 }
 
+variable "github_minter_ksa_name" {
+  description = "Kubernetes ServiceAccount the GitHub token minter runs as, and the KSA half of its Workload Identity binding. The Workload Identity member is project/namespace/KSA with no cluster in it, so installs in one project that share the namespace and this name can each act as the other's minter GSA, however differently the GSAs are named. The installer gives a new install <cluster>-github-minter and records it as GITHUB_MINTER_KSA_NAME in install.env. One variable feeds both consumers, the github-minter module's ksa_name and the chart's githubMinter.ksaName, so the binding and the pod cannot name different KSAs. The default is the name both used before this variable existed, so an install that never sets it does not move. Distinct names stop accidental cross-use only: anyone who can create a ServiceAccount in this namespace on any cluster in the project can still create one by this name, so the boundary between installs that must not trust each other is a project of their own."
+  type        = string
+  nullable    = false
+  default     = "kubeagents-github-minter"
+
+  # A label, as agent_ksa_name is: the value is interpolated into the Workload
+  # Identity member string.
+  validation {
+    condition     = can(regex("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", var.github_minter_ksa_name))
+    error_message = "github_minter_ksa_name must be a DNS-1123 label: lowercase letters, digits and hyphens, 1-63 characters, starting and ending with a letter or digit."
+  }
+}
+
 variable "litellm_service_account_id" {
   description = "IAM service account ID for the LiteLLM gateway's Vertex AI GSA (model_provider = vertex_ai only). One fixed name per project, so a second Vertex install in the same project must set its own. A real default rather than null: the module it reaches (kube-agents-iam) defaults to the AGENT's name, which a null would select."
   type        = string
   default     = "kubeagents-litellm-gsa"
+}
+
+variable "chat_service_account_id" {
+  description = "IAM service account ID for the dedicated Google Chat service account created in chat_project_id when enable_google_chat is true and chat_project_id differs from project_id. One fixed name per Chat project, so a second install targeting the same Chat project must set its own (CHAT_GSA_NAME in install.env, or TF_VAR_chat_service_account_id / chat_service_account_id in terraform.tfvars)."
+  type        = string
+  default     = "kubeagents-chat-gsa"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]$", var.chat_service_account_id))
+    error_message = "chat_service_account_id must be 6–30 lowercase letters, digits, or hyphens, starting with a letter and ending with a letter or digit."
+  }
 }
 
 variable "image_tag" {
@@ -323,7 +490,7 @@ variable "image_pull_secrets" {
 }
 
 variable "third_party_image_registry" {
-  description = "Registry prefix for the images this project does not build (cert-manager, LiteLLM, fluent-bit, the GitHub token minter, Hindsight). Empty leaves them on their upstream registries; set it to mirror third-party images."
+  description = "Registry prefix for the images this project does not build (cert-manager, LiteLLM, fluent-bit, the NATS bus, Hindsight). Empty leaves them on their upstream registries; set it to mirror third-party images."
   type        = string
   default     = ""
 }
@@ -387,6 +554,34 @@ variable "model_max_tokens" {
   }
 }
 
+variable "litellm_budget" {
+  description = "The LiteLLM gateway's spend ceiling, the chart's litellm.budget: usd is the most the gateway spends, in US dollars as LiteLLM prices each response, in every window of period (a LiteLLM duration: a whole number and s, m, h, d, w or mo). Rendered only while usd is above 0, so an install without a ceiling keeps the gateway config it had; the chart splits the ceiling evenly across the gateway's replicas, and a replica whose share is spent refuses model calls until its window ends. What the agent sees and how to read the remaining budget: the site's inference-gateway page, \"Setting a spend ceiling\"."
+  type = object({
+    usd    = optional(number, 0)
+    period = optional(string, "1d")
+  })
+  nullable = false
+  default  = {}
+
+  # The same checks as the chart's values.schema.json, so a bad value fails the
+  # plan rather than the helm_release apply. The period is checked only beside
+  # an amount above zero: the chart reads it then and not otherwise.
+  # 0.01 is the least a ceiling can be when it is on: the chart splits the
+  # amount across the gateway replicas and renders each share with four
+  # decimals, refusing a share that rounds to 0 at the helm_release apply. A
+  # cent keeps the share above that floor at up to 100 replicas, and the
+  # refusal happens at the plan. The installer's LITELLM_BUDGET_MIN_USD and the
+  # chart's values.schema.json carry the same floor.
+  validation {
+    condition     = var.litellm_budget.usd == 0 || var.litellm_budget.usd >= 0.01
+    error_message = "litellm_budget.usd must be 0 (no ceiling) or an amount in US dollars of at least 0.01."
+  }
+  validation {
+    condition     = var.litellm_budget.usd == 0 || can(regex("^[1-9][0-9]*(s|m|h|d|w|mo)$", var.litellm_budget.period))
+    error_message = "litellm_budget.period must be a LiteLLM duration: a whole number and s, m, h, d, w or mo, such as 1d."
+  }
+}
+
 variable "alert_daily_limits" {
   description = "Daily alert ceilings for the Platform Agent, one per bucket: critical, warning, info and drift. The chart renders each key that is set as ALERT_DAILY_LIMIT_<KEY> in the PlatformAgent's spec.deployment.env. A key that is not set keeps the default in the agent image, and 0 removes the cap for that bucket. Each apply that changes the env list that the chart renders replaces the full env list on the CR, and entries added to the CR by hand are lost; set those through platformAgent.deployment.env in extra_helm_values. Buckets, defaults and a sizing method: the site's chatops page, \"Daily alert ceiling\"."
   # A map, not an object type: Terraform drops an unknown attribute of an
@@ -444,10 +639,10 @@ variable "openai_compatible_ca_secret_name" {
 }
 
 variable "litellm_redaction" {
-  description = "Redaction of every request body the LiteLLM gateway forwards to a provider: the chart's litellm.redaction values, rendered only while enabled is true, so an install that leaves it off keeps the gateway config it had. ip_action is pseudonym, mask or off for IPv4 and IPv6 literals; allow_cidrs lists the networks the model must still see; each rule has a name, exactly one of pattern (a Python regular expression) or literal, and an action of mask (the chart's default when unset) or pseudonym. A litellm.redaction key set in extra_helm_values still wins. What is and is not redacted: the site's inference-gateway page, \"Redaction at the gateway\"."
+  description = "Redaction of every request body the LiteLLM gateway forwards to a provider: the chart's litellm.redaction values, on by default as in the chart: enabled unset (null) leaves the chart default, true or false is passed to the chart, and false turns it off. ip_action is pseudonym, mask or off for IPv4 and IPv6 literals; unset (null) means off when enabled is unset, with the trace log still pseudonymising them, and pseudonym when enabled is set true explicitly, as before the default changed; allow_cidrs lists the networks the model must still see; each rule has a name, exactly one of pattern (a Python regular expression) or literal, and an action of mask (the chart's default when unset) or pseudonym. A litellm.redaction key set in extra_helm_values still wins. What is and is not redacted: the site's inference-gateway page, \"Redaction at the gateway\"."
   type = object({
-    enabled     = optional(bool, false)
-    ip_action   = optional(string, "pseudonym")
+    enabled     = optional(bool)
+    ip_action   = optional(string)
     allow_cidrs = optional(list(string), [])
     rules = optional(list(object({
       name    = string
@@ -464,31 +659,31 @@ variable "litellm_redaction" {
   # reads none of these when redaction is off, and a leftover value must not
   # stop an upgrade or a destroy.
   validation {
-    condition     = !var.litellm_redaction.enabled || contains(["mask", "pseudonym", "off"], var.litellm_redaction.ip_action)
+    condition     = !coalesce(var.litellm_redaction.enabled, true) || contains(["mask", "pseudonym", "off"], var.litellm_redaction.ip_action == null ? "off" : var.litellm_redaction.ip_action)
     error_message = "litellm_redaction.ip_action must be one of mask, pseudonym, off."
   }
 
   validation {
     # Terraform reads 010.0.0.0/8 as 10.0.0.0/8; the redactor's ipaddress
     # refuses a leading-zero IPv4 octet and stops the gateway pod.
-    condition     = !var.litellm_redaction.enabled || alltrue([for c in var.litellm_redaction.allow_cidrs : can(cidrhost(c, 0)) && (strcontains(c, ":") || !can(regex("(^|\\.)0[0-9]", c)))])
+    condition     = !coalesce(var.litellm_redaction.enabled, true) || alltrue([for c in var.litellm_redaction.allow_cidrs : can(cidrhost(c, 0)) && (strcontains(c, ":") || !can(regex("(^|\\.)0[0-9]", c)))])
     error_message = "litellm_redaction.allow_cidrs must hold networks in CIDR form, such as 127.0.0.0/8 or fd00::/8."
   }
 
   validation {
-    condition     = !var.litellm_redaction.enabled || alltrue([for r in var.litellm_redaction.rules : can(regex("^[A-Za-z0-9][A-Za-z0-9_.-]*$", r.name))])
+    condition     = !coalesce(var.litellm_redaction.enabled, true) || alltrue([for r in var.litellm_redaction.rules : can(regex("^[A-Za-z0-9][A-Za-z0-9_.-]*$", r.name))])
     error_message = "Each litellm_redaction.rules name must start with a letter or digit and use only letters, digits, _ . -"
   }
 
   validation {
-    condition     = !var.litellm_redaction.enabled || alltrue([for r in var.litellm_redaction.rules : (r.pattern == null) != (r.literal == null) && length(compact([r.pattern, r.literal])) == 1])
+    condition     = !coalesce(var.litellm_redaction.enabled, true) || alltrue([for r in var.litellm_redaction.rules : (r.pattern == null) != (r.literal == null) && length(compact([r.pattern, r.literal])) == 1])
     error_message = "Each litellm_redaction.rules entry needs exactly one of pattern or literal, and it must not be empty."
   }
 
   validation {
     # Only null means unset: coalesce would read "" as unset too, and the
     # redactor refuses an empty action at startup.
-    condition     = !var.litellm_redaction.enabled || alltrue([for r in var.litellm_redaction.rules : contains(["mask", "pseudonym"], r.action == null ? "mask" : r.action)])
+    condition     = !coalesce(var.litellm_redaction.enabled, true) || alltrue([for r in var.litellm_redaction.rules : contains(["mask", "pseudonym"], r.action == null ? "mask" : r.action)])
     error_message = "Each litellm_redaction.rules action must be mask or pseudonym."
   }
 }
@@ -499,10 +694,17 @@ variable "api_server_key" {
   sensitive   = true
 
   validation {
-    # An empty string would be silently dropped from the credentials Secret
-    # (see local.credentials) and only fail at agent runtime.
+    # The chart now generates the key when none is supplied, and carries an
+    # existing install's key forward (#10237), so an empty value no longer
+    # breaks the agent. It stays required as this composition's hard stop
+    # for an apply run without the install's secrets exported (a
+    # generate-only recipe run in a new shell, a hand-run repair apply):
+    # that apply would also drop every empty provider key from the Secret
+    # the chart renders from local.credentials, and on a fresh install it
+    # would silently take a generated door key. The composition can't tell
+    # those cases apart without reading the cluster.
     condition     = length(var.api_server_key) > 0
-    error_message = "api_server_key must be non-empty — without it the platform-agent Secret lacks API_SERVER_KEY and the agent pod cannot start."
+    error_message = "api_server_key must be non-empty: an apply without it is usually one run without the install's secrets exported, which would also drop the model-provider keys from the platform-agent Secret. Export the install's secrets and apply again."
   }
 }
 
@@ -540,6 +742,25 @@ variable "enable_google_chat" {
   default     = false
 }
 
+variable "chat_project_id" {
+  description = "GCP project hosting the Google Workspace Chat app and its Pub/Sub topic and subscription when enable_google_chat is true. Empty (default) uses project_id. When set to a different project (including one in another GCP organization), the composition enables the Chat, Workspace Add-ons, and Pub/Sub APIs there, creates a dedicated Chat service account (chat_service_account_id, default kubeagents-chat-gsa) in that project, grants the Platform Agent GSA roles/iam.serviceAccountTokenCreator on it, and binds the Pub/Sub subscription to it unless chat_manage_project is false."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.chat_project_id == "" || can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]$", var.chat_project_id))
+    error_message = "chat_project_id must be empty or a valid GCP project ID (6–30 lowercase letters, digits, or hyphens, starting with a letter and ending with a letter or digit)."
+  }
+}
+
+variable "chat_manage_project" {
+  description = "Enable the Google Chat, Google Workspace Add-ons, and Pub/Sub APIs and provision the Pub/Sub topic, subscription, dedicated Chat service account (when chat_project_id differs from project_id), and IAM bindings in the Chat project when enable_google_chat is true. Set false when the installing identity cannot administer the Chat project and a project admin has provisioned them out of band."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
 variable "google_chat_allowed_users" {
   description = "Google Chat users allowed to talk to the agent (empty list = all users allowed). Only used when enable_google_chat is true."
   type        = list(string)
@@ -550,6 +771,16 @@ variable "google_chat_home_channel" {
   description = "Google Chat space the agent posts unsolicited messages to (e.g. cron findings). Empty leaves it unset. Only used when enable_google_chat is true."
   type        = string
   default     = ""
+}
+
+variable "google_chat_home_channel_policy" {
+  description = "\"auto\" (also empty) or \"manual\". With google_chat_home_channel empty, \"auto\" lets the A2A gateway make the space of the first top-level mention of the agent in a named space the home channel; \"manual\" leaves google_chat_home_channel alone to decide. A set google_chat_home_channel wins under either. Only used when enable_google_chat is true."
+  type        = string
+  default     = ""
+  validation {
+    condition     = contains(["", "auto", "manual"], var.google_chat_home_channel_policy)
+    error_message = "google_chat_home_channel_policy must be \"\", \"auto\" or \"manual\"."
+  }
 }
 
 variable "google_chat_mode" {
@@ -616,7 +847,7 @@ variable "slack_home_channel_name" {
 }
 
 variable "slack_home_channel_policy" {
-  description = "\"auto\" (also empty) or \"manual\". Accepted and recorded in this release but with no effect yet: the A2A gateway does not learn a home channel, so slack_home_channel alone decides. Only used when enable_slack is true."
+  description = "\"auto\" (also empty) or \"manual\". With Slack on the gateway (Google Chat not enabled) and slack_home_channel empty, \"auto\" lets the A2A gateway make the channel of the first top-level mention of the agent the home channel; \"manual\" leaves slack_home_channel alone to decide. A set slack_home_channel wins under either. Only used when enable_slack is true."
   type        = string
   default     = ""
   validation {
@@ -674,17 +905,17 @@ variable "github_repo" {
 }
 
 variable "gitops_forge" {
-  description = "Which forge holds the GitOps repository: github (the default; github_repo and the GitHub App minter, on github.com or, with gitops_host, on a GitHub Enterprise Server) or gitlab (gitlab_repo, with the access token in the Kubernetes Secret gitlab_token_secret_name names). A gitlab install, and a github install with gitops_host, declare one forge and its gitops repository through spec.integration.forges/repositories. A gitlab install must leave github_repo and enable_github_minter unset."
+  description = "Which forge holds the GitOps repository: github (the default; github_repo and the GitHub App minter, on github.com or, with gitops_host, on a GitHub Enterprise Server), gitlab (gitlab_repo, with the access token in the Kubernetes Secret gitlab_token_secret_name names), bitbucket (Bitbucket Cloud, at bitbucket.org) or bitbucket-datacenter (gitops_repo_path, with the token in the Secret gitops_token_secret_name names). A gitlab or Bitbucket install, and a github install with gitops_host, declare one forge and its gitops repository through spec.integration.forges/repositories. A gitlab or Bitbucket install must leave github_repo and enable_github_minter unset."
   type        = string
   default     = "github"
   validation {
-    condition     = contains(["github", "gitlab"], var.gitops_forge)
-    error_message = "gitops_forge must be github or gitlab."
+    condition     = contains(["github", "gitlab", "bitbucket", "bitbucket-datacenter"], var.gitops_forge)
+    error_message = "gitops_forge must be github, gitlab, bitbucket or bitbucket-datacenter."
   }
 }
 
 variable "gitops_host" {
-  description = "Hostname of the forge holding the GitOps repository: with gitops_forge = github, a GitHub Enterprise Server (e.g. github.example.com); with gitops_forge = gitlab, a self-managed GitLab instance (e.g. gitlab.example.com). Empty is the forge's own host (github.com or gitlab.com). A bare hostname: no scheme, path or port. For github, a host that GitHub operates (github.com, githubusercontent.com, ghe.com and the like) is refused. On a GitHub Enterprise Server the composition declares the github forge at this host in spec.integration.forges, with github_repo's owner as its namespace, and the chart points the token minter at https://<host>/api/v3."
+  description = "Hostname of the forge holding the GitOps repository: with gitops_forge = github, a GitHub Enterprise Server (e.g. github.example.com); with gitops_forge = gitlab, a self-managed GitLab instance (e.g. gitlab.example.com); with gitops_forge = bitbucket-datacenter, the instance's hostname (required; the instance must serve at the root path on port 443). Bitbucket Cloud (bitbucket) takes no host. Empty is the forge's own host (github.com or gitlab.com). A bare hostname: no scheme, path or port. For github, a host that GitHub operates (github.com, githubusercontent.com, ghe.com and the like) is refused. On a GitHub Enterprise Server the composition declares the github forge at this host in spec.integration.forges, with github_repo's owner as its namespace, and the chart points the token minter at https://<host>/api/v3."
   type        = string
   default     = ""
   validation {
@@ -719,6 +950,38 @@ variable "gitlab_ca_secret_name" {
   }
 }
 
+variable "gitops_repo_path" {
+  description = "The GitOps repository on a Bitbucket forge: workspace/repo-slug on Bitbucket Cloud (bitbucket), PROJECTKEY/repo-slug on Bitbucket Data Center (bitbucket-datacenter). Read only when gitops_forge is bitbucket or bitbucket-datacenter; a GitLab install names its project in gitlab_repo."
+  type        = string
+  default     = ""
+}
+
+variable "gitops_token_secret_name" {
+  description = "Name of the Kubernetes Secret, in the agent's namespace, holding a Bitbucket forge's token under the key `token`, and an optional read-only token for context repositories under `read-token`. Empty is bitbucket-forge-token. The installer creates it from a prompt or a token file after the apply; Terraform only names it, so the token never reaches the plan or the state. Read only when gitops_forge is bitbucket or bitbucket-datacenter."
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.gitops_token_secret_name == "" || (can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", var.gitops_token_secret_name)) && length(var.gitops_token_secret_name) <= 253)
+    error_message = "gitops_token_secret_name must be a valid Kubernetes Secret name (lowercase DNS subdomain)."
+  }
+}
+
+variable "gitops_ca_secret_name" {
+  description = "Name of the Secret, in the agent's namespace, holding the PEM CA that signed a Bitbucket Data Center instance's TLS certificate, under the key `ca.crt`. The broker trusts it for that host only. Empty: the system CAs only. Read only when gitops_forge is bitbucket-datacenter."
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.gitops_ca_secret_name == "" || (can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", var.gitops_ca_secret_name)) && length(var.gitops_ca_secret_name) <= 253)
+    error_message = "gitops_ca_secret_name must be a valid Kubernetes Secret name (lowercase DNS subdomain)."
+  }
+}
+
+variable "gitops_identity" {
+  description = "Bitbucket only: the account the forge's token acts as, written to the forge's identity field. On Bitbucket Cloud, the account UUID, needed for a workspace, project or repository access token, which cannot name its own account; an API token needs none. On Bitbucket Data Center, rarely needed: the broker reads the login from the X-AUSERNAME response header. Empty: none."
+  type        = string
+  default     = ""
+}
+
 variable "github_ca_secret_name" {
   description = "Name of the Secret, in the agent's namespace, holding the PEM CA that signed a GitHub Enterprise Server's TLS certificate, under the key `ca.crt`. The credential broker trusts it for the instance's host only. The chart's token minter trusts it for all of its outbound calls, and reads it when it starts, so restart the minter after the Secret changes. Empty: the system CAs only. The installer creates it from --gitops-ca-file and restarts the minter; Terraform only names it. Read only when gitops_forge is github and gitops_host is set."
   type        = string
@@ -745,6 +1008,28 @@ variable "github_minter_kms_key" {
   description = "Cloud KMS asymmetric signing key the minter signs GitHub App JWTs with. The App private key is imported into it outside Terraform."
   type        = string
   default     = "github-token-minter-key"
+}
+
+variable "github_minter_shared_kms_key" {
+  description = "A minter signing key this install shares on purpose, as <keyring>/<key>: one provisioned for the project outside any install, as the CI pool projects' is. lifecycle.sh's adoption step imports a minter key ring or key that another install's labels claim, or that carries no owner labels, only when it is the one named here. Empty adopts only this install's own. When it names the key this install uses, the composition sets no owner labels on that key, so they stay its owner's."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = can(regex("^$|^[a-zA-Z0-9_-]{1,63}/[a-zA-Z0-9_-]{1,63}$", var.github_minter_shared_kms_key))
+    error_message = "github_minter_shared_kms_key must be empty or <keyring>/<key>."
+  }
+}
+
+variable "github_minter_adopt_unlabelled_kms_key" {
+  description = "A minter signing key with no owner labels that this install adopts as its own, as <keyring>/<key>. The installer sets it when the key ring and key were named explicitly (KMS_KEYRING and KMS_KEY), and the apply then labels the key as this install's. A key another install's labels claim is refused whatever this says. Terraform itself reads nothing from it."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = can(regex("^$|^[a-zA-Z0-9_-]{1,63}/[a-zA-Z0-9_-]{1,63}$", var.github_minter_adopt_unlabelled_kms_key))
+    error_message = "github_minter_adopt_unlabelled_kms_key must be empty or <keyring>/<key>."
+  }
 }
 
 variable "github_app_id" {
@@ -783,6 +1068,13 @@ variable "backup_encryption_key" {
   default     = ""
 }
 
+variable "install_helm_releases" {
+  description = "Install the cert-manager and kube-agents Helm releases on the cluster this configuration creates. Set to false to build only the Google Cloud side (APIs, cluster, IAM, Pub/Sub, the minter) and install the charts from a separate pipeline: the kube_agents_helm_release, kube_agents_helm_values and cert_manager_helm_release outputs carry what that pipeline needs (the values output is sensitive: it holds every credential the install was given), and the Helm provider is then never used, so this run need not reach the cluster's control plane. Turning it off on an install whose releases Terraform already manages uninstalls them on the next apply; remove them from state first (terraform state rm) to hand them to the other pipeline. install.sh and upgrade.sh always install the charts; lifecycle.sh apply works with it off, and lifecycle.sh destroy still tries to reach the cluster to delete the PlatformAgent."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
 variable "enable_cert_manager" {
   description = "Install cert-manager, which issues the serving certificate for the operator's admission webhooks. Set to false when the target cluster already runs cert-manager: Terraform does not detect an existing install and the apply fails on the existing CRDs (install.sh probes for one on the existing-cluster path and sets this for you). Turning this off with enable_webhooks left on leaves the webhooks without a certificate."
   type        = bool
@@ -790,9 +1082,9 @@ variable "enable_cert_manager" {
 }
 
 variable "cert_manager_version" {
-  description = "cert-manager chart version. Values below 1.15.x need the crds.enabled key in main.tf renamed back to installCRDs."
+  description = "cert-manager chart version. At the default, an install that is not mirrored pulls each cert-manager image by the tag and digest images.json pins; at another version it pulls the tags of that chart version, with no digest. Values below 1.15.x need the crds.enabled key in main.tf renamed back to installCRDs."
   type        = string
-  default     = "v1.21.2"
+  default     = "v1.21.4"
 }
 
 variable "enable_webhooks" {
@@ -808,7 +1100,7 @@ variable "enable_pubsub_platform" {
 }
 
 variable "enable_stockout_investigator" {
-  description = "Enable the GKE Stockout Investigator AgentPlugin (diagnoses autoscaler capacity failures and proposes GitOps PRs). Automatically enables pubsub_platform for alert ingress."
+  description = "Enable the GKE Stockout Investigator AgentPlugin (diagnoses autoscaler capacity failures and proposes GitOps PRs, or posts chat-only diagnostic reports without a GitOps repository). Automatically enables the `pubsub-platform` adapter (`AgentPlugin/pubsubplatform`) for alert ingress."
   type        = bool
   default     = false
 }
@@ -829,6 +1121,51 @@ variable "stockout_pubsub_sink" {
   description = "Log sink name for GKE stockout alerts. Only used when enable_stockout_investigator is true."
   type        = string
   default     = "gke-stockout-alerts-sink"
+}
+
+variable "stockout_pubsub_sink_test_log_only" {
+  description = "Narrow the stockout sink to the synthetic `test-stockout` log, so it exports no cluster-autoscaler entry. Only used when enable_stockout_investigator is true. Leave it false on an install that must investigate real stockouts: with true, a capacity failure of the cluster starts no investigation. For a deployment that exercises the alert path with synthetic alerts only."
+  type        = bool
+  default     = false
+}
+
+variable "stockout_pubsub_sink_writer_identity_override" {
+  description = "The principal to grant roles/pubsub.publisher on the stockout topic, overriding the service-<project-number>@gcp-sa-logging.iam.gserviceaccount.com derived for the sink. Include the \"serviceAccount:\" prefix. Only used when enable_stockout_investigator is true. Because the publish grant precedes the sink, a project where Logging reports some other writer identity fails the sink's postcondition until this override moves the grant and check onto the identity Logging reported (data.google_project.stockout omits depends_on on required APIs so the derived identity stays known at plan time across API changes, and setting this override pins member statically too). Through the install.sh / upgrade.sh front doors, set it as TF_VAR_stockout_pubsub_sink_writer_identity_override in install.env rather than in terraform.tfvars (the front doors regenerate terraform.tfvars wholesale on every run). A hand-driven apply sets it in terraform.tfvars instead. Leave null unless an apply has told you to set it."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.stockout_pubsub_sink_writer_identity_override == null || var.stockout_pubsub_sink_writer_identity_override == "" || can(regex("^serviceAccount:.+@.+$", var.stockout_pubsub_sink_writer_identity_override))
+    error_message = "stockout_pubsub_sink_writer_identity_override must carry the \"serviceAccount:\" prefix, as writer_identity does. Leave it unset, or empty, to use the derived identity."
+  }
+}
+
+variable "stockout_pubsub_sink_drain_duration" {
+  description = "How long a destroy waits, after deleting the stockout sink, before removing the topic and the sink's publish grant. Only used when enable_stockout_investigator is true. Cloud Logging keeps exporting for some minutes after a sink is deleted, and an export that lands in that gap mails every project owner a sink configuration error. The 120s default is a chosen margin rather than a measured convergence time; raise it if the mail still arrives (apply first so time_sleep records the new destroy_duration in state before running destroy)."
+  type        = string
+  default     = "120s"
+
+  validation {
+    condition     = can(regex("^[0-9]+(\\.[0-9]+)?(ms|s|m|h)$", var.stockout_pubsub_sink_drain_duration))
+    error_message = "stockout_pubsub_sink_drain_duration must be a number followed by one of ms, s, m or h, e.g. 120s or 2m. time_sleep does not accept the multi-unit form (2m30s). An empty value is not the default: remove a blank TF_VAR_ line rather than exporting \"\"."
+  }
+}
+
+variable "stockout_pubsub_logging_identity_propagation_duration" {
+  description = "How long the apply waits, after asking Service Usage to mint the project's Logging service agent, before granting it publisher on the stockout topic. Only used when enable_stockout_investigator is true. A project that did not already have the agent cannot bind it the instant the call returns, so the wait is a timer keyed on both the minted identity and this duration. The 60s default is a chosen margin; raise it if the grant still fails with a missing service account, or lower it before the first apply that carries the wait on a project whose Logging agent already exists."
+  type        = string
+  default     = "60s"
+
+  validation {
+    condition     = can(regex("^[0-9]+(\\.[0-9]+)?(ms|s|m|h)$", var.stockout_pubsub_logging_identity_propagation_duration))
+    error_message = "stockout_pubsub_logging_identity_propagation_duration must be a number followed by one of ms, s, m or h, e.g. 60s or 2m. time_sleep does not accept the multi-unit form (1m30s). An empty value is not the default: remove a blank TF_VAR_ line rather than exporting \"\"."
+  }
+}
+
+variable "enable_profile_skill_metric" {
+  description = "Create the log-based metric <cluster>-profile-worker-reported-skill-calls, which counts the skill calls of profile tasks from the worker's own log line. The applying identity needs the logging.logMetrics permissions (create, get, update and delete), which roles/editor holds. Set false for an identity without them, or for a project that already holds a metric of that name which this install did not create. Set false on an install that created the metric, the next apply deletes it."
+  type        = bool
+  default     = true
 }
 
 variable "enable_drift_pubsub" {
@@ -886,7 +1223,7 @@ variable "drift_pubsub_source_sink_writer_identity_overrides" {
   nullable    = false
 
   validation {
-    condition     = trimspace(var.drift_pubsub_source_sink_writer_identity_overrides) == "" || (can(tomap(jsondecode(var.drift_pubsub_source_sink_writer_identity_overrides))) && alltrue([for project, member in tomap(jsondecode(var.drift_pubsub_source_sink_writer_identity_overrides)) : member == "" || can(regex("^serviceAccount:.+@.+$", member))]))
+    condition     = trimspace(var.drift_pubsub_source_sink_writer_identity_overrides) == "" || try(alltrue([for project, member in tomap(jsondecode(var.drift_pubsub_source_sink_writer_identity_overrides)) : member == "" || can(regex("^serviceAccount:.+@.+$", member))]), false)
     error_message = "drift_pubsub_source_sink_writer_identity_overrides is a JSON object of project ID to principal, each principal carrying the \"serviceAccount:\" prefix (or empty for no override), or an empty string."
   }
 }
@@ -904,21 +1241,9 @@ variable "drift_pubsub_logging_identity_propagation_duration" {
 }
 
 variable "enable_drift_detector" {
-  description = "Start the drift detector. Sets spec.harness.driftDetector.enabled on the PlatformAgent, which is what makes k8s-operator/cmd/drift-detector run: the binary ships in the images and stays stopped until this is true. Requires enable_drift_pubsub, which a helm_release precondition enforces: the harness block carrying this field is written only when the ingress is on, so without it the composition would accept this variable and render nothing — an apply that succeeds, provisions nothing and starts nothing. Also requires project_id to be the project ID rather than the project number, a second precondition, because the operator refuses to start the detector on a numeric one (driftDetectorEnabled in k8s-operator/internal/controller/platformagent_manifests.go) and the ingress would bill for a stream nothing reads. The installer front doors turn this and enable_drift_pubsub on together from one ENABLE_DRIFT_DETECTOR key; the two variables are separate so that a hand-driven apply can still provision the audit-log ingress on its own."
+  description = "Start the drift detector. Sets spec.harness.driftDetector.enabled on the PlatformAgent, which is what makes k8s-operator/cmd/drift-detector run: the binary ships in the images and stays stopped until this is true. Requires enable_drift_pubsub, which a precondition on the kube_agents_helm_values output enforces on every plan: the harness block carrying this field is written only when the ingress is on, so without it the composition would accept this variable and render nothing — an apply that succeeds, provisions nothing and starts nothing. Also requires project_id to be the project ID rather than the project number, a second precondition, because the operator refuses to start the detector on a numeric one (driftDetectorEnabled in k8s-operator/internal/controller/platformagent_manifests.go) and the ingress would bill for a stream nothing reads. The installer front doors turn this and enable_drift_pubsub on together from one ENABLE_DRIFT_DETECTOR key; the two variables are separate so that a hand-driven apply can still provision the audit-log ingress on its own."
   type        = bool
   default     = false
-}
-
-variable "platform_agent_mode" {
-  description = "The PlatformAgent's spec.mode: \"today\", the previous stack kept as a rollback, or \"next\", which puts the NATS bus and the A2A gateway in front of the agent and is what install.sh records on a first install (docs/designs/spec-mode-switch.md). \"today\" passes nothing to the chart, so the CR carries no mode field, which the operator reads as today, and an install that never sets this renders what it did before the variable existed. Changing it on a running install is a mode switch: the operator rolls the agent and renders or retires the A2A stack. A mode set on the CR by hand with kubectl is left alone while this stays \"today\", because Helm patches only the fields its renders differ in. Mirrors PLATFORM_AGENT_MODE, which install.sh sets from --mode."
-  type        = string
-  default     = "today"
-  nullable    = false
-
-  validation {
-    condition     = contains(["today", "next"], var.platform_agent_mode)
-    error_message = "platform_agent_mode must be \"today\" or \"next\", the PlatformAgent CRD's spec.mode enum."
-  }
 }
 
 variable "platform_agent_storage_size" {
@@ -941,8 +1266,26 @@ variable "platform_agent_storage_size" {
   }
 }
 
+variable "platform_agent_sizing_profile" {
+  description = "The PlatformAgent's spec.deployment.sizingProfile preset: \"small\", \"medium\", \"fleet\", \"auto\" (promotes as the fleet grows, at the thresholds in the sizing guide's tier table, under namespace ResourceQuota and LimitRange admission checks), or \"\" (passes nothing, which leaves small in effect). Default is \"auto\" so Terraform- and installer-managed installs scale runtime pods automatically as clusters grow. Separate from var.sizing_profile, which sizes Standard node pools. Mirrors PLATFORM_AGENT_SIZING_PROFILE in install.env, and its default is DEFAULT_PLATFORM_AGENT_SIZING_PROFILE in install.defaults.env."
+  type        = string
+  default     = "auto"
+  nullable    = false
+
+  validation {
+    condition     = var.platform_agent_sizing_profile == "" || contains(["small", "medium", "fleet", "auto"], var.platform_agent_sizing_profile)
+    error_message = "platform_agent_sizing_profile must be \"\", \"small\", \"medium\", \"fleet\", or \"auto\"."
+  }
+}
+
 variable "extra_helm_values" {
   description = "Extra values for the kube-agents Helm release, covering chart settings this composition does not expose as its own variable (telemetry.otlpEndpoint, litellm.otel, the resource blocks, the PlatformAgent harness knobs). Passed as a second values document, so Helm deep-merges it key by key over the ones computed here and anything set wins. Setting a key the composition also computes — platformAgent.harness.clusterName, say — overrides it, which is rarely what you want."
   type        = any
   default     = {}
+}
+
+variable "disallow_secrets_read" {
+  description = "Omit core secrets (get, list, watch) from the reader ClusterRole (spec.security.disallowSecretsRead on the PlatformAgent CR). Null leaves the field unset on the CR so new installs omit secrets and existing installs keep their current ClusterRole permissions."
+  type        = bool
+  default     = null
 }

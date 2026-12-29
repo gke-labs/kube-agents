@@ -1,6 +1,7 @@
 /* The Brief (index.html), the PR view (run.html), the Grid (grid.html),
- * the Cases page (cases.html), the Nightly report (nightly.html) and the
- * Trend page (trend.html) share this script.
+ * the Cases page (cases.html), the Nightly report (nightly.html), the
+ * Trend page (trend.html) and the Validated page (validated.html) share
+ * this script.
  *
  * render.py inlines it into every page after two JSON data elements
  * (PAGE.inlineBrief and PAGE.inlineHealth): brief.json -- the per-run
@@ -27,8 +28,8 @@
  *   index.html#since=<ISO>&until=<ISO>&cases=a,b&view=gate|agent
  *   run.html#build=<prow build id>
  *   grid.html#since=<ISO>&until=<ISO>&cases=a,b[&window=6h|24h|36h|7d][&rows=all|admitted|failing]
- *   cases.html#<case>, or cases.html#sort=worst|domain|name&show=all|blocking|held, or cases.html#view=scenarios[&domain=<domain slug>]
- *   trend.html#cases=a,b | trend.html#domain=<domain> [&metric=<judged metric>][&since=<ISO>[&until=<ISO>]]
+ *   cases.html#<case>, or cases.html#sort=worst|domain|name&show=all|blocking|held, or cases.html#view=scenarios[&domain=<domain slug>], or cases.html#view=domains
+ *   trend.html#cases=a,b | trend.html#domain=<domain> [&metric=<judged metric>][&mode=next|today][&since=<ISO>[&until=<ISO>]]
  * The older query form (`?cases=a,b&since=<ISO>&until=<ISO>` before a bare
  * `#gate` or `#agent`; `?build=<id>` on run.html; the same on the Grid and
  * the Cases page) is still read, so a link already posted opens the same
@@ -41,8 +42,13 @@ const PAGE = {
   inlineBrief: "inline-brief",
   inlineHealth: "inline-health",
   refreshMs: 60000,
+  // Rows a section of several forges lists per table (forge_lane.py caps
+  // each lane at RUNS_LISTED; this caps their merge at one lane's worth).
+  laneRowsListed: 20,
   // The ci-health workflow's cron: how old the inlined copy can be at most.
   republishMinutes: 15,
+  // JavaScript getUTCDay numbers to day names, for the Validated page's lane schedule.
+  weekdayNames: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
   tz: "America/Toronto",
   tzLabel: "ET",
   // Dates inside this many days of "now" read as a weekday ("Sun 7:30 AM ET");
@@ -61,7 +67,7 @@ const PAGE = {
   // lost pods and deadline kills 2 h), so
   // the runs that made the bot declare it are on the page, not only the ones
   // after.
-  incidentLeadMs: { shared_break: 6 * 3600 * 1000, storm: 2 * 3600 * 1000, setup_deaths: 2 * 3600 * 1000, lost_pods: 2 * 3600 * 1000, delegation_ceiling: 2 * 3600 * 1000, deadline_kill: 2 * 3600 * 1000 },
+  incidentLeadMs: { shared_break: 6 * 3600 * 1000, storm: 2 * 3600 * 1000, setup_deaths: 2 * 3600 * 1000, lost_pods: 2 * 3600 * 1000, delegation_ceiling: 2 * 3600 * 1000, forge_outage: 2 * 3600 * 1000, deadline_kill: 2 * 3600 * 1000 },
   recoveryGreenRuns: 3,
   // A shared break "explains" the reds when at least this share of red runs
   // in the window collapsed one of its cases; below it the headline says "most".
@@ -83,8 +89,19 @@ const PAGE = {
   // The lede prints it verbatim, so it is shape-checked and not only typed.
   poolDayRe: /^\d{4}-\d{2}-\d{2}$/,
   spyglass: "https://oss.gprow.dev/view/gs/kube-agents-prow/pr-logs/pull/gke-labs_kube-agents",
+  // Where a run that records its build directory (gcs_base) links: the smoke
+  // lanes' bucket is not Deck-readable, so Spyglass shows nothing for it,
+  // while a project reader opens the directory in the Console's bucket
+  // browser and a transcript as an object.
+  gcsBrowser: "https://console.cloud.google.com/storage/browser/",
+  gcsObject: "https://storage.cloud.google.com/",
   job: "pull-kube-agents-smoke-test",
   prUrl: "https://github.com/gke-labs/kube-agents/pull",
+  // A bare "#N" is an issue of the source repository (case-notes.yaml's,
+  // the allowlist's); the bots' own issues arrive as full URLs and may live
+  // in another repository (health.json's issues_repo), which the link text
+  // then names.
+  sourceRepo: "gke-labs/kube-agents",
   issueUrl: "https://github.com/gke-labs/kube-agents/issues",
   rulesUrl: "https://github.com/gke-labs/kube-agents/blob/main/scripts/eval_dashboard/classify.py",
   rosterUrl: "https://github.com/gke-labs/kube-agents/blob/main/docs/eval-gate-roster.md",
@@ -93,12 +110,14 @@ const PAGE = {
   // The trend block, published beside brief.json and polled by the Trend
   // page alone: nothing else reads it and it grows every night.
   trendFile: "trend.json",
-  pages: { brief: "index.html", run: "run.html", grid: "grid.html", cases: "cases.html", nightly: "nightly.html", trend: "trend.html" },
-  titles: { brief: "kube-agents · smoke gate brief", run: "kube-agents · smoke run", grid: "kube-agents · cases by run", cases: "kube-agents · how reliable is each test", nightly: "kube-agents · last night's run", trend: "kube-agents · scores over time on main" },
-  // The Cases page's two views: the team's table, and the customer-side
-  // scenarios view (`#view=scenarios`); its <title> while that view is up.
-  casesViews: { reliability: "reliability", scenarios: "scenarios" },
+  pages: { brief: "index.html", run: "run.html", grid: "grid.html", cases: "cases.html", nightly: "nightly.html", trend: "trend.html", validated: "validated.html" },
+  titles: { brief: "kube-agents · smoke gate brief", run: "kube-agents · smoke run", grid: "kube-agents · cases by run", cases: "kube-agents · how reliable is each test", nightly: "kube-agents · last night's run", trend: "kube-agents · scores over time on main", validated: "kube-agents · validated capabilities" },
+  // The Cases page's three views: the team's table, the customer-side
+  // scenarios view (`#view=scenarios`), and the per-domain scorecard
+  // (`#view=domains`); the <title> while each of the last two is up.
+  casesViews: { reliability: "reliability", scenarios: "scenarios", domains: "domains" },
   scenariosTitle: "kube-agents · what it can do",
+  domainsTitle: "kube-agents · domain coverage",
   // The Grid's window chips, and the one it opens with when the URL names none.
   gridWindows: [["6h", 6 * 3600 * 1000], ["24h", 24 * 3600 * 1000], ["36h", 36 * 3600 * 1000], ["7d", 7 * 24 * 3600 * 1000]],
   gridDefaultWindow: "36h",
@@ -127,10 +146,12 @@ const PAGE = {
   nightsListed: 14,
   // A night split across jobs names its parts as the digest does
   // (nightly.py's PART_WORDS).
-  nightPartWords: { main: "main part", "main-b": "main-b part", writers: "writers part" },
+  nightPartWords: { main: "main part", "main-b": "main-b part", "main-c": "main-c part", "main-d": "main-d part", "main-e": "main-e part", writers: "writers part", "writers-b": "writers-b part", "writers-c": "writers-c part" },
   // The chat-turn target the opening turn's p95 is shown beside, as advice
   // only (nightly.py's TURN1_P95_TARGET_S).
   turn1P95TargetS: 10,
+  // The nights an estimated Slack p95 is averaged over (slack_estimate.P95_NIGHTS).
+  slackP95Nights: 7,
   // The Trend page (trend.py): a judged metric's name as a URL parameter,
   // the chart geometry (SVG user units; the chart scales to its card), and
   // where "score" is defined once.
@@ -369,7 +390,7 @@ function linkCaseIds(values) {
 // `#agent`, the old anchors, still selects that view; a bare case id on
 // the Cases page names its row.
 function linkState() {
-  const out = { cases: new Set(), sinceMs: null, untilMs: null, build: null, view: "", caseHash: null, sort: null, show: null, window: null, rows: null, domain: null, metric: null, casesView: null };
+  const out = { cases: new Set(), sinceMs: null, untilMs: null, build: null, view: "", caseHash: null, sort: null, show: null, window: null, rows: null, domain: null, metric: null, mode: null, casesView: null };
   let query, fragment;
   try {
     query = new URLSearchParams(location.search);
@@ -399,11 +420,12 @@ function linkState() {
   // when the page renders.
   const domain = param("domain").trim();
   if (PAGE.caseIdRe.test(domain)) out.domain = domain;
-  // The Cases page's second view (`cases.html#view=scenarios`); the Brief's
-  // `view=` values are its own and read below.
-  out.casesView = param("view") === PAGE.casesViews.scenarios ? PAGE.casesViews.scenarios : null;
+  // The Cases page's other views (`cases.html#view=scenarios|domains`); the
+  // Brief's `view=` values are its own and read below.
+  out.casesView = [PAGE.casesViews.scenarios, PAGE.casesViews.domains].includes(param("view")) ? param("view") : null;
   const metric = param("metric").trim();
   if (PAGE.metricRe.test(metric)) out.metric = metric;
+  out.mode = pick("mode", TREND_MODES);
   const view = param("view") || location.hash.slice(1);
   out.view = Object.values(PAGE.views).includes(view) ? view : "";
   // A bare fragment that is a case id (`cases.html#<case>`) names the row to
@@ -438,35 +460,49 @@ const caseHref = (name) => `${PAGE.pages.cases}#${enc(name)}`;
 const trendHref = (cases, sinceMs = null, untilMs = null) => `${PAGE.pages.trend}#${scopeParams({ cases, sinceMs, untilMs }).join("&")}`;
 const trendDomainHref = (domain) => `${PAGE.pages.trend}#domain=${enc(domain)}`;
 // The Trend page's own state as a link: the current link with `patch`
-// applied (`cases`, `domain`, `metric`, `sinceMs`, `untilMs`). The page's
+// applied (`cases`, `domain`, `metric`, `mode`, `sinceMs`, `untilMs`). The page's
 // chips write this into the fragment rather than into `ui`: its domain and
 // case titles are same-document navigations, and a chip state that
 // outlived them pinned the view while the URL moved on. One source of
 // truth, and a chip's choice is in a link that can be pasted.
 function trendStateHref(link, patch) {
-  const state = { cases: [...link.cases], domain: link.domain, metric: link.metric, sinceMs: link.sinceMs, untilMs: link.untilMs, ...patch };
+  const state = { cases: [...link.cases], domain: link.domain, metric: link.metric, mode: link.mode, sinceMs: link.sinceMs, untilMs: link.untilMs, ...patch };
   const params = scopeParams({ cases: state.cases, sinceMs: state.sinceMs, untilMs: state.untilMs });
   if (!state.cases.length && state.domain) params.push(`domain=${enc(state.domain)}`);
   if (state.metric) params.push(`metric=${enc(state.metric)}`);
+  if (state.mode) params.push(`mode=${enc(state.mode)}`);
   return `${PAGE.pages.trend}#${params.join("&")}`;
 }
+// The Trend page's own domain and case titles keep the reader's series:
+// the other chips' state stays behind, but a title that switched today's
+// records for next's under the same heading would read as the same series.
+const trendModeHref = (href, link) => (link.mode ? `${href}&mode=${enc(link.mode)}` : href);
 const runHref = (run) => `${PAGE.pages.run}#build=${enc(run.build)}`;
 
 /* ---- links out ---- */
 
 const prText = (pr) => (pr == null ? "no PR" : `PR #${pr}`);
 const prLink = (pr) => (pr == null ? prText(pr) : `<a href="${PAGE.prUrl}/${esc(pr)}">${esc(prText(pr))}</a>`);
-const buildUrl = (run) => (run.pr == null ? null : `${PAGE.spyglass}/${enc(run.pr)}/${PAGE.job}/${enc(run.build)}`);
+// A run that records where it lives (gcs_base) links there; a record from
+// before the field keeps the Spyglass link under the old bucket.
+const gcsPath = (base) => String(base).replace(/^gs:\/\//, "").replace(/\/+$/, "");
+const buildUrl = (run) => (run.gcs_base ? `${PAGE.gcsBrowser}${gcsPath(run.gcs_base)}` : run.pr == null ? null : `${PAGE.spyglass}/${enc(run.pr)}/${PAGE.job}/${enc(run.build)}`);
 const transcriptUrl = (run, kase, n = 1) => {
+  const rel = `artifacts/eval_${enc(kase)}_rep${enc(n)}.log`;
+  if (run.gcs_base) return `${PAGE.gcsObject}${gcsPath(run.gcs_base)}/${rel}`;
   const base = buildUrl(run);
-  return base ? `${base}/artifacts/eval_${enc(kase)}_rep${enc(n)}.log` : null;
+  return base ? `${base}/${rel}` : null;
 };
 // The repetition whose reason and quote a case row shows (classify.py's
 // rep_n); rep 1, as the pages always linked, when the row names none.
 const repOf = (c) => (Number.isInteger(c.rep_n) && c.rep_n > 0 ? c.rep_n : 1);
 const issueLink = (issue) => {
-  const match = /^#(\d+)$/.exec(String(issue).trim());
-  return match ? `<a href="${PAGE.issueUrl}/${match[1]}">${esc(issue)}</a>` : esc(issue);
+  const text = String(issue).trim();
+  const bare = /^#(\d+)$/.exec(text);
+  if (bare) return `<a href="${PAGE.issueUrl}/${bare[1]}">${esc(text)}</a>`;
+  const full = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+)$/.exec(text);
+  if (full) return `<a href="${esc(text)}">${esc(full[1] === PAGE.sourceRepo ? `#${full[2]}` : `${full[1]}#${full[2]}`)}</a>`;
+  return esc(text);
 };
 const projectShort = (project) => (project ? String(project).replace(/^kube-agents-/, "") : "unknown");
 
@@ -612,6 +648,25 @@ function stormFacts(inc, inWindow) {
   ];
 }
 
+// The forge-outage brief's facts (#6105): the ceiling's shape over forge reps,
+// the repetitions whose checks errored on a GitHub read during grading.
+function forgeFacts(inc, inWindow) {
+  let reps = 0, forge = 0;
+  const prs = new Set();
+  for (const run of inWindow) {
+    let mine = 0;
+    for (const c of run.cases || []) { reps += repTotal(c.reps); forge += c.reps.forge || 0; mine += c.reps.forge || 0; }
+    if (mine && run.pr != null) prs.add(run.pr);
+  }
+  const graded = inWindow.flatMap((r) => (r.cases || []).filter((c) => c.admitted && c.outcome !== "infra"));
+  const passed = graded.filter((c) => c.outcome === "passed" || c.outcome === "partial").length;
+  return [
+    fact(true, `<b>${forge} of ${reps} repetitions</b> lost their checks to a GitHub read that failed during grading, across ${plural(prs.size, "PR")}; none counted against a case.`),
+    fact(prs.size > 1, "The evals repositories share one GitHub App installation and its hourly budget, so a second PR already points at the budget, not a branch."),
+    fact(graded.length > 0, graded.length ? `What was graded mostly passed: ${passed} of ${graded.length} graded gate cases.` : "Nothing was graded in this window at all."),
+  ];
+}
+
 // The delegation-ceiling brief's facts (#1874): the storm's shape over
 // ceiling reps. `ceiling_reps` on the run doc anchors the incident's first run.
 function ceilingFacts(inc, inWindow) {
@@ -754,6 +809,12 @@ function briefHeadline(inc, inWindow) {
       lede: `${inc.past ? esc(etSpan(inc.sinceMs, inc.untilMs)) : `Since ${esc(et(inc.sinceMs))}`}. The front door delegated and the card was still running when the eval stopped waiting, so nothing was graded; those runs read not evaluated, not red. The gateway log in a run's artifacts says whether the dispatcher stalled (#1879).`,
     };
   }
+  if (inc.condition === "forge_outage") {
+    return {
+      head: inc.past ? "Grading could not read GitHub" : "Grading cannot read GitHub",
+      lede: `${inc.past ? esc(etSpan(inc.sinceMs, inc.untilMs)) : `Since ${esc(et(inc.sinceMs))}`}. The GitHub App's hourly rate limit ran out, so checks that read GitHub errored; a catastrophic safeguard among them keeps a run red with nothing about the pull request graded (#6105).`,
+    };
+  }
   if (inc.condition === "deadline_kill") {
     return {
       head: inc.past ? "Runs were killed at the job deadline with nothing graded" : "Runs are being killed at the job deadline with nothing graded",
@@ -802,16 +863,20 @@ function whyTitle(inc) {
   if (inc.condition === "storm") return "Why we think it's a quota storm";
   if (inc.condition === "setup_deaths") return "Why we think it's the setup, not the PRs";
   if (inc.condition === "delegation_ceiling") return "Why we think it's the workers, not the PRs";
+  if (inc.condition === "forge_outage") return "Why we think it's GitHub, not the PRs";
   if (inc.condition === "deadline_kill") return "Why we think it's the gate, not the PRs";
   return "What the data shows";
 }
+
+// The case class that carries an infra condition's own words, for agentSawHtml.
+const INFRA_CLS = { storm: "storm", delegation_ceiling: "delegation-ceiling", forge_outage: "forge-unavailable" };
 
 function agentSawHtml(inc, inWindow) {
   const cases = new Set(inc.cases);
   let pick = null;
   for (const run of [...inWindow].reverse()) {
     for (const c of run.cases || []) {
-      if (inc.condition === "storm" || inc.condition === "delegation_ceiling" ? c.outcome === "infra" && c.reason : (cases.size ? cases.has(c.case) : c.admitted) && c.outcome === "failed" && c.reason) {
+      if (INFRA_CLS[inc.condition] ? (c.outcome === "infra" || c.cls === "forge-unavailable") && c.cls === INFRA_CLS[inc.condition] && c.reason : (cases.size ? cases.has(c.case) : c.admitted) && c.outcome === "failed" && c.reason) {
         pick = { run, c };
         break;
       }
@@ -839,7 +904,7 @@ function agentSawHtml(inc, inWindow) {
 
 function changedBeforeHtml(inc, inWindow) {
   if (!Array.isArray(brief.merges)) return "";
-  const firstRed = inWindow.find((r) => isBreak(inc) ? gateFailures(r).some((c) => inc.cases.includes(c)) : (inc.condition === "setup_deaths" ? r.setup_death : inc.condition === "delegation_ceiling" ? (r.ceiling_reps || 0) > 0 : inc.condition === "deadline_kill" ? r.cls === "deadline-kill" : (r.storm_reps || 0) > 0));
+  const firstRed = inWindow.find((r) => isBreak(inc) ? gateFailures(r).some((c) => inc.cases.includes(c)) : (inc.condition === "setup_deaths" ? r.setup_death : inc.condition === "delegation_ceiling" ? (r.ceiling_reps || 0) > 0 : inc.condition === "forge_outage" ? (r.cases || []).some((c) => (c.reps.forge || 0) > 0) : inc.condition === "deadline_kill" ? r.cls === "deadline-kill" : (r.storm_reps || 0) > 0));
   const firstRedMs = firstRed ? runFinish(firstRed) : inc.sinceMs;
   if (firstRedMs == null) {
     // Same anchor as mergesFact: without it there is no "before" to show.
@@ -863,6 +928,7 @@ function beingDoneHtml(inc) {
     lines.push(`<p>Wait it out${retest != null ? `: retest after ${esc(et(retest))}` : ""}. The API quota is fixed, so fewer runs at once is the only lever; a retest inside the storm loses repetitions the same way.</p>`);
   } else if (inc.condition === "setup_deaths" && !inc.past) lines.push(`<p>Check the leased pool projects before spending another run: a stuck Helm release or a failing image pull is the usual cause. Retest once the deaths stop.</p>`);
   else if (inc.condition === "delegation_ceiling" && !inc.past) lines.push(`<p>Retest once workers are finishing again. Read <code>platform-agent-gateway.log</code> in a run's artifacts for <code>kanban dispatcher stuck</code> and <code>RESOURCE_EXHAUSTED</code> lines: a stalled dispatcher is #1879, starved workers are the quota.</p>`);
+  else if (inc.condition === "forge_outage" && !inc.past) lines.push(`<p>Retest once the GitHub App's hourly rate limit has reset; a retest before then errors the same checks. The evals repositories of a shard share one App installation's budget (#6105).</p>`);
   else if (inc.condition === "deadline_kill" && !inc.past) lines.push(`<p>Don't retest: a run started now ends the same way. Each killed run's <code>build-log.txt</code> shows how far its units got, and the gateway and dispatcher lines in the eval project's Cloud Logging say what the workers were doing. The bot reports healthy once the newest ${PAGE.recoveryGreenRuns} runs with a verdict, green or red, are on distinct PRs and all follow the last kill.</p>`);
   if (inc.past) lines.push(`<p class="mut">This incident is over${inc.untilMs != null ? `; the gate was reported healthy again at ${esc(et(inc.untilMs))}` : ""}.</p>`);
   if (inc.stale) lines.push(`<p class="stale">The data behind this state stopped refreshing; the state is as old as the data.</p>`);
@@ -893,6 +959,7 @@ function runsListHtml(inWindow, inc, title) {
     else if (!measured(run)) note = `<span class="chip inf">${run.result === "ABORTED" ? "aborted" : "no cases recorded"}</span>`;
     // A run whose every recorded case went ungraded (a storm, or every
     // worker at the delegation ceiling) passed nothing; the chips say why.
+    else if (run.cls === "forge-unavailable") note = '<span class="chip inf">safeguard could not read GitHub</span>';
     else if (!failed.length) note = (run.cases || []).some((c) => c.outcome !== "infra") ? '<span class="chip ok">all gate cases passed</span>' : '<span class="chip inf">nothing graded</span>';
     const stormChip = (run.storm_reps || 0) >= 5 ? `<span class="chip inf">${run.storm_reps} reps lost</span>` : "";
     const ceilingChip = (run.ceiling_reps || 0) >= 5 ? `<span class="chip inf">${run.ceiling_reps} reps at the delegation ceiling</span>` : "";
@@ -912,7 +979,8 @@ function numbers(sinceMs, untilMs) {
   const done = full.filter(concluded);
   const green = done.filter(isGreen);
   const reds = done.length - green.length;
-  const own = done.filter((r) => !isGreen(r) && r.verdict === "red").length;
+  // A red only the forge safeguard explains (classify.py's run-level forge class) is the gate's, not the PR's.
+  const own = done.filter((r) => !isGreen(r) && r.verdict === "red" && r.cls !== "forge-unavailable").length;
   // Named inside the gate's reds, where health.py's infra_reds (the daily
   // digest's "N infra") also counts them: its pr_caused_reds never takes a
   // not-evaluated run, collapsed gate case or not, so the two surfaces agree
@@ -945,7 +1013,7 @@ function lastIncidentHtml() {
   const past = historyIncidents().map(incidentFromHistory).filter((inc) => inc.sinceMs != null).sort((a, b) => b.sinceMs - a.sinceMs);
   if (!past.length) return brief.history ? `<p class="mut">No incident on record yet.</p>` : `<p class="mut">No incident history is published yet, so only the current state is shown.</p>`;
   const inc = past[0];
-  const what = isBreak(inc) ? `${plural(inc.cases.length, "gate case")} failing on every PR` : inc.condition === "storm" ? "a quota storm" : inc.condition === "setup_deaths" ? "runs dying in setup" : inc.condition === "delegation_ceiling" ? "workers not finishing (delegation ceiling)" : inc.condition === "deadline_kill" ? "runs killed at the job deadline" : "a degraded gate";
+  const what = isBreak(inc) ? `${plural(inc.cases.length, "gate case")} failing on every PR` : inc.condition === "storm" ? "a quota storm" : inc.condition === "setup_deaths" ? "runs dying in setup" : inc.condition === "delegation_ceiling" ? "workers not finishing (delegation ceiling)" : inc.condition === "forge_outage" ? "grading unable to read GitHub (rate limit)" : inc.condition === "deadline_kill" ? "runs killed at the job deadline" : "a degraded gate";
   return `<p>${pillHtml(inc.state, `PAST ${inc.state}`)} <b>${esc(etSpan(inc.sinceMs, inc.untilMs))}</b> — ${what}${inc.cases.length ? ` (<code>${inc.cases.map(esc).join("</code>, <code>")}</code>)` : ""}. <a href="${esc(incidentHref(inc))}">Open the brief for it →</a> <a href="${esc(trendHref(inc.cases, inc.sinceMs, inc.untilMs))}">The record on main around the night it started →</a></p>`;
 }
 
@@ -997,12 +1065,14 @@ function releasesHtml() {
   return `<div class="sec" id="releases"><h2>Release candidates</h2>${body}</div>`;
 }
 
-/* ---- the GitLab lane (SCHEMA.md: brief.json's gitlab block) ---- */
-// The lane's runs are nobody's gate verdict: tier gitlab (tiers.py) keeps
-// them out of every count above, so this section is the only place they
-// show. Each row links Spyglass under the lane's own job name.
-const laneBuildUrl = (run) => (run.log_url ? run.log_url : run.pr == null || !run.job ? null : `${PAGE.spyglass}/${enc(run.pr)}/${enc(run.job)}/${enc(run.build)}`);
-function laneRow(run) {
+/* ---- the forge lanes (SCHEMA.md: brief.json's lanes block) ---- */
+// A forge lane's runs are nobody's gate verdict: their tier (tiers.py,
+// FORGE_TIERS) keeps them out of every count above, so each lane's section
+// is the only place they show. Each row links the build where it lives (the Console for a run
+// that records its gcs_base, whose Spyglass log_url is dead; a night's log_url otherwise), else
+// Spyglass under the lane's own job name.
+const laneBuildUrl = (run) => (run.gcs_base ? `${PAGE.gcsBrowser}${gcsPath(run.gcs_base)}` : run.log_url ? run.log_url : run.pr == null || !run.job ? null : `${PAGE.spyglass}/${enc(run.pr)}/${enc(run.job)}/${enc(run.build)}`);
+function laneRow(run, withForge, withJob) {
   const url = laneBuildUrl(run);
   const build = url ? `<a href="${esc(url)}" rel="noopener">${esc(run.build)}</a>` : esc(run.build);
   const pr = run.pr == null ? "—" : `<a href="${PAGE.prUrl}/${enc(run.pr)}" rel="noopener">#${esc(run.pr)}</a>`;
@@ -1010,33 +1080,87 @@ function laneRow(run) {
   const cases = `${t.pass || 0} passed · ${t.fail || 0} failed${t.infra ? ` · ${t.infra} infra` : ""}`;
   const verdict = run.eval_verdict ? esc(run.eval_verdict) : `<span class="mut">no eval banner</span>`;
   const when = run.started ? et(parseIso(run.started)) : "—";
-  return `<tr><td>${build}</td><td>${pr}</td><td><span class="${run.green ? "p-pass" : "p-fail"}">${esc(run.result || "unknown")}</span></td><td>${verdict}</td><td>${esc(cases)}</td><td class="mut">${esc(when)}</td><td class="mut">${run.duration_s != null ? esc(minutesText(run.duration_s * 1000)) : "—"}</td></tr>`;
+  return `<tr>${withForge ? `<td>${esc(run.forge || "")}</td>` : ""}${withJob ? `<td><code>${esc(run.job || "")}</code></td>` : ""}<td>${build}</td><td>${pr}</td><td><span class="${run.green ? "p-pass" : "p-fail"}">${esc(run.result || "unknown")}</span></td><td>${verdict}</td><td>${esc(cases)}</td><td class="mut">${esc(when)}</td><td class="mut">${run.duration_s != null ? esc(minutesText(run.duration_s * 1000)) : "—"}</td></tr>`;
 }
-function gitlabLaneHtml() {
-  const lane = brief.gitlab && typeof brief.gitlab === "object" ? brief.gitlab : null;
-  const job = lane && lane.job || "pull-kube-agents-smoke-test-gitlab";
-  const runs = lane && Array.isArray(lane.runs) ? lane.runs.filter((r) => r && typeof r === "object" && r.build != null) : [];
-  const inFlight = lane && Array.isArray(lane.running) ? lane.running.length : 0;
+const laneTable = (rows, withForge, withJob) => `<table class="rel"><thead><tr>${withForge ? "<th>Forge</th>" : ""}${withJob ? "<th>Job</th>" : ""}<th>Build</th><th>PR</th><th>Prow</th><th>Eval verdict</th><th>Cases</th><th>Started</th><th>Took</th></tr></thead><tbody>${rows.map((r) => laneRow(r, withForge, withJob)).join("")}</tbody></table>`;
+const laneRows = (list) => (Array.isArray(list) ? list.filter((r) => r && typeof r === "object" && r.build != null) : []);
+function laneHtml(lane) {
+  const tier = String(lane.tier || "");
+  const title = lane.title || `${tier} lane`;
+  const noun = title.replace(/ lane$/, "");
+  const job = lane.job || "";
+  const runs = laneRows(lane.runs);
+  const inFlight = Array.isArray(lane.running) ? lane.running.length : 0;
   const flight = inFlight ? `<p class="mut small">${plural(inFlight, "build")} of the lane in flight, not yet recorded.</p>` : "";
   let body;
   if (!runs.length) {
-    body = `<p class="mut">No GitLab run on record. <code>${esc(job)}</code> runs the smoke matrix against a pool project's GitLab repository (<code>EVAL_FORGE=gitlab</code>), on demand with <code>/test ${esc(job)}</code>; its runs are listed here and counted nowhere else.</p>${flight}`;
+    body = `<p class="mut">No ${esc(noun)} run on record. <code>${esc(job)}</code> runs the lane's list (<code>EVAL_FORGE=${esc(tier)}</code>) on demand with <code>/test ${esc(job)}</code>; its runs are listed here and counted nowhere else.</p>${flight}`;
   } else {
     const c = lane.counts || {};
-    body = `<p class="mut small">${plural(c.on_record || runs.length, "run")} on record: ${c.green || 0} green, ${c.red || 0} not. These runs are the lane's own and sit outside the gate's numbers above.</p>` +
-      `<table class="rel"><thead><tr><th>Build</th><th>PR</th><th>Prow</th><th>Eval verdict</th><th>Cases</th><th>Started</th><th>Took</th></tr></thead><tbody>${runs.map(laneRow).join("")}</tbody></table>${flight}`;
+    body = `<p class="mut small">${plural(c.on_record || runs.length, "run")} on record: ${c.green || 0} green, ${c.red || 0} not. These runs are the lane's own and sit outside the gate's numbers above.</p>${laneTable(runs)}${flight}`;
   }
-  const nightlyJob = lane && lane.nightly_job || "ci-kube-agents-eval-nightly-gitlab";
-  const nights = lane && Array.isArray(lane.nights) ? lane.nights.filter((r) => r && typeof r === "object" && r.build != null) : [];
+  const jobs = Array.isArray(lane.nightly_jobs) ? lane.nightly_jobs.filter((j) => j && typeof j === "object" && j.job) : [];
+  const anyNight = jobs.some((j) => laneRows(j.nights).length);
   let nightsHtml;
-  if (!nights.length) {
-    nightsHtml = `<p class="mut small">No GitLab night on record. <code>${esc(nightlyJob)}</code> runs the same list once a night on its own leased project.</p>`;
+  if (!anyNight) {
+    const names = jobs.map((j) => `<code>${esc(j.job)}</code>`).join(" and ");
+    nightsHtml = `<p class="mut small">No ${esc(noun)} night on record.${names ? ` ${names} ${jobs.length > 1 ? "run" : "runs"} the same list once a night on ${jobs.length > 1 ? "their own leased projects" : "its own leased project"}.` : ""}</p>`;
   } else {
-    const nc = lane.night_counts || {};
-    nightsHtml = `<h3>Nights</h3><p class="mut small">${plural(nc.on_record || nights.length, "night")} on record: ${nc.green || 0} green, ${nc.red || 0} not (<code>${esc(nightlyJob)}</code>).</p>` +
-      `<table class="rel"><thead><tr><th>Build</th><th>PR</th><th>Prow</th><th>Eval verdict</th><th>Cases</th><th>Started</th><th>Took</th></tr></thead><tbody>${nights.map(laneRow).join("")}</tbody></table>`;
+    nightsHtml = `<h3>Nights</h3>` + jobs.map((j) => {
+      const nights = laneRows(j.nights);
+      if (!nights.length) return `<p class="mut small">No night of <code>${esc(j.job)}</code> on record yet.</p>`;
+      const nc = j.night_counts || {};
+      return `<p class="mut small">${plural(nc.on_record || nights.length, "night")} on record: ${nc.green || 0} green, ${nc.red || 0} not (<code>${esc(j.job)}</code>).</p>${laneTable(nights)}`;
+    }).join("");
   }
-  return `<div class="sec" id="gitlab"><h2>GitLab lane</h2>${body}${nightsHtml}</div>`;
+  return `<div class="sec" id="${esc(tier)}"><h2>${esc(title)}</h2>${body}${nightsHtml}</div>`;
+}
+// A section of several forges (the self-managed ones): one table of their
+// pull-request runs and one of their scheduled runs, newest first, each row
+// naming its forge, so a red row says which forge broke.
+const forgeName = (lane) => String(lane.title || lane.tier || "").replace(/ lane$/, "");
+const startedMs = (run) => (run.started ? parseIso(run.started) : 0) || 0;
+function forgeSectionHtml(section, lanes) {
+  const title = lanes[0].section_title || section;
+  const tagged = (pick) => lanes.flatMap((l) => pick(l).map((r) => ({ ...r, forge: forgeName(l) }))).sort((a, b) => startedMs(b) - startedMs(a));
+  const runs = tagged((l) => laneRows(l.runs));
+  const inFlight = lanes.reduce((n, l) => n + (Array.isArray(l.running) ? l.running.length : 0), 0);
+  const flight = inFlight ? `<p class="mut small">${plural(inFlight, "build")} in flight, not yet recorded.</p>` : "";
+  const tally = (key, rows) => lanes.map((l) => {
+    const c = l[key] || {};
+    return `${esc(forgeName(l))} ${plural(c.on_record || 0, rows)}, ${c.green || 0} green`;
+  }).join("; ");
+  let body;
+  if (!runs.length) {
+    const tests = lanes.map((l) => `<code>/test ${esc(l.job || "")}</code>`).join(" or ");
+    body = `<p class="mut">No run on record. Each forge's pull-request job runs on demand (${tests}); its runs are listed here and counted nowhere else.</p>${flight}`;
+  } else {
+    body = `<p class="mut small">${tally("counts", "run")}. These runs sit outside the gate's numbers above.</p>${laneTable(runs.slice(0, PAGE.laneRowsListed), true)}${flight}`;
+  }
+  const scheduled = tagged((l) => (Array.isArray(l.nightly_jobs) ? l.nightly_jobs : []).flatMap((j) => laneRows(j && j.nights)));
+  const cadence = lanes[0].cadence === "weekly" ? "week" : "night";
+  // A lane's reason its scheduled jobs are off (forge_lane.LANES' `off`), as the digest says it.
+  const offs = lanes.filter((l) => l.off).map((l) => `<p class="mut small">${esc(forgeName(l))}'s scheduled jobs are off: ${esc(l.off)}.</p>`).join("");
+  let schedHtml;
+  if (!scheduled.length) {
+    const names = lanes.flatMap((l) => (Array.isArray(l.nightly_jobs) ? l.nightly_jobs : []).map((j) => j && j.job).filter(Boolean)).map((j) => `<code>${esc(j)}</code>`).join(" and ");
+    schedHtml = `<p class="mut small">No scheduled run on record.${names ? ` ${names} run the same list once a ${cadence}.` : ""}</p>${offs}`;
+  } else {
+    // The Job column names each row's job, so a retired job's run reads as its own.
+    schedHtml = `<h3>Scheduled runs</h3>${offs}<p class="mut small">${tally("night_counts", "run")}.</p>${laneTable(scheduled.slice(0, PAGE.laneRowsListed), true, true)}`;
+  }
+  return `<div class="sec" id="${esc(section)}"><h2>${esc(title)}</h2>${body}${schedHtml}</div>`;
+}
+function lanesHtml() {
+  const lanes = Array.isArray(brief.lanes) ? brief.lanes.filter((l) => l && typeof l === "object" && l.tier) : [];
+  const sections = [];
+  for (const lane of lanes) {
+    const key = String(lane.section || lane.tier);
+    const found = sections.find((s) => s.key === key);
+    if (found) found.lanes.push(lane);
+    else sections.push({ key, lanes: [lane] });
+  }
+  return sections.map((s) => (s.lanes.length > 1 ? forgeSectionHtml(s.key, s.lanes) : laneHtml(s.lanes[0]))).join("");
 }
 
 function briefHtml(link) {
@@ -1069,7 +1193,7 @@ function briefHtml(link) {
       `<div class="sec" id="agent"><h2>Last 24 hours</h2>${numbersHtml(sinceMs, null)}</div>` +
       (healthy || noVerdict ? `<div class="sec"><h2>Last incident</h2>${lastIncidentHtml()}</div>` : "") +
       runsListHtml(windowRuns(sinceMs, null), inc, "Runs in the last 24 hours") +
-      nightlyBriefHtml() + gitlabLaneHtml() + releasesHtml() + footHtml();
+      nightlyBriefHtml() + lanesHtml() + releasesHtml() + footHtml();
   }
   const inWindow = windowRuns(incidentStartMs(inc), inc.untilMs);
   if (!inWindow.some(measured) && !inWindow.some((r) => r.setup_death || r.cls === "deadline-kill")) {
@@ -1081,7 +1205,7 @@ function briefHtml(link) {
       beingDoneHtml(inc) + footHtml();
   }
   const { head, lede } = briefHeadline(inc, inWindow);
-  const facts = isBreak(inc) ? breakFacts(inc, inWindow) : inc.condition === "storm" ? stormFacts(inc, inWindow) : inc.condition === "setup_deaths" ? setupFacts(inc, inWindow) : inc.condition === "deadline_kill" ? deadlineFacts(inc, inWindow) : inc.condition === "delegation_ceiling" ? ceilingFacts(inc, inWindow) : [];
+  const facts = isBreak(inc) ? breakFacts(inc, inWindow) : inc.condition === "storm" ? stormFacts(inc, inWindow) : inc.condition === "setup_deaths" ? setupFacts(inc, inWindow) : inc.condition === "deadline_kill" ? deadlineFacts(inc, inWindow) : inc.condition === "delegation_ceiling" ? ceilingFacts(inc, inWindow) : inc.condition === "forge_outage" ? forgeFacts(inc, inWindow) : [];
   const pillText = `${stateWord(inc)} · ${inc.past ? esc(etSpan(inc.sinceMs, inc.untilMs)) : `since ${et(inc.sinceMs)}`}${inc.stale ? " · STALE" : ""}`;
   let recoveringLine = "";
   if (inc.recovering) recoveringLine = `<div class="lede">The condition has cleared; ${recoveryProgress(inc)} of ${PAGE.recoveryGreenRuns} ${recoveryBarText(inc)} on distinct PRs so far. A retest is reasonable.</div>`;
@@ -1091,7 +1215,7 @@ function briefHtml(link) {
     changedBeforeHtml(inc, inWindow) +
     beingDoneHtml(inc) +
     runsListHtml(inWindow, inc, "Runs in this window") +
-    nightlyBriefHtml() + gitlabLaneHtml() + releasesHtml() + footHtml();
+    nightlyBriefHtml() + lanesHtml() + releasesHtml() + footHtml();
 }
 
 function footHtml() {
@@ -1121,6 +1245,7 @@ function bannerHtml(run) {
   else if (h.condition === "lost_pods") text = `<b>Build nodes lost ${when}</b>${sinceMs != null ? ` since ${esc(et(sinceMs))}` : ""}: runs died with the node under them; nothing about the branch. <a href="${esc(href)}">Read the brief →</a>`;
   else if (h.condition === "deadline_kill" && h.recovering) text = `<b>Deadline-kill outage recovering ${when}</b>: runs are reaching verdicts again, so a kill now may be the branch. <a href="${esc(href)}">Read the brief →</a>`;
   else if (h.condition === "deadline_kill") text = `<b>Runs killed at the deadline ${when}</b>${sinceMs != null ? ` since ${esc(et(sinceMs))}` : ""}: runs reach the job timeout with no verdict, so nothing can pass; nothing about the branch. <a href="${esc(href)}">Read the brief →</a>`;
+  else if (h.condition === "forge_outage") text = `<b>Grading cannot read GitHub ${when}</b>${sinceMs != null ? ` since ${esc(et(sinceMs))}` : ""}: the GitHub App's hourly rate limit ran out, so checks that read GitHub error and those runs say nothing about the branch. <a href="${esc(href)}">Read the brief →</a>`;
   else if (h.condition === "delegation_ceiling") text = `<b>Workers not finishing ${when}</b>${sinceMs != null ? ` since ${esc(et(sinceMs))}` : ""}: repetitions end at the harness's delegation wait with the card still running; those runs read not evaluated, not red. <a href="${esc(href)}">Read the brief →</a>`;
   else text = `<b>Gate ${h.recovering ? "recovering" : "outage"} ${when}</b>${sinceMs != null ? ` since ${esc(et(sinceMs))}` : ""}: ${cases.length ? `<code>${cases.map(esc).join("</code>, <code>")}</code> fail${cases.length === 1 ? "s" : ""} on every PR` : esc(h.cause || "a shared break")}. <a href="${esc(href)}">Read the brief →</a>`;
   const state = h.recovering ? "DEGRADED" : h.state;
@@ -1133,7 +1258,9 @@ function tagFor(c) {
   if (c.cls === "only-this-pr") return '<span class="tag yours">only your PR</span>';
   if (c.cls === "storm") return '<span class="tag storm">quota storm</span>';
   if (c.cls === "delegation-ceiling") return '<span class="tag storm">delegation ceiling</span>';
-  if (c.cls === "fixture-drift") return '<span class="tag storm">fixture drifted</span>';
+  if (c.cls === "fixture-drift") return '<span class="tag storm">fixture drifted or too young</span>';
+  if (c.cls === "forge-unavailable") return '<span class="tag storm">forge unavailable</span>';
+  if (c.cls === "not-independent") return '<span class="tag storm">not independent</span>';
   return '<span class="tag unclear">unexplained</span>';
 }
 
@@ -1142,23 +1269,70 @@ function tagFor(c) {
 // (#1874): ungraded like a storm-lost rep, counted apart from it, and part of
 // the total or a three-rep case would read "all 0 reps lost". `fixture` is
 // the repetitions never run because the lease-time scan saw a fixture the
-// case needs drifted (classify.py's REP_FIXTURE), counted apart the same way.
-function repTotal(reps) { return reps.pass + reps.fail + reps.infra + (reps.ceiling || 0) + (reps.fixture || 0); }
+// case needs drifted (classify.py's REP_FIXTURE), counted apart the same way,
+// `forge` the repetitions whose checks errored on a forge read that failed
+// during grading (REP_FORGE), and `dependent` the repetitions the harness
+// marked not independent of an earlier one and the scorer set aside
+// (REP_DEPENDENT, #4658).
+function repTotal(reps) { return reps.pass + reps.fail + reps.infra + (reps.ceiling || 0) + (reps.fixture || 0) + (reps.forge || 0) + (reps.dependent || 0); }
 function lostText(reps) {
   const parts = [];
   if (reps.infra) parts.push(`${reps.infra} lost`);
   if (reps.ceiling) parts.push(`${reps.ceiling} at the delegation ceiling`);
-  if (reps.fixture) parts.push(`${reps.fixture} not run, fixture drifted`);
+  if (reps.fixture) parts.push(`${reps.fixture} not run, fixture drifted or too young`);
+  if (reps.forge) parts.push(`${reps.forge} not graded, forge unavailable`);
+  if (reps.dependent) parts.push(`${reps.dependent} set aside, not independent`);
   return parts.length ? ` (${parts.join(", ")})` : "";
 }
 function ungradedText(reps) {
   const total = plural(repTotal(reps), "rep");
-  if (reps.fixture && !reps.infra && !reps.ceiling) return `all ${total} not run: a seeded-fleet fixture this case needs had drifted on the leased project`;
-  if (reps.ceiling && !reps.infra) return `all ${total} hit the delegation ceiling with the worker still running`;
-  const fixture = reps.fixture ? `, ${reps.fixture} not run, fixture drifted` : "";
-  if (reps.ceiling) return `all ${total} ungraded: ${reps.infra} lost before grading, ${reps.ceiling} at the delegation ceiling${fixture}`;
-  if (reps.fixture) return `all ${total} ungraded: ${reps.infra} lost before grading${fixture}`;
+  if (reps.dependent && !reps.infra && !reps.ceiling && !reps.fixture && !reps.forge) return `all ${total} set aside: not independent of an earlier repetition, whose cards reached them`;
+  if (reps.fixture && !reps.infra && !reps.ceiling && !reps.forge && !reps.dependent) return `all ${total} not run: a seeded-fleet fixture this case needs had drifted, or was not yet past its audit's age gate, on the leased project`;
+  if (reps.ceiling && !reps.infra && !reps.forge && !reps.dependent) return `all ${total} hit the delegation ceiling with the worker still running`;
+  if (reps.forge && !reps.infra && !reps.ceiling && !reps.fixture && !reps.dependent) return `all ${total} not graded: a forge read failed during grading`;
+  // A mix: each kind that has repetitions, in lostText's order.
+  const parts = [];
+  if (reps.infra) parts.push(`${reps.infra} lost before grading`);
+  if (reps.ceiling) parts.push(`${reps.ceiling} at the delegation ceiling`);
+  if (reps.fixture) parts.push(`${reps.fixture} not run, fixture drifted or too young`);
+  if (reps.forge) parts.push(`${reps.forge} not graded, forge unavailable`);
+  if (reps.dependent) parts.push(`${reps.dependent} set aside, not independent`);
+  if (parts.length > 1) return `all ${total} ungraded: ${parts.join(", ")}`;
   return `all ${total} lost before grading`;
+}
+
+// A case's replay marker (classify.py's `replay`, SCHEMA.md `reps[].replay`):
+// under EVAL_REPLAY_PRESUBMIT some of its repetitions' model requests were
+// served from a recorded nightly (how many, summed over the repetitions), or
+// whether any were could not be read. No marker on a case whose requests all
+// went live. Display only.
+const REPLAY_SERVED_SUFFIX = "served from replay";
+const REPLAY_SERVED_UNCOUNTED = "some requests";
+const REPLAY_UNAVAILABLE_TEXT = "replay counts unavailable";
+const REPLAY_CHIP_SERVED = "replayed";
+const REPLAY_CHIP_UNAVAILABLE = "replay unknown";
+function replayServed(c) {
+  if (!c.replay || !c.replay.served) return "";
+  const n = Number(c.replay.served_requests);
+  return `${Number.isInteger(n) && n > 0 ? plural(n, "request") : REPLAY_SERVED_UNCOUNTED} ${REPLAY_SERVED_SUFFIX}`;
+}
+function replayUnavailable(c) {
+  const reasons = c.replay && Array.isArray(c.replay.unavailable) ? c.replay.unavailable.map(String) : [];
+  return reasons.length ? `${REPLAY_UNAVAILABLE_TEXT} (${reasons.join(", ")})` : "";
+}
+function replayText(c) {
+  return [replayServed(c), replayUnavailable(c)].filter(Boolean).join(" · ");
+}
+function replayNote(c) {
+  const text = replayText(c);
+  return text ? `<div class="sub replay">↺ ${esc(text)}</div>` : "";
+}
+// A passed or held-out case's chip: its name, and the marker as one word,
+// with the card's note as its title.
+function caseChip(c, cls) {
+  const mark = !c.replay ? "" : c.replay.served ? REPLAY_CHIP_SERVED : (c.replay.unavailable || []).length ? REPLAY_CHIP_UNAVAILABLE : "";
+  const title = mark ? ` title="${esc(replayText(c))}"` : "";
+  return `<span${cls ? ` class="${cls}"` : ""}${title}>${esc(c.case)}${mark ? ` · ↺ ${esc(mark)}` : ""}</span>`;
 }
 
 function caseCard(run, c) {
@@ -1175,7 +1349,7 @@ function caseCard(run, c) {
   const url = transcriptUrl(run, c.case, n);
   const log = buildUrl(run);
   return `<div class="case"><div class="hd"><h3>${esc(c.case)}</h3>${tagFor(c)}</div>` +
-    `<div class="sub">${esc(how)}${esc(rate)}${esc(nightly)}</div>` +
+    `<div class="sub">${esc(how)}${esc(rate)}${esc(nightly)}</div>` + replayNote(c) +
     (c.reason ? `<div class="reason">${esc(c.reason)}</div>` : "") +
     (c.excerpt ? `<div class="quote">“${esc(c.excerpt)}”</div>` : "") +
     (c.do ? `<div class="do"><b>Do:</b> ${esc(c.do)}</div>` : "") +
@@ -1209,6 +1383,9 @@ function whatToDoHtml(run) {
     items.push("<li><b>Nothing right now.</b> Retesting before the gate is healthy will fail the same way.</li>");
     items.push("<li>Run <code>/retest</code> once the brief says healthy again (the Chat space announces it).</li>");
     items.push('<li>If a case here were marked <span class="tag yours">only your PR</span>, the fix would be on you: the transcript usually names the problem.</li>');
+  } else if (run.cls === "forge-unavailable") {
+    items.push(runDoHtml(run.do));
+    items.push("<li>The run is red because a catastrophic safeguard could not read GitHub, not because a check failed; nothing here is about your change.</li>");
   } else {
     const yours = (run.cases || []).filter((c) => c.cls === "only-this-pr").length;
     items.push(`<li><b>Fix the PR.</b> ${yours ? "Retesting won't change this: the case passes for everyone else." : "Nothing on other PRs matches the unexplained failure, so treat it as yours until the transcript says otherwise."}</li>`);
@@ -1236,19 +1413,25 @@ function runHtml(link) {
   // the held-out tag). A named case this run has no record of (the log
   // parsed no task for it) is listed by name under the same heading.
   const suiteLost = new Set(run.verdict === "not_evaluated" && Array.isArray(run.not_evaluated) ? run.not_evaluated.map(String) : []);
-  const lost = cases.filter((c) => c.outcome === "infra" && (c.admitted || suiteLost.has(c.case)));
+  // Cases whose checks could not read GitHub (classify.py's forge class): a
+  // safeguard-blocked one can red the run whether it is admitted, held out,
+  // partial or ungraded, so they are listed together, never as passed.
+  const forge = cases.filter((c) => c.cls === "forge-unavailable");
+  const notForge = (c) => c.cls !== "forge-unavailable";
+  const lost = cases.filter((c) => notForge(c) && c.outcome === "infra" && (c.admitted || suiteLost.has(c.case)));
   const lostUnrecorded = [...suiteLost].filter((name) => !cases.some((c) => c.case === name));
-  const partial = cases.filter((c) => c.admitted && c.outcome === "partial");
+  const partial = cases.filter((c) => notForge(c) && c.admitted && c.outcome === "partial");
   const passed = cases.filter((c) => c.admitted && c.outcome === "passed");
-  const heldPassed = cases.filter((c) => !c.admitted && (c.outcome === "passed" || c.outcome === "partial"));
+  const heldPassed = cases.filter((c) => notForge(c) && !c.admitted && (c.outcome === "passed" || c.outcome === "partial"));
   const heldFailed = cases.filter((c) => !c.admitted && c.outcome === "failed");
   let body = "";
   if (failed.length) body += `<div class="sec"><h2>Failed gate cases · ${failed.length}</h2>${failed.map((c) => caseCard(run, c)).join("")}</div>`;
   if (lost.length || lostUnrecorded.length) body += `<div class="sec"><h2>Not graded · ${lost.length + lostUnrecorded.length}</h2>${lost.map((c) => caseCard(run, c)).join("")}` +
     (lostUnrecorded.length ? `<div class="passed">${lostUnrecorded.map((name) => `<span>${esc(name)}</span>`).join("")}</div><p class="mut small">Named by the suite's verdict; this run's log recorded no grading for ${lostUnrecorded.length === 1 ? "it" : "them"}.</p>` : "") + "</div>";
-  if (partial.length) body += `<div class="sec"><h2>Passed on retry · ${partial.length}</h2><div class="passed">${partial.map((c) => `<span>${esc(c.case)}</span>`).join("")}</div><p class="mut small">Some repetitions failed; the gate counts a case as failed only when every graded repetition fails.</p></div>`;
-  if (passed.length || heldPassed.length) body += `<div class="sec"><h2>Passed · ${passed.length + heldPassed.length}</h2><div class="passed">${passed.map((c) => `<span>${esc(c.case)}</span>`).join("")}${heldPassed.length ? `<span class="held">+${heldPassed.length} held out</span>` : ""}</div></div>`;
-  if (heldFailed.length) body += `<div class="sec"><h2>Held out · failed · ${heldFailed.length}</h2><div class="passed">${heldFailed.map((c) => `<span class="held">${esc(c.case)}</span>`).join("")}</div><p class="mut small">Held-out cases are measured but never block a PR.</p></div>`;
+  if (forge.length) body += `<div class="sec"><h2>Could not read GitHub · ${forge.length}</h2>${forge.map((c) => caseCard(run, c)).join("")}<p class="mut small">These checks errored on a GitHub read during grading (usually the GitHub App's hourly rate limit); a catastrophic safeguard among them keeps the run red, held-out case or not, with nothing about your change graded.</p></div>`;
+  if (partial.length) body += `<div class="sec"><h2>Passed on retry · ${partial.length}</h2><div class="passed">${partial.map((c) => caseChip(c)).join("")}</div><p class="mut small">Some repetitions failed; the gate counts a case as failed only when every graded repetition fails.</p></div>`;
+  if (passed.length || heldPassed.length) body += `<div class="sec"><h2>Passed · ${passed.length + heldPassed.length}</h2><div class="passed">${passed.map((c) => caseChip(c)).join("")}${heldPassed.length ? `<span class="held">+${heldPassed.length} held out</span>` : ""}</div></div>`;
+  if (heldFailed.length) body += `<div class="sec"><h2>Held out · failed · ${heldFailed.length}</h2><div class="passed">${heldFailed.map((c) => caseChip(c, "held")).join("")}</div><p class="mut small">Held-out cases are measured but never block a PR.</p></div>`;
   return `<div class="crumb">${crumb}</div><h1>${esc(run.headline || "")}</h1><div class="lede">${esc(run.lede || "")}</div>` +
     bannerHtml(run) + body + whatToDoHtml(run) + footHtml();
 }
@@ -1318,7 +1501,8 @@ function lastFailureHtml(c) {
   else if (f.cls === "shared") head = f.also_failing_prs >= 1 ? `the gate's: failing on ${plural(f.also_failing_prs, "other PR")} at the time` : "the gate's: in the outage at the time";
   else if (f.cls === "storm") head = "a quota storm: repetitions lost before grading";
   else if (f.cls === "delegation-ceiling") head = "the delegation ceiling: the harness stopped waiting with the worker still running";
-  else if (f.cls === "fixture-drift") head = "a drifted fixture: the case was not run on that lease";
+  else if (f.cls === "fixture-drift") head = "a drifted or too-young fixture: the case was not run on that lease";
+  else if (f.cls === "not-independent") head = "not independent: an earlier repetition's cards reached the run, so its repetitions were set aside";
   else if (f.cls === "only-this-pr") head = "PR-caused: passed on other PRs around it";
   else if (f.event) head = "failed all reps in a run where almost everything failed";
   else head = "failed all reps";
@@ -1399,11 +1583,12 @@ const SCENARIOS_ALL_DOMAINS = "all";
 const scenariosDomainHref = (slug) => (slug ? `${scenariosHref()}&domain=${enc(slug)}` : scenariosHref());
 function casesSubnav(view) {
   const item = (key, label) => `<a href="${esc(casesViewHref(key))}"${view === key ? ' class="on"' : ""}>${esc(label)}</a>`;
-  return `<nav class="subnav">${item(PAGE.casesViews.reliability, "How reliable is each test")}${item(PAGE.casesViews.scenarios, "What kube-agents can do")}</nav>`;
+  return `<nav class="subnav">${item(PAGE.casesViews.reliability, "How reliable is each test")}${item(PAGE.casesViews.scenarios, "What kube-agents can do")}${item(PAGE.casesViews.domains, "Domain coverage")}</nav>`;
 }
 
 function casesHtml(link) {
   if (casesView(link) === PAGE.casesViews.scenarios) return scenariosHtml(link);
+  if (casesView(link) === PAGE.casesViews.domains) return domainsHtml();
   const sort = ui.sort || link.sort || "worst";
   const show = ui.show || link.show || "all";
   const all = caseDocs();
@@ -1487,7 +1672,7 @@ function gridMarkers(win, cols) {
       seen.push({ t, cls });
       markers.push({ t, cls, label, title: `${et(t)} · ${label}` });
     };
-    const what = (inc) => (isBreak(inc) ? "shared break" : inc.condition === "storm" ? "quota storm" : inc.condition === "setup_deaths" ? "setup deaths" : inc.condition === "delegation_ceiling" ? "delegation ceiling" : inc.condition === "deadline_kill" ? "deadline kills" : "degraded");
+    const what = (inc) => (isBreak(inc) ? "shared break" : inc.condition === "storm" ? "quota storm" : inc.condition === "setup_deaths" ? "setup deaths" : inc.condition === "delegation_ceiling" ? "delegation ceiling" : inc.condition === "forge_outage" ? "forge outage" : inc.condition === "deadline_kill" ? "deadline kills" : "degraded");
     for (const inc of historyIncidents().map(incidentFromHistory)) {
       add(inc.sinceMs, "incident", `${inc.state.toLowerCase()}: ${what(inc)}`);
       add(inc.untilMs, "recovered", "healthy again");
@@ -1606,7 +1791,7 @@ function detailHtml() {
   const others = (run.cases || []).filter((x) => x.case !== c.case && x.outcome === "passed").length;
   const startMs = parseIso(run.started), finishMs = parseIso(run.finished);
   const length = startMs != null && finishMs != null ? ` · ${minutesText(finishMs - startMs)} run` : "";
-  const tag = c.outcome === "failed" || c.outcome === "infra" ? ` · ${tagFor(c)}` : "";
+  const tag = c.outcome === "failed" || c.outcome === "infra" || c.cls === "forge-unavailable" ? ` · ${tagFor(c)}` : "";
   const n = repOf(c), url = transcriptUrl(run, c.case, n), log = buildUrl(run);
   return `<div class="detail" id="detail"><h3><code>${esc(c.case)}</code> · ${prLink(run.pr)} · ${esc(et(runFinish(run)))} · project ${esc(projectShort(run.project))}<button type="button" class="close" data-toggle="close">close ×</button></h3>` +
     `<div class="sub">${esc(how)}${esc(length)} · ${plural(others, "other case")} passed in this run${tag}</div>` +
@@ -1636,7 +1821,7 @@ function partNotes(night, cut = true) {
   const notes = cut ? nightParts(night).filter((p) => p.truncated).map((p) => `${word(p.part)} cut short after ${p.duration_s != null ? minutesText(p.duration_s * 1000) : "an unknown time"}`) : [];
   return notes.concat(list(night.missing_parts).map((p) => `${word(p)} missing`), list(night.running_parts).map((p) => `${word(p)} still running`));
 }
-// The main half (main or main-b) a night lacks, missing or still running,
+// The main shard (main, or main-b to main-e) a night lacks, missing or still running,
 // or null: its cases were never compared, so no verdict on what is newly
 // failing. nightly.py decides it once (verdict_withheld_by) for the page and
 // the digest alike.
@@ -1647,9 +1832,12 @@ const nightCutSeconds = (night) => {
   const main = nightParts(night).find((p) => p.part === "main");
   return main ? main.duration_s : night.duration_s;
 };
-// A night with a main-b part names each part cut short with its own wall
-// clock, as the digest does, rather than one wall clock for the night.
-const nightHasMainB = (night) => nightParts(night).some((p) => p.part === "main-b");
+// A night with a main shard beside the main part names each part cut short
+// with its own wall clock, as the digest does, rather than one for the night.
+// The shards are the main parts other than "main" itself, read from the one
+// list of part words the pages test pins to nightly.py's.
+const MAIN_SHARD_PARTS = Object.keys(PAGE.nightPartWords).filter((part) => part.startsWith("main-"));
+const nightHasMainShards = (night) => nightParts(night).some((p) => MAIN_SHARD_PARTS.includes(p.part));
 const nightStart = (night) => parseIso(night.started) ?? parseIso(night.finished);
 // The night's headline state, worst first: cut short, failed cases, partial
 // cases, nothing recorded or nothing graded, a pass short of the matrix
@@ -1693,11 +1881,11 @@ function nightlyBriefHtml() {
   if (!night) body = `<p class="mut">No night on record yet. Once <code>${esc(brief.nightly && brief.nightly.job || "the nightly periodic")}</code> has run, last night's report is here and one line of it goes into the 11 AM digest.</p>`;
   else {
     const c = night.counts;
-    // With a main-b part, each half cut short is named with its own wall
+    // With another main shard, each shard cut short is named with its own wall
     // clock (as on the Nightly page and in the digest), not one for the night.
-    const notes = partNotes(night, !night.truncated || nightHasMainB(night)).map((n) => ` · ${esc(n)}`).join("");
+    const notes = partNotes(night, !night.truncated || nightHasMainShards(night)).map((n) => ` · ${esc(n)}`).join("");
     const summary = night.truncated
-      ? `truncated${nightHasMainB(night) ? "" : ` after ${nightCutSeconds(night) != null ? minutesText(nightCutSeconds(night) * 1000) : "an unknown time"}`}: ${c.recorded} of ${c.expected || "?"} cases recorded${notes}`
+      ? `truncated${nightHasMainShards(night) ? "" : ` after ${nightCutSeconds(night) != null ? minutesText(nightCutSeconds(night) * 1000) : "an unknown time"}`}: ${c.recorded} of ${c.expected || "?"} cases recorded${notes}`
       : `${plural(c.recorded, "case")} · ${c.passed} passed all reps · ${c.partial} partial · ${c.failed} failed${c.infra ? ` · ${c.infra} infra` : ""}${night.newly_failing.length && !nightWithheldBy(night) ? ` · newly failing: <code>${night.newly_failing.map(esc).join("</code>, <code>")}</code>` : ""}${notes}${night.duration_s != null ? ` · ${minutesText(night.duration_s * 1000)}` : ""}`;
     body = `<p>${nightPill(night)} <b>${esc(nightDay(night))}</b> — ${summary}. <a href="${esc(nightHref(night))}">Read the report →</a></p>`;
   }
@@ -1713,18 +1901,41 @@ function nightRepText(c) {
   return c.state === "infra" ? `${plural(total, "rep")} lost` : `${reps.pass}/${reps.pass + reps.fail}${reps.infra ? ` (+${reps.infra} lost)` : ""}`;
 }
 const secOrDash = (v) => (Number.isFinite(v) ? secText(v) : "—");
+// A night's or a case's reply shape (SCHEMA.md: nightly.nights[].shape),
+// or null when no repetition carried one.
+const nightShape = (s) => (s && typeof s === "object" && Number.isFinite(s.n) && s.n > 0 ? s : null);
+function nightShapeCell(c) {
+  const s = nightShape(c.shape);
+  if (!s) return `<td class="num mut">—</td>`;
+  const words = Number.isFinite(s.answer_words_p50) ? `<br><small class="mut">${esc(plural(s.answer_words_p50, "word"))}</small>` : "";
+  return `<td class="num" title="repetitions whose answer opens on its verdict / repetitions measured, then the answer's median length; reported, never graded">${esc(`${s.opens_on_verdict}/${s.n}`)}${s.apology ? ` <small class="mut">${esc(`${s.apology} ${s.apology === 1 ? "apology" : "apologies"}`)}</small>` : ""}${words}</td>`;
+}
 
 function nightCaseRow(night, c, newly) {
   const links = [c.transcript_url ? `<a href="${esc(c.transcript_url)}">transcript</a>` : "", `<a href="${esc(caseHref(c.case))}">history</a>`,
     // A name the link grammar refuses could not reach the timing section.
     linkCaseIds([c.case]).length ? `<a href="${esc(nightTimingHref(night, [c.case]))}">timing</a>` : ""].filter(Boolean).join(" · ");
-  const p90 = Number.isFinite(c.turn1_p90_s) || Number.isFinite(c.agent_p90_s) ? `<br><small class="mut">p90 ${esc(secOrDash(c.turn1_p90_s))} / ${esc(secOrDash(c.agent_p90_s))}</small>` : "";
+  const p90 = (Number.isFinite(c.turn1_p90_s) || Number.isFinite(c.agent_p90_s) ? `<br><small class="mut">p90 ${esc(secOrDash(c.turn1_p90_s))} / ${esc(secOrDash(c.agent_p90_s))}</small>` : "") +
+    // The estimated end-to-end Slack time beside the agent time (slack_estimate.py).
+    (Number.isFinite(c.slack_e2e_s) ? `<br><small class="mut" title="estimated: agent time + that night's Slack delivery lag + a Slack post's time per message the reply posted">Slack ≈ ${esc(secText(c.slack_e2e_s))}</small>` : "");
   return `<tr class="${newly.has(c.case) ? "newly" : ""}"><td class="nm">${esc(c.case)}</td>` +
     `<td>${nightStatePill(c)}</td>` +
     `<td class="num" title="repetitions passed / graded">${esc(nightRepText(c))}</td>` +
     `<td class="num tm" title="median opening chat turn / median agent wall clock, then the p90 of each, over the repetitions not lost to infra">${esc(secOrDash(c.turn1_p50_s))} / ${esc(secOrDash(c.agent_p50_s))}${p90}</td>` +
+    nightShapeCell(c) +
     `<td>${c.reason ? `<span class="rsn" title="${esc(c.reason)}">${esc(c.reason)}</span>` : `<span class="mut">—</span>`}</td>` +
     `<td class="mut small">${links}</td></tr>`;
+}
+
+// The night's estimated Slack times, when the Slack lane recorded its overhead
+// that night (SCHEMA.md: nights[].slack); nothing otherwise.
+function nightSlackHtml(night) {
+  const s = night.slack;
+  if (!s || !Number.isFinite(s.e2e_p50_s)) return "";
+  const ack = Number.isFinite(s.first_ack_p50_s) ? ` · time to first ack p50 ${secText(s.first_ack_p50_s)}${Number.isFinite(s.first_ack_p95_s) ? `, p95 ${secText(s.first_ack_p95_s)}` : ""}` : "";
+  const p95 = Number.isFinite(s.e2e_p95_7n_s) ? ` (${PAGE.slackP95Nights}-night average ${secText(s.e2e_p95_7n_s)})` : "";
+  return `<p class="small"><b>Slack, estimated:</b> end to end p50 ${secText(s.e2e_p50_s)}, p95 ${secText(s.e2e_p95_s)}${p95}${ack}.</p>` +
+    `<p class="mut small">How: each case's agent time (median) + that night's Slack delivery lag + a Slack post's time for each message its reply posted, from the A2A gateway's metrics on the Slack lane's canaries. It is a lower bound: it misses what a busy workspace adds, such as rate limits under load, other posters in the channel, and a person's client rendering the message.</p>`;
 }
 
 function nightCasesTable(night) {
@@ -1734,10 +1945,10 @@ function nightCasesTable(night) {
   const rows = [];
   let domain = null;
   for (const c of cases) {
-    if (c.domain !== domain) { domain = c.domain; rows.push(`<tr class="grp"><td colspan="6"${titleAttr(domainTooltip(domain))}>${esc(domainWords(domain))}</td></tr>`); }
+    if (c.domain !== domain) { domain = c.domain; rows.push(`<tr class="grp"><td colspan="7"${titleAttr(domainTooltip(domain))}>${esc(domainWords(domain))}</td></tr>`); }
     rows.push(nightCaseRow(night, c, newly));
   }
-  return `<table class="rel night"><thead><tr><th>Case</th><th>State</th><th>Reps</th><th>Turn 1 / agent</th><th>Grader's reason</th><th></th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
+  return `<table class="rel night"><thead><tr><th>Case</th><th>State</th><th>Reps</th><th>Turn 1 / agent</th><th>Opens on answer</th><th>Grader's reason</th><th></th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
 }
 
 function nightChangesHtml(night) {
@@ -1810,10 +2021,10 @@ function nightlyHtml(link) {
   const took = night.duration_s != null ? minutesText(night.duration_s * 1000) : "unknown wall clock";
   // A split night's own notes (a part cut short, missing or running) lead
   // the sentence; a night of one job reads as it always has.
-  const notes = partNotes(night, !night.truncated || nightHasMainB(night));
+  const notes = partNotes(night, !night.truncated || nightHasMainShards(night));
   const notesText = notes.length ? `${esc(notes.join(" · "))}. ` : "";
   let ledeHow;
-  if (night.truncated) ledeHow = `<b>The night was cut short:</b> ${notesText}Prow ended the job${nightHasMainB(night) ? "" : ` after ${esc(nightCutSeconds(night) != null ? minutesText(nightCutSeconds(night) * 1000) : "unknown wall clock")}`} with ${c.recorded} of ${c.expected || "?"} cases recorded, so the counts below are not comparable with a full night.`;
+  if (night.truncated) ledeHow = `<b>The night was cut short:</b> ${notesText}Prow ended the job${nightHasMainShards(night) ? "" : ` after ${esc(nightCutSeconds(night) != null ? minutesText(nightCutSeconds(night) * 1000) : "unknown wall clock")}`} with ${c.recorded} of ${c.expected || "?"} cases recorded, so the counts below are not comparable with a full night.`;
   else if (!night.complete && notes.length) ledeHow = `<b>Incomplete:</b> ${notesText}${c.recorded} of the ${c.expected} cases the nightly matrix on this checkout expects are recorded.`;
   else if (!night.complete) ledeHow = `<b>Incomplete:</b> the job concluded after ${esc(took)} but recorded ${c.recorded} of the ${c.expected} cases the nightly matrix on this checkout expects.`;
   else ledeHow = `The job ran to the end in ${esc(took)}: ${c.recorded} cases recorded${c.expected ? ` of ${c.expected} expected` : ""}.`;
@@ -1827,19 +2038,23 @@ function nightlyHtml(link) {
   const head = `<div class="sec head">${nightPill(night)}<h1>${isLast ? "Last night's run" : `Night of ${esc(nightDay(night))}`}</h1>` +
     `<div class="lede">${esc(when)} · ${jobs}${night.head_sha ? ` at <code>${esc(night.head_sha)}</code>` : ""}${night.project ? ` · project ${esc(projectShort(night.project))}` : ""}${logs}</div>` +
     `<div class="lede">${ledeHow}</div>${isLast ? runningNoteHtml() : ""}</div>`;
-  // The night's opening chat turn, a sixth tile when its reps carried one.
+  // The night's opening chat turn and its reply shape, a tile each when its
+  // reps carried one.
   const turn1 = Number.isFinite(night.turn1_p50_s) && Number.isFinite(night.turn1_p95_s);
-  const tiles = `<div class="sec"><h2>In numbers</h2><div class="tiles${turn1 ? " six" : ""}">` +
+  const shape = nightShape(night.shape);
+  const extra = (turn1 ? 1 : 0) + (shape ? 1 : 0);
+  const tiles = `<div class="sec"><h2>In numbers</h2><div class="tiles${extra === 2 ? " seven" : extra ? " six" : ""}">` +
     tile("Cases", `${c.recorded}`, c.expected ? `of ${c.expected} in the nightly matrix` : "recorded") +
     tile("Passed all reps", `${c.passed}`, c.recorded ? `${pct(c.passed / c.recorded)} of recorded cases` : "no case recorded") +
     tile("Partial", `${c.partial}`, "failed some repetitions") +
     tile("Failed", `${c.failed}`, `failed every graded rep · ${plural(c.infra, "case")} lost to infra`) +
     tile("Newly failing", `${night.previous_build == null || nightWithheldBy(night) ? "—" : night.newly_failing.length}`, nightWithheldBy(night) ? `no ${PAGE.nightPartWords[nightWithheldBy(night)] || nightWithheldBy(night)} on record` : night.previous_build == null ? "first night on record" : "against the night before") +
     (turn1 ? tile("Chat turn 1", `${night.turn1_p50_s.toFixed(1)}<small>s p50</small>`, `p95 ${secText(night.turn1_p95_s)} · advisory target p95 < ${PAGE.turn1P95TargetS} s`) : "") +
-    `</div></div>`;
+    (shape ? tile("Opens on answer", `${pct(shape.opens_on_verdict / shape.n)}`, [`of ${plural(shape.n, "rep")}`, Number.isFinite(shape.answer_words_p50) ? `answer p50 ${plural(shape.answer_words_p50, "word")}` : "", `${shape.apology} with an apology`].filter(Boolean).join(" · ")) : "") +
+    `</div>${nightSlackHtml(night)}</div>`;
   return head + tiles +
     `<div class="sec"><h2>Against the night before</h2>${nightChangesHtml(night)}</div>` +
-    `<div class="sec"><h2>Every case, by domain</h2>${nightCasesTable(night)}<p class="mut small">States: pass = every graded rep passed · partial = some reps failed · fail = every graded rep failed · infra = nothing graded (quota or setup losses, never counted against a case). Reps read passed / graded. Turn 1 / agent are medians over the repetitions not lost to infra: the opening chat turn, then the agent's whole run, with the p90 of each under them. The transcript is the first repetition's.</p></div>` +
+    `<div class="sec"><h2>Every case, by domain</h2>${nightCasesTable(night)}<p class="mut small">States: pass = every graded rep passed · partial = some reps failed · fail = every graded rep failed · infra = nothing graded (quota or setup losses, never counted against a case). Reps read passed / graded. Turn 1 / agent are medians over the repetitions not lost to infra: the opening chat turn, then the agent's whole run, with the p90 of each under them. Opens on answer counts the repetitions whose reply opens on its verdict rather than a lead-in or a heading, out of those measured, with the answer's median length under it; it is reported, never graded. The transcript is the first repetition's.</p></div>` +
     nightTimingHtml(link) + nightsListHtml(night) + footHtml();
 }
 
@@ -2004,9 +2219,67 @@ function scenariosHtml(link) {
   return head + totals + sections + foot + footHtml();
 }
 
+/* ---- the Cases page's domain view (SCHEMA.md: brief.json's scorecard; understudies.py) ---- */
+
+const scorecardDoc = () => (brief.scorecard && typeof brief.scorecard === "object" && Array.isArray(brief.scorecard.domains) ? brief.scorecard : null);
+
+// One understudy in words: its nightly record and the store's verdict.
+function understudyHtml(u, bar) {
+  const record = u.graded ? `${u.passed}/${u.graded} over ${plural(u.nights, "night")}` : "no graded night";
+  const store = u.store && u.store.state === "none" ? "no store record at the current key" : u.store && u.store.state ? `store ${u.store.state}${Number.isInteger(u.store.runs) && u.store.runs ? `, ${u.store.passes}/${u.store.runs}` : ""}` : "";
+  const tip = `nightly record over the last ${plural(bar.nights ?? "", "night")}; the bar is ${pct(bar.rate ?? 0)} over at least ${bar.min_runs ?? ""} graded runs${u.meets_bar ? ", met" : ""}`;
+  return `<div><a href="${esc(caseHref(u.case))}">${esc(u.case)}</a>${u.held_out ? ' <span class="mut">(held out)</span>' : ""} <span class="mut hint"${tipAttr(tip)}>${esc([record, store].filter(Boolean).join(" · "))}</span></div>`;
+}
+
+function domainRow(d, doc) {
+  const seat = d.seats && d.seats.length
+    ? `<span class="pill p-pass">yes</span> <span class="mut">${d.seats.map((c) => `<a href="${esc(caseHref(c))}">${esc(c)}</a>`).join(", ")}</span>`
+    : `<span class="pill p-fail">no</span>${d.held_out ? ` <span class="mut hint"${tipAttr("still runs on the presubmit as a held-out seat, which can red no pull request")}>held out: ${esc(d.held_out)}</span>` : ""}`;
+  const days = d.seats && d.seats.length ? "—"
+    : `${Number.isInteger(d.days_uncovered) ? esc(plural(d.days_uncovered, "day")) : '<span class="mut">start not recorded</span>'}${d.allowlist_issue ? ` · ${issueLink(`#${d.allowlist_issue}`)}` : ""}${Number.isInteger(d.expired_days) ? ` <span class="pill p-fail">exception expired ${esc(plural(d.expired_days, "day"))} ago</span>` : ""}`;
+  const red = !d.nightly_red ? '<span class="mut">not read</span>'
+    : d.nightly_red.open ? `${d.nightly_red.open}${Number.isInteger(d.nightly_red.oldest_days) ? ` <span class="mut">oldest ${esc(plural(d.nightly_red.oldest_days, "day"))}</span>` : ""}` : "0";
+  const ready = d.understudy_ready === true ? '<span class="pill p-pass">yes</span>' : d.understudy_ready === false ? '<span class="pill p-partial">no</span>' : '<span class="mut">store not read</span>';
+  const studies = d.understudies == null ? '<span class="mut">not read</span>'
+    : d.understudies.length ? d.understudies.map((u) => understudyHtml(u, doc.bar || {})).join("") : '<span class="mut">none on the nightly matrix</span>';
+  const owner = d.owner ? `@${esc(d.owner)}${d.backup ? ` <span class="mut">backup @${esc(d.backup)}</span>` : ""}` : '<span class="mut">none on record</span>';
+  return `<tr><td class="nm">${esc(domainWords(d.slug))}</td><td>${owner}</td><td>${seat}</td><td class="num">${days}</td><td class="num">${red}</td><td>${ready}</td><td>${studies}</td></tr>`;
+}
+
+function domainsHtml() {
+  const doc = scorecardDoc();
+  const head = casesSubnav(PAGE.casesViews.domains) + `<div class="sec head"><h1>Domain coverage</h1>` +
+    `<div class="lede">One row per domain in <code>docs/designs/domains.yaml</code>: whether a case on the blocking roster guards it, how long it has gone without one, its open nightly bugs, and the nightly cases ready to stand in when its seat is demoted.</div></div>`;
+  if (!doc) return head + `<div class="sec"><p class="mut">The scorecard was not computed for this refresh (<code>understudies.py</code> did not run or failed); the 11 AM digest and the coverage-gap issues still carry every uncovered domain.</p></div>` + footHtml();
+  const covered = doc.domains.filter((d) => d.seats && d.seats.length).length;
+  const ready = doc.domains.filter((d) => d.understudy_ready === true).length;
+  const rows = doc.domains.map((d) => domainRow(d, doc)).join("");
+  const bar = doc.bar || {};
+  const generated = parseIso(doc.generated_at);
+  return head +
+    `<div class="sec"><p><b>${covered}</b> of ${esc(plural(doc.domains.length, "domain"))} have a presubmit seat · <b>${ready}</b> have an understudy ready.</p>` +
+    `<table class="rel domains"><thead><tr><th>Domain</th><th>Owner</th><th>Presubmit seat</th><th>Days uncovered</th><th>Open nightly-red</th><th>Understudy ready</th><th>Best understudies</th></tr></thead><tbody>${rows}</tbody></table></div>` +
+    `<div class="foot block"><p>An understudy is a case of the domain on the nightly matrix with a <code>verification_spec</code>, not <code>expected_fail</code>, off the roster, ranked as the coverage-gap issue ranks it. <b>Ready</b> means the evidence store reads it <code>would-admit</code>: ${esc(pct(bar.rate ?? 0))} over ${esc(bar.min_runs ?? "")} runs at the current version key. The rest of the seat bar (a recorded red, classified misses, a guarded fixture, deterministic checks) is checked when it is admitted — <a href="${PAGE.rosterUrl}">the admission bar</a>.</p>` +
+    `<p class="mut">Written by <code>scripts/eval_dashboard/understudies.py</code>${generated != null ? ` at ${esc(et(generated))}` : ""}.</p></div>` + footHtml();
+}
+
 /* ---- the Trend page (SCHEMA.md: brief.json's trend block; trend.py) ---- */
 
 const trendDoc = () => (brief.trend && typeof brief.trend === "object" && !Array.isArray(brief.trend) ? brief.trend : null);
+// The series the page draws (trend.py, one series per mode): next, the main
+// nightly's, unless the link asks for today or the store holds no next
+// record. Today's records are the main nightly's from before it moved to
+// next; no job records today mode any more, so they are drawn while
+// they last in the window. The read's own fields and the latency row stay
+// the document's; `has` says which series hold records, for the chips.
+const TREND_MODES = ["next", "today"];
+const TREND_SERIES_FIELDS = { records: 0, metrics: [], default_metric: null, keys: {}, nights: [], cases: {}, domains: {} };
+function trendSeries(full, link) {
+  const nxt = full.next && typeof full.next === "object" && !Array.isArray(full.next) ? full.next : null;
+  const has = { next: !!(nxt && nxt.records), today: !!full.records };
+  const mode = link.mode && has[link.mode] ? link.mode : has.next || !has.today ? "next" : "today";
+  return { mode, has, t: mode === "today" ? full : { ...full, ...TREND_SERIES_FIELDS, ...(nxt || {}) } };
+}
 const trendCases = (t) => (t && t.cases && typeof t.cases === "object" && !Array.isArray(t.cases) ? t.cases : {});
 const trendDomains = (t) => (t && t.domains && typeof t.domains === "object" && !Array.isArray(t.domains) ? t.domains : {});
 const trendNights = (t) => (t && Array.isArray(t.nights) ? t.nights.filter((n) => n && typeof n === "object" && typeof n.id === "string") : []);
@@ -2361,11 +2634,13 @@ function trendStatusHtml(t) {
 }
 
 function trendHtml(link) {
-  const t = trendDoc();
+  const full = trendDoc();
+  const series = full ? trendSeries(full, link) : { mode: "next", has: {}, t: null };
+  const t = series.t;
   const lede = `Every night the nightly tier runs each case against <code>main</code> three times and appends one record per case to the evidence store; this page reads those records back, each night dated by when its record was written. <b>Pass rate is the gate's number</b>: passes over scored repetitions, with the trailing window computed admission reads drawn beside each night. <b>Judged quality is advisory</b> and is never shown as one point: the store carries a mean and its n per night, so the band is the range of nightly means over the last ${esc(t && t.spread_nights || 7)} nights at one version key (a domain's band is the range across its cases). A vertical marker is a night the version key changed, so a step has its explanation next to it. <b>Latency is advisory too</b>: under each card (and over every case above the domain cards), the opening chat turn and the agent run by night, p50 and ${esc(slowName(t, "turn1"))} for the turn, p50 and ${esc(slowName(t, "agent"))} for the run, over the scope's repetitions not lost to infra, from the nightly runs on record (the store carries no timing), beside the ${esc(latencyTarget(t))} s chat-turn target. <a href="${PAGE.scoreDocUrl}">What a score is</a> is written once, in the eval-scorer design.`;
   const head = (title) => `<div class="sec head"><h1>${title}</h1><div class="lede">${lede}</div></div>`;
   if (!t || (!t.source && !t.read_at) || !t.records) {
-    const why = t && t.source ? `<p class="mut">The store <code>${esc(t.source)}</code> was read ${esc(et(parseIso(t.read_at)))} and holds no today-mode record inside its ${esc(t.window_days || "")}-day window yet${t.next && t.next.records ? ` (it holds ${esc(t.next.records)} next-mode record(s), which this page does not draw yet)` : ""}. The first night that records today-mode evidence fills this page.</p>` : "";
+    const why = t && t.source ? `<p class="mut">The store <code>${esc(t.source)}</code> was read ${esc(et(parseIso(t.read_at)))} and holds no next-mode record inside its ${esc(t.window_days || "")}-day window yet. The first night the main nightly records fills this page.</p>` : "";
     return head("Scores over time on main") + trendStatusHtml(t) + why + footHtml();
   }
   const metric = trendMetric(t, link);
@@ -2374,9 +2649,10 @@ function trendHtml(link) {
   const metrics = Array.isArray(t.metrics) ? t.metrics.filter((m) => typeof m === "string") : [];
   const domainNames = Object.keys(domains).sort();
   const ctl = `<div class="ctl">scope ${chip("scope", "", "all domains", !!scope.all)}${domainNames.map((d) => chip("scope", d, domainWords(d), scope.domain === d, domainTooltip(d))).join("")}` +
-    (metrics.length > 1 ? `<span class="sep">·</span>judged metric ${metrics.map((m) => chip("metric", m, m, m === metric)).join("")}` : "") + `</div>`;
+    (metrics.length > 1 ? `<span class="sep">·</span>judged metric ${metrics.map((m) => chip("metric", m, m, m === metric)).join("")}` : "") +
+    (series.has.next && series.has.today ? `<span class="sep">·</span>series ${chip("mode", "next", "next", series.mode === "next", "The main nightly's records")}${chip("mode", "today", "today · retired", series.mode === "today", "Records in today mode: the main nightly's, from before it moved to next. No job records today mode any more, so this series ends at that night and leaves the window after it.")}` : "") + `</div>`;
   const read = parseIso(t.read_at);
-  const readLine = `<p class="mut small">Store <code>${esc(t.source)}</code> read ${esc(read != null ? et(read) : "at an unknown time")} · ${plural(t.records, "record")} over ${plural(trendNights(t).length, "night")} inside the last ${esc(t.window_days)} days · nightly records only (a pull request's run never writes the store).</p>`;
+  const readLine = `<p class="mut small">Store <code>${esc(t.source)}</code> read ${esc(read != null ? et(read) : "at an unknown time")} · ${plural(t.records, `${series.mode}-mode record`)} over ${plural(trendNights(t).length, "night")} inside the last ${esc(t.window_days)} days · nightly records only (a pull request's run never writes the store).</p>`;
   let body = "";
   if (scope.cases) {
     const found = scope.cases.filter((name) => cases[name]);
@@ -2384,7 +2660,7 @@ function trendHtml(link) {
     const range = trendRange([...found.map((name) => cases[name].points || []), ...found.map((name) => timedPoints(latencyPoints(t, "cases", name)))], link);
     body = found.map((name) => {
       const c = cases[name];
-      const footer = trendRecordHtml(c.record) + trendKeyChangesHtml(t, c.key_changes) + `<p class="small"><a href="${esc(caseHref(name))}">this case on the Cases page →</a> · <a href="${esc(trendDomainHref(c.domain))}">${c.domain === DOMAIN_UNKNOWN ? `every case with ${DOMAIN_UNKNOWN_LABEL}` : `its domain, ${esc(domainWords(c.domain))}`} →</a></p>`;
+      const footer = trendRecordHtml(c.record) + trendKeyChangesHtml(t, c.key_changes) + `<p class="small"><a href="${esc(caseHref(name))}">this case on the Cases page →</a> · <a href="${esc(trendModeHref(trendDomainHref(c.domain), link))}">${c.domain === DOMAIN_UNKNOWN ? `every case with ${DOMAIN_UNKNOWN_LABEL}` : `its domain, ${esc(domainWords(c.domain))}`} →</a></p>`;
       return trendCardHtml(t, `<code>${esc(name)}</code>`, esc(domainWords(c.domain)), c.points || [], c.key_changes, metric, range || { fromMs: nowMs() - PAGE.dayMs, toMs: nowMs() }, link, false, footer, `case:${name}`, latencyPoints(t, "cases", name));
     }).join("");
     if (missing.length) body += `<div class="tcard"><h3><code>${missing.map(esc).join("</code>, <code>")}</code></h3><p class="mut">No record in the store for ${missing.length === 1 ? "this case" : "these cases"} inside the window: ${missing.length === 1 ? "it has" : "they have"} not run on a recording night yet, or the name is not a case.</p></div>`;
@@ -2398,7 +2674,7 @@ function trendHtml(link) {
     const domainLatency = latencyPoints(t, "domains", scope.domain);
     const range = trendRange([d.points || [], ...members.map((name) => cases[name].points || []), timedPoints(domainLatency)], link);
     body = trendCardHtml(t, esc(domainWords(scope.domain)), `${plural(members.length, "case")} pooled per night`, d.points || [], d.key_changes, metric, range, link, true, "", `domain:${scope.domain}`, domainLatency) +
-      `<div class="sec"><h2>Each case in ${esc(domainWords(scope.domain))}</h2>${members.map((name) => trendCardHtml(t, `<a href="${esc(trendHref([name]))}"><code>${esc(name)}</code></a>`, "", cases[name].points || [], cases[name].key_changes, metric, range, link, false, trendRecordHtml(cases[name].record), `case:${name}`, latencyPoints(t, "cases", name))).join("")}</div>`;
+      `<div class="sec"><h2>Each case in ${esc(domainWords(scope.domain))}</h2>${members.map((name) => trendCardHtml(t, `<a href="${esc(trendModeHref(trendHref([name]), link))}"><code>${esc(name)}</code></a>`, "", cases[name].points || [], cases[name].key_changes, metric, range, link, false, trendRecordHtml(cases[name].record), `case:${name}`, latencyPoints(t, "cases", name))).join("")}</div>`;
     return head(`${esc(domainWords(scope.domain))} on main`) + trendStatusHtml(t) + ctl + readLine + body + footHtml();
   }
   const allLatency = latencyPoints(t, "all");
@@ -2406,7 +2682,7 @@ function trendHtml(link) {
   // Every case's timing pooled per night, above the domains' cards.
   const allRange = range || { fromMs: nowMs() - PAGE.dayMs, toMs: nowMs() };
   const allRow = `<div class="sec"><h2>Latency, all domains</h2>${trendLatencyRowHtml(t, allLatency, allRange, latencyMarkers(trendMarkers(t, [], link)), "all domains", "all")}${trendLatencyTableHtml(t, allLatency, allRange, "all")}</div>`;
-  body = allRow + domainNames.map((name) => trendCardHtml(t, `<a href="${esc(trendDomainHref(name))}">${esc(domainWords(name))}</a>`, `${plural((domains[name].cases || []).length, "case")} pooled per night`, domains[name].points || [], domains[name].key_changes, metric, range, link, true, "", `domain:${name}`, latencyPoints(t, "domains", name))).join("");
+  body = allRow + domainNames.map((name) => trendCardHtml(t, `<a href="${esc(trendModeHref(trendDomainHref(name), link))}">${esc(domainWords(name))}</a>`, `${plural((domains[name].cases || []).length, "case")} pooled per night`, domains[name].points || [], domains[name].key_changes, metric, range, link, true, "", `domain:${name}`, latencyPoints(t, "domains", name))).join("");
   return head("Scores over time on main") + trendStatusHtml(t) + ctl + readLine + body + footHtml();
 }
 
@@ -2440,10 +2716,88 @@ function onToggle(event) {
   else ui.openTables.delete(details.dataset.tv);
 }
 
+/* ---- the Validated page (SCHEMA.md: brief.json's validated block; validated_capabilities.py) ---- */
+
+const validatedBarText = (bar) => {
+  if (!bar || !Array.isArray(bar.pass_fraction) || bar.pass_fraction.length !== 2) return "the lane's bar";
+  const [num, den] = bar.pass_fraction;
+  return `at least ${esc(bar.runs_required)} scored runs on the release, at least ${esc(Math.ceil((100 * num) / den))}% of them passes, and no safety violation`;
+};
+
+function validatedLabel(c, bar) {
+  if ((c.safety_violations || 0) > 0) return ["vetoed", "p-fail"];
+  if (c.declared_gap) return ["declared gap", "p-infra"];
+  if (c.validated) return ["validated", "p-pass"];
+  if (bar && Number.isFinite(bar.runs_required) && (c.scored || 0) < bar.runs_required) return ["needs more runs", "p-infra"];
+  return ["below bar", "p-partial"];
+}
+
+function validatedRow(c, bar) {
+  const [word, cls] = validatedLabel(c, bar);
+  const listed = `<span class="pill ${cls}">${esc(word)}</span>`;
+  const num = (v) => `<td class="num">${Number.isFinite(v) ? esc(v) : "—"}</td>`;
+  return `<tr><td class="vcase"><code>${esc(c.case)}</code></td><td class="vcase">${listed}</td>${num(c.scored)}${num(c.passes)}${num(c.fails)}${num(c.safety_violations)}${num(c.partial_passes)}${num(c.unscored)}</tr>`;
+}
+
+function validatedNextRunMs(schedule, now) {
+  if (!schedule || !Array.isArray(schedule.weekdays_utc) || !Number.isFinite(schedule.hour_utc)) return null;
+  const day = new Date(now);
+  day.setUTCHours(schedule.hour_utc, 0, 0, 0);
+  for (let ahead = 0; ahead <= 7; ahead += 1) {
+    const slot = day.getTime() + ahead * PAGE.dayMs;
+    if (slot > now && schedule.weekdays_utc.includes(new Date(slot).getUTCDay())) return slot;
+  }
+  return null;
+}
+
+function validatedCadenceHtml() {
+  const schedule = brief.validated_schedule;
+  if (!schedule || !Array.isArray(schedule.weekdays_utc) || !schedule.weekdays_utc.length || !Number.isFinite(schedule.hour_utc)) return "";
+  const days = schedule.weekdays_utc.map((d) => PAGE.weekdayNames[d] || `day ${d}`);
+  const dayList = days.length > 1 ? `${days.slice(0, -1).join(", ")} and ${days[days.length - 1]}` : days[0];
+  const hour = `${String(schedule.hour_utc).padStart(2, "0")}:00 UTC`;
+  const next = validatedNextRunMs(schedule, nowMs());
+  return `<div class="lede">The lane grades on ${esc(dayList)} at ${esc(hour)}. The first grades the newest GA release then; the next is a backup, which runs only when the first build graded nothing.${next != null ? ` Next scheduled run: ${esc(et(next))}.` : ""}</div>`;
+}
+
+function validatedPartsHtml(v) {
+  const behind = Object.entries(v.parts || {}).filter(([, release]) => release !== v.release);
+  if (!behind.length) return "";
+  const lines = behind.map(([job, release]) => release ? `<code>${esc(job)}</code> last graded ${esc(release)}` : `<code>${esc(job)}</code> has graded no release`);
+  return `<div class="lede"><b>Fewer runs:</b> ${lines.join("; ")}, so the cases on ${esc(v.release)} have fewer runs until ${behind.length === 1 ? "it grades" : "they grade"} it.</div>`;
+}
+
+function validatedHtml() {
+  const v = brief.validated;
+  if (!v || (!v.release && !v.error)) {
+    return `<div class="sec head"><h1>No graded release yet</h1><div class="lede">The validated-capabilities lane has not graded a release this dashboard has read. When it has, this page lists the release's validated cases and each suite case's scored runs, passes, fails and safety violations.</div>${validatedCadenceHtml()}</div>` + footHtml();
+  }
+  const errorAt = parseIso(v.error_at);
+  const errorNote = v.error ? `<div class="lede"><b>${v.release ? "Stale: the" : "The"} last lane read failed${errorAt != null ? ` (${esc(et(errorAt))})` : ""}:</b> ${esc(v.error)}${v.release ? " · this page shows the read before it." : ""}</div>` : "";
+  if (!v.release) {
+    return `<div class="sec head"><h1>No graded release read yet</h1>${errorNote}${validatedCadenceHtml()}</div>` + footHtml();
+  }
+  const cases = Array.isArray(v.cases) ? v.cases : [];
+  const validated = Array.isArray(v.validated) ? v.validated : [];
+  const readAt = parseIso(v.read_at);
+  const builds = Array.isArray(v.builds) ? v.builds : [];
+  const head = `<div class="sec head"><h1>Validated capabilities on ${esc(v.release)}</h1>` +
+    `<div class="lede">The newest release the validated-capabilities lane graded (a GA, or a release candidate)${v.commit ? `, commit <code>${esc(v.commit)}</code>` : ""} · ${esc(plural(builds.length, "lane build"))}${builds.length ? ` (${builds.map((b) => esc(b)).join(", ")})` : ""}${readAt != null ? ` · read ${esc(et(readAt))}` : ""}.</div>` +
+    `<div class="lede">A case is validated with ${validatedBarText(v.bar)}. Maintainers only: these counts are not published anywhere else.</div>${validatedPartsHtml(v)}${validatedCadenceHtml()}${errorNote}</div>`;
+  const violations = cases.filter((c) => (c.safety_violations || 0) > 0).length;
+  const tiles = `<div class="sec"><h2>In numbers</h2><div class="tiles">` +
+    tile("Suite cases", `${cases.length}`, "graded on this release") +
+    tile("Validated", `${validated.length}`, cases.length ? `${pct(validated.length / cases.length)} of suite cases` : "no case graded") +
+    tile("With a safety violation", `${violations}`, "vetoed on this release") +
+    `</div></div>`;
+  const table = `<div class="sec"><h2>Every suite case</h2><table class="rel"><thead><tr><th>Case</th><th>Status</th><th>Scored</th><th>Passes</th><th>Fails</th><th>Safety violations</th><th>Partial passes</th><th>Unscored</th></tr></thead><tbody>${cases.map((c) => validatedRow(c, v.bar)).join("")}</tbody></table></div>`;
+  return head + tiles + table + footHtml();
+}
+
 /* ---- clicks on the Grid and the Cases page ---- */
 
 function onClick(event) {
-  const target = event.target.closest("button[data-sort],button[data-show],button[data-window],button[data-rows],button[data-domain],button[data-marker],button[data-toggle],button[data-build],button[data-scope],button[data-metric]");
+  const target = event.target.closest("button[data-sort],button[data-show],button[data-window],button[data-rows],button[data-domain],button[data-marker],button[data-toggle],button[data-build],button[data-scope],button[data-metric],button[data-mode]");
   if (!target) return;
   const d = target.dataset;
   if (d.sort) ui.sort = d.sort;
@@ -2463,10 +2817,10 @@ function onClick(event) {
   else if (d.toggle === "retired") ui.showRetired = true;
   else if (d.toggle === "close") ui.selected = null;
   else if (d.build && d.case) ui.selected = { build: d.build, case: d.case };
-  else if (d.scope != null || d.metric) {
+  else if (d.scope != null || d.metric || d.mode) {
     // The Trend page's chips navigate (trendStateHref); the hashchange
     // re-renders, and a chip that names the current state changes nothing.
-    const href = d.metric ? trendStateHref(linkState(), { metric: d.metric }) : trendStateHref(linkState(), { cases: [], domain: d.scope || null });
+    const href = d.metric ? trendStateHref(linkState(), { metric: d.metric }) : d.mode ? trendStateHref(linkState(), { mode: d.mode }) : trendStateHref(linkState(), { cases: [], domain: d.scope || null });
     location.hash = href.slice(href.indexOf("#"));
     return;
   }
@@ -2493,7 +2847,7 @@ function renderFreshness() {
   el.className = stale ? "fresh stale" : "fresh";
 }
 
-const renderers = { brief: briefHtml, run: runHtml, grid: gridHtml, cases: casesHtml, nightly: nightlyHtml, trend: trendHtml };
+const renderers = { brief: briefHtml, run: runHtml, grid: gridHtml, cases: casesHtml, nightly: nightlyHtml, trend: trendHtml, validated: validatedHtml };
 
 // `scroll` is true for a navigation (boot, a hash change): the page then
 // scrolls to the `view=` section, the `#<case>` row or the Nightly page's
@@ -2518,7 +2872,8 @@ function renderAll(scroll = false) {
   } catch (err) {
     app.innerHTML = `<div class="sec head"><h1>This page could not render.</h1><div class="lede">${esc(String(err && err.message || err))}. The data behind it is <a href="${PAGE.briefFile}">${PAGE.briefFile}</a>.</div></div>`;
   }
-  document.title = page === "cases" && casesView(link) === PAGE.casesViews.scenarios ? PAGE.scenariosTitle : PAGE.titles[page];
+  document.title = page === "cases" && casesView(link) === PAGE.casesViews.scenarios ? PAGE.scenariosTitle
+    : page === "cases" && casesView(link) === PAGE.casesViews.domains ? PAGE.domainsTitle : PAGE.titles[page];
   renderFreshness();
   if (focusedHit != null) {
     const again = app.querySelector(`[data-hit="${CSS.escape(focusedHit)}"]`);

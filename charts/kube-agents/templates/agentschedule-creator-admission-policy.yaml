@@ -1,0 +1,150 @@
+{{- if include "kube-agents.agentScheduleCreatorPolicyEnabled" . }}
+# GENERATED from k8s-operator/config/admission/agentschedule-creator-policy.yaml and k8s-operator/config/admission/fallback/agentschedule-creator-policy-paramless.yaml — do not edit by hand; run `make chart-sync`.
+{{- if .Capabilities.APIVersions.Has "kubeagents.x-k8s.io/v1alpha1/ScheduleRunners" }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-agentschedule-creator
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: kubeagents.x-k8s.io/v1alpha1
+    kind: ScheduleRunners
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["agentschedules"]
+  matchConditions:
+    - name: is-not-the-operator
+      expression: >-
+        !(request.userInfo.username in [
+          'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'])
+  variables:
+    - name: creatorKeys
+      expression: "['kubeagents.x-k8s.io/created-by-backend', 'kubeagents.x-k8s.io/created-by-subject', 'kubeagents.x-k8s.io/created-under-policy']"
+    - name: newAnnotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: oldAnnotations
+      expression: >-
+        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) ?
+        oldObject.metadata.annotations : {}
+    - name: specChanged
+      expression: >-
+        request.operation == 'UPDATE' &&
+        !(object.spec.all(k, k == 'suspend' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
+          oldObject.spec.all(k, k == 'suspend' || k in object.spec))
+  validations:
+    - expression: >-
+        variables.creatorKeys.all(k, !(k in variables.newAnnotations) ||
+          (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) ||
+        (params != null && has(params.spec.usernames) && request.userInfo.username in params.spec.usernames &&
+          request.operation == 'CREATE')
+      message: "only the operator, or on create a gateway this namespace's kube-agents-schedule-runners lists, may set or change an AgentSchedule's kubeagents.x-k8s.io/created-by-backend, created-by-subject or created-under-policy annotation"
+      reason: Forbidden
+    - expression: >-
+        !variables.specChanged || variables.creatorKeys.all(k, !(k in variables.newAnnotations)) ||
+        (params != null && has(params.spec.usernames) && request.userInfo.username in params.spec.usernames &&
+          request.operation == 'UPDATE' &&
+          variables.creatorKeys.all(k, k in variables.newAnnotations && k in variables.oldAnnotations &&
+            variables.newAnnotations[k] == variables.oldAnnotations[k]))
+      message: "a change to an AgentSchedule's spec (spec.suspend excepted) must remove its kubeagents.x-k8s.io/created-by-backend, created-by-subject and created-under-policy annotations, unless a gateway this namespace's kube-agents-schedule-runners lists makes it with all three unchanged: a run's tier is its creator's, and the creator is whoever last defined what it does"
+      reason: Forbidden
+    - expression: >-
+        'system:masters' in request.userInfo.groups ||
+        !variables.creatorKeys.exists(k, k in variables.newAnnotations || k in variables.oldAnnotations) ||
+        !('kubeagents.x-k8s.io/run-now' in variables.newAnnotations) ||
+        ('kubeagents.x-k8s.io/run-now' in variables.oldAnnotations &&
+          variables.newAnnotations['kubeagents.x-k8s.io/run-now'] == variables.oldAnnotations['kubeagents.x-k8s.io/run-now']) ||
+        (params != null && has(params.spec.usernames) && request.userInfo.username in params.spec.usernames &&
+          request.operation == 'UPDATE' && !variables.specChanged &&
+          (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+          variables.newAnnotations.all(k, k == 'kubeagents.x-k8s.io/run-now' ||
+            (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&
+          variables.oldAnnotations.all(k, k == 'kubeagents.x-k8s.io/run-now' || k in variables.newAnnotations))
+      message: "only the operator, an admin, or a gateway this namespace's kube-agents-schedule-runners lists (by a change to run-now alone) may add or change kubeagents.x-k8s.io/run-now on an AgentSchedule that names a creator: a run-now fires the schedule at its creator's tier"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-agentschedule-creator
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-agentschedule-creator
+  validationActions: ["Deny"]
+  paramRef:
+    name: kube-agents-schedule-runners
+    parameterNotFoundAction: Deny
+{{- else }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-agentschedule-creator
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["agentschedules"]
+  matchConditions:
+    - name: is-not-the-operator
+      expression: >-
+        !(request.userInfo.username in [
+          'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'])
+  variables:
+    - name: creatorKeys
+      expression: "['kubeagents.x-k8s.io/created-by-backend', 'kubeagents.x-k8s.io/created-by-subject', 'kubeagents.x-k8s.io/created-under-policy']"
+    - name: newAnnotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: oldAnnotations
+      expression: >-
+        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) ?
+        oldObject.metadata.annotations : {}
+    - name: specChanged
+      expression: >-
+        request.operation == 'UPDATE' &&
+        !(object.spec.all(k, k == 'suspend' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
+          oldObject.spec.all(k, k == 'suspend' || k in object.spec))
+  validations:
+    - expression: >-
+        variables.creatorKeys.all(k, !(k in variables.newAnnotations) ||
+          (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k]))
+      message: "only the operator may set or change an AgentSchedule's kubeagents.x-k8s.io/created-by-backend, created-by-subject or created-under-policy annotation"
+      reason: Forbidden
+    - expression: >-
+        !variables.specChanged || variables.creatorKeys.all(k, !(k in variables.newAnnotations))
+      message: "a change to an AgentSchedule's spec (spec.suspend excepted) must remove its kubeagents.x-k8s.io/created-by-backend, created-by-subject and created-under-policy annotations: a run's tier is its creator's, and the creator is whoever last defined what it does"
+      reason: Forbidden
+    - expression: >-
+        'system:masters' in request.userInfo.groups ||
+        !variables.creatorKeys.exists(k, k in variables.newAnnotations || k in variables.oldAnnotations) ||
+        !('kubeagents.x-k8s.io/run-now' in variables.newAnnotations) ||
+        ('kubeagents.x-k8s.io/run-now' in variables.oldAnnotations &&
+          variables.newAnnotations['kubeagents.x-k8s.io/run-now'] == variables.oldAnnotations['kubeagents.x-k8s.io/run-now'])
+      message: "only the operator or an admin may add or change kubeagents.x-k8s.io/run-now on an AgentSchedule that names a creator: a run-now fires the schedule at its creator's tier"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-agentschedule-creator
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-agentschedule-creator
+  validationActions: ["Deny"]
+{{- end }}
+{{- end }}

@@ -110,7 +110,7 @@ Part of the `fleet-audit` skill (`/opt/data/profiles/platform/skills/fleet-audit
 (The `declared` entry and the `declared_intent_searched` list are illustrative and cross streams: a
 real compliance document would be rejected for the `no-hpa` entry, a check outside its roster. `declared[].check` is validated
 against the stream's `declarable` set in `AUDITS` — its posture checks, a subset of the roster — and
-`obtainability-audit`, `compliance-audit`, `security-patch-orchestrator` and `fleet-wide-cost-analysis` have one today, because their SOPs have a step that writes the list. A
+`obtainability-audit`, `compliance-audit`, `security-patch-orchestrator`, `fleet-wide-cost-analysis`, `stockout-prevention`, `gce-compute-fleet-audit` and `gcp-networking-fabric-audit` have one today, because their SOPs have a step that writes the list. A
 non-empty `declared` or `declared_intent_searched` on any other stream exits 2; `[]` validates
 everywhere.)
 
@@ -127,7 +127,7 @@ field, and publishes nothing:
     "2.6" and not prose). An unknown slug or a duplicate is rejected.
   - **`command`** — the literal invocation you issued on that cluster for that check, with its
     `--context`/`--project` and the namespace or resource it targeted. It must name one of
-    `kubectl`, `gcloud`, `gsutil`, `bq`, `helm`, or `curl`, or the upgrade audit's readiness reporter
+    `kubectl`, `gcloud`, `bq`, `helm`, or `curl`, or the upgrade audit's readiness reporter
     `fleet_upgrade_report.py`; `echo`, `cat`, `python3 -c`, a call back
     into `audit_report.py`, and anything under eight characters are all rejected. One command per
     entry — the one that produced the evidence, not a summary of your approach.
@@ -212,6 +212,16 @@ field, and publishes nothing:
 - `severity` is one of `critical`, `major`, `minor`.
 - `namespace` may be empty for cluster-scoped objects.
 - `evidence.command` is **required and non-empty**.
+- `evidence.corroboration` is **optional**: one object or a list of objects (at most 5 rendered per
+  finding) naming corroborating Cloud Recommender recommendations (`recommendation` or `name`, plus
+  optional `monthly_saving`, `subtype`, `recommender`, `description`) or GKE `DiagnosisInsight`
+  entries (`insight` plus optional `subtype`, `category`, `severity`, `description`,
+  `associated_recommendations`). Collectors populate this field on matching candidates and `finish`
+  adopts it verbatim onto the finding (and clears stale corroboration when the manifest omits it).
+- `uncovered_recommendations` (top level) is **optional**: a list of active Cloud Recommender
+  cost recommendations (at most 25 rows rendered) that matched no audit finding, rendered once in
+  the ledger under `## Open GKE recommendations not covered by this audit`. Informational only —
+  never promoted to findings, never carries a finding identity, and never eligible for `/remediate`.
 - `recommendation` is **required on every finding**, with all three of `action`, `rationale`, and
   `risk` non-empty. See below.
 - `remediation.kind` is `manifest`, `gcloud`, or `manual`. `path` is required for `manifest`
@@ -241,18 +251,23 @@ field, and publishes nothing:
   you: it validates the shape of a path, not whether anything reconciles it, and it will create
   missing parents and commit the file happily. A manifest in a directory the deploying tool does not
   apply merges clean, closes the finding for exactly one run, and changes nothing on the cluster —
-  then returns next run as `pr-merged-persists`, where neither documented explanation fits.
-- **`finish` adds to each `manual` `note` where the fix belongs, from the collector's candidate.**
-  It names the `declaration` file, or else the `release_declaration` file (its next sync or upgrade
+  then returns next run as `pr-merged-persists`, where none of the documented explanations fits.
+- **`finish` adds to each `manual` `note` where the fix belongs, from the collector's candidate,
+  or from the location `assemble --workspace` wrote.** On a document that `assemble --workspace`
+  built, a finding with no collector candidate gets its location note from the checkout `workspace`
+  cloned: the `declaration` file or the `namespace_directory`, never a `release_declaration` or a
+  `reconciler`, which only the cluster shows. A collector candidate for the same finding wins. It
+  names the `declaration` file, or else the `release_declaration` file (its next sync or upgrade
   can revert a patch to the live object), or else the `namespace_directory` for a new object (with
   the `resources:` entry that an `overlay` source needs, or the `metadata.namespace` that a
   `cluster` source needs). It skips that location note when your note names the same path and the
   cut below keeps that mention. It also names the `reconciler`, whose next sync or upgrade can
   revert a change made by hand. The notes go in a paragraph of their own after your note. It writes
-  no note for a candidate without these fields, and none for a fix that `finish` wrote itself, that
-  you declined with `--decline-fix`, or that an open pull request carries. A fix whose pull request
-  merged while the finding still reproduces, or that a person closed, gets the notes. It removes
-  route notes that your note copied from an earlier ledger, from a note of every remediation kind.
+  no note for a candidate or an assembled location without these fields, and none for a fix that
+  `finish` wrote itself, that you declined with `--decline-fix`, or that an open pull request
+  carries. A fix whose pull request merged while the finding still reproduces, or that a person
+  closed, gets the notes. It removes route notes that your note copied from an earlier ledger, from
+  a note of every remediation kind.
   It closes a code fence that your note
   leaves open. When your note and the route notes together are longer than the note cap, it cuts
   your note and ends it with ` …(truncated)`, so that the route notes fit. The cut does not go into
@@ -283,6 +298,10 @@ such as a `project/<id>` target, is not checked against it.
 
 `limitations` is optional, and non-empty when present. The rendered scope table grows a
 `limitations` column only when at least one cluster carries one.
+
+`notes` on a `scope.clusters` entry is optional too. It is not a coverage gap: it says what a check
+read but could not see. When `--manifest-file` is given, for a target the collector marks `collected`,
+`finish` replaces it with the collector's note, or removes it when the collector has none.
 
 **`checks_run` is not optional, and it is what the scope table counts.** Every cluster carries the
 list of checks that ran against it; the table renders it as `7/11`, marked `⚠` where it falls short,
@@ -327,15 +346,24 @@ pinned a replica count in Terraform on purpose was getting the same `no-hpa` fin
 until someone suppressed it by hand. The SOP's declared-intent step (`obtainability_audit_sop.md`
 §4a, the pilot) has two halves. The harness reads every repository in `declared_intent_repos` for
 OKF notes whose frontmatter carries a `declares:` list — items of `{check, namespace, object}` plus
-an optional `cluster`, `object` as `Kind/name` — within the paths each repository's
+an optional `cluster` and an optional `expires` (`YYYY-MM-DD`, UTC, the last day the item stands),
+`object` as `Kind/name` — within the paths each repository's
 `.kube-agents/intent.yaml` names, and `finish` moves every finding one covers here itself: a
 case-blind lookup on `(check, cluster, namespace, object)`, then on the fleet-wide
 `(check, namespace, object)`, compared as the finding id is (`deployment/api` joins `Deployment/api`),
 the finding's `cluster` and `title` kept and the note's `repo`, `path` and title as the declaration.
-Two slugs name both a posture and a fault, and the join moves only the posture: for
+Three slugs name both a posture and a fault, and the join moves only the posture: for
 `hpa-cannot-scale` the `min == max` shape, read off the severity the SOP fixes for it (`major`); for
-`netpol-missing` the `Namespace/<ns>` shape. A declaration matching the `minor` dangling-target fault
-or an allow-all `NetworkPolicy/<name>` is reported on stderr and not applied.
+`netpol-missing` the `Namespace/<ns>` shape; for `single-zone-nodepool` the zone-locked arm, read off
+the collector's excerpt: it opens with `single-zone (` and carries no clause opening
+`at its autoscaling ceiling:` (a pool carrying both clauses keeps the ceiling arm, and a hand-written
+excerpt that opens any other way names no arm). A declaration matching the `minor` dangling-target fault, an
+allow-all `NetworkPolicy/<name>` or a pool finding that is not the zone-locked arm alone is reported on
+stderr and not applied. An item whose `expires`
+has passed moves nothing: the finding it covered stays under `findings` with a _Declared intent
+expired_ line in its ledger block naming the note and the date, unless a standing item covers it; a
+hand-written entry's `declaration.expires` is held to the format, and refused by `finish` when it had
+lapsed on the day the run started; a later reopening holds the format only.
 The worker's half is the `provisioning/` pins HCL and YAML make in the GitOps clone, which have no
 machine-readable form yet; a match there is moved here by the worker with the lines that pin the
 property as `excerpt`. A posture a `declares:` note covers is written to `findings` like any other
@@ -354,9 +382,12 @@ What the shape enforces:
   the posture returns as a finding on the next run. A declaration the worker did not read is not
   one it may cite.
 - **It justifies posture, never a fault.** Which checks may move here is the stream's `declarable`
-  set in `AUDITS`, four for obtainability, two for compliance, six for the patch stream and eight for the waste audit, and the validator rejects any other check with exit 2. A
+  set in `AUDITS`, four for obtainability, two for compliance, six for the patch stream, eight for the waste audit, one for the stockout audit (3.9's zone-locked arm; the at-ceiling arm shares the slug and the join leaves it a finding) one for the GCE compute audit (2.5, the orphaned snapshot, one arm and one object kind, `Snapshot/`) and one for the networking audit (2.4, the peered-MTU mismatch, one arm and one object kind, `NetworkPeering/`), and the validator rejects any other check with exit 2. A
   drain-blocking budget declared in a repository is a declared bug and stays a finding, and a
-  document that lists it under `declared` publishes nothing.
+  document that lists it under `declared` publishes nothing. One fault the slug alone cannot
+  name is held to the manifest instead: a `single-zone-nodepool` entry written for a pool the
+  collector reports at its autoscaling ceiling exits 2 in `finish` and `remediate` when a manifest
+  is given, since the entry carries no excerpt to tell the arms apart.
 
 ### `declared_intent_searched`
 
@@ -385,8 +416,9 @@ What `finish` does with it:
   declaration covered. A run on which none of the stream's declarable checks ran anywhere owes nothing.
 - **Anything less is no search, and the postures are withheld.** A union of the worker's list and
   `start`'s that misses a repository, or no run record: `finish` — real and `--dry-run` — takes every finding whose check is
-  declarable out of the document, the dangling-target `hpa-cannot-scale` fault included because it
-  shares its slug with the `min == max` posture and nothing on this side tells them apart, and adds
+  declarable out of the document, the dangling-target `hpa-cannot-scale` fault and the at-ceiling
+  `single-zone-nodepool` arm included because each shares its slug with a posture and nothing on
+  this side tells them apart, and adds
   one `coverage_gaps` sentence naming each withheld entry and the repositories not searched. The
   faults publish, the allow-all `NetworkPolicy/<name>` shape of `netpol-missing` among them, since its
   object tells it apart; `declared[]` entries publish.
@@ -400,7 +432,7 @@ What `finish` does with it:
 
 Where the sha comes from is the SOP's §4a, and it is the same for the harness and the worker: in
 content mode `list`, `grep` and `fetch` print it for the GitOps repository and
-`inspect_repository.py clone` and `open` print it for a context copy; in directory mode it is
+`inspect_repository.py clone` prints it for a context copy; in directory mode it is
 `git -C <dir> rev-parse HEAD` on the GitOps clone and on the `workspace` that `clone` named for
 the context copy.
 

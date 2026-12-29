@@ -64,7 +64,7 @@ import repo_ref
 
 DEFAULT_AGENT_HOME = "/opt/data"
 
-# The two keys of the `<agent>-gitops-state` ConfigMap this module reads.
+# The repository-list keys of the `<agent>-gitops-state` ConfigMap this module reads.
 #
 # `managed_repos` is the list the agent may *write* to: the credential
 # broker's push gate (`credential_proxy.repository_is_managed`), `resolve_repo`
@@ -86,6 +86,11 @@ DEFAULT_AGENT_HOME = "/opt/data"
 # so a hand-added `context_repos` survives it.
 MANAGED_REPOS_KEY = "managed_repos"
 CONTEXT_REPOS_KEY = "context_repos"
+# `project_repos`: repositories that hold one project's planner records. Never
+# folded into either list above. The broker opens one only to the install's
+# named planner profile's clone and the curator's snapshot (`project_read_refusal` in
+# credential_proxy.py); with no planner named, to nobody.
+PROJECT_REPOS_KEY = "project_repos"
 
 
 #: The gitops-state ConfigMap key that names the repository with role gitops,
@@ -174,6 +179,7 @@ LOGGER = logging.getLogger(__name__)
 #: `platformagent_controller.go`'s repository reconcile — can put another one
 #: there.
 GITHUB_REPO_TYPE = "github"
+AZURE_DEVOPS_REPO_TYPE = "azure-devops"
 
 #: The `type` of a self-managed Gitea forge's `managed_repos` entries.
 GITEA_REPO_TYPE = "gitea"
@@ -192,6 +198,9 @@ FORGE_PROPOSAL_NOUNS = {
     GITHUB_REPO_TYPE: "pull request",
     "gitlab": "merge request",
     GITEA_REPO_TYPE: "pull request",
+    "bitbucket": "pull request",
+    "bitbucket-datacenter": "pull request",
+    "azure-devops": "pull request",
 }
 
 #: How a host-qualified name's `/` is spelt in its workspace directory name.
@@ -729,8 +738,8 @@ def ensure_scratch_workspace(
     """The same leased path as `ensure_workspace`, with no clone in it.
 
     What a caller gets is a directory and nothing else: no `.git`, no remote, no
-    checkout. It is for the content-passing path, where the repository lives in
-    the broker and the agent's side of the exchange is a pile of files it wrote.
+    checkout. It is for the broker paths, where the repository lives in the
+    broker and the agent's side of the exchange is a pile of files it wrote.
     Removing the clone is the point — a `.git` the agent can write is where a
     filter driver, an alias or a hook path would have to be defined for the
     known code-execution routes through the credential container to work, and
@@ -757,10 +766,9 @@ def ensure_scratch_workspace(
         write_lease(holder, lease, repo, owner=owner)
 
     # `reset` is the only thing that deletes, including when what is there is a
-    # clone left by the directory path. A stream whose broker was armed between
-    # `start` and `finish` finds one, and clearing it then would delete the
-    # manifests the agent wrote in between — the same data loss `reset=False`
-    # exists to prevent on the clone path. Nothing runs `git` here, so an
+    # clone left by the directory path. Clearing it on a later call would
+    # delete the manifests the agent wrote in between — the same data loss
+    # `reset=False` exists to prevent on the clone path. Nothing runs `git` here, so an
     # unwanted `.git` sitting in the directory for one run is inert; the next
     # `start` takes it away.
     if reset and target.exists():
@@ -1071,7 +1079,10 @@ def github_enterprise_ref(entry: str, host: str | None = None) -> tuple[str, str
 
 # The operator's read-only projection of the gitops-state ConfigMap
 # (`gitopsStateDir` in `platformagent_manifests.go`). The agent container, the
-# shell sandbox and the credential proxy all mount it here.
+# shell sandbox and the credential proxy all mount it here, and AgentProfile
+# workers mount the operator's copy of it (`copyProfileGitopsState` in
+# `agentprofile_pool.go`), which holds only managed_repos, context_repos,
+# gitops_repo and github_host.
 GITOPS_STATE_DIR = "/etc/gitops"
 DEFAULT_GITOPS_STATE_PATH = GITOPS_STATE_DIR + "/managed_repos"
 # How long `_read_state_key`'s ConfigMap fallback read waits on the API server
@@ -1326,6 +1337,11 @@ def get_context_repo_entries() -> list[dict[str, str]]:
     return _read_state_key(CONTEXT_REPOS_KEY)
 
 
+def get_project_repo_entries() -> list[dict[str, str]]:
+    """The `project_repos` list, with the same resolution as the other two."""
+    return _read_state_key(PROJECT_REPOS_KEY)
+
+
 def _github_entries(
     entries: list[dict[str, str]], key: str, *, fold_case: bool, enterprise: bool = False
 ) -> list[dict]:
@@ -1406,6 +1422,13 @@ def _github_slugs(
     ]
 
 
+def _repo_segments_for_kind(ref: repo_ref.RepoRef, kind: str) -> tuple[str, ...]:
+    """Path segments for `ref`, collapsing `/_git/` for `azure-devops` entries."""
+    if kind == AZURE_DEVOPS_REPO_TYPE and ref.host and ref.host != repo_ref.AZURE_DEVOPS_CANONICAL_HOST:
+        return repo_ref.normalize_azure_devops_git_path(ref.segments)
+    return ref.segments
+
+
 def _repository_keys(entries: list[dict[str, str]], key: str) -> list[str]:
     """Every typed entry in `entries` as `type:host/path`, in order.
 
@@ -1447,8 +1470,9 @@ def _repository_keys(entries: list[dict[str, str]], key: str) -> list[str]:
                 item = "/".join(enterprise)
         else:
             ref = repo_ref.try_parse(url)
-            item = f"{ref.host}/{'/'.join(ref.segments)}" if ref and ref.host else None
-            if item and len(ref.segments) < MIN_REPOSITORY_DEPTH:
+            segments = _repo_segments_for_kind(ref, kind) if ref else ()
+            item = f"{ref.host}/{'/'.join(segments)}" if ref and ref.host else None
+            if item and len(segments) < MIN_REPOSITORY_DEPTH:
                 # A group, not a project: no forge's `parse` answers with fewer
                 # than two segments, so the key could never be asked for and
                 # every project under it would be refused with nothing pointing
@@ -1495,6 +1519,54 @@ def get_managed_repo_keys() -> list[str]:
 def get_context_repo_keys() -> list[str]:
     """The `context_repos` entries of every forge, as `host/path` keys."""
     return _repository_keys(get_context_repo_entries(), CONTEXT_REPOS_KEY)
+
+
+def get_project_repo_keys() -> list[str]:
+    """The `project_repos` entries of every forge, as `host/path` keys."""
+    return _repository_keys(get_project_repo_entries(), PROJECT_REPOS_KEY)
+
+
+def registered_github_names(*lists: str) -> dict[str, str]:
+    """Each GitHub entry's key, as `get_managed_repo_keys` writes it, to its `owner/name` as registered.
+
+    For the lists named (`MANAGED_REPOS_KEY`, `CONTEXT_REPOS_KEY`,
+    `PROJECT_REPOS_KEY`), each read as its own getter reads it. The value is
+    the name the operator writes the minter's policy for, and the broker names
+    a repository to the minter with it (`credential_proxy.minter_repository_name`).
+    The first entry wins. An entry of another forge, or one the key reader
+    skips, has no value. An owner the minter is bound to (`GITHUB_ORG`, which
+    the operator renders onto the broker from the organization its policy
+    sync reads) is named as bound, since that names the directory the minter
+    reads its policies from. Any other owner is kept as registered.
+    """
+    names: dict[str, str] = {}
+    install_host = github_host()
+    bound_org = (os.environ.get("GITHUB_ORG") or "").strip("/")
+    readers = {
+        MANAGED_REPOS_KEY: get_managed_repo_entries,
+        CONTEXT_REPOS_KEY: get_context_repo_entries,
+        PROJECT_REPOS_KEY: get_project_repo_entries,
+    }
+    for entries in (readers[name]() for name in lists):
+        for entry in entries:
+            if str(entry.get("type") or "") != GITHUB_REPO_TYPE:
+                continue
+            url = entry.get("url", "")
+            slug = extract_github_slug(url)
+            if slug:
+                if install_host != repo_ref.GITHUB_CANONICAL_HOST:
+                    continue
+                item, path = f"{repo_ref.GITHUB_CANONICAL_HOST}/{slug}", slug
+            else:
+                enterprise = github_enterprise_ref(url, install_host)
+                if enterprise is None:
+                    continue
+                item, path = "/".join(enterprise), enterprise[1]
+            owner, sep, name = path.partition("/")
+            if sep and bound_org and "/" not in bound_org and owner.lower() == bound_org.lower():
+                path = f"{bound_org}/{name}"
+            names.setdefault(f"{GITHUB_REPO_TYPE}:{item.lower()}", path)
+    return names
 
 
 def get_managed_repos() -> list[str]:
@@ -1564,7 +1636,8 @@ def sendable_github_slugs(entries: list[dict[str, str]]) -> dict[str, str]:
             # manual split read it as `name` and did not find the collision.
             ref = repo_ref.try_parse(url)
             if ref is not None:
-                other.add("/".join(ref.segments).lower())
+                segments = _repo_segments_for_kind(ref, str(entry.get("type") or ""))
+                other.add("/".join(segments).lower())
     return {slug: url for slug, url in github.items() if slug not in other}
 
 
@@ -1622,7 +1695,8 @@ def _forge_repo_names(
                 key, url, kind,
             )
             continue
-        if len(ref.segments) < MIN_REPOSITORY_DEPTH:
+        segments = _repo_segments_for_kind(ref, str(kind or ""))
+        if len(segments) < MIN_REPOSITORY_DEPTH:
             # As `_repository_keys` skips it on the broker side: one segment
             # below the host is a group or namespace, and `host/group` would
             # read downstream as a bare GitHub `owner/name`.
@@ -1632,7 +1706,7 @@ def _forge_repo_names(
                 key, url,
             )
             continue
-        name = f"{ref.host}/{ref.path}"
+        name = f"{ref.host}/{'/'.join(segments)}"
         if name not in others:
             others.append(name)
     # A GitHub name stays bare when the lists name other forges, but only if
@@ -1681,9 +1755,11 @@ def proposal_noun(repo: str) -> str:
             entries = []
         for entry in entries:
             ref = repo_ref.try_parse(entry.get("url", ""))
-            if ref is not None and f"{ref.host}/{ref.path}".lower() == repo.lower():
-                kind = entry.get("type")
-                break
+            if ref is not None:
+                segments = _repo_segments_for_kind(ref, str(entry.get("type") or ""))
+                if f"{ref.host}/{'/'.join(segments)}".lower() == repo.lower():
+                    kind = entry.get("type")
+                    break
     return FORGE_PROPOSAL_NOUNS.get(kind or "", DEFAULT_PROPOSAL_NOUN)
 
 
@@ -1729,6 +1805,125 @@ def get_context_github_repo_entries() -> list[dict]:
     rule, same warning, same one-way relationship to the managed list.
     """
     return _github_entries(get_context_repo_entries(), CONTEXT_REPOS_KEY, fold_case=True, enterprise=True)
+
+
+def _canonical_repo_id(repo: str) -> str:
+    """Return a lowercase host-qualified repository identifier for deduplication."""
+    host, path = split_host(repo) if repo else ("", "")
+    if not host:
+        return f"{repo_ref.GITHUB_CANONICAL_HOST}/{repo}".lower()
+    return f"{host}/{path}".lower()
+
+
+def get_context_repo_specs() -> list[dict[str, str | None]]:
+    """Return `context_repos` across all supported VCS providers in ConfigMap order.
+
+    Each item has the shape `{"repo": <verb_name>, "ref": <optional_ref>}`.
+    This function skips entries with `refused_ref` and excludes repositories
+    that appear in `get_managed_repos()`. It raises `RuntimeError` if the
+    state file cannot be read.
+    """
+    entries = get_context_repo_entries()
+    if not entries:
+        return []
+    managed = get_managed_repos()
+    try:
+        managed_entries = get_managed_repo_entries()
+    except Exception:  # noqa: BLE001 - `get_managed_repos` already succeeded
+        managed_entries = mounted_repo_entries(MANAGED_REPOS_KEY)
+
+    pool = list(entries) + list(managed_entries)
+    multi_vcs = any(str(e.get("type") or "") != GITHUB_REPO_TYPE for e in pool) or any(
+        split_host(m)[0] not in ("", repo_ref.GITHUB_CANONICAL_HOST) for m in managed
+    )
+    sendable = sendable_github_slugs(pool) if multi_vcs else {}
+    served = set(FORGE_PROPOSAL_NOUNS)
+    install_host = github_host()
+    managed_ids = {_canonical_repo_id(m) for m in managed}
+
+    specs: list[dict[str, str | None]] = []
+    seen: set[str] = set()
+    for entry in entries:
+        kind = str(entry.get("type") or "")
+        url = entry.get("url", "")
+        if kind not in served:
+            LOGGER.warning(
+                "Skipping %s repository %r: no provider for type %r.",
+                CONTEXT_REPOS_KEY,
+                url,
+                entry.get("type"),
+            )
+            continue
+        if kind == GITHUB_REPO_TYPE:
+            slug = extract_github_slug(url)
+            enterprise = None if slug else github_enterprise_ref(url, install_host)
+            if enterprise is not None:
+                name = "/".join(enterprise)
+            elif slug and install_host != repo_ref.GITHUB_CANONICAL_HOST:
+                _warn_not_on_install_host(CONTEXT_REPOS_KEY, url, install_host)
+                continue
+            elif slug:
+                name = (
+                    slug
+                    if (not multi_vcs or slug.lower() in sendable)
+                    else f"{repo_ref.GITHUB_CANONICAL_HOST}/{slug}"
+                )
+            else:
+                LOGGER.warning(
+                    "Skipping %s repository %r: not a GitHub repository URL.",
+                    CONTEXT_REPOS_KEY,
+                    url,
+                )
+                continue
+        else:
+            if _names_a_port(url) and (kind != GITEA_REPO_TYPE or "://" not in str(url)):
+                if kind == GITEA_REPO_TYPE:
+                    LOGGER.warning(
+                        "Skipping %s repository %r: write a Gitea repository with a port "
+                        "as a full URL (scheme://host:port/owner/repo), or omit the port.",
+                        CONTEXT_REPOS_KEY,
+                        url,
+                    )
+                else:
+                    LOGGER.warning(
+                        "Skipping %s repository %r: a host with a port is not supported; "
+                        "the broker serves a forge on its standard HTTPS port only.",
+                        CONTEXT_REPOS_KEY,
+                        url,
+                    )
+                continue
+            parsed = repo_ref.try_parse(url)
+            if parsed is None or not parsed.host or not HOSTNAME_RE.fullmatch(parsed.host):
+                LOGGER.warning(
+                    "Skipping %s repository %r: no host and path to name it by. "
+                    "Register a %s repository by its URL (https://<host>/<path>), "
+                    "with a fully qualified hostname.",
+                    CONTEXT_REPOS_KEY,
+                    url,
+                    kind,
+                )
+                continue
+            segments = _repo_segments_for_kind(parsed, kind)
+            if len(segments) < MIN_REPOSITORY_DEPTH:
+                LOGGER.warning(
+                    "Skipping %s repository %r: it names a group or namespace, not a "
+                    "repository; register each repository in it by its own URL.",
+                    CONTEXT_REPOS_KEY,
+                    url,
+                )
+                continue
+            name = f"{parsed.host}/{'/'.join(segments)}"
+
+        canon = _canonical_repo_id(name)
+        if canon in seen:
+            continue
+        seen.add(canon)
+        if entry.get(CONTEXT_REF_REFUSED_KEY) is not None:
+            continue
+        if canon in managed_ids:
+            continue
+        specs.append({"repo": name, CONTEXT_REF_KEY: entry.get(CONTEXT_REF_KEY)})
+    return specs
 
 
 def gitops_repo_key_text() -> str:
@@ -1802,6 +1997,33 @@ def get_gitops_repo(managed: list[str] | None = None) -> str | None:
         GITOPS_REPO_KEY, wanted[0].get("url"), MANAGED_REPOS_KEY,
     )
     return None
+
+
+def report_publish_repository() -> str | None:
+    """The repository an install's report store key is made of; None for no_forge.
+
+    The broker's rule (credential_proxy.report_publish_repository_for): none
+    registered is no_forge, one is that one, several are the `gitops_repo`
+    key's repository when it names one of them, else no_forge. Raises
+    `RuntimeError` instead of answering no_forge when `managed_repos` holds a
+    value this image cannot use (`managed_repos_registered`), and when the
+    `gitops_repo` key cannot be read on an install with several, as the
+    broker's own read refuses then.
+    """
+    managed = get_managed_repos()
+    if not managed:
+        if managed_repos_registered():
+            raise RuntimeError(
+                "managed_repos in $GITOPS_STATE_CONFIGMAP holds a value this image cannot "
+                "use (it does not parse as a list of {type, url} entries, or names a forge "
+                "type this image does not serve), so the report store key is not known"
+            )
+        return None
+    if len(managed) == 1:
+        return managed[0]
+    if not gitops_repo_key_text():
+        return None
+    return get_gitops_repo(managed)
 
 
 def resolve_repo(workspace: str | Path | None = None) -> str:

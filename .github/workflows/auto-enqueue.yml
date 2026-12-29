@@ -12,10 +12,10 @@ name: Auto Enqueue
 # moves; to keep one out past that, add a hold label. The one exception: after
 # the first `failed_checks` removal since the push, the sweep puts it back once.
 #
-# Inert until the repository variable `MERGE_QUEUE` is `on`, which is the last
-# step of the cut-over: the queue is enabled on `main` and the repository is
-# out of Tide's query first. Before that, a manual run either logs what it
-# would change, or sweeps the scratch branch `merge-queue-dry-run` for real.
+# Inert unless the repository variable `MERGE_QUEUE` is `on`. The cut-over
+# set it after the queue was enabled on `main` and the repository left Tide's
+# query. With it off, a manual run either logs what it would change, or sweeps
+# the scratch branch `merge-queue-dry-run` for real.
 #
 # The auto-merge and dequeue calls use a token minted for a GitHub App
 # (`vars.MERGE_QUEUE_APP_ID`, `secrets.MERGE_QUEUE_APP_PRIVATE_KEY`; the App
@@ -23,12 +23,27 @@ name: Auto Enqueue
 # GitHub refuses auto-merge on a pull request that changes a workflow file
 # unless the token can write workflows, and a queue merge closes the issues
 # the pull request links with a closing keyword on behalf of the App that
-# turned auto-merge on, which needs Issues write; the token minted below
-# does not ask for it).
+# turned auto-merge on, which needs Issues write; the tokens minted below
+# do not ask for it).
 # `GITHUB_TOKEN` cannot do them: an event it causes starts no workflow run, so
 # its queue entries could get no `merge_group` runs. The job's own
 # `GITHUB_TOKEN` reads, posts the gate statuses, and posts one comment on a
 # pull request removed from the queue, with the reason and what to do.
+#
+# Optional on-demand smoke triggering (`scripts/smoke_trigger.py`) is disabled
+# by default (`vars.SMOKE_TRIGGER_MODE` unset or `off`; invalid companion vars
+# still fail scheduled/dispatched runs). When set to `approval` or `push` on
+# `main` (non-dry-run), the job mints a second, narrower token from the same
+# App (`permission-pull-requests: write` only, no contents or workflows write)
+# so `merge_gate.py sweep` can post `/test pull-kube-agents-smoke-test`.
+#
+# A manual run with `smoke_trigger_test_pr` set checks that the narrower token
+# can post, whatever `vars.MERGE_QUEUE` and `vars.SMOKE_TRIGGER_MODE` hold: the
+# `smoke-trigger-test` job mints it and posts one test comment, which is not a
+# command, on that pull request, which must be open and written by whoever
+# started the run. The sweep job does not run, so no enqueue token is minted
+# and nothing else is written. With `dry_run` it logs the comment, mints
+# nothing and posts nothing.
 #
 # Two triggers, as in `hold-unresolved-threads.yml`. The schedule is the
 # guarantee; the label fast path enqueues the moment the last label lands and
@@ -39,7 +54,7 @@ name: Auto Enqueue
 on:
   schedule:
     - cron: "*/5 * * * *"
-  #checkov:skip=CKV_GHA_7:Two inputs, the dry-run boolean and a choice of base branch, which decide whether and where the sweep writes; both reach the step through env, none is interpolated into a shell, and nothing is built
+  #checkov:skip=CKV_GHA_7:Three inputs, the dry-run boolean and a choice of base branch, which decide whether and where the sweep writes, and a pull request number for the one test comment, checked in the script; all reach a step through env, none is interpolated into a shell, and nothing is built
   workflow_dispatch:
     inputs:
       dry_run:
@@ -47,10 +62,14 @@ on:
         type: boolean
         default: true
       base:
-        description: The branch to sweep; the scratch branch takes writes before the cut-over
+        description: The branch to sweep; the scratch branch takes writes while MERGE_QUEUE is off
         type: choice
         options: [main, merge-queue-dry-run]
         default: main
+      smoke_trigger_test_pr:
+        description: Your own open pull request number; post one test comment on it with the smoke trigger token and skip the sweep
+        type: string
+        default: ""
   # zizmor: ignore[dangerous-triggers] - the job checks out the default
   # branch only (the script) and reads pull-request state through the API;
   # no pull-request content reaches the write token's context.
@@ -70,13 +89,14 @@ jobs:
     name: Reconcile the merge queue with the labels
     # The repository guard, required of a credentialed workflow that starts
     # on its own (AGENTS.md, Pull Request Hygiene); `vars.` makes this one
-    # credentialed. Before the switch is on, a manual run may log only, or
+    # credentialed. While the switch is off, a manual run may log only, or
     # write to the scratch branch.
     if: >-
       github.repository == 'gke-labs/kube-agents' &&
       (vars.MERGE_QUEUE == 'on' ||
         (github.event_name == 'workflow_dispatch' &&
           (inputs.dry_run || inputs.base == 'merge-queue-dry-run'))) &&
+      !inputs.smoke_trigger_test_pr &&
       (github.event_name != 'pull_request_target' ||
         github.event.label.name == 'lgtm' ||
         github.event.label.name == 'approved' ||
@@ -105,13 +125,29 @@ jobs:
       - name: Mint the enqueue token
         id: enqueue-token
         if: ${{ !inputs.dry_run }}
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.MERGE_QUEUE_APP_ID }}
           private-key: ${{ secrets.MERGE_QUEUE_APP_PRIVATE_KEY }}
           permission-pull-requests: write
           permission-contents: write
           permission-workflows: write
+
+      # Separate least-privilege token for posting `/test pull-kube-agents-smoke-test`
+      # when on-demand smoke triggering is enabled on `main` (no contents or workflows
+      # write). Skipped while `vars.SMOKE_TRIGGER_MODE` is unset/`off`, on dry runs,
+      # or on `merge-queue-dry-run`. `continue-on-error: true` keeps a transient mint
+      # error from aborting auto-merge/dequeue; `merge_gate.py` still detects the
+      # empty token and exits 1 so scheduled/dispatched runs go red.
+      - name: Mint the smoke trigger token
+        id: smoke-trigger-token
+        continue-on-error: true
+        if: ${{ !inputs.dry_run && inputs.base != 'merge-queue-dry-run' && (vars.SMOKE_TRIGGER_MODE == 'approval' || vars.SMOKE_TRIGGER_MODE == 'push') }}
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.MERGE_QUEUE_APP_ID }}
+          private-key: ${{ secrets.MERGE_QUEUE_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
 
       # On `pull_request_target` the run's check sits on the head of the pull
       # request whose label started it, and a failure is about the whole
@@ -123,6 +159,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SMOKE_PIN_NOT_BEFORE: ${{ vars.SMOKE_PIN_NOT_BEFORE }}
+          SMOKE_TRIGGER_MODE: ${{ vars.SMOKE_TRIGGER_MODE }}
+          SMOKE_SAMPLE_PCT: ${{ vars.SMOKE_SAMPLE_PCT }}
+          SMOKE_EAGER_RE: ${{ vars.SMOKE_EAGER_RE }}
+          SMOKE_TRIGGER_ALLOW_EXTERNAL: ${{ vars.SMOKE_TRIGGER_ALLOW_EXTERNAL }}
+          SMOKE_TRIGGER_TOKEN: ${{ steps.smoke-trigger-token.outputs.token }}
           ENQUEUE_TOKEN: ${{ steps.enqueue-token.outputs.token }}
           ACTOR: ${{ steps.enqueue-token.outputs.app-slug }}
           DRY_RUN: ${{ inputs.dry_run }}
@@ -132,3 +173,44 @@ jobs:
           set -- "$@" sweep --base "$BASE"
           if [ -n "$ACTOR" ]; then set -- "$@" --actor "$ACTOR"; fi
           python3 scripts/merge_gate.py "$@"
+
+  # The check before `vars.SMOKE_TRIGGER_MODE` is switched on (header comment).
+  # Its `GITHUB_TOKEN` only reads; the comment is posted with the token minted
+  # here, the same grant the sweep job mints for its `/test` comment.
+  smoke-trigger-test:
+    name: Post one test comment with the smoke trigger token
+    if: >-
+      github.repository == 'gke-labs/kube-agents' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.smoke_trigger_test_pr
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # check out the default branch: the script
+      pull-requests: read # read the pull request's state and author
+    steps:
+      - name: Checkout the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Mint the smoke trigger token
+        id: smoke-trigger-token
+        if: ${{ !inputs.dry_run }}
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.MERGE_QUEUE_APP_ID }}
+          private-key: ${{ secrets.MERGE_QUEUE_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+
+      - name: Post the test comment
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SMOKE_TRIGGER_TOKEN: ${{ steps.smoke-trigger-token.outputs.token }}
+          TEST_PR: ${{ inputs.smoke_trigger_test_pr }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then set -- --dry-run; fi
+          python3 scripts/merge_gate.py "$@" smoke-trigger-test --number="$TEST_PR" --actor="$TRIGGERING_ACTOR"

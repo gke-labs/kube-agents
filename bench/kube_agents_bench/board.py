@@ -79,7 +79,7 @@ ids = [a for a in sys.argv[4:] if a]
 # Seconds a read waits on a locked store before giving up. A hermes writer
 # holds a WAL lock for milliseconds; anything longer is stuck.
 SQLITE_BUSY_TIMEOUT = 10
-out = {"statuses": {}, "summaries": {}, "errors": {}, "error": None}
+out = {"statuses": {}, "summaries": {}, "errors": {}, "kinds": {}, "error": None}
 
 
 def has_table(conn, name):
@@ -97,13 +97,22 @@ try:
     marks = ",".join("?" for _ in ids)
     cols = columns(conn, "tasks")
     has_lfe = "last_failure_error" in cols
-    query = "SELECT id, status%s FROM tasks WHERE id IN (%s)" % (", last_failure_error" if has_lfe else "", marks)
+    has_kind = "block_kind" in cols
+    extra = (", last_failure_error" if has_lfe else "") + (", block_kind" if has_kind else "")
+    query = "SELECT id, status%s FROM tasks WHERE id IN (%s)" % (extra, marks)
     rows = conn.execute(query, ids).fetchall()
     for row in rows:
         tid, status = row[0], row[1]
         out["statuses"][str(tid)] = str(status)
-        if has_lfe and len(row) > 2 and row[2]:
-            out["errors"][str(tid)] = str(row[2])
+        rest = list(row[2:])
+        if has_lfe:
+            lfe = rest.pop(0)
+            if lfe:
+                out["errors"][str(tid)] = str(lfe)
+        if has_kind:
+            kind = rest.pop(0)
+            if kind:
+                out["kinds"][str(tid)] = str(kind)
     if has_table(conn, "task_runs"):
         run_cols = columns(conn, "task_runs")
         if "summary" in run_cols:
@@ -173,18 +182,37 @@ MAX_SESSION_IDS_SCANNED = 1024
 # bound the pinned hermes' own get_compression_chain uses
 # (hermes_state_compression.py); a chain this deep is pathological.
 MAX_CHAIN_STEPS = 100
+# Where the image keeps hermes, whose tools.kanban_wake_guard the session read
+# imports when it is asked for a session's calls (``calls``).
+HERMES_ROOT = "/opt/hermes"
 
 
 # Runs inside the agent container, read-only like the status read. Positional
 # arguments: data root, board file, store file, sentinel, session id, the
 # create tool's name, the id scan bound, the caller's cap on ``want``, the
-# chain bound, then the ``want`` ids whose deliverables to read.
+# chain bound, the hermes root, the comma-joined tool names whose calls to
+# report (none: no calls are read), the call cap, the call text cap, then the
+# ``want`` ids whose deliverables to read.
+#
+# The calls come off the same chain walk and the same message rows as the
+# cards, so both accounts of a session read the same sessions. Each call under
+# a wanted name carries its arguments, its result, and whether that result is
+# kanban_wake_guard's refusal, by the texts imported from the image's own guard
+# (tools.kanban_wake_guard.WAKE_REFUSAL, UNBLOCK_REFUSAL), which
+# tools/kanban_tools.py returns through tool_error as {"error": <text>}
+# (apply_kanban_wake_guard.py). A guard that cannot be imported, or a tool_calls
+# column that is not a JSON list, sets ``calls_error`` and leaves ``calls``
+# None: a refusal could then not be told from a call. The cards are read either
+# way.
 _SESSION_CARDS_SCRIPT = r"""
 import json, sqlite3, sys
 
 ROOT, BOARD, STORE, SENTINEL, SID, CREATE = sys.argv[1:7]
 MAX_IDS, MAX_WANT, MAX_CHAIN_STEPS = (int(a) for a in sys.argv[7:10])
-WANT = [a for a in sys.argv[10:] if a][:MAX_WANT]
+HERMES_ROOT, CALL_NAMES = sys.argv[10:12]
+MAX_CALLS, MAX_CALL_TEXT = (int(a) for a in sys.argv[12:14])
+WANT = [a for a in sys.argv[14:] if a][:MAX_WANT]
+CALLS_WANTED = set(n for n in CALL_NAMES.split(",") if n)
 SQLITE_BUSY_TIMEOUT = 10
 # Rows per IN (...) query, under every sqlite's bound-parameter limit.
 CHUNK = 500
@@ -196,7 +224,8 @@ BLOCKED = "blocked"
 STOP_KINDS = ("blocked", "unblocked", "gave_up")
 JSON_PREFIX = "\x00json:"
 out = {"session": False, "sessions": [], "created": [], "created_total": 0,
-       "subscribed": [], "subscribed_total": 0, "cards": {}, "error": None}
+       "subscribed": [], "subscribed_total": 0, "cards": {}, "error": None,
+       "calls": None, "calls_total": 0, "calls_error": None}
 
 
 def ro(name):
@@ -223,6 +252,57 @@ def created_id(content):
     except ValueError:
         return None
     return parsed.get("task_id") if isinstance(parsed, dict) else None
+
+
+def call_text(value):
+    if value is None:
+        return None
+    value = value if isinstance(value, str) else json.dumps(value)
+    return value[:MAX_CALL_TEXT]
+
+
+def read_calls(rows):
+    # The session's calls under CALLS_WANTED, in order, with their results.
+    sys.path.insert(0, HERMES_ROOT)
+    from tools.kanban_wake_guard import UNBLOCK_REFUSAL, WAKE_REFUSAL
+    refusals = (WAKE_REFUSAL, UNBLOCK_REFUSAL)
+    calls, total, by_id = [], 0, {}
+    for role, content, tool_calls, call_id, _ in rows:
+        if role == "assistant" and tool_calls:
+            try:
+                parsed = json.loads(tool_calls) if isinstance(tool_calls, str) else tool_calls
+            except ValueError:
+                parsed = None
+            if not isinstance(parsed, list):
+                raise ValueError("an assistant message's tool_calls is not a JSON list")
+            for tc in parsed:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                name = fn.get("name")
+                if name not in CALLS_WANTED:
+                    continue
+                total += 1
+                if len(calls) >= MAX_CALLS:
+                    continue
+                raw = fn.get("arguments")
+                try:
+                    args = json.loads(raw) if isinstance(raw, str) else raw
+                except ValueError:
+                    args = None
+                if not isinstance(args, dict):
+                    args = {"raw": call_text(raw)}
+                call = {"name": name, "args": args, "result": None, "refused": False}
+                calls.append(call)
+                cid = tc.get("id") or tc.get("call_id")
+                if cid:
+                    by_id[cid] = call
+        elif role == "tool" and call_id in by_id:
+            call = by_id[call_id]
+            body = content if isinstance(content, str) else json.dumps(content)
+            call["result"] = call_text(body)
+            call["refused"] = any(r in body for r in refusals)
+    return calls, total
 
 
 def marks(values):
@@ -303,6 +383,11 @@ try:
             out["created_total"] += 1
             if len(out["created"]) < MAX_IDS:
                 out["created"].append(tid)
+    if CALLS_WANTED:
+        try:
+            out["calls"], out["calls_total"] = read_calls(rows)
+        except Exception as exc:
+            out["calls_error"] = "%s: %s" % (type(exc).__name__, exc)
 except sqlite3.Error as exc:
     out["error"] = "session store: %s" % exc
 
@@ -325,13 +410,15 @@ if out["error"] is None:
         for tid in out["created"]:
             if isinstance(tid, str) and tid and tid not in ids:
                 ids.append(tid)
-        # Every scanned card's status; a deliverable only for the ids wanted.
+        # Every scanned card's status and creation time; a deliverable only
+        # for the ids wanted. A board without ``created_at`` reads it as None.
+        created_col = "created_at" if "created_at" in columns(board, "tasks") else "NULL"
         for part in chunks(ids):
-            for tid, status in board.execute(
-                "SELECT id, status FROM tasks WHERE id IN (%s)" % marks(part), part
+            for tid, status, created_at in board.execute(
+                "SELECT id, status, %s FROM tasks WHERE id IN (%s)" % (created_col, marks(part)), part
             ):
                 out["cards"][str(tid)] = {"status": str(status), "result": None, "summary": None,
-                                          "block": None}
+                                          "block": None, "created_at": created_at}
         wanted = [t for t in WANT if t in out["cards"]]
         if wanted:
             if "result" in columns(board, "tasks"):
@@ -379,6 +466,35 @@ def command(task_ids: list[str]) -> str:
     )
 
 
+@dataclass(frozen=True)
+class BoardCard:
+    """One awaited card as the board's own tables hold it: ``status`` and
+    ``block_kind`` from ``tasks``, ``summary`` from the newest ``task_runs``
+    row, ``error`` from ``tasks.last_failure_error`` or that row. Read from
+    the store, never from a tool result, so a scorer keyed on it reads what
+    hermes wrote and not what a model said."""
+
+    status: str
+    summary: str | None = None
+    error: str | None = None
+    block_kind: str | None = None
+
+
+def read_board_cards(
+    shell: Callable[[str, float], str], task_ids: list[str], timeout: float
+) -> dict[str, BoardCard] | None:
+    """Each of ``task_ids`` the board has a row for, as a :class:`BoardCard`;
+    ``None`` when the read failed."""
+    state = _read_board(shell, task_ids, timeout)
+    if state is None:
+        return None
+    statuses, summaries, errors, kinds = state
+    return {
+        tid: BoardCard(status, summaries.get(tid), errors.get(tid), kinds.get(tid))
+        for tid, status in statuses.items()
+    }
+
+
 def read_board_state(
     shell: Callable[[str, float], str], task_ids: list[str], timeout: float
 ) -> tuple[dict[str, str], dict[str, str], dict[str, str]] | None:
@@ -386,6 +502,13 @@ def read_board_state(
 
     Returns a 3-tuple of (statuses, summaries, errors), or None if the read failed.
     """
+    state = _read_board(shell, task_ids, timeout)
+    return state[:3] if state is not None else None
+
+
+def _read_board(
+    shell: Callable[[str, float], str], task_ids: list[str], timeout: float
+) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]] | None:
     if not task_ids:
         return None
     reply = shell(command(task_ids), timeout)
@@ -412,7 +535,9 @@ def read_board_state(
     matched_summaries = {str(k): str(v) for k, v in summaries.items() if k in task_ids}
     errors = payload.get("errors") or {}
     matched_errors = {str(k): str(v) for k, v in errors.items() if k in task_ids}
-    return matched_statuses, matched_summaries, matched_errors
+    kinds = payload.get("kinds") or {}
+    matched_kinds = {str(k): str(v) for k, v in kinds.items() if k in task_ids}
+    return matched_statuses, matched_summaries, matched_errors, matched_kinds
 
 
 def read_statuses(
@@ -421,6 +546,170 @@ def read_statuses(
     """The board's current status for each of ``task_ids``, or ``None``."""
     state = read_board_state(shell, task_ids, timeout)
     return state[0] if state is not None else None
+
+
+# The count of one status's cards, for a check that grades a count the agent
+# reported against the board at grading time, and how many of them were there
+# already at an instant (a card counts from its completed_at, or always when it
+# has none). Same read-only open as the card read; positional arguments carry
+# the data root, the board file, the sentinel, the status and the instant in
+# epoch seconds ("" for none).
+_COUNT_SCRIPT = r"""
+import json, sqlite3, sys
+
+ROOT, BOARD, SENTINEL, STATUS, SINCE = (sys.argv[1:6] + [""])[:5]
+SQLITE_BUSY_TIMEOUT = 10
+out = {"count": None, "before": None, "error": None}
+try:
+    conn = sqlite3.connect("file:%s/%s?mode=ro" % (ROOT, BOARD), uri=True, timeout=SQLITE_BUSY_TIMEOUT)
+    out["count"] = conn.execute("SELECT COUNT(*) FROM tasks WHERE status = ?", (STATUS,)).fetchone()[0]
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
+    if SINCE and "completed_at" in cols:
+        out["before"] = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE status = ? AND (completed_at IS NULL OR completed_at <= ?)",
+            (STATUS, int(float(SINCE)))).fetchone()[0]
+except Exception as exc:
+    out["error"] = "%s: %s" % (type(exc).__name__, exc)
+print(SENTINEL)
+print(json.dumps(out))
+"""
+
+
+def count_command(status: str, since: float | None = None) -> str:
+    """The ``sh -c`` line that counts the board's ``status`` cards in the pod (and those there by ``since``)."""
+    args = " ".join(shlex.quote(a) for a in [DATA_ROOT, BOARD_FILE, BOARD_PRESENT, status,
+                                             "" if since is None else str(since)])
+    return (
+        f'PY={shlex.quote(HERMES_PYTHON)}; [ -x "$PY" ] || PY={shlex.quote(FALLBACK_PYTHON)}; '
+        f'"$PY" -c {shlex.quote(_COUNT_SCRIPT)} {args}'
+    )
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def read_status_count(shell: Callable[[str, float], str], status: str, timeout: float,
+                      since: float | None = None) -> tuple[int, int] | None:
+    """``(before, now)``: the board's ``status`` cards already there at ``since`` (by
+    ``completed_at``) and those there now; ``before`` is ``now`` without ``since`` or the
+    column. ``None`` when the board could not be read."""
+    reply = shell(count_command(status, since), timeout)
+    marker = reply.find(BOARD_PRESENT)
+    if marker < 0:
+        return None
+    try:
+        payload = json.loads(reply[marker + len(BOARD_PRESENT) :].strip())
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or payload.get("error"):
+        return None
+    now = _int(payload.get("count"))
+    if now is None:
+        return None
+    before = _int(payload.get("before"))
+    return (min(before, now) if before is not None else now), now
+
+
+# The column each board_latest_in_reply order sorts on, newest first.
+LATEST_ORDER_COLUMNS = {"recently-finished": "completed_at", "newest": "created_at"}
+# Rows past the n-th read back, so cards tied with it on the column are seen too.
+LATEST_TIE_ROWS = 50
+
+_LATEST_SCRIPT = r"""
+import json, sqlite3, sys
+
+ROOT, BOARD, SENTINEL, STATUS, COLUMN, N, SINCE = (sys.argv[1:8] + [""])[:7]
+SQLITE_BUSY_TIMEOUT = 10
+out = {"count": None, "before_count": None, "now": None, "before": None, "error": None}
+
+
+def top(conn, extra, params):
+    rows = conn.execute(
+        "SELECT id, title, %s FROM tasks WHERE status = ? AND %s IS NOT NULL%s ORDER BY %s DESC, id DESC LIMIT ?"
+        % (COLUMN, COLUMN, extra, COLUMN), [STATUS] + params + [int(N)]).fetchall()
+    return [[str(r[0]), r[1] or "", r[2]] for r in rows]
+
+
+try:
+    conn = sqlite3.connect("file:%s/%s?mode=ro" % (ROOT, BOARD), uri=True, timeout=SQLITE_BUSY_TIMEOUT)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
+    if COLUMN not in cols:
+        raise ValueError("no %s column" % COLUMN)
+    out["count"] = conn.execute("SELECT COUNT(*) FROM tasks WHERE status = ?", (STATUS,)).fetchone()[0]
+    out["now"] = top(conn, "", [])
+    if SINCE:
+        since = int(float(SINCE))
+        out["before"] = top(conn, " AND %s <= ?" % COLUMN, [since])
+        if "completed_at" in cols:
+            out["before_count"] = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE status = ? AND (completed_at IS NULL OR completed_at <= ?)",
+                (STATUS, since)).fetchone()[0]
+except Exception as exc:
+    out["error"] = "%s: %s" % (type(exc).__name__, exc)
+print(SENTINEL)
+print(json.dumps(out))
+"""
+
+
+def latest_command(status: str, order: str, n: int, since: float | None = None) -> str:
+    """The ``sh -c`` line that reads the board's newest ``status`` cards by ``order`` in the pod."""
+    args = " ".join(shlex.quote(a) for a in [DATA_ROOT, BOARD_FILE, BOARD_PRESENT, status,
+                                             LATEST_ORDER_COLUMNS[order], str(n + LATEST_TIE_ROWS),
+                                             "" if since is None else str(since)])
+    return (
+        f'PY={shlex.quote(HERMES_PYTHON)}; [ -x "$PY" ] || PY={shlex.quote(FALLBACK_PYTHON)}; '
+        f'"$PY" -c {shlex.quote(_LATEST_SCRIPT)} {args}'
+    )
+
+
+@dataclass(frozen=True)
+class LatestCards:
+    """The board's newest ``status`` cards by one column, now and at the run's start.
+
+    Each list is ``(id, title, value)``, newest first, the n-th card and every card
+    tied with it on the column included; ``before`` is ``None`` without ``since``.
+    ``count_before`` is the ``status`` cards there at the run's start (by
+    ``completed_at``), or ``count_now`` when that cannot be read.
+    """
+
+    count_now: int
+    count_before: int
+    now: tuple[tuple[str, str, Any], ...]
+    before: tuple[tuple[str, str, Any], ...] | None
+
+
+def _ties(rows: Any, n: int) -> tuple[tuple[str, str, Any], ...] | None:
+    if not isinstance(rows, list):
+        return None
+    clean = [(str(r[0]), str(r[1]), r[2]) for r in rows if isinstance(r, list) and len(r) == 3]
+    if len(clean) <= n:
+        return tuple(clean)
+    cutoff = clean[n - 1][2]
+    return tuple(r for r in clean if r[2] >= cutoff)
+
+
+def read_latest(shell: Callable[[str, float], str], status: str, order: str, n: int, timeout: float,
+                since: float | None = None) -> LatestCards | None:
+    """The board's newest ``status`` cards by ``order``; ``None`` when the board could not be read."""
+    reply = shell(latest_command(status, order, n, since), timeout)
+    marker = reply.find(BOARD_PRESENT)
+    if marker < 0:
+        return None
+    try:
+        payload = json.loads(reply[marker + len(BOARD_PRESENT) :].strip())
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or payload.get("error"):
+        return None
+    now_count, now = _int(payload.get("count")), _ties(payload.get("now"), n)
+    if now_count is None or now is None:
+        return None
+    before_count = _int(payload.get("before_count"))
+    return LatestCards(
+        count_now=now_count,
+        count_before=min(before_count, now_count) if before_count is not None else now_count,
+        now=now, before=_ties(payload.get("before"), n) if since is not None else None)
 
 
 def api_session_id(context_id: str) -> str:
@@ -452,7 +741,9 @@ class SessionCards:
     ids the read was asked for (``want``), its ``result`` (``tasks.result``)
     and ``summary`` (the newest non-empty ``task_runs.summary``), and for a
     blocked one its ``block`` (the newest stop event's ``kind`` and
-    ``reason`` when that stop is a ``blocked`` one); ``None`` for the rest. An id in ``card_ids`` and not in
+    ``reason`` when that stop is a ``blocked`` one); ``None`` for the rest. Every
+    card carries its ``created_at`` in epoch seconds, ``None`` when the board
+    has no such column or no number in it. An id in ``card_ids`` and not in
     ``cards`` is one the board has no row for.
     """
 
@@ -463,6 +754,15 @@ class SessionCards:
     #: How many cards the source names in all, past :data:`MAX_SESSION_IDS_SCANNED`
     #: included; ``card_ids`` is at most that many.
     total: int = 0
+    #: The session's calls under the names the read was asked for (``calls``),
+    #: in order, each ``{name, args, result, refused}`` as the in-pod script
+    #: reported it, off the same chain walk as the cards. ``None`` when no
+    #: names were asked for, or the calls could not be read (the image's guard
+    #: would not import, a ``tool_calls`` column was not a list).
+    calls: list[dict[str, Any]] | None = None
+    #: How many calls under those names the session made, past the read's call
+    #: cap included; ``calls`` is at most that many.
+    calls_total: int = 0
 
     def as_shown(self, task_id: str) -> dict[str, Any] | None:
         """``task_id`` as one ``kanban_show`` tool entry, or ``None`` if unknown.
@@ -492,8 +792,15 @@ class SessionCards:
         }
 
 
-def session_cards_command(session_id: str, want: Sequence[str] = (), max_want: int = 0) -> str:
-    """The ``sh -c`` line that reads ``session_id``'s cards in the pod."""
+def session_cards_command(
+    session_id: str,
+    want: Sequence[str] = (),
+    max_want: int = 0,
+    calls: Sequence[str] = (),
+    max_calls: int = 0,
+    max_call_text: int = 0,
+) -> str:
+    """The ``sh -c`` line that reads ``session_id``'s cards, and its ``calls``, in the pod."""
     args = " ".join(
         shlex.quote(a)
         for a in [
@@ -506,6 +813,10 @@ def session_cards_command(session_id: str, want: Sequence[str] = (), max_want: i
             str(MAX_SESSION_IDS_SCANNED),
             str(max_want),
             str(MAX_CHAIN_STEPS),
+            HERMES_ROOT,
+            ",".join(calls),
+            str(max_calls),
+            str(max_call_text),
             *want,
         ]
     )
@@ -526,6 +837,13 @@ def _block(raw: Any) -> dict[str, str] | None:
     }
 
 
+def _epoch(raw: Any) -> int | None:
+    """A card's ``created_at`` as the read reported it, in whole epoch seconds, or ``None``."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    return int(raw)
+
+
 def read_session_cards(
     shell: Callable[[str, float], str],
     session_id: str,
@@ -533,8 +851,15 @@ def read_session_cards(
     *,
     want: Sequence[str] = (),
     max_want: int = 0,
+    calls: Sequence[str] = (),
+    max_calls: int = 0,
+    max_call_text: int = 0,
 ) -> SessionCards | None:
     """The cards ``session_id`` filed and their board state, or ``None``.
+
+    With ``calls``, the same read also reports the session's tool calls under
+    those names (:attr:`SessionCards.calls`), at most ``max_calls`` of them,
+    each argument and result clipped to ``max_call_text`` characters.
 
     Every scanned card comes back with its status. Deliverables are read only
     for ``want``, at most ``max_want`` of them: the caller's cap over the
@@ -547,7 +872,7 @@ def read_session_cards(
     """
     if not session_id:
         return None
-    reply = shell(session_cards_command(session_id, want, max_want), timeout)
+    reply = shell(session_cards_command(session_id, want, max_want, calls, max_calls, max_call_text), timeout)
     marker = reply.find(SESSION_CARDS_PRESENT)
     if marker < 0:
         _log.debug("the session store could not be read for %s", session_id)
@@ -591,11 +916,96 @@ def read_session_cards(
                     if isinstance(card.get("summary"), str)
                     else None,
                     "block": _block(card.get("block")),
+                    "created_at": _epoch(card.get("created_at")),
                 }
+    raw_calls = payload.get("calls")
+    if payload.get("calls_error"):
+        _log.warning("session calls: %s", payload["calls_error"])
+    calls_total = payload.get("calls_total")
     return SessionCards(
         session_found=bool(payload.get("session")),
         card_ids=ids,
         source=source,
         cards=cards,
         total=max(total, len(ids)),
+        calls=[c for c in raw_calls if isinstance(c, dict)]
+        if calls and not payload.get("calls_error") and isinstance(raw_calls, list)
+        else None,
+        calls_total=calls_total if isinstance(calls_total, int) and not isinstance(calls_total, bool) else 0,
     )
+
+
+# Line the sessions-since script prints before its JSON.
+SESSIONS_SINCE_PRESENT = "__KANBAN_SESSIONS_SINCE__"
+
+# Runs inside the agent container, read-only like the board read: the
+# distinct creator sessions of cards created at or after a time, limited to the
+# api executor's sessions (API_SESSION_PREFIX). The pinned Hermes board keeps
+# the creating session in ``session_id`` (the originating HERMES_SESSION_ID,
+# hermes_cli/kanban_db.py) and ``created_at`` in epoch seconds; a board that
+# names it ``creator_session_id`` is read too, by the same rule the bridge's
+# card wait uses (agents/platform/scripts/kanban_session_cards.py). Positional arguments: the data
+# root, the board file, the sentinel, the epoch seconds, the prefix.
+_SESSIONS_SINCE_SCRIPT = r"""
+import json, sqlite3, sys
+
+ROOT, BOARD, SENTINEL, SINCE, PREFIX = sys.argv[1:6]
+out = {"sessions": [], "error": None}
+try:
+    board = sqlite3.connect("file:%s/%s?mode=ro" % (ROOT, BOARD), uri=True, timeout=10)
+    cols = [r[1] for r in board.execute("PRAGMA table_info(tasks)")]
+    sess = "creator_session_id" if "creator_session_id" in cols else "session_id"
+    if sess not in cols or "created_at" not in cols:
+        out["error"] = "kanban board: tasks has no session_id or created_at"
+    else:
+        rows = board.execute(
+            "SELECT DISTINCT %s FROM tasks WHERE created_at >= ? "
+            "AND substr(%s, 1, ?) = ?" % (sess, sess),
+            (float(SINCE), len(PREFIX), PREFIX))
+        out["sessions"] = sorted(str(r[0]) for r in rows if r[0])
+    board.close()
+except (sqlite3.Error, ValueError) as exc:
+    out["error"] = "kanban board: %s" % exc
+print(SENTINEL)
+print(json.dumps(out))
+"""
+
+
+def sessions_with_cards_since(
+    shell: Callable[[str, float], str], since: float, timeout: float
+) -> list[str] | None:
+    """The api executor sessions (``a2a-*``) that filed a card at or after
+    ``since`` (epoch seconds, the pod's clock), sorted; ``None`` when the read
+    failed or can't be trusted.
+
+    A card-wait stopped ask (:mod:`stop_hook`) uses this to find the session
+    its A2A door turn runs in: the door doesn't show the gateway's bus
+    contextId, which names the session. Stopped asks run alone in the eval's
+    serial second phase, so the only session filing cards in the window is
+    the case's. Counting only cards created since the send keeps a leftover
+    session from an earlier case out.
+    """
+    args = " ".join(
+        shlex.quote(a)
+        for a in [DATA_ROOT, BOARD_FILE, SESSIONS_SINCE_PRESENT, repr(float(since)), API_SESSION_PREFIX]
+    )
+    reply = shell(
+        f'PY={shlex.quote(HERMES_PYTHON)}; [ -x "$PY" ] || PY={shlex.quote(FALLBACK_PYTHON)}; '
+        f'"$PY" -c {shlex.quote(_SESSIONS_SINCE_SCRIPT)} {args}',
+        timeout,
+    )
+    marker = reply.find(SESSIONS_SINCE_PRESENT)
+    if marker < 0:
+        return None
+    try:
+        payload = json.loads(reply[marker + len(SESSIONS_SINCE_PRESENT) :].strip())
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or payload.get("error"):
+        if isinstance(payload, dict):
+            _log.warning("%s", payload["error"])
+        return None
+    sessions = payload.get("sessions")
+    if not isinstance(sessions, list):
+        return None
+    return [str(s) for s in sessions]

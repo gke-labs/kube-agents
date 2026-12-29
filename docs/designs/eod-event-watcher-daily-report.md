@@ -54,20 +54,24 @@ the entry records:
 chat relay partial: the report did not reach slack. Delivered — do not re-run to resend.
 ```
 
-The home channel is set either by the
-CR — `spec.integration.googleChat.homeChannel`, which the operator renders into the pod as
-`GOOGLE_CHAT_HOME_CHANNEL` — or by running `/sethome` in the channel you want it in. Under
-`spec.mode: next` `/sethome` does not reach the gateway, so for the platform the gateway holds the CR
-field is the only way. The operator renders the Google Chat field into the gateway as
+The home channel is the CR field (`spec.integration.googleChat.homeChannel` or
+`spec.integration.slack.homeChannel`) or a channel or space the gateway learned from a mention.
+`/sethome` does not reach the gateway. The operator renders the Google Chat field into the gateway as
 `A2A_GCHAT_HOME_CHANNEL` rather than into the agent, so there the check below reads `<unset>`; read
-`spec.integration.googleChat.homeChannel` on the `PlatformAgent` instead. A `next` install whose
-only chat platform is the gateway's and has no home channel gets no send at all: the error names the
-platform and the field, as in
-`composed but not delivered to slack (no home channel: set spec.integration.slack.homeChannel / SLACK_HOME_CHANNEL)`.
-A malformed home channel gets the same refusal without the platform. Every entry
+`spec.integration.googleChat.homeChannel` on the `PlatformAgent` instead. The operator names every armed platform in
+`A2A_NOTIFY_CONVERSATIONS` and every armed platform with a home channel set on the CR in
+`A2A_NOTIFY_PLATFORM`; the agent adds a platform whose home the gateway learned, and with no
+home anywhere, every armed platform keeps the posts for its digest. So an
+install whose gateway holds no platform with a home channel sends anyway: the gateway refuses the
+recap, keeps it, and names it in the digest it posts once a home channel is set; the recorded error
+is the relay's `composed but not delivered to <platform>`, as above. Alerts on such an install are
+sent too, refused and kept, and the recap lists each as not delivered with the keep as the reason
+(`kept by the gateway for its digest`); the headless class below is the install with no chat platform
+at all. A malformed home channel
+leaves the agent unrouted: the relay answers that no route exists and the gateway is never asked. Every entry
 on the roster shipping `deliver: "chat"` takes this route; nothing about it is specific to
 `no_agent`. It matters here because the recap is the only place a filtered event is ever reported,
-so an install without a home channel loses those events entirely rather than seeing them late.
+so an install without a home channel sees those events late, in the digest, rather than never.
 Check before relying on the recap:
 
 ```bash
@@ -89,14 +93,28 @@ Every number comes from one table: `intercepted_events` in `session_kv.db`
 (`/var/lib/kube-agents/session/session_kv.db`), written by the `session_kv_server.py` REST bridge on
 port 8699. It holds one row per event the watcher forwarded, with `notified` recording whether that
 event was announced in chat (`1`), held back or failed (`0`), or dispatched headlessly on an install
-with no chat platform enabled (`2`, `NOTIFIED_HEADLESS`). It has other writers — the drift detector's `gitops-drift` injects
-land in the same table under `reason = 'OutOfBandChange'`, and `controller-stall` injects (see
+with no chat platform enabled (`2`, `NOTIFIED_HEADLESS`). ComputeClass stockout alerts offered by
+the event watcher on `/v1/triage-gate` also land here under `reason = 'CCCStockout'`
+(`object_kind = 'ComputeClass'`, `occurrences = 1`) and stay counted in the recap. It has other
+writers — the drift detector's `gitops-drift` injects land in the same table under
+`reason = 'OutOfBandChange'`, and `controller-stall` injects (see
 [stall-watch-inject.md](stall-watch-inject.md)) under `reason = 'ControllerStall'` — and the
-generator excludes those rows before it counts
-anything, so every number below is still the watcher's alone. That exclusion is
+generator excludes those rows before it counts anything, so every number below is still the
+watcher's alone. Rows marked `excluded = 1` are the
+events an alert-exclude rule held back in the watcher, which it posts to `POST /v1/excluded-events`
+without a session; they are counted on a line of their own and in no other number (see
+[What this recap does not report](#what-this-recap-does-not-report)). That exclusion is
 load-bearing: this card is titled as the watcher's recap and says "Forwarded N events", and a
 drift record is not an event the watcher forwarded. [`agents/platform/docs/session_management.md`](../../agents/platform/docs/session_management.md) is
 canonical for the schema and the ingestion flow it records.
+
+The same rows answer a question on demand. The Platform Agent's `get_alert_history` tool
+([`platform_mcp_server.py`](../../agents/platform/scripts/platform_mcp_server.py)) reads one page
+of `GET /v1/intercepted-events` over a window (its `since`), and the
+[`alert-history`](../../agents/platform/skills/alert-history/SKILL.md) skill is how "what alerts
+fired overnight?" reaches it from any door. The tool is the worker's only route: the sandbox shell
+reaches neither the loopback port nor the file. It excludes nothing, so unlike the recap it also
+returns the drift and stall rows.
 
 Three things are deliberately not sources. The `incidents` table alongside it holds the triage
 report each alerted incident produced, and the recap does not read it: nothing it lists was alerted,
@@ -238,12 +256,19 @@ informational churn. Each is **counted**, on its own line above the body:
   them out (see [Where the numbers come from](#where-the-numbers-come-from)).
   `clean_workload_name` in
   [`session_kv_server.py`](../../agents/platform/scripts/session_kv_server.py) sets the workload
-  name. It changes only Pod names, with two rules, and keeps all other names as they are:
+  name. It changes only Pod names, with three rules, and keeps all other names as they are:
   - A Pod name that ends in a segment of eight to ten hexadecimal characters and then a segment of
     five characters loses both segments. Thus, the pods of one Deployment fold into one workload.
     The pods of all the runs of one CronJob also fold into one workload, because the run minute
     has eight digits.
-  - If the first rule does not apply, a Pod name that ends in a segment of five lowercase letters
+  - Kubernetes cuts a generated Pod name at 63 characters. With a hash of ten characters, the pod
+    of a Deployment with a name of 47 to 56 characters ends in what is left of the hash and then
+    the five characters, with no hyphen between them. A Pod name of exactly 63 characters with
+    that ending loses it when four or more characters of the hash are left (a Deployment name of
+    up to 53 characters). With fewer, the start of a name segment can pass for a hash, and the Pod
+    name stays as it is. The rule reads only the name, so a last segment that starts with four or
+    more characters that a hash can hold also loses its end.
+  - If no rule above applies, a Pod name that ends in a segment of five lowercase letters
     or digits loses that segment. Thus, the pods of one DaemonSet (`fluentd-x7k2p`) fold into one
     workload, and the pod of a one-off Job folds to the Job name. The rule also removes a word of
     five letters, so the pods `ingest-batch` and `ingest-queue` both become `ingest` and count as
@@ -261,7 +286,7 @@ informational churn. Each is **counted**, on its own line above the body:
   metric that does not exist.
 
 A third class exists on a headless install (`platforms.google_chat.enabled: false` and
-`platforms.slack.enabled: false` with no `A2A_NOTIFY_PLATFORM` route): **alerts dispatched without
+`platforms.slack.enabled: false` with no armed route at all (`A2A_NOTIFY_CONVERSATIONS` empty, so `routed_platforms()` is empty; a single-platform install with no home channel is routed through the fallback and sends)): **alerts dispatched without
 a chat platform** (`notified = 2`, `NOTIFIED_HEADLESS`). `trigger_agent_troubleshooter` stamps `2`
 via `mark_delivery_headless` and queues the triage start without attempting a chat post, and
 `filter_and_aggregate_events` tallies those rows in `dispatched_headless` rather than
@@ -316,6 +341,34 @@ one folded into its workload's open incident (`duplicate_of` set, with
 withheld. The row adds to the headline's forwarded total, and its group is keyed as one that went
 out, so it adds to the group count only when its reason or severity differs from its anchor's, or
 its anchor's chat post failed.
+
+Events that an alert-exclude rule (`spec.harness.eventWatcher.alertExclude`) held back in the watcher
+are counted on their own line, `🔇 N events from M workloads were silenced by alert-exclude rules:`,
+followed by the five workloads that sent the most sightings, each with its count (and its cluster when
+it is not the recap's own), and "and K more workloads" past five. This line names workloads where the
+withheld line does not, and the difference is who decided. The ceiling withheld alerts nobody chose to
+lose, and naming them would make the recap a second place an incident is described. The rules muted
+these events on purpose, at the operator's own request, so a name repeats nothing chat said; and the
+point of the line is to notice a chronic failure that got worse while it was muted, which a bare
+count cannot show. The verb is "silenced", not "held back", because the ✅ line beneath it can say
+that nothing was held back from chat: these events were never offered to chat.
+
+The watcher sends the daemon one record per object and reason per 15 minutes, carrying the sightings
+since its last one, and the daemon adds each to that object's row from the last hour. A row that
+collected for longer would carry sightings from after one recap into a row the next recap does not
+read, since the recap selects rows by when they were created; an hour bounds that loss to the hour at
+the recap's edge. `N` is in sightings, not incidents: the rules run before the watcher's count and
+settle gates, so it includes sightings that would never have alerted. `M` is keyed as the withheld
+line's workloads are. These rows are in no other figure and do not veto the ✅ all-clear or the 🟢
+header: the rules silenced them on purpose. Their clusters are in the scope the header names, and a
+row in a namespace in `EOD_EXCLUDE_NAMESPACES` is left out of the line, as it is out of the
+breakdown. The watcher's `k8s_event_watcher_events_filtered_total{gate="alert_excluded"}` counts them
+per cluster.
+
+Two limits. The watcher keeps its count in memory, so a watcher restart counts the events still
+inside the API server's Event TTL once more. And the rows count toward
+`LEDGER_MAX_ROWS` like every other row, up to 24 per object and reason a day, so a large set of
+chronic excluded keys pushes older rows out of the ledger sooner.
 
 ## Running it by hand
 

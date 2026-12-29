@@ -40,7 +40,7 @@ Use this skill when asked to upgrade the `kube-agents` Platform Agent or operato
   qualify, even for p0 failures or after they approve a post. In each of these cases, hand over the
   draft with the two places the user can send it: the tracker at
   <https://github.com/gke-labs/kube-agents/issues>, where they open the issue themselves, and the
-  feedback form at <https://gke-labs.github.io/kube-agents/feedback>, which needs no GitHub account
+  feedback form at <https://kubeagents.dev/feedback>, which needs no GitHub account
   and is the only path for an enterprise-managed account; do not submit the form for them.
   Eligibility does not grant missing GitHub API permissions; handle denied writes with the
   draft/partial-write fallback below.
@@ -132,11 +132,17 @@ that is not the release being asked for is refused by name.
 - `--upgrade-mode=harness`: one `helm upgrade --reset-values` over the release's recorded values re-tagging the Platform Agent image (`platformAgent.deployment.image.tag`), the shell sandbox image (`agentSandbox.image.tag`) and every plugin image tag the release's values record (`plugins.pubsubPlatform.image.tag`, `plugins.stockoutInvestigator.image.tag`), followed by a read-back of the gateway Deployment's release images against the tag. Requires `jq`.
 - `--upgrade-mode=operator`: applies the chart's CRDs with `kubectl` first (Helm never touches `crds/` on upgrade), then the same `helm upgrade` re-tagging only the operator image. Both modes stop before any of the new release is applied, naming each recorded key the chart's `values.schema.json` refuses as undeclared; on an upgrade that is a renamed or removed setting, so use `--upgrade-mode=full`. `--drop-undeclared-values` drops and names those keys instead, for a rollback to a release that predates them; a later release that declares a dropped key renders it from that chart's default until a full-mode run there.
 - `--upgrade-mode=full` (Default): applies the CRDs, then runs a full `terraform apply` at the new `--image-tag` through the install engine — both image tags move and every setting in `install.env` is re-rendered. This mode additionally requires the `terraform` CLI.
+- `--sizing-profile=PROFILE`: optional override (`auto`, `small`, `medium`, or `fleet`) for `--plan`, `--upgrade-mode=full`, and `--upgrade-mode=harness`; warns when overriding a different `PLATFORM_AGENT_SIZING_PROFILE` in `install.env`. `--upgrade-mode=operator` refuses `--sizing-profile` (exit `1`, because operator mode applies CRDs and re-tags only the operator image). In `--upgrade-mode=harness`, sets `platformAgent.deployment.sizingProfile` if explicit or unset in the release when the installed CRD and target chart schema declare it, and stops exit `1` if explicit against a pre-`sizingProfile` or unreadable CRD (re-run `--upgrade-mode=operator` or `--upgrade-mode=full`) or a target chart schema lacking it. All live modes (`--plan`, `full`, `harness`, `operator`; skipped by offline `--dry-run`) run `report_cluster_sizing_guidance` before acting.
 
 Every mode stops before the Secret backfills when the move leaves behind a commit marked as a
 breaking change (`type!:` or a `BREAKING CHANGE:` footer), as a rollback to an older release
 usually does, and names each one; `--plan` only warns. Show the user the named commits and get
 their consent before re-running with `--allow-breaking-downgrade`.
+
+A full upgrade also stops before the apply when it would destroy the gVisor node pool
+(`ENABLE_GVISOR` resolving to `false` on a Standard install that runs one). Never add
+`--allow-node-pool-destroy` on your own: it is for a user who has said they want the sandbox off.
+Otherwise set `ENABLE_GVISOR="true"` in `install.env`.
 
 A GitLab install needs nothing extra. The upgrade reads the forge, host, project and Secret names
 from `install.env`, needs no token and no CA file, and keeps both Secrets.
@@ -181,6 +187,14 @@ refs such as `latest` and `main` are rejected so the upgrade scripts and contain
 the same revision. A copy of the script carrying no baked version — one built from `main` — has no
 default, and there the flag is the only way to name a revision.
 
+The registry the install pulls from must hold the images at that revision: `ghcr.io` holds releases
+only, so a commit SHA needs `REGISTRY_PREFIX` set to a registry that holds that commit's images.
+Before its first write the run asks the registry (GHCR, or Artifact Registry with the `gcloud`
+login) for each image at the target tag. It stops, with each missing reference listed and nothing
+changed, when an image the install uses is not there; `--plan` reports the same as a warning. Do
+not pass `--skip-image-check` to get past that refusal unless the user confirms the cluster can
+pull those images.
+
 Two flags change what the run targets, and both read differently depending on whether the copy of
 the script carries a baked version. A release copy's version is in place before any flag is parsed,
 with one exception: `upgrade.sh` in a checkout of a release line (`release/<X.Y>`) that has moved
@@ -206,11 +220,8 @@ When `--keep-image-tag` (or a tagless `--plan` whose state records no tag) reads
 agent Deployment, it validates it exactly as a passed one, so an install serving a mutable ref stops the
 run rather than writing that ref into the composition.
 
-## After the Upgrade, and Switching `spec.mode`
+## After the Upgrade
 
 - On an install with Slack, check that Slack answers before reporting success: the log line and
   the DM test (ask a person to send it) in the Upgrade page's
   [Checking the result → Slack](../../../docs/site/src/content/docs/install/upgrade.md#slack).
-- To switch `spec.mode` (`PLATFORM_AGENT_MODE`), follow the Upgrade page's
-  [Switching `spec.mode`](../../../docs/site/src/content/docs/install/upgrade.md#switching-specmode)
-  step by step. Of `upgrade.sh`'s modes only `--upgrade-mode=full` applies the key.

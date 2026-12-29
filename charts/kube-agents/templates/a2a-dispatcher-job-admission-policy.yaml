@@ -1,0 +1,145 @@
+{{- if include "kube-agents.a2aDispatcherJobPolicyEnabled" . }}
+# GENERATED from k8s-operator/config/admission/a2a-dispatcher-job-policy.yaml — do not edit by hand; run `make chart-sync`.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-a2a-dispatcher-job
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: kubeagents.x-k8s.io/v1alpha1
+    kind: DispatchJobTemplate
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["jobs"]
+  matchConditions:
+    - name: is-an-a2a-dispatcher-in-its-profile-namespace
+      expression: >-
+        request.userInfo.username.startsWith('system:serviceaccount:') &&
+        request.userInfo.username.split(':').size() == 4 &&
+        request.userInfo.username.split(':')[3].endsWith('-a2a-dispatcher') &&
+        request.namespace == request.userInfo.username.split(':')[2] + '-profiles'
+  variables:
+    - name: pod
+      expression: "object.spec.template.spec"
+    - name: account
+      expression: "has(object.spec.template.spec.serviceAccountName) ? object.spec.template.spec.serviceAccountName : ''"
+    - name: labels
+      expression: "has(object.spec.template.metadata) && has(object.spec.template.metadata.labels) ? object.spec.template.metadata.labels : {}"
+    - name: isIndex
+      expression: "params.metadata.name == 'kube-agents-dispatch-job-index'"
+    - name: listed
+      expression: >-
+        has(params.spec) && has(params.spec.serviceAccounts) ? params.spec.serviceAccounts : []
+    - name: templateAccount
+      expression: "has(params.spec) && has(params.spec.template) && has(params.spec.template.spec) && has(params.spec.template.spec.serviceAccountName) ? params.spec.template.spec.serviceAccountName : ''"
+    - name: templateLabels
+      expression: "has(params.spec) && has(params.spec.template) && has(params.spec.template.metadata) && has(params.spec.template.metadata.labels) ? params.spec.template.metadata.labels : {}"
+    - name: annotations
+      expression: "has(object.spec.template.metadata) && has(object.spec.template.metadata.annotations) ? object.spec.template.metadata.annotations : {}"
+    - name: templateAnnotations
+      expression: "has(params.spec) && has(params.spec.template) && has(params.spec.template.metadata) && has(params.spec.template.metadata.annotations) ? params.spec.template.metadata.annotations : {}"
+    - name: controllerLabels
+      expression: "['batch.kubernetes.io/controller-uid', 'batch.kubernetes.io/job-name', 'controller-uid', 'job-name']"
+  validations:
+    - expression: "!variables.isIndex || (variables.account != '' && variables.account in variables.listed)"
+      messageExpression: "'a Job the dispatcher creates must run as a profile ServiceAccount the operator rendered a Job template for, not ' + (variables.account == '' ? 'the namespace default' : variables.account)"
+      reason: Forbidden
+    - expression: "variables.isIndex || variables.account != variables.templateAccount || variables.pod == params.spec.template.spec"
+      messageExpression: "'a Job the dispatcher creates as ' + variables.account + ' must have exactly the pod spec of its operator-rendered template ' + params.metadata.name"
+      reason: Forbidden
+    - expression: >-
+        variables.isIndex || variables.account != variables.templateAccount ||
+        (variables.templateLabels.all(k, k in variables.labels && variables.labels[k] == variables.templateLabels[k]) &&
+         variables.labels.all(k, k in variables.templateLabels || k in variables.controllerLabels))
+      messageExpression: "'a Job the dispatcher creates must carry exactly the pod labels of its template ' + params.metadata.name + ', plus only the ones the Job controller adds'"
+      reason: Forbidden
+    - expression: "variables.isIndex || variables.account != variables.templateAccount || variables.annotations == variables.templateAnnotations"
+      messageExpression: "'a Job the dispatcher creates must carry exactly the pod annotations of its template ' + params.metadata.name"
+      reason: Forbidden
+    - expression: >-
+        has(object.metadata.labels) &&
+        'kubeagents.x-k8s.io/dispatch-job' in object.metadata.labels &&
+        object.metadata.labels['kubeagents.x-k8s.io/dispatch-job'] == 'true' &&
+        has(params.metadata.labels) && 'app.kubernetes.io/instance' in params.metadata.labels &&
+        params.metadata.labels.all(k, k == 'kube-agents.dev/dispatch-job-template' ||
+          (k in object.metadata.labels && object.metadata.labels[k] == params.metadata.labels[k])) &&
+        (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0)
+      message: "a Job the dispatcher creates must carry the dispatcher's marker and its agent's labels, and no finalizer"
+      reason: Forbidden
+    - expression: >-
+        has(object.spec.backoffLimit) && object.spec.backoffLimit == 0 &&
+        (!has(object.spec.parallelism) || object.spec.parallelism == 1) &&
+        (!has(object.spec.completions) || object.spec.completions == 1) &&
+        has(object.spec.activeDeadlineSeconds) && object.spec.activeDeadlineSeconds > 0 &&
+        has(object.spec.ttlSecondsAfterFinished) &&
+        (!has(object.spec.manualSelector) || !object.spec.manualSelector) &&
+        !has(object.spec.podFailurePolicy) &&
+        (!has(object.spec.completionMode) || object.spec.completionMode == 'NonIndexed') &&
+        (!has(object.spec.suspend) || !object.spec.suspend)
+      message: "a Job the dispatcher creates must have backoffLimit 0, one pod, an activeDeadlineSeconds and a ttlSecondsAfterFinished, and no manual selector, podFailurePolicy, indexed completion or suspend"
+      reason: Forbidden
+    - expression: >-
+        (!has(variables.pod.tolerations) || variables.pod.tolerations.all(t,
+          has(t.key) && t.key == 'kubernetes.io/arch' && has(t.effect) && t.effect == 'NoSchedule')) &&
+        !has(variables.pod.nodeSelector) && !has(variables.pod.affinity) &&
+        !has(variables.pod.priorityClassName) &&
+        (!has(variables.pod.schedulerName) || variables.pod.schedulerName == 'default-scheduler')
+      message: "a Job the dispatcher creates may not set tolerations (but the architecture's), a nodeSelector, affinity, a priorityClassName or another scheduler"
+      reason: Forbidden
+    - expression: >-
+        has(variables.pod.automountServiceAccountToken) && variables.pod.automountServiceAccountToken == false &&
+        !(has(variables.pod.hostNetwork) && variables.pod.hostNetwork) &&
+        !(has(variables.pod.hostPID) && variables.pod.hostPID) &&
+        !(has(variables.pod.hostIPC) && variables.pod.hostIPC) &&
+        !has(variables.pod.nodeName) &&
+        has(variables.pod.securityContext) &&
+        has(variables.pod.securityContext.runAsNonRoot) && variables.pod.securityContext.runAsNonRoot &&
+        has(variables.pod.securityContext.seccompProfile) &&
+        variables.pod.securityContext.seccompProfile.type in ['RuntimeDefault', 'Localhost'] &&
+        variables.pod.containers.all(c,
+          has(c.securityContext) &&
+          (!has(c.securityContext.privileged) || !c.securityContext.privileged) &&
+          has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
+          has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) &&
+          'ALL' in c.securityContext.capabilities.drop &&
+          (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0)) &&
+        (!has(variables.pod.initContainers) || variables.pod.initContainers.all(c,
+          has(c.securityContext) &&
+          (!has(c.securityContext.privileged) || !c.securityContext.privileged) &&
+          has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
+          has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) &&
+          'ALL' in c.securityContext.capabilities.drop &&
+          (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0))) &&
+        (!has(variables.pod.volumes) || variables.pod.volumes.all(v, !has(v.hostPath) && !has(v.secret)))
+      message: "a Job the dispatcher creates must meet the policy's hardening floor: no token automount, no host namespaces or nodeName, non-root with seccomp, unprivileged containers and init containers with every capability dropped, and no hostPath or Secret volume"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-a2a-dispatcher-job
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-a2a-dispatcher-job
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        app.kubernetes.io/component: profiles
+        app.kubernetes.io/part-of: kube-agents
+  paramRef:
+    selector:
+      matchLabels:
+        app.kubernetes.io/managed-by: platformagent-controller
+        kube-agents.dev/dispatch-job-template: "true"
+    parameterNotFoundAction: Deny
+{{- end }}

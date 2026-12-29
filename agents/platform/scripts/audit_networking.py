@@ -18,15 +18,39 @@ import subprocess
 import sys
 import unicodedata
 
+import collector_run
+from untrusted_text import sub_folded
+
+KUBECTL_BIN = "kubectl"
+OUTPUT_FLAG = "-o"
+JSON_OUTPUT = "json"
+KUBECTL_CHUNK_SIZE_FLAG = collector_run.KUBECTL_CHUNK_SIZE_FLAG
+KUBECTL_CHUNK_SIZE_ARG = collector_run.KUBECTL_CHUNK_SIZE_ARG
+paged_resource = collector_run.paged_resource
+run_paged_kubectl_json = collector_run.run_paged_kubectl_json
+
 # How much of a failed query's error text or resource-sourced cell text is shown on one line.
 UNREAD_REASON_MAX_CHARS = 200
 MAX_CELL_CHARS = 200
 REDACTED_STOP_MARKER = "[REDACTED_STOP_MARKER]"
 ANSI_ESCAPE_RE = re.compile(r"(?:\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|\x9B[0-?]*[ -/]*[@-~])")
 STOP_MARKER_RE = re.compile(r"clean[\W_]*audit[\W_]*stop", re.IGNORECASE)
-# Per-call kubectl deadline: 60 s broker admission wait + 60 s broker kubectl run cap + 5 s margin,
-# matching cluster_preflight.sh so queued calls on the shared 8-slot sandbox pool do not time out locally.
-KUBECTL_TIMEOUT_SECONDS = 125
+# Per-call kubectl deadline: one broker admission wait, one broker kubectl run and a margin, the
+# sizing cluster_preflight.sh gives its own calls, so queued calls on the shared sandbox pool do
+# not time out locally.
+BROKER_ADMISSION_WAIT_SECONDS = 60
+BROKER_KUBECTL_RUN_SECONDS = 60
+KUBECTL_CAP_MARGIN_SECONDS = 5
+KUBECTL_TIMEOUT_SECONDS = BROKER_ADMISSION_WAIT_SECONDS + BROKER_KUBECTL_RUN_SECONDS + KUBECTL_CAP_MARGIN_SECONDS
+# The shim retries a broker refusal on its own (credential_proxy_client.py), keeping a retry's
+# admission wait, not the command's run, inside a deadline the caller may shorten through this
+# variable (the shim's RETRY_DEADLINE_ENV; test_domain_auditors.py holds the two equal). The cap
+# above has room for one admission wait and one run, so a retry admitted late would carry past
+# it, where the local timeout's text stands in for the broker's reason. Every call therefore
+# tells the shim the cap less the margin and the run bound, under which no retry fits, and a
+# refused call records that refusal's text at once, as cluster_preflight.sh's calls do.
+SHIM_RETRY_DEADLINE_ENV = "CREDENTIAL_PROXY_RETRY_DEADLINE_SECONDS"
+SHIM_RETRY_DEADLINE_SECONDS = KUBECTL_TIMEOUT_SECONDS - KUBECTL_CAP_MARGIN_SECONDS - BROKER_KUBECTL_RUN_SECONDS
 # The sandbox's kubectl wrapper that forwards calls through the credential proxy.
 CREDENTIAL_PROXY_BIN = "/opt/credential-proxy/bin"
 # Marker emitted on stderr when the credential proxy cuts output at CREDENTIAL_PROXY_MAX_OUTPUT_BYTES.
@@ -90,7 +114,7 @@ def sanitize_cell(value: object, limit: int = MAX_CELL_CHARS) -> str:
     raw = unicodedata.normalize("NFKC", "" if value is None else str(value))
     stripped = "".join(ch for ch in ANSI_ESCAPE_RE.sub("", raw) if _is_printable_cell_char(ch))
     flat = " ".join(stripped.split())
-    safe = STOP_MARKER_RE.sub(REDACTED_STOP_MARKER, flat)
+    safe = sub_folded(STOP_MARKER_RE, REDACTED_STOP_MARKER, flat)
     return safe[:limit] if limit else safe
 
 
@@ -131,7 +155,18 @@ def parent_ref_key(ref: dict, route_namespace: str) -> tuple:
 
 
 def run_kubectl_json(args: list[str], env: dict[str, str]) -> tuple[int, dict]:
-    cmd = ["kubectl"] + args + ["-o", "json"]
+    resource = paged_resource(args)
+    if resource is not None:
+        return run_paged_kubectl_json(
+            resource,
+            env,
+            timeout=KUBECTL_TIMEOUT_SECONDS,
+            truncated_marker=PROXY_TRUNCATED_MARKER,
+            run_subprocess=subprocess.run,
+        )
+    has_chunk = any(a == KUBECTL_CHUNK_SIZE_FLAG or a.startswith(f"{KUBECTL_CHUNK_SIZE_FLAG}=") for a in args)
+    chunk_args = [] if has_chunk else [KUBECTL_CHUNK_SIZE_ARG]
+    cmd = [KUBECTL_BIN] + args + chunk_args + [OUTPUT_FLAG, JSON_OUTPUT]
     try:
         res = subprocess.run(
             cmd,
@@ -160,6 +195,7 @@ def audit_networking(kubeconfig: str | None = None) -> int:
     env = os.environ.copy()
     if CREDENTIAL_PROXY_BIN not in env.get("PATH", ""):
         env["PATH"] = f"{CREDENTIAL_PROXY_BIN}:" + env.get("PATH", "")
+    env[SHIM_RETRY_DEADLINE_ENV] = str(SHIM_RETRY_DEADLINE_SECONDS)
     if kubeconfig:
         env["KUBECONFIG"] = kubeconfig
 

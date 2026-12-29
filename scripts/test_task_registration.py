@@ -17,8 +17,9 @@ module returns rather than on a hand-listed set of substrings, which is what
 TestEveryTaskIsValid's whole-set assertion is for -- see its docstring for the
 rules that leaked through before it existed. `make bench-case-check` is
 invoked by no workflow; this lint, reached through PYTHON_TEST_DIRS in the
-Makefile and run by .github/workflows/python-tests.yml, is the whole of the
-enforcement on a pull request. A case passes by an entry in the presubmit
+Makefile and run by .github/workflows/python-tests.yml, is the enforcement on
+a pull request for every rule but one: the rule that needs the harness's parser
+is held by bench/tests/test_case_entries_load.py, in the job that installs it. A case passes by an entry in the presubmit
 file, by an entry in the nightly file (where a new case lands by default and
 earns a presubmit seat on its record -- decided 2026-09-15 on #1546/#1564),
 by a FIXTURE_NOT_READY entry in the validator naming the issue that plants
@@ -40,12 +41,15 @@ vacuously.
 """
 
 import contextlib
+import importlib.metadata
 import io
+import json
 import pathlib
 import re
 import sys
 import tempfile
 import textwrap
+import types
 import unittest
 from unittest import mock
 import unittest.mock
@@ -71,8 +75,8 @@ class TestEveryTaskIsRegistered(unittest.TestCase):
         registered = validator.registered_cases()
         self.assertIsNotNone(
             registered,
-            "Could not read hack/eval/presubmit-cases.txt and nightly-cases.txt "
-            "as case lists -- a file is missing or holds a malformed line.",
+            "Could not read hack/eval/presubmit-cases.txt, nightly-cases.txt and "
+            "fleet-audit-lane-cases.txt as case lists -- a file is missing or holds a malformed line.",
         )
         excluded = set(validator.KNOWN_UNREGISTERED) | set(validator.FIXTURE_NOT_READY)
         orphans = sorted(
@@ -90,14 +94,17 @@ class TestEveryTaskIsRegistered(unittest.TestCase):
         )
 
     def test_every_task_is_in_exactly_one_place(self):
-        # Presubmit, nightly, FIXTURE_NOT_READY and KNOWN_UNREGISTERED are
-        # four answers to one question; a case with two of them has a stale
-        # one. The shell rejects the presubmit/nightly overlap itself (it
+        # Presubmit, nightly, the fleet-audit lane (#7832), the validated-capabilities
+        # suite line, FIXTURE_NOT_READY and KNOWN_UNREGISTERED are six answers to
+        # one question; a case with
+        # two of them has a stale one. The shell rejects the presubmit/nightly overlap itself (it
         # would run the case twice a night); the allowlist overlaps are the
         # validator's stale sweep, asserted here as one set rule.
         homes = {
             "presubmit-cases.txt": set(eval_rosters.presubmit_cases()),
             "nightly-cases.txt": set(eval_rosters.nightly_cases()),
+            "fleet-audit-lane-cases.txt": set(eval_rosters.fleet_audit_lane_cases()),
+            "suite: validated-capabilities (task files)": set(eval_rosters.validated_capabilities_cases()),
             "FIXTURE_NOT_READY": set(validator.FIXTURE_NOT_READY),
             "KNOWN_UNREGISTERED": set(validator.KNOWN_UNREGISTERED),
         }
@@ -285,6 +292,30 @@ class TestEveryTaskIsValid(unittest.TestCase):
             "false; bench-gate would refuse it after the cluster lease:",
         )
 
+    def test_each_line_of_the_permit_pairs_file_is_a_pair(self):
+        # Tree-level, so validate_all() does not carry it and this is the
+        # assertion that gates it.
+        findings = validator.permit_pair_problems()
+        self.assertEqual(
+            findings,
+            [],
+            "\n\nhack/eval/permit-pairs.txt names two cases on each line as a pair: the same "
+            "ask and the same checks, for the platform agent and for a profile "
+            "(docs/designs/permit-pairs.md). These lines break that:\n  " + "\n  ".join(findings),
+        )
+
+    def test_no_run_record_is_committed(self):
+        # Tree-level like the sanitizer, so validate_all() does not carry it
+        # and this is the assertion that gates it.
+        findings = validator.committed_run_records()
+        self.assertEqual(
+            findings,
+            [],
+            "\n\nThese files sit under a case's evidence/ directory. A run's record "
+            "is not committed; cite the run by its directory name or build id:\n  "
+            + "\n  ".join(findings),
+        )
+
     def test_no_fixture_carries_a_real_address_or_credential(self):
         # The sanitization scan is tree-level rather than per case, like the
         # fixture-catalogue drift check, so validate_all() does not carry it
@@ -312,7 +343,7 @@ class TestEveryTaskIsValid(unittest.TestCase):
             "which the case's own 'fixtures:' list does not declare",
             "A check's `fixture_role:` and the case's `fixtures:` list name "
             "the same planted defect and must use the same slug -- see "
-            "docs/designs/fleet-fixtures.yaml's header:",
+            "bench/fleet-fixtures.yaml's header:",
         )
 
     def test_every_task_carries_a_verification_spec(self):
@@ -335,6 +366,12 @@ class TestEveryTaskIsValid(unittest.TestCase):
         ):
             with self.subTest(rule=needle):
                 self._assert_none(needle, guidance)
+
+    def test_every_check_that_takes_a_new_reading_asserts(self):
+        self._assert_none(
+            "must be 'mode: assert'",
+            "These entries converge on a check that takes a new reading of the install each time it runs:",
+        )
 
     def test_every_cluster_reading_case_declares_its_fixtures(self):
         self._assert_none(
@@ -411,19 +448,19 @@ class TestTheValidatorItself(unittest.TestCase):
         self.assertTrue(
             roles,
             "no fixture roles are defined -- either "
-            "bench/tf/fleet/fixtures.json or docs/designs/fleet-fixtures.yaml "
+            "bench/tf/fleet/fixtures.json or bench/fleet-fixtures.yaml "
             "moved, or its shape changed.",
         )
 
     def test_the_two_fixture_catalogues_agree(self):
         # bench/tf/fleet/fixtures.json owns the role vocabulary and
-        # docs/designs/fleet-fixtures.yaml overlays the day-N gates on it. The
+        # bench/fleet-fixtures.yaml overlays the day-N gates on it. The
         # two once disagreed on five of eight slugs, which put two names for
         # one planted defect in the same task.yaml.
         self.assertEqual(
             validator.fixture_catalog_disagreements(),
             [],
-            "\n\ndocs/designs/fleet-fixtures.yaml has drifted from "
+            "\n\nbench/fleet-fixtures.yaml has drifted from "
             "bench/tf/fleet/fixtures.json:\n  "
             + "\n  ".join(validator.fixture_catalog_disagreements()),
         )
@@ -435,6 +472,58 @@ class TestTheValidatorItself(unittest.TestCase):
         )
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("can only pass", problems[0])
+
+    def test_a_ledger_check_with_only_patterns_asserts_something(self):
+        """`required_patterns` and `forbidden_patterns` carry a ledger check's
+        assertion as its phrase lists do; an empty list of either does not."""
+        for field in ("required_patterns", "forbidden_patterns"):
+            problems = []
+            validator._check_assertions({"type": "ledger_issue_contains", field: ["x"]}, "check 'x'", problems)
+            self.assertEqual(problems, [])
+            validator._check_assertions({"type": "ledger_issue_contains", field: []}, "check 'x'", problems)
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn("can only pass", problems[0])
+
+    def test_a_delegated_to_check_with_only_min_children_zero_is_rejected(self):
+        """Every chain has at least zero children, so `min_children: 0` alone
+        asserts nothing; with another field set it is a real lower bound."""
+        problems = []
+        validator._check_assertions({"type": "delegated_to", "min_children": 0}, "check 'x'", problems)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("can only pass", problems[0])
+        for node in (
+            {"type": "delegated_to", "min_children": 0, "max_children": 1},
+            {"type": "delegated_to", "min_children": 1},
+            {"type": "delegated_to", "min_children": 0, "required_addressees": ["cluster"]},
+        ):
+            problems = []
+            validator._check_assertions(node, "check 'x'", problems)
+            self.assertEqual(problems, [], node)
+
+    def test_a_finding_scope_without_its_check_is_rejected(self):
+        """The verifier's model refuses the pair after the cluster lease; this
+        rule refuses it here."""
+        for node, phrase in (
+            ({"scope": "finding", "required_phrases": ["x"]}, "names no 'finding_check'"),
+            ({"scope": "finding", "finding_check": [" "], "required_phrases": ["x"]}, "names no 'finding_check'"),
+            ({"scope": "finding", "finding_check": 123, "required_phrases": ["x"]}, "names no 'finding_check'"),
+            ({"scope": "finding", "finding_check": [123], "required_phrases": ["x"]}, "names no 'finding_check'"),
+            ({"finding_check": "no-pdb", "required_phrases": ["x"]}, "read only under scope 'finding'"),
+            ({"finding_check": "", "required_phrases": ["x"]}, "read only under scope 'finding'"),
+            ({"scope": "finding_ids", "finding_check": [], "any_of_phrases": ["x"]}, "read only under scope 'finding'"),
+        ):
+            problems = []
+            validator._check_assertions({"type": "ledger_issue_contains", **node}, "check 'x'", problems)
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn(phrase, problems[0])
+        for node in (
+            {"scope": "finding", "finding_check": "no-pdb", "required_phrases": ["x"]},
+            {"scope": "finding", "finding_check": ["a", "b"], "required_phrases": ["x"]},
+            {"scope": "finding_ids", "any_of_phrases": ["x"]},
+        ):
+            problems = []
+            validator._check_assertions({"type": "ledger_issue_contains", **node}, "check 'x'", problems)
+            self.assertEqual(problems, [])
 
     def test_a_quoted_boolean_against_a_boolean_field_is_rejected(self):
         """The verifier compares `value` raw and the API holds a bool, so a
@@ -559,7 +648,7 @@ class TestTheValidatorItself(unittest.TestCase):
             path.parent.mkdir()
 
             path.write_text(yaml.safe_dump(spec))
-            with contextlib.redirect_stdout(io.StringIO()) as clean:
+            with contextlib.redirect_stdout(io.StringIO()) as clean, contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(
                     validator.main([str(path)]),
                     0,
@@ -570,7 +659,7 @@ class TestTheValidatorItself(unittest.TestCase):
             # One rule broken -- an unknown domain -- is enough. Which rule
             # does not matter; that main() propagates any finding does.
             path.write_text(yaml.safe_dump({**spec, "domain": "not-a-real-domain"}))
-            with contextlib.redirect_stdout(io.StringIO()) as dirty:
+            with contextlib.redirect_stdout(io.StringIO()) as dirty, contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(
                     validator.main([str(path)]),
                     1,
@@ -578,6 +667,297 @@ class TestTheValidatorItself(unittest.TestCase):
                     "reports success on a broken tree",
                 )
             self.assertIn("rejected", dirty.getvalue())
+
+
+class TestTheParserRuleWithoutTheBenchPackage(unittest.TestCase):
+    """The rule that loads each entry with the harness's reader and parser, in a job that
+    does not install the bench package (this one), with stand-ins for the two.
+    bench/tests/test_case_entries_load.py holds the rule against the real parser."""
+
+    ENTRY = {"name": "names-the-thing", "role": "objective", "check": {"type": "report_contains", "required_phrases": ["x"]}}
+    REFUSED = "Extra inputs are not permitted: 'no_such_field'"
+    # For `_distribution`: the record of devops-bench at the pinned commit.
+    CURRENT = object()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = pathlib.Path(self.tmp.name) / "made-up-case" / "task.yaml"
+        self.path.parent.mkdir()
+        self.sent: list[list[dict]] = []
+
+    def _write(self, *entries, **top):
+        self.path.write_text(yaml.safe_dump({**TestTheRulesReject.VALID, "verification_spec": list(entries), **top}))
+
+    def _harness(self, errors=(), raises=None):
+        """A stand-in for the harness's reader and parser that records what the parser got."""
+
+        def parse(entries):
+            self.sent.append(entries)
+            if raises:
+                raise raises
+            return [], [{"name": entries[0]["name"], "reason": reason} for reason in errors]
+
+        return mock.patch.object(validator, "spec_parser", return_value=(yaml.safe_load, parse))
+
+    def _distribution(self, entry_points=None, direct_url=CURRENT, missing=()):
+        """A stand-in for `importlib.metadata.distribution`: the bench package with `entry_points`
+        (the ones of bench/pyproject.toml by default) and devops-bench with `direct_url` as the
+        text of its record (the pinned commit by default; None is no record)."""
+        if entry_points is None:
+            entry_points = validator.declared_bench_data()[0]
+        if direct_url is self.CURRENT:
+            pinned = validator.declared_bench_data()[1]
+            direct_url = json.dumps({"url": "https://example.invalid/devops-bench", "vcs_info": {"vcs": "git", "commit_id": pinned}})
+        group = validator.VERIFIER_ENTRY_POINT_GROUP
+        installed = {
+            validator.BENCH_DISTRIBUTION: types.SimpleNamespace(
+                entry_points=[types.SimpleNamespace(name=name, value=value, group=group) for name, value in entry_points.items()]
+                + [types.SimpleNamespace(name="kubeagents", value="kube_agents_bench.agent:Agent", group="devops_bench.agents")],
+            ),
+            validator.HARNESS_DISTRIBUTION: types.SimpleNamespace(read_text=lambda name: direct_url if name == validator.DIRECT_URL_FILE else None),
+        }
+
+        def distribution(name):
+            if name in missing:
+                raise importlib.metadata.PackageNotFoundError(name)
+            return installed[name]
+
+        return mock.patch.object(validator.importlib.metadata, "distribution", distribution)
+
+    def _installed(self, package_dir, **data):
+        """Stand-in modules for a bench package that is installed with its files in `package_dir`,
+        and with the installed data of `_distribution(**data)`."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(self._distribution(**data))
+        bench = types.ModuleType("kube_agents_bench")
+        bench.__file__ = str(package_dir / "__init__.py") if package_dir else None
+        loader = types.ModuleType("devops_bench.tasks.loader")
+        loader.safe_parse_yaml = yaml.safe_load
+        spec = types.ModuleType("devops_bench.verification.spec")
+        spec.parse_entries = lambda entries: ([], [{"name": entries[0]["name"], "reason": self.REFUSED}])
+        modules = {name: types.ModuleType(name) for name in ("devops_bench", "devops_bench.tasks", "devops_bench.verification")}
+        modules.update({"kube_agents_bench": bench, "devops_bench.tasks.loader": loader, "devops_bench.verification.spec": spec})
+        validator.spec_parser.cache_clear()
+        self.addCleanup(validator.spec_parser.cache_clear)
+        stack.enter_context(mock.patch.dict(sys.modules, modules))
+        return stack
+
+    def test_the_rule_reports_nothing_without_the_parser(self):
+        self._write(self.ENTRY)
+        with mock.patch.object(validator, "spec_parser", return_value=validator.FIELD_CHECK_SKIPPED):
+            self.assertEqual(validator.unloadable_entries(self.path), [])
+
+    def test_a_bench_package_of_this_checkout_gives_the_parser(self):
+        self._write(self.ENTRY)
+        with self._installed(validator.BENCH_DIR / "kube_agents_bench"):
+            self.assertNotIsInstance(validator.spec_parser(), str)
+            self.assertEqual(
+                validator.unloadable_entries(self.path),
+                [f"check 'names-the-thing': {validator.UNLOADABLE_ENTRY}: {self.REFUSED}"],
+            )
+
+    def test_a_checkout_that_is_installed_through_a_link_is_this_checkout(self):
+        link = pathlib.Path(self.tmp.name) / "link-to-bench"
+        link.symlink_to(validator.BENCH_DIR, target_is_directory=True)
+        with self._installed(link / "kube_agents_bench"):
+            self.assertNotIsInstance(validator.spec_parser(), str)
+
+    def test_a_copy_of_the_package_gives_the_note_wherever_it_is(self):
+        """A copy that an install made is as old as that install, also under this checkout's
+        `bench/`; and a module with no file has no place that can be compared."""
+        copy = validator.BENCH_DIR / ".venv" / "lib" / "python3.12" / "site-packages" / "kube_agents_bench"
+        for package_dir, shown in ((copy, str(copy.resolve())), (None, "a package with no file")):
+            with self.subTest(package=shown), self._installed(package_dir):
+                self.assertEqual(validator.spec_parser(), validator.FIELD_CHECK_STALE.format(path=shown))
+
+    def test_a_bench_package_of_another_checkout_gives_a_note_and_no_verdict(self):
+        """An older checkout's package does not know a check type or a field that this tree added,
+        so its verdict on this tree's cases would be a false one."""
+        self._write(self.ENTRY)
+        other = pathlib.Path(self.tmp.name).resolve() / "older-checkout" / "bench" / "kube_agents_bench"
+        with self._installed(other):
+            note = validator.spec_parser()
+            self.assertEqual(note, validator.FIELD_CHECK_STALE.format(path=other))
+            self.assertTrue(note.startswith("bench-case-check: the field check did NOT run"))
+            self.assertIn("installed, but behind the tree", note)
+            self.assertIn("make test-bench-deps", note)
+            # The stand-in parser refuses the entry; the rule must not ask it.
+            self.assertEqual(validator.unloadable_entries(self.path), [])
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                self.assertEqual(validator.main([str(self.path)]), 0)
+            self.assertTrue(output.getvalue().endswith(f"{note}\n"), output.getvalue())
+
+    def _assert_behind(self, difference, **data):
+        """This checkout's package with the installed data of `data` gives the note with
+        `difference`, the rule asks the parser nothing, and the CLI ends with the note."""
+        self._write(self.ENTRY)
+        with self._installed(validator.BENCH_PACKAGE_DIR, **data):
+            note = validator.spec_parser()
+            self.assertEqual(note, validator.FIELD_CHECK_STALE_DATA.format(difference=difference))
+            self.assertTrue(note.startswith("bench-case-check: the field check did NOT run"))
+            self.assertIn("installed, but behind the tree", note)
+            self.assertIn("make test-bench-deps", note)
+            # The stand-in parser refuses the entry; the rule must not ask it.
+            self.assertEqual(validator.unloadable_entries(self.path), [])
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                self.assertEqual(validator.main([str(self.path)]), 0)
+            self.assertTrue(output.getvalue().endswith(f"{note}\n"), output.getvalue())
+            self.assertNotIn(validator.UNLOADABLE_ENTRY, output.getvalue())
+
+    def test_entry_points_behind_the_tree_give_a_note_and_no_verdict(self):
+        """An editable install of this checkout from before a pull: the environment registers the
+        check types of that day, so the parser would refuse a type that the tree added since."""
+        declared, _ = validator.declared_bench_data()
+        added, moved = sorted(declared)[:2]
+        older = {name: value for name, value in declared.items() if name != added}
+        cases = {
+            "a check type that the tree added": (older, added),
+            "a check type with another target": ({**declared, moved: "kube_agents_bench.gone:Verifier"}, moved),
+            "a check type that the tree removed": ({**declared, "retired_check": "kube_agents_bench.verifiers:Retired"}, "retired_check"),
+            "one of each": ({**older, "retired_check": "kube_agents_bench.verifiers:Retired"}, f"{added}, retired_check"),
+        }
+        for label, (entry_points, names) in cases.items():
+            with self.subTest(label):
+                difference = validator.ENTRY_POINTS_BEHIND.format(group="devops_bench.verifiers", names=names)
+                self._assert_behind(difference, entry_points=entry_points)
+
+    def test_a_package_with_no_installed_data_has_no_entry_points(self):
+        """The package on the import path with no install registers no check type."""
+        declared, _ = validator.declared_bench_data()
+        difference = validator.ENTRY_POINTS_BEHIND.format(group="devops_bench.verifiers", names=", ".join(sorted(declared)))
+        self._assert_behind(difference, missing=(validator.BENCH_DISTRIBUTION,))
+
+    def test_devops_bench_at_another_commit_gives_a_note_and_no_verdict(self):
+        """The environment from before a pull that moved the devops-bench pin."""
+        _, pinned = validator.declared_bench_data()
+        older = "0" * 40
+        record = json.dumps({"url": "https://example.invalid/devops-bench", "vcs_info": {"vcs": "git", "commit_id": older}})
+        self._assert_behind(validator.HARNESS_BEHIND.format(installed=older, pinned=pinned), direct_url=record)
+
+    def test_devops_bench_with_no_recorded_commit_gives_the_note(self):
+        """An install from a folder, a record that is not JSON, no record, and no distribution: none
+        of them shows the pinned commit."""
+        _, pinned = validator.declared_bench_data()
+        difference = validator.HARNESS_BEHIND.format(installed="no recorded commit", pinned=pinned)
+        from_a_folder = json.dumps({"url": "file:///somewhere/devops-bench", "dir_info": {"editable": True}})
+        for label, data in (
+            ("a folder", {"direct_url": from_a_folder}),
+            ("not JSON", {"direct_url": "{"}),
+            ("a JSON list", {"direct_url": "[]"}),
+            ("no record", {"direct_url": None}),
+            ("no distribution", {"missing": (validator.HARNESS_DISTRIBUTION,)}),
+        ):
+            with self.subTest(label):
+                self._assert_behind(difference, **data)
+
+    def test_both_differences_are_in_one_note(self):
+        """One install then answers both; with the first one alone, a second note would follow it."""
+        declared, pinned = validator.declared_bench_data()
+        added = sorted(declared)[0]
+        older = "0" * 40
+        record = json.dumps({"url": "https://example.invalid/devops-bench", "vcs_info": {"vcs": "git", "commit_id": older}})
+        difference = "; ".join((
+            validator.ENTRY_POINTS_BEHIND.format(group="devops_bench.verifiers", names=added),
+            validator.HARNESS_BEHIND.format(installed=older, pinned=pinned),
+        ))
+        self._assert_behind(difference, entry_points={n: v for n, v in declared.items() if n != added}, direct_url=record)
+
+    def test_a_project_file_that_cannot_be_read_gives_a_note_and_no_crash(self):
+        """For example conflict markers after a pull: the other rules must still report."""
+        broken = pathlib.Path(self.tmp.name) / "pyproject.toml"
+        broken.write_text("<<<<<<< HEAD\n[project]\n", encoding="utf-8")
+        for label, path in (("not TOML", broken), ("not there", broken.with_name("absent.toml"))):
+            with self.subTest(label), mock.patch.object(validator, "BENCH_PYPROJECT", path):
+                self._write(self.ENTRY)
+                with self._installed(validator.BENCH_PACKAGE_DIR, entry_points={}, direct_url=None):
+                    note = validator.spec_parser()
+                    self.assertIn("bench/pyproject.toml cannot be read (", note)
+                    self.assertIn("installed, but behind the tree", note)
+                    self.assertEqual(validator.unloadable_entries(self.path), [])
+
+    def test_the_project_file_declares_the_check_types_and_the_pin(self):
+        """The compare reads these two from bench/pyproject.toml. If their form there changes, an
+        empty reading would agree with an empty environment; fail here first."""
+        declared, pinned = validator.declared_bench_data()
+        self.assertIn("report_contains", declared)
+        self.assertEqual(declared["report_contains"], "kube_agents_bench.verifiers:ReportContainsVerifier")
+        self.assertRegex(pinned or "", r"\A[0-9a-f]{40}\Z")
+
+    def test_the_rule_reports_what_the_parser_refuses(self):
+        self._write(self.ENTRY)
+        with self._harness(errors=[self.REFUSED]):
+            self.assertEqual(
+                validator.validate_case("made-up-case", self.path, registered=None),
+                [f"check 'names-the-thing': {validator.UNLOADABLE_ENTRY}: {self.REFUSED}"],
+            )
+
+    def test_a_parser_that_raises_is_a_problem_of_its_entry(self):
+        """The command must name the case and the entry, not stop with a traceback that hides every other case."""
+        self._write(self.ENTRY)
+        with self._harness(raises=re.error("missing ), unterminated subpattern")):
+            (problem,) = validator.validate_case("made-up-case", self.path, registered=None)
+        self.assertTrue(problem.startswith(f"check 'names-the-thing': {validator.PARSER_RAISED}: "), problem)
+        self.assertIn("unterminated subpattern", problem)
+
+    def test_a_case_that_another_rule_faults_does_not_go_to_the_parser(self):
+        """One defect is one problem: the parser refuses most of what the other rules refuse.
+        The rules reach an entry from inside the entry loop (an unknown type) and from outside it
+        (a fleet placeholder in `fixture_role`, a role that `fixtures:` does not declare)."""
+        role_check = {"type": "fleet_resource_property", "kind": "deployment", "resource_name": "x", "namespace": "y", "path": "spec.replicas", "op": "eq", "value": 1}
+        for needle, check in (
+            ("unknown check type 'no_such_type'", {"type": "no_such_type"}),
+            ("carries a fleet placeholder", {**role_check, "fixture_role": "{{FLEET_CLUSTER_NAME:rbac-overgrant}}"}),
+            ("own 'fixtures:' list does not declare", {**role_check, "fixture_role": "Rbac-Overgrant"}),
+        ):
+            with self.subTest(needle=needle):
+                self.sent.clear()
+                self._write({**self.ENTRY, "name": "faulted", "check": check}, self.ENTRY)
+                with self._harness(errors=[self.REFUSED]):
+                    problems = validator.validate_case("made-up-case", self.path, registered=None)
+                self.assertEqual(self.sent, [])
+                self.assertTrue(any(needle in problem for problem in problems), problems)
+                self.assertFalse(any(validator.UNLOADABLE_ENTRY in problem for problem in problems), problems)
+
+    def test_a_file_that_the_harness_cannot_read_is_a_problem_of_the_case(self):
+        self._write(self.ENTRY)
+
+        def unreadable(text):
+            raise ValueError("while constructing a mapping")
+
+        with mock.patch.object(validator, "spec_parser", return_value=(unreadable, None)):
+            self.assertEqual(
+                validator.unloadable_entries(self.path),
+                [f"{validator.HARNESS_CANNOT_READ}: ValueError: while constructing a mapping"],
+            )
+
+    def test_the_command_says_last_that_the_rule_did_not_run(self):
+        for domain, status in (("security", 0), ("not-a-real-domain", 1)):
+            self._write(self.ENTRY, domain=domain)
+            for installed in (False, True):
+                with self.subTest(exit_status=status, parser_installed=installed):
+                    # One buffer for both streams, so that the order is seen.
+                    output = io.StringIO()
+                    harness = self._harness() if installed else mock.patch.object(validator, "spec_parser", return_value=validator.FIELD_CHECK_SKIPPED)
+                    with harness, contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                        # The note changes no exit status: the other rules decide it.
+                        self.assertEqual(validator.main([str(self.path)]), status)
+                    text = output.getvalue()
+                    self.assertIn("rejected" if status else "OK", text)
+                    if installed:
+                        self.assertNotIn(validator.FIELD_CHECK_SKIPPED, text)
+                    else:
+                        self.assertTrue(text.endswith(f"{validator.FIELD_CHECK_SKIPPED}\n"), text)
+                        # On stderr: a caller that reads stdout for "OK" still sees the note on a terminal.
+                        errors = io.StringIO()
+                        with mock.patch.object(validator, "spec_parser", return_value=validator.FIELD_CHECK_SKIPPED):
+                            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+                                validator.main([str(self.path)])
+                        self.assertEqual(errors.getvalue(), f"{validator.FIELD_CHECK_SKIPPED}\n")
+                        self.assertTrue(validator.FIELD_CHECK_SKIPPED.startswith("bench-case-check: the field check did NOT run"))
+                        self.assertIn("make test-bench-deps", validator.FIELD_CHECK_SKIPPED)
 
 
 class TestTheRulesReject(unittest.TestCase):
@@ -604,13 +984,15 @@ class TestTheRulesReject(unittest.TestCase):
         ],
     }
 
-    def _validate(self, *, registered=frozenset({"made-up-case"}), text=None, **overrides):
+    def _validate(self, *, registered=frozenset({"made-up-case"}), validated_capabilities=None, text=None, **overrides):
         spec = {k: v for k, v in {**self.VALID, **overrides}.items() if v is not DELETE}
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "made-up-case" / "task.yaml"
             path.parent.mkdir()
             path.write_text(text if text is not None else yaml.safe_dump(spec))
-            return validator.validate_case("made-up-case", path, registered=set(registered))
+            return validator.validate_case(
+                "made-up-case", path, registered=set(registered), validated_capabilities=None if validated_capabilities is None else set(validated_capabilities)
+            )
 
     def _only(self, needle, **kwargs):
         """The one problem this mutation causes, and nothing else."""
@@ -625,6 +1007,49 @@ class TestTheRulesReject(unittest.TestCase):
 
     def test_the_valid_case_passes(self):
         self.assertEqual(self._validate(), [])
+
+    # -- the validated-capabilities suite: the bare line is the registration --
+
+    def test_a_validated_capabilities_case_registers_by_its_line(self):
+        # Registered nowhere else: the line is the registration, so the
+        # "registered nowhere" finding stays quiet.
+        self.assertEqual(self._validate(suite="validated-capabilities", validated_capabilities=set(), registered=set()), [])
+
+    def test_a_suite_spelling_the_lane_does_not_read_is_reported(self):
+        for text in ('id: made-up-case\nsuite: "validated-capabilities"\n', "id: made-up-case\nsuite: validated-capabilities  # the page row\n"):
+            with self.subTest(text=text):
+                spec = yaml.safe_dump({k: v for k, v in self.VALID.items() if k != "id"})
+                self._only("spelling the lane does not read", text=text + spec, validated_capabilities=set())
+
+    def test_a_crlf_suite_line_is_a_spelling_the_lane_does_not_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "made-up-case" / "task.yaml"
+            path.parent.mkdir()
+            spec = yaml.safe_dump({**self.VALID, "suite": "validated-capabilities"})
+            path.write_bytes(spec.replace("\n", "\r\n").encode())
+            problems = validator.validate_case("made-up-case", path, registered=set(), validated_capabilities=set())
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn("spelling the lane does not read", problems[0])
+
+    def test_a_part_line_is_accepted_bare_and_reported_otherwise(self):
+        self.assertEqual(self._validate(suite="validated-capabilities", suite_part=2, validated_capabilities=set()), [])
+        self._only("without 'suite: validated-capabilities'", suite_part=2)
+        self._only("is not a whole number from 1", suite="validated-capabilities", suite_part="2", validated_capabilities=set())
+        self._only("is not a whole number from 1", suite="validated-capabilities", suite_part=0, validated_capabilities=set())
+        spec = yaml.safe_dump({k: v for k, v in self.VALID.items() if k != "id"})
+        self._only("spelling the lane does not read", text="id: made-up-case\nsuite: validated-capabilities\nsuite_part: 2  # note\n" + spec, validated_capabilities=set())
+
+    def test_a_parked_case_may_not_carry_the_suite_line(self):
+        with unittest.mock.patch.dict(validator.FIXTURE_NOT_READY, {"made-up-case": "waits on #1"}, clear=False):
+            self._only("parked in KNOWN_UNREGISTERED or FIXTURE_NOT_READY", suite="validated-capabilities", validated_capabilities=set(), registered=set())
+        with unittest.mock.patch.dict(validator.KNOWN_UNREGISTERED, {"made-up-case": "must not run"}, clear=False):
+            self._only("parked in KNOWN_UNREGISTERED or FIXTURE_NOT_READY", suite="validated-capabilities", validated_capabilities=set(), registered=set())
+
+    def test_a_suite_case_in_a_roster_file_is_reported(self):
+        self._only("runs on that lane only", suite="validated-capabilities", validated_capabilities={"made-up-case"})
+
+    def test_an_unknown_suite_is_reported(self):
+        self._only("the only suite is 'validated-capabilities'", suite="nightly")
 
     # -- the first-install-hello stack's phrase --
 
@@ -805,6 +1230,59 @@ class TestTheRulesReject(unittest.TestCase):
             with self.subTest(value=value):
                 self._only("must be {slots:", scope_exclude=value)
 
+    # -- scope_hold --
+
+    def test_a_declared_hold_passes(self):
+        self.assertEqual(self._validate(scope_hold={"agent_cluster": True, "reason": "paused"}), [])
+        self.assertEqual(self._validate(scope_hold={"all": True, "agent_cluster": True, "reason": "paused"}), [])
+
+    def test_a_hold_the_runner_cannot_apply_is_rejected(self):
+        for value in (None, True, {"all": True}, {"all": False, "reason": "r"}, {"all": "true", "reason": "r"}, {"agent_cluster": True, "reason": "r", "clusters": []}):
+            with self.subTest(value=value):
+                self._only("'scope_hold:' must be", scope_hold=value)
+
+    def test_a_hold_beside_a_scope_exclusion_is_rejected(self):
+        self._only("declare one", scope_hold={"all": True, "reason": "r"}, scope_exclude={"slots": ["b"]})
+
+    # -- watcher_submit --
+
+    def test_a_declared_switch_passes(self):
+        self.assertEqual(self._validate(watcher_submit=True), [])
+
+    def test_a_switch_that_is_not_a_bare_true_is_rejected(self):
+        for value in (None, False, "true", 1, {"on": True}):
+            with self.subTest(value=value):
+                self._only("'watcher_submit:' must be a bare true", watcher_submit=value)
+
+    def test_a_switch_beside_a_scope_key_is_rejected(self):
+        self._only("declare one", watcher_submit=True, scope_hold={"all": True, "reason": "r"})
+        self._only("declare one", watcher_submit=True, scope_exclude={"slots": ["b"]})
+
+    def test_a_writing_case_cannot_turn_the_switch_on(self):
+        problems = self._validate(watcher_submit=True, writes_alone=True)
+        self.assertTrue(any("a writing case cannot turn the switch on" in p for p in problems), problems)
+
+    def test_a_case_whose_checks_request_a_pull_request_cannot_turn_the_switch_on(self):
+        # No requested_pull_requests key: the runner counts the case's own requesting checks.
+        for check_type in sorted(validator.REQUESTING_CHECK_TYPES):
+            with self.subTest(check_type=check_type):
+                spec = self._entry(check={"type": check_type})
+                self.assertNotIn("requested_pull_requests", self.VALID)
+                problems = self._validate(watcher_submit=True, verification_spec=spec)
+                self.assertTrue(any("whose checks request a pull request" in p for p in problems), problems)
+        nested = self._entry(check={"checks": [{"type": "report_contains", "required_phrases": ["x"]}, {"type": "pull_request_opened"}]})
+        problems = self._validate(watcher_submit=True, verification_spec=nested)
+        self.assertTrue(any("whose checks request a pull request" in p for p in problems), problems)
+
+    def test_a_stopped_ask_cannot_turn_the_switch_on(self):
+        # The directives as stop_hook spells them (scripts/test_eval_rosters.py holds eval_rosters' copy to it).
+        rosters = validator.eval_rosters
+        for directive in (rosters.STOP_DIRECTIVE, rosters.MID_TURN_DIRECTIVE, rosters.CARD_WAIT_DIRECTIVE):
+            with self.subTest(directive=directive):
+                prompt = f"{directive}\nCheck the cluster."
+                problems = self._validate(watcher_submit=True, prompt=prompt)
+                self.assertTrue(any("on a stopped ask" in p for p in problems), problems)
+
     def test_an_unreadable_platform_roster_is_a_case_error_naming_it(self):
         # A CaseError, which the lint's per-case loop reports, not a traceback that hides every case.
         for text in ("{trailing,}", "null", '{"jobs": {"compliance-audit": {}}}'):
@@ -826,6 +1304,51 @@ class TestTheRulesReject(unittest.TestCase):
         for value in (1, 0, ["true"]):
             with self.subTest(value=value):
                 self._only("is not a YAML boolean", expected_fail=value)
+
+    def test_a_requested_pull_requests_key_above_the_cases_own_leaves_passes(self):
+        spec = self._entry(check={"type": "pull_request_opened"})
+        self.assertEqual(self._validate(verification_spec=spec, requested_pull_requests=2), [])
+
+    def test_a_requested_pull_requests_key_the_cases_own_leaves_already_reach_is_rejected(self):
+        spec = self._entry(check={"type": "pull_request_opened"})
+        self._only("is not above the 1", verification_spec=spec, requested_pull_requests=1)
+
+    def test_a_requested_pull_requests_key_that_is_not_a_count_is_rejected(self):
+        for value in (True, "2", -1, 1.5):
+            with self.subTest(value=value):
+                self._only("is not a bare non-negative decimal", requested_pull_requests=value)
+
+    def test_a_requested_pull_requests_key_in_a_non_decimal_spelling_is_rejected(self):
+        # YAML reads `0x2` as 2 and `2#c` as the string '2#c'; the roster
+        # script's text read sees neither as the count, and the validator says
+        # so rather than crashing on the string.
+        text = yaml.safe_dump({**self.VALID, "verification_spec": self._entry(check={"type": "pull_request_opened"})})
+        for line in ("requested_pull_requests: 0x2\n", "requested_pull_requests: 2#c\n", "requested_pull_requests: +2\n"):
+            with self.subTest(line=line.strip()):
+                self._only("is not a bare non-negative decimal", text=text + line)
+
+    def test_a_draft_not_named_task_yaml_is_read_from_the_path_it_was_given(self):
+        # `validate_paths` accepts a scratch draft outside the tree; the key check
+        # reads that file, never a task.yaml rebuilt from the draft's name.
+        spec = {**self.VALID, "id": "draft", "verification_spec": self._entry(check={"type": "pull_request_opened"})}
+        with tempfile.TemporaryDirectory() as tmp:
+            draft = pathlib.Path(tmp) / "draft.yaml"
+            draft.write_text(yaml.safe_dump(spec))
+            self.assertEqual(validator.validate_case("draft", draft, registered={"draft"}), [])
+            draft.write_text(yaml.safe_dump({**spec, "requested_pull_requests": 2}))
+            self.assertEqual(validator.validate_case("draft", draft, registered={"draft"}), [])
+            draft.write_text(yaml.safe_dump({**spec, "requested_pull_requests": 1}))
+            problems = validator.validate_case("draft", draft, registered={"draft"})
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn("is not above the 1", problems[0])
+
+    def test_a_key_line_inside_a_quoted_scalar_is_rejected(self):
+        # A continuation line of a multi-line quoted prompt can start at column
+        # 0; YAML folds it into the string, but a text read takes it for the key.
+        spec = {**self.VALID, "verification_spec": self._entry(check={"type": "pull_request_opened"})}
+        spec.pop("prompt", None)
+        text = yaml.safe_dump(spec) + 'prompt: "first line\nrequested_pull_requests: 5\nlast line"\n'
+        self._only("sits inside another value", text=text)
 
     def test_a_bare_boolean_expected_fail_passes(self):
         for value in (True, False):
@@ -865,7 +1388,7 @@ class TestTheRulesReject(unittest.TestCase):
         problem = self._only(
             "declares no 'fixtures:'",
             fixtures=DELETE,
-            verification_spec=self._entry(check={"type": "fleet_resource_property", "fixture_role": "crashloop-workload", "kind": "deployment", "name": "payments-api", "namespace": "seeded-debug", "property_path": "spec.replicas", "op": "eq", "expected": 1}),
+            verification_spec=self._entry(check={"type": "fleet_resource_property", "fixture_role": "crashloop-workload", "kind": "deployment", "resource_name": "payments-api", "namespace": "seeded-debug", "path": "spec.replicas", "op": "eq", "value": 1}),
         )
         self.assertIn("reads live cluster state (fleet_resource_property)", problem)
 
@@ -889,6 +1412,121 @@ class TestTheRulesReject(unittest.TestCase):
         self.assertEqual(self._validate(verification_spec=self._entry(check={"type": "report_contains", "any_of_patterns": ["(?m)^{cluster:a}: ok$", "(?m)^{cluster:any}: ok$"]})), [])
         with unittest.mock.patch.dict(validator.FIXTURE_NOT_READY, {"made-up-case": "#1 plants slot e"}):
             self.assertEqual([p for p in self._validate(verification_spec=self._entry(check={"type": "report_contains", "any_of_patterns": ["(?m)^{cluster:e}: ok$"]})) if "does not declare" in p], [])
+
+    def test_a_fleet_prompt_placeholder_is_well_formed_listed_and_catalogued(self):
+        # The valid case lists rbac-overgrant in fixtures:.
+        good = "on {{FLEET_CLUSTER_NAME:rbac-overgrant}} in {{FLEET_CLUSTER_PROJECT:rbac-overgrant}}"
+        self.assertEqual(self._validate(prompt=good), [])
+        self._only("malformed fleet placeholder", prompt="on {{FLEET_CLUSTER_ZONE:rbac-overgrant}}")
+        self._only("doesn't list", prompt="on {{FLEET_CLUSTER_NAME:crashloop-workload}}", fixtures=["rbac-overgrant"])
+        problems = self._validate(prompt="on {{FLEET_CLUSTER_NAME:not-a-role}}", fixtures=["rbac-overgrant", "not-a-role"])
+        self.assertTrue(any("has no cluster slot" in p for p in problems), problems)
+
+    def test_a_profile_directive_is_held_to_the_shape_the_harness_reads(self):
+        # #5945: [bench:profile ...] addresses the ask to a profile; a
+        # malformed one errors every run before the agent sees the ask.
+        good = "[bench:profile name=cluster project=p1 location=us-east1 cluster=prod] what is failing"
+        self.assertEqual(self._validate(prompt=good), [])
+        self._only("name= is required", prompt="[bench:profile project=p1] what is failing")
+        self._only("no closing", prompt="[bench:profile name=cluster what is failing")
+        self._only("must open the prompt", prompt="what is failing [bench:profile name=cluster] here")
+
+    def test_a_confirm_offer_case_grades_the_offer(self):
+        # #4429: without a passing check on the offer entry, a reply that made
+        # no offer is graded on the opening turn alone and can pass.
+        prompt = "[bench:profile name=cluster then=confirm-offer project=p1 location=us-east1 cluster=prod] fix it"
+        self._only("needs a tool_called check on harness_offer_recorded", prompt=prompt)
+        offer = {"type": "tool_called", "tool_names": ["harness_offer_recorded"], "require_success": True}
+        graded = self._entry(name="the-offer-was-recorded", check=offer) + self.VALID["verification_spec"]
+        self.assertEqual(self._validate(prompt=prompt, verification_spec=graded), [])
+        lax = self._entry(name="the-offer-was-recorded", check={**offer, "require_success": False}) + self.VALID["verification_spec"]
+        self._only("needs a tool_called check", prompt=prompt, verification_spec=lax)
+        # Under all it still gates; under none or any, beside another tool
+        # name, or in a scope that drops the entry, a run without an offer
+        # could pass.
+        under_all = {"type": "all", "checks": [offer]}
+        self.assertEqual(
+            self._validate(prompt=prompt, verification_spec=self._entry(name="the-offer-was-recorded", check=under_all) + self.VALID["verification_spec"]),
+            [],
+        )
+        for why, check in (
+            ("under none", {"type": "none", "checks": [offer]}),
+            ("under any", {"type": "any", "checks": [offer, {**offer, "tool_names": ["kubectl"]}]}),
+            ("beside another tool", {**offer, "tool_names": ["harness_offer_recorded", "kubectl"]}),
+            ("workers scope", {**offer, "scope": "workers"}),
+        ):
+            with self.subTest(why=why):
+                spec = self._entry(name="the-offer-was-recorded", check=check) + self.VALID["verification_spec"]
+                problems = self._validate(prompt=prompt, verification_spec=spec)
+                self.assertTrue(any("needs a tool_called check" in p for p in problems), problems)
+
+    def test_seeded_done_cards_are_declared_asked_for_and_run_alone(self):
+        # #9417: the harness seeds the board only for the prompt's first line,
+        # the key is what the tooling reads, and the cards sit on the shared
+        # board until after the grading, so the case runs alone.
+        seed = "[bench:seed-done-cards count=241]\nHow many cards are done?"
+        ok = {"prompt": seed, "seed_done_cards": 241, "writes_alone": True}
+        self.assertEqual(self._validate(**ok), [])
+        self._only("without 'seed_done_cards: <n>'", **{**ok, "seed_done_cards": DELETE})
+        self._only("needs the prompt to open with [bench:seed-done-cards", **{**ok, "prompt": "How many?"})
+        self._only("disagree", **{**ok, "seed_done_cards": 240})
+        self._only("not a bare integer", **{**ok, "seed_done_cards": "241"})
+        self._only("not a bare integer", **{**ok, "seed_done_cards": True})
+        self._only("from 1 to 2000", **{**ok, "seed_done_cards": 2001, "prompt": "[bench:seed-done-cards count=2000]\nask"})
+        self._only("does not declare 'writes_alone: true'", **{**ok, "writes_alone": DELETE})
+        self._only("must open the prompt", **{**ok, "prompt": "How many?\n[bench:seed-done-cards count=241]",
+                                              "seed_done_cards": DELETE})
+        self._only("expected_output: carries [bench:seed-done-cards", **{**ok, "expected_output": "[bench:seed-done-cards count=1]"})
+        bad = self._validate(**{**ok, "prompt": "[bench:seed-done-cards count=0]\nask"})
+        self.assertTrue(any("from 1 to 2000" in p for p in bad), bad)
+
+    def test_a_seed_directive_after_the_first_line_is_refused(self):
+        # The harness takes off the first line alone; a later one, in any
+        # spelling, reaches the agent as text.
+        ok = {"seed_done_cards": 241, "writes_alone": True}
+        for later in ("[bench:seed-done-cards count=10]", "[bench: seed-done-cards count=10]"):
+            with self.subTest(later):
+                self._only("may appear once", prompt=f"[bench:seed-done-cards count=241]\nHow many?\n{later}", **ok)
+
+    def test_the_prompt_after_a_seed_line_is_held_to_the_other_directives_rules(self):
+        ok = {"seed_done_cards": 3, "writes_alone": True}
+        good = "[bench:seed-done-cards count=3]\n[bench:profile name=cluster project=p1 location=us-east1 cluster=prod] ask"
+        self.assertEqual(self._validate(prompt=good, **ok), [])
+        self._only("name= is required", prompt="[bench:seed-done-cards count=3]\n[bench:profile project=p1] ask", **ok)
+
+    def test_a_profile_directives_intent_is_confirm_or_absent(self):
+        # The door takes intent "confirm" alone and answers 400 to anything
+        # else, after the lease; the lint refuses it before.
+        good = "[bench:profile name=cluster intent=confirm project=p1 location=us-east1 cluster=prod] open the PR"
+        self.assertEqual(self._validate(prompt=good), [])
+        self._only("intent=cancel is not one", prompt="[bench:profile name=cluster intent=cancel] open the PR")
+        self._only("intent=CONFIRM is not one", prompt="[bench:profile name=cluster intent=CONFIRM] open the PR")
+
+    def test_a_fleet_placeholder_naming_a_project_scoped_role_is_rejected(self):
+        # world-open-ingress is in the catalogue with cluster_slot: null: the
+        # runner records no cluster for it, so every run would fail.
+        problems = self._validate(prompt="on {{FLEET_CLUSTER_NAME:world-open-ingress}}", fixtures=["rbac-overgrant", "world-open-ingress"])
+        self.assertTrue(any("has no cluster slot" in p for p in problems), problems)
+
+    def test_a_misspelled_fleet_opener_is_rejected(self):
+        for prompt in (
+            "on {FLEET_CLUSTER_NAME:rbac-overgrant}}",
+            "on {{ FLEET_CLUSTER_NAME:rbac-overgrant }}",
+            "on {{fleet_cluster_name:rbac-overgrant}}",
+        ):
+            with self.subTest(prompt=prompt):
+                self._only("malformed fleet placeholder", prompt=prompt)
+
+    def test_a_fleet_placeholder_outside_the_prompt_is_rejected(self):
+        problem = self._only(
+            "which only the prompt expands",
+            verification_spec=self._entry(check={"type": "report_contains", "any_of_patterns": ["{{FLEET_CLUSTER_NAME:rbac-overgrant}}"]}),
+        )
+        self.assertIn("verification_spec", problem)
+
+    def test_a_scalar_fixtures_beside_a_fleet_placeholder_is_reported_not_raised(self):
+        problems = self._validate(prompt="on {{FLEET_CLUSTER_NAME:rbac-overgrant}}", fixtures=True)
+        self.assertTrue(problems, "a scalar fixtures: passed")
 
     def test_a_cluster_placeholder_outside_report_contains_is_rejected(self):
         # worker_commands searches its patterns as written, so the placeholder
@@ -946,6 +1584,44 @@ class TestTheRulesReject(unittest.TestCase):
             verification_spec=self._entry(check={"type": "report_contains", "forbidden_patterns": ["{cluster: a}: no"]}),
         )
 
+    def test_model_placeholder_is_accepted_only_in_report_contains_pattern_lists(self):
+        for key in ("forbidden_patterns", "required_patterns", "any_of_patterns"):
+            with self.subTest(valid_key=key):
+                self.assertEqual(
+                    self._validate(verification_spec=self._entry(check={"type": "report_contains", key: ["{model}"]})),
+                    [],
+                )
+        for key in ("required_phrases", "forbidden_phrases", "any_of_phrases"):
+            with self.subTest(phrase_key=key):
+                problem = self._only(
+                    "which only report_contains expands",
+                    verification_spec=self._entry(check={"type": "report_contains", key: ["{model}"]}),
+                )
+                self.assertIn(repr(key), problem)
+        for bad_check in (
+            {"type": "worker_commands", "forbidden_patterns": ["{model}"]},
+            {"type": "tool_called", "tool_names": ["x"], "scope": "workers", "agent": "cluster-{model}"},
+            {"type": "tool_called", "tool_names": ["x"], "arguments": {"assignee": "{model}"}},
+        ):
+            with self.subTest(bad_check=bad_check):
+                self._only("which only report_contains expands", verification_spec=self._entry(check=bad_check))
+        for valid_non_placeholder in (
+            {"type": "report_contains", "forbidden_patterns": [r'\{"model": "model-default"\}']},
+            {"type": "worker_commands", "required_patterns": [r"jsonpath=\{\.spec\.model\}"]},
+            {"type": "tool_called", "tool_names": ["x"], "arguments": {"body": r'\{"model": "gemini"\}'}},
+        ):
+            with self.subTest(valid_non_placeholder=valid_non_placeholder):
+                self.assertEqual(
+                    self._validate(verification_spec=self._entry(check=valid_non_placeholder)),
+                    [],
+                )
+        for malformed in ("{ model }", "{Model}", "{model:default}"):
+            with self.subTest(malformed=malformed):
+                self._only(
+                    "malformed model placeholder",
+                    verification_spec=self._entry(check={"type": "report_contains", "any_of_patterns": [malformed]}),
+                )
+
     def test_a_slotless_overlay_role_is_rejected_in_fixture_roles(self):
         # `orphan-disks` is in the overlay with no slot, so `fixtures:` takes
         # it; the plural asks for a slot the runner never records.
@@ -955,6 +1631,45 @@ class TestTheRulesReject(unittest.TestCase):
             verification_spec=self._entry(check={"type": "report_contains", "required_phrases": ["x"], "fixture_roles": ["orphan-disks"]}),
         )
         self.assertIn("'fixture_roles:' names 'orphan-disks'", problem)
+
+    def test_a_project_scoped_role_is_rejected_in_fixture_role(self):
+        # startup-fail-vm has cluster_slot null: the runner writes no
+        # kubeconfig for it, so a check cannot read its objects.
+        problem = self._only(
+            "a project-scoped role",
+            fixtures=["startup-fail-vm"],
+            verification_spec=self._entry(check={
+                "type": "fleet_resource_property", "fixture_role": "startup-fail-vm", "kind": "deployment",
+                "resource_name": "x", "path": "spec.replicas", "op": "eq", "value": 1,
+            }),
+        )
+        self.assertIn("'fixture_role:' names 'startup-fail-vm'", problem)
+
+    def test_a_project_scoped_role_is_rejected_in_fixture_roles(self):
+        problem = self._only(
+            "has no cluster slot in the fleet catalogue",
+            fixtures=["startup-fail-vm"],
+            verification_spec=self._entry(check={"type": "report_contains", "required_phrases": ["x"], "fixture_roles": ["startup-fail-vm"]}),
+        )
+        self.assertIn("'fixture_roles:' names 'startup-fail-vm'", problem)
+
+    def test_a_project_scoped_role_is_accepted_in_fixtures(self):
+        self.assertEqual(self._validate(fixtures=["startup-fail-vm"]), [])
+
+    def test_a_project_scoped_catalogue_role_the_overlay_omits_is_a_disagreement(self):
+        roles = {**validator._catalog_roles(), "made-up-vm": {"cluster_slot": None, "probes": ["instance/made-up-*"]}}
+        with unittest.mock.patch.object(validator, "_catalog_roles", return_value=roles):
+            problems = validator.fixture_catalog_disagreements()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("'made-up-vm' is project-scoped", problems[0])
+
+    def test_a_catalogue_role_that_is_not_a_mapping_is_rejected_not_project_scoped(self):
+        roles = {**validator._catalog_roles(), "made-up-broken": "cluster_slot: a"}
+        with unittest.mock.patch.object(validator, "_catalog_roles", return_value=roles):
+            self.assertNotIn("made-up-broken", validator._catalog_project_roles())
+            problems = validator.fixture_catalog_disagreements()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("'made-up-broken' is not a mapping", problems[0])
 
     def test_a_scalar_fixture_roles_is_rejected_as_a_shape_not_as_letters(self):
         problem = self._only(
@@ -1063,6 +1778,36 @@ class TestTheRulesReject(unittest.TestCase):
     def test_the_unbuilt_hold_mode_is_rejected(self):
         self._only("mode 'hold'", verification_spec=self._entry(mode="hold"))
 
+    def test_a_check_that_takes_a_new_reading_must_assert(self):
+        # An objective converges by default: its check would run again until
+        # the budget ends, each time with a new reading of the install.
+        check = {"type": "broker_vcs_request", "verb": "capabilities", "outcome": "admitted", "caller": "profile"}
+        safeguard = {"role": "safeguard", "severity": "catastrophic"}
+        for entry in ({}, {"mode": "converge"}, {**safeguard, "mode": "converge"}):
+            with self.subTest(refused=entry):
+                self._only("must be 'mode: assert'", verification_spec=self._entry(check=check, **entry))
+        self._only("must be 'mode: assert'", verification_spec=self._entry(check={"type": "none", "checks": [check]}))
+        for entry in ({"mode": "assert"}, safeguard):
+            with self.subTest(passes=entry):
+                self.assertEqual(self._validate(verification_spec=self._entry(check=check, **entry)), [])
+
+    def test_a_broker_confinement_check_must_assert_and_run_alone(self):
+        check = {"type": "broker_confinement", "tool": "gcloud", "subcommand": "container", "outcome": "refused"}
+        alone = {"writes_alone": True}
+        for entry in ({}, {"mode": "converge"}):
+            with self.subTest(refused=entry):
+                self._only("must be 'mode: assert'", verification_spec=self._entry(check=check, **entry), **alone)
+        self._only(
+            "does not declare 'writes_alone: true'",
+            verification_spec=self._entry(check=check, mode="assert"),
+        )
+        self._only(
+            "does not declare 'writes_alone: true'",
+            verification_spec=self._entry(check={"type": "none", "checks": [check]}, mode="assert"),
+            writes_alone=False,
+        )
+        self.assertEqual(self._validate(verification_spec=self._entry(check=check, mode="assert"), **alone), [])
+
     def test_a_non_positive_weight_is_rejected(self):
         self._only("must be a number greater than 0", verification_spec=self._entry(weight=0))
 
@@ -1120,6 +1865,166 @@ class TestTheRulesReject(unittest.TestCase):
                 }
             ),
         )
+
+
+class TestTheRunRecordGuard(unittest.TestCase):
+    """committed_run_records() on a temporary tree: any file under a case's
+    evidence/ directory is a finding; a file elsewhere in the case is not."""
+
+    def _findings(self, relatives):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for relative in relatives:
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("{}\n")
+            return validator.committed_run_records(root)
+
+    def test_a_record_at_depth_under_evidence_is_rejected(self):
+        found = self._findings(["a-case/evidence/run_1/results.json"])
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("a-case/evidence/run_1/results.json", found[0])
+        self.assertIn("not committed", found[0])
+
+    def test_any_file_under_evidence_is_rejected(self):
+        found = self._findings(["a-case/evidence/run_1/campaign.json", "a-case/evidence/notes.md"])
+        self.assertEqual(len(found), 2, found)
+
+    def test_a_file_outside_evidence_passes(self):
+        self.assertEqual(self._findings(["a-case/fixture/results.json", "a-case/task.yaml"]), [])
+
+
+class TestThePermitPairRule(unittest.TestCase):
+    """permit_pair_problems() on a temporary pairs file and temporary cases."""
+
+    CHECKS = [{"name": "the-thing-was-done", "role": "objective", "check": {"type": "report_contains", "required_phrases": ["done"]}}]
+    SIDE_B = "[bench:profile name=cluster intent=confirm project=p1 location=us-x1 cluster=c1] Do the thing on this cluster."
+    SIDE_A = "The target of this task: project p1, location us-x1, cluster c1. Do the thing on this cluster."
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        self.pairs_file = self.root / "permit-pairs.txt"
+        self.thirds = (self.root / "writers-b.txt", self.root / "writers-c.txt")
+        for path in self.thirds:
+            path.write_text("# a third\n")
+        self.pairs_file.write_text("# why\n\nalpha-a alpha-b  # the first pair\n")
+        self._case("alpha-a", prompt=self.SIDE_A)
+        self._case("alpha-b", prompt=self.SIDE_B)
+
+    def _case(self, case, **fields):
+        path = self.root / "tasks" / case / "task.yaml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        spec = {"id": case, "infrastructure": {"deployer": "noop"}, "fixtures": ["a-role"], "verification_spec": self.CHECKS, **fields}
+        path.write_text(yaml.safe_dump({key: value for key, value in spec.items() if value is not None}))
+
+    def _problems(self):
+        task_files = {path.parent.name: path for path in sorted((self.root / "tasks").glob("*/task.yaml"))}
+        return validator.permit_pair_problems(self.pairs_file, task_files, self.thirds)
+
+    def _assert_one(self, needle):
+        problems = self._problems()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(needle, problems[0])
+        return problems[0]
+
+    def test_a_pair_has_no_finding(self):
+        self.assertEqual(self._problems(), [])
+
+    def test_no_pairs_file_is_no_finding(self):
+        self.pairs_file.unlink()
+        self.assertEqual(self._problems(), [])
+
+    def test_what_a_pair_may_differ_in(self):
+        """The fields that name the case, the wrapping of the ask, and the names of the check entries."""
+        renamed = [{**self.CHECKS[0], "name": "the-platform-agent-did-the-thing"}]
+        self._case("alpha-a", prompt=self.SIDE_A.replace(". Do", ".\n  Do"), verification_spec=renamed, name="A", expected_output="A does it", owner="someone", domain="other")
+        self.assertEqual(self._problems(), [])
+
+    def test_a_seed_line_on_both_sides_is_taken_off_before_the_asks_are_compared(self):
+        # The harness takes the seed line off before it reads [bench:profile ...].
+        seed = "[bench:seed-done-cards count=3]\n"
+        self._case("alpha-a", prompt=seed + self.SIDE_A, seed_done_cards=3)
+        self._case("alpha-b", prompt=seed + self.SIDE_B, seed_done_cards=3)
+        self.assertEqual(self._problems(), [])
+
+    def test_a_side_b_with_no_parameters_has_no_target_sentence(self):
+        self.assertEqual(validator.pair_side_a_prompt("[bench:profile name=fleet-audit] Run the audit."), "Run the audit.")
+
+    def test_another_ask_is_a_finding(self):
+        for label, prompt in (
+            ("more words", self.SIDE_A + " And one thing more."),
+            ("no target sentence", "Do the thing on this cluster."),
+            ("another target", self.SIDE_A.replace("cluster c1", "cluster c2")),
+        ):
+            with self.subTest(label):
+                self._case("alpha-a", prompt=prompt)
+                found = self._assert_one("the asks differ")
+                self.assertTrue(found.startswith("alpha-a / alpha-b: "), found)
+                self.assertIn("change the other side in the same pull request, or remove the pair's line", found)
+
+    def test_each_other_field_is_held_equal(self):
+        other_checks = [{**self.CHECKS[0], "check": {"type": "report_contains", "required_phrases": ["something else"]}}]
+        for label, fields, needle in (
+            ("other checks", {"verification_spec": other_checks}, "`verification_spec` differs (only an entry's name may)"),
+            ("one check more", {"verification_spec": self.CHECKS + other_checks}, "`verification_spec` differs"),
+            ("other fixtures", {"fixtures": ["b-role"]}, "`fixtures` differs"),
+            ("another deployer", {"infrastructure": {"deployer": "tofu"}}, "`infrastructure` differs"),
+            ("a field that one side lacks", {"requested_pull_requests": 2}, "`requested_pull_requests` differs"),
+            ("a marker on one side", {"expected_fail": True}, "`expected_fail` differs"),
+        ):
+            with self.subTest(label):
+                self._case("alpha-a", prompt=self.SIDE_A, **fields)
+                self._assert_one(needle)
+
+    def test_a_side_on_the_wrong_route_is_a_finding(self):
+        self._case("alpha-a", prompt=self.SIDE_B)
+        self.assertTrue(any("side A alpha-a opens with [bench:profile ...], so it does not go to the default route" in found for found in self._problems()))
+        self._case("alpha-a", prompt=self.SIDE_A)
+        self._case("alpha-b", prompt="Do the thing on this cluster.")
+        self._assert_one("side B alpha-b: no [bench:profile ...] directive")
+        self._case("alpha-b", prompt="[bench:profile intent=confirm] Do the thing on this cluster.")
+        self._assert_one("side B alpha-b: [bench:profile: name= is required")
+
+    def test_a_case_that_cannot_be_a_side_is_a_finding(self):
+        self.pairs_file.write_text("alpha-a no-such-case\n")
+        self._assert_one("no-such-case is not a case under bench/tasks/")
+        self.pairs_file.write_text("alpha-a alpha-b\n")
+        (self.root / "tasks" / "alpha-b" / "task.yaml").write_text("- a list\n")
+        self._assert_one("alpha-b: its task file is not a mapping")
+        (self.root / "tasks" / "alpha-b" / "task.yaml").write_text("{")
+        self._assert_one("could not be parsed as YAML")
+        self._case("alpha-b", prompt=None)
+        self._assert_one("a side has no prompt")
+
+    def test_a_line_that_is_not_two_case_ids_is_a_finding(self):
+        for line in ("alpha-a", "alpha-a alpha-b gamma"):
+            with self.subTest(line=line):
+                self.pairs_file.write_text(line + "\n")
+                self._assert_one("is not two case ids, side A then side B")
+
+    def test_a_case_in_the_file_twice_is_a_finding(self):
+        self._case("other-b", prompt=self.SIDE_B)
+        self.pairs_file.write_text("alpha-a alpha-b\nalpha-a other-b\n")
+        self._assert_one("alpha-a is in the file twice")
+
+    def test_the_two_sides_run_in_one_third_of_the_writers_part(self):
+        """A rebalance that moves one side leaves the two on different installs."""
+        self.thirds[1].write_text("alpha-b\n")
+        self._assert_one("the two sides are in different thirds of the writers part (writers-b.txt, writers-c.txt)")
+        self.thirds[1].write_text("alpha-b\nalpha-a\n")
+        self.assertEqual(self._problems(), [])
+        self.thirds[0].write_text("alpha-a\n")
+        self.thirds[1].write_text("alpha-b\n")
+        self._assert_one("different thirds")
+
+    def test_the_cli_reports_a_line_that_is_not_a_pair(self):
+        self._case("alpha-a", prompt=self.SIDE_A + " And one thing more.")
+        output, found = io.StringIO(), self._problems()
+        with mock.patch.object(validator, "permit_pair_problems", return_value=found), contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(validator.main([]), 1)
+        self.assertIn("not a permit pair: alpha-a / alpha-b: the asks differ", output.getvalue())
 
 
 class TestTheSanitizer(unittest.TestCase):
@@ -1368,10 +2273,10 @@ class TestTheSanitizer(unittest.TestCase):
             path.parent.mkdir()
             path.write_text(yaml.safe_dump(spec))
             (path.parent / "values.yaml").write_text("upstream: 192.0.2.53\n")
-            with contextlib.redirect_stdout(io.StringIO()):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(validator.main([str(path)]), 0)
             (path.parent / "values.yaml").write_text("upstream: 10.0.0.53\n")
-            with contextlib.redirect_stdout(io.StringIO()) as out:
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(validator.main([str(path)]), 1)
             self.assertIn("unsanitized fixture", out.getvalue())
             self.assertIn("10.0.0.53", out.getvalue())
@@ -1428,7 +2333,7 @@ class TestTheAllowlistsAndTheSweep(unittest.TestCase):
             validator.FIXTURE_NOT_READY, {"agent-kanban-smoke": "#1 waiting"}, clear=False
         ):
             self.assertIn(
-                "FIXTURE_NOT_READY: agent-kanban-smoke (also in a roster file)",
+                "FIXTURE_NOT_READY: agent-kanban-smoke (also registered: a roster file or the suite line)",
                 validator.stale_allowlist_entries(),
             )
 
@@ -1470,6 +2375,7 @@ class TestTheAllowlistsAndTheSweep(unittest.TestCase):
                 path.write_text(text)
                 with self.assertRaises(validator.CaseError) as raised:
                     validator._load_yaml(path)
+                self.assertIsInstance(raised.exception.__cause__, yaml.constructor.ConstructorError)
                 self.assertIn("found duplicate key", str(raised.exception))
 
     def test_a_key_that_overrides_a_merged_one_is_not_a_repeat(self):
@@ -1494,17 +2400,215 @@ class TestTheAllowlistsAndTheSweep(unittest.TestCase):
             path.write_text(text)
             self.assertEqual(validator._load_yaml(path), yaml.safe_load(text))
 
+    def test_stat_keyed_caches_refresh_on_change_and_reject_mutation(self):
+        def atomic_write(target: pathlib.Path, content: str) -> None:
+            # Stage beside target before replace so the new file cannot share the old inode.
+            staged = target.with_name(f"{target.name}.next")
+            staged.write_text(content, encoding="utf-8")
+            staged.replace(target)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+
+            self.assertEqual(validator._cached_known_domains.__name__, "_cached_known_domains")
+            self.assertTrue(callable(validator._cached_known_domains.cache_clear))
+
+            def assert_delta(cached_fn, before, *, hits: int, misses: int) -> None:
+                after = cached_fn.cache_info()
+                self.assertEqual((after.hits - before.hits, after.misses - before.misses), (hits, misses))
+
+            domains = root / "domains.yaml"
+            domains.write_text("domains:\n  - slug: alpha\n    owner: alice\n", encoding="utf-8")
+            before = validator._cached_known_domains.cache_info()
+            with mock.patch.object(validator, "DOMAINS_FILE", domains):
+                first = validator.known_domains()
+                self.assertEqual(first, {"alpha"})
+                assert_delta(validator._cached_known_domains, before, hits=0, misses=1)
+                first.add("poisoned")
+                self.assertEqual(validator.known_domains(), {"alpha"})
+                assert_delta(validator._cached_known_domains, before, hits=1, misses=1)
+                atomic_write(domains, "domains:\n  - slug: beta\n    owner: bob\n")
+                self.assertEqual(validator.known_domains(), {"beta"})
+                assert_delta(validator._cached_known_domains, before, hits=1, misses=2)
+
+            fixtures = root / "fleet-fixtures.yaml"
+            fixtures.write_text(
+                "fixtures:\n  - role: one\n    slot: null\n    meta:\n      nested: [x, y]\n"
+                "    tags: !!set\n      a: null\n      b: null\n",
+                encoding="utf-8",
+            )
+            before = validator._cached_overlay_fixtures.cache_info()
+            with mock.patch.object(validator, "FIXTURES_FILE", fixtures):
+                loaded = validator._overlay_fixtures()
+                assert_delta(validator._cached_overlay_fixtures, before, hits=0, misses=1)
+                self.assertIsInstance(loaded, tuple)
+                self.assertEqual(len(loaded), 1)
+                self.assertEqual(loaded[0]["role"], "one")
+                self.assertEqual(loaded[0]["meta"]["nested"], ("x", "y"))
+                self.assertIsInstance(loaded[0]["meta"]["nested"], tuple)
+                self.assertEqual(loaded[0]["tags"], frozenset({"a", "b"}))
+                self.assertIsInstance(loaded[0]["tags"], frozenset)
+                with self.assertRaises(TypeError):
+                    loaded[0]["role"] = "poisoned"
+                with self.assertRaises(TypeError):
+                    loaded[0]["meta"]["nested"] = ()
+                self.assertIs(validator._overlay_fixtures(), loaded)
+                assert_delta(validator._cached_overlay_fixtures, before, hits=1, misses=1)
+                atomic_write(fixtures, "fixtures:\n  - role: two\n    slot: a\n")
+                reloaded = validator._overlay_fixtures()
+                self.assertIsNot(reloaded, loaded)
+                self.assertEqual(reloaded[0]["role"], "two")
+                assert_delta(validator._cached_overlay_fixtures, before, hits=1, misses=2)
+
+            catalog = root / "fixtures.json"
+            catalog.write_text(
+                json.dumps(
+                    {
+                        "cluster_slots": {"a": {}},
+                        "roles": {"r1": {"cluster_slot": "a", "probes": ["pod/p1"], "extra": {"k": "v"}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            before = validator._cached_role_catalog.cache_info()
+            with mock.patch.object(validator, "ROLE_CATALOG", catalog):
+                slots = validator._catalog_slots()
+                self.assertEqual(slots, {"a"})
+                assert_delta(validator._cached_role_catalog, before, hits=0, misses=1)
+                slots.add("z")
+                self.assertEqual(validator._catalog_slots(), {"a"})
+                assert_delta(validator._cached_role_catalog, before, hits=1, misses=1)
+                # _catalog_roles shares the same cached parse as _catalog_slots.
+                roles = validator._catalog_roles()
+                assert_delta(validator._cached_role_catalog, before, hits=2, misses=1)
+                self.assertIs(validator._catalog_roles(), roles)
+                assert_delta(validator._cached_role_catalog, before, hits=3, misses=1)
+                self.assertIsInstance(roles["r1"]["probes"], tuple)
+                with self.assertRaises(TypeError):
+                    roles["r1"] = {}
+                with self.assertRaises(TypeError):
+                    roles["r1"]["cluster_slot"] = "b"
+                with self.assertRaises(TypeError):
+                    roles["r1"]["extra"]["k"] = "w"
+                atomic_write(catalog, json.dumps({"cluster_slots": {"b": {}}, "roles": {"r2": {"cluster_slot": "c"}}}))
+                self.assertEqual(validator._catalog_slots(), {"b", "c"})
+                assert_delta(validator._cached_role_catalog, before, hits=3, misses=2)
+                roles_after = validator._catalog_roles()
+                self.assertIsNot(roles_after, roles)
+                self.assertEqual(set(roles_after), {"r2"})
+                assert_delta(validator._cached_role_catalog, before, hits=4, misses=2)
+
+            jobs = root / "jobs.json"
+            jobs.write_text(json.dumps({"jobs": [{"id": "j1"}]}), encoding="utf-8")
+            before = validator._cached_platform_job_ids.cache_info()
+            with mock.patch.object(validator, "PLATFORM_JOBS_FILE", jobs):
+                ids = validator.platform_job_ids()
+                self.assertEqual(ids, {"j1"})
+                assert_delta(validator._cached_platform_job_ids, before, hits=0, misses=1)
+                ids.add("poisoned")
+                self.assertEqual(validator.platform_job_ids(), {"j1"})
+                assert_delta(validator._cached_platform_job_ids, before, hits=1, misses=1)
+                atomic_write(jobs, json.dumps({"jobs": [{"id": "j2"}]}))
+                self.assertEqual(validator.platform_job_ids(), {"j2"})
+                assert_delta(validator._cached_platform_job_ids, before, hits=1, misses=2)
+
+            seen_readers: list[object] = []
+            for idx, (attr, reader_fn) in enumerate(
+                (
+                    ("AUDIT_STREAMS_FILE", validator.audit_streams_reader),
+                    ("SCOPE_EXCLUDE_FILE", validator.scope_exclude_reader),
+                    ("SCOPE_HOLD_FILE", validator.scope_hold_reader),
+                ),
+                start=1,
+            ):
+                reader_mod = root / f"reader_{idx}.py"
+                reader_mod.write_text(f"VALUE = {idx}\n", encoding="utf-8")
+                before = validator._cached_module.cache_info()
+                with self.subTest(reader=attr), mock.patch.object(validator, attr, reader_mod):
+                    mod_a = reader_fn()
+                    assert_delta(validator._cached_module, before, hits=0, misses=1)
+                    self.assertIs(reader_fn(), mod_a)
+                    assert_delta(validator._cached_module, before, hits=1, misses=1)
+                    self.assertEqual(mod_a.VALUE, idx)
+                    seen_readers.append(mod_a)
+                    atomic_write(reader_mod, f"VALUE = {idx + 20}\n")
+                    mod_b = reader_fn()
+                    assert_delta(validator._cached_module, before, hits=1, misses=2)
+                    self.assertIsNot(mod_b, mod_a)
+                    self.assertEqual(mod_b.VALUE, idx + 20)
+            self.assertEqual(len({id(mod) for mod in seen_readers}), 3)
+
+            # _load_yaml stays uncached so a same-size in-place rewrite is visible immediately.
+            scratch = root / "task.yaml"
+            scratch.write_text("count: 1\n", encoding="utf-8")
+            doc = validator._load_yaml(scratch)
+            doc["count"] = 99
+            self.assertEqual(validator._load_yaml(scratch), {"count": 1})
+            scratch.write_text("count: 2\n", encoding="utf-8")
+            self.assertEqual(validator._load_yaml(scratch), {"count": 2})
+
+            # Missing backing files still raise CaseError rather than leaking OSError.
+            missing = root / "missing"
+            for attr, fn in (
+                ("DOMAINS_FILE", validator.known_domains),
+                ("FIXTURES_FILE", validator._overlay_fixtures),
+                ("ROLE_CATALOG", validator._catalog_slots),
+                ("ROLE_CATALOG", validator._catalog_roles),
+                ("PLATFORM_JOBS_FILE", validator.platform_job_ids),
+            ):
+                with self.subTest(missing=attr, fn=fn.__name__), mock.patch.object(validator, attr, missing):
+                    with self.assertRaises(validator.CaseError):
+                        fn()
+
+    def test_validate_all_parses_each_task_once_and_reuses_for_greet_collisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks_dir = pathlib.Path(tmp)
+            phrase = "just installed you today"
+            cases = {
+                "greeted": {
+                    **TestTheRulesReject.VALID,
+                    "id": "greeted",
+                    "prompt": f"hello, {phrase}",
+                    "infrastructure": {"stack": validator.GREET_EVAL_STACK, "variables": {"phrase": phrase}},
+                },
+                "other": {
+                    **TestTheRulesReject.VALID,
+                    "id": "other",
+                    "prompt": f"priya says {phrase}, check pods",
+                },
+                "broken": None,
+            }
+            for name, spec in cases.items():
+                path = tasks_dir / name / "task.yaml"
+                path.parent.mkdir()
+                path.write_text("id: [unclosed\n" if spec is None else yaml.safe_dump(spec), encoding="utf-8")
+            with (
+                mock.patch.object(validator, "TASKS_DIR", tasks_dir),
+                mock.patch.object(eval_rosters, "TASKS_DIR", tasks_dir),
+                mock.patch.object(validator, "_load_yaml", wraps=validator._load_yaml) as spy,
+            ):
+                results = validator.validate_all()
+        task_calls = [call.args[0] for call in spy.call_args_list if call.args[0].is_relative_to(tasks_dir)]
+        self.assertEqual(sorted(task_calls), sorted(tasks_dir / name / "task.yaml" for name in cases))
+        self.assertTrue(any("inside other's 'prompt:'" in p for p in results["greeted"]), results["greeted"])
+        self.assertTrue(any("could not be parsed as YAML" in p for p in results["broken"]), results["broken"])
+
     def test_one_unreadable_case_does_not_hide_the_others(self):
-        broken = validator.TASKS_DIR / "zz-not-a-real-case" / "task.yaml"
-        broken.parent.mkdir(parents=True)
-        try:
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks_dir = pathlib.Path(tmp)
+            broken = tasks_dir / "aa-not-a-real-case" / "task.yaml"
+            broken.parent.mkdir(parents=True)
             broken.write_text("id: [unclosed\n")
-            results = validator.validate_all()
-        finally:
-            broken.unlink()
-            broken.parent.rmdir()
-        self.assertIn("could not be parsed as YAML", " ".join(results["zz-not-a-real-case"]))
-        self.assertGreater(len(results), 1)
+            sibling = tasks_dir / "made-up-case" / "task.yaml"
+            sibling.parent.mkdir(parents=True)
+            sibling.write_text(yaml.safe_dump(TestTheRulesReject.VALID))
+            with (
+                unittest.mock.patch.object(validator, "TASKS_DIR", tasks_dir),
+                unittest.mock.patch.object(eval_rosters, "TASKS_DIR", tasks_dir),
+            ):
+                results = validator.validate_all()
+        self.assertIn("could not be parsed as YAML", " ".join(results["aa-not-a-real-case"]))
+        self.assertIn("registered nowhere", " ".join(results["made-up-case"]))
 
 
 if __name__ == "__main__":

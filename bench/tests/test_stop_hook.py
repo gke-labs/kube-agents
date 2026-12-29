@@ -69,8 +69,8 @@ def _no_pod(monkeypatch):
     advance a fake clock instead of waiting."""
     PURGED.clear()
     ARCHIVED.clear()
-    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, timeout: PURGED.extend(ids))
-    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, timeout: ARCHIVED.extend(ids))
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, timeout, fanned_out=(), floor=None: PURGED.extend(ids))
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, timeout, floor=None: ARCHIVED.extend(ids))
     clock = [0.0]
     monkeypatch.setattr(harness.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(harness.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
@@ -113,6 +113,55 @@ def test_a_filed_card_is_stopped_and_recorded(monkeypatch):
     assert result.metadata["stop_card_statuses"] == {"t_1": "archived"}
     assert ARCHIVED == [] and PURGED == ["t_1"]
     assert _entry(result, stop_hook.CARDS_STOPPED_ENTRY)["status"] == "completed"
+
+
+def test_the_stop_purges_the_cards_its_worker_fanned_out(monkeypatch):
+    """#1730: a stopped card's children stay in their profile's digest unless the purge follows
+    the fan-out, as the settled paths do."""
+    purged = []
+    monkeypatch.setattr(
+        harness, "_purge_card_state", lambda ids, timeout, fanned_out=(), floor=None: purged.append((list(ids), list(fanned_out)))
+    )
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, cards, to: harness.worker_trajectory.WorkerCapture(
+        summary={"cards": [
+            {"task": "t_1", "status": "archived", "fanned_out": ["t_kid"], "children": ["t_kid"]},
+            {"task": "t_kid", "status": "done", "fanned_out": [], "children": []},
+        ]},
+    ))
+    _stop(monkeypatch, [_cards({"t_1": "archived"})])
+    assert purged == [(["t_1"], ["t_kid"])]
+
+
+def test_the_stop_purges_with_the_run_start_floor(monkeypatch):
+    """The stop path's purge carries the floor :meth:`run` read (#4591)."""
+    floors = []
+    monkeypatch.setattr(
+        harness, "_purge_card_state", lambda ids, timeout, fanned_out=(), floor=None: floors.append((list(ids), floor))
+    )
+    monkeypatch.setattr(harness.board, "read_session_cards", lambda *a, **k: _cards({"t_1": "archived"}))
+    h = harness.KubeAgentsHarness()
+    h._pod_floor = 1_700_000_000
+    h._stop_after_first_card(
+        AgentResult(output="on it", trajectory=[]), "a2a-ctx-1", stop_hook.Stop(prompt="ask", observe_seconds=0.0),
+        send_stop=lambda: (True, "stopped"), poll_interval=0.0,
+    )
+    assert floors == [(["t_1"], 1_700_000_000)]
+
+
+def test_the_stop_archives_with_the_run_start_floor(monkeypatch):
+    """A card the stop could not settle is archived only if it is the run's (#4591)."""
+    floors = []
+    monkeypatch.setattr(
+        harness, "_archive_stalled_cards", lambda ids, timeout, floor=None: floors.append((list(ids), floor))
+    )
+    monkeypatch.setattr(harness.board, "read_session_cards", lambda *a, **k: _cards({"t_1": "running"}))
+    h = harness.KubeAgentsHarness()
+    h._pod_floor = 1_700_000_000
+    h._stop_after_first_card(
+        AgentResult(output="on it", trajectory=[]), "a2a-ctx-1", stop_hook.Stop(prompt="ask", observe_seconds=0.0),
+        send_stop=lambda: (True, "stopped"), poll_interval=0.0,
+    )
+    assert floors == [(["t_1"], 1_700_000_000)]
 
 
 def test_the_stop_goes_before_any_read(monkeypatch):
@@ -330,3 +379,44 @@ def test_every_task_that_names_the_mid_turn_directive_parses():
         prompt = str((yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("prompt") or "")
         if MID_TURN in prompt:
             assert stop_hook.parse(prompt).mid_turn_after is not None, path
+
+
+def test_the_listing_names_stopped_asks_and_nothing_else(tmp_path, capsys):
+    # The list hack/ci-eval-pr.sh runs in its second phase on the inject lane:
+    # the stopped asks; a writes_alone case is read by the script itself.
+    import yaml
+
+    def task(name, doc):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "task.yaml").write_text(yaml.safe_dump(doc))
+        return str(d / "task.yaml")
+
+    paths = [
+        task("stopped", {"prompt": f"{stop_hook.STOP_DIRECTIVE}\nstop this"}),
+        task("alone", {"prompt": "an ordinary ask", "writes_alone": True}),
+        task("ordinary", {"prompt": "an ordinary ask"}),
+    ]
+    assert stop_hook.main(paths) == 0
+    assert capsys.readouterr().out.split() == ["stopped"]
+
+
+def test_the_cancel_report_prefix_is_the_gateways():
+    """CANCEL_REPORT_PREFIX is how the gateway's canceledCardStopText opens.
+
+    The harness checks a canceled task's card-stop text against this prefix,
+    so a gateway that reworded its text would fail every cancel report as
+    "does not open" while the stop itself worked. Read from the Go source,
+    since the bench can't import the gateway.
+    """
+    import re
+    from pathlib import Path
+
+    gateway = Path(__file__).resolve().parents[2] / "a2a" / "gateway" / "gateway.go"
+    body = re.search(
+        r"^func canceledCardStopText\(.*?\n}\n", gateway.read_text(encoding="utf-8"), re.MULTILINE | re.DOTALL
+    )
+    assert body, f"canceledCardStopText is gone from {gateway}"
+    opens = re.search(r'return\s+"([^"]*)"\s*\+', body.group(0))
+    assert opens, f"canceledCardStopText no longer opens with a literal:\n{body.group(0)}"
+    assert opens.group(1) == stop_hook.CANCEL_REPORT_PREFIX

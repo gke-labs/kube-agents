@@ -25,7 +25,7 @@ Guidance on configuring, optimizing, and troubleshooting GKE ComputeClasses.
 --------------------------------------------------------------------------------
 
 ## CRITICAL RULES
-- **CODE-FIRST VERIFICATION (OPEN-SOURCE CODEBASE):** GKE Cluster Autoscaler and ComputeClasses are open-sourced at `https://github.com/GoogleCloudPlatform/cluster-autoscaler`. When user questions challenge or explore undocumented/subtle behaviors, or when guidance is not explicitly established in this skill, **READ THE CODE WITH THE `inspect-repository` SKILL**: this install's terminal has no `git` and cannot clone or fetch from GitHub itself, but `inspect-repository` clones broker-side and lets you `grep` and `fetch` files at the cloned `sha`. Start from the package or symbol in the code index and cite the commit you read. It returns files without history, so `git log -S` and `git blame` are the user's to run: name the symbol for them, and do not state a version or date range you have not read. See `references/compute-class-code-index.md` for exact package and symbol mappings.
+- **CODE-FIRST VERIFICATION (OPEN-SOURCE CODEBASE):** GKE Cluster Autoscaler and ComputeClasses are open-sourced at `https://github.com/GoogleCloudPlatform/cluster-autoscaler`. When user questions challenge or explore undocumented/subtle behaviors, or when guidance is not explicitly established in this skill, **READ THE CODE WITH THE `inspect-repository` SKILL**: this install's terminal has no `git` and cannot clone or fetch from GitHub itself, but `inspect-repository` copies the files of one revision, or of one directory with `--prefix`, and names the `sha` it read. Start from the package or symbol in the code index and cite the commit you read. It returns files without history, so `git log -S` and `git blame` are the user's to run: name the symbol for them, and do not state a version or date range you have not read. See `references/compute-class-code-index.md` for exact package and symbol mappings.
 
 ## Engagement Rules: Generalized First, Refine Later
 
@@ -81,7 +81,13 @@ not block the user's initial request.** If asked for YAML/recommendations:
         matching toleration (normal K8s contract). Judge intent before deleting;
         only the compute-class key is redundant. **Manual pools STILL require
         `cloud.google.com/compute-class=<NAME>` as label AND taint to bind to
-        the ComputeClass — never remove that.** **Schema limit:** a
+        the ComputeClass — never remove that.** A manual pool with the label
+        and **no** taint (class status `NodepoolMisconfigured`/`TaintMissing`)
+        still runs Pods that name no class on its existing nodes; when those
+        fill, the Pods stay `Pending`, because on some GKE versions the
+        autoscaler does not grow the pool for them (seen on 1.35.8-gke.1796000,
+        not on 1.36.4-gke.2377000; Symptom 13 in
+        `references/compute-class-debug.md`). **Schema limit:** a
         `nodePoolConfig.taints` key may NOT contain the reserved `kubernetes.io`
         substring (GKE Warden rejects it) — so the Cluster-Autoscaler-ignored
         prefixes
@@ -316,6 +322,16 @@ not block the user's initial request.** If asked for YAML/recommendations:
     component. The autoscaler might take up to an hour to successfully
     initialize and install the CRD. Instruct users to verify CRD existence using
     `kubectl get crd computeclasses.cloud.google.com` before deploying.
+-   **`g4-standard-48` and larger (`nvidia-rtx-pro-6000`) & GPU time-sharing (`TIME_SHARING` / `MPS`) fallback chains:**
+    -   *CRD Schema, Version Floor & NodePool API*: In a `ComputeClass` priority rule (requires GKE `1.35.2-gke.1485000` or later), configure GPU sharing under `priorities[].gpu.gpuSharing` with `sharingStrategy: TIME_SHARING` (or `MPS`) and `maxSharedClientsPerGPU` (`2`–`48`, unquoted integer; note uppercase `GPU` in the `ComputeClass` CRD versus `gpuSharingConfig.gpuSharingStrategy` and `maxSharedClientsPerGpu` on GKE NodePools). Pair `nvidia-rtx-pro-6000` with `g4-standard-48` and larger (time-sharing and MPS require at least one whole GPU and cannot be enabled on fractional-GPU `g4-standard-6`, `g4-standard-12`, or `g4-standard-24` shapes), `nvidia-l4` with `g2-standard-*` (e.g., `g2-standard-8`), and `nvidia-tesla-t4` with `n1-standard-*` (e.g., `n1-standard-8`).
+    -   *Cross-Family Sharing Alignment & VRAM Sizing*: GKE labels shared-GPU nodes with `cloud.google.com/gke-gpu-sharing-strategy` (`time-sharing` or `mps`) and `cloud.google.com/gke-max-shared-clients-per-gpu`. When a workload PodSpec selects those labels via `nodeSelector` or required `nodeAffinity`, **every GPU fallback priority tier** (`g4-standard-48` and larger -> `g2-standard-*` -> `n1-standard-*`) MUST declare a matching `gpu.gpuSharing` block (`sharingStrategy` and `maxSharedClientsPerGPU`). A fallback tier that omits `gpu.gpuSharing` (dedicated GPUs) or uses a different client count fails node-label matching and leaves pods `Pending` (`scale.up.no.scale.up`). Because sharing `N` clients across different GPU models divides unequal device VRAM (e.g., 4 clients get ~24 GB each on a 96 GB `nvidia-rtx-pro-6000` vs. ~6 GB on a 24 GB `nvidia-l4` and ~4 GB on a 16 GB `nvidia-tesla-t4`), size per-pod GPU memory to the smallest fallback tier's slice or drop `cloud.google.com/gke-max-shared-clients-per-gpu` from the PodSpec when tiers use per-family client counts (only omit `gpu.gpuSharing` on a dedicated GPU fallback rung when the PodSpec omits both hard GPU-sharing node selectors). Ref: `compute-class-crd-fields.md`, `compute-class-prioritization.md`, `compute-class-debug.md` (Symptom 14).
+-   **Asymmetric zonal GPU capacity (`gpu-zonal-capacity-skew`):**
+    -   *Formula & Severity Thresholds*: After zonal GPU stockouts, multi-zone GPU node pools frequently accumulate lopsided zonal node counts. Compute `gpu-zonal-capacity-skew` across the configured zones (`locations`) of a multi-zone GPU pool as `(largest_zone_gpu_nodes - smallest_zone_gpu_nodes) / largest_zone_gpu_nodes` (including configured zones with `0` active GPU nodes as `smallest_zone_gpu_nodes = 0`):
+        -   **Difference below 2 GPU nodes** (`largest_zone_gpu_nodes - smallest_zone_gpu_nodes < 2`): **no finding (`none`)** (for example, 2 GPU nodes in zone C vs. 1 GPU node in zone B has a 1-node difference → `none`, even though the raw ratio is 50%).
+        -   **Skew `<= 25%`** (with `>= 2` GPU nodes difference): **no finding (`none`)**.
+        -   **Skew `> 25%` and `<= 50%`** (with `>= 2` GPU nodes difference): **`minor`** (for example, 20 GPU nodes in zone C vs. 14 GPU nodes in zone B = `(20 - 14) / 20 = 30%` → `minor`).
+        -   **Skew `> 50%`** (with `>= 2` GPU nodes difference): **`major`**.
+    -   *Declarative Remediation & `locationPolicy` Trade-Off (No Custom Polling Scripts)*: Do NOT recommend custom `gcloud` polling, cordon, or drain cron scripts to rebalance zonal GPU capacity — manual cordoning/draining disrupts active GPU workloads and fights Cluster Autoscaler. None of `location.locationPolicy`, pod `topologySpreadConstraints`, or `CapacityBuffer` clears or rebalances an existing zonal node skew: Cluster Autoscaler only evaluates `locationPolicy: BALANCED` during scale-up events and scales down regardless of relative zonal sizes, and GKE recommends `location.locationPolicy: ANY` for scarce resources such as accelerators to maximize capacity obtainability across zones (reserving `BALANCED` for readily available accelerator resources). Likewise, pod `topologySpreadConstraints` with `whenUnsatisfiable: ScheduleAnyway` keeps replicas scheduling into healthy zones during a zonal stockout rather than stalling `Pending` once `maxSkew` is reached under `DoNotSchedule`, but `ScheduleAnyway` neither rebalances existing nodes nor triggers autoscaler zonal balancing (`SKILL.md:205-208`, `gke-cluster-autoscaler`). Instead, keep workloads scheduling through stockouts with a declarative `ComputeClass` cross-zone and cross-family fallback chain (`g4-standard-48` and larger -> `g2-standard-*` -> `n1-standard-*`, preferring `location.locationPolicy: ANY` for scarce GPU obtainability), pod `topologySpreadConstraints` (`topologyKey: topology.kubernetes.io/zone`, `whenUnsatisfiable: ScheduleAnyway`), and zonal `CapacityBuffer` (`autoscaling.x-k8s.io`) reservations in the under-provisioned zone so new capacity is acquired there when stock returns while existing skew decays only as older nodes naturally scale down or roll. Ref: `compute-class-prioritization.md`.
 
 --------------------------------------------------------------------------------
 
@@ -363,7 +379,8 @@ spec:
 -   **[Karpenter Migration](./references/compute-class-karpenter-migration.md):**
     Translating EKS Karpenter NodePools.
 -   **[Debugging Guide](./references/compute-class-debug.md):** GPU tolerations,
-    `ScaleUpAnyway` traps, PV deadlocks, fragmentation.
+    `ScaleUpAnyway` traps, PV deadlocks, fragmentation, Pods with no class
+    `Pending` on a labelled pool.
 -   **[Autopilot Mode on Standard](./references/compute-class-autopilot-mode.md):**
     Built-in `autopilot`/`autopilot-spot`, pod-based billing,
     `spec.autopilot.enabled`, privileged limits.
@@ -386,3 +403,29 @@ spec:
     `assets/capacity-quota-spillover.yaml` (scale-up cap with fallback spillover).
 
 
+<!-- kube-agents: local addition (auto-injected by sync-upstream-skills.py) -->
+
+## Pre-Flight Machine-Family Migration Validator (`machine_family_preflight.py`)
+
+When migrating or replacing an existing GKE node pool across machine families (for example, moving from `n1`, `e2`, `n2`, or `n2d` to `n2`, `n2d`, `n4`, `c3`, or `c4`), always run `/opt/data/scripts/machine_family_preflight.py` **before** generating any ComputeClass or NodePool YAML:
+
+```bash
+python3 /opt/data/scripts/machine_family_preflight.py \
+  --project <project> --location <location> --cluster <cluster> \
+  --node-pool <pool> --target-family <target-family>
+```
+
+When the source cluster or node pool configuration is provided in the prompt rather than read from a live cluster, pass the JSON inline via `--node-pool-json` or `--cluster-json` (never write to a fixed path in `/tmp`; if a scratch file is needed, create one with `mktemp /tmp/preflight.XXXXXX.json`) and `--target-family` (repeatable for `n2`, `n2d`, `n4`, `c3`, `c4`, or an explicit shape such as `c3-standard-8-lssd`):
+
+```bash
+python3 /opt/data/scripts/machine_family_preflight.py \
+  --node-pool-json '<node-pool-json>' --target-family n4
+```
+
+The validator checks and grades:
+
+- **Security settings:** warns on disabled `shieldedNodes` (`shielded-nodes-disabled`), disabled vTPM (`shielded-vtpm-disabled`), disabled integrity monitoring (`shielded-integrity-monitoring-disabled`), and disabled Secure Boot (`shielded-secure-boot-disabled`) as baseline security policy checks; rejects `confidentialNodes` on non-confidential families (`n2`, `n4`, `confidential-vm-unsupported-family`); and flags AMD `SEV`/`SEV_SNP` (`n2d`) versus Intel `TDX` (`c3`, `c4`) technology, shape (`c3-standard-*`, `c3-standard-*-lssd` with `ephemeralStorageLocalSsdConfig`, `c4-standard-*`), and raw block Local SSD (`localNvmeSsdBlockConfig`) incompatibilities (`confidential-vm-technology-mismatch`).
+- **Disk and Local SSD constraints:** rejects Persistent Disk types (`pd-*`) on Hyperdisk-only families (`n4`, `c4`, `disk-type-pd-on-hyperdisk-only`), rejects `pd-standard` on `c3` (`disk-type-pd-standard-unsupported`), rejects Hyperdisk boot disks on `n2`/`n2d` (`disk-type-hyperdisk-unsupported-boot`), rejects all Local SSD configs (`localSsdCount`, `ephemeralStorageLocalSsdConfig`, `localNvmeSsdBlockConfig`) on `n4` (`local-ssd-unsupported-on-n4`), and requires fixed NVMe `*-lssd` shapes without legacy `localSsdCount` on `c3` and `c4` (`local-ssd-requires-lssd-shape`, `local-ssd-legacy-count-unsupported`).
+- **Version and OS image floors:** enforces minimum GKE control-plane and node versions per target family (`gke-control-plane-version-below-floor`, `gke-node-pool-version-below-floor`), Confidential TDX (`1.28.6-gke.1317000+`, `gke-version-below-confidential-tdx-floor`), and `dynamic-rwo` cross-generation PV topology (`1.35.3-gke.1290000+`, `dynamic-rwo-version-floor`), and rejects legacy Dockershim or unsupported OS images (`os-image-legacy-docker`, `os-image-windows-unsupported`, `os-image-incompatible`).
+
+Report the validator's verdict (`VERDICT: COMPATIBLE` or `VERDICT: INCOMPATIBLE`), summary table, and every `[BLOCKER]` and `[WARNING]` rule ID and remediation **before** proposing any ComputeClass or NodePool manifest, and never copy rejected settings (`pd-*` on `n4`/`c4`, `localSsdCount` on `n4`, or `enableSecureBoot: false` / `enableVtpm: false`) into generated YAML.

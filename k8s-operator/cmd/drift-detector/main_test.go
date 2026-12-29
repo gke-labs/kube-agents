@@ -19,8 +19,10 @@ import (
 	"errors"
 	"flag"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
+	"time"
 
 	container "google.golang.org/api/container/v1"
 
@@ -100,7 +102,7 @@ func TestNewFilterFromFlagsWiring(t *testing.T) {
 	}
 	// nil getter: this test is about the flags reaching the classifier, and a
 	// nil getter keeps the join from being the thing under test.
-	filter, _ := newFilterFromFlags(f, nil, logDriftEvent, nil, false)
+	filter, _ := newFilterFromFlags(f, nil, logDriftEvent, nil, digestRoutes{})
 
 	if !filter.logDropped {
 		t.Error("logDropped did not reach the filter")
@@ -159,7 +161,7 @@ func TestNewFilterFromFlagsWiresTheJoin(t *testing.T) {
 	// takes rather than a shortcut around buildClusterSet.
 	stub := &stubGetter{obj: managedFieldsObject()}
 	clusters := buildClusterSet(stub, directClusterIdentity(f), nil)
-	filter, join := newFilterFromFlags(f, clusters, logDriftEvent, nil, false)
+	filter, join := newFilterFromFlags(f, clusters, logDriftEvent, nil, digestRoutes{})
 
 	if got := join.Clusters(); got != 1 {
 		t.Errorf("joiner.Clusters() = %d, want 1 -- the getter did not reach the joiner", got)
@@ -211,7 +213,7 @@ func TestNewFilterFromFlagsWiresTheScope(t *testing.T) {
 	}
 	clusters := buildClusterSet(&stubGetter{obj: managedFieldsObject()}, directClusterIdentity(f), nil)
 	var got []DriftEvent
-	filter, join := newFilterFromFlags(f, clusters, func(_ context.Context, e DriftEvent) { got = append(got, e) }, nil, false)
+	filter, join := newFilterFromFlags(f, clusters, func(_ context.Context, e DriftEvent) { got = append(got, e) }, nil, digestRoutes{})
 
 	if join.scope == nil {
 		t.Fatal("joiner.scope = nil with --profiles-dir set -- the scope did not reach the joiner, and nothing is ever held")
@@ -219,12 +221,12 @@ func TestNewFilterFromFlagsWiresTheScope(t *testing.T) {
 	if join.skipBacklog {
 		t.Error("joiner.skipBacklog set when the caller passed false")
 	}
-	if _, j := newFilterFromFlags(f, clusters, logDriftEvent, nil, true); !j.skipBacklog {
+	if _, j := newFilterFromFlags(f, clusters, logDriftEvent, nil, digestRoutes{backlog: true}); !j.skipBacklog {
 		t.Error("joiner.skipBacklog not set when the caller passed true -- backlog records would be carded")
 	}
 	// The inject's seen set reaches the joiner through the same call.
 	injectHandler := newDriftInjectHandler(nil)
-	if _, j := newFilterFromFlags(f, clusters, injectHandler.Handle, injectHandler.AlreadyInjected, false); j.injected == nil {
+	if _, j := newFilterFromFlags(f, clusters, injectHandler.Handle, injectHandler.AlreadyInjected, digestRoutes{}); j.injected == nil {
 		t.Error("joiner.injected = nil when the inject handler's hook was passed")
 	}
 	// One record from the cluster the directory names and one from a cluster
@@ -258,7 +260,7 @@ func TestNewFilterFromFlagsWiresTheScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseFlags returned error: %v", err)
 	}
-	if _, join := newFilterFromFlags(f, clusters, logDriftEvent, nil, false); join.scope != nil {
+	if _, join := newFilterFromFlags(f, clusters, logDriftEvent, nil, digestRoutes{}); join.scope != nil {
 		t.Errorf("joiner.scope = %#v without --profiles-dir, want nil", join.scope)
 	}
 }
@@ -660,5 +662,67 @@ func TestSubscriptionPath(t *testing.T) {
 				t.Errorf("subscriptionPath(%q, %q) = %q, want %q", tc.project, tc.subscription, got, tc.want)
 			}
 		})
+	}
+}
+
+// #1936: the first-pull deadline defaults to ten minutes, takes 0 to turn it
+// off, and refuses a negative value rather than reading it as off.
+func TestFirstPullDeadlineFlag(t *testing.T) {
+	f, err := parseFlags([]string{"--project", "example-project"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.firstPullDeadline != 10*time.Minute {
+		t.Errorf("default --first-pull-deadline = %s, want 10m", f.firstPullDeadline)
+	}
+	if f, err = parseFlags([]string{"--project", "example-project", "--first-pull-deadline", "0"}); err != nil || f.firstPullDeadline != 0 {
+		t.Errorf("--first-pull-deadline 0 parsed to %v, %v; want 0 and no error", f, err)
+	}
+	if err := realMain([]string{"--project", "example-project", "--first-pull-deadline", "-1m"}); err == nil || !strings.Contains(err.Error(), "--first-pull-deadline") {
+		t.Errorf("a negative --first-pull-deadline was not refused: %v", err)
+	}
+	if got := exitStatus(errors.New("anything else")); got != exitFailure {
+		t.Errorf("exitStatus of an ordinary error = %d, want exitFailure (%d)", got, exitFailure)
+	}
+}
+
+// applyMemoryLimit sets the runtime's soft limit to a quarter of what the
+// operator reports as the container's limit (#1934), and leaves it alone when
+// GOMEMLIMIT is set. internal/memlimit's tests cover the derivation; this pins
+// the detector's own variable and its own share.
+func TestApplyMemoryLimit_SetsTheRuntimeSoftLimit(t *testing.T) {
+	// SetMemoryLimit(-1) reads the current limit without changing it.
+	prev := debug.SetMemoryLimit(-1)
+	t.Cleanup(func() { debug.SetMemoryLimit(prev) })
+
+	t.Setenv("GOMEMLIMIT", "")
+	t.Setenv("DRIFT_DETECTOR_MEMORY_LIMIT_BYTES", "2147483648")
+	applyMemoryLimit()
+	if got := debug.SetMemoryLimit(-1); got != 536870912 {
+		t.Errorf("runtime soft limit = %d, want 536870912", got)
+	}
+
+	debug.SetMemoryLimit(prev)
+	t.Setenv("GOMEMLIMIT", "256MiB")
+	applyMemoryLimit()
+	if got := debug.SetMemoryLimit(-1); got != prev {
+		t.Errorf("runtime soft limit = %d with GOMEMLIMIT set, want it untouched at %d", got, prev)
+	}
+}
+
+// realMain applies the limit before anything that can fail: a missing
+// --project stops the run straight after it, and the runtime's limit shows
+// whether the call happened.
+func TestRealMain_AppliesTheMemoryLimitBeforeValidating(t *testing.T) {
+	prev := debug.SetMemoryLimit(-1)
+	t.Cleanup(func() { debug.SetMemoryLimit(prev) })
+	t.Setenv("GOMEMLIMIT", "")
+	t.Setenv("DRIFT_DETECTOR_MEMORY_LIMIT_BYTES", "2147483648")
+
+	if err := realMain(nil); err == nil || !strings.Contains(err.Error(), "--project") {
+		t.Fatalf("want realMain to stop on the missing --project, got err=%v", err)
+	}
+	if got := debug.SetMemoryLimit(-1); got != 536870912 {
+		t.Errorf("runtime soft limit after realMain = %d, want 536870912", got)
 	}
 }

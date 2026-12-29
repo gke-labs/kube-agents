@@ -2,7 +2,8 @@
 # ==============================================================================
 # 📦 Kubernetes Agentic Harness (kube-agents) Release Bundle Packaging Engine
 # ==============================================================================
-# Packages Helm charts, web-distribution bundles (.tar.gz, .zip), generates SBOMs,
+# Packages Helm charts, web-distribution bundles (.tar.gz, .zip), generates SBOMs
+# and the OpenVEX document, builds the standalone binaries (build_release_binaries.sh),
 # and computes sha256 checksums atomically into DIST_DIR (default: build/dist).
 #
 # Usage:
@@ -10,6 +11,12 @@
 # ==============================================================================
 
 set -euo pipefail
+
+readonly VEX_RENDERER_FILENAME="release_vex.py"
+readonly COSIGN_BUNDLE_SUFFIX=".bundle"
+# The Validated Capabilities list a release carries, and the script that carries it.
+readonly VALIDATED_LIST_FILENAME="validated-capabilities.json"
+readonly VALIDATED_LIST_SCRIPT="scripts/eval_dashboard/publish_validated_list.py"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
@@ -228,6 +235,57 @@ generate_sboms() {
   fi
 }
 
+# The OpenVEX document goes into the same staging directory as the SBOMs, so
+# the checksums and their Cosign signature cover it the same way.
+generate_vex() {
+  echo "🛡️ Invoking OpenVEX generation for the release container images..."
+  local commit_sha
+  commit_sha="$(resolve_bundle_commit "${TAG_NAME}")"
+  DIST_DIR="${TMP_DIST_DIR}" RELEASE_COMMIT="${commit_sha}" bash "${SCRIPT_DIR}/generate_release_vex.sh" "${TAG_NAME}"
+}
+
+# Removes what an earlier run for this version left in DIST_DIR and this run
+# does not replace: the OpenVEX document when this run wrote none, and its
+# Cosign bundle in every case, which signed the earlier document and is made
+# again by the signing step. Left there, the old document would be signed and
+# published as this release's.
+remove_stale_vex() {
+  command -v python3 >/dev/null 2>&1 || return 0
+  local vex_name
+  vex_name="$(python3 "${SCRIPT_DIR}/${VEX_RENDERER_FILENAME}" asset-name --version "${TAG_NAME}")"
+  rm -f "${DIST_DIR}/${vex_name}${COSIGN_BUNDLE_SUFFIX}"
+  if [ ! -f "${TMP_DIST_DIR}/${vex_name}" ] && [ -f "${DIST_DIR}/${vex_name}" ]; then
+    echo "🧹 Removing the OpenVEX document an earlier run left in ${DIST_DIR}: no statement applies to this run."
+    rm -f "${DIST_DIR}/${vex_name}"
+  fi
+}
+
+# The newest Validated Capabilities list the lane's publish periodic wrote, re-stamped for this
+# release at the commit its images were built from (the commit the lane names for a release it
+# grades), goes into the same staging directory, so the checksums and their signature cover it.
+# Releases are immutable, so the list for the release the lane grades rides in the next one's
+# assets. Never blocks the release: when no list can be carried, the release ships without one.
+carry_validated_list() {
+  local source_commit=""
+  if ! source_commit="$(resolve_source_image_commit "${TAG_NAME}")"; then
+    echo "::warning::No Validated Capabilities list carried into ${TAG_NAME}: its source commit did not resolve."
+    return 0
+  fi
+  if ! python3 "${REPO_ROOT}/${VALIDATED_LIST_SCRIPT}" carry --release "${TAG_NAME}" --commit "${source_commit}" \
+    --out "${TMP_DIST_DIR}/${VALIDATED_LIST_FILENAME}"; then
+    echo "::warning::No Validated Capabilities list carried into ${TAG_NAME}: see the error above."
+  fi
+}
+
+# The standalone binaries go into the same staging directory, so the checksums,
+# their signature and the GitHub Release cover them like the bundle.
+build_binaries() {
+  local commit_sha
+  commit_sha="$(resolve_bundle_commit "${TAG_NAME}")"
+  DIST_DIR="${TMP_DIST_DIR}" RELEASE_COMMIT="${commit_sha}" RELEASE_REPO_ROOT="${REPO_ROOT}" \
+    bash "${SCRIPT_DIR}/build_release_binaries.sh" "${TAG_NAME}"
+}
+
 compute_checksums() {
   echo "🔒 Computing SHA256 checksums across all release artifacts..."
   local chk_cmd=""
@@ -258,6 +316,8 @@ compute_checksums() {
 promote_artifacts() {
   echo "🚀 Promoting verified release artifacts to ${DIST_DIR}..."
   mkdir -p "${DIST_DIR}"
+  remove_stale_vex
+  rm -f "${DIST_DIR}/${VALIDATED_LIST_FILENAME}"
   for artifact in "${TMP_DIST_DIR}"/*; do
     [ -e "${artifact}" ] || continue
     mv -f "${artifact}" "${DIST_DIR}/"
@@ -278,6 +338,9 @@ main() {
   package_helm_charts
   create_archives
   generate_sboms
+  generate_vex
+  carry_validated_list
+  build_binaries
   compute_checksums
   promote_artifacts
 

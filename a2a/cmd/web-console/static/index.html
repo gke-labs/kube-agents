@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231a73e8'/%3E%3Cpath d='M16 6l8.5 5v10L16 26l-8.5-5V11L16 6z' fill='none' stroke='%23fff' stroke-width='2.2'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%23fff'/%3E%3C/svg%3E" />
     <title>kube-agents</title>
     <style>
       :root {
@@ -137,7 +138,10 @@
         color: var(--rail-text);
         font-size: 12px;
         cursor: pointer;
-        padding: 2px 6px;
+        padding: 4px 6px;
+        min-height: 24px;
+        display: inline-flex;
+        align-items: center;
         border-radius: 4px;
       }
 
@@ -179,6 +183,20 @@
       }
       .rail-item.static:hover {
         background: transparent;
+      }
+      .rail-item.rail-note {
+        font-size: 12px;
+      }
+
+      /* With the console door on: a thread's expiry line, and the line under
+         a channel that has older reports than it shows. */
+      .thread-expiry-note {
+        max-width: 860px;
+        margin: 4px auto 8px;
+        width: 100%;
+        font-size: 12px;
+        color: var(--text-secondary);
+        text-align: center;
       }
 
       .rail-label {
@@ -337,8 +355,8 @@
         align-items: center;
         justify-content: flex-end;
         flex-wrap: wrap;
-        gap: 6px 10px;
-        padding: 6px 0;
+        gap: 5px 6px;
+        padding: 4px 0;
         min-width: 0;
         flex-shrink: 1;
       }
@@ -391,8 +409,8 @@
         background: var(--bg-surface);
         border: 1px solid var(--border-color);
         border-radius: 6px;
-        padding: 5px 12px;
-        font-size: 12.5px;
+        padding: 4px 9px;
+        font-size: 12px;
         color: var(--text-primary);
         cursor: pointer;
         flex-shrink: 0;
@@ -820,6 +838,11 @@
         color: var(--text-primary);
         flex-shrink: 0;
       }
+      .step-row.step-note .step-title {
+        font-weight: 400;
+        font-style: italic;
+        color: var(--text-secondary);
+      }
       .step-detail {
         color: var(--text-secondary);
         font-family: var(--font-mono);
@@ -1136,7 +1159,8 @@
         align-items: center;
         gap: 5px;
         cursor: pointer;
-        padding: 0;
+        padding: 4px 2px;
+        min-height: 24px;
       }
 
       .rail-heading-toggle:hover {
@@ -1219,6 +1243,46 @@
         flex-shrink: 0;
         user-select: none;
       }
+      .model-note {
+        margin: 8px 16px 0;
+        padding: 8px 12px;
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        background: var(--green-bg);
+        color: var(--text-primary);
+        font-size: 12.5px;
+      }
+      .model-note.failed {
+        background: var(--red-bg);
+      }
+      .model-note-head {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .model-note-reason {
+        margin-top: 4px;
+        color: var(--text-secondary);
+        font-size: 11.5px;
+        overflow-wrap: anywhere;
+      }
+      .model-note-lead {
+        margin-top: 8px;
+        font-weight: 600;
+      }
+      .model-note-yaml {
+        margin: 4px 0 6px;
+        padding: 8px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-color);
+        border-radius: 4px;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        line-height: 1.4;
+        overflow: auto;
+        max-height: 160px;
+      }
       .header-model-select,
       .header-reasoning-select {
         background: transparent;
@@ -1229,7 +1293,8 @@
         font-weight: 500;
         color: var(--text-primary);
         cursor: pointer;
-        padding: 1px 2px;
+        padding: 2px 4px;
+        min-height: 24px;
         max-width: 175px;
       }
       .header-reasoning-select {
@@ -1383,6 +1448,62 @@
       body.dense-mode .msg-card {
         padding: 7px 10px;
         gap: 4px;
+      }
+      .md-heading {
+        margin: 10px 0 4px;
+        font-size: 13.5px;
+        font-weight: 700;
+        color: var(--text-primary);
+      }
+      .md-heading:first-child { margin-top: 0; }
+      .md-table-wrap {
+        width: 100%;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        margin: 8px 0;
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+      }
+      .md-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12.5px;
+        text-align: left;
+      }
+      .md-table th,
+      .md-table td {
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--border-subtle);
+        vertical-align: top;
+      }
+      .md-table th {
+        background: #f8f9fa;
+        font-weight: 600;
+        color: var(--text-primary);
+        white-space: nowrap;
+      }
+      .md-table tr:last-child td {
+        border-bottom: none;
+      }
+      .next-step-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        margin-top: 4px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        border: 1px solid #d2e3fc;
+        background: #f1f6fe;
+        color: #1967d2;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        text-align: left;
+        max-width: 100%;
+      }
+      .next-step-chip:hover {
+        background: #e8f0fe;
+        border-color: #1a73e8;
       }
 
       /* Day separator and New messages unread divider */
@@ -2020,6 +2141,174 @@
         margin: 0;
         color: var(--text-primary);
       }
+      .mobile-menu-btn {
+        display: none;
+        align-items: center;
+        justify-content: center;
+        width: 34px;
+        height: 34px;
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        background: var(--bg-surface);
+        color: var(--text-primary);
+        font-size: 18px;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .mobile-backdrop {
+        display: none;
+      }
+      @media (max-width: 900px) {
+        .active-skills-bar {
+          flex-wrap: nowrap;
+          overflow-x: auto;
+          -webkit-overflow-scrolling: touch;
+          padding-bottom: 6px;
+        }
+        .active-skills-bar > * {
+          flex: 0 0 auto;
+        }
+      }
+      @media (max-width: 768px) {
+        .app {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .rail {
+          position: fixed;
+          top: 0;
+          left: 0;
+          bottom: 0;
+          width: 260px;
+          z-index: 50;
+          visibility: hidden;
+          transform: translateX(-100%);
+          transition: transform 0.2s ease, visibility 0.2s ease;
+          box-shadow: 0 10px 30px rgba(15, 23, 42, 0.35);
+        }
+        body.rail-open .rail {
+          visibility: visible;
+          transform: translateX(0);
+        }
+        body.rail-open .mobile-backdrop {
+          display: block;
+          position: fixed;
+          inset: 0;
+          background: rgba(15, 23, 42, 0.45);
+          z-index: 45;
+        }
+        .mobile-menu-btn {
+          display: inline-flex;
+        }
+        .topbar {
+          flex-wrap: wrap;
+          gap: 8px;
+          padding: 10px 12px;
+        }
+        .view-head {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          flex: 1 1 100%;
+          min-width: 0;
+        }
+        .header-actions {
+          flex: 1 1 100%;
+          flex-wrap: nowrap;
+          overflow-x: auto;
+          -webkit-overflow-scrolling: touch;
+          scrollbar-width: none;
+          padding-bottom: 4px;
+          justify-content: flex-start;
+        }
+        .header-actions::-webkit-scrollbar,
+        .active-skills-bar::-webkit-scrollbar,
+        .prompt-chips-bar::-webkit-scrollbar {
+          display: none;
+        }
+        .active-skills-bar,
+        .prompt-chips-bar {
+          scrollbar-width: none;
+        }
+        .header-actions > * {
+          flex: 0 0 auto;
+        }
+        .header-actions .dropdown-menu {
+          position: fixed;
+          top: 94px;
+          right: 12px;
+          z-index: 60;
+        }
+        .insights {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .insights .tile {
+          min-width: 0;
+          padding: 8px 10px;
+        }
+        .insights .tile-value {
+          font-size: 14px;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .side-pane:not([hidden]) {
+          position: fixed;
+          inset: 0;
+          z-index: 48;
+          width: 100%;
+          border-left: none;
+        }
+        .prompt-chips-bar {
+          flex-wrap: nowrap;
+          overflow-x: auto;
+          -webkit-overflow-scrolling: touch;
+          padding-bottom: 6px;
+        }
+        .prompt-chips-bar > * {
+          flex: 0 0 auto;
+        }
+        .composer {
+          padding: 8px 10px;
+          gap: 8px;
+        }
+        .input-box {
+          min-height: 40px;
+          padding: 9px 11px;
+          font-size: 13.5px;
+          line-height: 1.35;
+        }
+        .btn-send {
+          height: 40px;
+          padding: 0 14px;
+        }
+        .chat-stream {
+          padding: 10px 10px;
+          gap: 12px;
+        }
+        .message-row {
+          gap: 8px;
+        }
+        .avatar {
+          width: 24px;
+          height: 24px;
+          font-size: 11px;
+        }
+        body.view-thread .insights {
+          display: none;
+        }
+      }
+
+      /* Folded from #9050: avoid iOS Safari focus zoom and respect safe-area insets on small screens. */
+      @media (max-width: 767px) {
+        input, textarea, select {
+          font-size: 16px !important;
+        }
+        .composer {
+          padding-bottom: max(10px, env(safe-area-inset-bottom));
+          padding-left: max(12px, env(safe-area-inset-left));
+          padding-right: max(12px, env(safe-area-inset-right));
+        }
+      }
     </style>
   </head>
   <body>
@@ -2165,6 +2454,20 @@
                 + New chat
               </button>
             </div>
+            <div
+              class="rail-item static rail-note"
+              id="threads-expiry-note"
+              hidden
+            >
+              Conversations older than 72 hours expire.
+            </div>
+            <div
+              class="rail-item static rail-note"
+              id="threads-login-note"
+              hidden
+            >
+              Conversation history needs the ingress login; turns still work.
+            </div>
             <div class="rail-section-body" id="thread-list"></div>
           </div>
 
@@ -2189,11 +2492,15 @@
         </div>
       </nav>
 
+      <div class="mobile-backdrop" id="mobile-backdrop"></div>
       <div class="workspace">
         <header class="topbar">
           <div class="view-head">
-            <div class="view-title" id="view-title"># alerts</div>
-            <div class="view-sub" id="view-sub"></div>
+            <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Toggle navigation" aria-expanded="false">&#9776;</button>
+            <div style="min-width: 0; flex: 1;">
+              <h1 class="view-title" id="view-title" style="margin:0;"># alerts</h1>
+              <div class="view-sub" id="view-sub"></div>
+            </div>
           </div>
           <div class="header-actions">
             <div
@@ -2369,6 +2676,27 @@
           </div>
         </header>
 
+        <div class="model-note" id="model-note" role="status" hidden>
+          <div class="model-note-head">
+            <div>
+              <div id="model-note-text"></div>
+              <div
+                class="model-note-reason"
+                id="model-note-reason"
+                hidden
+              ></div>
+            </div>
+            <button type="button" class="btn-msg-act" id="model-note-close">
+              Dismiss
+            </button>
+          </div>
+          <div class="model-note-lead" id="model-note-lead"></div>
+          <pre class="model-note-yaml" id="model-note-yaml"></pre>
+          <button type="button" class="btn-msg-act" id="model-note-copy">
+            Copy Helm values
+          </button>
+        </div>
+
         <section class="insights" aria-label="Agent metrics">
           <div
             class="tile"
@@ -2485,7 +2813,7 @@
                   class="input-box"
                   id="prompt-input"
                   rows="1"
-                  placeholder="Ask a question, type @ for agents, $ for skills, or / for commands"
+                  placeholder="Ask a question (@agent, $skill, /cmd)…"
                 ></textarea>
                 <button type="button" class="btn-send" id="btn-send">
                   Send
@@ -2560,7 +2888,7 @@
                   class="input-box"
                   id="side-input"
                   rows="1"
-                  placeholder="Reply in this thread (@ for agents, $ for skills, / for commands)"
+                  placeholder="Reply in thread (@agent, $skill, /cmd)…"
                 ></textarea>
                 <button type="button" class="btn-send" id="side-send">
                   Reply
@@ -2571,6 +2899,8 @@
             <div class="about" id="side-roster" hidden>
               <h3>Thread Default Agent</h3>
               <div class="roster-list" id="roster-default"></div>
+              <h3>Scoped Projects &amp; Clusters</h3>
+              <div class="roster-list" id="roster-scope"></div>
               <h3>Specialist Agents &amp; Watchers</h3>
               <div class="roster-list" id="roster-specialists"></div>
               <p class="about-caption">
@@ -2697,6 +3027,7 @@
                     <option value="gitops">gitops (PR target)</option>
                     <option value="managed">managed</option>
                     <option value="context">context</option>
+                    <option value="project">project</option>
                   </select>
                   <button
                     type="button"
@@ -2731,6 +3062,87 @@
                   >none</span
                 >
               </div>
+              <div
+                id="side-repos-notice"
+                role="status"
+                hidden
+                style="
+                  margin-bottom: 8px;
+                  padding: 8px 12px;
+                  border-radius: 6px;
+                  font-size: 12px;
+                  background: #fef7e0;
+                  color: #b06000;
+                  border: 1px solid #fdd663;
+                "
+              ></div>
+              <label
+                for="side-repos-search"
+                style="
+                  display: block;
+                  font-size: 11.5px;
+                  color: var(--text-sub);
+                  margin-bottom: 4px;
+                "
+                >Search repositories by name</label
+              >
+              <input
+                type="search"
+                class="skill-search-input"
+                id="side-repos-search"
+                placeholder="Part of a repository name…"
+                autocomplete="off"
+                maxlength="200"
+              />
+              <div
+                id="side-repos-pager"
+                style="
+                  display: flex;
+                  align-items: center;
+                  flex-wrap: wrap;
+                  gap: 6px;
+                  margin: 8px 0;
+                  font-size: 11.5px;
+                  color: var(--text-sub);
+                "
+              >
+                <button
+                  type="button"
+                  class="btn-msg-act"
+                  id="side-repos-prev"
+                  style="font-size: 11.5px; padding: 3px 10px"
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  class="btn-msg-act"
+                  id="side-repos-next"
+                  style="font-size: 11.5px; padding: 3px 10px"
+                >
+                  Next
+                </button>
+                <span id="side-repos-page-status" role="status" aria-live="polite"></span>
+                <span
+                  style="
+                    margin-left: auto;
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 6px;
+                  "
+                >
+                  <label for="side-repos-page-size">Per page</label>
+                  <select
+                    id="side-repos-page-size"
+                    class="input-box"
+                    style="font-size: 11.5px; padding: 3px 6px; width: 64px"
+                  >
+                    <option value="25" selected>25</option>
+                    <option value="50">50</option>
+                    <option value="100">100</option>
+                  </select>
+                </span>
+              </div>
               <div class="roster-list" id="side-repos-list"></div>
               <p class="about-caption" style="margin-top: 12px">
                 The <code>gitops</code> repository is the primary target where
@@ -2749,6 +3161,11 @@
                 <dt>Cluster</dt>
                 <dd id="about-cluster">&hellip;</dd>
               </dl>
+              <h3>Model spend by caller class</h3>
+              <dl id="about-spend-classes"></dl>
+              <p class="about-caption" id="about-spend-caption"></p>
+              <h3>Scoped Projects &amp; Clusters</h3>
+              <div class="roster-list" id="about-scope"></div>
               <h3>Install &amp; environment</h3>
               <dl id="about-environment">
                 <dt>Reading…</dt>
@@ -3091,8 +3508,11 @@
           >
             <input type="checkbox" id="feedback-include-context" checked />
             Attach environment context: versions, install and upgrade dates,
-            node/namespace/workload counts, skills seen. No names (cluster,
-            project, namespace, workload, user) are included.
+            node/namespace/workload counts, skills seen, and the agent's usage
+            block from the PlatformAgent status: usage counters, proposal
+            origins, top tools, token and spend totals, the enabled chat
+            interfaces and the times the agent and a person were last active. No
+            names (cluster, project, namespace, workload, user) are included.
           </label>
           <div
             class="skill-card"
@@ -3285,6 +3705,11 @@
                   <option value="github">GitHub</option>
                   <option value="gitlab">GitLab</option>
                   <option value="gitea">Gitea</option>
+                  <option value="bitbucket">Bitbucket Cloud</option>
+                  <option value="bitbucket-datacenter">
+                    Bitbucket Data Center
+                  </option>
+                  <option value="azure-devops">Azure DevOps</option>
                 </select>
                 <input
                   type="text"
@@ -3371,6 +3796,11 @@
                   <option value="github">GitHub</option>
                   <option value="gitlab">GitLab</option>
                   <option value="gitea">Gitea</option>
+                  <option value="bitbucket">Bitbucket Cloud</option>
+                  <option value="bitbucket-datacenter">
+                    Bitbucket Data Center
+                  </option>
+                  <option value="azure-devops">Azure DevOps</option>
                 </select>
                 <input
                   type="text"
@@ -3461,6 +3891,11 @@
                   <option value="github">GitHub</option>
                   <option value="gitlab">GitLab</option>
                   <option value="gitea">Gitea</option>
+                  <option value="bitbucket">Bitbucket Cloud</option>
+                  <option value="bitbucket-datacenter">
+                    Bitbucket Data Center
+                  </option>
+                  <option value="azure-devops">Azure DevOps</option>
                 </select>
                 <input
                   type="text"
@@ -3539,6 +3974,11 @@
                   <option value="github">GitHub</option>
                   <option value="gitlab">GitLab</option>
                   <option value="gitea">Gitea</option>
+                  <option value="bitbucket">Bitbucket Cloud</option>
+                  <option value="bitbucket-datacenter">
+                    Bitbucket Data Center
+                  </option>
+                  <option value="azure-devops">Azure DevOps</option>
                 </select>
                 <input
                   type="text"
@@ -3575,6 +4015,24 @@
               At most one repository may have role <code>gitops</code> (the
               primary remediation target).
             </p>
+            <label
+              for="repo-custom-search"
+              style="
+                display: block;
+                font-size: 11.5px;
+                color: var(--text-sub);
+                margin-bottom: 4px;
+              "
+              >Search repositories by name</label
+            >
+            <input
+              type="search"
+              class="skill-search-input"
+              id="repo-custom-search"
+              placeholder="Part of a repository name…"
+              autocomplete="off"
+              maxlength="200"
+            />
             <div
               id="repo-custom-rows"
               style="
@@ -3584,6 +4042,55 @@
                 margin-bottom: 8px;
               "
             ></div>
+            <div
+              id="repo-custom-pager"
+              style="
+                display: flex;
+                align-items: center;
+                flex-wrap: wrap;
+                gap: 6px;
+                margin: 8px 0;
+                font-size: 11.5px;
+                color: var(--text-sub);
+              "
+            >
+              <button
+                type="button"
+                class="btn-msg-act"
+                id="repo-custom-prev"
+                style="font-size: 11.5px; padding: 3px 10px"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                class="btn-msg-act"
+                id="repo-custom-next"
+                style="font-size: 11.5px; padding: 3px 10px"
+              >
+                Next
+              </button>
+              <span id="repo-custom-page-status" role="status" aria-live="polite"></span>
+              <span
+                style="
+                  margin-left: auto;
+                  display: inline-flex;
+                  align-items: center;
+                  gap: 6px;
+                "
+              >
+                <label for="repo-custom-page-size">Per page</label>
+                <select
+                  id="repo-custom-page-size"
+                  class="input-box"
+                  style="font-size: 11.5px; padding: 3px 6px; width: 64px"
+                >
+                  <option value="25" selected>25</option>
+                  <option value="50">50</option>
+                  <option value="100">100</option>
+                </select>
+              </span>
+            </div>
             <button
               type="button"
               class="btn-msg-act"
@@ -3656,6 +4163,7 @@
           <!-- Status & Error Alert -->
           <div
             id="repos-status-alert"
+            role="alert"
             style="
               display: none;
               margin-bottom: 10px;
@@ -3866,14 +4374,80 @@
     </template>
 
     <script>
+      // Where the page was loaded from decides three things below: the text
+      // shown when the console does not answer, whether an answer that is
+      // not the console's reloads the page, and whether the "Sign out" link
+      // is shown.
+      const LOOPBACK_HOSTNAMES = ["localhost", "127.0.0.1", "[::1]"];
+
+      // Through an ingress gateway, a request to the console's own routes can
+      // be answered by the ingress gateway's login instead of the console,
+      // once the person's session there has lapsed: a redirect to the login,
+      // a 401, an HTML login page, or the console's own refusal of a login
+      // token that is no longer valid. The page then reloads, which sends the
+      // browser through the login. It reloads at most once in
+      // LOGIN_RELOAD_MIN_INTERVAL_MS, so a route that keeps answering that way
+      // shows its error and does not loop. On a loopback name none of this runs.
+      const CONSOLE_API_PREFIX = "/api/";
+      const LOGIN_RELOAD_KEY = "kubeagents.console.loginReloadAt";
+      const LOGIN_RELOAD_MIN_INTERVAL_MS = 60000;
+      const IDENTITY_TOKEN_REFUSED = "identity_token_refused";
+      const HTTP_UNAUTHORIZED = 401;
+      const HTTP_FORBIDDEN = 403;
+      const HTTP_SERVER_ERROR = 500;
+      async function answeredByTheLogin(resp) {
+        if (resp.type === "opaqueredirect" || resp.status === HTTP_UNAUTHORIZED)
+          return true;
+        const type = resp.headers.get("Content-Type") || "";
+        // An HTML error page from the ingress gateway (502, 503, 504) is not
+        // its login.
+        if (type.startsWith("text/html"))
+          return resp.status < HTTP_SERVER_ERROR;
+        if (
+          resp.status !== HTTP_FORBIDDEN ||
+          !type.startsWith("application/json")
+        )
+          return false;
+        try {
+          return (await resp.clone().json()).error === IDENTITY_TOKEN_REFUSED;
+        } catch (_) {
+          return false;
+        }
+      }
+      function reloadForLogin() {
+        const last = Number(
+          window.sessionStorage.getItem(LOGIN_RELOAD_KEY) || 0,
+        );
+        if (Date.now() - last < LOGIN_RELOAD_MIN_INTERVAL_MS) return;
+        window.sessionStorage.setItem(LOGIN_RELOAD_KEY, String(Date.now()));
+        window.location.reload();
+      }
+      if (!LOOPBACK_HOSTNAMES.includes(window.location.hostname)) {
+        const plainFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const path = typeof input === "string" ? input : "";
+          if (!path.startsWith(CONSOLE_API_PREFIX))
+            return plainFetch(input, init);
+          // The console's routes never redirect; a redirect is not followed,
+          // so a login on another origin is seen and not a failed request.
+          const resp = await plainFetch(input, { ...init, redirect: "manual" });
+          if (await answeredByTheLogin(resp)) reloadForLogin();
+          return resp;
+        };
+      }
+
       const CONSOLE_HEADER = "X-Kube-Agents-Console";
       const STATUS_POLL_MS = 15000;
       const CHANNELS_POLL_MS = 15000;
       const CHAT_LIST_POLL_MS = 30000;
       const INSIGHTS_POLL_MS = 30000;
+      const SCOPE_POLL_MS = 30000;
       // The server caches the GitHub release read for an hour, but checks
       // cluster patch state live. Polling every 30s keeps the purple PR badge current.
       const RELEASE_POLL_MS = 30000;
+      // Matches environmentCacheTTL on GET /api/environment so newly deployed
+      // AgentProfile resources appear in @-mentions and the Agents drawer.
+      const ENVIRONMENT_POLL_MS = 60000;
       // An open post in the right pane is re-read at this interval.
       const PANE_POLL_MS = 10000;
       // Which channel or thread this tab shows, per tab.
@@ -3934,6 +4508,10 @@
       const CHANNEL_NAMES = ["alerts", "scheduled"];
       const STATUS_SENDING = "Sending your message to the agent";
       const APP_TITLE = "kube-agents";
+      // Where this console sends its turns, from /api/status: "gateway" with
+      // the console door on (webConsole.gatewayTurns), else "agent-api".
+      const DOOR_EXPIRY_NOTE = "Conversations older than 72 hours expire.";
+      const DOOR_REMOTE_TITLE = "Conversation from another device";
 
       let threads = [];
       let activeId = "";
@@ -3986,6 +4564,7 @@
           unreadFrom: typeof t.unreadFrom === "number" ? t.unreadFrom : 0,
           wakeOpen: !!t.wakeOpen,
           started: !!t.started,
+          remote: !!t.remote,
         };
       }
 
@@ -4113,16 +4692,143 @@
         return t;
       }
 
+      const DISMISSED_THREADS_KEY = "kube_agents_dismissed_threads_v1";
+      function loadDismissedThreads() {
+        try {
+          const arr = JSON.parse(localStorage.getItem(DISMISSED_THREADS_KEY) || "[]");
+          return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : []);
+        } catch (e) {
+          return new Set();
+        }
+      }
+      function saveDismissedThreads(set) {
+        try {
+          localStorage.setItem(DISMISSED_THREADS_KEY, JSON.stringify([...set].slice(-200)));
+        } catch (e) {}
+      }
+      const dismissedThreads = loadDismissedThreads();
+
       // Removes a thread from this list only. The agent's session stays.
       function removeThread(id) {
         const t = findThread(id);
         if (inflight[id] || isThreadBusy(t)) return false;
         threads = threads.filter((item) => item.id !== id);
+        dismissedThreads.add(id);
+        saveDismissedThreads(dismissedThreads);
         delete notices[id];
+        dismissRecent(id);
         if (activeId === id) activeId = threads[0] ? threads[0].id : "";
         saveThreads();
         threadsChanged();
         return true;
+      }
+
+      // Conversations removed from the list, kept in localStorage so the
+      // recent list's merge does not bring them back, in this tab or after a
+      // reload. Bounded: the oldest removals are forgotten first. Another
+      // tab's removals reach this one through the storage listener, and a
+      // removal here adds to what is stored rather than replacing it, so one
+      // tab never brings back or forgets another's.
+      const DISMISSED_KEY = "kube-agents-web-console-dismissed";
+      const DISMISSED_MAX = 200;
+      const dismissedRecent = new Set();
+      // The stored removals in raw, oldest first; [] for none or garbage.
+      function parseDismissed(raw) {
+        try {
+          const v = JSON.parse(raw || "[]");
+          return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+        } catch (e) {
+          return [];
+        }
+      }
+      function loadDismissed(raw) {
+        dismissedRecent.clear();
+        parseDismissed(raw).forEach((id) => dismissedRecent.add(id));
+      }
+      function storedDismissed() {
+        try {
+          return localStorage.getItem(DISMISSED_KEY);
+        } catch (e) {
+          return null;
+        }
+      }
+      loadDismissed(storedDismissed());
+      function dismissRecent(id) {
+        if (!gatewayDoor()) return;
+        const ids = [
+          ...new Set([
+            ...parseDismissed(storedDismissed()),
+            ...dismissedRecent,
+          ]),
+        ].filter((x) => x !== id);
+        ids.push(id);
+        loadDismissed(JSON.stringify(ids.slice(-DISMISSED_MAX)));
+        try {
+          localStorage.setItem(
+            DISMISSED_KEY,
+            JSON.stringify([...dismissedRecent]),
+          );
+        } catch (e) {
+          // Storage full or off: this tab still remembers.
+        }
+      }
+
+      // With the console door on, folds the person's console conversations
+      // from /api/sessions/recent (other devices and tabs included) into the
+      // list: an unknown one is added, named from its first ask when opened;
+      // a known one keeps its title and takes the later last-active time.
+      // One older than every thread in a full list is left out, so the cap
+      // does not drop and re-add it on every poll.
+      function mergeRecentConversations(sessions) {
+        let changed = false;
+        (sessions || [])
+          .filter(
+            (s) =>
+              s &&
+              s.kind === "console" &&
+              SESSION_ID_RE.test(s.id || "") &&
+              !dismissedRecent.has(s.id),
+          )
+          .sort((a, b) => (b.last_active || 0) - (a.last_active || 0))
+          .forEach((s) => {
+            const at = typeof s.last_active === "number" ? s.last_active : 0;
+            const t = findThread(s.id);
+            if (t) {
+              if (at > t.updated) {
+                t.updated = at;
+                changed = true;
+              }
+              return;
+            }
+            // Only threads capThreads may drop count: the open, pinned or
+            // busy ones stay whatever their age.
+            if (
+              threads.length >= MAX_THREADS &&
+              threads
+                .filter(
+                  (x) =>
+                    !inflight[x.id] &&
+                    x.id !== activeId &&
+                    !pinnedIds.has(x.id),
+                )
+                .every((x) => x.updated >= at)
+            )
+              return;
+            threads.push(
+              cleanThread({
+                id: s.id,
+                started: true,
+                remote: true,
+                updated: at || nowSeconds(),
+              }),
+            );
+            changed = true;
+          });
+        if (!changed) return;
+        threads.sort((a, b) => b.updated - a.updated);
+        capThreads();
+        saveThreads();
+        threadsChanged();
       }
 
       function threadTitle(text) {
@@ -4235,11 +4941,25 @@
       }
 
       // The one poll loop: every open thread in turn, one request at a time.
+      // On the gateway door each poll asks the gateway to read the thread's
+      // turns, so the threads not open are polled every POLL_IDLE_EVERY
+      // passes, the open one every pass.
+      const POLL_IDLE_EVERY = 6;
+      let pollPass = 0;
       async function pollAll() {
         if (pollRunning) return;
         pollRunning = true;
+        pollPass++;
         try {
-          for (const t of threads.slice()) await pollThread(t);
+          for (const t of threads.slice()) {
+            if (
+              gatewayDoor() &&
+              t.id !== activeId &&
+              pollPass % POLL_IDLE_EVERY !== 0
+            )
+              continue;
+            await pollThread(t);
+          }
         } finally {
           pollRunning = false;
           threadsChanged();
@@ -4289,7 +5009,7 @@
           noteMessageActivity(t.id, replyMsg);
           if (onScreen(t.id)) {
             const rows = $("chat-stream").querySelectorAll(
-              '.message-row[data-role="agent"]',
+              '.message-row[data-role="agent"]:not([data-local-row="1"])',
             );
             const last = rows[rows.length - 1];
             const extra = renderMessageActivityHtml(replyMsg, {
@@ -4341,7 +5061,13 @@
         t.unread = false;
         clearStream();
         const messages = (transcript && transcript.messages) || [];
-        if (!t.title) {
+        if (gatewayDoor()) {
+          // The gateway's title is the first ask it still keeps, so an
+          // expired turn's stand-in text never names the thread.
+          if (!t.title && transcript && transcript.title)
+            t.title = threadTitle(transcript.title);
+          showThreadExpiryNote();
+        } else if (!t.title) {
           const first = messages.find(
             (m) => m.role === "user" && (!m.author || m.author === "user"),
           );
@@ -4381,6 +5107,7 @@
           lastEventAt: now,
           steps: [],
           deltaText: "",
+          log: [],
         };
         return inflight[id];
       }
@@ -4390,6 +5117,9 @@
         if (!inflight[id]) return;
         inflight[id].status = text;
         inflight[id].lastEventAt = nowSeconds();
+        // The console door's progress lines are the log, under its steps.
+        if (gatewayDoor())
+          (inflight[id].log = inflight[id].log || []).push(text);
         statusChanged(id);
       }
 
@@ -4413,6 +5143,7 @@
             detail: step.detail || "",
             state: step.state || "running",
             skill: step.skill || "",
+            door: step.door === true,
           });
           if (step.skill) {
             noteSkills(id, [step.skill], `step:${turn.startedAt}:${step.id}`);
@@ -4444,6 +5175,7 @@
         const idle = t - last;
         let base = turn.status || "Working on it…";
         if (
+          !gatewayDoor() &&
           idle >= 3 &&
           !turn.deltaText &&
           (base === "The agent started working" || base.startsWith("Finished "))
@@ -4640,29 +5372,181 @@
         return `$${v.toFixed(2)}`;
       }
 
+      // LABEL_IGNORABLE is what the label check drops before reading a label
+      // for a URL: emphasis and code marks, and chattext.LabelIgnorable's set
+      // (the format characters and the other Default_Ignorable_Code_Points, less
+      // the Hangul fillers) written out as ranges from
+      // a2a/lib/chattext/testdata/label-ignorable-ranges.json, not as Unicode
+      // properties, so it doesn't depend on the reader's browser's Unicode
+      // tables and parses in every browser (#9316). A test pins it to the Go set
+      // over every code point.
+      const LABEL_IGNORABLE =
+        /[*_`\u{AD}\u{34F}\u{600}-\u{605}\u{61C}\u{6DD}\u{70F}\u{890}-\u{891}\u{8E2}\u{17B4}-\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{206F}\u{FE00}-\u{FE0F}\u{FEFF}\u{FFF0}-\u{FFFB}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
+
+      // linkLabelMisnamesHost: whether a link's label (escaped text) names an
+      // http(s) URL whose host isn't the target's (escaped href), the check the
+      // chat renderers make (a2a/lib/chattext, LinkLabelMisnamesHost) so a
+      // label can't show one host and open another. LABEL_IGNORABLE comes out
+      // first; both readers are held to
+      // a2a/lib/chattext/testdata/label-host-cases.json. An unreadable target
+      // counts as a mismatch when the label names any URL.
+      function linkLabelMisnamesHost(label, href) {
+        const shown = label.replace(LABEL_IGNORABLE, "");
+        // A direction override, embedding or isolate anywhere, or a Hangul filler
+        // or a bidi mark beside a URL's marks ("http", its reversal "ptth", or
+        // "//"): text the check can't read safely either way
+        // (chattext.unsafeClaim).
+        if (/[\u202A-\u202E\u2066-\u2069]/u.test(label)) return true;
+        if (
+          /[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F]/u.test(label) &&
+          /http|ptth|\/\//i.test(shown)
+        )
+          return true;
+        const claims = shown.match(/https?:\/\/[^\s/?#&<>|'")]*/gi);
+        if (!claims) return false;
+        let dest;
+        try {
+          dest = new URL(href.replace(/&amp;/g, "&")).hostname.toLowerCase();
+        } catch {
+          return true;
+        }
+        return claims.some((claim) => {
+          // Trailing sentence punctuation trimmed by hand: a regex anchored at
+          // the end backtracks over every run, quadratic on a long one.
+          let hostPort = claim.slice(claim.indexOf("://") + 3);
+          let end = hostPort.length;
+          while (end > 0 && ".,;!".includes(hostPort[end - 1])) end--;
+          hostPort = hostPort.slice(0, end);
+          // A claim with user info (user@host) never equals a target's
+          // hostname, so it counts as another host, as the Go check rules.
+          if (hostPort === "") return true;
+          return hostPort.replace(/:\d+$/, "").toLowerCase() !== dest;
+        });
+      }
+
       // Inline formatting for text outside code fences, including @mention pills.
+      // Code spans are set aside first, so a link or a pill written inside
+      // backticks stays literal, and put back last. A markdown link becomes an
+      // anchor only for an http(s) URL, so a javascript: or data: target stays
+      // text; the label and URL are already escaped, so a quote cannot leave
+      // the href. Each anchor is set aside too, so a link inside bold is bold
+      // (#8867) while a ** or a pill rule cannot reach into its URL or label.
+      // The two placeholder characters are dropped from the input first. A
+      // label is bold where it closes a ** pair inside itself, and a link whose
+      // label names an http(s) host other than its target's stays text, as the
+      // Slack and Google Chat renderers leave it (linkLabelMisnamesHost).
+      // The URL may hold one level of balanced parentheses, as the gateway's
+      // link patterns allow (chatLinkURLPattern), and a label never takes in
+      // an earlier [ on the line.
       function renderInline(text) {
-        let html = escapeHtml(text);
-        html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-        html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-        html = html.replace(
-          /(^|\s)(@[a-zA-Z0-9_.-]+)/g,
-          '$1<span class="mention-pill">$2</span>',
+        let html = escapeHtml(String(text).replace(/[\u0000\u0001\u0002\u0003]/g, ""));
+        // Extract [next: ...] lines while text is strictly escaped plain text
+        // so inline code/bold/mentions/links cannot break data-next-prompt.
+        const nextChips = [];
+        html = html.replace(/^\[next:[ \t]*(\S[^\n]*?)\]$/gim, (m0, action) => {
+          const trimmed = action.trim();
+          if (!trimmed) return m0;
+          nextChips.push(
+            `<button type="button" class="next-step-chip" data-next-prompt="${trimmed}" title="Fill composer with suggested next step">&#8594; Next: ${trimmed}</button>`,
+          );
+          return `\u0002${nextChips.length - 1}\u0002`;
+        });
+        const codeSpans = [];
+        html = html.replace(/`([^`\n]+)`/g, (m0, code) => {
+          codeSpans.push(code);
+          return `\u0000${codeSpans.length - 1}\u0000`;
+        });
+        const anchors = [];
+        const formatInline = (src) => {
+          let s = src.replace(
+            /\[([^\][\n]+)\]\((https?:\/\/(?:[^\s()\u0000]|\([^\s()\u0000]*\))+)\)/g,
+            (m0, label, href) => {
+              // The check reads the label as written: a code span in it is put
+              // back first, so a URL in backticks is a claim like any other.
+              const written = label.replace(/\u0000(\d+)\u0000/g, (m1, i) => codeSpans[Number(i)]);
+              if (linkLabelMisnamesHost(written, href)) return m0;
+              const shown = label.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+              anchors.push(
+                `<a href="${href}" target="_blank" rel="noopener noreferrer">${shown}</a>`,
+              );
+              return `\u0001${anchors.length - 1}\u0001`;
+            },
+          );
+          s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+          s = s.replace(
+            /(^|\s)(@[a-zA-Z0-9_.-]+)/g,
+            '$1<span class="mention-pill">$2</span>',
+          );
+          // A $name becomes a skill pill only when it names a catalog skill or
+          // one the agent reported in this tab, so "$120/month" or a shell
+          // variable like "$pod_name" stays text.
+          s = s.replace(
+            /(^|\s)\$([a-z][a-z0-9_-]{2,63})/g,
+            (m0, pre, name) =>
+              Object.hasOwn(SKILL_BY_NAME, name) || skillUsage.has(name)
+                ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
+                : m0,
+          );
+          return s;
+        };
+        const isPipeRow = (l) => /^\s*\|.+\|\s*$/.test(l);
+        const isSepRow = (l) => /^\s*\|(?:\s*:?-+:?\s*\|)+\s*$/.test(l);
+        const splitCells = (l) =>
+          l
+            .trim()
+            .replace(/\\\|/g, "\u0003")
+            .replace(/^\|/, "")
+            .replace(/\|$/, "")
+            .split("|")
+            .map((c) => formatInline(c.trim().replace(/\u0003/g, "|")));
+        const renderBlock = (block) => {
+          const rawLines = block.split("\n");
+          const parts = [];
+          let para = [];
+          const flushPara = () => {
+            if (para.length === 0) return;
+            if (para.length === 1 && /^\u0002\d+\u0002$/.test(para[0].trim())) {
+              parts.push(para[0].trim());
+            } else {
+              parts.push(`<p>${para.map(formatInline).join("<br>")}</p>`);
+            }
+            para = [];
+          };
+          for (let idx = 0; idx < rawLines.length; ) {
+            const line = rawLines[idx];
+            const hm = line.match(/^#{1,6}\s+(.+)$/);
+            if (hm) {
+              flushPara();
+              parts.push(`<h4 class="md-heading">${formatInline(hm[1])}</h4>`);
+              idx++;
+              continue;
+            }
+            if (idx + 1 < rawLines.length && isPipeRow(line) && isSepRow(rawLines[idx + 1])) {
+              flushPara();
+              const headers = splitCells(line);
+              let endIdx = idx + 2;
+              while (endIdx < rawLines.length && isPipeRow(rawLines[endIdx])) endIdx++;
+              const bodyRows = rawLines.slice(idx + 2, endIdx).map(splitCells);
+              const thead = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead>`;
+              const tbody = `<tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody>`;
+              parts.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
+              idx = endIdx;
+              continue;
+            }
+            para.push(line);
+            idx++;
+          }
+          flushPara();
+          return parts.join("");
+        };
+        let rendered = html.split(/\n{2,}/).map(renderBlock).join("");
+        rendered = rendered.replace(/\u0001(\d+)\u0001/g, (m0, i) => anchors[Number(i)]);
+        rendered = rendered.replace(
+          /\u0000(\d+)\u0000/g,
+          (m0, i) => `<code>${codeSpans[Number(i)]}</code>`,
         );
-        // A $name becomes a skill pill only when it names a catalog skill or
-        // one the agent reported in this tab, so "$120/month" or a shell
-        // variable like "$pod_name" stays text.
-        html = html.replace(
-          /(^|\s)\$([a-z][a-z0-9_-]{2,63})/g,
-          (m0, pre, name) =>
-            Object.hasOwn(SKILL_BY_NAME, name) || skillUsage.has(name)
-              ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
-              : m0,
-        );
-        return html
-          .split(/\n{2,}/)
-          .map((p) => `<p>${p.replace(/\n/g, "<br>")}</p>`)
-          .join("");
+        rendered = rendered.replace(/\u0002(\d+)\u0002/g, (m0, i) => nextChips[Number(i)]);
+        return rendered;
       }
 
       // Registry of rendered code blocks and reports for the artifact viewer modal.
@@ -4686,6 +5570,28 @@
         };
         artifactIdByKey.set(key, id);
         return id;
+      }
+
+      // Changes an entry's text in place, so the buttons that already name
+      // its id copy and expand the new text; the dedupe key moves with it.
+      function updateArtifactText(id, rawText) {
+        const artifact = artifactStore[id];
+        if (!artifact) return;
+        const oldKey = JSON.stringify([
+          artifact.title,
+          artifact.rawText,
+          artifact.isCode,
+          artifact.lang,
+        ]);
+        if (artifactIdByKey.get(oldKey) === id) artifactIdByKey.delete(oldKey);
+        artifact.rawText = rawText;
+        const newKey = JSON.stringify([
+          artifact.title,
+          artifact.rawText,
+          artifact.isCode,
+          artifact.lang,
+        ]);
+        if (!artifactIdByKey.has(newKey)) artifactIdByKey.set(newKey, id);
       }
 
       // Splits on ``` fences first, so code keeps its blank lines and is never
@@ -4733,10 +5639,15 @@
         return html;
       }
 
+      // A "note" row is not a step: the console door's count of steps it did
+      // not show. It goes last, without a state mark.
       function renderStepsHtml(steps) {
         if (!Array.isArray(steps) || steps.length === 0) return "";
-        return steps
+        const isNote = (s) => s.kind === "note";
+        return [...steps.filter((s) => !isNote(s)), ...steps.filter(isNote)]
           .map((s) => {
+            if (isNote(s))
+              return `<div class="step-row step-note"><span class="step-title">${escapeHtml(s.title || s.id)}</span></div>`;
             const state = s.state || "running";
             const icon =
               state === "done"
@@ -4756,7 +5667,8 @@
       function renderStepsSummaryHtml(meta) {
         if (!meta || !Array.isArray(meta.steps) || meta.steps.length === 0)
           return "";
-        const n = meta.steps.length;
+        const n = meta.steps.filter((s) => s.kind !== "note").length;
+        if (n === 0) return "";
         const secs = Math.max(1, Math.round(meta.elapsed || 1));
         return `<details class="turn-steps-summary"><summary>Worked for ${secs} s &middot; ${n} ${n === 1 ? "step" : "steps"}</summary>${renderStepsHtml(meta.steps)}</details>`;
       }
@@ -4899,9 +5811,43 @@
         return row;
       }
 
+      // Replaces a row's text in place: the body is rendered again and the
+      // row's own Copy and Expand act on the new text. Rows appended in the
+      // same minute with the same text share one artifact, so an entry that no
+      // longer holds `from` was already replaced through another row; this row
+      // then takes an entry of its own instead of rewriting that one.
+      function replaceRowText(row, role, from, to) {
+        const bubble = row.querySelector(".message-bubble");
+        if (bubble) bubble.innerHTML = renderAuthorBody(role, to);
+        const copyBtn = row.querySelector(".msg-actions [data-copy-art]");
+        const openBtn = row.querySelector(".msg-actions [data-open-art]");
+        const artifact = copyBtn && artifactStore[copyBtn.dataset.copyArt];
+        if (!artifact || artifact.rawText === to) return;
+        if (artifact.rawText === from) {
+          updateArtifactText(artifact.id, to);
+          return;
+        }
+        const own = registerArtifact(
+          artifact.title,
+          to,
+          artifact.isCode,
+          artifact.lang,
+        );
+        copyBtn.dataset.copyArt = own;
+        if (openBtn) openBtn.dataset.openArt = own;
+      }
+
       let centreLastDay = "";
 
       function appendTo(container, role, text, tag, at, card, meta, msg) {
+        if (
+          (role === "agent" || role === "assistant") &&
+          !card &&
+          typeof text === "string" &&
+          text.trim().toUpperCase() === "[SILENT]"
+        ) {
+          return null;
+        }
         if (card) recordSpecialistFromCard(card);
         const centre = container === $("chat-stream");
         // Rows a turn adds locally (the typed message, the working row, the
@@ -4937,6 +5883,18 @@
         centreLastDay = "";
       }
 
+      // With the console door on, a loaded thread opens with the line that
+      // says turns expire, once.
+      function showThreadExpiryNote() {
+        const stream = $("chat-stream");
+        if (!gatewayDoor() || stream.querySelector(".thread-expiry-note"))
+          return;
+        const note = document.createElement("div");
+        note.className = "thread-expiry-note";
+        note.innerText = DOOR_EXPIRY_NOTE;
+        stream.prepend(note);
+      }
+
       function showIntro() {
         clearStream();
         $("chat-stream").appendChild(
@@ -4968,17 +5926,23 @@
         const streamEl = document.createElement("div");
         streamEl.className = "turn-stream";
         streamEl.hidden = true;
+        const logEl = document.createElement("div");
+        logEl.className = "turn-steps";
+        logEl.hidden = true;
         bubble.appendChild(line);
         bubble.appendChild(stepsEl);
+        bubble.appendChild(logEl);
         bubble.appendChild(streamEl);
         pending[where] = {
           row,
           line,
           stepsEl,
+          logEl,
           streamEl,
           id,
           lastStatus: "",
           lastStepsSig: "",
+          lastLogSig: "",
           lastDelta: "",
         };
         statusChanged(id);
@@ -5002,12 +5966,30 @@
             void p.line.offsetWidth;
             p.line.classList.add("status-in");
           }
-          const steps = turn.steps || [];
+          // Under the console door only the door's own rows show: a turn on
+          // an agent session runs on the agent API door, whose steps the
+          // progress log replaces.
+          const steps = (turn.steps || []).filter(
+            (s) => !gatewayDoor() || s.door,
+          );
           const sig = JSON.stringify(steps);
           if (sig !== p.lastStepsSig) {
             p.lastStepsSig = sig;
             p.stepsEl.hidden = steps.length === 0;
             p.stepsEl.innerHTML = renderStepsHtml(steps);
+          }
+          // The console door's progress lines, as the turn's log.
+          const log = gatewayDoor() ? turn.log || [] : [];
+          const logSig = JSON.stringify(log);
+          if (logSig !== p.lastLogSig) {
+            p.lastLogSig = logSig;
+            p.logEl.hidden = log.length === 0;
+            p.logEl.innerHTML = log
+              .map(
+                (text) =>
+                  `<div class="step-row"><span class="step-title">${escapeHtml(text)}</span></div>`,
+              )
+              .join("");
           }
           const delta = turn.deltaText || "";
           if (delta !== p.lastDelta) {
@@ -5024,14 +6006,24 @@
 
       function updateComposer() {
         const busy = isThreadBusy(findThread(activeId));
-        $("btn-send").disabled = busy;
+        const input = $("prompt-input");
+        $("btn-send").disabled =
+          busy && !isLocalSlashCommand(input ? input.value : "");
         document.querySelectorAll(".chip[data-prompt]").forEach((c) => {
           c.disabled = busy;
         });
       }
 
       function updateSideComposer() {
-        $("side-send").disabled = pane.mode === "post" && !!inflight[pane.id];
+        const busy = pane.mode === "post" && !!inflight[pane.id];
+        const input = $("side-input");
+        $("side-send").disabled =
+          busy && !isLocalSlashCommand(input ? input.value : "");
+      }
+
+      function syncComposerButton(input) {
+        if (input && input.id === "side-input") updateSideComposer();
+        else updateComposer();
       }
 
       function updateTitle() {
@@ -5171,7 +6163,8 @@
           const t = findThread(id);
           if (t) {
             if (railFilter === "unread" && !t.unread && !onScreen(t.id)) return;
-            const title = t.title || "New chat";
+            const title =
+              t.title || (t.remote ? DOOR_REMOTE_TITLE : "New chat");
             const active = onScreen(t.id);
             items.push(`
             <div class="thread${active ? " active" : ""}">
@@ -5229,12 +6222,14 @@
               : t.unread
                 ? `<span class="thread-dot unread" title="New messages"></span>`
                 : "";
-            const title = t.title || "New chat";
+            const title =
+              t.title || (t.remote ? DOOR_REMOTE_TITLE : "New chat");
+            const shortLabel = shortThreadTitle(title);
             const isPinned = pinnedIds.has(t.id);
             return `
           <div class="thread${onScreen(t.id) ? " active" : ""}">
             <button type="button" class="${classes.join(" ")}" data-thread="${escapeHtml(t.id)}" title="${escapeHtml(title)}">
-              ${dot}<span class="rail-label">${escapeHtml(title)}</span>
+              ${dot}<span class="rail-label">${escapeHtml(shortLabel)}</span>
               <span class="rail-time">${escapeHtml(t.started ? relativeTime(t.updated) : "")}</span>
             </button>
             <button type="button" class="thread-pin${isPinned ? " pinned" : ""}" data-pin="${escapeHtml(t.id)}" title="${isPinned ? "Unpin thread" : "Pin thread"}">${isPinned ? "&#9733;" : "&#9734;"}</button>
@@ -5244,9 +6239,34 @@
           .join("");
       }
 
+      function cleanPreviewText(raw) {
+        return String(raw || "")
+          .replace(/^#{1,6}\s+/gm, "")
+          .replace(
+            /\[([^\][\n]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/g,
+            (m0, label, href) => (linkLabelMisnamesHost(label, href) ? m0 : label),
+          )
+          .replace(/`([^`]+)`/g, "$1")
+          .replace(/\*\*([^*]+)\*\*/g, "$1")
+          .replace(/(^|\s)_([^_]+)_(?=\s|$)/g, "$1$2")
+          .replace(/\*\*|__|`/g, "")
+          .replace(/\s+/g, " ")
+          .trim();
+      }
+
+      function shortThreadTitle(raw) {
+        const s = String(raw || "").trim();
+        if (!s) return "New chat";
+        const stripped = s
+          .replace(/^Open a GitOps (?:pull|merge) request (?:in [^\s]+ )?to\s+/i, "PR: ")
+          .replace(/^Please\s+/i, "");
+        return stripped || s;
+      }
+
       function showView(name) {
         $("feed-view").hidden = name !== "feed";
         $("thread-view").hidden = name !== "thread";
+        document.body.classList.toggle("view-thread", name === "thread");
       }
 
       // ---- Channels ----
@@ -5257,6 +6277,11 @@
       let feedIds = new Set();
       let feedSig = "";
       const channelErrors = {};
+      // With the console door on: whether a channel's read was refused for
+      // want of the ingress login (a note, not a failure), and whether older
+      // reports exist than the channel shows.
+      const channelLoginNote = {};
+      const channelMore = {};
 
       function postSubject(p) {
         return postHeadline(p).text;
@@ -5270,9 +6295,11 @@
         if (pane.mode === "post" && pane.id === p.id) classes.push("selected");
         const head = postHeadline(p);
         const label =
-          typeof replies === "number" && head.started
-            ? `${replies} ${replies === 1 ? "reply" : "replies"} · View thread`
-            : "View thread";
+          gatewayDoor() && p.report
+            ? "View report"
+            : typeof replies === "number" && head.started
+              ? `${replies} ${replies === 1 ? "reply" : "replies"} · View thread`
+              : "View thread";
         const isPinned = pinnedIds.has(p.id);
         return `
         <article class="${classes.join(" ")}">
@@ -5284,7 +6311,7 @@
               ${feedNew.has(p.id) ? `<span class="post-new">new</span>` : ""}
             </div>
             <div class="post-subject${head.muted ? " muted" : ""}">${escapeHtml(head.text)}</div>
-            ${latest ? `<div class="post-reply"><b>Agent:</b> ${escapeHtml(latest)}</div>` : ""}
+            ${latest ? `<div class="post-reply"><b>Agent:</b> ${escapeHtml(cleanPreviewText(latest))}</div>` : ""}
             ${skillRowHtml(p.summary && p.summary.skills, "Skills")}
             <div class="post-foot">
               <button type="button" class="post-open" data-post="${escapeHtml(p.id)}">${escapeHtml(label)}</button>
@@ -5310,7 +6337,9 @@
           [...feedNew],
           [...pinnedIds],
           channelErrors[view] || "",
+          !!channelMore[view] && gatewayDoor(),
           posts.map((p) => [p.id, p.message_count, p.last_active, p.summary]),
+          posts.length === 0 && view === "alerts" ? lastScope : null,
         ]);
         if (!toBottom && sig === feedSig) return;
         feedSig = sig;
@@ -5318,10 +6347,21 @@
         const top = feed.scrollTop;
         if (posts.length === 0) {
           const error = channelErrors[view];
-          feed.innerHTML = `<div class="empty-state"><div>${escapeHtml(error ? "Could not load posts." : ch.empty)}</div>
+          if (!error && view === "alerts") {
+            feed.innerHTML = renderAlertsEmptyStateHtml(lastScope);
+          } else if (error && channelLoginNote[view]) {
+            feed.innerHTML = `<div class="empty-state"><div>${escapeHtml(error)}</div></div>`;
+          } else {
+            feed.innerHTML = `<div class="empty-state"><div>${escapeHtml(error ? "Could not load posts." : ch.empty)}</div>
           ${error ? `<div>${escapeHtml(error)}</div>` : ""}</div>`;
+          }
         } else {
-          feed.innerHTML = posts.map((p) => postHtml(p, ch)).join("");
+          // The feed reads oldest at the top, so the older reports not
+          // shown would be above the list.
+          feed.innerHTML =
+            (channelMore[view] && gatewayDoor()
+              ? `<div class="thread-expiry-note">Older reports aren't shown here.</div>`
+              : "") + posts.map((p) => postHtml(p, ch)).join("");
         }
         const arrived = posts.some((p) => !feedIds.has(p.id));
         feedIds = new Set(posts.map((p) => p.id));
@@ -5354,9 +6394,10 @@
           const data = await readBody(resp);
           if (!resp.ok)
             return {
-              error: data.detail || data.error || `HTTP ${resp.status}`,
+              error: readErrorText(resp.status, data),
+              code: data.error || "",
             };
-          return { posts: data.posts || [] };
+          return { posts: data.posts || [], more: !!data.more };
         } catch (e) {
           return { error: e.message };
         }
@@ -5367,8 +6408,11 @@
           const result = await fetchChannel(name);
           if (result.error) {
             channelErrors[name] = result.error;
+            channelLoginNote[name] = result.code === "history_needs_login";
           } else {
             delete channelErrors[name];
+            channelLoginNote[name] = false;
+            channelMore[name] = result.more;
             const visible = view === name && !document.hidden;
             const { fresh, unreadIds } = updateChannel(
               name,
@@ -5457,7 +6501,7 @@
 
       // ---- Right pane: a post's thread, Agents Roster, or About this agent. ----
 
-      const pane = { mode: null, id: "", latestId: null };
+      const pane = { mode: null, id: "", latestId: null, lastMsgId: 0 };
       let paneToken = 0;
 
       function openSide(mode) {
@@ -5478,12 +6522,12 @@
         $("btn-roster").classList.toggle("active", mode === "roster");
         $("btn-repos").classList.toggle("active", mode === "repos");
         $("btn-about").classList.toggle("active", mode === "about");
-        if (mode === "repos") renderSideRepos();
       }
 
       function closeSide() {
         pane.mode = null;
         pane.id = "";
+        pane.lastMsgId = 0;
         paneToken++;
         pending.side = null;
         $("side-pane").hidden = true;
@@ -5509,8 +6553,15 @@
         openSide("post");
         pane.id = id;
         pane.latestId = null;
+        pane.lastMsgId = 0;
         $("side-input").value = "";
-        $("side-title").innerText = "Thread";
+        // A report post with the console door on is the run's report, not a
+        // session: it has no thread to reply in. A post no longer among the
+        // newest reports (an old notification, a pin) is one too: on the
+        // gateway door every post is a report, as refreshPane reads it.
+        const report = gatewayDoor() && (!post || post.report);
+        $("side-thread").querySelector(".composer").hidden = !!report;
+        $("side-title").innerText = report ? "Report" : "Thread";
         $("side-sub").innerText = post ? postSubject(post) : id;
         $("side-body").replaceChildren(
           messageRow("agent", "Loading this thread…", "loading"),
@@ -5525,35 +6576,147 @@
         await refreshPane(true);
       }
 
+      // Draws a report post's report in the right pane: the report's text,
+      // rendered like any agent message, with its state. No transcript read.
+      function showReportPost(post) {
+        const r = post.report || {};
+        const state = [r.state, r.status].filter(Boolean).join(" · ");
+        // A cut report already ends with the gateway's note saying so.
+        const text = r.text || "(The report has no text.)";
+        $("side-body").replaceChildren(
+          messageRow(
+            "agent",
+            text,
+            state ? `Report · ${state}` : "Report",
+            post.last_active,
+          ),
+        );
+      }
+
+      function sideLocalRows(body) {
+        return [...body.querySelectorAll('[data-local-row="1"]')];
+      }
+
       // Re-reads the open post's transcript and redraws it when it changed.
       // Returns false when the read failed.
       async function refreshPane(force) {
         if (pane.mode !== "post") return false;
         const id = pane.id;
+        const reportPost = gatewayDoor() ? findPost(id) : null;
+        if (reportPost && reportPost.report) {
+          if (force) showReportPost(reportPost);
+          return true;
+        }
+        if (gatewayDoor() && !reportPost) {
+          // On the gateway door a post is a report; one no longer among the
+          // newest has no transcript to fall back to.
+          if (force)
+            $("side-body").replaceChildren(
+              messageRow(
+                "agent",
+                "This report is no longer among the newest reports shown here.",
+                "note",
+              ),
+            );
+          return true;
+        }
         const token = ++paneToken;
         const result = await fetchTranscript(id);
         if (token !== paneToken || pane.mode !== "post" || pane.id !== id)
           return true;
         const body = $("side-body");
         if (result.error) {
-          if (force)
+          if (force) {
+            const localRows = sideLocalRows(body);
+            const note = result.code === "history_needs_login";
             body.replaceChildren(
               messageRow(
                 "agent",
-                `Could not load this thread: ${result.error}`,
-                "error",
+                note
+                  ? result.error
+                  : `Could not load this thread: ${result.error}`,
+                note ? "note" : "error",
               ),
+              ...localRows,
             );
+          }
           return false;
         }
         const data = result.data;
         if (!force && data.latest_id === pane.latestId) return true;
         pane.latestId = data.latest_id;
         const follow = force || nearBottom(body);
+        const localRows = sideLocalRows(body);
         body.replaceChildren();
         pending.side = null;
         const messages = data.messages || [];
-        if (messages.length === 0)
+        const turn = inflight[id];
+        localRows.forEach((el) => {
+          const baseId = Number(el.dataset.afterMsgId || 0);
+          const fallbackUser = el.dataset.afterFallbackUser;
+          if (fallbackUser) {
+            const userMatch = messages.find(
+              (m) =>
+                typeof m.id === "number" &&
+                m.id > baseId &&
+                m.role === "user" &&
+                (!m.author || m.author === "user") &&
+                (m.content || "").trim() === fallbackUser,
+            );
+            if (userMatch) {
+              const replyMatch = messages.find(
+                (m) =>
+                  typeof m.id === "number" &&
+                  m.id > userMatch.id &&
+                  m.role === "assistant",
+              );
+              el.dataset.afterMsgId = String((replyMatch || userMatch).id);
+            }
+            delete el.dataset.afterFallbackUser;
+          }
+          const inflightText = el.dataset.afterInflightText;
+          if (!inflightText) return;
+          const match = messages.find(
+            (m) =>
+              typeof m.id === "number" &&
+              m.id > baseId &&
+              m.role === "user" &&
+              (!m.author || m.author === "user") &&
+              (m.content || "").trim() === inflightText,
+          );
+          if (match) {
+            el.dataset.afterMsgId = String(match.id);
+            delete el.dataset.afterInflightText;
+          } else if (!turn || (turn.text || "").trim() !== inflightText) {
+            delete el.dataset.afterInflightText;
+          }
+        });
+        const numericMsgs = messages.filter(
+          (m) => typeof m.id === "number" && m.id > 0,
+        );
+        const firstMsgId = numericMsgs.length ? numericMsgs[0].id : 0;
+        pane.lastMsgId = numericMsgs.length
+          ? numericMsgs[numericMsgs.length - 1].id
+          : 0;
+        const inflightLocals = [];
+        const anchoredLocals = [];
+        localRows.forEach((el) => {
+          if (el.dataset.afterInflightText) {
+            inflightLocals.push(el);
+            return;
+          }
+          const afterId = Number(el.dataset.afterMsgId || 0);
+          if (afterId === 0 && firstMsgId > 0) {
+            if (!el.dataset.beforeMsgId) {
+              el.dataset.beforeMsgId = String(firstMsgId);
+            }
+            if (Number(el.dataset.beforeMsgId) < firstMsgId) return;
+          } else if (afterId > 0 && firstMsgId > 0 && afterId < firstMsgId) {
+            return;
+          }
+          anchoredLocals.push(el);
+        });
+        if (messages.length === 0) {
           body.appendChild(
             messageRow(
               "agent",
@@ -5561,6 +6724,12 @@
               "empty",
             ),
           );
+          anchoredLocals.forEach((el) => body.appendChild(el));
+        } else if (firstMsgId > 0) {
+          anchoredLocals
+            .filter((el) => Number(el.dataset.afterMsgId || 0) === 0)
+            .forEach((el) => body.appendChild(el));
+        }
         let lastAgentIdx = -1;
         messages.forEach((m, i) => {
           if ((m.author || m.role) !== "user" && m.role === "assistant")
@@ -5579,19 +6748,48 @@
           const role = m.author || (m.role === "user" ? "user" : "agent");
           const meta =
             i === lastAgentIdx && lastTurnMeta[id] ? lastTurnMeta[id] : null;
-          body.appendChild(
-            messageRow(role, m.content, "", m.timestamp, m.card, meta, m),
+          const row = messageRow(
+            role,
+            m.content,
+            "",
+            m.timestamp,
+            m.card,
+            meta,
+            m,
           );
+          if (typeof m.id === "number" && m.id > 0) {
+            row.dataset.msgId = String(m.id);
+          }
+          body.appendChild(row);
+          if (typeof m.id === "number" && m.id > 0) {
+            const nextNumeric = messages
+              .slice(i + 1)
+              .find((nx) => typeof nx.id === "number" && nx.id > 0);
+            const nextId = nextNumeric ? nextNumeric.id : Infinity;
+            anchoredLocals
+              .filter((el) => {
+                const afterId = Number(el.dataset.afterMsgId || 0);
+                return afterId >= m.id && afterId < nextId;
+              })
+              .forEach((el) => body.appendChild(el));
+          }
         });
+        if (messages.length > 0 && firstMsgId === 0) {
+          anchoredLocals.forEach((el) => body.appendChild(el));
+        }
         refreshSkillsBars();
-        const turn = inflight[id];
         if (turn) {
           const users = messages.filter(
             (m) => m.role === "user" && (!m.author || m.author === "user"),
           );
           const last = users.length ? users[users.length - 1].content : "";
-          if ((last || "").trim() !== turn.text.trim())
-            body.appendChild(messageRow("user", turn.text));
+          if ((last || "").trim() !== turn.text.trim()) {
+            const uRow = messageRow("user", turn.text);
+            uRow.dataset.inflightUser = "1";
+            uRow.dataset.inflightText = turn.text.trim();
+            body.appendChild(uRow);
+          }
+          inflightLocals.forEach((el) => body.appendChild(el));
           showPending("side", id);
         }
         if (follow) body.scrollTop = body.scrollHeight;
@@ -5605,19 +6803,30 @@
       // Sends a reply into the open post's session: the event triage or
       // scheduled session itself, which the server checks before the turn.
       async function sendFromSide() {
-        if (pane.mode !== "post" || inflight[pane.id]) return;
+        if (pane.mode !== "post") return;
         const input = $("side-input");
         const text = input.value.trim();
         if (!text) return;
+        if (isLocalSlashCommand(text)) {
+          input.value = "";
+          updateSideComposer();
+          handleSlashCommand(text, "side");
+          return;
+        }
+        if (inflight[pane.id]) return;
         input.value = "";
         if (handleSlashCommand(text, "side")) return;
         const id = pane.id;
         const turn = startInflight(id, text);
-        appendTo($("side-body"), "user", text);
+        const userRow = appendTo($("side-body"), "user", text);
+        userRow.dataset.inflightUser = "1";
+        userRow.dataset.inflightText = text;
         showPending("side", id);
         updateSideComposer();
 
         const outcome = await runTurn(id, text);
+        delete userRow.dataset.inflightUser;
+        delete userRow.dataset.inflightText;
         const meta =
           turn.steps && turn.steps.length > 0
             ? {
@@ -5632,7 +6841,7 @@
           if (outcome.error !== undefined) {
             appendTo($("side-body"), "agent", outcome.error, "error");
           } else if (!(await refreshPane(true))) {
-            appendTo(
+            const replyRow = appendTo(
               $("side-body"),
               "agent",
               outcome.reply || "(The agent returned an empty reply.)",
@@ -5641,6 +6850,10 @@
               undefined,
               meta,
             );
+            if (replyRow) {
+              replyRow.dataset.fallbackReply = "1";
+              replyRow.dataset.fallbackUserText = text;
+            }
           }
         }
         updateSideComposer();
@@ -5648,6 +6861,244 @@
       }
 
       let lastInsights = null;
+      let lastScope = null;
+
+      function scopeOutcomeBadgeHtml(outcome) {
+        const key = String(outcome || "").toLowerCase();
+        const cls =
+          key === "ok"
+            ? "badge-green"
+            : key === "denied" || key === "api-disabled"
+              ? "badge-red"
+              : key === "unreachable" || key === "over-cap"
+                ? "badge-amber"
+                : "badge-grey";
+        const label = key || "unknown";
+        return `<span class="badge ${cls}" style="font-size:10.5px;padding:2px 8px;"><span class="badge-dot"></span>${escapeHtml(label)}</span>`;
+      }
+
+      function renderScopeRosterHtml(scopeData) {
+        if (!scopeData) {
+          return `<div class="roster-card">
+            <div class="roster-card-head">
+              <span class="roster-handle">Fleet scope</span>
+              ${scopeOutcomeBadgeHtml("loading")}
+            </div>
+            <div class="roster-status">Loading fleet scope and cluster connectivity…</div>
+          </div>`;
+        }
+        const projects = Array.isArray(scopeData.projects)
+          ? scopeData.projects
+          : [];
+        const failedContainers = (
+          Array.isArray(scopeData.containers) ? scopeData.containers : []
+        ).filter(
+          (c) => c && c.id && String(c.outcome || "").toLowerCase() !== "ok",
+        );
+        if (projects.length === 0 && failedContainers.length === 0) {
+          const fallbackCluster =
+            lastInsights && lastInsights.cluster && lastInsights.cluster.name
+              ? lastInsights.cluster
+              : null;
+          if (!fallbackCluster) {
+            return `<div class="roster-card"><div class="roster-status">No fleet scope snapshot reported yet.</div></div>`;
+          }
+          const loc = [fallbackCluster.location, fallbackCluster.project]
+            .filter(Boolean)
+            .join(" · ");
+          const fallbackOutcome =
+            scopeData.event_watcher && scopeData.event_watcher.healthy
+              ? "ok"
+              : "unknown";
+          return `<div class="roster-card">
+            <div class="roster-card-head">
+              <span class="roster-handle">${escapeHtml(fallbackCluster.name)}</span>
+              ${scopeOutcomeBadgeHtml(fallbackOutcome)}
+            </div>
+            <div class="roster-role">${escapeHtml(loc || "Install cluster")}</div>
+            <div class="roster-status">Discovery: install-cluster</div>
+          </div>`;
+        }
+        const projectCardsHtml = projects
+          .map((p) => {
+            const projID = p.id || "unknown";
+            const projVia =
+              (Array.isArray(p.via) ? p.via.join(", ") : p.via) || "scope";
+            const pClusters = Array.isArray(p.cluster_rows)
+              ? p.cluster_rows
+              : [];
+            const discoveredCount =
+              typeof p.clusters === "number" ? p.clusters : 0;
+            const emptyClustersText =
+              discoveredCount > 0
+                ? `${discoveredCount} ${discoveredCount === 1 ? "cluster" : "clusters"} discovered, profiles pending (${p.outcome || "unknown"}).`
+                : `No clusters active in this project (${p.outcome || "unknown"}).`;
+            const clustersHtml = pClusters.length
+              ? pClusters
+                  .map((c) => {
+                    const idLine = [c.project, c.location, c.name]
+                      .filter(Boolean)
+                      .join(" / ");
+                    const profName = c.profile || "none yet";
+                    const watchLabel = c.watching
+                      ? " · Event watcher active"
+                      : "";
+                    const rem =
+                      c.outcome !== "ok" && c.remediation
+                        ? `<div class="roster-status" style="margin-top:4px;color:var(--warn-fg, #b45309);">Onboarding hint: ${escapeHtml(c.remediation)}</div>`
+                        : "";
+                    return `<div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border-subtle, rgba(128,128,128,0.18));">
+                      <div class="roster-card-head">
+                        <span class="roster-handle" style="font-size:12px;">${escapeHtml(idLine || c.name || c.profile || "cluster")}</span>
+                        ${scopeOutcomeBadgeHtml(c.outcome || p.outcome)}
+                      </div>
+                      <div class="roster-status">Profile: ${escapeHtml(profName)} · via ${escapeHtml(projVia)}${escapeHtml(watchLabel)}</div>
+                      ${rem}
+                    </div>`;
+                  })
+                  .join("")
+              : `<div class="roster-status" style="margin-top:4px;">${escapeHtml(emptyClustersText)}</div>`;
+            const projRem =
+              p.outcome !== "ok" && p.remediation
+                ? `<div class="roster-status" style="margin-top:6px;color:var(--warn-fg, #b45309);">Onboarding hint: ${escapeHtml(p.remediation)}</div>`
+                : "";
+            return `<div class="roster-card">
+              <div class="roster-card-head">
+                <span class="roster-handle">Project: ${escapeHtml(projID)}</span>
+                ${scopeOutcomeBadgeHtml(p.outcome)}
+              </div>
+              <div class="roster-role">Discovery source: ${escapeHtml(projVia || "scope")}</div>
+              ${projRem}
+              ${clustersHtml}
+            </div>`;
+          })
+          .join("");
+        const containerCardsHtml = failedContainers
+          .map((c) => {
+            const memberCount = typeof c.projects === "number" ? c.projects : 0;
+            const rem = c.remediation
+              ? `<div class="roster-status" style="margin-top:6px;color:var(--warn-fg, #b45309);">Onboarding hint: ${escapeHtml(c.remediation)}</div>`
+              : "";
+            return `<div class="roster-card">
+              <div class="roster-card-head">
+                <span class="roster-handle">Container: ${escapeHtml(c.id)}</span>
+                ${scopeOutcomeBadgeHtml(c.outcome)}
+              </div>
+              <div class="roster-role">Scope container · ${memberCount} ${memberCount === 1 ? "project" : "projects"} resolved</div>
+              ${rem}
+            </div>`;
+          })
+          .join("");
+        return projectCardsHtml + containerCardsHtml;
+      }
+
+      function renderScopeSection() {
+        const html = renderScopeRosterHtml(lastScope);
+        const rosterEl = $("roster-scope");
+        if (rosterEl) rosterEl.innerHTML = html;
+        const aboutEl = $("about-scope");
+        if (aboutEl) aboutEl.innerHTML = html;
+      }
+
+      function renderAlertsEmptyStateHtml(scopeData) {
+        const hasWatcher = Boolean(scopeData && scopeData.event_watcher);
+        const ew = (hasWatcher && scopeData.event_watcher) || {};
+        const sch = (scopeData && scopeData.schedule) || {};
+        const isWatching =
+          hasWatcher && ew.status === "watching" && Boolean(ew.healthy);
+        const isStarting =
+          hasWatcher &&
+          !isWatching &&
+          Boolean(ew.enabled) &&
+          ew.status === "starting";
+        const isDegraded =
+          hasWatcher &&
+          !isWatching &&
+          Boolean(ew.enabled) &&
+          ew.status === "degraded";
+        const ewBadgeCls = !hasWatcher
+          ? "badge-grey"
+          : isWatching
+            ? "badge-green"
+            : ew.enabled
+              ? "badge-amber"
+              : "badge-grey";
+        const ewBadgeLabel = !hasWatcher
+          ? "Loading"
+          : isWatching
+            ? "Watching"
+            : ew.enabled
+              ? isStarting
+                ? "Starting"
+                : isDegraded
+                  ? "Degraded"
+                  : "Unreachable"
+              : "Disabled";
+        const ewDetail = !hasWatcher
+          ? "Loading Kubernetes Event Watcher status…"
+          : ew.detail ||
+            "Kubernetes Event Watcher streams Warning events into # alerts as they occur.";
+        const alertsLeadText = !hasWatcher
+          ? "Checking Kubernetes Event Watcher status. Scheduled daily fleet audits run on their UTC schedule below."
+          : isWatching
+            ? "Proactive fleet monitoring is active. New Kubernetes warning incidents appear here automatically, and scheduled daily fleet audits run on their UTC schedule below."
+            : !ew.enabled
+              ? "Kubernetes Event Watcher is disabled for this install, so live warning incidents are not streamed here. Scheduled daily fleet audits still run on their UTC schedule below."
+              : isStarting
+                ? "Kubernetes Event Watcher is starting up and assembling its cluster watch set. Scheduled daily fleet audits still run on their UTC schedule below."
+                : isDegraded
+                  ? "Kubernetes Event Watcher is degraded and watching no clusters right now. Scheduled daily fleet audits still run on their UTC schedule below."
+                  : "Kubernetes Event Watcher is unreachable, so live warning incidents may not appear until it recovers. Scheduled daily fleet audits still run on their UTC schedule below.";
+        const nextName = sch.next_audit_name || "Daily fleet audit";
+        const nextAt = sch.next_audit_at || "";
+        const windowUtc = sch.window_utc || "";
+        let nextTimeText = windowUtc
+          ? `Daily window ${windowUtc}`
+          : "Daily window 06:20–09:20 UTC";
+        if (nextAt) {
+          const dt = new Date(nextAt);
+          if (!isNaN(dt.getTime())) {
+            const diffMin = Math.max(
+              0,
+              Math.round((dt.getTime() - Date.now()) / 60000),
+            );
+            const hrs = Math.floor(diffMin / 60);
+            const mins = diffMin % 60;
+            const rel = hrs > 0 ? `in ${hrs}h ${mins}m` : `in ${mins}m`;
+            nextTimeText = `${nextName} at ${nextAt} (${rel})`;
+          } else {
+            nextTimeText = `${nextName} at ${nextAt}`;
+          }
+        }
+        const promptText =
+          sch.starter_prompt ||
+          "@platform Run an on-demand cluster health and security posture check now";
+        return `<div class="feed-empty" style="max-width:560px;margin:24px auto;text-align:left;padding:18px 20px;border:1px solid var(--border-subtle, rgba(128,128,128,0.22));border-radius:10px;">
+          <div style="font-weight:600;font-size:14px;margin-bottom:6px;">${escapeHtml(CHANNELS.alerts.empty)}</div>
+          <div style="font-size:12.5px;opacity:0.85;margin-bottom:12px;">${escapeHtml(alertsLeadText)}</div>
+          <div style="display:flex;flex-direction:column;gap:8px;font-size:12.5px;margin-bottom:14px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span><strong>Kubernetes Event Watcher:</strong> ${escapeHtml(ewDetail)}</span>
+              <span class="badge ${ewBadgeCls}" style="font-size:10.5px;padding:2px 8px;"><span class="badge-dot"></span>${escapeHtml(ewBadgeLabel)}</span>
+            </div>
+            <div><strong>Next scheduled daily audit:</strong> ${escapeHtml(nextTimeText)}</div>
+          </div>
+          <button type="button" class="roster-act" data-starter-prompt="${escapeHtml(promptText)}">Run on-demand health check now</button>
+        </div>`;
+      }
+
+      async function fetchScope() {
+        try {
+          const resp = await fetch("/api/scope");
+          if (!resp.ok) return;
+          const data = await resp.json();
+          lastScope = data;
+          renderScopeSection();
+          if (view === "alerts" && channelPosts.alerts.length === 0) {
+            renderFeed(false);
+          }
+        } catch (err) {}
+      }
 
       function openRoster() {
         openSide("roster");
@@ -5657,6 +7108,7 @@
         $("side-sub").innerText =
           "Multi-agent presence, specialists and identity";
         renderRoster();
+        fetchEnvironment();
         renderFeed(false);
       }
 
@@ -5743,14 +7195,158 @@
             .replace(/^@/, "")
             .replace(/[^a-z0-9]+/g, "-")
             .replace(/^-|-$/g, "");
-        seenSpecialists.forEach((info, name) => {
-          const handle = name.startsWith("@")
-            ? name
-            : `@${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
-          const key = normAgent(name);
+        const envProfiles =
+          lastEnvironment && Array.isArray(lastEnvironment.agent_profiles)
+            ? lastEnvironment.agent_profiles
+            : [];
+        envProfiles.forEach((p) => {
+          const rawName = String((p && p.name) || "")
+            .trim()
+            .replace(/^@/, "");
+          if (!rawName) return;
+          const handle = `@${rawName
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]+/g, "-")
+            .replace(/^-|-$/g, "")}`;
+          if (handle === "@") return;
           const handleKey = normAgent(handle);
           if (
-            !list.some(
+            list.some(
+              (a) =>
+                a.handle.toLowerCase() === handle ||
+                normAgent(a.handle) === handleKey,
+            )
+          ) {
+            return;
+          }
+          const cluster = String((p && p.cluster) || "").trim();
+          const desc = String((p && p.description) || "").trim();
+          const ready = Boolean(p && p.ready);
+          const displayName = cluster ? `${rawName} (${cluster})` : rawName;
+          const role =
+            desc ||
+            (cluster
+              ? `AgentProfile specialist (${cluster})`
+              : "AgentProfile specialist");
+          const statusParts = ["AgentProfile"];
+          if (cluster) statusParts.push(`pinned to ${cluster}`);
+          statusParts.push(ready ? "card published" : "card pending");
+          statusParts.push("routed via Planning Agent");
+          list.push({
+            handle,
+            name: displayName,
+            cluster,
+            role,
+            defaultAgent: false,
+            fromProfile: true,
+            seenInKanban: false,
+            hasProfileDescription: Boolean(desc),
+            ready,
+            busy: false,
+            statusText: statusParts.join(" · "),
+            prompt: `${handle} Ask ${rawName} to investigate`,
+          });
+        });
+        const hostProj = String(
+          (lastInsights &&
+            lastInsights.cluster &&
+            lastInsights.cluster.project) ||
+            "",
+        )
+          .trim()
+          .toLowerCase();
+        const hostLoc = String(
+          (lastInsights &&
+            lastInsights.cluster &&
+            lastInsights.cluster.location) ||
+            "",
+        )
+          .trim()
+          .toLowerCase();
+        const isClusterProfile = (a) =>
+          Boolean(a.fromProfile && /^@cluster-/i.test(a.handle));
+        const shortenClusterProfileHandle = (h) => {
+          let rest = h.replace(/^@cluster-/, "");
+          if (!rest) return h;
+          if (
+            hostProj &&
+            rest.startsWith(`${hostProj}-`) &&
+            rest.length > hostProj.length + 1
+          ) {
+            rest = rest.slice(hostProj.length + 1);
+          }
+          if (hostLoc) {
+            const suffix = `-${hostLoc}`;
+            if (rest.endsWith(suffix) && rest.length > suffix.length) {
+              rest = rest.slice(0, -suffix.length);
+            }
+          } else {
+            const m = rest.match(/^(.+)-[a-z]{2,}-[a-z]+[0-9](?:-[a-z])?$/);
+            if (m && m[1]) rest = m[1];
+          }
+          return `@cluster-${rest}`;
+        };
+        seenSpecialists.forEach((info, name) => {
+          const clusterLabelMatch = String(name || "").match(
+            /^cluster\s+agent\s*(?:·\s*([^\s()]+)|\(([^()]+)\))\s*$/i,
+          );
+          const targetCluster = clusterLabelMatch
+            ? String(clusterLabelMatch[1] || clusterLabelMatch[2] || "")
+                .trim()
+                .toLowerCase()
+            : "";
+          const handle = targetCluster
+            ? `@cluster-${targetCluster.replace(/[^a-z0-9._-]+/g, "-")}`
+            : name.startsWith("@")
+              ? name
+              : `@${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+          const key = normAgent(name);
+          const handleKey = normAgent(handle);
+          let existing = null;
+          let ambiguous = false;
+          if (targetCluster) {
+            existing = list.find(
+              (a) =>
+                a.fromProfile &&
+                (a.handle.toLowerCase() === handle ||
+                  normAgent(a.handle) === handleKey),
+            );
+            if (!existing) {
+              const clusterProfiles = list.filter(isClusterProfile);
+              const byCluster = clusterProfiles.filter(
+                (a) => a.cluster && a.cluster.toLowerCase() === targetCluster,
+              );
+              if (byCluster.length === 1) {
+                existing = byCluster[0];
+              } else if (byCluster.length > 1) {
+                ambiguous = true;
+              } else {
+                const byShortened = clusterProfiles.filter((a) => {
+                  const h = a.handle.toLowerCase();
+                  if (shortenClusterProfileHandle(h) === handle) return true;
+                  return Boolean(
+                    !hostProj &&
+                    a.cluster &&
+                    targetCluster.startsWith(`${a.cluster.toLowerCase()}-`) &&
+                    h.endsWith(`-${targetCluster}`),
+                  );
+                });
+                if (byShortened.length === 1) {
+                  existing = byShortened[0];
+                } else if (byShortened.length > 1) {
+                  ambiguous = true;
+                }
+              }
+            }
+            if (!existing && !ambiguous) {
+              existing = list.find(
+                (a) =>
+                  a.handle.toLowerCase() === handle ||
+                  normAgent(a.handle) === handleKey,
+              );
+            }
+          } else {
+            existing = list.find(
               (a) =>
                 a.name === name ||
                 a.handle === name ||
@@ -5758,18 +7354,31 @@
                 normAgent(a.name) === key ||
                 normAgent(a.handle) === key ||
                 normAgent(a.handle) === handleKey,
-            )
-          ) {
-            list.push({
-              handle,
-              name,
-              role: `Kanban specialist (${info.count} ${info.count === 1 ? "report" : "reports"})`,
-              defaultAgent: false,
-              busy: info.lastStatus === "in_progress",
-              statusText: `Last task ${info.lastTask || "completed"} (${info.lastStatus || "done"})`,
-              prompt: `Ask ${name} for a follow-up check`,
-            });
+            );
           }
+          if (ambiguous) {
+            return;
+          }
+          if (existing) {
+            if (existing.fromProfile) {
+              existing.seenInKanban = true;
+              existing.busy = info.lastStatus === "in_progress";
+              existing.statusText = `Last task ${info.lastTask || "completed"} (${info.lastStatus || "done"})`;
+              if (!existing.hasProfileDescription) {
+                existing.role = `Kanban specialist (${info.count} ${info.count === 1 ? "report" : "reports"})`;
+              }
+            }
+            return;
+          }
+          list.push({
+            handle,
+            name,
+            role: `Kanban specialist (${info.count} ${info.count === 1 ? "report" : "reports"})`,
+            defaultAgent: false,
+            busy: info.lastStatus === "in_progress",
+            statusText: `Last task ${info.lastTask || "completed"} (${info.lastStatus || "done"})`,
+            prompt: `Ask ${name} for a follow-up check`,
+          });
         });
         return list;
       }
@@ -5786,8 +7395,8 @@
             ${
               a.untracked
                 ? ""
-                : `<span class="badge ${a.busy ? "badge-amber" : "badge-green"}" style="font-size:10.5px;padding:2px 8px;">
-              <span class="badge-dot"></span>${a.busy ? "Working" : "Ready"}
+                : `<span class="badge ${a.busy ? "badge-amber" : a.ready === false || (a.fromProfile && !a.seenInKanban) ? "badge-grey" : "badge-green"}" style="font-size:10.5px;padding:2px 8px;">
+              <span class="badge-dot"></span>${a.busy ? "Working" : a.ready === false ? "Card pending" : a.fromProfile && !a.seenInKanban ? "Card published" : "Ready"}
             </span>`
             }
           </div>
@@ -5803,6 +7412,100 @@
           .filter((a) => !a.defaultAgent)
           .map(cardHtml)
           .join("");
+        renderScopeSection();
+      }
+
+      // spendByClass turns the usage block into the About pane's split by
+      // caller class: one row per class and a caption that says what period
+      // the rows cover. The rows are always LiteLLM's counters since each
+      // replica last restarted, so beside a since-install headline the
+      // caption names the figure they add up to instead. With no row to
+      // show it gives the server's reason when the scrape read nothing, and
+      // with no usage block at all it says only that. That caption shows
+      // only while no request has succeeded: after a refresh that fails the
+      // pane keeps the last rows, as the other About fields do.
+      function spendByClass(u) {
+        // The caller class the gateway's auth hook gives a call that sent
+        // no key or a placeholder.
+        const KEYLESS_CLASS = "keyless";
+        if (!u) {
+          return {
+            rows: [],
+            caption:
+              "The console has no usage figures, so there is no split to show.",
+          };
+        }
+        const rows = (u.by_class || []).map((row) => {
+          let label = row.class;
+          if (row.kind === "unlabelled") label = "No caller class";
+          if (row.kind === "other") label = `Other classes (${row.classes})`;
+          return {
+            label,
+            value: `${formatUSD(row.spend_usd)} · ${formatCount(row.total_tokens)} tokens`,
+          };
+        });
+        const unread = "Replicas that were not read are not counted.";
+        if (rows.length === 0) {
+          if (!u.replicas_read) {
+            const why =
+              u.error ||
+              "No LiteLLM replica answered, so there is no split to show.";
+            return { rows, caption: why };
+          }
+          const none = [
+            "LiteLLM has counted no model calls since it last restarted.",
+          ];
+          if (u.replicas_read < u.replicas_found) none.push(unread);
+          return { rows, caption: none.join(" ") };
+        }
+        const parts = [
+          `Since LiteLLM last restarted, from ${u.replicas_read} of ${u.replicas_found} replicas.`,
+        ];
+        // Two figures that print the same would make the sentence contradict
+        // itself, so it is left out then.
+        if (
+          u.source === "platformagent" &&
+          u.live &&
+          formatUSD(u.live.spend_usd) !== formatUSD(u.spend_usd)
+        ) {
+          parts.push(
+            `These rows add up to ${formatUSD(u.live.spend_usd)}, not to the banner's ${formatUSD(u.spend_usd)}, which counts since install.`,
+          );
+        }
+        if (u.replicas_read < u.replicas_found) {
+          parts.push(unread);
+        }
+        const classRows = (u.by_class || []).filter((row) => !row.kind);
+        if (classRows.length > 0) {
+          parts.push(
+            "Each named row is one of the inference gateway's caller classes.",
+          );
+        }
+        if (classRows.some((row) => row.class === KEYLESS_CLASS)) {
+          parts.push(
+            "keyless holds the calls that sent no key or a placeholder: callers that are given no key today, and keyed callers until the gateway serves their key.",
+          );
+        }
+        if ((u.by_class || []).some((row) => row.kind === "unlabelled")) {
+          parts.push(
+            "No caller class holds the calls LiteLLM recorded without one.",
+          );
+        }
+        return { rows, caption: parts.join(" ") };
+      }
+
+      function renderSpendByClass() {
+        const split = spendByClass((lastInsights || {}).usage);
+        const list = $("about-spend-classes");
+        list.replaceChildren();
+        split.rows.forEach((row) => {
+          const dt = document.createElement("dt");
+          dt.innerText = row.label;
+          const dd = document.createElement("dd");
+          dd.innerText = row.value;
+          list.append(dt, dd);
+        });
+        $("about-spend-caption").innerText = split.caption;
       }
 
       function renderAbout() {
@@ -5821,6 +7524,7 @@
         $("about-cluster").innerText =
           [c.name, c.location, c.project].filter(Boolean).join(" · ") ||
           "Not reported";
+        renderSpendByClass();
         const id = data.identity || {};
         $("id-ksa").innerText = id.kubernetes_service_account || "Not recorded";
         $("id-gsa").innerText =
@@ -5840,9 +7544,11 @@
           roles.appendChild(chip);
         });
         renderRepos();
+        renderScopeSection();
         renderEnvironment();
         if (!lastEnvironment) fetchEnvironment().then(renderEnvironment);
         if (!lastRelease) fetchRelease().then(renderEnvironment);
+        if (!lastScope) fetchScope();
       }
 
       // ---- Threads in the centre pane ----
@@ -5867,6 +7573,7 @@
         sessionStorage.setItem(VIEW_KEY, "thread");
         feedNew = new Set();
         showView("thread");
+        if (window.innerWidth <= 768 && typeof closeSide === "function") closeSide();
         t.unread = false;
         saveThreads();
         threadsChanged();
@@ -5878,7 +7585,11 @@
         appendMessage("agent", "Loading this chat…", "loading");
         const result = await fetchTranscript(id);
         if (token !== switchToken || !onScreen(id)) return;
-        if (result.error) {
+        if (result.error && result.code === "history_needs_login") {
+          // Not a failure: turns still work without the ingress login.
+          clearStream();
+          appendMessage("agent", result.error, "note");
+        } else if (result.error) {
           clearStream();
           appendMessage(
             "agent",
@@ -5922,11 +7633,47 @@
         }
       }
 
+      // What a failed read through the console door says, by its code.
+      const DOOR_READ_ERRORS = {
+        history_needs_login:
+          "Conversation history needs the ingress login; turns still work.",
+        login_refused:
+          "Your login could not be checked; reload the page to sign in again.",
+        session_not_found:
+          "This conversation isn't one of yours, or it has expired.",
+        gateway_unavailable:
+          "The A2A gateway can't read conversations right now; try again in a moment.",
+        bus_not_connected:
+          "The console isn't connected to the A2A gateway right now; try again in a moment.",
+        gateway_not_answering:
+          "The A2A gateway didn't answer in time; try again in a moment.",
+      };
+
+      // The text a failed read shows: with the console door on, the copy for
+      // its code; else the server's detail, as before.
+      function readErrorText(status, data) {
+        if (gatewayDoor() && Object.hasOwn(DOOR_READ_ERRORS, data.error))
+          return DOOR_READ_ERRORS[data.error];
+        return data.detail || data.error || `HTTP ${status}`;
+      }
+
       // The text a refused turn shows. Another writer's turn running on an
       // agent session is not a failure, so it reads as plain advice.
       function failureText(status, data) {
         if (status === 409 && data.error === "agent_busy") return data.detail;
         return `Request failed (HTTP ${status}): ${data.detail || data.error || "no detail"}`;
+      }
+
+      // The text shown when the console's own server did not answer. A page
+      // loaded through an ingress gateway has no port-forward to check.
+      function unreachableText() {
+        if (LOOPBACK_HOSTNAMES.includes(window.location.hostname)) {
+          return "Could not reach the web console. Is the port-forward still running? ";
+        }
+        return (
+          "Could not reach the web console. Ask the install's administrator to check " +
+          "the ingress gateway and the console's host list. "
+        );
       }
 
       // The turn without a live status, for a console older than the stream
@@ -5946,9 +7693,7 @@
           return { error: failureText(resp.status, data) };
         } catch (err) {
           return {
-            error:
-              "Could not reach the web console. Is the port-forward still running? " +
-              err.message,
+            error: unreachableText() + err.message,
           };
         }
       }
@@ -6084,8 +7829,14 @@
 
       function sendFromInput() {
         const input = $("prompt-input");
-        if (isThreadBusy(findThread(activeId))) return;
         const text = input.value;
+        if (isLocalSlashCommand(text)) {
+          input.value = "";
+          updateComposer();
+          handleSlashCommand(text, "centre");
+          return;
+        }
+        if (isThreadBusy(findThread(activeId))) return;
         input.value = "";
         submitMessage(text);
       }
@@ -6098,7 +7849,8 @@
           const data = await readBody(resp);
           if (!resp.ok)
             return {
-              error: data.detail || data.error || `HTTP ${resp.status}`,
+              error: readErrorText(resp.status, data),
+              code: data.error || "",
             };
           return { data };
         } catch (e) {
@@ -6108,14 +7860,80 @@
 
       // Slack and Google Chat sessions, by title only. The server refuses
       // their transcripts, so the rows are not links.
+      // With the console door on, the list is the person's console
+      // conversations, merged into the thread list; no chat sessions come
+      // back. A page without the ingress login gets one line saying so.
       async function fetchChatList() {
         let data;
         try {
           const resp = await fetch("/api/sessions/recent");
+          if (gatewayDoor()) {
+            data = await readBody(resp);
+            $("chat-section").hidden = true;
+            $("threads-login-note").hidden = !(
+              resp.status === 403 && data.error === "history_needs_login"
+            );
+            if (resp.ok) mergeRecentConversations(data.sessions);
+            return;
+          }
           if (!resp.ok) return;
           data = await resp.json();
         } catch (e) {
           return;
+        }
+        // Hydrate server-side web-console threads so fresh browsers or mobile
+        // devices see recent console conversations instead of "No threads yet".
+        const serverConsole = (data.sessions || []).filter(
+          (s) => s.kind === "console" && s.id && SESSION_ID_RE.test(s.id),
+        );
+        if (serverConsole.length > 0) {
+          const threadSig = () =>
+            threads.map((t) => `${t.id}\u0000${t.title}\u0000${t.updated}`).join("\n");
+          const beforeSig = threadSig();
+          let changed = false;
+          for (const s of serverConsole) {
+            if (dismissedThreads.has(s.id)) continue;
+            const existing = findThread(s.id);
+            const rawSubject =
+              (s.summary && cleanPreviewText(s.summary.subject)) || "";
+            const rawTitle = s.title || "";
+            const serverTitle =
+              rawSubject || (/^Web console [a-f0-9]{16,}$/i.test(rawTitle) ? "" : rawTitle);
+            const serverUpdated = Math.floor(s.last_active || s.started_at || 0);
+            if (!existing) {
+              threads.push(
+                cleanThread({
+                  id: s.id,
+                  title: serverTitle,
+                  updated: serverUpdated || Math.floor(Date.now() / 1000),
+                  started: true,
+                  mark: 0,
+                  markKnown: false,
+                  unread: false,
+                }),
+              );
+              changed = true;
+            } else {
+              const isGenericTitle =
+                !existing.title || /^Web console [a-f0-9]{16,}$/i.test(existing.title);
+              if (isGenericTitle && serverTitle && serverTitle !== existing.title) {
+                existing.title = serverTitle;
+                changed = true;
+              }
+              if (serverUpdated > (existing.updated || 0)) {
+                existing.updated = serverUpdated;
+                changed = true;
+              }
+            }
+          }
+          if (changed) {
+            threads.sort((a, b) => (b.updated || 0) - (a.updated || 0));
+            capThreads();
+            if (threadSig() !== beforeSig) {
+              saveThreads();
+              renderThreads();
+            }
+          }
         }
         const chats = (data.sessions || []).filter((s) => s.kind === "chat");
         $("chat-section").hidden = chats.length === 0;
@@ -6168,7 +7986,12 @@
         }
 
         const u = data.usage || {};
-        if (!u.replicas_read) {
+        // The headline is the operator's totals since install when the
+        // PlatformAgent status carries them (source "platformagent"), which
+        // survive a LiteLLM restart; else the replicas' counters since each
+        // last restarted (source "litellm").
+        const sinceInstall = u.source === "platformagent";
+        if (!sinceInstall && !u.replicas_read) {
           setText("ins-tokens", "Not available", u.error);
           setText("ins-tokens-split", u.error || "", u.error);
           setText("ins-cost", "Not available", u.error);
@@ -6182,13 +8005,27 @@
           setText(
             "ins-cost",
             formatUSD(u.spend_usd),
-            "Estimated by LiteLLM from its price table",
+            sinceInstall
+              ? "Estimated by LiteLLM from its price table; the operator polls it every few minutes and keeps the total across its restarts"
+              : "Estimated by LiteLLM from its price table",
           );
           const partial = u.replicas_read < u.replicas_found;
+          const replicas = u.replicas_found
+            ? `${u.replicas_read} of ${u.replicas_found} replicas`
+            : "no replica read";
+          // The tile clips its note to one line, so the since-install note
+          // keeps the live replica reading in its tooltip.
+          const liveNote = u.live
+            ? `Live LiteLLM reading since its last restart: ${formatCount(u.live.total_tokens)} tokens, ${formatUSD(u.live.spend_usd)} · ${replicas}`
+            : `Live LiteLLM reading: ${replicas}`;
           const note = setText(
             "ins-usage-note",
-            `Since LiteLLM last restarted · ${u.replicas_read} of ${u.replicas_found} replicas`,
-            u.error,
+            sinceInstall
+              ? "Since install, as of the operator's last poll"
+              : `Since LiteLLM last restarted · ${replicas}`,
+            sinceInstall
+              ? [liveNote, u.error].filter(Boolean).join(" · ")
+              : u.error,
           );
           note.classList.toggle("warn", partial);
         }
@@ -6216,6 +8053,68 @@
         }
       }
 
+      // Where this console's turns go, from /api/status's door: "gateway"
+      // with webConsole.gatewayTurns on, else "agent-api". Parts of the page
+      // that change with it push a hook onto consoleDoorHooks; the first
+      // status can arrive after the first draw, so each hook redraws.
+      let consoleDoor = "agent-api";
+      const consoleDoorHooks = [];
+
+      function gatewayDoor() {
+        return consoleDoor === "gateway";
+      }
+
+      function setConsoleDoor(name) {
+        const next = name === "gateway" ? "gateway" : "agent-api";
+        if (next === consoleDoor) return;
+        consoleDoor = next;
+        for (const hook of consoleDoorHooks) hook();
+      }
+
+      // The rail's notes, the open thread or feed, an open post and the
+      // conversation list follow the door (#9347).
+      consoleDoorHooks.push(() => {
+        $("threads-expiry-note").hidden = !gatewayDoor();
+        if (!gatewayDoor()) $("threads-login-note").hidden = true;
+        if (view === "thread" && activeId) selectThread(activeId);
+        else renderFeed(true);
+        if (pane.mode === "post") openPost(pane.id);
+        fetchChatList();
+      });
+
+      // "Sign out" ends the ingress gateway's session at the address the
+      // install set (webConsole.gateway.signOutUrl): a path that starts with
+      // one slash, or an https URL, with no dollar sign. The https URL's host
+      // is DNS labels and its port, if any, is 1 to 65535. The server checks
+      // the value and the page checks it again. A port-forward has no such
+      // session, so a page on a loopback name shows no link.
+      const SIGN_OUT_URL_MAX = 2048;
+      const SIGN_OUT_URL_PATTERN =
+        /^(\/([A-Za-z0-9!"#%&'()*+,.:;<=>?@\[\]^_\x60{|}~-][A-Za-z0-9!"#%&'()*+,./:;<=>?@\[\]^_\x60{|}~-]*)?|https:\/\/[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?([/?#][A-Za-z0-9!"#%&'()*+,./:;<=>?@\[\]^_\x60{|}~-]*)?)$/;
+      function signOutHref(raw, hostname) {
+        if (typeof raw !== "string" || raw.length > SIGN_OUT_URL_MAX) return "";
+        if (LOOPBACK_HOSTNAMES.includes(hostname)) return "";
+        return SIGN_OUT_URL_PATTERN.test(raw) ? raw : "";
+      }
+      function showSignOut(raw) {
+        const href = signOutHref(raw, window.location.hostname);
+        let link = $("sign-out-link");
+        if (!href) {
+          if (link) link.remove();
+          return;
+        }
+        if (!link) {
+          link = document.createElement("a");
+          link.id = "sign-out-link";
+          link.className = "btn-secondary";
+          link.style.textDecoration = "none";
+          link.rel = "noopener noreferrer";
+          link.textContent = "Sign out";
+          document.querySelector(".header-actions").appendChild(link);
+        }
+        link.setAttribute("href", href);
+      }
+
       async function checkStatus() {
         const badge = $("agent-badge");
         const label = $("agent-status-text");
@@ -6223,6 +8122,8 @@
           const resp = await fetch("/api/status");
           const data = await readBody(resp);
           if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+          setConsoleDoor(data.door);
+          showSignOut(data.sign_out_url);
           badge.title = data.agent ? data.agent.detail : "";
           if (data.agent && data.agent.healthy) {
             badge.className = "badge badge-green";
@@ -6259,6 +8160,41 @@
           name: "gke-workload-troubleshooting",
           cat: "troubleshoot",
           desc: "Systematic pod and controller triage: CrashLoopBackOff, ImagePullBackOff, OOMKilled, probe and config failures.",
+        },
+        {
+          name: "gke-kueue-troubleshooting",
+          cat: "troubleshoot",
+          desc: "Diagnoses Kueue-managed batch and AI workloads (Job, JobSet, LWS, RayJob, Pods) from live clusters, bundles or exported logs.",
+        },
+        {
+          name: "workload-triage-scan",
+          cat: "troubleshoot",
+          agent: "cluster",
+          desc: "One-pass read-only scan of pods, controllers and Warning events across a cluster.",
+        },
+        {
+          name: "pod-crashloop-oom",
+          cat: "troubleshoot",
+          agent: "cluster",
+          desc: "Diagnoses CrashLoopBackOff, OOMKilled (exit 137), failing probes and repeated restarts on a workload.",
+        },
+        {
+          name: "pod-pending-scheduling",
+          cat: "troubleshoot",
+          agent: "cluster",
+          desc: "Diagnoses Pending pods: FailedScheduling, insufficient CPU/memory, taints, node affinity and unbound PVCs.",
+        },
+        {
+          name: "pod-container-creating",
+          cat: "troubleshoot",
+          agent: "cluster",
+          desc: "Diagnoses ContainerCreating, ImagePullBackOff, ErrImagePull, CreateContainerConfigError and volume mounts.",
+        },
+        {
+          name: "service-connectivity",
+          cat: "troubleshoot",
+          agent: "cluster",
+          desc: "Diagnoses in-cluster connection timeouts, connection refused, empty Service endpoints and NetworkPolicies.",
         },
         {
           name: "gke-stall-detection",
@@ -6305,6 +8241,26 @@
           name: "fleet-audit-reports",
           cat: "fleet",
           desc: "Reads and compares stored fleet audit reports over time.",
+        },
+        {
+          name: "first-run-report",
+          cat: "fleet",
+          desc: "Answers what onboarding found, the full inventory, and where the first-run report went.",
+        },
+        {
+          name: "alert-history",
+          cat: "fleet",
+          desc: "Answers what the alert path saw and did from the on-pod event ledger.",
+        },
+        {
+          name: "cron-runs",
+          cat: "fleet",
+          desc: "Answers what a past scheduled job run posted, from the document the scheduler saved.",
+        },
+        {
+          name: "chat-delivery",
+          cat: "fleet",
+          desc: "Answers why alerts or reports do not reach chat while thread replies do, and how the home channel is set.",
         },
         {
           name: "fleet-upgrade-verification",
@@ -6437,12 +8393,12 @@
           desc: "Serving LLMs on GKE: GPU/TPU node pools, inference gateways, autoscaling on queue depth.",
         },
         {
-          name: "gke-tpu-metrics-monitoring",
+          name: "gke-ai-troubleshooting-tpu-metrics-monitoring",
           cat: "ai",
           desc: "TPU utilisation and health metrics.",
         },
         {
-          name: "gke-tpu-dynamic-slices-monitoring",
+          name: "gke-ai-troubleshooting-tpu-dynamic-slices-monitoring",
           cat: "ai",
           desc: "Dynamic TPU slice allocation and preemption tracking.",
         },
@@ -6457,9 +8413,44 @@
           desc: "JobSet restarts, checkpoint resumption and interruption root causes.",
         },
         {
+          name: "gke-ai-troubleshooting-node-unresponsive-timeout",
+          cat: "ai",
+          desc: "Unresponsive GKE nodes in NodeStatusUnknown (heartbeat timeout) and serial console triage.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-mxla-hang",
+          cat: "ai",
+          desc: "Multi-slice TPU Megascale XLA (MXLA) hangs, FINGERPRINT_MISMATCH, and ML Diagnostics triage.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-partition-overlap",
+          cat: "ai",
+          desc: "TPU dynamic slice creation failures caused by partition overlap conflicts.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-performance-degradation",
+          cat: "ai",
+          desc: "TPU training performance degradation, HBM saturation, and ML Diagnostics workload monitoring.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-reservation-stockout",
+          cat: "ai",
+          desc: "GKE TPU reservation stockouts (ZONE_RESOURCE_POOL_EXHAUSTED) and orphaned pool detection.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-slice-mig-stuck-updating",
+          cat: "ai",
+          desc: "GKE dynamic TPU slice MIGs stuck updating (isStable: false) with capacity or quota errors.",
+        },
+        {
           name: "gke-ai-troubleshooting-tpu-vbar-oom",
           cat: "ai",
           desc: "TPU VBAR out-of-memory diagnosis.",
+        },
+        {
+          name: "gke-ai-troubleshooting-tpu-vm-repair-stuck",
+          cat: "ai",
+          desc: "TPU VMs stuck in Compute Engine REPAIRING state after host errors.",
         },
         {
           name: "cluster-agent-lifecycle",
@@ -6539,6 +8530,16 @@
           cat: "lifecycle",
           desc: "Produces a pre-upgrade readiness brief covering deprecated APIs, PDBs and addon compatibility.",
         },
+        {
+          name: "upgrade-preflight-check",
+          cat: "lifecycle",
+          desc: "Runs server-side GKE upgrade preflight checks via GKE OneMCP, verifies findings against live workloads, and hands off declarative fixes to submit-suggestion.",
+        },
+        {
+          name: "decision-memory",
+          cat: "gitops",
+          desc: "Checks, records and recalls Git-backed operational decisions and incident lessons before opening pull requests.",
+        },
       ];
 
       const SKILL_BY_NAME = Object.fromEntries(
@@ -6556,6 +8557,16 @@
       const FEEDBACK_REPO = "gke-labs/kube-agents";
       // Placeholder address for private feedback until a real alias exists.
       const FEEDBACK_EMAIL = "kube-agents-feedback@google.com";
+
+      // "/feedback summary": the word after /feedback, the endpoint that
+      // returns the block chat prints for the same command, the row's tag, the
+      // line shown while it is read, and the line shown when it cannot be.
+      const FEEDBACK_SUMMARY_WORD = "summary";
+      const FEEDBACK_SUMMARY_PATH = "/api/feedback-summary";
+      const FEEDBACK_SUMMARY_TAG = "feedback summary";
+      const FEEDBACK_SUMMARY_PENDING = "Reading the usage summary\u2026";
+      const FEEDBACK_SUMMARY_UNAVAILABLE =
+        "The usage summary is not available right now.";
       // mailto: bodies past this length are copied to the clipboard instead,
       // since mail clients truncate long URLs.
       const FEEDBACK_MAILTO_MAX = 1800;
@@ -6937,12 +8948,22 @@
       function useSkillInChat(name) {
         closeSkillModal();
         const text = `Apply the $${name} skill: `;
-        if (pane.mode === "post") {
+        // A report post's pane has no composer (openPost hides it), so the
+        // text goes to the main prompt instead.
+        if (
+          pane.mode === "post" &&
+          !$("side-thread").querySelector(".composer").hidden
+        ) {
           $("side-input").value = text;
+          updateSideComposer();
           $("side-input").focus();
         } else {
+          if (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(max-width: 768px)").matches) {
+            closeSide();
+          }
           if (view !== "thread") newChat();
           $("prompt-input").value = text;
+          updateComposer();
           $("prompt-input").focus();
         }
       }
@@ -7036,6 +9057,7 @@
           if (emptyBtn) emptyBtn.addEventListener("click", openReposModal);
           return;
         }
+        const total = reposTotal();
         el.innerHTML = repos
           .map(
             (
@@ -7058,46 +9080,151 @@
       </div>`,
           )
           .join("");
-        renderSideRepos();
+        if (total > repos.length) {
+          el.innerHTML += `<p class="about-caption">Showing ${repos.length} of ${total} repositories. Open <b>Repositories</b> to search the whole list.</p>`;
+        }
+      }
+
+      // The insights answer carries the head of the list and its length; the
+      // rest is read in pages from /api/repositories.
+      function reposTotal() {
+        const repos = (lastInsights && lastInsights.repositories) || [];
+        const total = lastInsights && lastInsights.repositories_total;
+        return typeof total === "number" && total > repos.length
+          ? total
+          : repos.length;
       }
 
       function reposSummaryLine() {
         const repos = (lastInsights && lastInsights.repositories) || [];
         const g = repos.find((r) => r.role === "gitops");
         if (repos.length === 0) return "no GitOps repo registered";
-        return `${g ? g.repository : repos[0].repository}${repos.length > 1 ? ` +${repos.length - 1} more` : ""}`;
+        const total = reposTotal();
+        return `${g ? g.repository : repos[0].repository}${total > 1 ? ` +${total - 1} more` : ""}`;
       }
 
       let lastRepos = null;
+      // How many repositories a save's answer leaves in lastInsights until
+      // the next insights poll replaces them.
+      const REPO_PREVIEW_SIZE = 50;
+      const REPO_SEARCH_DELAY_MS = 200;
+      // The page of the Repositories panel, which the server cuts, and of
+      // the Configure dialog's custom list, which the page cuts from the
+      // whole list it holds for the save.
+      let sideReposView = { q: "", page: 1, size: 25, timer: null };
+      let sideReposSeq = 0;
+      let customRepoModel = [];
+      let customRepoView = { q: "", page: 1, size: 25, timer: null };
+
+      // One page of the entries whose name contains q, as indexes into list.
+      function repoListPage(list, q, number, size) {
+        const needle = (q || "").trim().toLowerCase();
+        const indexes = [];
+        list.forEach((r, i) => {
+          if (!needle || (r.repository || "").toLowerCase().includes(needle))
+            indexes.push(i);
+        });
+        const pages = Math.max(1, Math.ceil(indexes.length / size));
+        const page = Math.min(Math.max(1, number), pages);
+        return {
+          indexes: indexes.slice((page - 1) * size, page * size),
+          number: page,
+          pages: pages,
+          matched: indexes.length,
+        };
+      }
+
+      function repoPagerStatus(number, pages, matched, total, q) {
+        const count = (q || "").trim()
+          ? `${matched} of ${total} match`
+          : `${total} ${total === 1 ? "repository" : "repositories"}`;
+        return `Page ${number} of ${pages} · ${count}`;
+      }
+
+      function setRepoPager(prefix, number, pages, matched, total, q) {
+        const status = $(`${prefix}-page-status`);
+        if (status)
+          status.textContent = repoPagerStatus(
+            number,
+            pages,
+            matched,
+            total,
+            q,
+          );
+        const prev = $(`${prefix}-prev`);
+        if (prev) prev.disabled = number <= 1;
+        const next = $(`${prefix}-next`);
+        if (next) next.disabled = number >= pages;
+      }
+
+      // Empty when count repositories can be saved; max comes from the
+      // server, and with none known the server alone decides.
+      function repoLimitMessage(count, max) {
+        if (!max || count <= max) return "";
+        return `The list has ${count} repositories and at most ${max} can be saved. Remove ${count - max} and save again. Nothing was saved.`;
+      }
+
+      // Takes the list a save, a connect or a disconnect answered, and
+      // refreshes the Repositories panel once: through the insights read,
+      // whose answer renders the panel when it shows, or directly while no
+      // insights answer has been read yet. A caller does not render the
+      // panel itself, or one action would ask for the panel's page twice.
+      function adoptSavedRepos(data) {
+        lastRepos = data;
+        if (!lastInsights) {
+          if (pane.mode === "repos") renderSideRepos();
+          return;
+        }
+        const all = data.repositories || [];
+        lastInsights.repositories = all.slice(0, REPO_PREVIEW_SIZE);
+        lastInsights.repositories_total = all.length;
+        lastInsights.topology = data.topology;
+        // The server picks the entries the insights answer carries.
+        fetchInsights();
+      }
+
+      function sideReposURL() {
+        return `/api/repositories?page=${sideReposView.page}&page_size=${sideReposView.size}&q=${encodeURIComponent(sideReposView.q)}`;
+      }
 
       async function renderSideRepos() {
         const listEl = $("side-repos-list");
         const countEl = $("side-repos-count");
         const badgeEl = $("side-repos-topology-badge");
+        const noticeEl = $("side-repos-notice");
         if (!listEl) return;
 
-        let repos = (lastInsights && lastInsights.repositories) || [];
-        let topo = (lastInsights && lastInsights.topology) || "none";
-
-        if (repos.length === 0 && !lastRepos) {
-          try {
-            const res = await fetch("/api/repositories");
-            if (res.ok) {
-              const data = await res.json();
-              lastRepos = data;
-              repos = data.repositories || [];
-              topo = data.topology || "none";
-              if (lastInsights) {
-                lastInsights.repositories = repos;
-                lastInsights.topology = topo;
-              }
-            }
-          } catch (e) {
-            console.warn("Could not fetch /api/repositories:", e);
-          }
+        const seq = ++sideReposSeq;
+        let data = null;
+        try {
+          const res = await fetch(sideReposURL());
+          if (res.ok) data = await res.json();
+        } catch (e) {
+          console.warn("Could not fetch /api/repositories:", e);
+        }
+        // A later request, for a later keystroke or page, answers instead.
+        if (seq !== sideReposSeq) return;
+        if (!data || !data.page) {
+          listEl.innerHTML = `<div class="skill-card" role="alert" style="padding:12px;">The repository list could not be read. It is read again within half a minute.</div>`;
+          return;
+        }
+        const repos = data.repositories || [];
+        const topo = data.topology || "none";
+        sideReposView.page = data.page.number;
+        setRepoPager(
+          "side-repos",
+          data.page.number,
+          data.page.pages,
+          data.page.matched,
+          data.total,
+          sideReposView.q,
+        );
+        if (noticeEl) {
+          noticeEl.textContent = data.notice || "";
+          noticeEl.hidden = !data.notice;
         }
 
-        if (countEl) countEl.textContent = repos.length;
+        if (countEl) countEl.textContent = data.total;
         if (badgeEl) {
           badgeEl.textContent = topo;
           badgeEl.className =
@@ -7109,6 +9236,10 @@
                 : "badge-grey");
         }
 
+        if (repos.length === 0 && data.total > 0) {
+          listEl.innerHTML = `<div class="skill-card" style="border-style:dashed;padding:14px;text-align:center;font-size:12.5px;">No repository name contains <b>${escapeHtml(sideReposView.q)}</b>.</div>`;
+          return;
+        }
         if (repos.length === 0) {
           listEl.innerHTML = `<div class="skill-card" style="border-style:dashed;padding:14px;text-align:center;">
           <div style="font-size:13px;font-weight:600;color:var(--text);margin-bottom:4px;">No repositories connected</div>
@@ -7152,7 +9283,7 @@
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;border-top:1px solid var(--border-color);padding-top:8px;margin-top:6px;">
             <span style="font-size:11px;color:var(--text-sub);">
-              ${isGitOps ? "Primary remediation &amp; upgrade target" : r.role === "managed" ? "Read-write workload / policy target" : "Reference context"}
+              ${isGitOps ? "Primary remediation &amp; upgrade target" : r.role === "managed" ? "Read-write workload / policy target" : r.role === "project" ? "Project records, read by the project planner alone" : "Reference context"}
             </span>
             <div style="display:flex;gap:6px;">
               <button type="button" class="btn-msg-act btn-side-repo-pr" data-repo="${escapeHtml(r.repository)}" data-branch="${escapeHtml(r.base_branch || "main")}" title="Open PR on this repository" style="font-size:11px;padding:2px 8px;display:inline-flex;align-items:center;gap:4px;background:var(--gcp-blue);color:#fff;">
@@ -7186,7 +9317,8 @@
         role = role || "managed";
         if (!lastRepos) {
           try {
-            const r = await fetch("/api/repositories");
+            // Only the forges are read from it, so one entry is asked for.
+            const r = await fetch("/api/repositories?page_size=1");
             if (r.ok) lastRepos = await r.json();
           } catch (e) {
             console.warn("Could not fetch /api/repositories:", e);
@@ -7223,12 +9355,7 @@
             );
           }
           const data = await res.json();
-          lastRepos = data;
-          if (lastInsights) {
-            lastInsights.repositories = data.repositories;
-            lastInsights.topology = data.topology;
-          }
-          renderSideRepos();
+          adoptSavedRepos(data);
           renderRepos();
           const input = $("quick-repo-input");
           if (input) input.value = "";
@@ -7263,12 +9390,7 @@
             );
           }
           const data = await res.json();
-          lastRepos = data;
-          if (lastInsights) {
-            lastInsights.repositories = data.repositories;
-            lastInsights.topology = data.topology;
-          }
-          renderSideRepos();
+          adoptSavedRepos(data);
           renderRepos();
         } catch (err) {
           alert("Could not disconnect repository: " + err.message);
@@ -7319,6 +9441,26 @@
               }
               select.appendChild(opt);
             });
+            // The list here is the head of a long one: a repository picked
+            // in the Repositories panel is added, and the rest is named.
+            if (
+              defaultRepo &&
+              !repos.some(
+                (r) => r.repository.toLowerCase() === defaultRepo.toLowerCase(),
+              )
+            ) {
+              const opt = document.createElement("option");
+              opt.value = defaultRepo;
+              opt.textContent = defaultRepo;
+              opt.selected = true;
+              select.appendChild(opt);
+            }
+            if (reposTotal() > repos.length) {
+              const more = document.createElement("option");
+              more.disabled = true;
+              more.textContent = `${reposTotal() - repos.length} more: find one in the Repositories panel and use its Submit PR`;
+              select.appendChild(more);
+            }
           }
         }
 
@@ -7547,33 +9689,22 @@
             });
           }
         } else if (activeReposTopology === "custom") {
-          const rows = document.querySelectorAll(".custom-repo-row");
-          rows.forEach((r) => {
-            const path = (
-              r.querySelector(".custom-repo-path")?.value || ""
-            ).trim();
+          // The whole list, of which the rows on screen are one page.
+          customRepoModel.forEach((m) => {
+            const path = (m.repository || "").trim();
             if (path) {
-              const role =
-                r.querySelector(".custom-repo-role")?.value || "managed";
-              const prov =
-                r.querySelector(".custom-repo-provider")?.value || "github";
+              const role = m.role || "managed";
+              const prov = m.provider || "github";
               list.push({
-                forge: resolveForgeName(
-                  prov,
-                  r.dataset.forge,
-                  r.dataset.forgeProvider,
-                ),
+                forge: resolveForgeName(prov, m.forge, m.forgeProvider),
                 provider: prov,
                 repository: path,
                 role: role,
                 base_branch:
-                  role === "context"
+                  role === "context" || role === "project"
                     ? ""
-                    : (
-                        r.querySelector(".custom-repo-branch")?.value || ""
-                      ).trim(),
-                category:
-                  r.querySelector(".custom-repo-cat")?.value || "custom",
+                    : (m.base_branch || "").trim(),
+                category: m.category || "custom",
               });
             }
           });
@@ -7601,7 +9732,7 @@
         } else {
           repos.forEach((r) => {
             yaml += `      - forge: ${r.forge || r.provider || "github"}\n        repository: ${r.repository}\n        role: ${r.role || "gitops"}\n`;
-            if (r.base_branch && r.role !== "context") {
+            if (r.base_branch && r.role !== "context" && r.role !== "project") {
               yaml += `        baseBranch: ${r.base_branch}\n`;
             }
           });
@@ -7616,7 +9747,66 @@
         codeEl.textContent = generateHelmYAMLFromList(list);
       }
 
-      function addCustomRepoRow(data = {}) {
+      // One entry of the custom list, holding what its row shows.
+      function customRepoEntry(data = {}) {
+        // Read-only roles: a context or project repository takes no base branch.
+        const isContext = data.role === "context" || data.role === "project";
+        return {
+          category: data.category || "iam",
+          role: data.role || "managed",
+          provider: data.provider || "github",
+          repository: data.repository || "",
+          base_branch: isContext ? "" : data.base_branch || "main",
+          forge: data.forge || "",
+          forgeProvider: data.provider || "",
+        };
+      }
+
+      // Adds a repository to the custom list and shows the page it is on.
+      function addCustomRepo(data = {}) {
+        customRepoModel.push(customRepoEntry(data));
+        // A search typed just before would otherwise page away from the new row.
+        clearTimeout(customRepoView.timer);
+        customRepoView.q = "";
+        const search = $("repo-custom-search");
+        if (search) search.value = "";
+        customRepoView.page = customRepoModel.length;
+        renderCustomRepoRows();
+        const paths = document.querySelectorAll(".custom-repo-path");
+        if (paths.length) paths[paths.length - 1].focus();
+      }
+
+      // Shows one page of the custom list. Rows off the page stay in
+      // customRepoModel and are saved as they are.
+      function renderCustomRepoRows() {
+        const container = $("repo-custom-rows");
+        if (!container) return;
+        const view = repoListPage(
+          customRepoModel,
+          customRepoView.q,
+          customRepoView.page,
+          customRepoView.size,
+        );
+        customRepoView.page = view.number;
+        container.replaceChildren();
+        view.indexes.forEach((i) => addCustomRepoRow(customRepoModel[i]));
+        if (view.indexes.length === 0 && customRepoModel.length > 0) {
+          container.textContent = `No repository name contains "${customRepoView.q}".`;
+        }
+        setRepoPager(
+          "repo-custom",
+          view.number,
+          view.pages,
+          view.matched,
+          customRepoModel.length,
+          customRepoView.q,
+        );
+        updateLiveHelmYAML();
+      }
+
+      // Renders the row of one customRepoModel entry; what is typed or
+      // picked in the row is written to the entry at once.
+      function addCustomRepoRow(data) {
         const container = $("repo-custom-rows");
         if (!container) return;
         const id = ++customRepoIndex;
@@ -7625,40 +9815,45 @@
         row.style.padding = "8px 10px";
         row.style.marginBottom = "4px";
         row.id = `custom-repo-row-${id}`;
-        row.dataset.forge = data.forge || "";
-        row.dataset.forgeProvider = data.provider || "";
-        const isContext = data.role === "context";
+        const isContext = data.role === "context" || data.role === "project";
         row.innerHTML = `
         <div style="display:grid;grid-template-columns:110px 100px 90px 1fr 100px 28px;gap:6px;align-items:center;">
-          <select class="input-box custom-repo-cat" style="padding:4px 6px;font-size:11.5px;">
+          <select class="input-box custom-repo-cat" aria-label="Category" style="padding:4px 6px;font-size:11.5px;">
             <option value="iam" ${data.category === "iam" ? "selected" : ""}>🛡️ IAM</option>
             <option value="infra" ${data.category === "infra" ? "selected" : ""}>🏗️ Infra</option>
             <option value="workloads" ${data.category === "workloads" ? "selected" : ""}>📦 Workloads</option>
             <option value="monorepo" ${data.category === "monorepo" ? "selected" : ""}>🌐 Monorepo</option>
             <option value="context" ${data.category === "context" ? "selected" : ""}>📄 Context</option>
           </select>
-          <select class="input-box custom-repo-role" style="padding:4px 6px;font-size:11.5px;">
+          <select class="input-box custom-repo-role" aria-label="Role" style="padding:4px 6px;font-size:11.5px;">
             <option value="gitops" ${data.role === "gitops" ? "selected" : ""}>gitops</option>
             <option value="managed" ${!data.role || data.role === "managed" ? "selected" : ""}>managed</option>
-            <option value="context" ${isContext ? "selected" : ""}>context</option>
+            <option value="context" ${data.role === "context" ? "selected" : ""}>context</option>
+            <option value="project" ${data.role === "project" ? "selected" : ""}>project</option>
           </select>
-          <select class="input-box custom-repo-provider" style="padding:4px 6px;font-size:11.5px;">
+          <select class="input-box custom-repo-provider" aria-label="Provider" style="padding:4px 6px;font-size:11.5px;">
             <option value="github" ${!data.provider || data.provider === "github" ? "selected" : ""}>GitHub</option>
             <option value="gitlab" ${data.provider === "gitlab" ? "selected" : ""}>GitLab</option>
             <option value="gitea" ${data.provider === "gitea" ? "selected" : ""}>Gitea</option>
+            <option value="bitbucket" ${data.provider === "bitbucket" ? "selected" : ""}>Bitbucket Cloud</option>
+            <option value="bitbucket-datacenter" ${data.provider === "bitbucket-datacenter" ? "selected" : ""}>Bitbucket Data Center</option>
+            <option value="azure-devops" ${data.provider === "azure-devops" ? "selected" : ""}>Azure DevOps</option>
           </select>
-          <input type="text" class="input-box custom-repo-path" value="${escapeHtml(data.repository || "")}" placeholder="org/repo or URL" style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" />
-          <input type="text" class="input-box custom-repo-branch" value="${escapeHtml(isContext ? "" : data.base_branch || "main")}" placeholder="${isContext ? "n/a (context)" : "main"}" ${isContext ? "disabled" : ""} style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" title="Base branch" />
-          <button type="button" class="btn-close" style="font-size:15px;line-height:1;width:24px;height:24px;" title="Remove repository">&times;</button>
+          <input type="text" class="input-box custom-repo-path" aria-label="Repository" value="${escapeHtml(data.repository || "")}" placeholder="org/repo or URL" style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" />
+          <input type="text" class="input-box custom-repo-branch" aria-label="Base branch" value="${escapeHtml(isContext ? "" : data.base_branch || "main")}" placeholder="${isContext ? `n/a (${data.role})` : "main"}" ${isContext ? "disabled" : ""} style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" title="Base branch" />
+          <button type="button" class="btn-close" style="font-size:15px;line-height:1;width:24px;height:24px;" title="Remove repository" aria-label="Remove repository">&times;</button>
         </div>
       `;
         const roleSelect = row.querySelector(".custom-repo-role");
         const branchInput = row.querySelector(".custom-repo-branch");
         if (roleSelect && branchInput) {
           roleSelect.addEventListener("change", () => {
-            if (roleSelect.value === "context") {
+            if (
+              roleSelect.value === "context" ||
+              roleSelect.value === "project"
+            ) {
               branchInput.value = "";
-              branchInput.placeholder = "n/a (context)";
+              branchInput.placeholder = `n/a (${roleSelect.value})`;
               branchInput.disabled = true;
             } else {
               branchInput.disabled = false;
@@ -7669,15 +9864,23 @@
           });
         }
         row.querySelector(".btn-close").addEventListener("click", () => {
-          row.remove();
-          updateLiveHelmYAML();
+          const at = customRepoModel.indexOf(data);
+          if (at >= 0) customRepoModel.splice(at, 1);
+          renderCustomRepoRows();
         });
+        const readRow = () => {
+          data.category = row.querySelector(".custom-repo-cat").value;
+          data.role = row.querySelector(".custom-repo-role").value;
+          data.provider = row.querySelector(".custom-repo-provider").value;
+          data.repository = row.querySelector(".custom-repo-path").value;
+          data.base_branch = row.querySelector(".custom-repo-branch").value;
+          updateLiveHelmYAML();
+        };
         row.querySelectorAll("input, select").forEach((inp) => {
-          inp.addEventListener("input", updateLiveHelmYAML);
-          inp.addEventListener("change", updateLiveHelmYAML);
+          inp.addEventListener("input", readRow);
+          inp.addEventListener("change", readRow);
         });
         container.appendChild(row);
-        updateLiveHelmYAML();
       }
 
       async function openReposModal() {
@@ -7694,6 +9897,12 @@
 
         let repos = (lastInsights && lastInsights.repositories) || [];
         let topo = "split";
+        // Whether repos is the whole list. A save sends what the dialog
+        // holds, so a dialog holding part of the list must not save. Only
+        // the list answer below says so: the insights answer is short both
+        // for a short list and for one the server could not read.
+        let whole = false;
+        let notice = "";
 
         try {
           const res = await fetch("/api/repositories");
@@ -7701,12 +9910,29 @@
             const data = await res.json();
             lastRepos = data;
             repos = data.repositories || repos;
+            // An answer the server could not read the PlatformAgent for is
+            // an older list or an empty one, not the whole list.
+            whole = !!data.repositories && !data.unread;
+            notice = data.notice || "";
             if (data.topology && data.topology !== "none") {
               topo = data.topology;
             }
           }
         } catch (e) {
           console.warn("Could not fetch /api/repositories:", e);
+        }
+        if (!whole) {
+          notice =
+            (notice ? notice + " " : "") +
+            "The whole repository list could not be read, so it cannot be changed here. Close this dialog and open it again.";
+          if (saveBtn) saveBtn.disabled = true;
+        }
+        if (notice && alertEl) {
+          alertEl.style.display = "block";
+          alertEl.style.background = "#fef7e0";
+          alertEl.style.color = "#b06000";
+          alertEl.style.border = "1px solid #fdd663";
+          alertEl.textContent = notice;
         }
 
         // Populate Split panel: each repository is assigned to at most one slot.
@@ -7715,7 +9941,11 @@
         const usedSplit = new Set();
         const pickSplitRepo = (pred) => {
           const found = repos.find(
-            (r) => r.role !== "context" && !usedSplit.has(r) && pred(r),
+            (r) =>
+              r.role !== "context" &&
+              r.role !== "project" &&
+              !usedSplit.has(r) &&
+              pred(r),
           );
           if (found) usedSplit.add(found);
           return found || null;
@@ -7797,19 +10027,23 @@
           (monoRepo && monoRepo.provider) || "";
 
         // Populate Custom panel
-        const customContainer = $("repo-custom-rows");
-        if (customContainer) customContainer.replaceChildren();
-        if (repos.length > 0) {
-          repos.forEach((r) => addCustomRepoRow(r));
-        } else {
-          addCustomRepoRow({
-            category: "infra",
-            role: "gitops",
-            provider: "github",
-            repository: "",
-            base_branch: "main",
-          });
+        customRepoModel = repos.map((r) => customRepoEntry(r));
+        if (repos.length === 0) {
+          customRepoModel.push(
+            customRepoEntry({
+              category: "infra",
+              role: "gitops",
+              provider: "github",
+              repository: "",
+              base_branch: "main",
+            }),
+          );
         }
+        customRepoView.q = "";
+        customRepoView.page = 1;
+        const customSearch = $("repo-custom-search");
+        if (customSearch) customSearch.value = "";
+        renderCustomRepoRows();
 
         setReposTopology(topo);
         $("repos-modal").hidden = false;
@@ -7840,6 +10074,21 @@
           return;
         }
 
+        const overLimit = repoLimitMessage(
+          list.length,
+          lastRepos && lastRepos.max_repositories,
+        );
+        if (overLimit) {
+          if (alertEl) {
+            alertEl.style.display = "block";
+            alertEl.style.background = "#fce8e6";
+            alertEl.style.color = "#c5221f";
+            alertEl.style.border = "1px solid #fad2cf";
+            alertEl.textContent = overLimit;
+          }
+          return;
+        }
+
         const gitopsCount = list.filter((r) => r.role === "gitops").length;
         if (gitopsCount > 1) {
           if (alertEl) {
@@ -7848,7 +10097,7 @@
             alertEl.style.color = "#c5221f";
             alertEl.style.border = "1px solid #fad2cf";
             alertEl.textContent =
-              "At most one repository may have role 'gitops'. Secondary repositories must be 'managed' or 'context'.";
+              "At most one repository may have role 'gitops'. Secondary repositories must be 'managed', 'context', or 'project'.";
           }
           return;
         }
@@ -7882,10 +10131,7 @@
             );
           }
           const data = await res.json();
-          lastRepos = data;
-          if (lastInsights) {
-            lastInsights.repositories = data.repositories || list;
-          }
+          adoptSavedRepos(data);
           renderRepos();
           if (alertEl) {
             alertEl.style.display = "block";
@@ -7943,17 +10189,64 @@
       };
       let feedbackKind = "bug";
 
-      // The environment read for feedback: versions, dates and counts from
-      // GET /api/environment, cached by the server. Null until the first read.
+      // The environment read for feedback, upgrade commands and AgentProfile
+      // discovery: GET /api/environment, cached by the server. Null until the
+      // first read.
       let lastEnvironment = null;
 
       async function fetchEnvironment() {
         try {
           const resp = await fetch("/api/environment");
           const data = await readBody(resp);
-          if (resp.ok) lastEnvironment = data;
+          if (resp.ok && data && typeof data === "object") {
+            if (
+              (!Array.isArray(data.agent_profiles) ||
+                (data.unavailable && data.unavailable.agent_profiles)) &&
+              lastEnvironment &&
+              Array.isArray(lastEnvironment.agent_profiles)
+            ) {
+              data.agent_profiles = lastEnvironment.agent_profiles;
+            }
+            lastEnvironment = data;
+            if (typeof pane === "object" && pane && pane.mode === "roster") {
+              renderRoster();
+            }
+          }
         } catch (e) {}
         return lastEnvironment;
+      }
+
+      // The text "/feedback summary" prints: GET /api/feedback-summary returns
+      // {text, available}, where text is the whole block with its own code
+      // fences, or the server's notice when the summary is not available. Both
+      // print as they are; a failed read prints one fixed line.
+      async function fetchFeedbackSummary() {
+        try {
+          const resp = await fetch(FEEDBACK_SUMMARY_PATH);
+          const data = await readBody(resp);
+          const text = resp.ok && data ? data.text : "";
+          if (typeof text === "string" && text.trim()) return text;
+        } catch (e) {}
+        return FEEDBACK_SUMMARY_UNAVAILABLE;
+      }
+
+      // Prints the summary as one row: the row appears at once with a
+      // placeholder and takes the summary's text in place when it arrives.
+      function postFeedbackSummary(where) {
+        const container = where === "side" ? $("side-body") : $("chat-stream");
+        const row = appendTo(
+          container,
+          "agent",
+          FEEDBACK_SUMMARY_PENDING,
+          FEEDBACK_SUMMARY_TAG,
+        );
+        markSideLocalRow(row, where);
+        return fetchFeedbackSummary().then((text) => {
+          if (!row.isConnected) return;
+          const follow = nearBottom(container);
+          replaceRowText(row, "agent", FEEDBACK_SUMMARY_PENDING, text);
+          if (follow) container.scrollTop = container.scrollHeight;
+        });
       }
 
       // ---- Active LLM Model Selector: GET /api/models & POST /api/models ----
@@ -7983,7 +10276,7 @@
         // Update wrapper tooltip
         const wrap = $("header-model-wrap");
         if (wrap) {
-          wrap.title = `Preferred Model: ${activeModel} (${activeProvider})\nTarget: ${activeTarget}${data.reasoning_level ? "\nReasoning: " + data.reasoning_level : ""}\nClick dropdown to record preferred model on PlatformAgent and generate Helm values.`;
+          wrap.title = `Preferred model: ${activeModel} (${activeProvider})\nModel in use: ${data.model_in_use || "unknown"}\nTarget: ${activeTarget}${data.reasoning_level ? "\nReasoning: " + data.reasoning_level : ""}\nPick a model to test it through the inference gateway and record it as preferred. Only a Helm change switches the model in use.`;
         }
 
         // Group models by provider
@@ -8059,6 +10352,78 @@
               : `Reasoning Level: active model (${activeModel}) does not support reasoning configuration.`;
           }
         }
+        renderPreferredModelNote(data);
+      }
+
+      // The note under the header: what a pick in the model selector did,
+      // and the Helm values that switch the model in use. dismissedModelNote
+      // is the preferred model whose note the user closed; pickedModel is
+      // the model last picked in this page; failedModelNote is true while a
+      // failed pick's note shows, so a re-read of the models leaves it up.
+      let dismissedModelNote = "";
+      let pickedModel = "";
+      let failedModelNote = false;
+
+      function showModelNote(failed, text, reason, lead, yaml) {
+        $("model-note").classList.toggle("failed", failed);
+        $("model-note-text").textContent = text;
+        const reasonEl = $("model-note-reason");
+        reasonEl.textContent = reason || "";
+        reasonEl.hidden = !reason;
+        $("model-note-lead").textContent = lead;
+        $("model-note-yaml").textContent = yaml;
+        $("model-note-copy").textContent = "Copy Helm values";
+        $("model-note").hidden = false;
+      }
+
+      // A preferred model that is not the model in use: show the Helm
+      // values that switch to it, and for a pick made in this page whether
+      // it passed the gateway test.
+      function renderPreferredModelNote(data) {
+        if (failedModelNote) return;
+        const preferred = data.active_model || "";
+        const inUse = data.model_in_use || "";
+        if (
+          !preferred ||
+          !inUse ||
+          preferred === inUse ||
+          !(data.helm_values_yaml || "").includes(
+            `modelDefaultName: ${preferred}\n`,
+          ) ||
+          preferred === dismissedModelNote
+        ) {
+          $("model-note").hidden = true;
+          return;
+        }
+        const opt = (data.models || []).find(
+          (m) => m.id === preferred || m.model_target === data.active_target,
+        );
+        let recorded = `${preferred} is recorded as the preferred model.`;
+        if (preferred === pickedModel) {
+          recorded =
+            opt && opt.verified
+              ? `${preferred} answered a test request through the inference gateway and is recorded as the preferred model.`
+              : `${preferred} is recorded as the preferred model. It was not tested: this console has no inference gateway to ask.`;
+        }
+        showModelNote(
+          false,
+          `${recorded} The agent still runs on ${inUse}.`,
+          "",
+          `To switch the agent to ${preferred}, apply these Helm values:`,
+          data.helm_values_yaml,
+        );
+      }
+
+      // A pick the gateway did not answer for: nothing was recorded.
+      function showModelTestFailedNote(data) {
+        failedModelNote = true;
+        showModelNote(
+          true,
+          `${data.model} did not answer a test request through the inference gateway, so nothing was recorded. Check the model name and that your project can use it.`,
+          `Gateway's answer for ${data.target}: ${data.reason}.`,
+          `After that, switch the agent to ${data.model} with these Helm values:`,
+          data.helm_values_yaml,
+        );
       }
 
       async function switchReasoningLevel(level) {
@@ -8143,9 +10508,20 @@
           if (!resp.ok) {
             const errDetail =
               (data && (data.detail || data.error)) || `HTTP ${resp.status}`;
-            alert(`Failed to switch model: ${errDetail}`);
+            if (
+              data &&
+              data.error === "model_test_failed" &&
+              data.helm_values_yaml
+            ) {
+              showModelTestFailedNote(data);
+            } else {
+              alert(`Failed to switch model: ${errDetail}`);
+            }
             if (lastModels && select) select.value = lastModels.active_model;
           } else if (data) {
+            dismissedModelNote = "";
+            failedModelNote = false;
+            pickedModel = data.active_model || "";
             lastModels = data;
             renderModelDropdown(data);
             fetchInsights();
@@ -8581,7 +10957,7 @@
         <p class="about-caption" style="margin:0 0 10px;">This install is owned by ${owner}.</p>
         ${patchesCard}
         ${upgradeCardsHtml}
-        <p class="about-caption" style="margin-top:6px;">Before upgrading: read the release notes for breaking changes, and see <a href="https://gke-labs.github.io/kube-agents/deploy/rollback/" target="_blank" rel="noopener">Rolling back a release &nearr;</a>.</p>`;
+        <p class="about-caption" style="margin-top:6px;">Before upgrading: read the release notes for breaking changes, and see <a href="https://kubeagents.dev/deploy/rollback/" target="_blank" rel="noopener">Rolling back a release &nearr;</a>.</p>`;
         const ask = $("upgrade-ask-btn");
         if (ask)
           ask.addEventListener("click", () => {
@@ -8704,9 +11080,10 @@
 
       // What the report says about the environment. The rule: numbers,
       // versions and dates describe the install; names identify the customer.
-      // So no cluster name, project, namespace, workload, user, URL or IP
-      // appears here. Region is kept (it says where, not who). Session IDs are
-      // random tokens the console minted and carry nothing.
+      // So no cluster name, project, namespace, workload, AgentProfile, user,
+      // URL or IP appears here (env.agent_profiles is intentionally omitted).
+      // Region is kept (it says where, not who). Session IDs are random tokens
+      // the console minted and carry nothing.
       function feedbackContextMarkdown() {
         const ins = lastInsights || {};
         const env = lastEnvironment || {};
@@ -8725,7 +11102,7 @@
               : "?";
 
         const lines = [
-          "## Environment (no identifying names; counts, versions and dates only)",
+          "## Environment (no identifying names; counts, versions, dates and usage counters only)",
           "",
         ];
         lines.push("**kube-agents**");
@@ -8747,6 +11124,16 @@
           lines.push(
             `- Model: ${model.name}${model.provider ? ` via ${model.provider}` : ""}`,
           );
+        // The enabled chat interfaces, off status.usage.activeInterfaces as
+        // GET /api/environment copies and sorts it: the gateway's block
+        // prints them in its environment section, so they sit with the
+        // versions here, not in the Agent usage section below.
+        const interfaces =
+          env.usage && env.usage.fields
+            ? env.usage.fields.activeInterfaces
+            : undefined;
+        if (Array.isArray(interfaces))
+          lines.push(`- Chat interfaces: ${interfaces.join(", ") || "none"}`);
         const consoleBuild =
           [
             v.image_tag && `image ${v.image_tag}`,
@@ -8802,6 +11189,25 @@
         const missing = Object.keys(unavailable);
         if (missing.length)
           lines.push(`- Not readable by the console: ${missing.join(", ")}`);
+        // The PlatformAgent's status.usage block as GET /api/environment
+        // renders it: the usage, tools and performance lines of the block
+        // "/feedback summary" prints in chat. Counters, proposal origins, the
+        // broker's tool vocabulary, totals and the two last-active timestamps;
+        // the interface words are the Chat interfaces line above, and the
+        // server copies nothing else off the status.
+        if (
+          env.usage &&
+          Array.isArray(env.usage.lines) &&
+          env.usage.lines.length
+        ) {
+          lines.push("");
+          lines.push(
+            "**Agent usage** (PlatformAgent status: counters, proposal origins, tool vocabulary, totals and last-active times; no names)",
+          );
+          lines.push("```");
+          lines.push(...env.usage.lines);
+          lines.push("```");
+        }
         return lines.join("\n");
       }
 
@@ -8828,7 +11234,18 @@
       function usageStatsMarkdown() {
         const u = (lastInsights && lastInsights.usage) || {};
         const lines = ["## Usage statistics", ""];
-        if (u.replicas_read) {
+        if (u.source === "platformagent") {
+          lines.push(
+            `- Tokens since install (PlatformAgent status, as of the operator's last poll): ${formatCount(u.total_tokens)} (${formatCount(u.input_tokens)} in / ${formatCount(u.output_tokens)} out)`,
+          );
+          lines.push(
+            `- Estimated spend since install (LiteLLM price table, same reading): ${formatUSD(u.spend_usd)}`,
+          );
+          if (u.live && u.replicas_read)
+            lines.push(
+              `- Tokens since LiteLLM last restarted: ${formatCount(u.live.total_tokens)} (${formatCount(u.live.input_tokens)} in / ${formatCount(u.live.output_tokens)} out) across ${u.replicas_read} of ${u.replicas_found} replicas`,
+            );
+        } else if (u.replicas_read) {
           lines.push(
             `- Tokens since LiteLLM last restarted: ${formatCount(u.total_tokens)} (${formatCount(u.input_tokens)} in / ${formatCount(u.output_tokens)} out) across ${u.replicas_read} of ${u.replicas_found} replicas`,
           );
@@ -8906,6 +11323,13 @@
       let usageReportLookup = { state: "unread", detail: "" };
 
       async function fetchLatestUsageReport() {
+        // On the gateway door there is no agent API session to find it in,
+        // and no usage-report job ships to make one: say none, ask nothing.
+        if (gatewayDoor()) {
+          usageReportLookup = { state: "none", detail: "" };
+          lastUsageReport = null;
+          return null;
+        }
         const post = (channelPosts.scheduled || []).find((p) =>
           USAGE_REPORT_SESSION_PATTERN.test(p.id || ""),
         );
@@ -9019,6 +11443,52 @@
         }
       }
 
+      function markSideLocalRow(row, where) {
+        if (!row) return;
+        row.dataset.localRow = "1";
+        const container = where === "side" ? $("side-body") : $("chat-stream");
+        const pend = pending[where];
+        if (pend && pend.row && pend.row.parentNode === container) {
+          container.insertBefore(row, pend.row);
+          if (typeof row.scrollIntoView === "function") {
+            row.scrollIntoView({ block: "nearest" });
+          }
+        } else {
+          container.scrollTop = container.scrollHeight;
+        }
+        if (where !== "side") return;
+        let afterMsgId = String(pane.lastMsgId || 0);
+        let afterInflightText = "";
+        let afterFallbackUser = "";
+        let sawAnchor = false;
+        for (const el of container.querySelectorAll(
+          "[data-msg-id], [data-inflight-user], [data-fallback-reply]",
+        )) {
+          sawAnchor = true;
+          if (el.dataset.msgId) {
+            afterMsgId = el.dataset.msgId;
+            afterInflightText = "";
+            afterFallbackUser = "";
+          } else if (el.dataset.inflightUser === "1") {
+            afterInflightText = el.dataset.inflightText || "";
+            afterFallbackUser = "";
+          } else if (el.dataset.fallbackReply === "1") {
+            afterInflightText = "";
+            afterFallbackUser = el.dataset.fallbackUserText || "";
+          }
+        }
+        if (!sawAnchor && inflight[pane.id] && inflight[pane.id].text) {
+          afterInflightText = inflight[pane.id].text.trim();
+        }
+        row.dataset.afterMsgId = afterMsgId;
+        if (afterInflightText) {
+          row.dataset.afterInflightText = afterInflightText;
+        }
+        if (afterFallbackUser) {
+          row.dataset.afterFallbackUser = afterFallbackUser;
+        }
+      }
+
       // /feedback in the chat: posts an email draft into the thread as a card
       // with Copy, mail-client and edit actions. Nothing is sent by the page.
       function postFeedbackDraft(where, kindKey, title) {
@@ -9050,7 +11520,7 @@
           ${kind.emailOnly ? "" : `<button type="button" class="btn-msg-act" data-open-feedback="${escapeHtml(kindKey)}" data-feedback-title="${escapeHtml(title || "")}" data-feedback-github="1">Or file on GitHub</button>`}
         </div>
       </div>`;
-        container.scrollTop = container.scrollHeight;
+        markSideLocalRow(row, where);
         const refresh = () => {
           // Refresh the draft once the environment and report reads land, if they were not cached.
           if (!row.isConnected) return;
@@ -9389,7 +11859,7 @@
         },
         {
           token: "/feedback",
-          desc: "Draft a feedback email (bug, feature, usage, question) to paste and send; /feedback form for GitHub",
+          desc: "Draft a feedback email (bug, feature, usage, question) to paste and send; /feedback summary prints the usage summary; /feedback form for GitHub",
           local: "feedback",
         },
         {
@@ -9410,13 +11880,24 @@
         },
       ];
 
-      function handleSlashCommand(text, where) {
+      function findSlashCommand(text) {
         const trimmed = (text || "").trim();
-        if (!trimmed.startsWith("/")) return false;
+        if (!trimmed.startsWith("/")) return null;
         const cmdToken = trimmed.split(/\s+/)[0].toLowerCase();
-        const rest = trimmed.slice(cmdToken.length).trim();
         const def = SLASH_COMMANDS.find((c) => c.token === cmdToken);
-        if (!def) return false;
+        if (!def) return null;
+        return { def, rest: trimmed.slice(cmdToken.length).trim() };
+      }
+
+      function isLocalSlashCommand(text) {
+        const match = findSlashCommand(text);
+        return !!(match && match.def.local);
+      }
+
+      function handleSlashCommand(text, where) {
+        const match = findSlashCommand(text);
+        if (!match) return false;
+        const { def, rest } = match;
         if (def.local === "agents") {
           openRoster();
           return true;
@@ -9434,6 +11915,12 @@
           return true;
         }
         if (def.local === "feedback") {
+          // Exactly the word, in any case, as chat's IsFeedbackSummaryCommand
+          // reads it; checked before the kinds, which match by prefix.
+          if (rest.toLowerCase() === FEEDBACK_SUMMARY_WORD) {
+            postFeedbackSummary(where);
+            return true;
+          }
           const words = rest.split(/\s+/).filter(Boolean);
           const first = (words[0] || "").toLowerCase();
           const kindKey = first.startsWith("feat")
@@ -9461,15 +11948,17 @@
               "- `/feedback bug <title>` — a bug report with the environment attached.\n" +
               "- `/feedback feature <title>` — a feature request.\n" +
               "- `/feedback usage` — general use and statistics (tokens, spend, incidents, skills).\n" +
+              "- `/feedback summary` — print the usage summary here: environment, usage, tools and performance, with a feedback template.\n" +
               "- `/feedback question <title>` — a question.\n" +
               "- `/feedback form` — open the form instead (email or GitHub issue); the form has a **Polish** button that asks this install's own model to fix spelling and wording.\n\n" +
               "Reports carry versions, dates and counts only: no cluster, project, namespace, workload or user names.";
-            appendTo(
+            const row = appendTo(
               where === "side" ? $("side-body") : $("chat-stream"),
               "agent",
               helpMd,
               "help",
             );
+            markSideLocalRow(row, where);
             return true;
           }
           postFeedbackDraft(where, kindKey, words.slice(1).join(" "));
@@ -9496,12 +11985,14 @@
             "- `/skills` — Open the Skills pane (used here + catalog); `$skill-name` mentions a skill in a message.\n" +
             "- `/repos` — Show the GitOps repositories the agent can open pull requests on.\n" +
             "- `/feedback bug|feature|usage|question <title>` — Draft a feedback email to copy and paste; `/feedback form` for the form or a GitHub issue.\n" +
+            "- `/feedback summary` — Print the usage summary: environment, usage, tools and performance.\n" +
             "- `/export` — Download the active thread as Markdown.\n" +
             "- `/dense` — Toggle Compact / Comfortable layout.\n" +
             "- `Cmd/Ctrl + K` — Open the Quick Jump & Artifact Command Palette.";
           const container =
             where === "side" ? $("side-body") : $("chat-stream");
-          appendTo(container, "agent", helpMd, "help");
+          const row = appendTo(container, "agent", helpMd, "help");
+          markSideLocalRow(row, where);
           return true;
         }
         if (def.prompt) {
@@ -9548,6 +12039,7 @@
           const caret = replaceRange.start + inserted.length;
           input.setSelectionRange(caret, caret);
           closeAc();
+          syncComposerButton(input);
           input.focus();
         }
 
@@ -9574,6 +12066,7 @@
         }
 
         input.addEventListener("input", () => {
+          syncComposerButton(input);
           const val = input.value;
           const pos = input.selectionStart || 0;
           if (insideCodeFence(val, pos)) {
@@ -9641,7 +12134,11 @@
                   ? "working"
                   : a.defaultAgent
                     ? "default"
-                    : "ready",
+                    : a.ready === false
+                      ? "pending"
+                      : a.fromProfile && !a.seenInKanban
+                        ? "published"
+                        : "ready",
               }));
             activeIdx = 0;
             replaceRange = { start, end: pos };
@@ -9877,7 +12374,13 @@
             out.push({
               group: "Agents",
               label: `${a.handle} — ${a.name}`,
-              sub: a.busy ? "Working" : "Message agent",
+              sub: a.busy
+                ? "Working"
+                : a.ready === false
+                  ? "Card pending · Message agent"
+                  : a.fromProfile && !a.seenInKanban
+                    ? "Card published · Message agent"
+                    : "Message agent",
               run: () => {
                 newChat();
                 $("prompt-input").value = `${a.handle} `;
@@ -9900,11 +12403,13 @@
           }
         });
 
-        // 4. Incident & Scheduled Posts
+        // 4. Incident & Scheduled Posts (search all loaded posts)
         CHANNEL_NAMES.forEach((name) => {
-          channelPosts[name].slice(0, 20).forEach((p) => {
+          const posts = q ? channelPosts[name] : channelPosts[name].slice(0, 15);
+          posts.forEach((p) => {
             const subj = postSubject(p);
-            if (match(subj, p.id)) {
+            const latest = (p.summary && p.summary.latest) || "";
+            if (match(subj, `${p.id} ${latest}`)) {
               out.push({
                 group: "Incidents & Checks",
                 label: subj,
@@ -10049,6 +12554,47 @@
           submitMessage(chip.dataset.prompt),
         );
       });
+      function setMobileRailOpen(open) {
+        document.body.classList.toggle("rail-open", !!open);
+        if ($("mobile-menu-btn")) {
+          $("mobile-menu-btn").setAttribute("aria-expanded", open ? "true" : "false");
+        }
+      }
+      if ($("mobile-menu-btn")) {
+        $("mobile-menu-btn").addEventListener("click", () => {
+          setMobileRailOpen(!document.body.classList.contains("rail-open"));
+        });
+      }
+      if ($("mobile-backdrop")) {
+        $("mobile-backdrop").addEventListener("click", () => {
+          setMobileRailOpen(false);
+        });
+      }
+      document.addEventListener("click", (e) => {
+        if (document.body.classList.contains("rail-open") && e.target.closest(".rail .rail-item, #btn-new-chat")) {
+          setMobileRailOpen(false);
+        }
+        const nextBtn = e.target.closest(".next-step-chip[data-next-prompt]");
+        if (!nextBtn) return;
+        const promptText = nextBtn.dataset.nextPrompt || "";
+        if (!promptText) return;
+        closeArtifactModal();
+        let inp;
+        if (pane.mode === "post" && $("side-input")) {
+          inp = $("side-input");
+        } else {
+          if (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(max-width: 768px)").matches) {
+            closeSide();
+          }
+          if (view !== "thread") newChat();
+          inp = $("prompt-input");
+        }
+        if (inp) {
+          inp.value = promptText;
+          inp.focus();
+          inp.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      });
       $("btn-new-chat").addEventListener("click", newChat);
       document.querySelectorAll("[data-channel]").forEach((b) => {
         b.addEventListener("click", () => selectChannel(b.dataset.channel));
@@ -10106,6 +12652,13 @@
           selectThread(open.dataset.thread);
       });
       $("feed").addEventListener("click", (e) => {
+        const starter = e.target.closest("[data-starter-prompt]");
+        if (starter) {
+          if (view !== "thread" || isThreadBusy(findThread(activeId)))
+            newChat();
+          submitMessage(starter.dataset.starterPrompt);
+          return;
+        }
         const pin = e.target.closest("[data-pin]");
         if (pin) {
           togglePin(pin.dataset.pin);
@@ -10278,9 +12831,41 @@
       $("chip-topo-custom").addEventListener("click", () =>
         setReposTopology("custom"),
       );
-      $("btn-add-custom-repo").addEventListener("click", () =>
-        addCustomRepoRow(),
-      );
+      $("btn-add-custom-repo").addEventListener("click", () => addCustomRepo());
+      // Search, page and page size of the Repositories panel and of the
+      // Configure dialog's custom list.
+      [
+        ["side-repos", sideReposView, renderSideRepos],
+        ["repo-custom", customRepoView, renderCustomRepoRows],
+      ].forEach(([prefix, view, render]) => {
+        const search = $(`${prefix}-search`);
+        if (search)
+          search.addEventListener("input", () => {
+            clearTimeout(view.timer);
+            view.timer = setTimeout(() => {
+              view.q = search.value.trim();
+              view.page = 1;
+              render();
+            }, REPO_SEARCH_DELAY_MS);
+          });
+        const step = (id, by) => {
+          const btn = $(id);
+          if (btn)
+            btn.addEventListener("click", () => {
+              view.page = Math.max(1, view.page + by);
+              render();
+            });
+        };
+        step(`${prefix}-prev`, -1);
+        step(`${prefix}-next`, 1);
+        const size = $(`${prefix}-page-size`);
+        if (size)
+          size.addEventListener("change", () => {
+            view.size = Number(size.value) || view.size;
+            view.page = 1;
+            render();
+          });
+      });
       $("repos-save-btn").addEventListener("click", saveRepositories);
       const copyHelmFn = () => {
         const yaml = generateHelmYAMLFromList(buildCurrentReposList());
@@ -10341,6 +12926,22 @@
       $("header-reasoning-select").addEventListener("change", (e) =>
         switchReasoningLevel(e.target.value),
       );
+      $("model-note-close").addEventListener("click", () => {
+        if (failedModelNote) {
+          failedModelNote = false;
+          $("model-note").hidden = true;
+          if (lastModels) renderPreferredModelNote(lastModels);
+          return;
+        }
+        dismissedModelNote = (lastModels && lastModels.active_model) || "";
+        $("model-note").hidden = true;
+      });
+      $("model-note-copy").addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText($("model-note-yaml").textContent);
+          $("model-note-copy").textContent = "Copied";
+        } catch (e) {}
+      });
       const tileModel = $("tile-model");
       if (tileModel) {
         tileModel.addEventListener("click", () =>
@@ -10378,10 +12979,12 @@
         const handle = btn.dataset.mentionAgent;
         if (pane.mode === "post") {
           $("side-input").value = `${handle} `;
+          updateSideComposer();
           $("side-input").focus();
         } else {
           newChat();
           $("prompt-input").value = `${handle} `;
+          updateComposer();
           $("prompt-input").focus();
         }
       });
@@ -10519,6 +13122,14 @@
             closeSubmitPRModal();
             return;
           }
+          if (!$("export-menu").hidden) {
+            $("export-menu").hidden = true;
+            return;
+          }
+          if (document.body.classList.contains("rail-open")) {
+            setMobileRailOpen(false);
+            return;
+          }
           if (pane.mode) closeSide();
         }
       });
@@ -10538,6 +13149,11 @@
           loadPinned();
           renderRail();
         }
+        if (typeof DISMISSED_THREADS_KEY !== "undefined" && e.key === DISMISSED_THREADS_KEY) {
+          dismissedThreads.clear();
+          for (const id of loadDismissedThreads()) dismissedThreads.add(id);
+        }
+        if (e.key === DISMISSED_KEY) loadDismissed(e.newValue);
       });
 
       loadPinned();
@@ -10553,6 +13169,7 @@
       checkStatus();
       pollChannels();
       fetchInsights();
+      fetchScope();
       fetchEnvironment();
       fetchChatList();
       fetchRelease();
@@ -10561,6 +13178,8 @@
       setInterval(pollChannels, CHANNELS_POLL_MS);
       setInterval(fetchChatList, CHAT_LIST_POLL_MS);
       setInterval(fetchInsights, INSIGHTS_POLL_MS);
+      setInterval(fetchScope, SCOPE_POLL_MS);
+      setInterval(fetchEnvironment, ENVIRONMENT_POLL_MS);
       setInterval(fetchRelease, RELEASE_POLL_MS);
       setInterval(fetchModels, 60000);
       setInterval(pollAll, MESSAGES_POLL_MS);

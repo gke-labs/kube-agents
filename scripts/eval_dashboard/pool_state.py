@@ -18,16 +18,19 @@ Per project, in a temporary directory of its own:
     scripts/verify_ci_pool_project.py --project-id <p> --checks <read-only set> --report <file>
 
 The checks are the verifier's POOL_STATE_CHECKS: the project and its APIs,
-IAM, Artifact Registry, the clusters and state bucket, and the KMS half of
-the token minter, and the GitOps repository's default branch. Every GCP
+IAM, Artifact Registry, the clusters and state bucket, the self-managed forge
+pieces, the GitOps repository's default branch, the eval nightlies' Gemini
+Developer API key with its secret, the KMS half of the token minter, the
+drift detector's ingress (topic, subscription, sink and their grants), and the
+pool install reconciler's roles. Every GCP
 read runs as the bot itself (eval-dashboard-publisher@kube-agents-prow),
 which needs the project-level read roles bench/tf/fleet grants it
 (`pool_state_readers`); a project without them scans as "not checked" with
 gcloud's own words. The default-branch read is one `gh api` call per private
 repository with whatever GitHub credential the job puts in GH_TOKEN, and is
 "not checked" with that reason while it carries none. Not run here: the fleet
-fixtures (fixture_state.py already does), the warm-cache reader grants in the
-Prow project (warm_cache), the GitHub-reading checks that need a credential
+fixtures (fixture_state.py already does), the warm-cache and candidate-image
+reader grants in the Prow project (warm_cache), the GitHub-reading checks that need a credential
 the bot must not hold (github_repo_and_app, gitops_declaration,
 gitops_workload_manifest, ledger_read_credential) and the GitLab read of the same
 fixture (gitlab_workload_manifest), the minter check's signing half (token_minter; the
@@ -145,7 +148,7 @@ KEY_CHECKED = "checked"
 KEY_DRIFTED_PROJECTS = "drifted_projects"
 
 DEFAULT_WORKERS = 6
-# The five checks make about twenty gcloud calls; a healthy project takes
+# The eight checks make about thirty gcloud calls; a healthy project takes
 # under a minute. The ceiling is for a hung API.
 DEFAULT_PROJECT_TIMEOUT_S = 600
 
@@ -283,6 +286,10 @@ def scan_project(
         )
     except Exception as exc:  # noqa: BLE001 -- the contract above: a reason, never a dead scan
         reason = REASON_VERIFIER_UNRUNNABLE.format(error=f"{type(exc).__name__}: {exc}")
+        return _project_entry(_all_checks(checks, CHECK_NOT_CHECKED, [reason]), {}, started, reason)
+    if rc == fixture_state.STATUS_CANNOT_EXECUTE:
+        # The spawn failed and `_run` gave it a status: the verifier never ran.
+        reason = REASON_VERIFIER_UNRUNNABLE.format(error=_error_summary(err))
         return _project_entry(_all_checks(checks, CHECK_NOT_CHECKED, [reason]), {}, started, reason)
     if rc == EXIT_TIMED_OUT:
         reason = REASON_VERIFIER_TIMEOUT.format(seconds=int(timeout))
@@ -427,6 +434,12 @@ def passes_leases(finding_id: str) -> bool:
     finding itself); health.py words the pool-drift advice from the answer,
     since the default advice tells a pull request its 403 is the pool's."""
     return finding_id in verifier.LEASE_SILENT_FINDINGS
+
+
+def reds_nightly_drift_case(finding_id: str) -> bool:
+    """Whether a lease-silent finding still reds a nightly drift case on the
+    project (verifier.DRIFT_INGRESS_NIGHTLY_RED_FINDINGS)."""
+    return finding_id in verifier.DRIFT_INGRESS_NIGHTLY_RED_FINDINGS
 
 
 def checked_projects(document: dict | None) -> int:

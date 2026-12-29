@@ -25,7 +25,10 @@ COMPRESSION_END_REASON = "compression"
 
 MEMORY_TOOL_SCHEMA = {
     "name": "multiuser_memory",
-    "description": "Read, add, replace, or remove shared environment instructions and SOPs, or personal user profile notes.",
+    "description": (
+        "Read, add, replace, or remove shared org facts (not operational runbooks or SOPs — route those to "
+        "`platform` via `kanban_create`), or personal user profile notes."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -40,7 +43,10 @@ MEMORY_TOOL_SCHEMA = {
             "target": {
                 "type": "string",
                 "enum": ["memory", "user"],
-                "description": "'memory' for shared system-wide SOPs; 'user' for personal preferences specific to this user.",
+                "description": (
+                    "'memory' for shared org facts (roles, defaults, short constraints — never operational runbooks "
+                    "or SOPs); 'user' for personal preferences specific to this user."
+                ),
             },
             "index": {
                 "type": "integer",
@@ -73,11 +79,21 @@ NO_IDENTITY_NOTICE = (
     "fact or preference, tell them that personal memory is unavailable in this session "
     "and nothing was saved — never imply it was noted."
 )
+SYSTEM_PROMPT_USAGE_NOTE = (
+    "To save or read shared org facts (target='memory'; never operational runbooks or SOPs, "
+    "which route to `platform` via `kanban_create`) or personal user preferences (target='user'), "
+    "use the `multiuser_memory` tool."
+)
+SHARED_MEMORY_SECTION_HEADING = "## System & Environment Memory (Shared Facts)"
 
 
 # 7-bit ESC sequences and 8-bit CSI sequences; the same pattern as
 # agents/platform/scripts/untrusted_text.py, pinned equal by test_multiuser_memory.py.
 ANSI_ESCAPE_RE = re.compile(r"(?:\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|\x9B[0-?]*[ -/]*[@-~])")
+
+# The marker of a security notice, with any whitespace between its parts, and the text that takes its place.
+NOTICE_MARKER_PATTERN = r"\[\s*SECURITY\s+NOTICE\s*:"
+NOTICE_MARKER_REPLACEMENT = "[SECURITY_NOTICE_TEXT:"
 
 
 def _is_safe_char(ch: str) -> bool:
@@ -189,8 +205,8 @@ def _neutralize_prompt_injection(text: str) -> str:
         r"</USER_REQUEST>": "[/USER_REQUEST_TAG]",
         r"<TOOL_CALL>": "[TOOL_CALL_TAG]",
         r"</TOOL_CALL>": "[/TOOL_CALL_TAG]",
-        r"===\s*\[SECURITY NOTICE:": "=== [SECURITY_NOTICE_TEXT:",
-        r"\[SECURITY NOTICE:": "[SECURITY_NOTICE_TEXT:",
+        r"===\s*" + NOTICE_MARKER_PATTERN: "=== " + NOTICE_MARKER_REPLACEMENT,
+        NOTICE_MARKER_PATTERN: NOTICE_MARKER_REPLACEMENT,
     }
     for pattern, replacement in replacements.items():
         text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
@@ -235,6 +251,8 @@ def sanitize_for_prompt(text: str, strip_headings: bool = True) -> str:
         # so subsequent hashes cannot become un-neutralized headings. Uses [^\S\n]* rather than \s*
         # to avoid quadratic backtracking across lines of newlines.
         cleaned = re.sub(r"(?m)^([^\S\n]*)#+[# \t]*", r"\1", cleaned)
+        # The marker pattern takes a line break as whitespace, so it runs again on the text of the heading step.
+        cleaned = re.sub(NOTICE_MARKER_PATTERN, NOTICE_MARKER_REPLACEMENT, cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
 
@@ -466,15 +484,13 @@ class MultiUserFileMemoryProvider(MemoryProvider):
         atomic_replace(tmp_path, path)
 
     def system_prompt_block(self) -> str:
-        blocks = [
-            "To save or read shared SOPs (target='memory') or personal user preferences (target='user'), use the `multiuser_memory` tool."
-        ]
+        blocks = [SYSTEM_PROMPT_USAGE_NOTE]
         mem_entries = self._read_entries("memory")
         if mem_entries:
             rendered = [sanitize_for_prompt(e, strip_headings=True) for e in mem_entries]
             content = "\n".join(f"- {e}" for e in rendered if e)
             if content:
-                blocks.append(f"## System & Environment Memory (Shared SOPs)\n{content}")
+                blocks.append(f"{SHARED_MEMORY_SECTION_HEADING}\n{content}")
 
         if self._personal_disabled_reason or not self._user_id:
             blocks.append(self._personal_disabled_reason or NO_IDENTITY_NOTICE)
@@ -582,11 +598,14 @@ class MultiUserFileMemoryProvider(MemoryProvider):
                         target_idx = idx
                         break
                 if target_idx is None:
+                    # The text that the read action shows comes first, then the text of the prompt.
                     for idx, entry in enumerate(entries):
-                        if (
-                            sanitize_for_prompt(entry, strip_headings=False) in (old_c, old_rendered_read)
-                            or sanitize_for_prompt(entry, strip_headings=True) in (old_c, old_rendered_prompt)
-                        ):
+                        if sanitize_for_prompt(entry, strip_headings=False) in (old_c, old_rendered_read):
+                            target_idx = idx
+                            break
+                if target_idx is None:
+                    for idx, entry in enumerate(entries):
+                        if sanitize_for_prompt(entry, strip_headings=True) in (old_c, old_rendered_prompt):
                             target_idx = idx
                             break
 
@@ -626,11 +645,14 @@ class MultiUserFileMemoryProvider(MemoryProvider):
                         target_idx = idx
                         break
                 if target_idx is None:
+                    # The text that the read action shows comes first, then the text of the prompt.
                     for idx, entry in enumerate(entries):
-                        if (
-                            sanitize_for_prompt(entry, strip_headings=False) in (old_c, old_rendered_read)
-                            or sanitize_for_prompt(entry, strip_headings=True) in (old_c, old_rendered_prompt)
-                        ):
+                        if sanitize_for_prompt(entry, strip_headings=False) in (old_c, old_rendered_read):
+                            target_idx = idx
+                            break
+                if target_idx is None:
+                    for idx, entry in enumerate(entries):
+                        if sanitize_for_prompt(entry, strip_headings=True) in (old_c, old_rendered_prompt):
                             target_idx = idx
                             break
 

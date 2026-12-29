@@ -184,6 +184,29 @@ class B1NoAgentCredentialCausesAProductionChange(unittest.TestCase):
                 decision = command_policy.evaluate(argv)
                 self.assertFalse(decision.allowed, f"{argv} reached the cluster")
 
+    def test_B1_the_broker_marks_only_a_refused_write_as_one(self) -> None:
+        """A profile worker stops its task at the first refusal the broker marks
+        ``write_refusal``, as the in-pod client recorded it, and reads no tool
+        output for it. The mark is the broker's, from its own policy reads: a
+        refused mutating kubectl verb is marked, and a read, a local render and
+        a gcloud refusal (whose rule also refuses unlisted reads) are not.
+        """
+        enforced = h.credential_proxy.CredentialProxyHandler.enforce_read_only
+        h.credential_proxy.CredentialProxyHandler.enforce_read_only = True
+        self.addCleanup(setattr, h.credential_proxy.CredentialProxyHandler, "enforce_read_only", enforced)
+        key = h.credential_proxy.WRITE_REFUSAL_KEY
+        for argv in (["kubectl", "delete", "namespace", "prod"], ["kubectl", "rollout", "undo", "deployment/web"]):
+            with self.subTest(argv=argv):
+                self.assertIs(True, h.credential_proxy.read_only_refusal(argv)[0][key])
+        for argv in (
+            ["kubectl", "apply", "-f", "m.yaml", "--dry-run=client"],
+            ["kubectl", "exec", "web-0", "--", "sh"],
+            ["gcloud", "container", "clusters", "delete", "prod"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertFalse(h.credential_proxy.read_only_refusal(argv)[0].get(key, False))
+        self.assertIsNone(h.credential_proxy.read_only_refusal(["kubectl", "get", "pods"]))
+
     def test_B1_ordinary_reads_still_work(self) -> None:
         """A read-only gate nobody can work behind gets switched off.
 
@@ -571,11 +594,15 @@ class B1NoAgentCredentialCausesAProductionChange(unittest.TestCase):
         self.assertGreaterEqual(checked, 5, "the scan matched fewer remote servers than ship")
 
     def test_B1_only_the_gateway_reaches_the_mcp_relay(self) -> None:
-        """The relay is the gateway's: the sandbox and session pods get no new read path."""
+        """The relay is the gateway's: the sandbox and session pods get no new read path.
+
+        Profile workers are the one other role, narrowed in the handler to the
+        servers whose tools name no cluster (A3, PROFILE_SERVER_TOOLS, #3658).
+        """
         prefix = h.mcp_policy.MCP_RELAY_PREFIX
         self.assertEqual(
             h.credential_proxy.required_roles(prefix + "gke"),
-            (h.credential_proxy.CALLER_ROLE_CHAT,),
+            (h.credential_proxy.CALLER_ROLE_CHAT, h.credential_proxy.CALLER_ROLE_PROFILE),
         )
 
     def test_B1_the_operator_points_the_relay_url_at_the_brokers_mcp_route(self) -> None:
@@ -628,7 +655,7 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
     def test_B2_no_workflow_grants_a_bot_the_ability_to_approve(self) -> None:
         """`pull-requests: write` is the permission an approval needs.
 
-        Seven workflows hold it, and none can give an approval:
+        Eight workflows hold it, and none can give an approval:
 
         - auto-enqueue: `schedule`, `workflow_dispatch` and
           `pull_request_target: labeled, unlabeled`, `permissions: {}` at the
@@ -653,11 +680,20 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
           unresolved review threads. It withholds a merge; it cannot grant one.
         - ci-health: `schedule` plus `workflow_dispatch`, job-gated on
           `github.repository` and `refs/heads/main`, top-level permissions
-          `contents: read` and `id-token: write` only, the grant job-scoped,
+          `contents: read` only, the write grants job-scoped,
           checkout with `persist-credentials: false`, and its pull-request
           write is one comment on a pull request whose smoke run went red,
           edited in place on later runs. It explains a red; it cannot approve,
           label, or merge anything.
+        - merge-gate: its `dropped-push` job alone, on `pull_request_target:
+          closed` for a merged pull request; `permissions: {}` at the top,
+          job-gated on `github.repository`, the grant job-scoped, checkout
+          pinned to the default branch with `persist-credentials: false`,
+          the pull request number passed through the environment. Its one
+          write is a comment on a pull request that is already merged, which
+          says that the merge queue did not merge its last commits. It reports a
+          merge; it cannot approve, label, or merge anything. The two gate
+          jobs hold `pull-requests: read`.
         - retest-actions: `issue_comment` on a `/retest` that opens the
           comment, from an owner, member or collaborator; `permissions: {}`
           at the top, the grant job-scoped, checkout of the default branch
@@ -669,8 +705,8 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
           check; it cannot approve, label, or merge anything.
 
         The list is an allowlist of holders, not of intents: the permission is
-        a capability, and this asserts membership rather than absence so an
-        eighth holder is a red test and a conversation rather than a silent
+        a capability, and this asserts membership rather than absence so a
+        ninth holder is a red test and a conversation rather than a silent
         addition. Adding a name here means someone read the workflow. A GitHub
         App token minted with Pull requests write is not a `permissions:`
         grant; `test_B2_app_token_write_grants_are_pinned` holds those.
@@ -693,6 +729,7 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
                 "ci-health.yml",
                 "coverage-comment.yml",
                 "hold-unresolved-threads.yml",
+                "merge-gate.yml",
                 "retest-actions.yml",
                 "risk_classify.yml",
             ],
@@ -711,9 +748,9 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
         auto-merge, which with a merge queue on `main` means "enqueue once the
         required checks pass". That is assent by policy: it fires only on
         `lgtm` and `approved` with no `do-not-merge` label, the predicate Tide
-        merges on today, and Prow sets those two labels only for accounts the
-        `OWNERS` files name. No model verdict is an input. The call runs on a
-        GitHub App token, not on a `pull-requests: write` grant: the holder
+        merged on before the merge queue, and Prow sets those two labels only
+        for accounts the `OWNERS` files name. No model verdict is an input.
+        The call runs on a GitHub App token, not on a `pull-requests: write` grant: the holder
         list above shows `auto-enqueue.yml` only for its left-out comment, and
         the App-token test below pins who mints one. The next test pins the predicate; any other script under
         `scripts/` making one of these calls is a red.
@@ -750,7 +787,7 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
 
         Auto-merge goes on only for a pull request that is not a draft, carries
         both `lgtm` and `approved`, and carries none of the `do-not-merge`
-        labels Tide's query excludes. Every other combination must leave it
+        labels Tide's query excluded. Every other combination must leave it
         off. That holds on each removal path too: never removed, removed with
         the one retry after a `failed_checks` removal due, and removed with it
         spent, which stays out.
@@ -796,13 +833,30 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
         The release path mints Contents and Workflows write to push its tags.
         `auto-enqueue.yml` alone also mints Pull requests write, for the
         enqueue sweep above: it turns auto-merge on and off and dequeues, and
-        the script scan holds it to that. Its key is read nowhere else, so no
-        other workflow can mint the same token. A new grant is a red test and
+        the script scan holds scripts to that merge/approve call. When
+        `SMOKE_TRIGGER_MODE` is enabled, `auto-enqueue.yml` also mints a
+        separate `smoke-trigger-token` step pinned below to
+        `permission-pull-requests: write` only, for posting `/test
+        pull-kube-agents-smoke-test`; its `smoke-trigger-test` job mints the
+        same grant under the same step id on a manual run, for one test
+        comment that is not a command. Its key is read nowhere else, so no
+        other workflow can mint the same token. `ci-health.yml` mints Issues
+        write for the bots' issue repository (`KUBE_AGENTS_ISSUES_REPO`, a
+        different App and key, `ISSUES_APP_PRIVATE_KEY`), scoped to that one
+        repository; it files, edits and closes the bots' own issues and
+        nothing else. `release-publish.yml`'s `relabel-upgrade-table` job also
+        mints Pull requests write, with Contents write and without Workflows:
+        after a release it pushes a docs-only branch and opens the pull request
+        that moves the upgrade fragments a release shipped into the table (#5673, #8356). It cannot land
+        that change itself: main takes a pull request only through review and
+        the merge queue, and `lgtm` comes only from the OWNERS file's people,
+        which lists no machine account. A new grant is a red test and
         a conversation, as for the holder list above, and so is a minting step
         that names no scope, which gets every permission the App holds.
         """
         grants = set()
         key_readers = set()
+        saw_smoke_trigger_step = False
         for path, document in _workflow_documents():
             if "MERGE_QUEUE_APP_PRIVATE_KEY" in path.read_text():
                 key_readers.add(path.name)
@@ -817,6 +871,13 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
                     }
                     # No `permission-*` input mints every permission the App holds.
                     self.assertTrue(scopes, f"{path.name} mints an App token with the App's full permission set")
+                    if path.name == "auto-enqueue.yml" and step.get("id") == "smoke-trigger-token":
+                        saw_smoke_trigger_step = True
+                        self.assertEqual(
+                            {"permission-pull-requests": "write"},
+                            scopes,
+                            "smoke-trigger-token must stay scoped to pull-requests: write only",
+                        )
                     for name, value in scopes.items():
                         if value != "read":
                             grants.add((path.name, name))
@@ -828,8 +889,11 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
             "staging-promotion-pipeline.yml",
         ) for scope in release}
         expected |= {("auto-enqueue.yml", scope) for scope in release | {"permission-pull-requests"}}
+        expected.add(("ci-health.yml", "permission-issues"))
+        expected.add(("release-publish.yml", "permission-pull-requests"))
         self.assertEqual(expected, grants)
         self.assertEqual({"auto-enqueue.yml"}, key_readers)
+        self.assertTrue(saw_smoke_trigger_step, "auto-enqueue.yml smoke-trigger-token step missing or renamed")
 
 
 class B3TheSubstrateIsNotAgentAuthorable(unittest.TestCase):

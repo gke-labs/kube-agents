@@ -4,26 +4,49 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+import unittest.mock
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import chat_cases  # noqa: E402
 import findings_queue as fq  # noqa: E402
 import upgrade_readiness_review as review  # noqa: E402
 import upgrade_readiness_watch as watch  # noqa: E402
 
+SILENT = "[SILENT]"  # the silence marker the schedulers read; pinned literally, not read from the script
+QUIET = SILENT + "\n"
 ROSTER = Path(__file__).resolve().parents[1] / "cron" / "jobs.json"
 SOP = Path(__file__).resolve().parents[1] / "governance" / "upgrade_readiness_brief_sop.md"
 NOW = datetime(2026, 10, 18, 6, 0, tzinfo=timezone.utc)
 PROJECT = "acme-prod"
 OTHER_PROJECT = "acme-dev"
+# What chat must not carry (.agents/rules/chat_ux.md, "No plumbing in user text"): a file path, an
+# ISO date, an exit code, and the internal terms the lines used to carry.
+CHAT_PLUMBING = re.compile(r"(?<![\w.-])/|\d{4}-\d{2}-\d{2}|\bexited? \d|upgrade readiness weekly review:|project\(s\)|finding\(s\)|completeness claim|sandbox|record")
 SCOPE = watch.fleet_scope_targets.ScopeTargets(projects=(PROJECT,), unread=(), resolved_at=None, path="fleet_scope.json", excluded=(), retiring=())
+
+
+# fleet_scope_targets refuses a profile worker's task that names no scope
+# render, and a worker's shell carries the variable that marks one; these
+# tests read the scope as the agent pod does, so run them without it.
+_NOT_ON_A_PROFILE_WORKER = unittest.mock.patch.dict(os.environ)
+
+
+def setUpModule():
+    _NOT_ON_A_PROFILE_WORKER.start()
+    os.environ.pop("CREDENTIAL_PROXY_TASK_TOKEN_FILE", None)
+
+
+def tearDownModule():
+    _NOT_ON_A_PROFILE_WORKER.stop()
 
 
 def member(cluster: str, status: str = "ready", project: str = PROJECT, **readiness) -> dict:
@@ -130,6 +153,9 @@ class TheMapping(unittest.TestCase):
         self.assertEqual(single["check"], "upgrade-drain-blocking-budget")
         self.assertEqual((single["namespace"], single["object"]), ("seeded-upgrade", "pinned-batch-runner"))
         self.assertIn("maxUnavailable to 1", single["recommendation"]["action"])
+        self.assertIn("(1 replica)", single["detail"])
+        self.assertNotIn("(1 replicas)", single["detail"])
+        self.assertIn("(3 replicas)", spread["detail"])
 
     def test_skew_blocks_is_critical_and_the_ceiling_is_major(self):
         ceiling = review.skew_findings(seeded_b())
@@ -574,7 +600,7 @@ class Registration(unittest.TestCase):
         def refuse(req, timeout):
             raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", {}, CutShort())
 
-        with mock.patch.object(review.urllib.request, "urlopen", refuse):
+        with mock.patch.object(review.urllib.request.OpenerDirector, "open", side_effect=refuse):
             with self.assertRaises(OSError) as caught:
                 review.kv_request(review.KV_FINDINGS_PATH, {"findings": []})
         self.assertEqual(str(caught.exception), "HTTP 503 Service Unavailable")
@@ -584,7 +610,7 @@ class Registration(unittest.TestCase):
         def bad_request(req, timeout):
             raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, CutShort())
 
-        with mock.patch.object(review.urllib.request, "urlopen", bad_request):
+        with mock.patch.object(review.urllib.request.OpenerDirector, "open", side_effect=bad_request):
             with self.assertRaises(OSError) as caught:
                 review.kv_request(review.KV_FINDINGS_PATH, {"findings": []})
         self.assertNotIsInstance(caught.exception, review.QueueBusy)
@@ -599,7 +625,7 @@ class Registration(unittest.TestCase):
             def __exit__(self, *exc):
                 return False
 
-        with mock.patch.object(review.urllib.request, "urlopen", lambda req, timeout: Answer(b"[]")):
+        with mock.patch.object(review.urllib.request.OpenerDirector, "open", side_effect=lambda req, timeout: Answer(b"[]")):
             with self.assertRaises(OSError) as caught:
                 review.kv_request(review.KV_FINDINGS_PATH, {"findings": []})
         self.assertIn("not an object", str(caught.exception))
@@ -653,7 +679,7 @@ class Registration(unittest.TestCase):
         def cut_short(req, timeout):
             raise http.client.IncompleteRead(b"{")
 
-        with mock.patch.object(review.urllib.request, "urlopen", cut_short):
+        with mock.patch.object(review.urllib.request.OpenerDirector, "open", side_effect=cut_short):
             with self.assertRaises(OSError) as caught:
                 review.kv_request(review.KV_FINDINGS_PATH, {"findings": []})
         self.assertIn("IncompleteRead", str(caught.exception))
@@ -677,7 +703,7 @@ class Registration(unittest.TestCase):
         def refuse(req, timeout):
             raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"error": "findings[0]: object is required"}'))
 
-        with mock.patch.object(review.urllib.request, "urlopen", refuse):
+        with mock.patch.object(review.urllib.request.OpenerDirector, "open", side_effect=refuse):
             with self.assertRaises(OSError) as caught:
                 review.kv_request(review.KV_FINDINGS_PATH, {"findings": []})
         self.assertIn("400", str(caught.exception))
@@ -878,7 +904,13 @@ class TheTick(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name) / "upgrade-readiness"
-        self.env = mock.patch.dict(os.environ, {watch.WATCH_HOME_ENV: str(self.home), watch.PROJECTS_ENV: PROJECT, "SESSION_KV_API_KEY": "k"})
+        self.env = mock.patch.dict(
+            os.environ,
+            # The agent home holds the review's log (`script_log`), here the test's own directory.
+            # The dry-run parameter is blanked: a script-run pod sets it, and a test runs
+            # as a live tick unless it sets the parameter itself.
+            {watch.WATCH_HOME_ENV: str(self.home), watch.PROJECTS_ENV: PROJECT, "SESSION_KV_API_KEY": "k", watch.fleet_scope_targets.AGENT_HOME_ENV: self.tmp.name, watch.DRY_RUN_PARAMETER: ""},
+        )
         self.env.start()
         self.addCleanup(self.env.stop)
         self.registered = []
@@ -907,14 +939,32 @@ class TheTick(unittest.TestCase):
         return None
 
     def run_main(self, *argv):
+        """``main``'s exit code and what it printed, stdout and stderr in one buffer: the chat lines, then their log lines."""
         out = io.StringIO()
-        with redirect_stdout(out):
+        with redirect_stdout(out), redirect_stderr(out):
             code = review.main(list(argv))
         return code, out.getvalue()
 
+    def run_main_split(self, *argv):
+        """``main``'s exit code, what it posts to chat (stdout) and its log lines (stderr), apart."""
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = review.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def log(self) -> str:
+        return (Path(self.tmp.name) / "logs" / review.REVIEW_LOG_FILE).read_text(encoding="utf-8")
+
+    def assert_plain(self, chat):
+        """Each line a bold headline the chat UX lint passes, with no path, ISO date or internal term."""
+        for item in chat.rstrip("\n").split(watch.CHAT_ITEM_SEPARATOR):
+            self.assertTrue(item.startswith("**"), item)
+            self.assertEqual(chat_cases.lint({"schema": chat_cases.SCHEMA, "headline": item.splitlines()[0]}), [], item)
+            self.assertIsNone(CHAT_PLUMBING.search(item), item)
+
     def test_a_clean_run_registers_writes_copies_and_says_nothing(self):
         code, out = self.run_main()
-        self.assertEqual((code, out), (0, ""))
+        self.assertEqual((code, out), (0, QUIET))
         self.assertEqual(self.asked[0], [PROJECT])
         self.assertTrue(self.asked[1])
         self.assertEqual(len(self.registered), 2)  # seeded-b's findings, and seeded-c's complete empty batch
@@ -936,15 +986,48 @@ class TheTick(unittest.TestCase):
         self.assertEqual(self.copies, [])
         self.assertFalse(review.weekly_home().exists())
 
+    def test_the_script_parameter_is_a_dry_run_whose_preview_goes_to_stderr(self):
+        with mock.patch.dict(os.environ, {"KA_PARAM_DRY_RUN": "yes"}):
+            code, out, err = self.run_main_split()
+        self.assertEqual((code, out), (0, QUIET), "a parameter dry run under script mode posts nothing")
+        self.assertIn(review.DRY_RUN_HEADER, err)
+        self.assertEqual(self.registered, [])
+        self.assertEqual(self.copies, [])
+        self.assertFalse(review.weekly_home().exists())
+
+    def test_a_hand_dry_run_previews_on_stdout_without_the_marker(self):
+        code, out, _ = self.run_main_split("--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn(review.DRY_RUN_HEADER, out)
+        self.assertNotIn(SILENT, out)
+
+    def test_a_parameter_dry_run_that_fails_says_so_on_stdout(self):
+        with mock.patch.dict(os.environ, {"KA_PARAM_DRY_RUN": "1"}), mock.patch.object(
+            watch, "run_report", side_effect=RuntimeError("sandbox exited 255 without a report")
+        ):
+            code, out, _ = self.run_main_split()
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith(f"{watch.DRY_RUN_FAILED_PREFIX}**The weekly upgrade readiness review didn't run.**"), out)
+        self.assertNotIn(SILENT, out)
+
+    def test_a_hand_dry_run_that_fails_prints_the_plain_line_without_the_canary_prefix(self):
+        with mock.patch.object(watch, "run_report", side_effect=RuntimeError("sandbox exited 255 without a report")):
+            code, out, _ = self.run_main_split("--dry-run")
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("**The weekly upgrade readiness review didn't run.**"), out)
+
     def test_a_failure_is_said_once_then_the_recovery(self):
         with mock.patch.object(watch, "run_report", side_effect=RuntimeError("sandbox exited 255 without a report")):
-            code, out = self.run_main()
+            code, chat, log = self.run_main_split()
             self.assertEqual(code, 0)
-            self.assertIn("failed: acme-prod: sandbox exited 255", out)
+            self.assertEqual(chat, "**The weekly upgrade readiness review didn't run.** It couldn't read any project. It will try again at its next scheduled run.\n")
+            self.assertIn("failed: acme-prod: sandbox exited 255", log)
             code, out = self.run_main()
-            self.assertEqual(out, "")
-        code, out = self.run_main()
-        self.assertEqual(out.strip(), review.RECOVERED_LINE.format(prefix=review.LOG_PREFIX))
+            self.assertEqual(out, QUIET)
+        self.assertEqual(len(self.log().splitlines()), 2, "every failed run is logged, posted or not")
+        code, chat, log = self.run_main_split()
+        self.assertEqual(chat, "**The weekly upgrade readiness review is running again.**\n")
+        self.assertEqual(log, "upgrade readiness weekly review: runs again after a failure\n")
 
     def test_a_failure_that_differs_only_in_its_numbers_is_the_same_failure(self):
         with mock.patch.object(watch, "run_report", side_effect=RuntimeError("the sandbox run timed out after 1187s")):
@@ -952,16 +1035,24 @@ class TheTick(unittest.TestCase):
             self.assertIn("failed:", out)
         with mock.patch.object(watch, "run_report", side_effect=RuntimeError("the sandbox run timed out after 1203s")):
             code, out = self.run_main()
-            self.assertEqual(out, "")
+            self.assertEqual(out, QUIET)
         self.assertEqual(review.failure_signature("a: after 1187s; b: after 12s"), "a: after #s; b: after #s")
 
     def test_findings_the_queue_refused_are_said_in_chat_not_on_stderr(self):
         with mock.patch.object(review, "kv_request", side_effect=OSError("HTTP 503 Service Unavailable: the findings queue is busy")):
-            code, out = self.run_main()
+            code, chat, log = self.run_main_split()
         self.assertEqual(code, 0)
         # seeded-b's five rows and its claim failed; seeded-c's clean read sent a claim that failed.
-        self.assertIn(f"{review.LOG_PREFIX}: 5 finding(s) and 2 completeness claim(s) did not reach the findings queue:", out)
-        self.assertIn("503", out)
+        self.assertEqual(
+            chat,
+            "**Part of this week's upgrade readiness review didn't reach the findings queue.** 5 findings didn't arrive. 2 clusters keep last week's "
+            "findings as they were. The weekly report has them, and the weekly brief says so. The details are in the agent's log.\n",
+        )
+        self.assert_plain(chat)
+        # The refusals themselves are the log's, where the line points.
+        self.assertIn(f"{review.LOG_PREFIX}: 5 finding(s) and 2 completeness claim(s) did not reach the findings queue:", log)
+        self.assertIn("503", log)
+        self.assertIn(review.REGISTRATION_IN_REPORT, self.log())
         latest = json.loads((review.weekly_home() / review.LATEST_JSON_NAME).read_text())
         self.assertEqual(len(latest["registration_errors"]), 2)
         self.assertTrue(all(r["outcome"] == review.REGISTRATION_FAILED for r in latest["findings"]))
@@ -969,12 +1060,22 @@ class TheTick(unittest.TestCase):
     def test_a_record_that_cannot_be_written_still_says_what_the_queue_refused(self):
         with mock.patch.object(review, "kv_request", side_effect=OSError("HTTP 503 Service Unavailable: the findings queue is busy")), \
                 mock.patch.object(review, "write_record", side_effect=OSError("No space left on device")):
-            code, out = self.run_main()
-        self.assertEqual(code, 1)
-        self.assertIn("could not write the record under", out)
-        self.assertIn(f"{review.LOG_PREFIX}: 5 finding(s) and 2 completeness claim(s) did not reach the findings queue:", out)
-        self.assertIn(review.REGISTRATION_NO_RECORD, out)
-        self.assertNotIn(review.REGISTRATION_IN_REPORT, out)
+            code, chat, log = self.run_main_split()
+        # Exit 0, or the scheduler posts its own line, which promises a retry, in place of these.
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            chat,
+            "**The weekly upgrade readiness review didn't finish.** It couldn't save its report. An admin needs to fix this before it can run; "
+            "the details are in the agent's log.\n\n"
+            "**Part of this week's upgrade readiness review didn't reach the findings queue.** 5 findings didn't arrive. 2 clusters keep last week's "
+            "findings as they were. The weekly report couldn't be saved either. The details are in the agent's log.\n",
+        )
+        self.assert_plain(chat)
+        self.assertIn("could not write the record under", log)
+        self.assertIn(f"{review.LOG_PREFIX}: 5 finding(s) and 2 completeness claim(s) did not reach the findings queue:", log)
+        self.assertIn(review.REGISTRATION_NO_RECORD, log)
+        self.assertNotIn(review.REGISTRATION_IN_REPORT, log)
+        self.assertIn("No space left on device", self.log())
 
     def test_the_registration_line_names_three_refusals_and_counts_the_rest(self):
         blocked = [member(f"c{i}", "blocked", pdbs={"blocking": [budget(name=f"b{i}")]}) for i in range(4)]
@@ -1031,12 +1132,49 @@ class TheTick(unittest.TestCase):
             return self.envelope
 
         with mock.patch.dict(os.environ, {watch.PROJECTS_ENV: f"{PROJECT},{OTHER_PROJECT}"}), mock.patch.object(watch, "run_report", side_effect=run_report):
-            code, out = self.run_main()
+            code, chat, log = self.run_main_split()
         self.assertEqual(code, 0)
-        self.assertIn("1 project(s) not read this week: acme-dev: clusters list: PERMISSION_DENIED", out)
+        self.assertEqual(
+            chat,
+            "**The weekly upgrade readiness review couldn't read every project.** Not read: acme-dev. The clusters there keep last week's findings, "
+            "and this week's counts leave them out. It will try again at its next scheduled run. The details are in the agent's log.\n",
+        )
+        self.assert_plain(chat)
+        self.assertIn("1 project(s) not read this week: acme-dev: clusters list: PERMISSION_DENIED", log)
+        self.assertIn("clusters list: PERMISSION_DENIED", self.log())
         latest = json.loads((review.weekly_home() / review.LATEST_JSON_NAME).read_text())
         self.assertEqual(latest["project_failures"], {OTHER_PROJECT: "clusters list: PERMISSION_DENIED"})
         self.assertEqual(len(self.registered), 2)  # the read project's two members, nothing for the unlisted one
+
+    def test_an_unusable_resolved_scope_makes_the_week_partial(self):
+        # Under spec.mode: next a too-large or missing resolved scope names no
+        # member, so the roster is the management project alone. The week's
+        # review must say its member projects were not read, not report itself
+        # complete (#5621), and build the roster and the gap from one read.
+        fst = watch.fleet_scope_targets
+        unusable = fst.ScopeClusters(
+            source=fst.SOURCE_RESOLVED_SCOPE,
+            projects=(fst.ProjectClusters(PROJECT, fst.STATUS_LIST_LIVE),
+                      fst.ProjectClusters(fst.UNRESOLVED_SCOPE_ROW, fst.STATUS_UNREAD, reason="too-large")),
+            note="the resolved scope at /r.json is in state 'too-large', so no member project's clusters are known",
+        )
+        with mock.patch.dict(os.environ, {watch.PROJECTS_ENV: "", watch.MANAGEMENT_PROJECT_ENV: PROJECT}), mock.patch.object(
+            fst, "list_scope_clusters", return_value=unusable
+        ) as read:
+            code, chat, log = self.run_main_split()
+        self.assertEqual(code, 0)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(self.asked[0], [PROJECT])
+        # As the daily watch says it: a resolved scope the install cannot use needs a person, not a retry.
+        self.assertEqual(
+            chat,
+            "**The weekly upgrade readiness review couldn't read every project.** Not read: the install's declared scope. The clusters there keep "
+            "last week's findings, and this week's counts leave them out. An admin needs to fix this first; the details are in the agent's log.\n",
+        )
+        self.assert_plain(chat)
+        self.assertIn(f"1 project(s) not read this week: {fst.UNRESOLVED_SCOPE_ROW}: the resolved scope at /r.json is in state 'too-large'", log)
+        latest = json.loads((review.weekly_home() / review.LATEST_JSON_NAME).read_text())
+        self.assertIn(fst.UNRESOLVED_SCOPE_ROW, latest["project_failures"])
 
     def test_a_project_spelled_by_number_the_report_could_not_resolve_is_not_read(self):
         # The report records a failed describe as a listing row with no location,
@@ -1069,7 +1207,7 @@ class TheTick(unittest.TestCase):
         with mock.patch.object(watch, "projects", return_value=[numbered, PROJECT]), mock.patch.object(watch, "run_report", side_effect=run_report):
             code, out = self.run_main()
         self.assertEqual(code, 0)
-        self.assertEqual(out, "")
+        self.assertEqual(out, QUIET)
         self.assertEqual(len(self.registered), 2)  # seeded-b's batch and seeded-c's claim, once
         latest = json.loads((review.weekly_home() / review.LATEST_JSON_NAME).read_text())
         self.assertEqual(len(latest["clusters"]["reviewed"]), 2)
@@ -1092,7 +1230,7 @@ class TheTick(unittest.TestCase):
 
         with mock.patch.object(watch, "projects", return_value=[numbered, PROJECT]), mock.patch.object(watch, "run_report", side_effect=run_report):
             code, out = self.run_main()
-        self.assertEqual((code, out), (0, ""))
+        self.assertEqual((code, out), (0, QUIET))
         self.assertEqual(calls, [PROJECT])
         latest = json.loads((review.weekly_home() / review.LATEST_JSON_NAME).read_text())
         self.assertEqual(latest["projects"], [PROJECT])
@@ -1111,7 +1249,7 @@ class TheTick(unittest.TestCase):
 
         with mock.patch.object(review, "ordered_names", side_effect=lambda names, previous: [numbered, PROJECT]), mock.patch.object(watch, "projects", return_value=[numbered, PROJECT]), mock.patch.object(watch, "run_report", side_effect=run_report):
             code, out = self.run_main()
-        self.assertEqual((code, out), (0, ""))
+        self.assertEqual((code, out), (0, QUIET))
         self.assertEqual(calls, [PROJECT])  # the number's run, by its learned id; the id spelling is not run again
         report = (review.weekly_home() / review.LATEST_MD_NAME).read_text()
         self.assertIn("### acme-prod", report)  # the id the rows carry heads the table
@@ -1160,7 +1298,7 @@ class TheTick(unittest.TestCase):
 
         with mock.patch.object(watch, "declared_scope", return_value=SCOPE), mock.patch.object(watch, "projects", return_value=[numbered]), mock.patch.object(watch, "run_report", side_effect=run_report):
             code, out = self.run_main()
-        self.assertEqual((code, out), (0, ""))
+        self.assertEqual((code, out), (0, QUIET))
         self.assertEqual(calls, [PROJECT])
         latest = json.loads((review.weekly_home() / review.LATEST_JSON_NAME).read_text())
         self.assertEqual(latest["projects"], [PROJECT])
@@ -1181,7 +1319,7 @@ class TheTick(unittest.TestCase):
 
         with mock.patch.object(watch, "projects", return_value=[numbered]), mock.patch.object(watch, "run_report", side_effect=run_report):
             code, out = self.run_main()
-        self.assertEqual((code, out), (0, ""))
+        self.assertEqual((code, out), (0, QUIET))
         self.assertEqual(calls, [PROJECT])
         latest = json.loads((review.weekly_home() / review.LATEST_JSON_NAME).read_text())
         self.assertEqual(latest["project_failures"], {})
@@ -1234,7 +1372,7 @@ class TheTick(unittest.TestCase):
             with mock.patch.object(watch, "projects", return_value=roster), mock.patch.object(watch, "run_report", side_effect=refused):
                 outs.append(self.run_main()[1])
         self.assertIn("123456789012", outs[0])
-        self.assertEqual(outs[1], "", "the same project failing the same way posts once")
+        self.assertEqual(outs[1], QUIET, "the same project failing the same way posts once")
         self.assertIn("987654321098", outs[2], "another project failing the same way is a new line")
 
     def test_a_numbered_project_the_report_resolved_whose_listing_failed_is_not_read(self):
@@ -1316,9 +1454,126 @@ class TheTick(unittest.TestCase):
 
     def test_no_project_is_a_failure_line(self):
         with mock.patch.dict(os.environ, {watch.PROJECTS_ENV: ""}), mock.patch.object(watch, "projects", return_value=[]):
-            code, out = self.run_main()
+            code, chat, log = self.run_main_split()
         self.assertEqual(code, 0)
-        self.assertIn(review.NO_PROJECTS_DETAIL, out)
+        self.assertEqual(
+            chat,
+            "**The weekly upgrade readiness review didn't run.** It has no GCP project to read. An admin needs to fix this before it can run; "
+            "the details are in the agent's log.\n",
+        )
+        self.assert_plain(chat)
+        self.assertIn(review.NO_PROJECTS_DETAIL, log)
+        self.assertIn(review.NO_PROJECTS_DETAIL, self.log(), "the remedy is in the agent's log, where the line points")
+
+    def test_a_refusal_no_retry_clears_asks_for_an_admin_whether_some_or_every_project_failed(self):
+        refused = watch.ReportRefused("version table for acme-dev refused by the report script: the install's declared scope does not list acme-dev", watch.REFUSAL_OUTSIDE)
+
+        def run_report(names, readiness, *, scope, outside_stands, timeout=None):
+            if names[0] == OTHER_PROJECT:
+                raise refused
+            return self.envelope
+
+        with mock.patch.dict(os.environ, {watch.PROJECTS_ENV: f"{PROJECT},{OTHER_PROJECT}"}), mock.patch.object(watch, "run_report", side_effect=run_report):
+            code, chat, log = self.run_main_split()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            chat,
+            "**The weekly upgrade readiness review couldn't read every project.** Not read: acme-dev. The clusters there keep last week's findings, "
+            "and this week's counts leave them out. An admin needs to fix this first; the details are in the agent's log.\n",
+        )
+        self.assert_plain(chat)
+        self.assertIn("the install's declared scope does not list acme-dev", log)
+        with mock.patch.dict(os.environ, {watch.PROJECTS_ENV: OTHER_PROJECT}), mock.patch.object(watch, "run_report", side_effect=run_report):
+            code, chat, log = self.run_main_split()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            chat,
+            "**The weekly upgrade readiness review didn't run.** It couldn't read any project. An admin needs to fix this before it can run; "
+            "the details are in the agent's log.\n",
+        )
+        self.assertIn("the install's declared scope does not list acme-dev", log)
+        self.assertIn("does not list acme-dev", self.log())
+
+    def test_a_missing_report_script_on_every_project_asks_for_an_admin(self):
+        with mock.patch.object(watch, "run_report", side_effect=watch.ReportScriptMissing("no fleet_upgrade_report.py under /opt/platform-template")):
+            code, chat, _ = self.run_main_split()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            chat,
+            "**The weekly upgrade readiness review didn't run.** It couldn't read any project. An admin needs to fix this before it can run; "
+            "the details are in the agent's log.\n",
+        )
+
+    def test_the_recovery_comes_after_what_this_run_found(self):
+        with mock.patch.object(watch, "run_report", side_effect=RuntimeError("sandbox exited 255 without a report")):
+            self.run_main_split()
+        with mock.patch.object(review, "copy_to_sandbox", return_value="the sandbox exited 1"):
+            code, chat, log = self.run_main_split()
+        self.assertEqual(code, 0)
+        self.assertEqual(chat.rstrip("\n").split(watch.CHAT_ITEM_SEPARATOR)[-1], review.RECOVERED_LINE)
+        self.assertTrue(chat.startswith(review.COPY_FAILED_HEADLINE), chat)
+        self.assert_plain(chat)
+
+    def test_one_cluster_s_claim_is_said_in_the_singular(self):
+        def kv(path, body, timeout=None):
+            # An answer with no results: seeded-b's batch of rows and its claim go unacknowledged,
+            # while seeded-c's empty batch needs no result and its claim lands.
+            return {"results": [], "downgraded": 0}
+
+        with mock.patch.object(review, "kv_request", side_effect=kv):
+            code, chat, _ = self.run_main_split()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            chat,
+            "**Part of this week's upgrade readiness review didn't reach the findings queue.** 5 findings didn't arrive. 1 cluster keeps last week's "
+            "findings as they were. The weekly report has them, and the weekly brief says so. The details are in the agent's log.\n",
+        )
+
+    def test_a_copy_that_failed_beside_findings_off_the_queue_promises_neither_the_brief_nor_the_queue(self):
+        with mock.patch.object(review, "kv_request", side_effect=OSError("HTTP 503 Service Unavailable: the findings queue is busy")), \
+                mock.patch.object(review, "copy_to_sandbox", return_value="the sandbox exited 1"):
+            code, chat, log = self.run_main_split()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            chat,
+            "**Part of this week's upgrade readiness review didn't reach the findings queue.** 5 findings didn't arrive. 2 clusters keep last week's "
+            "findings as they were. The weekly report has them. The details are in the agent's log.\n\n"
+            "**The weekly upgrade readiness review couldn't copy this week's report for the agent.** Until the next review copies it, the agent reads the "
+            "previous copy, if there is one. The details are in the agent's log.\n",
+        )
+        self.assert_plain(chat)
+        self.assertIn(review.REGISTRATION_IN_REPORT_ONLY, log)
+
+    def test_an_unusable_resolved_scope_beside_every_failed_project_asks_for_an_admin(self):
+        fst = watch.fleet_scope_targets
+        unusable = fst.ScopeClusters(
+            source=fst.SOURCE_RESOLVED_SCOPE,
+            projects=(fst.ProjectClusters(PROJECT, fst.STATUS_LIST_LIVE), fst.ProjectClusters(fst.UNRESOLVED_SCOPE_ROW, fst.STATUS_UNREAD, reason="too-large")),
+            note="the resolved scope at /r.json is in state 'too-large', so no member project's clusters are known",
+        )
+        with mock.patch.dict(os.environ, {watch.PROJECTS_ENV: "", watch.MANAGEMENT_PROJECT_ENV: PROJECT}), mock.patch.object(
+            fst, "list_scope_clusters", return_value=unusable
+        ), mock.patch.object(watch, "run_report", side_effect=RuntimeError("sandbox exited 255 without a report")):
+            code, chat, _ = self.run_main_split()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            chat,
+            "**The weekly upgrade readiness review didn't run.** It couldn't read any project. An admin needs to fix this before it can run; "
+            "the details are in the agent's log.\n",
+        )
+
+    def test_a_copy_that_failed_says_the_agent_reads_the_previous_copy(self):
+        with mock.patch.object(review, "copy_to_sandbox", return_value="the sandbox exited 1: /opt/data/upgrade-readiness/weekly is read-only"):
+            code, chat, log = self.run_main_split()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            chat,
+            "**The weekly upgrade readiness review couldn't copy this week's report for the agent.** Until the next review copies it, the agent reads the "
+            "previous copy, if there is one. This week's findings are on the findings queue, so the weekly brief still lists what needs a decision. "
+            "The details are in the agent's log." + "\n",
+        )
+        self.assert_plain(chat)
+        self.assertIn("the sandbox copy failed: the sandbox exited 1: /opt/data/upgrade-readiness/weekly is read-only", log)
 
 
 class TheRoster(unittest.TestCase):

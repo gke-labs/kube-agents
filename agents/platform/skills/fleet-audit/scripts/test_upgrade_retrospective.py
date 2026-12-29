@@ -12,13 +12,19 @@ from the same shapes.
 
 import argparse
 import copy
+import base64
 import errno
+import hashlib
 import inspect
 import io
 import json
+import secrets
+import shlex
+import shutil
 import os
 import re
 import stat
+import zlib
 import subprocess
 import sys
 import tempfile
@@ -36,12 +42,72 @@ sys.path.insert(0, os.path.dirname(__file__))
 # this suite's --project runs into refusals; both are neutralised at import, as the sibling suites do.
 os.environ.pop("KUBEAGENTS_SCOPE_DECLARED", None)  # module-level, on purpose
 # The sweep width is read from the credential broker (broker_admission); with its
-# URL unset that read makes no request and the width is the fallback, four, so
+# URLs unset that read makes no request and the width is the fallback, four, so
 # no test here reaches the network or depends on the host's broker.
 os.environ.pop("CREDENTIAL_PROXY_URL", None)  # module-level, on purpose
+os.environ.pop("CREDENTIAL_PROXY_EXEC_URL", None)  # module-level, on purpose
 import upgrade_retrospective as ur  # noqa: E402
+import report_status  # noqa: E402
+import test_collector_run as _shared_run_tests  # noqa: E402
+import audit_report  # noqa: E402
+
+# The test-support guards live beside the Platform Agent's shared scripts.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+import no_live_google_auth  # noqa: E402
+
+# The longest identifiers a recorded command can carry in its kubeconfig path
+# under the shipped platform profile: a 30-character project id, a 40-character
+# cluster name, GCP's longest location. A collector's recorded chain is held
+# under `audit_report.MAX_COMMAND_CHARS` at this length, since `finish` refuses
+# a `checks_run` command over it and the SOPs copy the chain verbatim.
+PLATFORM_PROFILE_KUBECONFIG_DIR = Path("/opt/data/profiles/platform/.kubeconfigs")
+LONGEST_PROJECT = "p" * 30
+LONGEST_CLUSTER = "c" * 40
+LONGEST_LOCATION = "northamerica-northeast1-a"
+
+# The collector pages its kinds through `kubectl get --raw`; FakeFleet below
+# still answers the one-shot dump by kind, and the adapter feeds the real
+# paging from it (test_collector_run.paged_dump_over). The test that asserts
+# the paged argv itself patches the real `paged_dump` back in.
+_PAGED_DUMP = mock.patch.object(ur, "paged_dump", _shared_run_tests.paged_dump_over())
+
+
+# `main` opens the gate's Cloud Monitoring session with `default_monitoring_session`, which is
+# `google.auth.default()`. The test requirements hold no google-auth (protobuf is their only
+# Google package), so in CI that import fails and the run goes on with no session. On a machine
+# that has google-auth, the same tests read the developer's credentials and called Cloud
+# Monitoring. Every `main` in this module gets the error CI gives; a test that wants a session
+# passes one to `collect`.
+_NO_MONITORING_SESSION = mock.patch.object(
+    ur, "default_monitoring_session", side_effect=ModuleNotFoundError("No module named 'google.auth'", name="google.auth")
+)
+
+
+def setUpModule():
+    # No test here loads google.auth: an import that a test leaves unstubbed fails as it does in
+    # CI, and fails the module.
+    global _NO_GOOGLE_AUTH
+    _NO_GOOGLE_AUTH = no_live_google_auth.install()
+    _NO_MONITORING_SESSION.start()
+    _PAGED_DUMP.start()
+
+
+def tearDownModule():
+    _PAGED_DUMP.stop()
+    _NO_MONITORING_SESSION.stop()
+    _NO_GOOGLE_AUTH.uninstall()
 
 ur.fleet_scope_args.SCOPE_DECLARED_FILE = "/nonexistent/kube-agents-sandbox/scope-declared"
+
+
+class TestNoLiveGoogleAuth(unittest.TestCase):
+    def test_no_test_in_this_module_can_load_google_auth(self):
+        no_live_google_auth.assert_in_force(self, _NO_GOOGLE_AUTH)
+
+    def test_main_gets_no_monitoring_session(self):
+        with self.assertRaises(ModuleNotFoundError):
+            ur.default_monitoring_session()
+
 
 FIXTURES = Path(__file__).parent / "testdata" / "upgrade_retrospective"
 PROJECT = "example-project"
@@ -77,6 +143,25 @@ INFERENCE = "seeded-capacity/Deployment/inference-server"
 PAYMENTS = "seeded-debug/Deployment/payments-api"
 TUNER = "kubeagents-system/CronJob/legacy-flowcontrol-tuner"
 KUBE_DNS = "kube-system/Deployment/kube-dns"
+# The fleet's seeded-fail-closed-gate (bench/tf/fleet/defects-b.tf) as the API serves it: one rule,
+# configmaps CREATE in the core group, the API's maximum timeout, namespace and object selectors, and
+# a Service that does not exist.
+PLANTED_FAIL_CLOSED_GATE = {
+    "kind": "ValidatingWebhookConfiguration",
+    "metadata": {"name": "seeded-fail-closed-gate", "labels": {"managed-by": "kube-agents-seeded-fleet"}},
+    "webhooks": [{
+        "name": "gate.seeded.invalid",
+        "failurePolicy": "Fail",
+        "timeoutSeconds": 30,
+        "sideEffects": "None",
+        "admissionReviewVersions": ["v1"],
+        "matchPolicy": "Equivalent",
+        "clientConfig": {"service": {"namespace": "seeded-upgrade", "name": "nonexistent-admission-gate", "path": "/validate", "port": 443}},
+        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "seeded-upgrade"}},
+        "objectSelector": {"matchLabels": {"managed-by": "kube-agents-seeded-fleet"}},
+        "rules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["configmaps"], "scope": "Namespaced"}],
+    }],
+}
 
 
 def cluster_doc(name):
@@ -239,7 +324,7 @@ class FakeFleet:
 def args(**overrides):
     """The scheduled run's arguments: `--full` unless the test narrows the run
     with --cluster or --since, or says otherwise."""
-    base = {"project": None, "scope_projects": PROJECT, "scope_unread": None, "scope_exclude_clusters": None, "cluster": None, "since": None, "ledger": None, "guards": None, "output": None, "report": None, "no_report": False, "dry_run": False, "reset_ledger": False, "probe_lock": False, "manifest_file": None, "after_upgrade": False}
+    base = {"project": None, "scope_projects": PROJECT, "scope_unread": None, "scope_exclude_clusters": None, "cluster": None, "since": None, "ledger": None, "guards": None, "output": None, "report": None, "no_report": False, "dry_run": False, "reset_ledger": False, "probe_lock": False, "export_state": False, "latest_report": False, "manifest_file": None, "after_upgrade": False}
     base.update(overrides)
     base.setdefault("full", base["cluster"] is None and base["since"] is None and bool(base["scope_projects"]))
     if "full" in overrides:
@@ -383,6 +468,43 @@ class OperationsTest(unittest.TestCase):
         ops, error = ur.list_operations(PROJECT, SINCE, run=lambda argv, **kw: run_of(1, "", "denied"))
         self.assertEqual(ops, [])
         self.assertIn("rc=1", error)
+
+    def test_paged_json_words_a_failed_page_with_its_rc_or_the_readers_reason(self):
+        """A page that exited non-zero is worded as `run_json` words it, the command being
+        the page that failed rather than the read's kind list; one that exited 0 and
+        still failed quotes the paged reader's own text for what was wrong with it."""
+        cr = ur.collector_run
+        events_page = "kubectl get --raw '/api/v1/events?limit=500&fieldSelector=type%3DWarning'"
+        items, error = ur.paged_json("events", {"fieldSelector": "type=Warning"}, run=lambda argv, **kw: run_of(1, "", "denied"), timeout=5, env=None)
+        self.assertEqual((items, error), (None, f"{events_page} rc=1: denied"))
+        for stdout, reason in (("{not json", cr.PAGE_NOT_JSON_TEXT), ("", cr.PAGE_EMPTY_TEXT), ('{"kind": "Status"}', cr.PAGE_NOT_A_LIST_TEXT)):
+            with self.subTest(stdout=stdout):
+                items, error = ur.paged_json("events", {"fieldSelector": "type=Warning"}, run=lambda argv, **kw: run_of(0, stdout, ""), timeout=5, env=None)
+                self.assertEqual((items, error), (None, f"{events_page} failed: {reason}"))
+
+    def test_paged_json_names_the_page_that_failed_not_the_kind_list(self):
+        """The real paging: when the jobs page of the two-kind `owners` read fails, the
+        error names that page (`replicasets,jobs` says nothing about which kind failed,
+        and a failed read's command is recorded nowhere else); when a pods continue
+        page fails, the error names that page with its token elided."""
+
+        def jobs_denied(argv, **kw):
+            if argv[3].startswith("/apis/batch/v1/jobs?"):
+                return ur.Run(argv, 1, "", "denied", 0.01)
+            return ur.Run(argv, 0, json.dumps({"metadata": {}, "items": []}), "", 0.01)
+
+        def second_pods_page_cut(argv, **kw):
+            if "continue=" in argv[3]:
+                return ur.Run(argv, 74, '{"items": [{"metadata": {"na', "credential proxy output truncated at 8388608 bytes (kept 8388608 bytes of stdout; exit 74)", 0.01)
+            return ur.Run(argv, 0, json.dumps({"metadata": {"continue": "eyJ2IjoibWV0YS5rOHMuaW8vdjEiLCJydiI6MTIzNDU2Nzg5LCJzdGFydCI6ImRlZmF1bHQvd2ViLTdkOWY4YjZjNWQtcTJ4N3pcdTAwMDAifQ"}, "items": [{"metadata": {"name": "a"}}]}), "", 0.01)
+
+        with mock.patch.object(ur, "paged_dump", _shared_run_tests.cr.paged_dump):
+            items, error = ur.paged_json("replicasets,jobs", None, run=jobs_denied, timeout=5, env=None)
+            self.assertEqual((items, error), (None, "kubectl get --raw '/apis/batch/v1/jobs?limit=500' rc=1: denied"))
+            items, error = ur.paged_json("pods", None, run=second_pods_page_cut, timeout=5, env=None)
+        self.assertIsNone(items)
+        self.assertTrue(error.startswith("kubectl get --raw '/api/v1/pods?limit=500&continue=…' rc=74: credential proxy output truncated"), error)
+        self.assertNotIn("eyJ2", error)
 
 
 def symptoms_of(name, reads=None, ops=None, window=SINCE):
@@ -1715,6 +1837,55 @@ class OwnerResolutionTest(unittest.TestCase):
         self.assertEqual((resolver.resolve("apps", "Pod", "db-7"), resolver.resolve("apps", "Pod", "web-zzzzz")), (("StatefulSet", "db"), ("ReplicaSet", "web")))
         self.assertEqual((resolver.pods_of.get("apps/Pod/db-1"), resolver.pods_of.get("apps/Pod/web-abcde"), resolver.pods_of.get("apps/StatefulSet/db")), (["db-1"], ["web-abcde"], ["db-0"]))
 
+    @staticmethod
+    def cut_pod_name(controller, suffix):
+        """The pod name that Kubernetes generates for a long controller name:
+        58 characters of `<controller>-`, then the five."""
+        return f"{controller}-"[:58] + suffix
+
+    @staticmethod
+    def owner(kind, name, parent=None):
+        return {"kind": kind, "metadata": {"name": name, "namespace": "apps", "ownerReferences": [{"kind": parent[0], "name": parent[1]}] if parent else []}}
+
+    def test_a_gone_pod_whose_name_kubernetes_cut(self):
+        """Every pod name here is built by the cut rule (`cut_pod_name`), not typed."""
+        deployment = "d" * 50
+        replica_set = f"{deployment}-55c6d97c65"
+        job, edge_job = "j" * 60, "e" * 58
+        resolver = ur.Resolver([], [self.owner("ReplicaSet", replica_set, ("Deployment", deployment)), self.owner("Job", job), self.owner("Job", edge_job), self.owner("Job", "web")])
+        gone, gone_job, gone_edge = self.cut_pod_name(replica_set, "q5rwx"), self.cut_pod_name(job, "x7k2p"), self.cut_pod_name(edge_job, "x7k2p")
+        self.assertEqual((len(gone), len(gone_job), len(gone_edge)), (63, 63, 63))
+        self.assertEqual(resolver.resolve("apps", "Pod", gone), ("Deployment", deployment))
+        self.assertEqual(resolver.resolve("apps", "Pod", gone_job), ("Job", job))
+        # A name of exactly 58 characters is the first that the generator cuts: no hyphen is left.
+        self.assertEqual((gone_edge, resolver.resolve("apps", "Pod", gone_edge)), (edge_job + "x7k2p", ("Job", edge_job)))
+        # The five characters must be there: a shorter or longer tail is another name.
+        for other in (self.cut_pod_name(job, "x7k2"), self.cut_pod_name(job, "x7k2pz"), self.cut_pod_name(job, "X7K2P")):
+            self.assertEqual(resolver.resolve("apps", "Pod", other), ("Pod", other))
+        # A controller with a short name has no cut form: a 63-character name that starts with
+        # `web-` is not its pod.
+        stranger = "web-" + "z" * 54 + "abcde"
+        self.assertEqual((len(stranger), resolver.resolve("apps", "Pod", stranger)), (63, ("Pod", stranger)))
+        # A StatefulSet names its pods by ordinal, and no generator cuts them.
+        long_set = "s" * 60
+        resolver = ur.Resolver([], [], [self.owner("StatefulSet", long_set)])
+        self.assertEqual(resolver.resolve("apps", "Pod", self.cut_pod_name(long_set, "abcde")), ("Pod", self.cut_pod_name(long_set, "abcde")))
+
+    def test_a_cut_name_that_fits_two_controllers(self):
+        # Two ReplicaSets of one Deployment with a long name: the cut name is
+        # the same for both, and both lead to the same Deployment.
+        deployment = "d" * 57
+        sets = [self.owner("ReplicaSet", f"{deployment}-{pod_hash}", ("Deployment", deployment)) for pod_hash in ("55c6d97c65", "7d9f8b6c54")]
+        resolver = ur.Resolver([], sets)
+        gone = self.cut_pod_name(f"{deployment}-55c6d97c65", "q5rwx")
+        self.assertEqual(gone, self.cut_pod_name(f"{deployment}-7d9f8b6c54", "q5rwx"))
+        self.assertEqual(resolver.resolve("apps", "Pod", gone), ("Deployment", deployment))
+        # Two Jobs whose names differ only after character 58: nothing in the
+        # cut name says which one the pod was, so it is charged to neither.
+        resolver = ur.Resolver([], [self.owner("Job", "j" * 58 + tail) for tail in ("-a", "-b")])
+        gone = self.cut_pod_name("j" * 58 + "-a", "x7k2p")
+        self.assertEqual(resolver.resolve("apps", "Pod", gone), ("Pod", gone))
+
     def test_a_node_owned_mirror_pod_stays_a_pod(self):
         # A static pod's mirror (`kube-proxy-<node>`) is owned by its Node, which controls nothing: it
         # stays a Pod, so its symptom and guard key on the pod rather than on a node name the next pool
@@ -1981,7 +2152,7 @@ class ShapeTest(unittest.TestCase):
         config = {"kind": "ValidatingWebhookConfiguration", "metadata": {"name": "gate"}, "webhooks": [{"name": "gate.example.io", "failurePolicy": "Fail", "rules": pod_rule, "clientConfig": {"service": {"namespace": "apps", "name": "gate"}}}]}
         [shape] = ur.webhook_shapes([config], READS["seeded-a"]["endpointslices"])
         self.assertEqual((shape["object"], shape["entry"], shape["confidence"]), ("ValidatingWebhookConfiguration/gate", 7, ur.HIGH))
-        self.assertIn("timeout 10s, no namespaceSelector; Service apps/gate has no ready endpoint", shape["evidence"])
+        self.assertTrue(shape["evidence"].endswith("timeout 10s, no namespaceSelector; Service apps/gate has no ready endpoint; its rules match CREATE pods"), shape["evidence"])
         # A short timeout or a namespaceSelector is the lesser shape.
         config["webhooks"][0]["timeoutSeconds"] = 3
         [shape] = ur.webhook_shapes([config], READS["seeded-a"]["endpointslices"])
@@ -1990,24 +2161,239 @@ class ShapeTest(unittest.TestCase):
         config["webhooks"][0]["namespaceSelector"] = {"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["kube-system"]}]}
         [shape] = ur.webhook_shapes([config], READS["seeded-a"]["endpointslices"])
         self.assertEqual(shape["confidence"], ur.MEDIUM)
+        self.assertTrue(shape["evidence"].endswith("timeout 30s; Service apps/gate has no ready endpoint; its rules match CREATE pods"), shape["evidence"])
+        # Admission applies no namespaceSelector to a cluster-scoped write: the same selector on a
+        # hook on the node's registration exempts nothing, and the hook is the full shape. The
+        # evidence names the writes, so it tells this hook from the lesser one above.
+        on_nodes = copy.deepcopy(config)
+        on_nodes["webhooks"][0]["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["nodes"], "operations": ["CREATE", "UPDATE"], "scope": "Cluster"}]
+        [shape] = ur.webhook_shapes([on_nodes], READS["seeded-a"]["endpointslices"])
+        self.assertEqual(shape["confidence"], ur.HIGH)
+        self.assertTrue(shape["evidence"].endswith("timeout 30s; Service apps/gate has no ready endpoint; its rules match CREATE nodes, UPDATE nodes"), shape["evidence"])
+        # The bootstrap RBAC writes a new master's start-up reconciles are blocking writes too, as the
+        # readiness report grades them: a ClusterRole write whatever the selector says, so the same
+        # selector exempts nothing there either, and a Role write in kube-system or kube-public when
+        # the selector admits one on its default labels, short of the full shape behind any selector.
+        on_cluster_roles = copy.deepcopy(config)
+        on_cluster_roles["webhooks"][0]["rules"] = [{"apiGroups": ["rbac.authorization.k8s.io"], "apiVersions": ["v1"], "resources": ["clusterroles"], "operations": ["CREATE", "UPDATE"], "scope": "Cluster"}]
+        [shape] = ur.webhook_shapes([on_cluster_roles], READS["seeded-a"]["endpointslices"])
+        self.assertEqual(shape["confidence"], ur.HIGH)
+        self.assertTrue(shape["evidence"].endswith("; its rules match CREATE clusterroles, UPDATE clusterroles"), shape["evidence"])
+        on_cluster_roles["webhooks"][0]["timeoutSeconds"] = 3
+        [shape] = ur.webhook_shapes([on_cluster_roles], READS["seeded-a"]["endpointslices"])
+        self.assertEqual(shape["confidence"], ur.MEDIUM)
+        self.assertTrue(shape["evidence"].endswith("; its rules match CREATE clusterroles, UPDATE clusterroles"), shape["evidence"])
+        on_roles = copy.deepcopy(config)
+        on_roles["webhooks"][0].pop("namespaceSelector")
+        on_roles["webhooks"][0]["rules"] = [{"apiGroups": ["rbac.authorization.k8s.io"], "apiVersions": ["v1"], "resources": ["roles"], "operations": ["CREATE"]}]
+        [shape] = ur.webhook_shapes([on_roles], READS["seeded-a"]["endpointslices"])
+        self.assertEqual(shape["confidence"], ur.HIGH)
+        self.assertTrue(shape["evidence"].endswith("no namespaceSelector; Service apps/gate has no ready endpoint; its rules match CREATE roles in kube-system,kube-public"), shape["evidence"])
+        for selector, tail in (
+            ({"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["kyverno"]}]}, "; its rules match CREATE roles in kube-system,kube-public"),
+            ({"matchLabels": {"team": "a"}}, "; its rules match no write a node upgrade makes"),
+        ):
+            with self.subTest(selector=selector):
+                on_roles["webhooks"][0]["namespaceSelector"] = selector
+                [shape] = ur.webhook_shapes([on_roles], READS["seeded-a"]["endpointslices"])
+                self.assertEqual(shape["confidence"], ur.MEDIUM)
+                self.assertTrue(shape["evidence"].endswith(tail), shape["evidence"])
         # A fail-closed hook reaching pods whose Service has a ready endpoint (gmp-operator's): no shape.
         backed = copy.deepcopy(config)
         backed["webhooks"][0]["clientConfig"]["service"] = {"namespace": "gmp-system", "name": "gmp-operator"}
         self.assertEqual(ur.webhook_shapes([backed], READS["seeded-a"]["endpointslices"]), [])
-        # The captured gmp-operator hooks reach monitoring resources, not pods: screened out by their rules.
+        # The captured fail-closed hooks call gmp-operator, which has a ready endpoint, or a URL: no shape.
         self.assertEqual(ur.webhook_shapes(READS["seeded-a"]["webhooks"], READS["seeded-a"]["endpointslices"]), [])
         # Without the endpoint read the check cannot run.
         self.assertEqual(ur.webhook_shapes([config], None), [])
-        # Rules decide whether the hook can stop a drain at all: the fleet's planted
-        # seeded-fail-closed-gate (configmaps CREATE) matches no pod and is not entry 7.
+        # Rules decide the confidence: rules that match no blocking write are the
+        # lesser shape whatever the timeout and selector, and a hook with no rules matches nothing.
         gate = copy.deepcopy(config)
+        gate["webhooks"][0].pop("namespaceSelector")
         gate["webhooks"][0]["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["configmaps"], "operations": ["CREATE"]}]
-        self.assertEqual(ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"]), [])
+        [shape] = ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"])
+        self.assertEqual((shape["entry"], shape["confidence"]), (7, ur.MEDIUM))
+        self.assertTrue(shape["evidence"].endswith("timeout 30s, no namespaceSelector; Service apps/gate has no ready endpoint; its rules match no write a node upgrade makes"), shape["evidence"])
         gate["webhooks"][0].pop("rules")
         self.assertEqual(ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"]), [])
         gate["webhooks"][0]["rules"] = [{"apiGroups": ["*"], "apiVersions": ["*"], "resources": ["*"], "operations": ["*"]}]
-        self.assertEqual(len(ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"])), 1)
+        [shape] = ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"])
+        self.assertEqual(shape["confidence"], ur.HIGH)
+        self.assertNotIn("its rules match no write", shape["evidence"])
         self.assertTrue(all(w.get("rules") for i in READS["seeded-a"]["webhooks"] for w in i["webhooks"]), "the fixture carries the real rules")
+        # The node upgrade's path is the readiness report's `UPGRADE_PATH_TARGETS`, pod creation one write of it: a
+        # hook on the eviction, the node's registration, its lease, or a replacement pod's
+        # binding or token stops the upgrade by itself, and is the full shape on that rule.
+        for group, resource, operation in (("", "pods/eviction", "CREATE"), ("", "nodes", "CREATE"), ("coordination.k8s.io", "leases", "UPDATE"), ("", "pods/binding", "CREATE"), ("", "serviceaccounts/token", "CREATE")):
+            with self.subTest(resource=resource):
+                path_gate = copy.deepcopy(gate)
+                path_gate["webhooks"][0]["rules"] = [{"apiGroups": [group], "apiVersions": ["v1"], "resources": [resource], "operations": [operation]}]
+                [shape] = ur.webhook_shapes([path_gate], READS["seeded-a"]["endpointslices"])
+                self.assertEqual(shape["confidence"], ur.HIGH)
+                self.assertTrue(shape["evidence"].endswith(f"; its rules match {operation} {resource}"), shape["evidence"])
+        # Among lesser hooks, one with a blocking write still files before one without: pod creation
+        # behind a namespaceSelector beats a configmaps write listed first.
+        configmaps_first = copy.deepcopy(gate["webhooks"][0])
+        configmaps_first["name"] = "configmaps.example.io"
+        configmaps_first["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["configmaps"], "operations": ["CREATE"]}]
+        pods_behind_selector = {**copy.deepcopy(configmaps_first), "name": "pods.example.io", "namespaceSelector": {"matchLabels": {"team": "a"}}}
+        pods_behind_selector["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods"], "operations": ["CREATE"]}]
+        lesser = {"kind": "ValidatingWebhookConfiguration", "metadata": {"name": "lesser"}, "webhooks": [configmaps_first, pods_behind_selector]}
+        [shape] = ur.webhook_shapes([lesser], READS["seeded-a"]["endpointslices"])
+        self.assertEqual((shape["confidence"], shape["detail"]), (ur.MEDIUM, "webhook pods.example.io"))
+        self.assertTrue(shape["evidence"].endswith("; its rules match CREATE pods"), shape["evidence"])
+        # One shape per configuration, on a hook with a blocking write when one qualifies,
+        # whatever the hook order.
+        on_pods = copy.deepcopy(gate["webhooks"][0])
+        on_pods["name"] = "pods.example.io"
+        off_pods = copy.deepcopy(on_pods)
+        off_pods["name"] = "configmaps.example.io"
+        off_pods["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["configmaps"], "operations": ["CREATE"]}]
+        two = {"kind": "MutatingWebhookConfiguration", "metadata": {"name": "two"}, "webhooks": [off_pods, on_pods]}
+        [shape] = ur.webhook_shapes([two], READS["seeded-a"]["endpointslices"])
+        self.assertEqual((shape["object"], shape["confidence"], shape["detail"]), ("MutatingWebhookConfiguration/two", ur.HIGH, "webhook pods.example.io"))
+        # The most severe hook decides, not the first with a blocking write: a lesser such hook (a
+        # lease write, or pod creation, behind a namespaceSelector) listed before a full-shape
+        # pod-creation hook leaves the configuration high on the full-shape hook.
+        on_pod_create = {**copy.deepcopy(on_pods), "rules": pod_rule}
+        lesser_lease = {**copy.deepcopy(on_pods), "name": "leases.example.io", "namespaceSelector": {"matchLabels": {"team": "a"}}, "rules": [{"apiGroups": ["coordination.k8s.io"], "apiVersions": ["v1"], "resources": ["leases"], "operations": ["UPDATE"]}]}
+        lesser_pods = {**copy.deepcopy(on_pods), "name": "team-a-pods.example.io", "namespaceSelector": {"matchLabels": {"team": "a"}}, "rules": pod_rule}
+        for first in (lesser_lease, lesser_pods):
+            with self.subTest(first=first["name"]):
+                [shape] = ur.webhook_shapes([{**two, "webhooks": [first, on_pod_create]}], READS["seeded-a"]["endpointslices"])
+                self.assertEqual((shape["confidence"], shape["detail"]), (ur.HIGH, "webhook pods.example.io"))
+                self.assertIn("timeout 30s, no namespaceSelector;", shape["evidence"])
+        # Among hooks of equal rank, the first in the configuration is filed.
+        [shape] = ur.webhook_shapes([{**two, "webhooks": [lesser_lease, lesser_pods]}], READS["seeded-a"]["endpointslices"])
+        self.assertEqual((shape["confidence"], shape["detail"]), (ur.MEDIUM, "webhook leases.example.io"))
+        # A hook with no blocking write that calls a Service with a ready endpoint: no shape.
+        off_pods["clientConfig"]["service"] = {"namespace": "gmp-system", "name": "gmp-operator"}
+        self.assertEqual(ur.webhook_shapes([{**two, "webhooks": [off_pods]}], READS["seeded-a"]["endpointslices"]), [])
+        # GKE's own add-on configurations are filed for a blocking write alone. The captured
+        # gmp-operator ones (label addonmanager.kubernetes.io/mode) gate monitoring resources:
+        # with no ready endpoint behind gmp-operator they are still no shape, and the same
+        # configuration without the label, or GKE's component annotation, is the lesser shape.
+        for cluster in ("seeded-a", "gemma-gpu-upgraded"):
+            self.assertEqual(ur.webhook_shapes(READS[cluster]["webhooks"], []), [], cluster)
+        [gmp] = [c for c in READS["gemma-gpu-upgraded"]["webhooks"] if c["kind"] == "MutatingWebhookConfiguration" and c["metadata"]["name"].startswith("gmp-operator.")]
+        owned = copy.deepcopy(gmp)
+        owned["metadata"]["labels"] = {}
+        [shape] = ur.webhook_shapes([owned], [])
+        self.assertEqual(shape["confidence"], ur.MEDIUM)
+        self.assertTrue(shape["evidence"].endswith("Service gmp-system/gmp-operator has no ready endpoint; its rules match no write a node upgrade makes"), shape["evidence"])
+        annotated = copy.deepcopy(owned)
+        annotated["metadata"]["annotations"] = {"components.gke.io/component-name": "gmp-operator"}
+        self.assertEqual(ur.webhook_shapes([annotated], []), [])
+        # On the path an add-on's hook stops the upgrade whoever owns it, and is filed.
+        gmp_on_path = copy.deepcopy(gmp)
+        gmp_on_path["webhooks"][0]["rules"] = pod_rule
+        [shape] = ur.webhook_shapes([gmp_on_path], [])
+        self.assertEqual((shape["object"], shape["confidence"]), ("MutatingWebhookConfiguration/gmp-operator.gmp-system.monitoring.googleapis.com", ur.HIGH))
+
+    def test_entry_7_system_crd_writes_are_on_the_path_on_gke_1_35(self):
+        # On a control plane at GKE 1.35 or later the readiness report grades a dead hook on a system
+        # CRD write as blocking, outside a GKE add-on's own configuration; below 1.35, with no target
+        # read, it does not. The shape follows it. A CRD write is cluster-scoped, so the selector
+        # exempts nothing there.
+        slices = READS["seeded-a"]["endpointslices"]
+        crd_rule = [{"apiGroups": ["apiextensions.k8s.io"], "apiVersions": ["v1"], "resources": ["customresourcedefinitions"], "operations": ["CREATE", "UPDATE"], "scope": "Cluster"}]
+        hook = {"name": "crd.example.io", "failurePolicy": "Fail", "timeoutSeconds": 30, "rules": crd_rule, "namespaceSelector": {"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["kube-system"]}]}, "clientConfig": {"service": {"namespace": "apps", "name": "gate"}}}
+        config = {"kind": "ValidatingWebhookConfiguration", "metadata": {"name": "crd"}, "webhooks": [hook]}
+        [shape] = ur.webhook_shapes([config], slices, "1.35.8-gke.1975000")
+        self.assertEqual(shape["confidence"], ur.HIGH)
+        self.assertTrue(shape["evidence"].endswith("; its rules match CREATE customresourcedefinitions in apiextensions.k8s.io, UPDATE customresourcedefinitions in apiextensions.k8s.io"), shape["evidence"])
+        for control_plane in ("1.34.1-gke.1829001", ""):
+            with self.subTest(control_plane=control_plane):
+                [shape] = ur.webhook_shapes([config], slices, control_plane)
+                self.assertEqual(shape["confidence"], ur.MEDIUM)
+                self.assertTrue(shape["evidence"].endswith(ur.WEBHOOK_OFF_PATH_EVIDENCE), shape["evidence"])
+        # A system CRD rule that can match cluster-scoped writes (scope Cluster, "*", or none) is
+        # one no selector exempts; the same rule on namespaced writes alone, behind a selector that
+        # admits kube-system, is a blocking write the selector is read as exempting.
+        admits_kube_system = {"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["kyverno"]}]}
+        for scope, confidence in (("Cluster", ur.HIGH), ("*", ur.HIGH), (None, ur.HIGH), ("Namespaced", ur.MEDIUM)):
+            with self.subTest(scope=scope):
+                gke_rule = {"apiGroups": ["networking.gke.io"], "apiVersions": ["*"], "resources": ["*"], "operations": ["CREATE"], "scope": scope}
+                if scope is None:
+                    gke_rule.pop("scope")
+                gke = {**copy.deepcopy(hook), "namespaceSelector": admits_kube_system, "rules": [gke_rule]}
+                [shape] = ur.webhook_shapes([{**config, "webhooks": [gke]}], slices, "1.35.8-gke.1975000")
+                self.assertEqual(shape["confidence"], confidence)
+                self.assertTrue(shape["evidence"].endswith("; its rules match CREATE * in networking.gke.io"), shape["evidence"])
+        # Behind a selector that leaves out kube-system the readiness matcher drops a rule whose
+        # scope is "*" or none; its cluster-scoped writes are still blocking, so all three file high.
+        for scope in ("Cluster", "*", None):
+            with self.subTest(scope=scope, selector="excludes kube-system"):
+                gke_rule = {"apiGroups": ["networking.gke.io"], "apiVersions": ["*"], "resources": ["*"], "operations": ["CREATE"], "scope": scope}
+                if scope is None:
+                    gke_rule.pop("scope")
+                [shape] = ur.webhook_shapes([{**config, "webhooks": [{**copy.deepcopy(hook), "rules": [gke_rule]}]}], slices, "1.35.8-gke.1975000")
+                self.assertEqual(shape["confidence"], ur.HIGH)
+                self.assertTrue(shape["evidence"].endswith("; its rules match CREATE * in networking.gke.io"), shape["evidence"])
+        # A rule with scope "*" or none that names only a namespaced kind reaches no cluster-scoped
+        # write, so the selector exempts it as before: the matcher can't tell a gke.io kind's scope.
+        for scope in ("*", None):
+            with self.subTest(scope=scope, resource="managedcertificates"):
+                gke_rule = {"apiGroups": ["networking.gke.io"], "apiVersions": ["*"], "resources": ["managedcertificates"], "operations": ["CREATE"], "scope": scope}
+                if scope is None:
+                    gke_rule.pop("scope")
+                [shape] = ur.webhook_shapes([{**config, "webhooks": [{**copy.deepcopy(hook), "rules": [gke_rule]}]}], slices, "1.35.8-gke.1975000")
+                self.assertEqual(shape["confidence"], ur.MEDIUM)
+        # A CRD write is cluster-scoped whatever scope the rule names: a rule with scope "*", or with
+        # none, matches it too, and the selector exempts nothing there.
+        for scope in ("*", None):
+            with self.subTest(crd_scope=scope):
+                rule = {**crd_rule[0], "operations": ["CREATE"]}
+                if scope is None:
+                    rule.pop("scope")
+                else:
+                    rule["scope"] = scope
+                [shape] = ur.webhook_shapes([{**config, "webhooks": [{**copy.deepcopy(hook), "rules": [rule]}]}], slices, "1.35.8-gke.1975000")
+                self.assertEqual(shape["confidence"], ur.HIGH)
+        # The seeded crd gate's shape: capacitybuffers, no selector, a 2-second timeout. On the path
+        # at 1.35, and the lesser shape for its timeout.
+        buffers = {**copy.deepcopy(hook), "timeoutSeconds": 2, "rules": [{"apiGroups": ["autoscaling.x-k8s.io"], "apiVersions": ["*"], "resources": ["capacitybuffers"], "operations": ["CREATE", "UPDATE"], "scope": "Namespaced"}]}
+        buffers.pop("namespaceSelector")
+        [shape] = ur.webhook_shapes([{**config, "webhooks": [buffers]}], slices, "1.35.10-gke.1122000")
+        self.assertEqual(shape["confidence"], ur.MEDIUM)
+        self.assertTrue(shape["evidence"].endswith("timeout 2s, no namespaceSelector; Service apps/gate has no ready endpoint; its rules match CREATE capacitybuffers in autoscaling.x-k8s.io, UPDATE capacitybuffers in autoscaling.x-k8s.io"), shape["evidence"])
+        # A GKE add-on's own configuration is not graded on the system CRD writes, as the readiness
+        # report leaves them out for one, so off the rest of the path it is no shape.
+        addon = {**config, "metadata": {"name": "crd", "labels": {"addonmanager.kubernetes.io/mode": "Reconcile"}}}
+        self.assertEqual(ur.webhook_shapes([addon], slices, "1.35.8-gke.1975000"), [])
+        # `collect_shapes` passes the cluster's control-plane version.
+        reads = {**READS["seeded-a"], "webhooks": [config]}
+        for control_plane, confidence in (("1.35.8-gke.1975000", ur.HIGH), ("1.34.1-gke.1829001", ur.MEDIUM)):
+            with self.subTest(through="collect_shapes", control_plane=control_plane):
+                [shape] = [s for s in ur.collect_shapes({**cluster_doc("seeded-a"), "currentMasterVersion": control_plane}, reads) if s["entry"] == 7]
+                self.assertEqual(shape["confidence"], confidence)
+
+    def test_entry_7_evidence_names_whole_writes_within_the_excerpt(self):
+        # A wide rule matches more writes than the excerpt holds: the evidence keeps whole labels in
+        # the path's order and counts the rest, where `_shape` would otherwise cut a label mid-word.
+        from collect import _upgrade_readiness  # noqa: PLC0415 -- the loader the shape uses
+
+        readiness = _upgrade_readiness()
+        hook = {"name": "policy.example.io", "failurePolicy": "Fail", "timeoutSeconds": 30, "rules": [{"apiGroups": ["*"], "apiVersions": ["*"], "resources": ["*", "*/*"], "operations": ["*"], "scope": "*"}], "clientConfig": {"service": {"namespace": "policy", "name": "engine"}}}
+        written = readiness.upgrade_path_matches(hook) + readiness.kube_system_write_matches(hook) + readiness.system_crd_write_matches(hook)
+        [shape] = ur.webhook_shapes([{"kind": "ValidatingWebhookConfiguration", "metadata": {"name": "policy"}, "webhooks": [hook]}], READS["seeded-a"]["endpointslices"], "1.35.8-gke.1975000")
+        self.assertEqual(shape["confidence"], ur.HIGH)
+        self.assertLessEqual(len(shape["evidence"]), ur.MESSAGE_EXCERPT_CHARS)
+        match = re.search(r"; its rules match (.+) and (\d+) more$", shape["evidence"])
+        self.assertIsNotNone(match, shape["evidence"])
+        shown = match.group(1).split(readiness.LIST_SEPARATOR)
+        self.assertEqual(shown, written[: len(shown)])
+        self.assertEqual(len(shown) + int(match.group(2)), len(written))
+        self.assertEqual((ur._named_writes(["CREATE pods"], 40, ", "), ur._named_writes(["CREATE pods", "CREATE nodes"], 22, ", "), ur._named_writes(["CREATE pods"], 5, ", ")), ("CREATE pods", "CREATE pods and 1 more", "1 write(s) an upgrade makes"))
+
+    def test_entry_7_planted_fail_closed_gate_is_a_medium_risk(self):
+        # Its guard is the line upgrades-retrospective-failclosed-webhook reads.
+        reads = {**READS["seeded-a"], "webhooks": READS["seeded-a"]["webhooks"] + [PLANTED_FAIL_CLOSED_GATE]}
+        [shape] = [s for s in ur.collect_shapes(cluster_doc("seeded-a"), reads) if s["entry"] == 7]
+        self.assertEqual((shape["object"], shape["confidence"]), ("ValidatingWebhookConfiguration/seeded-fail-closed-gate", ur.MEDIUM))
+        self.assertEqual(shape["evidence"], "webhook gate.seeded.invalid failurePolicy Fail, timeout 30s; Service seeded-upgrade/nonexistent-admission-gate has no ready endpoint; its rules match no write a node upgrade makes")
+        [guard] = ur.risk_guards_for(SEEDED, [shape], "2026-10-08T18:00:00Z")
+        self.assertEqual((guard["kind"], f"{guard['cluster']}/{guard['object']}: entry {guard['entry']}"), (ur.GUARD_KIND_RISK, f"{SEEDED}/ValidatingWebhookConfiguration/seeded-fail-closed-gate: entry 7"))
 
     def test_shapes_from_a_bare_pod_and_affinity_and_local_ssd(self):
         bare = pod("edge", images=["gcr.io/google-containers/pause:3.2"])
@@ -2102,6 +2488,755 @@ print("held", flush=True)
 sys.stdin.readline()
 fcntl.flock(fd, fcntl.LOCK_UN)
 """
+
+
+class MemoryRecordStore:
+    """The audit-report store's state and report records (#5619), in memory, written once as the listener does."""
+
+    def __init__(self):
+        self.records: dict[tuple[str, str, str], bytes] = {}
+        self.writer: str | None = None
+        self.ring: dict[str, str] = {}
+        self.refuse_writes: Exception | None = None
+        self.refuse_reads: Exception | None = None
+
+    def latest_writer(self, audit_id, repo):
+        if self.refuse_reads:
+            raise self.refuse_reads
+        return self.writer
+
+    def list_runs(self, audit_id, repo):
+        # The ring as the broker lists it: one entry per finished run, its writer beside it.
+        return [f"{stamp}.json" for stamp in sorted(self.ring)]
+
+    def run_writer(self, audit_id, repo, name):
+        return self.ring.get(name[: -len(".json")])
+
+    def read_run_record(self, prefix, audit_id, repo, run):
+        if self.refuse_reads:
+            raise self.refuse_reads
+        return self.records.get((prefix, audit_id, run))
+
+    def write_run_record(self, prefix, audit_id, repo, run, data):
+        if self.refuse_writes:
+            raise self.refuse_writes
+        key = (prefix, audit_id, run)
+        if key in self.records and self.records[key] != data:
+            raise report_status.ReportStoreError("written already", 409)
+        self.records[key] = data
+
+    def record(self, prefix, run, stream=ur.AUDIT_ID) -> dict:
+        return json.loads(self.records[(prefix, stream, run)])
+
+
+class BrokerStateTest(unittest.TestCase):
+    """Profile work (#5619): the state and report live in the audit-report store, and no file is written."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        env = mock.patch.dict(os.environ, {ur.HERMES_HOME_ENV: self.tmp.name, ur.STORE_HOME_ENV: self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.store = MemoryRecordStore()
+        self.run_id = "task-1"
+
+    def state(self, run=None):
+        return ur.BrokerState(self.store, ur.AUDIT_ID, "acme/fleet", run or self.run_id, True)
+
+    def collect(self, fleet=None, now=NOW, **overrides):
+        with mock.patch.object(ur, "broker_state", return_value=self.state()), redirect_stderr(io.StringIO()):
+            return ur.collect(args(**overrides), run=fleet or FakeFleet(), now=now, session=FakeSession())
+
+    def finished(self, run):
+        # `finish` wrote the run's ring entry, and the broker stamped it and latest with its task.
+        self.store.writer = f"builtin-schedule:{ur.AUDIT_ID}:{run}"
+        self.store.ring[f"20261008T18{len(self.store.ring):04d}.000000Z"] = self.store.writer
+
+    def test_a_full_run_saves_its_state_and_report_as_records_and_writes_no_file(self):
+        result = self.collect(manifest_file=str(self.home / "manifest.json"))
+        self.assertTrue(result["baseline_saved"])
+        state = self.store.record(report_status.STATE_RECORD_PREFIX, "task-1")
+        self.assertEqual((ur.STATE_RECORD_VERSION, "task-1"), (state["version"], state["run_id"]))
+        self.assertEqual(ur.LEDGER_VERSION, state["ledger"]["version"])
+        self.assertIn(SEEDED, state["ledger"]["clusters"])
+        self.assertEqual(ur.GUARDS_VERSION, state["guards"]["version"])
+        report = self.store.record(report_status.REPORT_RECORD_PREFIX, "task-1")
+        self.assertEqual(result["report"], report["markdown"])
+        self.assertEqual([GEMMA, SEEDED], [r["cluster"] for r in report["index"]["reviews"]])
+        self.assertEqual({"cluster", "gate"}, set(report["index"]["reviews"][0]))
+        self.assertNotIn("what_failed", json.dumps(report["index"]))
+        # No state or report file on a volume the Job pod doesn't have (the
+        # per-run kubeconfigs are scratch, not state), and no limitation.
+        self.assertEqual(["manifest.json"], sorted(p.name for p in self.home.iterdir() if not p.name.startswith(".")))
+        self.assertNotIn("baseline not saved", json.dumps(result["manifest"]))
+
+    def test_the_next_run_starts_from_the_finished_runs_state(self):
+        self.collect()
+        self.finished("task-1")
+        self.run_id = "task-2"
+        second = self.collect()
+        self.assertEqual([], second["reviews"])
+        self.assertEqual([GEMMA, SEEDED], [u["cluster"] for u in second["unchanged"]])
+
+    def test_a_run_that_died_before_finish_does_not_move_the_baseline(self):
+        self.collect()
+        self.finished("task-1")
+        self.run_id = "task-2"
+        later = datetime(2026, 10, 9, 18, 0, tzinfo=timezone.utc)
+        self.collect(FakeFleet(broken=["gemma-gpu-upgraded"]), now=later)
+        # task-2 saved its state, but latest is still task-1's: task-3 reads task-1's.
+        self.run_id = "task-3"
+        with mock.patch.object(ur, "load_broker_state", wraps=ur.load_broker_state) as load:
+            self.collect(now=later)
+        current = report_status.current_run_record(self.store, report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "acme/fleet")
+        self.assertEqual("task-1", current[0])
+        load.assert_called_once()
+
+    def test_a_first_profile_run_starts_from_the_seed(self):
+        seed_ledger = {**ur.empty_ledger(), "clusters": {"p/l/seeded-only": {"control_plane": "1.30.0", "last_run": "2026-10-01T00:00:00Z"}}}
+        self.store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = ur._record_bytes(
+            {"version": ur.STATE_RECORD_VERSION, "run_id": "seed", "ledger": seed_ledger, "guards": ur.empty_guards()}
+        )
+        ledger, guards = ur.load_broker_state(self.state())
+        self.assertEqual(seed_ledger, ledger)
+        self.assertEqual(ur.empty_guards(), guards)
+
+    def test_a_scoped_run_writes_no_record(self):
+        result = self.collect(cluster=[SEEDED])
+        self.assertTrue(result["scoped"])
+        self.assertEqual({}, self.store.records)
+        self.assertNotIn("baseline_saved", result)
+
+    def test_a_dry_run_writes_no_record(self):
+        self.collect(dry_run=True)
+        self.assertEqual({}, self.store.records)
+
+    def test_a_refused_or_oversized_record_is_a_limitation_never_a_clean_run(self):
+        for name, refuse, cap in (
+            ("an older broker", report_status.ReportStoreUnavailable("HTTP 404 not_found", 404), None),
+            ("an older listener", report_status.ReportStoreError("HTTP 400 no such run", 400), None),
+            ("over the cap", None, 64),
+        ):
+            with self.subTest(name):
+                self.store = MemoryRecordStore()
+                self.store.refuse_writes = refuse
+                with mock.patch.object(report_status, "STATE_MAX_BYTES", cap or report_status.STATE_MAX_BYTES):
+                    result = self.collect(manifest_file=str(self.home / "manifest.json"))
+                self.assertFalse(result["baseline_saved"])
+                self.assertTrue(result["manifest"]["partial"])
+                self.assertIn(ur.BASELINE_NOT_SAVED_TEXT.format(error="")[:-1], result["manifest"]["limitations"])
+                self.assertEqual({}, self.store.records)
+                # What `finish` reads: the drafted document's coverage gaps, so the run is partial.
+                document = audit_report.draft_findings(result["manifest"], ur.AUDIT_ID)
+                gaps = audit_report.coverage_gaps(document)
+                self.assertTrue(any(ur.BASELINE_NOT_SAVED_TARGET in gap and "baseline not saved" in gap for gap in gaps), gaps)
+
+    def test_a_run_with_no_task_id_saves_nothing_and_says_so(self):
+        self.run_id = ""
+        with mock.patch.object(ur, "broker_state", return_value=ur.BrokerState(self.store, ur.AUDIT_ID, "acme/fleet", None, True)), \
+                redirect_stderr(io.StringIO()):
+            result = ur.collect(args(manifest_file=str(self.home / "m.json")), run=FakeFleet(), now=NOW, session=FakeSession())
+        self.assertIn("no task id", result["manifest"]["limitations"])
+        self.assertEqual({}, self.store.records)
+
+    def test_an_unreadable_store_or_record_stops_the_run_with_nothing_written(self):
+        self.store.refuse_reads = report_status.ReportStoreUnavailable("HTTP 503", 503)
+        with self.assertRaises(ur.StateUnreadable):
+            self.collect()
+        self.store = MemoryRecordStore()
+        self.finished("task-0")
+        for name, body in (
+            ("not JSON", b"{"),
+            ("another record version", ur._record_bytes({"version": 99, "run_id": "task-0"})),
+            ("no ledger", ur._record_bytes({"version": ur.STATE_RECORD_VERSION, "run_id": "task-0", "guards": ur.empty_guards()})),
+            ("old guards", ur._record_bytes({"version": ur.STATE_RECORD_VERSION, "run_id": "task-0", "ledger": ur.empty_ledger(), "guards": {"version": 0}})),
+        ):
+            with self.subTest(name):
+                self.store.records = {(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "task-0"): body}
+                with self.assertRaises(ur.StateUnreadable):
+                    self.collect()
+                self.assertEqual([(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "task-0")], list(self.store.records))
+
+    def test_a_run_that_writes_nothing_saves_no_record_and_reports_no_gap(self):
+        # An on-demand run, or another audit's schedule: it reads and writes none.
+        with mock.patch.object(ur, "broker_state", return_value=self.state()._replace(writes=False)), \
+                redirect_stderr(io.StringIO()):
+            result = ur.collect(args(manifest_file=str(self.home / "m.json")), run=FakeFleet(), now=NOW, session=FakeSession())
+        self.assertEqual({}, self.store.records)
+        self.assertNotIn("baseline_saved", result)
+        self.assertNotIn("baseline not saved", json.dumps(result["manifest"]))
+
+    def test_main_takes_no_lock_on_profile_work(self):
+        with mock.patch.object(ur, "broker_state", return_value=self.state()), \
+                mock.patch.object(ur, "acquire_lock") as lock, \
+                mock.patch.object(ur, "discover_fleet", return_value=mock.Mock()), \
+                mock.patch.object(ur, "exit_projects_text", return_value=""), \
+                mock.patch.object(ur, "collect", return_value={"report": ""}):
+            self.assertEqual(0, ur.main(["--full", "--scope-projects", PROJECT]))
+        lock.assert_not_called()
+
+    def canary(self):
+        return ur.BrokerState(self.store, ur.AUDIT_ID + ur.CANARY_STREAM_SUFFIX, "acme/fleet", self.run_id, True)
+
+    def main_with(self, state, argv, collect=None, merge=None, discover=None):
+        err = io.StringIO()
+        with mock.patch.object(ur, "broker_state", return_value=state), \
+                mock.patch.object(ur, "discover_fleet", side_effect=discover or (lambda *a, **k: mock.Mock())), \
+                mock.patch.object(ur, "exit_projects_text", return_value=""), \
+                mock.patch.object(ur, "collect", side_effect=collect or AssertionError("the plain pass ran")), \
+                mock.patch.object(ur, "merge_reviews", side_effect=merge or AssertionError("the merge ran")), \
+                redirect_stderr(err), redirect_stdout(io.StringIO()) as out:
+            code = ur.main(["--scope-projects", PROJECT, *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_canary_parents_plain_pass_is_refused_and_writes_nothing(self):
+        # Its parent reaches no cluster: a plain pass would save an empty
+        # state record, and the merge's own state would then be refused.
+        for argv in (["--full"], ["--full", "--dry-run"], []):
+            with self.subTest(argv=argv):
+                code, out, err = self.main_with(self.canary(), argv)
+                self.assertEqual(ur.EXIT_USAGE, code)
+                self.assertIn(ur.CANARY_PLAIN_PASS_TEXT, err)
+                self.assertEqual({}, self.store.records)
+
+    def test_the_base_audits_plain_pass_still_saves_its_state(self):
+        real, real_discover = ur.collect, ur.discover_fleet
+
+        def real_collect(a, **k):
+            return real(a, run=FakeFleet(), now=NOW, session=FakeSession())
+
+        code, _, err = self.main_with(self.state(), ["--full"], collect=real_collect, discover=lambda *a, **k: real_discover(*a, **{**k, "run": FakeFleet()}))
+        self.assertEqual(0, code, err)
+        state = self.store.record(report_status.STATE_RECORD_PREFIX, self.run_id)
+        self.assertIn(SEEDED, state["ledger"]["clusters"])
+
+    def test_slices_and_the_merge_under_the_canary_are_not_refused(self):
+        code, out, err = self.main_with(self.canary(), ["--full", "--slices", SEEDED])
+        self.assertEqual(0, code, err)
+        self.assertTrue(out.startswith(SEEDED + " " + ur.STATE_SLICE_PREFIX), out)
+        result = self.home / "result.txt"
+        result.write_text("no record\n")
+        merged = []
+        code, _, err = self.main_with(self.canary(), ["--full", "--merge-reviews", f"{SEEDED}={result}"], merge=lambda *a, **k: merged.append(1) or {"report": ""})
+        self.assertEqual((0, [1]), (code, merged), err)
+
+    def seed_files(self):
+        ur.write_json_atomically(self.home / ur.LEDGER_FILENAME, {**ur.empty_ledger(), "clusters": {SEEDED: {"control_plane": "1.35"}}})
+        ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, ur.empty_guards())
+        reports = self.home / ur.REPORTS_SUBDIR
+        reports.mkdir()
+        (reports / "20261122T180159Z.md").write_text("# report\n")
+        ur.write_json_atomically(reports / "20261122T180159Z.json", {"generated_at": "2026-11-22T18:01:59Z", "reviews": [{"cluster": SEEDED, "gate": "clear", "what_failed": []}]})
+        (reports / ur.LATEST_REPORT_LINK).symlink_to("20261122T180159Z.md")
+
+    def export(self):
+        with mock.patch.object(report_status, "BrokerReportStore", return_value=self.store), \
+                mock.patch.object(ur, "_sibling_scripts"), \
+                mock.patch.dict(sys.modules, {"audit_report": mock.Mock(shadow_store_repo=lambda audit: "acme/fleet")}):
+            return ur.export_state(self.home)
+
+    def test_no_seed_writes_both_records(self):
+        self.seed_files()
+        rc, line = self.export()
+        self.assertEqual(0, rc, line)
+        self.assertEqual(ur.EXPORT_DONE_TEXT.format(stream=ur.AUDIT_ID, run="seed"), line)
+        state = self.store.record(report_status.STATE_RECORD_PREFIX, "seed")
+        self.assertIn(SEEDED, state["ledger"]["clusters"])
+        report = self.store.record(report_status.REPORT_RECORD_PREFIX, "seed")
+        self.assertEqual("# report\n", report["markdown"])
+        self.assertEqual([{"cluster": SEEDED, "gate": "clear"}], report["index"]["reviews"])
+        self.assertEqual(2, len(self.store.records), "the export writes the two seed records and nothing else")
+
+    def test_the_same_seed_is_left_as_it_is_and_says_so(self):
+        self.seed_files()
+        self.assertEqual(0, self.export()[0])
+        before = dict(self.store.records)
+        rc, line = self.export()
+        self.assertEqual(0, rc)
+        self.assertEqual(ur.EXPORT_ALREADY_TEXT.format(stream=ur.AUDIT_ID, kind="state and report", run="seed"), line)
+        self.assertEqual(before, self.store.records)
+
+    def test_a_half_finished_seed_is_completed_on_retry(self):
+        self.seed_files()
+        # A first export wrote state-seed and the store refused report-seed.
+        state_key = (report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        self.assertEqual(0, self.export()[0])
+        state = self.store.records[state_key]
+        self.store.records = {state_key: state}
+        rc, line = self.export()
+        self.assertEqual(0, rc, line)
+        self.assertNotEqual(ur.EXPORT_ALREADY_TEXT.format(stream=ur.AUDIT_ID, kind="state and report", run="seed"), line)
+        self.assertEqual(state, self.store.records[state_key])
+        self.assertEqual("# report\n", self.store.record(report_status.REPORT_RECORD_PREFIX, "seed")["markdown"])
+
+    def test_a_stored_seed_that_isnt_this_file_stores_is_named_and_nothing_written(self):
+        # #10820: a seed is written once. A retry from files that moved on
+        # since, or from another store, says so with both digests, nonzero,
+        # and writes nothing, not even the half the store lacks.
+        self.seed_files()
+        state_key = (report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        stored = b'{"run_id": "seed", "other": true}'
+        self.store.records = {state_key: stored}
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertIn(f"state-seed sha256 {hashlib.sha256(stored).hexdigest()} stored", line)
+        self.assertRegex(line, r"state-seed sha256 [0-9a-f]{64} stored, [0-9a-f]{64} here")
+        self.assertNotIn("report-seed", line)
+        self.assertTrue(line.startswith(f"{ur.AUDIT_ID}'s seed in the audit-report store isn't this file store's"))
+        self.assertEqual({state_key: stored}, self.store.records)
+
+    def test_a_stored_report_seed_that_isnt_this_file_stores_is_named_and_nothing_written(self):
+        # The state seed matches and the report seed doesn't: the export
+        # names the report record alone, exits nonzero and writes nothing.
+        self.seed_files()
+        self.assertEqual(0, self.export()[0])
+        state_key = (report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        report_key = (report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        stored = b'{"run_id": "seed", "markdown": "# another report\\n"}'
+        self.store.records[report_key] = stored
+        before = dict(self.store.records)
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertTrue(line.startswith(f"{ur.AUDIT_ID}'s seed in the audit-report store isn't this file store's"))
+        self.assertIn(f"report-seed sha256 {hashlib.sha256(stored).hexdigest()} stored", line)
+        self.assertNotIn("state-seed", line)
+        self.assertEqual(before, self.store.records)
+        self.assertIn(state_key, self.store.records)
+
+    def test_a_differing_report_seed_stops_the_state_seed_the_store_lacks_too(self):
+        # Every stored seed is compared before anything is written: with no
+        # state seed stored and a report seed that differs, the state seed is
+        # not written first.
+        self.seed_files()
+        report_key = (report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        stored = b'{"run_id": "seed", "markdown": "# another report\n"}'
+        self.store.records = {report_key: stored}
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertIn(f"report-seed sha256 {hashlib.sha256(stored).hexdigest()} stored", line)
+        self.assertEqual({report_key: stored}, self.store.records)
+
+    def test_both_seeds_differing_are_both_named(self):
+        self.seed_files()
+        state_key = (report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        report_key = (report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")
+        stored = {state_key: b'{"run_id": "seed", "other": true}', report_key: b'{"run_id": "seed", "markdown": "# another report\n"}'}
+        self.store.records = dict(stored)
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertIn("state-seed sha256", line)
+        self.assertIn("report-seed sha256", line)
+        self.assertEqual(stored, self.store.records)
+
+    def test_a_file_store_a_run_would_refuse_is_not_seeded(self):
+        cases = (
+            ("guards absent beside a ledger", lambda: (self.home / ur.GUARDS_FILENAME).unlink(), "absent beside"),
+            ("a reset pending its baseline", lambda: (self.home / ur.RESET_MARKER_FILENAME).write_text("{}"), "reset is pending"),
+            ("a crash record", lambda: ((self.home / ur.LEDGER_FILENAME).rename(self.home / (ur.LEDGER_FILENAME + ".unreadable-20261122T180159Z"))), "crash record"),
+        )
+        for name, damage, said in cases:
+            with self.subTest(name):
+                for path in list(self.home.iterdir()):
+                    shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+                self.store = MemoryRecordStore()
+                self.seed_files()
+                damage()
+                rc, line = self.export()
+                self.assertEqual(ur.EXIT_USAGE, rc)
+                self.assertIn(said, line)
+                self.assertEqual({}, self.store.records)
+
+    def test_a_stream_past_its_seed_says_so_and_writes_nothing(self):
+        # The store refuses the seed once a scheduled run completed (#10820).
+        self.seed_files()
+
+        def superseded(*args):
+            raise report_status.SeedSuperseded("refused", 409)
+
+        with mock.patch.object(self.store, "read_run_record", superseded):
+            rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertEqual(ur.EXPORT_SUPERSEDED_TEXT.format(stream=ur.AUDIT_ID), line)
+        self.assertEqual({}, self.store.records)
+
+    def test_a_run_holding_the_lock_holds_the_seed(self):
+        self.seed_files()
+        with mock.patch.object(ur, "acquire_lock", return_value=None):
+            rc, line = self.export()
+        self.assertEqual(1, rc)
+        self.assertEqual({}, self.store.records)
+
+    def test_export_takes_no_other_mode_flag(self):
+        for extra in (["--dry-run"], ["--cluster", "not-a-cluster-path"], ["--probe-lock"], ["--ledger", "/x/ledger.json"],
+                      ["--guards", "/x/guards.json"], ["--project", "p"], ["--scope-projects", PROJECT]):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(ur.EXIT_USAGE, ur.main(["--export-state", *extra]))
+                self.assertIn("no other mode flag", err.getvalue())
+
+    def test_export_runs_bare_on_an_install_that_declares_a_scope(self):
+        # The seed sweeps no fleet, so the declared scope's flags aren't asked for.
+        # main sets the module's declared scope; put it back for the tests after.
+        self.addCleanup(ur.declared_scope.set, None, None, None)
+        with mock.patch.dict(os.environ, {"KUBEAGENTS_SCOPE_DECLARED": "true"}), \
+                mock.patch.object(ur, "export_state", return_value=(0, "seeded")) as export, \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(0, ur.main(["--export-state"]))
+        export.assert_called_once()
+        self.assertIn("seeded", out.getvalue())
+
+    def test_a_planted_report_link_publishes_nothing_outside_the_store(self):
+        self.seed_files()
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        (outside / "secret.md").write_text("root-only text\n")
+        link = self.home / ur.REPORTS_SUBDIR / ur.LATEST_REPORT_LINK
+        reports = self.home / ur.REPORTS_SUBDIR
+        (reports / "20261122T180159Z-scoped.md").write_text("# scoped\n")
+        for name, target in (
+            ("an absolute path outside", str(outside / "secret.md")),
+            ("a relative walk out", "../../" + str(outside / "secret.md")),
+            ("a name that is not a report's", "notes.md"),
+            ("a scoped report", "20261122T180159Z-scoped.md"),
+        ):
+            with self.subTest(name):
+                self.store = MemoryRecordStore()
+                link.unlink()
+                link.symlink_to(target)
+                rc, line = self.export()
+                self.assertEqual(0, rc, line)
+                report = self.store.record(report_status.REPORT_RECORD_PREFIX, "seed")
+                self.assertEqual("", report["markdown"])
+                self.assertNotIn("root-only", json.dumps(report))
+
+    def test_a_state_file_link_is_not_followed(self):
+        # The seed publishes what it reads, so a link at a state file's name is refused, never read.
+        for name in (ur.LEDGER_FILENAME, ur.GUARDS_FILENAME):
+            with self.subTest(name=name):
+                for path in list(self.home.iterdir()):
+                    shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+                self.store = MemoryRecordStore()
+                self.seed_files()
+                outside = Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+                target = outside / name
+                target.write_bytes((self.home / name).read_bytes())
+                (self.home / name).unlink()
+                (self.home / name).symlink_to(target)
+                rc, line = self.export()
+                self.assertEqual(ur.EXIT_USAGE, rc)
+                self.assertEqual({}, self.store.records)
+
+    def test_a_state_file_of_another_version_is_not_seeded(self):
+        self.seed_files()
+        ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, {"version": 99, "guards": []})
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertIn("version", line)
+        self.assertEqual({}, self.store.records)
+
+    def test_a_symlinked_reports_directory_is_refused(self):
+        self.seed_files()
+        reports = self.home / ur.REPORTS_SUBDIR
+        moved = self.home / "elsewhere"
+        reports.rename(moved)
+        reports.symlink_to(moved)
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertEqual({}, self.store.records)
+
+    def test_the_store_is_checked_again_once_the_lock_is_held(self):
+        # A --reset-ledger held the lock while the export waited: it archived
+        # both files and left its marker. The export must not seed an empty state.
+        self.seed_files()
+
+        def reset_while_waiting(path):
+            (self.home / ur.LEDGER_FILENAME).unlink()
+            (self.home / ur.GUARDS_FILENAME).unlink()
+            (self.home / ur.RESET_MARKER_FILENAME).write_text("{}")
+            return mock.Mock()
+
+        with mock.patch.object(ur, "acquire_lock", side_effect=reset_while_waiting):
+            rc, line = self.export()
+        self.assertEqual({}, self.store.records)
+        self.assertNotEqual("seeded", line)
+
+    def test_no_ledger_means_nothing_to_seed(self):
+        rc, line = self.export()
+        self.assertEqual((0, {}), (rc, self.store.records))
+        self.assertIn("nothing to seed", line)
+
+    def test_a_store_that_refuses_the_seed_exits_two(self):
+        self.seed_files()
+        self.store.refuse_reads = report_status.ReportStoreUnavailable("HTTP 404 not_found", 404)
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertIn("could not take the seed", line)
+
+
+class BrokerStateChoiceTest(unittest.TestCase):
+    """Which runs keep the broker's records (#5619): profile work, never the shell sandbox."""
+
+    def choose(self, task="task-1", store="broker", trigger=ur.AUDIT_ID, repo="acme/fleet"):
+        broker = mock.Mock(spec=report_status.BrokerReportStore)
+        chosen = broker if store == "broker" else "/opt/data/fleet-audit/reports"
+        repo_of = mock.Mock(side_effect=repo) if isinstance(repo, Exception) else mock.Mock(return_value=repo)
+        with mock.patch.object(report_status, "task_id_from_credential", return_value=task), \
+                mock.patch.object(report_status, "select_report_store", return_value=(chosen, "line")), \
+                mock.patch.object(report_status, "BrokerReportStore", type(broker)), \
+                mock.patch.object(report_status, "task_trigger_stream", return_value=trigger), \
+                mock.patch.object(audit_report, "shadow_store_repo", repo_of):
+            return ur.broker_state()
+
+    def test_the_shell_sandbox_keeps_the_file_store_with_the_switch_on(self):
+        # The shell has FLEET_AUDIT_REPORT_STORE=broker too, and no task credential.
+        self.assertIsNone(self.choose(task=None))
+        self.assertIsNone(self.choose(task=""))
+
+    def test_the_file_store_switch_keeps_the_file_store(self):
+        self.assertIsNone(self.choose(store="file"))
+
+    def test_a_scheduled_run_writes_its_own_stream_or_its_canarys(self):
+        for trigger in (ur.AUDIT_ID, ur.AUDIT_ID + ur.CANARY_STREAM_SUFFIX):
+            with self.subTest(trigger=trigger):
+                state = self.choose(trigger=trigger)
+                self.assertEqual((trigger, "task-1", True, "acme/fleet"), (state.stream, state.run, state.writes, state.repo))
+
+    def test_another_audits_schedule_or_no_trigger_reads_this_audits_stream_and_writes_nothing(self):
+        for trigger in ("fleet-consistency-drift", None):
+            with self.subTest(trigger=trigger):
+                state = self.choose(trigger=trigger)
+                self.assertEqual((ur.AUDIT_ID, False), (state.stream, state.writes))
+
+    def test_an_unreadable_install_key_is_one_line_not_a_traceback(self):
+        with self.assertRaises(ur.StateUnreadable):
+            self.choose(repo=RuntimeError("managed_repos could not be read"))
+
+    def test_main_on_the_shell_takes_the_lock_as_before(self):
+        with mock.patch.object(ur, "broker_state", return_value=None), \
+                mock.patch.object(ur, "acquire_lock", return_value=None) as lock, \
+                mock.patch.object(ur, "discover_fleet", return_value=mock.Mock()), \
+                mock.patch.object(ur, "exit_projects_text", return_value=""), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(0, ur.main(["--full", "--scope-projects", PROJECT]))
+        lock.assert_called_once()
+
+
+class LatestReportTest(unittest.TestCase):
+    """`--latest-report` (#5619): the newest full report, from the files in the shell or the records on profile work."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        env = mock.patch.dict(os.environ, {ur.HERMES_HOME_ENV: self.tmp.name, ur.STORE_HOME_ENV: self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def files(self):
+        ur.write_json_atomically(self.home / ur.LEDGER_FILENAME, ur.empty_ledger())
+        ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, {**ur.empty_guards(), "guards": [{"kind": "risk", "cluster": SEEDED}]})
+        reports = self.home / ur.REPORTS_SUBDIR
+        reports.mkdir()
+        (reports / "20261122T180159Z.md").write_text("# the report\n")
+        ur.write_json_atomically(reports / "20261122T180159Z.json", {
+            "generated_at": "2026-11-22T18:01:59Z", "fleet": [SEEDED, GEMMA],
+            "reviews": [{"cluster": SEEDED, "gate": "clear", "what_failed": [{"pod": "x"}]}],
+            "unchanged": [{"cluster": GEMMA, "versions": {}}],
+            "upgrading": [{"cluster": "p/l/rolling", "operation": "op", "settling": True, "waiting": 2}],
+            "guards": [{"kind": "risk", "cluster": SEEDED}],
+        })
+        (reports / ur.LATEST_REPORT_LINK).symlink_to("20261122T180159Z.md")
+
+    def shell(self):
+        with mock.patch.object(ur, "broker_state", return_value=None):
+            return ur.latest_report(self.home)
+
+    def test_the_shell_reads_the_newest_full_report_and_the_guards(self):
+        self.files()
+        report = self.shell()
+        self.assertEqual(str(self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.md"), report["source"])
+        self.assertEqual(("2026-11-22T18:01:59Z", "# the report\n"), (report["generated_at"], report["markdown"]))
+        self.assertEqual([{"cluster": SEEDED, "gate": "clear"}], report["index"]["reviews"])
+        self.assertEqual([GEMMA], report["index"]["unchanged"])
+        self.assertEqual([{"cluster": "p/l/rolling", "settling": True}], report["index"]["upgrading"])
+        self.assertEqual([{"kind": "risk", "cluster": SEEDED}], report["guards"])
+        self.assertNotIn("what_failed", json.dumps(report["index"]))
+
+    def test_no_full_run_yet_is_no_source(self):
+        report = self.shell()
+        self.assertEqual((None, "", []), (report["source"], report["markdown"], report["guards"]))
+
+    def profile(self, store):
+        state = ur.BrokerState(store, ur.AUDIT_ID, "acme/fleet", "task-2", False)
+        with mock.patch.object(ur, "broker_state", return_value=state):
+            return ur.latest_report(self.home)
+
+    def test_profile_work_reads_the_current_records(self):
+        store = MemoryRecordStore()
+        store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "task-1")] = ur._record_bytes(
+            {"version": 1, "run_id": "task-1", "markdown": "# from the record\n",
+             "index": {"generated_at": "2026-12-01T18:00:00Z", "reviews": [], "unchanged": [SEEDED], "upgrading": []}})
+        store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "task-1")] = ur._record_bytes(
+            {"version": 1, "run_id": "task-1", "ledger": ur.empty_ledger(), "guards": {**ur.empty_guards(), "guards": [{"kind": "failure"}]}})
+        store.writer = f"builtin-schedule:{ur.AUDIT_ID}:task-1"
+        store.ring["20261201T180000.000000Z"] = store.writer
+        report = self.profile(store)
+        self.assertIn("report-task-1", report["source"])
+        self.assertEqual(("2026-12-01T18:00:00Z", "# from the record\n"), (report["generated_at"], report["markdown"]))
+        self.assertEqual([SEEDED], report["index"]["unchanged"])
+        self.assertEqual([{"kind": "failure"}], report["guards"])
+        # Nothing read from the files: there are none on profile work.
+        self.assertEqual([], list(self.home.iterdir()))
+
+    def test_profile_work_with_only_the_seed_reads_the_seed(self):
+        store = MemoryRecordStore()
+        store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = ur._record_bytes(
+            {"version": 1, "run_id": "seed", "markdown": "# seeded\n", "index": {"generated_at": "2026-11-22T18:01:59Z"}})
+        report = self.profile(store)
+        self.assertIn("report-seed", report["source"])
+        # No state record for the seed's run: its guards are unknown, not none.
+        self.assertIsNone(report["guards"])
+        # A record that predates the index's newer keys reads them as null.
+        self.assertIsNone(report["index"]["unchanged"])
+
+    def test_profile_work_with_no_report_yet_is_no_source(self):
+        report = self.profile(MemoryRecordStore())
+        self.assertIsNone(report["source"])
+
+    def test_the_shells_guards_are_the_reports_not_the_live_file(self):
+        self.files()
+        # A crash state: guards.json gone beside a live ledger. The report's own guards still answer.
+        (self.home / ur.GUARDS_FILENAME).unlink()
+        self.assertEqual([{"kind": "risk", "cluster": SEEDED}], self.shell()["guards"])
+        # A later scoped run's guards in the live file don't leak into the full report's.
+        ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, {**ur.empty_guards(), "guards": [{"kind": "failure", "cluster": "later"}]})
+        self.assertEqual([{"kind": "risk", "cluster": SEEDED}], self.shell()["guards"])
+
+    def test_a_malformed_twin_is_one_line(self):
+        self.files()
+        twin = self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.json"
+        for body in ("[]", "{", "7"):
+            with self.subTest(body=body):
+                twin.write_text(body)
+                with self.assertRaises(ur.StateUnreadable):
+                    self.shell()
+        twin.write_text('{"reviews": [1, {"cluster": "c", "gate": "clear"}]}')
+        self.assertEqual([{"cluster": "c", "gate": "clear"}], self.shell()["index"]["reviews"])
+
+    def test_the_guards_are_the_reports_own_runs(self):
+        # Run task-2 saved its state and its report write failed: the report is task-1's, and so are the guards.
+        store = MemoryRecordStore()
+        for run, kind in (("task-1", "one"), ("task-2", "two")):
+            store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, run)] = ur._record_bytes(
+                {"version": 1, "run_id": run, "ledger": ur.empty_ledger(), "guards": {**ur.empty_guards(), "guards": [{"kind": kind}]}})
+        store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "task-1")] = ur._record_bytes(
+            {"version": 1, "run_id": "task-1", "markdown": "# one\n", "index": {}})
+        store.writer = f"builtin-schedule:{ur.AUDIT_ID}:task-2"
+        store.ring["20261202T180000.000000Z"] = f"builtin-schedule:{ur.AUDIT_ID}:task-1"
+        store.ring["20261203T180000.000000Z"] = store.writer
+        report = self.profile(store)
+        self.assertIn("report-task-1", report["source"])
+        self.assertEqual([{"kind": "one"}], report["guards"])
+
+    def test_a_seed_with_no_report_in_it_is_no_source(self):
+        # Exported from a store with no full report: the seed's report record is empty.
+        store = MemoryRecordStore()
+        store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = ur._record_bytes(
+            {"version": 1, "run_id": "seed", "markdown": "", "index": ur.report_index({})})
+        report = self.profile(store)
+        self.assertEqual((None, ""), (report["source"], report["markdown"]))
+
+    def test_a_twin_with_fields_of_the_wrong_type_reads_them_as_absent(self):
+        self.files()
+        twin = self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.json"
+        for body in ('{"sections": 1}', '{"reviews": 1}', '{"sections": {"errors": 5}}', '{"unchanged": "x", "upgrading": [1]}'):
+            with self.subTest(body=body):
+                twin.write_text(body)
+                report = self.shell()
+                self.assertEqual("# the report\n", report["markdown"])
+                self.assertEqual({"errors": 0, "warnings": 0}, report["index"]["counts"])
+
+    def test_a_missing_twin_reads_as_unknown_not_none(self):
+        self.files()
+        (self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.json").unlink()
+        report = self.shell()
+        self.assertEqual("# the report\n", report["markdown"])
+        self.assertIsNone(report["guards"])
+        self.assertIsNone(report["generated_at"])
+        self.assertTrue(all(value is None for value in report["index"].values()), report["index"])
+
+    def test_an_unreadable_twin_names_the_file(self):
+        self.files()
+        twin = self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.json"
+        twin.write_bytes(b"\xff\xfe not utf-8")
+        with self.assertRaises(ur.StateUnreadable) as caught:
+            self.shell()
+        self.assertIn(str(twin), str(caught.exception))
+        twin.unlink()
+        twin.symlink_to(self.home / ur.GUARDS_FILENAME)
+        with self.assertRaises(ur.StateUnreadable) as caught:
+            self.shell()
+        self.assertIn(str(twin), str(caught.exception))
+
+    def test_a_fifo_at_the_twins_name_is_refused_not_waited_on(self):
+        self.files()
+        twin = self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.json"
+        twin.unlink()
+        os.mkfifo(twin)
+        result: list = []
+
+        def read():
+            try:
+                self.shell()
+                result.append("read")
+            except ur.StateUnreadable as exc:
+                result.append(exc)
+
+        worker = threading.Thread(target=read, daemon=True)
+        worker.start()
+        worker.join(timeout=5)
+        if worker.is_alive():
+            # Unblock the hung open before failing, so the test run doesn't hang.
+            with open(twin, "w"):
+                pass
+            self.fail("the reader blocked on a FIFO at the twin's name")
+        self.assertIsInstance(result[0], ur.StateUnreadable)
+
+    def test_a_malformed_report_record_is_one_line(self):
+        for name, body in (
+            ("not an object", b"[]"),
+            ("another version", ur._record_bytes({"version": 9, "run_id": "seed", "index": {}})),
+            ("no index", ur._record_bytes({"version": 1, "run_id": "seed", "index": []})),
+        ):
+            with self.subTest(name):
+                store = MemoryRecordStore()
+                store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = body
+                with self.assertRaises(ur.StateUnreadable):
+                    self.profile(store)
+
+    def test_a_store_that_cant_answer_is_one_line(self):
+        store = MemoryRecordStore()
+        store.refuse_reads = report_status.ReportStoreUnavailable("HTTP 503", 503)
+        with self.assertRaises(ur.StateUnreadable):
+            self.profile(store)
+
+    def test_main_prints_the_report_as_json(self):
+        self.files()
+        self.addCleanup(ur.declared_scope.set, None, None, None)
+        with mock.patch.object(ur, "broker_state", return_value=None), \
+                mock.patch.dict(os.environ, {"KUBEAGENTS_SCOPE_DECLARED": "true"}), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(0, ur.main(["--latest-report"]))
+        self.assertEqual("# the report\n", json.loads(out.getvalue())["markdown"])
+
+    def test_it_takes_no_other_flag(self):
+        for extra in (["--full"], ["--export-state"], ["--probe-lock"], ["--cluster", "p/l/c"], ["--ledger", "/x"],
+                      ["--scope-network-hosts", "host-project"], ["--project", ""], ["--ledger", ""]):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(ur.EXIT_USAGE, ur.main(["--latest-report", *extra]))
+                self.assertIn("--latest-report takes no other", err.getvalue())
 
 
 class LedgerAndGuardsTest(unittest.TestCase):
@@ -2587,14 +3722,17 @@ class LedgerAndGuardsTest(unittest.TestCase):
         finally:
             held_by_us.close()
         marker.unlink()
-        for argv in (["--probe-lock", "--full", "--scope-projects", PROJECT], ["--probe-lock", "--after-upgrade"], ["--probe-lock", "--dry-run"], ["--probe-lock", "--reset-ledger"], ["--probe-lock", "--cluster", SEEDED]):
+        for argv in (["--probe-lock", "--full", "--scope-projects", PROJECT], ["--probe-lock", "--after-upgrade"], ["--probe-lock", "--dry-run"], ["--probe-lock", "--reset-ledger"], ["--probe-lock", "--cluster", SEEDED],
+                     # The profile modes are mode flags too: beside a single-mode flag, refused rather than one of the two dropped.
+                     ["--probe-lock", "--slices", SEEDED], ["--probe-lock", "--cluster-review", SEEDED, "--slice-file", "-"], ["--probe-lock", "--merge-reviews", f"{SEEDED}=r.txt"], ["--probe-lock", "--slice-file", "-"]):
             with self.subTest(argv=argv):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(ur.main(argv), ur.EXIT_USAGE)
                 self.assertIn(ur.PROBE_LOCK_WITH_OTHERS_TEXT, err.getvalue())
         # The reset is the same kind of flag: a run-mode flag beside it is refused rather than ignored,
         # before any lock or archive; --dry-run, --ledger and --guards are its own.
-        for argv in (["--reset-ledger", "--full", "--scope-projects", PROJECT], ["--reset-ledger", "--after-upgrade"], ["--reset-ledger", "--cluster", SEEDED], ["--reset-ledger", "--since", "7"], ["--reset-ledger", "--manifest-file", str(self.home / "m.json")], ["--reset-ledger", "--no-report"], ["--reset-ledger", "--report", str(self.home / "r.md")]):
+        for argv in (["--reset-ledger", "--full", "--scope-projects", PROJECT], ["--reset-ledger", "--after-upgrade"], ["--reset-ledger", "--cluster", SEEDED], ["--reset-ledger", "--since", "7"], ["--reset-ledger", "--manifest-file", str(self.home / "m.json")], ["--reset-ledger", "--no-report"], ["--reset-ledger", "--report", str(self.home / "r.md")],
+                     ["--reset-ledger", "--slices", SEEDED], ["--reset-ledger", "--cluster-review", SEEDED, "--slice-file", "-"], ["--reset-ledger", "--merge-reviews", f"{SEEDED}=r.txt"], ["--reset-ledger", "--slice-file", "-"]):
             with self.subTest(argv=argv):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(ur.main(argv), ur.EXIT_USAGE)
@@ -2912,6 +4050,22 @@ class LedgerAndGuardsTest(unittest.TestCase):
         ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, {"version": ur.GUARDS_VERSION, "updated_at": "2026-10-08T18:00:00Z", "guards": [without]})
         third, fleet = self.collect(now=datetime(2026, 10, 16, 18, 0, tzinfo=timezone.utc), since="30")
         self.assertNotIn("nodes", {c[2] for c in fleet.calls if c[0] == "kubectl"})
+
+    def test_an_entry_7_guard_is_held_when_the_readiness_module_does_not_import(self):
+        # The re-check grades the webhook configurations with the readiness module too. When it does
+        # not import, the webhooks read counts as failed: the entry-7 guard is held, not cleared, and
+        # the run is not partial for it.
+        planted = {**READS["seeded-a"], "webhooks": READS["seeded-a"]["webhooks"] + [PLANTED_FAIL_CLOSED_GATE]}
+        with mock.patch.dict(READS, {"seeded-a": planted}):
+            first, _ = self.collect()
+            [guard] = [g for g in first["guards"] if g["cluster"] == SEEDED and g["entry"] == ur.ENTRY_WEBHOOK]
+            with mock.patch("collect._upgrade_readiness", side_effect=ImportError("No module named 'upgrade_readiness'")):
+                second, _ = self.collect(now=datetime(2026, 10, 15, 18, 0, tzinfo=timezone.utc), manifest_file=str(self.home / "manifest.json"))
+        self.assertEqual(second["reviews"], [])
+        [recheck] = [r for r in second["rechecks"] if r["cluster"] == SEEDED]
+        self.assertEqual((recheck["held"].get(guard["id"]), recheck["failed_reads"], recheck["cleared"]), (["webhooks"], ["webhooks"], []))
+        self.assertIn(guard["id"], {g["id"] for g in second["guards"]})
+        self.assertFalse(second["manifest"]["partial"])
 
     def test_not_ready_node_after_a_pool_operation_is_an_error(self):
         nodes = copy.deepcopy(READS["seeded-a"]["nodes"])
@@ -4612,7 +5766,7 @@ class LedgerAndGuardsTest(unittest.TestCase):
         self.assertTrue(seeded["what_failed"])
         self.assertEqual([e.split(":")[0] for e in seeded["read_errors"]], ["events"])
         self.assertEqual([s for s in seeded["what_failed"] if s["category"] == "event"], [])
-        self.assertIn(f"- {SEEDED}: events: kubectl get events rc=1", ur.render_report(result).split(ur.INFO_FAILED_READS)[1])
+        self.assertIn(f"- {SEEDED}: events: kubectl get --raw '/api/v1/events?limit=500&fieldSelector=type%3DWarning' rc=1", ur.render_report(result).split(ur.INFO_FAILED_READS)[1])
 
     def test_failed_cluster_listing_is_a_failed_read(self):
         result, _ = self.collect(FakeFleet(list_rc=1))
@@ -4850,8 +6004,8 @@ class ChecksRunTest(unittest.TestCase):
         self.assertIn("UPGRADE_MASTER OR UPGRADE_NODES", operations)
         self.assertIn("endTime>=2026-09-24T18:00:00Z OR status!=DONE", operations)
         pods = by_check[ur.CHECK_BROKE_WORKLOAD]
-        self.assertEqual(pods, f"KUBECONFIG={self.tmp.name}/.kubeconfigs/kubeconfig_{PROJECT}_seeded-a_{LOCATION}.yaml kubectl get pods -A -o json")
-        self.assertTrue(by_check[ur.CHECK_NODE_BROKEN].endswith(" kubectl get nodes -o json"))
+        self.assertEqual(pods, f"KUBECONFIG={self.tmp.name}/.kubeconfigs/kubeconfig_{PROJECT}_seeded-a_{LOCATION}.yaml {ur.paged_command_text(['pods'])}")
+        self.assertTrue(by_check[ur.CHECK_NODE_BROKEN].endswith(" " + ur.paged_command_text(["nodes"])))
         for check in (ur.CHECK_SYMPTOM_TENTATIVE, ur.CHECK_SYMPTOM_UNCLASSIFIED, ur.CHECK_SYMPTOM_PREDATES):
             self.assertEqual(by_check[check], pods)
         self.assertEqual([check for check, _ in ur.CHECK_READS], [ur.CHECK_OPERATION_FAILED, ur.CHECK_BROKE_WORKLOAD, ur.CHECK_NODE_BROKEN, ur.CHECK_SYMPTOM_TENTATIVE, ur.CHECK_SYMPTOM_UNCLASSIFIED, ur.CHECK_SYMPTOM_PREDATES, ur.CHECK_LOG_VOLUME])
@@ -4882,8 +6036,8 @@ class ChecksRunTest(unittest.TestCase):
             self.assertEqual(list(by_check), [check for check, _ in ur.CHECK_READS])
             self.assertTrue(by_check[ur.CHECK_OPERATION_FAILED].startswith("gcloud container operations list"))
             # A full run refreshes every fleet cluster's pods, so the checks that read pods name that read.
-            self.assertIn(" kubectl get pods -A -o json", by_check[ur.CHECK_SYMPTOM_TENTATIVE])
-            self.assertIn(" kubectl get nodes -o json", by_check[ur.CHECK_NODE_BROKEN])
+            self.assertIn(" " + ur.paged_command_text(["pods"]), by_check[ur.CHECK_SYMPTOM_TENTATIVE])
+            self.assertIn(" " + ur.paged_command_text(["nodes"]), by_check[ur.CHECK_NODE_BROKEN])
 
     def test_an_unchanged_cluster_whose_recheck_read_failed_drops_the_checks_it_backs(self):
         self.collect()
@@ -4997,6 +6151,25 @@ class ManifestTest(unittest.TestCase):
         return {"audit": ur.AUDIT_ID, "scope": {"clusters": clusters, "skipped": skipped}, "findings": findings}
 
 
+    def test_assemble_takes_the_collectors_manifest_as_draft_does(self):
+        # The persona's one-step route for this audit: `assemble --manifest-file`
+        # on what the collector wrote gives draft's document and passes
+        # `finish --assembled`'s check.
+        result, _ = self.collect()
+        path = Path(result["manifest_path"])
+        manifest = json.loads(path.read_text())
+        self.assertTrue(any(e.get("candidates") for e in manifest["clusters"]), "no candidate to carry")
+        out = self.home / "findings.json"
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            rc = self.audit_report.main(["assemble", "--audit", ur.AUDIT_ID, "--manifest-file", str(path), "--out", str(out)])
+        self.assertEqual(rc, 0, err.getvalue())
+        document = json.loads(out.read_text())
+        drafted = self.audit_report.draft_findings(manifest, ur.AUDIT_ID)
+        self.assertEqual({k: v for k, v in document.items() if k in drafted}, drafted)
+        self.assertTrue(document["findings"])
+        self.audit_report.check_assembled(str(out))
+
     def test_manifest_is_the_finish_contract(self):
         result, _ = self.collect()
         path = Path(result["manifest_path"])
@@ -5013,7 +6186,7 @@ class ManifestTest(unittest.TestCase):
         unclassified = next(c for c in seeded["candidates"] if c["check"] == ur.CHECK_SYMPTOM_UNCLASSIFIED)
         self.assertEqual((unclassified["namespace"], unclassified["object"]), ("seeded-stall", "Deployment/inventory-api"))
         self.assertEqual(unclassified["impact"], ur.UNCLASSIFIED_MITIGATION_TEXT)
-        self.assertTrue(unclassified["command"].endswith(" kubectl get pods -A -o json"))
+        self.assertTrue(unclassified["command"].endswith(" " + ur.paged_command_text(["pods"])))
         budget = next(c for c in seeded["candidates"] if c["object"] == "PodDisruptionBudget/inference-server")
         self.assertEqual((budget["check"], budget["severity"], budget["namespace"]), (ur.CHECK_BROKE_WORKLOAD, ur.MANIFEST_SEVERITY_MAJOR, "seeded-capacity"))
         self.assertIn(f"Mitigate before: {ur.BUDGET_DOWNSTREAM_MITIGATE_BEFORE}", budget["impact"])
@@ -5141,7 +6314,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(candidate["persistence"], ["persists since 2026-10-08T18:00:00Z, 2 review(s)", "persists since 2026-10-08T18:00:00Z, 2 review(s)"])
         self.assertNotIn("not_recheckable", candidate)
         self.assertTrue(candidate["excerpt"].startswith(f"guard {ur.guard_id(SEEDED, 2, INFERENCE)} persists since 2026-10-08T18:00:00Z, 2 review(s): "))
-        self.assertTrue(candidate["command"].endswith(" kubectl get pods -A -o json"))
+        self.assertTrue(candidate["command"].endswith(" " + ur.paged_command_text(["pods"])))
         # `finish` spells the set the way the ledger spells ids: derived, then clipped; the id is the
         # first run's finding id, so the finding is held, not resolved and refiled.
         held_id = self.audit_report.published_id(held)
@@ -5284,8 +6457,8 @@ class ManifestTest(unittest.TestCase):
             seeded = next(c for c in json.loads(Path(second["manifest_path"]).read_text())["clusters"] if c["name"] == SEEDED)
             commands = {c["check"]: c["command"] for c in seeded["commands"]}
             self.assertTrue(commands[ur.CHECK_OPERATION_FAILED].startswith("gcloud container operations list"))
-            self.assertIn(" kubectl get pods -A -o json", commands[ur.CHECK_BROKE_WORKLOAD])
-            self.assertIn(" kubectl get nodes -o json", commands[ur.CHECK_NODE_BROKEN])
+            self.assertIn(" " + ur.paged_command_text(["pods"]), commands[ur.CHECK_BROKE_WORKLOAD])
+            self.assertIn(" " + ur.paged_command_text(["nodes"]), commands[ur.CHECK_NODE_BROKEN])
             # A read that ran and failed is the gap `coverage_gaps` names: the four pod checks leave
             # `checks_run`, the read is the limitation, and the run is partial.
             third, _ = self.collect(FakeFleet(kubectl_fail=[("seeded-a", "pods")]), now=datetime(2026, 10, 22, 18, 0, tzinfo=timezone.utc))
@@ -5443,6 +6616,37 @@ class ManifestTest(unittest.TestCase):
         self.assertFalse(manifest["partial"])
         self.assertIn(ur.INFO_FAILED_READS, ur.render_report(webhooks_failed))
         self.audit_report.cross_check_manifest(self.document_from(manifest), manifest)
+
+    def test_a_readiness_module_that_does_not_import_is_a_failed_webhooks_read(self):
+        # Entry 7 grades the webhook configurations with the fleet-upgrade-verification readiness
+        # module, loaded through collect.py. When it does not import, the webhooks read counts as
+        # failed and costs Info alone: the review stands, its shape reads name the line, and the run
+        # is neither limited nor partial.
+        missing = ImportError("No module named 'upgrade_readiness'")
+        with mock.patch("collect._upgrade_readiness", side_effect=missing):
+            result, _ = self.collect()
+        line = f"webhooks: {ur.READINESS_IMPORT_FAILED_TEXT.format(error=missing)}"
+        review = next(r for r in result["reviews"] if r["cluster"] == SEEDED)
+        self.assertTrue(review["reviewed"])
+        self.assertIn(line, review["read_errors"])
+        self.assertEqual(review["baseline"]["shape_reads_failed"], [line])
+        self.assertIn(f"{SEEDED}: {line}", result["failed_reads"])
+        manifest = json.loads(Path(result["manifest_path"]).read_text())
+        seeded = next(e for e in manifest["clusters"] if e["name"] == SEEDED)
+        self.assertNotIn("limitations", seeded)
+        self.assertNotIn("checks_unevaluated", seeded)
+        self.assertFalse(manifest["partial"])
+        self.assertIn(line, ur.render_report(result))
+        self.audit_report.cross_check_manifest(self.document_from(manifest), manifest)
+
+    def test_an_empty_webhooks_read_needs_no_readiness_module(self):
+        # A webhooks read that returned no configuration leaves entry 7 nothing to grade, so a
+        # readiness module that does not import does not make it a failed read. The same module
+        # failure on a read that returned a configuration does.
+        missing = ImportError("No module named 'upgrade_readiness'")
+        with mock.patch("collect._upgrade_readiness", side_effect=missing):
+            self.assertIsNone(ur._webhook_read_error(ur.WEBHOOKS_READ, []))
+            self.assertEqual(ur._webhook_read_error(ur.WEBHOOKS_READ, [{"kind": "ValidatingWebhookConfiguration"}]), ur.READINESS_IMPORT_FAILED_TEXT.format(error=missing))
 
     def test_an_operation_inside_the_settle_floor_holds_its_cluster_on_every_route(self):
         # The settle floor applies on every route: a cluster whose operation reached DONE less than
@@ -6008,7 +7212,7 @@ class ManifestTest(unittest.TestCase):
 
         def run(argv, **kwargs):
             result = fleet(argv, **kwargs)
-            if argv[0] == "kubectl" and argv[2] == ur.KUBECTL_READS[-1][1][2]:
+            if argv[0] == "kubectl" and argv[2] == ur.KUBECTL_READS[-1][1]:
                 state["spent"] = True
             return result
 
@@ -6074,8 +7278,8 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual((gemma["reviewed"], gemma["answered"], gemma["partial"]), (False, [], list(ur.CORE_READS)))
         # The read the deadline fell inside carries the budget as its error, the hang's own text after
         # it, so the operator reads a spent budget rather than a hung API server.
-        self.assertTrue(any(e.startswith("pods: kubectl get pods rc=124: " + ur.BUDGET_CUT_TEXT.format(seconds=1, given=1) + "; timed out") for e in gemma["read_errors"]), gemma["read_errors"])
-        self.assertTrue(any(e.startswith("nodes: kubectl get nodes rc=124: " + ur.BUDGET_READ_TEXT.format(seconds=1)) for e in gemma["read_errors"]), gemma["read_errors"])
+        self.assertTrue(any(e.startswith("pods: kubectl get --raw '/api/v1/pods?limit=500' rc=124: " + ur.BUDGET_CUT_TEXT.format(seconds=1, given=1) + "; timed out") for e in gemma["read_errors"]), gemma["read_errors"])
+        self.assertTrue(any(e.startswith("nodes: kubectl get --raw '/api/v1/nodes?limit=100' rc=124: " + ur.BUDGET_READ_TEXT.format(seconds=1)) for e in gemma["read_errors"]), gemma["read_errors"])
         self.assertEqual((result["deferred"], result["budget_spent"]), ([SEEDED], True))
         manifest = json.loads(Path(result["manifest_path"]).read_text())
         entry = next(c for c in manifest["clusters"] if c["name"] == GEMMA)
@@ -6085,6 +7289,42 @@ class ManifestTest(unittest.TestCase):
         self.assertTrue(manifest["partial"])
         self.assertEqual(ur.load_json(self.home / ur.LEDGER_FILENAME, {})["clusters"][GEMMA]["partial_read"], "2026-10-08T18:00:00Z")
         self.audit_report.cross_check_manifest(self.document_from(manifest), manifest)
+
+    def test_the_cluster_reads_are_paged_raw_reads_with_the_events_selector(self):
+        """The real paging, not the adapter: every read in KUBECTL_READS is one
+        `kubectl get --raw` collection read per kind, the Warning-events field
+        selector rides on the events pages, a pods continue token is followed,
+        and a page the shim cut (exit 74) fails that read alone, named by rc."""
+        issued = []
+
+        def run(argv, *, timeout=None, env=None):
+            # Each page's Run carries the argv that ran, as `default_run`'s does: the
+            # error names the failing page from it.
+            issued.append(argv)
+            path, _, query = argv[3].partition("?")
+            if path == "/api/v1/pods" and "continue=" not in query:
+                return ur.Run(argv, 0, json.dumps({"metadata": {"continue": "more"}, "items": [{"metadata": {"name": "a", "namespace": "ns", "managedFields": [{}]}}]}), "", 0.01)
+            if path == "/apis/apps/v1/replicasets":
+                return ur.Run(argv, 74, '{"items": [{"metadata": {"na', "credential proxy output truncated at 8388608 bytes (kept 8388608 bytes of stdout; exit 74)", 0.01)
+            return ur.Run(argv, 0, json.dumps({"metadata": {}, "items": []}), "", 0.01)
+
+        with mock.patch.object(ur, "paged_dump", _shared_run_tests.cr.paged_dump):
+            reads, errors = ur.read_cluster(Path(self.tmp.name) / "kc.yaml", run=run)
+        paths = [a[3] for a in issued]
+        self.assertTrue(all(a[:3] == ["kubectl", "get", "--raw"] for a in issued))
+        self.assertIn("/api/v1/events?limit=500&fieldSelector=type%3DWarning", paths)
+        self.assertIn("/api/v1/pods?limit=500&continue=more", paths)
+        self.assertIn("/api/v1/nodes?limit=100", paths)
+        self.assertEqual(["a"], [p["metadata"]["name"] for p in reads["pods"]])
+        self.assertNotIn("managedFields", reads["pods"][0]["metadata"])
+        self.assertEqual([], reads["owners"])
+        self.assertEqual(1, len(errors))
+        # The error names the replicasets page, not the read's kind list, which would not say
+        # which of the two kinds' pages failed.
+        self.assertTrue(errors[0].startswith("owners: kubectl get --raw '/apis/apps/v1/replicasets?limit=500' rc=74: credential proxy output truncated"), errors[0])
+        self.assertNotIn("replicasets,jobs", errors[0])
+        # The jobs page is never asked once the replicasets page failed.
+        self.assertNotIn("/apis/batch/v1/jobs?limit=500", paths)
 
     def test_a_cut_last_read_counts_the_review_and_the_recheck_as_cut(self):
         # When the deadline falls inside the last read a review or a re-check makes, no later read is
@@ -6098,7 +7338,8 @@ class ManifestTest(unittest.TestCase):
         # The last read is an Info-only one (endpoint slices), so the review stays complete on its core
         # reads; the cut is still counted and named under "Reads that failed".
         self.assertEqual((result["budget_spent"], result["budget"]["cut"], result["budget"]["cut_rechecks"], review["partial"]), (True, 1, 0, []))
-        self.assertEqual([e for e in review["read_errors"] if ur.BUDGET_PREFIX_FORMAT.format(seconds=1) in e], [f"{last}: kubectl get {ur.KUBECTL_READS[-1][1][2]} rc=124: " + ur.BUDGET_CUT_TEXT.format(seconds=1, given=1) + "; timed out"])
+        last_page = ur.failed_page_text(ur.collector_run.list_argv(ur.KUBECTL_READS[-1][1]))
+        self.assertEqual([e for e in review["read_errors"] if ur.BUDGET_PREFIX_FORMAT.format(seconds=1) in e], [f"{last}: {last_page} rc=124: " + ur.BUDGET_CUT_TEXT.format(seconds=1, given=1) + "; timed out"])
         self.assertTrue(any(ur.BUDGET_CUT_TEXT.format(seconds=1, given=1) in line for line in result["failed_reads"]), result["failed_reads"])
         # The next run re-checks the cluster for its guards; the re-check's one read cut the same way
         # counts as a re-check cut mid-read, not as a hung read.
@@ -6186,11 +7427,50 @@ class LogVolumeTest(unittest.TestCase):
         self.assertEqual((before["interval.startTime"], before["interval.endTime"]), ("2026-09-29T03:27:00Z", "2026-10-06T03:27:00Z"))
         self.assertEqual((after["interval.startTime"], after["interval.endTime"]), ("2026-10-06T03:35:00Z", "2026-10-13T03:35:00Z"))
         self.assertEqual(before["aggregation.alignmentPeriod"], "604800s")
-        self.assertEqual(before["aggregation.groupByFields"], ["resource.labels.namespace_name", "resource.labels.container_name"])
+        self.assertEqual(before["aggregation.groupByFields"], [
+            "resource.labels.namespace_name", "resource.labels.container_name",
+            "resource.labels.project_id", "resource.labels.location", "resource.labels.cluster_name",
+        ])
         self.assertIn('resource.labels.cluster_name="seeded-a"', before["filter"])
         self.assertTrue(volume["after_complete"])
         self.assertGreater(volume["before_total"], 0)
         self.assertGreater(volume["after_total"], 0)
+
+    def test_the_log_volume_read_is_one_the_broker_admits_while_a_cluster_is_excluded(self):
+        # monitoring_exclusion holds a profile task's timeSeries read to an
+        # anchored filter and a reducer grouped by the three cluster labels.
+        import urllib.parse
+
+        import monitoring_exclusion
+        session = FakeSession()
+        ur.fetch_log_volume(session, PROJECT, "seeded-a", LOCATION, *WINDOW, now=LATER)
+        for _, params, _ in session.calls:
+            with self.subTest(start=params["interval.startTime"]):
+                query = urllib.parse.urlencode(params, doseq=True)
+                monitoring_exclusion.rebuilt_query(query, PROJECT, LOCATION, "seeded-a")
+
+    def test_the_printed_log_volume_is_unchanged_by_the_cluster_group_by(self):
+        # Grouping by the three cluster labels adds them to each series of a
+        # one-cluster read and splits nothing: the rows the gate prints, and
+        # the totals, are byte-identical. Only the request parameters change.
+        class Labelled(FakeSession):
+            def get(self, url, params=None, timeout=None):
+                answer = super().get(url, params, timeout)
+                body = json.loads(answer.text)
+                for series in body["timeSeries"]:
+                    series["resource"]["labels"].update(project_id=PROJECT, location=LOCATION, cluster_name="seeded-a")
+                return FakeResponse(200, json.dumps(body))
+
+        printed = []
+        for session in (FakeSession(scale={("kube-system", "fluentbit-gke"): 5}),
+                        Labelled(scale={("kube-system", "fluentbit-gke"): 5})):
+            volume = ur.fetch_log_volume(session, PROJECT, "seeded-a", LOCATION, *WINDOW, now=LATER)
+            gate = {"verdict": ur.GATE_RISK, "reasons": ["r"], "first_start": volume["first_start"],
+                    "last_end": volume["last_end"], "after_complete_at": volume["after_end"],
+                    "after_complete": volume["after_complete"], "log_volume": volume}
+            printed.append(("\n".join(ur._gate_lines(gate)), {k: v for k, v in volume.items() if k != "requests"}))
+        self.assertTrue(printed[0][1]["rows"])
+        self.assertEqual(printed[0], printed[1])
 
     def test_an_incomplete_after_week_is_clamped_to_now_and_breaches_nothing(self):
         now = WINDOW[1] + timedelta(days=2)
@@ -6556,5 +7836,1158 @@ class DefaultRunTest(unittest.TestCase):
         self.assertEqual(ur.default_run(["/nonexistent/binary"]).rc, -1)
 
 
+class ReadsTellTheShimTheirDeadlineTest(unittest.TestCase):
+    """Each read's cap holds one admission wait and one run at most. The deadline under which
+    no retry fits is collector_run's to derive from the cap (test_collector_run.py holds the
+    rule and the binding); what is this file's is that the retrospective's reads, with and
+    without an environment of their own, reach a child that was told it."""
+
+    def test_a_read_with_and_without_its_own_environment_hands_the_child_the_deadline(self):
+        name = ur.collector_run.SHIM_RETRY_DEADLINE_ENV
+        done = subprocess.CompletedProcess(["kubectl"], 0, stdout="", stderr="")
+        with mock.patch.dict(os.environ, {"KUBECONFIG": "/outer"}), mock.patch.object(ur.subprocess, "run", return_value=done) as run:
+            os.environ.pop(name, None)
+            ur.default_run(["gcloud", "container", "operations", "list"])
+            inherited = run.call_args.kwargs["env"]
+            ur.default_run(["kubectl", "get", "nodes"], env={**os.environ, "KUBECONFIG": "/k"})
+            given = run.call_args.kwargs["env"]
+        expected = str(ur.collector_run.shim_retry_deadline(ur.GCLOUD_TIMEOUT_S))
+        self.assertEqual(("/outer", expected), (inherited["KUBECONFIG"], inherited[name]))
+        self.assertEqual(("/k", expected), (given["KUBECONFIG"], given[name]))
+        self.assertEqual("0", expected, "the cap admits no retry")
+
+
+class RecordedReadsUnderTheCommandCapTest(unittest.TestCase):
+    def test_every_recorded_read_passes_the_validator_at_the_longest_path(self):
+        """`draft` copies each read's recorded command into `checks_run`, which `finish` refuses
+        over `MAX_COMMAND_CHARS`; held at the longest kubeconfig path the platform profile makes."""
+        with mock.patch.object(ur, "kubeconfig_dir", return_value=PLATFORM_PROFILE_KUBECONFIG_DIR):
+            kubeconfig = ur.kubeconfig_path(LONGEST_PROJECT, LONGEST_CLUSTER, LONGEST_LOCATION)
+        self.assertTrue(str(kubeconfig).startswith(str(PLATFORM_PROFILE_KUBECONFIG_DIR)), kubeconfig)
+        for name, kinds, query in ur.KUBECTL_READS:
+            with self.subTest(read=name):
+                text = ur.paged_command_text(kinds.split(","), query=query, kubeconfig=kubeconfig)
+                self.assertLessEqual(len(text), audit_report.MAX_COMMAND_CHARS, len(text))
+                self.assertEqual(text, audit_report.validate_check_command(text, "clusters[0]", ur.CHECK_NODE_BROKEN))
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class CanaryCasePhraseTest(unittest.TestCase):
+    """The canary case's finding phrase is matched against finding ids, which
+    the id code cuts to a cap (`audit_report._shorten_id`). A phrase written
+    as the budget's full name never matched any id (#8367's first twin runs),
+    so the case's phrase is held to the ids the code makes for the budget."""
+
+    CASE = Path(__file__).resolve().parents[5] / "bench/tasks/upgrade-retrospective-canary-merges-child-reviews/task.yaml"
+    CHECKS = (ur.CHECK_OPERATION_FAILED, ur.CHECK_BROKE_WORKLOAD, ur.CHECK_NODE_BROKEN, ur.CHECK_SYMPTOM_TENTATIVE, ur.CHECK_SYMPTOM_UNCLASSIFIED, ur.CHECK_SYMPTOM_PREDATES)
+
+    def test_the_cases_phrase_survives_in_the_budgets_id_under_every_check(self):
+        if not self.CASE.is_file():
+            self.skipTest("the bench case is not beside these scripts")
+        import audit_report  # noqa: PLC0415 -- a sibling script
+
+        found = re.search(r"required_finding_phrases: \[(.*)\]", self.CASE.read_text())
+        phrases = json.loads(f"[{found.group(1)}]")
+        self.assertTrue(phrases)
+        # The fleet stack's seeded-b (bench/tf/fleet): zonal, in an eval pool project.
+        for project in ("kube-agents-evals-5", "kube-agents-evals-46", "kube-agents-evals-123"):
+            for zone in ("us-central1-a", "us-central1-b"):
+                for check in self.CHECKS:
+                    finding = {"check": check, "cluster": f"{project}/{zone}/seeded-b", "namespace": "seeded-upgrade", "object": "PodDisruptionBudget/pinned-batch-runner"}
+                    fid = audit_report.derive_finding_id(finding)
+                    if len(fid) > audit_report.MAX_FINDING_ID:
+                        fid = audit_report._shorten_id(fid)
+                    with self.subTest(project=project, zone=zone, check=check):
+                        for phrase in phrases:
+                            self.assertIn(phrase, fid)
+
+
+class SlicesNextStepTest(unittest.TestCase):
+    """The slices command's last line is the parent's next step (#8843); the
+    canary's prompt names the line by its prefix, so the two stay in step."""
+
+    PROMPT = Path(__file__).resolve().parents[5] / "k8s-operator/internal/controller/platformagent_builtin_schedules.go"
+
+    def test_the_prompt_names_the_next_step_lines_prefix(self):
+        if not self.PROMPT.is_file():
+            self.skipTest("the operator source is not beside these scripts")
+        self.assertIn(f"a last line starting {ur.SLICES_NEXT_STEP_PREFIX}, which is your next step:", self.PROMPT.read_text())
+
+    def test_the_next_step_delegates_before_any_read(self):
+        text = ur.SLICES_NEXT_STEP_FORMAT.format(count=5)
+        self.assertTrue(text.startswith(ur.SLICES_NEXT_STEP_PREFIX))
+        for part in ("delegate now", "5 cluster task(s)", "exactly as printed", "Read nothing and run nothing else until every result is in"):
+            self.assertIn(part, text)
+        self.assertNotIn("\n", text)
+
+    def test_a_record_outlives_the_task_that_delegated_it(self):
+        # The parent refuses a child's record older than CHILD_CLOCK_MAX_AGE;
+        # a task deadline past it would hold every cluster of a slow run.
+        if not self.PROMPT.is_file():
+            self.skipTest("the operator source is not beside these scripts")
+        deadlines = [int(s) for s in re.findall(r"ActiveDeadlineSeconds:\s*ptrInt64\((\d+)\)", self.PROMPT.read_text())]
+        self.assertTrue(deadlines)
+        self.assertLess(timedelta(seconds=max(deadlines)), ur.CHILD_CLOCK_MAX_AGE)
+
+
+class ClusterReviewMergeTest(unittest.TestCase):
+    """Profile work (#5620): each cluster child reviews its one cluster over
+    the parent's slice of the state (`cluster_review`), and the parent runs
+    the collector again with its reads answered from the records
+    (`merge_reviews`). The merge must be the run that reads; a record that is
+    changed, cut, misnamed, over the cap or made over another slice is that
+    cluster's gap, its ledger entry and guards kept."""
+
+    VOLATILE = ("refused_reviews",)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.env = mock.patch.dict(os.environ, {ur.HERMES_HOME_ENV: self.tmp.name, ur.STORE_HOME_ENV: self.tmp.name})
+        self.env.start()
+        self.err = redirect_stderr(io.StringIO())
+        self.err.__enter__()
+
+    def tearDown(self):
+        self.err.__exit__(None, None, None)
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def state(self):
+        ledger = ur.load_json(self.home / ur.LEDGER_FILENAME, ur.empty_ledger())
+        guards = ur.load_json(self.home / ur.GUARDS_FILENAME, ur.empty_guards())
+        return ledger, guards
+
+    def results(self, fleet_factory, now, targets=(SEEDED, GEMMA)):
+        ledger, guards = self.state()
+        flags = ur.run_flags(args())
+        out = []
+        for target in targets:
+            text = ur.seal_slice(ur.state_slice(target, ledger, guards, flags))
+            body = ur.cluster_review(target, text, run=fleet_factory(), now=now, session_factory=FakeSession)
+            out.append((target, "the child said:\n" + ur.seal_review(body) + "\n"))
+        return out
+
+    def slice_for(self, target):
+        ledger, guards = self.state()
+        return ur.slice_digest(ur.state_slice(target, ledger, guards, ur.run_flags(args())))
+
+    def both(self, fleet_factory, now):
+        direct = ur.collect_fleet(args(dry_run=True), run=fleet_factory(), now=now, session_factory=FakeSession, max_workers=1)
+        merged = ur.merge_reviews(args(dry_run=True), self.results(fleet_factory, now), now=now)
+        return direct, merged
+
+    def comparable(self, result):
+        return {k: v for k, v in result.items() if k not in self.VOLATILE}
+
+    def test_a_first_run_from_records_is_the_run_that_reads(self):
+        direct, merged = self.both(FakeFleet, NOW)
+        self.assertTrue(direct["reviews"], "the fleet must have reviews for this to mean anything")
+        self.assertEqual(merged["refused_reviews"], {})
+        self.assertEqual(self.comparable(direct), self.comparable(merged))
+
+    def test_a_later_run_from_records_is_the_run_that_reads(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        direct, merged = self.both(FakeFleet, later)
+        self.assertTrue(direct["unchanged"] or direct["reviews"])
+        self.assertEqual(merged["refused_reviews"], {})
+        self.assertEqual(self.comparable(direct), self.comparable(merged))
+
+    def test_a_merge_off_its_childrens_second_reports_what_a_same_second_merge_does(self):
+        # The children and the parent read their own clocks, so the parent
+        # merges a second or more off the second its children reviewed in.
+        # The guards a child files this run are this run's, whatever the
+        # skew: never a second "not reviewed this run" block for a cluster
+        # the run reviewed.
+        for first_run in (True, False):
+            with self.subTest(first_run=first_run):
+                self.tearDown()
+                self.setUp()
+                if not first_run:
+                    ur.collect(args(), run=FakeFleet(), now=NOW - timedelta(days=7), session=FakeSession())
+                results = self.results(FakeFleet, NOW)
+                same = ur.merge_reviews(args(dry_run=True), results, now=NOW)
+                self.assertTrue(same["sections"]["errors"], "the fleet must file failure findings for this to mean anything")
+                for skew in (timedelta(seconds=1), timedelta(seconds=-1), timedelta(minutes=5)):
+                    with self.subTest(skew=skew):
+                        off = ur.merge_reviews(args(dry_run=True), results, now=NOW + skew)
+                        self.assertEqual(off["refused_reviews"], {})
+                        # The parent's own stamp and its own operations window
+                        # move with its second; past those, the report must be
+                        # the same-second merge's.
+                        def at_now(part, skew=skew):
+                            text = json.dumps(part)
+                            for at in (lambda t: t, lambda t: ur.parse_since(args().since, t)):
+                                text = text.replace(ur.fmt_ts(at(NOW + skew)), ur.fmt_ts(at(NOW)))
+                            return json.loads(text)
+
+                        self.assertEqual(at_now(off["sections"]), same["sections"])
+                        self.assertEqual(at_now(off["reviews"]), same["reviews"])
+
+    def gap_operation(self, cluster, end):
+        """An upgrade operation on `cluster` (a key) that reached DONE at `end`."""
+        name = cluster.split("/")[-1]
+        # Fractional seconds, as GKE writes them.
+        stamp = lambda t: t.strftime("%Y-%m-%dT%H:%M:%S.%fZ")  # noqa: E731
+        return {
+            "name": f"operation-gap-{name}", "operationType": "UPGRADE_NODES", "status": "DONE",
+            "startTime": stamp(end - timedelta(minutes=10)), "endTime": stamp(end),
+            "targetLink": f"https://container.googleapis.com/v1/projects/000000000000/zones/{LOCATION}/clusters/{name}/nodePools/default-pool",
+            "selfLink": f"https://container.googleapis.com/v1/projects/000000000000/zones/{LOCATION}/operations/operation-gap-{name}",
+        }
+
+    def test_a_merge_after_its_children_records_what_each_child_reviewed(self):
+        # A first-seen cluster whose operation ended just inside the child's
+        # `since` window, and before the parent's: the child reviews it, so
+        # the merge's ledger must list it as reviewed, as a run that read
+        # would. Pruned on the parent's `since`, it would be reviewed again
+        # by a later run whose window reaches back that far.
+        gap = timedelta(minutes=5)
+        operations = OPERATIONS + [self.gap_operation(SEEDED, ur.parse_since(None, NOW) + timedelta(seconds=30))]
+        fleet = lambda: FakeFleet(operations=operations)  # noqa: E731
+
+        def recorded():
+            return sorted(o["id"] for o in self.state()[0]["clusters"][SEEDED].get(ur.LEDGER_OPERATIONS_KEY) or [])
+
+        ur.collect_fleet(args(), run=fleet(), now=NOW, session_factory=FakeSession, max_workers=1)
+        direct = recorded()
+        self.assertIn("operation-gap-seeded-a", direct)
+        self.tearDown()
+        self.setUp()
+        ur.merge_reviews(args(), self.results(fleet, NOW), now=NOW + gap)
+        self.assertEqual(recorded(), direct)
+
+    def test_a_merge_after_its_children_selects_each_cluster_on_its_childs_clock(self):
+        # The parent merges minutes after its children reviewed. An operation
+        # that ended in that gap, at the edge of a window that hangs off the
+        # clock (the settle floor; `since`'s start), must be read as the child
+        # read it: the merge reports what the run that read reports, not a
+        # cluster the child held (or never saw) as one to review.
+        gap = timedelta(minutes=5)
+        edges = {
+            # Settling for the child at NOW, settled for the parent at NOW + gap.
+            "settle floor": (GEMMA, NOW - ur.AFTER_UPGRADE_SETTLE + timedelta(seconds=30)),
+            # Inside a first run's window for the child, before it for the
+            # parent. This one also passes with the parent's `since`, since no
+            # report line shows it; the spy test below pins that hand-off.
+            "since": (SEEDED, ur.parse_since(None, NOW) + timedelta(seconds=30)),
+        }
+        for edge, (cluster, end) in edges.items():
+            with self.subTest(edge=edge):
+                self.tearDown()
+                self.setUp()
+                operations = OPERATIONS + [self.gap_operation(cluster, end)]
+                fleet = lambda: FakeFleet(operations=operations)  # noqa: E731
+                direct = ur.collect_fleet(args(dry_run=True), run=fleet(), now=NOW, session_factory=FakeSession, max_workers=1)
+                merged = ur.merge_reviews(args(dry_run=True), self.results(fleet, NOW), now=NOW + gap)
+                self.assertEqual(merged["refused_reviews"], {})
+                # The parent's own stamps are its second: when it generated
+                # the report, and the run's window it heads the report with.
+                # Past those, the merge is the run that read.
+                text = json.dumps(self.comparable(merged))
+                for at in (lambda t: t, lambda t: ur.parse_since(None, t)):
+                    text = text.replace(ur.fmt_ts(at(NOW + gap)), ur.fmt_ts(at(NOW)))
+                self.assertEqual(json.loads(text), self.comparable(direct))
+
+    def test_a_record_outside_the_merges_projects_is_refused_on_record(self):
+        # A merge handed other projects than it delegated must not report a
+        # clean, empty run: each record is refused, a failed read, and the
+        # manifest is partial with the cluster gate-failed.
+        results = self.results(FakeFleet, NOW)
+        # The merge's own projects keep their records.
+        same = ur.merge_reviews(args(dry_run=True, scope_projects=PROJECT), results, now=NOW)
+        self.assertEqual(same["refused_reviews"], {})
+        out = {"manifest_file": str(self.home / "m.json"), "output": str(self.home / "out.json"), "report": str(self.home / "r.md")}
+        merged = ur.merge_reviews(args(scope_projects="other-project", **out), results, now=NOW)
+        self.assertEqual(merged["refused_reviews"], {SEEDED: ur.OUTSIDE_MERGE_SCOPE_TEXT, GEMMA: ur.OUTSIDE_MERGE_SCOPE_TEXT})
+        self.assertEqual(merged["reviews"], [])
+        for target in (SEEDED, GEMMA):
+            self.assertIn(ur.CHILD_RECORD_MISSING_TEXT.format(cluster=target, reason=ur.OUTSIDE_MERGE_SCOPE_TEXT), merged["failed_reads"])
+        self.assertTrue(merged["manifest"]["partial"])
+        entries = {e["name"]: e for e in merged["manifest"]["clusters"]}
+        self.assertEqual({entries[t]["outcome"] for t in (SEEDED, GEMMA)}, {ur.MANIFEST_OUTCOME_GATE_FAILED})
+
+    def test_a_cluster_the_declared_scope_excludes_is_left_out_of_the_merge(self):
+        # As a run that reads leaves it out of the listing, whether or not a
+        # child's record for it reached the parent.
+        results = self.results(FakeFleet, NOW)
+        direct = ur.collect_fleet(args(dry_run=True, scope_exclude_clusters=SEEDED), run=FakeFleet(), now=NOW, session_factory=FakeSession, max_workers=1)
+        self.assertEqual([r["cluster"] for r in direct["reviews"]], [GEMMA])
+        for handed in (results, [r for r in results if r[0] != SEEDED]):
+            with self.subTest(records=[t for t, _ in handed]):
+                merged = ur.merge_reviews(args(dry_run=True, scope_exclude_clusters=SEEDED), handed, now=NOW)
+                self.assertEqual(merged["refused_reviews"], {})
+                self.assertEqual(self.comparable(merged), self.comparable(direct))
+
+    def test_a_refused_forced_cluster_of_another_project_is_one_failed_read(self):
+        # `--project` with `--cluster` of another project: the forced
+        # cluster's project is swept, so its refusal reaches the run through
+        # that project's listing alone, not a second line of its own.
+        results = self.results(FakeFleet, NOW)
+        merged = ur.merge_reviews(args(dry_run=True, scope_projects=None, project="other-project", cluster=[SEEDED]), [(SEEDED, "I could not reach it."), results[1]], now=NOW)
+        self.assertIn(SEEDED, merged["refused_reviews"])
+        own_line = ur.CHILD_RECORD_MISSING_TEXT.format(cluster=SEEDED, reason=merged["refused_reviews"][SEEDED])
+        self.assertNotIn(own_line, merged["failed_reads"])
+        self.assertTrue(any(line.startswith(PROJECT + ": ") and own_line in line for line in merged["failed_reads"]))
+
+    def test_a_run_after_one_cluster_upgraded_from_records_is_the_run_that_reads(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+
+        def upgraded():
+            clusters = [cluster_doc("seeded-a"), cluster_doc("gemma-gpu-upgraded")]
+            clusters[1]["currentMasterVersion"] = "1.36.4-gke.1247000"
+            return FakeFleet(clusters=clusters)
+
+        direct, merged = self.both(upgraded, later)
+        self.assertIn(GEMMA, [r["cluster"] for r in direct["reviews"]])
+        self.assertIn(SEEDED, [u["cluster"] for u in direct["unchanged"]])
+        self.assertEqual(merged["refused_reviews"], {})
+        self.assertEqual(self.comparable(direct), self.comparable(merged))
+
+    def test_each_record_fits_a_childs_result(self):
+        for _, text in self.results(FakeFleet, NOW):
+            line = next(l for l in text.splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
+            self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+            self.assertNotIn("clusterCaCertificate", line)
+            self.assertNotIn('"error":"the review is', line)
+
+    def test_each_slice_fits_a_delegate_task(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        ledger, guards = self.state()
+        for target in (SEEDED, GEMMA):
+            text = ur.seal_slice(ur.state_slice(target, ledger, guards, ur.run_flags(args())))
+            self.assertLess(len(text.encode()), ur.STATE_SLICE_MAX_BYTES, target)
+
+    def merged_with(self, results, now=NOW):
+        return ur.merge_reviews(args(dry_run=True), results, now=now)
+
+    def assert_held(self, merged, target, reason):
+        self.assertIn(target, merged["refused_reviews"])
+        self.assertIn(reason, merged["refused_reviews"][target])
+        self.assertNotIn(target, [r["cluster"] for r in merged["reviews"]])
+        self.assertTrue(any(target in line for line in merged["failed_reads"]), merged["failed_reads"])
+
+    def test_a_refused_record_is_its_clusters_gap_and_the_rest_still_merge(self):
+        good = self.results(FakeFleet, NOW)
+        # One character changed on the way: in a sealed field, and in the
+        # encoded reads (which no longer decode, or decode to other reads).
+        at = good[1][1].index('"checks_revision":"') + len('"checks_revision":"')
+        bad_line = good[1][1][:at] + ("0" if good[1][1][at] != "0" else "1") + good[1][1][at + 1:]
+        at = good[1][1].index('"calls":"') + len('"calls":"') + 40
+        bad_reads = good[1][1][:at] + ("A" if good[1][1][at] != "A" else "B") + good[1][1][at + 1:]
+        cases = {
+            "changed": ((GEMMA, bad_line), "digest"),
+            "changed reads": ((GEMMA, bad_reads), "the review's reads"),
+            "cut short": ((GEMMA, good[1][1][: len(good[1][1]) // 2]), "not JSON"),
+            "missing": ((GEMMA, "I could not reach it."), "no review"),
+            "another cluster's": ((GEMMA, good[0][1]), "another cluster"),
+            "two reviews": ((GEMMA, good[1][1] + good[1][1]), "2 reviews"),
+        }
+        for name, (pair, reason) in cases.items():
+            with self.subTest(case=name):
+                merged = self.merged_with([good[0], pair])
+                self.assert_held(merged, GEMMA, reason)
+                self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+
+    def test_select_clusters_takes_each_clusters_settle_floor_and_window_from_its_clock(self):
+        # The merge hands select_clusters each cluster's (now, since) from its
+        # child's record; a cluster without one keeps the run's own.
+        child_now = NOW - timedelta(minutes=5)
+        child_since = ur.parse_since(None, child_now)
+        end = child_now - ur.AFTER_UPGRADE_SETTLE + timedelta(seconds=30)
+        ops = [{**self.gap_operation(GEMMA, end), "project": PROJECT}]
+        clusters = [cluster_doc("seeded-a"), cluster_doc("gemma-gpu-upgraded")]
+        run_since = ur.parse_since(None, NOW)
+        selected, _, upgrading = ur.select_clusters(clusters, ur.empty_ledger(), ops, since=run_since, forced=set(), now=NOW, clocks={GEMMA: (child_now, child_since)})
+        # Settling on the child's clock, though settled on the run's.
+        self.assertEqual([u["cluster"] for u in upgrading], [GEMMA])
+        self.assertTrue(upgrading[0]["settling"])
+        # A cluster with no clock keeps the run's window.
+        self.assertEqual({s.key: s.window_start for s in selected}, {SEEDED: run_since})
+        selected, _, _ = ur.select_clusters(clusters, ur.empty_ledger(), [], since=run_since, forced=set(), now=NOW, clocks={GEMMA: (child_now, child_since)})
+        self.assertEqual({s.key: s.window_start for s in selected}, {SEEDED: run_since, GEMMA: child_since})
+
+    def test_the_merge_hands_select_clusters_each_childs_second_and_its_since(self):
+        # No report line shows a cluster's `since` today (a new cluster is
+        # first seen either way, and its operations come from its record), so
+        # the window is pinned where the merge hands it over.
+        results = self.results(FakeFleet, NOW)
+        with mock.patch.object(ur, "select_clusters", wraps=ur.select_clusters) as spy:
+            ur.merge_reviews(args(dry_run=True), results, now=NOW + timedelta(minutes=5))
+        self.assertEqual(spy.call_args.kwargs["clocks"], {t: (NOW, ur.parse_since(None, NOW)) for t in (SEEDED, GEMMA)})
+
+    def test_a_child_reviews_on_the_whole_second_it_records(self):
+        # The record's clock has whole seconds; the child selects on that same
+        # second, so its review (or its hold) is what the merge selects on.
+        ledger, guards = self.state()
+        text = ur.seal_slice(ur.state_slice(GEMMA, ledger, guards, ur.run_flags(args())))
+        # Settling on the recorded second, settled 0.6 s later.
+        operations = OPERATIONS + [self.gap_operation(GEMMA, NOW - ur.AFTER_UPGRADE_SETTLE + timedelta(milliseconds=300))]
+        body = ur.cluster_review(GEMMA, text, run=FakeFleet(operations=operations), now=NOW + timedelta(milliseconds=600), session_factory=FakeSession)
+        self.assertEqual(body["clock"], ur.fmt_ts(NOW))
+        self.assertIsNone(body["calls"].get("review"), "the child held the cluster on its recorded second")
+
+    def test_a_record_whose_clock_is_not_this_runs_is_its_clusters_gap(self):
+        # The merge selects a cluster on its record's clock, so a clock that
+        # isn't a time, runs ahead of the parent's, or predates any child
+        # this run could have delegated is refused, not selected on.
+        good = self.results(FakeFleet, NOW)
+        ledger, guards = self.state()
+        text = ur.seal_slice(ur.state_slice(GEMMA, ledger, guards, ur.run_flags(args())))
+        unreadable = ur.cluster_review(GEMMA, text, run=FakeFleet(), now=NOW, session_factory=FakeSession)
+        unreadable["clock"] = "yesterday"
+        ahead = self.results(FakeFleet, NOW + ur.CHILD_CLOCK_AHEAD_TOLERANCE + timedelta(seconds=1), targets=(GEMMA,))[0]
+        cases = {
+            "unreadable": ((GEMMA, "the child said:\n" + ur.seal_review(unreadable) + "\n"), NOW, ur.CHILD_CLOCK_UNREADABLE_TEXT),
+            "ahead": (ahead, NOW, "is ahead of the parent's"),
+            "stale": (good[1], NOW + ur.CHILD_CLOCK_MAX_AGE + timedelta(seconds=1), "older than this run could have delegated it"),
+        }
+        for name, (pair, now, reason) in cases.items():
+            with self.subTest(case=name):
+                merged = self.merged_with([good[0], pair] if name != "stale" else good, now=now)
+                self.assert_held(merged, GEMMA, reason)
+                if name != "stale":
+                    self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+        # At the bounds, a record is used.
+        for now in (NOW + ur.CHILD_CLOCK_MAX_AGE, NOW - ur.CHILD_CLOCK_AHEAD_TOLERANCE):
+            with self.subTest(at=now):
+                self.assertEqual(self.merged_with(good, now=now)["refused_reviews"], {})
+
+    def test_a_record_over_another_slice_is_refused(self):
+        stale = self.results(FakeFleet, NOW)
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        merged = self.merged_with(stale, now=NOW + timedelta(days=7))
+        self.assert_held(merged, SEEDED, "another state slice")
+
+    def test_a_held_cluster_keeps_its_ledger_entry_and_guards(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        ledger, guards = self.state()
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        with mock.patch.dict(os.environ, {}):
+            merged = ur.merge_reviews(args(), [good[0], (GEMMA, "no record")], now=later)
+        self.assertIn(GEMMA, merged["refused_reviews"])
+        after, after_guards = self.state()
+        self.assertEqual(after["clusters"][GEMMA], ledger["clusters"][GEMMA])
+        self.assertEqual([g for g in after_guards["guards"] if g["cluster"] == GEMMA], [g for g in guards["guards"] if g["cluster"] == GEMMA])
+
+    def test_a_review_whose_json_is_over_the_cap_fits_encoded_and_round_trips(self):
+        # A live lane cluster's reads came to 66 KB as JSON (12-05); the
+        # listing's node pools and the review repeat their keys.
+        pools = [{"name": f"nap-{i}", "config": {"machineType": "e2-standard-4", "diskSizeGb": 100, "imageType": "COS_CONTAINERD",
+                  "oauthScopes": ["https://www.googleapis.com/auth/cloud-platform"], "shieldedInstanceConfig": {"enableIntegrityMonitoring": True}},
+                  "version": "1.33.5-gke.1000", "status": "RUNNING", "autoscaling": {"enabled": True, "autoprovisioned": True}} for i in range(200)]
+        calls = {"review": {"cluster": SEEDED, "pools": pools}}
+        self.assertGreater(len(json.dumps(calls)), ur.CLUSTER_REVIEW_MAX_BYTES)
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "clock": ur.fmt_ts(NOW), "calls": calls, "error": None}
+        line = ur.seal_review(body)
+        self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+        sealed = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
+        self.assertIsNone(sealed["error"])
+        self.assertEqual(ur._decode_calls(sealed["calls"]), calls)
+
+    def test_a_record_from_another_record_version_is_named_as_that(self):
+        # A release's record carries that release's keys: version 2 had no
+        # clock. During a rollout the reason must name the version, not
+        # read as a record someone tampered with.
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "clock": ur.fmt_ts(NOW), "calls": {"review": {}}, "error": None}
+        older = {k: v for k, v in body.items() if k != "clock"} | {"version": ur.CLUSTER_REVIEW_VERSION - 1}
+        newer = body | {"version": ur.CLUSTER_REVIEW_VERSION + 1, "added": 1}
+        for name, record in (("older", older), ("newer", newer)):
+            with self.subTest(record=name):
+                _, reason = ur.parse_review(ur.seal_review(record), SEEDED, "x", now=NOW)
+                self.assertEqual(reason, f"the review is not a version-{ur.CLUSTER_REVIEW_VERSION} cluster review")
+
+    def test_reads_that_dont_decode_are_refused_not_read(self):
+        def encoded(raw: bytes) -> str:
+            return base64.b64encode(raw).decode()
+
+        whole = zlib.compress(b'{"review":{}}')
+        cases = {
+            "not a string": {"review": {}},
+            "not base64": "!!not base64!!",
+            "base64 of nothing compressed": encoded(b"plain text"),
+            "a cut-short stream": encoded(whole[: len(whole) // 2]),
+            "data after the stream": encoded(whole + b"tail"),
+            "past the decompressed cap": encoded(zlib.compress(b"0" * (ur.REVIEW_CALLS_DECODED_MAX_BYTES + 10))),
+            "not JSON": encoded(zlib.compress(b"{not json")),
+            "nested past the interpreter": encoded(zlib.compress(b"[" * 200000 + b"]" * 200000)),
+            "nested past the depth cap": encoded(zlib.compress(b'{"a":' * (ur.REVIEW_CALLS_MAX_DEPTH + 1) + b"1" + b"}" * (ur.REVIEW_CALLS_MAX_DEPTH + 1))),
+        }
+        for name, value in cases.items():
+            with self.subTest(case=name), self.assertRaises(ValueError):
+                ur._decode_calls(value)
+        # Through parse_review: a record around a small zlib bomb (a few KB
+        # that inflate past the cap) is refused with the reason, never
+        # truncated and merged.
+        bomb = cases["past the decompressed cap"]
+        self.assertLess(len(bomb), 4096)
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "clock": ur.fmt_ts(NOW), "calls": bomb, "error": None, "digest": "0" * 64}
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(body), SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("past the cap", reason)
+
+    def test_a_resealed_record_from_another_collector_revision_is_refused(self):
+        # A mixed rollout: the child's image runs another collector revision,
+        # and its record is sealed whole, so only the revision check stands
+        # between it and the merge. It is held with that reason; the sibling
+        # still merges.
+        ledger, guards = self.state()
+        text = ur.seal_slice(ur.state_slice(GEMMA, ledger, guards, ur.run_flags(args())))
+        body = ur.cluster_review(GEMMA, text, run=FakeFleet(), now=NOW, session_factory=FakeSession)
+        other = "f" * 64 if ur.CHECKS_REVISION != "f" * 64 else "e" * 64
+        resealed = "the child said:\n" + ur.seal_review({**body, "checks_revision": other}) + "\n"
+        parsed, reason = ur.parse_review(resealed, GEMMA, self.slice_for(GEMMA))
+        self.assertIsNone(parsed)
+        self.assertIn("collector revision", reason)
+        good = self.results(FakeFleet, NOW, targets=(SEEDED,))
+        merged = self.merged_with([good[0], (GEMMA, resealed)])
+        self.assert_held(merged, GEMMA, "collector revision")
+        self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+
+    def test_a_refused_record_for_a_cluster_new_to_the_ledger_has_its_own_manifest_entry(self):
+        # A first run: no ledger cluster, so no listing line names GEMMA, and
+        # its sibling's accepted record already carries the project. The
+        # manifest still holds GEMMA, with the refusal as its error, so
+        # `finish` requires it in the document's scope.
+        self.assertFalse(self.state()[0].get("clusters"))
+        good = self.results(FakeFleet, NOW)
+        manifest_path = self.home / "m.json"
+        merged = ur.merge_reviews(args(manifest_file=str(manifest_path), output=str(self.home / "out.json"), report=str(self.home / "r.md")), [good[0], (GEMMA, "I could not reach it.")], now=NOW)
+        self.assertIn(GEMMA, merged["refused_reviews"])
+        entries = {e["name"]: e for e in merged["manifest"]["clusters"]}
+        self.assertIn(SEEDED, entries)
+        self.assertIn(GEMMA, entries)
+        self.assertEqual(entries[GEMMA]["outcome"], ur.MANIFEST_OUTCOME_GATE_FAILED)
+        self.assertIn("the child's review was not used", entries[GEMMA]["error"])
+        self.assertIn("no review", entries[GEMMA]["error"])
+
+    def test_a_record_nested_deep_is_refused_not_a_crash(self):
+        # Deep enough that re-encoding it for the digest would overflow the
+        # interpreter, small enough to pass the size caps.
+        deep = b"[" * 20000 + b"]" * 20000
+        calls = base64.b64encode(zlib.compress(deep, 9)).decode()
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "clock": ur.fmt_ts(NOW), "calls": calls, "error": None, "digest": "0" * 64}
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(body), SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("nest deeper", reason)
+        # Its peers still merge.
+        good = self.results(FakeFleet, NOW, targets=(SEEDED,))
+        merged = self.merged_with([good[0], (GEMMA, "the child said:\n" + ur.CLUSTER_REVIEW_PREFIX + ur._canonical({**body, "target": GEMMA}) + "\n")])
+        self.assertIn(GEMMA, merged["refused_reviews"])
+        self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+
+    def test_the_decode_cap_is_the_parents_own_state_cap(self):
+        import report_status  # noqa: PLC0415
+        self.assertLessEqual(ur.REVIEW_CALLS_DECODED_MAX_BYTES, report_status.STATE_MAX_BYTES)
+
+    def test_the_digest_covers_the_decoded_reads(self):
+        good = self.results(FakeFleet, NOW)
+        line = next(l for l in good[1][1].splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
+        sealed = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
+        calls = ur._decode_calls(sealed["calls"])
+        # The same reads compressed another way keep the seal.
+        recompressed = {**sealed, "calls": base64.b64encode(zlib.compress(ur._canonical(calls).encode(), 1)).decode()}
+        self.assertNotEqual(recompressed["calls"], sealed["calls"])
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(recompressed), GEMMA, self.slice_for(GEMMA))
+        self.assertEqual(reason, "")
+        self.assertEqual(parsed["calls"], calls)
+        # Other reads under the same digest are refused.
+        changed = copy.deepcopy(calls)
+        changed["enumerate"][0][0]["status"] = "STOPPING"
+        swapped = {**sealed, "calls": ur._encode_calls(changed)}
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(swapped), GEMMA, self.slice_for(GEMMA))
+        self.assertIsNone(parsed)
+        self.assertIn("digest", reason)
+
+    def test_an_oversized_review_is_replaced_by_one_naming_the_cap(self):
+        # Hex doesn't compress below half its length, so this is over the cap encoded.
+        pad = secrets.token_hex(ur.CLUSTER_REVIEW_MAX_BYTES)
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "clock": ur.fmt_ts(NOW), "calls": {"review": {"cluster": SEEDED, "pad": pad}}, "error": None}
+        line = ur.seal_review(body)
+        self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+        parsed, reason = ur.parse_review(line, SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("over the", reason)
+
+    def test_a_slice_for_another_cluster_or_with_another_clusters_state_is_refused(self):
+        ledger, guards = ur.empty_ledger(), ur.empty_guards()
+        flags = ur.run_flags(args())
+        other = ur.seal_slice(ur.state_slice(GEMMA, ledger, guards, flags))
+        body = ur.cluster_review(SEEDED, other, run=FakeFleet(), now=NOW)
+        self.assertIn("not " + SEEDED, body["error"])
+        widened = ur.state_slice(SEEDED, ledger, guards, flags)
+        widened["guards"]["guards"] = [{"cluster": GEMMA, "id": "g"}]
+        body = ur.cluster_review(SEEDED, ur.seal_slice(widened), run=FakeFleet(), now=NOW)
+        self.assertIn("another cluster", body["error"])
+
+    def test_a_wrongly_typed_slice_is_refused_not_raised(self):
+        # #9330: valid JSON with the slice's keys but the wrong types is a
+        # refused slice (a ValueError the child records), never a traceback.
+        flags = ur.run_flags(args())
+
+        def sealed(**over):
+            state = ur.state_slice(SEEDED, ur.empty_ledger(), ur.empty_guards(), flags)
+            state.update(over)
+            return ur.seal_slice(state)
+
+        shapes = {
+            "a truthy non-dict ledger": sealed(ledger=["x"]),
+            "a truthy non-dict guards": sealed(guards="x"),
+            "a non-list guards.guards": sealed(guards={"guards": 5}),
+            "a non-dict guard entry": sealed(guards={"guards": ["x"]}),
+            "a null ledger": sealed(ledger=None),
+            "a null guards": sealed(guards=None),
+            "an empty-list guards": sealed(guards=[]),
+            "guards without its list": sealed(guards={}),
+            "a slice nested past the parser's depth": ur.STATE_SLICE_PREFIX + "[" * 100000 + "]" * 100000,
+        }
+        for name, text in shapes.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    ur.parse_slice(text, SEEDED)
+                body = ur.cluster_review(SEEDED, text, run=FakeFleet(), now=NOW)
+                self.assertTrue(body["error"].startswith("the slice was refused: "), body["error"])
+        # A slice json.loads reads but json.dumps can't re-encode (a depth
+        # window on Python 3.11) is refused too, since the child digests it.
+        text = sealed()
+        with mock.patch.object(ur, "_canonical", side_effect=RecursionError):
+            with self.assertRaises(ValueError):
+                ur.parse_slice(text, SEEDED)
+            body = ur.cluster_review(SEEDED, text, run=FakeFleet(), now=NOW)
+        self.assertTrue(body["error"].startswith("the slice was refused: "), body["error"])
+
+    def test_the_parent_runs_no_command(self):
+        results = self.results(FakeFleet, NOW)
+
+        def no_commands(argv, **_k):
+            raise AssertionError(f"the parent ran {argv}")
+
+        with mock.patch.object(ur, "default_run", no_commands):
+            merged = self.merged_with(results)
+        self.assertEqual(merged["refused_reviews"], {})
+
+    def test_the_cli_round_trips_slices_reviews_and_the_merge(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(ur, "broker_state", return_value=None):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--slices", SEEDED, GEMMA]), 0)
+        lines = out.getvalue().splitlines()
+        # The parent's next step comes last, after every slice line (#8843).
+        self.assertEqual(lines[-1], ur.SLICES_NEXT_STEP_FORMAT.format(count=2))
+        slices = dict(line.split(" ", 1) for line in lines[:-1])
+        self.assertEqual(sorted(slices), sorted([SEEDED, GEMMA]))
+        pairs = []
+        for target in (SEEDED, GEMMA):
+            slice_path = self.home / f"slice-{target.replace('/', '_')}"
+            slice_path.write_text("the parent's slice:\n" + slices[target] + "\n")
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(ur, "default_run", FakeFleet()), mock.patch.object(ur, "default_monitoring_session", FakeSession):
+                self.assertEqual(ur.main(["--scope-projects", PROJECT, "--cluster-review", target, "--slice-file", str(slice_path)]), 0)
+            result_path = self.home / f"result-{target.replace('/', '_')}"
+            result_path.write_text(out.getvalue())
+            pairs.append(f"{target}={result_path}")
+        out = io.StringIO()
+
+        def no_commands(argv, **_k):
+            raise AssertionError(f"the parent ran {argv}")
+
+        with redirect_stdout(out), mock.patch.object(ur, "default_run", no_commands), mock.patch.object(ur, "broker_state", return_value=None):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--dry-run", "--merge-reviews", *pairs]), 0)
+        self.assertIn("unchanged", out.getvalue().lower())
+
+    def test_the_cli_refuses_a_malformed_pair_or_a_stray_slice_file(self):
+        for argv in (["--merge-reviews", "results.txt"], ["--merge-reviews", f"{SEEDED}="], ["--slice-file", "x"]):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
+                self.assertEqual(ur.main(["--scope-projects", PROJECT, *argv]), ur.EXIT_USAGE)
+
+    def _resealed(self, text, mutate):
+        line = next(l for l in text.splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
+        body = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
+        body.pop("digest")
+        body["calls"] = ur._decode_calls(body["calls"])
+        mutate(body["calls"])
+        return ur.seal_review(body)
+
+    def test_a_record_cannot_reach_another_clusters_state(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        _, guards = self.state()
+        gemma_guard = next(g["id"] for g in guards["guards"] if g["cluster"] == GEMMA)
+
+        def clear_a_peers_guard(calls):
+            calls["recheck"]["cleared"] = list(calls["recheck"]["cleared"]) + [gemma_guard]
+
+        def other_server_config(calls):
+            calls["server_config"][0]["defaultClusterVersion"] = "9.9.9-gke.1"
+
+        good = self.results(FakeFleet, later)
+        merged = self.merged_with([(SEEDED, self._resealed(good[0][1], clear_a_peers_guard)), good[1]], now=later)
+        self.assert_held(merged, SEEDED, "outside its cluster")
+        self.assertIn(gemma_guard, [g["id"] for g in merged["guards"]])
+        merged = self.merged_with([(SEEDED, self._resealed(good[0][1], other_server_config)), good[1]], now=later)
+        self.assertTrue(any("disagree on its server config" in line for line in merged["failed_reads"]), merged["failed_reads"])
+        self.assertNotIn("9.9.9", json.dumps(merged["unchanged"]))
+
+        def guard_with_a_peers_id(calls):
+            calls["recheck"]["refreshed"] = [gemma_guard]
+
+        def guards_not_a_list(calls):
+            calls["recheck"]["cleared"] = {"x": 1}
+
+        for mutate, reason in ((guard_with_a_peers_id, "outside its cluster"), (guards_not_a_list, "not lists of guard ids")):
+            merged = self.merged_with([(SEEDED, self._resealed(good[0][1], mutate)), good[1]], now=later)
+            self.assert_held(merged, SEEDED, reason)
+
+    def test_a_resealed_record_of_the_wrong_shape_is_held_never_a_crash(self):
+        # A child that recomputes the digest can send any shape. Each one
+        # below broke the merge for every cluster before it was checked: now
+        # it holds its own cluster and its peer merges.
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+
+        def setter(part, value):
+            def mutate(calls):
+                calls[part] = value
+            return mutate
+
+        def op_field(calls):
+            calls["operations"] = [[{"name": "op-1", "targetLink": 5}], None]
+
+        shapes = {
+            "enumerate not a pair": setter("enumerate", 5),
+            "enumerate one element": setter("enumerate", [[{"project": PROJECT}]]),
+            "operations an object": setter("operations", {"a": 1}),
+            "operations three elements": setter("operations", [[], None, 1]),
+            "operation link a number": op_field,
+            "enumerate error a number": setter("enumerate", [[], 5]),
+            "server config a number": setter("server_config", 5),
+        }
+        for name, mutate in shapes.items():
+            with self.subTest(shape=name):
+                merged = self.merged_with([(SEEDED, self._resealed(good[0][1], mutate)), good[1]], now=later)
+                self.assertIn(SEEDED, merged["refused_reviews"])
+                self.assertNotIn(GEMMA, merged["refused_reviews"])
+
+    def test_records_that_still_break_the_merge_hold_every_cluster_and_the_manifest_prints(self):
+        # Records that pass every check but still raise inside the run (a
+        # shape no check foresaw): the safety net runs it again with every
+        # record refused. The first run is made to raise here.
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        real, calls = ur.collect_fleet, []
+
+        def first_raises(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyError("project")
+            return real(*a, **k)
+
+        with mock.patch.object(ur, "collect_fleet", side_effect=first_raises):
+            merged = self.merged_with(good, now=later)
+        self.assertEqual(len(calls), 2)
+        for cluster in (SEEDED, GEMMA):
+            self.assertIn("the merge could not use the children's reviews", merged["refused_reviews"].get(cluster, ""))
+        self.assertIn("report", merged)
+
+    def test_the_safety_net_never_reruns_a_state_error_or_a_run_that_began_writing(self):
+        # Neither is the children's records: a second run would replace the
+        # real cause with the crash record the first one set aside, or write
+        # the store's state again after it was saved.
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        real = ur.collect_fleet
+        raises = {
+            "a state error": lambda *a, **k: (_ for _ in ()).throw(ur.StateUnreadable("the real cause")),
+            "a store path it may not use": lambda *a, **k: (_ for _ in ()).throw(PermissionError("denied")),
+            "after a write began": lambda *a, **k: (k["on_write"](), (_ for _ in ()).throw(KeyError("project")))[1],
+        }
+        for name, first in raises.items():
+            calls = []
+
+            def counted(*a, first=first, **k):
+                calls.append(1)
+                return first(*a, **k) if len(calls) == 1 else real(*a, **k)
+
+            with self.subTest(case=name), mock.patch.object(ur, "collect_fleet", side_effect=counted):
+                with self.assertRaises((ur.StateUnreadable, PermissionError, KeyError)) as caught:
+                    ur.merge_reviews(args(), good, now=later)
+                self.assertEqual(len(calls), 1)
+                if name == "a state error":
+                    self.assertEqual(str(caught.exception), "the real cause")
+
+    def test_the_write_hook_fires_before_the_first_write_and_never_on_a_dry_run(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        for dry_run in (True, False):
+            told = []
+            real = ur.collect_fleet
+
+            def watched(*a, **k):
+                inner = k["on_write"]
+
+                def hook():
+                    told.append((ur.LEDGER_FILENAME, json.loads((self.home / ur.LEDGER_FILENAME).read_text())["clusters"]))
+                    inner()
+                k["on_write"] = hook
+                return real(*a, **k)
+
+            before = json.loads((self.home / ur.LEDGER_FILENAME).read_text())["clusters"]
+            with self.subTest(dry_run=dry_run), mock.patch.object(ur, "collect_fleet", side_effect=watched):
+                ur.merge_reviews(args(dry_run=dry_run), good, now=later)
+                self.assertEqual(len(told), 0 if dry_run else 1)
+                if told:
+                    self.assertEqual(told[0][1], before)
+
+    def test_slices_refuse_the_states_the_collector_refuses(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        ledger, guards = self.home / ur.LEDGER_FILENAME, self.home / ur.GUARDS_FILENAME
+
+        def slices():
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(err), mock.patch.object(ur, "broker_state", return_value=None):
+                code = ur.main(["--scope-projects", PROJECT, "--full", "--slices", SEEDED])
+            return code, out.getvalue(), err.getvalue()
+
+        saved = guards.read_bytes()
+        guards.unlink()
+        code, out, err = slices()
+        self.assertEqual((code, out), (ur.EXIT_USAGE, ""))
+        self.assertIn("is absent beside a live", err)
+        guards.write_bytes(saved)
+        # A ledger set aside by an earlier run: with guards beside no
+        # ledger, only the crash-record check stands between the slices
+        # and an empty baseline.
+        crash = self.home / (ur.LEDGER_FILENAME + ".unreadable-20261208T000000Z")
+        ledger.rename(crash)
+        code, out, err = slices()
+        self.assertEqual((code, out), (ur.EXIT_USAGE, ""))
+        self.assertIn("a crash record", err)
+        crash.rename(ledger)
+        self.assertEqual(slices()[0], 0)
+        link = self.home.parent / (self.home.name + "-link")
+        link.symlink_to(self.home)
+        try:
+            with mock.patch.object(ur, "data_dir", return_value=link):
+                code, out, err = slices()
+        finally:
+            link.unlink()
+        self.assertEqual((code, out), (ur.EXIT_USAGE, ""))
+        self.assertIn("is a symbolic link", err)
+
+    def test_a_result_nested_past_the_interpreter_is_refused_not_a_crash(self):
+        # Under the line cap, and deep enough that json.loads raises
+        # RecursionError on the interpreters the worker image may carry.
+        deep = ur.CLUSTER_REVIEW_PREFIX + "[" * 30000 + "]" * 30000
+        parsed, reason = ur.parse_review(deep, SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertTrue(reason)
+        with mock.patch.object(ur.json, "loads", side_effect=RecursionError):
+            parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + "{}", SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("not JSON", reason)
+
+    def test_an_operation_guard_is_answered_by_its_own_clusters_operation_alone(self):
+        guard = {"id": f"{SEEDED}#failure#op#operation/op-1", "cluster": SEEDED, "entry": ur.ENTRY_OPERATION, "object": "operation/op-1"}
+        peer_op = {"project": PROJECT, "name": "op-1", "operationType": "UPGRADE_MASTER", "status": "DONE", "targetLink": f"https://container.googleapis.com/v1/projects/{PROJECT}/locations/{LOCATION}/clusters/gemma-gpu-upgraded", "startTime": "2026-10-08T00:00:00Z", "endTime": "2026-10-08T01:00:00Z"}
+        out = ur.recheck_operation_guards([guard], [peer_op], {PROJECT}, set(), "2026-10-09T00:00:00Z")
+        self.assertNotIn(guard["id"], [c["id"] for c in out["cleared"]])
+        self.assertIn(guard["id"], [c["id"] for c in out["unlisted"]])
+
+
+class TaskFilesTest(unittest.TestCase):
+    """Task files (#8843, #9058): on a worker that names its delegate task
+    directory, --slices writes each child's whole task text,
+    carrying its slice, goes to a private file in the worker's delegate task
+    directory, and the parent's delegate call names the file (text_file)
+    instead of carrying the slice. The text is the inline task's, byte for
+    byte; the call shrinks to a path per cluster; a refusal writes no file and
+    prints no line to delegate from."""
+
+    # A delegate call's entry for one cluster, as the NEXT STEP line asks for
+    # it, must stay under this: the point is that the call carries no slice.
+    ENTRY_MAX_BYTES = 512
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.task_dir = self.home / "scratch" / "delegate-tasks"
+        (self.home / "scratch").mkdir(mode=0o700)
+        self.env = mock.patch.dict(os.environ, {ur.HERMES_HOME_ENV: self.tmp.name, ur.STORE_HOME_ENV: self.tmp.name, ur.DELEGATE_TASK_DIR_ENV: str(self.task_dir)})
+        self.env.start()
+        self.err = io.StringIO()
+        self.err_cm = redirect_stderr(self.err)
+        self.err_cm.__enter__()
+        self.state_mock = mock.patch.object(ur, "broker_state", return_value=None)
+        self.state_mock.start()
+
+    def tearDown(self):
+        self.state_mock.stop()
+        self.err_cm.__exit__(None, None, None)
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def run_slices(self, *targets, task_files=True):
+        """--slices as a worker runs it: with the task directory named, as a
+        delegating turn on an adapter that reads text_file is told it, or
+        without, as on an older adapter."""
+        out = io.StringIO()
+        env = {} if task_files else {ur.DELEGATE_TASK_DIR_ENV: ""}
+        with redirect_stdout(out), mock.patch.dict(os.environ, env):
+            if not task_files:
+                del os.environ[ur.DELEGATE_TASK_DIR_ENV]
+            code = ur.main(["--scope-projects", PROJECT, "--full", "--slices", *targets])
+        return code, out.getvalue().splitlines()
+
+    def saved_runs(self, count):
+        for week in range(count):
+            ur.collect(args(), run=FakeFleet(), now=NOW + timedelta(days=7 * week), session=FakeSession())
+
+    def files(self):
+        return sorted(self.task_dir.iterdir()) if self.task_dir.exists() else []
+
+    def test_each_file_holds_the_inline_task_and_the_lines_name_them(self):
+        self.saved_runs(1)
+        code, inline = self.run_slices(SEEDED, GEMMA, task_files=False)
+        self.assertEqual(code, 0)
+        slices = dict(line.split(" ", 1) for line in inline[:-1])
+        code, lines = self.run_slices(SEEDED, GEMMA)
+        self.assertEqual(code, 0, self.err.getvalue())
+        self.assertEqual(lines[-1], ur.TASK_FILES_NEXT_STEP_FORMAT.format(count=2))
+        printed = dict(line.split(" ", 1) for line in lines[:-1])
+        self.assertEqual(sorted(printed), sorted([SEEDED, GEMMA]))
+        for target, path in printed.items():
+            with self.subTest(target=target):
+                p = Path(path)
+                self.assertEqual(p.parent, self.task_dir)
+                self.assertRegex(p.name, ur.DELEGATE_TASK_FILE_NAME)
+                self.assertEqual(p.read_text(), ur.child_task_text(target, slices[target]))
+                st = p.lstat()
+                self.assertTrue(stat.S_ISREG(st.st_mode))
+                self.assertEqual(st.st_mode & 0o777, 0o400)
+                self.assertEqual(st.st_uid, os.geteuid())
+        self.assertEqual(self.task_dir.stat().st_mode & 0o777, 0o700)
+
+    def test_a_second_batch_gets_new_files_and_leaves_the_first(self):
+        self.saved_runs(1)
+        _, first = self.run_slices(SEEDED)
+        _, second = self.run_slices(SEEDED)
+        self.assertNotEqual(first[0], second[0])
+        self.assertEqual(len(self.files()), 2)
+
+    def test_the_child_task_runs_the_review_over_the_slice_and_the_merge_takes_it(self):
+        self.saved_runs(1)
+        _, lines = self.run_slices(SEEDED, GEMMA)
+        pairs = []
+        for target, path in (line.split(" ", 1) for line in lines[:-1]):
+            text = Path(path).read_text()
+            command = text.splitlines()[2]
+            self.assertEqual(shlex.split(command.removesuffix(" <<'SLICE'")), ["python3", ur.INSTALLED_COLLECTOR, "--scope-projects", PROJECT, "--cluster-review", target, "--slice-file", "-"])
+            # What the heredoc hands the command on stdin: the lines between
+            # it and the closing SLICE line.
+            body = text.split(command + "\n", 1)[1].split("\nSLICE\n", 1)[0] + "\n"
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(sys, "stdin", io.StringIO(body)), mock.patch.object(ur, "default_run", FakeFleet()), mock.patch.object(ur, "default_monitoring_session", FakeSession):
+                self.assertEqual(ur.main(["--scope-projects", PROJECT, "--cluster-review", target, "--slice-file", "-"]), 0)
+            result = self.home / f"result-{target.replace('/', '_')}"
+            result.write_text(out.getvalue())
+            pairs.append(f"{target}={result}")
+
+        def no_commands(argv, **_k):
+            raise AssertionError(f"the parent ran {argv}")
+
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(ur, "default_run", no_commands):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--dry-run", "--merge-reviews", *pairs]), 0)
+        self.assertNotIn("not used", out.getvalue())
+
+    def test_after_several_saved_runs_the_call_carries_a_path_not_the_slice(self):
+        # Several weekly runs' ledger and guards: the state a slice carries
+        # grows with them, and the delegate call must not.
+        self.saved_runs(4)
+        _, inline = self.run_slices(SEEDED, GEMMA, task_files=False)
+        slices = dict(line.split(" ", 1) for line in inline[:-1])
+        _, lines = self.run_slices(SEEDED, GEMMA)
+        for target, path in (line.split(" ", 1) for line in lines[:-1]):
+            project, location, cluster = target.split("/")
+            entry = {"addressee": "cluster", "text_file": path, "parameters": {"project": project, "location": location, "cluster": cluster}}
+            size = len(json.dumps(entry).encode())
+            with self.subTest(target=target):
+                self.assertLessEqual(size, self.ENTRY_MAX_BYTES)
+                self.assertGreater(len(slices[target].encode()), 4 * size, "the slice must be big enough for this to mean anything")
+                self.assertEqual(Path(path).read_text(), ur.child_task_text(target, slices[target]))
+                self.assertLessEqual(len(Path(path).read_bytes()), ur.DELEGATE_TEXT_CAP)
+
+    def test_the_longest_task_fits_the_delegation_cap(self):
+        # A slice at its cap, for the longest target the names allow, still
+        # fits a delegation with the command around it.
+        target = f"{'p' * 30}/{'l' * 30}/{'c' * 40}"
+        text = ur.child_task_text(target, "x" * ur.STATE_SLICE_MAX_BYTES)
+        self.assertLessEqual(len(text.encode()), ur.DELEGATE_TEXT_CAP)
+
+    def test_a_task_over_the_cap_writes_no_file_for_any_cluster(self):
+        self.saved_runs(1)
+        with mock.patch.object(ur, "DELEGATE_TEXT_CAP", 600):
+            code, lines = self.run_slices(SEEDED, GEMMA)
+        self.assertEqual(code, ur.EXIT_USAGE)
+        self.assertEqual(lines, [])
+        self.assertEqual(self.files(), [])
+        self.assertIn("over the delegation cap", self.err.getvalue())
+
+    def test_a_symlinked_or_shared_directory_is_refused(self):
+        self.saved_runs(1)
+        elsewhere = self.home / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        cases = {
+            "symlinked directory": lambda: self.task_dir.symlink_to(elsewhere),
+            "symlinked parent": lambda: (shutil.rmtree(self.home / "scratch"), (self.home / "scratch").symlink_to(elsewhere)),
+            "group-writable directory": lambda: (self.task_dir.mkdir(), self.task_dir.chmod(0o770)),
+        }
+        for name, make in cases.items():
+            with self.subTest(name):
+                make()
+                code, lines = self.run_slices(SEEDED)
+                self.assertEqual(code, ur.EXIT_USAGE)
+                self.assertEqual(lines, [])
+                self.assertEqual(list(elsewhere.iterdir()), [])
+                self.assertIn("can't be used", self.err.getvalue())
+                for p in (self.task_dir, self.home / "scratch"):
+                    if p.is_symlink():
+                        p.unlink()
+                    elif p.is_dir() and p == self.task_dir:
+                        shutil.rmtree(p)
+                (self.home / "scratch").mkdir(mode=0o700, exist_ok=True)
+
+    def test_a_task_directory_name_the_adapter_wouldnt_read_is_refused(self):
+        # The adapter reads only a clean path (filepath.Clean, no control
+        # character), so a name it would refuse writes no file and prints
+        # no line to delegate from, rather than paths every call then fails on.
+        self.saved_runs(1)
+        for name, value in {
+            "leading //": "/" + str(self.task_dir),
+            "newline": str(self.task_dir) + "\nx",
+            "DEL": str(self.task_dir) + "\x7f",
+        }.items():
+            with self.subTest(name), mock.patch.dict(os.environ, {ur.DELEGATE_TASK_DIR_ENV: value}):
+                code, lines = self.run_slices(SEEDED)
+                self.assertEqual(code, ur.EXIT_USAGE)
+                self.assertEqual(lines, [])
+                self.assertFalse(self.task_dir.exists())
+                self.assertIn("can't be used", self.err.getvalue())
+
+    def test_an_existing_name_is_never_replaced_or_followed(self):
+        self.saved_runs(1)
+        self.task_dir.mkdir(mode=0o700, parents=True)
+        target_file = self.home / "victim"
+        target_file.write_text("keep")
+        name = f"{SEEDED.replace('/', '_')}-00000000.task"
+        (self.task_dir / name).symlink_to(target_file)
+        with mock.patch.object(ur.os, "urandom", return_value=b"\0\0\0\0"):
+            code, lines = self.run_slices(SEEDED)
+        self.assertEqual(code, ur.EXIT_USAGE)
+        self.assertEqual(lines, [])
+        self.assertEqual(target_file.read_text(), "keep")
+
+    def test_a_failure_partway_leaves_no_file(self):
+        self.saved_runs(1)
+        self.task_dir.mkdir(mode=0o700, parents=True)
+        (self.task_dir / f"{GEMMA.replace('/', '_')}-00000000.task").write_text("in the way")
+        with mock.patch.object(ur.os, "urandom", return_value=b"\0\0\0\0"):
+            code, lines = self.run_slices(SEEDED, GEMMA)
+        self.assertEqual(code, ur.EXIT_USAGE)
+        self.assertEqual(lines, [])
+        self.assertEqual([p.name for p in self.files()], [f"{GEMMA.replace('/', '_')}-00000000.task"])
+
+    def test_a_directory_another_run_made_first_is_used(self):
+        self.saved_runs(1)
+        real_mkdir = os.mkdir
+
+        def racing_mkdir(name, mode=0o777, *, dir_fd=None):
+            real_mkdir(name, 0o700, dir_fd=dir_fd)
+            raise FileExistsError(name)
+
+        with mock.patch.object(ur.os, "mkdir", racing_mkdir):
+            code, lines = self.run_slices(SEEDED)
+        self.assertEqual(code, 0, self.err.getvalue())
+        self.assertEqual(len(self.files()), 1)
+
+    def test_the_worker_decides_the_form_both_ways(self):
+        # Skew (#9058): the prompt passes no flag, so an operator of any
+        # release works with either worker image. Without the task directory
+        # named (an adapter that doesn't read text_file, or a turn with no
+        # delegate tool) the slices print inline, as before, and no file is
+        # written; with it, files, and the next step names text_file.
+        self.saved_runs(1)
+        code, lines = self.run_slices(SEEDED, GEMMA, task_files=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[-1], ur.SLICES_NEXT_STEP_FORMAT.format(count=2))
+        for line in lines[:-1]:
+            self.assertTrue(line.split(" ", 1)[1].startswith(ur.STATE_SLICE_PREFIX), line[:80])
+        self.assertEqual(self.files(), [])
+        code, lines = self.run_slices(SEEDED, GEMMA)
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[-1], ur.TASK_FILES_NEXT_STEP_FORMAT.format(count=2))
+        self.assertEqual([Path(line.split(" ", 1)[1]).parent for line in lines[:-1]], [self.task_dir] * 2)
+        self.assertNotIn("text_file", ur.SLICES_NEXT_STEP_FORMAT)
+
+    def test_a_run_over_one_calls_width_splits_its_delegate_calls(self):
+        # lapis2002 on #9068: 17 clusters were told to call once with 17
+        # tasks, which every install refuses. Over the gateway's built
+        # maximum width the step asks for consecutive calls of at most that
+        # many; at or under it the single call stands unchanged.
+        gateway = (Path(__file__).resolve().parents[5] / "a2a/gateway/config.go").read_text()
+        self.assertIn(f"const delegationWidthBuiltMax = {ur.DELEGATE_WIDTH_BUILT_MAX}\n", gateway)
+        self.saved_runs(1)
+        targets = [f"{PROJECT}/{LOCATION}/c{i:02d}" for i in range(17)]
+        for task_files, fmt in ((True, ur.TASK_FILES_NEXT_STEP_FORMAT), (False, ur.SLICES_NEXT_STEP_FORMAT)):
+            with self.subTest(task_files=task_files):
+                code, lines = self.run_slices(*targets, task_files=task_files)
+                self.assertEqual(code, 0)
+                self.assertEqual(len(lines), 18)
+                step = lines[-1]
+                self.assertTrue(step.startswith(ur.SLICES_NEXT_STEP_PREFIX))
+                self.assertNotIn("once", step)
+                for part in ("2 times", "one call after another", "at most 10 of the 17 cluster tasks", "in the order of the lines above", "Read nothing and run nothing else until every result is in"):
+                    self.assertIn(part, step)
+                self.assertEqual(ur.next_step_text(fmt, 10), fmt.format(count=10))
+                self.assertIn("3 times", ur.next_step_text(fmt, 21))
+
+    def test_an_empty_task_directory_name_is_the_inline_form(self):
+        self.saved_runs(1)
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.dict(os.environ, {ur.DELEGATE_TASK_DIR_ENV: ""}):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--slices", SEEDED]), 0)
+        self.assertTrue(out.getvalue().splitlines()[0].split(" ", 1)[1].startswith(ur.STATE_SLICE_PREFIX))
+
+    def test_the_next_step_names_text_file_and_no_text(self):
+        text = ur.TASK_FILES_NEXT_STEP_FORMAT.format(count=3)
+        self.assertTrue(text.startswith(ur.SLICES_NEXT_STEP_PREFIX))
+        for part in ("delegate now", "3 cluster task(s)", "text_file the path on that line, exactly as printed", "with no text", "Read nothing and run nothing else until every result is in"):
+            self.assertIn(part, text)
+
+    def test_the_names_and_paths_match_the_worker_adapters(self):
+        adapter = Path(__file__).resolve().parents[5] / "a2a/worker-adapter/delegatetaskfile.go"
+        prompt = SlicesNextStepTest.PROMPT
+        if not adapter.is_file() or not prompt.is_file():
+            self.skipTest("the Go sources are not beside these scripts")
+        go = adapter.read_text()
+        self.assertIn(f'EnvDelegateTaskDir     = "{ur.DELEGATE_TASK_DIR_ENV}"', go)
+        self.assertIn(f'DefaultDelegateTaskDir = "{ur.DELEGATE_TASK_DIR_DEFAULT}"', go)
+        self.assertIn("regexp.MustCompile(`^" + ur.DELEGATE_TASK_FILE_NAME.pattern.removeprefix("\\A").removesuffix("\\Z") + "$`)", go)
+        self.assertIn(f'upgradeRetroCollector      = "{ur.INSTALLED_COLLECTOR}"', prompt.read_text())
+        self.assertNotIn("--task-files", prompt.read_text())
+        self.assertIn("either the path of a file holding that cluster's whole task or that cluster's slice line", prompt.read_text())
+        # The adapter names the directory to a delegating turn's tool
+        # children: the collector's sign that text_file is read.
+        self.assertIn("EnvDelegateTaskDir,", (adapter.parent / "childenv.go").read_text())
+        payload = adapter.parents[1] / "lib/payload.go"
+        self.assertIn(f"const DelegateTextCap = {ur.DELEGATE_TEXT_CAP // 1024} * 1024", payload.read_text())

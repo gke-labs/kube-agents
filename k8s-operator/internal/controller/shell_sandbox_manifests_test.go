@@ -73,11 +73,11 @@ func TestShellSandboxStatefulSetHasNoKubernetesCredential(t *testing.T) {
 	}
 	// The whole list, by name, rather than a count: every volume here is a way to
 	// put bytes into the pod the agent can run arbitrary commands in, so adding one
-	// should be a decision someone makes on purpose. Exactly five are allowed —
+	// should be a decision someone makes on purpose. Exactly six are allowed —
 	// the authorized-keys Secret, the SETTINGS.md ConfigMap, the token the shell
-	// presents to the credential runtime, the empty mount over ~/.hermes, and the
-	// GitOps state ConfigMap. Anything else fails here and gets argued about in
-	// review.
+	// presents to the credential runtime, the empty mount over ~/.hermes, the
+	// GitOps state ConfigMap, and the kube-proxy public CA certificate. Anything
+	// else fails here and gets argued about in review.
 	//
 	// The third one is a credential, unlike the others, and it is here because
 	// the alternative is not "the sandbox holds nothing" but "the sandbox cannot
@@ -100,6 +100,7 @@ func TestShellSandboxStatefulSetHasNoKubernetesCredential(t *testing.T) {
 		shellSandboxCredentialProxyTokenVolume: true,
 		shellSandboxHermesHomeVolume:           true,
 		gitopsStateVolumeName:                  true,
+		kubeProxyCAVolumeName:                  true,
 	}
 	byName := map[string]corev1.Volume{}
 	for _, v := range pod.Volumes {
@@ -119,6 +120,17 @@ func TestShellSandboxStatefulSetHasNoKubernetesCredential(t *testing.T) {
 	}
 	if len(secret.Items) != 1 || secret.Items[0].Key != "authorized_keys" {
 		t.Errorf("expected only the authorized_keys item from the Secret, got %#v", secret.Items)
+	}
+	// The kube-proxy CA volume projects only the public ca.crt item from the TLS Secret, never tls.key.
+	proxyCA, ok := byName[kubeProxyCAVolumeName]
+	if !ok {
+		t.Fatalf("expected the %q volume, got %#v", kubeProxyCAVolumeName, pod.Volumes)
+	}
+	if proxyCA.Secret == nil || proxyCA.Secret.SecretName != kubeProxyTLSSecretName(agent) {
+		t.Fatalf("expected %q Secret volume from %q, got %#v", kubeProxyCAVolumeName, kubeProxyTLSSecretName(agent), proxyCA.VolumeSource)
+	}
+	if len(proxyCA.Secret.Items) != 1 || proxyCA.Secret.Items[0].Key != "ca.crt" {
+		t.Errorf("expected only the ca.crt item from the kube-proxy TLS Secret, got %#v", proxyCA.Secret.Items)
 	}
 	// The other one is a ConfigMap, which is the part that matters: a Secret named
 	// here would be a credential arriving by the same route.
@@ -685,6 +697,62 @@ func TestShellSandboxScopeDeclaredEnv(t *testing.T) {
 	}
 }
 
+// The earned-autonomy switches reach the sandbox pod only when
+// spec.deployment.env carries them, as one of each switch's known values:
+// anything else, a quoted literal included, arrives as "off", and a valueFrom
+// does not arrive at all.
+func TestShellSandboxAutonomySwitchEnv(t *testing.T) {
+	read := func(agent *agentv1alpha1.PlatformAgent, name string) (string, bool) {
+		sts := buildShellSandboxStatefulSet(agent, "sandbox-ssh", "", "settings-hash")
+		for _, env := range sts.Spec.Template.Spec.Containers[0].Env {
+			if env.Name == name {
+				return env.Value, true
+			}
+		}
+		return "", false
+	}
+	for _, name := range []string{envPostMergeCheck, envAutomerge, envDial} {
+		if _, ok := read(shellSandboxTestAgent(), name); ok {
+			t.Errorf("%s is set on the sandbox container with no spec.deployment.env entry; the entrypoint writes off for it", name)
+		}
+	}
+	cases := []struct{ name, value, want string }{
+		{envPostMergeCheck, "silent", "silent"},
+		{envPostMergeCheck, " REPORT ", "report"},
+		{envPostMergeCheck, "on", "off"},
+		{envAutomerge, "practice", "practice"},
+		{envAutomerge, "on", "on"},
+		{envAutomerge, "\"on\"", "off"},
+		{envDial, "On", "on"},
+		{envDial, "true", "off"},
+		{envDial, "", "off"},
+	}
+	for _, c := range cases {
+		agent := shellSandboxTestAgent()
+		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{{Name: c.name, Value: c.value}}}
+		if got, ok := read(agent, c.name); !ok || got != c.want {
+			t.Errorf("%s = %q, %v for the CR value %q; want %q", c.name, got, ok, c.value, c.want)
+		}
+	}
+	// Named twice, the last literal wins, as it would in a container's env.
+	twice := shellSandboxTestAgent()
+	twice.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{
+		{Name: envAutomerge, Value: "on"},
+		{Name: envAutomerge, Value: "off"},
+	}}
+	if got, ok := read(twice, envAutomerge); !ok || got != "off" {
+		t.Errorf("%s = %q, %v when set to on and then off; want the last, off", envAutomerge, got, ok)
+	}
+	fromSecret := shellSandboxTestAgent()
+	fromSecret.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{{
+		Name:      envAutomerge,
+		ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "k"}},
+	}}}
+	if _, ok := read(fromSecret, envAutomerge); ok {
+		t.Errorf("%s with a valueFrom reached the sandbox container: only a literal value may", envAutomerge)
+	}
+}
+
 // The audits' auto-promotion switch reaches the sandbox pod only when
 // spec.deployment.env carries it, and with the value given: finish runs here,
 // and an operator who set it on the agent would otherwise have set it on a
@@ -819,10 +887,9 @@ func TestShellSandboxNetworkPolicyDeniesByDefault(t *testing.T) {
 		t.Errorf("expected ingress only on %d, got %#v", shellSandboxPort, in.Ports)
 	}
 
-	// Egress: DNS and the credential proxy. Anything else reachable from here is
-	// a path out of the sandbox that the incident this design answers used.
-	if len(np.Spec.Egress) != 2 {
-		t.Fatalf("expected exactly two egress rules (DNS, credential proxy), got %d", len(np.Spec.Egress))
+	// Egress: DNS, the credential proxy, and the Kubernetes API proxy.
+	if len(np.Spec.Egress) != 3 {
+		t.Fatalf("expected exactly three egress rules (DNS, credential proxy, kube proxy), got %d", len(np.Spec.Egress))
 	}
 	for i, rule := range np.Spec.Egress {
 		if len(rule.To) == 0 {
@@ -835,6 +902,10 @@ func TestShellSandboxNetworkPolicyDeniesByDefault(t *testing.T) {
 	proxy := np.Spec.Egress[1]
 	if proxy.Ports[0].Port.IntValue() != credentialProxyPort {
 		t.Errorf("expected the credential proxy port %d, got %#v", credentialProxyPort, proxy.Ports[0].Port)
+	}
+	kubeProxy := np.Spec.Egress[2]
+	if kubeProxy.Ports[0].Port.IntValue() != int(kubeProxyPort) {
+		t.Errorf("expected the kube proxy port %d, got %#v", kubeProxyPort, kubeProxy.Ports[0].Port)
 	}
 }
 
@@ -1520,8 +1591,8 @@ func TestCredentialProxyNetworkPolicyAdmitsOnlyTheSandboxTheGatewayAndTheScrape(
 		t.Fatalf("expected exactly two ingress rules (the callers, the collector), got %d", len(np.Spec.Ingress))
 	}
 	in := np.Spec.Ingress[0]
-	if len(in.From) != 2 {
-		t.Fatalf("expected exactly two peers (sandbox, gateway), got %#v", in.From)
+	if len(in.From) != 4 {
+		t.Fatalf("expected four default peers (sandbox, gateway, A2A gateway, MCP), got %#v", in.From)
 	}
 	// A peer with a nil PodSelector matches every pod, and a NamespaceSelector
 	// widens it past this namespace. Either reads as a peer list in `kubectl get`.
@@ -1538,6 +1609,12 @@ func TestCredentialProxyNetworkPolicyAdmitsOnlyTheSandboxTheGatewayAndTheScrape(
 	}
 	if got := in.From[1].PodSelector.MatchLabels["app"]; got != "test-agent-gateway" {
 		t.Errorf("second peer app = %q, want the gateway pod", got)
+	}
+	if got := in.From[2].PodSelector.MatchLabels["app"]; got != "test-agent-a2a-gateway" {
+		t.Errorf("third peer app = %q, want the A2A gateway pod (its report reader)", got)
+	}
+	if got := in.From[3].PodSelector.MatchLabels["app"]; got != "test-agent-a2a-mcp" {
+		t.Errorf("fourth peer app = %q, want the MCP server pod", got)
 	}
 
 	if len(in.Ports) != 1 || in.Ports[0].Port.IntValue() != credentialProxyPort {
@@ -1558,21 +1635,20 @@ func TestCredentialProxyNetworkPolicyAdmitsOnlyTheSandboxTheGatewayAndTheScrape(
 	}
 }
 
-// TestCredentialProxyNetworkPolicyAdmitsSessionPodsOnlyUnderTheFlag: a third
+// TestCredentialProxyNetworkPolicyAdmitsSessionPodsOnlyUnderTheFlag: a fifth
 // caller peer on the credentialed port, present exactly when the view is on.
 func TestCredentialProxyNetworkPolicyAdmitsSessionPodsOnlyUnderTheFlag(t *testing.T) {
 	agent := shellSandboxTestAgent()
-	agent.Spec.Mode = ptr.To("next")
 	t.Setenv(a2aSessionClusterViewEnvVar, "")
-	if got := len(buildCredentialProxyNetworkPolicy(agent).Spec.Ingress[0].From); got != 2 {
-		t.Fatalf("flag off: %d caller peers, want 2", got)
+	if got := len(buildCredentialProxyNetworkPolicy(agent).Spec.Ingress[0].From); got != 4 {
+		t.Fatalf("flag off: %d caller peers, want 4 (sandbox, gateway, A2A gateway, MCP)", got)
 	}
 	t.Setenv(a2aSessionClusterViewEnvVar, "true")
 	in := buildCredentialProxyNetworkPolicy(agent).Spec.Ingress[0]
-	if len(in.From) != 3 {
-		t.Fatalf("flag on: %d caller peers, want 3", len(in.From))
+	if len(in.From) != 5 {
+		t.Fatalf("flag on: %d caller peers, want 5", len(in.From))
 	}
-	peer := in.From[2]
+	peer := in.From[3]
 	if peer.PodSelector == nil || peer.NamespaceSelector != nil || peer.IPBlock != nil {
 		t.Fatalf("session peer reaches outside the namespace: %#v", peer)
 	}
@@ -1631,9 +1707,9 @@ func TestSandboxEgressReachesNothingButDNSAndTheBroker(t *testing.T) {
 		}
 		for _, p := range rule.Ports {
 			switch p.Port.IntValue() {
-			case 53, credentialProxyPort:
+			case 53, credentialProxyPort, int(kubeProxyPort):
 			default:
-				t.Errorf("unexpected egress port %v — the sandbox needs cluster DNS and the broker, nothing else", p.Port)
+				t.Errorf("unexpected egress port %v — the sandbox needs cluster DNS, the broker, and kube-proxy, nothing else", p.Port)
 			}
 		}
 	}
@@ -1749,9 +1825,6 @@ func TestExtraVolumeMountsCannotNameTheBrokersVolumes(t *testing.T) {
 		"credential-proxy-policy",
 		"credential-proxy-runtime",
 		"credential-proxy-ksa-token",
-		// The watchers' broker token: mounted into the agent container it
-		// would hand the model the broker's watcher role.
-		watcherTokenVolume,
 		"vcs-forge-credentials-0",
 		"vcs-forge-ca-0",
 	} {
@@ -2109,5 +2182,146 @@ func TestShellSandboxCarriesTheEventWatcherSwitch(t *testing.T) {
 				t.Errorf("EVENT_WATCHER_ENABLED = %v, want exactly one %q", found, tc.want)
 			}
 		})
+	}
+}
+
+func TestKubeProxyObservabilityManifests(t *testing.T) {
+	agent := shellSandboxTestAgent()
+	dep := buildKubeProxyDeployment(agent, "http://otel-collector.observability.svc:4318", false, "tls-hash")
+	c := dep.Spec.Template.Spec.Containers[0]
+
+	envs := make(map[string]string, len(c.Env))
+	for _, e := range c.Env {
+		envs[e.Name] = e.Value
+	}
+	if got := envs[kubeProxyMetricsPortEnv]; got != "8444" {
+		t.Errorf("%s = %q, want 8444", kubeProxyMetricsPortEnv, got)
+	}
+	if got := envs["OTEL_SERVICE_NAME"]; got != kubeProxyName(agent) {
+		t.Errorf("OTEL_SERVICE_NAME = %q, want %q", got, kubeProxyName(agent))
+	}
+	if got := envs["OTEL_EXPORTER_OTLP_ENDPOINT"]; got != "http://otel-collector.observability.svc:4318" {
+		t.Errorf("OTEL_EXPORTER_OTLP_ENDPOINT = %q, want custom collector", got)
+	}
+
+	var hasMetricsPort bool
+	for _, p := range c.Ports {
+		if p.Name == kubeProxyMetricsPortName && p.ContainerPort == kubeProxyMetricsPort {
+			hasMetricsPort = true
+		}
+	}
+	if !hasMetricsPort {
+		t.Errorf("expected container port %s=%d on kube-proxy container, got %#v", kubeProxyMetricsPortName, kubeProxyMetricsPort, c.Ports)
+	}
+	if got := c.Resources.Requests.Memory().String(); got != "512Mi" {
+		t.Errorf("kube-proxy memory request = %q, want 512Mi", got)
+	}
+	if got := c.Resources.Limits.Memory().String(); got != "1Gi" {
+		t.Errorf("kube-proxy memory limit = %q, want 1Gi", got)
+	}
+
+	disabledDep := buildKubeProxyDeployment(agent, "", true, "tls-hash")
+	disabledEnvs := make(map[string]string)
+	for _, e := range disabledDep.Spec.Template.Spec.Containers[0].Env {
+		disabledEnvs[e.Name] = e.Value
+	}
+	if got := disabledEnvs["OTEL_SDK_DISABLED"]; got != "true" {
+		t.Errorf("OTEL_SDK_DISABLED = %q, want true when telemetry is disabled", got)
+	}
+
+	np := buildKubeProxyNetworkPolicy(agent)
+	if len(np.Spec.Ingress) != 2 {
+		t.Fatalf("expected 2 ingress rules on kube-proxy NetworkPolicy (callers + gmp-system), got %d", len(np.Spec.Ingress))
+	}
+	if len(np.Spec.Ingress[0].From) != 1 || np.Spec.Ingress[0].From[0].PodSelector == nil ||
+		np.Spec.Ingress[0].From[0].PodSelector.MatchLabels["app"] != shellSandboxName(agent) {
+		t.Errorf("expected kube-proxy NetworkPolicy port 8443 ingress only from %q, got %#v", shellSandboxName(agent), np.Spec.Ingress[0].From)
+	}
+
+	t.Setenv(a2aSessionClusterViewEnvVar, "true")
+	sessDep := buildKubeProxyDeployment(agent, "", true, "tls-hash")
+	sessEnvs := make(map[string]string)
+	for _, e := range sessDep.Spec.Template.Spec.Containers[0].Env {
+		sessEnvs[e.Name] = e.Value
+	}
+	if got := sessEnvs["CREDENTIAL_PROXY_SESSION_AUDIENCE"]; got != credentialProxySessionAudience {
+		t.Errorf("CREDENTIAL_PROXY_SESSION_AUDIENCE = %q, want %q", got, credentialProxySessionAudience)
+	}
+	if got := sessEnvs["CREDENTIAL_PROXY_SESSION_CALLERS"]; got != "system:serviceaccount:test-ns:test-agent-a2a-session" {
+		t.Errorf("CREDENTIAL_PROXY_SESSION_CALLERS = %q, want session SA", got)
+	}
+	if got := sessEnvs["CREDENTIAL_PROXY_ALLOWED_CALLERS"]; got != "system:serviceaccount:test-ns:test-agent-shell" {
+		t.Errorf("CREDENTIAL_PROXY_ALLOWED_CALLERS = %q, want only shell SA", got)
+	}
+	sessNP := buildKubeProxyNetworkPolicy(agent)
+	if len(sessNP.Spec.Ingress[0].From) != 2 {
+		t.Fatalf("expected 2 peers (shell, a2a-session) on kube-proxy NetworkPolicy, got %#v", sessNP.Spec.Ingress[0].From)
+	}
+}
+
+func TestHostClusterContextNameAgreesOnKindAndGKE(t *testing.T) {
+	kindAgent := shellSandboxTestAgent()
+	kindAgent.Spec.Harness = &agentv1alpha1.HarnessSpec{
+		ProjectID:   "kind",
+		Location:    "kind",
+		ClusterName: "kube-agents",
+	}
+	sts := buildShellSandboxStatefulSet(kindAgent, "sandbox-ssh", "http://credential-proxy:8080", "settings-hash")
+	sandboxEnv := make(map[string]string)
+	for _, e := range sts.Spec.Template.Spec.Containers[0].Env {
+		sandboxEnv[e.Name] = e.Value
+	}
+	kpDep := buildKubeProxyDeployment(kindAgent, "", true, "tls-hash")
+	kpEnv := make(map[string]string)
+	for _, e := range kpDep.Spec.Template.Spec.Containers[0].Env {
+		kpEnv[e.Name] = e.Value
+	}
+	if sandboxEnv["KUBE_CONTEXT_NAME"] != inClusterContextName {
+		t.Errorf("shell sandbox KUBE_CONTEXT_NAME on kind = %q, want %q", sandboxEnv["KUBE_CONTEXT_NAME"], inClusterContextName)
+	}
+	// The kube-proxy has no default cluster to name (#4739): a request with no
+	// /clusters/<context> prefix is refused, so the env is gone on every harness.
+	if v, ok := kpEnv["KUBE_PROXY_DEFAULT_CLUSTER"]; ok {
+		t.Errorf("kube-proxy still renders KUBE_PROXY_DEFAULT_CLUSTER=%q; it routes nothing now", v)
+	}
+}
+
+// The kubectl cost tier reaches the shell container only as a plain lowercase
+// literal from spec.deployment.env: the entrypoint writes it to a file the
+// admission opens by tier name.
+func TestShellSandboxKubectlCostTierEnv(t *testing.T) {
+	read := func(agent *agentv1alpha1.PlatformAgent) (string, bool) {
+		sts := buildShellSandboxStatefulSet(agent, "sandbox-ssh", "", "settings-hash")
+		for _, env := range sts.Spec.Template.Spec.Containers[0].Env {
+			if env.Name == envKubectlCostTier {
+				return env.Value, true
+			}
+		}
+		return "", false
+	}
+	if _, ok := read(shellSandboxTestAgent()); ok {
+		t.Errorf("%s is set with no spec.deployment.env entry; unset means the default tier", envKubectlCostTier)
+	}
+	for value, want := range map[string]string{"fleet": "fleet", " Fleet ": "fleet", "large-2": "large-2"} {
+		agent := shellSandboxTestAgent()
+		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{{Name: envKubectlCostTier, Value: value}}}
+		if got, ok := read(agent); !ok || got != want {
+			t.Errorf("%s = %q, %v for the CR value %q; want %q", envKubectlCostTier, got, ok, value, want)
+		}
+	}
+	for _, value := range []string{"", "../etc", "fleet tier", "\"fleet\"", "9fleet"} {
+		agent := shellSandboxTestAgent()
+		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{{Name: envKubectlCostTier, Value: value}}}
+		if got, ok := read(agent); ok {
+			t.Errorf("%s = %q reached the sandbox for the CR value %q; only a plain tier name may", envKubectlCostTier, got, value)
+		}
+	}
+	fromSecret := shellSandboxTestAgent()
+	fromSecret.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{{
+		Name:      envKubectlCostTier,
+		ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "k"}},
+	}}}
+	if _, ok := read(fromSecret); ok {
+		t.Errorf("%s with a valueFrom reached the sandbox container: only a literal value may", envKubectlCostTier)
 	}
 }

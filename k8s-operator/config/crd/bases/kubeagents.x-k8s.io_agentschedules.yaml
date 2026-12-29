@@ -1,0 +1,612 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: agentschedules.kubeagents.x-k8s.io
+spec:
+  group: kubeagents.x-k8s.io
+  names:
+    kind: AgentSchedule
+    listKind: AgentScheduleList
+    plural: agentschedules
+    singular: agentschedule
+  scope: Namespaced
+  versions:
+    - additionalPrinterColumns:
+        - jsonPath: .spec.schedule
+          name: Schedule
+          type: string
+        - jsonPath: .spec.profileRef.name
+          name: Profile
+          type: string
+        - jsonPath: .spec.suspend
+          name: Suspend
+          type: boolean
+        - jsonPath: .status.nextScheduleTime
+          name: Next
+          type: string
+        - jsonPath: .status.lastOutcome
+          name: Last
+          type: string
+        - jsonPath: .status.lastReason
+          name: Reason
+          type: string
+      name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          description:
+            AgentSchedule runs a prompt, or a built-in schedule's helper
+            script, on an AgentProfile on a cron schedule, each run an Unattended task
+            submitted through the A2A gateway (docs/designs/scheduling-on-profiles.md).
+          properties:
+            apiVersion:
+              description:
+                APIVersion defines the versioned schema of this representation
+                of an object.
+              type: string
+            kind:
+              description:
+                Kind is a string value representing the REST resource this
+                object represents.
+              type: string
+            metadata:
+              type: object
+            spec:
+              description:
+                "AgentScheduleSpec is a recurring task: when it runs, which
+                profile runs it, and what it asks or which script it runs (docs/designs/scheduling-on-profiles.md,
+                section 1)."
+              properties:
+                activeDeadlineSeconds:
+                  description:
+                    "ActiveDeadlineSeconds is a deadline for each run that
+                    isn't applied yet: the gateway validates it and doesn't pass it
+                    to the run, so a run is bounded by the profile's lifecycle.activeDeadlineSeconds
+                    (capped by the install's maxTaskDeadlineSeconds)..."
+                  format: int64
+                  maximum: 86400
+                  minimum: 60
+                  type: integer
+                concurrencyPolicy:
+                  default: Forbid
+                  description:
+                    "ConcurrencyPolicy is Forbid, the one policy: a slot
+                    that comes due while a run is still going is skipped and counted."
+                  enum:
+                    - Forbid
+                  type: string
+                delivery:
+                  default: {}
+                  description: Delivery is where each run's report goes.
+                  properties:
+                    jobKey:
+                      description:
+                        JobKey groups a schedule's posts into one thread
+                        per UTC day.
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    mode:
+                      default: chat
+                      description:
+                        Mode is chat (the home channel, or for a built-in
+                        schedule its destination in the PlatformAgent's spec.schedules.destinations)
+                        or local (kept, not posted).
+                      enum:
+                        - chat
+                        - local
+                      type: string
+                    silentWhenClean:
+                      description:
+                        SilentWhenClean posts nothing for a run that found
+                        nothing.
+                      type: boolean
+                  type: object
+                maxTurns:
+                  description:
+                    MaxTurns caps how many model calls each turn of the run
+                    may make, as its profile's turn budget (spec.harness.maxTurns, else
+                    the worker's default of 20) does; a turn that resumes the run (a
+                    later message, the answer after a delegation) counts again from...
+                  format: int32
+                  maximum: 1000
+                  minimum: 1
+                  type: integer
+                parameters:
+                  additionalProperties:
+                    type: string
+                  description:
+                    Parameters are passed to each run as task parameters,
+                    at most 16, the bound every task submission has.
+                  maxProperties: 16
+                  type: object
+                profileRef:
+                  description: ProfileRef is the AgentProfile the runs go to.
+                  properties:
+                    name:
+                      description:
+                        Name is the AgentProfile's name, in the schedule's
+                        namespace.
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                  required:
+                    - name
+                  type: object
+                prompt:
+                  description: Prompt is what each run asks.
+                  maxLength: 16384
+                  minLength: 1
+                  type: string
+                schedule:
+                  description:
+                    Schedule is a 5-field cron expression, read in spec.timeZone
+                    (UTC when unset).
+                  maxLength: 128
+                  type: string
+                  x-kubernetes-validations:
+                    - message:
+                        schedule must be a 5-field cron expression (minute hour
+                        day-of-month month day-of-week)
+                      rule: self.trim().split(' ').filter(f, f != '').size() == 5
+                script:
+                  description:
+                    "Script names a helper script each run executes in place
+                    of a model turn: one of the profile's spec.scripts, by name, never
+                    a path."
+                  maxLength: 63
+                  minLength: 1
+                  pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                  type: string
+                settings:
+                  description:
+                    Settings are the install's settings for the built-in's
+                    helper script, which the operator copies from the PlatformAgent
+                    (stallWatch from spec.harness.stallWatch, always set, empty when
+                    the PlatformAgent sets nothing).
+                  properties:
+                    stallWatch:
+                      description:
+                        StallWatch is spec.harness.stallWatch, for the stall
+                        watch's script.
+                      properties:
+                        excludeNamespaces:
+                          description:
+                            ExcludeNamespaces names namespaces the watch
+                            never reads, on every cluster, in addition to the system
+                            namespaces it always skips.
+                          items:
+                            maxLength: 63
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            type: string
+                          maxItems: 100
+                          type: array
+                          x-kubernetes-list-type: set
+                        kinds:
+                          description:
+                            Kinds replaces the watch's default list of resources
+                            to scan (Deployments, StatefulSets, DaemonSets, Jobs, Gateway
+                            API Gateways and HTTPRoutes, cert-manager Certificates,
+                            and `*.cnrm.cloud.google.com`, every Config Connector kind
+                            the cluster serves).
+                          items:
+                            maxLength: 253
+                            pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*|\*(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+)$
+                            type: string
+                          maxItems: 20
+                          type: array
+                          x-kubernetes-list-type: set
+                          x-kubernetes-validations:
+                            - message: "kinds: all must be the only item"
+                              rule: "!self.exists(k, k == 'all') || self.size() == 1"
+                            - message:
+                                "kinds: secrets, configmaps, events, endpoints,
+                                endpointslices, controllerrevisions and leases are never
+                                scanned"
+                              rule:
+                                "!self.exists(k, k.split('.')[0] in ['secrets',
+                                'secret', 'configmaps', 'configmap', 'cm', 'events',
+                                'event', 'ev', 'endpoints', 'endpoint', 'ep',
+                                'endpointslices', 'endpointslice', 'controllerrevisions',
+                                'controllerrevision', 'leases', 'lease'])"
+                        minStallAgeMinutes:
+                          description:
+                            MinStallAgeMinutes holds a new alert until one
+                            of the namespace's stalls has lasted at least this long.
+                          format: int32
+                          maximum: 1440
+                          minimum: 0
+                          type: integer
+                      type: object
+                  type: object
+                skills:
+                  description: Skills the run asks the profile to use.
+                  items:
+                    type: string
+                  maxItems: 16
+                  type: array
+                  x-kubernetes-list-type: set
+                startingDeadlineSeconds:
+                  default: 900
+                  description:
+                    StartingDeadlineSeconds is how late a slot may still
+                    start.
+                  format: int64
+                  maximum: 86400
+                  minimum: 60
+                  type: integer
+                suspend:
+                  description: Suspend skips every run while true.
+                  type: boolean
+                timeZone:
+                  description:
+                    TimeZone is the IANA time zone spec.schedule is read
+                    in, such as Europe/Paris, as CronJob's spec.timeZone takes; unset
+                    or UTC reads it in UTC, and Local is refused.
+                  maxLength: 64
+                  minLength: 1
+                  pattern: ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$
+                  type: string
+                writes:
+                  description:
+                    Writes are the write families the PlatformAgent's spec.schedules.unattendedWrites
+                    opts this schedule into, cut to the families its built-in takes.
+                  items:
+                    description:
+                      AgentScheduleWriteFamily is a family of writes an unattended
+                      run may ask for.
+                    enum:
+                      - proposal
+                    type: string
+                  maxItems: 4
+                  type: array
+                  x-kubernetes-list-type: set
+              required:
+                - profileRef
+                - schedule
+              type: object
+              x-kubernetes-validations:
+                - message: exactly one of spec.prompt and spec.script must be set
+                  rule: has(self.prompt) != has(self.script)
+                - message:
+                    spec.skills and spec.maxTurns apply to a model run; a script
+                    run takes neither
+                  rule: "!has(self.script) || (!has(self.skills) && !has(self.maxTurns))"
+            status:
+              description: AgentScheduleStatus is the schedule's run state.
+              properties:
+                activeTaskDeadlineSeconds:
+                  description:
+                    ActiveTaskDeadlineSeconds is the deadline of the run
+                    in flight, in seconds after ActiveTaskStartedAt, as given when it
+                    was accepted.
+                  format: int64
+                  minimum: 1
+                  type: integer
+                activeTaskID:
+                  description: ActiveTaskID is the run in flight, if any.
+                  type: string
+                activeTaskStartedAt:
+                  description: ActiveTaskStartedAt is when the run in flight was accepted.
+                  format: date-time
+                  type: string
+                conditions:
+                  description: Conditions are the latest observations of the schedule.
+                  items:
+                    properties:
+                      lastTransitionTime:
+                        format: date-time
+                        type: string
+                      message:
+                        maxLength: 32768
+                        type: string
+                      observedGeneration:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      reason:
+                        maxLength: 1024
+                        minLength: 1
+                        pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                        type: string
+                      status:
+                        enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                        type: string
+                      type:
+                        maxLength: 316
+                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                        type: string
+                    required:
+                      - lastTransitionTime
+                      - message
+                      - reason
+                      - status
+                      - type
+                    type: object
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - type
+                  x-kubernetes-list-type: map
+                deliveryFailing:
+                  description:
+                    DeliveryFailing is true from the run whose post failed
+                    for the second time with no post between (post_failed twice in a
+                    row, silent, local and post_unknown runs being no evidence either
+                    way) until a run's report is posted again.
+                  type: boolean
+                deliveryFailingReason:
+                  description:
+                    DeliveryFailingReason is the gateway's reason token on
+                    the newest failed post while DeliveryFailing holds.
+                  pattern: ^[a-z][a-z0-9_]{0,63}$
+                  type: string
+                lastCompletionTime:
+                  description: LastCompletionTime is when the most recent run ended.
+                  format: date-time
+                  type: string
+                lastHandledRunNow:
+                  description: LastHandledRunNow is the last run-now token acted on.
+                  type: string
+                lastHandledStop:
+                  description: LastHandledStop is the last stop token acted on.
+                  type: string
+                lastOutcome:
+                  description: LastOutcome is how the most recent run ended.
+                  enum:
+                    - Succeeded
+                    - Failed
+                    - Cancelled
+                    - Lost
+                  type: string
+                lastReason:
+                  description: LastReason is the last run's Reason.
+                  pattern: ^[A-Za-z0-9._-]{1,64}$
+                  type: string
+                lastScheduleTime:
+                  description: LastScheduleTime is the last slot that was run.
+                  format: date-time
+                  type: string
+                lastTaskID:
+                  description: LastTaskID is the most recent run's task.
+                  type: string
+                migratedRefused:
+                  description:
+                    MigratedRefused counts a migrated schedule's consecutive
+                    runs the gateway refused.
+                  properties:
+                    agentGeneration:
+                      description:
+                        AgentGeneration is the PlatformAgent's generation
+                        when refused.
+                      format: int64
+                      type: integer
+                    count:
+                      description:
+                        Count is the refusals in a row, reset only by a run
+                        the gateway takes (or by its stop clearing).
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    profileGeneration:
+                      description:
+                        ProfileGeneration is the profile's generation when
+                        refused.
+                      format: int64
+                      type: integer
+                    profileUID:
+                      description: ProfileUID is the profile's uid when refused.
+                      maxLength: 128
+                      type: string
+                    reason:
+                      description: Reason is the gateway's last refusal.
+                      maxLength: 1024
+                      type: string
+                    since:
+                      description: Since is when the first refusal in the row came.
+                      format: date-time
+                      type: string
+                  required:
+                    - count
+                  type: object
+                nextScheduleTime:
+                  description: NextScheduleTime is the next slot due.
+                  format: date-time
+                  type: string
+                observedGeneration:
+                  description: ObservedGeneration is the .metadata.generation last reconciled.
+                  format: int64
+                  type: integer
+                pendingSlot:
+                  description:
+                    PendingSlot is a claimed run not yet accepted by the
+                    gateway.
+                  properties:
+                    claimedAt:
+                      description:
+                        ClaimedAt is when the slot was claimed; the starting
+                        deadline is counted from it for a run-now.
+                      format: date-time
+                      type: string
+                    idempotencyKey:
+                      description: IdempotencyKey identifies this run to the gateway.
+                      type: string
+                    runNow:
+                      description:
+                        RunNow is the run-now token this slot answers, when
+                        it is one.
+                      type: string
+                    slotTime:
+                      description: SlotTime is the slot being run (now, for a run-now).
+                      format: date-time
+                      type: string
+                    submitOutcomeUnknown:
+                      description:
+                        "SubmitOutcomeUnknown is set once a submission of
+                        this slot reached the bus and its answer did not arrive: the
+                        gateway may have started the run."
+                      type: boolean
+                  required:
+                    - claimedAt
+                    - idempotencyKey
+                    - slotTime
+                  type: object
+                postFailed:
+                  description:
+                    PostFailed counts runs whose report the gateway couldn't
+                    post to chat, after its redeliveries or with no time left to try
+                    (Delivery post_failed).
+                  format: int64
+                  type: integer
+                postUnknown:
+                  description:
+                    "PostUnknown counts runs whose report post started or
+                    timed out with no outcome (Delivery post_unknown): it may be in
+                    the channel, and the gateway never posts it again."
+                  format: int64
+                  type: integer
+                recentRuns:
+                  description: RecentRuns are the last ten runs, newest first.
+                  items:
+                    description: AgentScheduleRun is one run in the recent-runs ring.
+                    properties:
+                      completionTime:
+                        description: CompletionTime is when it ended.
+                        format: date-time
+                        type: string
+                      delivery:
+                        description:
+                          "Delivery is how its report was delivered, once
+                          that is final: posted, stored for want of a home channel,
+                          kept local, silent when clean, not delivered, post_failed
+                          when the gateway gave up posting it, or post_unknown when
+                          a post started or timed out with..."
+                        enum:
+                          - no_delivery
+                          - local
+                          - silent
+                          - stored_no_home
+                          - posted
+                          - post_failed
+                          - post_unknown
+                        type: string
+                      deliveryReason:
+                        description:
+                          "DeliveryReason is why the report was not posted,
+                          beside a Delivery of post_failed or post_unknown: one of the
+                          gateway's fixed tokens, and never the chat platform's error
+                          text, which stays in the gateway's log and its record of
+                          the report."
+                        pattern: ^[a-z][a-z0-9_]{0,63}$
+                        type: string
+                      outcome:
+                        description: Outcome is how it ended.
+                        type: string
+                      reason:
+                        description:
+                          "Reason is why the run's task ended, as the gateway
+                          names it: the bare token of the executor's terminal reason,
+                          for example deadline-exceeded, script-timeout or canceled-by-request,
+                          and never its detail; or no-stored-report, a completed run
+                          whose..."
+                        pattern: ^[A-Za-z0-9._-]{1,64}$
+                        type: string
+                      slotTime:
+                        description: SlotTime is the slot it ran for.
+                        format: date-time
+                        type: string
+                      taskID:
+                        description: TaskID is the run's task.
+                        type: string
+                    required:
+                      - outcome
+                      - slotTime
+                      - taskID
+                    type: object
+                  maxItems: 10
+                  type: array
+                schedule:
+                  description:
+                    Schedule is the cron expression NextScheduleTime was
+                    computed from.
+                  type: string
+                skipCounts:
+                  description: SkipCounts counts slots that did not run.
+                  properties:
+                    alreadyRunning:
+                      description: "AlreadyRunning: the last run was still going (Forbid)."
+                      format: int64
+                      type: integer
+                    creatorUnauthorized:
+                      description:
+                        "CreatorUnauthorized: the gateway refused a user
+                        schedule's run because its creator isn't accepted: the install
+                        no longer has an identity for them, or the target profile's
+                        allowlist excludes them."
+                      format: int64
+                      type: integer
+                    gatewayUnavailable:
+                      description:
+                        "GatewayUnavailable: the gateway did not accept the
+                        run within the starting deadline."
+                      format: int64
+                      type: integer
+                    idleHeld:
+                      description:
+                        "IdleHeld: nobody had written to the install for
+                        long enough that the idle hold kept a built-in, migrated or
+                        chat-made schedule's slot from running (the CRON_IDLE_THROTTLE_DAYS
+                        and CRON_IDLE_HIBERNATE_DAYS stages)."
+                      format: int64
+                      type: integer
+                    missedWindow:
+                      description:
+                        "MissedWindow: the slot was more than the starting
+                        deadline late."
+                      format: int64
+                      type: integer
+                    rateLimited:
+                      description:
+                        "RateLimited: the gateway refused the run under the
+                        trigger's cap."
+                      format: int64
+                      type: integer
+                    runClaimsOff:
+                      description:
+                        "RunClaimsOff: the gateway refused a user schedule's
+                        run because it mints no run claims; user schedules need run
+                        claims on."
+                      format: int64
+                      type: integer
+                    suspended:
+                      description: "Suspended: the schedule was suspended."
+                      format: int64
+                      type: integer
+                  required:
+                    - alreadyRunning
+                    - gatewayUnavailable
+                    - missedWindow
+                    - rateLimited
+                    - suspended
+                  type: object
+                stoppedTaskID:
+                  description:
+                    "StoppedTaskID is the run in flight a stop was sent for,
+                    until it settles: a run-now asked for meanwhile waits for it to
+                    end rather than adopting it."
+                  type: string
+                timeZone:
+                  description:
+                    TimeZone is the spec.timeZone NextScheduleTime was computed
+                    in, empty for UTC and its aliases.
+                  type: string
+              type: object
+          type: object
+      served: true
+      storage: true
+      subresources:
+        status: {}

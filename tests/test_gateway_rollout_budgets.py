@@ -37,7 +37,7 @@ _ROOT = pathlib.Path(__file__).resolve().parents[1]
 _MANIFESTS_GO = _ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_manifests.go"
 _UPGRADE_SCRIPT = _ROOT / "upgrade.sh"
 _READINESS_SCRIPT = _ROOT / "scripts" / "release" / "wait_for_gke_readiness.sh"
-_MODE_GATE_SCRIPT = _ROOT / "scripts" / "release" / "platform_agent_mode.sh"
+_A2A_READINESS_SCRIPT = _ROOT / "scripts" / "release" / "a2a_readiness.sh"
 _CONFIRM_IMAGE_SCRIPT = _ROOT / "scripts" / "confirm_agent_image.sh"
 # Where the front doors' constants for the chart's fixed object names live.
 # upgrade.sh spells a Deployment through one of them ("deployment/${NAME}"),
@@ -285,6 +285,9 @@ _E2E_RUNNER_SETUP_SECONDS = 300
 # 60-minute suite budget in staging-promotion-pipeline.yml).
 _E2E_RC_SUITE_ALLOWANCE_SECONDS = 1200
 _E2E_ALL_SUITES_ALLOWANCE_SECONDS = 3600
+# What the optional `slack` suite adds where a caller lists it: the Slack test's
+# reply wait, 300s on `next`.
+_E2E_SLACK_SUITE_SECONDS = 300
 # What the upgrade.sh workflows do outside the waits the floor sums. The
 # reconcile job: checkout, auth and gcloud setup, the lease and KMS checks,
 # and terraform init/plan/apply outside the Helm release wait. The rollback
@@ -306,20 +309,20 @@ def _confirm_agent_image_timeout_seconds():
     return int(match.group(1))
 
 
-def _mode_next_gate_seconds():
-    """The whole spec.mode `next` gate in platform_agent_mode.sh: one budget, every wait inside it.
+def _a2a_readiness_gate_seconds():
+    """The whole A2A readiness gate in a2a_readiness.sh: one budget, every wait inside it.
 
-    wait_for_gke_readiness.sh runs it after its own two gates when the caller
-    passes `mode: next`, so such a caller's job has to cover it once on top of
-    them. The default is read rather than restated, so raising it reds a
-    caller whose timeout no longer covers the gate.
+    wait_for_gke_readiness.sh runs it after its own two gates on every run,
+    so every caller's job has to cover it once on top of them. The default is
+    read rather than restated, so raising it reds a caller whose timeout no
+    longer covers the gate.
     """
     match = re.search(
-        r'^readonly PLATFORM_AGENT_MODE_GATE_TIMEOUT_SECONDS="\$\{PLATFORM_AGENT_MODE_GATE_TIMEOUT_SECONDS:-(\d+)\}"$',
-        _MODE_GATE_SCRIPT.read_text(),
+        r'^readonly A2A_READINESS_GATE_TIMEOUT_SECONDS="\$\{A2A_READINESS_GATE_TIMEOUT_SECONDS:-(\d+)\}"$',
+        _A2A_READINESS_SCRIPT.read_text(),
         re.MULTILINE,
     )
-    assert match, f"could not find PLATFORM_AGENT_MODE_GATE_TIMEOUT_SECONDS in {_MODE_GATE_SCRIPT.name}"
+    assert match, f"could not find A2A_READINESS_GATE_TIMEOUT_SECONDS in {_A2A_READINESS_SCRIPT.name}"
     return int(match.group(1))
 
 
@@ -550,22 +553,14 @@ class SiblingGatewayRolloutGatesTest(unittest.TestCase):
                         _E2E_ALL_SUITES_ALLOWANCE_SECONDS
                         if files == all_e2e_files or "stockout-full" in suites
                         else _E2E_RC_SUITE_ALLOWANCE_SECONDS
-                    )
-                    # `next` adds its gate once, after the two above; `today`
-                    # (the input's default) adds nothing. Anything else -- an
-                    # expression forwarding a caller's own input -- may be
-                    # `next` at run time, so it is budgeted as `next`.
-                    mode_gate = (
-                        0
-                        if with_args.get("mode", "today") == "today"
-                        else _mode_next_gate_seconds()
-                    )
+                    ) + (_E2E_SLACK_SUITE_SECONDS if "slack" in suites else 0)
+                    # The A2A readiness gate, paid once after the two above.
                     required = (
                         gates_paid_twice
                         + confirm_image
                         + _E2E_RUNNER_SETUP_SECONDS
                         + suite_allowance
-                        + mode_gate
+                        + _a2a_readiness_gate_seconds()
                     )
                     e2e_callers.append((f"{wf_path.name}:{job_id}", int(minutes), required))
 
@@ -580,7 +575,9 @@ class SiblingGatewayRolloutGatesTest(unittest.TestCase):
             (
                 "e2e-manual-runner.yml:run-e2e",
                 int(manual_minutes),
-                gates_paid_twice + _E2E_RUNNER_SETUP_SECONDS + _E2E_ALL_SUITES_ALLOWANCE_SECONDS,
+                # Plus the A2A readiness gate, paid once.
+                gates_paid_twice + _E2E_RUNNER_SETUP_SECONDS + _E2E_ALL_SUITES_ALLOWANCE_SECONDS
+                + _a2a_readiness_gate_seconds(),
             )
         )
 
@@ -595,17 +592,19 @@ class SiblingGatewayRolloutGatesTest(unittest.TestCase):
                 )
 
     def test_the_step_5_parser_sees_every_mode_gate(self):
-        # Guards the parser the floor below rests on: the sandbox waits are
-        # guarded only on the object existing, so every mode pays them; the
-        # gateway gate reaches the operator mode through restarted_agent; and
-        # confirm_agent_image.sh is a harness/full wait only.
+        # Guards the parser the floor below rests on: the sandbox and broker
+        # waits are scoped to harness and full modes (operator mode leaves
+        # workload images on the previous revision); the gateway gate reaches
+        # operator mode only through restarted_agent; and confirm_agent_image.sh
+        # is a harness/full wait only.
         waits = _post_upgrade_waits_by_mode()
         sandbox_gate = _sandbox_rollout_timeout_seconds()
         gateway_gate = _rollout_gate_seconds(_UPGRADE_SCRIPT, "platform-agent-gateway")
         for mode in sorted(_UPGRADE_MODES):
             with self.subTest(mode=mode):
                 seconds = [s for _, s in waits[mode]]
-                self.assertEqual(seconds.count(sandbox_gate), 2, f"{mode}: {waits[mode]}")
+                expected_sandbox_waits = 0 if mode == "operator" else 2
+                self.assertEqual(seconds.count(sandbox_gate), expected_sandbox_waits, f"{mode}: {waits[mode]}")
                 self.assertIn(gateway_gate, seconds, f"{mode}: {waits[mode]}")
         labels = {mode: [label for label, _ in waits[mode]] for mode in _UPGRADE_MODES}
         self.assertNotIn("confirm_agent_image.sh", labels["operator"])
@@ -618,14 +617,14 @@ class SiblingGatewayRolloutGatesTest(unittest.TestCase):
         # So each such shape has to raise naming the line, not pass quietly.
         original = _UPGRADE_SCRIPT.read_text()
         gateway = 'kubectl rollout status "deployment/${PLATFORM_AGENT_DEPLOYMENT}" -n "$target_namespace" --timeout=1500s'
-        statefulset_guard = '  if kubectl get statefulset "$PLATFORM_AGENT_SHELL_STATEFULSET"'
+        statefulset_guard = '    if kubectl get statefulset "$PLATFORM_AGENT_SHELL_STATEFULSET"'
         operator_guard = '  if [ "$PARAM_UPGRADE_MODE" = "operator" ] || [ "$PARAM_UPGRADE_MODE" = "full" ]; then'
         self.assertIn(gateway, original)
         self.assertIn(statefulset_guard, original)
         self.assertIn(operator_guard, original)
         mutations = {
-            "elif": (statefulset_guard, '  elif [ "$PARAM_UPGRADE_MODE" = "operator" ]; then\n    true\n  fi\n' + statefulset_guard),
-            "else": ('    kubectl rollout status "statefulset/', '    true\n  else\n    kubectl rollout status "statefulset/'),
+            "elif": (statefulset_guard, '    elif [ "$PARAM_UPGRADE_MODE" = "operator" ]; then\n      true\n    fi\n' + statefulset_guard),
+            "else": ('      kubectl rollout status "statefulset/', '      true\n    else\n      kubectl rollout status "statefulset/'),
             "case": ('  print_success "Upgraded deployments verified healthy."', '  case "$PARAM_UPGRADE_MODE" in operator) true;; esac\n  print_success "Upgraded deployments verified healthy."'),
             "negated mode test": (operator_guard, '  if ! [ "$PARAM_UPGRADE_MODE" = "operator" ]; then'),
             "!= mode test": (operator_guard, '  if [ "$PARAM_UPGRADE_MODE" != "harness" ]; then'),
@@ -634,7 +633,7 @@ class SiblingGatewayRolloutGatesTest(unittest.TestCase):
             "unquoted target": (gateway, gateway.replace('"deployment/${PLATFORM_AGENT_DEPLOYMENT}"', "deployment/${PLATFORM_AGENT_DEPLOYMENT}")),
             "--timeout space form": (gateway, gateway.replace("--timeout=1500s", "--timeout 1500s")),
             "no --timeout at all": (gateway, gateway.replace(" --timeout=1500s", "")),
-            "a guard that waits": (statefulset_guard, '  if ! kubectl rollout status "deployment/x" -n "$target_namespace" --timeout=300s; then\n    true\n  fi\n' + statefulset_guard),
+            "a guard that waits": (statefulset_guard, '    if ! kubectl rollout status "deployment/x" -n "$target_namespace" --timeout=300s; then\n      true\n    fi\n' + statefulset_guard),
             "kubectl wait": (gateway, gateway + '\n    kubectl wait --for=condition=Ready pod -l app=x -n "$target_namespace" --timeout=600s'),
         }
         with tempfile.TemporaryDirectory() as tmp:

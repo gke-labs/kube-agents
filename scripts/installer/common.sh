@@ -64,16 +64,17 @@ readonly DEV_ARTIFACT_REGISTRY_REPO_DEFAULT="kube-agents"
 # ─── Identity names ───────────────────────────────────────────────────────────
 # The Kubernetes service accounts are the chart's and the operator's to name:
 # nothing the installer configures changes them, so they are constants here,
-# read by the kustomize dev path's envsubst (the minter's and LiteLLM's) or by
+# read by the kustomize dev path's envsubst (LiteLLM's) or by
 # the docs terminology check (the agent's; the controller's is the kustomize
 # namePrefix applied to its base). The GCP service accounts and the namespace
 # are install configuration -- install.env can set them, and their defaults
 # live in install.defaults.env with the rest -- so export_identity_names fills
-# each in only when nothing loaded before it did. No controller GSA: no
-# install path creates one.
+# each in only when nothing loaded before it did. The minter's KSA is one of
+# those now (#5282): a new install's is named after its cluster, and the
+# kustomize dev path's envsubst reads it. No controller GSA: no install path
+# creates one.
 readonly PLATFORM_AGENT_KSA_NAME_FIXED="kubeagents-platform-agent"
 readonly CONTROLLER_KSA_NAME_FIXED="kubeagents-controller"
-readonly GITHUB_MINTER_KSA_NAME_FIXED="kubeagents-github-minter"
 readonly LITELLM_KSA_NAME_FIXED="kubeagents-litellm"
 
 export_identity_names() {
@@ -81,9 +82,10 @@ export_identity_names() {
   export PLATFORM_AGENT_GSA_NAME="${PLATFORM_AGENT_GSA_NAME:-$DEFAULT_PLATFORM_AGENT_GSA_NAME}"
   export GITHUB_MINTER_GSA_NAME="${GITHUB_MINTER_GSA_NAME:-$DEFAULT_GITHUB_MINTER_GSA_NAME}"
   export LITELLM_GSA_NAME="${LITELLM_GSA_NAME:-$DEFAULT_LITELLM_GSA_NAME}"
+  export CHAT_GSA_NAME="${CHAT_GSA_NAME:-$DEFAULT_CHAT_GSA_NAME}"
+  export GITHUB_MINTER_KSA_NAME="${GITHUB_MINTER_KSA_NAME:-$DEFAULT_GITHUB_MINTER_KSA_NAME}"
   export PLATFORM_AGENT_KSA_NAME="$PLATFORM_AGENT_KSA_NAME_FIXED"
   export CONTROLLER_KSA_NAME="$CONTROLLER_KSA_NAME_FIXED"
-  export GITHUB_MINTER_KSA_NAME="$GITHUB_MINTER_KSA_NAME_FIXED"
   export LITELLM_KSA_NAME="$LITELLM_KSA_NAME_FIXED"
 }
 
@@ -186,7 +188,7 @@ init_var_registry_prefix() {
 
 # ─── Third-party images ───────────────────────────────────────────────────────
 # Images an install pulls that this project does not build: the LiteLLM
-# gateway, the fluent-bit logging sidecar, the GitHub token minter, and
+# gateway, the fluent-bit logging sidecar, the NATS bus, and
 # cert-manager. A mirror commonly keeps those under a different path from the
 # kube-agents images, and an install may mirror one set without the other, so
 # they get their own prefix rather than sharing REGISTRY_PREFIX.
@@ -197,7 +199,7 @@ init_var_registry_prefix() {
 # Deliberately not inherited from REGISTRY_PREFIX. That variable predates this
 # inventory and has always meant "the registry holding the images this project
 # builds"; a mirror populated to it holds those four and nothing more. Widening
-# it to cert-manager, LiteLLM, fluent-bit, the token minter and Hindsight would redirect an
+# it to cert-manager, LiteLLM, fluent-bit and Hindsight would redirect an
 # existing install to references its mirror was never given — cert-manager first,
 # where the wait in execute_cert_manager times out on ImagePullBackOff with the
 # cluster already created. A single-prefix mirror is still one export away; it is
@@ -218,7 +220,7 @@ warn_unmirrored_third_party() {
   prefix="$(registry_prefix)"
   [ "$prefix" = "$DEFAULT_REGISTRY_PREFIX" ] && return 0
   [ -n "$(third_party_registry_prefix)" ] && return 0
-  print_warning "REGISTRY_PREFIX is '${prefix}', but the third-party images (cert-manager, LiteLLM, fluent-bit, the GitHub token minter and Hindsight) will still be pulled from their upstream registries. Export THIRD_PARTY_REGISTRY_PREFIX (commonly the same value) to mirror those too — see 'make mirror-images'."
+  print_warning "REGISTRY_PREFIX is '${prefix}', but the third-party images (cert-manager, LiteLLM, fluent-bit, the NATS bus and Hindsight) will still be pulled from their upstream registries. Export THIRD_PARTY_REGISTRY_PREFIX (commonly the same value) to mirror those too — see 'make mirror-images'."
 }
 
 is_non_interactive() {
@@ -241,7 +243,7 @@ init_var_image_tag() {
     else
       local default_tag="$IMAGE_TAG_FALLBACK"
       echo -e "  ${C_CYAN}The base image tag is used for all images built from the kube-agents repo.${C_RESET}"
-      echo -ne "  ${C_CYAN}Enter Base Image Tag (a commit SHA; 'latest' = latest commit on main) [${C_WHITE}${default_tag}${C_CYAN}]: ${C_RESET}"
+      echo -ne "  ${C_CYAN}Enter Base Image Tag (a release version or commit SHA; 'latest' = the newest release) [${C_WHITE}${default_tag}${C_CYAN}]: ${C_RESET}"
       read -r input_tag
       export IMAGE_TAG="${input_tag:-$default_tag}"
     fi

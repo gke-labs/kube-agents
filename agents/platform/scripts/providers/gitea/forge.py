@@ -29,10 +29,30 @@ from urllib.parse import quote
 
 import repo_ref
 
-from ..base import COLLABORATION_VERBS, Forge, WorkspaceError, listing
+from ..base import (
+    BATCH_COMBINED_SHAPES,
+    BATCH_HEAD_REVISION,
+    BATCH_ISSUES_UPDATED,
+    BATCH_PROPOSALS_OPEN,
+    COLLABORATION_VERBS,
+    Forge,
+    WorkspaceError,
+    batch_answer,
+    empty_repository,
+    listing,
+    newest_update_first,
+    STATUS_FAILURE,
+    STATUS_PENDING,
+    STATUS_SUCCESS,
+    combined_status_rows,
+    commit_status_answer,
+    commit_status_unread,
+)
 from ..credentials import Credential, StaticFileCredential
 from ..validate import (
+    LIST_CAP_FIELD,
     MAX_CONVERSATION_SIZE,
+    MAX_STATUS_DESCRIPTION,
     repo_segments,
     validate_branch,
     validate_comment_limit,
@@ -41,7 +61,10 @@ from ..validate import (
     validate_login,
     validate_number,
     validate_page,
+    validate_revision,
     validate_state,
+    validate_status_context,
+    validate_status_state,
     validate_text,
 )
 from . import translate
@@ -73,6 +96,23 @@ FORGE_PAGE_SIZE = 50
 # truncated. Bounded so a filter almost nothing matches cannot make one call
 # walk a whole tracker.
 MAX_LIST_PAGES = 20
+# The most rows one listing reads, which a listing that stopped at
+# `MAX_LIST_PAGES` reports as its `LIST_CAP_FIELD`.
+LIST_CAP_ROWS = FORGE_PAGE_SIZE * MAX_LIST_PAGES
+# The fields of a `proposal_list` answer.
+PROPOSALS_FIELD = "proposals"
+COUNT_FIELD = "count"
+TRUNCATED_FIELD = "truncated"
+
+# Gitea's commit-status states as the broker's: `error` and `warning` are not green.
+STATUS_STATES = {
+    STATUS_SUCCESS: STATUS_SUCCESS,
+    STATUS_PENDING: STATUS_PENDING,
+    STATUS_FAILURE: STATUS_FAILURE,
+}
+# The key Gitea's API carries a commit status's state under.
+STATUS_STATE_KEY = "status"
+
 # How many of a pull request's commits `proposal_commits` reads -- the same
 # ceiling GitHub and GitLab serve, so the verb answers the same depth.
 COMMIT_CAP = 250
@@ -115,18 +155,29 @@ def _total(headers: Mapping[str, str]) -> int | None:
 
 class GiteaForge(Forge):
     name = PROVIDER
+    # `quota_from_headers` stays the default, unknown: no quota headers for
+    # this forge are documented here, and none are guessed, so the readings
+    # sweep paces it on its hourly budget alone (#4615).
     proposal_noun = "pull request"
     verbs = COLLABORATION_VERBS
     transport = "http"
     cli = ""
     schemes = ("https", "http")
     accepts_port = True
+    # Every list is counted over what survives a filter, so a later page of
+    # `proposal_list` reads from the first forge page again (`_walk`).
+    list_rereads_pages = True
     error_overrides = ERROR_OVERRIDES
     acknowledges = True
     # Issues and pull requests carry labels; `label-ensure` creates them and
     # the list verbs match them by name.
     labels = True
+    commit_statuses = True
     whoami_route = ("user", "login")
+    # Gitea uses the first of these files that it finds; the broker's
+    # CODEOWNERS rule reads each.
+    # https://docs.gitea.com/usage/code-owners
+    codeowners_paths = ("CODEOWNERS", "docs/CODEOWNERS", ".gitea/CODEOWNERS")
     COMMIT_CAP = COMMIT_CAP
     REACH_PAGES = REACH_PAGES
 
@@ -362,6 +413,25 @@ class GiteaForge(Forge):
         has been seen (truncated), or an empty batch confirms the end, or
         `MAX_LIST_PAGES` fetches have been spent (truncated).
         """
+        nodes, truncated, _ = GiteaForge._walk_to_cap(api, path, params, page=page, limit=limit, keep=keep)
+        return nodes, truncated
+
+    @staticmethod
+    def _walk_to_cap(
+        api: Callable,
+        path: str,
+        params: dict[str, Any],
+        *,
+        page: int,
+        limit: int,
+        keep: Callable[[dict], bool] | None = None,
+    ) -> tuple[list[dict], bool, bool]:
+        """`_walk`'s page and truncated flag, and whether it spent `MAX_LIST_PAGES`.
+
+        The third answer is true only when the walk stopped at its page cap:
+        the listing goes on past what one call reads, whether the caller's
+        page came back short or full.
+        """
         skip = (page - 1) * limit
         out: list[dict] = []
         for forge_page in range(1, MAX_LIST_PAGES + 1):
@@ -369,14 +439,14 @@ class GiteaForge(Forge):
                 "GET", path, params={**params, "page": forge_page, "limit": FORGE_PAGE_SIZE}
             ) or []
             if not batch:
-                return out[:limit], len(out) > limit
+                return out[:limit], len(out) > limit, False
             kept = [node for node in batch if keep is None or keep(node)]
             dropped = min(skip, len(kept))
             skip -= dropped
             out += kept[dropped:]
             if len(out) > limit:
-                return out[:limit], True
-        return out[:limit], True
+                return out[:limit], True, False
+        return out[:limit], True, True
 
     @staticmethod
     def _conversation_pages(api: Callable, path: str, limit: int) -> tuple[list, bool]:
@@ -511,11 +581,16 @@ class GiteaForge(Forge):
                     return False
                 return wanted <= {label.casefold() for label in item["labels"]}
 
-        nodes, truncated = self._walk(
+        nodes, truncated, capped = self._walk_to_cap(
             api, f"repos/{repo}/pulls", params, page=page, limit=limit, keep=keep
         )
         proposals = [translate.proposal(node) for node in nodes]
-        return {"proposals": proposals, "count": len(proposals), "truncated": truncated}
+        answer = {PROPOSALS_FIELD: proposals, COUNT_FIELD: len(proposals), TRUNCATED_FIELD: truncated}
+        if capped:
+            # The walk spent `MAX_LIST_PAGES`: the listing goes on past what
+            # one call reads, and no later page of it can be reached either.
+            answer[LIST_CAP_FIELD] = LIST_CAP_ROWS
+        return answer
 
     def _proposal_comments(
         self, api: Callable, repo: str, number: int, payload: dict
@@ -667,6 +742,46 @@ class GiteaForge(Forge):
             "truncated": len(nodes) >= limit or more,
             "total": total,
         }
+
+    # -- the batch listing, one call per repository ------------------------------
+
+    def batch_rows(self, api: Callable, repo: str, query: Mapping[str, Any]) -> dict[str, Any]:
+        shape = query["shape"]
+        if shape in BATCH_COMBINED_SHAPES:
+            # Answered by a combined request alone, and this forge has none.
+            return super().batch_rows(api, repo, query)
+        if shape == BATCH_HEAD_REVISION:
+            # The commit listing starts at the head of the default branch. An
+            # empty repository is refused, not answered with no row.
+            try:
+                nodes = api("GET", f"repos/{repo}/commits", params={"limit": 1}) or []
+            except WorkspaceError as refused:
+                if not empty_repository(refused):
+                    raise
+                nodes = []
+            head = nodes[0] if nodes and isinstance(nodes[0], dict) else {}
+            return {"revision": str(head.get("sha") or "")}
+        rows = query["rows"]
+        if shape == BATCH_PROPOSALS_OPEN:
+            # Asked without the author: the broker compares it.
+            nodes = api(
+                "GET", f"repos/{repo}/pulls", params={"state": "open", "sort": AUTHORED_SORT, "limit": rows}
+            ) or []
+            return batch_answer(shape, [translate.proposal(node) for node in nodes], rows)
+        # Gitea's issue list carries pull requests unless told not to.
+        params: dict[str, Any] = {"type": "issues", "limit": rows}
+        if shape == BATCH_ISSUES_UPDATED:
+            params.update({"state": "all", "since": query["since"]})
+        else:
+            params.update({"state": "open", "labels": query["label"]})
+        nodes = api("GET", f"repos/{repo}/issues", params=params) or []
+        issues = [translate.issue(node) for node in nodes if not node.get("pull_request")]
+        if shape != BATCH_ISSUES_UPDATED:
+            wanted = str(query["label"]).casefold()
+            issues = [item for item in issues if wanted in {label.casefold() for label in item["labels"]}]
+        # Asked with no order parameter, so the rows Gitea sent are put in
+        # update order here.
+        return batch_answer(shape, newest_update_first(issues), rows, returned=len(nodes))
 
     def proposal_tally(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         # Only the open ones can be counted from a header. Closed and merged
@@ -855,3 +970,46 @@ class GiteaForge(Forge):
         else:
             node = api("PATCH", f"repos/{repo}/labels/{found.get('id')}", body=body)
         return {"label": translate.label(node)}
+
+    def commit_status_set(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        revision = validate_revision(payload.get("revision"), "revision")
+        state = validate_status_state(payload.get("state"))
+        context = validate_status_context(payload.get("context"))
+        description = validate_text(payload.get("description"), "description", required=False)[
+            :MAX_STATUS_DESCRIPTION
+        ]
+        api(
+            "POST",
+            f"repos/{repo}/statuses/{revision}",
+            body={"state": state, "context": context, "description": description},
+        )
+        return {
+            "status": {
+                "revision": revision,
+                "state": state,
+                "context": context,
+                "description": description,
+            }
+        }
+
+    def commit_status_get(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """From the combined status, which holds each context's newest status once."""
+        revision = validate_revision(payload.get("revision"), "revision")
+        context = validate_status_context(payload.get("context"))
+        # Only an empty page proves the end: see `_window`.
+        for page in range(1, MAX_LIST_PAGES + 1):
+            answer = api(
+                "GET",
+                f"repos/{repo}/commits/{revision}/status",
+                params={"page": page, "limit": FORGE_PAGE_SIZE},
+            )
+            rows = combined_status_rows(self.name, revision, answer)
+            # Counted as the forge sent them: a page of rows dropped here is not the empty page.
+            if not rows:
+                return {"status": None}
+            for node in rows:
+                if isinstance(node, dict) and node.get("context") == context:
+                    return commit_status_answer(
+                        revision, context, node.get(STATUS_STATE_KEY), STATUS_STATES, node.get("description")
+                    )
+        raise commit_status_unread(self.name, revision)

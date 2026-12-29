@@ -18,9 +18,10 @@ const (
 
 	// EphemeralConsumerInactiveThreshold is how long the server keeps an
 	// ephemeral consumer this module creates on TASKS after its last client
-	// went away. TasksGet sets it on the replay's ordered consumer and the
-	// worker adapter sets it on a session's named consumers, so the two
-	// reap on the same clock.
+	// went away. TasksGet sets it on the replay's ordered consumer,
+	// lastBySubject on its stored-time consumer (supervisor_cutoff.go), and
+	// the worker adapter on a session's named consumers, so all three reap on
+	// the same clock.
 	//
 	// It is set explicitly because nats.go's ordered-consumer default is five
 	// MINUTES (v1.53.1, jetstream/ordered.go:635; the caller's value replaces
@@ -77,13 +78,22 @@ type Task struct {
 	// detail]`), and a reader classifying a failed terminal needs it from
 	// the fold as much as from the live event.
 	FinalMessage *Message
+	// AskMessage is the question of the latest status-update, when that
+	// update left the task input-required and carried a message: the ask a
+	// paused task is waiting on. Nil once a later update moves the task on.
+	// input-required is not final, so FinalMessage never holds it, and a
+	// reader after the pause (the gateway's probe of a delegated child)
+	// would otherwise have the state without the question.
+	AskMessage *Message
 	// SubmittedMissing reports that the first event folded was not a
 	// `submitted` status-update — assertion 9's observation, the sibling of
 	// PostFinalDropped for assertion 10.
 	//
 	// Surfaced like it but NOT counted like it: TasksGet logs it, and does
 	// not add it to protocolViolations. PostFinalDropped counts a publisher
-	// breaking the protocol; the common cause of this one is TASKS' own
+	// breaking the protocol, with one expected case: a dispatcher terminal
+	// written twice (a restart between its publish and its settle, or a lost
+	// ack, #6883). The common cause of this one is TASKS' own
 	// per-subject limit doing exactly what it was configured to do, and a
 	// counter that rises when our own retention policy works is a counter
 	// nobody can alert on.
@@ -158,6 +168,10 @@ func FoldTask(taskID string, events []*Envelope) (*Task, error) {
 			if s.Final {
 				task.FinalMessage = s.Status.Message
 			}
+			task.AskMessage = nil
+			if s.Status.State == StateInputRequired {
+				task.AskMessage = s.Status.Message
+			}
 		case KindArtifactUpdate:
 			var a ArtifactUpdate
 			if err := json.Unmarshal(env.Payload, &a); err != nil {
@@ -218,15 +232,24 @@ func (t *Task) mergeArtifact(u ArtifactUpdate) {
 	t.Artifacts = append(t.Artifacts, u.Artifact)
 }
 
-// TaskReplaySubjects is the pair tasks/get folds, in one stream order: the
-// executor's events and the supervisor's terminal, if it wrote one.
+// TaskReplaySubjects is what tasks/get folds, in one stream order: the
+// executor's events and the supervisor's terminal, if it wrote one, in either
+// supervisor form (ProfileSupervisorSubject: a profile task's, when the
+// dispatch config selects it). All three are on TASKS, and no two overlap.
+// Every message on them is replayed, and a supervisor message is screened by
+// AcceptsSupervisorEvent before the fold: past the install's cutoff, a
+// profile task's five-token terminal is not folded.
 func TaskReplaySubjects(addressee, taskID string) []string {
-	return []string{TaskEventsSubject(addressee, taskID), TaskSupervisorSubject(addressee, taskID)}
+	return []string{TaskEventsSubject(addressee, taskID), TaskSupervisorSubject(addressee, taskID), ProfileSupervisorSubject(addressee, taskID)}
 }
 
 // TasksGet replays the task's events and supervisor subjects from sequence 1
 // on an ephemeral ordered consumer and folds the result — the durability
-// payoff: no live executor required. The two subjects share the TASKS stream
+// payoff: no live executor required. On a client with a cutoff
+// (WithProfileSupervisorCutoff), a five-token supervisor message on a
+// profile's addressee (WithProfileNames) stored after it is left out of the
+// fold (AcceptSupervisorEvent), and a task with nothing else is
+// TaskNotFound. The two subjects share the TASKS stream
 // sequence, so the ordered consumer supplies their total order and the fold
 // needs no merge: a supervisor terminal that raced an executor's own lands
 // wherever the stream put it, and whichever came second is the post-final
@@ -277,23 +300,68 @@ type replayTerminal struct {
 	storedAt time.Time
 }
 
+// onlyDispatcherHoldNotices is whether events, all of a task's with the
+// subject each arrived on in meta, are the dispatcher's hold notice and
+// nothing else.
+func onlyDispatcherHoldNotices(events []*Envelope, meta []replayTerminal) bool {
+	if len(events) == 0 || len(meta) != len(events) {
+		return false
+	}
+	for i, env := range events {
+		if !IsDispatcherHoldNoticeEnvelope(meta[i].subject, env) {
+			return false
+		}
+	}
+	return true
+}
+
+// TasksGetEvents is TasksGet plus the events the fold was made from, in
+// stream order and screened as the fold's were: what a reader needs to show
+// a task's steps in the order they were published, which the fold, merging
+// each artifact's parts, does not keep. A task with no events in the
+// retention window is TaskNotFound, as for TasksGet.
+func (c *Client) TasksGetEvents(ctx context.Context, addressee, taskID string) (*Task, []*Envelope, error) {
+	task, _, _, events, err := c.tasksGetWithEvents(ctx, addressee, taskID)
+	return task, events, err
+}
+
 // tasksGet's third result is replay's found: true from the moment the
 // ordered consumer was created, which is also when a later error leaves a
 // consumer live for the inactive threshold.
 func (c *Client) tasksGet(ctx context.Context, addressee, taskID string) (*Task, replayTerminal, bool, error) {
+	task, terminal, found, _, err := c.tasksGetWithEvents(ctx, addressee, taskID)
+	return task, terminal, found, err
+}
+
+// tasksGetWithEvents is tasksGet plus the screened events the fold was made
+// from, for TasksGetEvents.
+func (c *Client) tasksGetWithEvents(ctx context.Context, addressee, taskID string) (*Task, replayTerminal, bool, []*Envelope, error) {
 	events, eventMeta, found, err := c.replay(ctx, TaskReplaySubjects(addressee, taskID), taskID)
 	if err != nil {
-		return nil, replayTerminal{}, found, err
+		return nil, replayTerminal{}, found, nil, err
 	}
-	if !found {
+	// The cutoff, before the fold: a refused message is not the task's,
+	// so it neither ends the fold nor counts as its post-final drop, and a
+	// task with nothing else on its subjects has no events.
+	empty := !found
+	if found {
+		var dropped bool
+		events, eventMeta, dropped = c.screenSupervisorEvents(taskID, events, eventMeta)
+		// The dispatcher's hold notice says the task is queued, not
+		// started (#4362), so a task with nothing else is read as one with
+		// no events, as it was before the notice existed: the
+		// never-started heal and every TaskNotFound reader see it alike.
+		empty = (dropped && len(events) == 0) || onlyDispatcherHoldNotices(events, eventMeta)
+	}
+	if empty {
 		// No events in the retention window: the A2A answer is
 		// TaskNotFound, not an empty Task indistinguishable from a broken
-		// one.
-		return nil, replayTerminal{}, false, &A2AError{Code: CodeTaskNotFound, Message: fmt.Sprintf("task %q has no events in the retention window", taskID)}
+		// one. found still says whether the replay opened its consumer.
+		return nil, replayTerminal{}, found, nil, &A2AError{Code: CodeTaskNotFound, Message: fmt.Sprintf("task %q has no events in the retention window", taskID)}
 	}
 	task, err := FoldTask(taskID, events)
 	if err != nil {
-		return nil, replayTerminal{}, true, err
+		return nil, replayTerminal{}, true, nil, err
 	}
 	var terminal replayTerminal
 	if task.Final {
@@ -302,7 +370,7 @@ func (c *Client) tasksGet(ctx context.Context, addressee, taskID string) (*Task,
 	if task.PostFinalDropped > 0 {
 		c.protocolViolations.Add(int64(task.PostFinalDropped))
 		c.log.Warn("a2a events after final dropped from fold",
-			"task", taskID, "dropped", task.PostFinalDropped)
+			c.taskAttr(taskID), "dropped", task.PostFinalDropped)
 	}
 	if task.SubmittedMissing {
 		// Not a protocol violation and not counted as one — see the
@@ -314,9 +382,34 @@ func (c *Client) tasksGet(ctx context.Context, addressee, taskID string) (*Task,
 			opensAt = string(task.StatusHistory[0])
 		}
 		c.log.Warn("a2a task replayed without its submitted event",
-			"task", taskID, "events", len(events), "opensAt", opensAt)
+			c.taskAttr(taskID), "events", len(events), "opensAt", opensAt)
 	}
-	return task, terminal, true, nil
+	return task, terminal, true, events, nil
+}
+
+// screenSupervisorEvents drops from a replay what AcceptSupervisorEvent
+// refuses, in step with its metadata, and reports whether it dropped any.
+// The common case refuses nothing and returns its arguments as they are.
+func (c *Client) screenSupervisorEvents(taskID string, events []*Envelope, meta []replayTerminal) ([]*Envelope, []replayTerminal, bool) {
+	keep := -1
+	for i := range events {
+		if c.AcceptSupervisorEvent(meta[i].subject, meta[i].storedAt) {
+			if keep >= 0 {
+				events[keep], meta[keep] = events[i], meta[i]
+				keep++
+			}
+			continue
+		}
+		c.log.Warn("a2a five-token supervisor message on a profile task, stored after the cutoff, left out of the fold",
+			c.taskAttr(taskID), "subject", meta[i].subject, "storedAt", meta[i].storedAt, "cutoff", c.opts.profileSupervisorCutoff)
+		if keep < 0 {
+			keep = i
+		}
+	}
+	if keep < 0 {
+		return events, meta, false
+	}
+	return events[:keep], meta[:keep], true
 }
 
 // TaskInReplay replays a task's `…in` subject in stream order — the
@@ -347,9 +440,10 @@ func (c *Client) TaskInReplay(ctx context.Context, addressee, taskID string) (ev
 // returns it parsed and screened the way the replay screens: nil, with no
 // error, when the subject holds nothing in the retention window or when its
 // newest message is one the replay would have dropped (unparseable, or in
-// disagreement with its subject). It opens no consumer, which is the point: a
-// caller whose question the newest message answers does not pay the replay's
-// five-second ephemeral for it. An error is the read failing, not the subject
+// disagreement with its subject). It opens no consumer, but for a profile's
+// five-token supervisor subject on a reader with a cutoff (LastEnvelopeOn),
+// which is the point: a caller whose question the newest message answers does
+// not pay the replay's five-second ephemeral for it. An error is the read failing, not the subject
 // being empty.
 func (c *Client) LastEnvelope(ctx context.Context, subject string) (*Envelope, error) {
 	_, js := c.conn()
@@ -357,28 +451,69 @@ func (c *Client) LastEnvelope(ctx context.Context, subject string) (*Envelope, e
 	if err != nil {
 		return nil, fmt.Errorf("stream %s: %w", TasksStream, err)
 	}
+	env, _, err := c.LastEnvelopeOn(ctx, stream, subject)
+	return env, err
+}
+
+// LastEnvelopeOn is LastEnvelope on a TASKS stream handle the caller already
+// holds, with the message's stream sequence: a caller reading several
+// subjects in one pass looks the stream up once, and can order what it reads
+// across subjects (they share the stream's sequence). The envelope is
+// screened as LastEnvelope screens it; nil when the subject is empty or its
+// newest message is dropped. The supervisor cutoff applies as
+// TaskReplayHeads applies it: a refused newest message reads as an empty
+// subject (sequence 0). As there, a direct get gives no stored time
+// (storedTimeOf), so where the time decides, the subject is read again on
+// lastBySubject's consumer for the server's time.
+//
+// The sequence is the direct get's Nats-Sequence header, which sits after the
+// publisher's own header block and so can be forged (the replay's horizon
+// note says how), except on that stored-time path, where it is the consumer's
+// delivery metadata, which the server writes. So it is fit for present /
+// absent, and for ordering subjects only the executor or the dispatcher can
+// write (`.events`, the six-token supervisor subject), not the
+// gateway-writable five-token supervisor subject, whose order comes from the
+// consumer path when the cutoff decides. Where no cutoff decides (none set,
+// or an addressee that isn't a listed profile), that subject is the task's
+// legitimate supervisor's, and probeTask orders it by the direct get's
+// sequence like the others.
+func (c *Client) LastEnvelopeOn(ctx context.Context, stream jetstream.Stream, subject string) (*Envelope, uint64, error) {
 	msg, err := stream.GetLastMsgForSubject(ctx, subject)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrMsgNotFound) {
-			return nil, nil
+			return nil, 0, nil
 		}
-		return nil, fmt.Errorf("newest message on %s: %w", subject, err)
+		return nil, 0, fmt.Errorf("newest message on %s: %w", subject, err)
 	}
-	env, err := ParseEnvelope(msg.Data)
+	// seq is the direct get's header, forgeable; where the cutoff decides,
+	// lastBySubject replaces it with the consumer's, which the server writes.
+	data, seq, storedAt := msg.Data, msg.Sequence, storedTimeOf(msg, directGets(stream))
+	if c.storedTimeDecides(subject, storedAt) {
+		if data, storedAt, seq, err = c.lastBySubject(ctx, subject); err != nil {
+			return nil, 0, err
+		}
+	}
+	// The cutoff, as TaskReplayHeads applies it: a profile task's five-token
+	// supervisor message stored past it isn't the task's, so the subject
+	// reads as empty (the conservative reading TaskReplayHeads names).
+	if !c.AcceptSupervisorEvent(subject, storedAt) {
+		return nil, 0, nil
+	}
+	env, err := ParseEnvelope(data)
 	if err != nil {
 		c.log.Error("a2a newest-message read skipping unparseable envelope", "subject", subject, "err", err)
-		return nil, nil
+		return nil, seq, nil
 	}
 	if aerr := CheckSubjectAgreement(subject, env, c.opts.agreement); aerr != nil {
 		c.protocolViolations.Add(1)
 		if !IsAdvisoryDisagreement(aerr) {
 			c.log.Error("a2a newest-message read skipping envelope that disagrees with its subject", "subject", subject, "err", aerr)
-			return nil, nil
+			return nil, seq, nil
 		}
 		// The advisory writer check, as in the replay: counted, returned.
-		c.log.Warn("a2a newest-message read returning envelope whose writer disagrees with its subject (advisory)", "subject", subject, "err", aerr)
+		c.log.Warn("a2a newest-message read returning envelope whose writer disagrees with its subject (advisory)", c.taskAttr(env.TaskID), "subject", subject, "err", aerr)
 	}
-	return env, nil
+	return env, seq, nil
 }
 
 // IsFinalStatus reports whether env is a status-update carrying final=true,
@@ -411,11 +546,23 @@ func (c *Client) replay(ctx context.Context, subjects []string, taskID string) (
 	}
 	// Snapshot the replay horizon first: fold what the stream holds now, and
 	// terminate deterministically even while the task is still emitting.
-	// GetLastMsgForSubject is single-subject, so the horizon is the latest
-	// across the subjects, and a task exists if any subject holds a message.
-	var last uint64
+	// The direct gets say only whether a subject holds a message, and a task
+	// exists if any does. They do not give the horizon: a direct get's
+	// Nats-Sequence is a header after the publisher's own header block, and
+	// a blank line inside that block ends it for the client's parse, so the
+	// server's sequence is hidden and a publisher's forged one is all the
+	// client reads (the same forgery storedTimeOf refuses for the time). A
+	// forged low one would stop the replay early and hide the task's later
+	// events; a forged high one would let it fold events stored after the
+	// call. The horizon is the stream's last sequence from STREAM.INFO, read
+	// after the direct gets, so every message they found is at or under it.
+	// It is the stream's, not the subjects', so the loop below also stops at
+	// the first message past it and does not fold that one. The cost is one
+	// STREAM.INFO round trip per replay that finds the task, on top of the
+	// direct gets; the replay already opens a consumer, so it is the cheaper
+	// of its two extra calls.
 	for _, subject := range subjects {
-		msg, err := stream.GetLastMsgForSubject(ctx, subject)
+		_, err := stream.GetLastMsgForSubject(ctx, subject)
 		if err != nil {
 			if errors.Is(err, jetstream.ErrMsgNotFound) {
 				continue
@@ -423,12 +570,18 @@ func (c *Client) replay(ctx context.Context, subjects []string, taskID string) (
 			return nil, nil, false, fmt.Errorf("replay horizon for %s: %w", taskID, err)
 		}
 		found = true
-		if msg.Sequence > last {
-			last = msg.Sequence
-		}
+		break
 	}
 	if !found {
 		return nil, nil, false, nil
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("replay horizon for %s: %w", taskID, err)
+	}
+	last := info.State.LastSeq
+	if replayHorizonTaken != nil {
+		replayHorizonTaken()
 	}
 	cons, err := js.OrderedConsumer(ctx, TasksStream, jetstream.OrderedConsumerConfig{
 		FilterSubjects:    subjects,
@@ -468,13 +621,18 @@ func (c *Client) replay(ctx context.Context, subjects []string, taskID string) (
 		if err != nil {
 			return nil, nil, true, fmt.Errorf("replay metadata for %s: %w", taskID, err)
 		}
+		if meta.Sequence.Stream > last {
+			// Stored after the horizon: the call folds what the stream held
+			// when it was made.
+			break
+		}
 		subject := msg.Subject()
 		env, err := ParseEnvelope(msg.Data())
 		if err != nil {
 			// A hostile or foreign write must not revoke tasks/get for the
 			// task: the live path terms poison and keeps going, so replay
 			// skips it the same way rather than failing the whole fold.
-			c.log.Error("a2a replay skipping unparseable event", "subject", subject, "err", err)
+			c.log.Error("a2a replay skipping unparseable event", c.taskAttr(taskID), "subject", subject, "err", err)
 		} else if aerr := CheckSubjectAgreement(subject, env, c.opts.agreement); aerr != nil && !IsAdvisoryDisagreement(aerr) {
 			// A relocated envelope - the wrong kind for the class, another
 			// task's id, a writer the subject does not imply - carries no
@@ -483,7 +641,7 @@ func (c *Client) replay(ctx context.Context, subjects []string, taskID string) (
 			// taskId, and one foreign write must not revoke tasks/get for
 			// the task, so the screen drops it and counts it instead.
 			c.protocolViolations.Add(1)
-			c.log.Error("a2a replay skipping envelope that disagrees with its subject", "subject", subject, "err", aerr)
+			c.log.Error("a2a replay skipping envelope that disagrees with its subject", c.taskAttr(taskID), "subject", subject, "err", aerr)
 		} else {
 			if aerr != nil {
 				// The advisory `…events` writer check: a pre-split
@@ -491,7 +649,7 @@ func (c *Client) replay(ctx context.Context, subjects []string, taskID string) (
 				// and attributed to the subject's principal - never to
 				// its `from`.
 				c.protocolViolations.Add(1)
-				c.log.Warn("a2a replay folding envelope whose writer disagrees with its subject (advisory)", "subject", subject, "err", aerr)
+				c.log.Warn("a2a replay folding envelope whose writer disagrees with its subject (advisory)", c.taskAttr(taskID), "subject", subject, "err", aerr)
 			}
 			events = append(events, env)
 			eventMeta = append(eventMeta, replayTerminal{subject: subject, storedAt: meta.Timestamp})
@@ -505,6 +663,11 @@ func (c *Client) replay(ctx context.Context, subjects []string, taskID string) (
 	}
 	return events, eventMeta, true, nil
 }
+
+// replayHorizonTaken, when set, runs in replay right after the horizon is
+// read and before the consumer is made. Tests set it to store a message
+// past the horizon; it is nil otherwise.
+var replayHorizonTaken func()
 
 // finalEvent is the subject and stored time of the event that made the fold
 // final: the first final status-update in stream order, which is the one

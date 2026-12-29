@@ -1,0 +1,21 @@
+# One image: the Hermes bridge sidecar, the bridge binary on a distroless base.
+# dev_rebuild_agent.sh submits it after its agent build, under the same tag.
+# It is the `a2a-bridge` step of deploy/docker/cloudbuild-ci.yaml, alone:
+# deploy/docker/cloudbuild.yaml builds one --target of deploy/docker/Dockerfile,
+# and the bridge has a Dockerfile of its own in the a2a module.
+steps:
+  - name: "gcr.io/cloud-builders/docker"
+    args:
+      - "build"
+      - "--platform"
+      - "linux/amd64"
+      - "-t"
+      - "$_BRIDGE_URI"
+      - "-f"
+      - "a2a/Dockerfile.hermes-bridge"
+      - "a2a"
+timeout: 1800s
+images:
+  - "$_BRIDGE_URI"
+substitutions:
+  _BRIDGE_URI: ""

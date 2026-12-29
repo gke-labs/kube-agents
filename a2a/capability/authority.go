@@ -19,6 +19,83 @@ type authorityGrants struct {
 
 type authorityBlock struct {
 	Grants *authorityGrants `json:"grants"`
+	Via    *Via             `json:"via"`
+}
+
+// TriggerRequesterBackend is the requester backend of a task an unattended
+// trigger started (the gateway's trigger ingress), which every task below it
+// copies with the rest of its parent's attribution: a child or grandchild of
+// a schedule's run names it too. The gateway writes it; the dispatcher reads
+// it to keep a scheduled chain's children off the interactive reserve
+// (#8864).
+const TriggerRequesterBackend = "trigger"
+
+// RequesterBackendFromAuthority reads the block's requester backend, "" when
+// the block or its requester is absent. err is non-nil when the block
+// doesn't parse.
+func RequesterBackendFromAuthority(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 {
+		return "", nil
+	}
+	// A block of its own, so a requester this can't read never fails the
+	// other readers (RefFromAuthority, ViaFromAuthority) of the same block.
+	var block struct {
+		Requester *struct {
+			Backend string `json:"backend"`
+		} `json:"requester"`
+	}
+	if err := json.Unmarshal(raw, &block); err != nil {
+		return "", err
+	}
+	if block.Requester == nil {
+		return "", nil
+	}
+	return block.Requester.Backend, nil
+}
+
+// DepthFromAuthority reads a child submission's delegation depth (#9355):
+// what the gateway stamped from its own record of the chain, 1 for a
+// top-level task's child, 2 for a grandchild. A block that carries none (an
+// older gateway's), carries less than 1, or doesn't parse reads as 1, the
+// depth that gets no extra slot.
+func DepthFromAuthority(raw json.RawMessage) int {
+	if len(raw) == 0 {
+		return 1
+	}
+	var block struct {
+		Depth int `json:"depth"`
+	}
+	if err := json.Unmarshal(raw, &block); err != nil {
+		return 1
+	}
+	return max(1, block.Depth)
+}
+
+// Via is the authority block's `via`: the task and session on whose request
+// the gateway minted a child, and, for a child of an AgentProfile task, the
+// parent's carried profile chain and its scope (#5686). The gateway alone
+// writes it; the dispatcher reads it to re-check a profile parent's child.
+type Via struct {
+	TaskID  string `json:"taskId"`
+	Session string `json:"session"`
+	// WaitCards: the gateway's word that the executor holds this child's
+	// turn while its cards run (#8909, gateway AuthorityVia.WaitCards).
+	WaitCards    bool     `json:"waitCards,omitempty"`
+	ProfileChain []string `json:"profileChain,omitempty"`
+	Scope        Scope    `json:"scope,omitempty"`
+}
+
+// ViaFromAuthority reads the authority block's `via`, or nil when the block or
+// its `via` is absent. err is non-nil when the block doesn't parse.
+func ViaFromAuthority(raw json.RawMessage) (*Via, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var block authorityBlock
+	if err := json.Unmarshal(raw, &block); err != nil {
+		return nil, err
+	}
+	return block.Via, nil
 }
 
 // RefFromAuthority pulls the capability reference out of an envelope's

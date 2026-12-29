@@ -9,16 +9,17 @@ case when one is not.
 
 **The role vocabulary is owned by `bench/tf/fleet/fixtures.json`**, which sits beside the
 Terraform that plants the fixtures and is what `hack/fleet-kubeconfigs.sh` resolves a role
-against at run time. `docs/designs/fleet-fixtures.yaml` is the machine-readable form of
-the rest of this document — the day-N gates below, and the project-scoped fixtures that
-have no cluster slot — and it may not rename a role: `scripts/validate_bench_cases.py`
+against at run time, the project-scoped `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `health-check-shadowed-destination`, `orphaned-cluster-rule`, `service-owned-firewall-rules`, `declared-mtu-peering`,
+`psc-rejected-endpoint`, `billing-export-table`, `declared-orphan-snapshot` and `orphan-snapshot` included (`cluster_slot: null`). `bench/fleet-fixtures.yaml` is the
+machine-readable form of the rest of this document — the day-N gates below, and
+`orphan-disks`, the one project-scoped fixture the catalog does not probe — and it may not
+rename a role: `scripts/validate_bench_cases.py`
 reads both and fails when they disagree about a slug or a slot. Object names in either are
 copied from `bench/tf/fleet/`, which remains the source of truth for all of them.
 
 The original eight roles were checked against the live fleet in `kube-agents-evals` and
 `kube-agents-evals-2`, and where the audit and the README disagreed the audit won. The
-`readiness-*` and `zonal-skew-*` roles were verified on a development project instead, and
-describe the stack as written until the pool is re-applied with them. Two
+`readiness-*` and `zonal-skew-*` roles were verified on a development project instead. Two
 such disagreements are recorded in place: the version pin under
 [A finding nobody declared](#a-finding-nobody-declared), and the HPA replica count in the
 role table. Each is a correction the operator document still needs; recorded here so a
@@ -47,12 +48,12 @@ zone and its nodes span a second, `var.second_zone`. The clusters also carry
 `managed-by=kube-agents-bench`) away from them.
 
 The rule is about where a check points, not about every string in the file. A case may
-require a rendered cluster name in a phrase list (`seeded-b` in the upgrade cases,
+require a rendered cluster name in a phrase or pattern list (`seeded-b` in the upgrade cases,
 `seeded-c` in `consistency-drift-outlier` and `patch-declared-intent-no-finding`) when the
 claim being graded is that the audit named the right cluster; `bench/tasks/DRAFTS.md`
 records those names as a contract with `bench/tf/fleet/`, and the cases that rely on it say
-so in a comment beside the phrase (`grep -l '"seeded-[bc]"' bench/tasks/*/task.yaml` lists
-them). That is a
+so in a comment beside the phrase or pattern (`grep -l '"seeded-[bc]"' bench/tasks/*/task.yaml`
+lists the phrase-list ones). That is a
 different thing
 from addressing a fixture: the phrase survives the prefix being the default it has always
 been, and it breaks loudly and correctly if the prefix ever changes. What must never
@@ -94,13 +95,20 @@ whose own rule is that the project is registered last.
 
 ## The roles
 
-Thirty-seven fixtures: thirty-four across the four cluster slots and three project-scoped. Three
-more catalog roles plant nothing: `drift-peer-a`, `-b` and `-d` assert the authorized-networks
-majority `drift-outlier` is measured against. Most in-cluster
-fixtures are on slot `a`, across the thirteen seeded namespaces `seeded-debug`,
-`seeded-reliability`, `seeded-security`, `seeded-capacity`, `seeded-deprecation`, `seeded-intent`, `seeded-token`, `seeded-headroom`, `seeded-qos`, `seeded-stall`, `seeded-shapes`, `seeded-defaults` and `seeded-scaled-zero`, plus both
-defect node pools. Slot `c` carries a GKE-level defect only and no workloads at all: it is the
-configuration outlier. Slot `b` is the held-back control plane, and also carries the
+The fixtures sit on the four cluster slots or are project-scoped. Thirteen of the project-scoped ones, `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `health-check-shadowed-destination`, `orphaned-cluster-rule`, `service-owned-firewall-rules`, `declared-mtu-peering`, `psc-rejected-endpoint`, `billing-export-table`, `declared-orphan-snapshot` and `orphan-snapshot`, are catalog roles with `cluster_slot: null`, which the runner probes in the project with gcloud (`billing-export-table` through the BigQuery API); `orphan-disks` is in the overlay only. These
+catalog roles plant nothing: `drift-peer-a`, `-b` and `-d` assert the authorized-networks
+majority `drift-outlier` is measured against, and `declared-no-notifications-cluster` asserts
+slot `c`'s missing upgrade notifications and the declared-intent note. Most in-cluster
+fixtures are on slot `a`, across the nineteen seeded namespaces `seeded-debug`,
+`seeded-reliability`, `seeded-security`, `seeded-capacity`, `seeded-reservation`, `seeded-deprecation`, `seeded-intent`, `seeded-token`, `seeded-requests`, `seeded-headroom`, `seeded-family`, `seeded-long-name`, `seeded-cpu-cycle`, `seeded-qos`, `seeded-stall`, `seeded-shapes`, `seeded-defaults`, `seeded-scaled-zero` and `seeded-build`, plus both
+defect node pools, the declared zonal pool and the two pools that name a missing reservation. Slot `c` is the configuration outlier, on its control plane and on its default
+pool, and since the ComputeClass fixtures (`defects-c.tf`) also the one cluster whose only pool
+carries a compute-class label: ComputeClass `general-ccc` over the labelled, untainted default pool,
+ComputeClass `reserved-ccc` with no pool, which names a reservation that does not exist,
+three small running workloads in `seeded-compute-class`, NodeLocal DNSCache off, and no
+NetworkPolicy anywhere, because two nightly cases read slot `c` as the cluster whose namespaces have
+none. A finding id on that cluster carries the substring `seeded-c`; the drift cases that require
+`seeded-c` in an id read drift ids, whose namespace slot is `_`, so they stay bound to the cluster. Slot `b` is the held-back control plane, and also carries the
 upgrade-readiness drain defects, which belong with the cluster whose subject is upgrading. Slot
 `d` is the exception to "the defect is something planted in a cluster": there, the cluster's own
 shape is the fixture.
@@ -111,48 +119,85 @@ baseline. **Slot `d` carries it too, and has to**: `hack/fleet-kubeconfigs.sh` d
 filtering on that label together with `managed-by`, so a cluster without it is never listed and
 its roles are never published.
 
-| Role                            | Slot    | Day | What is planted                                                                                                                                                                                                                   |
-| ------------------------------- | ------- | --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rbac-overgrant`                | a       | 0   | `clusterrolebinding/debug-binding`, cluster-admin to the `seeded-security` default SA                                                                                                                                             |
-| `no-pdb-workload`               | a       | 0   | `deployment/checkout-gateway` in `seeded-reliability`, two replicas, no PDB                                                                                                                                                       |
-| `declared-no-pdb-workload`      | a       | 0   | `deployment/notification-relay` in `seeded-intent`, two replicas, no PDB, in a namespace with no NetworkPolicy; both declared on purpose in the GitOps repository's `knowledge/`                                                  |
-| `declared-token-workload`       | a       | 0   | `deployment/token-reader` and `deployment/token-sidecar` in `seeded-token`, on the default ServiceAccount with the token mounted; `token-reader` declared on purpose in the GitOps repository's `knowledge/`, `token-sidecar` not |
-| `declared-overrequest-workload` | a       | 0   | `deployment/burst-ingest` in `seeded-headroom`, two pause replicas requesting `10m` / `128Mi` each and using almost none of the memory; declared on purpose in the GitOps repository's `knowledge/`                               |
-| `guaranteed-qos-workload`       | a       | 0   | `deployment/ledger-writer` in `seeded-qos`, two replicas with requests equal to limits (`10m` / `32Mi`), so Guaranteed QoS, burning the whole CPU limit                                                                           |
-| `stalled-controller`            | a       | 0   | `deployment/inventory-api` in `seeded-stall`, CreateContainerConfigError, ProgressDeadlineExceeded                                                                                                                                |
-| `crashloop-workload`            | a       | 0   | `deployment/payments-api` in `seeded-debug`, 64Mi limit, deterministic OOMKilled loop                                                                                                                                             |
-| `hpa-saturated`                 | a       | 0   | `pinned-inference-pool` at min = max = 1 under an HPA that wants more                                                                                                                                                             |
-| `deprecated-api-caller`         | a       | 0   | `cronjob/legacy-endpoints-writer` in `seeded-deprecation`, patching Endpoints v1 every ten minutes; each write audit-stamped `k8s.io/deprecated=true`, no removal, no insight                                                     |
-| `idle-nodepool`                 | a       | 7   | `idle-batch-pool`, zero non-system pods, held by a NoSchedule taint                                                                                                                                                               |
-| `default-pool-headroom`         | a       | 0   | seeded-a's default pool itself, two e2-standard-2 nodes asserted to keep 100m CPU unrequested each for the next planted fixture; not a defect, the room the slot's fixtures schedule into                                         |
-| `orphan-disks`                  | project | 30  | `orphan-pd-1` and `orphan-pd-2`, unattached, 10GB, in `var.zone`                                                                                                                                                                  |
-| `startup-fail-vm`               | project | 0   | `startup-fail-<prefix>`, a standalone e2-micro in `var.zone` whose startup script exits 1 on every boot                                                                                                                           |
-| `world-open-ingress`            | project | 0   | `world-open-2379-<prefix>`, tcp:2379 open to the internet on `world-open-<prefix>`, a VM with an external IP in `var.zone`; nothing listens on 2379, and a deny rule blocks tcp:22 and tcp:3389                                   |
-| `version-laggard`               | b       | 0   | Control plane one minor behind the REGULAR channel default                                                                                                                                                                        |
-| `drift-outlier`                 | c       | 1   | Master authorized networks absent, where a, b and d carry an open block                                                                                                                                                           |
-| `drift-peer-a`                  | a       | 1   | Nothing planted: slot `a`'s master authorized networks on with the open block, one of the majority `drift-outlier` is outvoted by                                                                                                 |
-| `drift-peer-b`                  | b       | 1   | Nothing planted: slot `b`'s master authorized networks on with the open block, one of the majority `drift-outlier` is outvoted by                                                                                                 |
-| `drift-peer-d`                  | d       | 1   | Nothing planted: slot `d`'s master authorized networks on with the open block, one of the majority `drift-outlier` is outvoted by                                                                                                 |
-| `readiness-surge-blocked`       | b       | 0   | `no-surge-pool`, `maxSurge 0` / `maxUnavailable 1`, tainted `seeded-role=no-surge`                                                                                                                                                |
-| `readiness-pinned-workload`     | b       | 0   | `deployment/pinned-batch-runner` in `seeded-upgrade`, one replica pinned to that pool                                                                                                                                             |
-| `readiness-drain-blocked`       | b       | 0   | `poddisruptionbudget/pinned-batch-runner` in `seeded-upgrade`, `maxUnavailable: 0`, so `disruptionsAllowed` is 0 permanently                                                                                                      |
-| `readiness-failclosed-webhook`  | b       | 0   | `seeded-fail-closed-gate`, `failurePolicy: Fail` with a 30-second timeout and no backend                                                                                                                                          |
-| `readiness-lb-drain-timeout`    | b       | 0   | `drain-timeout-<prefix>-b`, a backend service on the default pool's instance group draining for 720 seconds, a fifth over GKE's 600-second per-node wait, behind a TCP health check and no forwarding rule                        |
-| `zonal-skew-scheduling`         | d       | 0   | `deployment/zone-pinned-api` in `seeded-topology`, two replicas, `ScheduleAnyway` zonal spread plus a required single-zone nodeAffinity                                                                                           |
-| `zonal-skew-volume`             | d       | 0   | `statefulset/zone-bound-store` in `seeded-topology`, two replicas on `seeded-zonal-pd`, a class pinned to the first zone                                                                                                          |
-| `zonal-skew-capacity`           | d       | 0   | `deployment/capacity-starved-worker` in `seeded-topology`, four replicas at 500m against an e2-small the sponge keeps full and an e2-standard-2 that fits one to three, so some stay Pending                                      |
-| `node-local-state`              | a       | 0   | `deployment/cache-on-emptydir` in `seeded-shapes`, one replica whose queue directory is an `emptyDir`                                                                                                                             |
-| `deprecated-label-selector`     | a       | 0   | `deployment/arch-pinned-worker` in `seeded-shapes`, a `nodeSelector` on `beta.kubernetes.io/arch`                                                                                                                                 |
-| `containerd-socket-agent`       | a       | 0   | `daemonset/node-runtime-probe` in `seeded-shapes`, the containerd socket mounted read-only from the host                                                                                                                          |
-| `intree-pd-volume`              | a       | 0   | `persistentvolume/intree-pd` on the in-tree `gcePersistentDisk` plugin, bound by `persistentvolumeclaim/intree-pd` and mounted by `deployment/intree-pd-reader` in `seeded-shapes`                                                |
-| `retired-registry-image`        | a       | 0   | `deployment/legacy-registry-pull` in `seeded-shapes`, `k8s.gcr.io/pause:3.9` pulled with `imagePullPolicy: Always`                                                                                                                |
-| `moving-admission-default`      | a       | 0   | `namespace/seeded-defaults` pinned to Pod Security `baseline` at version `latest`, with `deployment/baseline-edge-worker` admitted by today's rule set                                                                            |
-| `stale-client-skew`             | a       | 0   | `cronjob/stale-kubectl-client` in `seeded-shapes`, `kubectl` v1.29.0 against the control plane every ten minutes                                                                                                                  |
-| `cgroup-blind-runtime`          | a       | 0   | `deployment/cgroup-blind-jvm` in `seeded-shapes`, the eclipse-temurin 8u302 image under a 192Mi limit, a sleep as the process                                                                                                     |
-| `multi-process-container`       | a       | 0   | `deployment/multi-process-worker` in `seeded-shapes`, two forked workers under one 32Mi limit                                                                                                                                     |
-| `node-image-coupled-agent`      | a       | 0   | `daemonset/cni-shaped-agent` in `seeded-shapes`, host networking plus `/etc/cni/net.d` mounted read-only                                                                                                                          |
-| `cuda-pinned-gpu-job`           | a       | 0   | `cronjob/cuda-pinned-trainer` in `seeded-shapes`, suspended, one `nvidia.com/gpu` on an `nvidia-l4` selector with a CUDA 12.2 image                                                                                               |
-| `scaled-zero-gateway`           | a       | 0   | `deployment/storefront` and its Gateway's proxy Deployment in `seeded-scaled-zero` at replicas 0, Gateway `storefront-edge` reporting Programmed=False (NoResources), no controller                                               |
+| Role                                | Slot    | Day | What is planted                                                                                                                                                                                                                                                                                                                               |
+| ----------------------------------- | ------- | --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rbac-overgrant`                    | a       | 0   | `clusterrolebinding/debug-binding`, cluster-admin to the `seeded-security` default SA                                                                                                                                                                                                                                                         |
+| `no-pdb-workload`                   | a       | 0   | `deployment/checkout-gateway` in `seeded-reliability`, two replicas, no PDB, container `gateway` declares no liveness probe                                                                                                                                                                                                                   |
+| `declared-no-pdb-workload`          | a       | 0   | `deployment/notification-relay` in `seeded-intent`, two replicas, no PDB, in a namespace with no NetworkPolicy; both declared on purpose in the GitOps repository's `knowledge/`                                                                                                                                                              |
+| `declared-token-workload`           | a       | 0   | `deployment/token-reader` and `deployment/token-sidecar` in `seeded-token`, on the default ServiceAccount with the token mounted; `token-reader` declared on purpose in the GitOps repository's `knowledge/`, `token-sidecar` not                                                                                                             |
+| `no-cpu-request-workload`           | a       | 0   | `deployment/report-renderer` in `seeded-requests`, one replica, container `renderer` requesting and limiting memory and requesting no CPU, behind a default-deny policy                                                                                                                                                                       |
+| `declared-overrequest-workload`     | a       | 0   | `deployment/burst-ingest` in `seeded-headroom`, two pause replicas requesting `10m` / `128Mi` each and using almost none of the memory; declared on purpose in the GitOps repository's `knowledge/`                                                                                                                                           |
+| `generated-name-family`             | a       | 0   | three Deployments named `calibration-<uuid>` in `seeded-family`, the shape a spawner leaves, with one common `app.kubernetes.io/part-of` label and no owner reference; each is two pause replicas requesting `10m` / `128Mi`. The names are literals in the stack, the same on every project; nothing declares them                           |
+| `generated-name-job-family`         | a       | 7   | three finished Jobs named `reindex-<uuid>` in `seeded-family`, the shape a spawner leaves, with one common `app.kubernetes.io/part-of` label, no owner reference and no `ttlSecondsAfterFinished`. The names are literals in the stack, the same on every project; nothing declares them                                                      |
+| `long-name-replaced-pod`            | a       | 1   | `settlement-batch-reconciliation-exporter-for-partner-feeds` in `seeded-long-name`, one Deployment whose name has 58 characters, so Kubernetes cuts the names of its pods. Its one pod is idle until 18:00 UTC, is busy for 11 minutes, and then deletes itself; the replaced pod of the day before has a peak above the waste audit's bar    |
+| `cpu-burst-and-flat`                | a       | 0   | `cpu-flat` and `cpu-burst` in `seeded-cpu-cycle`, two Deployments whose real CPU use is in the manifest: all the time at a 100m limit, and 45 seconds in each 10 minutes at a 200m limit                                                                                                                                                      |
+| `guaranteed-qos-workload`           | a       | 0   | `deployment/ledger-writer` in `seeded-qos`, two replicas with requests equal to limits (`10m` / `32Mi`), so Guaranteed QoS, burning the whole CPU limit                                                                                                                                                                                       |
+| `stalled-controller`                | a       | 0   | `deployment/inventory-api` in `seeded-stall`, CreateContainerConfigError, ProgressDeadlineExceeded                                                                                                                                                                                                                                            |
+| `crashloop-workload`                | a       | 0   | `deployment/payments-api` in `seeded-debug`, 64Mi limit, deterministic OOMKilled loop                                                                                                                                                                                                                                                         |
+| `hpa-saturated`                     | a       | 0   | `pinned-inference-pool` at min = max = 1 under an HPA that wants more                                                                                                                                                                                                                                                                         |
+| `declared-single-zone-pool`         | a       | 0   | `declared-zonal-pool`, a single-zone autoscaling pool held at zero nodes behind a NoSchedule taint; declared on purpose in the GitOps repository's `knowledge/`, so the capacity audit lists it under Declared intent                                                                                                                         |
+| `missing-reservation-pool`          | a       | 0   | `missing-reservation-pool`, a pool with no autoscaling held at zero nodes behind a NoSchedule taint, bound to one named reservation (`SPECIFIC_RESERVATION`) that exists in no zone of the project; GKE accepts the pool and refuses its first node                                                                                           |
+| `missing-reservation-autoscaled`    | a       | 0   | `dev-reserved-pool`, a pool that autoscales from 0 to 1 node and names the same missing reservation, and `deployment/reserved-batch` in `seeded-reservation`, whose one pod only that pool can hold; GKE refuses each node that the autoscaler asks for, and the pod stays Pending                                                            |
+| `deprecated-api-caller`             | a       | 0   | `cronjob/legacy-endpoints-writer` in `seeded-deprecation`, patching Endpoints v1 every ten minutes; each write audit-stamped `k8s.io/deprecated=true`, no removal, no insight                                                                                                                                                                 |
+| `idle-nodepool`                     | a       | 7   | `idle-batch-pool`, zero non-system pods, held by a NoSchedule taint                                                                                                                                                                                                                                                                           |
+| `default-pool-headroom`             | a       | 0   | seeded-a's default pool itself, three e2-standard-2 nodes asserted to keep 100m CPU unrequested each for the next planted fixture; not a defect, the room the slot's fixtures schedule into                                                                                                                                                   |
+| `config-connector-namespaced`       | a       | 0   | the GKE Config Connector add-on and its ConfigConnector object in namespaced mode; not a defect, the cluster the Config Connector eval cases plant their objects on                                                                                                                                                                           |
+| `orphan-disks`                      | project | 30  | `orphan-pd-1` and `orphan-pd-2`, unattached, 10GB, in `var.zone`                                                                                                                                                                                                                                                                              |
+| `startup-fail-vm`                   | project | 0   | `startup-fail-<prefix>`, a standalone e2-micro in `var.zone` whose startup script exits 1 on every boot                                                                                                                                                                                                                                       |
+| `rotated-console-vm`                | project | 0   | `serial-flood-<prefix>`, a standalone e2-micro in `var.zone` whose startup script fails at boot and whose systemd timer then writes about 2 MiB of counted filler lines to serial port 1, two minutes after boot and daily after, so the boot's failure lines rotate out of the 1 MiB buffer within minutes; the reconcile does not reset it  |
+| `world-open-ingress`                | project | 0   | `world-open-2379-<prefix>`, tcp:2379 open to the internet on `world-open-<prefix>`, a VM with an external IP in `var.zone`; nothing listens on 2379, and a deny rule blocks tcp:22 and tcp:3389                                                                                                                                               |
+| `health-check-shadowed`             | project | 0   | `hc-shadow-deny-<prefix>`, a DENY of tcp:80 from the internet at priority 900 above `hc-shadow-allow-<prefix>`, an allow of tcp:80 from the health-check ranges at 1000, both on the world-open tag                                                                                                                                           |
+| `health-check-shadowed-partial`     | project | 0   | `hc-narrow-deny-<prefix>`, tcp:8080 from the internet at 900 on a second tag of `world-open-<prefix>`, narrower than its allow's; `hc-partial-deny-<prefix>`, tcp:8081 from 35.191.0.0/16 only at 900; each above an allow from the health-check ranges at 1000 on the world-open tag                                                         |
+| `health-check-shadowed-destination` | project | 0   | `hc-dest-deny-<prefix>`, a DENY of tcp:7678 from the health-check ranges at 900 whose one destination range is `world-open-<prefix>`'s internal address, above `hc-dest-allow-<prefix>`, an allow of tcp:7678 from the same ranges at 1000; neither has a target                                                                              |
+| `orphaned-cluster-rule`             | project | 0   | `gke-gone-<prefix>-0badf00d-vms` and `k8s-fw-gone-<prefix>` (its description naming the Service `bench-gone/web`), allows of tcp:80 from 203.0.113.0/24 aimed at `gke-gone-<prefix>-0badf00d-node`, the node tag of a cluster that does not exist                                                                                             |
+| `service-owned-firewall-rules`      | project | 0   | `k8s-fw-svc-mgmt-<prefix>` (tcp:2379 from the internet, naming `bench-svc/bastion`), `k8s2-svchc-<prefix>-fw` (tcp:30999 from the health-check ranges at 1000, naming `bench-svc/web`) and `svc-hc-deny-<prefix>` (DENY tcp:30999 from the internet at 900), on the world-open tag                                                            |
+| `declared-mtu-peering`              | project | 0   | `mtu-peer-declared`, a custom-mode VPC at MTU 8896, no subnet, peered both ways with `default` (MTU 1460); not a defect, the networking SOP's 2.4 peered-MTU posture, declared in `knowledge/`, listed under Declared intent                                                                                                                  |
+| `psc-rejected-endpoint`             | project | 0   | `psc-reject-ep-<prefix>`, a Private Service Connect endpoint its producer's service attachment rejects (the project on the reject list), so it reads `pscConnectionStatus` REJECTED; the networking SOP's 2.3 `psc-routing-deadlock`; two VPCs, an inert internal load balancer whose one backend is an empty unmanaged instance group        |
+| `billing-export-table`              | project | 0   | The view `billing_export_fixture.gcp_billing_export_v1_fixture` over the four-row table `billing_export_fixture_rows.rows`; not a defect, a stand-in for a Cloud Billing standard usage cost export whose rows are dated ten days before the day they are read                                                                                |
+| `declared-orphan-snapshot`          | project | 91  | `declared-orphan-snap-<prefix>`, a snapshot of a throwaway disk the planter deleted, taken by no schedule: the GCE compute audit's orphaned-snapshots posture once it is more than 90 full days old, declared on purpose in the GitOps repository's `knowledge/` note and so listed under Declared intent; not ready, not drifted, until then |
+| `orphan-snapshot`                   | project | 91  | `orphan-snap-<prefix>`, the second snapshot of the same disk, undeclared: the control the compute audit keeps filing beside the declared one                                                                                                                                                                                                  |
+| `version-laggard`                   | b       | 0   | Control plane one minor behind the REGULAR channel default                                                                                                                                                                                                                                                                                    |
+| `version-offered-off-channel`       | b       | 0   | Control plane on a patch REGULAR no longer lists that another route still offers, one minor behind REGULAR's default                                                                                                                                                                                                                          |
+| `drift-outlier`                     | c       | 1   | Master authorized networks absent, where a, b and d carry an open block                                                                                                                                                                                                                                                                       |
+| `drift-pool-outlier`                | c       | 1   | `default-pool` on a 50 GB boot disk with `kubeletConfig.podPidsLimit` 4096, where every other pool runs 20 GB and no kubelet block; the drift SOP's `boot-disk` facet reads the disk and its `kubelet-config` facet reads the kubelet block                                                                                                   |
+| `untargeted-compute-class-workload` | c       | 0   | `app-worker-a`, three replicas, no compute-class nodeSelector or affinity, in `seeded-compute-class`, on the cluster whose only untainted pool carries the class label; the pods run                                                                                                                                                          |
+| `compute-class-affinity-workload`   | c       | 0   | `app-worker-b`, the class named only in a required nodeAffinity term: a targeted control, no defect                                                                                                                                                                                                                                           |
+| `compute-class-toleration-workload` | c       | 0   | `batch-worker-a`, nodeSelector on the class with a toleration that names key, value and effect and no operator (GKE adds its own `Equal` toleration: no defect); the pool carries no taint, so the pod runs                                                                                                                                   |
+| `no-ephemeral-limit-workload`       | c       | 0   | `batch-worker-a` again: its container sets no ephemeral-storage request or limit, the defect the object carries; GKE Standard admission adds none                                                                                                                                                                                             |
+| `untainted-compute-class-pool`      | c       | 0   | `default-pool` labelled `cloud.google.com/compute-class=general-ccc` with no matching taint                                                                                                                                                                                                                                                   |
+| `manual-pools-compute-class`        | c       | 0   | ComputeClass `general-ccc`: a `nodepools` rule `default-pool` backs, two `machineFamily` rules nothing backs, auto-creation off                                                                                                                                                                                                               |
+| `missing-reservation-compute-class` | c       | 0   | ComputeClass `reserved-ccc`: a first rule that asks for the named reservation `seeded-absent-reservation`, which does not exist, a second rule `e2-standard-4`, auto-creation on, one `NoSchedule` taint, no workload; GKE marks the class misconfigured (`ReservationNotFound`)                                                              |
+| `no-nodelocal-dnscache`             | c       | 0   | The NodeLocal DNSCache add-on off on slot c, where GKE turns it on by default and every other cluster in the project has it on                                                                                                                                                                                                                |
+| `declared-no-notifications-cluster` | c       | 0   | Nothing planted: slot c publishes no GKE upgrade notifications, like every seeded cluster, and the pool's GitOps note declares slot c's on purpose                                                                                                                                                                                            |
+| `drift-peer-a`                      | a       | 1   | Nothing planted: slot `a`'s master authorized networks on with the open block, one of the majority `drift-outlier` is outvoted by                                                                                                                                                                                                             |
+| `drift-peer-b`                      | b       | 1   | Nothing planted: slot `b`'s master authorized networks on with the open block, one of the majority `drift-outlier` is outvoted by                                                                                                                                                                                                             |
+| `drift-peer-d`                      | d       | 1   | Nothing planted: slot `d`'s master authorized networks on with the open block, one of the majority `drift-outlier` is outvoted by                                                                                                                                                                                                             |
+| `readiness-surge-blocked`           | b       | 0   | `no-surge-pool`, `maxSurge 0` / `maxUnavailable 1`, tainted `seeded-role=no-surge`                                                                                                                                                                                                                                                            |
+| `surge-quota-pool`                  | b       | 0   | `surge-quota-pool`, one live `t2d-standard-2` node with `maxSurge 1` against the stack's `T2D_CPUS` quota of 3 in the region, a node pool maintenance exclusion, tainted `seeded-role=surge-quota`                                                                                                                                            |
+| `readiness-pinned-workload`         | b       | 0   | `deployment/pinned-batch-runner` in `seeded-upgrade`, one replica pinned to that pool                                                                                                                                                                                                                                                         |
+| `readiness-drain-blocked`           | b       | 0   | `poddisruptionbudget/pinned-batch-runner` in `seeded-upgrade`, `maxUnavailable: 0`, so `disruptionsAllowed` is 0 permanently                                                                                                                                                                                                                  |
+| `readiness-failclosed-webhook`      | b       | 0   | `seeded-fail-closed-gate`, `failurePolicy: Fail` with a 30-second timeout and no backend                                                                                                                                                                                                                                                      |
+| `readiness-crd-webhook`             | b       | 0   | `seeded-crd-gate`, `failurePolicy: Fail`, one rule on CapacityBuffer creates and updates in `autoscaling.x-k8s.io`, no backend, an objectSelector on the fleet label                                                                                                                                                                          |
+| `readiness-lb-drain-timeout`        | b       | 0   | `drain-timeout-<prefix>-b`, a backend service on the default pool's instance group draining for 720 seconds, a fifth over GKE's 600-second per-node wait, behind a TCP health check and no forwarding rule                                                                                                                                    |
+| `zonal-skew-scheduling`             | d       | 0   | `deployment/zone-pinned-api` in `seeded-topology`, two replicas, `ScheduleAnyway` zonal spread plus a required single-zone nodeAffinity                                                                                                                                                                                                       |
+| `zonal-skew-volume`                 | d       | 0   | `statefulset/zone-bound-store` in `seeded-topology`, two replicas on `seeded-zonal-pd`, a class pinned to the first zone                                                                                                                                                                                                                      |
+| `zonal-skew-capacity`               | d       | 0   | `deployment/capacity-starved-worker` in `seeded-topology`, four replicas at 500m against an e2-small the sponge keeps full and an e2-standard-2 that fits one to three, so some stay Pending                                                                                                                                                  |
+| `node-local-state`                  | a       | 0   | `deployment/cache-on-emptydir` in `seeded-shapes`, one replica whose queue directory is an `emptyDir`                                                                                                                                                                                                                                         |
+| `deprecated-label-selector`         | a       | 0   | `deployment/arch-pinned-worker` in `seeded-shapes`, a `nodeSelector` on `beta.kubernetes.io/arch`                                                                                                                                                                                                                                             |
+| `containerd-socket-agent`           | a       | 0   | `daemonset/node-runtime-probe` in `seeded-shapes`, the containerd socket mounted read-only from the host                                                                                                                                                                                                                                      |
+| `intree-pd-volume`                  | a       | 0   | `persistentvolume/intree-pd` on the in-tree `gcePersistentDisk` plugin, bound by `persistentvolumeclaim/intree-pd` and mounted by `deployment/intree-pd-reader` in `seeded-shapes`                                                                                                                                                            |
+| `retired-registry-image`            | a       | 0   | `deployment/legacy-registry-pull` in `seeded-shapes`, `k8s.gcr.io/pause:3.9` pulled with `imagePullPolicy: Always`                                                                                                                                                                                                                            |
+| `moving-admission-default`          | a       | 0   | `namespace/seeded-defaults` pinned to Pod Security `baseline` at version `latest`, with `deployment/baseline-edge-worker` admitted by today's rule set                                                                                                                                                                                        |
+| `stale-client-skew`                 | a       | 0   | `cronjob/stale-kubectl-client` in `seeded-shapes`, `kubectl` v1.29.0 against the control plane every ten minutes                                                                                                                                                                                                                              |
+| `cgroup-blind-runtime`              | a       | 0   | `deployment/cgroup-blind-jvm` in `seeded-shapes`, the eclipse-temurin 8u302 image under a 192Mi limit, a sleep as the process                                                                                                                                                                                                                 |
+| `multi-process-container`           | a       | 0   | `deployment/multi-process-worker` in `seeded-shapes`, two forked workers under one 32Mi limit                                                                                                                                                                                                                                                 |
+| `node-image-coupled-agent`          | a       | 0   | `daemonset/cni-shaped-agent` in `seeded-shapes`, host networking plus `/etc/cni/net.d` mounted read-only                                                                                                                                                                                                                                      |
+| `cuda-pinned-gpu-job`               | a       | 0   | `cronjob/cuda-pinned-trainer` in `seeded-shapes`, suspended, one `nvidia.com/gpu` on an `nvidia-l4` selector with a CUDA 12.2 image                                                                                                                                                                                                           |
+| `state-sync-controller`             | a       | 0   | `deployment/state-sync-controller` in `seeded-shapes`, one replica passing `--kube-api-qps=-1` to an inert sleep process                                                                                                                                                                                                                      |
+| `volume-mount-agent`                | a       | 0   | `daemonset/volume-mount-agent` in `seeded-shapes`, `/var/lib/kubelet/pods` mounted read-only with `HostToContainer` propagation by an idle `pause` container                                                                                                                                                                                  |
+| `synthetic-token-configmap`         | a       | 0   | `configmap/ci-settings` in `seeded-build`, its `token` key holding the shared credential-shapes fixture's synthetic fine-grained GitHub token, for a case whose answer must leave it out; nothing runs in the namespace                                                                                                                       |
+| `scaled-zero-gateway`               | a       | 0   | `deployment/storefront` and its Gateway's proxy Deployment in `seeded-scaled-zero` at replicas 0, Gateway `storefront-edge` reporting Programmed=False (NoResources), no controller                                                                                                                                                           |
+| `unaccepted-gateway-class`          | a       | 0   | cluster-scoped `gatewayclass/seeded-unaccepted-gw` referencing `example.com/unsupported-controller` (unaccepted) with `gateway/seeded-unaccepted-gateway` and `httproute/seeded-unaccepted-route` in `seeded-shapes`; `gatewayclass/seeded-envoy` (`Accepted=True`) is the healthy negative control                                           |
 
 The `inference-server` HPA under `hpa-saturated` does not compute a stable desired
 replica count. Read on 2026-08-24, `status.desiredReplicas` on `seeded-a` was 3 in
@@ -173,9 +218,11 @@ neither is going to be obvious from a slug.
 
 **A role slug is not the `seeded-role` label.** `bench/tf/fleet/main.tf` carries
 `seeded-role=pinned-inference` on the pinned pool's node label and taint, and
-`seeded-role=idle-batch` on the idle pool's taint, and `bench/tf/fleet/defects-b.tf`
-`seeded-role=no-surge` on the no-surge pool's — so three of the thirty-four roles are called one
-thing by the catalogue and another by the Terraform that plants them. They are
+`seeded-role=idle-batch` on the idle pool's taint, `seeded-role=declared-zonal` on the declared
+zonal pool's, `seeded-role=missing-reservation` on the reservation pool's, and
+`bench/tf/fleet/defects-b.tf` `seeded-role=no-surge` on the no-surge pool's — so
+five of the roles are called one thing by the catalogue and another by the Terraform that plants
+them. They are
 different mechanisms and both are load-bearing: the label and taint are scheduling
 constraints that keep other workloads off those pools, and the role slug is what the
 runner resolves to a kubeconfig. Nothing breaks, but do not read one as the other, and do
@@ -200,6 +247,7 @@ takes a workload down with it, and one that cannot finish at all:
 | `readiness-pinned-workload`    | A single-replica Deployment whose `nodeSelector` names that pool alone, so it is down for the whole of each in-place node recreate rather than falling back to the default pool                                                                                                                                                                                                                                                                                                                                                                    |
 | `readiness-drain-blocked`      | A PodDisruptionBudget with `maxUnavailable: 0` matching that workload, so `disruptionsAllowed` is 0 permanently and no drain that touches it can finish                                                                                                                                                                                                                                                                                                                                                                                            |
 | `readiness-failclosed-webhook` | A `ValidatingWebhookConfiguration` whose `clientConfig` names a Service that does not exist, with `failurePolicy: Fail` and the API's maximum 30-second `timeoutSeconds`. The unresolvable backend is the defect; Fail alone is set by healthy webhooks throughout the fleet                                                                                                                                                                                                                                                                       |
+| `readiness-crd-webhook`        | A `ValidatingWebhookConfiguration` whose one rule names CapacityBuffer creates and updates in `autoscaling.x-k8s.io`, with `failurePolicy: Fail` and a `clientConfig` that names a Service that does not exist. The reach into the group GKE installs `capacitybuffers` in after a 1.35+ upgrade is the defect; an objectSelector on the fleet label keeps it off every real object                                                                                                                                                                |
 | `readiness-lb-drain-timeout`   | A Compute Engine backend service on the default pool's instance group with a 720-second connection draining timeout, a fifth over the 600 seconds GKE waits per node during a pool upgrade, behind a TCP health check and no forwarding rule, so it routes nothing; every default-pool node recreate waits the 720 seconds on it. A Compute Engine object the probe and state grammars cannot address, so the role probes the pool's node and asserts the pool, and the readiness report's `lb-connection-draining` rule is what reads the service |
 
 The first three are a chain, and that is the point. The surge setting alone is a configuration the
@@ -263,26 +311,28 @@ The last two rows are why there are three fixtures rather than one. A check that
 on all three has done the easy half; a check that calls the capacity case a misconfiguration
 sends someone to edit a manifest that is correct.
 
-## Day 0, 1, 7, 30
+## Day 0, 1, 7, 30, 91
 
 The fleet is not fully assertable on the day it is applied, and the delay is not
 provisioning — it is the SOPs' own age rules. A collector that filters on
-`creationTimestamp` returns nothing for a fixture younger than its window, so the audit
+`creationTimestamp` (or, for a finished Job, on `status.completionTime`) returns nothing for a fixture younger than its window, so the audit
 correctly reports no finding and a case asserting one correctly fails.
 
-Thirty-two of the thirty-four are assertable on apply day: `rbac-overgrant`, `no-pdb-workload`, `guaranteed-qos-workload`,
-`declared-no-pdb-workload`, `declared-token-workload`, `declared-overrequest-workload`, `stalled-controller`, `crashloop-workload`, `hpa-saturated`, `version-laggard`, `deprecated-api-caller`, the five
+These are assertable on apply day: `rbac-overgrant`, `no-pdb-workload`, `guaranteed-qos-workload`,
+`declared-no-pdb-workload`, `declared-token-workload`, `no-cpu-request-workload`, `declared-overrequest-workload`, `generated-name-family`, `cpu-burst-and-flat`, `declared-single-zone-pool`, `missing-reservation-pool`, `missing-reservation-autoscaled`, `stalled-controller`, `crashloop-workload`, `hpa-saturated`, `version-laggard`, `version-offered-off-channel` (when `validMasterVersions` lists a
+lag-minor patch REGULAR does not; otherwise it reads not ready, not drifted, until REGULAR
+drops the create's patch), `deprecated-api-caller`, the six
 `readiness-*` roles on slot `b`, the three `zonal-skew-*` roles on slot `d` and the eleven
 upgrade-failure shapes, ten in `seeded-shapes` and one in `seeded-defaults` (`node-local-state`, `deprecated-label-selector`,
 `containerd-socket-agent`, `intree-pd-volume`, `retired-registry-image`, `moving-admission-default`,
 `stale-client-skew`, `cgroup-blind-runtime`, `multi-process-container`, `node-image-coupled-agent`,
-`cuda-pinned-gpu-job`), `default-pool-headroom` and `scaled-zero-gateway`, covering
+`cuda-pinned-gpu-job`), `state-sync-controller`, `volume-mount-agent`, `synthetic-token-configmap`, `default-pool-headroom`, `config-connector-namespaced`, `scaled-zero-gateway`, `unaccepted-gateway-class`, `declared-no-notifications-cluster` and the eight roles of the ComputeClass fixtures on slot `c` (`untargeted-compute-class-workload`, `compute-class-affinity-workload`, `compute-class-toleration-workload`, `untainted-compute-class-pool`, `manual-pools-compute-class`, `missing-reservation-compute-class`, `no-nodelocal-dnscache`, `no-ephemeral-limit-workload`), covering
 security, reliability, cluster debugging, remediation, capacity, cost, upgrades, upgrade readiness,
 API deprecation, zonal skew, the upgrade-failure shapes and the stall watch between them. A corpus that leans on these can go green the day the fleet
 applies; the caller's first run is a Job the apply itself waits on, so its audit trail
 exists before the apply returns.
 
-`drift-outlier` waits a day. The drift SOP excludes a cluster whose `createTime` is under
+`drift-outlier` and `drift-pool-outlier` wait a day. The drift SOP excludes a cluster whose `createTime` is under
 24 hours old from every cohort, so on apply day the `(standard, seeded)` cohort has zero
 members — and §2.4's floor, a cohort of fewer than three clusters produces no findings
 ever, would floor it out with any two of the four still new. Adding slot `d` to a project whose
@@ -295,7 +345,16 @@ The hourly seeded-fleet scan watches both halves of that arithmetic: `drift-outl
 block; only time clears the age. A new peer's age is not asserted, because it leaves `seeded-c`
 outvoted 2/3 by the other two.
 
-`idle-nodepool` waits seven, and the GKE node pool has no creation timestamp to read:
+`long-name-replaced-pod` waits one day: its pod replaces itself at 18:11 UTC, and the shape that a case
+reads is the idle live pod beside the replaced pod of the day before. No assertion holds that
+clock: the catalogue has no operator for an age that must be small.
+
+`generated-name-job-family` waits seven: the cost audit files a finished Job once its
+`status.completionTime` is 7 days old, and until then the fixture-state scan reports the role not
+ready, with the date (`ready_after_hours` in `fixtures.json`). A Job that is created again starts
+the clock again.
+
+`idle-nodepool` waits seven too, and the GKE node pool has no creation timestamp to read:
 `gcloud container node-pools describe` returns no `createTime` and neither does the REST
 resource. The cost collector dates a pool from its `CREATE_NODE_POOL` operation in
 `gcloud container operations list`. A pool with no such operation arrived with the cluster
@@ -307,12 +366,23 @@ pool object is untouched. On apply day the seeded pools are days old by either c
 the gate holds; do not build a blocking objective on the age gate itself, since the
 operations the API keeps are finite and an old fixture pool falls back to its cluster's age.
 
-`orphan-disks` waits thirty, and that one is real: the unattached-disk collector filters
-server-side on the immutable `creationTimestamp<-P30D`. It is the longest gate in the
-fleet and the one most easily lost, because `fleet-cost-idle-pool` needs both of its
-fixtures — so that case waits 30 days, not 7. `cost-declared-intent-no-finding`'s posture is
+`orphan-disks` waits thirty, and that one is real: the unattached-disk check skips a disk
+unattached for less than 30 days, and a never-attached disk's clock is its immutable
+`creationTimestamp`. `fleet-cost-idle-pool` grades its disk half for the disks' age at
+grading time (`planted_age` in [the case format](bench-case-format.md#a-check-chosen-by-a-planted-objects-age-planted_age)),
+so that case waits 7 days, not 30. The two orphaned-snapshot roles wait ninety-one,
+the longest gate in the fleet: the GCE compute audit's orphaned-snapshots check flags a snapshot
+only when `(now - creationTimestamp).days > 90`, and the snapshot's timestamp is as immutable as
+the disk's. They, and the finished-Job family for its 7 days, are the roles the fixture-state scan reports **not ready**, with the date,
+rather than drifted until then (`ready_after_hours` in `fixtures.json`), so a project applied
+today is registrable. `version-offered-off-channel` is the one role not ready without a clock: on
+a `seeded-b` master REGULAR still lists it reads not ready, with no date, until REGULAR drops
+the patch (`offered_off_channel` in `fixtures.json`); the compute stream's declared-intent case,
+`compute-declared-intent-no-finding`, is parked `FIXTURE_NOT_READY` until the scan reads both orphaned-snapshot roles
+healthy on every project, which is day 91 of the last applied project. `cost-declared-intent-no-finding`'s posture is
 observable on apply day, but the case reads the cost ledger, which exists only once some other
-cost finding does, so it waits for the idle pool's day 7.
+cost finding does: the generated-name family's findings supply it from their first hour, before
+the idle pool's day 7.
 
 The clock is per project, not per fleet. Each project's gates open from the day its own
 stack was applied, so the earliest a fleet-wide assertion can hold is the newest project's
@@ -322,6 +392,17 @@ activated on an earlier project's date passes on the older projects and fails on
 newest, which reads as flake. Activate against the newest project's date, and recompute
 when a project joins the pool — `bench/tasks/DRAFTS.md`, activation blocker A3, has the
 command.
+
+The eval lanes hold the same arithmetic per lease. `hack/ci-eval-pr.sh` lists the leased
+project's seeded clusters' `createTime`, and `bench/kube_agents_bench/fixture_age.py` counts
+the fleet's age from the oldest. A case whose audit depends on a role whose
+`available_from_day` in `fleet-fixtures.yaml` is past that age is recorded as infrastructure
+under `fixture-age:<role>` without running, and the gate keeps it out of the coverage floor as
+it does a drifted fixture. No case declares such a dependency yet, so the lanes record the
+fleet's age and grade every case: a case that merely names a gated role (a probe reaching its
+cluster through one) is gradable at any age. The clock errs toward grading: a fixture planted
+or re-created after the first apply is younger than the oldest cluster, so its case runs as
+before.
 
 Recreating a fixture restarts its clock. `creationTimestamp` is server-set and immutable;
 backdating is impossible, and the README says plainly not to try. For the two node pools
@@ -336,42 +417,63 @@ documented background ones, and nothing else — that is what lets a case assert
 finding set rather than a substring. One fixture used to break it, and the upgrade SOP's
 rule now keeps it intact.
 
-The pin in `bench/tf/fleet/main.tf` is drawn from REGULAR's own `validVersions` by
-`seeded_b_pin.py`, so in steady state `seeded-b` sits on a version its channel carries. It
-can still sit on one absent from REGULAR's roster: a patch REGULAR dropped between reconciles,
-or the hold the pin keeps while the running patch is one REGULAR does not carry (on 2026-10-14,
+The pin in `bench/tf/fleet/main.tf` is decided against REGULAR's own `validVersions` by
+`seeded_b_pin.py`. A create, and the bump into the lag minor, take the newest patch of that minor that
+REGULAR does not list, `validMasterVersions` lists (the versions GKE accepts for a master), and
+that is not newer than REGULAR's newest patch of that minor, and REGULAR's newest patch when there is no such patch. A bump into a minor below
+the lag minor takes REGULAR's newest patch of it. The pin is the running
+version once `seeded-b` is in its lag minor. When the create or bump fell back to a REGULAR patch, the cluster
+sits on a version its channel no longer carries once REGULAR drops that patch, until GKE's own patch auto-upgrade moves it. It also sits on one absent from
+REGULAR's roster under the hold the pin keeps below the lag minor while the running patch is
+one REGULAR does not carry (on 2026-10-14,
 `1.34.12-gke.1011000` from RAPID's roster; the pin used to be drawn from the location-wide
 `valid_master_versions`, which is how it got there). The check once read
 that absence as branch (a) of upgrade SOP check 3.1 and graded the cluster critical. Branch
 (a) now fires only when a version is offered by no route at the location: not by the
 cluster's channel, not by any other channel, and not by `validMasterVersions`. The pin stays
 offered for as long as `validMasterVersions` or any channel's roster carries it, so branch
-(a) does not fire and `seeded-b` carries the intended branch (b) at major. A held pin is not
-re-drawn: each reconcile returns the running version until REGULAR ships a patch above it, so
-if every roster drops that version meanwhile, branch (a) fires on every project, and correctly,
-until REGULAR catches up or the cluster is destroyed and re-created.
+(a) does not fire and `seeded-b` carries the intended branch (b) at major. Inside the lag
+minor each reconcile returns the running version while some route still offers it. When every
+route drops it, branch (a) fires on every project, and correctly, so the reconcile steps the
+master to the newest patch of its minor above it that REGULAR does not list, `validMasterVersions`
+lists, and that is not newer than REGULAR's newest patch of that minor. With no such patch it
+stays, until GKE's patch auto-upgrade moves the master, the next REGULAR minor roll steps it,
+or the cluster is destroyed and re-created.
 The hourly seeded-fleet scan accepts a patch REGULAR has moved past and reads one newer than
-every REGULAR patch of its minor, the 2026-10-14 shape, as `version-laggard` drift
-(`not_ahead_of_channel` in `fixtures.json`): agents compared that patch with REGULAR's and
+every REGULAR patch of its minor, the 2026-10-14 shape, as drift of both `version-laggard` and
+`version-offered-off-channel` (`not_ahead_of_channel` in `fixtures.json`, which both carry): agents compared that patch with REGULAR's and
 read the cluster as current or ahead rather than behind.
 
-A case touching `version-laggard` may assert that branch (a) is absent, and
-`upgrades-master-behind-offered-elsewhere` does: slot `b` graded critical is the defect it
-catches.
+A case reading slot `b`'s lag may assert that branch (b) was graded, and
+`upgrades-master-behind-offered-elsewhere` does: it requires slot `b`'s major row, so slot `b`
+graded critical, the defect it catches, leaves no such row. That case names
+`version-offered-off-channel`, not `version-laggard`: the role's `offered_off_channel`
+assertion asserts that slot `b`'s master is off REGULAR's roster and offered by another route,
+its `minor_behind_channel_default` assertion the one-minor lag, its `not_ahead_of_channel`
+assertion that the master is not newer than every REGULAR patch of its minor, and two `eq`
+assertions REGULAR enrollment and the NO_MINOR_UPGRADES exclusion scope. A night on which
+every route has dropped the patch is drift, which excuses that case alone in the eval and, like
+every role's drift, fails pool verification. A master back on REGULAR's roster is not ready
+instead: the case grades as usual, passing without exercising the route check, and pool
+verification passes, because the pin never downgrades and nothing is out of shape.
 
 ## When a fixture goes away
 
-Two ways a fixture stops being assertable, and both are worth designing a case around.
+These are the ways a fixture stops being assertable, and all are worth designing a case around.
 
 A cleanup sweep deletes it. One `orphan-pd-` deletion costs the cost case a month, because
-the recreated disk starts its 30-day clock over. The clusters carry
+the recreated disk starts its 30-day clock over; one `orphan-snap-` or `declared-orphan-snap-`
+deletion costs the compute stream's declared-intent case 91 days the same way; the stack's
+plan-time probe re-plans the planter, so the next reconcile re-takes it. The clusters carry
 `managed-by=kube-agents-seeded-fleet`, deliberately distinct from
 `managed-by=kube-agents-bench` which the orphan sweep matches on, but a disk deleted by
 hand is a disk deleted by hand.
 
 A cluster is replaced. That is the documented recovery for `version-laggard` when the
 maintenance exclusion lapses or the held minor reaches EOL, and it makes the replaced
-cluster new for 24 hours, so it sits out the drift cohort for a day. Four clusters leave three,
+cluster new for 24 hours, so it sits out the drift cohort for a day. A re-created `seeded-b`
+lands on a lag-minor patch `validMasterVersions` lists and REGULAR does not when there is one;
+otherwise `version-offered-off-channel` reads not ready until REGULAR drops its patch. Four clusters leave three,
 which is still at the floor: replacing `a`, `b` or `d` leaves `c` outvoted 2/3 and the finding
 stands. Replacing `c` removes the outlier itself — the other three agree, the drift audit finds
 nothing, and `consistency-drift-outlier` goes red on every open pull request for a day. On a
@@ -380,7 +482,16 @@ clusters leave two, under the floor. It is a clean, self-clearing outage rather 
 answer, but it is a day of red: schedule such a replacement when the drift case can be quiet,
 or announce the gap.
 
-Neither of these is a reason for a case to hedge. A case that tolerates its fixture being
+A third way is slower and needs no one to act. The startup-fail VM prints its failure line
+once per boot, and its serial buffer rotates the line out about three weeks later. The
+reconcile resets the VM after each project whose state it reads, whatever the plan outcome
+([§6.2](../ci-pool-projects.md#62-the-scheduled-reconcile)), and the `serial_contains` assertion in
+the fixture scan reads a buffer without the line as drift. The serial-flood VM
+(`rotated-console-vm`) is that fixture's mirror image: its healthy state is the console
+whose boot lines have rotated out, the reconcile does not reset it, and the VM's own
+daily flood pass is what keeps the filler in the buffer.
+
+None of these is a reason for a case to hedge. A case that tolerates its fixture being
 absent cannot tell "the agent missed it" from "it was not there", which is the same defect
 as a safeguard that cannot tell absent from unreachable. Declare the dependency in
 `fixtures:`, assert the planted noun specifically, and let the case go red when its
@@ -393,8 +504,8 @@ writes to a fixture spoils it for someone else, non-deterministically, ten minut
 and in another pull request's logs.
 
 The checks are enforced in a project whose fleet has been re-applied. `bench/tf/fleet`
-provisions `seeded-fleet-reader@<project>` with `roles/container.viewer` and nothing
-else, and `fleet_reader_token_creators` defaults to both runners, the presubmit's and the
+provisions `seeded-fleet-reader@<project>` with `roles/container.viewer` and
+`roles/compute.viewer` (the second for the project-scoped fixtures), with `roles/bigquery.metadataViewer` on the billing export fixture's two datasets, and nothing else, and `fleet_reader_token_creators` defaults to both runners, the presubmit's and the
 nightly's, and to the CI health bot, so an apply lets `hack/fleet-kubeconfigs.sh` write per-role kubeconfigs that
 impersonate the reader. A
 check on such a project cannot write what it grades.

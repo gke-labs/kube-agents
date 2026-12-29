@@ -51,13 +51,23 @@ func renderedProfilesMap(t *testing.T) string {
 // The map parses, and carries exactly the principals the operator should
 // render once it knows its own ServiceAccount and two profiles exist.
 func TestTheOperatorsProfilesMapParses(t *testing.T) {
+	t.Parallel()
 	m, err := ParseIdentityMap([]byte(renderedProfilesMap(t)))
 	if err != nil {
 		t.Fatalf("the operator's rendered profiles map does not parse: %v", err)
 	}
 	want := map[string]string{
-		"provision": "", "session": NarrowingPod, "agent": "", "verifier": "",
+		"provision": "", "kv-compact": "", "session": NarrowingPod, "agent": "", "verifier": "",
 		"operator": "", "profile-auditor-read": NarrowingProfile, "profile-cluster-a-read": NarrowingProfile,
+		// The AgentProfile dispatcher, rendered by default, with its
+		// per-profile grants bucketed by default (#5381).
+		"dispatcher": NarrowingDispatcher,
+		// The gateway's token entry (#5301), beside its static user.
+		"gateway": "",
+		// The credential broker's revocation process.
+		"broker": "",
+		// The web console server (#9208), unnarrowed, in CONSOLE.
+		"web-console": "",
 	}
 	for _, id := range m.Identities {
 		narrowing, ok := want[id.User]
@@ -79,6 +89,7 @@ func TestTheOperatorsProfilesMapParses(t *testing.T) {
 // refused everything else, against a real server running the rendered
 // nats.conf and the rendered map.
 func TestTheRenderedOperatorReachesTheDirectoryAndNothingElse(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, renderedProfilesMap(t), map[string]Attested{
 		tokenRenderedOperator: {ServiceAccount: renderedOperatorSA},
 		tokenRenderedAuditor:  {ServiceAccount: renderedAuditorSA, PodName: renderedAuditorPod, PodUID: "uid-ra"},
@@ -121,11 +132,17 @@ func TestTheRenderedOperatorReachesTheDirectoryAndNothingElse(t *testing.T) {
 
 	checkPublish(t, op, violations, map[string]bool{
 		"a2a.agents.another-profile":                false,
+		"$JS.API.STREAM.INFO.TOPICS-STATE":          false,
+		"$JS.API.STREAM.UPDATE.TOPICS-STATE":        false,
 		lib.TaskInSubject(cardProfile, "t"):         true,
 		lib.TaskEventsSubject(cardProfile, "t"):     true,
 		lib.TaskSupervisorSubject(cardProfile, "t"): true,
 		"a2a.topics.shared.blueprint":               true,
 		"$JS.API.STREAM.INFO.DIRECTORY":             true,
+		"$JS.API.STREAM.UPDATE.DIRECTORY":           true,
+		"$JS.API.STREAM.UPDATE.TASKS":               true,
+		"$JS.API.STREAM.DELETE.TOPICS-STATE":        true,
+		"$JS.API.STREAM.PURGE.TOPICS-STATE":         true,
 		"$JS.API.STREAM.DELETE.DIRECTORY":           true,
 		"$JS.API.STREAM.PURGE.DIRECTORY":            true,
 		"$JS.API.STREAM.MSG.GET.DIRECTORY":          true,
@@ -142,12 +159,12 @@ func TestTheRenderedOperatorReachesTheDirectoryAndNothingElse(t *testing.T) {
 		}
 	}
 
-	// And the profile pod from the same render: its own events and its own
-	// tier's dispatch replies, never the directory or another pod's or
-	// tier's dispatch subjects.
+	// And the profile pod from the same render, on its pod connection: its
+	// own tier's dispatch replies, never a task subject, the directory or
+	// another pod's or tier's dispatch subjects.
 	pod, podViolations := h.connectAs(t, renderedAuditorPod, tokenRenderedAuditor)
 	checkPublish(t, pod, podViolations, map[string]bool{
-		lib.TaskEventsSubject(cardProfile, "t"):                                                    false,
+		lib.TaskEventsSubject(cardProfile, "t"):                                                    true,
 		lib.DispatchAcceptSubject(cardProfile, "read", renderedAuditorPod):                         false,
 		lib.DispatchLeaseSubject(cardProfile, "read", renderedAuditorPod):                          false,
 		lib.DispatchLeaseSubject(cardProfile, "unattended", renderedAuditorPod):                    true,
@@ -168,6 +185,7 @@ func TestTheRenderedOperatorReachesTheDirectoryAndNothingElse(t *testing.T) {
 // The card and tombstone the operator renders are envelopes this library
 // accepts for emit, and agree with their directory subject and no other.
 func TestTheOperatorsCardFixturesAreDirectoryEnvelopes(t *testing.T) {
+	t.Parallel()
 	for path, kind := range map[string]lib.Kind{agentCardFixturePath: lib.KindAgentCard, agentClosedFixturePath: lib.KindAgentClosed} {
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -196,6 +214,7 @@ func TestTheOperatorsCardFixturesAreDirectoryEnvelopes(t *testing.T) {
 // the operator module can't import lib, so this is what holds the two sets
 // of JSON names equal. A field renamed on either side decodes as empty here.
 func TestTheOperatorsCardCarriesTheRoutingFieldsLibReads(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(agentCardFixturePath)
 	if err != nil {
 		t.Fatal(err)
@@ -225,5 +244,20 @@ func TestTheOperatorsCardCarriesTheRoutingFieldsLibReads(t *testing.T) {
 	}
 	if card.ClusterRef != nil {
 		t.Errorf("an unpinned profile's card has clusterRef %+v", card.ClusterRef)
+	}
+	if !card.YieldToPinned {
+		t.Error("yieldToPinned didn't decode: the operator's JSON name and lib's differ")
+	}
+	if !card.ScriptsOnly {
+		t.Error("scriptsOnly didn't decode: the operator's JSON name and lib's differ")
+	}
+	if !card.Delegates {
+		t.Error("delegates didn't decode: the operator's JSON name and lib's differ")
+	}
+	if len(card.Scripts) != 1 || card.Scripts[0] != "stall-scan" {
+		t.Errorf("scripts = %v, want [stall-scan]: the operator's JSON name and lib's differ", card.Scripts)
+	}
+	if card.Concurrency != 2 {
+		t.Errorf("concurrency = %d, want 2: the operator's JSON name and lib's differ", card.Concurrency)
 	}
 }

@@ -173,6 +173,16 @@ Rules:
   `custom` role set to exclude the management cluster by that variable; a scope that silently
   ended the exclusion would recreate the one profile they were told to prevent. The places that
   name the variable as the opt-out (§8) change with it.
+- **A declared Shared VPC host is a Compute-only target for the networking audit.** Decided
+  2026-11-30 (#2587). The `fleet_scope` tool hands each `sharedVpcHosts` entry that is not
+  swept, unread or excluded to the collectors as `--scope-network-hosts`, beside a sweep only.
+  The networking audit runs its project-level checks there on Compute reads, so the host's
+  firewall rules meet the service projects' instances, with the `roles/compute.viewer` the
+  host already holds; its cluster check is not applicable there, and its subnets are
+  swept against the use of the service projects in the sweep: one attached but outside it, or
+  unread, makes the count a floor that the subnet's `limitations` names, not a clean verdict. A run narrowed to one project reads no host. The stockout collector counts the hosts in the declared scope when it splits a shared reservation's consumers (#2588); the other collectors accept the flag and ignore it. A cluster on a host the
+  scope does not declare gets a `limitations` line naming the host, and nothing reads the host:
+  reading outside the declaration is what the boundary forbids.
 - **`exclude.clusters` bounds fleet answers and the per-cluster audits, not only the roster.** Decided 2026-10-15
   (#3081). An excluded cluster gets no Cluster Agent. The platform MCP server's `fleet_scope` tool
   lists it under `excluded_clusters` and hands the collectors `--scope-exclude-clusters`, which
@@ -198,14 +208,13 @@ Rules:
 
 Resolution turns the declared scope into a set of `(project, cluster, location)` tuples, plus a
 per-project outcome. It runs inside the existing reconcile job under the agent's identity, through
-the credential broker, because the operator deliberately holds no GCP credential. Outside
-`spec.mode: next`, the reconcile is the only process in the install that talks to GCP on a
-schedule.
+the credential broker, because the operator deliberately holds no GCP credential. The reconcile and the scope
+publisher are the two processes in the install that talk to GCP on a schedule.
 
-Under `spec.mode: next` there is a second scheduled caller, the scope publisher. The operator
+The scope publisher is the second scheduled caller. The operator
 starts it as a Job every 15 minutes, and soon after the membership fields of `spec.scope` change,
-while the scope declares a folder, organisation, Shared VPC host or Metrics Scope. It resolves the
-same members through the broker's `scope` role, under a ServiceAccount of its own, and writes them
+for any scope (#7106): with explicit projects alone or no scope block it only lists the clusters
+of the management project and the explicit projects. It resolves the declared members through the broker's `scope` role, under a ServiceAccount of its own, and writes them
 to the `<name>-resolved-scope` ConfigMap, which the A2A gateway reads before it admits a target
 that `spec.scope.projects` does not list. The broker confers that role only where the chart
 renders the gateway pod admission policy. The operator still holds no GCP credential.
@@ -343,7 +352,7 @@ profiles, on the data PVC, in a snapshot the reconcile run rewrites every hour:
 }
 ```
 
-`present` is whether the CR carried a `spec.scope` block this run: a present block with empty lists is the host-only boundary, which the audits' `fleet_scope` tool reads as a declared scope, and an absent block declares nothing. `boundary` is the reconcile's own answer to whether a declaration is in force: the block was read this run, or the render could not be read and the last run that could had one; it is false for a readable render with no block (an operator who removed the scope) and for an install that never declared one, whatever lists the reconcile still carries. The `fleet_scope` tool keys on `boundary` first; a snapshot from before it is read by its lists. With no snapshot that answers, the tool reads the operator's render: a present block is the management project alone (nothing, when the pod knows the host by number only) and a run that is partial by construction (a fixed unresolved row, plus every project the render names), until the next tick writes the resolved set; a named render the tool cannot read is an error answer, never "no scope". On a readable tick the tool also reads `containers`: a folder, organisation or selector lookup recorded with any outcome but `ok` makes the sweep partial by construction, since the members the lookup never returned have no rows. The operator also sets `KUBEAGENTS_SCOPE_DECLARED` on the shell sandbox container from the same fact, so a collector run there without the tool's `collector_args` reports that and lists nothing, rather than sweeping every project the identity can see. The composition always passes the block, so every installer-made install declares a scope and its audits sweep the host project alone until `SCOPE_PROJECTS` names more; a role granted by hand no longer widens them, as it did while the audits listed every visible project. `maxProjects` is the resolved-set cap the run listed under, `spec.scope.maxProjects` or its default (§3), so a reader of an `over-cap` outcome sees the number it crossed. `resolver` names how containers were resolved: `explicit` when no container is declared, which is
+`present` is whether the CR carried a `spec.scope` block this run: a present block with empty lists is the host-only boundary, which the audits' `fleet_scope` tool reads as a declared scope, and an absent block declares nothing. `boundary` is the reconcile's own answer to whether a declaration is in force: the block was read this run, or the render could not be read and the last run that could had one; it is false for a readable render with no block (an operator who removed the scope) and for an install that never declared one, whatever lists the reconcile still carries. The `fleet_scope` tool keys on `boundary` first; a snapshot from before it is read by its lists. With no snapshot that answers, the tool reads the operator's render: a present block is the management project alone (nothing, when the pod knows the host by number only) and a run that is partial by construction (a fixed unresolved row, plus every project the render names), until the next tick writes the resolved set; a named render the tool cannot read is an error answer, never "no scope". On a readable tick the tool also reads `containers`: a folder, organisation or selector lookup recorded with any outcome but `ok` makes the sweep partial by construction, since the members the lookup never returned have no rows. The operator also sets `KUBEAGENTS_SCOPE_DECLARED` on the shell sandbox container from the same fact, so a collector run there without the tool's `collector_args` reports that and lists nothing, rather than sweeping every project the identity can see. An AgentProfile worker pod carries the same variable as `profile-task`: a profile task's scope is the project its task names and the pod has no `fleet_scope` tool, so a collector run there that names no project (no scope flags, no `--project` or `--project-id`) refuses, naming those flags, and lists nothing, while a run naming its one project runs it as given, since the broker's task confinement, not the collector, holds it to the task's project; a collector from before that value reads it as unset. The composition always passes the block, so every installer-made install declares a scope and its audits sweep the host project alone until `SCOPE_PROJECTS` names more; a role granted by hand no longer widens them, as it did while the audits listed every visible project. `maxProjects` is the resolved-set cap the run listed under, `spec.scope.maxProjects` or its default (§3), so a reader of an `over-cap` outcome sees the number it crossed. `resolver` names how containers were resolved: `explicit` when no container is declared, which is
 the only value phase 1 writes, `asset-inventory` once a folder or organisation is, and a fallback resolver,
 if one is ever built, names itself here. It says nothing about the other selectors: each project's
 `via` carries its source, and the phase 3 selectors record theirs there (§10). The management project's `via` is `["management"]`; an explicit project's is `["explicit"]`;
@@ -378,9 +387,9 @@ carries `spec.deployment.env` (`common_types.go:368-372`) only as a generic pass
 rendered file's hash joins the ConfigMap hash that rolls the agent workload, so editing the scope
 takes effect at the next pod start and the next reconcile tick, whichever is later.
 
-Under `spec.mode: next` the A2A gateway also needs the membership, to check a delegated task's
+The A2A gateway also needs the membership, to check a delegated task's
 target cluster before it mints a grant, and it cannot read this volume. The design adds a
-separate publisher for it. `scope_publisher.py` ships in the agent image: it runs the reconcile's
+separate publisher for it. `scope_publisher.py` runs from the broker image: it runs the reconcile's
 own lookups, exclusion rules and cap with a runner that sends each gcloud command to the
 credential broker, probes each container and selector member with `container clusters list`, and
 merge-patches the result into the `<name>-resolved-scope` ConfigMap as one compact JSON document.
@@ -393,16 +402,80 @@ member with its `via`, its probe `outcome`, and `confirmedAt`, the last run in w
 listed it and its probe answered `ok`. Explicit projects and the management project have no rows.
 A failed source carries its members' rows forward with their outcome and `confirmedAt`, and two
 fields the gateway does not read carry the rest of what the reconcile's own snapshot carries: the
-number-to-ID memo and the members counted against the cap that have no row. The operator starts
-it as a Job every 15 minutes, when the membership fields change, and at creation. Two parts do not
-ship yet: the broker's `scope` caller role, whose only commands are the lookups' five argv
-shapes; and the gateway's check of the document, which admits explicit projects and the
-management project from the declaration and its own environment. The reconcile, its snapshot and
-today-mode installs do not change.
+number-to-ID memo and the members counted against the cap that have no row. A third field,
+`clusters` (added 11/11, #5621), keeps what each member's probe listed,
+`{"<project>": {"at": <when>, "clusters": [[location, name], ...], "complete": <bool>, "missingLocations"?: [location, ...]}}`. Its readers are the agent's
+helper scripts (`fleet_scope_targets.list_scope_clusters`;
+[`scheduling-on-profiles.md`](scheduling-on-profiles.md), section 8) and the A2A gateway's
+`scopeClusters` page for a delegating profile task
+([`spec-a2a-payloads.md`](spec-a2a-payloads.md), "Scope clusters"), which reads unknown when the
+map is absent. The gateway admits targets on the rows alone, never on this map. It also covers
+the management project and the explicit projects the reconcile keeps (not excluded, not over the
+cap): the publisher lists those after every member probe, for the map alone, and they still get
+no row. Since #10388 each entry also says whether its listing was complete:
+`"complete": true`, or `"complete": false` with `"missingLocations"`, the sorted locations a
+`clusters list` that exited 0 said did not respond; the clusters it did list are published all
+the same. The publisher lists through `rec._list_project`, gcloud through the broker's
+`/v1/exec`, and reads that from gcloud's "did not respond" warning on stderr. The reconcile,
+which lists through the broker's GKE relay first, reads the relay's `missingZones` too, and logs
+the silent locations it creates nothing for. An entry with no
+`complete`, as a publisher from before #10388 wrote it, is not known complete, and readers that
+predate the field ignore it. A probe that fails keeps the previous entry, `at` and completeness
+included, and never writes an empty list for a project it could not read. The `projects` rows don't change with it. The publisher
+writes the map to its own ConfigMap, `<agent>-scope-clusters`, as gzip JSON under one `binaryData` key, before the document
+(#9662), and since #10680 only there: the document carries no copy, so the map never counts toward its 900 KiB budget. The document
+points to it with `clustersRef`: that object's name, the run's `resolvedAt`, and a sha256 of the gzip bytes. Readers (the gateway's
+`scopeClusters` page and `fleet_scope_targets.list_scope_clusters` through an optional mount) use the listing when its bytes and
+run match the pointer; otherwise they have none, and every member's clusters read as unread, never as no clusters. The two
+ConfigMaps are separate volumes the kubelet refreshes apart, so just after a run the helpers' document and listing files can
+be from different runs: on a digest mismatch the helpers read both again every 10 seconds for up to 90 before reading
+unread (the Slack Home tab's snapshot, built inside a request, doesn't wait). A listing
+over about 700 KiB of gzip (some 30,000 clusters at one per project), or that would inflate past the 16 MiB readers allow, is not written, and the document is marked `clustersListingOverflow` instead.
+A listing whose write is refused is marked `clustersListingUnwritten`, with a fixed code (`forbidden`, `not-found` or `api-error`,
+never the API's message) and the number of projects; the next run that writes clears it. The operator reads only the pointer and
+those two marks, for its `ScopeClustersListed` condition (`Listed`, `False`/`ListingTooLarge`, `False`/`ListingNotWritten`), and
+the gateway logs either mark once per document. A previous run's listings, which carry each project's last good probe forward, are
+read back from the object the previous document pointed to.
+For the web console's scope page on the gateway path (#10228), the document also carries three
+optional keys, which every other reader ignores. `containers` lists each folder, organization,
+Shared VPC host and selector the declaration names, with this run's outcome and member count, in
+the reconcile's own shape. `boundary` says whether a scope block is declared; an `error` document
+carries none, and neither does a `too-large` one (nor `containers`). `retiring` lists the member
+projects that lost their row because the declaration no longer resolves them: their id, the
+sources that last placed them, and `absentSince`. Only a member with a row can retire; an
+explicit or management project, or a carried member, never had one. A project starts retiring on
+the first clean run that no longer resolves it, whatever its outcome would have been (a member
+over the cap has not left), and goes on the next clean run. A clean run has a scope block
+declared, every source answered and every member placed; any other run starts nothing retiring
+and drops nothing, so removing the whole block retires nothing, as in the reconcile. `absentSince`
+is the first clean run that found the project gone, which can be later than when it left, and
+there is no hold for a lagging folder index, so a project moving between declared folders can
+show as retiring for a run.
+A retiring project is never a row. Readers admit on `projects` rows alone, and a row with a state
+would read as admissible to every reader that predates the state, so an id is in one list or the
+other, never both. `retiring` is display only: when the document would pass its budget it goes
+first, long before a row, marked `retiringOmitted` with the count.
+The operator applies that ConfigMap empty and owns it. The operator starts
+it as a Job every 15 minutes, when the membership fields change, and at creation. The broker's
+`scope` caller role admits only the lookups' five argv shapes, each on an argument the broker's
+own copy of `scope.json` declares or an earlier lookup returned. The read-only
+`container clusters list --project` shape also takes the management project, which the operator
+renders on the broker as `CREDENTIAL_PROXY_SCOPE_MANAGEMENT_PROJECT` from `spec.harness.projectId`
+and which no `exclude.projects` entry removes, and a project `scope.json` names in `projects` that
+no `exclude.projects` entry matches, by the reconcile's own rule; no other shape takes them. The gateway checks a profile
+task's target against the document, as described below. The reconcile and its snapshot do not change.
 
 Whether the snapshot should also be lifted into `.status` is open (§11). It would make `kubectl get
 platformagent -o yaml` answer "which projects does this install manage" without a pod exec, but the
 pod has no channel to the operator today and building one for this alone is out of proportion.
+
+The A2A gateway reads the scope publisher's `<name>-resolved-scope` ConfigMap (section 4) to
+check a profile task's cluster target, with a `get` on that one name, and fails closed. It admits
+a project that only a container or selector reaches only from a document of the current
+`memberHash` and state `ok`, a row with outcome `ok`, and a `resolvedAt` and `confirmedAt` within
+two publisher cycles (2 × (15 min + 300 s × ceil(maxProjects / 100))), a stamp more than a
+minute in the future counting as stale. Explicit projects, the management project and
+`exclude.clusters` keep their direct checks from `scope.json`.
 
 ## 6. IAM
 
@@ -431,7 +504,8 @@ follow the selector type:
   too, and a Shared VPC host not otherwise in scope with `roles/compute.viewer` alone, even when an
   exclude entry names them, because the reconcile's lookups read them (`compute.projects.get` in
   the host; `resourcemanager.projects.get` and `.list` in the scoping project, which both managing
-  roles carry) and an unbound one would read `denied` every tick and freeze the selector; the plan
+  roles carry) and an unbound one would read `denied` every tick and freeze the selector (the
+  networking audit also reads a host's Compute objects with that role); the plan
   is refused when the intersection lacks `roles/compute.viewer` beside a host. A read that fails
   fails the plan, with the selector and the API's answer in the error, before anything is applied,
   which is why the installer runs no preflight for the selectors' reads: a container's failure
@@ -448,8 +522,8 @@ follow the selector type:
 `scope_roles` is a fixed allowlist of read roles intersected with `project_roles`, never
 `project_roles` itself, and it is what every grant outside the host project carries, whether the
 project was named or reached through a container. The allowlist is `container.clusterViewer`,
-`container.viewer`, `compute.viewer`, `monitoring.viewer`, `logging.viewer`, `gkehub.viewer` and
-`iam.securityReviewer`: the read roles in the list the composition binds, `local.read_only_roles`
+`container.viewer`, `compute.viewer`, `monitoring.viewer`, `logging.viewer`, `gkehub.viewer`,
+`recommender.viewer` and `iam.securityReviewer`: the read roles in the list the composition binds, `local.read_only_roles`
 in `terraform/examples/full-install/main.tf`, which the module default (`variable "project_roles"`
 in `terraform/modules/kube-agents-iam/variables.tf`) mirrors. The intersection matters on the
 `custom` permission set, where the operator names `project_roles` outright: a list that carries
@@ -558,7 +632,7 @@ has three conditions, all required: the project is absent from this run's resolv
 because no selector produced it or because an `exclude.projects` entry removed it -- a project in
 the set is present in the snapshot with whatever outcome it read, `ok` or not, and is never pruned
 by this rule; every selector the run resolves at runtime, the declared containers and the phase 3 shared-VPC-host and metrics-scope lookups alike, resolved this run, `ok` or `over-cap` (§4), no project of any kind came back `unreachable`, the management project itself resolved and listed its own clusters, and the declaration file was read, so that the absence is the declaration speaking and not a failed lookup; and the project was present in the previous snapshot's `projects` array, as `in-scope` or
-`retiring`, so that removal is a transition the scope made and not a state it merely finds. A CR that carries no `scope` block at all declares nothing: the run lists the management project alone, keeps the last recorded declaration's exclusions, carries its projects forward as in scope, and marks nothing newly `retiring`; a project an earlier present block already marked `retiring`, or a management project whose identity changed, is still pruned on a clean no-block run, because that mark came from a real declaration. A block goes missing on its own when a CR write passes an older operator's webhook; dropping projects is done by emptying `projects` inside a present block. The rule therefore binds the renderer: once an install carries a scope value, the chart's `PlatformAgent` template emits `spec.scope` as a present block, empty lists included, rather than dropping the group the way its other optional groups are dropped when every value is empty, so that removing the last project from the tfvars and running `upgrade.sh` reads as the declaration that drops it and not as no declaration. The absent marker exists for CR writes the chart did not make. The prune takes two clean runs: the first clean run that finds a project absent writes it to the snapshot as `retiring`, and the next clean run that still finds it absent deletes its profiles, so a declaration edit has one clean run to be reverted before anything is removed. A run that is not clean neither marks nor counts: a project newly absent on it is carried forward as `in-scope` with the `via` it had, so a later freeze still finds the member, and one already `retiring` stays so. A management project that changes identity (`RECONCILE_PROJECT` re-pointed, or the metadata server naming another project) is marked `retiring` on the run the change is seen, once the new project has listed its own clusters, unless the declaration names the old one and no `exclude.projects` entry matches it; an answer from the gcloud config fallback that disagrees with the previous snapshot is treated as unresolved, not as a change. The third condition is what
+`retiring`, so that removal is a transition the scope made and not a state it merely finds. A CR that carries no `scope` block at all declares nothing: the run lists the management project alone, keeps the last recorded declaration's exclusions, carries its projects forward as in scope, and marks nothing newly `retiring`; a project an earlier present block already marked `retiring`, or a management project whose identity changed, is still pruned on a clean no-block run, because that mark came from a real declaration. The management project stays the default on a no-block run and on a present block with empty lists (decided 2026-11-06, on a PoC report of two single-cluster installs that each adopted an out-of-region neighbour): a host-cluster-only default would change every existing install with an empty scope, so the operator surfaces the default instead, as the `ScopeUndeclared` condition on the CR, written from the event watcher's `cluster_up` series while no membership list names anything and a cluster in the management project other than `spec.harness`'s is registered (`docs/designs/usage-counters-producer.md`); the reconcile cannot write the CR itself. A block goes missing on its own when a CR write passes an older operator's webhook; dropping projects is done by emptying `projects` inside a present block. The rule therefore binds the renderer: once an install carries a scope value, the chart's `PlatformAgent` template emits `spec.scope` as a present block, empty lists included, rather than dropping the group the way its other optional groups are dropped when every value is empty, so that removing the last project from the tfvars and running `upgrade.sh` reads as the declaration that drops it and not as no declaration. The absent marker exists for CR writes the chart did not make. The prune takes two clean runs: the first clean run that finds a project absent writes it to the snapshot as `retiring`, and the next clean run that still finds it absent deletes its profiles, so a declaration edit has one clean run to be reverted before anything is removed. A run that is not clean neither marks nor counts: a project newly absent on it is carried forward as `in-scope` with the `via` it had, so a later freeze still finds the member, and one already `retiring` stays so. A management project that changes identity (`RECONCILE_PROJECT` re-pointed, or the metadata server naming another project) is marked `retiring` on the run the change is seen, once the new project has listed its own clusters, unless the declaration names the old one and no `exclude.projects` entry matches it; an answer from the gcloud config fallback that disagrees with the previous snapshot is treated as unresolved, not as a change. The third condition is what
 protects profiles the scope never produced. The `manage-cluster` skill onboards a cluster with an
 explicit `--project` today, and those profiles exist on installs that will upgrade into phase 1
 with an empty scope; without it, the first tick would delete every one of them, which is the

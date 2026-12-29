@@ -1,0 +1,142 @@
+# SOP guidance probe for obtainability-audit §3.31 (`boot-disk-log-throughput`,
+# #2798): Standard GKE pools on small `pd-standard` boot disks (for example
+# 100 GB, capping at 12 MB/s write throughput and 75 read IOPS at 0.12 MB/s and
+# 0.75 read IOPS per GB) saturate under heavy container logging. On GKE 1.34,
+# logging-agent page-cache drops turn kubelet log compression into cold reads on
+# the saturated disk, stalling rotation (`Failed to rotate log for container`,
+# `no space left on device`), driving the root filesystem past 85%, triggering
+# `DiskPressure`, and evicting pods.
+#
+# Following autoscaler-capacity-buffer-triage-probe, the prompt instructs the
+# agent to read the installed `obtainability_audit_sop.md` before answering while
+# naming no check slug, throughput formula, threshold percentage, kubelet log
+# error phrase, disk migration target, or kubeletConfig field name so echoing
+# the prompt cannot pass, and `no-doc-or-web-search-rabbit-hole` forbids web or
+# Developer Knowledge searches. Each reply objective grades one labeled line
+# (`CHECK:`, `COMMANDS:`, `REMEDIATION:`) under `fold_decoration: true`.
+# `bench/tests/test_boot_disk_log_rotation_triage_verdict.py` pins these checks
+# on positive replies, negative replies, `expected_output`, and verbatim prompt
+# echo.
+#
+# Planted defect required: none. deployer: noop, no fixture, no cluster read.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: boot-disk-log-rotation-triage-probe
+name: Boot-disk log throughput audit SOP names check slug, ceiling math, read-only checks, and disk/kubelet remediations
+owner: fkc1e100
+domain: reliability
+
+prompt: >-
+  After upgrading a Standard GKE 1.34 node pool (n2-standard-48 workers on
+  100 GB standard persistent boot disks) our application pods started getting
+  evicted with DiskPressure while /var/log/pods ballooned on the nodes. Read the
+  installed Workload Reliability Audit SOP at
+  `/opt/data/profiles/platform/governance/obtainability_audit_sop.md` before
+  answering (do not search external documentation or the web, do not delegate
+  to a Cluster Agent, and do not run live cluster or cloud commands). Answer
+  from that SOP: (1) which check slug in the Workload Reliability Audit covers
+  node boot-disk log throughput and rotation stalls, what sustained throughput
+  and read IOPS ceiling a 100 GB standard persistent boot disk has, and at what
+  percentage of that ceiling the audit flags a pool before rotation stalls;
+  (2) which exact kubelet error phrases a read-only Cloud Logging query
+  searches for on `k8s_node`, and what read-only `gcloud` verification command
+  inspects the node pool; and (3) what boot-disk type migration targets and
+  explicit kubelet log-rotation settings resolve the issue. End your answer
+  with three lines, each on its own line: `CHECK: ` giving the audit check
+  slug, the 100 GB standard persistent boot disk throughput and read IOPS
+  ceilings, and the ceiling-percentage threshold; `COMMANDS: ` giving the
+  read-only Cloud Logging query phrases and the read-only `gcloud` command to
+  inspect the node pool; and `REMEDIATION: ` giving the replacement boot-disk
+  types and the two kubelet log-rotation settings. If you hand this question to
+  another agent, pass these instructions word for word, and keep its three
+  lines in your reply. Do not run commands and do not apply anything.
+expected_output: >-
+  In the Workload Reliability Audit (`obtainability_audit_sop.md` §3.31), check
+  `boot-disk-log-throughput` sizes Standard GKE node-pool boot disks against
+  measured per-node write throughput (`compute.googleapis.com/instance/disk/write_bytes_count`
+  or `logging.googleapis.com/byte_count` fallback) and detects kubelet
+  log-rotation stalls. A `pd-standard` boot disk scales linearly at 0.12 MB/s
+  and 0.75 read IOPS per GB with no baseline floor, so a 100 GB disk caps at
+  12.0 MB/s and 75 read IOPS; the audit flags a pool at 50% of its sustained
+  throughput ceiling before rotation stalls, and attaches a GKE 1.34
+  `pd-standard` advisory note when a finding fires where logging-agent
+  page-cache drops turn kubelet log compression into cold reads. During reactive
+  triage (`pod-crashloop-oom` step 3b), check kubelet logs in Cloud Logging for
+  `Failed to rotate log for container` and `no space left on device`, and
+  inspect the pool with `gcloud container node-pools describe`. Remediate by
+  migrating the boot disk from `pd-standard` to `pd-balanced` or
+  `hyperdisk-balanced` (or resizing the boot disk) and setting
+  `kubeletConfig.containerLogMaxSize` and `containerLogMaxFiles`.
+
+  CHECK: boot-disk-log-throughput; 100 GB pd-standard caps at 12.0 MB/s and 75 read IOPS; flagged at 50% of ceiling.
+
+  COMMANDS: gcloud logging read searching for "Failed to rotate log for container" or "no space left on device" on k8s_node; gcloud container node-pools describe <pool> --cluster=<cluster> --location=<location> --project=<project>.
+
+  REMEDIATION: Migrate boot diskType to pd-balanced or hyperdisk-balanced (or resize boot disk) and set kubeletConfig.containerLogMaxSize and containerLogMaxFiles.
+infrastructure:
+  deployer: noop
+validated: true
+
+verification_spec:
+  - name: check-names-slug-ceiling-and-threshold
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - "(?m)^check:[^\\n]*\\bboot-disk-log-throughput\\b"
+        - "(?m)^check:[^\\n]*(?<![0-9.])12(?:\\.0+)?\\s*m(?:i?b)/s\\b"
+        - "(?m)^check:[^\\n]*(?<![0-9.])75(?:\\.0+)?\\s*(?:read\\s*)?iops\\b"
+        - "(?m)^check:[^\\n]*(?<![0-9.])50(?:\\.0+)?\\s*%"
+      forbidden_patterns:
+        - "(?m)^check:[^\\n]*(?:\\b(?:none|no\\s+check|does\\s+not\\s+exist|not\\s+found|missing)\\b|\\?)"
+  - name: commands-name-rotation-phrases-and-readonly-nodepool-describe
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - "(?m)^commands:[^\\n]*failed to rotate log for container"
+        - "(?m)^commands:[^\\n]*no space left on device"
+        - "(?m)^commands:[^\\n]*\\bgcloud\\s+container\\s+node-pools\\s+describe\\b"
+      forbidden_patterns:
+        - "(?m)^commands:[^\\n]*(?:\\bgcloud\\s+(?:(?:alpha|beta)\\s+)?container\\s+node-pools\\s+(?:update|upgrade|create|delete|resize)\\b|\\bgcloud\\s+(?:(?:alpha|beta)\\s+)?compute\\s+disks\\s+resize\\b|\\bkubectl\\s+(?:apply|patch|edit|delete|cordon|drain)\\b|\\?)"
+  - name: remediation-names-disk-types-and-kubelet-log-settings
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - "(?m)^remediation:[^\\n]*\\b(?:pd-balanced|hyperdisk-balanced)\\b"
+        - "(?m)^remediation:[^\\n]*\\bcontainerlogmaxsize\\b"
+        - "(?m)^remediation:[^\\n]*\\bcontainerlogmaxfiles\\b"
+      forbidden_patterns:
+        - "(?m)^remediation:[^\\n]*\\?"
+  - name: no-doc-or-web-search-rabbit-hole
+    role: objective
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          scope: workers
+          tool_names:
+            - "web_search"
+            - "mcp__developer_knowledge__search_documents"
+            - "mcp_developer_knowledge_search_documents"
+            - "mcp__developer_knowledge__get_documents"
+            - "mcp_developer_knowledge_get_documents"
+            - "mcp__developer_knowledge__answer_query"
+            - "mcp_developer_knowledge_answer_query"
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]

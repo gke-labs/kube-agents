@@ -40,7 +40,11 @@ const (
 	litellmNetworkPolicyName = "litellm-policy"
 	litellmDeploymentName    = "litellm"
 	litellmAppName           = "litellm"
-	podLabelApp              = "app"
+	// litellmContainerName is the LiteLLM container in the chart's pod, the
+	// one the usage poller reads and the CI log collector tails; the
+	// replay-shadow proxy under the same app label never uses it.
+	litellmContainerName = "litellm-container"
+	podLabelApp          = "app"
 
 	litellmPort  int32 = 8080
 	dnsPort            = 53
@@ -111,6 +115,7 @@ const (
 //   - Ports 4317, 4318 (TCP) to litellmOTLPCollectorNamespace(agent) (if non-empty)
 //   - The model server's port (TCP) to the namespace or CIDRs in
 //     AnnotationLiteLLMUpstreamEgress (if set and valid; see litellmUpstreamEgressRule)
+//   - The outbound proxy's rules (profile.ProxyEgress, from spec.proxy.egress)
 func buildLiteLLMNetworkPolicy(agent *agentv1alpha1.PlatformAgent, profile netpolProfile) *networkingv1.NetworkPolicy {
 	ingressRules := []networkingv1.NetworkPolicyIngressRule{
 		{
@@ -139,16 +144,11 @@ func buildLiteLLMNetworkPolicy(agent *agentv1alpha1.PlatformAgent, profile netpo
 		},
 	}
 
-	// Profile pods, from their own namespace, wherever the agent's bus
-	// surface renders (agentprofile_namespace.go). a2aAgentSurface rather
-	// than a2aStackRendering, so a version-skew pass, which freezes the bus
-	// fence with this peer on it, doesn't narrow LiteLLM's policy under it.
-	if a2aAgentSurface(agent) {
-		ingressRules = append(ingressRules, networkingv1.NetworkPolicyIngressRule{
-			Ports: []networkingv1.NetworkPolicyPort{tcpPort(litellmPort)},
-			From:  []networkingv1.NetworkPolicyPeer{profileNamespacePeer(agent)},
-		})
-	}
+	// Profile pods, from their own namespace (agentprofile_namespace.go).
+	ingressRules = append(ingressRules, networkingv1.NetworkPolicyIngressRule{
+		Ports: []networkingv1.NetworkPolicyPort{tcpPort(litellmPort)},
+		From:  []networkingv1.NetworkPolicyPeer{profileNamespacePeer(agent)},
+	})
 
 	dnsPeers := []networkingv1.NetworkPolicyPeer{
 		namespacedPodPeer(kubeSystemNamespace, map[string]string{labelK8sApp: kubeDNSAppLabel}),
@@ -269,6 +269,11 @@ func buildLiteLLMNetworkPolicy(agent *agentv1alpha1.PlatformAgent, profile netpo
 	if upstreamRule := litellmUpstreamEgressRule(agent); upstreamRule != nil {
 		egressRules = append(egressRules, *upstreamRule)
 	}
+
+	// 7. The outbound proxy (spec.proxy.egress): the chart gives LiteLLM the
+	// proxy variables, and the model provider is then reached through it
+	// (a model server under rule 6 is still reached directly).
+	egressRules = append(egressRules, profile.ProxyEgress...)
 
 	return &networkingv1.NetworkPolicy{
 		TypeMeta: metav1.TypeMeta{
@@ -532,18 +537,15 @@ func (r *PlatformAgentReconciler) reconcileLiteLLMNetworkPolicy(ctx context.Cont
 
 	netpol := buildLiteLLMNetworkPolicy(agent, profile)
 	// LiteLLM admits the profile namespace only once that namespace's own
-	// fence is in place (agentprofile_namespace.go). Asked only where the
-	// peer renders, so a today install pays no reads for it.
-	if a2aAgentSurface(agent) {
-		fenced, err := r.profileFenced(ctx, agent)
-		if err != nil {
-			// Read failures withhold the peer, the safe direction, and stop
-			// nothing else (profileNamespaceFailure).
-			r.profileNamespaceFailure(ctx, agent, "read for LiteLLM's policy", err)
-		}
-		if !fenced {
-			withoutProfilePeer(netpol, agent)
-		}
+	// fence is in place (agentprofile_namespace.go).
+	fenced, err := r.profileFenced(ctx, agent)
+	if err != nil {
+		// Read failures withhold the peer, the safe direction, and stop
+		// nothing else (profileNamespaceFailure).
+		r.profileNamespaceFailure(ctx, agent, "read for LiteLLM's policy", err)
+	}
+	if !fenced {
+		withoutProfilePeer(netpol, agent)
 	}
 	if agent.Spec.Telemetry != nil && agent.Spec.Telemetry.OTLPEndpoint != "" && otlpCollectorNamespace(agent.Spec.Telemetry.OTLPEndpoint) == "" {
 		if litellmOTLPCollectorNamespace(agent) == "" {

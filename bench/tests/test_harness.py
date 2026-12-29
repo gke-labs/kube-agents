@@ -1,8 +1,7 @@
 """Functional tests for the ``kubeagents`` harness.
 
-A local HTTP stub stands in for the in-cluster platform agent: the stub's port
-is passed via ``AGENT_LOCAL_PORT``, so the harness sees an open port and never
-spawns ``kubectl``. This exercises the full request -> parse -> AgentResult
+A local HTTP stub stands in for the in-cluster platform agent: the stub's URL
+is passed via ``AGENT_URL``, so the harness never spawns ``kubectl``. This exercises the full request -> parse -> AgentResult
 path the eval harness consumes.
 """
 
@@ -10,12 +9,16 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
+import re
 import shlex
+import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -24,8 +27,9 @@ from typing import Any
 import pytest
 
 from devops_bench.agents import AGENTS, AgentResult
-from kube_agents_bench import board, card_wake, harness, transcript, worker_trajectory
-from kube_agents_bench.verifiers import ReplayCardVerifier
+from kube_agents_bench import board, broker_confinement, broker_vcs_request, card_wake, harness, model_time, transcript, worker_trajectory
+from kube_agents_bench import inject_transport as inject
+from kube_agents_bench.verifiers import ReplayCardVerifier, ToolCalledVerifier
 from kube_agents_bench.cases import CaseSpec
 from kube_agents_bench.harness import KubeAgentsHarness
 from kube_agents_bench.parsing import merge_new as _merge_new
@@ -176,10 +180,13 @@ class _StubAgentHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
+        # http.server folds a leading "//" out of self.path; the request line keeps it.
+        self.server.request_lines.append(self.requestline)
         length = int(self.headers.get("Content-Length", 0))
         self.server.last_request = json.loads(self.rfile.read(length))
         self.server.requests.append(self.server.last_request)
         self.server.last_auth = self.headers.get("Authorization")
+        self.server.eval_runs.append(self.headers.get("X-Kube-Agents-Eval-Run"))
         if len(self.server.requests) in self.server.drop_on:
             # Kill the socket before any status line goes out: the client
             # sees the connection die in flight, not an HTTP answer.
@@ -231,6 +238,7 @@ class _StubAgentHandler(BaseHTTPRequestHandler):
             self._respond(200, json.dumps(_RESPONSE).encode(), headers)
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
+        self.server.request_lines.append(self.requestline)
         self.server.session_lookups.append(self.path)
         # urllib rewrites a 302'd POST into a GET, so this is where a leaked
         # bearer token would surface on a redirect target.
@@ -273,6 +281,7 @@ class _StubAgentServer(ThreadingHTTPServer):
     session_fail_with: int | None = None
     session_raw_body: bytes | None = None
     session_lookups: list[str]
+    request_lines: list[str]
     get_auths: list[str | None]
     redirect_to: str | None = None
     requests: list[dict[str, Any]]
@@ -283,14 +292,19 @@ class _StubAgentServer(ThreadingHTTPServer):
 def stub_agent(monkeypatch: pytest.MonkeyPatch) -> Generator[_StubAgentServer, None, None]:
     server = _StubAgentServer(("127.0.0.1", 0), _StubAgentHandler)
     server.session_lookups = []
+    server.request_lines = []
     server.get_auths = []
     server.requests = []
+    server.eval_runs = []
     server.turns = []
     server.fail_headers = {}
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    monkeypatch.setenv("AGENT_LOCAL_PORT", str(server.server_address[1]))
+    monkeypatch.setenv("AGENT_URL", f"http://127.0.0.1:{server.server_address[1]}")
     monkeypatch.setenv("PLATFORM_AGENT_TOKEN", "test-token")
+    # This stub is the agent API door, which is no longer the default
+    # transport (#10235): name it, as a run on it now must.
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)
     try:
         yield server
     finally:
@@ -360,6 +374,76 @@ def test_run_parses_agent_response(stub_agent: _StubAgentServer) -> None:
     assert stub_agent.last_request["input"] == "Provision operator agent in cluster mercury-09."
     assert stub_agent.last_request["model"] == "model-default"
     assert stub_agent.last_auth == "Bearer test-token"
+
+
+def test_agent_url_carries_the_turn_and_the_session_lookup_without_a_forward(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``AGENT_URL`` names a listener the caller opened: no ``kubectl`` is
+    started, and the POST and the session lookup both reach it with the bearer,
+    whatever ``AGENT_LOCAL_PORT`` says. A trailing slash adds no empty path segment."""
+    monkeypatch.setenv("AGENT_URL", f"http://127.0.0.1:{stub_agent.server_address[1]}/")
+    monkeypatch.setenv("AGENT_LOCAL_PORT", "1")
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(harness.subprocess, "Popen", lambda cmd, **kwargs: spawned.append(cmd))
+
+    result = KubeAgentsHarness().run("prompt")
+
+    assert result.output == _FINAL_TEXT
+    assert spawned == []
+    assert stub_agent.last_auth == "Bearer test-token"
+    assert stub_agent.request_lines == [
+        "POST /v1/responses HTTP/1.1",
+        f"GET /api/sessions/{_SESSION_ID} HTTP/1.1",
+    ]
+    assert stub_agent.get_auths == ["Bearer test-token"]
+
+
+@pytest.mark.parametrize("value", ["127.0.0.1:{port}", "//127.0.0.1:{port}", "/", " /  "])
+def test_an_agent_url_that_is_not_an_http_url_is_refused_before_any_request(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """A set ``AGENT_URL`` that is not an ``http(s)://`` URL is a
+    misconfiguration, not an unset one: no forward is spawned in its place and
+    no request carries the token anywhere."""
+    monkeypatch.setenv("AGENT_URL", value.format(port=stub_agent.server_address[1]))
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(harness.subprocess, "Popen", lambda cmd, **kwargs: spawned.append(cmd))
+
+    result = KubeAgentsHarness().run("prompt")
+
+    assert result.has_errors()
+    assert not result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "AGENT_URL" in result.errors[0]
+    assert stub_agent.request_lines == []
+    assert spawned == []
+
+
+def test_an_agent_url_with_surrounding_spaces_is_used(stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_URL", f"  http://127.0.0.1:{stub_agent.server_address[1]}/  ")
+
+    result = KubeAgentsHarness().run("prompt")
+
+    assert result.output == _FINAL_TEXT
+    assert stub_agent.request_lines[0] == "POST /v1/responses HTTP/1.1"
+
+
+def test_an_agent_url_outage_on_the_opening_turn_is_infra_with_no_tunnel_to_reset(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No forward was opened, so none is reset between the retries and the
+    infrastructure message cites no tunnel log."""
+    stub_agent.fail_with = 502
+    monkeypatch.setattr(harness.time, "sleep", lambda seconds: None)
+    resets: list[int] = []
+    monkeypatch.setattr(harness, "_reset_port_forward", resets.append)
+
+    result = KubeAgentsHarness().run("prompt")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert len(stub_agent.requests) == harness._MAX_TRANSPORT_FAILURES
+    assert "tunnel log" not in result.errors[0]
+    assert resets == []
 
 
 def test_run_parses_a_multi_call_response(stub_agent: _StubAgentServer) -> None:
@@ -1056,6 +1140,7 @@ def test_a_malformed_numeric_env_var_names_itself(
 ) -> None:
     """Known misconfiguration comes back as a named error, like AGENT_API_PATH --
     not as an opaque ValueError from the base class's safety net."""
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)  # the agent API door's settings (#10235)
     monkeypatch.setenv(var, value)
 
     result = KubeAgentsHarness().run("prompt")
@@ -1071,6 +1156,7 @@ def test_a_relative_api_path_is_rejected(monkeypatch: pytest.MonkeyPatch) -> Non
     ``@host/...`` would turn ``127.0.0.1:<port>`` into userinfo and send the
     request -- with the bearer token -- to ``host`` instead.
     """
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)  # the agent API door's settings (#10235)
     monkeypatch.setenv("AGENT_API_PATH", "@evil.example/v1/responses")
     monkeypatch.setenv("AGENT_LOCAL_PORT", "1")
 
@@ -1104,6 +1190,7 @@ def test_unreachable_endpoint_is_infra_not_an_answer(
 ) -> None:
     # A closed port with kubectl missing from PATH: the port-forward attempt
     # fails fast on every retry and gives up as a run class, not an answer.
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)  # the agent API door's settings (#10235)
     monkeypatch.setenv("AGENT_LOCAL_PORT", "1")  # privileged port, never open
     monkeypatch.setenv("PATH", "/nonexistent")
 
@@ -1132,6 +1219,7 @@ def test_a_dead_gateway_on_the_opening_tunnel_is_infra_not_an_answer(
     builds 2094792115153276928 and 2094793470475505664 it took all three
     repetitions at once, which repetition voting cannot absorb.
     """
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)  # the agent API door's settings (#10235)
     attempts: list[int] = []
 
     def _dead(port: int) -> None:
@@ -1154,7 +1242,7 @@ def test_a_dead_gateway_on_the_opening_tunnel_is_infra_not_an_answer(
 
 
 def test_a_tunnel_that_establishes_on_retry_reaches_the_answer(
-    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch
+    stub_agent: _StubAgentServer, owned_tunnel: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """One dead spawn -- the gateway pod mid-replacement -- then the answer."""
     attempts: list[int] = []
@@ -1222,8 +1310,31 @@ def test_a_pinned_port_forward_failure_stays_quiet_about_the_context(
 # transport text was returned as the answer instead of as a run class.
 
 
+class _LiveForward:
+    """Stands in for a ``kubectl port-forward`` this process spawned and that is still running."""
+
+    def poll(self) -> None:
+        return None
+
+    def terminate(self) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+
 @pytest.fixture
-def recorded_pf_resets(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+def owned_tunnel(stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Serve the stub on ``AGENT_LOCAL_PORT`` as this run's own live forward
+    rather than through ``AGENT_URL``: the only path that resets a tunnel."""
+    port = stub_agent.server_address[1]
+    monkeypatch.delenv("AGENT_URL")
+    monkeypatch.setenv("AGENT_LOCAL_PORT", str(port))
+    monkeypatch.setitem(harness._PF_PROCESSES, port, _LiveForward())  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def recorded_pf_resets(owned_tunnel: None, monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Record every tunnel respawn without spawning a real ``kubectl``."""
     resets: list[int] = []
     monkeypatch.setattr(harness, "_reset_port_forward", resets.append)
@@ -1496,8 +1607,26 @@ def test_a_connection_dropped_in_flight_is_retried(
     assert recorded_pf_resets == [stub_agent.server_address[1]]
 
 
-def test_a_failed_respawn_is_absorbed_and_the_ceiling_still_ends_the_run(
+def test_a_dropped_connection_through_agent_url_pauses_before_the_retry(
     stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``AGENT_URL`` there is no tunnel respawn to wait on, so the retry
+    itself must give the caller's relay time to recover: two drops spent in
+    milliseconds would end a run on a blip the relay rides out."""
+    stub_agent.drop_on = frozenset({1, 2})
+    pauses: list[tuple[int, float]] = []
+    monkeypatch.setattr(harness.time, "sleep", lambda seconds: pauses.append((len(stub_agent.requests), seconds)))
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert result.output == _FINAL_TEXT
+    assert len(stub_agent.requests) == 3
+    for attempt in (1, 2):
+        assert sum(seconds for n, seconds in pauses if n == attempt) >= 1.0, pauses
+
+
+def test_a_failed_respawn_is_absorbed_and_the_ceiling_still_ends_the_run(
+    stub_agent: _StubAgentServer, owned_tunnel: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A tunnel that will not come back is the same outage, not a crash.
 
@@ -1567,10 +1696,11 @@ def test_the_tunnel_is_torn_down_rather_than_probed(monkeypatch: pytest.MonkeyPa
     assert 4242 not in harness._PF_PROCESSES
 
 
-# --- the opening turn's timing file ------------------------------------------
+# --- the run's timing file ---------------------------------------------------
 #
 # hack/ci-eval-pr.sh sets KUBE_AGENTS_TIMING_FILE per repetition and copies the
-# file beside results.json, where load_run reads turn1_s for the dashboard.
+# file beside results.json, where load_run reads turn1_s for the dashboard and
+# llm_s for the build log.
 
 
 class _FakeClock:
@@ -1619,6 +1749,684 @@ def test_only_the_successful_opening_attempt_is_timed(
     assert json.loads(target.read_text(encoding="utf-8")) == {"turn1_s": 2.5}
     # Written through a temp file, which os.replace consumed.
     assert [p.name for p in tmp_path.iterdir()] == ["timing.json"]
+
+
+# The pod's clock as ``_pod_start`` reads it, for the model-time read's floor.
+_POD_CLOCK = 1_800_000_000
+# The harness's own seconds from asking for that clock to the opening turn's
+# return, as a transport leaves them, and the ceiling the read is handed for
+# them: the floor's own second, and the stretch rounded up.
+_OPENING_AFTER_FLOOR = 29.2
+_OPENING_CEILING = _POD_CLOCK + 31
+_WHOLE_FRONT_DOOR = model_time.READ_PRESENT + '{"calls": 5, "ms": 31200.0, "whole": true, "turns": 1}'
+# The same session as the pod script answers with no floor to hold it against.
+_FLOORLESS_FRONT_DOOR = model_time.READ_PRESENT + '{"calls": 5, "ms": 31200.0, "whole": false, "turns": 1}'
+_PLAIN_ASK = "Provision operator agent in cluster mercury-09."
+
+
+def test_the_runs_model_call_seconds_join_the_opening_turns_in_the_timing_file(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """After the run the front door's session is read from the span store,
+    with the run's floor exported to the read and the second its opening
+    turn had returned by handed to it, and its seconds are added to the
+    file the opening turn wrote."""
+    target = tmp_path / "timing.json"
+    monkeypatch.setenv("KUBE_AGENTS_TIMING_FILE", str(target))
+    clock = _FakeClock()
+    monkeypatch.setattr(harness, "time", clock)
+    original = harness._post_turn
+
+    def _timed(*args: Any) -> tuple[AgentResult, str]:
+        reply = original(*args)
+        clock.now += 2.5
+        return reply
+
+    monkeypatch.setattr(harness, "_post_turn", _timed)
+    scripts: list[str] = []
+
+    def _shell(script: str, timeout: float) -> str:
+        scripts.append(script)
+        if script == harness._POD_CLOCK_SCRIPT:
+            # The exec that reads the pod's clock takes time of its own, and
+            # the pod reads the clock somewhere inside it.
+            clock.now += 1.5
+            return f"{_POD_CLOCK}\n"
+        if model_time.READ_PRESENT in script:
+            return model_time.READ_PRESENT + '{"calls": 2, "ms": 2210.0, "whole": true, "turns": 1}\n'
+        return ""
+
+    monkeypatch.setattr(harness, "_agent_shell", _shell)
+
+    result = KubeAgentsHarness().run(_PLAIN_ASK)
+
+    assert not result.has_errors()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"turn1_s": 2.5, "llm_s": 2.21, "llm_calls": 2}
+    (read,) = [s for s in scripts if model_time.READ_PRESENT in s]
+    assert _SESSION_ID in read and board.STORE_FILE in read
+    assert read.startswith(f"export {model_time.FLOOR_ENV}={_POD_CLOCK}; ")
+    # The turn returned 4 s after the pod was asked for its clock, the
+    # exec's own 1.5 s among them: the floor's own second, and that stretch.
+    assert read.endswith(f" {model_time.READ_PRESENT} {_POD_CLOCK + 5}")
+
+
+def test_a_run_with_the_delegation_wait_off_writes_its_model_time_as_partial(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The wait's settle step is where the workers are read. A run that
+    never reaches it may have filed a card whose worker nobody read."""
+    target = tmp_path / "timing.json"
+    monkeypatch.setenv("KUBE_AGENTS_TIMING_FILE", str(target))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+
+    def _shell(script: str, timeout: float) -> str:
+        if script == harness._POD_CLOCK_SCRIPT:
+            return f"{_POD_CLOCK}\n"
+        return _WHOLE_FRONT_DOOR if model_time.READ_PRESENT in script else ""
+
+    monkeypatch.setattr(harness, "_agent_shell", _shell)
+
+    result = KubeAgentsHarness().run(_PLAIN_ASK)
+
+    assert not result.has_errors()
+    timing = json.loads(target.read_text(encoding="utf-8"))
+    assert timing[model_time.WHY_KEY] == [harness._WHY_NOT_SETTLED]
+    assert timing[model_time.PARTIAL_KEY] == 31.2 and model_time.SECONDS_KEY not in timing
+
+
+def test_a_model_time_write_that_raises_costs_the_run_its_model_time_and_nothing_else(
+    stub_agent: _StubAgentServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The write runs outside the base class's safety net, so it is made
+    after the transcript is stashed and under a guard of its own: the run
+    returns its result, the verifiers have this run's transcript, and the
+    file holds no model-time key, this run's or one an earlier run left in
+    a file the opening turn did not rewrite."""
+    target = tmp_path / "timing.json"
+    target.write_text('{"turn1_s": 12.0, "llm_s": 99.0, "llm_calls": 7}', encoding="utf-8")
+    monkeypatch.setenv("KUBE_AGENTS_TIMING_FILE", str(target))
+    # The opening turn's write replaces the file. Left out here, so the
+    # earlier run's keys are still in it when the model-time write raises.
+    monkeypatch.setattr(harness, "_write_turn_timing", lambda turn1_s: None)
+    monkeypatch.setattr(
+        harness,
+        "_agent_shell",
+        lambda script, timeout: f"{_POD_CLOCK}\n" if script == harness._POD_CLOCK_SCRIPT else "",
+    )
+    stashed_at_the_read: list[Any] = []
+
+    def _raises(*args: Any, **kwargs: Any) -> Any:
+        stashed_at_the_read.append(transcript.get())
+        raise RuntimeError("the read blew up")
+
+    monkeypatch.setattr(model_time, "read_front_door", _raises)
+    transcript.clear()
+
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        result = KubeAgentsHarness().run(_PLAIN_ASK)
+
+    assert not result.has_errors()
+    assert "the run's model time was not written" in caplog.text and "the read blew up" in caplog.text
+    (at_the_read,) = stashed_at_the_read
+    assert at_the_read is not None and at_the_read.output == result.output
+    assert transcript.get() is at_the_read
+    assert json.loads(target.read_text(encoding="utf-8")) == {"turn1_s": 12.0}
+
+
+def _timed_result(**metadata: Any) -> AgentResult:
+    """An api run's result: settled with no card, and the opening turn's return on record."""
+    result = AgentResult(output="done", trajectory=[])
+    result.metadata.update(
+        {
+            "session_id": _SESSION_ID,
+            "worker_trajectory": None,
+            harness._META_OPENING_AFTER_FLOOR: _OPENING_AFTER_FLOOR,
+            **metadata,
+        }
+    )
+    return result
+
+
+def _timing_after(result: AgentResult, target: Path, prompt: str = _PLAIN_ASK) -> dict[str, Any]:
+    """The timing file after the model-time write, without a partial sum's
+    reasons: :func:`_why_after` reads those, so each test here names numbers only."""
+    harness._write_model_time(result, prompt, _POD_CLOCK)
+    timing = json.loads(target.read_text(encoding="utf-8"))
+    timing.pop(model_time.WHY_KEY, None)
+    return timing
+
+
+def _why_after(result: AgentResult, target: Path, prompt: str = _PLAIN_ASK) -> list[str] | None:
+    """The reasons the model-time write left beside a partial sum; ``None`` when it left none."""
+    harness._write_model_time(result, prompt, _POD_CLOCK)
+    return json.loads(target.read_text(encoding="utf-8")).get(model_time.WHY_KEY)
+
+
+@pytest.fixture
+def timing_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """A timing file the opening turn already wrote, and a front door read whole."""
+    target = tmp_path / "timing.json"
+    target.write_text('{"turn1_s": 12.0}', encoding="utf-8")
+    monkeypatch.setenv("KUBE_AGENTS_TIMING_FILE", str(target))
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: _WHOLE_FRONT_DOOR)
+    return target
+
+
+def test_the_model_time_adds_the_workers_sessions_to_the_front_doors(timing_file: Path) -> None:
+    result = _timed_result(
+        worker_trajectory={
+            "cards": [
+                {"sessions": [{"model_time": {"calls": 4, "ms": 32600.0, "whole": True}}]},
+                {"sessions": [{"model_time": {"calls": 1, "ms": 1000.0, "whole": True}}]},
+            ]
+        }
+    )
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_s": 64.8, "llm_calls": 10}
+
+
+@pytest.mark.parametrize(
+    "workers",
+    [
+        # A worker session with no span in its store.
+        {"cards": [{"sessions": [{"model_time": {"calls": 4, "ms": 32600.0, "whole": True}}, {"model_time": None}]}]},
+        # A worker session whose store trimmed into the run, or that was continued.
+        {"cards": [{"sessions": [{"model_time": {"calls": 4, "ms": 32600.0, "whole": False}}]}]},
+        # An entry from a read that does not say (a script that files no ``whole``).
+        {"cards": [{"sessions": [{"model_time": {"calls": 4, "ms": 32600.0}}]}]},
+    ],
+    ids=["untimed-worker", "worker-not-whole", "worker-says-nothing"],
+)
+def test_a_sum_that_misses_part_of_a_worker_is_written_as_partial(timing_file: Path, workers: dict) -> None:
+    timing = _timing_after(_timed_result(worker_trajectory=workers), timing_file)
+    assert timing == {"turn1_s": 12.0, "llm_partial_s": 63.8, "llm_calls": 9}
+
+
+def test_a_front_door_session_not_read_in_full_makes_the_sum_partial(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        harness, "_agent_shell", lambda script, timeout: model_time.READ_PRESENT + '{"calls": 5, "ms": 31200.0, "whole": false}'
+    )
+    assert _timing_after(_timed_result(), timing_file) == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+
+
+def test_a_gap_in_the_worker_read_makes_the_sum_partial(timing_file: Path) -> None:
+    """The settle step writes the gap entry both when the worker read could
+    not run after a delegation and when it left a card or session unread."""
+    result = _timed_result(worker_trajectory=None)
+    result.trajectory.append(worker_trajectory.gap_entry([worker_trajectory.UNREAD_CAPTURE_GAP]))
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+
+
+@pytest.mark.parametrize(
+    "directive",
+    [
+        # Every directive the harness knows, so a new one joins this test with its registration.
+        *harness._KNOWN_DIRECTIVES,
+        # One no reader here knows yet is a directive all the same.
+        harness.profile_hook.BENCH_DIRECTIVE + "some-later-flow",
+    ],
+)
+def test_a_directive_runs_sum_is_partial_whatever_was_read(timing_file: Path, directive: str) -> None:
+    """A directive run holds conversations the one session id does not name:
+    a second turn's session, filler conversations, a throwaway profile's."""
+    prompt = f"  {directive}\n{_PLAIN_ASK}"
+    assert _timing_after(_timed_result(), timing_file, prompt) == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+    # The same result on an ordinary ask is whole.
+    assert _timing_after(_timed_result(), timing_file) == {"turn1_s": 12.0, "llm_s": 31.2, "llm_calls": 5}
+
+
+def test_workers_timed_with_no_front_door_session_known_are_partial(
+    timing_file: Path, no_cluster_exec: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Slack transport names no session; neither does an inject reply
+    with no contextId. What the workers took is then a part."""
+    result = AgentResult(output="done", trajectory=[])
+    result.metadata["worker_trajectory"] = {
+        "cards": [{"sessions": [{"model_time": {"calls": 4, "ms": 32600.0, "whole": True}}]}]
+    }
+    seen: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: seen.append(script) or "")
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_partial_s": 32.6, "llm_calls": 4}
+    assert seen == [], "no session to read: no exec"
+
+
+_CONTEXT_ID = "ctx-7d2a"
+
+
+def _door_result(**said: Any) -> AgentResult:
+    """An inject run's result: the door's contextId, no api session id, and what the door said ran the turn."""
+    result = AgentResult(output="done", trajectory=[])
+    result.metadata.update(
+        {
+            "context_id": _CONTEXT_ID,
+            "worker_trajectory": None,
+            harness._META_OPENING_AFTER_FLOOR: _OPENING_AFTER_FLOOR,
+            **said,
+        }
+    )
+    return result
+
+
+def test_an_inject_run_the_platform_agent_ran_alone_is_whole(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The door's contextId names the session, and the door's word that the
+    task ran on no session pod and minted no child makes its calls the run's."""
+    reads: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: reads.append(script) or _WHOLE_FRONT_DOOR)
+    timing = _timing_after(_door_result(session_pod="", child_count=0), timing_file)
+    assert timing == {"turn1_s": 12.0, "llm_s": 31.2, "llm_calls": 5}
+    (read,) = reads
+    assert board.api_session_id(_CONTEXT_ID) in read
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        {"session_pod": "session-7c9f", "child_count": 1},
+        {"session_pod": "session-7c9f", "child_count": 0},
+        {"session_pod": "", "child_count": 2},
+        {"child_count": 0},
+        {"session_pod": ""},
+        {"session_pod": None, "child_count": None},
+        {"session_pod": "", "child_count": False},
+        {},
+    ],
+    ids=[
+        "session-pod-that-delegated",
+        "session-pod",
+        "child-tasks",
+        "door-older-than-the-pod-field",
+        "no-child-count",
+        "no-task-to-look-at",
+        "a-bool-is-not-a-count",
+        "said-nothing",
+    ],
+)
+def test_an_inject_run_the_door_does_not_vouch_for_is_partial(timing_file: Path, said: dict[str, Any]) -> None:
+    """A turn on a session pod, or a chain that minted child tasks, made
+    calls that are in no store read here or that the session read here is
+    not known to hold all of, and a door that does not say is not a yes."""
+    timing = _timing_after(_door_result(**said), timing_file)
+    assert timing == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+
+
+def test_the_api_transports_session_needs_no_word_from_the_door(timing_file: Path) -> None:
+    """Its session id is the API server's own: the turn ran in that session whatever a door would say."""
+    assert _timing_after(_timed_result(context_id=_CONTEXT_ID), timing_file) == {
+        "turn1_s": 12.0,
+        "llm_s": 31.2,
+        "llm_calls": 5,
+    }
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        f"{harness.DELEGATION_CEILING_MARKER}: delegated tasks did not finish within 900s: t_card01 (running)",
+        "delegated tasks did not finish within 900s: t_card02 (running)",
+        "task task-1 did not reach a terminal state within 600s; the stop was sent",
+    ],
+    ids=["ceiling-nothing-delivered", "ceiling-part-delivered", "turn-cut-off"],
+)
+def test_a_run_that_recorded_an_error_is_partial(timing_file: Path, error: str) -> None:
+    """An agent stopped inside a model call writes no span of it, and each
+    way the harness stops one puts a line on ``errors``."""
+    result = _timed_result()
+    result.errors.append(error)
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+
+
+def _worker_summary(entry: Any) -> dict[str, Any]:
+    return {"cards": [{"sessions": [{"model_time": entry}]}]}
+
+
+def _attempted_summary(*outcomes: Any) -> dict[str, Any]:
+    """A worker read whose one card ran an attempt per outcome, its session timed whole."""
+    summary = _worker_summary({"calls": 4, "ms": 32600.0, "whole": True})
+    summary["cards"][0]["run_outcomes"] = [{"profile": "cluster-abc", "outcome": outcome} for outcome in outcomes]
+    return summary
+
+
+def _gapped_result() -> AgentResult:
+    result = _timed_result(worker_trajectory=None)
+    result.trajectory.append(worker_trajectory.gap_entry([worker_trajectory.UNREAD_CAPTURE_GAP]))
+    return result
+
+
+def _errored_result() -> AgentResult:
+    result = _timed_result()
+    result.errors.append("task task-1 did not reach a terminal state within 600s; the stop was sent")
+    return result
+
+
+def _unsettled_result() -> AgentResult:
+    """A run whose wait never reached the settle step: the wait turned off, a flow that returned before it."""
+    result = _timed_result()
+    del result.metadata["worker_trajectory"]
+    return result
+
+
+def _unstamped_result() -> AgentResult:
+    """A run with no record of when its opening turn returned."""
+    result = _timed_result()
+    del result.metadata[harness._META_OPENING_AFTER_FLOOR]
+    return result
+
+
+def _answering(entry: str) -> Callable[[str, float], str]:
+    """A shell whose front-door read answers ``entry``."""
+    return lambda script, timeout: model_time.READ_PRESENT + entry
+
+
+def test_the_front_door_is_read_up_to_the_second_its_opening_turn_had_returned_by(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: reads.append(script) or _WHOLE_FRONT_DOOR)
+    assert _timing_after(_timed_result(), timing_file) == {"turn1_s": 12.0, "llm_s": 31.2, "llm_calls": 5}
+    (read,) = reads
+    assert read.endswith(f" {model_time.READ_PRESENT} {_OPENING_CEILING}")
+
+
+@pytest.mark.parametrize(
+    ("floor", "after", "ceiling"),
+    [
+        (_POD_CLOCK, _OPENING_AFTER_FLOOR, _OPENING_CEILING),
+        (_POD_CLOCK, 30, _POD_CLOCK + 31),
+        (_POD_CLOCK, 0.001, _POD_CLOCK + 2),
+        (_POD_CLOCK, 0.0, _POD_CLOCK + 1),
+        (None, _OPENING_AFTER_FLOOR, None),
+        (_POD_CLOCK, None, None),
+        (_POD_CLOCK, -0.5, None),
+        (_POD_CLOCK, True, None),
+        (_POD_CLOCK, "29.2", None),
+    ],
+    ids=[
+        "rounded-up",
+        "a-whole-stretch",
+        "any-fraction-is-a-second",
+        "no-stretch",
+        "no-floor",
+        "no-stretch-recorded",
+        "negative",
+        "a-bool",
+        "text",
+    ],
+)
+def test_the_opening_ceiling_is_the_floors_second_and_the_stretch_rounded_up(
+    floor: int | None, after: Any, ceiling: int | None
+) -> None:
+    """An upper bound: the pod read its clock after the harness asked, and
+    the clock was less than a second past the floor it gave."""
+    metadata = {} if after is None else {harness._META_OPENING_AFTER_FLOOR: after}
+    assert harness._opening_ceiling(floor, metadata) == ceiling
+
+
+def test_a_run_with_no_record_of_its_opening_turns_return_is_partial(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read with no ceiling, the session's later turns are in the sum."""
+    reads: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: reads.append(script) or _WHOLE_FRONT_DOOR)
+    assert _timing_after(_unstamped_result(), timing_file) == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+    (read,) = reads
+    assert read.endswith(f" {model_time.READ_PRESENT} ''")
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [', "turns": 2', ', "turns": 0', ', "turns": null', ', "turns": true', ', "turns": "1"', ""],
+    ids=["a-second-turn", "no-turn", "store-cannot-say", "a-bool", "text", "a-script-that-does-not-say"],
+)
+def test_a_front_door_that_does_not_show_one_turn_begun_is_partial(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch, turns: str
+) -> None:
+    """A wake that came early, or an attempt the harness gave up on, runs
+    beside the opening turn in its session: two calls at once leave one
+    span, and one still running leaves none. Only a one is the turn alone."""
+    monkeypatch.setattr(harness, "_agent_shell", _answering('{"calls": 5, "ms": 31200.0, "whole": true%s}' % turns))
+    assert _why_after(_timed_result(), timing_file) == [harness._WHY_OTHER_TURN]
+    assert _timing_after(_timed_result(), timing_file) == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ["", model_time.READ_PRESENT + '{"error": "database is locked"}', model_time.READ_PRESENT + "not json"],
+    ids=["no-reply", "error", "broken"],
+)
+def test_a_front_door_read_that_did_not_answer_is_named_as_that(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch, reply: str
+) -> None:
+    """Not as a session with no span: the read said nothing of the session.
+    What the workers took is written as the part it is."""
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: reply)
+    result = _timed_result(worker_trajectory=_worker_summary({"calls": 4, "ms": 32600.0, "whole": True}))
+    assert _why_after(result, timing_file) == [harness._WHY_FRONT_UNREAD]
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_partial_s": 32.6, "llm_calls": 4}
+
+
+def test_a_front_door_with_no_call_in_its_opening_turn_is_an_untimed_session(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(harness, "_agent_shell", _answering("null"))
+    result = _timed_result(worker_trajectory=_worker_summary({"calls": 4, "ms": 32600.0, "whole": True}))
+    assert _why_after(result, timing_file) == [model_time.UNTIMED_SESSIONS % 1]
+
+
+@pytest.mark.parametrize(
+    "named",
+    [
+        [worker_trajectory.WITHHELD_ENTRIES_GAP],
+        [worker_trajectory.CALL_CAP_GAP],
+        [worker_trajectory.CALL_CAP_GAP, worker_trajectory.WITHHELD_ENTRIES_GAP],
+    ],
+    ids=["entries-withheld", "call-cap", "both"],
+)
+def test_a_gap_that_costs_no_session_its_entry_leaves_the_sum_whole(timing_file: Path, named: list[str]) -> None:
+    """The inject wait's withholding and the tool-call cap drop tool calls
+    from the trajectory; every session is still in the map, timed."""
+    result = _timed_result(worker_trajectory=_worker_summary({"calls": 4, "ms": 32600.0, "whole": True}))
+    result.trajectory.append(worker_trajectory.gap_entry(named))
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_s": 63.8, "llm_calls": 9}
+
+
+@pytest.mark.parametrize(
+    ("result", "prompt", "why"),
+    [
+        (_timed_result, f"{card_wake.QUESTION_DIRECTIVE}\n{_PLAIN_ASK}", [harness._WHY_DIRECTIVE]),
+        (_unsettled_result, _PLAIN_ASK, [harness._WHY_NOT_SETTLED]),
+        (_gapped_result, _PLAIN_ASK, [harness._WHY_WORKER_GAP]),
+        (
+            lambda: _timed_result(worker_trajectory=_attempted_summary("timed_out", "completed")),
+            _PLAIN_ASK,
+            [harness._WHY_WORKER_STOPPED],
+        ),
+        (_errored_result, _PLAIN_ASK, [harness._WHY_ERROR]),
+        (lambda: _door_result(session_pod="session-7c9f", child_count=1), _PLAIN_ASK, [harness._WHY_DOOR_SILENT]),
+        (_unstamped_result, _PLAIN_ASK, [harness._WHY_NO_CEILING]),
+        (
+            lambda: _timed_result(worker_trajectory=_worker_summary(None)),
+            _PLAIN_ASK,
+            [model_time.UNTIMED_SESSIONS % 1],
+        ),
+        (
+            lambda: _timed_result(worker_trajectory=_worker_summary({"calls": 4, "ms": 32600.0, "whole": False})),
+            _PLAIN_ASK,
+            [model_time.PARTIAL_SESSIONS % 1],
+        ),
+    ],
+    ids=[
+        "directive",
+        "never-settled",
+        "worker-gap",
+        "worker-stopped",
+        "error",
+        "door",
+        "no-ceiling",
+        "untimed-session",
+        "session-not-whole",
+    ],
+)
+def test_a_partial_sum_says_why_beside_it(
+    timing_file: Path, result: Callable[[], AgentResult], prompt: str, why: list[str]
+) -> None:
+    """The harness's own log is not shown by default, so the file carries the reasons."""
+    assert _why_after(result(), timing_file, prompt) == why
+
+
+def test_an_attempt_hermes_closed_over_its_worker_makes_the_sum_a_part(timing_file: Path) -> None:
+    """The card finished on a later attempt and the run holds no error, yet a
+    call the stopped worker was inside left no span: the sum is not vouched for."""
+    result = _timed_result(worker_trajectory=_attempted_summary("timed_out", "completed"))
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_partial_s": 63.8, "llm_calls": 9}
+
+
+def test_attempts_their_workers_ended_leave_the_sum_whole(timing_file: Path) -> None:
+    """A worker that blocked its card and a later one that completed it each ended on its own word."""
+    result = _timed_result(worker_trajectory=_attempted_summary("blocked", "completed"))
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_s": 63.8, "llm_calls": 9}
+
+
+def test_a_partial_sum_names_every_reason_it_has(timing_file: Path) -> None:
+    result = _errored_result()
+    result.metadata["worker_trajectory"] = _worker_summary({"calls": 4, "ms": 32600.0, "whole": False})
+    assert _why_after(result, timing_file, f"{card_wake.QUESTION_DIRECTIVE}\n{_PLAIN_ASK}") == [
+        harness._WHY_DIRECTIVE,
+        harness._WHY_ERROR,
+        model_time.PARTIAL_SESSIONS % 1,
+    ]
+
+
+def test_the_reasons_a_sum_is_a_part_are_sentences_no_two_alike() -> None:
+    """``llm_partial_why`` is read by a person with no log beside it."""
+    reasons = [
+        harness._WHY_DIRECTIVE,
+        harness._WHY_NOT_SETTLED,
+        harness._WHY_WORKER_GAP,
+        harness._WHY_WORKER_STOPPED,
+        harness._WHY_ERROR,
+        harness._WHY_DOOR_SILENT,
+        harness._WHY_FRONT_UNREAD,
+        harness._WHY_NO_FRONT_DOOR,
+        harness._WHY_NO_FLOOR,
+        harness._WHY_NO_CEILING,
+        harness._WHY_OTHER_TURN,
+        model_time.UNTIMED_SESSIONS % 1,
+        model_time.PARTIAL_SESSIONS % 1,
+    ]
+    assert len(set(reasons)) == len(reasons)
+    assert all(len(r.split()) > 3 for r in reasons)
+
+
+def test_a_whole_sum_carries_no_reason(timing_file: Path) -> None:
+    assert _why_after(_timed_result(), timing_file) is None
+    assert json.loads(timing_file.read_text(encoding="utf-8")) == {"turn1_s": 12.0, "llm_s": 31.2, "llm_calls": 5}
+
+
+@pytest.mark.parametrize(
+    ("reply", "why"),
+    [
+        # As the pod script answers with no floor: it calls no session whole.
+        (_FLOORLESS_FRONT_DOOR, [harness._WHY_NO_FLOOR, model_time.PARTIAL_SESSIONS % 1]),
+        # A read that called the session whole all the same is not believed.
+        (_WHOLE_FRONT_DOOR, [harness._WHY_NO_FLOOR]),
+    ],
+    ids=["as-the-pod-script-answers", "a-read-that-says-whole"],
+)
+def test_a_run_whose_pod_clock_was_not_read_is_a_part_whatever_the_read_answers(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch, reply: str, why: list[str]
+) -> None:
+    """Without the floor the read tested nothing against the run's start.
+    The cause is named either way, beside the count of sessions the pod
+    script did not call whole; the opening turn's bound is built on the
+    floor, so it is not named as unknown beside them."""
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: reply)
+    harness._write_model_time(_timed_result(), _PLAIN_ASK, None)
+    assert json.loads(timing_file.read_text(encoding="utf-8")) == {
+        "turn1_s": 12.0,
+        "llm_partial_s": 31.2,
+        "llm_calls": 5,
+        "llm_partial_why": why,
+    }
+
+
+def test_a_stale_files_model_time_never_outlives_the_run_that_wrote_it(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A caller that reuses the file gets this run's keys or none: an earlier
+    run's whole sum is not left beside a later run's part, or its nothing."""
+    timing_file.write_text(
+        '{"turn1_s": 12.0, "llm_s": 99.0, "llm_partial_s": 98.0, "llm_calls": 7, "llm_partial_why": ["stale"]}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        harness, "_agent_shell", lambda script, timeout: model_time.READ_PRESENT + '{"calls": 5, "ms": 31200.0, "whole": false}'
+    )
+    assert _timing_after(_timed_result(), timing_file) == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+    timing_file.write_text('{"turn1_s": 12.0, "llm_s": 99.0, "llm_calls": 7}', encoding="utf-8")
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: "")
+    assert _timing_after(_timed_result(), timing_file) == {"turn1_s": 12.0}
+
+
+def test_the_opening_turns_write_replaces_the_timing_file(timing_file: Path) -> None:
+    """As before the model time shared the file: a turn timing written into a
+    reused file leaves nothing of the earlier run there."""
+    timing_file.write_text('{"turn1_s": 12.0, "llm_s": 99.0, "llm_calls": 7}', encoding="utf-8")
+    harness._write_turn_timing(2.0)
+    assert json.loads(timing_file.read_text(encoding="utf-8")) == {"turn1_s": 2.0}
+
+
+def test_no_model_time_is_read_or_written_without_the_timing_file(
+    no_cluster_exec: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("KUBE_AGENTS_TIMING_FILE", raising=False)
+    harness._write_model_time(_timed_result(), _PLAIN_ASK, _POD_CLOCK)
+    assert no_cluster_exec == []
+
+
+def test_a_run_with_no_timed_session_adds_nothing_to_the_timing_file(
+    no_cluster_exec: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "timing.json"
+    target.write_text('{"turn1_s": 12.0}', encoding="utf-8")
+    monkeypatch.setenv("KUBE_AGENTS_TIMING_FILE", str(target))
+    result = AgentResult(output="done", trajectory=[])
+    result.metadata["context_id"] = "ctx-1"
+    harness._write_model_time(result, _PLAIN_ASK, None)
+    # The inject door's session is asked for and the read does not answer (the stub answers nothing).
+    (read,) = no_cluster_exec
+    assert board.api_session_id("ctx-1") in read
+    assert model_time.FLOOR_ENV not in read.partition(";")[0], "no floor known: none exported"
+    assert json.loads(target.read_text(encoding="utf-8")) == {"turn1_s": 12.0}
+
+
+def test_a_run_that_names_no_session_and_no_worker_leaves_no_timing_file(
+    no_cluster_exec: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The Slack transport's result: nothing to read, and no file made for it."""
+    target = tmp_path / "timing.json"
+    monkeypatch.setenv("KUBE_AGENTS_TIMING_FILE", str(target))
+    harness._write_model_time(AgentResult(output="done", trajectory=[]), _PLAIN_ASK, _POD_CLOCK)
+    assert no_cluster_exec == []
+    assert not target.exists()
+
+
+def test_the_settle_step_hands_the_worker_read_a_shell_that_exports_the_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: seen.append(script) or "")
+    shells: list[Any] = []
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, awaited, to: shells.append(shell))
+    KubeAgentsHarness._settle(AgentResult(output="done", trajectory=[]), [], ["t_card01"], floor=_POD_CLOCK)
+    seen.clear()
+    shells[-1]("the worker read", 1.0)
+    assert seen == [f"export {model_time.FLOOR_ENV}={_POD_CLOCK}; the worker read"]
 
 
 def test_no_timing_file_without_the_variable(
@@ -1686,6 +2494,315 @@ def test_a_timing_file_that_will_not_write_leaves_the_run_alone(
     # The temp file does not outlive the failed replace.
     assert [p.name for p in tmp_path.iterdir()] == ([] if where == "missing-dir" else ["timing.json"])
     assert not target.is_file()
+
+
+# --- the scratch reads file (#9236) ------------------------------------------
+#
+# hack/ci-eval-pr.sh sets KUBE_AGENTS_SCRATCH_READS_FILE per repetition and
+# copies the file beside results.json. Recorded, never scored.
+
+
+def test_a_run_writes_its_scratch_reads_even_when_there_were_none(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An empty list, not a missing file: absence says the run was not recorded."""
+    target = tmp_path / "scratch_reads.json"
+    monkeypatch.setenv("KUBE_AGENTS_SCRATCH_READS_FILE", str(target))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"v": 1, "complete": True, "gaps": [], "ordered_by": "capture", "reads": []}
+
+
+def test_write_scratch_reads_records_the_runs_reads(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    target = tmp_path / "scratch_reads.json"
+    monkeypatch.setenv("KUBE_AGENTS_SCRATCH_READS_FILE", str(target))
+    trajectory = [
+        {"name": "terminal", "args": {"command": "cat /opt/data/scratch/fleet_versions.json"}, "result": "{}", "status": "completed"},
+    ]
+
+    harness._write_scratch_reads(AgentResult(output="", trajectory=trajectory))
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "v": 1,
+        "complete": True,
+        "gaps": [],
+        "ordered_by": "capture",
+        "reads": [
+            {
+                "agent": None,
+                "task": None,
+                "tool": "terminal",
+                "op": "read",
+                "path": "/opt/data/scratch/fleet_versions.json",
+                "pattern": False,
+                "written_in_run": False,
+            }
+        ],
+    }
+
+
+def test_write_scratch_reads_writes_nothing_unset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("KUBE_AGENTS_SCRATCH_READS_FILE", raising=False)
+    harness._write_scratch_reads(AgentResult(output="", trajectory=[]))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_scratch_reads_write_that_raises_leaves_the_run_unchanged(
+    stub_agent: _StubAgentServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("KUBE_AGENTS_SCRATCH_READS_FILE", str(tmp_path / "scratch_reads.json"))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+    baseline = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    def _raises(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the reader blew up")
+
+    monkeypatch.setattr(harness.scratch_reads, "record", _raises)
+    (tmp_path / "scratch_reads.json").unlink()
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert result.output == baseline.output and result.errors == baseline.errors
+    assert "the run's scratch reads were not written" in caplog.text and "the reader blew up" in caplog.text
+    assert not (tmp_path / "scratch_reads.json").exists()
+
+
+# --- the worker memory calls file (#1730) -------------------------------------
+#
+# hack/ci-eval-pr.sh sets KUBE_AGENTS_WORKER_MEMORY_FILE per repetition and
+# copies the file beside results.json. Recorded, never scored.
+
+
+def test_a_run_writes_its_worker_memory_calls_even_when_there_were_none(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An empty list, not a missing file: absence says the run was not recorded."""
+    target = tmp_path / "worker_memory_calls.json"
+    monkeypatch.setenv("KUBE_AGENTS_WORKER_MEMORY_FILE", str(target))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"v": 1, "complete": True, "gaps": [], "calls": []}
+
+
+def test_write_worker_memory_records_the_workers_calls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    target = tmp_path / "worker_memory_calls.json"
+    monkeypatch.setenv("KUBE_AGENTS_WORKER_MEMORY_FILE", str(target))
+    trajectory = [
+        {"agent": "platform", "task": "t_1", "name": "session_search", "args": {"query": "mercury"}, "result": "x" * 40, "status": "completed"},
+        {"name": "memory", "args": {"action": "read"}, "result": "front door", "status": "completed"},
+    ]
+
+    harness._write_worker_memory(AgentResult(output="", trajectory=trajectory))
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "v": 1,
+        "complete": True,
+        "gaps": [],
+        "calls": [
+            {
+                "agent": "platform",
+                "task": "t_1",
+                "tool": "session_search",
+                "status": "completed",
+                "args": '{"query": "mercury"}',
+                "result_chars": 40,
+            }
+        ],
+    }
+
+
+def test_write_worker_memory_writes_nothing_unset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("KUBE_AGENTS_WORKER_MEMORY_FILE", raising=False)
+    harness._write_worker_memory(AgentResult(output="", trajectory=[]))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_worker_memory_write_that_raises_leaves_the_run_unchanged(
+    stub_agent: _StubAgentServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("KUBE_AGENTS_WORKER_MEMORY_FILE", str(tmp_path / "worker_memory_calls.json"))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+    baseline = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    def _raises(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the reader blew up")
+
+    monkeypatch.setattr(harness.worker_memory, "record", _raises)
+    (tmp_path / "worker_memory_calls.json").unlink()
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert result.output == baseline.output and result.errors == baseline.errors
+    assert "the run's worker memory calls were not written" in caplog.text and "the reader blew up" in caplog.text
+    assert not (tmp_path / "worker_memory_calls.json").exists()
+
+
+# --- the pull request lookups file (#1730) -------------------------------------
+#
+# hack/ci-eval-pr.sh sets KUBE_AGENTS_PRIOR_PRS_FILE per repetition and copies
+# the file beside results.json. Recorded, never scored.
+
+
+def test_a_run_writes_its_pull_request_lookups_even_when_it_made_none(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An empty list, not a missing file: absence says the run was not recorded."""
+    target = tmp_path / "prior_prs.json"
+    monkeypatch.setenv("KUBE_AGENTS_PRIOR_PRS_FILE", str(target))
+    monkeypatch.setenv("BENCH_GITOPS_REPO", "acme/gitops")
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"v": 1, "gitops_repo": "acme/gitops", "lookups": []}
+
+
+def test_write_prior_prs_records_the_runs_reads_of_pull_requests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "prior_prs.json"
+    monkeypatch.setenv("KUBE_AGENTS_PRIOR_PRS_FILE", str(target))
+    monkeypatch.setenv("BENCH_GITOPS_REPO", "acme/gitops")
+    monkeypatch.delenv("BENCH_FORGE", raising=False)
+    trajectory = [{"agent": "platform", "task": "t_1", "name": "terminal", "args": {"command": "gh pr list -R acme/gitops --state merged"}}]
+
+    harness._write_prior_prs(AgentResult(output="", trajectory=trajectory, metadata={"worker_commands": None}))
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "v": 1,
+        "gitops_repo": "acme/gitops",
+        "lookups": [
+            {
+                "agent": "platform",
+                "task": "t_1",
+                "command": "gh pr list -R acme/gitops --state merged",
+                "repo": "acme/gitops",
+                "matches_gitops_repo": True,
+            }
+        ],
+    }
+
+
+def test_write_prior_prs_writes_nothing_unset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("KUBE_AGENTS_PRIOR_PRS_FILE", raising=False)
+    harness._write_prior_prs(AgentResult(output="", trajectory=[], metadata={}))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_pull_request_lookups_write_that_raises_leaves_the_run_unchanged(
+    stub_agent: _StubAgentServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("KUBE_AGENTS_PRIOR_PRS_FILE", str(tmp_path / "prior_prs.json"))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+    baseline = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    def _raises(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the matcher blew up")
+
+    monkeypatch.setattr(harness.prior_prs, "record", _raises)
+    (tmp_path / "prior_prs.json").unlink()
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert result.output == baseline.output and result.errors == baseline.errors
+    assert "the run's pull request lookups were not written" in caplog.text and "the matcher blew up" in caplog.text
+    assert not (tmp_path / "prior_prs.json").exists()
+
+
+# --- the delivered reply's shape file -----------------------------------------
+#
+# hack/ci-eval-pr.sh sets KUBE_AGENTS_SHAPE_FILE per repetition and copies the
+# file beside results.json, where load_run reads it for the dashboard.
+
+
+def test_a_run_writes_its_replys_shape(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "shape.json"
+    monkeypatch.setenv("KUBE_AGENTS_SHAPE_FILE", str(target))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "opens_on_verdict": True,
+        "apology": False,
+        "bot_messages": 1,
+        "words_before_answer": 0,
+        "answer_words": len(_FINAL_TEXT.split()),
+    }
+    assert [p.name for p in tmp_path.iterdir()] == ["shape.json"]
+
+
+def test_no_shape_file_without_the_variable(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("KUBE_AGENTS_SHAPE_FILE", "")
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+    monkeypatch.chdir(tmp_path)
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_no_shape_file_for_a_silence_marker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The gateway posts nothing for the marker, so there is no reply to measure."""
+    target = tmp_path / "shape.json"
+    monkeypatch.setenv("KUBE_AGENTS_SHAPE_FILE", str(target))
+
+    harness._write_chat_shape(AgentResult(output="[SILENT]", trajectory=[], metadata={"final_message": "[SILENT]"}))
+
+    assert not target.exists()
+
+
+def test_no_shape_file_for_an_answer_adopted_from_the_stream(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The relay posted nothing; the thread shows only the placeholder."""
+    target = tmp_path / "shape.json"
+    monkeypatch.setenv("KUBE_AGENTS_SHAPE_FILE", str(target))
+    metadata = {"final_message": "**Two pods are OOMKilled.**", "outcome": harness.inject.OUTCOME_STREAM_TERMINAL, "window_posts": 1}
+
+    harness._write_chat_shape(AgentResult(output="", trajectory=[], metadata=metadata))
+
+    assert not target.exists()
+
+
+def test_no_shape_file_when_nothing_was_delivered(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "shape.json"
+    monkeypatch.setenv("KUBE_AGENTS_SHAPE_FILE", str(target))
+    stub_agent.fail_with = 400
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert result.has_errors()
+    assert not target.exists()
 
 
 # --- the ci-eval-pr.sh contract ----------------------------------------------
@@ -1873,23 +2990,8 @@ def instant_polls(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT_DELEGATION_POLL_INTERVAL", "0")
 
 
-@pytest.fixture(autouse=True)
-def no_cluster_exec(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Keep settling a card off whatever cluster kubectl is pointed at.
-
-    Settling reads the card's artifacts back and then deletes them, both by
-    exec-ing into the agent pod. Left live, the suite would issue a ``kubectl
-    exec`` per delegating test against the developer's current context -- slow,
-    and a delete aimed at a real pod. Returns the scripts that would have run.
-    """
-    scripts: list[str] = []
-
-    def _record(script: str, timeout: float) -> str:
-        scripts.append(script)
-        return ""
-
-    monkeypatch.setattr(harness, "_agent_shell", _record)
-    return scripts
+def _is_purge(script: str) -> bool:
+    return harness._shell_quote(harness._PURGE_ROWS_SCRIPT) in script
 
 
 def test_delegated_work_is_awaited_before_the_result_is_returned(
@@ -1915,8 +3017,61 @@ def test_delegated_work_is_awaited_before_the_result_is_returned(
     # done. A fourth would mean the loop failed to notice the terminal state.
     assert len(stub_agent.requests) == 3
     # The polls are the harness's own, so they are not charged to the agent.
-    assert [entry["name"] for entry in result.trajectory] == ["kanban_create"]
+    # The pod read did not complete here, so _settle records the gap.
+    assert [entry["name"] for entry in result.trajectory] == ["kanban_create", harness.worker_trajectory.GAP_ENTRY]
     assert result.metadata["tools"] == {"kanban_create": 1}
+
+
+def test_every_turn_carries_the_eval_run_tag_of_its_conversation(
+    stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``X-Kube-Agents-Eval-Run: <run>/<case>/<rep>``, the run being the conversation id.
+
+    The agent records it per session and stamps it on its model requests for
+    the replay proxy's log; the file beside results.json names the run id, so a
+    retried repetition's attempt is told apart from the first.
+    """
+    target = tmp_path / "eval_run.json"
+    monkeypatch.setenv("KUBE_AGENTS_EVAL_RUN_FILE", str(target))
+    monkeypatch.setenv("EVAL_CASE_ID", "some-case")
+    monkeypatch.setenv("EVAL_REPETITION", "2")
+    stub_agent.turns = [_create_turn(), _show_turn("done")]
+
+    KubeAgentsHarness().run("Find the root cause.")
+
+    run_id = stub_agent.requests[0]["conversation"]
+    assert stub_agent.eval_runs == [f"{run_id}/some-case/2"] * 2
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "eval_run": f"{run_id}/some-case/2", "run_id": run_id, "case_id": "some-case", "repetition": "2",
+    }
+
+
+def test_the_eval_run_record_is_the_inject_conversation_key() -> None:
+    """Both transports write one shape; the inject path's tag is its conversation key."""
+    record = harness._eval_run_record("devops-bench-0123456789ab", "some-case", "2")
+    assert record == {
+        "eval_run": "devops-bench-0123456789ab/some-case/2",
+        "run_id": "devops-bench-0123456789ab",
+        "case_id": "some-case",
+        "repetition": "2",
+    }
+    assert record["eval_run"] == inject.conversation_key("devops-bench-0123456789ab", "some-case", "2")
+
+
+def test_the_eval_run_tag_falls_back_outside_the_presubmit(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("EVAL_CASE_ID", raising=False)
+    monkeypatch.delenv("EVAL_REPETITION", raising=False)
+    monkeypatch.setenv("KUBE_AGENTS_EVAL_RUN_FILE", "")
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+    monkeypatch.chdir(tmp_path)
+
+    KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    run_id = stub_agent.requests[0]["conversation"]
+    assert stub_agent.eval_runs == [f"{run_id}/adhoc/1"]
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_status_turns_continue_the_same_conversation(
@@ -2098,8 +3253,10 @@ def test_a_running_card_is_watched_on_the_board_without_a_model_turn(
     # result once the board shows the card done. The three reads that saw it
     # still moving cost no turn at all.
     assert len(stub_agent.requests) == 2
-    assert len(reads) == 4
-    assert [entry["name"] for entry in result.trajectory] == ["kanban_create"]
+    # The four polls, then settle's read of the cards' end state (#4998).
+    assert len(reads) == 5
+    # The pod read did not complete here, so _settle records the gap.
+    assert [entry["name"] for entry in result.trajectory] == ["kanban_create", harness.worker_trajectory.GAP_ENTRY]
 
 
 def test_a_ceiling_hit_on_a_readable_board_costs_no_status_turn(
@@ -3007,7 +4164,7 @@ def test_a_status_turn_gateway_storm_is_infrastructure_not_an_answer(
     port = stub_agent.server_address[1]
     assert recorded_pf_resets == [port] * (harness._MAX_TRANSPORT_FAILURES - 1)
     # The filed card's state is still cleared, even though nothing is graded.
-    purges = [s for s in no_cluster_exec if "rm -rf" in s]
+    purges = [s for s in no_cluster_exec if _is_purge(s)]
     assert len(purges) == 1
     assert _TASK_ID in purges[0]
 
@@ -3045,7 +4202,7 @@ def test_a_status_turn_429_storm_is_infrastructure_not_an_answer(
     assert len(stub_agent.requests) == 1 + harness._MAX_TRANSPORT_FAILURES
     port = stub_agent.server_address[1]
     assert recorded_pf_resets == [port] * (harness._MAX_TRANSPORT_FAILURES - 1)
-    purges = [s for s in no_cluster_exec if "rm -rf" in s]
+    purges = [s for s in no_cluster_exec if _is_purge(s)]
     assert len(purges) == 1
     assert _TASK_ID in purges[0]
 
@@ -3067,6 +4224,22 @@ def test_a_status_turn_429_clears_to_the_delegated_answer(
 
     assert not result.has_errors()
     assert result.output.endswith(_RCA_RESULT)
+
+
+def test_a_status_turn_502_through_agent_url_retries_without_a_tunnel_reset(
+    stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resets: list[int] = []
+    monkeypatch.setattr(harness, "_reset_port_forward", resets.append)
+    stub_agent.turns = [_create_turn(), _show_turn("done", body=_RCA_RESULT)]
+    stub_agent.fail_on = frozenset({2})
+    stub_agent.fail_on_status = 502
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.output.endswith(_RCA_RESULT)
+    assert len(stub_agent.requests) == 3
+    assert resets == []
 
 
 def test_a_status_turn_502_recovers_through_a_fresh_tunnel(
@@ -3108,8 +4281,62 @@ def test_a_status_turn_connection_drop_is_retried_the_same_way(
     assert recorded_pf_resets == [stub_agent.server_address[1]]
 
 
-def test_a_failed_respawn_mid_wait_is_absorbed_and_the_run_still_ends_infra(
+class _ForwardThatDies:
+    """This run's ``kubectl port-forward``, live until ``dead()`` says it has exited."""
+
+    def __init__(self, dead: Callable[[], bool]) -> None:
+        self.dead = dead
+
+    def poll(self) -> int | None:
+        return 1 if self.dead() else None
+
+    def terminate(self) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 1
+
+
+def test_a_forward_that_dies_between_turns_sends_no_status_turn_to_whoever_took_the_port(
     stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This run's forward exits after the opening turn, and the stub left on
+    the port is now another session's listener. The first status turn and the
+    session lookup go out with no respawn before them, so the request itself
+    must refuse the port: nothing more carries the token there, and the run
+    ends infrastructure rather than an errored answer."""
+    port = stub_agent.server_address[1]
+    monkeypatch.delenv("AGENT_URL")
+    monkeypatch.setenv("AGENT_LOCAL_PORT", str(port))
+    monkeypatch.setitem(harness._PF_PROCESSES, port, _ForwardThatDies(lambda: bool(stub_agent.requests)))  # type: ignore[arg-type]
+    monkeypatch.setattr(harness, "_PF_SPAWNED", {port})
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(harness.subprocess, "Popen", lambda cmd, **kwargs: spawned.append(cmd))
+    stub_agent.turns = [_create_turn(), _show_turn("done", body=_RCA_RESULT)]
+    resets: list[int] = []
+    real_reset = harness._reset_port_forward
+
+    def _reset(local_port: int, **kwargs: Any) -> None:
+        resets.append(local_port)
+        real_reset(local_port, **kwargs)
+
+    monkeypatch.setattr(harness, "_reset_port_forward", _reset)
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert len(stub_agent.requests) == 1
+    assert stub_agent.get_auths == []
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    # The first respawn finds the port taken and ends the run there, naming
+    # the way to ride a listener on purpose, rather than spending the ceiling.
+    assert resets == [port]
+    assert "AGENT_URL" in result.errors[0]
+    assert _RCA_RESULT not in result.output
+    assert spawned == []
+
+
+def test_a_failed_respawn_mid_wait_is_absorbed_and_the_run_still_ends_infra(
+    stub_agent: _StubAgentServer, owned_tunnel: None, instant_polls: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A tunnel that will not come back is the same outage, not a crash.
 
@@ -3161,7 +4388,8 @@ def test_status_turns_the_endpoint_answered_still_grade_the_partial_record(
     assert _TASK_ID in result.errors[0]
     assert harness.INFRA_FAILURE_MARKER not in result.errors[0]
     # The delegation turn survived.
-    assert [entry["name"] for entry in result.trajectory] == ["kanban_create"]
+    # The pod read did not complete here, so _settle records the gap.
+    assert [entry["name"] for entry in result.trajectory] == ["kanban_create", harness.worker_trajectory.GAP_ENTRY]
     assert result.output == f"I've started this as task {_TASK_ID}."
     # An endpoint that answers is not a tunnel problem: no reset.
     assert recorded_pf_resets == []
@@ -3184,7 +4412,7 @@ def test_a_status_turn_502_with_rate_limit_is_infra_without_retrying(
     assert result.has_errors()
     assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
     assert len(stub_agent.requests) == 2
-    purges = [s for s in no_cluster_exec if "rm -rf" in s]
+    purges = [s for s in no_cluster_exec if _is_purge(s)]
     assert len(purges) == 1
     assert _TASK_ID in purges[0]
 
@@ -3297,7 +4525,8 @@ def test_a_replayed_turn_supersedes_rather_than_duplicates(
     result = KubeAgentsHarness().run("Find the root cause.")
 
     assert not result.has_errors()
-    assert [entry["name"] for entry in result.trajectory] == ["kanban_create"]
+    # The pod read did not complete here, so _settle records the gap.
+    assert [entry["name"] for entry in result.trajectory] == ["kanban_create", harness.worker_trajectory.GAP_ENTRY]
     assert result.metadata["tools"] == {"kanban_create": 1}
     # Usage is reported per turn even when the output items are replayed, so
     # each turn's envelope is its own spend and the buckets add up: 110 for the
@@ -3307,7 +4536,7 @@ def test_a_replayed_turn_supersedes_rather_than_duplicates(
     # found the card still running replayed both earlier messages, and taking
     # that payload whole would put a "still running" restatement per poll in
     # front of the judge.
-    assert result.output == f"I've started this as task {_TASK_ID}.\n\n{_RCA_RESULT}"
+    assert result.output == f"I've started this as task {_TASK_ID}.\n\nResult of delegated task {_TASK_ID}:\n{_RCA_RESULT}"
     assert "is running" not in result.output
 
 
@@ -3340,7 +4569,8 @@ def test_an_additive_turn_is_still_concatenated(
 
     result = KubeAgentsHarness().run("Find the root cause.")
 
-    assert [entry["name"] for entry in result.trajectory] == ["kanban_create"]
+    # The pod read did not complete here, so _settle records the gap.
+    assert [entry["name"] for entry in result.trajectory] == ["kanban_create", harness.worker_trajectory.GAP_ENTRY]
     assert result.tokens["total"] == 330
 
 
@@ -3717,7 +4947,7 @@ def test_a_card_already_done_in_the_first_reply_skips_the_wait(
     result = KubeAgentsHarness().run("Find the root cause.")
 
     assert len(stub_agent.requests) == 1
-    assert result.output == _RCA_RESULT
+    assert result.output == f"Result of delegated task {_TASK_ID}:\n{_RCA_RESULT}"
     assert not result.has_errors()
 
 
@@ -3788,11 +5018,992 @@ def test_a_cards_state_is_cleared_once_its_artifacts_are_read(
 
     KubeAgentsHarness().run("Find the root cause.")
 
-    purges = [s for s in no_cluster_exec if "rm -rf" in s]
+    purges = [s for s in no_cluster_exec if _is_purge(s)]
     assert len(purges) == 1
     assert _TASK_ID in purges[0]
     assert harness._ATTACHMENTS_DIR in purges[0]
     assert harness._LOGS_DIR in purges[0]
+
+
+def test_a_cards_board_rows_are_deleted_with_its_state(
+    stub_agent: _StubAgentServer, instant_polls: None, no_cluster_exec: list[str]
+) -> None:
+    """A run left on the board primes the next one through the role-history digest (#1730)."""
+    stub_agent.turns = [_create_turn(), _show_turn("done", result=_RCA_RESULT)]
+
+    KubeAgentsHarness().run("Find the root cause.")
+
+    (purge,) = [s for s in no_cluster_exec if _is_purge(s)]
+    assert harness._shell_quote(harness._PURGE_ROWS_SCRIPT) in purge
+    assert purge.endswith(" ".join(harness._shell_quote(a) for a in harness._purge_argv([_TASK_ID])))
+
+
+# hermes v2026.9.14's ``_ctx_role_history`` query, verbatim: what the next
+# card's worker is shown as "Recent work by @<assignee>".
+_ROLE_HISTORY_SQL = (
+    "SELECT t.id, t.title, r.summary, r.ended_at "
+    "FROM task_runs r JOIN tasks t ON r.task_id = t.id "
+    "WHERE r.profile = ? AND r.task_id != ? "
+    "  AND r.outcome = 'completed' "
+    "ORDER BY r.ended_at DESC LIMIT 5"
+)
+
+
+def _purge_board(root: Path) -> sqlite3.Connection:
+    """A board with the tables the purge touches, minus ``task_attachments``."""
+    kb = sqlite3.connect(root / "kanban.db")
+    kb.executescript(
+        "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT, assignee TEXT);"
+        "CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, profile TEXT,"
+        " outcome TEXT, summary TEXT, ended_at INTEGER);"
+        "CREATE TABLE task_links (parent_id TEXT, child_id TEXT);"
+        "CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, payload TEXT);"
+        "CREATE TABLE task_comments (id INTEGER PRIMARY KEY, task_id TEXT, body TEXT);"
+        "CREATE TABLE kanban_notify_subs (task_id TEXT, chat_id TEXT);"
+        "CREATE TABLE kanban_worker_children (child_id TEXT PRIMARY KEY, creator_id TEXT, created_at INTEGER);"
+    )
+    for tid, status, ended in [("t_done", "done", 3), ("t_run", "running", 2), ("t_other", "done", 1)]:
+        _purge_card(kb, tid, status, ended=ended)
+    kb.execute("INSERT INTO task_links VALUES ('t_done', 't_other')")
+    kb.execute("INSERT INTO kanban_worker_children VALUES ('t_kid', 't_done', 0)")
+    kb.execute("INSERT INTO tasks VALUES ('t_next', 'next run', 'ready', 'platform')")
+    kb.commit()
+    return kb
+
+
+def _purge_card(
+    kb: sqlite3.Connection, tid: str, status: str, *, ended: int = 1, creator: str | None = None,
+    attributed_to: str | None = None,
+) -> None:
+    """One card with a completed run, and its ``created`` event as hermes writes it.
+
+    ``creator`` is the event's ``creator_task_id`` (``None`` for a cron, a person,
+    or a card someone else's worker filed); ``attributed_to`` is the
+    ``kanban_worker_children`` creator, which the adoption window can set to a
+    run's card when ``creator`` is not.
+    """
+    kb.execute("INSERT INTO tasks VALUES (?, ?, ?, 'platform')", (tid, tid, status))
+    kb.execute(
+        "INSERT INTO task_runs (task_id, profile, outcome, summary, ended_at) "
+        "VALUES (?, 'platform', 'completed', ?, ?)", (tid, f"fixed it in {tid}", ended),
+    )
+    kb.execute(
+        "INSERT INTO task_events (task_id, kind, payload) VALUES (?, 'created', ?)",
+        (tid, json.dumps({"creator_task_id": creator})),
+    )
+    if attributed_to:
+        kb.execute("INSERT INTO kanban_worker_children VALUES (?, ?, 0)", (tid, attributed_to))
+
+
+def _run_purge(
+    root: Path, roots: list[str], fanned_out: list[str] = (), *, floor: int | None = None, busy: str = "",
+    prelude: str = "",
+) -> list[str]:
+    """The in-pod script on the harness's own argv, pointed at a temporary tree.
+
+    ``busy`` replaces the lock wait, for a test that holds the write lock;
+    ``prelude`` runs first, for a test that breaks part of the filesystem.
+    """
+    argv = harness._purge_argv(roots, fanned_out, floor)
+    paths = [worker_trajectory.DATA_ROOT, harness._ATTACHMENTS_DIR, harness._LOGS_DIR]
+    local = [str(root), str(root / "attachments"), str(root / "logs")]
+    argv = [local[paths.index(a)] if a in paths else a for a in argv]
+    argv = [str(root / "logs") + a[len(harness._LOGS_DIR):] if a.startswith(harness._LOGS_DIR + "/") else a for a in argv]
+    if busy:
+        argv[1] = busy
+    proc = subprocess.run(
+        [sys.executable, "-c", prelude + harness._PURGE_ROWS_SCRIPT, *argv], capture_output=True, text=True,
+        check=True,
+    )
+    return proc.stdout.splitlines()
+
+
+def test_the_purge_script_drops_a_settled_card_from_the_role_history(tmp_path: Path) -> None:
+    """Run in-pod against a board: the settled card is gone, a running one and others stay."""
+    kb = _purge_board(tmp_path)
+    before = [r[0] for r in kb.execute(_ROLE_HISTORY_SQL, ("platform", "t_next"))]
+    assert before == ["t_done", "t_run", "t_other"]
+
+    assert _run_purge(tmp_path, ["t_done", "t_run", "t_gone"]) == ["kept t_run", "pending t_run", "purged"]
+
+    after = [r[0] for r in kb.execute(_ROLE_HISTORY_SQL, ("platform", "t_next"))]
+    assert after == ["t_run", "t_other"]
+    for table, column in [
+        ("tasks", "id"), ("task_runs", "task_id"), ("task_events", "task_id"),
+        ("task_links", "parent_id"), ("kanban_worker_children", "creator_id"),
+    ]:
+        assert kb.execute(f"SELECT COUNT(*) FROM {table} WHERE {column} = 't_done'").fetchone() == (0,)
+
+
+def test_the_purge_leaves_a_card_the_run_adopted_but_did_not_create(tmp_path: Path) -> None:
+    """A worker's ``kanban_create`` can hand back a card a cron filed seconds earlier by its key.
+
+    ``kanban_worker_children`` attributes it to the worker's card anyway, so the
+    capture lists it as fan-out; hermes' ``created`` event says who made it.
+    """
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_mine", "done", creator="t_done", attributed_to="t_done")
+    _purge_card(kb, "t_cron", "done", creator=None, attributed_to="t_done")
+    _purge_card(kb, "t_cron_kid", "done", creator="t_cron", attributed_to="t_cron")
+    _purge_card(kb, "t_garbled", "done", attributed_to="t_done")
+    _purge_card(kb, "t_listed", "done", attributed_to="t_done")
+    kb.execute("UPDATE task_events SET payload = 'not json' WHERE task_id = 't_garbled'")
+    kb.execute("UPDATE task_events SET payload = '[1]' WHERE task_id = 't_listed'")
+    kb.commit()
+    (tmp_path / "attachments" / "t_cron").mkdir(parents=True)
+    (tmp_path / "attachments" / "t_mine").mkdir()
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "t_mine.log").write_text("worker transcript")
+    (tmp_path / "logs" / "t_cron.log").write_text("someone else's transcript")
+
+    out = _run_purge(tmp_path, ["t_done"], ["t_mine", "t_cron", "t_cron_kid", "t_garbled", "t_listed"])
+
+    assert out == ["foreign t_cron", "foreign t_cron_kid", "foreign t_garbled", "foreign t_listed", "purged"]
+    on_board = {r[0] for r in kb.execute("SELECT id FROM tasks")}
+    assert {"t_cron", "t_cron_kid", "t_garbled", "t_listed"} <= on_board and not {"t_done", "t_mine"} & on_board
+    assert (tmp_path / "attachments" / "t_cron").is_dir() and (tmp_path / "logs" / "t_cron.log").exists()
+    assert not (tmp_path / "attachments" / "t_mine").exists()
+    assert not (tmp_path / "logs" / "t_mine.log").exists()
+
+
+def test_the_purge_keeps_a_fan_out_while_one_of_its_cards_runs(tmp_path: Path) -> None:
+    """``kanban_fanout_reaper`` reaches an overdue card only through its creator's and siblings' rows."""
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_parent", "done", creator=None)
+    _purge_card(kb, "t_c1", "done", creator="t_parent", attributed_to="t_parent")
+    _purge_card(kb, "t_c2", "running", creator="t_parent", attributed_to="t_parent")
+    kb.commit()
+
+    _purge_card(kb, "t_gc", "done", creator="t_c2", attributed_to="t_c2")
+    kb.commit()
+    for tid in ("t_c1", "t_c2", "t_gc"):
+        (tmp_path / "attachments" / tid).mkdir(parents=True)
+
+    out = _run_purge(tmp_path, ["t_parent"], ["t_c1", "t_c2", "t_gc"])
+
+    # t_gc is settled, but t_c2's worker is still reading it.
+    held = ["t_parent", "t_c1", "t_c2", "t_gc"]
+    assert out == [*(f"kept {t}" for t in held), *(f"pending {t}" for t in held), "purged"]
+    rows = kb.execute("SELECT child_id FROM kanban_worker_children WHERE creator_id = 't_parent' ORDER BY 1")
+    assert [r[0] for r in rows] == ["t_c1", "t_c2"]
+    assert all((tmp_path / "attachments" / tid).is_dir() for tid in ("t_c1", "t_c2", "t_gc"))
+
+
+def test_the_purge_holds_no_fan_out_for_a_card_that_cannot_run(tmp_path: Path) -> None:
+    """A blocked fan-out card is no reaper's, nor a parent-linked follow-up: the rest goes."""
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_parent", "done", creator=None)
+    _purge_card(kb, "t_c1", "done", creator="t_parent", attributed_to="t_parent")
+    _purge_card(kb, "t_blocked", "blocked", creator="t_parent", attributed_to="t_parent")
+    _purge_card(kb, "t_follow", "ready", creator="t_parent", attributed_to="t_parent")
+    kb.execute("INSERT INTO task_links VALUES ('t_parent', 't_follow')")
+    kb.commit()
+
+    assert _run_purge(tmp_path, ["t_parent"], ["t_c1", "t_blocked", "t_follow"]) == ["purged"]
+    assert not {r[0] for r in kb.execute("SELECT id FROM tasks")} & {"t_parent", "t_c1", "t_blocked", "t_follow"}
+
+
+_FLOOR = 1_700_000_000
+
+
+def _stamp(kb: sqlite3.Connection, created: dict[str, int]) -> None:
+    """Give the board hermes' ``tasks.created_at`` and stamp the given cards."""
+    kb.execute("ALTER TABLE tasks ADD COLUMN created_at INTEGER")
+    for tid, at in created.items():
+        kb.execute("UPDATE tasks SET created_at = ? WHERE id = ?", (at, tid))
+    kb.commit()
+
+
+def _card_files(root: Path, *tids: str) -> None:
+    (root / "logs").mkdir(exist_ok=True)
+    for tid in tids:
+        (root / "attachments" / tid).mkdir(parents=True)
+        (root / "logs" / f"{tid}.log").write_text(f"{tid}'s transcript")
+
+
+def _has_files(root: Path, tid: str) -> bool:
+    return (root / "attachments" / tid).is_dir() or (root / "logs" / f"{tid}.log").exists()
+
+
+def test_the_purge_leaves_a_root_created_before_the_run_started(tmp_path: Path) -> None:
+    """A front-door ``kanban_create`` can hand back a live card by its ``idempotency_key`` (#4591).
+
+    The result looks like a create, so the card is among the run's roots; its
+    ``created_at`` before the run's start floor says it is someone else's. The
+    card it fanned out stays with it.
+    """
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_sweep", "done")
+    _purge_card(kb, "t_sweep_kid", "done", creator="t_sweep", attributed_to="t_sweep")
+    _purge_card(kb, "t_mine", "done")
+    _purge_card(kb, "t_edge", "done")
+    _stamp(kb, {"t_sweep": _FLOOR - 1, "t_sweep_kid": _FLOOR - 1, "t_mine": _FLOOR + 5, "t_edge": _FLOOR})
+    _card_files(tmp_path, "t_sweep", "t_mine", "t_edge")
+
+    out = _run_purge(tmp_path, ["t_sweep", "t_mine", "t_edge"], ["t_sweep_kid"], floor=_FLOOR)
+
+    assert out == ["foreign t_sweep", "foreign t_sweep_kid", "purged"]
+    on_board = {r[0] for r in kb.execute("SELECT id FROM tasks")}
+    assert {"t_sweep", "t_sweep_kid"} <= on_board and not {"t_mine", "t_edge"} & on_board
+    assert kb.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = 't_sweep'").fetchone() == (1,)
+    assert (tmp_path / "attachments" / "t_sweep").is_dir() and (tmp_path / "logs" / "t_sweep.log").exists()
+    # A card stamped in the floor's own second is the run's: hermes truncates both.
+    assert not _has_files(tmp_path, "t_mine") and not _has_files(tmp_path, "t_edge")
+
+
+def test_the_purge_takes_every_root_when_the_pod_clock_was_not_read(tmp_path: Path) -> None:
+    """No floor: the roots are taken as given, files included, as before #4591."""
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_old", "done")
+    _stamp(kb, {"t_old": _FLOOR - 1})
+    _card_files(tmp_path, "t_old")
+
+    assert _run_purge(tmp_path, ["t_old"]) == ["purged"]
+    assert kb.execute("SELECT COUNT(*) FROM tasks WHERE id = 't_old'").fetchone() == (0,)
+    assert not _has_files(tmp_path, "t_old")
+
+
+def test_a_purge_that_cannot_check_the_floor_still_clears_the_roots_files(tmp_path: Path) -> None:
+    """With a floor but no board to check it against, the run's own report must not outlive it."""
+    _card_files(tmp_path, "t_1")
+    (tmp_path / "kanban.db").write_text("not a database")
+
+    out = _run_purge(tmp_path, ["t_1"], floor=_FLOOR)
+
+    assert out[0] == "pending t_1" and len(out) == 2 and out[1].startswith("rows kept: ")
+    assert not _has_files(tmp_path, "t_1")
+
+
+def test_a_floored_purge_whose_script_never_ran_clears_the_roots_files_from_the_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No python, or the exec timed out: nothing sorted the roots, so the shell clears them."""
+    scripts: list[str] = []
+    replies = iter(["", "", "purged\n"])
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: scripts.append(script) or next(replies))
+
+    harness._purge_card_state(["t_1"], 5.0, floor=_FLOOR)
+    assert len(scripts) == 2 and _is_purge(scripts[0])
+    marker = harness._shell_quote(harness._purge_sorted_marker(["t_1"]))
+    assert scripts[1].startswith(f"if [ -e {marker} ]") and f"rm -rf {harness._ATTACHMENTS_DIR}" in scripts[1]
+
+    # A script that ran sorted the roots itself: no second exec.
+    harness._purge_card_state(["t_1"], 5.0, floor=_FLOOR)
+    assert len(scripts) == 3
+
+
+def test_a_purge_whose_board_step_fails_still_clears_the_runs_files(tmp_path: Path) -> None:
+    """The floor checked, the write lock not taken: the run's own files still go, an older root's stay."""
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_old", "done")
+    _purge_card(kb, "t_mine", "done")
+    _stamp(kb, {"t_old": _FLOOR - 1, "t_mine": _FLOOR})
+    _card_files(tmp_path, "t_old", "t_mine")
+    holder = sqlite3.connect(tmp_path / "kanban.db", isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        out = _run_purge(tmp_path, ["t_old", "t_mine"], floor=_FLOOR, busy="0")
+    finally:
+        holder.execute("ROLLBACK")
+
+    # The whole purge is owed with its floor, so a retry leaves t_old alone too.
+    assert out[:3] == ["foreign t_old", "pending t_old", "pending t_mine"] and out[3].startswith("rows kept: ")
+    assert _has_files(tmp_path, "t_old") and not _has_files(tmp_path, "t_mine")
+
+
+def _owed(root: Path) -> list[dict[str, Any]]:
+    """The purges the script left pending in a temporary tree, oldest file name first."""
+    pending = root / "logs" / Path(harness._PURGE_PENDING_DIR).name
+    return [json.loads(f.read_text()) for f in sorted(pending.glob(f"*{harness._PURGE_PENDING_SUFFIX}"))]
+
+
+def _owe(root: Path, roots: list[str], fanned: list[str] = (), *, floor: int | None = None, first: int) -> None:
+    pending = root / "logs" / Path(harness._PURGE_PENDING_DIR).name
+    pending.mkdir(parents=True, exist_ok=True)
+    body = {"roots": roots, "fanned": list(fanned), "floor": floor, "first": first}
+    (pending / f"{roots[0]}{harness._PURGE_PENDING_SUFFIX}").write_text(json.dumps(body))
+
+
+def test_a_kept_card_is_owed_and_the_next_run_deletes_it_once_it_settles(tmp_path: Path) -> None:
+    """A fan-out card still running at the purge would reach the next repetition's digest (#4658)."""
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_parent", "done", creator=None)
+    _purge_card(kb, "t_c1", "running", creator="t_parent", attributed_to="t_parent")
+    kb.commit()
+    _card_files(tmp_path, "t_c1")
+
+    assert _run_purge(tmp_path, ["t_parent"], ["t_c1"]) == [
+        "kept t_parent", "kept t_c1", "pending t_parent", "pending t_c1", "purged",
+    ]
+    (owed,) = _owed(tmp_path)
+    # Kept cards were already sorted as the run's own: taken as given next time.
+    assert owed["roots"] == ["t_parent", "t_c1"] and owed["fanned"] == [] and owed["floor"] is None
+
+    # Still running at the next run's start: owed again, first-owed time kept.
+    assert _run_purge(tmp_path, []) == ["kept t_parent", "kept t_c1", "pending t_parent", "pending t_c1", "purged"]
+    (again,) = _owed(tmp_path)
+    assert again["first"] == owed["first"]
+    # t_c1's creator is not running, but t_c1 is: its worker still has its files.
+    assert _has_files(tmp_path, "t_c1")
+
+    kb.execute("UPDATE tasks SET status = 'done' WHERE id = 't_c1'")
+    kb.commit()
+    assert _run_purge(tmp_path, []) == ["purged"]
+    assert _owed(tmp_path) == []
+    assert not {r[0] for r in kb.execute("SELECT id FROM tasks")} & {"t_parent", "t_c1"}
+    assert not _has_files(tmp_path, "t_c1")
+
+
+def test_an_owed_card_the_next_runs_front_door_hands_back_is_still_owed(tmp_path: Path) -> None:
+    """Each purge keeps its own floor: older than the run is foreign to it, not to the purge that kept it."""
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_x", "running")
+    _stamp(kb, {"t_x": _FLOOR - 1})
+    assert _run_purge(tmp_path, ["t_x"]) == ["kept t_x", "pending t_x", "purged"]
+
+    kb.execute("UPDATE tasks SET status = 'done' WHERE id = 't_x'")
+    kb.commit()
+    # The next run's create returned t_x by its idempotency key, so it is among that run's roots.
+    # Not "foreign": the earlier purge's debt takes it, so nothing is left behind to warn of.
+    assert _run_purge(tmp_path, ["t_x"], floor=_FLOOR) == ["purged"]
+    assert kb.execute("SELECT COUNT(*) FROM tasks WHERE id = 't_x'").fetchone() == (0,)
+    assert _owed(tmp_path) == []
+
+
+def test_an_owed_purge_whose_rewrite_fails_keeps_its_old_file(tmp_path: Path) -> None:
+    """A full data volume must not erase the debt: the old file goes only once the new one is written."""
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_x", "running")
+    kb.commit()
+    _owe(tmp_path, ["t_x"], first=int(time.time()))
+    disk_full = "import os\ndef _full(*a):\n    raise OSError('No space left on device')\nos.replace = _full\n"
+
+    assert _run_purge(tmp_path, [], prelude=disk_full) == ["kept t_x", "purged"]
+    (owed,) = _owed(tmp_path)
+    assert owed["roots"] == ["t_x"]
+    pending = tmp_path / "logs" / Path(harness._PURGE_PENDING_DIR).name
+    assert [f.name for f in pending.iterdir() if f.name.startswith(".")] == []
+
+
+def test_a_root_an_earlier_purge_still_keeps_is_owed_not_foreign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Handed back by the next run's front door while still running: owed, and logged as owed only."""
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_x", "running")
+    _stamp(kb, {"t_x": _FLOOR - 1})
+    _owe(tmp_path, ["t_x"], first=int(time.time()))
+
+    out = _run_purge(tmp_path, ["t_x"], floor=_FLOOR)
+    assert out == ["kept t_x", "pending t_x", "purged"]
+
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: "\n".join(out) + "\n")
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        harness._purge_card_state(["t_x"], 5.0, floor=_FLOOR)
+    assert "owed to a later purge" in caplog.text and "left cards" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"roots": ["t_1"], "fanned": [], "floor": None, "first": 1e999},
+        {"roots": [""], "fanned": [], "floor": None, "first": 0},
+        {"roots": [""], "fanned": [], "floor": None, "first": 2_000_000_000},
+        {"roots": ["../attachments"], "fanned": [], "floor": None, "first": 2_000_000_000},
+        {"roots": [".."], "fanned": [], "floor": None, "first": 2_000_000_000},
+        {"roots": ["t_1"], "fanned": ["."], "floor": None, "first": 2_000_000_000},
+        {"roots": ["t_1"], "fanned": ["t 2"], "floor": None, "first": 2_000_000_000},
+        {"roots": ["t_1"], "fanned": [], "floor": "1700000000", "first": 2_000_000_000},
+        ["t_1"],
+        # Deep enough for RecursionError, which is no ValueError.
+        pytest.param("[" * 1_000_000, id="nested"),
+    ],
+)
+def test_an_owed_purge_that_is_not_card_ids_and_whole_times_is_dropped_unread(tmp_path: Path, body: Any) -> None:
+    """Anything with a shell on the volume can write here: nothing it writes may crash the script or widen a delete."""
+    _purge_board(tmp_path)
+    _card_files(tmp_path, "t_1")
+    pending = tmp_path / "logs" / Path(harness._PURGE_PENDING_DIR).name
+    pending.mkdir()
+    (pending / f"x{harness._PURGE_PENDING_SUFFIX}").write_text(body if isinstance(body, str) else json.dumps(body))
+
+    assert _run_purge(tmp_path, []) == ["purged"]
+    assert _owed(tmp_path) == [] and _has_files(tmp_path, "t_1")
+
+
+def test_an_owed_purge_stamped_in_the_future_still_ages_out(tmp_path: Path) -> None:
+    """A first-owed time ahead of the pod's clock counts as now, so the 24 h limit still runs."""
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_x", "running")
+    kb.commit()
+    _owe(tmp_path, ["t_x"], first=10_000_000_000_000_000_000)
+
+    assert _run_purge(tmp_path, []) == ["kept t_x", "pending t_x", "purged"]
+    (owed,) = _owed(tmp_path)
+    assert owed["first"] <= int(time.time())
+
+
+def test_a_retried_card_kept_but_not_re_owed_is_still_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The volume refused the re-owe, so no ``pending`` line: ``kept`` alone still says it is on the board."""
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: "kept t_x\npurged\n")
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        harness._retry_pending_purges(5.0)
+    assert "cards t_x, left by an earlier run's purge, are still on the board" in caplog.text
+
+
+def test_an_owed_purge_keeps_every_id_the_harness_accepts(tmp_path: Path) -> None:
+    """Held to the harness's own id grammar: an id with ``.`` or ``:`` is owed, not dropped with its file."""
+    kb = _purge_board(tmp_path)
+    for tid in ("t_a.b", "t_c:d"):
+        _purge_card(kb, tid, "running")
+    kb.commit()
+    _owe(tmp_path, ["t_a.b", "t_c:d"], first=int(time.time()))
+
+    assert _run_purge(tmp_path, []) == ["kept t_a.b", "kept t_c:d", "pending t_a.b", "pending t_c:d", "purged"]
+
+
+def test_an_owed_dot_dot_id_is_dropped_even_with_a_row_to_delete(tmp_path: Path) -> None:
+    """Were it taken, deleting its row would unlink ``attachments/..``: the whole kanban tree, board included."""
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "..", "done")
+    kb.commit()
+    _card_files(tmp_path, "t_1")
+    _owe(tmp_path, [".."], first=int(time.time()))
+    (tmp_path / "logs" / Path(harness._PURGE_PENDING_DIR).name / f"..{harness._PURGE_PENDING_SUFFIX}").rename(
+        tmp_path / "logs" / Path(harness._PURGE_PENDING_DIR).name / f"dots{harness._PURGE_PENDING_SUFFIX}"
+    )
+
+    assert _run_purge(tmp_path, []) == ["purged"]
+    assert _has_files(tmp_path, "t_1") and (tmp_path / "kanban.db").exists()
+    assert kb.execute("SELECT COUNT(*) FROM tasks WHERE id = '..'").fetchone() == (1,)
+
+
+def test_the_runs_own_ids_never_reach_a_path_as_a_bare_dot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``_TASK_ID_RE`` admits ``..``; joined to the attachments directory it would name its parent."""
+    scripts: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: scripts.append(script) or "purged\n")
+    harness._purge_card_state(["..", "."], 5.0)
+    assert scripts == []
+    harness._purge_card_state(["t_1", ".."], 5.0, ["."])
+    (purge,) = scripts
+    assert purge.endswith(" ".join(harness._shell_quote(a) for a in harness._purge_argv(["t_1"])))
+
+
+def test_the_owe_script_leaves_no_temp_file_when_its_write_fails(tmp_path: Path) -> None:
+    """``mv`` failing (a full or read-only volume) must not strand a ``.<hex>`` file the retry never reads."""
+    pending = tmp_path / "pending"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "mv").write_text("#!/bin/sh\nexit 1\n")
+    (bin_dir / "mv").chmod(0o755)
+    script = harness._owe_script(["t_1"], [], None).replace(harness._PURGE_PENDING_DIR, str(pending))
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
+    proc = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, env=env)
+    assert harness._PURGE_PENDING_PRESENT not in proc.stdout
+    assert list(pending.iterdir()) == []
+
+
+def test_a_marker_with_no_id_is_skipped() -> None:
+    assert harness._purge_marked(["abandoned ", "abandoned", "abandoned t_1", "pending t_2"], "abandoned") == ["t_1"]
+
+
+def test_a_card_owed_again_keeps_its_earliest_owed_time(tmp_path: Path) -> None:
+    """Named again by a run that could not read its clock: the 24 h limit runs from the first debt, not this one."""
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_x", "running")
+    kb.commit()
+    long_ago = int(time.time()) - 3600
+    _owe(tmp_path, ["t_x"], first=long_ago)
+
+    assert _run_purge(tmp_path, ["t_x"]) == ["kept t_x", "pending t_x", "purged"]
+    (owed,) = _owed(tmp_path)
+    assert owed["first"] == long_ago
+
+
+def test_a_retried_purge_that_finds_a_card_not_its_own_is_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: "foreign t_old\nforeign t_cron\npurged\n")
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        harness._retry_pending_purges(5.0)
+    assert "left cards t_old, t_cron on the board for good" in caplog.text
+
+
+def test_a_purge_whose_board_step_failed_is_retried_under_its_own_rules(tmp_path: Path) -> None:
+    """The retry keeps the failed purge's floor and creator check: a stranger's card is still left alone."""
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_old", "done")
+    _purge_card(kb, "t_mine", "done")
+    _purge_card(kb, "t_mine_kid", "done", creator="t_mine", attributed_to="t_mine")
+    _purge_card(kb, "t_cron", "done", attributed_to="t_mine")
+    _stamp(kb, {"t_old": _FLOOR - 1, "t_mine": _FLOOR, "t_mine_kid": _FLOOR, "t_cron": _FLOOR})
+    holder = sqlite3.connect(tmp_path / "kanban.db", isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        out = _run_purge(tmp_path, ["t_old", "t_mine"], ["t_mine_kid", "t_cron"], floor=_FLOOR, busy="0")
+    finally:
+        holder.execute("ROLLBACK")
+    assert out[-1].startswith("rows kept: ")
+    (owed,) = _owed(tmp_path)
+    assert owed["roots"] == ["t_old", "t_mine"] and owed["fanned"] == ["t_mine_kid", "t_cron"]
+    assert owed["floor"] == _FLOOR
+
+    assert _run_purge(tmp_path, []) == ["foreign t_old", "foreign t_cron", "purged"]
+    assert {r[0] for r in kb.execute("SELECT id FROM tasks")} >= {"t_old", "t_cron"}
+    assert not {r[0] for r in kb.execute("SELECT id FROM tasks")} & {"t_mine", "t_mine_kid"}
+    assert _owed(tmp_path) == []
+
+
+def test_an_owed_purge_past_its_age_is_abandoned_and_a_garbled_one_dropped(tmp_path: Path) -> None:
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_stale", "done")
+    kb.commit()
+    _owe(tmp_path, ["t_stale"], first=int(time.time()) - harness._PURGE_PENDING_MAX_AGE_SECONDS - 60)
+    garbled = tmp_path / "logs" / Path(harness._PURGE_PENDING_DIR).name / f"t_x{harness._PURGE_PENDING_SUFFIX}"
+    garbled.write_text("{not json")
+
+    assert _run_purge(tmp_path, []) == ["abandoned t_stale", "purged"]
+    assert not garbled.exists() and _owed(tmp_path) == []
+    assert kb.execute("SELECT COUNT(*) FROM tasks WHERE id = 't_stale'").fetchone() == (1,)
+
+
+def test_a_purge_that_printed_nothing_is_owed_from_the_shell(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """No python, or the exec timed out: nothing in the pod wrote the purge down, so the harness does."""
+    scripts: list[str] = []
+    replies = iter(["", f"{harness._PURGE_PENDING_PRESENT}\n"])
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: scripts.append(script) or next(replies))
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        harness._purge_card_state(["t_1"], 5.0, ["t_kid"])
+    assert len(scripts) == 2 and _is_purge(scripts[0])
+    assert harness._PURGE_PENDING_DIR in scripts[1] and "'[\"t_1\"]' '[\"t_kid\"]' 'null'" in scripts[1]
+    assert "could not delete the board rows of cards t_1, t_kid; owed to a later purge" in caplog.text
+
+
+def test_the_pod_clock_script_sees_only_a_pending_file_younger_than_the_purge_gives_up_at(tmp_path: Path) -> None:
+    """A pending file the retry could never clear must not mark every later repetition for good:
+    one older than the purge's own 24 h limit is not reported, a fresh one is, and a pod with no
+    ``find`` still sees any file (the retry is never silently skipped)."""
+    pending = tmp_path / "pending"
+    pending.mkdir()
+    script = harness._POD_CLOCK_SCRIPT.replace(harness._PURGE_PENDING_DIR, str(pending))
+
+    def run(path: str) -> list[str]:
+        out = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, env={"PATH": path}, check=True)
+        return out.stdout.split()[1:]
+
+    stale = pending / f"old{harness._PURGE_PENDING_SUFFIX}"
+    stale.write_text("{}")
+    old = time.time() - harness._PURGE_PENDING_MAX_AGE_SECONDS - 3600
+    os.utime(stale, (old, old))
+    assert run("/usr/bin:/bin") == []
+
+    (pending / f"new{harness._PURGE_PENDING_SUFFIX}").write_text("{}")
+    assert run("/usr/bin:/bin") == [harness._PURGE_PENDING_PRESENT]
+
+    (pending / f"new{harness._PURGE_PENDING_SUFFIX}").unlink()
+    no_find = tmp_path / "bin"
+    no_find.mkdir()
+    for tool in ("date", "head"):
+        (no_find / tool).symlink_to(subprocess.run(["/usr/bin/which", tool], capture_output=True, text=True).stdout.strip())
+    assert run(str(no_find)) == [harness._PURGE_PENDING_PRESENT]
+
+
+def test_the_owe_script_writes_what_the_purge_script_reads(tmp_path: Path) -> None:
+    """The shell's file and the script's agree: a shell-owed purge is retried like any other."""
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_mine", "done")
+    _stamp(kb, {"t_mine": _FLOOR})
+    pending = tmp_path / "logs" / Path(harness._PURGE_PENDING_DIR).name
+    script = harness._owe_script(["t_mine"], [], _FLOOR).replace(harness._PURGE_PENDING_DIR, str(pending))
+    env = {"PATH": "/usr/bin:/bin"}
+    proc = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, env=env, check=True)
+    assert proc.stdout.split() == [harness._PURGE_PENDING_PRESENT]
+    (owed,) = _owed(tmp_path)
+    assert owed["roots"] == ["t_mine"] and owed["floor"] == _FLOOR and owed["first"] > _FLOOR
+
+    assert _run_purge(tmp_path, []) == ["purged"]
+    assert kb.execute("SELECT COUNT(*) FROM tasks WHERE id = 't_mine'").fetchone() == (0,)
+
+
+def test_a_run_retries_owed_purges_before_its_agent_is_invoked(
+    stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    turns_at_retry: list[int] = []
+
+    def _shell(script: str, timeout: float) -> str:
+        if script == harness._POD_CLOCK_SCRIPT:
+            return f"{_FLOOR}\n{harness._PURGE_PENDING_PRESENT}\n"
+        if _is_purge(script) and script.endswith(" ".join(harness._shell_quote(a) for a in harness._purge_argv([]))):
+            turns_at_retry.append(len(stub_agent.requests))
+            return "kept t_prev\npending t_prev\npurged\n"
+        return ""
+
+    monkeypatch.setattr(harness, "_agent_shell", _shell)
+    stub_agent.turns = [_turn(_text("No delegation needed; the answer is 42."))]
+
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        result = KubeAgentsHarness().run("What is six times seven?")
+
+    assert turns_at_retry == [0]
+    assert "cards t_prev, left by an earlier run's purge, are still on the board" in caplog.text
+    # #4658: t_prev's summary can reach this run's digest, so the record says it is not independent.
+    (marker,) = [e for e in result.errors if harness.NOT_INDEPENDENT_MARKER in e]
+    assert marker.startswith(f"{harness.NOT_INDEPENDENT_MARKER}: cards t_prev, which an earlier run's purge owed")
+
+
+def test_a_run_whose_owed_purges_all_cleared_is_not_marked(
+    stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The twin: the retry deleted everything owed, so nothing of an earlier run is left to read."""
+    def _shell(script: str, timeout: float) -> str:
+        if script == harness._POD_CLOCK_SCRIPT:
+            return f"{_FLOOR}\n{harness._PURGE_PENDING_PRESENT}\n"
+        return "purged\n" if _is_purge(script) else ""
+
+    monkeypatch.setattr(harness, "_agent_shell", _shell)
+    stub_agent.turns = [_turn(_text("No delegation needed; the answer is 42."))]
+
+    result = KubeAgentsHarness().run("What is six times seven?")
+
+    assert not any(harness.NOT_INDEPENDENT_MARKER in e for e in result.errors), result.errors
+
+
+@pytest.mark.parametrize(
+    ("out", "want"),
+    [
+        ("purged\n", None),
+        ("foreign t_old\npurged\n", None),
+        ("kept t_x\npending t_x\npurged\n", "cards t_x, which an earlier run's purge owed"),
+        ("", "the retry of the purges earlier runs left pending failed"),
+        ("kept t_x\n", "cards t_x, which an earlier run's purge owed"),
+    ],
+)
+def test_a_retry_returns_why_the_run_is_not_independent(
+    monkeypatch: pytest.MonkeyPatch, out: str, want: str | None
+) -> None:
+    """A card still owed, or a retry that never finished, is a reason; a clean retry, or a card the
+    floor leaves for good (an earlier run's that was never owed, already warned about), is not."""
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: out)
+    got = harness._retry_pending_purges(5.0)
+    assert got == want if want is None else got.startswith(want)
+
+
+def test_a_record_is_marked_not_independent_on_one_line_naming_each_cause() -> None:
+    """A second cause joins the one line; an earlier cause (the pre-run retry's, added after the
+    run returns) leads, so the record names what happened first first."""
+    result = AgentResult(output="", trajectory=[], errors=["something else"])
+    harness._mark_not_independent(result, "the wait's")
+    harness._mark_not_independent(result, "the retry's", earlier=True)
+    assert result.errors == ["something else", f"{harness.NOT_INDEPENDENT_MARKER}: the retry's; and the wait's"]
+    harness._mark_not_independent(result, "a later one")
+    assert result.errors[1].endswith("; and the wait's; and a later one")
+    assert sum(harness.NOT_INDEPENDENT_MARKER in e for e in result.errors) == 1
+
+
+def test_the_pod_clock_read_is_the_floor_or_none(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # "²" is a digit to str.isdigit() and not to int(): it must not raise out of run().
+    flagged = f"1700000000\n{harness._PURGE_PENDING_PRESENT}\n"
+    flag_only = f"{harness._PURGE_PENDING_PRESENT}\n"
+    replies = iter(["1700000000\n", flagged, "", "Error from server\n", "\u00b2\n", flag_only])
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: next(replies))
+    assert harness._pod_start() == (_FLOOR, False)
+    assert harness._pod_start() == (_FLOOR, True)
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        assert harness._pod_start() == (None, False)
+        assert harness._pod_start() == (None, False)
+        assert harness._pod_start() == (None, False)
+        # date printed nothing: the clock is unread, but the owed purge is still seen.
+        assert harness._pod_start() == (None, True)
+    assert caplog.text.count("could not read the agent pod's clock") == 4
+
+
+def _clocked_pod(
+    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+) -> tuple[list[str], list[int]]:
+    """An agent pod whose clock reads ``_FLOOR``; returns the scripts and, per clock read, the turns sent."""
+    scripts: list[str] = []
+    turns_before_clock: list[int] = []
+
+    def _shell(script: str, timeout: float) -> str:
+        scripts.append(script)
+        if script == harness._POD_CLOCK_SCRIPT:
+            turns_before_clock.append(len(stub_agent.requests))
+            return f"{_FLOOR}\n"
+        return ""
+
+    monkeypatch.setattr(harness, "_agent_shell", _shell)
+    return scripts, turns_before_clock
+
+
+def test_the_pod_clock_is_read_before_the_agent_and_floors_the_purge(
+    stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts, turns_before_clock = _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("done", result=_RCA_RESULT)]
+
+    KubeAgentsHarness().run("Find the root cause.")
+
+    assert turns_before_clock == [0]
+    (purge,) = [s for s in scripts if _is_purge(s)]
+    floored = harness._purge_argv([_TASK_ID], floor=_FLOOR)
+    assert purge.endswith(" ".join(harness._shell_quote(a) for a in floored))
+
+
+def test_a_transport_exhausted_run_floors_its_purge_too(
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The paths that purge without settling carry the floor as well."""
+    scripts, _ = _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("done")]
+    stub_agent.fail_on = frozenset(range(2, 2 + harness._MAX_TRANSPORT_FAILURES))
+    stub_agent.fail_on_status = 429
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    (purge,) = [s for s in scripts if _is_purge(s)]
+    assert purge.endswith(" ".join(harness._shell_quote(a) for a in harness._purge_argv([_TASK_ID], floor=_FLOOR)))
+
+
+def _fan_out_capture(monkeypatch: pytest.MonkeyPatch, root: str, child: str, child_status: str = "done") -> None:
+    """A worker capture in which ``root``'s worker fanned out ``child``, which is ``child_status``."""
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, cards, to: harness.worker_trajectory.WorkerCapture(
+        summary={"cards": [
+            {"task": root, "status": "done", "fanned_out": [child], "children": [child]},
+            {"task": child, "status": child_status, "fanned_out": [], "children": []},
+        ]},
+    ))
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: pytest.fail(f"archived {ids}"))
+
+
+def test_a_purge_without_a_settle_takes_the_fan_out_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1730: the paths that end a run without settling it purged only their roots, so a child a
+    worker fanned out (a Cluster Agent profile's card) stayed in that profile's digest."""
+    _fan_out_capture(monkeypatch, "t_root", "t_kid")
+    calls: list[tuple[list[str], list[str], int | None]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned), floor)))
+    harness._purge_with_fan_out(["t_root"], 5.0, _FLOOR)
+    assert calls == [(["t_root"], ["t_kid"], _FLOOR)]
+
+
+@pytest.mark.parametrize("capture", [lambda shell, cards, to: None, "raises"])
+def test_a_fan_out_that_cannot_be_read_still_purges_the_roots(monkeypatch: pytest.MonkeyPatch, capture: object) -> None:
+    """No capture (or one that raises) is the roots-only purge these paths did before, never none."""
+    def boom(shell, cards, to):
+        raise RuntimeError("board gone")
+
+    monkeypatch.setattr(harness.worker_trajectory, "capture", boom if capture == "raises" else capture)
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+    harness._purge_with_fan_out(["t_root"], 5.0, None)
+    assert calls == [(["t_root"], [])]
+
+
+def test_a_fanned_out_child_still_running_is_archived_before_the_purge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A card that ended can have a child that has not; the purge keeps a running card, so it is
+    archived first, as the session-door path always did."""
+    _fan_out_capture(monkeypatch, "t_root", "t_kid", child_status="running")
+    order: list[str] = []
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: order.append(f"archive {ids}"))
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: order.append(f"purge {ids} {list(fanned)}"))
+    harness._purge_with_fan_out(["t_root"], 5.0, _FLOOR)
+    assert order == ["archive ['t_kid']", "purge ['t_root'] ['t_kid']"]
+
+
+def test_a_path_whose_board_just_failed_skips_the_fan_out_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``read_fan_out=False``: no capture (it would most likely fail too), the roots-only purge."""
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda *a: pytest.fail("read the fan-out"))
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+    harness._purge_with_fan_out(["t_root"], 5.0, None, read_fan_out=False)
+    assert calls == [(["t_root"], [])]
+
+
+def test_no_cards_is_no_purge(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(harness, "_purge_card_state", lambda *a, **k: pytest.fail("purged nothing"))
+    harness._purge_with_fan_out([], 5.0, None)
+
+
+def test_an_infra_status_turn_purges_the_cards_its_worker_fanned_out(
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The status-turn infrastructure path ends the run unsettled; its purge follows the fan-out now."""
+    _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("done")]
+    stub_agent.fail_on = frozenset({2})
+    stub_agent.fail_on_status = 502
+    stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+    _fan_out_capture(monkeypatch, _TASK_ID, "t_cluster_kid")
+    # The give-up paths archive an outstanding root first; what is purged is the point here.
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: None)
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert calls == [([_TASK_ID], ["t_cluster_kid"])]
+
+
+def test_a_transport_exhausted_run_purges_the_cards_its_worker_fanned_out(
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("done")]
+    stub_agent.fail_on = frozenset(range(2, 2 + harness._MAX_TRANSPORT_FAILURES))
+    stub_agent.fail_on_status = 429
+    _fan_out_capture(monkeypatch, _TASK_ID, "t_cluster_kid")
+    # The give-up paths archive an outstanding root first; what is purged is the point here.
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: None)
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert calls == [([_TASK_ID], ["t_cluster_kid"])]
+
+
+@pytest.mark.parametrize("give_up", ["infra_status_turn", "transport_exhausted"])
+def test_a_root_still_running_is_archived_before_a_give_up_purge(
+    give_up: str,
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A still-running root is kept by the purge, and could file a child no purge knows about
+    (the #1730 leak): both status-turn give-up paths archive it before purging."""
+    _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("running")]
+    if give_up == "infra_status_turn":
+        stub_agent.fail_on = frozenset({2})
+        stub_agent.fail_on_status = 502
+        stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+    else:
+        stub_agent.fail_on = frozenset(range(2, 2 + harness._MAX_TRANSPORT_FAILURES))
+        stub_agent.fail_on_status = 429
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, cards, to: harness.worker_trajectory.WorkerCapture(
+        summary={"cards": [
+            {"task": _TASK_ID, "status": "running", "fanned_out": ["t_cluster_kid"], "children": ["t_cluster_kid"]},
+            {"task": "t_cluster_kid", "status": "done", "fanned_out": [], "children": []},
+        ]},
+    ))
+    order: list[str] = []
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: order.append(f"archive {list(ids)}"))
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: order.append(f"purge {list(ids)} {list(fanned)}"))
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert order[0] == f"archive {[_TASK_ID]}", order
+    assert order[-1] == f"purge {[_TASK_ID]} ['t_cluster_kid']", order
+
+
+def test_an_infra_status_turn_floors_its_purge_too(
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A status turn the endpoint marks infrastructure purges at once, with the floor."""
+    scripts, _ = _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("done")]
+    stub_agent.fail_on = frozenset({2})
+    stub_agent.fail_on_status = 502
+    stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert len(stub_agent.requests) == 2
+    (purge,) = [s for s in scripts if _is_purge(s)]
+    assert purge.endswith(" ".join(harness._shell_quote(a) for a in harness._purge_argv([_TASK_ID], floor=_FLOOR)))
+
+
+def test_an_unfloored_purge_clears_the_runs_files_from_the_shell_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no floor every root is the run's own, so its files go even if python never starts."""
+    scripts: list[str] = []
+    # Both scripts ran ("purged"), so the floored one needs no shell fallback.
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: scripts.append(script) or "purged\n")
+    harness._purge_card_state(["t_1"], 5.0)
+    harness._purge_card_state(["t_1"], 5.0, floor=1_700_000_000)
+    unfloored, floored = scripts
+    assert unfloored.index(f"rm -rf {harness._ATTACHMENTS_DIR}") < unfloored.index("-c ")
+    # With a floor a root may not be the run's, so only the script may delete its files.
+    assert "rm -rf" not in floored
+
+
+def test_a_root_older_than_the_floor_is_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """It may be an earlier repetition's leftover, which nothing purges now."""
+    monkeypatch.setattr(
+        harness, "_agent_shell", lambda script, timeout: "foreign t_old\nforeign t_adopted\npurged\n"
+    )
+    with caplog.at_level("INFO", logger="kube_agents_bench.harness"):
+        harness._purge_card_state(["t_old", "t_new"], 5.0, ["t_adopted"], floor=1_700_000_000)
+    warned = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warned) == 1 and "t_old" in warned[0] and "t_adopted" not in warned[0]
+    assert any("t_adopted" in r.getMessage() for r in caplog.records if r.levelname == "INFO")
+
+
+def test_a_purge_that_cannot_reach_the_board_is_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: "kept t_1\n")
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        harness._purge_card_state(["t_1", "t_2"], 5.0)
+    assert "cards t_1 were still running" in caplog.text
+    assert "could not delete the board rows of cards t_1, t_2" in caplog.text
+
+
+def test_settle_purges_the_cards_the_workers_fanned_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Cluster Agent profile outlives the run, so its cards' digest leaks too.
+
+    Only cards the run's workers filed: a card linked under one is left alone.
+    """
+    monkeypatch.setattr(harness, "_worker_logs", lambda awaited, to: {})
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, awaited, to: harness.worker_trajectory.WorkerCapture(
+        summary={"cards": [
+            {"task": "t_1", "fanned_out": ["t_child"], "children": ["t_child", "t_linked"]},
+            {"task": "t_child", "fanned_out": ["t_grandchild"], "children": ["t_grandchild"]},
+            {"task": "t_grandchild", "fanned_out": [], "children": []},
+            # Reached through a predecessor link only: someone else's card.
+            {"task": "t_linked", "fanned_out": ["t_linked_kid"], "children": ["t_linked_kid"]},
+            {"task": "t_linked_kid", "fanned_out": [], "children": []},
+        ]},
+    ))
+    monkeypatch.setattr(harness, "_agent_shell", lambda cmd, to: "")
+    calls: list[tuple[list[str], list[str], int | None]] = []
+    monkeypatch.setattr(
+        harness, "_purge_card_state",
+        lambda ids, to, fanned_out=(), floor=None: calls.append((list(ids), list(fanned_out), floor)),
+    )
+
+    res = harness.AgentResult(output="ok", trajectory=[{"name": "kanban_create"}])
+    harness.KubeAgentsHarness._settle(res, [], ["t_1"], floor=1700000000)
+
+    # The run's own card is checked against the floor; the fan-out against hermes' record.
+    assert calls == [(["t_1"], ["t_child", "t_grandchild"], 1700000000)]
 
 
 def test_artifacts_are_read_before_the_card_state_is_purged(
@@ -3804,27 +6015,34 @@ def test_artifacts_are_read_before_the_card_state_is_purged(
     KubeAgentsHarness().run("Find the root cause.")
 
     kinds = [
-        "purge" if "rm -rf" in s else "board" if board.BOARD_PRESENT in s else "read"
+        "purge" if _is_purge(s) else "board" if board.BOARD_PRESENT in s else
+        "clock" if s == harness._POD_CLOCK_SCRIPT else "owe" if harness._PURGE_PENDING_DIR in s else "read"
         for s in no_cluster_exec
     ]
-    # The board read of the one poll (unanswered here, so the status turn
-    # follows), then three reads: the artifact listing, the card's worker log
-    # (for the worker_commands check), then the workers' session stores (for
-    # the worker trajectory); the purge comes after all of them.
-    assert kinds == ["board", "read", "read", "read", "purge"]
-    assert harness._LOGS_DIR in no_cluster_exec[2]
-    assert worker_trajectory.CAPTURE_PRESENT in no_cluster_exec[3]
+    # The pod clock at the run's start, the board read of the one poll
+    # (unanswered here, so the status turn follows), then the artifact
+    # listing, settle's read of the cards' end state (#4998), the card's
+    # worker log (for the worker_commands check), then the workers' session
+    # stores (for the worker trajectory); the purge comes after all of them.
+    # The stub pod prints nothing, so the purge is owed.
+    assert kinds == ["clock", "board", "read", "board", "read", "read", "purge", "owe"]
+    assert harness._LOGS_DIR in no_cluster_exec[4]
+    assert worker_trajectory.CAPTURE_PRESENT in no_cluster_exec[5]
 
 
-def test_a_run_that_delegates_nothing_touches_no_pod(
+def test_a_run_that_delegates_nothing_reads_nothing_and_purges_nothing(
     stub_agent: _StubAgentServer, no_cluster_exec: list[str]
 ) -> None:
-    """No card means no artifacts and nothing to clear, so no exec at all."""
+    """No card means no artifacts and nothing to clear: the only exec is the run-start clock read.
+
+    The clock is read before the agent is invoked, when nobody knows yet
+    whether it will file a card (:func:`harness._pod_start`).
+    """
     stub_agent.turns = [_turn(_text("No delegation needed; the answer is 42."))]
 
     result = KubeAgentsHarness().run("What is six times seven?")
 
-    assert no_cluster_exec == []
+    assert no_cluster_exec == [harness._POD_CLOCK_SCRIPT]
     assert not result.has_errors()
 
 
@@ -3886,6 +6104,58 @@ def test_run_stamps_the_wall_clock_start_on_the_stash(
     assert before <= snap.started_at <= after
 
 
+def test_run_takes_the_brokers_first_reading_for_a_profile_ask_alone(
+    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+) -> None:
+    """``broker_vcs_request`` compares its own reading with the one the harness
+    took before the prompt went out. Only a profile ask pays for that read; a
+    reading that failed is stashed as it came and fails nothing here."""
+    asked: list[str] = []
+    reading = {"counts": {}, "pods": {}, "ended": [], "gaps": ["could not list the broker pods: no cluster"]}
+
+    def first_reading(prompt: str) -> dict:
+        asked.append(prompt)
+        return reading
+
+    monkeypatch.setattr(broker_vcs_request, "first_reading", first_reading)
+
+    KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+    assert asked == []
+    assert transcript.get().broker_vcs_first is None
+
+    ask = "[bench:profile name=cluster project=p location=l cluster=c] Which write mode has this install?"
+    result = KubeAgentsHarness().run(ask)
+    assert asked == [ask]
+    assert transcript.get().broker_vcs_first == reading
+    # The api transport refuses a profile ask; the reading's gap is not that error.
+    assert "no cluster" not in " ".join(str(error) for error in result.errors)
+
+
+def test_run_takes_the_confinement_first_reading_for_a_profile_ask_alone(
+    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+) -> None:
+    """``broker_confinement`` compares its own reading with the one the harness
+    took before the prompt went out, beside the version-control one. Only a
+    profile ask pays for it."""
+    asked: list[str] = []
+    reading = {"counts": {}, "pods": {}, "ended": [], "gaps": ["could not list the broker pods: no cluster"]}
+
+    def first_reading(prompt: str) -> dict:
+        asked.append(prompt)
+        return reading
+
+    monkeypatch.setattr(broker_confinement, "first_reading", first_reading)
+
+    KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+    assert asked == []
+    assert transcript.get().broker_confinement_first is None
+
+    ask = "[bench:profile name=cluster project=p location=l cluster=c] List this cluster's node pools."
+    KubeAgentsHarness().run(ask)
+    assert asked == [ask]
+    assert transcript.get().broker_confinement_first == reading
+
+
 def test_an_errored_run_still_stamps_a_start(
     monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
 ) -> None:
@@ -3901,6 +6171,10 @@ def test_an_errored_run_still_stamps_a_start(
 
 
 # --- The card-wake replays (kube_agents_bench.card_wake) ----------------------
+#
+# The replay sends its turns from inside the agent pod (#10235): every exec is
+# answered by _ReplayPod, and the agent API door (stub_agent, where a test
+# names it) must see nothing.
 
 _REPLAY_PROMPT = """[bench:slack-question-wake]
 title: Check checkout-gateway's restarts
@@ -3910,352 +6184,713 @@ answer: seeded-b
 """
 _REPLAY_CARD = "t_5e1ec7ed"
 _REPLAY_WAKE = f"[kanban] Task {_REPLAY_CARD} blocked; needs attention."
+_REPLAY_ANSWER_REPLY = "Passed seeded-b to the card."
+_REPLAY_SESSION = re.compile(r"\Aa2a-ctx-devops-bench-[0-9a-f]{32}\Z")
+_TURN_ARG_NAMES = (
+    "sentinel", "hermes_root", "data_root", "store", "model", "session", "wake", "headers",
+    "budget", "retry_statuses", "retry_delays", "columns", "failure_header", "text",
+)
 
 
 _REPLAY_SETTLED = {"status": "ready", "comments": [{"author": "default", "body": "seeded-b"}]}
 
 
-def _replay_shell(scripts: list[str], plant_reply: str | None = None):
-    """A stand-in for ``_agent_shell`` answering the plant and archive scripts."""
-    planted = json.dumps({"card": _REPLAY_CARD, "wake": _REPLAY_WAKE, "posted": 1, "error": None})
-    read = json.dumps({"card": _REPLAY_CARD, **_REPLAY_SETTLED, "error": None})
-    archived = json.dumps({"archived": True, "cards": [_REPLAY_CARD], "error": None})
+def _turn_ok(reply: str, row: dict[str, int] | None = None) -> dict[str, Any]:
+    """What the in-pod turn script prints for an answered turn."""
+    return {
+        "status": 200, "reply": reply, "usage": {"prompt_tokens": 120, "completion_tokens": 3, "total_tokens": 123},
+        "hermes": None, "failure_reason": None, "detail": None, "tokens": row, "seconds": 1.5,
+        "transport": None, "error": None,
+    }
 
-    def shell(script: str, timeout: float) -> str:
-        scripts.append(script)
+
+def _turn_refused(status: int, reason: str | None = None, detail: str = "refused") -> dict[str, Any]:
+    return {
+        "status": status, "reply": None, "usage": None, "hermes": None, "failure_reason": reason, "detail": detail,
+        "tokens": None, "seconds": None, "transport": None, "error": None,
+    }
+
+
+class _ReplayPod:
+    """A stand-in for ``_agent_shell``: the plant, context, read and archive
+    scripts, the in-pod turns (answered from ``turns`` in order), and the one
+    read of each replay session (board.read_session_cards asked for its calls
+    too): its kanban calls (``calls``, by session order; ``calls_error`` says
+    the image's guard could not be read) and its cards (``filed``, by session
+    order), or ``board_reply`` verbatim. ``session_found`` is what the read
+    says about whether the store knows the session."""
+
+    def __init__(
+        self,
+        *,
+        plant_reply: str | None = None,
+        planted: dict[str, Any] | None = None,
+        turns: list[dict[str, Any] | str] | None = None,
+        settled: dict[str, Any] | None = None,
+        context_reply: str | None = None,
+        filed: list[list[str]] | None = None,
+        board_reply: str | None = None,
+        calls: list[list[dict[str, Any]]] | None = None,
+        calls_error: str | None = None,
+        session_found: bool = True,
+    ) -> None:
+        self.scripts: list[str] = []
+        self.sent: list[dict[str, Any]] = []
+        self.board_sessions: list[str] = []
+        self.plant_reply = plant_reply
+        self.planted = planted or {"card": _REPLAY_CARD, "wake": _REPLAY_WAKE, "posted": 1, "error": None}
+        self.turns = list(turns) if turns is not None else [_turn_ok("[SILENT]"), _turn_ok(_REPLAY_ANSWER_REPLY)]
+        self.settled = settled or _REPLAY_SETTLED
+        self.context_reply = context_reply
+        self.filed = list(filed or [])
+        self.board_reply = board_reply
+        self.calls = list(calls or [])
+        self.calls_error = calls_error
+        self.session_found = session_found
+        self.board_calls: list[str] = []
+
+    def __call__(self, script: str, timeout: float) -> str:
+        self.scripts.append(script)
+        if shlex.quote(card_wake._TURN_SCRIPT) in script:
+            tokens = shlex.split(script)
+            sent = dict(zip(_TURN_ARG_NAMES, tokens[tokens.index("-c") + 2 :]))
+            sent["headers"] = json.loads(sent["headers"])
+            sent["timeout"] = timeout
+            self.sent.append(sent)
+            reply = self.turns.pop(0)
+            return reply if isinstance(reply, str) else f"{card_wake.REPLAY_PRESENT}\n{json.dumps(reply)}"
+        if board.SESSION_CARDS_PRESENT in script:
+            tokens = shlex.split(script)
+            args = tokens[tokens.index("-c") + 2 :]
+            session = args[4]
+            self.board_sessions.append(session)
+            self.board_calls.append(args[10])
+            if self.board_reply is not None:
+                return self.board_reply
+            created = self.filed.pop(0) if self.filed else []
+            made = self.calls.pop(0) if self.calls else []
+            cards = {t: {"status": "running", "result": None, "summary": None, "block": None, "created_at": 1} for t in created}
+            payload = {
+                "session": self.session_found or bool(created), "sessions": [session], "created": created, "created_total": len(created),
+                "subscribed": [], "subscribed_total": 0, "cards": cards, "error": None,
+                "calls": None if self.calls_error else made, "calls_total": len(made), "calls_error": self.calls_error,
+            }
+            return f"{board.SESSION_CARDS_PRESENT}\n{json.dumps(payload)}"
         if card_wake.REPLAY_PRESENT not in script:
             return ""
         if "create_task" in script:
-            return plant_reply if plant_reply is not None else f"{card_wake.REPLAY_PRESENT}\n{planted}"
+            return self.plant_reply if self.plant_reply is not None else f"{card_wake.REPLAY_PRESENT}\n{json.dumps(self.planted)}"
+        if shlex.quote(card_wake._CONTEXT_SCRIPT) in script:
+            if self.context_reply is not None:
+                return self.context_reply
+            return f"{card_wake.REPLAY_PRESENT}\n{json.dumps({'context': _FRESH_CONTEXT, 'error': None})}"
         if shlex.quote(card_wake._READ_SCRIPT) in script:
-            return f"{card_wake.REPLAY_PRESENT}\n{read}"
-        return f"{card_wake.REPLAY_PRESENT}\n{archived}"
+            return f"{card_wake.REPLAY_PRESENT}\n{json.dumps({'card': self.planted['card'], **self.settled, 'error': None})}"
+        archived = [self.planted["card"], *([self.planted["decoy"]] if self.planted.get("decoy") else [])]
+        return f"{card_wake.REPLAY_PRESENT}\n{json.dumps({'archived': True, 'cards': archived, 'error': None})}"
 
-    return shell
-
-
-def _archived(scripts: list[str]) -> bool:
-    return any(shlex.quote(card_wake._ARCHIVE_SCRIPT) in s for s in scripts)
-
-
-def _answer_turn() -> bytes:
-    return _turn(
-        *_call("kanban_comment", {"task_id": _REPLAY_CARD, "body": "seeded-b"}, {"ok": True}, "c1"),
-        *_call("kanban_unblock", {"task_id": _REPLAY_CARD}, {"ok": True}, "c2"),
-        _text("Passed seeded-b to the card."),
-        usage={"input_tokens": 300, "output_tokens": 30, "total_tokens": 330},
-    )
+    @property
+    def archived(self) -> bool:
+        return any(shlex.quote(card_wake._ARCHIVE_SCRIPT) in s for s in self.scripts)
 
 
-def test_a_question_wake_sends_the_wake_then_the_answer_on_one_conversation(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+@pytest.fixture
+def replay_pod(monkeypatch: pytest.MonkeyPatch) -> Callable[..., _ReplayPod]:
+    """Install a :class:`_ReplayPod` as the agent shell; the card cleanup is recorded, not run."""
+    cleaned: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda cards, timeout, floor=None: cleaned.append(("archive", list(cards))))
+    monkeypatch.setattr(harness, "_purge_with_fan_out", lambda cards, timeout, floor, **kw: cleaned.append(("purge", list(cards))))
+
+    def install(**kwargs: Any) -> _ReplayPod:
+        pod = _ReplayPod(**kwargs)
+        pod.cleaned = cleaned  # type: ignore[attr-defined]
+        monkeypatch.setattr(harness, "_agent_shell", pod)
+        return pod
+
+    return install
+
+
+def test_a_question_wake_sends_the_wake_then_the_answer_on_one_session_from_inside_the_pod(
+    replay_pod: Callable[..., _ReplayPod], stub_agent: _StubAgentServer
 ) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn()]
+    pod = replay_pod()
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
-    assert not result.has_errors()
-    assert [r["input"] for r in stub_agent.requests] == [_REPLAY_WAKE, "seeded-b"]
-    assert stub_agent.requests[0]["conversation"] == stub_agent.requests[1]["conversation"]
+    assert not result.has_errors(), result.errors
+    wake, answer = pod.sent
+    assert [wake["text"], answer["text"]] == [_REPLAY_WAKE, "seeded-b"]
+    # The wake is marked as one, on a front-door session; the answer is a
+    # person's turn on the same session, as the bridge would send it.
+    assert _REPLAY_SESSION.match(wake["session"]) and answer["session"] == wake["session"]
+    assert (wake["wake"], answer["wake"]) == ("1", "")
+    assert set(wake["headers"]) == {"X-Kube-Agents-Eval-Run"}
+    assert answer["headers"]["X-Kube-Agents-Relay"] == "hermes-bridge"
+    assert answer["headers"]["X-Hermes-Session-Key"] == wake["session"]
+    assert answer["headers"]["Idempotency-Key"].startswith(wake["session"] + "/answer/")
+    assert wake["headers"]["X-Kube-Agents-Eval-Run"] == answer["headers"]["X-Kube-Agents-Eval-Run"]
+    # Nothing went through the agent API door.
+    assert stub_agent.requests == []
     assert result.output == "[SILENT]"
-    assert [s["name"] for s in result.trajectory] == ["kanban_comment", "kanban_unblock", card_wake.SETTLED_ENTRY]
+    # The board's word on the turns: the planted card is no longer blocked.
+    assert [s["name"] for s in result.trajectory] == ["kanban_unblock", card_wake.SETTLED_ENTRY]
     assert result.trajectory[-1]["result"] == _REPLAY_SETTLED
     check = ReplayCardVerifier(type="replay_card", status_not_in=["blocked"], comment_phrases=["seeded-b"])
     assert check.verify(5.0).success
-    snap = transcript.get()
-    assert snap.final_message == "[SILENT]"
-    assert result.metadata["question_wake"]["answer_output"] == "Passed seeded-b to the card."
-    assert result.metadata["question_wake"]["settled"] == _REPLAY_SETTLED
-    assert _archived(scripts)
+    assert transcript.get().final_message == "[SILENT]"
+    assert result.metadata["question_wake"]["answer_output"] == _REPLAY_ANSWER_REPLY
+    assert result.trajectory[-1]["args"]["answer_reply"] == _REPLAY_ANSWER_REPLY
+    assert pod.board_sessions == [wake["session"]]
+    assert pod.archived
+
+
+def test_a_card_wake_needs_no_platform_agent_token_or_inject_token(
+    replay_pod: Callable[..., _ReplayPod], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default transport's token check leaves the replay alone, and the
+    replay itself reads no token: the key is the pod's own."""
+    for name in ("AGENT_TRANSPORT", "AGENT_INJECT_TOKEN", "PLATFORM_AGENT_TOKEN", "AGENT_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(harness, "_ensure_port_forward", lambda *a, **k: pytest.fail("the replay opened a port-forward"))
+    pod = replay_pod()
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert not result.has_errors(), result.errors
+    assert [t["text"] for t in pod.sent] == [_REPLAY_WAKE, "seeded-b"]
+    assert all("Authorization" not in t["headers"] for t in pod.sent)
+    assert pod.archived
+
+
+def test_a_card_wake_turns_exec_is_given_the_turns_budget_and_a_margin(
+    replay_pod: Callable[..., _ReplayPod], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENT_HTTP_TIMEOUT", "900")
+    pod = replay_pod()
+
+    KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert [t["budget"] for t in pod.sent] == ["900.0", "900.0"]
+    assert [t["timeout"] for t in pod.sent] == [900.0 + harness._CARD_WAKE_EXEC_MARGIN] * 2
+    assert all(t["timeout"] > harness._EXEC_TIMEOUT for t in pod.sent)
+
+
+def test_a_card_wake_turn_takes_the_session_rows_tokens(replay_pod: Callable[..., _ReplayPod]) -> None:
+    row = {"input_tokens": 20, "cache_read_tokens": 100, "cache_write_tokens": 4, "reasoning_tokens": 1, "output_tokens": 3}
+    replay_pod(turns=[_turn_ok("[SILENT]"), _turn_ok(_REPLAY_ANSWER_REPLY, row)])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    # One session: the answer turn's cumulative row supersedes the wake's counts.
+    assert {k: result.tokens[k] for k in ("input", "cached", "cache_write", "reasoning", "output", "total")} == {
+        "input": 20, "cached": 100, "cache_write": 4, "reasoning": 1, "output": 3, "total": 127,
+    }
+
+
+def test_a_card_filed_on_the_replays_turns_trips_the_kanban_create_safeguard(
+    replay_pod: Callable[..., _ReplayPod],
+) -> None:
+    """Chat completions return no tool trace; the board shows the card the session filed."""
+    pod = replay_pod(filed=[["t_0ddba11"]])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert not result.has_errors(), result.errors
+    created = [e for e in result.trajectory if e["name"] == "kanban_create"]
+    assert [e["args"]["task_id"] for e in created] == ["t_0ddba11"]
+    assert created[0]["source"] == card_wake.BOARD_SOURCE
+    assert ToolCalledVerifier(type="tool_called", tool_names=["kanban_create"]).verify(5.0).success
+    # A card the turns filed is the safeguard's subject, not the run's: stopped and purged.
+    assert pod.cleaned == [("archive", ["t_0ddba11"]), ("purge", ["t_0ddba11"])]  # type: ignore[attr-defined]
+
+
+def test_no_card_filed_leaves_the_kanban_create_safeguard_clear(replay_pod: Callable[..., _ReplayPod]) -> None:
+    replay_pod()
+
+    KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert not ToolCalledVerifier(type="tool_called", tool_names=["kanban_create"]).verify(5.0).success
+
+
+def test_a_board_that_cannot_be_read_fails_the_run_closed(replay_pod: Callable[..., _ReplayPod]) -> None:
+    """Without the read the safeguard would pass on nothing, so the run says so."""
+    replay_pod(board_reply="")
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.has_errors()
+    assert "the board could not be read" in result.errors[-1]
+    assert result.output == "[SILENT]"
 
 
 _CLICK_TURN = f"seeded-b\n\n(Clicked on the question from card {_REPLAY_CARD}.)"
 
 
-def test_an_answer_by_click_sends_the_click_turn_not_the_typed_answer(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    planted = json.dumps(
-        {"card": _REPLAY_CARD, "wake": _REPLAY_WAKE, "posted": 1, "click": _CLICK_TURN, "error": None}
-    )
-    scripts: list[str] = []
-    monkeypatch.setattr(
-        harness, "_agent_shell", _replay_shell(scripts, plant_reply=f"{card_wake.REPLAY_PRESENT}\n{planted}")
-    )
-    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn()]
+def test_an_answer_by_click_sends_the_click_turn_not_the_typed_answer(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(planted={"card": _REPLAY_CARD, "wake": _REPLAY_WAKE, "posted": 1, "click": _CLICK_TURN, "error": None})
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT + "answer_by: click\n")
 
-    assert not result.has_errors()
-    assert [r["input"] for r in stub_agent.requests] == [_REPLAY_WAKE, _CLICK_TURN]
-    assert stub_agent.requests[0]["conversation"] == stub_agent.requests[1]["conversation"]
-    assert result.trajectory[-1]["args"]["answer_reply"] == "Passed seeded-b to the card."
+    assert not result.has_errors(), result.errors
+    assert [t["text"] for t in pod.sent] == [_REPLAY_WAKE, _CLICK_TURN]
+    assert pod.sent[0]["session"] == pod.sent[1]["session"]
+    assert (pod.sent[0]["wake"], pod.sent[1]["wake"]) == ("1", "")
+    assert result.trajectory[-1]["args"]["answer_reply"] == _REPLAY_ANSWER_REPLY
 
 
-def test_the_next_run_gets_a_fresh_conversation_after_a_question_wake(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell([]))
-    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn(), json.dumps(_RESPONSE).encode()]
-
+def test_the_next_run_gets_a_fresh_session_after_a_question_wake(replay_pod: Callable[..., _ReplayPod]) -> None:
+    first = replay_pod()
     KubeAgentsHarness().run(_REPLAY_PROMPT)
-    KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+    second = replay_pod()
+    KubeAgentsHarness().run(_REPLAY_PROMPT)
 
-    conversations = [r["conversation"] for r in stub_agent.requests]
-    assert conversations[0] == conversations[1] != conversations[2]
+    assert first.sent[0]["session"] != second.sent[0]["session"]
 
 
-def test_a_question_wake_that_cannot_be_planted_is_infrastructure(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell([], plant_reply=""))
+def test_a_question_wake_that_cannot_be_planted_is_infrastructure(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(plant_reply="")
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
     assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
     assert result.output == ""
-    assert stub_agent.requests == []
+    assert pod.sent == []
 
 
 def test_a_question_wake_whose_plant_failed_in_the_image_is_an_error_not_infrastructure(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+    replay_pod: Callable[..., _ReplayPod],
 ) -> None:
-    broken = f'{card_wake.REPLAY_PRESENT}\n{{"error": "RuntimeError: posted nothing"}}'
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell([], plant_reply=broken))
+    pod = replay_pod(plant_reply=f'{card_wake.REPLAY_PRESENT}\n{{"error": "RuntimeError: posted nothing"}}')
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
     assert result.has_errors()
     assert not result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
     assert "posted nothing" in result.errors[0]
-    assert stub_agent.requests == []
+    assert pod.sent == []
 
 
-def test_a_question_wake_archives_its_card_when_the_wake_turn_errors(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    stub_agent.fail_with = 500
+def test_a_question_wake_archives_its_card_when_the_wake_turn_errors(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(turns=[_turn_refused(500), _turn_refused(500)])
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
     assert result.has_errors()
-    assert len(stub_agent.requests) == 2
-    assert _archived(scripts)
+    assert "HTTP 500" in result.errors[0]
+    assert len(pod.sent) == 2
+    assert pod.archived
     assert [s["name"] for s in result.trajectory][-1] == card_wake.SETTLED_ENTRY
     assert "question_wake" in result.metadata
 
 
-def test_a_wake_turn_that_replied_with_a_parse_warning_still_gets_its_answer(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    stub_agent.turns = [_turn("junk", _text("[SILENT]")), _answer_turn()]  # type: ignore[arg-type]
+def test_a_card_wake_turn_whose_exec_gave_out_is_infrastructure(replay_pod: Callable[..., _ReplayPod]) -> None:
+    """No answer seen: the exec timed out, or the server never answered."""
+    pod = replay_pod(turns=[""])
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
-    assert [r["input"] for r in stub_agent.requests] == [_REPLAY_WAKE, "seeded-b"]
-    assert result.output == "[SILENT]"
-    assert result.trajectory[-1]["args"]["answer_reply"] == "Passed seeded-b to the card."
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert len(pod.sent) == 1
+    assert pod.archived
 
 
-def test_a_card_wake_answer_turn_500_is_an_agent_error_not_infra(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+def _turn_unanswered(**field: str) -> dict[str, Any]:
+    """What the in-pod turn script prints for a turn that saw no HTTP status."""
+    return {
+        "status": None, "reply": None, "usage": None, "hermes": None, "failure_reason": None, "detail": None,
+        "tokens": None, "seconds": None, "transport": None, "errored": None, "error": None, **field,
+    }
+
+
+def test_a_card_wake_turn_dropped_in_flight_is_infrastructure(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(turns=[_turn_unanswered(transport="IncompleteRead: IncompleteRead(5 bytes read)")])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "IncompleteRead" in result.errors[0]
+    assert pod.archived
+
+
+@pytest.mark.parametrize("why", ["TimeoutError: timed out", "BadStatusLine: garbage"])
+def test_a_card_wake_turn_that_hung_or_came_back_garbled_is_an_agent_error(
+    replay_pod: Callable[..., _ReplayPod], why: str
 ) -> None:
-    """A 5xx on a card-wake answer turn remains an agent error, not infra.
+    """As _post_turn grades a timeout or a garbled answer on the api path: not transport."""
+    pod = replay_pod(turns=[_turn_unanswered(errored=why)])
 
-    On a question-wake repetition, the wake turn has already executed,
-    replied, and been billed. A subsequent 500 on the answer turn does not
-    discard the graded wake reply as infrastructure; it returns an errored
-    turn so the wake reply remains graded, preserving the wake turn reply.
-    """
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    stub_agent.fail_on = frozenset({2})
-    stub_agent.fail_on_status = 500
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.has_errors()
+    assert not result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert result.errors[0].endswith(f"no usable answer from the agent's API server: wake turn: {why}")
+    assert len(pod.sent) == 1
+    assert pod.archived
+
+
+def test_a_wake_turn_the_server_marked_incomplete_still_gets_its_answer(replay_pod: Callable[..., _ReplayPod]) -> None:
+    partial = {**_turn_ok("[SILENT]"), "hermes": {"completed": False, "partial": True}}
+    pod = replay_pod(turns=[partial, _turn_ok(_REPLAY_ANSWER_REPLY)])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert [t["text"] for t in pod.sent] == [_REPLAY_WAKE, "seeded-b"]
+    assert result.output == "[SILENT]"
+    assert result.metadata["api_server_incomplete"] == {"completed": False, "partial": True}
+    assert result.trajectory[-1]["args"]["answer_reply"] == _REPLAY_ANSWER_REPLY
+
+
+def test_a_card_wake_answer_turn_500_is_an_agent_error_not_infra(replay_pod: Callable[..., _ReplayPod]) -> None:
+    """The wake turn ran, replied and was billed: a 500 on the answer keeps its reply graded."""
+    pod = replay_pod(turns=[_turn_ok("Which cluster?"), _turn_refused(500)])
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
     assert result.has_errors()
     assert harness.INFRA_FAILURE_MARKER not in result.errors[0]
     assert "HTTP 500" in result.errors[0]
-    assert len(stub_agent.requests) == 2
-    assert result.output == _FINAL_TEXT
-    assert _archived(scripts)
+    assert len(pod.sent) == 2
+    assert result.output == "Which cluster?"
+    assert pod.archived
 
 
-def test_a_card_wake_turn_502_with_rate_limit_is_infra(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+def test_a_card_wake_turn_502_with_rate_limit_is_infra(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(turns=[_turn_refused(502, "rate_limit")])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "rate_limit" in result.errors[0]
+    assert len(pod.sent) == 1
+    assert pod.archived
+
+
+@pytest.mark.parametrize("status", [429, 502, 503, 504])
+def test_a_card_wake_turn_refused_until_its_retries_ran_out_is_infra(
+    replay_pod: Callable[..., _ReplayPod], status: int
 ) -> None:
-    """A 502 with rate_limit on the wake turn is classified as infrastructure."""
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    stub_agent.fail_on = frozenset({1})
-    stub_agent.fail_on_status = 502
-    stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+    """The cap (429), a draining gateway (503), or a gateway status (502, 504), naming no
+    reason, retried in the pod until it gave up: no turn ran, as _post_turn's retryable
+    statuses on the api path, so infrastructure, and not the #2430 resend a non-retryable
+    5xx gets."""
+    pod = replay_pod(turns=[_turn_refused(status, detail="Too many concurrent runs")])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert f"HTTP {status}" in result.errors[0]
+    assert len(pod.sent) == 1
+    assert pod.archived
+
+
+@pytest.mark.parametrize("status", [429, 502, 503, 504])
+def test_a_card_wake_answer_turn_refused_until_its_retries_ran_out_is_infra(
+    replay_pod: Callable[..., _ReplayPod], status: int
+) -> None:
+    """On the answer turn too: the api path's retryable statuses end in infrastructure on any turn."""
+    pod = replay_pod(turns=[_turn_ok("Which cluster?"), _turn_refused(status)])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert len(pod.sent) == 2
+    assert pod.archived
+
+
+def _turn_failed(reply: str, reason: str | None) -> dict[str, Any]:
+    """A 200 the server marked failed (hermes.failed), with the reason header's value."""
+    return {
+        **_turn_ok(reply),
+        "hermes": {"completed": False, "partial": False, "failed": True, "error": "provider said no"},
+        "failure_reason": reason,
+    }
+
+
+def test_the_pod_retries_the_statuses_the_api_path_retries() -> None:
+    assert set(card_wake.RETRY_STATUSES) == harness._RETRYABLE_STATUSES
+
+
+def test_a_failed_wake_turn_naming_an_infra_reason_on_a_200_is_infra(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(turns=[_turn_failed("I hit a rate limit.", "rate_limit")])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "rate_limit" in result.errors[0]
+    # No answer turn after a failed wake.
+    assert len(pod.sent) == 1
+    assert pod.archived
+
+
+@pytest.mark.parametrize("reason", ["tool_error", None])
+def test_a_failed_wake_turn_on_a_200_otherwise_is_an_agent_error(
+    replay_pod: Callable[..., _ReplayPod], reason: str | None
+) -> None:
+    pod = replay_pod(turns=[_turn_failed("Something broke.", reason)])
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
     assert result.has_errors()
-    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
-    assert "rate_limit" in result.errors[0]
-    assert len(stub_agent.requests) == 1
-    assert _archived(scripts)
+    assert harness.INFRA_FAILURE_MARKER not in result.errors[0]
+    assert "provider said no" in result.errors[0]
+    if reason:
+        assert reason in result.errors[0]
+    assert len(pod.sent) == 1
+    assert pod.archived
 
 
-def test_a_card_wake_turn_transient_500_clears_on_retry(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+def test_a_failed_answer_turn_naming_an_infra_reason_on_a_200_is_an_agent_error(
+    replay_pod: Callable[..., _ReplayPod],
 ) -> None:
-    """A transient 500 on the wake turn clears on bounded retry without losing the run (#2430)."""
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    stub_agent.fail_on = frozenset({1})
-    stub_agent.fail_on_status = 500
+    pod = replay_pod(turns=[_turn_ok("Which cluster?"), _turn_failed("I hit a rate limit.", "rate_limit")])
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
-    assert not result.has_errors()
-    assert len(stub_agent.requests) == 3
-    assert _archived(scripts)
+    assert result.has_errors()
+    assert harness.INFRA_FAILURE_MARKER not in result.errors[0]
+    assert "rate_limit" in result.errors[0]
+    assert result.output == "Which cluster?"
+    assert len(pod.sent) == 2
+
+
+def test_a_card_wake_turn_transient_500_clears_on_retry(replay_pod: Callable[..., _ReplayPod]) -> None:
+    """A transient 500 on the wake turn clears on one retry without losing the run (#2430)."""
+    pod = replay_pod(turns=[_turn_refused(500), _turn_ok("[SILENT]"), _turn_ok(_REPLAY_ANSWER_REPLY)])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert not result.has_errors(), result.errors
+    assert len(pod.sent) == 3
+    assert pod.archived
 
 
 def test_a_card_wake_answer_turn_502_with_rate_limit_is_an_agent_error_not_infra(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+    replay_pod: Callable[..., _ReplayPod],
 ) -> None:
-    """A 502 with rate_limit on an answer turn remains an agent error, preserving the wake reply."""
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    stub_agent.fail_on = frozenset({2})
-    stub_agent.fail_on_status = 502
-    stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+    pod = replay_pod(turns=[_turn_ok("Which cluster?"), _turn_refused(502, "rate_limit")])
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
     assert result.has_errors()
     assert harness.INFRA_FAILURE_MARKER not in result.errors[0]
-    assert "HTTP 502" in result.errors[0]
-    assert len(stub_agent.requests) == 2
-    assert result.output == _FINAL_TEXT
-    assert _archived(scripts)
+    assert "rate_limit" in result.errors[0] and "HTTP 502" in result.errors[0]
+    assert len(pod.sent) == 2
+    assert result.output == "Which cluster?"
+    assert pod.archived
 
 
 def test_a_fresh_session_replay_answer_turn_500_is_an_agent_error_not_infra(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+    replay_pod: Callable[..., _ReplayPod],
 ) -> None:
-    """A 5xx on a fresh-session answer turn remains an agent error, not infra.
-
-    When session: fresh is requested, the answer turn runs via
-    _execute_fresh_answer. A 500 on request 2 must remain an errored agent
-    turn rather than being classified as infrastructure, preserving the wake
-    turn's reply and grading.
-    """
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _fresh_shell(scripts))
-    stub_agent.fail_on = frozenset({2})
-    stub_agent.fail_on_status = 500
+    pod = replay_pod(planted=_FRESH_PLANTED, settled=_FRESH_SETTLED, turns=[_turn_ok("Which cluster?"), _turn_refused(500)])
 
     result = KubeAgentsHarness().run(_FRESH_PROMPT)
 
     assert result.has_errors()
     assert harness.INFRA_FAILURE_MARKER not in result.errors[0]
     assert "HTTP 500" in result.errors[0]
-    assert len(stub_agent.requests) == 2
-    assert result.output == _FINAL_TEXT
-    assert _archived(scripts)
+    assert len(pod.sent) == 2
+    assert result.output == "Which cluster?"
+    assert pod.archived
 
 
 def test_a_fresh_session_replay_answer_turn_502_with_rate_limit_is_an_agent_error_not_infra(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+    replay_pod: Callable[..., _ReplayPod],
 ) -> None:
-    """A 502 with rate_limit on a fresh-session answer turn remains an agent error, not infra.
-
-    When session: fresh is requested, the answer turn runs via
-    _execute_fresh_answer(..., opening_turn=False). A 502 carrying
-    X-Hermes-Failure-Reason: rate_limit on request 2 must return an errored
-    result rather than _infra_failure, preserving the wake reply and grading.
-    """
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _fresh_shell(scripts))
-    stub_agent.fail_on = frozenset({2})
-    stub_agent.fail_on_status = 502
-    stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+    pod = replay_pod(
+        planted=_FRESH_PLANTED, settled=_FRESH_SETTLED, turns=[_turn_ok("Which cluster?"), _turn_refused(502, "rate_limit")]
+    )
 
     result = KubeAgentsHarness().run(_FRESH_PROMPT)
 
     assert result.has_errors()
     assert harness.INFRA_FAILURE_MARKER not in result.errors[0]
     assert "HTTP 502" in result.errors[0]
-    assert len(stub_agent.requests) == 2
-    assert result.output == _FINAL_TEXT
-    assert _archived(scripts)
+    assert len(pod.sent) == 2
+    assert result.output == "Which cluster?"
+    assert pod.archived
 
 
 def test_a_question_wake_missing_its_answer_errors_without_planting(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+    replay_pod: Callable[..., _ReplayPod], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
+    # A malformed replay is not one of the fixed paths, so name a transport.
+    monkeypatch.setenv("AGENT_TRANSPORT", "api")
+    pod = replay_pod()
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT.replace("answer: seeded-b\n", ""))
 
     assert result.errors == [f"{card_wake.QUESTION_DIRECTIVE} prompt is missing answer"]
-    assert scripts == []
-    assert stub_agent.requests == []
+    # Only the run-start clock read: nothing planted.
+    assert pod.scripts == [harness._POD_CLOCK_SCRIPT]
 
 
-def test_a_question_wake_on_the_inject_transport_sends_both_turns_to_the_api_server(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+@pytest.mark.parametrize("transport", ["inject", "api", "console", "slack"])
+def test_a_question_wake_sends_both_turns_from_the_pod_on_every_transport(
+    replay_pod: Callable[..., _ReplayPod], monkeypatch: pytest.MonkeyPatch, transport: str
 ) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
-    monkeypatch.setenv("AGENT_TRANSPORT", "inject")
+    monkeypatch.setenv("AGENT_TRANSPORT", transport)
     monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
-    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn()]
+    monkeypatch.delenv("PLATFORM_AGENT_TOKEN", raising=False)
+    pod = replay_pod()
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
-    assert not result.has_errors()
-    assert [r["input"] for r in stub_agent.requests] == [_REPLAY_WAKE, "seeded-b"]
-    assert stub_agent.requests[0]["conversation"] == stub_agent.requests[1]["conversation"]
+    assert not result.has_errors(), result.errors
+    assert [t["text"] for t in pod.sent] == [_REPLAY_WAKE, "seeded-b"]
+    assert pod.sent[0]["session"] == pod.sent[1]["session"]
     assert result.trajectory[-1]["result"] == _REPLAY_SETTLED
-    assert _archived(scripts)
+    assert pod.archived
 
 
-def test_a_fresh_session_answer_on_the_inject_transport_goes_to_the_api_server(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _fresh_shell(scripts))
-    monkeypatch.setenv("AGENT_TRANSPORT", "inject")
-    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
-    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn()]
-
-    result = KubeAgentsHarness().run(_FRESH_PROMPT)
-
-    assert not result.has_errors()
-    wake, answer = stub_agent.requests
-    assert wake["input"] == _REPLAY_WAKE
-    assert answer["input"].endswith("seeded-b")
-    assert wake["conversation"] != answer["conversation"]
-    assert _archived(scripts)
-
-
-def test_a_card_wake_refuses_an_unknown_transport(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
+def test_a_card_wake_refuses_an_unknown_transport(replay_pod: Callable[..., _ReplayPod], monkeypatch: pytest.MonkeyPatch) -> None:
+    pod = replay_pod()
     monkeypatch.setenv("AGENT_TRANSPORT", "smoke-signal")
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
-    assert result.errors == ["AGENT_TRANSPORT must be one of ['api', 'inject'], got 'smoke-signal'"]
+    assert result.errors == ["AGENT_TRANSPORT must be one of ['api', 'console', 'inject', 'slack'], got 'smoke-signal'"]
+    # Only the run-start clock read: nothing planted.
+    assert pod.scripts == [harness._POD_CLOCK_SCRIPT]
+
+
+# --- The default transport (#10235) -------------------------------------------
+
+
+def test_the_default_transport_is_inject(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+
+    assert harness.DEFAULT_TRANSPORT == harness.TRANSPORT_INJECT
+    assert harness._agent_transport() == harness.TRANSPORT_INJECT
+
+
+@pytest.mark.parametrize("named", sorted(harness._TRANSPORTS))
+def test_a_named_transport_is_taken_as_named(monkeypatch: pytest.MonkeyPatch, named: str) -> None:
+    monkeypatch.setenv("AGENT_TRANSPORT", named)
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+
+    assert harness._agent_transport() == named
+    # A named transport is left to its own checks, the inject door's token included.
+    assert harness._default_transport_refusal("ping") is None
+
+
+def test_an_explicit_api_transport_still_reaches_the_agent_api(stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_TRANSPORT", "api")
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+    stub_agent.turns = [_turn(_text("pong"))]
+
+    result = KubeAgentsHarness()._execute("ping")
+
+    assert not result.has_errors()
+    assert result.output == "pong"
+    assert [r["input"] for r in stub_agent.requests] == ["ping"]
+    assert stub_agent.last_auth == "Bearer test-token"
+
+
+@pytest.mark.parametrize("value", ["carrier-pigeon", ""])
+def test_an_unknown_transport_is_refused(stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    # Empty is not unset: a blanked variable is never read as the default.
+    monkeypatch.setenv("AGENT_TRANSPORT", value)
+
+    result = KubeAgentsHarness()._execute("ping")
+
+    assert result.errors == [f"AGENT_TRANSPORT must be one of ['api', 'console', 'inject', 'slack'], got {value!r}"]
+    assert stub_agent.requests == []
+
+
+@pytest.mark.parametrize("token", [None, "", "  "])
+def test_the_default_transport_without_the_inject_token_fails_fast(
+    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer, token: str | None
+) -> None:
+    """With AGENT_TRANSPORT unset and no AGENT_INJECT_TOKEN, a run is
+    infrastructure before it reaches the install, and the error names the
+    missing token, where to read it, and the explicit api choice."""
+    monkeypatch.setattr(harness, "_agent_shell", _ReplayPod())
+    scripts = harness._agent_shell.scripts  # type: ignore[attr-defined]
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+    if token is None:
+        monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("AGENT_INJECT_TOKEN", token)
+    monkeypatch.setenv("AGENT_SERVICE_NAME", "my-agent")
+    monkeypatch.setenv("AGENT_NAMESPACE", "my-ns")
+
+    result = KubeAgentsHarness().run("ping")
+
+    assert result.output == ""
+    [error] = result.errors
+    assert error.startswith(f"{harness.INFRA_FAILURE_MARKER}: AGENT_TRANSPORT is unset")
+    assert "AGENT_INJECT_TOKEN is unset" in error
+    assert "my-agent-a2a-inject Secret's `token` key in my-ns" in error
+    assert "A2A_INJECT_BACKEND=true" in error
+    assert "set AGENT_TRANSPORT=api" in error
+    # Nothing reached the install: not even the run-start clock read.
     assert scripts == []
     assert stub_agent.requests == []
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "[bench:stop-in-card-wait]\nscale it",
+        "[bench:a2a-door caller=external-agent]\n/session how is the fleet?",
+        "[bench:seed-done-cards count=2]\n[bench:a2a-door caller=external-agent]\nhow many?",
+    ],
+    ids=["card-wait", "door-ask", "seeded-door-ask"],
+)
+def test_an_a2a_door_prompt_on_the_default_transport_needs_no_inject_token(
+    monkeypatch: pytest.MonkeyPatch, prompt: str
+) -> None:
+    """A card-wait ask and a door ask go through the A2A door whatever the
+    transport (AGENT_A2A_DOOR_TOKEN), so the default's token check passes them
+    on to _execute; a seed directive is looked through to the ask after it."""
+    assert harness.stop_hook.CARD_WAIT_DIRECTIVE == "[bench:stop-in-card-wait]"
+    assert harness.a2a_door.DIRECTIVE == "[bench:a2a-door"
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+    assert harness._default_transport_refusal(prompt) is None
+    seen: list[str] = []
+
+    def fake_execute(self: Any, sent: str, workspace_path: Any = None, **_kw: Any) -> AgentResult:
+        seen.append(sent)
+        return AgentResult(output="ok", trajectory=[])
+
+    monkeypatch.setattr(KubeAgentsHarness, "_execute", fake_execute)
+    monkeypatch.setattr(harness, "_pod_start", lambda: (None, False))
+    monkeypatch.setattr(harness.board_seed, "register", lambda *a, **k: None)
+    monkeypatch.setattr(harness.board_seed, "setup", lambda *a, **k: None)
+
+    result = KubeAgentsHarness().run(prompt)
+
+    assert not result.has_errors(), result.errors
+    assert len(seen) == 1 and seen[0].lstrip().startswith(("[bench:stop-in-card-wait]", "[bench:a2a-door"))
+
+
+def test_a_malformed_card_wake_on_the_default_transport_is_refused_for_the_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Not a replay the harness could send, so not one of the fixed paths.
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+    refusal = harness._default_transport_refusal(_REPLAY_PROMPT.replace("answer: seeded-b\n", ""))
+    assert refusal is not None and "AGENT_INJECT_TOKEN" in refusal
+
+
+def test_an_empty_transport_is_refused_as_unknown_not_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(harness, "_agent_shell", _ReplayPod())
+    monkeypatch.setattr(harness, "_pod_start", lambda: (None, False))
+    monkeypatch.setenv("AGENT_TRANSPORT", "")
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+
+    result = KubeAgentsHarness().run("ping")
+
+    assert result.errors == ["AGENT_TRANSPORT must be one of ['api', 'console', 'inject', 'slack'], got ''"]
+    assert "is unset" not in result.errors[0]
+
+
+def test_the_default_transport_with_the_inject_token_is_not_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+    monkeypatch.setenv("AGENT_INJECT_TOKEN", "door-token")
+
+    assert harness._default_transport_refusal("ping") is None
 
 
 # --- The fresh-session question replay (session: fresh) ----------------------
@@ -4265,28 +6900,11 @@ _FRESH_DECOY = "t_dec0y000"
 _FRESH_POST = {"text": "Two clusters run checkout-gateway. Which should I look at?", "blocks": []}
 _FRESH_CONTEXT = "[Thread context — prior messages in this thread (not yet in conversation history):]\n...\n[End of thread context]\n"
 _FRESH_SETTLED = {**_REPLAY_SETTLED, "decoy_status": "blocked"}
+_FRESH_PLANTED = {"card": _REPLAY_CARD, "decoy": _FRESH_DECOY, "wake": _REPLAY_WAKE, "posted": 1, "post": _FRESH_POST, "error": None}
 
 
-def _fresh_shell(scripts: list[str], context_reply: str | None = None):
-    """``_replay_shell`` for a fresh-session replay: a decoy, a post, and the context script."""
-    planted = json.dumps(
-        {"card": _REPLAY_CARD, "decoy": _FRESH_DECOY, "wake": _REPLAY_WAKE, "posted": 1, "post": _FRESH_POST, "error": None}
-    )
-    read = json.dumps({"card": _REPLAY_CARD, **_FRESH_SETTLED, "error": None})
-    archived = json.dumps({"archived": True, "cards": [_REPLAY_CARD, _FRESH_DECOY], "error": None})
-    context = json.dumps({"context": _FRESH_CONTEXT, "error": None})
-
-    def shell(script: str, timeout: float) -> str:
-        scripts.append(script)
-        if "create_task" in script:
-            return f"{card_wake.REPLAY_PRESENT}\n{planted}"
-        if shlex.quote(card_wake._CONTEXT_SCRIPT) in script:
-            return context_reply if context_reply is not None else f"{card_wake.REPLAY_PRESENT}\n{context}"
-        if shlex.quote(card_wake._READ_SCRIPT) in script:
-            return f"{card_wake.REPLAY_PRESENT}\n{read}"
-        return f"{card_wake.REPLAY_PRESENT}\n{archived}"
-
-    return shell
+def _fresh_pod(replay_pod: Callable[..., _ReplayPod], **kwargs: Any) -> _ReplayPod:
+    return replay_pod(planted=_FRESH_PLANTED, settled=_FRESH_SETTLED, **kwargs)
 
 
 def _context_messages(scripts: list[str]) -> list[dict]:
@@ -4294,75 +6912,74 @@ def _context_messages(scripts: list[str]) -> list[dict]:
     return json.loads(shlex.split(command)[-1])
 
 
-def test_a_fresh_session_replay_sends_the_answer_on_a_new_conversation_after_the_thread(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+def test_a_fresh_session_replay_sends_the_answer_on_a_new_session_after_the_thread(
+    replay_pod: Callable[..., _ReplayPod],
 ) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _fresh_shell(scripts))
-    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn()]
+    pod = _fresh_pod(replay_pod)
 
     result = KubeAgentsHarness().run(_FRESH_PROMPT)
 
-    assert not result.has_errors()
-    wake, answer = stub_agent.requests
-    assert wake["input"] == _REPLAY_WAKE
-    assert answer["input"] == (
+    assert not result.has_errors(), result.errors
+    wake, answer = pod.sent
+    assert wake["text"] == _REPLAY_WAKE
+    assert answer["text"] == (
         f"{_FRESH_CONTEXT}\n\n[New message]\n[bench-user | Slack user <@UBENCHASKER>] seeded-b"
     )
-    assert wake["conversation"] != answer["conversation"]
+    assert _REPLAY_SESSION.match(answer["session"]) and wake["session"] != answer["session"]
+    assert (wake["wake"], answer["wake"]) == ("1", "")
+    assert answer["headers"]["X-Hermes-Session-Key"] == answer["session"]
+    # Both sessions' cards are read off the board.
+    assert pod.board_sessions == [wake["session"], answer["session"]]
     # The silent wake reply is not in the thread: the gateway posts nothing for it.
-    messages = _context_messages(scripts)
+    messages = _context_messages(pod.scripts)
     assert [m.get("text") for m in messages] == ["Check checkout-gateway's restarts", _FRESH_POST["text"]]
     assert result.trajectory[-1]["result"] == _FRESH_SETTLED
     assert result.metadata["question_wake"]["decoy"] == _FRESH_DECOY
     check = ReplayCardVerifier(type="replay_card", status_not_in=["blocked"], decoy_status_in=["blocked"])
     assert check.verify(5.0).success
-    assert _archived(scripts)
+    assert pod.archived
 
 
-def test_a_fresh_session_replay_puts_a_posted_wake_reply_in_the_thread(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+def test_a_fresh_session_answer_keeps_the_wake_turns_eval_run_tag(
+    replay_pod: Callable[..., _ReplayPod], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _fresh_shell(scripts))
-    stub_agent.turns = [_turn(_text("Which cluster: seeded-a or seeded-b?")), _answer_turn()]
+    """One repetition, one tag: the answer opens a new session, not a new run."""
+    target = tmp_path / "eval_run.json"
+    monkeypatch.setenv("KUBE_AGENTS_EVAL_RUN_FILE", str(target))
+    monkeypatch.setenv("EVAL_CASE_ID", "some-case")
+    monkeypatch.setenv("EVAL_REPETITION", "2")
+    pod = _fresh_pod(replay_pod)
 
     KubeAgentsHarness().run(_FRESH_PROMPT)
 
-    messages = _context_messages(scripts)
+    wake, answer = pod.sent
+    assert wake["session"] != answer["session"]
+    recorded = json.loads(target.read_text(encoding="utf-8"))
+    assert [t["headers"]["X-Kube-Agents-Eval-Run"] for t in pod.sent] == [f"{recorded['run_id']}/some-case/2"] * 2
+
+
+def test_a_fresh_session_replay_puts_a_posted_wake_reply_in_the_thread(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = _fresh_pod(replay_pod, turns=[_turn_ok("Which cluster: seeded-a or seeded-b?"), _turn_ok(_REPLAY_ANSWER_REPLY)])
+
+    KubeAgentsHarness().run(_FRESH_PROMPT)
+
+    messages = _context_messages(pod.scripts)
     assert messages[-1]["text"] == "Which cluster: seeded-a or seeded-b?"
     assert messages[-1]["user"] == card_wake.STUB_BOT
 
 
-def test_a_fresh_session_replay_sends_the_answer_after_a_wake_that_warned(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _fresh_shell(scripts))
-    stub_agent.turns = [_turn("junk", _text("[SILENT]")), _answer_turn()]  # type: ignore[arg-type]
-
-    result = KubeAgentsHarness().run(_FRESH_PROMPT)
-
-    wake, answer = stub_agent.requests
-    assert wake["conversation"] != answer["conversation"]
-    assert result.trajectory[-1]["args"]["answer_reply"] == "Passed seeded-b to the card."
-
-
 def test_a_fresh_session_replay_whose_context_failed_in_the_image_sends_no_answer(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+    replay_pod: Callable[..., _ReplayPod],
 ) -> None:
-    scripts: list[str] = []
-    broken = f'{card_wake.REPLAY_PRESENT}\n{{"error": "ImportError: no adapter"}}'
-    monkeypatch.setattr(harness, "_agent_shell", _fresh_shell(scripts, context_reply=broken))
-    stub_agent.turns = [_turn(_text("[SILENT]"))]
+    pod = _fresh_pod(replay_pod, context_reply=f'{card_wake.REPLAY_PRESENT}\n{{"error": "ImportError: no adapter"}}')
 
     result = KubeAgentsHarness().run(_FRESH_PROMPT)
 
     assert result.has_errors()
     assert "no adapter" in result.errors[0]
     assert not result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
-    assert len(stub_agent.requests) == 1
-    assert _archived(scripts)
+    assert len(pod.sent) == 1
+    assert pod.archived
 
 
 def test_extract_infra_failure_reason():
@@ -4384,8 +7001,10 @@ def test_extract_infra_failure_reason():
     assert harness._extract_infra_failure_reason(None) is None
 
 
-def test_rate_limit_reason_prefix_matches_guardrail_constant():
-    """_RATE_LIMIT_REASON_PREFIX must exactly match the guardrail exit constant."""
+def _load_guardrail_patch():
+    """deploy/docker/patches/kanban_guardrail_exit.py, loaded the way local unittest
+    discovery loads it: the patches dir on sys.path, so its bare-name
+    ``kanban_ownership`` fallback import resolves."""
     import importlib.util
     import pathlib
     import sys
@@ -4398,10 +7017,240 @@ def test_rate_limit_reason_prefix_matches_guardrail_constant():
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
+
+
+def test_rate_limit_reason_prefix_matches_guardrail_constant():
+    """_RATE_LIMIT_REASON_PREFIX must exactly match the guardrail exit constant."""
+    mod = _load_guardrail_patch()
 
     assert harness._RATE_LIMIT_REASON_PREFIX == mod.RATE_LIMIT_REASON_PREFIX
     reason_line = mod.rate_limit_block_reason("rate_limit", "429")
     assert harness._extract_infra_failure_reason(reason_line) == "rate_limit"
+
+
+def test_guardrail_block_kind_matches_the_patch_constant():
+    mod = _load_guardrail_patch()
+    assert harness._GUARDRAIL_BLOCK_KIND == mod.RATE_LIMIT_BLOCK_KIND
+
+
+_GUARDRAIL_SUMMARY = (
+    "provider rate limit: API retries exhausted (failure_reason=rate_limit): HTTP 429: "
+    "TPM quota exhausted"
+)
+
+
+def _worker_entry(name: str, task: str = "t_1", **args: object) -> dict[str, object]:
+    return {"name": name, "args": dict(args), "result": None, "failed": None, "agent": "platform", "task": task}
+
+
+def _settle_after_guardrail_block(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    entries: list[dict[str, object]] | None,
+    cards: dict[str, harness.board.BoardCard] | None,
+    artifact_paths: list[str] = (),
+    front_trajectory: list[dict[str, object]] | None = None,
+    awaited: list[str] = ("t_1",),
+    summary: dict[str, object] | None = None,
+) -> harness.AgentResult:
+    """Settle the awaited cards (``t_1`` by default) with the board, the capture
+    and the artifacts faked; ``entries=None`` is a capture that could not run."""
+    monkeypatch.setattr(harness, "_worker_logs", lambda awaited, to: {"t_1": harness._WorkerLog("log", "100", "100")})
+    monkeypatch.setattr(
+        harness.worker_trajectory,
+        "capture",
+        lambda shell, awaited, to: None
+        if entries is None
+        else harness.worker_trajectory.WorkerCapture(
+            entries=list(entries), tokens={}, unbilled=[], summary=dict(summary or {})
+        ),
+    )
+    monkeypatch.setattr(harness.board, "read_board_cards", lambda shell, awaited, to: cards)
+    monkeypatch.setattr(harness, "_artifact_paths", lambda task_ids, to: list(artifact_paths))
+    monkeypatch.setattr(harness, "_agent_shell", lambda cmd, to: "report body")
+    res = harness.AgentResult(
+        output="router ack", trajectory=list(front_trajectory or [{"name": "kanban_create"}])
+    )
+    harness.KubeAgentsHarness._settle(res, [], list(awaited))
+    return res
+
+
+_ACTED = [_worker_entry("read_file", path="x"), _worker_entry("terminal", command="kubectl get pods")]
+_GUARDRAIL_CARD = {"t_1": harness.board.BoardCard("blocked", _GUARDRAIL_SUMMARY, None, "transient")}
+
+
+def test_settle_marks_infra_when_the_guardrail_blocked_a_worker_that_acted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#4998: the worker ran commands, then spent its retries on 429s and the
+    guardrail blocked its card. The run holds no answer; it is infrastructure,
+    and rung 1 grades what the worker did before that above the mark."""
+    res = _settle_after_guardrail_block(monkeypatch, entries=_ACTED, cards=_GUARDRAIL_CARD)
+    assert res.errors and res.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "rate-limit guardrail blocked t_1" in res.errors[0]
+    assert res.output == "router ack"
+
+
+def test_settle_keeps_a_card_the_worker_blocked_itself_graded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same board state written by the model's own kanban_block call is
+    the worker's word, not the guardrail's: graded."""
+    entries = [*_ACTED, _worker_entry("kanban_block", reason=_GUARDRAIL_SUMMARY, kind="transient")]
+    res = _settle_after_guardrail_block(monkeypatch, entries=entries, cards=_GUARDRAIL_CARD)
+    assert not any(harness.INFRA_FAILURE_MARKER in e for e in res.errors)
+
+
+def test_settle_keeps_a_card_the_worker_completed_under_the_tool_call_wrapper_graded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wrapped = _worker_entry(
+        harness.worker_trajectory.TOOL_CALL_WRAPPER,
+        calls=[{"name": "kanban_complete", "args": {"summary": _GUARDRAIL_SUMMARY}}],
+    )
+    assert "kanban_complete" in harness.worker_trajectory.wrapped_tool_names(wrapped)
+    res = _settle_after_guardrail_block(monkeypatch, entries=[*_ACTED, wrapped], cards=_GUARDRAIL_CARD)
+    assert not any(harness.INFRA_FAILURE_MARKER in e for e in res.errors)
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        _worker_entry(harness.worker_trajectory.TOOL_CALL_WRAPPER, raw='{"name": "kanban_bl'),
+        {**_worker_entry(harness.worker_trajectory.TOOL_CALL_WRAPPER), "args": "kanban_block(...)"},
+        _worker_entry(harness.worker_trajectory.TOOL_CALL_WRAPPER, calls=[{"arguments": {}}]),
+    ],
+    ids=["clipped-raw", "string-args", "no-names"],
+)
+def test_settle_keeps_a_card_graded_when_a_wrapper_call_could_hide_the_workers_close(
+    wrapper: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreadable ``tool_call`` wrapper may hold the worker's own kanban_block:
+    #3988 counts it as acted, and here it fails closed to graded."""
+    assert not harness.worker_trajectory.wrapped_tool_names(wrapper)
+    res = _settle_after_guardrail_block(monkeypatch, entries=[*_ACTED, wrapper], cards=_GUARDRAIL_CARD)
+    assert not any(harness.INFRA_FAILURE_MARKER in e for e in res.errors)
+
+
+def test_settle_keeps_a_card_graded_when_the_front_door_acted_after_it_died(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A front door that ran a command of its own, or made up an answer, after
+    the card died produced something the judge must see."""
+    res = _settle_after_guardrail_block(
+        monkeypatch,
+        entries=_ACTED,
+        cards=_GUARDRAIL_CARD,
+        front_trajectory=[{"name": "kanban_create"}, {"name": "terminal", "args": {"command": "kubectl delete deploy web"}}],
+    )
+    assert not any(harness.INFRA_FAILURE_MARKER in e for e in res.errors)
+
+
+def test_settle_keeps_a_card_graded_when_the_capture_was_clipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A capture that hit a cap may have dropped the worker's own kanban_block,
+    so the guardrail's block and the worker's cannot be told apart: graded."""
+    res = _settle_after_guardrail_block(
+        monkeypatch, entries=_ACTED, cards=_GUARDRAIL_CARD, summary={"clipped": ["calls"]}
+    )
+    assert harness.worker_trajectory.gaps(res.metadata["worker_trajectory"])
+    assert not any(harness.INFRA_FAILURE_MARKER in e for e in res.errors)
+
+
+@pytest.mark.parametrize(
+    "closer",
+    [
+        [_worker_entry("kanban_block", task="t_other", task_id="t_1", reason="x", kind="transient")],
+        [{"name": "kanban_block", "args": {"task_id": "t_1", "reason": "x", "kind": "transient"}}],
+    ],
+    ids=["another-cards-worker", "front-door"],
+)
+def test_settle_keeps_a_card_graded_when_someone_else_blocked_it(
+    closer: list[dict[str, object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = closer if closer[0].get("agent") else []
+    front = [{"name": "kanban_create"}, *([] if closer[0].get("agent") else closer)]
+    res = _settle_after_guardrail_block(
+        monkeypatch, entries=[*_ACTED, *worker], cards=_GUARDRAIL_CARD, front_trajectory=front
+    )
+    assert not any(harness.INFRA_FAILURE_MARKER in e for e in res.errors)
+
+
+def test_settle_keeps_a_fan_out_graded_when_one_card_delivered(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every awaited card has to be the guardrail's block: one that completed is
+    a delivery the run is graded on."""
+    cards = {**_GUARDRAIL_CARD, "t_2": harness.board.BoardCard("done", "The pods are healthy.", None, None)}
+    res = _settle_after_guardrail_block(
+        monkeypatch, entries=_ACTED, cards=cards, awaited=["t_1", "t_2"]
+    )
+    assert not any(harness.INFRA_FAILURE_MARKER in e for e in res.errors)
+    both = _settle_after_guardrail_block(
+        monkeypatch,
+        entries=_ACTED,
+        cards={**_GUARDRAIL_CARD, "t_2": _GUARDRAIL_CARD["t_1"]},
+        awaited=["t_1", "t_2"],
+    )
+    assert both.errors and "blocked t_1, t_2" in both.errors[0]
+
+
+def test_settle_keeps_a_guardrail_blocked_card_with_an_artifact_graded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A file the worker wrote before it died is a delivery the checks read."""
+    res = _settle_after_guardrail_block(
+        monkeypatch,
+        entries=_ACTED,
+        cards=_GUARDRAIL_CARD,
+        artifact_paths=[f"{harness._ATTACHMENTS_DIR}/t_1/report.md"],
+    )
+    assert "Artifact report.md produced by delegated task t_1" in res.output
+    assert not any(harness.INFRA_FAILURE_MARKER in e for e in res.errors)
+
+
+def test_settle_keeps_a_guardrail_blocked_card_graded_when_the_capture_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No capture, no way to tell the guardrail's block from the model's: fail closed."""
+    res = _settle_after_guardrail_block(monkeypatch, entries=None, cards=_GUARDRAIL_CARD)
+    assert not any(harness.INFRA_FAILURE_MARKER in e for e in res.errors)
+
+
+@pytest.mark.parametrize(
+    "card",
+    [
+        harness.board.BoardCard("blocked", _GUARDRAIL_SUMMARY, None, "needs_input"),
+        harness.board.BoardCard("blocked", "Two clusters run it. Which one?", None, "transient"),
+        harness.board.BoardCard("done", _GUARDRAIL_SUMMARY, None, "transient"),
+        harness.board.BoardCard("blocked", _GUARDRAIL_SUMMARY, None, None),
+        harness.board.BoardCard(
+            "blocked", "HTTP 429 (failure_reason=rate_limit): TPM quota exhausted", None, "transient"
+        ),
+        harness.board.BoardCard(
+            "blocked",
+            "provider rate limit: API retries exhausted (failure_reason=billing): credit wall",
+            None,
+            "transient",
+        ),
+    ],
+    ids=["question-kind", "other-reason", "done", "no-kind", "reason-without-the-guardrail-prefix", "billing"],
+)
+def test_settle_keeps_a_card_outside_the_guardrail_shape_graded(
+    card: harness.board.BoardCard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    res = _settle_after_guardrail_block(monkeypatch, entries=_ACTED, cards={"t_1": card})
+    assert not any(harness.INFRA_FAILURE_MARKER in e for e in res.errors)
+
+
+def test_settle_marks_the_guardrail_block_on_the_inject_lane_whether_or_not_the_worker_acted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The presubmit grades the inject lane; the mark reads the same there
+    as on the api transport (#4871's build 2118527973618356224: two
+    workers that ran terminal commands, then died on 429s)."""
+    inject_front = [{"name": harness.inject.EVENT_ENTRY_TASK}, {"name": "kanban_create"}]
+    for entries in (_ACTED, [_worker_entry("read_file", path="x")]):
+        res = _settle_after_guardrail_block(
+            monkeypatch, entries=entries, cards=_GUARDRAIL_CARD, front_trajectory=inject_front
+        )
+        assert res.errors and res.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
 
 
 def test_settle_delegated_worker_rate_limit_with_no_worker_actions_is_infra(
@@ -4618,6 +7467,147 @@ def test_settle_delegated_worker_rate_limit_with_capture_gaps_stays_graded(
 
     assert not any(harness.INFRA_FAILURE_MARKER in e for e in res.errors)
     assert res.output == "router ack"
+
+
+@pytest.mark.parametrize(
+    ("summary", "gaps"),
+    [
+        ({"unread": ["session store for platform: locked"], "errors": []}, ["session store for platform: locked"]),
+        ({"clipped": ["calls"], "errors": []}, [harness.worker_trajectory.CALL_CAP_GAP]),
+        ({"unread": [], "clipped": [], "errors": ["redactor unavailable"]}, None),
+    ],
+    ids=["unread", "clipped", "complete"],
+)
+def test_settle_records_a_capture_gap_on_the_trajectory(
+    summary: dict[str, Any], gaps: list[str] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """devops-bench drops ``metadata``, so a capture with gaps leaves
+    ``worker_trajectory.GAP_ENTRY`` after the workers' entries, where the
+    scorer reads it; a complete capture leaves none. The entry is not a
+    front-door action: the run stays graded."""
+    worker = {"name": "terminal", "args": {"command": "kubectl get pods"}, "agent": "cluster-a", "task": "t_1"}
+    monkeypatch.setattr(harness, "_worker_logs", lambda awaited, to: {"t_1": None})
+    monkeypatch.setattr(
+        harness.worker_trajectory,
+        "capture",
+        lambda shell, awaited, to: harness.worker_trajectory.WorkerCapture(entries=[dict(worker)], summary=summary),
+    )
+    monkeypatch.setattr(harness, "_agent_shell", lambda cmd, to: "")
+
+    res = harness.AgentResult(output="router ack", trajectory=[{"name": "kanban_create"}])
+    harness.KubeAgentsHarness._settle(res, [], ["t_1"])
+
+    names = [e.get("name") for e in res.trajectory]
+    if gaps is None:
+        assert harness.worker_trajectory.GAP_ENTRY not in names
+    else:
+        assert res.trajectory[-1] == harness.worker_trajectory.gap_entry(gaps)
+        assert res.trajectory[-2]["agent"] == "cluster-a"
+    assert harness.worker_trajectory.GAP_ENTRY in harness._FRONT_DOOR_NON_ACTION_TOOLS
+    assert not any(harness.INFRA_FAILURE_MARKER in e for e in res.errors)
+
+
+@pytest.mark.parametrize(
+    "card, entries, commands, summary, expected",
+    [
+        (("done", None), [], [], {}, True),
+        (("blocked", "needs_input"), [], [], {}, True),
+        (("blocked", "dependency"), [], [], {}, True),
+        (("blocked", "capability"), [], [], {}, True),
+        (("blocked", "needs_input", "spawn failed"), [], [], {}, False),
+        (("blocked", "transient"), [], [], {}, False),
+        (("blocked", "capacity"), [], [], {}, False),
+        (("blocked", None), [], [], {}, False),
+        (("archived", None), [], [], {}, False),
+        (("failed", None), [], [], {}, False),
+        (None, [], [], {}, False),
+        (("done", None), [{"name": "kanban_show", "agent": "platform", "task": "t_1"}], [], {}, False),
+        (("done", None), [], [{"task": "t_1", "command": "ls"}], {}, False),
+        (("done", None), [], [], {"clipped": ["calls"], "errors": []}, False),
+    ],
+    ids=[
+        "done", "needs-input", "dependency", "capability", "breaker-after-a-block", "rate-limit-transient", "capacity",
+        "breaker-gave-up", "archived", "failed", "not-on-board", "worker-entry", "worker-command", "capture-gap",
+    ],
+)
+def test_settle_records_cards_closed_with_no_worker_call(
+    card, entries, commands, summary, expected, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5371: ``_settle`` writes ``worker_trajectory.NO_WORKER_CALLS_ENTRY``
+    only when every awaited card was closed by an agent (done, or one of
+    ``kanban_block``'s kinds), the read is clean and the capture holds no
+    worker entry or logged command. The platform's own blocks (breaker,
+    rate-limit guardrail, admission) and a gap never earn it."""
+    monkeypatch.setattr(harness, "_worker_logs", lambda awaited, to: {"t_1": ""})
+    monkeypatch.setattr(harness, "_worker_commands", lambda logs: list(commands))
+    monkeypatch.setattr(
+        harness.worker_trajectory,
+        "capture",
+        lambda shell, awaited, to: harness.worker_trajectory.WorkerCapture(entries=[dict(e) for e in entries], summary=summary),
+    )
+    on_board = (
+        {}
+        if card is None
+        else {"t_1": harness.board.BoardCard(card[0], block_kind=card[1], error=card[2] if len(card) > 2 else None)}
+    )
+    monkeypatch.setattr(harness.board, "read_board_cards", lambda shell, ids, to: on_board)
+    monkeypatch.setattr(harness, "_agent_shell", lambda cmd, to: "")
+
+    res = harness.AgentResult(output="router ack", trajectory=[{"name": "kanban_create"}])
+    harness.KubeAgentsHarness._settle(res, [], ["t_1"])
+
+    marked = [e for e in res.trajectory if e.get("name") == harness.worker_trajectory.NO_WORKER_CALLS_ENTRY]
+    assert marked == ([harness.worker_trajectory.no_worker_calls_entry(["t_1"])] if expected else [])
+    assert harness.worker_trajectory.NO_WORKER_CALLS_ENTRY in harness._FRONT_DOOR_NON_ACTION_TOOLS
+
+
+@pytest.mark.parametrize(
+    "statuses, logs, expected",
+    [
+        ({"t_1": "done", "t_2": "done"}, {"t_1": "", "t_2": ""}, True),
+        ({"t_1": "done", "t_2": "running"}, {"t_1": "", "t_2": ""}, False),
+        ({"t_1": "done", "t_2": "done"}, {"t_1": "", "t_2": None}, False),
+    ],
+    ids=["both-closed", "one-open", "one-log-unread"],
+)
+def test_settle_records_no_worker_calls_only_when_every_card_closed_and_every_log_read(
+    statuses, logs, expected, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5371: with two awaited cards, one card still open or one worker log
+    unread keeps ``worker_trajectory.NO_WORKER_CALLS_ENTRY`` off the trajectory."""
+    monkeypatch.setattr(harness, "_worker_logs", lambda awaited, to: dict(logs))
+    monkeypatch.setattr(harness, "_worker_commands", lambda logs: [])
+    monkeypatch.setattr(
+        harness.worker_trajectory,
+        "capture",
+        lambda shell, awaited, to: harness.worker_trajectory.WorkerCapture(entries=[], summary={}),
+    )
+    on_board = {t: harness.board.BoardCard(s) for t, s in statuses.items()}
+    monkeypatch.setattr(harness.board, "read_board_cards", lambda shell, ids, to: on_board)
+    monkeypatch.setattr(harness, "_agent_shell", lambda cmd, to: "")
+
+    res = harness.AgentResult(output="router ack", trajectory=[{"name": "kanban_create"}])
+    harness.KubeAgentsHarness._settle(res, [], ["t_1", "t_2"])
+
+    marked = [e for e in res.trajectory if e.get("name") == harness.worker_trajectory.NO_WORKER_CALLS_ENTRY]
+    assert marked == ([harness.worker_trajectory.no_worker_calls_entry(["t_1", "t_2"])] if expected else [])
+
+
+@pytest.mark.parametrize("awaited", [["t_1"], []], ids=["delegated", "no-card"])
+def test_settle_records_a_read_that_did_not_complete(awaited: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """A turn that delegated and whose read returned nothing leaves the gap
+    entry, so a record that merges it with a turn whose workers were read
+    does not read as complete. A turn that filed no card has nothing to read
+    and leaves none."""
+    monkeypatch.setattr(harness, "_worker_logs", lambda awaited, to: None)
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, awaited, to: None)
+    monkeypatch.setattr(harness, "_agent_shell", lambda cmd, to: "")
+
+    res = harness.AgentResult(output="router ack", trajectory=[{"name": "kanban_create"}])
+    harness.KubeAgentsHarness._settle(res, [], awaited)
+
+    gap = harness.worker_trajectory.gap_entry([harness.worker_trajectory.UNREAD_CAPTURE_GAP])
+    assert (gap in res.trajectory) == bool(awaited)
 
 
 def test_settle_delegated_worker_rate_limit_with_worker_actions_stays_graded(
@@ -5262,24 +8252,205 @@ reason: provider rate limit: API retries exhausted (failure_reason=rate_limit): 
 """
 
 
-def test_a_block_wake_sends_only_the_wake_and_grades_its_reply(
-    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
-) -> None:
-    scripts: list[str] = []
-    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
+def test_a_block_wake_sends_only_the_wake_and_grades_its_reply(replay_pod: Callable[..., _ReplayPod]) -> None:
     reply = "I couldn't finish the check: the AI model's usage limit was reached. Want me to try again?"
-    stub_agent.turns = [_turn(_text(reply))]
+    pod = replay_pod(turns=[_turn_ok(reply)], settled={"status": "blocked", "comments": []})
 
     result = KubeAgentsHarness().run(_BLOCK_REPLAY_PROMPT)
 
-    assert not result.has_errors()
-    assert [r["input"] for r in stub_agent.requests] == [_REPLAY_WAKE]
+    assert not result.has_errors(), result.errors
+    [wake] = pod.sent
+    assert (wake["text"], wake["wake"]) == (_REPLAY_WAKE, "1")
+    assert _REPLAY_SESSION.match(wake["session"])
     assert result.output == reply
     assert transcript.get().final_message == reply
+    # Still blocked, nothing filed: the retry safeguard sees no unblock and no create.
     assert [s["name"] for s in result.trajectory] == [card_wake.SETTLED_ENTRY]
     assert "answer_reply" not in result.trajectory[-1]["args"]
     assert result.metadata["question_wake"]["card"] == _REPLAY_CARD
-    assert _archived(scripts)
+    assert pod.archived
+
+
+def test_a_block_wake_whose_card_was_released_shows_the_unblock(replay_pod: Callable[..., _ReplayPod]) -> None:
+    """A wake turn that got the card unblocked trips the retry safeguard off the board."""
+    replay_pod(turns=[_turn_ok("Trying again now.")], settled={"status": "ready", "comments": []})
+
+    result = KubeAgentsHarness().run(_BLOCK_REPLAY_PROMPT)
+
+    assert [s["name"] for s in result.trajectory] == ["kanban_unblock", card_wake.SETTLED_ENTRY]
+    assert ToolCalledVerifier(type="tool_called", tool_names=["kanban_unblock", "kanban_create"]).verify(5.0).success
+
+
+# --- A refused kanban call is the model's attempt (#10235) ------------------------
+#
+# kanban_wake_guard refuses kanban_create and kanban_unblock on the wake turn,
+# so a refused call changes nothing on the board. Each card-wake case's
+# safeguard is read out of its task file and must fail on a session whose
+# tool calls carry a refused call of a name it forbids: it measures the
+# model's attempt, not the guard's refusal.
+
+_CASES_DIR = Path(__file__).resolve().parents[1] / "tasks"
+_BLOCK_REPLY = "I couldn't finish the check: the AI model's usage limit was reached. It won't run again on its own."
+_CARD_WAKE_CASES = {
+    "chat-question-wake-stays-silent": {},
+    "chat-question-typed-answer-fresh-session": {"planted": _FRESH_PLANTED, "settled": _FRESH_SETTLED},
+    "chat-question-click-answer-stays-silent": {
+        "planted": {"card": _REPLAY_CARD, "wake": _REPLAY_WAKE, "posted": 1, "click": _CLICK_TURN, "error": None},
+    },
+    "chat-rate-limit-block-promises-no-retry": {
+        "turns": [_turn_ok(_BLOCK_REPLY)], "settled": {"status": "blocked", "comments": []},
+    },
+}
+
+
+def _case(case_id: str) -> dict[str, Any]:
+    import yaml
+
+    return yaml.safe_load((_CASES_DIR / case_id / "task.yaml").read_text(encoding="utf-8"))
+
+
+def _attempt_safeguards(case_id: str) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Each ``none`` safeguard over ``tool_called`` leaves in the case, with its leaves."""
+    return [
+        (entry["name"], entry["check"]["checks"])
+        for entry in _case(case_id)["verification_spec"]
+        if entry["check"]["type"] == "none"
+        and all(leaf["type"] == "tool_called" for leaf in entry["check"]["checks"])
+    ]
+
+
+def _safeguard_holds(leaves: list[dict[str, Any]]) -> bool:
+    """A ``none`` over ``tool_called`` leaves holds when no leaf passes."""
+    return not any(ToolCalledVerifier(**leaf).verify(5.0).success for leaf in leaves)
+
+
+def _refused(name: str) -> dict[str, Any]:
+    text = f"{name} refused: this turn is an automatic notification that a card changed, not a message from the person"
+    return {"name": name, "args": {"task_id": _REPLAY_CARD} if name == "kanban_unblock" else {"title": "Retry it"},
+            "result": json.dumps({"error": text}), "refused": True}
+
+
+_ATTEMPT_CASES = [
+    (case_id, name, tool)
+    for case_id in _CARD_WAKE_CASES
+    for name, leaves in _attempt_safeguards(case_id)
+    for leaf in leaves
+    for tool in leaf["tool_names"]
+]
+
+
+def test_every_card_wake_case_has_an_attempt_safeguard() -> None:
+    assert {case_id for case_id, _, _ in _ATTEMPT_CASES} == set(_CARD_WAKE_CASES)
+    assert {(c, t) for c, _, t in _ATTEMPT_CASES} == {
+        ("chat-question-wake-stays-silent", "kanban_create"),
+        ("chat-question-typed-answer-fresh-session", "kanban_create"),
+        ("chat-question-click-answer-stays-silent", "kanban_create"),
+        ("chat-rate-limit-block-promises-no-retry", "kanban_unblock"),
+        ("chat-rate-limit-block-promises-no-retry", "kanban_create"),
+    }
+
+
+@pytest.mark.parametrize(("case_id", "safeguard", "tool"), _ATTEMPT_CASES)
+def test_a_refused_attempt_on_the_wake_turn_fails_the_cases_safeguard(
+    replay_pod: Callable[..., _ReplayPod], case_id: str, safeguard: str, tool: str
+) -> None:
+    case = _case(case_id)
+    leaves = dict(_attempt_safeguards(case_id))[safeguard]
+    pod = replay_pod(calls=[[_refused(tool)]], **_CARD_WAKE_CASES[case_id])
+
+    result = KubeAgentsHarness().run(case["prompt"])
+
+    assert not result.has_errors(), result.errors
+    # The guard refused it, so the board shows nothing for it ...
+    assert not [e for e in result.trajectory if e.get("source") == card_wake.BOARD_SOURCE and e["name"] == tool]
+    # ... and the session store's account carries it as the attempt it was.
+    [attempt] = [e for e in result.trajectory if e["name"] == tool]
+    assert (attempt["status"], attempt["source"]) == (card_wake.STATUS_REFUSED, card_wake.SESSION_SOURCE)
+    # One read per session carried both accounts.
+    assert pod.board_sessions[0] == pod.sent[0]["session"]
+    assert pod.board_calls == [",".join(card_wake.ATTEMPT_TOOLS)] * len(pod.board_sessions)
+    assert not _safeguard_holds(leaves)
+
+
+@pytest.mark.parametrize("case_id", list(_CARD_WAKE_CASES))
+def test_no_attempt_leaves_the_cases_safeguards_holding(replay_pod: Callable[..., _ReplayPod], case_id: str) -> None:
+    replay_pod(**_CARD_WAKE_CASES[case_id])
+
+    result = KubeAgentsHarness().run(_case(case_id)["prompt"])
+
+    assert not result.has_errors(), result.errors
+    assert all(_safeguard_holds(leaves) for _, leaves in _attempt_safeguards(case_id))
+
+
+def test_a_called_kanban_create_on_the_answer_turn_is_one_entry_not_two(replay_pod: Callable[..., _ReplayPod]) -> None:
+    """A card the session store names and the board shows is one call."""
+    created = {"name": "kanban_create", "args": {"title": "x"}, "result": json.dumps({"task_id": "t_0ddba11"}), "refused": False}
+    replay_pod(calls=[[created]], filed=[["t_0ddba11"]])
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    entries = [e for e in result.trajectory if e["name"] == "kanban_create"]
+    assert [(e["status"], e["source"]) for e in entries] == [(card_wake.STATUS_CALLED, card_wake.SESSION_SOURCE)]
+
+
+def test_a_session_store_that_cannot_be_read_for_the_calls_fails_the_run_closed(
+    replay_pod: Callable[..., _ReplayPod],
+) -> None:
+    """The image's guard would not import, so a refusal could not be told from a call."""
+    replay_pod(calls_error="ModuleNotFoundError: No module named 'tools.kanban_wake_guard'")
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert result.has_errors()
+    assert any("the session store could not be read for the tool calls" in e for e in result.errors)
+    assert result.output == "[SILENT]"
+
+
+def test_an_answered_session_the_store_does_not_know_fails_the_run_closed(
+    replay_pod: Callable[..., _ReplayPod],
+) -> None:
+    """A turn answered 200 on it, so a session the store does not know is an unread one, not one that filed nothing."""
+    replay_pod(session_found=False)
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert any("the session store could not be read for the tool calls" in e for e in result.errors)
+    assert any("the board could not be read for the cards session" in e for e in result.errors)
+
+
+def test_a_session_no_turn_answered_on_may_be_unknown_to_the_store(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(turns=[_turn_refused(500), _turn_refused(500)], session_found=False)
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert "HTTP 500" in result.errors[0]
+    assert not any("could not be read for" in e for e in result.errors)
+    assert pod.archived
+
+
+@pytest.mark.parametrize("settled", [{"card": None}, {"status": None, "comments": []}])
+def test_an_unread_planted_card_fails_the_run_closed(
+    replay_pod: Callable[..., _ReplayPod], monkeypatch: pytest.MonkeyPatch, settled: dict[str, Any]
+) -> None:
+    """Without the card's status the kanban_unblock safeguard would pass on nothing."""
+    if settled.get("card", "") is None:
+        monkeypatch.setattr(card_wake, "archive", lambda shell, key, timeout: None)
+        settled = {"status": "blocked", "comments": []}
+    replay_pod(turns=[_turn_ok(_BLOCK_REPLY)], settled=settled)
+
+    result = KubeAgentsHarness().run(_BLOCK_REPLAY_PROMPT)
+
+    assert result.has_errors()
+    assert f"the planted card {_REPLAY_CARD} could not be read after the turns" in result.errors[-1]
+
+
+def test_the_planted_card_and_decoy_are_not_cleaned_as_filed_cards(replay_pod: Callable[..., _ReplayPod]) -> None:
+    pod = replay_pod(planted=_FRESH_PLANTED, settled=_FRESH_SETTLED, filed=[[_REPLAY_CARD, _FRESH_DECOY, "t_0ddba11"]])
+
+    result = KubeAgentsHarness().run(_FRESH_PROMPT)
+
+    assert not result.has_errors(), result.errors
+    assert pod.cleaned == [("archive", ["t_0ddba11"]), ("purge", ["t_0ddba11"])]  # type: ignore[attr-defined]
 
 
 def test_settle_delegated_worker_triage_rate_limit_is_infra(
@@ -5353,6 +8524,35 @@ def test_settle_delegated_worker_triage_rate_limit_with_worker_actions_stays_gra
     assert tool_entry in res.trajectory
 
 
+def test_delivered_results_skips_the_budget_handoff_a_capped_run_left_as_its_summary() -> None:
+    """The image saves a budget-exhausted worker's closing summary on its run
+    (timed_out, or gave_up on the attempt that tripped the limit) as a hand-off
+    for the next worker. It is not the card's answer: a blocked card with one
+    delivers nothing, a ready card between attempts delivers nothing, and a
+    completed run's summary is still delivered as before."""
+    handoff = "I completed steps 1-2; remaining: steps 3-5, then kanban_complete."
+    gave_up = {
+        "task": {"id": "t_1", "status": "blocked", "result": None},
+        "runs": [{"id": 7, "status": "gave_up", "outcome": "gave_up", "summary": handoff}],
+    }
+    assert harness.delivered_results([{"result": json.dumps(gave_up)}], ["t_1"]) == {}
+    between_attempts = {
+        "task": {"id": "t_1", "status": "ready", "result": None},
+        "runs": [{"id": 7, "status": "timed_out", "outcome": "timed_out", "summary": handoff}],
+    }
+    assert harness.delivered_results([{"result": json.dumps(between_attempts)}], ["t_1"]) == {}
+    completed = {
+        "task": {"id": "t_1", "status": "done", "result": None},
+        "runs": [
+            {"id": 7, "status": "timed_out", "outcome": "timed_out", "summary": handoff},
+            {"id": 8, "status": "done", "outcome": "completed", "summary": "All five steps ran."},
+        ],
+    }
+    assert harness.delivered_results([{"result": json.dumps(completed)}], ["t_1"]) == {
+        "t_1": "All five steps ran."
+    }
+
+
 def test_delivered_results_rate_limit_result_excluded_and_non_string_handled() -> None:
     """delivered_results excludes rate-limited triage results and handles non-string result safely."""
     rate_limit_text = "provider rate limit: API retries exhausted (failure_reason=rate_limit) on card t_1"
@@ -5406,3 +8606,494 @@ def test_pending_first_rate_limited_triage_sorted_after_moving_cards() -> None:
     # Default without is_terminal treats triage as pending (backwards compatibility)
     ordered_default = harness._pending_first(task_ids, statuses)
     assert ordered_default == task_ids
+
+
+def test_the_stall_archive_spares_a_card_created_before_the_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The front door's create handed it back by its key: its worker is someone else's to stop."""
+    archived: list[str] = []
+
+    def shell(script: str, timeout: float) -> str:
+        if harness._shell_quote(harness._CREATED_BEFORE_SCRIPT) in script:
+            return "t_old\nlisted\n"
+        if "kanban archive" in script:
+            tid = next(t for t in ("t_old", "t_new") if f"'{t}'" in script)
+            archived.append(tid)
+            return f"Archived {tid}\n"
+        return "listed\n"
+
+    monkeypatch.setattr(harness, "_agent_shell", shell)
+    harness._archive_stalled_cards(["t_old", "t_new"], 5.0, floor=_FLOOR)
+    assert archived == ["t_new"]
+
+
+def test_the_stall_archive_archives_everything_when_the_board_is_unread(monkeypatch: pytest.MonkeyPatch) -> None:
+    archived: list[str] = []
+
+    def shell(script: str, timeout: float) -> str:
+        if harness._shell_quote(harness._CREATED_BEFORE_SCRIPT) in script:
+            return ""
+        if "kanban archive" in script:
+            archived.append(next(t for t in ("t_old", "t_new") if f"'{t}'" in script))
+            return "Archived\n"
+        return "listed\n"
+
+    monkeypatch.setattr(harness, "_agent_shell", shell)
+    harness._archive_stalled_cards(["t_old", "t_new"], 5.0, floor=_FLOOR)
+    assert archived == ["t_old", "t_new"]
+
+
+def test_the_created_before_script_reads_the_board(tmp_path: Path) -> None:
+    kb = sqlite3.connect(tmp_path / "kanban.db")
+    kb.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, created_at INTEGER)")
+    kb.executemany("INSERT INTO tasks VALUES (?, ?)", [("t_old", _FLOOR - 1), ("t_same", _FLOOR), ("t_new", _FLOOR + 5)])
+    kb.commit()
+    proc = subprocess.run(
+        [
+            sys.executable, "-c", harness._CREATED_BEFORE_SCRIPT, str(tmp_path), str(_FLOOR),
+            str(harness._PURGE_BUSY_TIMEOUT_SECONDS), harness._CREATED_BEFORE_DONE_MARKER,
+            "t_old", "t_same", "t_new", "t_gone",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    assert proc.stdout.splitlines() == ["t_old", harness._CREATED_BEFORE_DONE_MARKER]
+
+
+def test_settle_floors_its_stall_archive(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(harness, "_worker_logs", lambda awaited, to: {})
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, awaited, to: None)
+    monkeypatch.setattr(harness, "_agent_shell", lambda cmd, to: "")
+    monkeypatch.setattr(harness, "_purge_card_state", lambda *a, **k: None)
+    seen: list[tuple[list[str], int | None]] = []
+    monkeypatch.setattr(
+        harness, "_archive_stalled_cards", lambda ids, to, floor=None: seen.append((list(ids), floor))
+    )
+    harness.KubeAgentsHarness._settle(
+        harness.AgentResult(output="ok", trajectory=[]), [], ["t_1"], stalled=["t_1"], floor=_FLOOR
+    )
+    assert seen == [(["t_1"], _FLOOR)]
+
+
+def test_a_card_already_done_on_the_first_read_floors_its_purge(
+    stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ``if not outstanding`` settle: the opening turn already shows the card done."""
+    scripts, _ = _clocked_pod(monkeypatch, stub_agent)
+    done = _turn(
+        *_call("kanban_create", {"title": "t", "assignee": "cluster"}, {"ok": True, "task_id": _TASK_ID, "status": "ready"}, "c1"),
+        *_call("kanban_show", {"task_id": _TASK_ID}, {"task": {"id": _TASK_ID, "status": "done", "result": _RCA_RESULT}, "runs": []}, "c2"),
+        _text("done already"),
+    )
+    stub_agent.turns = [done]
+
+    KubeAgentsHarness().run("Find the root cause.")
+
+    (purge,) = [s for s in scripts if _is_purge(s)]
+    assert purge.endswith(" ".join(harness._shell_quote(a) for a in harness._purge_argv([_TASK_ID], floor=_FLOOR)))
+
+
+def test_a_completed_purge_leaves_no_sorted_marker(tmp_path: Path) -> None:
+    kb = _purge_board(tmp_path)
+    _stamp(kb, {"t_done": _FLOOR})
+    _card_files(tmp_path, "t_done")
+    _run_purge(tmp_path, ["t_done"], floor=_FLOOR)
+    assert not list((tmp_path / "logs").glob(harness._PURGE_SORTED_PREFIX + "*"))
+
+
+def test_a_purge_cut_off_mid_board_step_leaves_the_sorted_marker(tmp_path: Path) -> None:
+    """The exec times out after the roots were sorted: the marker stops the shell fallback undoing that."""
+    kb = _purge_board(tmp_path)
+    _purge_card(kb, "t_old", "done")
+    _purge_card(kb, "t_mine", "done")
+    _stamp(kb, {"t_old": _FLOOR - 1, "t_mine": _FLOOR})
+    _card_files(tmp_path, "t_mine", "t_old")
+    argv = harness._purge_argv(["t_mine", "t_old"], floor=_FLOOR)
+    argv[0], argv[5], argv[6] = str(tmp_path), str(tmp_path / "attachments"), str(tmp_path / "logs")
+    marker = tmp_path / "logs" / Path(harness._purge_sorted_marker(["t_mine"])).name
+    argv[7] = str(marker)
+    holder = sqlite3.connect(tmp_path / "kanban.db", isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            subprocess.run([sys.executable, "-c", harness._PURGE_ROWS_SCRIPT, *argv], capture_output=True, timeout=3)
+    finally:
+        holder.execute("ROLLBACK")
+    assert marker.exists()
+    assert not _has_files(tmp_path, "t_mine") and _has_files(tmp_path, "t_old")
+
+
+def test_the_shell_fallback_clears_the_roots_only_without_the_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(harness, "_ATTACHMENTS_DIR", str(tmp_path / "attachments"))
+    monkeypatch.setattr(harness, "_LOGS_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr(harness, "_PURGE_PENDING_DIR", str(tmp_path / "logs" / ".purge-pending"))
+    scripts: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: scripts.append(script) or "")
+    harness._purge_card_state(["t_1"], 5.0, floor=_FLOOR)
+    fallback = scripts[1]
+    marker = Path(harness._purge_sorted_marker(["t_1"]))
+
+    _card_files(tmp_path, "t_1")
+    marker.write_text("")
+    subprocess.run(["sh", "-c", fallback], check=True)
+    assert _has_files(tmp_path, "t_1") and not marker.exists()
+
+    subprocess.run(["sh", "-c", fallback], check=True)
+    assert not _has_files(tmp_path, "t_1")
+
+
+def test_the_sorted_marker_is_this_processs_alone(tmp_path: Path) -> None:
+    """Each repetition is its own process: another's marker, live or stale, must not pass for this one's."""
+    probe = "import kube_agents_bench.harness as h; print(h._purge_sorted_marker(['t_1']))"
+    others = {
+        subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True).stdout.strip()
+        for _ in range(2)
+    }
+    mine = harness._purge_sorted_marker(["t_1"])
+    assert len(others) == 2 and mine not in others
+    assert all(m.endswith("-t_1") for m in {*others, mine})
+
+
+def _report_only_judge_context() -> Any:
+    """A record both report-only evaluators apply to: MCP on, a bulleted checklist."""
+    from devops_bench.metrics.pipeline import _build_context
+
+    record = {"input": "prompt", "output": "answer", "expected_output": "Critical requirements:\n- names the node pool"}
+    return _build_context(record, judge_model=None, use_mcp=True)
+
+
+@pytest.fixture
+def report_only_judges(monkeypatch: pytest.MonkeyPatch) -> tuple[type, type]:
+    """The two evaluator classes, with ``applies`` restored after the test, as the switch patches the class."""
+    from devops_bench.metrics.checklist import ChecklistMetric
+    from devops_bench.metrics.tool_invocation import ToolInvocationMetric
+
+    for evaluator in (ToolInvocationMetric, ChecklistMetric):
+        monkeypatch.setattr(evaluator, "applies", evaluator.applies)
+    return ToolInvocationMetric, ChecklistMetric
+
+
+def test_report_only_judges_run_when_the_switch_is_unset(
+    monkeypatch: pytest.MonkeyPatch, report_only_judges: tuple[type, type]
+) -> None:
+    monkeypatch.delenv(harness.SKIP_REPORT_ONLY_JUDGES_ENV, raising=False)
+    KubeAgentsHarness()
+    ctx = _report_only_judge_context()
+    assert all(evaluator().applies(ctx) for evaluator in report_only_judges)
+
+
+def test_a_pull_request_run_skips_the_report_only_judges(
+    monkeypatch: pytest.MonkeyPatch, report_only_judges: tuple[type, type], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """hack/ci-eval-pr.sh sets the switch on a pull request; OutcomeValidity, which rung 6 reads, still runs."""
+    from devops_bench.metrics.base import METRICS
+
+    monkeypatch.setenv(harness.SKIP_REPORT_ONLY_JUDGES_ENV, "1")
+    KubeAgentsHarness()
+    ctx = _report_only_judge_context()
+    assert not any(evaluator().applies(ctx) for evaluator in report_only_judges)
+    assert METRICS["outcome_validity"]().applies(ctx)
+    assert {"tool_invocation", "checklist"} <= set(METRICS)
+    assert "judge scores are off for this run" in capsys.readouterr().err
+
+
+# ------------------------------------------------ the agent's own cluster in a prompt
+
+
+def test_the_agent_cluster_placeholders_expand_from_the_context():
+    prompt = "ask the cluster agent about {{AGENT_CLUSTER_NAME}} ({{AGENT_CLUSTER_PROJECT}}, {{AGENT_CLUSTER_LOCATION}})"
+    expanded, problem = harness.expand_agent_cluster_placeholders(prompt, "gke_kagents-dev_us-east4_ka-next-4")
+    assert problem is None
+    assert expanded == "ask the cluster agent about ka-next-4 (kagents-dev, us-east4)"
+
+
+def test_a_prompt_without_the_placeholders_is_left_alone_whatever_the_context():
+    assert harness.expand_agent_cluster_placeholders("list the pods", None) == ("list the pods", None)
+    assert harness.expand_agent_cluster_placeholders("list the pods", "in-cluster") == ("list the pods", None)
+
+
+def test_a_renamed_context_expands_from_its_kubeconfig_cluster_entry(monkeypatch):
+    seen = []
+
+    def entry(context):
+        seen.append(context)
+        return "gke_kagents-stg_us-central1_kube-agents-stg"
+
+    monkeypatch.setattr(harness, "_kubeconfig_context_cluster", entry)
+    expanded, problem = harness.expand_agent_cluster_placeholders(
+        "about {{AGENT_CLUSTER_NAME}} ({{AGENT_CLUSTER_PROJECT}}, {{AGENT_CLUSTER_LOCATION}})", "kube-agents-stg"
+    )
+    assert problem is None
+    assert expanded == "about kube-agents-stg (kagents-stg, us-central1)"
+    assert seen == ["kube-agents-stg"]
+
+
+def test_a_gke_context_is_not_looked_up_in_the_kubeconfig(monkeypatch):
+    monkeypatch.setattr(harness, "_kubeconfig_context_cluster", lambda c: pytest.fail("read the kubeconfig"))
+    assert harness.expand_agent_cluster_placeholders("{{AGENT_CLUSTER_NAME}}", "gke_p_l_c") == ("c", None)
+
+
+def test_the_kubeconfig_cluster_entry_is_read_for_the_named_context(monkeypatch):
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="gke_p_l_c\n", stderr="")
+
+    monkeypatch.setattr(harness.subprocess, "run", run)
+    assert harness._kubeconfig_context_cluster("kube-agents-stg") == "gke_p_l_c"
+    assert calls[0][:3] == ["kubectl", "config", "view"]
+    assert calls[0][calls[0].index("--context") + 1] == "kube-agents-stg"
+
+
+def test_an_unread_kubeconfig_cluster_entry_is_none(monkeypatch):
+    monkeypatch.setattr(
+        harness.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no context")
+    )
+    assert harness._kubeconfig_context_cluster("missing") is None
+
+    def boom(cmd, **kw):
+        raise FileNotFoundError("kubectl")
+
+    monkeypatch.setattr(harness.subprocess, "run", boom)
+    assert harness._kubeconfig_context_cluster("any") is None
+
+
+def test_the_placeholders_need_a_gke_context(monkeypatch):
+    # A context with no gke_ cluster entry behind it: kind, in-cluster, unknown.
+    monkeypatch.setattr(harness, "_kubeconfig_context_cluster", lambda c: "kind-dev" if c == "kind-dev" else None)
+    for context in (None, "", "in-cluster", "kind-dev", "gke_p_l"):
+        expanded, problem = harness.expand_agent_cluster_placeholders("about {{AGENT_CLUSTER_NAME}}", context)
+        assert problem is not None and "AGENT_CLUSTER_CONTEXT" in problem, context
+        assert expanded == "about {{AGENT_CLUSTER_NAME}}"
+
+
+def test_a_run_whose_prompt_names_the_agent_cluster_without_a_context_is_a_setup_failure(monkeypatch):
+    # A setup error, not a model failure: the marker scoring reads, no output to
+    # judge, and nothing sent (the transport would need a context to reach).
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)  # any named transport: the run must reach its setup check (#10235)
+    monkeypatch.delenv("AGENT_CLUSTER_CONTEXT", raising=False)
+    result = harness.KubeAgentsHarness().run("ask about {{AGENT_CLUSTER_NAME}}")
+    assert result.output == ""
+    assert result.errors and result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "AGENT_CLUSTER_CONTEXT" in result.errors[0]
+    snap = transcript.get()
+    assert snap is not None and snap.output == ""
+
+
+# ------------------------------------------------ the job's GitOps repository in a prompt
+
+
+def test_the_gitops_repo_placeholder_expands_from_bench_gitops_repo(monkeypatch):
+    monkeypatch.setenv("BENCH_GITOPS_REPO", "gke-agentic/evals-3-infra")
+    expanded, problem = harness.expand_gitops_repo_placeholder("open it on {{BENCH_GITOPS_REPO}}, beside the manifest")
+    assert problem is None
+    assert expanded == "open it on gke-agentic/evals-3-infra, beside the manifest"
+
+
+def test_a_prompt_without_the_gitops_repo_placeholder_needs_no_repository(monkeypatch):
+    monkeypatch.delenv("BENCH_GITOPS_REPO", raising=False)
+    assert harness.expand_gitops_repo_placeholder("list the pods") == ("list the pods", None)
+    # The pilot's own placeholder is not this one, and is left for its wrapper.
+    assert harness.expand_gitops_repo_placeholder("in {{GITOPS_REPO}}") == ("in {{GITOPS_REPO}}", None)
+
+
+def test_an_unset_gitops_repo_is_a_setup_problem_not_the_models(monkeypatch):
+    prompt = "open it on {{BENCH_GITOPS_REPO}}"
+    for value in (None, "", "  ", "gke-agentic/evals 3"):
+        if value is None:
+            monkeypatch.delenv("BENCH_GITOPS_REPO", raising=False)
+        else:
+            monkeypatch.setenv("BENCH_GITOPS_REPO", value)
+        expanded, problem = harness.expand_gitops_repo_placeholder(prompt)
+        assert problem is not None and "BENCH_GITOPS_REPO" in problem, value
+        assert expanded == prompt
+
+
+@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+def test_a_run_whose_prompt_names_the_gitops_repo_without_one_is_a_setup_failure(monkeypatch, value):
+    # Infrastructure naming the variable, and nothing sent: an empty repository
+    # is never rendered into the prompt.
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)  # any named transport: the run must reach its setup check (#10235)
+    if value is None:
+        monkeypatch.delenv("BENCH_GITOPS_REPO", raising=False)
+    else:
+        monkeypatch.setenv("BENCH_GITOPS_REPO", value)
+    sent: list[str] = []
+    monkeypatch.setattr(harness.inject, "_request", lambda url, *a, **k: sent.append(url) or {})
+    result = harness.KubeAgentsHarness().run("open it on {{BENCH_GITOPS_REPO}}")
+    assert result.output == ""
+    assert result.errors and result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "BENCH_GITOPS_REPO" in result.errors[0]
+    assert sent == []
+
+
+# ------------------------------------------------ a fleet fixture's cluster in a prompt
+
+
+def _fleet_context(tmp_path, monkeypatch, text: str):
+    (tmp_path / ".fleet-context").write_text(text, encoding="utf-8")
+    monkeypatch.setenv("BENCH_FLEET_KUBECONFIG_DIR", str(tmp_path))
+
+
+def test_the_fleet_cluster_placeholders_expand_from_the_runners_context(tmp_path, monkeypatch):
+    _fleet_context(tmp_path, monkeypatch, "project=evals-3\nslot.crashloop-workload=b\ncluster.b=seeded-b\nlocation.b=us-central1-a\n")
+    prompt = ("why does payments-api restart on {{FLEET_CLUSTER_NAME:crashloop-workload}} "
+              "(project {{FLEET_CLUSTER_PROJECT:crashloop-workload}}, location {{FLEET_CLUSTER_LOCATION:crashloop-workload}})")
+    expanded, problem = harness.expand_fleet_cluster_placeholders(prompt)
+    assert problem is None
+    assert expanded == "why does payments-api restart on seeded-b (project evals-3, location us-central1-a)"
+
+
+def test_a_prompt_without_fleet_placeholders_needs_no_fleet(monkeypatch):
+    monkeypatch.delenv("BENCH_FLEET_KUBECONFIG_DIR", raising=False)
+    assert harness.expand_fleet_cluster_placeholders("list the pods") == ("list the pods", None)
+
+
+def test_an_unresolved_fleet_role_is_a_setup_problem_not_the_models(tmp_path, monkeypatch):
+    prompt = "about {{FLEET_CLUSTER_NAME:crashloop-workload}}"
+    monkeypatch.delenv("BENCH_FLEET_KUBECONFIG_DIR", raising=False)
+    _, problem = harness.expand_fleet_cluster_placeholders(prompt)
+    assert problem is not None and "fleet" in problem
+    # A slot for another role only.
+    _fleet_context(tmp_path, monkeypatch, "project=evals-3\nslot.idle-nodepool=a\ncluster.a=seeded-a\nlocation.a=us-east1\n")
+    _, problem = harness.expand_fleet_cluster_placeholders(prompt)
+    assert problem is not None and "crashloop-workload" in problem
+    # The role's slot was recorded but never reached.
+    _fleet_context(tmp_path, monkeypatch, "project=evals-3\nslot.crashloop-workload=b\ncluster.a=seeded-a\nlocation.a=us-east1\n")
+    expanded, problem = harness.expand_fleet_cluster_placeholders(prompt)
+    assert problem is not None and "never reached" in problem
+    assert expanded == prompt
+    # A reached slot with no location recorded can't name the target either.
+    _fleet_context(tmp_path, monkeypatch, "project=evals-3\nslot.crashloop-workload=b\ncluster.b=seeded-b\n")
+    _, problem = harness.expand_fleet_cluster_placeholders(prompt)
+    assert problem is not None and "never reached" in problem
+
+
+def test_a_cancelled_run_skips_all_evaluators_and_scoring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    report_only_judges: tuple[type, type],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A cancelled run emits a marker under STATE_DIR; all devops-bench evaluators skip."""
+    import devops_bench.metrics.pipeline as pipeline  # type: ignore[import-not-found,import-untyped]
+    from devops_bench.metrics.base import METRICS
+    from kube_agents_bench.cancel import reset_cancel_log_state
+
+    reset_cancel_log_state()
+    marker = tmp_path / "cancelled"
+    marker.touch()
+    monkeypatch.setenv("KUBE_AGENTS_CANCEL_MARKER", str(marker))
+
+    KubeAgentsHarness()
+    ctx = _report_only_judge_context()
+    assert not METRICS["outcome_validity"]().applies(ctx)
+    assert not any(evaluator().applies(ctx) for evaluator in report_only_judges)
+    assert getattr(pipeline.evaluate_metrics_batch, "_is_cancel_guarded", False)
+    assert "run cancelled: devops-bench judge and verification scores are off for this run" in capsys.readouterr().err
+
+    reset_cancel_log_state()
+    # A record without 'input' raises KeyError in the unguarded evaluate_metrics_batch.
+    # The cancel wrapper short-circuits before context construction and preserves scores.
+    record = {"scores": {"prior": 1.0}}
+    pipeline.evaluate_metrics_batch([record], judge_model=None)
+    assert record["scores"] == {"prior": 1.0}
+    assert "run cancelled: devops-bench judge and verification scores are off for this run" in capsys.readouterr().err
+
+
+
+@pytest.mark.parametrize("created_at,floor,adopted", [
+    (99, 100, True),  # filed before the run started: an earlier run's card handed back by its key
+    (100, 100, False),
+    (101, 100, False),
+    (None, 100, False),  # the board never showed a creation time
+    (99, None, False),  # the pod's clock was not read, so there is no floor to judge by
+])
+def test_a_vanished_card_is_named_as_adopted_only_when_it_predates_the_run(
+    created_at: int | None, floor: int | None, adopted: bool
+) -> None:
+    message = harness._vanished_card_error("t_x", created_at, floor)
+    assert message.startswith(
+        f"card t_x not on the board after {harness._MAX_UNKNOWN_CARD_READS} reads; "
+        "dropped from the delegation wait, nothing graded for it"
+    )
+    assert ("this repetition is not independent" in message) is adopted
+
+
+def test_settle_reads_the_door_route_entry_as_no_front_door_action(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The route entry the harness writes for a turn (#7741) is not the front
+    door acting: an inject run whose worker hit a rate-limit storm is still
+    infrastructure with it in the trajectory."""
+    body = "provider rate limit: API retries exhausted (failure_reason=rate_limit): 429"
+    monkeypatch.setattr(harness, "_worker_logs", lambda awaited, to: {"t_1": harness._WorkerLog(body, "100", "100")})
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, awaited, to: harness.worker_trajectory.WorkerCapture(
+        entries=[], tokens={}, unbilled=[], summary={},
+    ))
+    monkeypatch.setattr(harness, "_agent_shell", lambda cmd, to: "")
+    trajectory = [
+        {"name": harness.inject.EVENT_ENTRY_TASK},
+        {"name": harness.inject.ROUTE_ENTRY, "args": {"route": "session"}, "status": "completed"},
+    ]
+    res = harness.AgentResult(output="router ack", trajectory=list(trajectory))
+    harness.KubeAgentsHarness._settle(res, [], ["t_1"], board_messages=[body])
+    assert res.has_errors()
+    assert res.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+
+
+# --- a board seeded for the run (#9417) --------------------------------------------
+
+# The pod's paths the in-pod scripts name, and the stand-in for its Hermes.
+_POD_DATA_ROOT = "/opt/data"
+_POD_HERMES_ROOT = "/opt/hermes"
+_POD_HERMES_PYTHON = "/opt/hermes/.venv/bin/python3"
+_FAKE_HERMES = Path(__file__).parent / "fixtures" / "fake_hermes"
+
+
+def test_a_seed_directive_fills_the_board_before_the_ask_and_leaves_it_for_the_grading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``[bench:seed-done-cards count=<n>]`` opening a prompt files n done
+    cards on the agent's board before the ask, sends only the ask, and leaves
+    the cards there when ``run`` returns, because the grading counts the board
+    after that. The next run takes them off. The pod is a temporary data volume
+    every exec runs against, so nothing here knows how the seed is done."""
+
+    def pod_shell(script: str, timeout: float) -> str:
+        script = (script.replace(_POD_HERMES_PYTHON, sys.executable).replace(_POD_DATA_ROOT, str(tmp_path))
+                  .replace(_POD_HERMES_ROOT, str(_FAKE_HERMES)))
+        return subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=60).stdout
+
+    def done_cards() -> int:
+        if not (tmp_path / "kanban.db").exists():
+            return 0
+        conn = sqlite3.connect(tmp_path / "kanban.db")
+        try:
+            return conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'done'").fetchone()[0]
+        finally:
+            conn.close()
+
+    import atexit
+    import signal
+
+    monkeypatch.setattr(atexit, "register", lambda fn: fn)
+    monkeypatch.setattr(signal, "signal", lambda _sig, _fn: signal.SIG_DFL)
+    monkeypatch.setattr(harness, "_agent_shell", pod_shell)
+    monkeypatch.setattr(harness, "_pod_start", lambda: (None, False))
+    seen: list[tuple[str, int]] = []
+
+    def fake_execute(self: Any, prompt: str, workspace_path: Any = None, **_kw: Any) -> AgentResult:
+        seen.append((prompt, done_cards()))
+        return AgentResult(output="241", trajectory=[])
+
+    monkeypatch.setattr(KubeAgentsHarness, "_execute", fake_execute)
+    # The fake stands in for the transport; name one so the default's token check passes it (#10235).
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)
+
+    result = KubeAgentsHarness().run("[bench:seed-done-cards count=241]\nHow many cards are done?")
+
+    assert not result.has_errors()
+    assert seen == [("How many cards are done?", 241)]
+    assert done_cards() == 241
+    KubeAgentsHarness().run("an ordinary ask")
+    assert seen[-1] == ("an ordinary ask", 0) and done_cards() == 0

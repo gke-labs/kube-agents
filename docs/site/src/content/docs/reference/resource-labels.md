@@ -14,12 +14,12 @@ kubectl get all,configmap,pvc,serviceaccount,secret -A \
   -l 'app.kubernetes.io/part-of in (kube-agents,a2a-next)'
 ```
 
-The set has two values by design. Controller output rendered under `mode: next`, a first
-install's default, carries `part-of: a2a-next` instead of `kube-agents`, plus a
+The set has two values by design. The A2A stack's controller output carries
+`part-of: a2a-next` instead of `kube-agents`, plus a
 `kubeagents.x-k8s.io/a2a-component` label. So the A2A stack is one query of its own
 (`-l app.kubernetes.io/part-of=a2a-next`), and `-l app.kubernetes.io/part-of=kube-agents` keeps
-meaning the components every mode shares. On a `next` install, the second selector alone misses
-the bus, the callout, the verifier, the console and the gateway.
+meaning the rest of the install. The second selector alone misses
+the bus, the callout, the verifier, the console, the MCP server, the profile dispatcher, and the gateway.
 
 ## The label contract
 
@@ -41,18 +41,17 @@ that eventually disagrees with it. Hindsight is the exception because it is one 
 unrelated workloads — an API server and its Postgres database — so `name` alone cannot tell them
 apart. Its objects carry `app.kubernetes.io/component: api` or `postgresql`, and those values are
 load-bearing rather than decorative: the Deployment and StatefulSet selectors, the `NetworkPolicy`
-that lets only the API reach port 5432, and the `PodMonitoring` that must scrape the API and not the
+objects that isolate the API pod and let only the API reach port 5432, and the `PodMonitoring` that must scrape the API and not the
 database are all built from them. Do not add `component` anywhere else on the strength of this.
 
 One more source stamps labels at runtime rather than at install: the a2a chatops gateway
 (`a2a/gateway/spawn.go`) stamps `app.kubernetes.io/component: a2a-session` and
-`app.kubernetes.io/part-of: a2a-next` on the session pods it spawns. It spawns them only
-under `spec.mode: next`, a first install's default, where the operator renders
+`app.kubernetes.io/part-of: a2a-next` on the session pods it spawns. It spawns them because the operator renders
 `A2A_SPAWN_SESSIONS`. The values are
 load-bearing the same way Hindsight's are, and for more consumers: the gateway's
 session cap counts pods and its sweeper lists them by exactly this pair, the operator's bus fence
 admits them to NATS by it, the operator's session egress policy selects them by it, and under the
-operator's `A2A_SESSION_CLUSTER_VIEW` flag the credential broker's ingress policy admits them by it — and a
+session pods' [cluster view](/operator/platformagent-crd/#the-session-pods-cluster-view) the credential broker's and `<name>-kube-proxy`'s ingress policies admit them by it — and a
 NetworkPolicy that selects nothing looks exactly like one that is
 working. `part-of` is deliberately not `kube-agents`: a session pod is spawned per conversation at
 runtime rather than installed, so the `kube-agents` half of the footprint query above does not
@@ -60,7 +59,7 @@ list it. It is reaped by its ownerReference to the gateway Deployment, not by un
 
 `version` is set only by the Helm chart, which fills it from `Chart.AppVersion` — a chart release
 is pinned to exactly one application release, so there is a correct value to write. See
-[Release versioning](/kube-agents/deploy/release-versioning/). No other path sets it. The
+[Release versioning](/deploy/release-versioning/). No other path sets it. The
 controller writes objects whose version is whatever image the CR asked for, and an image reference
 may carry a digest, whose `@` and `:` are not legal in a label value; the kustomizations have no
 build identity to report at all. A `version` label that is present on some of
@@ -79,9 +78,9 @@ reconciles from one a human applied with `kustomize` or one Helm rendered.
 ## What is not labelled
 
 Objects the Platform Agent authors at runtime through its skills are user workloads, not project
-infrastructure, and do not get these labels. Those carry the
-`kubeagents.x-k8s.io/requested-by` annotation instead — see
-[User attribution](/kube-agents/reference/attribution/) for why per-requester identity belongs in
+infrastructure, and do not get these labels. No requester annotation is set on them today: the
+`attribution.kubeagents.x-k8s.io/requested-by` annotation is a planned runtime follow-up. See
+[User attribution](/reference/attribution/) for why per-requester identity belongs in
 an annotation rather than a label.
 
 CRDs installed by the Helm chart are also unlabelled. Helm applies everything in a chart's `crds/`
@@ -152,7 +151,7 @@ kubectl get all -A \
 
 Cluster-scoped RBAC the project owns — the objects most easily orphaned, since a namespaced
 PlatformAgent cannot own a cluster-scoped resource through an owner reference. Both `part-of`
-values again: under `mode: next` the auth callout's ClusterRoleBinding to `system:auth-delegator`
+values again: the auth callout's ClusterRoleBinding to `system:auth-delegator`
 carries `a2a-next`.
 
 ```bash
@@ -161,7 +160,7 @@ kubectl get clusterrole,clusterrolebinding -l 'app.kubernetes.io/part-of in (kub
 
 ## Where to go next
 
-- [User attribution](/kube-agents/reference/attribution/) — annotations that connect an object to
+- [User attribution](/reference/attribution/) — annotations that connect an object to
   the human who asked for it.
-- [Security & IAM](/kube-agents/reference/security-and-iam/) — what the agent is and is not
+- [Security & IAM](/reference/security-and-iam/) — what the agent is and is not
   permitted to do.

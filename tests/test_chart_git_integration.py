@@ -570,10 +570,92 @@ class ChartGitIntegrationTest(unittest.TestCase):
         """The CRD's enum would reject it at apply; the chart names the values
         key while the administrator is still looking at their values file."""
         result = _render(
-            _CR_TEMPLATE, *_forge(0, name="bitbucket", provider="bitbucket")
+            _CR_TEMPLATE, *_forge(0, name="gogs", provider="gogs")
         )
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(f"{_P}forges[0].provider", result.stderr)
+
+    def test_a_bitbucket_cloud_forge_renders_as_the_lists_with_its_identity(self):
+        """Bitbucket Cloud is never the alias: it has a credentialsRef, and an
+        access token's identity has nowhere else to go."""
+        integration = _integration(
+            *_forge(0, name="bb", provider="bitbucket", namespace="acme"),
+            f"{_P}forges[0].credentialsRef.name=bitbucket-forge-token",
+            f"{_P}forges[0].identity=0b3c1f2e-5d6a-4b7c-8d9e-0f1a2b3c4d5e",
+            *_repo(0, forge="bb", repository="infra", role="gitops"),
+        )
+        self.assertNotIn("github", integration)
+        self.assertEqual(
+            integration["forges"],
+            [{
+                "name": "bb",
+                "provider": "bitbucket",
+                "namespace": "acme",
+                "credentialsRef": {"name": "bitbucket-forge-token"},
+                "identity": "0b3c1f2e-5d6a-4b7c-8d9e-0f1a2b3c4d5e",
+            }],
+        )
+
+    def test_a_bitbucket_datacenter_forge_renders_with_its_host_and_ca(self):
+        integration = _integration(
+            *_forge(0, name="bbdc", provider="bitbucket-datacenter",
+                    host="bitbucket.example.com", namespace="INFRA"),
+            f"{_P}forges[0].credentialsRef.name=bitbucket-dc-token",
+            f"{_P}forges[0].caBundleRef.name=bitbucket-dc-ca",
+            *_repo(0, forge="bbdc", repository="infra", role="gitops"),
+        )
+        self.assertEqual(
+            integration["forges"],
+            [{
+                "name": "bbdc",
+                "provider": "bitbucket-datacenter",
+                "host": "bitbucket.example.com",
+                "namespace": "INFRA",
+                "credentialsRef": {"name": "bitbucket-dc-token"},
+                "caBundleRef": {"name": "bitbucket-dc-ca"},
+            }],
+        )
+
+    def test_bitbucket_forges_refuse_what_the_operator_refuses(self):
+        """Each case names the values key the operator's refusal would not."""
+        cloud = ("name=bb", "provider=bitbucket", "credentialsRef.name=t")
+        dc = ("name=bb", "provider=bitbucket-datacenter", "host=bb.example.com", "credentialsRef.name=t")
+        for label, fields, key in (
+            ("cloud at another host", cloud + ("host=bitbucket.example.com",), "host"),
+            ("cloud with a CA", cloud + ("caBundleRef.name=ca",), "caBundleRef"),
+            ("cloud with a port", cloud + ("port=8443",), "port"),
+            ("cloud without a Secret", ("name=bb", "provider=bitbucket"), "forges[0]"),
+            ("cloud with an uppercase workspace", cloud + ("namespace=Acme",), "namespace"),
+            ("cloud with an identity that is not a UUID", cloud + ("identity=svc-bot",), "identity"),
+            ("dc without a host", ("name=bb", "provider=bitbucket-datacenter", "credentialsRef.name=t"), "host"),
+            ("dc at bitbucket.org", ("name=bb", "provider=bitbucket-datacenter", "host=bitbucket.org", "credentialsRef.name=t"), "host"),
+            ("dc at an Atlassian domain", ("name=bb", "provider=bitbucket-datacenter", "host=acme.atlassian.net", "credentialsRef.name=t"), "host"),
+            ("dc with a port", dc + ("port=7990",), "port"),
+            ("dc with plain http", dc + ("scheme=http",), "scheme"),
+            ("dc without a Secret", ("name=bb", "provider=bitbucket-datacenter", "host=bb.example.com"), "credentialsRef"),
+            ("dc with a project key that starts with a digit", dc + ("namespace=1NFRA",), "namespace"),
+            ("dc identity with a space", dc + ("identity=svc bot",), "identity"),
+            ("dc identity with a dollar", dc + ("identity=svc$x",), "identity"),
+            ("a dc host without a provider", ("name=bb", "host=bitbucket.example.com", "credentialsRef.name=t"), "bitbucket-datacenter"),
+            ("an identity on gitlab", ("name=gl", "provider=gitlab", "credentialsRef.name=t", "identity=bot"), "identity"),
+            ("gitea at bitbucket.org", ("name=g", "provider=gitea", "host=bitbucket.org", "credentialsRef.name=t"), "host"),
+            ("gitlab at an Atlassian domain", ("name=g", "provider=gitlab", "host=git.atlassian.com", "credentialsRef.name=t"), "host"),
+        ):
+            with self.subTest(case=label):
+                sets = tuple(f"{_P}forges[0].{f}" for f in fields)
+                result = _render(_CR_TEMPLATE, *sets)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(f"{_P}forges[0]", result.stderr)
+                self.assertIn(key, result.stderr)
+
+    def test_two_bitbucket_cloud_forges_are_one_credential_too_many(self):
+        result = _render(
+            _CR_TEMPLATE,
+            *_forge(0, name="a", provider="bitbucket"), f"{_P}forges[0].credentialsRef.name=t",
+            *_forge(1, name="b", provider="bitbucket"), f"{_P}forges[1].credentialsRef.name=u",
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("bitbucket.org is already served by forges[0]", result.stderr)
 
     def test_a_gitlab_forge_renders_as_the_lists_with_its_secret(self):
         """GitLab is never the alias: the alias has no provider, host or
@@ -1013,10 +1095,74 @@ class ChartGiteaForgeTest(unittest.TestCase):
                 self.assertIn(f"{_P}forges[0].{field}", result.stderr)
 
     def test_an_unknown_provider_names_every_registered_one(self):
-        result = _render(_CR_TEMPLATE, *_forge(0, name="bitbucket", provider="bitbucket"))
+        result = _render(_CR_TEMPLATE, *_forge(0, name="gogs", provider="gogs"))
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn(f'{_P}forges[0].provider is "bitbucket"; must be one of github, gitlab, gitea',
-                      result.stderr)
+        self.assertIn(
+            f'{_P}forges[0].provider is "gogs"; must be one of github, gitlab, gitea, bitbucket, bitbucket-datacenter, azure-devops',
+            result.stderr)
+
+    def test_azure_devops_forges_render_and_validate(self):
+        result = _render(
+            _CR_TEMPLATE,
+            *_forge(
+                0,
+                name="ado",
+                provider="azure-devops",
+                namespace="myorg/myproj",
+                identity="agent@example.com",
+                **{"credentialsRef.name": "ado-token"},
+            ),
+            *_forge(
+                1,
+                name="ado-server",
+                provider="azure-devops",
+                host="ado.example.com",
+                namespace="DefaultCollection/myproj",
+                **{"credentialsRef.name": "ado-srv-token", "caBundleRef.name": "ado-ca"},
+            ),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bad_cases = (
+            ("ado without secret", ("name=ado", "provider=azure-devops", "namespace=myorg"), "credentialsRef"),
+            ("ado ca on default host", ("name=ado", "provider=azure-devops", "credentialsRef.name=t", "caBundleRef.name=ca"), "caBundleRef"),
+            ("ado ca on dev.azure.com", ("name=ado", "provider=azure-devops", "host=dev.azure.com", "credentialsRef.name=t", "caBundleRef.name=ca"), "caBundleRef"),
+            ("ado bad namespace depth", ("name=ado", "provider=azure-devops", "namespace=a/b/c", "credentialsRef.name=t"), "namespace"),
+            ("ado .git org namespace", ("name=ado", "provider=azure-devops", "namespace=myorg.git", "credentialsRef.name=t"), ".git"),
+            ("ado .git project namespace", ("name=ado", "provider=azure-devops", "namespace=myorg/myproj.git", "credentialsRef.name=t"), ".git"),
+            ("ado _git org namespace", ("name=ado", "provider=azure-devops", "namespace=_git", "credentialsRef.name=t"), "_git"),
+            ("ado _git project namespace", ("name=ado", "provider=azure-devops", "namespace=myorg/_git", "credentialsRef.name=t"), "_git"),
+            ("ado host-prefixed namespace", ("name=ado", "provider=azure-devops", "namespace=dev.azure.com/myproj", "credentialsRef.name=t"), "starts with the forge host"),
+            ("ado custom host-prefixed namespace", ("name=ado", "provider=azure-devops", "host=ado.example.com", "namespace=ado.example.com/myproj", "credentialsRef.name=t"), "starts with the forge host"),
+            ("ado other forge host namespace", ("name=ado", "provider=azure-devops", "namespace=github.com/myproj", "credentialsRef.name=t"), "starts with the forge host"),
+            ("gitlab dev.azure.com namespace", ("name=gl", "provider=gitlab", "namespace=dev.azure.com/grp", "credentialsRef.name=t"), "starts with the forge host"),
+            ("gitea at visualstudio.com", ("name=g", "provider=gitea", "host=acme.visualstudio.com", "credentialsRef.name=t"), "host"),
+            ("gitea at sub.dev.azure.com", ("name=g", "provider=gitea", "host=sub.dev.azure.com", "credentialsRef.name=t"), "host"),
+        )
+        for label, args, want in bad_cases:
+            with self.subTest(case=label):
+                bad = _render(_CR_TEMPLATE, *_forge(0, **dict(a.split("=", 1) for a in args)))
+                self.assertNotEqual(bad.returncode, 0, bad.stdout)
+                self.assertIn(want, bad.stderr)
+        for bad_identity in ("{0f3b2c1d-aaaa-bbbb-cccc-0123456789ab}", "user{1}"):
+            with self.subTest(identity=bad_identity):
+                bad = _render_values(
+                    _CR_TEMPLATE,
+                    {
+                        "platformAgent": {
+                            "integration": {
+                                "forges": [{
+                                    "name": "ado",
+                                    "provider": "azure-devops",
+                                    "namespace": "myorg/myproj",
+                                    "credentialsRef": {"name": "ado-token"},
+                                    "identity": bad_identity,
+                                }],
+                            },
+                        },
+                    },
+                )
+                self.assertNotEqual(bad.returncode, 0, bad.stdout)
+                self.assertIn("without braces", bad.stderr)
 
 
 if __name__ == "__main__":

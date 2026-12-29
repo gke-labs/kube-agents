@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Entrypoint for the credential-proxy container.
 #
-# Four peer services live here, not one service with helpers. They share a
+# Several peer services live here, not one service with helpers. They share a
 # container because they all need credentials, and credentials are deliberately
 # kept out of the agent sandbox — not because any of them belongs to another:
 #
@@ -10,9 +10,15 @@
 #   k8s-event-watcher     watches cluster API servers and reports events
 #   drift-detector        reads GKE admin-activity audit records from Pub/Sub
 #                         and reports the ones a person made outside git
+#   audit_report_store.py the broker-only audit-report store listener, in the
+#                         api-proxy role only (start_audit_report_store)
+#   findings_listener.py  the broker-only door to the findings routes, the
+#                         events read and the record insert of Session KV,
+#                         in the api-proxy role only, and only with its
+#                         switch set (start_findings_listener)
 #
 # CREDENTIAL_PROXY_ROLE selects which of them start, because they no longer all
-# run in the same pod. It is the same variable and the same three values
+# run in the same pod. It is the same variable and the same four values
 # credential_proxy.py's resolve_role() reads; this script decides which
 # processes to launch and that function decides which halves of the runtime to
 # serve. `broker` is the credential pod: Envoy and the credential runtime, which
@@ -22,7 +28,9 @@
 # the Hermes gateway on the same loopback. None of those is a credential path
 # the agent container can drive, which is the point of the split. `combined` is
 # the sidecar arrangement and stays the default so an image paired with an older
-# operator behaves as it did.
+# operator behaves as it did. `exec` is the exec tier's pod
+# (docs/designs/credential-broker-exec-tier.md): Envoy and the credential
+# runtime, as in `broker`, and no watcher or detector.
 #
 # They differ in how their failure is treated. Envoy and the credential runtime
 # are the container's reason to exist: if either dies the agent loses every
@@ -59,7 +67,7 @@ readonly SIGNAL_EXIT_BASE=128
 # defaulted here. Two defaults that have to agree is a way for them not to.
 export CREDENTIAL_PROXY_ROLE="${CREDENTIAL_PROXY_ROLE:-combined}"
 case "${CREDENTIAL_PROXY_ROLE}" in
-  combined | broker | api-proxy) ;;
+  combined | broker | api-proxy | exec) ;;
   *)
     echo "start-services: unknown CREDENTIAL_PROXY_ROLE=${CREDENTIAL_PROXY_ROLE}" >&2
     exit 1
@@ -83,10 +91,56 @@ DRIFT_RETRY_MIN_SECONDS="${DRIFT_RETRY_MIN_SECONDS:-10}"
 DRIFT_RETRY_MAX_SECONDS="${DRIFT_RETRY_MAX_SECONDS:-120}"
 DRIFT_HEALTHY_RUN_SECONDS="${DRIFT_HEALTHY_RUN_SECONDS:-120}"
 
-# Consecutive short exits before the detector's failure is stated as a
+# Consecutive failed starts (short exits, or a no-pull exit of any length; see
+# DRIFT_EXIT_NO_PULL) before the detector's failure is stated as a
 # consequence rather than logged as an exit. Three, as for the watcher: one is
 # ordinary during startup, and by the third the cause is not transient.
 DRIFT_SHORT_EXIT_ALERT_COUNT="${DRIFT_SHORT_EXIT_ALERT_COUNT:-3}"
+
+# The detector's status for "no pull succeeded within --first-pull-deadline"
+# (exitNoPull in k8s-operator/cmd/drift-detector/main.go, #1936). That exit
+# comes after minutes of running, so the run-time rule above would read it as
+# healthy and the ALERT could never fire for a subscription that does not exist
+# or a missing roles/pubsub.subscriber grant. It counts as a failed start
+# however long the run was. Fixed, not read from the environment: it has to
+# match the binary.
+readonly DRIFT_EXIT_NO_PULL=69
+
+# The audit-report store listener's restart policy (start_audit_report_store),
+# retried in place like the watcher. Fixed, not read from the environment:
+# spec.deployment.env reaches this container unfiltered.
+readonly AUDIT_REPORT_STORE_RETRY_MIN_SECONDS=5
+readonly AUDIT_REPORT_STORE_RETRY_MAX_SECONDS=300
+readonly AUDIT_REPORT_STORE_HEALTHY_RUN_SECONDS=60
+# The listener itself. Run as a script, which binds port 8700
+# (audit_report_store.LISTEN_PORT, auditReportStorePort in the operator) so
+# that a port another process in the pod already holds is a loud ALERT naming it.
+readonly AUDIT_REPORT_STORE_SCRIPT=/opt/defaults/scripts/audit_report_store.py
+
+# The findings listener's restart policy (start_findings_listener), fixed for
+# the same reason as the audit-report store's.
+readonly FINDINGS_LISTENER_RETRY_MIN_SECONDS=5
+readonly FINDINGS_LISTENER_RETRY_MAX_SECONDS=300
+readonly FINDINGS_LISTENER_HEALTHY_RUN_SECONDS=60
+# The listener, run as a script, which binds port 8701
+# (findings_listener.LISTEN_PORT), and
+# its start: findings_key.py derives the findings key, the events key and the
+# record insert key from SESSION_KV_API_KEY and runs the listener in its own
+# place, in an environment that has those three keys and does not have
+# SESSION_KV_API_KEY.
+readonly FINDINGS_LISTENER_SCRIPT=/opt/defaults/scripts/findings_listener.py
+readonly FINDINGS_KEY_SCRIPT=/opt/defaults/scripts/findings_key.py
+# What findings_key.py exits with when SESSION_KV_API_KEY is empty
+# (findings_key.EXIT_NO_KEY): there is no findings key, and no later start
+# would have one, so the supervisor stops.
+readonly FINDINGS_KEY_EXIT_NO_KEY=78
+
+# The session-credential revocation process's restart policy
+# (start_session_revocations), fixed for the same reason. Short at the
+# bottom: while it is down every session credential is refused.
+readonly SESSION_REVOCATIONS_RETRY_MIN_SECONDS=1
+readonly SESSION_REVOCATIONS_RETRY_MAX_SECONDS=30
+readonly SESSION_REVOCATIONS_HEALTHY_RUN_SECONDS=60
 
 # Where the watcher and the detector post. Not overridable, unlike the values
 # above: it is the Session KV server on this pod's loopback, fixed by where those
@@ -105,6 +159,12 @@ readonly KV_DAEMON_URL="http://${KV_DAEMON_HOST}:${KV_DAEMON_PORT}"
 # the turn, so an event offered while the gateway boots would rest on the
 # daemon's retries, which give up after a bounded wait.
 readonly AGENT_GATEWAY_URL="http://127.0.0.1:8642"
+
+# The address every listener in the baked Envoy config binds, which start_envoy
+# rebinds to the address the operator passes (0.0.0.0 in the broker Pod, so the
+# Pod IP answers). Named so the rewrite and the check that it reached every
+# listener read the same literal.
+readonly ENVOY_LOOPBACK_ADDRESS=127.0.0.1
 
 # How long to wait for that daemon to start listening before launching the
 # detector anyway. This container is a native sidecar, so it starts before the
@@ -309,7 +369,8 @@ duration_nanoseconds() {
 # into `--flag=${value}`, and one the watcher rejects is an exit on every start
 # -- the supervisor's backoff, `NO cluster events are being watched`, and a
 # container that stays Ready -- for a missing unit. $3, when set, also refuses
-# zero, for the flag whose validate() requires a value above it.
+# zero, for a flag whose validate() refuses zero or whose zero the watcher
+# replaces with its default without a log line.
 normalize_duration() {
   local name="$1"
   local fallback="$2"
@@ -335,21 +396,24 @@ normalize_duration() {
 # Rewrite the *named* variable, in place, to a decimal count the watcher's flag
 # parser accepts, or to $2 if it is not one. Leading zeros are dropped rather
 # than reported, as clamp_at_least drops them: `08` and `8` are the same
-# request, and only the binary would have read them differently.
+# request, and only the binary would have read them differently. $3, when set,
+# also refuses zero, for a count the watcher replaces with its default without
+# a log line.
 normalize_count() {
   local name="$1"
   local fallback="$2"
+  local positive="${3:-}"
   local value="${!name}"
   value="${value#"${value%%[![:space:]]*}"}"
   value="${value%"${value##*[![:space:]]}"}"
 
-  if [[ "${value}" =~ ${WATCHER_COUNT_PATTERN} ]]; then
+  if [[ "${value}" =~ ${WATCHER_COUNT_PATTERN} ]] && { [[ -z "${positive}" ]] || ((10#${value} > 0)); }; then
     printf -v "${name}" '%s' "$((10#${value}))"
     return 0
   fi
 
   printf -v "${name}" '%s' "${fallback}"
-  echo "start-services: ${name}=${value} is not a usable count (decimal digits); using ${fallback}" >&2
+  echo "start-services: ${name}=${value} is not a usable count (decimal digits${positive:+, above zero}); using ${fallback}" >&2
 }
 
 clamp_at_least WATCHER_RETRY_MIN_SECONDS
@@ -396,22 +460,42 @@ clamp_at_least DRIFT_SHORT_EXIT_ALERT_COUNT
 # may spend up to 56s (50s drain plus lease release calls), leaving this drain
 # about 4s; resizing it is tracked in #3407. An older operator's `combined`
 # sidecar keeps the 30s default, which 15s fits. The standalone broker pod
-# (CREDENTIAL_PROXY_ROLE=broker) starts no watcher or detector, so only the
-# runtime drain below runs there. The poll is whole seconds: the drain is
-# bounded by the settle, not by how often it is checked.
+# (CREDENTIAL_PROXY_ROLE=broker) and the exec pod (exec) start no watcher or
+# detector, so only the runtime drain below runs there. The poll is whole
+# seconds: the drain is bounded by the settle, not by how often it is checked.
 readonly SHUTDOWN_DRAIN_SECONDS=15
 readonly SHUTDOWN_DRAIN_POLL_SECONDS=1
-# The credential runtime's own drain budget. In the broker role the runtime
+# The credential runtime's own drain budget. In the combined role the runtime
 # leaves on SIGTERM (install_shutdown_handler in
 # agents/platform/scripts/credential_proxy.py): it refuses new Chat event pulls,
 # keeps the settle routes open for its 3s window so the gateway's acks land,
 # hands any unsettled Chat receipt back to Pub/Sub, and exits. Killing it and
 # returning, as terminate() once did, delivered the signal and not that
 # shutdown, because terminate() returning is PID 1 exiting. Ten seconds is the
-# window plus margin, inside the broker pod's 30s default grace with the Envoy
-# kill after it. In the api-proxy role the runtime installs no handler and
-# exits on the signal, so the wait there is one poll.
+# window plus margin, inside a 30s default grace with the Envoy kill after it.
+# In the api-proxy role the runtime installs no handler and exits on the
+# signal, so the wait there is one poll. The broker and exec roles drain longer
+# and wait BROKER_RUNTIME_DRAIN_SECONDS or EXEC_RUNTIME_DRAIN_SECONDS instead
+# (below).
 readonly RUNTIME_DRAIN_SECONDS=10
+# The standalone broker pod's runtime drains longer: it
+# refuses new requests and gives those in flight up to credential_proxy.py's own
+# SHUTDOWN_DRAIN_SECONDS (30s from the signal, the 3s settle inside it), then
+# ends the commands still running, waits its SHUTDOWN_END_WAIT_SECONDS (5s) for
+# their answers, and hands the Chat receipts back
+# (SHUTDOWN_NACK_TIMEOUT_SECONDS, 2s, per relay; two relays). Forty seconds
+# holds those 39s and one poll (tests/test_credential_proxy_drain_budget.py),
+# inside the 45s terminationGracePeriodSeconds the operator gives the broker pod
+# (credentialProxyTerminationGraceSeconds), Envoy's kill after it.
+readonly BROKER_RUNTIME_DRAIN_SECONDS=40
+# An exec pod's runtime drains for as long as the longest command it admits:
+# credential_proxy.py's EXEC_SHUTDOWN_DRAIN_SECONDS (360s from the signal), then
+# its SHUTDOWN_END_WAIT_SECONDS (5s); the exec role starts no Chat relay, so
+# nothing is handed back. 370s holds those 365s and one poll
+# (tests/test_credential_proxy_drain_budget.py), inside the 380s
+# terminationGracePeriodSeconds the operator gives an exec pod
+# (credentialProxyExecTierTerminationGraceSeconds), Envoy's kill after it.
+readonly EXEC_RUNTIME_DRAIN_SECONDS=370
 
 # Where the watcher keeps its dedup snapshots. Without them the cache starts
 # empty on every restart, and an empty cache is not a neutral state: the
@@ -454,8 +538,9 @@ WATCHER_DEDUP_DIR="${WATCHER_DEDUP_DIR:-${CREDENTIAL_PROXY_WORKSPACE_ROOT:-/opt/
 # This and the seven tunables below reach the watcher as flags, so each is
 # normalised where it is declared (normalize_duration, normalize_count) against
 # a default named once, as WATCHER_AUTOPILOT_SCALE_TO_ZERO_HOLD is: an unset
-# value and an unusable one resolve the same way. The window is the one that
-# also refuses zero, which the watcher's validate() rejects.
+# value and an unusable one resolve the same way. The window, the scale-up hold
+# and the three counts also refuse zero: validate() rejects a zero window, and
+# the watcher replaces the others with its own default without a log line.
 readonly WATCHER_DEDUP_WINDOW_DEFAULT=24h
 WATCHER_DEDUP_WINDOW="${WATCHER_DEDUP_WINDOW:-${WATCHER_DEDUP_WINDOW_DEFAULT}}"
 normalize_duration WATCHER_DEDUP_WINDOW "${WATCHER_DEDUP_WINDOW_DEFAULT}" positive
@@ -466,10 +551,11 @@ normalize_duration WATCHER_DEDUP_WINDOW "${WATCHER_DEDUP_WINDOW_DEFAULT}" positi
 # matches the binary's own default, because the value is the kind of thing an
 # operator tunes per install — a cluster with slow-starting workloads wants it
 # higher — and threading it through an env var means doing so does not require
-# rebuilding the image. Set to 1 to restore firing on the first event.
+# rebuilding the image. Set to 1, with WATCHER_SETTLE at 0, to restore firing
+# on the first event: the settle gate below runs after this count.
 readonly WATCHER_BACKOFF_MIN_COUNT_DEFAULT=3
 WATCHER_BACKOFF_MIN_COUNT="${WATCHER_BACKOFF_MIN_COUNT:-${WATCHER_BACKOFF_MIN_COUNT_DEFAULT}}"
-normalize_count WATCHER_BACKOFF_MIN_COUNT "${WATCHER_BACKOFF_MIN_COUNT_DEFAULT}"
+normalize_count WATCHER_BACKOFF_MIN_COUNT "${WATCHER_BACKOFF_MIN_COUNT_DEFAULT}" positive
 
 # The same debounce for the half of the image-pull family that self-clears —
 # registry rate limits, 5xx, connection timeouts. Only failures the watcher
@@ -480,7 +566,7 @@ normalize_count WATCHER_BACKOFF_MIN_COUNT "${WATCHER_BACKOFF_MIN_COUNT_DEFAULT}"
 # mirror will rarely see it apply at all. Set to 1 to disable.
 readonly WATCHER_IMAGEPULL_TRANSIENT_MIN_COUNT_DEFAULT=3
 WATCHER_IMAGEPULL_TRANSIENT_MIN_COUNT="${WATCHER_IMAGEPULL_TRANSIENT_MIN_COUNT:-${WATCHER_IMAGEPULL_TRANSIENT_MIN_COUNT_DEFAULT}}"
-normalize_count WATCHER_IMAGEPULL_TRANSIENT_MIN_COUNT "${WATCHER_IMAGEPULL_TRANSIENT_MIN_COUNT_DEFAULT}"
+normalize_count WATCHER_IMAGEPULL_TRANSIENT_MIN_COUNT "${WATCHER_IMAGEPULL_TRANSIENT_MIN_COUNT_DEFAULT}" positive
 
 # The backstop for FailedScheduling when cluster-autoscaler has recorded no
 # verdict on the pod: five failed scheduling attempts, with
@@ -495,7 +581,7 @@ normalize_count WATCHER_IMAGEPULL_TRANSIENT_MIN_COUNT "${WATCHER_IMAGEPULL_TRANS
 # no verdict is on record.
 readonly WATCHER_FAILEDSCHEDULING_MIN_COUNT_DEFAULT=5
 WATCHER_FAILEDSCHEDULING_MIN_COUNT="${WATCHER_FAILEDSCHEDULING_MIN_COUNT:-${WATCHER_FAILEDSCHEDULING_MIN_COUNT_DEFAULT}}"
-normalize_count WATCHER_FAILEDSCHEDULING_MIN_COUNT "${WATCHER_FAILEDSCHEDULING_MIN_COUNT_DEFAULT}"
+normalize_count WATCHER_FAILEDSCHEDULING_MIN_COUNT "${WATCHER_FAILEDSCHEDULING_MIN_COUNT_DEFAULT}" positive
 
 # How long such a FailedScheduling has to have lasted, by the event's own first
 # and last sighting, before the count backstop passes it. The count alone
@@ -510,19 +596,33 @@ WATCHER_FAILEDSCHEDULING_MIN_SPAN="${WATCHER_FAILEDSCHEDULING_MIN_SPAN:-${WATCHE
 normalize_duration WATCHER_FAILEDSCHEDULING_MIN_SPAN "${WATCHER_FAILEDSCHEDULING_MIN_SPAN_DEFAULT}"
 
 # How long a TriggeredScaleUp on a pod holds its FailedScheduling events,
-# measured from the autoscaler's event to the FailedScheduling's own last
-# sighting. A ceiling on the hold, not a delay on
-# the alert: 15m is cluster-autoscaler's default node-provision timeout, and
-# a pod still pending past it is reported on the count whatever the autoscaler
-# last said. Raise it on a cluster whose node pools take longer to provision.
+# measured from the pod's first TriggeredScaleUp to the FailedScheduling's own
+# last sighting, so the autoscaler's retries do not extend it. A ceiling on the
+# hold, not a delay on the alert: 15m is cluster-autoscaler's default
+# node-provision timeout, and a pod still pending past it is reported at any
+# count and span whatever the autoscaler last said. Raise it on a cluster whose node
+# pools take longer to provision.
 readonly WATCHER_SCALEUP_HOLD_DEFAULT=15m
 WATCHER_SCALEUP_HOLD="${WATCHER_SCALEUP_HOLD:-${WATCHER_SCALEUP_HOLD_DEFAULT}}"
-normalize_duration WATCHER_SCALEUP_HOLD "${WATCHER_SCALEUP_HOLD_DEFAULT}"
+normalize_duration WATCHER_SCALEUP_HOLD "${WATCHER_SCALEUP_HOLD_DEFAULT}" positive
+
+# The Event.Reason values the watcher forwards, and the two cluster-autoscaler
+# verdicts it reads for the FailedScheduling gate and never forwards. The
+# list replaces the binary's own default (defaultReasons in filter.go). The
+# second line is Config Connector's reconcile failures, as its monitoring
+# guide lists them: a managed resource that cannot apply records one of
+# these on the object and nothing else, so without them the event path
+# never hears of it. Its normal states (Updating, UpToDate, Deleting,
+# Deleted) are not on the list.
+readonly EVENT_WATCHER_REASONS=Failed,FailedToDrainNode,CrashLoopBackOff,BackOff,ImagePullBackOff,ErrImagePull,OOMKilled,FailedScheduling,TriggeredScaleUp,NotTriggerScaleUp,\
+UpdateFailed,DeleteFailed,DependencyNotReady,DependencyNotFound,DependencyInvalid,ManagementConflict,Unmanaged,PreActuationTransformFailed,PostActuationTransformFailed
 
 # The settle period: how long a failure in the settle family (the crash-loop
-# family, FailedMount, Unhealthy; the reasons kubelet re-emits while they
-# last) has to have lasted, by the
-# event's own first and last sighting, before the watcher forwards it. It
+# family, FailedMount, Unhealthy, a Failed saying "host IP unknown" or
+# that a deleted pod's etc-hosts is missing; the reasons kubelet re-emits
+# while they last; and Config Connector's DependencyNotReady and Unmanaged)
+# has to have lasted, by the event's own first and last sighting, before
+# the watcher forwards it. It
 # runs after the count debounces above: a failure has to have repeated AND
 # lasted. A BackOff that clears inside it, kubelet warming its object cache on
 # a fresh Autopilot node, is not forwarded; a real crash loop crosses it on
@@ -537,8 +637,8 @@ normalize_duration WATCHER_SETTLE "${WATCHER_SETTLE_DEFAULT}"
 # quiet: the watcher sends the Session KV server one k8s-event-followup inject
 # for it, which lands in the alert's thread saying the object has emitted
 # nothing since, so a card read hours later says what was true when. Silence,
-# not recovery: the watcher reads events only and reads no object back, and a
-# deleted pod goes as quiet as a recovered one. Past kubelet's 5m back-off
+# not recovery: the watcher reads events, and of a Pod only its owner, never
+# its state, and a deleted pod goes as quiet as a recovered one. Past kubelet's 5m back-off
 # ceiling with margin, so a crash loop still going is never reported quiet
 # between two of its back-offs. Set to 0 to send none.
 readonly WATCHER_QUIET_AFTER_DEFAULT=15m
@@ -560,18 +660,38 @@ readonly WATCHER_AUTOPILOT_SCALE_TO_ZERO_HOLD_DEFAULT=true
 WATCHER_AUTOPILOT_SCALE_TO_ZERO_HOLD="${WATCHER_AUTOPILOT_SCALE_TO_ZERO_HOLD:-${WATCHER_AUTOPILOT_SCALE_TO_ZERO_HOLD_DEFAULT}}"
 normalize_boolean WATCHER_AUTOPILOT_SCALE_TO_ZERO_HOLD "${WATCHER_AUTOPILOT_SCALE_TO_ZERO_HOLD_DEFAULT}"
 
-# The agent image's interpreter. The credential-proxy image is built on
-# agent-base by way of proxy-tools, so this is the same venv the agent runs
-# from; the two proxy scripts import nothing outside the standard library, so
-# what is in it does not matter, only that it exists. Named once because a wrong
-# path here is a container that exits 127 with one line of output and no
-# indication of which of the two callers below asked for it.
-PROXY_PYTHON="${PROXY_PYTHON:-/opt/hermes/.venv/bin/python3}"
+# Alert-exclude rules: a JSON list, passed to the watcher as it is. Events a
+# rule matches open no incident, while their clusters stay in scope for reads.
+# Not normalised here: the watcher parses the list, and a malformed one is
+# logged as an ALERT and ignored there, so it never stops the watcher.
+WATCHER_ALERT_EXCLUDE="${WATCHER_ALERT_EXCLUDE:-}"
+# The file the operator mounts with the same list. The watcher reads it again
+# every minute, so a change to the rules applies without a restart. When it is
+# set, the list above is not passed: the watcher refuses both.
+WATCHER_ALERT_EXCLUDE_FILE="${WATCHER_ALERT_EXCLUDE_FILE:-}"
+# ComputeClass capacity-metrics poll config (ccc-watch.json, default off when
+# absent or malformed) and operator hold file (hold.json). Both are hot-reloaded
+# by the watcher from ConfigMaps mounted without subPath.
+WATCHER_CCC_WATCH_CONFIG_FILE="${WATCHER_CCC_WATCH_CONFIG_FILE:-}"
+WATCHER_HOLD_FILE="${WATCHER_HOLD_FILE:-}"
+
+# The credential-proxy image's interpreter: the python base image's own
+# Python, with the packages deploy/docker/credential-proxy-requirements.txt
+# pins installed into it. The two proxy scripts (wif_credentials.py and
+# credential_proxy.py) start on the standard library alone and import the
+# client libraries where a relay or a pool needs them; the audit-report store
+# listener runs under uvicorn and verifies with cryptography. Named once
+# because a wrong path here is a container that exits 127 with one line of
+# output and no indication of which of the three callers below asked for it.
+PROXY_PYTHON="${PROXY_PYTHON:-/usr/local/bin/python3}"
 
 runtime_pid=""
 envoy_pid=""
 watcher_pid=""
 drift_pid=""
+store_pid=""
+findings_pid=""
+revocations_pid=""
 
 # Shut down every supervised process and the subshell supervising it, given the
 # supervisors' pids. Three things here are load-bearing and none is obvious: what
@@ -596,7 +716,9 @@ drift_pid=""
 # The drift-detector's handler NACKs the records it has not finished with so that
 # they redeliver rather than each costing a duplicate inject, and the watcher's
 # writes its dedup snapshot so that a restart does not replay every event still
-# inside the API server's TTL. Both take seconds; this script exits milliseconds
+# inside the API server's TTL; the audit-report store's uvicorn finishes the
+# requests it is serving, so a write is not cut between its temp file and the
+# rename. Each can take seconds; this script exits milliseconds
 # after terminate() returns, and takes the PID namespace with it.
 #
 # **The wait watches the supervisors, not their children.** With the trap above, a
@@ -656,10 +778,12 @@ wait_for_exit() {
 # SIGTERM the credential runtime alone and wait for it. Not drain_supervised:
 # that sweeps the pid's children first, and the runtime's children are the
 # brokered commands in flight (kubectl, git, gh, gcloud, each in its own
-# session), which the runtime keeps its exec route open for during its settle
-# window so they can finish. A sweep would end them at the first instant of
-# the stop. One still running when the runtime exits dies with the pod, as it
-# did before.
+# session), which the runtime lets finish: in the broker and exec roles it
+# drains them for up to SHUTDOWN_DRAIN_SECONDS or EXEC_SHUTDOWN_DRAIN_SECONDS
+# and ends the rest itself, with an answer; in the other roles its exec route
+# stays open for the settle window, and one still running when the runtime
+# exits dies with the pod. A sweep would end them at the first instant of the
+# stop.
 drain_runtime() {
   local budget="$1"
   local pid="$2"
@@ -674,12 +798,20 @@ terminate() {
   local supervisors=()
   [[ -z "${watcher_pid}" ]] || supervisors+=("${watcher_pid}")
   [[ -z "${drift_pid}" ]] || supervisors+=("${drift_pid}")
-  # One shared drain budget, not one each: the two run concurrently and the pod's
+  [[ -z "${store_pid}" ]] || supervisors+=("${store_pid}")
+  [[ -z "${findings_pid}" ]] || supervisors+=("${findings_pid}")
+  [[ -z "${revocations_pid}" ]] || supervisors+=("${revocations_pid}")
+  # One shared drain budget, not one each: the three run concurrently and the pod's
   # grace period does not grow with the number of processes in the container.
   [[ "${#supervisors[@]}" -eq 0 ]] || drain_supervised "${SHUTDOWN_DRAIN_SECONDS}" "${supervisors[@]}"
 
   # Drained, not just signalled: see RUNTIME_DRAIN_SECONDS and drain_runtime.
-  [[ -z "${runtime_pid}" ]] || drain_runtime "${RUNTIME_DRAIN_SECONDS}" "${runtime_pid}"
+  local runtime_budget="${RUNTIME_DRAIN_SECONDS}"
+  case "${CREDENTIAL_PROXY_ROLE}" in
+    broker) runtime_budget="${BROKER_RUNTIME_DRAIN_SECONDS}" ;;
+    exec) runtime_budget="${EXEC_RUNTIME_DRAIN_SECONDS}" ;;
+  esac
+  [[ -z "${runtime_pid}" ]] || drain_runtime "${runtime_budget}" "${runtime_pid}"
   [[ -z "${envoy_pid}" ]] || kill "${envoy_pid}" 2>/dev/null || true
 }
 trap terminate EXIT INT TERM
@@ -735,16 +867,49 @@ start_credential_runtime() {
   # The role reaches the runtime as the environment variable it already reads
   # (resolve_role), not as a flag: one spelling, and a container that sets the
   # variable without going through this script still gets the role it asked for.
-  "${PROXY_PYTHON}" /opt/defaults/scripts/credential_proxy.py &
+  #
+  # Envoy is already running (it starts first), and its pid goes to the runtime
+  # here, set by this script alone and over any value the environment carries:
+  # the runtime believes a Unix-socket peer's address header only from that pid
+  # (EnvoyPeerCheck in credential_proxy.py), and refuses every socket request
+  # when it is empty, as it is in the api-proxy role, which runs no Envoy.
+  CREDENTIAL_PROXY_ENVOY_PID="${envoy_pid}" "${PROXY_PYTHON}" /opt/defaults/scripts/credential_proxy.py &
   runtime_pid=$!
+}
+
+# How many times `address: <needle>` occurs in a file, counting occurrences
+# rather than lines so that two listeners written on one line count as two.
+count_listener_addresses() {
+  local file=$1 needle=$2
+  { grep -o -F "address: ${needle}" "${file}" || true; } | wc -l
+}
+
+# Render the baked Envoy config with every listener rebound from loopback to
+# the given address, into the given path, and refuse a render that left any
+# listener behind. The config carries two listeners, the credentialed one and
+# the readiness probe's; a render that moved one and not the other would start
+# an Envoy whose probe, or whose callers, reach a port bound to loopback in a
+# Pod nothing else can reach, which reads as a hang or as never Ready. So the
+# check is a count: as many listener lines name the address afterwards as
+# named loopback before, and at least one did.
+render_envoy_config() {
+  local source=$1 rendered=$2 address=$3
+  local expected rewritten
+  sed "s|address: ${ENVOY_LOOPBACK_ADDRESS//./\\.}|address: ${address}|" "${source}" >"${rendered}"
+  expected=$(count_listener_addresses "${source}" "${ENVOY_LOOPBACK_ADDRESS}")
+  rewritten=$(count_listener_addresses "${rendered}" "${address}")
+  if [[ "${expected}" -eq 0 || "${rewritten}" -ne "${expected}" ]]; then
+    echo "start-services: rewrote ${rewritten} of ${expected} Envoy listener addresses from ${ENVOY_LOOPBACK_ADDRESS} to ${address}; refusing to start Envoy with a listener still bound to loopback" >&2
+    return 1
+  fi
 }
 
 start_envoy() {
   # The baked config binds 127.0.0.1, which is the access control for as long as
   # the broker is a sidecar in the agent's Pod. When the operator puts the broker
-  # in a Pod of its own the listener has to accept the Pod IP, and the config is
-  # baked into the image rather than rendered by the operator -- so the one line
-  # that has to differ is substituted here rather than by shipping two configs
+  # in a Pod of its own the listeners have to accept the Pod IP, and the config
+  # is baked into the image rather than rendered by the operator -- so the lines
+  # that have to differ are substituted here rather than by shipping two configs
   # that would drift. The value is checked against a character class first: it
   # reaches sed, and sed would happily accept a replacement carrying its own
   # delimiter or newline.
@@ -755,11 +920,7 @@ start_envoy() {
       exit 1
     fi
     local rendered=/tmp/envoy-credential-proxy.yaml
-    sed "s|address: 127\.0\.0\.1|address: ${CREDENTIAL_PROXY_ENVOY_ADDRESS}|" \
-      "${envoy_config}" >"${rendered}"
-    # A substitution that silently matched nothing would leave the broker bound
-    # to loopback in a Pod nothing else can reach, which reads as a hang.
-    grep -q "address: ${CREDENTIAL_PROXY_ENVOY_ADDRESS}" "${rendered}"
+    render_envoy_config "${envoy_config}" "${rendered}" "${CREDENTIAL_PROXY_ENVOY_ADDRESS}" || exit 1
     envoy_config="${rendered}"
   fi
   /usr/local/bin/envoy --config-path "${envoy_config}" --log-level info &
@@ -874,6 +1035,31 @@ start_event_watcher() {
       ;;
   esac
 
+  alert_exclude_arg=(--alert-exclude="${WATCHER_ALERT_EXCLUDE}")
+  if [ -n "${WATCHER_ALERT_EXCLUDE_FILE}" ]; then
+    alert_exclude_arg=(--alert-exclude-file="${WATCHER_ALERT_EXCLUDE_FILE}")
+  fi
+
+  # Opt-in scope ConfigMap discovery: inert until all three files are named
+  # in the container's environment. Management project and cluster location
+  # travel beside them when set.
+  scope_args=()
+  if [[ -n "${KUBEAGENTS_SCOPE_FILE:-}" && -n "${KUBEAGENTS_RESOLVED_SCOPE_FILE:-}" && -n "${KUBEAGENTS_SCOPE_CLUSTERS_FILE:-}" ]]; then
+    scope_args+=(
+      --scope-file="${KUBEAGENTS_SCOPE_FILE}"
+      --resolved-scope-file="${KUBEAGENTS_RESOLVED_SCOPE_FILE}"
+      --scope-clusters-file="${KUBEAGENTS_SCOPE_CLUSTERS_FILE}"
+    )
+  elif [[ -n "${KUBEAGENTS_SCOPE_FILE:-}" || -n "${KUBEAGENTS_RESOLVED_SCOPE_FILE:-}" || -n "${KUBEAGENTS_SCOPE_CLUSTERS_FILE:-}" ]]; then
+    echo "start-services: partial scope ConfigMap env (need KUBEAGENTS_SCOPE_FILE, KUBEAGENTS_RESOLVED_SCOPE_FILE, and KUBEAGENTS_SCOPE_CLUSTERS_FILE); leaving scope discovery off" >&2
+  fi
+  if [[ -n "${KUBEAGENTS_MANAGEMENT_PROJECT:-}" ]]; then
+    scope_args+=(--management-project="${KUBEAGENTS_MANAGEMENT_PROJECT}")
+    if [[ -n "${EVENT_WATCHER_CLUSTER_LOCATION:-}" && -n "${EVENT_WATCHER_CLUSTER_NAME:-}" ]]; then
+      scope_args+=(--cluster-location="${EVENT_WATCHER_CLUSTER_LOCATION}")
+    fi
+  fi
+
   (
     # Leave the loop on SIGTERM instead of going round it again. bash runs a trap
     # between commands, so this one is deferred until the foreground watcher below
@@ -898,7 +1084,7 @@ start_event_watcher() {
         --gateway-url="${AGENT_GATEWAY_URL}" \
         --token-env=SESSION_KV_API_KEY \
         --owner=platform \
-        --reason=Failed,FailedToDrainNode,CrashLoopBackOff,BackOff,ImagePullBackOff,ErrImagePull,OOMKilled,FailedScheduling,TriggeredScaleUp,NotTriggerScaleUp \
+        --reason="${EVENT_WATCHER_REASONS}" \
         --backoff-min-count="${WATCHER_BACKOFF_MIN_COUNT}" \
         --imagepull-transient-min-count="${WATCHER_IMAGEPULL_TRANSIENT_MIN_COUNT}" \
         --failedscheduling-min-count="${WATCHER_FAILEDSCHEDULING_MIN_COUNT}" \
@@ -906,7 +1092,11 @@ start_event_watcher() {
         --scaleup-hold="${WATCHER_SCALEUP_HOLD}" \
         --settle="${WATCHER_SETTLE}" \
         --quiet-after="${WATCHER_QUIET_AFTER}" \
-        --autopilot-scale-to-zero-hold="${WATCHER_AUTOPILOT_SCALE_TO_ZERO_HOLD}" || true
+        --autopilot-scale-to-zero-hold="${WATCHER_AUTOPILOT_SCALE_TO_ZERO_HOLD}" \
+        --ccc-watch-config-file="${WATCHER_CCC_WATCH_CONFIG_FILE:-}" \
+        --hold-file="${WATCHER_HOLD_FILE:-}" \
+        ${scope_args[@]+"${scope_args[@]}"} \
+        "${alert_exclude_arg[@]}" || true
       ran=$(( SECONDS - started ))
 
       # A run long enough to have synced and served is treated as a fresh
@@ -1000,8 +1190,7 @@ drift_detector_log_dropped() {
 # listening and answers wrongly is a real incompatibility, and the detector's
 # refusal to start, and eventually the ALERT, are the right report of it.
 #
-# Bash's /dev/tcp rather than curl, so that the wait does not depend on a
-# package this image installs for other reasons.
+# Bash's /dev/tcp rather than curl: the image has no curl.
 #
 # Returning after the deadline rather than giving up on the detector: a wait
 # that outlived its usefulness should not be the reason drift goes undetected,
@@ -1054,7 +1243,7 @@ start_drift_detector() {
     echo "start-services: ALERT SESSION_KV_API_KEY is empty, so drift-detector cannot authenticate to the Session KV server and will exit on every start — NO out-of-band changes are being detected. Add the key to the agent Secret (upgrade.sh backfills it; the chart and the Terraform composition generate it on a fresh install) and restart the pod." >&2
   fi
 
-  # Built as an array because two of the flags have to be omitted rather than
+  # Built as an array because three of the flags have to be omitted rather than
   # passed empty, which a single backslash-continued command line cannot do.
   local detector_args=(
     --project="${DRIFT_DETECTOR_PROJECT_ID:-}"
@@ -1086,6 +1275,12 @@ start_drift_detector() {
   # it reads like a manager named "".
   if [[ -n "${DRIFT_DETECTOR_GITOPS_MANAGERS:-}" ]]; then
     detector_args+=(--gitops-managers="${DRIFT_DETECTOR_GITOPS_MANAGERS}")
+  fi
+
+  # Empty when the PlatformAgent carries no Helm release annotations (a
+  # kustomize or hand install); omitted for the reason above.
+  if [[ -n "${DRIFT_DETECTOR_OWN_RELEASE:-}" ]]; then
+    detector_args+=(--own-release="${DRIFT_DETECTOR_OWN_RELEASE}")
   fi
 
   # A bare flag rather than a value, so it is appended or omitted rather than
@@ -1127,17 +1322,18 @@ start_drift_detector() {
       # as run time. Counting it would let a long wait followed by an immediate
       # failure clear `consecutive` and suppress the ALERT.
       started=$SECONDS
-      /usr/local/bin/drift-detector "${detector_args[@]}" || true
+      status=0
+      /usr/local/bin/drift-detector "${detector_args[@]}" || status=$?
       ran=$(( SECONDS - started ))
 
-      if [[ "${ran}" -ge "${DRIFT_HEALTHY_RUN_SECONDS}" ]]; then
+      if [[ "${ran}" -ge "${DRIFT_HEALTHY_RUN_SECONDS}" && "${status}" -ne "${DRIFT_EXIT_NO_PULL}" ]]; then
         delay="${DRIFT_RETRY_MIN_SECONDS}"
         consecutive=0
       else
         consecutive=$(( consecutive + 1 ))
       fi
 
-      echo "start-services: drift-detector exited after ${ran}s (consecutive short exits: ${consecutive}); retrying in ${delay}s" >&2
+      echo "start-services: drift-detector exited with status ${status} after ${ran}s (consecutive failed starts: ${consecutive}); retrying in ${delay}s" >&2
       if [[ "${consecutive}" -ge "${DRIFT_SHORT_EXIT_ALERT_COUNT}" ]]; then
         # The same reasoning as the watcher's ALERT above: the container stays
         # Ready either way, so a detector that can never start is otherwise
@@ -1154,16 +1350,155 @@ start_drift_detector() {
   drift_pid=$!
 }
 
+# The audit-report store's broker-only listener (#5619,
+# agents/platform/scripts/audit_report_store.py), in the api-proxy role only:
+# the gateway pod's half, where the agent PVC the store lives on is mounted and
+# where the pod's API-audience token (event-watcher-ksa-token) is, which the
+# listener reads the cluster JWKS with. Not the platform-agent container: that
+# one holds only audience-bound tokens (docs/security-requirements.md).
+#
+# On only where the operator says so, which it does on every install that
+# renders the store (with the A2A stack), and only with exactly `1`: off is the
+# state under an operator that predates the store, so it is silent. Supervised
+# and restarted in place like the watcher (AUDIT_REPORT_STORE_RETRY_* at the
+# top), and like it not on the credential path, so its exit never ends the
+# container. It logs to the container's stderr with the other supervised
+# processes.
+
+start_audit_report_store() {
+  [[ "${AUDIT_REPORT_STORE_ENABLED:-}" == "1" ]] || return 0
+
+  if [ -z "${AUDIT_REPORT_STORE_ALLOWED_SUBJECT:-}" ] || [ -z "${AUDIT_REPORT_STORE_ALLOWED_POD_PREFIX:-}" ]; then
+    echo "start-services: ALERT AUDIT_REPORT_STORE_ALLOWED_SUBJECT or AUDIT_REPORT_STORE_ALLOWED_POD_PREFIX is empty, so the audit-report store refuses every request with 403 — profile workers cannot read or write fleet-audit reports. The operator sets both with AUDIT_REPORT_STORE_ENABLED." >&2
+  fi
+
+  (
+    # The watcher supervisor's trap, for the same reason: see drain_supervised.
+    trap 'exit 0' TERM
+    delay="${AUDIT_REPORT_STORE_RETRY_MIN_SECONDS}"
+    while true; do
+      started=$SECONDS
+      # See AUDIT_REPORT_STORE_SCRIPT for why it runs as a script.
+      "${PROXY_PYTHON}" "${AUDIT_REPORT_STORE_SCRIPT}" || true
+      ran=$((SECONDS - started))
+      if [[ "${ran}" -ge "${AUDIT_REPORT_STORE_HEALTHY_RUN_SECONDS}" ]]; then
+        delay="${AUDIT_REPORT_STORE_RETRY_MIN_SECONDS}"
+      fi
+      echo "start-services: audit-report store exited after ${ran}s; retrying in ${delay}s" >&2
+      sleep "${delay}"
+      delay=$((delay * 2))
+      [[ "${delay}" -le "${AUDIT_REPORT_STORE_RETRY_MAX_SECONDS}" ]] || delay="${AUDIT_REPORT_STORE_RETRY_MAX_SECONDS}"
+    done
+  ) &
+  store_pid=$!
+}
+
+# The findings listener (agents/platform/scripts/findings_listener.py), in the
+# api-proxy role only, for the reasons of the audit-report store above: the
+# broker's door to the findings routes, the events read (GET /v1/events) and
+# the record insert (POST /v1/post-merge/records) of
+# Session KV, which runs in the agent container of this pod. On only with FINDINGS_LISTENER_ENABLED exactly `1`.
+# The operator does not set it and reserves the name. Supervised and
+# restarted in place like the store, and not on the credential path.
+#
+# It is the one process of this script that does not get the whole
+# environment: FINDINGS_KEY_SCRIPT starts it without SESSION_KV_API_KEY and
+# with the findings key, which opens the findings routes of Session KV and no
+# other route, the events key, which opens GET /v1/events and no other
+# route, and the record insert key, which opens POST /v1/post-merge/records
+# and no other route. With SESSION_KV_API_KEY empty there is none of the three
+# keys: one ALERT, and no listener.
+start_findings_listener() {
+  [[ "${FINDINGS_LISTENER_ENABLED:-}" == "1" ]] || return 0
+
+  if [ -z "${FINDINGS_LISTENER_ALLOWED_SUBJECT:-}" ] || [ -z "${FINDINGS_LISTENER_ALLOWED_POD_PREFIX:-}" ]; then
+    echo "start-services: ALERT FINDINGS_LISTENER_ALLOWED_SUBJECT or FINDINGS_LISTENER_ALLOWED_POD_PREFIX is empty, so the findings listener refuses every request with 403." >&2
+  fi
+
+  (
+    # The watcher supervisor's trap, for the same reason: see drain_supervised.
+    trap 'exit 0' TERM
+    delay="${FINDINGS_LISTENER_RETRY_MIN_SECONDS}"
+    while true; do
+      started=$SECONDS
+      status=0
+      "${PROXY_PYTHON}" "${FINDINGS_KEY_SCRIPT}" "${PROXY_PYTHON}" "${FINDINGS_LISTENER_SCRIPT}" || status=$?
+      if [[ "${status}" -eq "${FINDINGS_KEY_EXIT_NO_KEY}" ]]; then
+        echo "start-services: ALERT SESSION_KV_API_KEY is empty, so there is no findings key and the findings listener is not started" >&2
+        exit 0
+      fi
+      ran=$((SECONDS - started))
+      if [[ "${ran}" -ge "${FINDINGS_LISTENER_HEALTHY_RUN_SECONDS}" ]]; then
+        delay="${FINDINGS_LISTENER_RETRY_MIN_SECONDS}"
+      fi
+      echo "start-services: findings listener exited after ${ran}s; retrying in ${delay}s" >&2
+      sleep "${delay}"
+      delay=$((delay * 2))
+      [[ "${delay}" -le "${FINDINGS_LISTENER_RETRY_MAX_SECONDS}" ]] || delay="${FINDINGS_LISTENER_RETRY_MAX_SECONDS}"
+    done
+  ) &
+  findings_pid=$!
+}
+
+# The session-credential revocation process (`a2a session-revocations`,
+# a2a/sessionrevoke), in the broker role only: it subscribes to session turn
+# ends on the bus and answers credential_proxy.py's SessionTurnGate on a 0600
+# unix socket in this container's runtime directory
+# (/var/run/credential-proxy/session-revocations.sock), so a session
+# credential stops working when its turn ends. On only where the operator
+# arms it, A2A_SESSION_REVOCATIONS=1 beside the session-signing key; without
+# the key the broker verifies no session credential and the process has
+# nothing to answer. Supervised and restarted in place like the audit-report
+# store, and not on the credential path: while it is down the gate refuses
+# every session credential, and nothing else stops.
+start_session_revocations() {
+  [[ "${A2A_SESSION_REVOCATIONS:-}" == "1" ]] || return 0
+  if [ -z "${A2A_SESSION_SIGNING_PUBLIC_KEYS:-}" ]; then
+    echo "start-services: A2A_SESSION_REVOCATIONS=1 but A2A_SESSION_SIGNING_PUBLIC_KEYS is empty; the session revocation process is not started" >&2
+    return 0
+  fi
+
+  (
+    # The watcher supervisor's trap, for the same reason: see drain_supervised.
+    trap 'exit 0' TERM
+    delay="${SESSION_REVOCATIONS_RETRY_MIN_SECONDS}"
+    while true; do
+      started=$SECONDS
+      /usr/local/bin/a2a session-revocations || true
+      ran=$((SECONDS - started))
+      if [[ "${ran}" -ge "${SESSION_REVOCATIONS_HEALTHY_RUN_SECONDS}" ]]; then
+        delay="${SESSION_REVOCATIONS_RETRY_MIN_SECONDS}"
+      fi
+      echo "start-services: ALERT the session revocation process exited after ${ran}s; every session credential is refused until it is back; retrying in ${delay}s" >&2
+      sleep "${delay}"
+      delay=$((delay * 2))
+      [[ "${delay}" -le "${SESSION_REVOCATIONS_RETRY_MAX_SECONDS}" ]] || delay="${SESSION_REVOCATIONS_RETRY_MAX_SECONDS}"
+    done
+  ) &
+  revocations_pid=$!
+}
+
 write_wif_credentials
-start_credential_runtime
+# Envoy before the runtime, so the runtime starts knowing Envoy's pid. Envoy
+# connects to the runtime's socket per request, so a request in the moment
+# before the socket exists is answered 503 and retried, as any other.
 if [[ "${CREDENTIAL_PROXY_ROLE}" != "api-proxy" ]]; then
   start_envoy
 fi
-if [[ "${CREDENTIAL_PROXY_ROLE}" != "broker" ]]; then
+start_credential_runtime
+if [[ "${CREDENTIAL_PROXY_ROLE}" != "broker" && "${CREDENTIAL_PROXY_ROLE}" != "exec" ]]; then
   # The same guard as the watcher, and for the same reason: both post to the
-  # Session KV server on this pod's loopback, which the broker pod does not run.
+  # Session KV server on this pod's loopback, which the broker and exec pods do
+  # not run.
   start_event_watcher
   start_drift_detector
+fi
+if [[ "${CREDENTIAL_PROXY_ROLE}" == "api-proxy" ]]; then
+  start_audit_report_store
+  start_findings_listener
+fi
+if [[ "${CREDENTIAL_PROXY_ROLE}" == "broker" ]]; then
+  start_session_revocations
 fi
 
 # Only the credential-path services are waited on. The watcher and the drift

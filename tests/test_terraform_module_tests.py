@@ -1,12 +1,19 @@
 """Every Terraform test suite runs, against mocks, on every pull request.
 
 A `*.tftest.hcl` file runs only if the `terraform-test` Makefile target's loop
-reaches its directory (`terraform/modules/*/tests`, `terraform/examples/*/tests`)
-and the `validate` job in validate.yml runs the target; a suite that neither
+reaches its directory (`terraform/modules/*/tftests`,
+`terraform/examples/*/tftests`) and the `validate` job in validate.yml runs the
+target; a suite that neither
 reaches is a set of cases that passes by never running, the trap AGENTS.md
 "Where Tests Go" names for `PYTHON_TEST_DIRS`. And a suite that mocks one
 provider but not another would reach a real API from CI on the first read
 nobody overrode.
+
+The suites live in `tftests/`, not Terraform's default `tests/` and not beside
+the root: from 1.6, `terraform init` parses both of those, so a suite there
+would break init on every release from 1.6 up to the one its test syntax
+needs, inside the `~> 1.5` the roots declare. The fake `terraform` refuses an `init` or `test` that does not name the
+directory, so the target cannot drop the flag either.
 
 The Makefile side is read the way make reads it, not as text: the target is
 run against a fake `terraform` on PATH, once green and once with one suite
@@ -42,6 +49,7 @@ import os
 import pathlib
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -137,12 +145,45 @@ _IGNORE_LINE_PREFIX = "-"
 _FAKE_TERRAFORM = """#!/bin/sh
 printf '%s %s\\n' "$(pwd -P)" "$1" >> "$TERRAFORM_FAKE_LOG"
 if [ "$1" = version ]; then echo "${TERRAFORM_FAKE_VERSION_LINE:-Terraform v${TERRAFORM_FAKE_VERSION:-1.15.8}}"; exit 0; fi
+if [ "$1" = init ] || [ "$1" = test ]; then
+  case " $* " in
+    *" -test-directory=$TERRAFORM_FAKE_TEST_DIR "*) ;;
+    *) echo "fake terraform: $1 without -test-directory=$TERRAFORM_FAKE_TEST_DIR: $*" >&2; exit 1 ;;
+  esac
+fi
+if [ "$1" = init ] && [ -n "${TERRAFORM_FAKE_INIT_FAILURES:-}" ] && { [ -z "${TERRAFORM_FAKE_INIT_FAIL_IN:-}" ] || [ "$(pwd -P)" = "$TERRAFORM_FAKE_INIT_FAIL_IN" ]; }; then
+  if [ "$(grep -cxF "$(pwd -P) init" "$TERRAFORM_FAKE_LOG")" -le "$TERRAFORM_FAKE_INIT_FAILURES" ]; then
+    echo "Error while installing hashicorp/google-beta: read: connection reset by peer" >&2
+    exit 1
+  fi
+fi
 if [ "$1" = test ] && [ "$(pwd -P)" = "${TERRAFORM_FAKE_FAIL_IN:-}" ]; then
   echo "Failure! 1 failed."; exit 1
 fi
 exit 0
 """
+_FAKE_SLEEP = """#!/bin/sh
+printf '%s\\n' "$1" >> "$TERRAFORM_FAKE_SLEEP_LOG"
+"""
 _FAKE_LOG_VARIABLE, _FAKE_FAIL_VARIABLE, _FAKE_VERSION_VARIABLE = "TERRAFORM_FAKE_LOG", "TERRAFORM_FAKE_FAIL_IN", "TERRAFORM_FAKE_VERSION"
+_FAKE_INIT_FAILURES_VARIABLE, _FAKE_INIT_FAIL_IN_VARIABLE = "TERRAFORM_FAKE_INIT_FAILURES", "TERRAFORM_FAKE_INIT_FAIL_IN"
+_FAKE_SLEEP_LOG_VARIABLE = "TERRAFORM_FAKE_SLEEP_LOG"
+_FAKE_TEST_DIR_VARIABLE = "TERRAFORM_FAKE_TEST_DIR"
+_INIT_ATTEMPTS_VARIABLE = "TERRAFORM_TEST_INIT_ATTEMPTS"
+_RETRY_DELAY_VARIABLE = "TERRAFORM_TEST_RETRY_DELAY_SECONDS"
+_RETRY_TUNABLES = (_INIT_ATTEMPTS_VARIABLE, _RETRY_DELAY_VARIABLE)
+_DEFAULT_INIT_ATTEMPTS = 4
+_DEFAULT_RETRY_DELAY_SECONDS = 5
+_NEVER_SUCCEEDS_FAILURES = "1000"
+_TRANSIENT_INIT_FAILURES = "2"
+_LEADING_ZERO_ATTEMPTS_OVERRIDE = "03"
+_LEADING_ZERO_DELAY_OVERRIDE = "08"
+_LEADING_ZERO_SLEEP_SCHEDULE = ["8", "16"]
+_BAD_ATTEMPTS_OVERRIDES = ("", "0", "00", "-1", "4 ", "+4", "4s")
+_BAD_DELAY_OVERRIDES = ("", "-0", "-1", "5 ", "+5", "5s")
+_INVALID_TUNABLE_MESSAGE = "TERRAFORM_TEST_INIT_ATTEMPTS must be a whole number"
+_INIT_RETRY_NOTICE = "attempt %d of %d failed; retrying in %ds"
+_INIT_EXHAUSTED_MESSAGE = "failed after %d attempts."
 #: The floor the target names, the Makefile's own constant.
 _MIN_VERSION_VARIABLE = "TERRAFORM_TEST_MIN_VERSION"
 _TOO_OLD_MESSAGE = "is too old"
@@ -203,7 +244,25 @@ _ALIAS_ATTRIBUTE = "alias"
 #: mocks under this key, one object or a list of them per provider.
 _TEST_FILE_SUFFIXES = (".tftest.hcl", ".tftest.json")
 _TEST_FILE_JSON_SUFFIX = ".tftest.json"
-_TESTS_DIR = "tests"
+#: The job that initialises every root on the floor, and where the floor is.
+_FLOOR_WORKFLOW, _FLOOR_JOB, _FLOOR_MATRIX_KEY = "validate.yml", "terraform-floor", "terraform"
+_MIN_VERSIONS_SCRIPT = _REPO_ROOT / "scripts" / "installer" / "min_versions.sh"
+_FLOOR_PLAN_COMMAND, _FLOOR_PLAN_DIRECTORY = "terraform plan", "terraform/examples/full-install"
+#: The flag that keeps the plan off the network: the cert-manager release is
+#: the one resource whose plan fetches a chart.
+_FLOOR_PLAN_OFFLINE_FLAG = "-var=enable_cert_manager=false"
+#: Stands in for terraform under the plan step: refuses anything but a plan
+#: that keeps off the network, and exits with the status the test asked for.
+_FLOOR_PLAN_STUB = """#!/bin/sh
+[ "$1" = plan ] || { echo "unexpected: terraform $*" >&2; exit 2; }
+case " $* " in *" %(offline)s "*) ;; *) echo "plan would fetch a chart: $*" >&2; exit 3 ;; esac
+echo plan >> "%(calls)s"
+exit %(status)d
+"""
+_MIN_TERRAFORM_ASSIGNMENT = r'^MIN_TERRAFORM_VERSION="([0-9.]+)"$'
+#: Where the suites live, the Makefile's TERRAFORM_TEST_DIR; not Terraform's
+#: default, which `terraform init` parses from 1.6 on.
+_TESTS_DIR = "tftests"
 
 
 # ─── Where test files are, and which the loop runs ───────────────────────────
@@ -214,19 +273,19 @@ def _is_test_file(path: pathlib.Path) -> bool:
 
 
 def _suite_files(root: pathlib.Path) -> list:
-    """The test files `terraform test` loads when the loop runs it in `root`:
-    those in tests/ and those beside it. The loop runs only where tests/
-    exists, so a root-level file with no tests/ beside it runs nowhere."""
+    """The test files the loop runs in `root`: those in tftests/. One beside
+    the root would run too, but `terraform init` parses it from 1.6, so it
+    counts as unreached and is reported with the rest."""
     tests_dir = root / _TESTS_DIR
     if not tests_dir.is_dir():
         return []
-    return sorted(p for directory in (root, tests_dir) for p in directory.iterdir() if _is_test_file(p))
+    return sorted(p for p in tests_dir.iterdir() if _is_test_file(p))
 
 
 def _loop_directories(parents=_SUITE_PARENTS) -> list:
     """The directories the Makefile loop runs `terraform test` in: every
-    non-hidden root under the parents with a tests/ directory, whatever it
-    holds (a tests/ left with only a setup module still runs, and reports
+    non-hidden root under the parents with a tftests/ directory, whatever it
+    holds (a tftests/ left with only a setup module still runs, and reports
     0 passed)."""
     return sorted(
         root for parent in parents for root in parent.iterdir()
@@ -256,8 +315,8 @@ def _unreached_test_files(repo_root: pathlib.Path, parents) -> list:
     return sorted(everywhere - reached)
 
 
-def _make(*args, extra_env=None):
-    return run_make(list(args), timeout=_MAKE_TIMEOUT_SECONDS, extra_env=extra_env)
+def _make(*args, extra_env=None, drop_env=_RETRY_TUNABLES):
+    return run_make(list(args), timeout=_MAKE_TIMEOUT_SECONDS, extra_env=extra_env, drop_env=drop_env)
 
 
 def _database() -> str:
@@ -298,30 +357,49 @@ def _ignored_recipe_lines(logical_lines: list) -> list:
     ]
 
 
-def _run_target_against_fake_terraform(fail_in: str = "", version: str = "", version_line: str = "") -> tuple:
-    """`make terraform-test` with a fake `terraform` first on PATH that
-    records each call's directory and subcommand, failing `test` in
-    `fail_in`; returns (exit code, stdout, recorded calls)."""
+def _run_target_against_fake_terraform(
+    fail_in: str = "",
+    version: str = "",
+    version_line: str = "",
+    init_failures: str = "",
+    init_fail_in: str = "",
+    make_vars: dict = None,
+    sleeps: list = None,
+) -> tuple:
+    """`make terraform-test` with a fake `terraform` and recording `sleep`
+    first on PATH; returns (exit code, combined output, recorded calls)."""
     with tempfile.TemporaryDirectory() as scratch:
         scratch = pathlib.Path(scratch)
         fake = scratch / "terraform"
         fake.write_text(_FAKE_TERRAFORM)
         fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+        fake_sleep = scratch / "sleep"
+        fake_sleep.write_text(_FAKE_SLEEP)
+        fake_sleep.chmod(fake_sleep.stat().st_mode | stat.S_IXUSR)
         log = scratch / "calls.log"
         log.touch()
+        sleep_log = scratch / "sleeps.log"
+        sleep_log.touch()
+        make_args = [_TARGET, *(f"{k}={v}" for k, v in (make_vars or {}).items())]
         result = _make(
-            _TARGET,
+            *make_args,
             extra_env={
                 "PATH": f"{scratch}{os.pathsep}{os.environ.get('PATH', '')}",
                 _FAKE_LOG_VARIABLE: str(log),
                 _FAKE_FAIL_VARIABLE: fail_in,
                 _FAKE_VERSION_VARIABLE: version,
                 _FAKE_VERSION_LINE_VARIABLE: version_line,
+                _FAKE_TEST_DIR_VARIABLE: _TESTS_DIR,
+                _FAKE_INIT_FAILURES_VARIABLE: init_failures,
+                _FAKE_INIT_FAIL_IN_VARIABLE: init_fail_in,
+                _FAKE_SLEEP_LOG_VARIABLE: str(sleep_log),
             },
         )
         # The subcommand never holds a space; the directory may, so split
         # from the right.
         calls = [tuple(line.rsplit(" ", 1)) for line in log.read_text().splitlines()]
+        if sleeps is not None:
+            sleeps.extend(sleep_log.read_text().splitlines())
     return result.returncode, result.stdout + result.stderr, calls
 
 
@@ -734,6 +812,71 @@ def _unmocked(text: str, providers, name: str = _TEST_FILE_SUFFIXES[0]) -> list:
     return missing
 
 
+class TerraformFloorJobTest(unittest.TestCase):
+    """validate.yml's terraform-floor job starts at the installer's floor and plans.
+
+    Three places carry the floor: the roots' `~> 1.5`, MIN_TERRAFORM_VERSION
+    in the installer, and the job's first matrix entry. The job is what tests
+    the other two, so a floor raised in the installer and not in the job
+    would leave the new floor untested. Its plan step is the only place a
+    validation that fails below Terraform 1.12 shows up, so it must run, and
+    its failure must fail the job."""
+
+    def test_the_first_matrix_entry_is_the_installer_floor(self):
+        text = _MIN_VERSIONS_SCRIPT.read_text()
+        match = re.search(_MIN_TERRAFORM_ASSIGNMENT, text, re.M)
+        self.assertIsNotNone(match, f"no MIN_TERRAFORM_VERSION assignment in {_MIN_VERSIONS_SCRIPT}")
+        workflow = yaml.safe_load((_REPO_ROOT / ".github" / "workflows" / _FLOOR_WORKFLOW).read_text())
+        matrix = workflow["jobs"][_FLOOR_JOB]["strategy"]["matrix"][_FLOOR_MATRIX_KEY]
+        self.assertEqual(matrix[0], match.group(1), f"{_FLOOR_JOB}'s first leg must be the floor the installer checks")
+
+    def _plan_step(self):
+        workflow = yaml.safe_load((_REPO_ROOT / ".github" / "workflows" / _FLOOR_WORKFLOW).read_text())
+        job = workflow["jobs"][_FLOOR_JOB]
+        plans = [
+            step for step in job["steps"]
+            if _FLOOR_PLAN_COMMAND in str(step.get("run", "")) and step.get("working-directory") == _FLOOR_PLAN_DIRECTORY
+        ]
+        self.assertEqual(len(plans), 1, f"{_FLOOR_JOB} must run `{_FLOOR_PLAN_COMMAND}` in {_FLOOR_PLAN_DIRECTORY} exactly once")
+        return job, plans[0]
+
+    def _run_plan_step(self, status):
+        """The step's script under `bash -e` with a stub terraform whose plan
+        exits with `status`; returns (exit code, plan calls)."""
+        _job, step = self._plan_step()
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = pathlib.Path(scratch)
+            calls = scratch / "calls"
+            calls.write_text("")
+            stub = scratch / "terraform"
+            stub.write_text(_FLOOR_PLAN_STUB % {"calls": calls, "status": status, "offline": _FLOOR_PLAN_OFFLINE_FLAG})
+            stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+            script = scratch / "step.sh"
+            script.write_text(step["run"])
+            env = dict(os.environ, PATH=f"{scratch}{os.pathsep}{os.environ.get('PATH', '')}")
+            result = subprocess.run(["bash", "-e", str(script)], cwd=scratch, env=env, capture_output=True, text=True, timeout=_MAKE_TIMEOUT_SECONDS)
+            return result.returncode, len(calls.read_text().split())
+
+    def test_the_job_plans_the_composition_unconditionally(self):
+        # validate evaluates no variable validation and no precondition, and
+        # Terraform below 1.12 evaluates both operands of || and &&, so only a
+        # plan on the floor sees a check whose right operand fails there.
+        job, step = self._plan_step()
+        for scope, where in ((step, "step"), (job, "job")):
+            self.assertNotIn("if", scope, f"the plan's {where} carries an `if:`")
+            self.assertFalse(scope.get("continue-on-error"), f"the plan's {where} carries `continue-on-error`")
+
+    def test_a_failing_plan_fails_the_step_once_and_a_passing_one_passes(self):
+        # Run, not read: an `|| true` or a swallowed status anywhere in the
+        # step would leave the first assertion green. The plan touches no
+        # network, so a failure is a verdict and is not retried; the stub
+        # refuses a plan that would fetch the cert-manager chart.
+        code, plans = self._run_plan_step(status=1)
+        self.assertNotEqual(code, 0, "a failing plan must fail the step")
+        self.assertEqual(plans, 1, "a failing plan is a verdict: run once, not retried")
+        self.assertEqual(self._run_plan_step(status=0), (0, 1), "a passing plan passes the step, run once")
+
+
 class TerraformModuleTestsWiringTest(unittest.TestCase):
     def test_at_least_one_module_carries_a_suite(self):
         self.assertTrue(_suites(), f"no {_TESTS_DIR}/*{_TEST_FILE_SUFFIXES[0]} under {_SUITE_PARENTS}; this test pins their wiring")
@@ -742,7 +885,7 @@ class TerraformModuleTestsWiringTest(unittest.TestCase):
         self.assertEqual(
             _unreached_test_files(_REPO_ROOT, _SUITE_PARENTS),
             [],
-            f"these test files are not in, or beside, a {_TESTS_DIR}/ directory under {[p.name for p in _SUITE_PARENTS]}, the only places `{_GATE_COMMAND}` runs `{_TEST_COMMAND}`, so they never run",
+            f"these test files are not in a {_TESTS_DIR}/ directory under {[p.name for p in _SUITE_PARENTS]}: elsewhere `{_GATE_COMMAND}` never runs them, and beside a root or in its tests/ `terraform init` parses them from 1.6, breaking it on every release the roots admit below the one their test syntax needs",
         )
 
     def test_the_target_runs_every_suite_and_fails_when_one_fails(self):
@@ -756,11 +899,108 @@ class TerraformModuleTestsWiringTest(unittest.TestCase):
         tested = {pathlib.Path(d).resolve() for d, sub in calls if sub == "test"}
         self.assertEqual(tested, entered, f"`{_TEST_COMMAND}` did not run in exactly the directories the loop enters: {calls}")
         failing = sorted(entered)[0]
-        code, out, calls = _run_target_against_fake_terraform(fail_in=str(failing))
+        sleeps = []
+        code, out, calls = _run_target_against_fake_terraform(fail_in=str(failing), sleeps=sleeps)
         self.assertNotEqual(code, 0, f"`make {_TARGET}` exited 0 with the {failing.name} suite failing:\n{out}")
         self.assertEqual({pathlib.Path(d).resolve() for d, sub in calls if sub == "test"}, entered, f"a failing suite stopped the others from running: {calls}")
+        self.assertEqual([sub for d, sub in calls if pathlib.Path(d).resolve() == failing], ["init", "test"], "a failing `terraform test` is a verdict and must not be retried")
+        self.assertEqual(sleeps, [], "a failing `terraform test` must not trigger the init retry backoff")
         self.assertIn(_FAILING_DIRECTORIES_LINE, out, f"the failing directory is not named at the end:\n{out}")
         self.assertIn(failing.name, out.split(_FAILING_DIRECTORIES_LINE, 1)[1])
+
+    def test_transient_init_failures_retry_on_the_doubling_schedule_and_recover(self):
+        entered = sorted(root.resolve() for root in _loop_directories())
+        sleeps = []
+        code, out, calls = _run_target_against_fake_terraform(
+            init_failures=_TRANSIENT_INIT_FAILURES,
+            sleeps=sleeps,
+        )
+        self.assertEqual(code, 0, f"`make {_TARGET}` failed when init recovered on attempt 3:\n{out}")
+        for directory in entered:
+            self.assertEqual(
+                [sub for d, sub in calls if pathlib.Path(d).resolve() == directory],
+                ["init", "init", "init", "test"],
+                f"{directory.name} should retry init twice then run test once: {calls}",
+            )
+        self.assertEqual(
+            sleeps,
+            [str(_DEFAULT_RETRY_DELAY_SECONDS), str(_DEFAULT_RETRY_DELAY_SECONDS * 2)] * len(entered),
+            "each directory must reset the doubling backoff schedule",
+        )
+        self.assertIn(_INIT_RETRY_NOTICE % (1, _DEFAULT_INIT_ATTEMPTS, _DEFAULT_RETRY_DELAY_SECONDS), out)
+        self.assertIn(_INIT_RETRY_NOTICE % (2, _DEFAULT_INIT_ATTEMPTS, _DEFAULT_RETRY_DELAY_SECONDS * 2), out)
+        self.assertNotIn(_FAILING_DIRECTORIES_LINE, out)
+
+    def test_exhausted_init_attempts_fail_the_directory_and_continue_the_sweep(self):
+        entered = sorted(root.resolve() for root in _loop_directories())
+        failing = entered[0]
+        sleeps = []
+        code, out, calls = _run_target_against_fake_terraform(
+            init_failures=_NEVER_SUCCEEDS_FAILURES,
+            init_fail_in=str(failing),
+            sleeps=sleeps,
+        )
+        self.assertNotEqual(code, 0, f"`make {_TARGET}` exited 0 when init exhausted its retries in {failing.name}:\n{out}")
+        self.assertEqual(
+            [sub for d, sub in calls if pathlib.Path(d).resolve() == failing],
+            ["init"] * _DEFAULT_INIT_ATTEMPTS,
+            f"an exhausted init in {failing.name} must stop at {_DEFAULT_INIT_ATTEMPTS} attempts without running `terraform test`",
+        )
+        for directory in entered[1:]:
+            self.assertEqual(
+                [sub for d, sub in calls if pathlib.Path(d).resolve() == directory],
+                ["init", "test"],
+                f"an exhausted init in {failing.name} stopped {directory.name} from running",
+            )
+        self.assertEqual(
+            sleeps,
+            [str(_DEFAULT_RETRY_DELAY_SECONDS * 2**i) for i in range(_DEFAULT_INIT_ATTEMPTS - 1)],
+        )
+        self.assertIn(_INIT_EXHAUSTED_MESSAGE % _DEFAULT_INIT_ATTEMPTS, out)
+        self.assertIn(_FAILING_DIRECTORIES_LINE, out)
+        self.assertIn(failing.name, out.split(_FAILING_DIRECTORIES_LINE, 1)[1])
+
+    def test_retry_tunables_normalize_leading_zeroes_and_refuse_invalid_overrides(self):
+        entered = sorted(root.resolve() for root in _loop_directories())
+        target_dir = entered[0]
+        sleeps = []
+        code, out, calls = _run_target_against_fake_terraform(
+            init_failures=_TRANSIENT_INIT_FAILURES,
+            init_fail_in=str(target_dir),
+            make_vars={
+                _INIT_ATTEMPTS_VARIABLE: _LEADING_ZERO_ATTEMPTS_OVERRIDE,
+                _RETRY_DELAY_VARIABLE: _LEADING_ZERO_DELAY_OVERRIDE,
+            },
+            sleeps=sleeps,
+        )
+        self.assertEqual(code, 0, f"leading-zero tunables must be normalized as decimal, not fail octal arithmetic:\n{out}")
+        self.assertEqual(
+            [sub for d, sub in calls if pathlib.Path(d).resolve() == target_dir],
+            ["init", "init", "init", "test"],
+        )
+        self.assertEqual(sleeps, _LEADING_ZERO_SLEEP_SCHEDULE)
+        for bad_attempts in _BAD_ATTEMPTS_OVERRIDES:
+            with self.subTest(attempts=bad_attempts):
+                bad_sleeps = []
+                code, out, calls = _run_target_against_fake_terraform(
+                    make_vars={_INIT_ATTEMPTS_VARIABLE: bad_attempts},
+                    sleeps=bad_sleeps,
+                )
+                self.assertNotEqual(code, 0)
+                self.assertIn(_INVALID_TUNABLE_MESSAGE, out)
+                self.assertEqual(calls, [], "an invalid attempt count must fail before invoking terraform")
+                self.assertEqual(bad_sleeps, [])
+        for bad_delay in _BAD_DELAY_OVERRIDES:
+            with self.subTest(delay=bad_delay):
+                bad_sleeps = []
+                code, out, calls = _run_target_against_fake_terraform(
+                    make_vars={_RETRY_DELAY_VARIABLE: bad_delay},
+                    sleeps=bad_sleeps,
+                )
+                self.assertNotEqual(code, 0)
+                self.assertIn(_INVALID_TUNABLE_MESSAGE, out)
+                self.assertEqual(calls, [], "an invalid retry delay must fail before invoking terraform")
+                self.assertEqual(bad_sleeps, [])
 
     def test_a_terraform_below_the_floor_is_named_not_reported_as_failing_suites(self):
         floor = _make("-s", f"--eval=print-floor: ;@echo $({_MIN_VERSION_VARIABLE})", "print-floor").stdout.strip()
@@ -786,7 +1026,7 @@ class TerraformModuleTestsWiringTest(unittest.TestCase):
         recipe = _resolved_recipe(database, _TARGET)
         self.assertTrue(
             any(_LOOP_GLOB in line for line in recipe),
-            f"`{_TARGET}` must loop over every terraform/modules/*/ and terraform/examples/*/ rather than name directories: a new one's tests/ is otherwise a suite nothing runs; make resolved:\n" + "\n".join(recipe),
+            f"`{_TARGET}` must loop over every terraform/modules/*/ and terraform/examples/*/ rather than name directories: a new one's tftests/ is otherwise a suite nothing runs; make resolved:\n" + "\n".join(recipe),
         )
         self.assertEqual(_ignored_recipe_lines(recipe), [], f"a `-` prefix on a `{_TARGET}` recipe line tells make to ignore its status, so the target would exit 0 on a failing suite")
         verify = _resolved_recipe(database, _VERIFY_TARGET)
@@ -942,15 +1182,15 @@ class TerraformModuleTestsHelpersTest(unittest.TestCase):
         )
         (setup / "main.tf").write_text('data "http" "seed" {\n  url = "https://x"\n}\n')
         hcl = root / _TESTS_DIR / "a.tftest.hcl"
-        hcl.write_text('mock_provider "google" {}\n\nrun "seed" {\n  module {\n    source = "./tests/setup"\n  }\n}\n')
+        hcl.write_text('mock_provider "google" {}\n\nrun "seed" {\n  module {\n    source = "./tftests/setup"\n  }\n}\n')
         plain = root / _TESTS_DIR / "b.tftest.hcl"
         plain.write_text('mock_provider "google" {}\n\nrun "x" {\n  command = plan\n}\n')
         as_json = root / _TESTS_DIR / "c.tftest.json"
-        as_json.write_text('{"mock_provider": {"google": {}}, "run": {"seed": {"module": {"source": "./tests/setup"}}}}')
+        as_json.write_text('{"mock_provider": {"google": {}}, "run": {"seed": {"module": {"source": "./tftests/setup"}}}}')
         # The array forms HCL-JSON admits: a list of {label: body} runs, and
         # a list of module objects.
         as_array = root / _TESTS_DIR / "d.tftest.json"
-        as_array.write_text('{"mock_provider": {"google": {}}, "run": [{"seed": {"module": [{"source": "./tests/setup"}]}}]}')
+        as_array.write_text('{"mock_provider": {"google": {}}, "run": [{"seed": {"module": [{"source": "./tftests/setup"}]}}]}')
         self.assertEqual(_needed_providers(root), ["google"])
         self.assertEqual(_needed_by_test_file(root, hcl), ["google", "http"])
         self.assertEqual(_needed_by_test_file(root, plain), ["google"])
@@ -1016,7 +1256,7 @@ class TerraformModuleTestsHelpersTest(unittest.TestCase):
         self.assertEqual([r.name for r in _loop_directories(parents)], ["a", "b"])
         self.assertEqual([r.name for r in _suites(parents)], ["a"])
 
-    def test_a_test_file_beside_tests_runs_and_one_without_tests_does_not(self):
+    def test_only_a_test_file_in_the_suite_directory_is_reached(self):
         parents = (self.root / "terraform" / "modules",)
         with_tests = self.root / "terraform" / "modules" / "m"
         (with_tests / _TESTS_DIR).mkdir(parents=True)
@@ -1027,17 +1267,23 @@ class TerraformModuleTestsHelpersTest(unittest.TestCase):
         without_tests = self.root / "terraform" / "modules" / "n"
         without_tests.mkdir()
         (without_tests / "d.tftest.hcl").write_text("")
+        # Terraform's default directory, which init parses from 1.6.
+        (with_tests / "tests").mkdir()
+        (with_tests / "tests" / "e.tftest.hcl").write_text("")
         self.assertEqual(
             [p.name for p in _suites(parents)[with_tests]],
-            ["c.tftest.hcl", "a.tftest.hcl", "b.tftest.json"],
+            ["a.tftest.hcl", "b.tftest.json"],
         )
-        self.assertEqual(_unreached_test_files(self.root, parents), [without_tests / "d.tftest.hcl"])
+        self.assertEqual(
+            _unreached_test_files(self.root, parents),
+            sorted([with_tests / "c.tftest.hcl", with_tests / "tests" / "e.tftest.hcl", without_tests / "d.tftest.hcl"]),
+        )
 
     def test_a_test_file_outside_the_reached_set_is_reported(self):
         # A dot-named module directory is one the shell glob skips, so its
         # suite is unreached however it is laid out.
         parents = (self.root / "terraform" / "modules",)
-        reached = self.root / "terraform" / "modules" / "m" / "tests"
+        reached = self.root / "terraform" / "modules" / "m" / _TESTS_DIR
         stray = self.root / "bench" / "tf" / "fleet" / "tests"
         hidden = self.root / "terraform" / "modules" / ".archived" / "tests"
         ignored = self.root / "terraform" / "modules" / "m" / ".terraform" / "tests"

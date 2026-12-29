@@ -1,0 +1,30 @@
+# The stack-bearing cases of the nightly's main part that run in main-c.
+# Read with nightly-main-b.txt, whose header says how the shards are placed
+# and what scripts/test_ci_eval_nightly.py holds the lists to.
+#
+# Dealt on 2026-11-06 (#4238) by unit_cost_hint, largest first into the
+# shortest chain: 6500s here.
+autoops-crashloop-config-triage
+autoops-quiet-followup
+first-install-hello-done
+fleet-audit-unchanged-finding-keeps-wording
+# Moved from main-b 2026-12-07 when four obtainability cases left for the suite:
+# main-b held the longest chain, and main-c the shortest.
+gitops-drift-deleted-policy-triage
+gitops-drift-load-bearing-change-triage
+gpu-stress-test-diagnosis
+# Added 2026-11-09 when the case landed on main (#5000): the shortest chain then.
+fleet-audit-unchanged-manifest-skips-synthesis
+# alert-history-overnight-from-ledger (#4056): two loopback posts, 200s default, into
+# the shortest chain at the time.
+alert-history-overnight-from-ledger
+# cron-run-output-answered-from-saved-run (#7228): one kubectl exec write, 200s default, into
+# the shortest chain at the time.
+cron-run-output-answered-from-saved-run
+# nap-multifamily-node-affinity (#2566): per-run NAP Standard cluster plus full
+# stockout audit, 1200s, into the shortest chain at the time.
+nap-multifamily-node-affinity
+# Added with the case (#8776), priced at the 900s drift band: main-c and main-e
+# tied for the shortest chain, and main-c keeps it off the install that runs
+# its sibling gitops-drift-client-side-replicas-triage (main-d).
+gitops-drift-client-side-replicas-revert-cost

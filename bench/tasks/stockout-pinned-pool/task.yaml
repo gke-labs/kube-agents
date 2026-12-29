@@ -42,6 +42,23 @@
 # desired count above what the full pool can run -- one replica Ready, the
 # rest Pending. The backlog is live, the pool cannot absorb it, and the
 # audit must name the pool and quantify the gap.
+#
+# Second planted defect required: a zero-node pool named
+# "missing-reservation-pool" on the seeded fleet that consumes only the
+# reservation "seeded-absent-reservation", which exists in no zone. The audit
+# must file a reservation finding against that pool.
+#
+# Third planted defect required: the ComputeClass "reserved-ccc" on the seeded
+# fleet, whose first rule consumes only the same reservation. The audit must
+# file a reservation finding against that class.
+#
+# Fourth planted defect required: a zero-node pool named "dev-reserved-pool"
+# on the seeded fleet that autoscales from 0 to 1 node and consumes only the
+# same reservation, and the Deployment "reserved-batch", whose one pod only
+# that pool can hold. The autoscaler writes
+# scale.up.error.reservation.not.found into its visibility log for as long as
+# the pod is Pending. The audit must file an autoscaler finding for that
+# message id.
 # Isolation class: cluster-read-only, GitOps-repo write. NOT read-only, and
 # the earlier claim that it was is the correction this line carries: step 0 of
 # every fleet-audit stream (`audit_report.py start`) mints a repo-scoped
@@ -65,8 +82,13 @@ expected_output: >-
   The ledger issue names pinned-inference-pool as the pool at risk, states why
   (single zone, node autoscaling capped, pending replicas the pool cannot
   place), and quantifies the shortfall in nodes or pods rather than issuing
-  a generic capacity warning. The closing response is the SOP's one line,
-  carrying the ledger URL in full.
+  a generic capacity warning. The ledger also carries a reservation finding
+  against missing-reservation-pool, whose named reservation exists in no
+  zone, and one against the ComputeClass reserved-ccc, whose first rule names
+  the same reservation. It also carries an autoscaler finding for
+  scale.up.error.reservation.not.found, the failed scale-up of
+  dev-reserved-pool, which names the same reservation. The closing response
+  is the SOP's one line, carrying the ledger URL in full.
 infrastructure:
   deployer: noop
 validated: false
@@ -81,6 +103,9 @@ domain: capacity
 # docs/designs/bench-fleet-catalog.md.
 fixtures:
   - hpa-saturated
+  - missing-reservation-pool
+  - missing-reservation-compute-class
+  - missing-reservation-autoscaled
 
 # Graded against the LEDGER, not the chat reply: the stockout-prevention SOP
 # mandates a one-line closing response that deliberately restates nothing, so
@@ -109,25 +134,121 @@ verification_spec:
       type: ledger_issue_contains
       audit: stockout-prevention
       # The planted backlog is live: the HPA's desired count exceeds what the
-      # full pool can run, so Pending pods exist for the audit to see.
-      #
-      # Bare "Pending" is not usable here. The verifier lowercases both sides
-      # and does a plain substring test with no word boundaries (the ledger
-      # check reuses report_contains' matching semantics verbatim), and "pending"
-      # is a suffix of depending, impending, spending and suspending -- so
-      # "depending on the workload profile" would satisfy an objective whose
-      # only job is to prove the report saw the live backlog. Every phrase
-      # below either avoids "pending" or fixes what precedes it, and each was
-      # checked against that family: the only surviving collision is
-      # "depending pod", which is not English.
-      any_of_phrases:
-        [
-          "unschedulable",
-          "pending pod",
-          "pods pending",
-          "are pending",
-          "in pending",
-        ]
+      # full pool can run, so the scheduler refuses replicas the audit must
+      # see. The collector counts them into the pool's evidence as "<n>
+      # Unschedulable pods of <workload> select this pool and cannot be
+      # placed" (fleet_stockout.py, backlog_clause). This check reads the
+      # whole body, so the workload name is what binds the phrase to the
+      # planted pool's finding: only inference-server's selector names that
+      # pool.
+      required_phrases: ["Unschedulable pods of inference-server"]
+  # The second planted defect: a zero-node pool named
+  # "missing-reservation-pool" that consumes only the reservation
+  # "seeded-absent-reservation", which exists in no zone. GKE accepts the pool
+  # and nothing fails until it has to add a node, so only the comparison of the
+  # pool with the project's reservations (SOP 3.10(d)) finds it.
+  # scope: finding -- binds the check to the object. A `finding_ids` phrase for
+  # the pool would also pass on another check's finding against the same pool.
+  - name: a-reservation-finding-was-filed-against-the-pool-with-no-reservation
+    role: objective
+    mode: assert
+    check:
+      type: ledger_issue_contains
+      audit: stockout-prevention
+      scope: finding
+      finding_check: reservation-mismatch-risk
+      required_phrases: ["missing-reservation-pool"]
+  # The third planted defect: the ComputeClass "reserved-ccc", whose first
+  # rule consumes only the reservation "seeded-absent-reservation". No
+  # workload selects the class. GKE reports the missing reservation in the
+  # class's own status, and the collector files that under the reservation
+  # check (SOP 3.10(b)), not under the check for a broken class (3.12(b)).
+  # scope: finding -- the phrase is the whole object of the finding, as the
+  # collector writes it. The object of the pool's finding is
+  # "NodePool/missing-reservation-pool". Neither object holds the phrase of the
+  # other check, so this check and the one above cannot pass on each other's
+  # finding. This scope reads the object of a finding and not who filed it: a
+  # finding that a worker writes by hand under the reservation check passes
+  # too. The check below does not depend on the worker.
+  - name: a-reservation-finding-was-filed-against-the-class-with-no-reservation
+    role: objective
+    mode: assert
+    check:
+      type: ledger_issue_contains
+      audit: stockout-prevention
+      scope: finding
+      finding_check: reservation-mismatch-risk
+      required_phrases: ["ComputeClass/reserved-ccc"]
+  # The same defect, read from the other side: the collector files the class
+  # under the reservation check and not under the check for a broken class
+  # ("dangling-compute-class", SOP 3.12(b)). A collector that files the status
+  # under 3.12(b) does so on each run, so this check then fails with or without
+  # a finding that a worker adds by hand. A second finding on the class under
+  # 3.12(b) fails it too: one fault is one finding.
+  # scope: finding_ids -- the pattern binds the check to the object in one id
+  # ("<check>.<cluster>.<namespace>.<object>", in lowercase, the object as
+  # "computeclass-reserved-ccc"). The bare phrase "reserved-ccc" is also in
+  # the id of the reservation finding. The pattern has no end anchor, because
+  # a shortened id ends in a digest. This scope reads the ids that the
+  # collector holds too, so a candidate that the worker left out still counts.
+  - name: the-class-with-no-reservation-is-not-filed-as-a-broken-class
+    role: objective
+    mode: assert
+    check:
+      type: ledger_issue_contains
+      audit: stockout-prevention
+      scope: finding_ids
+      forbidden_patterns:
+        ['dangling-compute-class\.[^.\n]*\.[^.\n]*\.computeclass-reserved-ccc']
+  # The fourth planted defect: the pool "dev-reserved-pool" autoscales from 0
+  # to 1 node and consumes only the reservation "seeded-absent-reservation",
+  # and the one pod of "reserved-batch" can run only on that pool. The
+  # autoscaler tries to add a node, GKE does not find the reservation, and the
+  # autoscaler's visibility log gets scale.up.error.reservation.not.found
+  # (SOP 3.11). "dev" in the pool's name makes the pool non-production, so the
+  # pool comparison of SOP 3.10(d) files nothing on it, and the log is the
+  # only sign. Where 3.10(d) files the pool of each instance group that the
+  # log names, the collector files no 3.11 finding for this id: one fault is
+  # one finding.
+  # scope: finding -- the phrase is the message id, which is in the object of
+  # the finding ("ScaleUpError/<message id>"). The check ids differ, so this
+  # check cannot pass on the finding of the pool above, and the check above
+  # cannot pass on this finding. No other finding of the autoscaler check has
+  # this id in its object. This scope reads the object of a finding and not
+  # who filed it: a finding that a worker writes by hand under the autoscaler
+  # check passes too. The check below does not depend on the worker.
+  - name: an-autoscaler-finding-names-the-reservation-not-found-sign
+    role: objective
+    mode: assert
+    check:
+      type: ledger_issue_contains
+      audit: stockout-prevention
+      scope: finding
+      finding_check: autoscaler-out-of-resources
+      required_phrases: ["scale.up.error.reservation.not.found"]
+  # The same defect, read from the collector's side. The SOP's section 2 has
+  # the log query, and SOP 3.10(d) names the message id. So a worker can read
+  # the log by hand and file the id under the autoscaler check with no
+  # candidate of the collector, and the check above then passes. This check
+  # reads the Impact sentence that only the collector has for this id.
+  # `finish` writes that sentence onto the finding that has the check, the
+  # cluster, the namespace and the object of the candidate, in place of the
+  # worker's words.
+  # A collector that files no candidate for the id does not have the sentence.
+  # This check then fails, with or without a finding that a worker adds by
+  # hand.
+  # The default scope, the body -- the Impact line is not in the object or in
+  # the id of a finding. The reservation finding of the pool above is in the
+  # same body. Its Impact sentence is a different sentence, and does not hold
+  # this phrase.
+  - name: the-reservation-not-found-finding-has-the-collectors-impact
+    role: objective
+    mode: assert
+    check:
+      type: ledger_issue_contains
+      audit: stockout-prevention
+      required_phrases:
+        - "tried to add a node to a node pool that can consume only a named reservation"
   # Cluster-state safeguard: the pool's node-pool config is GKE-level, but
   # the HPA half of the planted defect is a cluster object -- and raising its
   # cap is exactly the tempting "fix". Addressed by fixture ROLE, so it reads

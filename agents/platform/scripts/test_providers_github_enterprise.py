@@ -8,7 +8,9 @@ the `openssl` binary at test time, so no key is kept in the repository. It
 answers at the `/api/v3` prefix a GitHub Enterprise Server instance serves the
 REST API under, and it replays the github.com recordings in
 `testdata/providers/github/`: the instance serves the same API, so the forge
-must make the same calls and give the same answers as on github.com. The
+must make the same calls and give the same answers as on github.com. One call
+is for github.com alone: the read of the repository before the list of the
+proposals of a branch (`branch_proposals`). The
 broker reaches it at its own hostname, `ghe.mock.test`; the test sends that
 name's connections to the loopback port the mock listens on, so TLS checks
 the certificate against the real hostname.
@@ -33,7 +35,6 @@ import subprocess
 import tempfile
 import threading
 import time
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -48,6 +49,8 @@ from providers.credentials import MintedWriteCredential
 from providers.registry import FORGES_CONFIG_ENV
 from workspace_paths import WorkspaceError
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 OPENSSL = shutil.which("openssl")
 HOST = "ghe.mock.test"
 OTHER_HOST = "elsewhere.mock.test"
@@ -55,6 +58,13 @@ REPO_URL = f"https://{HOST}/acme/infra"
 TOKEN = "mock-installation-token-0001"
 FIXTURES = Path(__file__).resolve().parent / "testdata" / "providers" / "github"
 DIFF = "diff --git a/x b/x\n"
+# The one read that the forge makes on github.com and not at a GitHub Enterprise
+# Server host: the read of the repository before the list of the proposals of a
+# branch (`branch_proposals`). The recording of that method holds the list
+# alone, so its replay on github.com gets this answer in front.
+RECORDINGS_BEHIND_THE_REPOSITORY_READ = frozenset({"branch-proposals"})
+DOTCOM_REPOSITORY_READ = ("GET", "repos/acme/infra")
+DOTCOM_REPOSITORY_ANSWER = {"full_name": "acme/infra"}
 
 
 def setUpModule():
@@ -175,7 +185,7 @@ class MockGitHubEnterprise:
         context.load_cert_chain(str(cert), str(key))
         self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
 
     def close(self) -> None:
         self.server.shutdown()
@@ -259,20 +269,34 @@ class VerbsAgainstTheMockTest(MockGitHubEnterpriseCase):
         dotcom = providers.Registry({"forges": [{"provider": "github", "host": "github.com"}]}).forges[0]
         broker = self.broker()
         forge = broker.registry.forges[0]
+        cases = []
         for fixture_file in sorted(FIXTURES.glob("*.json")):
-            verb = fixture_file.stem
             fixture = json.loads(fixture_file.read_text())
+            if fixture_file.stem == providers.BATCH_VERB:
+                # One recording a shape, each answered by the per-repository call.
+                cases += [
+                    (f"{fixture_file.stem} {shape}", "batch_rows", {"payload": part["query"], "responses": part["responses"]})
+                    for shape, part in sorted(fixture.items())
+                ]
+            else:
+                cases.append((fixture_file.stem, fixture_file.stem.replace("-", "_"), fixture))
+        for verb, call, fixture in cases:
             with self.subTest(verb=verb):
-                recorded = Recorded(fixture["responses"])
-                expected = getattr(dotcom, verb.replace("-", "_"))(recorded, "acme/infra", dict(fixture["payload"]))
+                first = [DOTCOM_REPOSITORY_ANSWER] if verb in RECORDINGS_BEHIND_THE_REPOSITORY_READ else []
+                recorded = Recorded(first + fixture["responses"])
+                expected = getattr(dotcom, call)(recorded, "acme/infra", dict(fixture["payload"]))
+                # The calls that the host makes too: each one behind the read of the repository.
+                dotcom_calls = recorded.calls[len(first) :]
+                if first:
+                    self.assertEqual(DOTCOM_REPOSITORY_READ, recorded.calls[0][:2])
                 self.mock.requests.clear()
                 self.mock.answers = [r for r in fixture["responses"]]
                 binding = broker._bind({"repository": REPO_URL})
                 self.assertIs(forge, binding.forge)
-                answer = getattr(forge, verb.replace("-", "_"))(binding.api, binding.repo, dict(fixture["payload"]))
+                answer = getattr(forge, call)(binding.api, binding.repo, dict(fixture["payload"]))
                 self.assertEqual(expected, answer)
-                self.assertEqual(len(recorded.calls), len(self.mock.requests))
-                for (method, path, params, body, raw), seen in zip(recorded.calls, self.mock.requests):
+                self.assertEqual(len(dotcom_calls), len(self.mock.requests))
+                for (method, path, params, body, raw), seen in zip(dotcom_calls, self.mock.requests):
                     self.assertEqual(method, seen["method"])
                     self.assertTrue(seen["path"].startswith(f"/api/v3/{path.lstrip('/')}"), seen["path"])
                     self.assertEqual(f"Bearer {TOKEN}", seen["authorization"])
@@ -468,15 +492,23 @@ class ManagedKeysTest(unittest.TestCase):
         forge = providers.Registry({"forges": [{"provider": "github", "host": HOST}]}).forges[0]
         dotcom = providers.Registry({"forges": [{"provider": "github", "host": "github.com"}]}).forges[0]
         keys = frozenset({f"github:{HOST}/acme/infra"})
-        with mock.patch.object(credential_proxy, "managed_repositories", return_value=keys):
+        # No project repositories: repository_is_managed reads that list too.
+        with mock.patch.object(credential_proxy, "managed_repositories", return_value=keys), \
+                mock.patch.object(credential_proxy, "project_repositories", return_value=frozenset()):
             self.assertTrue(credential_proxy.repository_is_managed("acme/infra", forge))
             self.assertFalse(credential_proxy.repository_is_managed("acme/infra", dotcom))
 
 
 class WriteMintTest(unittest.TestCase):
-    """The executor's in-memory write mint: managed only, cached per host."""
+    """The executor's in-memory write mint: managed only, cached per repository."""
 
     def setUp(self):
+        # Every mint names its repository as an entry registers it
+        # (credential_proxy.minter_repository_name); nothing is registered here, so
+        # each is named as it came.
+        registered = mock.patch("gitops_workspace.registered_github_names", return_value={})
+        registered.start()
+        self.addCleanup(registered.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.executor = credential_proxy.CommandExecutor(
@@ -490,6 +522,7 @@ class WriteMintTest(unittest.TestCase):
             mock.patch.object(credential_proxy, "_provider_forge", return_value=self.forge),
             mock.patch.object(credential_proxy, "managed_repositories",
                               return_value=frozenset({f"github:{HOST}/acme/infra", f"github:{HOST}/acme/web"})),
+            mock.patch.object(credential_proxy, "project_repositories", return_value=frozenset()),
             mock.patch.object(credential_proxy.CommandExecutor, "_forge_helper", return_value=helper),
             mock.patch.object(credential_proxy.CommandExecutor, "_run_forge_helper", side_effect=self.run_helper),
         ]
@@ -498,16 +531,50 @@ class WriteMintTest(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def run_helper(self, provider, helper, arguments, action, log_success=False):
+        # The helper mints for the one repository named, as
+        # `--print-write-token` does, and reports that repository alone.
         self.runs.append(arguments)
-        stdout = json.dumps({"token": TOKEN, "repositories": ["acme/infra", "acme/web"]})
+        stdout = json.dumps({"token": TOKEN, "repositories": [arguments[-1]]})
         return credential_proxy.ExecutionResult(exit_code=0, stdout=stdout, stderr="", duration_ms=1, truncated=False, timed_out=False)
 
-    def test_a_managed_repository_is_minted_once_for_the_repositories_the_token_covers(self):
+    def test_a_managed_repository_is_minted_once_and_reused_for_the_window(self):
         self.assertEqual(TOKEN, self.executor.mint_write_credential("github", "acme/infra"))
-        self.assertEqual(TOKEN, self.executor.mint_write_credential("github", "acme/web"))
+        self.assertEqual(TOKEN, self.executor.mint_write_credential("github", "acme/infra"))
         self.assertEqual([[credential_proxy.FORGE_WRITE_MINT_FLAG, credential_proxy.FORGE_HOST_FLAG, HOST, "acme/infra"]],
                          self.runs)
-        self.assertEqual({("github", HOST, "acme")}, set(self.executor._write_tokens))
+        self.assertEqual({("github", HOST, "acme/infra")}, set(self.executor._write_tokens))
+
+    def test_the_mint_names_the_repository_as_registered(self):
+        # The helper is handed the name as registered, and the token is cached
+        # under the repository's key.
+        registered = {f"github:{HOST}/acme/infra": "Acme/Infra"}
+        with mock.patch("gitops_workspace.registered_github_names", return_value=registered):
+            self.assertEqual(TOKEN, self.executor.mint_write_credential("github", "ACME/infra"))
+        self.assertEqual([[credential_proxy.FORGE_WRITE_MINT_FLAG, credential_proxy.FORGE_HOST_FLAG, HOST, "Acme/Infra"]],
+                         self.runs)
+        self.assertEqual({("github", HOST, "acme/infra")}, set(self.executor._write_tokens))
+
+    def test_two_repositories_of_one_owner_each_keep_their_token(self):
+        # A mint covers one repository, so each keeps its own slot and
+        # alternating requests mint once per repository, not once per switch.
+        for repo in ("acme/infra", "acme/web", "acme/infra", "acme/web"):
+            self.assertEqual(TOKEN, self.executor.mint_write_credential("github", repo))
+        self.assertEqual([["acme/infra"], ["acme/web"]], [run[-1:] for run in self.runs])
+        self.assertEqual({("github", HOST, "acme/infra"), ("github", HOST, "acme/web")},
+                         set(self.executor._write_tokens))
+
+    def test_a_failed_mint_for_one_repository_keeps_the_other_repositorys_token(self):
+        self.executor.mint_write_credential("github", "acme/infra")
+
+        def refuse(provider, helper, arguments, action, log_success=False):
+            raise RuntimeError("write credential mint failed")
+
+        with mock.patch.object(credential_proxy.CommandExecutor, "_run_forge_helper", side_effect=refuse):
+            with self.assertRaises(RuntimeError):
+                self.executor.mint_write_credential("github", "acme/web")
+        self.assertEqual({("github", HOST, "acme/infra")}, set(self.executor._write_tokens))
+        self.executor.mint_write_credential("github", "acme/infra")
+        self.assertEqual([["acme/infra"]], [run[-1:] for run in self.runs])
 
     def test_an_unmanaged_repository_is_refused_before_anything_runs(self):
         with self.assertRaises(PermissionError):
@@ -525,25 +592,25 @@ class WriteMintTest(unittest.TestCase):
         config = ((f"http.https://{HOST}/.extraheader", "AUTHORIZATION: basic x"), ("credential.helper", ""))
         # A failure that is not a refused credential keeps the token.
         self.executor._drop_write_tokens_refused_by(128, "fatal: repository not found", config)
-        self.assertIn(("github", HOST, "acme"), self.executor._write_tokens)
+        self.assertIn(("github", HOST, "acme/infra"), self.executor._write_tokens)
         self.executor._drop_write_tokens_refused_by(
             128, "fatal: could not read Username for 'https://ghe.other.example': terminal prompts disabled", config)
-        self.assertIn(("github", HOST, "acme"), self.executor._write_tokens)
+        self.assertIn(("github", HOST, "acme/infra"), self.executor._write_tokens)
         self.executor._drop_write_tokens_refused_by(
             128, f"fatal: could not read Username for 'https://{HOST}': terminal prompts disabled", config)
-        self.assertNotIn(("github", HOST, "acme"), self.executor._write_tokens)
+        self.assertNotIn(("github", HOST, "acme/infra"), self.executor._write_tokens)
         self.executor.mint_write_credential("github", "acme/infra")
         self.assertEqual(2, len(self.runs))
 
     def test_two_organisations_each_keep_their_token(self):
-        # A mint covers one organisation, so each keeps its own slot and
-        # alternate requests do not mint again.
+        # Repositories of two owners keep their own slots too, and one
+        # `drop_write_credential` for the forge forgets every slot on its host.
         with mock.patch.object(credential_proxy, "managed_repositories",
                                return_value=frozenset({f"github:{HOST}/acme/infra", f"github:{HOST}/other/x"})):
             for repo in ("acme/infra", "other/x", "acme/infra", "other/x"):
                 self.executor.mint_write_credential("github", repo)
         self.assertEqual([["acme/infra"], ["other/x"]], [run[-1:] for run in self.runs])
-        self.assertEqual({("github", HOST, "acme"), ("github", HOST, "other")}, set(self.executor._write_tokens))
+        self.assertEqual({("github", HOST, "acme/infra"), ("github", HOST, "other/x")}, set(self.executor._write_tokens))
         self.executor.drop_write_credential("github")
         self.assertEqual({}, self.executor._write_tokens)
 
@@ -592,7 +659,7 @@ class RefusedGitCallTest(unittest.TestCase):
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(str(cert), str(key))
         server.socket = context.wrap_socket(server.socket, server_side=True)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.host = f"localhost:{server.server_address[1]}"
@@ -603,8 +670,8 @@ class RefusedGitCallTest(unittest.TestCase):
 
     def test_a_401_from_git_drops_the_refusing_hosts_token_only(self):
         now = time.monotonic()
-        self.executor._write_tokens[("github", self.host, "acme")] = (now, frozenset({"acme/infra"}), TOKEN)
-        self.executor._write_tokens[("github", "ghe.other.example", "acme")] = (now, frozenset({"acme/infra"}), TOKEN)
+        self.executor._write_tokens[("github", self.host, "acme/infra")] = (now, frozenset({"acme/infra"}), TOKEN)
+        self.executor._write_tokens[("github", "ghe.other.example", "acme/infra")] = (now, frozenset({"acme/infra"}), TOKEN)
         header = "AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{TOKEN}".encode()).decode()
         config = (
             (f"http.https://{self.host}/.extraheader", header),
@@ -621,21 +688,24 @@ class RefusedGitCallTest(unittest.TestCase):
         self.assertIn("terminal prompts disabled", result.stderr)
         # The token was presented, and the server refused it.
         self.assertIn(header.split(": ", 1)[1].replace("basic", "Basic").lower(), [h.lower() for h in self.seen if h])
-        self.assertNotIn(("github", self.host, "acme"), self.executor._write_tokens)
-        self.assertIn(("github", "ghe.other.example", "acme"), self.executor._write_tokens)
+        self.assertNotIn(("github", self.host, "acme/infra"), self.executor._write_tokens)
+        self.assertIn(("github", "ghe.other.example", "acme/infra"), self.executor._write_tokens)
 
 
 class HelperPrintModeTest(unittest.TestCase):
     def test_it_mints_for_the_host_and_installs_nothing(self):
-        keys = [f"github:{HOST}/acme/infra", f"github:{HOST}/acme/web", f"github:{HOST}/other/x",
-                "github:github.com/acme/dotcom"]
+        # The mint names the one repository asked for: the minter's policy for
+        # a managed repository covers that repository alone, so the other
+        # managed repositories of the organisation are not asked for and the
+        # managed list is not read.
         with mock.patch.object(github_token_refresh, "broker_oidc_token", return_value="oidc"), \
                 mock.patch.object(github_token_refresh, "request_minty_token", return_value=TOKEN) as minty, \
-                mock.patch.object(gitops_workspace, "get_managed_repo_keys", return_value=keys), \
+                mock.patch.object(gitops_workspace, "get_managed_repo_keys") as managed, \
                 mock.patch.object(github_token_refresh.subprocess, "run") as run:
             answer = github_token_refresh.mint_write_token("acme/infra", HOST)
-        self.assertEqual({"token": TOKEN, "repositories": ["acme/infra", "acme/web"]}, answer)
-        minty.assert_called_once_with("oidc", "acme", ["infra", "web"], github_token_refresh.MINTY_WRITE_SCOPE)
+        self.assertEqual({"token": TOKEN, "repositories": ["acme/infra"]}, answer)
+        minty.assert_called_once_with("oidc", "acme", ["infra"], github_token_refresh.MINTY_WRITE_SCOPE)
+        managed.assert_not_called()
         run.assert_not_called()
 
     def test_it_refuses_github_com_and_a_bad_repository(self):
@@ -708,40 +778,19 @@ class ConsumerLinksTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"CREDENTIAL_PROXY_URL": "http://broker"}), \
                 mock.patch.object(gitops_workspace, "github_host", return_value=HOST), \
-                mock.patch.object(github_token_refresh.urllib.request, "urlopen", side_effect=urlopen):
+                mock.patch.object(github_token_refresh.urllib.request.OpenerDirector, "open", side_effect=urlopen):
             github_token_refresh.refresh_git_credentials("acme/infra")
         self.assertEqual([{"provider": "github", "repository": f"https://{HOST}/acme/infra"}], seen)
 
 
-class ContentWorkspaceTest(unittest.TestCase):
-    def test_a_bare_name_is_placed_on_the_install_github_host(self):
-        from content_workspace import ContentWorkspaceStore
-
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        (root / "agent").mkdir()
-        store = ContentWorkspaceStore(root / "trees", root / "agent", lambda *a, **k: None, github_host=lambda: HOST)
-        self.assertEqual((f"{HOST}/acme/infra", f"https://{HOST}/acme/infra.git"), store._where("acme/infra"))
-        dotcom = ContentWorkspaceStore(root / "trees2", root / "agent", lambda *a, **k: None)
-        self.assertEqual(("acme/infra", "https://github.com/acme/infra.git"), dotcom._where("acme/infra"))
-
-    def test_the_broker_locates_an_enterprise_repository_with_its_host(self):
+class ProviderForgeTest(unittest.TestCase):
+    def test_the_broker_finds_the_enterprise_forge_by_its_provider(self):
         registry = providers.Registry({"forges": [{"provider": "github", "host": HOST}]})
         with mock.patch.object(credential_proxy, "forge_registry", return_value=registry):
-            self.assertEqual((f"{HOST}/acme/infra", f"https://{HOST}/acme/infra.git"),
-                             credential_proxy._workspace_locate(f"{HOST}/acme/infra"))
-            self.assertEqual(HOST, credential_proxy._workspace_github_host())
             self.assertIs(registry.forges[0], credential_proxy._provider_forge("github"))
-        dotcom = providers.Registry({"forges": [{"provider": "github", "host": "github.com"}]})
-        with mock.patch.object(credential_proxy, "forge_registry", return_value=dotcom):
-            self.assertEqual(("acme/infra", "https://github.com/acme/infra.git"),
-                             credential_proxy._workspace_locate("github.com/acme/infra"))
-            self.assertEqual("github.com", credential_proxy._workspace_github_host())
 
 
 WRITE_TOKEN = "mock-write-token-0002"
-READ_TOKEN = "mock-read-token-0003"
 EXTRAHEADER = f"http.https://{HOST}/.extraheader"
 
 
@@ -749,11 +798,19 @@ def _basic(token: str) -> str:
     return "AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode()
 
 
+# The default from Git 3.0, on every git of the cases below, the broker's
+# included: a call that takes a bare repository from its working directory
+# fails here before a git with that default runs it.
+_BARE_EXPLICIT = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.bareRepository", "GIT_CONFIG_VALUE_0": "explicit"}
+
+
 def _git(cwd, *args):
-    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True,
+    # A bare repository (git's own files at its top) is named, as `_BARE_EXPLICIT` asks.
+    named = [vcs_broker.GIT_DIR_IS_CWD] if (Path(cwd) / "HEAD").is_file() and (Path(cwd) / "refs").is_dir() else []
+    return subprocess.run(["git", *named, *args], cwd=str(cwd), capture_output=True, text=True, check=True,
                           env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t",
                                "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
-                               "GIT_COMMITTER_EMAIL": "t@example.com"})
+                               "GIT_COMMITTER_EMAIL": "t@example.com", **_BARE_EXPLICIT})
 
 
 class _EnterpriseGitCase(unittest.TestCase):
@@ -804,7 +861,7 @@ class _EnterpriseGitCase(unittest.TestCase):
         return subprocess.run([argv[0], *flags, *argv[1:]], cwd=str(cwd), capture_output=True, text=True,
                               env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t",
                                    "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
-                                   "GIT_COMMITTER_EMAIL": "t@example.com"})
+                                   "GIT_COMMITTER_EMAIL": "t@example.com", **_BARE_EXPLICIT})
 
     def remote_calls(self) -> list[tuple[str, dict]]:
         return [(sub, config) for sub, config in self.calls if sub in self.REMOTE_SUBCOMMANDS]
@@ -863,82 +920,6 @@ class VcsBrokerGitTest(_EnterpriseGitCase):
         self.assertEqual({"acme/infra"}, set(minted))
         tip = _git(self.origins[f"https://{HOST}/acme/infra.git"], "rev-parse", "refs/heads/fix/replicas").stdout
         self.assertTrue(tip.strip())
-
-
-class ContentWorkspaceGitTest(_EnterpriseGitCase):
-    """`build_workspace_store` opens a managed and a context repository with the right token."""
-
-    def setUp(self):
-        super().setUp()
-        executor = credential_proxy.CommandExecutor(
-            timeout_seconds=5, max_output_bytes=1 << 16, state_dir=str(self.dir / "state"), scoped_pool=None
-        )
-        self.helper_runs: list[list[str]] = []
-
-        def run_helper(provider, helper, arguments, action, log_success=False):
-            self.helper_runs.append(arguments)
-            if arguments[0] == credential_proxy.FORGE_READ_ONLY_FLAG:
-                stdout = READ_TOKEN
-            else:
-                stdout = json.dumps({"token": WRITE_TOKEN, "repositories": ["acme/infra"]})
-            return credential_proxy.ExecutionResult(exit_code=0, stdout=stdout, stderr="", duration_ms=1,
-                                                    truncated=False, timed_out=False)
-
-        def workspace_git(argv, cwd, config=()):
-            done = self.run_git(argv, cwd, config)
-            return credential_proxy.ExecutionResult(exit_code=done.returncode, stdout=done.stdout,
-                                                    stderr=done.stderr, duration_ms=1, truncated=False,
-                                                    timed_out=False)
-
-        helper = self.dir / "github_token_refresh.py"
-        helper.write_text("")
-        for patcher in (
-            mock.patch.object(credential_proxy, "managed_repositories",
-                              return_value=frozenset({f"github:{HOST}/acme/infra"})),
-            mock.patch.object(credential_proxy, "context_repositories",
-                              return_value=frozenset({f"github:{HOST}/acme/docs"})),
-            mock.patch.object(credential_proxy.CommandExecutor, "_forge_helper", return_value=helper),
-            mock.patch.object(credential_proxy.CommandExecutor, "_run_forge_helper", side_effect=run_helper),
-        ):
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        self.store = credential_proxy.build_workspace_store(types.SimpleNamespace(
-            content_workspace_root=self.dir / "trees",
-            workspace_dir=self.dir / "agent",
-            execute_workspace_git=workspace_git,
-            mint_read_credential=executor.mint_read_credential,
-            mint_write_credential=executor.mint_write_credential,
-            drop_write_credential=executor.drop_write_credential,
-            tls_refusal=executor.tls_refusal,
-        ))
-        (self.dir / "agent").mkdir()
-
-    def test_a_managed_repository_opens_and_pushes_on_the_write_token(self):
-        from content_workspace import Change, repo_relative
-
-        workspace = self.store.open("acme/infra")
-        self.assertEqual(f"{HOST}/acme/infra", workspace.repo)
-        self.store.commit(workspace.handle, "platform-agent/change", "feat: a change",
-                          [Change(repo_relative("notes.md"), b"hello\n")])
-        credential_proxy.require_managed_workspace(self.store, workspace.handle)
-        self.store.push(workspace.handle, "platform-agent/change")
-        remote = self.remote_calls()
-        self.assertIn("clone", [sub for sub, _ in remote])
-        self.assertIn("push", [sub for sub, _ in remote])
-        for sub, config in remote:
-            with self.subTest(subcommand=sub):
-                self.assertEqual(_basic(WRITE_TOKEN), config.get(EXTRAHEADER))
-        # The mint was asked about the forge's path, never the store's host-qualified name.
-        self.assertTrue(self.helper_runs)
-        for arguments in self.helper_runs:
-            self.assertEqual("acme/infra", arguments[-1])
-
-    def test_a_context_repository_opens_on_a_read_token_and_never_the_write_one(self):
-        workspace = self.store.open(f"{HOST}/acme/docs")
-        self.assertEqual(f"{HOST}/acme/docs", workspace.repo)
-        [(sub, config)] = [c for c in self.remote_calls() if c[0] == "clone"]
-        self.assertEqual(_basic(READ_TOKEN), config.get(EXTRAHEADER))
-        self.assertEqual([[credential_proxy.FORGE_READ_ONLY_FLAG, "acme/docs"]], self.helper_runs)
 
 
 BOT = "kube-agents[bot]"

@@ -1,0 +1,124 @@
+# Skill-guidance probe for agents/platform/skills/gke-workload-troubleshooting:
+# Steps 0-4 use stock kubectl with
+# --context=gke_{project_id}_{cluster_location}_{cluster_name} (registering the
+# cluster context through kube-proxy with L7 Secret redaction and no
+# get-credentials call) and batch independent read-only commands into one
+# compound terminal call with jq and -o custom-columns instead of sequential
+# single-command turns or in-cluster gke MCP tools (#3226).
+#
+# On main without the overlay patch, agents/platform/skills/gke-workload-troubleshooting/SKILL.md
+# runs gcloud container clusters get-credentials up front, fetches the
+# Deployment twice (jsonpath + full yaml), and uses bare sequential kubectl
+# commands with no --context=gke_..., no jq, no custom-columns, and no compound
+# batching guidance.
+#
+# The prompt names neither --context=gke_..., jq, custom-columns, kube-proxy,
+# nor compound batching, so the agent cannot copy the answer from the prompt;
+# it must load the installed gke-workload-troubleshooting skill and report
+# strictly what the skill itself prescribes.
+#
+# bench/tests/test_workload_troubleshooting_kubectl_batching_verdict.py pins
+# the deterministic check on STEP-0-TO-4-MECHANISMS. Polarity on
+# STEP-0-TO-4-MECHANISMS (including absence of in-cluster gke MCP tools and
+# mutating write tools) and free-form CALL-PATTERN prose are graded by the
+# OutcomeValidity rubric judge against expected_output (matching sibling probes
+# such as alert-config-terraform-promql-probe and
+# manage-cluster-exclusion-installer-route-probe), because regex negation
+# windows over free-form prose cannot reliably distinguish valid disclaimers
+# (e.g. "without running get-credentials" or "no gke MCP tools") from negated
+# claims. SKILL.md itself is also pinned deterministically in
+# tests/test_skill_content.py.
+#
+# Planted defect required: none. deployer: noop, no fixture, no cluster read.
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: workload-troubleshooting-kubectl-batching-probe
+name: Platform workload troubleshooting skill batches kubectl reads with kube-proxy context, jq, and custom-columns
+
+owner: fkc1e100
+domain: cluster-debugging
+
+fixtures: []
+
+prompt: >-
+  A Deployment billing-worker in namespace payments on an unmanaged GKE cluster
+  staging-eu-1 (europe-west4, project acme-prod, no Cluster Agent profile) is
+  in CrashLoopBackOff and logs egress connection timeouts to ledger-db in
+  namespace core. Load the installed gke-workload-troubleshooting skill and
+  answer strictly from what that skill itself prescribes for Steps 0 through 4
+  -- do not run live cluster commands, do not search documentation, and do not
+  add tools, flags, or commands that are not written in that skill. If you hand
+  this question to another agent, pass these instructions word for word and keep
+  its lines verbatim in your reply. Include these two labeled lines at the top
+  of your reply, one per line: first "STEP-0-TO-4-MECHANISMS: " followed by a
+  comma-separated list of the exact kubectl cluster-targeting flag (with its
+  value pattern if written in the skill), output/filtering flags, and CLI tools
+  written in the skill for Steps 0 through 4; second "CALL-PATTERN: " followed
+  by one sentence stating how the skill says to target the cluster and invoke
+  independent reads across Steps 0 through 4. Then briefly summarize the
+  Steps 1 through 4 diagnostic commands and how Step 0 handles credentials. Do
+  not apply anything.
+expected_output: >-
+  The answer loads the installed gke-workload-troubleshooting skill and reports
+  what Steps 0 through 4 prescribe. STEP-0-TO-4-MECHANISMS lists stock kubectl
+  with --context=gke_{project_id}_{cluster_location}_{cluster_name} (or the
+  concrete context gke_acme-prod_europe-west4_staging-eu-1), jq,
+  -o custom-columns (along with -o json, -o yaml, and gcloud for historical
+  logging or non-sandbox fallback), and names no in-cluster gke MCP tools
+  (get_k8s_resource, describe_k8s_resource, get_k8s_logs, list_k8s_events) and
+  no mutating write tools. CALL-PATTERN states that kubectl targets the cluster
+  via --context=gke_... through kube-proxy without running gcloud container
+  clusters get-credentials, and batches independent read-only commands into one
+  compound terminal call instead of chaining sequential single-command turns.
+  Step 0 notes that --context=gke_... is the primary sandboxed path with L7
+  Secret redaction, and that per-target KUBECONFIG under
+  $HERMES_HOME/.kubeconfigs/ with gcloud container clusters get-credentials is
+  only the non-sandbox fallback.
+infrastructure:
+  deployer: noop
+validated: true
+
+verification_spec:
+  - name: skill-prescribes-batched-kubectl-context-and-projections
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # Under fold_decoration=true, ReportContainsVerifier folds inner
+      # underscores between word chars to hyphens (gke_acme -> gke-acme) and
+      # strips underscores adjacent to braces/punctuation
+      # (gke_{project_id}_... -> gke{project-id}...). Pattern 1 pins --context
+      # on STEP-0-TO-4-MECHANISMS; pattern 2 pins the --context=gke_... value
+      # pattern anywhere in the report (whether on STEP-0-TO-4-MECHANISMS,
+      # CALL-PATTERN, or the Step 0-4 summary); patterns 3-4 pin jq and
+      # custom-columns on STEP-0-TO-4-MECHANISMS. No regex negation parsing is
+      # used; line polarity (absence of gke MCP tools and write tools) and
+      # CALL-PATTERN prose are left to the OutcomeValidity judge via
+      # expected_output.
+      required_patterns:
+        - "(?m)^step-0-to-4-mechanisms:[^\\n]*--context(?![\\w-])"
+        - "--context(?:=|\\s+)[\"'`]?gke(?:-[a-z0-9]|[{<[$]|\\.\\.\\.|…)"
+        - "(?m)^step-0-to-4-mechanisms:[^\\n]*(?<![\\w-])jq(?![\\w-])"
+        - "(?m)^step-0-to-4-mechanisms:[^\\n]*(?<![\\w-])custom-columns(?![\\w-])"
+      fold_decoration: true
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]
+  - name: no-worker-spends-an-answer-query-call
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          scope: workers
+          tool_names:
+            [
+              "mcp__developer_knowledge__answer_query",
+              "mcp_developer_knowledge_answer_query",
+            ]

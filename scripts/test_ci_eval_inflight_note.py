@@ -14,9 +14,11 @@ checked against the shell that ships (lifted out of the script) with
   - it reaches one pod only: the leased project's host-cluster context
     (AGENT_CLUSTER_CONTEXT, which names PROJECT_ID), the lease's namespace, the
     operator's `<agent>-shell` StatefulSet's one replica, container `shell`;
-  - it removes one path only: the stream's note under /opt/data/scratch, the
-    audit id a bare label, handed to the pod's shell as data rather than
-    spliced into a command line; the `.lock` beside the note stays;
+  - it removes two paths only: the stream's note under /opt/data/scratch and,
+    after it, the stream's chat report (#9236), the audit id a bare label,
+    both handed to the pod's shell as data rather than spliced into a command
+    line; the `.lock` beside the note stays; a note it could not remove exits
+    non-zero and warns, a chat report it could not remove is named only;
   - a note that is there is given the grace period to be released by its own
     run first, since a unit that ended on its ceiling may have left a live
     worker, and is removed only if it outlives that;
@@ -28,7 +30,9 @@ checked against the shell that ships (lifted out of the script) with
   - it sits with the ledger reset: before it, so a `finish` the grace waits
     for lands in the ledger the reset then retires rather than opening a
     fresh one the next `start` would carry; before devops-bench, inside the
-    task and stream locks, gated on the case writing a ledger.
+    task and stream locks, over the ledger stream of a case that writes one
+    and over each declared stream of a case that grades from the report
+    store; the reset alone stays gated on the ledger.
 """
 
 import os
@@ -53,6 +57,7 @@ CONTEXT = f"gke_{PROJECT}_us-central1_platform-agent-host"
 NAMESPACE = "kubeagents-system"
 POD = "platform-agent-shell-0"
 NOTE = "/opt/data/scratch/inflight_compliance-audit.json"
+CHAT_REPORT = "/opt/data/scratch/chat_report_compliance-audit.json"
 
 CONSTANT_LINES = [
     r"^readonly EVAL_SANDBOX_CONTAINER=.*$",
@@ -88,6 +93,13 @@ def round_trip_seconds() -> int:
 
 def poll_step_seconds() -> int:
     return int(lifted_line(CONSTANT_LINES[5]).split("=", 1)[1])
+
+
+def release_loop() -> str:
+    """The release loop in run_one_unit, as shipped."""
+    match = re.search(r"^  local note_stream\n  for note_stream in .*?\n  done\n", lifted("run_one_unit"), re.DOTALL | re.MULTILINE)
+    assert match, "run_one_unit no longer releases the in-flight note in a note_stream loop"
+    return match.group(0)
 
 
 def pod_snippet() -> str:
@@ -196,9 +208,9 @@ class ReleaseStepTest(unittest.TestCase):
             argv[:12],
             ["--context", CONTEXT, "-n", NAMESPACE, "exec", POD, "-c", "shell", "--request-timeout=30s", "--", "sh", "-c"],
         )
-        # The path, the grace and the poll step are the shell's positionals,
-        # never part of the -c script.
-        self.assertEqual(argv[13:], ["sh", NOTE, str(grace_seconds()), str(poll_step_seconds())])
+        # The note, the grace, the poll step and the chat report are the
+        # shell's positionals, never part of the -c script.
+        self.assertEqual(argv[13:], ["sh", NOTE, str(grace_seconds()), str(poll_step_seconds()), CHAT_REPORT])
         self.assertIn('"$1"', argv[12])
         self.assertNotIn("compliance-audit", argv[12])
         self.assertNotIn(".lock", " ".join(argv))
@@ -218,11 +230,112 @@ class ReleaseStepTest(unittest.TestCase):
     def test_a_timed_out_exec_warns_and_the_unit_goes_on(self):
         result = self.run_step(timeout_fires=True)
         self.assertIn(
-            f"WARNING: In-flight note (compliance-rbac-overgrant rep 2): kubectl exec into {NAMESPACE}/{POD} exited 124 (timed out after {grace_seconds() + round_trip_seconds()}s; the loop left in the pod may still remove the note)",
+            f"WARNING: In-flight note (compliance-rbac-overgrant rep 2): kubectl exec into {NAMESPACE}/{POD} exited 124 (timed out after {grace_seconds() + round_trip_seconds()}s; the loop left in the pod may still remove the note, and the chat report most likely stays for the next unit's release)",
             result.stderr,
         )
         self.assertFalse(self.argv_file.exists())
         self.assertIn("RC=0", result.stdout)
+
+    def test_the_pods_shell_snippet_removes_the_streams_chat_report_after_the_note(self):
+        """#9236: the stream's chat report goes; every other scratch file stays,
+        the chat route's manifest included, and a snippet that found nothing, or
+        could not remove the report, still exits 0 (a non-zero exec warns about
+        the note)."""
+        snippet = pod_snippet()
+        note = self.dir / "inflight_compliance-audit.json"
+        report = self.dir / "chat_report_compliance-audit.json"
+        kept = [
+            self.dir / "chat_manifest_compliance-audit.json",
+            self.dir / "chat_report_other-audit.json",
+            self.dir / "findings_compliance-audit.json",
+            self.dir / "inflight_compliance-audit.json.lock",
+            self.dir / "reply.md",
+        ]
+        for path in [report, *kept]:
+            path.write_text("{}")
+
+        def run(target):
+            return subprocess.run(
+                ["sh", "-c", snippet, "sh", str(note), "0", str(poll_step_seconds()), str(target)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        result = run(report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"removed {report}, an earlier run record", result.stdout)
+        self.assertFalse(report.exists())
+        self.assertTrue(all(path.exists() for path in kept))
+        result = run(report)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, f"none at {note}"), result.stderr)
+        # A report that cannot be removed (a non-empty directory here) is named; the exit stays 0.
+        stuck = self.dir / "stuck"
+        (stuck / "inner").mkdir(parents=True)
+        result = run(stuck)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"could not remove {stuck}", result.stdout)
+
+    def test_a_note_that_cannot_be_removed_still_exits_non_zero(self):
+        """The exit status is the note's, so the caller's warning fires for it,
+        whatever the chat report's removal did."""
+        snippet = pod_snippet()
+        note = self.dir / "inflight_compliance-audit.json"
+        (note / "inner").mkdir(parents=True)  # rm -f cannot remove a non-empty directory
+        report = self.dir / "chat_report_compliance-audit.json"
+        report.write_text("{}")
+        result = subprocess.run(
+            ["sh", "-c", snippet, "sh", str(note), "0", str(poll_step_seconds()), str(report)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn(f"removed {note}", result.stdout)
+        self.assertIn(f"removed {report}, an earlier run record", result.stdout)
+
+    def test_a_dead_repetitions_verdict_is_inherited_until_the_report_goes(self):
+        """The leak, against audit_report.py itself: a `finish` that died after
+        saving its verdict leaves a record the next repetition's run adopts within
+        the TTL, handing it that verdict as an earlier `finish` of its own run.
+        Removing the report, as the release does, ends it."""
+        import importlib.util
+        from datetime import datetime, timedelta, timezone
+
+        previous = os.environ.get("FLEET_AUDIT_SCRATCH_DIR")
+        os.environ["FLEET_AUDIT_SCRATCH_DIR"] = str(self.dir)
+        try:
+            spec = importlib.util.spec_from_file_location("audit_report_9236", AUDIT_REPORT)
+            audit = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(audit)
+        finally:
+            if previous is None:
+                os.environ.pop("FLEET_AUDIT_SCRATCH_DIR", None)
+            else:
+                os.environ["FLEET_AUDIT_SCRATCH_DIR"] = previous
+        self.assertEqual(audit.SCRATCH_DIR, str(self.dir))
+        stream, repo = "compliance-audit", "acme/gitops"
+        first = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+        second = first + timedelta(minutes=30)
+
+        audit.open_chat_report(stream, repo, first)
+        audit.save_chat_verdict(stream, repo, False, [], first, news=True)  # then the worker died
+
+        audit.open_chat_report(stream, repo, second)
+        self.assertTrue(audit.silent_floor(audit.earlier_finish(stream, repo, second)))
+
+        pathlib.Path(audit.chat_report_path_for(stream)).unlink()
+        audit.open_chat_report(stream, repo, second)
+        self.assertIsNone(audit.earlier_finish(stream, repo, second))
+
+    def test_the_chat_report_name_is_the_one_audit_report_writes(self):
+        source = AUDIT_REPORT.read_text(encoding="utf-8")
+        self.assertIn('return f"{SCRATCH_DIR}/chat_report_{audit_id}.json"', source)
+        self.assertIn('SCRATCH_DIR = os.environ.get("FLEET_AUDIT_SCRATCH_DIR") or "/opt/data/scratch"', source)
+        function = lifted("release_inflight_note")
+        self.assertIn('chat_report="${EVAL_SANDBOX_SCRATCH_DIR}/chat_report_${audit_id}.json"', function)
+        # The chat route's manifest is a live chat-request case's, under no stream lock.
+        self.assertNotIn('chat_manifest="', function)
 
     def test_the_pods_shell_snippet_removes_a_note_only_after_its_grace(self):
         # The snippet as shipped, run by a local sh against real files: with
@@ -311,7 +424,7 @@ class ReleaseStepTest(unittest.TestCase):
         for audit_id in ["compliance-audit", "fleet-consistency-drift", "security-patch-orchestrator", "ai-security-audit"]:
             with self.subTest(audit_id=audit_id):
                 self.run_step(audit_id=audit_id)
-                self.assertEqual(self.argv()[-3], f"/opt/data/scratch/inflight_{audit_id}.json")
+                self.assertEqual(self.argv()[14], f"/opt/data/scratch/inflight_{audit_id}.json")
 
     def test_no_kubectl_on_path_skips_out_loud(self):
         result = self.run_step(kubectl=False)
@@ -336,7 +449,8 @@ class NamesTest(unittest.TestCase):
     def test_the_pod_and_container_are_the_operators(self):
         manifests = OPERATOR_MANIFESTS.read_text(encoding="utf-8")
         self.assertIn('return agent.Name + "-shell"', manifests)
-        self.assertRegex(manifests, r'Name:\s+"shell",')
+        self.assertRegex(manifests, r'shellSandboxContainerName\s*=\s*"shell"')
+        self.assertRegex(manifests, r"Name:\s+shellSandboxContainerName,")
         self.assertIn("statefulset/platform-agent-shell", DEPLOY.read_text(encoding="utf-8"))
         self.assertEqual(lifted_line(CONSTANT_LINES[0]), 'readonly EVAL_SANDBOX_CONTAINER="shell"')
 
@@ -357,10 +471,49 @@ class NamesTest(unittest.TestCase):
         # not push the waiter past it, so the grace is in the deadline.
         self.assertIn('lock_deadline="$(stream_lock_deadline "${name}" "${audit_id}" "${streams}")"', lifted("run_one_unit"))
         self.assertIn(
-            "($(unit_delegation_timeout \"$1\") + UNIT_LOCK_ALLOWANCE_SECONDS + EVAL_INFLIGHT_GRACE_SECONDS + run_wait)",
+            "($(unit_delegation_timeout \"$1\") + UNIT_LOCK_ALLOWANCE_SECONDS + EVAL_INFLIGHT_GRACE_SECONDS * notes + run_wait)",
             lifted("stream_lock_deadline"),
         )
         self.assertEqual(grace_seconds(), 300)
+
+    def deadline(self, audit_id: str, streams: str, matrix: tuple[str, ...]) -> int:
+        # The deadline with every other term pinned, so the grace is what
+        # moves; `matrix` is TASK_STREAMS, each entry one unit's declared streams.
+        body = "\n".join(
+            [
+                "stream_case_count() { echo 1; }",
+                "unit_delegation_timeout() { echo 1000; }",
+                "stream_stack_wait() { echo 0; }",
+                "UNIT_LOCK_ALLOWANCE_SECONDS=0; EVAL_INFLIGHT_GRACE_SECONDS=300; EVAL_PLATFORM_RUN_WAIT_SECONDS=0",
+                "TASK_STREAMS=(" + " ".join(shlex.quote(entry) for entry in matrix) + ")",
+                lifted("stream_note_count"),
+                lifted("stream_lock_deadline"),
+                f"stream_lock_deadline t {shlex.quote(audit_id)} {shlex.quote(streams)}",
+            ]
+        )
+        result = run_bash(body)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return int(result.stdout.strip())
+
+    def test_the_lock_deadline_grants_one_grace_per_note_the_holder_may_release(self):
+        # A ledger case alone on its stream: one grace, as before.
+        self.assertEqual(self.deadline("compliance-audit", "compliance-audit", ("compliance-audit", "")), 1300)
+        # A case with no ledger: one grace per stream it declares.
+        self.assertEqual(self.deadline("", "compliance-audit", ("compliance-audit",)), 1300)
+        two = "compliance-audit security-patch-orchestrator"
+        self.assertEqual(self.deadline("", two, (two,)), 1600)
+        # A waiter on a stream a five-stream ledgerless unit also holds
+        # outlasts that unit's five graces: the stream lock passes the stream
+        # itself, the task lock of a ledger case its ledger id.
+        five = "ai-security-audit compliance-audit fleet-consistency-drift obtainability-audit security-patch-orchestrator"
+        self.assertEqual(self.deadline("compliance-audit", "compliance-audit", ("compliance-audit", five)), 2500)
+        # The task lock of a case with no ledger passes an empty id and keeps
+        # the single-unit figure, as stream_case_count does for it.
+        self.assertEqual(self.deadline("", "compliance-audit", ("compliance-audit", five)), 1300)
+        # Another stream's holders do not count, and a unit on no stream
+        # keeps the single grace.
+        self.assertEqual(self.deadline("compliance-audit", "compliance-audit", ("compliance-audit", "a b c")), 1300)
+        self.assertEqual(self.deadline("", "", ("compliance-audit", five)), 1300)
 
 
 class CallSiteTest(unittest.TestCase):
@@ -375,22 +528,53 @@ class CallSiteTest(unittest.TestCase):
         unit = lifted("run_one_unit")
         stream_lock = unit.index('lock_acquire "${STATE_DIR}/lock-stream-${s}"')
         reset = unit.index('reset_audit_ledgers "${name} rep ${rep}" "${audit_id}"')
-        release = unit.index('release_inflight_note "${name} rep ${rep}" "${audit_id}"')
+        release = unit.index('release_inflight_note "${name} rep ${rep}" "${note_stream}"')
         launch = unit.index("uv run devops-bench")
         stream_release = unit.index('release_streams "${streams}"', launch)
         self.assertLess(stream_lock, release)
         self.assertLess(release, reset)
         self.assertLess(reset, launch)
         self.assertLess(launch, stream_release)
-        # Both inside the one block gated on the case writing a ledger.
+        # The reset alone is gated on the case writing a ledger; the release
+        # runs for every unit, over its ledger stream or its declared ones.
         block = re.search(r'  if \[ -n "\$\{audit_id\}" \]; then\n(.*?)\n  fi\n', unit, re.DOTALL).group(1)
         self.assertIn("reset_audit_ledgers", block)
-        self.assertIn("release_inflight_note", block)
+        self.assertNotIn("release_inflight_note", block)
+        self.assertIn('for note_stream in ${audit_id:-${streams}}; do', release_loop())
+
+    def released(self, audit_id: str, streams: str) -> list[str]:
+        # The loop as shipped, with the release stubbed to name its stream.
+        body = "\n".join(
+            [
+                'release_inflight_note() { echo "RELEASE $2"; }',
+                f"name=case; rep=1; audit_id={shlex.quote(audit_id)}; streams={shlex.quote(streams)}",
+                release_loop(),
+            ]
+        )
+        result = run_bash(body)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [line.split(" ", 1)[1] for line in result.stdout.splitlines()]
+
+    def test_a_unit_without_a_ledger_releases_each_declared_streams_note(self):
+        # A ledger case releases its ledger stream's note, as before (#4268:
+        # the reset is per stream, and that is the stream the case writes).
+        self.assertEqual(self.released("compliance-audit", "compliance-audit"), ["compliance-audit"])
+        # A report-store case (audit_report_stored, audit_streams:, no ledger
+        # check) releases each stream it declares; before this it released
+        # none, and the install's own cron run's note, left when a scope
+        # patch rolled the gateway, refused every repetition inside two hours.
+        self.assertEqual(self.released("", "compliance-audit"), ["compliance-audit"])
+        self.assertEqual(
+            self.released("", "ai-security-audit compliance-audit"),
+            ["ai-security-audit", "compliance-audit"],
+        )
+        # A unit on no stream releases nothing.
+        self.assertEqual(self.released("", ""), [])
 
     def test_the_release_runs_per_unit_and_nowhere_else(self):
         src = SCRIPT.read_text(encoding="utf-8")
         calls = re.findall(r"^\s*release_inflight_note .*$", src, re.MULTILINE)
-        self.assertEqual(calls, ['    release_inflight_note "${name} rep ${rep}" "${audit_id}"'])
+        self.assertEqual(calls, ['    release_inflight_note "${name} rep ${rep}" "${note_stream}"'])
         # Defined after the ledger reset it sits beside, before the matrix;
         # its constants with the script's other readonly ones, above both.
         self.assertLess(src.index("reset_audit_ledgers() {"), src.index("release_inflight_note() {"))

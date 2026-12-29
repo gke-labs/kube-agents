@@ -60,6 +60,8 @@ make dev-rebuild-agent ARGS="platform"
     [`scripts/dev/teardown_dev_01_gcp_artifact_registry.sh`](../scripts/dev/teardown_dev_01_gcp_artifact_registry.sh).
   - Builds and pushes the updated container image via Google Cloud Build (or locally with `--local`).
   - Automatically updates any running Custom Resources and rolling-restarts Kubernetes Deployments in GKE with the new image.
+  - The images it builds, the shell sandbox pin and how to clear it are in
+    [`scripts/dev/README.md`](../scripts/dev/README.md).
 
 ### Building on a private worker pool
 
@@ -79,11 +81,11 @@ images and downloading dependencies.
 The two scripts handle the unset case differently. `dev_rebuild_agent.sh` takes the default pool's
 default machine (2 vCPUs), while `hack/ci-deploy.sh` requests `e2-highcpu-8` because it compiles the
 first-party images (platform, credential-proxy, sandbox, operator, on a pull request's path the
-two AgentPlugin images, and under `EVAL_MODE_NEXT=1` the A2A images and the Hermes bridge) in a
-single Cloud Build
+two AgentPlugin images, the web console, and the A2A images and the Hermes bridge the deploy
+asks for) in a single Cloud Build
 submission ([`deploy/docker/cloudbuild-ci.yaml`](../deploy/docker/cloudbuild-ci.yaml)), with the
-sandbox, operator and AgentPlugin builds running in parallel alongside the platform-agent and
-credential-proxy builds. Because private worker pools define their own fixed machine types and
+sandbox, operator, AgentPlugin and web console builds running in parallel alongside the
+platform-agent and credential-proxy builds (the web console waits for the A2A step). Because private worker pools define their own fixed machine types and
 reject
 `--machine-type`, `hack/ci-deploy.sh` only passes `--machine-type` when `CLOUD_BUILD_WORKER_POOL`
 is unset.
@@ -93,10 +95,15 @@ is unset.
 ## Local Development (Fast Iteration)
 
 The operator is a standard Kubebuilder project; `make help` lists every target. `make manifests`
-writes to `config/crd/bases/`, `config/rbac/` and `config/webhook/`, then regenerates the three CRD
+writes to `config/crd/bases/`, `config/rbac/` and `config/webhook/`, then regenerates the CRD
 field reference pages under `docs/site/src/content/docs/operator/` from the API types (it needs
 `python3` and exits with an error without it), and `make test` downloads the envtest binaries to
-`bin/` on first run.
+`bin/` on first run. In `internal/controller` the tests keep up to four pooled envtest API servers warm plus one lazily started shared API server (up to five long-lived API servers total), so a run that is interrupted can leave `etcd` and `kube-apiserver` processes behind; `ENVTEST_POOL_OFF=1` disables both the pool and the shared server so each test starts and stops its own. `make test` also runs the event watcher's fleet soak, ten fake clusters watched
+from one process ([its README](cmd/k8s-event-watcher/README.md) has the numbers); `go test -short ./...`
+skips it.
+
+`make test` does not run gosec; `make gosec` at the repository root does, over every Go module in
+the tree, from `hack/gosec/go.mod`'s pin.
 
 `make build`, `make run` and `make test` all run `manifests`, `generate`, `fmt` and `vet` first, so
 generated code and manifests stay in sync automatically. `make install`, `make uninstall` and
@@ -140,9 +147,10 @@ ENABLE_WEBHOOKS=false make run
 ```
 
 Off the cluster `POD_NAMESPACE` is unset, so the operator renders no NetworkPolicy rule admitting
-itself to the agent pods' metrics ports and does not start the poller behind `status.usage`'s
-counters; it says so in one start-up line, and the counters stay where they are until the operator
-runs in the cluster.
+itself to the agent pods' metrics ports, omits `CREDENTIAL_PROXY_STANDBY` (so `credential-proxy`
+under `sizingProfile: auto` falls back to `Recreate` without handoff), and skips both the poller behind `status.usage`'s
+counters and broker `:8766` utilization scrapes; it says so in one start-up line, and those
+features stay inactive until the operator runs in the cluster.
 
 Or directly run the main entry point:
 
@@ -227,9 +235,11 @@ Deploy the operator deployment, RBAC permissions, and CRDs into the cluster:
 make deploy IMG=$IMG
 ```
 
-The refused tags and the `ALLOW_MUTABLE_IMG=1` override are on the
+`make deploy` applies `config/default` and then `config/profiles`: the profile namespace
+(`kubeagents-system-profiles`) with the operator's namespaced Role and its RoleBinding in it. The
+refused tags and the `ALLOW_MUTABLE_IMG=1` override are on the
 [operator page](../docs/site/src/content/docs/operator/index.md#an-image-ahead-of-its-clusterrole).
-`make undeploy` removes the deployment.
+`make undeploy` removes the deployment and the profile namespace.
 
 ### Step 3: Verify the Deployment
 
@@ -262,7 +272,7 @@ Run the `make deploy-litellm` target, passing the required environment variables
 ```bash
 # 1. Define model provider and default model name:
 export MODEL_PROVIDER=gemini
-export MODEL_DEFAULT_NAME=gemini-3.5-flash
+export MODEL_DEFAULT_NAME=gemini-3.8-flash
 
 # 2. Deploy LiteLLM:
 make deploy-litellm
@@ -321,6 +331,8 @@ export GITHUB_REPO=your-github-repo
 export GITHUB_MINTER_KSA_NAME=kubeagents-github-minter
 export GITHUB_MINTER_GSA_NAME=kubeagents-github-minter-gsa
 export PLATFORM_AGENT_GSA_NAME=kubeagents-platform-gsa
+# The minter image of a release; the target refuses a floating tag.
+export GITHUB_MINTER_IMAGE=ghcr.io/gke-labs/kube-agents/github-token-minter:<release tag>
 
 # 2. Deploy GitHub:
 make deploy-github
@@ -332,9 +344,10 @@ To uninstall/remove the GitHub integration:
 make undeploy-github
 ```
 
-`make deploy-inference-replay` / `make undeploy-inference-replay` do the same for the inference
-replay proxy. These kustomize copies are the development path for the components the Helm chart
-renders in a stock install.
+`make deploy-inference-replay` / `make undeploy-inference-replay` deploy and remove the inference
+replay proxy using a locally built image exported via `REPLAY_IMAGE` (see
+`examples/inference-replay/README.md`). These kustomize copies are the development path for the
+components the Helm chart renders in a stock install.
 
 ---
 
@@ -346,17 +359,28 @@ When modifying or deprecating RBAC roles or rolebindings in the operator:
    `buildMinimalPlatformRole`, etc.) to generate the new role definitions.
 2. **Dynamic legacy role cleanup:** never leave old roles or rolebindings orphaned on existing
    clusters. `reconcileRBAC()` audits every `RoleBinding` in the namespace attached to the agent's
-   ServiceAccount and deletes any non-canonical `kubeagents*` binding.
+   ServiceAccount and deletes any non-canonical binding named `kubeagents:<role>:<namespace>:<name>`
+   for this agent; cluster-scoped legacy objects are swept under the same name rule. Name a new
+   or retired object in that form, or the sweep won't remove it.
 3. **Sync controller RBAC annotations:** make sure the `// +kubebuilder:rbac` markers on the
    reconciler include every permission the operator itself needs to grant or clean up, then run
-   `make manifests` to regenerate `config/rbac/role.yaml`.
+   `make manifests` to regenerate `config/rbac/role.yaml`. A marker that carries `namespace=`
+   renders as the Role document in that file (bound by `namespaced_role_binding.yaml` in the
+   install namespace and by `config/profiles` in the profile namespace) rather than into the
+   ClusterRole. Every write verb on a namespaced kind the operator renders is such a marker; the
+   reads stay cluster-scoped for the informers and for escalation prevention, and
+   `tests/test_operator_secrets_grant.py` refuses a write verb on those kinds anywhere else
+   ([`docs/designs/operator-namespaced-write-verbs.md`](../docs/designs/operator-namespaced-write-verbs.md)
+   is the inventory). Add the verbs to `requiredPermissions` in `rbac_selfcheck.go` too, with
+   `Namespaced: true` for a namespaced marker, then `make chart-sync` to copy both documents
+   into the chart and the Role document into `config/profiles/role.yaml`.
 
 ---
 
 ## Formatting and CI
 
 `prettier.yml` enforces Markdown and YAML formatting (`**/*.{md,yaml,yml}`) in CI; the local
-targets are under `make help`. The workflows that exercise this directory: `k8s-operator-test.yml` runs `make test`, `docker-publish-ghcr.yml` publishes the manager
+targets are under `make help`. The workflows that exercise this directory: `k8s-operator-test.yml` runs gosec and then `make test`, `docker-publish-ghcr.yml` publishes the manager
 image alongside the agent images, and `e2e-gchat-test.yml` is the end-to-end Google Chat test.
 
 ---

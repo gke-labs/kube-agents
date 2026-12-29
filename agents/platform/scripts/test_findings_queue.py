@@ -1139,7 +1139,7 @@ class TestPacingSchema(unittest.TestCase):
         decision = fq.pace(fq.ranked_findings(conn), at(6, 12), fq.PacingLimits(), NONE_ADDED)
         self.assertEqual(ids(decision.add), [["pulled-critical"], ["never-named"]])
         self.assertEqual(ids(decision.remind), [["named-critical"], ["named-critical-2"]])
-        self.assertEqual(fq.additions_on(conn, "2026-10-05"), {"day": "2026-10-05", "critical": 0, "noncritical": 0})
+        self.assertEqual(fq.additions_on(conn, "2026-10-05"), {"day": "2026-10-05", "critical": 0, "noncritical": 0, "lines": []})
         self.assertEqual(fq.register_findings(conn, [sample()])["results"][0]["outcome"], "created")
 
     def test_a_table_with_the_pacing_columns_gains_absent_since_and_reads_as_still_reported(self):
@@ -1268,7 +1268,19 @@ class TestAdditions(QueueTestCase):
         fq.patch_finding(self.conn, snoozed, {"state": "snoozed", "snoozed_until": "2026-12-01"})
 
         self.assertEqual(fq.ranked_findings(self.conn), [])
-        self.assertEqual(fq.additions_on(self.conn, self.DAY), {"day": self.DAY, "critical": 2, "noncritical": 0})
+        additions = fq.additions_on(self.conn, self.DAY)
+        self.assertEqual({k: additions[k] for k in ("day", "critical", "noncritical")}, {"day": self.DAY, "critical": 2, "noncritical": 0})
+
+    def test_additions_name_the_line_of_each_addition(self):
+        members = [sample(object=f"Deployment/d{i}") for i in range(2)]
+        other = sample(check="b", rubric=CRITICAL_RUBRIC)
+        self.register(*members, other)
+        for member in members:
+            self.add(member, "noncritical")
+        self.add(other)
+        lines = fq.additions_on(self.conn, self.DAY)["lines"]
+        self.assertEqual(sorted(map(tuple, lines)), sorted({fq.item_key(fq.validate_finding(f)) for f in (*members, other)}))
+        self.assertEqual(fq.additions_on(self.conn, "2026-10-07")["lines"], [])
 
     def test_a_gathered_line_is_one_addition(self):
         members = [sample(object=f"Deployment/d{i}") for i in range(3)]
@@ -1286,6 +1298,8 @@ class TestAdditions(QueueTestCase):
         self.register(second)
         self.add(second, when=at(6, 13))
         self.assertEqual(fq.additions_on(self.conn, self.DAY)["critical"], 2)
+        key = list(fq.item_key(fq.validate_finding(first)))
+        self.assertEqual(fq.additions_on(self.conn, self.DAY)["lines"], [key, key])
 
     def test_a_recurrence_refunds_nothing(self):
         first, second = sample(check="a", rubric=CRITICAL_RUBRIC), sample(check="b", rubric=CRITICAL_RUBRIC)
@@ -1308,7 +1322,7 @@ class TestAdditions(QueueTestCase):
         self.register(pulled, joined)
         fq.mark_surfaced(self.conn, fq.validate_finding(pulled)["id"])
         fq.mark_surfaced(self.conn, fq.validate_finding(joined)["id"], publisher="nudge")
-        self.assertEqual(fq.additions_on(self.conn, self.DAY), {"day": self.DAY, "critical": 0, "noncritical": 0})
+        self.assertEqual(fq.additions_on(self.conn, self.DAY), {"day": self.DAY, "critical": 0, "noncritical": 0, "lines": []})
 
     def test_the_first_report_is_a_paced_publisher(self):
         # bootstrap_delivery.py marks each row of the report's items with one run.
@@ -1318,7 +1332,7 @@ class TestAdditions(QueueTestCase):
             fid = fq.validate_finding(member)["id"]
             fq.mark_surfaced(self.conn, fid, publisher="first_report", added_class="critical", run="2026-10-07T09:00:00Z")
             self.assertIsNotNone(fq.get_finding(self.conn, fid)["first_shown_at"])
-        self.assertEqual(fq.additions_on(self.conn, self.DAY), {"day": self.DAY, "critical": 1, "noncritical": 0})
+        self.assertEqual(fq.additions_on(self.conn, self.DAY), {"day": self.DAY, "critical": 1, "noncritical": 0, "lines": [["probes-readiness", "acme-prod", "prod-eu"]]})
 
     def test_a_day_must_be_a_date(self):
         for day in ("", "yesterday", "2026-10-06T00:00:00", None, "2026-99-99", "2026-02-30", "20261006", "٢٠٢٦-١٠-٠٦"):
@@ -1378,6 +1392,133 @@ class TestDecisionCoversItem(QueueTestCase):
         result = fq.patch_finding(self.conn, self.member_ids[1], {"state": "surfaced"})
         self.assertNotIn("item_rows_decided", result)
         self.assertEqual(fq.get_finding(self.conn, self.member_ids[2])["state"], "accepted")
+
+
+class TestSourceHold(QueueTestCase):
+    """A verb that names a finding id, held to the one source its caller names
+    (docs/designs/platform-as-profile-state-homes.md, question 5)."""
+
+    def setUp(self):
+        super().setUp()
+        # One item (one check on one cluster) with rows of two sources.
+        self.mine = fq.validate_finding(sample())["id"]
+        self.sibling = fq.validate_finding(sample(object="Deployment/sibling"))["id"]
+        self.theirs = fq.validate_finding(sample(source="audit", object="Deployment/theirs"))["id"]
+        self.register(
+            sample(), sample(object="Deployment/sibling"), sample(source="audit", object="Deployment/theirs")
+        )
+        for fid in (self.mine, self.sibling, self.theirs):
+            fq.mark_surfaced(self.conn, fid)
+
+    def verbs(self, fid, source):
+        """Each verb that names a finding id, as a call that holds it to `source`."""
+        return {
+            "surfaced": lambda: fq.mark_surfaced(self.conn, fid, "spaces/AAA", source=source),
+            "patch": lambda: fq.patch_finding(self.conn, fid, {"state": "dismissed"}, source=source),
+            "verified": lambda: fq.record_verification(self.conn, fid, "resolved", "probe present", source=source),
+        }
+
+    def rows(self):
+        return [fq.get_finding(self.conn, fid) for fid in (self.mine, self.sibling, self.theirs)]
+
+    def test_a_verb_held_to_the_rows_source_runs(self):
+        self.assertEqual(self.verbs(self.mine, "inventory")["surfaced"]()["surface_count"], 2)
+        self.assertEqual(self.verbs(self.mine, "inventory")["verified"]()["state"], "resolved")
+        self.assertEqual(self.verbs(self.sibling, "inventory")["patch"]()["state"], "dismissed")
+
+    def test_a_verb_held_to_another_source_is_refused_and_writes_nothing(self):
+        before = self.rows()
+        for name, verb in self.verbs(self.mine, "audit").items():
+            with self.subTest(verb=name), self.assertRaises(fq.FindingOfOtherSource):
+                verb()
+        self.assertEqual(self.rows(), before)
+
+    def test_the_refusal_is_a_finding_not_found(self):
+        # The server answers both with the one 404, so the answer does not say that the id is there.
+        self.assertTrue(issubclass(fq.FindingOfOtherSource, fq.FindingNotFound))
+        with self.assertRaises(fq.FindingOfOtherSource) as refused:
+            fq.patch_finding(self.conn, self.mine, {"state": "dismissed"}, source="audit")
+        self.assertEqual(refused.exception.args[0], self.mine)
+
+    def test_an_id_that_is_not_there_is_not_found_whatever_the_source(self):
+        for name, verb in self.verbs("no-such-finding", "inventory").items():
+            with self.subTest(verb=name), self.assertRaises(fq.FindingNotFound) as refused:
+                verb()
+            self.assertNotIsInstance(refused.exception, fq.FindingOfOtherSource)
+
+    def test_a_source_that_is_no_source_is_refused_and_does_not_lift_the_hold(self):
+        before = self.rows()
+        for source in ("", " ", "nobody", "INVENTORY", "inventory,audit"):
+            for name, verb in self.verbs(self.mine, source).items():
+                with self.subTest(source=source, verb=name), self.assertRaises(fq.FindingError):
+                    verb()
+        self.assertEqual(self.rows(), before)
+
+    def test_a_refused_paced_showing_does_not_say_the_rows_state(self):
+        # A paced publisher is refused for a decided row with a text that names its state.
+        fq.patch_finding(self.conn, self.theirs, {"state": "accepted"})
+        with self.assertRaises(fq.FindingOfOtherSource):
+            fq.mark_surfaced(self.conn, self.theirs, publisher="nudge", source="inventory")
+
+    def test_a_held_decision_reaches_only_the_rows_of_its_source(self):
+        result = fq.patch_finding(self.conn, self.mine, {"state": "dismissed"}, source="inventory")
+        self.assertEqual(result["item_rows_decided"], [self.sibling])
+        self.assertEqual(result["item_rows_left_open"], [])
+        self.assertEqual(fq.get_finding(self.conn, self.theirs)["state"], "surfaced")
+
+    def test_a_held_decision_does_not_list_an_open_row_of_another_source(self):
+        queued = fq.validate_finding(sample(source="audit", object="Deployment/queued"))["id"]
+        self.register(sample(source="audit", object="Deployment/queued"))
+        result = fq.patch_finding(self.conn, self.mine, {"state": "dismissed"}, source="inventory")
+        self.assertNotIn(queued, result["item_rows_left_open"])
+        self.assertNotIn(self.theirs, result["item_rows_decided"])
+
+    def test_a_decision_with_no_source_reaches_the_item_as_before(self):
+        result = fq.patch_finding(self.conn, self.mine, {"state": "dismissed"})
+        self.assertEqual(sorted(result["item_rows_decided"]), sorted([self.sibling, self.theirs]))
+
+    def test_the_hold_reads_the_source_the_row_has_now(self):
+        # A registration by another source rewrites the source of a row that is not dismissed.
+        self.register(sample(source="audit"))
+        with self.assertRaises(fq.FindingOfOtherSource):
+            fq.mark_surfaced(self.conn, self.mine, source="inventory")
+        self.assertEqual(fq.mark_surfaced(self.conn, self.mine, source="audit")["source"], "audit")
+
+    def test_a_refused_paced_showing_adds_no_item(self):
+        with self.assertRaises(fq.FindingOfOtherSource):
+            fq.mark_surfaced(
+                self.conn, self.theirs, publisher="nudge", added_class="critical", run="r1", source="inventory"
+            )
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM findings_additions").fetchone()[0], 0)
+
+    def test_a_body_that_is_not_valid_does_not_say_that_the_row_is_there(self):
+        # Each refusal that reads the row comes after the hold.
+        self.conn.execute("UPDATE findings SET provider_managed = 1 WHERE id = ?", (self.theirs,))
+        for patch in ({"state": "bogus"}, {}, {"snoozed_until": "2026-12-01"}, {"pr_url": "https://example.invalid/1"}):
+            with self.subTest(patch=patch), self.assertRaises(fq.FindingOfOtherSource):
+                fq.patch_finding(self.conn, self.theirs, patch, source="inventory")
+        with self.assertRaises(fq.FindingOfOtherSource):
+            fq.record_verification(self.conn, self.theirs, "bogus", source="inventory")
+
+    def test_a_row_with_an_empty_stored_source_is_reached_by_no_named_source(self):
+        # The column is NOT NULL, so the empty string is the one way a stored row can name no source.
+        self.conn.execute("UPDATE findings SET source = '' WHERE id = ?", (self.mine,))
+        for source in fq.SOURCES:
+            for name, verb in self.verbs(self.mine, source).items():
+                with self.subTest(source=source, verb=name), self.assertRaises(fq.FindingOfOtherSource):
+                    verb()
+        with self.assertRaises(fq.FindingError):
+            fq.mark_surfaced(self.conn, self.mine, source="")
+
+    def test_a_held_paced_showing_still_adds_the_item_that_other_sources_share(self):
+        # The addition is the pacing of a publisher, by item and not by source: the hold does not change it.
+        fq.mark_surfaced(self.conn, self.mine, publisher="nudge", added_class="critical", run="r1", source="inventory")
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM findings_additions").fetchone()[0], 1)
+
+    def test_a_source_that_is_no_source_is_refused_for_an_id_that_is_not_there(self):
+        for name, verb in self.verbs("no-such-finding", "nobody").items():
+            with self.subTest(verb=name), self.assertRaises(fq.FindingError):
+                verb()
 
 
 class TestAbsenceMarker(QueueTestCase):
@@ -1556,6 +1697,79 @@ class TestPace(QueueTestCase):
         plan = fq.pace(rows, at(6, 16), self.LIMITS, NONE_ADDED, announced=announced[:1])
         self.assertEqual(ids(plan.add), [["c-new"]])
         plan = fq.pace(rows[1:2] + rows[3:], at(6, 16), self.LIMITS, NONE_ADDED, announced=announced[:1])
+        self.assertEqual(plan.add, [])
+
+    def test_a_row_that_joined_an_announced_line_later_is_a_new_item(self):
+        # #4262: K was announced with m0, whose decision left m1 (queued) open.
+        # m1 was never announced, so it is added and named like any new item,
+        # and it holds nothing back.
+        rows = [row("m1", "major", check="K"), row("n0", "major", score=80)]
+        key = fq.item_key(rows[0])
+        plan = fq.pace(rows, at(6, 17), self.LIMITS, {"critical": 0, "noncritical": 1}, announced=[key], announced_ids=["m0"])
+        self.assertEqual(ids(plan.add), [["m1"], ["n0"]])
+
+    def test_an_announced_member_still_new_keeps_its_line_unrecorded(self):
+        # Every mark of m0 failed, and m1 joined the line since: the line is
+        # still the announced item, which stops additions as before.
+        rows = [row("m0", "major", check="K"), row("m1", "major", check="K"), row("n0", "major", score=80)]
+        plan = fq.pace(rows, at(6, 17), self.LIMITS, NONE_ADDED, announced=[fq.item_key(rows[0])], announced_ids=["m0"])
+        self.assertEqual(plan.add, [])
+        self.assertEqual(ids(plan.waiting), [["n0"]])
+
+    def test_a_line_whose_marks_partly_failed_counts_once(self):
+        # #5329: K was added with m0 and m1. The mark of m0 succeeded, so the
+        # day holds K's addition; the mark of m1 failed, so m1 is still new.
+        # A decision on m0 left m1 open. K is not counted a second time, holds
+        # nothing back, and is not added again today.
+        rows = [row("m1", "major", check="K"), row("n0", "major", score=80)]
+        key = fq.item_key(rows[0])
+        # Two additions today under a cap of three: counting K again would
+        # fill the cap and leave n0 out.
+        added = {"critical": 0, "noncritical": 2, "lines": [list(key), ["other", "", "prod"]]}
+        plan = fq.pace(rows, at(6, 17), self.LIMITS, added, announced=[key], announced_ids=["m0", "m1"])
+        self.assertEqual(ids(plan.add), [["n0"]])
+        self.assertEqual(ids(plan.waiting), [["m1"]])
+        # The next day m1 is an ordinary new item.
+        plan = fq.pace(rows, at(7, 17), self.LIMITS, NONE_ADDED)
+        self.assertEqual(ids(plan.add), [["m1"], ["n0"]])
+
+    def test_a_second_addition_of_a_line_whose_marks_all_failed_is_unrecorded(self):
+        # K was added at 16:00 and recorded; m0 was decided. m2 joined K and
+        # was added again at 17:00, and every mark of m2 failed. The day holds
+        # one addition of K for two announcements, so m2 is unrecorded and
+        # stops additions.
+        rows = [row("m2", "major", check="K"), row("n0", "major", score=80)]
+        key = fq.item_key(rows[0])
+        added = {"critical": 0, "noncritical": 1, "lines": [list(key)]}
+        plan = fq.pace(rows, at(6, 18), self.LIMITS, added, announced=[key, key], announced_ids=["m0", "m2"])
+        self.assertEqual(plan.add, [])
+        self.assertEqual(ids(plan.waiting), [["n0"]])
+
+    def test_a_recorded_critical_left_new_holds_noncriticals_back(self):
+        # A critical K, with the mark of m1 failed and m0 decided: m1 waits for
+        # tomorrow, and a non-critical added now would hold it back behind
+        # stop-add.
+        rows = [row("m1", check="K"), row("n0", "major", score=80)]
+        key = fq.item_key(rows[0])
+        added = {"critical": 1, "noncritical": 0, "lines": [list(key)]}
+        plan = fq.pace(rows, at(6, 17), self.LIMITS, added, announced=[key], announced_ids=["m0", "m1"])
+        self.assertEqual(plan.add, [])
+        self.assertEqual(sorted(ids(plan.waiting)), [["m1"], ["n0"]])
+
+    def test_a_line_whose_marks_all_failed_still_counts_and_holds_back(self):
+        # No mark of K succeeded, so the day does not hold it: it counts once
+        # as unrecorded and stops additions, as before.
+        rows = [row("m0", "major", check="K"), row("m1", "major", check="K"), row("n0", "major", score=80)]
+        key = fq.item_key(rows[0])
+        added = {"critical": 0, "noncritical": 0, "lines": []}
+        plan = fq.pace(rows, at(6, 17), self.LIMITS, added, announced=[key], announced_ids=["m0", "m1"])
+        self.assertEqual(plan.add, [])
+        self.assertEqual(ids(plan.waiting), [["n0"]])
+
+    def test_announced_keys_without_ids_match_on_the_key_alone(self):
+        # A record from before the ids were kept: the joined row is held back, as it was.
+        rows = [row("m1", "major", check="K"), row("n0", "major", score=80)]
+        plan = fq.pace(rows, at(6, 17), self.LIMITS, {"critical": 0, "noncritical": 1}, announced=[fq.item_key(rows[0])])
         self.assertEqual(plan.add, [])
 
     def test_an_announced_but_unrecorded_noncritical_stops_every_addition(self):

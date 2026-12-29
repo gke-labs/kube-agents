@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for github_api.py — shared GitHub API client for repository scripts."""
 
+import http.client
 import json
 import sys
 import unittest
@@ -18,8 +19,9 @@ import github_api
 
 def _response(raw):
     """What `urlopen` returns: a context manager yielding something with `read`."""
+    read = mock.Mock(side_effect=raw) if isinstance(raw, Exception) else (lambda: raw)
     return mock.MagicMock(
-        __enter__=mock.Mock(return_value=mock.Mock(read=lambda: raw)),
+        __enter__=mock.Mock(return_value=mock.Mock(read=read)),
         __exit__=mock.Mock(return_value=False),
     )
 
@@ -39,6 +41,8 @@ class GitHubAPITest(unittest.TestCase):
                 outcome = responses[-1]
             if isinstance(outcome, Exception):
                 raise outcome
+            if hasattr(outcome, "__enter__"):
+                return outcome
             if isinstance(outcome, bytes):
                 return _response(outcome)
             return _response(json.dumps(outcome).encode())
@@ -187,6 +191,136 @@ class GitHubAPITest(unittest.TestCase):
         res = api.get("/test")
         self.assertEqual(res, {"status": "ok"})
         self.assertEqual(len(calls), 2)
+
+    def test_dropped_connection_is_retried_and_raises_after_attempts(self):
+        """A connection dropped before the status line (`RemoteDisconnected`) or
+        mid-body (`IncompleteRead`) escapes `urllib.request` without a
+        `URLError` wrapper and without a `.reason` attribute."""
+        for dropped in (
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            http.client.IncompleteRead(b"partial"),
+        ):
+            with self.subTest(error=type(dropped).__name__):
+                api, calls = self._api([dropped, {"status": "ok"}])
+                self.assertEqual(api.get("/test"), {"status": "ok"})
+                self.assertEqual(len(calls), 2)
+
+                api, calls = self._api([dropped] * github_api.REQUEST_ATTEMPTS)
+                with self.assertRaises(type(dropped)):
+                    api.get("/test")
+                self.assertEqual(len(calls), github_api.REQUEST_ATTEMPTS)
+
+                api, calls = self._api([_response(dropped), {"status": "ok"}])
+                self.assertEqual(api.get("/test"), {"status": "ok"})
+                self.assertEqual(len(calls), 2)
+
+                api, calls = self._api([_response(dropped)] * github_api.REQUEST_ATTEMPTS)
+                with self.assertRaises(type(dropped)):
+                    api.get("/test")
+                self.assertEqual(len(calls), github_api.REQUEST_ATTEMPTS)
+
+
+class HasMarkerCommentTest(unittest.TestCase):
+    """The check both sweeps use for a comment they already posted."""
+
+    MARKER = "<!-- a-sweep -->"
+    _api = GitHubAPITest._api
+
+    def test_only_a_body_that_starts_with_the_marker_counts(self):
+        api, _ = self._api([[{"body": "lgtm"}, {"body": None}, {"body": f"see {self.MARKER}"}]])
+        self.assertFalse(github_api.has_marker_comment(api, 7, self.MARKER))
+        api, _ = self._api([[{"body": "lgtm"}, {"body": f"{self.MARKER}\nposted earlier"}]])
+        self.assertTrue(github_api.has_marker_comment(api, 7, self.MARKER))
+
+    def test_since_reads_only_the_comments_from_then_on(self):
+        api, calls = self._api([[]])
+        github_api.has_marker_comment(api, 7, self.MARKER, since="2026-10-13T11:00:00Z")
+        self.assertTrue(
+            calls[0].full_url.endswith(
+                "/repos/gke-labs/kube-agents/issues/7/comments?since=2026-10-13T11:00:00Z&per_page=100&page=1"
+            ),
+            calls[0].full_url,
+        )
+        api, calls = self._api([[]])
+        github_api.has_marker_comment(api, 7, self.MARKER)
+        self.assertTrue(calls[0].full_url.endswith("/repos/gke-labs/kube-agents/issues/7/comments?per_page=100&page=1"))
+
+    def test_a_failed_read_is_raised_not_taken_for_none(self):
+        refused = urllib.error.HTTPError("https://api.github.com/x", 404, "Not Found", {}, None)  # type: ignore[arg-type]
+        api, _ = self._api([refused])
+        with self.assertRaises(urllib.error.HTTPError):
+            github_api.has_marker_comment(api, 7, self.MARKER)
+
+
+class GuardedGitHubAPITest(unittest.TestCase):
+    def _api(self, outcomes, cls=github_api.GuardedGitHubAPI, **kwargs):
+        """A guarded client whose opener gives `outcomes` in order: an error is raised,
+        bytes are a body, and a context manager is returned as it is."""
+        calls = []
+        pending = list(outcomes)
+
+        def opener(request):
+            calls.append(request)
+            outcome = pending.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome if hasattr(outcome, "__enter__") else _response(outcome)
+
+        return cls("gke-labs/kube-agents", "test-token", opener=opener, sleep=lambda _: None, **kwargs), calls
+
+    def _error(self, code, headers=None):
+        return urllib.error.HTTPError("https://api.github.com/test", code, "error", headers or {}, None)  # type: ignore[arg-type]
+
+    def test_a_dry_run_sends_a_get_and_refuses_each_other_method(self):
+        api, calls = self._api([b'{"ok": true}'], dry_run=True)
+        self.assertEqual(api.get("/test"), {"ok": True})
+        for write in (lambda: api.post("/test", {}), lambda: api.patch("/test", {}), lambda: api.delete("/test")):
+            with self.assertRaises(github_api.DryRunWrite):
+                write()
+        self.assertEqual([call.get_method() for call in calls], ["GET"])
+
+    def test_a_run_that_writes_sends_a_post(self):
+        api, calls = self._api([b'{"ok": true}'])
+        self.assertEqual(api.post("/test", {"data": 1}), {"ok": True})
+        self.assertEqual([call.get_method() for call in calls], ["POST"])
+
+    def test_the_user_agent_is_the_class_attribute(self):
+        class Named(github_api.GuardedGitHubAPI):
+            user_agent = "test-agent"
+
+        for cls, expected in ((github_api.GuardedGitHubAPI, github_api.DEFAULT_USER_AGENT), (Named, "test-agent")):
+            api, calls = self._api([b"{}"], cls=cls)
+            api.get("/test")
+            self.assertEqual(calls[0].get_header("User-agent"), expected)
+
+    def test_under_the_guard_a_server_error_is_sent_one_time(self):
+        error = self._error(503)
+        api, calls = self._api([error, b"{}"])
+        api._no_resend = True
+        with self.assertRaises(github_api.Unanswered) as caught:
+            api.post("/test", {})
+        self.assertIs(caught.exception.cause, error)
+        self.assertEqual(len(calls), 1)
+
+    def test_under_the_guard_a_lost_answer_is_sent_one_time(self):
+        for lost in (urllib.error.URLError("reset"), _response(http.client.IncompleteRead(b""))):
+            api, calls = self._api([lost, b"{}"])
+            api._no_resend = True
+            with self.assertRaises(github_api.Unanswered) as caught:
+                api.post("/test", {})
+            self.assertIsInstance(caught.exception.cause, github_api.CONNECTION_ERRORS)
+            self.assertEqual(len(calls), 1)
+
+    def test_under_the_guard_a_rate_limit_is_sent_again(self):
+        api, calls = self._api([self._error(429, {"Retry-After": "1"}), b'{"ok": true}'])
+        api._no_resend = True
+        self.assertEqual(api.post("/test", {}), {"ok": True})
+        self.assertEqual(len(calls), 2)
+
+    def test_without_the_guard_a_server_error_and_a_lost_answer_are_sent_again(self):
+        api, calls = self._api([self._error(503), _response(http.client.IncompleteRead(b"")), b'{"ok": true}'])
+        self.assertEqual(api.post("/test", {}), {"ok": True})
+        self.assertEqual(len(calls), 3)
 
 
 if __name__ == "__main__":

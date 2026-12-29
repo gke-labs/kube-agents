@@ -2,6 +2,7 @@ package authcallout
 
 import (
 	"fmt"
+	"github.com/gke-labs/kube-agents/a2a/capability"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
@@ -50,18 +51,15 @@ import (
 // allows rollup headers, so a put on any key would let a worker purge every
 // lease, and the dispatcher is the bucket's only writer.
 //
-// Per task with #3889, staged. The task subjects carry no tier (#3660,
-// "Subjects"), so a grant on the profile's .events and .in reaches every task
-// of the profile at any tier. The fix is two kinds of connection. A task
+// Per task with #3889. The task subjects carry no tier (#3660, "Subjects"),
+// so a grant on the profile's .events and .in would reach every task of the
+// profile at any tier. So a worker has two kinds of connection. A task
 // connection, opened after the worker accepts a task, presents the
 // ServiceAccount token plus the task credential the dispatcher signed
 // (a2a/taskcred), and gets that one task's executor grants and nothing else.
-// The pod connection, presenting the token alone, gets the hand-off, the lease
-// and the topics. It also keeps the profile-wide task reach it had before, for
-// now: this PR adds the task connection, and the worker moves onto it with
-// #3889's worker PR, which removes the pod connection's task reach
-// (profileWorkerGrants). That removal must land before any tier stronger than
-// Read goes live (#3659). See Service.authorize for how the two connections
+// The pod connection, presenting the token alone, gets the hand-off, the
+// lease, the pod's inbox and the topics, and no grant on a task subject
+// (profileWorkerGrants). See Service.authorize for how the two connections
 // are told apart on CONNECT and what the credential must match.
 
 // TopicGrants are an AgentProfile's blackboard grants as the profile spells
@@ -76,19 +74,17 @@ type TopicGrants struct {
 // to the one subject.
 var topicStreams = []string{lib.StreamTopicsState, lib.StreamTopicsJournal}
 
-// profileTiers are the tiers a profile entry may name, the AgentProfile
-// CRD's allowedTiers values. Duplicated here because the modules cannot
-// import each other, and kept equal by hand: the rendered fixture the
-// contract test reads carries only read.
-var profileTiers = map[string]bool{"read": true, "unattended": true}
+// A profile entry may name any profile tier in capability's table: the
+// built-in read and unattended, and any the install defines with a Tier
+// resource, loaded from the tiers file (capability.LoadTierFile, #3659).
 
 // topicPrefix is how a profile's topic grant becomes a subject.
 const topicPrefix = "a2a.topics."
 
 // profileGrants is what one pod of a profile may do on its pod connection:
-// the hand-off, the lease, the pod's inbox and, until #3889's worker PR, the
-// profile-wide task plane (profileWorkerGrants), plus the profile's topics. A
-// task connection gets one task's subjects instead (profileTaskGrants).
+// the hand-off, the lease and the pod's inbox (profileWorkerGrants), plus the
+// profile's topics. A task connection gets one task's subjects instead
+// (profileTaskGrants).
 //
 // Any profile with a topic gets STREAM.INFO on both topic streams, a writer as
 // much as a reader: `a2a topics write` resolves the topic through
@@ -156,23 +152,19 @@ func ownsAgentTopic(profile, grant string) error {
 	return nil
 }
 
-// profileWorkerGrants is a worker pod's own connection: an executor's task
-// plane over every task of the profile, the profile's .events publish and the
-// pod's own three consumers (origin, follow-ups, and the .events reader the
-// adapter uses to see whether a task already has a terminal before it runs
-// it); then, with a tier, the hand-off and lease grants above. An entry from
-// an operator before per-tier identities names no tier and gets none of the
-// hand-off, so a pod under it can't take dispatched work.
+// profileWorkerGrants is a worker pod's own connection: the pod's inbox and,
+// with a tier, the hand-off and lease grants above. It holds no grant on a
+// task subject and no consumer on TASKS (#3889): a task's events and input go
+// on the task connection (profileTaskGrants), which the task credential of
+// the dispatcher's confirm opens. An entry from an operator before per-tier
+// identities names no tier and gets none of the hand-off, so a pod under it
+// can't take dispatched work.
 //
-// TODO(#3889): drop the executor grants here, leaving the inbox, the hand-off
-// and the lease. The removal lands with the worker's per-task connection
-// (#3889's worker PR), which moves the adapter onto profileTaskGrants, and
-// must land before any tier stronger than Read goes live (#3659): until then
-// a worker at any tier reaches every task of its profile on this connection.
-// TestATokenlessWorkerKeepsProfileWideTaskReachUntilTheWorkerPR pins today's
-// shape and flips with it.
+// Publish is empty here for an entry with no tier. profileGrants, the one
+// caller, appends the inbox publish last, so the grant set it returns has both
+// halves non-empty, which Service.authorize requires.
 func profileWorkerGrants(profile, tier, pod string) Grants {
-	g := executorGrants(profile, pod)
+	g := Grants{Subscribe: []string{"_INBOX." + pod + ".>"}}
 	if tier == "" {
 		return g
 	}
@@ -211,7 +203,7 @@ func validateProfileEntry(id Identity) error {
 	if !lib.ValidSubjectToken(id.Profile) {
 		return fmt.Errorf("user %q narrows on %q but names profile %q, which is not a dot-free DNS-1123 label", id.User, id.Narrowing, id.Profile)
 	}
-	if id.Tier != "" && !profileTiers[id.Tier] {
+	if id.Tier != "" && !capability.IsProfileTier(capability.Tier(id.Tier)) {
 		return fmt.Errorf("user %q narrows on %q but names tier %q, which is not one of the profile tiers", id.User, id.Narrowing, id.Tier)
 	}
 	if id.Topics == nil {

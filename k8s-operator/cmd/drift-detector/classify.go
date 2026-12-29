@@ -223,15 +223,14 @@ type Classifier struct {
 }
 
 // NewClassifier builds a Classifier from the two configured lists. Both arrive
-// comma-separated from the command line, so that the allowlist is deployment
-// configuration and changes without a rebuild -- CUJ 3 T2's acceptance
-// criterion. Blank entries and surrounding spaces are tolerated because of how
-// these values will arrive once something launches this binary: nothing in
-// deploy/ builds or starts the detector yet, and the intended path is the one
-// EVENT_WATCHER_* already takes, where the PlatformAgent CR sets an environment
-// variable and deploy/shared/start-services.sh templates it into a flag. A
-// trailing comma from that templating should not become a principal that
-// matches "".
+// comma-separated from the command line, so that the allowlist can change
+// without a rebuild (CUJ 3 T2); the deployed path for setting it does not
+// exist yet. deploy/shared/start-services.sh starts the detector but passes
+// neither list, and no CR field or environment variable reaches them, so a
+// deployed detector runs with both empty and only a hand run sets them (the
+// README's flag table says so). Blank entries and surrounding spaces are
+// tolerated because a list typed or templated by hand easily carries them: a
+// trailing comma should not become a principal that matches "".
 func NewClassifier(automationPrincipals, humanDomains string) *Classifier {
 	c := &Classifier{automation: map[string]struct{}{}}
 	// Matched exactly, and deliberately not case-folded: a Kubernetes username

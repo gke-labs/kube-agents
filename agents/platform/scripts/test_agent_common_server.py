@@ -3,7 +3,7 @@
 The module's one tool, `call_agent`, is no longer mounted — no profile declares
 the `agent_common` MCP server (see the note above `mcp_servers` in
 deploy/shared/defaults/config.yaml). The module itself stays, because
-platform_mcp_server and session_kv_server import helpers from it, and so does
+platform_mcp_server imports _run_env from it, and so does
 this contract: resolve_agent_credentials must fail closed on an unconfigured
 key rather than authenticate as a guessable literal. That is the property any
 future synchronous delegation path would have to keep, and the reason the tool
@@ -90,7 +90,7 @@ class TestNoSubprocessAtImport(unittest.TestCase):
 
     platform_mcp_server imports agent_common_server, so module scope runs twice
     per platform-profile kanban worker spawn (the agent_common and
-    platform_control MCP children) and once more per pod in session_kv_server.
+    platform_control MCP children).
     A spawn from here costs an extra sandboxed interpreter start on every
     worker. See the note in agent_common_server.py for why the load_slack_token()
     shell-out this pins against could not have worked on either path.
@@ -201,6 +201,10 @@ class TestRunEnvInheritanceContract(unittest.TestCase):
     # chat identities, which has to be here because the hashing is here.
     # Neither grants access to any external system.
     EXPECTED = {"SESSION_KV_API_KEY", "SESSION_KV_SALT"}
+    # Held by the agent container for its own process, never passed to a
+    # child: hermes signs its tool-call deliveries to the bridge's loopback
+    # door with it, and _run_env withholds it (_WITHHELD_FROM_CHILDREN).
+    HELD_NOT_PASSED = {"A2A_ACTIVITY_SECRET"}
     # The container `_run_env` itself runs in. It is not the shell sandbox --
     # that is a StatefulSet of its own and holds no Secret at all -- but it is
     # the process that spawns children with the whole environment, so it is the
@@ -269,18 +273,34 @@ class TestRunEnvInheritanceContract(unittest.TestCase):
         return {mount["name"] for mount in container.get("volumeMounts", [])}
 
     def test_the_agent_holds_only_the_two_pod_scoped_secrets(self):
+        # The two pod-scoped secrets a child may see, plus the activity
+        # signing key the container holds and _run_env withholds.
         self.assertEqual(
             self._secret_backed(
                 self._container(self.AGENT_DEPLOYMENT, self.AGENT_CONTAINER)),
-            self.EXPECTED,
+            self.EXPECTED | self.HELD_NOT_PASSED,
             "The agent container's Secret-backed environment changed. "
-            "_run_env in agent_common_server.py passes the whole environment to "
+            "_run_env in agent_common_env.py passes the whole environment to "
             "every gcloud/kubectl/hermes child it spawns, and its docstring "
             "cites this exact set as the reason that is safe. If the new "
             "variable is genuinely pod-scoped, add it to EXPECTED here and to "
             "the allowlist in platformagent_manifests_test.go. If it is a real "
             "credential, it belongs in the credential-proxy container, or "
             "_run_env's call sites need an explicit allowlist.")
+
+    def test_run_env_withholds_what_the_agent_holds_but_children_must_not(self):
+        held = sorted(self.HELD_NOT_PASSED)
+        self.assertEqual(sorted(_agent_common_server._WITHHELD_FROM_CHILDREN), held)
+        planted = {name: "planted" for name in held}
+        with unittest.mock.patch.dict(os.environ, planted):
+            for extra in (None, dict(planted)):
+                env = _agent_common_server._run_env(extra)
+                for name in held:
+                    self.assertNotIn(name, env, f"_run_env passed {name} to a child (extra={extra is not None})")
+        # What a child can still see of the container's Secret-backed set is
+        # exactly the two pod-scoped values.
+        agent = self._secret_backed(self._container(self.AGENT_DEPLOYMENT, self.AGENT_CONTAINER))
+        self.assertEqual(agent - set(_agent_common_server._WITHHELD_FROM_CHILDREN), self.EXPECTED)
 
     def test_the_agent_bulk_mounts_no_secret(self):
         # The half the Go allowlist loop cannot see: it walks `env` only, so an

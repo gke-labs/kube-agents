@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/slack-go/slack"
@@ -20,7 +21,10 @@ import (
 // clicker: its text is the choice's reply (the button's value), or its label
 // when it has none, handed to the gateway exactly like a typed message, so it
 // passes the principal map and the allowlist like one and carries no intent
-// of its own (spec-a2a-payloads.md, "choices"). Once the gateway says the
+// of its own (spec-a2a-payloads.md, "choices"). One reply is cut first: an
+// incident option that an earlier release drew still sends its label ahead of
+// its fixed option reply, and the turn is that reply alone
+// (chattext.CutLedOptionReply). Once the gateway says the
 // clicker is verified (VerifiedObserver), the clicked message is rewritten:
 // its choice buttons removed and "✓ <name>: <label>" added, the clicker
 // named by their Slack display name, never by a mention or an id. A click
@@ -38,6 +42,10 @@ const (
 	// the renderer draws (slackChatActions); a link button's needs nothing
 	// but the ack, since Slack has opened the url.
 	slackChoiceActionPrefix = slackChatActionPrefix + "." + slackChatChoiceAction + "."
+	// slackGatewayChoiceActionPrefix begins a gateway-owned choice's
+	// action_id (chatmsg.Choice.Gateway): its press is the presser's
+	// message and nothing more.
+	slackGatewayChoiceActionPrefix = slackChatActionPrefix + "." + slackChatGatewayChoiceAction + "."
 
 	// answeredLine is the line an answer leaves on its question.
 	answeredLine = "✓ %s: %s"
@@ -77,6 +85,9 @@ type slackClickPayload struct {
 		ID string `json:"id"`
 	} `json:"channel"`
 	Container struct {
+		// Type is "message" for a click on a message and "view" for one
+		// on the Home tab (slack_home_pick.go).
+		Type     string `json:"type"`
 		ThreadTS string `json:"thread_ts"`
 	} `json:"container"`
 	Message struct {
@@ -99,6 +110,14 @@ type slackClickPayload struct {
 		Text     struct {
 			Text string `json:"text"`
 		} `json:"text"`
+		// SelectedConversation is a conversations_select's pick: the Home
+		// tab's channel picker (slack_home_pick.go).
+		SelectedConversation string `json:"selected_conversation"`
+		// SelectedOption is a radio button's or a static select's pick:
+		// the Home tab dial's level and repository (slack_home_dial.go).
+		SelectedOption struct {
+			Value string `json:"value"`
+		} `json:"selected_option"`
 	} `json:"actions"`
 	ActionTS string `json:"action_ts"`
 	// TriggerID opens a modal for the clicker (a 👎's note,
@@ -121,7 +140,9 @@ type slackQuestion struct {
 // click, with the question it answered and the label it showed; a typed
 // message, which answers the conversation's open question and may title the
 // thread; or a shortcut, whose text is the message it quotes, which may title
-// the thread, and whose responseURL reaches its clicker alone.
+// the thread, and whose responseURL reaches its clicker alone. A shortcut's
+// is kept under its own key (slackShortcutKey) and taken by its own verdict
+// (ShortcutVerified).
 type slackPending struct {
 	conversation, author, text string
 	// homeType is the channel_type of a top-level channel mention, the one
@@ -130,8 +151,11 @@ type slackPending struct {
 	click       bool
 	label       string
 	question    slackQuestion
-	shortcut    bool
 	responseURL string
+	// shortcutID names which use of the shortcut the entry is: the payload's
+	// action_ts (InboundMessage.ShortcutID). "" for a click and a typed
+	// message.
+	shortcutID string
 	// clicker is a shortcut clicker's Slack name, for the credit line.
 	clicker string
 }
@@ -153,9 +177,16 @@ type slackUX struct {
 	// questions is each conversation's open question, the latest posted.
 	questions      map[string]slackQuestion
 	questionsOrder []string
+	// gatewayOwned holds each message (channel/ts) the adapter laid out with
+	// choices that are the gateway's to answer (chatmsg.Choice.Gateway), so
+	// a press on one is the gateway's even when the payload's action id
+	// lost its mark: who owns a message is the adapter's record, not the
+	// press's word.
+	gatewayOwned      map[string]bool
+	gatewayOwnedOrder []string
 	// credits is each conversation's verified shortcut credit line until the
 	// shortcut's own task starts there (slack_shortcut.go).
-	credits      map[string]string
+	credits      map[string]slackCredit
 	creditsOrder []string
 }
 
@@ -164,7 +195,7 @@ func (s *SlackAdapter) uxLocked() *slackUX {
 	if s.ux == nil {
 		s.ux = &slackUX{pending: map[string]slackPending{}, claims: map[string]bool{},
 			answered: map[string]bool{}, lines: map[string]string{}, questions: map[string]slackQuestion{},
-			credits: map[string]string{}}
+			credits: map[string]slackCredit{}, gatewayOwned: map[string]bool{}}
 	}
 	return s.ux
 }
@@ -176,11 +207,17 @@ func (s *SlackAdapter) uxLocked() *slackUX {
 // rather than gaining a second slot, whose older twin's eviction would
 // otherwise drop the live entry (a map entry deleted without retiring its
 // slot, then added again). The rings hold at most uxCap keys, so the
-// scan is bounded.
+// scan is bounded; a ring with a cap of its own uses rememberUpTo.
 func remember(order *[]string, key string, drop func(string)) {
+	rememberUpTo(order, key, uxCap, drop)
+}
+
+// rememberUpTo is remember with the ring's cap given: the ring holds at
+// most limit keys.
+func rememberUpTo(order *[]string, key string, limit int, drop func(string)) {
 	forget(order, key)
 	*order = append(*order, key)
-	if len(*order) > uxCap {
+	if len(*order) > limit {
 		drop((*order)[0])
 		*order = (*order)[1:]
 	}
@@ -220,11 +257,13 @@ func (s *SlackAdapter) noteQuestion(conversation string, q slackQuestion) {
 // the message was answered before (a card asking again on its update key),
 // and an edit that leaves the open question without them (a card's question
 // settled on the notify route by its update key) closes it. Choices that are
-// all an answer's next steps (Choice.Next) ask nothing, so their message is
-// treated as one without choices: a typed reply never answers it, and it
+// all an answer's next steps (Choice.Next), or the gateway's to answer
+// (Choice.Gateway), ask nothing, so their message is treated as one without
+// choices: a typed reply never answers it, and it
 // never displaces a question that is open. Called once Slack has the message.
 func (s *SlackAdapter) trackQuestion(conversation, ts string, m OutMessage) {
 	channel, thread, _ := slackChannelThread(conversation)
+	s.noteGatewayOwned(channel+"/"+ts, chatmsg.MessageGatewayOwned(m.Chat))
 	if m.Chat != nil && m.Chat.Plan != nil {
 		// A card moved: the Home tab's running list reads the board again.
 		s.homeChanged(true)
@@ -276,10 +315,32 @@ func (s *SlackAdapter) trackQuestion(conversation, ts string, m OutMessage) {
 	s.homeChanged(false)
 }
 
-// asksQuestion is whether choices hold one that is not an answer's next step.
+// noteGatewayOwned records whether the message at key (channel/ts) is laid
+// out with gateway-owned choices. A message becoming one forgets any answer
+// the adapter drew on it before, so no old line rides under the gateway's
+// buttons.
+func (s *SlackAdapter) noteGatewayOwned(key string, owned bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ux := s.uxLocked()
+	if !owned {
+		if ux.gatewayOwned[key] {
+			delete(ux.gatewayOwned, key)
+			forget(&ux.gatewayOwnedOrder, key)
+		}
+		return
+	}
+	ux.gatewayOwned[key] = true
+	remember(&ux.gatewayOwnedOrder, key, func(k string) { delete(ux.gatewayOwned, k) })
+	delete(ux.answered, key)
+	delete(ux.lines, key)
+}
+
+// asksQuestion is whether choices hold one the adapter settles: neither an
+// answer's next step nor the gateway's to answer (chatmsg.Choice.Gateway).
 func asksQuestion(choices []chatmsg.Choice) bool {
 	for _, c := range choices {
-		if !c.Next {
+		if !c.Next && !c.Gateway {
 			return true
 		}
 	}
@@ -290,17 +351,28 @@ func asksQuestion(choices []chatmsg.Choice) bool {
 // question already answered: the same layout with the answered line added
 // where slackAnsweredLayout would put it, or, for text alone, the text as a
 // section with the line under it (text past a section's cap posts as text
-// alone, without the line).
+// alone, without the line). A message marked for rating (m.Feedback, which
+// the caller clears when the controls are off) keeps its rating controls as
+// the last block, under the line.
 func slackAnsweredOptions(m OutMessage, line string) ([]slack.MsgOption, error) {
 	text := toMrkdwn(m.Text)
 	note := map[string]any{"type": slackContextBlock, "elements": []any{
 		map[string]any{"type": slackPlainText, "text": line, "emoji": true}}}
 	if m.Chat == nil {
 		if utf8.RuneCountInString(text) > slackChatSectionMax {
+			if m.Feedback != "" {
+				opts, err := slackRatedTextOptions(m)
+				// chat.update keeps a side bar it is not sent.
+				return append(opts, slack.MsgOptionAttachments([]slack.Attachment{}...)), err
+			}
 			return slackMessageOptions(m)
 		}
-		set, err := slackRawBlocks([]map[string]any{
-			{"type": slackSectionBlock, "text": map[string]any{"type": slackMrkdwnText, "text": text}}, note})
+		blocks := []map[string]any{
+			{"type": slackSectionBlock, "text": map[string]any{"type": slackMrkdwnText, "text": text}}, note}
+		if m.Feedback != "" {
+			blocks = append(blocks, slackFeedbackBlock(m.Feedback))
+		}
+		set, err := slackRawBlocks(blocks)
 		if err != nil {
 			return nil, err
 		}
@@ -322,6 +394,9 @@ func slackAnsweredOptions(m OutMessage, line string) ([]slack.MsgOption, error) 
 		last["blocks"] = append(inner, note)
 	} else {
 		layout.Blocks = append(layout.Blocks, note)
+	}
+	if m.Feedback != "" {
+		layout = withFeedback(layout, m.Feedback)
 	}
 	return slackChatOptions(layout, text)
 }
@@ -371,7 +446,9 @@ func (s *SlackAdapter) noteHomeCandidate(msg InboundMessage, m *slackevents.Mess
 // our own member, the part after the workspace for an admitted guest's
 // "T…:U…" (slackGuestEntry). A pending turn keeps this raw id, because what it
 // feeds, the answered line's display name and the Home tab's asker, are Slack
-// API calls that take a member id.
+// API calls that take a member id. A shortcut's keeps the author id, for the
+// private notice that names a refused guest's entry, and cuts it here for the
+// Home tab.
 func slackMemberOf(author string) string {
 	if _, member, found := strings.Cut(author, slackGuestSep); found {
 		return member
@@ -380,10 +457,11 @@ func slackMemberOf(author string) string {
 }
 
 // The first entry under a key stands until the gateway's verdict takes it: a
-// shortcut and the typed message it was used on share one key (the message's
-// ts), and a second writer would take the first's verdict. Nothing else
-// writes a key twice: a redelivered message is dropped by alreadySeen, and a
-// click is keyed by its own action_ts.
+// second writer would take the first's verdict. Nothing writes a key twice:
+// a redelivered message is dropped by alreadySeen, a click is keyed by its
+// own action_ts, and a shortcut, kept apart from the typed message it was
+// used on (slackShortcutKey), is dropped while another shortcut waits on
+// that message (shortcut).
 func (s *SlackAdapter) addPendingLocked(key string, p slackPending) {
 	ux := s.uxLocked()
 	if _, ok := ux.pending[key]; ok {
@@ -414,6 +492,11 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 		// real click has no timestamp and is dropped.
 		p.ActionTS = p.Actions[0].ActionTS
 	}
+	// Every block action, a turn or not: the lag is Slack's leg, whatever
+	// the click turns out to be.
+	if p.Type == slackBlockActions {
+		s.metrics.slackIngress(time.Now(), p.ActionTS)
+	}
 	if p.Type == slackViewSubmission {
 		// A 👎's note, sent from its modal: never a turn.
 		s.feedbackNote(raw)
@@ -440,7 +523,18 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 		s.boardClick(p, action.ActionID, action.BlockID, action.Value)
 		return InboundMessage{}, false
 	}
-	if !strings.HasPrefix(action.ActionID, slackChoiceActionPrefix) {
+	if strings.HasPrefix(action.ActionID, slackDialActionPrefix) {
+		// The Home tab's autonomy dial: never a turn (slack_home_dial.go).
+		s.dialClick(p, action.ActionID, action.Value, action.SelectedOption.Value)
+		return InboundMessage{}, false
+	}
+	if action.ActionID == slackHomePickAction {
+		// The Home tab's channel picker: never a turn (slack_home_pick.go).
+		s.homePick(p, action.SelectedConversation)
+		return InboundMessage{}, false
+	}
+	gatewayOwned := strings.HasPrefix(action.ActionID, slackGatewayChoiceActionPrefix)
+	if !gatewayOwned && !strings.HasPrefix(action.ActionID, slackChoiceActionPrefix) {
 		// A link button (Slack opened the url) or a button not ours.
 		return InboundMessage{}, false
 	}
@@ -471,8 +565,35 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 	if text == "" {
 		text = action.Text.Text
 	}
+	// A button drawn before an incident option's reply named the option
+	// alone still sends its label ahead of the reply; the turn is the reply.
+	text = chattext.CutLedOptionReply(text, action.Text.Text)
 	if strings.TrimSpace(text) == "" {
 		return InboundMessage{}, false
+	}
+	if !gatewayOwned {
+		s.mu.Lock()
+		gatewayOwned = s.uxLocked().gatewayOwned[p.Channel.ID+"/"+p.Message.TS]
+		s.mu.Unlock()
+	}
+	turn := InboundMessage{
+		Conversation: conversation,
+		Kind:         kind,
+		AuthorID:     author,
+		MessageID:    p.ActionTS,
+		Text:         text,
+		Click:        true,
+	}
+	if gatewayOwned {
+		turn.GatewayPressOn = p.Message.TS
+		// The gateway's to answer (#8959), by the button's mark or by the
+		// adapter's record of the message (so a press whose mark was
+		// stripped is the gateway's too): the presser's message alone. No
+		// claim, so the next press is a turn too; nothing waits on the
+		// verdict, so the message is never drawn answered here. The action
+		// id and value are the payload's, so this is never authority: the
+		// gateway decides who may answer, and edits the message itself.
+		return turn, true
 	}
 	q := slackQuestion{channel: p.Channel.ID, thread: thread, ts: p.Message.TS, text: p.Message.Text,
 		blocks: p.Message.Blocks, attachments: p.Message.Attachments}
@@ -488,14 +609,14 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 	s.addPendingLocked(slackPendingKey(conversation, p.ActionTS), slackPending{conversation: conversation,
 		author: p.User.ID, text: text, click: true, label: action.Text.Text, question: q})
 	s.mu.Unlock()
-	return InboundMessage{
-		Conversation: conversation,
-		Kind:         kind,
-		AuthorID:     author,
-		MessageID:    p.ActionTS,
-		Text:         text,
-		Click:        true,
-	}, true
+	turn.Clicked = p.Message.TS
+	// The mark of a card held to its thread's newest report rides at the end
+	// of the choice's action id (slackChatNewestOnlySuffix). It is the
+	// payload's, so it is never authority: the gateway holds the click to
+	// the stricter rule, or to the rule of each click when the mark is
+	// absent (routeTurn).
+	turn.NewestOnly = strings.HasSuffix(action.ActionID, slackChatNewestOnlySuffix)
+	return turn, true
 }
 
 // slackClickConversation is the conversation a clicked message is in, the
@@ -521,9 +642,19 @@ func slackClickConversation(p slackClickPayload) (conversation, thread, kind str
 // answered; a verified typed reply answers the conversation's open question
 // and offers the thread its first ask as a title. A dropped click releases
 // its question for the next one. The Slack calls run off the inbox worker.
+// A shortcut's turn is not told here (ShortcutVerified), and its waiting
+// entry is not this verdict's to take, though a typed message can be the
+// one the shortcut was used on.
 func (s *SlackAdapter) InboundVerified(conversation, messageID string, verified bool) {
 	key := slackPendingKey(conversation, messageID)
 	s.mu.Lock()
+	if verified {
+		// Any verified turn in the conversation: a shortcut's credit line
+		// still waiting for its task is not about the task this turn may
+		// start. Before the lookup: a turn parked at the session cap is
+		// handed over again, and its second verdict finds no entry.
+		s.uncreditLocked(conversation)
+	}
 	ux := s.uxLocked()
 	p, ok := ux.pending[key]
 	delete(ux.pending, key)
@@ -534,39 +665,11 @@ func (s *SlackAdapter) InboundVerified(conversation, messageID string, verified 
 		s.mu.Unlock()
 		return
 	}
-	if verified {
-		// Any verified turn in the conversation: a shortcut's credit line
-		// still waiting for its task is not about the task this turn may
-		// start. A shortcut arms its own below.
-		s.uncreditLocked(conversation)
-	}
-	if verified && p.homeType != "" && !p.click && !p.shortcut && !chattext.IsCommand(p.text) {
+	if verified && p.homeType != "" && !p.click && !chattext.IsCommand(p.text) {
 		// A verified ask typed at the top of a channel: the one turn that can
 		// set the home channel (slack_home_channel.go). A command is not an
-		// ask, and a click or a shortcut is not typed there.
+		// ask, and a click is not typed there.
 		s.homeCandidate(conversation, p.homeType, p.author)
-	}
-	if p.shortcut {
-		// A shortcut answers no question: it is an ask about a message, so
-		// it titles the thread after that message and credits the clicker
-		// when its task starts, and a clicker the gateway refused is told so
-		// where only they can see it.
-		if verified {
-			s.creditLocked(conversation, fmt.Sprintf(slackShortcutCredit, p.clicker))
-			s.mu.Unlock()
-			s.noteAsk(conversation, p.text)
-			// The clicker asked, so a question the task posts waits on them
-			// (the Home tab's "waiting on you"), as for a typed ask.
-			s.noteAsker(conversation, p.author)
-			return
-		}
-		s.mu.Unlock()
-		s.goSession(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), slackShortcutTimeout)
-			defer cancel()
-			s.respondPrivately(ctx, p.responseURL, unverifiedNotice(slackBackend, p.author))
-		})
-		return
 	}
 	var q slackQuestion
 	label := ""

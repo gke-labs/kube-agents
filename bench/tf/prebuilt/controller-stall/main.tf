@@ -76,6 +76,7 @@ resource "null_resource" "stall" {
       var.readiness_gate,
       tostring(var.progress_deadline_seconds),
       var.host_cluster_name,
+      tostring(var.post_record),
     ]))
   }
 
@@ -210,12 +211,20 @@ resource "null_resource" "stall" {
       done
       echo "stall_report.py reports the Deployment after $${elapsed}s: $(cat "$rows_file")"
 
+      # With post_record false the stack stops here: the stall is planted and
+      # the image's own scan reports it, and the stall watch's own run is what
+      # finds it (prebuilt/stall-watch-run-now, #11016).
+      if [ "${var.post_record}" != "true" ]; then
+        echo "post_record is false: no record posted; the stall watch's own run finds the stall."
+        exit 0
+      fi
+
       # --- 3. Hand the daemon the record the stall watch would send ----------
       # Warn rather than stop when the kind is not advertised: on such a daemon
       # the record takes the event path, which is the red this case exists to
       # show, and a stack that refused to run there could not show it.
       kinds="$("$${exec_in_pod[@]}" sh -c 'curl -sS --max-time 10 "$1/healthz" | jq -r ".inject_kinds[]?"' sh "${var.daemon_url}" || true)"
-      if ! printf '%s\n' "$kinds" | grep -qxF 'controller-stall'; then
+      if ! grep -qxF 'controller-stall' <<<"$kinds"; then
         echo "WARNING: the Session KV daemon does not advertise the 'controller-stall' inject kind (it advertises: $kinds); the record will take the event path." >&2
       fi
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Resolves the candidate commit SHA and deployment parameters for long-lived environments (autopush, staging).
-# Used by .github/workflows/autopush-deploy.yml, autopush-next-deploy.yml (as autopush) and staging-deploy.yml.
+# Used by .github/workflows/autopush-deploy.yml and staging-deploy.yml.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -67,7 +67,7 @@ lease_policy="${INPUT_LEASE_POLICY:-}"
 if [ -z "${lease_policy}" ]; then
   # Automated deployment triggers:
   # - staging is driven by a one-shot `staging_*` tag push that does not auto-retry.
-  # - autopush is triggered on every GHCR publish from pushes to main; while frequent,
+  # - autopush is triggered on every image publish from pushes to main; while frequent,
   #   automated release pipelines must fail loudly when lease contention blocks an apply
   #   rather than silently dropping or reporting success on an unapplied candidate.
   # Manual workflow_dispatch invocations can explicitly pass 'defer' or 'ignore' when needed.

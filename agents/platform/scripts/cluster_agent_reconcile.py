@@ -64,6 +64,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
 
+import credential_proxy_client
 import sandbox_exec
 import chat_notify
 from chat_platforms import enabled_chat_platforms
@@ -72,6 +73,7 @@ from cluster_agent_profile import (
     RESERVED_PROFILES,  # noqa: F401 - re-exported for callers/tests; used indirectly via list_profiles
     create_profile,
     delete_profile,
+    delete_profiles,
     profile_name,
     kubeconfig_landed,
     list_profiles,
@@ -154,7 +156,8 @@ ASSET_TYPE_CLUSTER = "container.googleapis.com/Cluster"
 # The two fields the resolver reads, projected so a container of thousands of clusters
 # stays far below the credential proxy's output cap; full-fidelity JSON is ~1 KB a row.
 ASSET_SEARCH_FORMAT = "json(name,location)"
-# The credential proxy's stderr note when it cut a stream at its output cap.
+# The credential proxy's stderr note when it cut a stream at its output cap; the
+# shim exits 74 with it, so the note is read before the exit code.
 _PROXY_TRUNCATED_MARKER = "truncated"
 # Regional clusters render as .../locations/<L>/clusters/<C>, zonal ones as
 # .../zones/<Z>/clusters/<C>; a parser written to one shape drops the other (design §4).
@@ -181,15 +184,33 @@ _api_disabled_this_run: set[str] = set()
 # lookup takes. Each gcloud lookup is a process the credential proxy runs. The pool was sized to the
 # four requests the proxy admitted under its child memory budget at the old 1Gi default
 # (docs/designs/credential-proxy-child-memory-budget.md §2.2): credential_proxy.py's
-# children budget, 704 MiB of the 1 GiB limit after BROKER_RESIDENT_RESERVE_BYTES and
-# CONTENT_WORKSPACE_RESERVE_BYTES, over one request's cost, 176 MiB
-# (REQUEST_CHILD_MEMORY_RESERVE_BYTES plus OUTPUT_COPIES_PER_COMMAND of the 8 MiB output
-# cap). At the 2Gi default the proxy's slot cap of eight binds, and it is shared: while
-# this pool lists, kanban workers' commands have four slots, and none if stall_watch.py's
-# four-wide pool is listing at the same time. Past the admitted count a lookup queues at the proxy, and one
+# children budget, 832 MiB of the 1 GiB limit after BROKER_RESIDENT_RESERVE_BYTES, over
+# one request's cost, 176 MiB (REQUEST_CHILD_MEMORY_RESERVE_BYTES plus
+# OUTPUT_COPIES_PER_COMMAND of the 8 MiB output cap). At the 2Gi default the proxy's slot
+# cap of eight binds, and it is shared: while this pool lists, kanban workers' commands
+# have four slots, and none if stall_watch.py's four-wide pool is listing at the same time. Past the admitted count a lookup queues at the proxy, and one
 # still waiting at its 60s admission bound is refused busy and reads unlisted for the tick.
 LIST_WORKERS = 4
 LIST_TIMEOUT_SECONDS = 120
+# The broker bounds one gcloud it runs at 300 s (its `--timeout-seconds` default), so the cap
+# above holds one admission wait and part of one run. The shim retries a refusal on its own
+# (credential_proxy_client, keeping a retry's admission wait, not its run, inside a deadline the
+# caller may shorten), and under this cap a retry would carry past it, where TimeoutExpired
+# stands in for the broker's reason. `_run` and scope_publisher's `broker_run` tell the shim the
+# cap less the run bound, under which no retry fits, so a refused lookup logs the refusal's text
+# at once, as cluster_preflight.sh's calls do.
+BROKER_GCLOUD_RUN_SECONDS = 300
+SHIM_RETRY_DEADLINE_SECONDS = max(0, LIST_TIMEOUT_SECONDS - BROKER_GCLOUD_RUN_SECONDS)
+# The same rule for the two short gcloud hops below the lookups: the describe behind
+# `_cluster_exists` (DESCRIBE_TIMEOUT_SECONDS, or the prune budget left) and the gcloud config
+# fallback in `_project_source`. Neither cap holds a held refusal's 60 s admission wait, but the
+# broker's resource watermark gate refuses at once with a 5 to 30 s Retry-After, and the shim's
+# 170 s default admits three or four such waits, so without the deadline a 30 s cap fires inside
+# the chain on a high draw and TimeoutExpired stands in for the gate's reason. The describe
+# derives the deadline from the cap it is given, so a budget past the run bound would still
+# admit what fits.
+PROJECT_LOOKUP_TIMEOUT_SECONDS = 30
+PROJECT_LOOKUP_SHIM_RETRY_DEADLINE_SECONDS = max(0, PROJECT_LOOKUP_TIMEOUT_SECONDS - BROKER_GCLOUD_RUN_SECONDS)
 # 12s per listing at four wide: the per-listing share the 150s budget gave at eight.
 LIST_BUDGET_SECONDS = 300
 LIST_GRACE_SECONDS = 5
@@ -209,6 +230,26 @@ PRUNE_SECONDS_PER_DESCRIBE = 3
 # container can resolve to thousands of projects, a chat message has a size ceiling, and
 # a message the platform drops for its size takes the created/pruned summary with it.
 NOTIFY_UNLISTED_LIMIT = 8
+# The most profiles one run creates; the rest are deferred to the next run and listed under
+# `create_deferred`. The bootstrap gate runs this script under a ceiling
+# (RECONCILE_TIMEOUT_SECONDS there), and a fleet whose missing profiles cannot all be
+# scaffolded inside it would otherwise be killed mid-run on every tick, leaving half-built
+# homes and no progress; under `--require-create-pass` a run that deferred exits
+# EXIT_CREATES_DEFERRED so the gate asks again next tick. Only a create that succeeded
+# counts: a failed one costs the run its time but not a place in the batch, so a cluster
+# sorted behind a hundred failing ones is still attempted, as every cluster was before the
+# cap, and a deferral always means the run made its cap's worth of progress. The hourly
+# producer takes the same cap, so a scope widening onboards that many clusters an hour. Read
+# from the agent container's environment (`spec.deployment.env` carries it); anything but a
+# positive integer reads as the default.
+MAX_CREATES_PER_RUN_ENV = "BOOTSTRAP_MAX_CREATES_PER_TICK"
+MAX_CREATES_PER_RUN_DEFAULT = 100
+try:
+    MAX_CREATES_PER_RUN = int(os.environ.get(MAX_CREATES_PER_RUN_ENV) or MAX_CREATES_PER_RUN_DEFAULT)
+except ValueError:
+    MAX_CREATES_PER_RUN = MAX_CREATES_PER_RUN_DEFAULT
+if MAX_CREATES_PER_RUN < 1:
+    MAX_CREATES_PER_RUN = MAX_CREATES_PER_RUN_DEFAULT
 VIA_MANAGEMENT = "management"
 VIA_EXPLICIT = "explicit"
 # Two caps (design §3): the CRD caps each declared list at 100, and the declared
@@ -245,6 +286,56 @@ _DENIED_MARKERS = ("PERMISSION_DENIED", "403", "does not have permission", "Perm
 _CREATE_DENIED_MARKERS = ("PERMISSION_DENIED", "code=403", "does not have permission")
 _API_DISABLED_MARKERS = ("SERVICE_DISABLED", "accessNotConfigured", "API has not been used",
                          "is not enabled", "has not been enabled")
+# gcloud's words for a `clusters list` some locations did not answer (#10388): it still exits
+# 0 and lists the clusters it reached, and warns on stderr, "The following zones did not
+# respond: us-central1-b, us-east1. List results may be incomplete." (regions are named in
+# the same list). The fleet-audit collectors read the same marker (fleet_drift.py's
+# ZONE_TIMEOUT_MARKER). The relay's answer carries the API's own `missingZones` instead.
+ZONE_TIMEOUT_MARKER = "did not respond"
+# A GKE location in that warning, and nothing else: a region, `<area>-<direction><n>`
+# (us-central1, europe-west1, northamerica-northeast1, me-central2), or one of its zones, the
+# region and `-<letter>` (us-central1-b), each with the optional `u-` prefix of a sovereign or
+# universe location (api_policy.GKE_LOCATION). A token of any other shape after the marker, a
+# path, a word or the first label of a dotted hostname (container-v1.googleapis.com), is not
+# read as a location; a sentence-ending period still ends one.
+_LOCATION_IN_WARNING = re.compile(r"(?<![\w./-])(?:u-)?[a-z]+-[a-z]+[0-9]+(?:-[a-z])?(?![\w/-]|\.\w)")
+
+
+class ClusterListing(tuple):
+    """One project's `clusters list` answer. It unpacks as (clusters, outcome), the shape every
+    caller reads, and says whether the listing is complete beside that (#10388).
+
+    `missing_locations` is None for a listing every location answered, and otherwise the
+    locations that did not, sorted: empty when gcloud said some did not respond but named none
+    this could read. The clusters of an incomplete listing are real, so it stays `ok`; only a
+    cluster absent from it is unknown, not absent.
+    """
+
+    def __new__(cls, clusters, outcome, missing_locations=None):
+        listing = super().__new__(cls, (clusters, outcome))
+        listing.missing_locations = None if missing_locations is None else tuple(sorted(set(missing_locations)))
+        return listing
+
+    def __getnewargs__(self):
+        return (self[0], self[1], self.missing_locations)
+
+
+def _missing_locations(stderr: str | None) -> tuple[str, ...] | None:
+    """The locations gcloud's stderr says did not answer, or None when it says none failed.
+
+    Any line with the marker makes the listing incomplete; only location-shaped tokens after
+    it are named, so a "did not respond" line that names none is incomplete with () (unknown).
+    """
+    lines = [line for line in (stderr or "").splitlines() if ZONE_TIMEOUT_MARKER in line]
+    if not lines:
+        return None
+    named: set[str] = set()
+    for line in lines:
+        _, _, after = line.partition(ZONE_TIMEOUT_MARKER)
+        named.update(_LOCATION_IN_WARNING.findall(after))
+    return tuple(sorted(named))
+
+
 # The runner the scope lookups' gcloud goes through (`_run`). None is `sandbox_exec.run`, the
 # reconcile's own route through the shell sandbox. The scope publisher (scope_publisher.py), a
 # Job with no sandbox, sets its broker runner here before its first lookup. Read at call time,
@@ -285,8 +376,14 @@ def _run_env() -> dict[str, str]:
 
 
 def _run(argv: list[str], *, check: bool, timeout: float):
-    """One scope lookup's gcloud, through COMMAND_RUNNER when one is set, else `sandbox_exec.run`."""
-    return (COMMAND_RUNNER or sandbox_exec.run)(argv, check=check, timeout=timeout)
+    """One scope lookup's gcloud, through COMMAND_RUNNER when one is set, else `sandbox_exec.run`
+    with the shim told its retry deadline (a COMMAND_RUNNER sets that in its own environment)."""
+    if COMMAND_RUNNER is not None:
+        return COMMAND_RUNNER(argv, check=check, timeout=timeout)
+    return sandbox_exec.run(
+        argv, check=check, timeout=timeout,
+        remote_env={credential_proxy_client.RETRY_DEADLINE_ENV: str(SHIM_RETRY_DEADLINE_SECONDS)},
+    )
 
 
 def _project_source() -> tuple[str | None, bool]:
@@ -332,7 +429,10 @@ def _project_source() -> tuple[str | None, bool]:
     if p:
         return p, True
     try:
-        r = sandbox_exec.run(["gcloud", "config", "get-value", "project"], timeout=30)
+        r = sandbox_exec.run(
+            ["gcloud", "config", "get-value", "project"], timeout=PROJECT_LOOKUP_TIMEOUT_SECONDS,
+            remote_env={credential_proxy_client.RETRY_DEADLINE_ENV: str(PROJECT_LOOKUP_SHIM_RETRY_DEADLINE_SECONDS)},
+        )
         return r.stdout.strip() or None, False
     except Exception:  # noqa: BLE001
         return None, False
@@ -576,10 +676,12 @@ def _check_relay_batch(rows: list) -> None:
 
 
 def _read_list(project: str, row) -> tuple[list | None, str]:
-    """A relayed `clusters.list` answer in `_list_project`'s shape."""
+    """A relayed `clusters.list` answer in `_list_project`'s shape; the API's `missingZones`
+    says which locations did not answer."""
     row = _check_relay_answer(row)
     if row.get("status") == 200 and isinstance(row.get("clusters"), list):
-        return [(project, name, location) for name, location in row["clusters"]], OUTCOME_OK
+        return ClusterListing([(project, name, location) for name, location in row["clusters"]], OUTCOME_OK,
+                              _relay_missing_zones(row.get("missingZones")))
     if not row.get("status"):
         log(f"listing clusters in {project} got no HTTP answer ({OUTCOME_UNREACHABLE}; skipping create for it "
             f"this run): {json.dumps(row.get('error') or {})[:LOG_ROW_PREVIEW_CHARS]}")
@@ -588,6 +690,18 @@ def _read_list(project: str, row) -> tuple[list | None, str]:
     outcome = _classify_list_failure(text)
     log(f"listing clusters in {project} failed ({outcome}; skipping create for it this run): {text}")
     return None, outcome
+
+
+def _relay_missing_zones(missing) -> tuple[str, ...] | None:
+    """The relay's `missingZones` as `missing_locations`: None when it is absent or empty, the
+    zones when it is a list of strings, and () for any other value. The relay said something was
+    missing but not readably where, so the listing is incomplete with its locations unknown;
+    a string is never split into characters, and a list with a non-string never reads complete."""
+    if missing is None:
+        return None
+    if isinstance(missing, list) and all(isinstance(z, str) for z in missing):
+        return tuple(missing) or None
+    return ()
 
 
 def _read_get(project: str, location: str, cluster: str, row) -> bool | None:
@@ -682,6 +796,10 @@ def _list_project(project: str, timeout: float = LIST_TIMEOUT_SECONDS) -> tuple[
     `_cluster_exists` on the gcloud fallback), so a bad list can never delete anything — but
     the outcome is what tells the bootstrap gate, and the snapshot,
     which projects the roster it is about to read actually covers.
+
+    A read answers a `ClusterListing`, whose `missing_locations` names the locations
+    gcloud's stderr said did not respond on an exit 0 (#10388): the clusters it lists are
+    real, and a cluster in a silent location is simply not on it.
     """
     try:
         r = _run(
@@ -705,7 +823,7 @@ def _list_project(project: str, timeout: float = LIST_TIMEOUT_SECONDS) -> tuple[
         parts = line.split()
         if len(parts) >= 2:
             out.append((project, parts[0], parts[1]))
-    return out, OUTCOME_OK
+    return ClusterListing(out, OUTCOME_OK, _missing_locations(r.stderr))
 
 
 def _empty_scope() -> dict:
@@ -898,6 +1016,12 @@ def _search_container(container: str, timeout: float = LIST_TIMEOUT_SECONDS) -> 
         if not isinstance(assets, list):
             raise ValueError("asset search did not return a list")
     except subprocess.CalledProcessError as e:
+        if _PROXY_TRUNCATED_MARKER in (e.stderr or ""):
+            # The shim's exit 74 on a cut reply: the cap, not a failed call.
+            log(f"resolving {container} errored ({OUTCOME_UNREACHABLE}; its previous members are carried "
+                f"forward): the credential proxy cut the search output at its cap; the container "
+                f"holds more clusters than one search can return through it")
+            return None, OUTCOME_UNREACHABLE
         outcome = _classify_list_failure(e.stderr or "")
         log(f"resolving {container} through Cloud Asset Inventory failed ({outcome}; its previous "
             f"members are carried forward, no CREATE under them): {(e.stderr or '').strip()}")
@@ -1514,9 +1638,10 @@ def _previous_management(previous: dict | None) -> str | None:
 def remaining_profiles(project: str, identities: dict, pruned: list[str]) -> int:
     """Profiles of a project still on the volume after this run's deletes.
 
-    A pruned name still counts while its home is on disk: `delete_profile` swallows
-    its own errors, and a project whose delete failed must stay `retiring` so the
-    next run tries again instead of reading the survivor as never in scope.
+    A pruned name still counts while its home is on disk: `delete_profiles` swallows
+    its own errors and skips a name whose lock is held, and a project whose delete
+    failed or was skipped must stay `retiring` so the next run tries again instead
+    of reading the survivor as never in scope.
     """
     pruned_set = set(pruned)
     return sum(
@@ -1569,7 +1694,13 @@ def _cluster_exists(project: str, cluster: str, location: str, timeout: float = 
         f"--location={location}", f"--project={project}", "--format=json(status, id)",
     ]
     try:
-        sandbox_exec.run(cmd, check=True, timeout=timeout)
+        # The shim is told the cap less the broker's gcloud run bound (the constants comment at
+        # SHIM_RETRY_DEADLINE_SECONDS), under which no retry fits, so a refusal, held or the
+        # watermark gate's, is logged below with the broker's reason rather than as a timeout.
+        sandbox_exec.run(
+            cmd, check=True, timeout=timeout,
+            remote_env={credential_proxy_client.RETRY_DEADLINE_ENV: str(max(0, timeout - BROKER_GCLOUD_RUN_SECONDS))},
+        )
         return True
     except subprocess.CalledProcessError as e:
         stderr = e.stderr or ""
@@ -1595,6 +1726,9 @@ EXIT_CREATE_PASS_SKIPPED = 3
 # Another reconcile holds the lock. Also distinct from 1: the caller has learned
 # nothing about the roster and should retry rather than count this as a failure.
 EXIT_ALREADY_RUNNING = 4
+# The run created its cap's worth (MAX_CREATES_PER_RUN) and deferred the rest. Nothing
+# failed, so the caller retries next tick without counting it as a failure, as for 4.
+EXIT_CREATES_DEFERRED = 5
 
 RECONCILE_LOCK = ".cluster_agent_reconcile.lock"
 
@@ -1609,7 +1743,11 @@ def _exclusive_run():
     apart. Overlapping runs would call `create_profile` and `delete_profile` against
     the same profile home: interleaved read-modify-writes of `config.yaml` and
     `.env`, or an rmtree under a scaffold in progress. The lock lives here rather
-    than in either caller because it has to cover both.
+    than in either caller because it has to cover both. create_profile and the
+    deletes also hold a per-profile lock of their own, which is what keeps a
+    `create` run outside the reconcile (by hand in the agent pod, or bench seeding)
+    apart from this run's PRUNE of the same name (#4389). PRUNE's batch
+    (delete_profiles) takes those locks without blocking and skips a held one (#4574).
     """
     path = _hermes_home() / RECONCILE_LOCK
     try:
@@ -1679,6 +1817,7 @@ def reconcile(dry_run: bool = False) -> dict:
         "skipped_error": [],     # liveness check was inconclusive (auth/network/etc.)
         "incomplete": [],        # identity stamped but the scaffold never finished
         "create_failed": [],     # cluster that should have a profile and could not get one
+        "create_deferred": [],   # cluster left for the next run by MAX_CREATES_PER_RUN
         "unmanaged": [],  # kept and listed: project never produced by the scope, retiring, or carried forward
         "retiring": [],          # project the scope dropped whose profiles are being removed
     }
@@ -1847,6 +1986,13 @@ def reconcile(dry_run: bool = False) -> dict:
             cluster_counts[project] = None
             continue
         cluster_counts[project] = len(listed)
+        # An incomplete listing (#10388) still creates for the clusters that came back; a
+        # cluster in a location that did not answer gets its profile on a later run that lists it.
+        missing = getattr(listings[project], "missing_locations", None)
+        if missing is not None:
+            log(f"listing clusters in {project} is incomplete: "
+                f"{', '.join(missing) or 'some locations'} did not respond; creating for the "
+                f"{len(listed)} cluster(s) it returned, none for clusters there this run.")
         # The roster is reconciled only once the management project itself has listed:
         # a run that could not name it, or could not read it, hands the gate a roster
         # missing the one cluster every install has, which is what exit 3 exists to
@@ -1870,6 +2016,15 @@ def reconcile(dry_run: bool = False) -> dict:
             if cluster in EXTRA_EXCLUDE:
                 log(f"{cluster} ({proj}/{location}) is skipped by RECONCILE_EXCLUDE, a bare name; "
                     "move it to spec.scope.exclude.clusters, the variable retires next release.")
+                continue
+            # The per-run cap, before the describe a container member costs: a cluster
+            # past it is left for the next run, which finds it still without a profile.
+            # Failed creates do not count (see MAX_CREATES_PER_RUN).
+            if len(report["created"]) >= MAX_CREATES_PER_RUN:
+                if not report["create_deferred"]:
+                    log(f"create cap reached ({MAX_CREATES_PER_RUN} per run, {MAX_CREATES_PER_RUN_ENV}); "
+                        "every further cluster without a profile is deferred to the next run.")
+                report["create_deferred"].append(f"{cluster}/{location}")
                 continue
             if member_only:
                 # Per cluster: the index lags real state by minutes, so a member's cluster the
@@ -2117,6 +2272,9 @@ def reconcile(dry_run: bool = False) -> dict:
             consequence="inconclusive; the profile is kept",
         ))
     described.update({name: (True, "") for name in listed_alive})
+    # Pruned names, deleted together once the loop has judged every profile: their
+    # sandbox homes go in one mirror call rather than one each (#4574).
+    prune_queue: list[str] = []
     for name in profiles:
         identity = identities[name]
         if identity is None:
@@ -2143,7 +2301,7 @@ def reconcile(dry_run: bool = False) -> dict:
                 log(f"{name}: {identity['cluster']} is in {why} — WOULD prune (dry-run).")
             else:
                 log(f"{name}: {identity['cluster']} is in {why} — pruning.")
-                delete_profile(name)
+                prune_queue.append(name)
             report["pruned"].append(name)
             continue
 
@@ -2156,7 +2314,7 @@ def reconcile(dry_run: bool = False) -> dict:
                     log(f"{name}: project {project} left the scope — WOULD prune (dry-run).")
                 else:
                     log(f"{name}: project {project} left the scope — pruning.")
-                    delete_profile(name)
+                    prune_queue.append(name)
                 report["pruned"].append(name)
                 continue
             if management_changed and management_listed and project == previous_management:
@@ -2219,8 +2377,17 @@ def reconcile(dry_run: bool = False) -> dict:
         else:
             log(f"{name}: cluster {identity['cluster']} ({identity['project']}/{identity['location']}) "
                 f"is gone — pruning.")
-            delete_profile(name)
+            prune_queue.append(name)
         report["pruned"].append(name)
+
+    # Before anything below reads which homes are left. A name the batch skipped
+    # (its lock held) or could not delete stays in "pruned"; remaining_profiles
+    # counts it while its home is on disk, so its project stays retiring.
+    if prune_queue:
+        outcomes = delete_profiles(prune_queue)
+        undone = {name: outcome for name, outcome in outcomes.items() if outcome != "deleted"}
+        log(f"pruned {len(prune_queue) - len(undone)} of {len(prune_queue)} profile(s) here and in the sandbox"
+            + (f"; not fully: {', '.join(f'{n} ({o})' for n, o in sorted(undone.items()))}" if undone else ""))
 
     # A project absent from the resolved set whose only profiles were unreadable this run
     # was judged by nothing above; it is judged here by attribution, the same way a
@@ -2360,6 +2527,15 @@ def _format_notification(report: dict) -> str:
             f"  ❌ {len(failed)} cluster(s) could not be given a profile "
             f"(retried next run): {', '.join(f'`{n}`' for n in failed)}."
         )
+    deferred = report.get("create_deferred", [])
+    if deferred:
+        named = ", ".join(f"`{n}`" for n in deferred[:NOTIFY_UNLISTED_LIMIT])
+        rest = len(deferred) - NOTIFY_UNLISTED_LIMIT
+        lines.append(
+            f"  ⏭ {len(deferred)} cluster(s) deferred to the next run by the cap of "
+            f"{MAX_CREATES_PER_RUN} creates per run: {named}"
+            + (f", and {rest} more." if rest > 0 else ".")
+        )
     if report.get("skipped_error"):
         lines.append(
             f"  ⚠️ {len(report['skipped_error'])} profile(s) could not be verified this run "
@@ -2422,6 +2598,9 @@ def _notify(message: str) -> None:
             if chat_notify.outcome_unknown(e.returncode):
                 log(f"Reconcile notification to {platform} got no answer in time; it may have posted")
                 continue
+            if chat_notify.kept(e.returncode):
+                log(f"Reconcile notification to {platform} kept by the gateway for the home-channel digest")
+                continue
             log(f"Failed to post reconcile notification to {platform}: {e}")
         except Exception as e:  # noqa: BLE001 - notification is best-effort; never fail the run
             log(f"Failed to post reconcile notification to {platform}: {e}")
@@ -2439,8 +2618,9 @@ def main() -> None:
     parser.add_argument(
         "--require-create-pass", action="store_true",
         help="Exit non-zero if the CREATE direction could not run (no management project, or "
-             "its cluster list failed), if it ran and every create failed, if the run raised, or "
-             "if another run holds the lock (4). Off by default: "
+             "its cluster list failed), if it ran and every create failed, if the run raised, "
+             "if another run holds the lock (4), or if the per-run create cap deferred some "
+             "clusters to the next run (5). Off by default: "
              "the cron producer must always exit 0.",
     )
     args = parser.parse_args()
@@ -2464,9 +2644,9 @@ def main() -> None:
             return
 
     log(
-        "Done: created={} failed={} pruned={} kept={} no_identity={} unknown={}.".format(
+        "Done: created={} failed={} deferred={} pruned={} kept={} no_identity={} unknown={}.".format(
             len(report.get("created", [])), len(report.get("create_failed", [])),
-            len(report.get("pruned", [])),
+            len(report.get("create_deferred", [])), len(report.get("pruned", [])),
             len(report.get("kept", [])), len(report.get("skipped_no_identity", [])),
             len(report.get("skipped_error", [])),
         )
@@ -2508,6 +2688,13 @@ def main() -> None:
     if args.require_create_pass and unreconciled:
         log(f"{unreconciled}; the roster is not reconciled.")
         raise SystemExit(EXIT_CREATE_PASS_SKIPPED)
+    # A deferral means the run created its cap's worth, so this is progress, never a
+    # failure: the gate retries without spending an attempt, and the next run's listing
+    # finds the deferred clusters still without a profile.
+    if args.require_create_pass and report.get("create_deferred"):
+        log(f"{len(report['create_deferred'])} cluster(s) deferred to the next run by the cap of "
+            f"{MAX_CREATES_PER_RUN}; the roster is not reconciled yet.")
+        raise SystemExit(EXIT_CREATES_DEFERRED)
 
 
 if __name__ == "__main__":

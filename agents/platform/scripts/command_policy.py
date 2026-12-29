@@ -45,6 +45,7 @@ This is a gate on argv, not the impersonation boundary.
 from __future__ import annotations
 
 import difflib
+import re
 from dataclasses import dataclass
 
 
@@ -79,10 +80,10 @@ _ALLOWED = Decision(allowed=True, rule_id="", message="")
 # sanctioned route often exists but differs per flag: `get-credentials` then
 # `--context` is the answer to a refused `--server`, and no fixed sentence
 # could name every such route.
-# The generic unreadable-command refusal and the asset-search type refusal
-# carry neither notice, on purpose: re-running with a spelling this module
-# accepts is the legitimate outcome there, and calling that a boundary would
-# stop retries the policy permits. The unreadable refusal's refused-retry
+# The generic unreadable-command refusal, the asset-search type refusal, and
+# the recommender/insight type refusals carry neither notice, on purpose:
+# re-running with a spelling this module accepts is the legitimate outcome
+# there, and calling that a boundary would stop retries the policy permits. The unreadable refusal's refused-retry
 # variant (#2979) carries the action notice, through the read-only refusal it
 # quotes, because there no spelling would be allowed.
 _ACTION_BOUNDARY_NOTICE = (
@@ -155,6 +156,20 @@ _HELP_FLAGS = frozenset({"-h", "--help"})
 _BOOLEAN_TRUE_SPELLINGS = frozenset({"", "true", "t", "1"})
 _LOCAL_RENDER_SUBCOMMAND = "view-last-applied"
 
+# How kubectl spells a long flag, and the one alias it reads in a flag's name.
+# kubectl installs `WordSepNormalizeFunc` (k8s.io/component-base/cli/flag) on
+# the flag set of every command (`SetGlobalNormalizationFunc`, in
+# k8s.io/component-base/cli/run.go and k8s.io/kubectl/pkg/cmd), and pflag puts
+# each long name through it before it looks the flag up, so `--cache_dir` is
+# `--cache-dir` to kubectl: global flags and a command's own, before the verb
+# and after it, with the value attached or in the next element. A shorthand is
+# one character and has no alias. gcloud has no such alias (argparse answers
+# `unrecognized arguments`), so its names are read as written.
+_LONG_FLAG_PREFIX = "--"
+_FLAG_VALUE_SEPARATOR = "="
+_FLAG_WORD_SEPARATOR = "-"
+_FLAG_WORD_SEPARATOR_ALIAS = "_"
+
 # Verb sequences that only read. Tuples rather than bare strings so a verb whose
 # effect depends on its subcommand can say which subcommand it meant: `rollout
 # status` reports on a rollout, `rollout restart` reschedules every pod behind
@@ -209,7 +224,10 @@ KUBECTL_READ_VERBS: frozenset[tuple[str, ...]] = frozenset(
 # This is the inverse of how `rollout` is handled. `("rollout",)` is not listed,
 # so `rollout status` has to be spelled out and `rollout restart` is refused by
 # default. `cluster-info` has to stay allowed on its own, so the exception is
-# spelled out instead. Checked before the allowlist in `evaluate`.
+# spelled out instead. Checked before the allowlist in `evaluate`, by
+# `_kubectl_refused_subcommand`: a flag between the two words stops the verb
+# walk at the first, so a pair here is refused when any reading of the words
+# after that flag could form it.
 KUBECTL_REFUSED_SUBCOMMANDS: frozenset[tuple[str, ...]] = frozenset(
     {
         ("cluster-info", "dump"),
@@ -217,11 +235,14 @@ KUBECTL_REFUSED_SUBCOMMANDS: frozenset[tuple[str, ...]] = frozenset(
 )
 
 # kubectl's global options that consume the following argument. This is
-# enumerated exhaustively (via `kubectl options` on v1.36.3) rather than
+# enumerated exhaustively (via `kubectl options` on v1.38.0) rather than
 # enumerating unknowns: the next release adds a new flag, and under an allowlist
 # that would cause a silent bypass nobody sees. Under this denylist of
 # value-taking flags, an unknown flag that takes a value becomes unreadable --
-# someone reports it, and we update this set.
+# someone reports it, and we update this set. The image builds report it first:
+# deploy/sandbox/check_kubectl_global_flags.py runs `kubectl options` on the
+# installed binary and fails the build for a global flag that is in none of
+# this set, _KUBECTL_BOOLEAN_FLAGS and _IMPERSONATION_FLAGS, or in the wrong one.
 #
 # Membership here means "we know this flag's arity", not "this flag is
 # permitted". Several of these are refused outright by _KUBECTL_IDENTITY_FLAGS
@@ -237,7 +258,7 @@ _KUBECTL_FLAGS_WITH_VALUE = frozenset(
         "--cache-dir", "--certificate-authority", "--client-certificate",
         "--client-key", "--tls-server-name", "--username", "--password",
         "--kuberc", "--profile", "--profile-output", "--log-flush-frequency",
-        "-v", "--v", "--vmodule",
+        "-v", "--v", "--vmodule", "--proxy-url",
     }
 )
 
@@ -307,6 +328,10 @@ _GCLOUD_IDENTITY_FLAGS = frozenset(
 #    and --tls-server-name are here for the same reason -- they are how a
 #    redirected --server is made to look legitimate to TLS.
 #
+#    --proxy-url (a global flag since kubectl 1.37) is here for the same
+#    reason as --server: kubectl sends each API request, with its credential,
+#    through the proxy the flag names.
+#
 # --kuberc is a member so that removing the dedicated check below still leaves
 # it refused. See _kubectl_has_kuberc.
 #
@@ -325,7 +350,7 @@ _KUBECTL_IDENTITY_FLAGS = frozenset(
         "--token", "--user", "--username", "--password",
         "--client-certificate", "--client-key",
         "--certificate-authority", "--tls-server-name",
-        "--insecure-skip-tls-verify",
+        "--insecure-skip-tls-verify", "--proxy-url",
         "--kuberc",
     }
 )
@@ -349,11 +374,13 @@ _KUBECTL_IDENTITY_FLAGS = frozenset(
 # _kubectl_verb_and_flag stops at the first flag it does not know, so
 # `kubectl cluster-info --output-directory=/tmp/x dump` reads as the bare,
 # allowed `cluster-info` -- and it was verified to write the full dump tree on
-# v1.36.3. Making the two-word match skip over intervening flags would reopen
-# the hole phase 2 exists to close, so the flag is refused directly instead.
-# This check runs before the verb is parsed, so it holds in any argv order.
-# `("cluster-info", "dump")` stays in KUBECTL_REFUSED_SUBCOMMANDS as the second
-# of the two guards.
+# v1.36.3. Making the walk skip over intervening flags to find an *allowed*
+# pair would reopen the hole phase 2 exists to close, so the flag is refused
+# directly. This check runs before the verb is parsed, so it holds in any argv
+# order. `("cluster-info", "dump")` stays in KUBECTL_REFUSED_SUBCOMMANDS as the
+# second of the two guards, and that one reads past a flag as well, toward
+# refusal only (`_kubectl_refused_subcommand`): the other flags `dump` takes
+# (`--output=json`, `--namespaces x`) hid the second word the same way.
 #
 # Deliberately not added to _KUBECTL_FLAGS_WITH_VALUE: that table is for
 # kubectl's *global* flags, and teaching the parser to consume the value of a
@@ -406,9 +433,9 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         # spec.scope.metricsScopes entry to the projects that scope monitors, one
         # call per scope (docs/designs/multi-project-scope.md §10 step 3). The
         # verb exists only on the beta and alpha tracks (GA gcloud rejects
-        # `monitoring metrics-scopes` outright as of 586.0.0, which the image's
-        # unpinned google-cloud-cli resolved to when this was written; a GA
-        # promotion is a later entry here, not a change to this one, because
+        # `monitoring metrics-scopes` outright as of 586.0.0, the release the
+        # credential proxy image carried when this was written; a GA promotion
+        # is a later entry here, not a change to this one, because
         # the reconcile spells the call with `beta`), so it is spelled with the track word
         # like the `beta compute advice` entries above, and for the same reason:
         # the allowlist matches the words as typed, so this admits the beta
@@ -440,6 +467,22 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("beta", "monitoring", "policies", "list"),
         ("monitoring", "policies", "describe"),
         ("monitoring", "policies", "list"),
+        # Per-family CPU quota limits for the machine families `compute
+        # regions describe` does not list (N4, C4, N4D, C4D and the other
+        # newer ones report no `<FAMILY>_CPUS` metric there): the Service
+        # Usage consumer quota read of `compute.googleapis.com/cpus_per_vm_family`,
+        # one limit per region and `vm_family`. Limits only, no usage. Service
+        # Usage rather than Cloud Quotas (`beta quotas info describe`, the same
+        # limits): this read runs on serviceusage.quotas.get, which
+        # roles/compute.viewer and roles/serviceusage.serviceUsageConsumer in
+        # the default role list already carry, on an API every project has on;
+        # Cloud Quotas needs cloudquotas.quotas.get, which no default role
+        # carries, and cloudquotas.googleapis.com enabled in the calling
+        # project. gcloud has the verb on the alpha track only. The writes one
+        # word away (`alpha services quota update` and `delete`, which set a
+        # consumer override, and `quotas preferences create`) stay refused, and
+        # the tests hold that door.
+        ("alpha", "services", "quota", "list"),
         # Budget reads for the cost skills. list only: budgets are written
         # by humans, and `billing accounts list` is deliberately absent --
         # the skills take the account id from configuration, not discovery.
@@ -502,6 +545,25 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         # tests assert it.
         ("compute", "instance-groups", "managed", "describe"),
         ("compute", "instance-groups", "managed", "list"),
+        # The networking SOP's 2.9 (firewall-orphaned-cluster-rule) blind
+        # spot: a managed instance group scaled to zero whose template carries
+        # a dead cluster's node tag. The collector's excerpt names
+        # `instance-templates list --filter=properties.tags.items=<tag>` as
+        # the read that checks it before the rule is deleted. A template's
+        # `properties.metadata` (`startup-script`, `ssh-keys`, a GKE node
+        # pool's `kube-env`) is handled like `instances list`'s: the read is on
+        # instance_metadata.METADATA_READS, so the broker runs it with its own
+        # JSON projection (name, creation time, machine type, tags and the
+        # metadata keys), replaces every metadata value in the answer, and
+        # refuses `--sort-by`, `--flatten` and any `--filter` but a test of the
+        # template's network tags. roles/compute.viewer already grants
+        # compute.instanceTemplates.list to the install's identity. `list`
+        # only: no SOP names a single-template `describe`, which stays refused
+        # with `create` and `delete`, and the tests assert it.
+        ("compute", "instance-templates", "list"),
+        # Per-instance status (`instanceStatus`, `currentAction`) for the TPU
+        # `vm-repair-stuck` and `slice-mig-stuck-updating` skills (#6971).
+        ("compute", "instance-groups", "managed", "list-instances"),
         ("compute", "sole-tenancy", "node-groups", "list"),
         ("compute", "sole-tenancy", "node-groups", "list-nodes"),
         # The daily `gcp-networking-fabric-audit` cron executes
@@ -527,12 +589,12 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("compute", "project-info", "describe"),
         ("compute", "routers", "describe"),
         ("compute", "routers", "get-nat-mapping-info"),
-        # `routers get-status` carries result.natStatus[].autoAllocatedNatIps,
-        # which neither `routers list` nor `get-nat-mapping-info` -- the two
-        # reads the networking SOP's 2.2 (cloud-nat-exhaustion) spells today --
-        # returns, so a NAT-IP exhaustion read has no other source. A pure
-        # read; `routers create`/`update`/`delete`/`add-interface` stay refused,
-        # and the tests assert it.
+        # `routers get-status` carries result.natStatus[].autoAllocatedNatIps
+        # and numVmEndpointsWithNatMappings, which neither `routers list` nor
+        # `get-nat-mapping-info`, the other two reads of the networking SOP's
+        # 2.2 (cloud-nat-exhaustion), returns, so a NAT-IP exhaustion read has
+        # no other source. A pure read; `routers create`/`update`/`delete`/
+        # `add-interface` stay refused, and the tests assert it.
         ("compute", "routers", "get-status"),
         ("compute", "routers", "list"),
         ("compute", "security-policies", "list"),
@@ -548,11 +610,14 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         # else can stand in for them: reservations list is the committed
         # capacity, regions describe is the quota headroom, machine-types
         # list is what the region can actually place. Missing, the job runs,
-        # reports, and silently skips most of its twelve checks -- a clean
+        # reports, and silently skips most of its fifteen checks -- a clean
         # capacity report the agent never gathered is worse than a failed one.
         ("compute", "machine-types", "list"),
         ("compute", "regions", "describe"),
         ("compute", "regions", "list"),
+        # Specific reservation slot count (`count` vs `inUseCount`) for the
+        # `tpu-reservation-stockout` skill (#6971).
+        ("compute", "reservations", "describe"),
         ("compute", "reservations", "list"),
         ("compute", "snapshots", "describe"),
         ("compute", "snapshots", "list"),
@@ -603,6 +668,15 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("projects", "describe"),
         ("projects", "get-iam-policy"),
         ("projects", "list"),
+        # Cloud Recommender reads: cost audit corroboration (`recommendations list`)
+        # and GKE upgrade-readiness DiagnosisInsight evidence (`insights list`).
+        # Both are pure reads held to `RECOMMENDER_ALLOWED_RECOMMENDERS` and
+        # `RECOMMENDER_ALLOWED_INSIGHT_TYPES` below; mutations (`mark-claimed`,
+        # `mark-succeeded`, `mark-failed`, `mark-dismissed`, `mark-accepted`,
+        # config updates) and all other recommender/insight types stay refused,
+        # and the tests hold that door.
+        ("recommender", "insights", "list"),
+        ("recommender", "recommendations", "list"),
         ("version",),
     }
 )
@@ -670,7 +744,8 @@ _GCLOUD_FLAGS_WITH_VALUE = frozenset(
         # before the allowlist entry was consulted at all, which is the same
         # trap --zones and --machine-type above were added for.
         "--port",
-        # `billing budgets list` requires it.
+        # `billing budgets list` requires it. Listed here for its arity only:
+        # _BILLING_ACCOUNT_VERB below is the one command that may pass it.
         "--billing-account",
         # `container ai profiles manifests create` selectors, from its gcloud
         # synopsis. --output-path is deliberately absent from this set and
@@ -679,6 +754,11 @@ _GCLOUD_FLAGS_WITH_VALUE = frozenset(
         "--accelerator-type", "--serving-stack", "--serving-stack-version",
         "--target-itl-milliseconds", "--target-ntpot-milliseconds",
         "--target-ttft-milliseconds", "--use-case", "--namespace", "--output",
+        # `recommender recommendations list` and `recommender insights list` selectors.
+        "--recommender", "--insight-type",
+        # `alpha services quota list` requires both: the service whose quotas
+        # are read and the consumer (`projects/<id>`) they belong to.
+        "--service", "--consumer",
     }
 )
 
@@ -699,6 +779,65 @@ _GCLOUD_FILE_WRITE_FLAGS = frozenset({"--output-path", "--log-http-log-file"})
 _ASSET_SEARCH_VERB = ("asset", "search-all-resources")
 _ASSET_SEARCH_TYPE_FLAG = "--asset-types"
 _ASSET_SEARCH_REQUIRED_TYPE = "container.googleapis.com/Cluster"
+
+# `recommender recommendations list` and `recommender insights list` are held to the exact
+# recommender and insight-type IDs the cost and upgrade-readiness audits read. `roles/recommender.viewer`
+# covers every recommender and insight type in a scoped project (including IAM, firewall, and
+# service-account recommenders), so this allowlist is what keeps unrelated recommender surfaces
+# closed to the sandbox.
+_RECOMMENDER_RECOMMENDATIONS_LIST_VERB = ("recommender", "recommendations", "list")
+_RECOMMENDER_INSIGHTS_LIST_VERB = ("recommender", "insights", "list")
+_RECOMMENDER_FLAG = "--recommender"
+_INSIGHT_TYPE_FLAG = "--insight-type"
+_RECOMMENDER_TYPE_REQUIRED_RULE = "gcp.recommender-type-required"
+_INSIGHT_TYPE_REQUIRED_RULE = "gcp.insight-type-required"
+RECOMMENDER_ALLOWED_RECOMMENDERS: frozenset[str] = frozenset(
+    {
+        "google.compute.instance.MachineTypeRecommender",
+        "google.compute.instance.IdleResourceRecommender",
+        "google.compute.disk.IdleResourceRecommender",
+        "google.compute.address.IdleResourceRecommender",
+        "google.container.DiagnosisRecommender",
+    }
+)
+RECOMMENDER_ALLOWED_INSIGHT_TYPES: frozenset[str] = frozenset(
+    {
+        "google.container.DiagnosisInsight",
+    }
+)
+
+# `alpha services quota list` is held to the read the capacity skills and the stockout SOP give:
+# the compute service's quotas, for one project. `--consumer` also takes `folders/<id>` and
+# `organizations/<id>`, scopes above a project, and `--service` any API, so the verb without
+# these constraints would read further than any shipped caller asks. `--consumer` is a scope
+# selector, so it is refused on every other command too, as `--billing-account` is.
+_QUOTA_LIST_VERB = ("alpha", "services", "quota", "list")
+_QUOTA_SERVICE_FLAG = "--service"
+_QUOTA_CONSUMER_FLAG = "--consumer"
+QUOTA_LIST_ALLOWED_SERVICES: frozenset[str] = frozenset({"compute.googleapis.com"})
+# A project consumer: `projects/` and one project id, in the characters a project id takes
+# (plain, domain-scoped `example.com:p`, or numeric), or the `<project>` placeholder the
+# proxy's quota hint gives when it has no id to fill in (gcloud refuses it as an id). A
+# folder, an organization, a longer path, a dot segment or an escaped character is refused.
+QUOTA_PROJECT_CONSUMER_RE = re.compile(r"projects/(?:<project>|[a-z0-9](?:[a-z0-9.:-]*[a-z0-9])?)\Z")
+_QUOTA_SERVICE_RULE = "gcp.quota-service-required"
+_QUOTA_CONSUMER_RULE = "gcp.quota-consumer-project"
+
+# `--billing-account` names a scope above a project. _GCLOUD_FLAGS_WITH_VALUE is one list for every
+# command, so the flag `billing budgets list` requires was also read on every other allowlisted
+# command, and `logging read` takes it: with it the read is of a billing account's logs, where the
+# selectors beside it (--folder, --organization, --bucket, --view, --resource-names) were never
+# listed and stay refused. So the flag passes on the one command it was listed for and is refused
+# on every other read, which also keeps it from a command allowlisted later that happens to take
+# it. IAM is still the outer bound either way.
+_BILLING_ACCOUNT_FLAG = "--billing-account"
+_BILLING_ACCOUNT_VERB = ("billing", "budgets", "list")
+_BILLING_ACCOUNT_RULE_ID = "gcp.billing-account-forbidden"
+_BILLING_ACCOUNT_REASON = (
+    "--billing-account selects a billing account, a scope above a project, and is allowed on "
+    "`gcloud billing budgets list` only."
+)
+_BILLING_ACCOUNT_REMOVAL = "Remove it; to read one project's logs or resources, pass --project."
 
 # gcloud boolean global flags that do not consume the following argument.
 # These are enumerated from gcloud help and are boolean **at the global parser
@@ -809,6 +948,147 @@ _GCLOUD_FOURTH_WORD_VERBS = frozenset(
 )
 # The one rule whose refusal carries a render flag (``local_render``).
 KUBERNETES_READ_ONLY_RULE = "kubernetes.read-only"
+KUBERNETES_SECRET_READ_RULE = "kubernetes.secret-read-forbidden"
+_KUBECTL_SECRET_READ_VERBS: frozenset[tuple[str, ...]] = frozenset(
+    {("get",), ("describe",), ("events",), ("wait",)}
+)
+_KUBECTL_MANIFEST_INPUT_FLAGS: frozenset[str] = frozenset(
+    {"-f", "--filename", "-k", "--kustomize"}
+)
+_KUBECTL_SECRET_READ_MESSAGE = (
+    "Reading Kubernetes Secrets through the credential broker is refused; "
+    "route kubectl through kube-proxy to read redacted Secret metadata. "
+    + _ACTION_BOUNDARY_NOTICE
+)
+
+# `kubectl get --raw <path>` sends the path to the API server as it stands,
+# which is how the fleet collectors page a large kind 500 objects at a time
+# (collector_run.paged_list) instead of one `-A -o json` dump the broker's
+# output cap cuts. It is also the one read whose target the verb table above
+# cannot see: a raw path can name a subresource (`/proxy`, `/exec`, `/log`),
+# a single Secret, or an absolute URL. So the flag is held to one shape: a
+# relative collection path on an allowlisted kind, with the list verb's own
+# query keys and nothing else, on `get` alone. Checked once the verb has
+# passed the read table, so a refused raw read names this rule rather than
+# passing as a `get`, and a write carrying `--raw` is still refused as a write.
+KUBERNETES_RAW_PATH_RULE = "kubernetes.raw-path"
+KUBECTL_RAW_FLAG = "--raw"
+# The list verb's paging and selection parameters. `watch` is not here (it
+# holds a broker slot until the deadline), nor is anything a subresource takes.
+KUBECTL_RAW_QUERY_KEYS = frozenset(
+    {"limit", "continue", "labelSelector", "fieldSelector", "resourceVersion", "resourceVersionMatch"}
+)
+# The collections a raw read may page, as canonical cluster-wide paths; a
+# namespaced spelling (`/api/v1/namespaces/<ns>/pods`) is admitted when its
+# cluster-wide form is here. These are the kinds the fleet collectors and the
+# upgrade reports page through (collector_run.LIST_KINDS names each with its
+# group and version, and test_collector_run holds the two tables together).
+# `secrets` is never added: a raw read bypasses nothing else, and that is the
+# one kind whose body is a credential.
+KUBECTL_RAW_COLLECTIONS: frozenset[str] = frozenset(
+    {
+        "/api/v1/events",
+        "/api/v1/limitranges",
+        "/api/v1/namespaces",
+        "/api/v1/nodes",
+        "/api/v1/persistentvolumeclaims",
+        "/api/v1/persistentvolumes",
+        "/api/v1/pods",
+        "/api/v1/resourcequotas",
+        "/api/v1/serviceaccounts",
+        "/api/v1/services",
+        "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations",
+        "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
+        "/apis/apps/v1/daemonsets",
+        "/apis/apps/v1/deployments",
+        "/apis/apps/v1/replicasets",
+        "/apis/apps/v1/statefulsets",
+        "/apis/autoscaling/v2/horizontalpodautoscalers",
+        "/apis/batch/v1/cronjobs",
+        "/apis/batch/v1/jobs",
+        "/apis/discovery.k8s.io/v1/endpointslices",
+        # The metrics API's two collections: capacity-obtainability's SKILL.md
+        # reads node usage through `kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes`.
+        "/apis/metrics.k8s.io/v1beta1/nodes",
+        "/apis/metrics.k8s.io/v1beta1/pods",
+        "/apis/networking.k8s.io/v1/ingresses",
+        "/apis/networking.k8s.io/v1/networkpolicies",
+        # Istio's ServiceEntries, for fleet-audit §2.19: `v1` from Istio 1.22,
+        # `v1beta1` before it. No other Istio kind is admitted.
+        "/apis/networking.istio.io/v1/serviceentries",
+        "/apis/networking.istio.io/v1beta1/serviceentries",
+        "/apis/policy/v1/poddisruptionbudgets",
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        "/apis/rbac.authorization.k8s.io/v1/rolebindings",
+        "/apis/rbac.authorization.k8s.io/v1/roles",
+        "/apis/storage.k8s.io/v1/storageclasses",
+    }
+)
+# Config Connector's kinds, for fleet-audit §2.12 (kcc_health.py): the
+# collector finds them through discovery, a few hundred kinds across one API
+# group per Google Cloud service, so they are admitted by group rather than
+# listed. Every collection in a group ending in one of these suffixes may be
+# paged; a plain `kubectl get <kind> -A -o json` already reads the same
+# objects, so the raw path reads nothing a get does not.
+KUBECTL_RAW_GROUP_SUFFIXES: tuple[str, ...] = (".cnrm.cloud.google.com",)
+# Read-only endpoints that are not collections and that shipped skills name
+# verbatim: gke-upgrades reads the API server's own metrics through
+# `kubectl get --raw /metrics`. Admitted as exact paths, with no query, so the
+# rule keeps every other non-collection path (`/proxy`, `/exec`, `/logs`,
+# `/healthz` verbosity switches) closed. They are the shell role's: this
+# rule takes no role, so the broker's session walker and the profile
+# confinement refuse a `--raw` that names one (`kubectl_raw_endpoint`) before
+# the rule reads it.
+KUBECTL_RAW_ENDPOINTS: frozenset[str] = frozenset({"/metrics"})
+# One path segment as Kubernetes names resources and namespaces: lowercase
+# DNS-label characters, so `..`, an empty segment (`//`), a backslash, a
+# percent sign left after decoding, a scheme or a host all fail to match.
+_RAW_SEGMENT = r"[a-z0-9][a-z0-9-]*"
+_RAW_GROUP = r"[a-z0-9][a-z0-9.-]*"
+_RAW_VERSION = r"v[0-9]+(?:(?:alpha|beta)[0-9]+)?"
+_RAW_PATH_RE = re.compile(
+    rf"^(?P<prefix>/api/v1|/apis/(?P<group>{_RAW_GROUP})/{_RAW_VERSION})"
+    rf"(?:/namespaces/{_RAW_SEGMENT})?/(?P<resource>{_RAW_SEGMENT})$"
+)
+# What a selector or a continue token is made of once percent-decoded: label
+# and field selectors (`a.b/c!=d,e in (f,g)`), a resource version, a
+# base64 token. Nothing that re-shapes a URL.
+_RAW_QUERY_VALUE_RE = re.compile(r"^[A-Za-z0-9 _.,=:!/+()*-]*$")
+# The widest decimal an int64 `limit` can be (`metav1.ListOptions.Limit`); a
+# longer value is refused before `int()` reads it, because Python 3.11 raises
+# on a string past `sys.int_info.default_max_str_digits` and this policy
+# never raises.
+_RAW_LIMIT_MAX_DIGITS = 19
+# A percent-escape in a raw path or query, decoded here rather than by
+# `urllib.parse`: the conformance suite holds this module to imports that
+# cannot reach a file or a socket (tests/conformance, C3), and `urllib` is on
+# its list. The decoder below is `unquote` for the one job it has here: bytes
+# from each `%XX`, UTF-8 with replacement for what does not decode.
+_PERCENT_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+_PERCENT = "%"
+_PERCENT_ESCAPE_BASE = 16
+_PERCENT_DECODE_ENCODING = "utf-8"
+_PERCENT_DECODE_ERRORS = "replace"
+# The query string's separators, as `urllib.parse.parse_qsl` reads them: `&`
+# between pairs, `=` between a key and its value, `+` for a space.
+_QUERY_PAIR_SEPARATOR = "&"
+_QUERY_KEY_VALUE_SEPARATOR = "="
+_QUERY_PLUS = "+"
+_QUERY_SPACE = " "
+# What separates a raw value's path from its query.
+_RAW_QUERY_SEPARATOR = "?"
+_RAW_SHAPE = (
+    "kubectl get --raw reads one API collection: a relative /api/v1/<resource> or "
+    "/apis/<group>/<version>/<resource> path, optionally under /namespaces/<name>, on a "
+    "kind the fleet collectors page through or in a Config Connector group "
+    "(" + ", ".join(f"*{suffix}" for suffix in KUBECTL_RAW_GROUP_SUFFIXES) + "), "
+    "with only the list query keys "
+    + ", ".join(sorted(KUBECTL_RAW_QUERY_KEYS))
+    + "; or exactly "
+    + ", ".join(sorted(KUBECTL_RAW_ENDPOINTS))
+    + "."
+)
 
 
 def _gcloud_has_flags_file(argv: list[str]) -> str | None:
@@ -856,6 +1136,12 @@ def _gcloud_writes_a_file(argv: list[str]) -> str | None:
     return None
 
 
+def _gcloud_names_flag(argv: list[str], flag: str) -> bool:
+    """Whether any token is `flag` in either spelling. Any token, a flag's value included: gcloud
+    reads a token of that shape as the flag wherever it stands."""
+    return any(token.partition("=")[0] == flag for token in argv[1:])
+
+
 def _asset_search_type(argv: list[str]) -> str | None:
     """The value of --asset-types in either spelling, or None when absent or repeated with two values."""
     values: list[str] = []
@@ -865,6 +1151,44 @@ def _asset_search_type(argv: list[str]) -> str | None:
         elif token == _ASSET_SEARCH_TYPE_FLAG and i + 1 < len(argv):
             values.append(argv[i + 1])
     return values[0] if len(values) == 1 else None
+
+
+def _gcloud_single_flag_value(argv: list[str], flag: str) -> str | None:
+    """The single value supplied for `flag` in either spelling, or None when absent, empty, or repeated.
+
+    Walks argv with the same arity rules as `_gcloud_words_and_flag` so a value
+    belonging to another flag is not mistaken for `flag`, and also counts raw
+    token names across `argv[1:]` so a second occurrence hidden behind another
+    value-taking flag cannot smuggle a disallowed value past the check.
+    """
+    if sum(1 for token in argv[1:] if token.partition("=")[0] == flag) != 1:
+        return None
+    values: list[str | None] = []
+    index = 1
+    while index < len(argv):
+        token = argv[index]
+        if token.startswith("-"):
+            name, separator, value = token.partition("=")
+            if name in _GCLOUD_BOOLEAN_FLAGS:
+                index += 1
+                continue
+            if name in _GCLOUD_FLAGS_WITH_VALUE:
+                if name == flag:
+                    if separator:
+                        values.append(value)
+                    elif index + 1 < len(argv):
+                        values.append(argv[index + 1])
+                    else:
+                        values.append(None)
+                if not separator:
+                    index += 1
+                index += 1
+                continue
+            return None
+        index += 1
+    if len(values) != 1 or not values[0]:
+        return None
+    return values[0]
 
 
 def _gcloud_verb_tuple(words: list[str]) -> tuple[str, ...]:
@@ -1057,17 +1381,85 @@ def _misspelling_score(typed: list[str], command: list[str]) -> float | None:
     return best
 
 
-def _kubectl_verb_and_flag(argv: list[str]) -> tuple[tuple[str, ...] | None, str | None]:
-    """The kubectl verb sequence, and the offending unknown flag if any.
+def kubectl_canonical_flag_names(argv: list[str]) -> list[str]:
+    """A kubectl argv with every long flag's name in the spelling kubectl looks up.
 
-    Returns (verb, None) on success, or (None, flag_name) if the verb cannot be
-    read due to an unknown flag. None is a refusal rather than a shrug: an argv
-    whose verb cannot be found is an argv whose effect is unknown, and we deny it.
+    kubectl reads `_` in a long flag's name as `-` (see _LONG_FLAG_PREFIX), so
+    a table of hyphenated names matched against the argv as written reads
+    another command than the one kubectl runs: `get pods --cache_dir=/x` named
+    no refused flag. `_evaluate` judges the argv this returns, and then the
+    argv as written, so each table holds one spelling and sees both.
+
+    Only the name changes: the part of a `--` token before its first `=`. A
+    value, a bare word and a single-dash token are returned as they came, and
+    the result has the same length and order as the argv, so a caller's
+    indexes hold.
+
+    Every `--` token is read, a bare `--` does not end it, as the scans
+    below read every token: pflag takes the element after a value-taking flag
+    as its value even when that is `--`, so in `get -n -- --cache_dir=/x` the
+    flag after it is still a flag. A token that kubectl reads as a value (the
+    element after `-n`) and that starts with `--` gets its name part rewritten
+    here as well, which costs nothing: the scans already judge such a token as
+    the flag it may be, and this only makes them judge both spellings alike.
+
+    This is the policy's reading, not a rewrite of the command. The broker
+    runs the argv the caller sent, and kubectl applies the same mapping to it,
+    so the two agree on which flag each token names.
+    """
+    canonical = list(argv[:1])
+    for token in argv[1:]:
+        if token.startswith(_LONG_FLAG_PREFIX) and _FLAG_WORD_SEPARATOR_ALIAS in token:
+            name, separator, value = token.partition(_FLAG_VALUE_SEPARATOR)
+            token = name.replace(_FLAG_WORD_SEPARATOR_ALIAS, _FLAG_WORD_SEPARATOR) + separator + value
+        canonical.append(token)
+    return canonical
+
+
+def _kubectl_verb_and_flag(argv: list[str]) -> tuple[tuple[str, ...] | None, str | None]:
+    """The kubectl verb sequence as kubectl reads the argv, and the offending unknown flag if any.
+
+    `_kubectl_verb_and_flag_as_written` over the canonical flag names, so
+    `--request_timeout 5s delete pod x` reads as `delete`, the verb kubectl
+    runs. The broker and the runtime's refusal stop classify an argv with
+    this. `_evaluate` asks for both readings and takes a refusal from either.
+    """
+    return _kubectl_verb_and_flag_as_written(kubectl_canonical_flag_names(argv))
+
+
+def _kubectl_verb_and_flag_as_written(argv: list[str]) -> tuple[tuple[str, ...] | None, str | None]:
+    """The verb and the offending flag of `_kubectl_verb_walk`, with the names as written."""
+    verb, unknown_flag, _ = _kubectl_verb_walk(argv)
+    return verb, unknown_flag
+
+
+def _kubectl_verb_walk(argv: list[str]) -> tuple[tuple[str, ...] | None, str | None, int]:
+    """The kubectl verb sequence, the offending unknown flag if any, and where the walk stopped.
+
+    Returns (verb, None, stop) on success, or (None, flag_name, stop) if the
+    verb cannot be read due to an unknown flag. A None verb is a refusal rather
+    than a shrug: an argv whose verb cannot be found is an argv whose effect is
+    unknown, and we deny it.
+
+    An empty element where a verb word could stand also makes the verb
+    unreadable, (None, None, stop). cobra's stripFlags drops an empty argument
+    when it looks for the subcommand, so `cluster-info "" dump` ran `dump` and
+    `"" get pods` ran `get` on v1.36.7, while a walk that took the empty
+    string as a word read `("cluster-info", "")`. No command needs one there,
+    so it is refused, not skipped. An empty element that is a known flag's
+    value (`-n ""`) is that flag's value to both.
 
     This function applies the strict unknown-flag rule only to global flags
     (which come before the verb). Command-specific flags (which come after)
     cannot hide the verb, so we stop at the first one rather than skipping
     over it. This avoids false refusals for common commands like `kubectl logs -f`.
+
+    The third element, stop, is the index of the flag that stopped the search
+    for a second word, or len(argv) when nothing stopped it (a second word was
+    read, or the argv ended); with a None verb it is the index of the token
+    that made it unreadable. A one-word verb with a stop inside the argv has a
+    second word that is unknown, not absent: kubectl may still find one past
+    the flag. `_kubectl_refused_subcommand` reads the rest for that reason.
     """
     # Phase 1: Skip global flags until we find the first bare word (the verb).
     # Unknown flags are rejected; they could hide the verb.
@@ -1080,18 +1472,20 @@ def _kubectl_verb_and_flag(argv: list[str]) -> tuple[tuple[str, ...] | None, str
             # silently bypass this gate. A flag we don't recognize could be
             # anything; claim the verb is unreadable.
             if name not in _KUBECTL_FLAGS_WITH_VALUE and name not in _KUBECTL_BOOLEAN_FLAGS:
-                return None, name
+                return None, name, index
             if name in _KUBECTL_FLAGS_WITH_VALUE and not separator:
                 index += 1
             index += 1
             continue
+        if not token:
+            return None, None, index
         # Found the first bare word (the verb).
         word1 = token
         index += 1
         break
     else:
         # Reached end of argv without finding a bare word.
-        return None, None
+        return None, None, len(argv)
 
     # Phase 2: Look for a second bare word. Skip flags of known arity (we can
     # correctly consume their values), but stop dead on anything unrecognized.
@@ -1112,11 +1506,46 @@ def _kubectl_verb_and_flag(argv: list[str]) -> tuple[tuple[str, ...] | None, str
                 index += 1
             index += 1
             continue
+        if not token:
+            return None, None, index
         # Found a bare word (the subcommand).
         word2 = token
-        return (word1, word2), None
+        return (word1, word2), None, len(argv)
 
-    return (word1,), None
+    # Either the argv ran out (a detached value may have stepped past its end)
+    # or the loop broke on a flag it could not size, at `index`.
+    return (word1,), None, min(index, len(argv))
+
+
+def _kubectl_refused_subcommand(argv: list[str]) -> tuple[str, ...] | None:
+    """The KUBECTL_REFUSED_SUBCOMMANDS pair an argv may run, or None.
+
+    The pair the walk read, when it read both words. Otherwise the walk
+    stopped at a flag it cannot size before it found a second word, and the
+    first word alone says nothing about the second: kubectl resolves the
+    subcommand past such a flag. `cluster-info --output=json dump`,
+    `cluster-info -o json dump` and `cluster-info --namespaces x dump` each
+    ran `dump` on v1.36.7 while the walk read a bare, allowed `cluster-info`.
+    Which of the tokens after the flag kubectl takes as its value depends on
+    an arity this module does not know, so every one of them is a candidate,
+    and a refused pair that any reading could form is refused. A token the
+    walk did size (`cluster-info -n dump`, a namespace) is no candidate.
+
+    This is for a first word that is allowed on its own. A first word that is
+    not (`rollout`, `auth`, `config`) is refused when the walk stops, since
+    its one-word verb is on no list.
+    """
+    verb, _, stopped_at = _kubectl_verb_walk(argv)
+    if verb is None:
+        return None
+    if verb in KUBECTL_REFUSED_SUBCOMMANDS:
+        return verb
+    if len(verb) > 1:
+        return None
+    for token in argv[stopped_at:]:
+        if (verb[0], token) in KUBECTL_REFUSED_SUBCOMMANDS:
+            return (verb[0], token)
+    return None
 
 
 def _refuses_impersonation(argv: list[str]) -> str | None:
@@ -1159,9 +1588,10 @@ def _kubectl_has_kuberc(argv: list[str]) -> str | None:
     function sees nothing wrong with. Nothing in argv can express that, so it
     cannot be closed here. It is closed twice over in credential_proxy.py: the
     subprocess `HOME` is the sidecar-only state dir rather than the shared PVC,
-    so the agent cannot write the default path, and `KUBECTL_KUBERC=false` is
+    so the agent cannot write the default path, and `KUBERC=off` is
     set in `CommandExecutor.environment` so the feature is off regardless of
-    what appears there. The second of those exists because the first is
+    what appears there (kubectl 1.38 no longer reads `KUBECTL_KUBERC=false`,
+    which is set beside it for an older binary). The second of those exists because the first is
     deployment geometry, and geometry changes without anyone thinking to
     re-check this file.
     """
@@ -1263,6 +1693,186 @@ def _kubectl_refuses_identity_change(argv: list[str]) -> str | None:
     return None
 
 
+def _kubectl_raw_values(argv: list[str]) -> list[str | None]:
+    """Every value given to `--raw`, in order; None for a `--raw` with none.
+
+    Every token is read, as _kubectl_refuses_identity_change reads them: a
+    `--` does not end the scan, because pflag takes the next argv element as
+    a value-taking flag's value even when it is `--`, so in
+    `kubectl get -n -- --raw /api/v1/secrets` the `--` is the namespace and
+    the `--raw` after it is parsed as the flag. A scan that stopped there
+    saw no `--raw` and the read ran unjudged. `get` gives a real `--` no
+    meaning either (a `--raw` after one is a resource name kubectl cannot
+    resolve), so reading past it refuses nothing that would have run.
+    """
+    values: list[str | None] = []
+    index = 1
+    while index < len(argv):
+        token = argv[index]
+        name, separator, value = token.partition("=")
+        if name == KUBECTL_RAW_FLAG:
+            if separator:
+                values.append(value)
+            elif index + 1 < len(argv):
+                values.append(argv[index + 1])
+                index += 1
+            else:
+                values.append(None)
+        index += 1
+    return values
+
+
+def _percent_decode(text: str) -> str:
+    """`urllib.parse.unquote` without the import: every `%XX` becomes its byte,
+    the rest is UTF-8, and a sequence that is not valid UTF-8 decodes with
+    replacement characters, as `unquote` does."""
+    if _PERCENT not in text:
+        return text
+    raw = bytearray()
+    index = 0
+    for match in _PERCENT_ESCAPE_RE.finditer(text):
+        raw += text[index:match.start()].encode(_PERCENT_DECODE_ENCODING)
+        raw.append(int(match.group()[len(_PERCENT):], _PERCENT_ESCAPE_BASE))
+        index = match.end()
+    raw += text[index:].encode(_PERCENT_DECODE_ENCODING)
+    return raw.decode(_PERCENT_DECODE_ENCODING, _PERCENT_DECODE_ERRORS)
+
+
+def _query_pairs(query: str) -> list[tuple[str, str]]:
+    """`urllib.parse.parse_qsl(query, keep_blank_values=True)` without the
+    import: pairs split on `&`, a pair without `=` is a key with an empty
+    value, an empty pair is skipped, and `+` then `%XX` decode in both halves."""
+    pairs: list[tuple[str, str]] = []
+    for pair in query.split(_QUERY_PAIR_SEPARATOR):
+        if not pair:
+            continue
+        key, _, item = pair.partition(_QUERY_KEY_VALUE_SEPARATOR)
+        pairs.append((
+            _percent_decode(key.replace(_QUERY_PLUS, _QUERY_SPACE)),
+            _percent_decode(item.replace(_QUERY_PLUS, _QUERY_SPACE)),
+        ))
+    return pairs
+
+
+def kubectl_raw_endpoint(value: str) -> str | None:
+    """The exact endpoint in KUBECTL_RAW_ENDPOINTS a `--raw` value names once
+    its path is percent-decoded, or None when it names a collection or nothing
+    the rule knows. The query is not read: `/metrics?watch=true` names
+    `/metrics`, and the rule refuses the query on its own. The broker's
+    session walker and the profile confinement keep the endpoints to the shell
+    role through this reader, so `/%6detrics` is `/metrics` to all three."""
+    path, _, _ = value.partition(_RAW_QUERY_SEPARATOR)
+    decoded = _percent_decode(path)
+    return decoded if decoded in KUBECTL_RAW_ENDPOINTS else None
+
+
+def _kubectl_raw_path_problem(value: str | None) -> str | None:
+    """Why one `--raw` value is not a paged collection read, or None when it is."""
+    if value is None:
+        return "--raw was given no path"
+    path, _, query = value.partition(_RAW_QUERY_SEPARATOR)
+    decoded = _percent_decode(path)
+    if decoded in KUBECTL_RAW_ENDPOINTS:
+        return None if not query else f"{decoded} takes no query"
+    match = _RAW_PATH_RE.fullmatch(decoded)
+    if match is None:
+        return f"{decoded!r} is not a relative collection path"
+    collection = f"{match.group('prefix')}/{match.group('resource')}"
+    group = match.group("group")
+    if collection not in KUBECTL_RAW_COLLECTIONS and not (
+        group is not None and group.endswith(KUBECTL_RAW_GROUP_SUFFIXES)
+    ):
+        return f"{collection} is not a collection a raw read may page"
+    seen: set[str] = set()
+    for key, item in _query_pairs(query):
+        if key not in KUBECTL_RAW_QUERY_KEYS:
+            return f"query key {key!r} is not a list parameter"
+        if key in seen:
+            return f"query key {key!r} is repeated"
+        seen.add(key)
+        if not _RAW_QUERY_VALUE_RE.fullmatch(item):
+            return f"query value for {key!r} carries characters a selector or token does not"
+        if key == "limit" and not (
+            item.isdigit() and len(item) <= _RAW_LIMIT_MAX_DIGITS and int(item) > 0
+        ):
+            return f"limit is not a positive integer of at most {_RAW_LIMIT_MAX_DIGITS} digits"
+    return None
+
+
+def _kubectl_raw_refusal(argv: list[str], verb: tuple[str, ...]) -> Decision | None:
+    """The raw-path refusal for argv, or None when it carries no `--raw` or a
+    permitted one. Every occurrence is judged: kubectl resolves a repeated
+    flag last-wins, and a permitted first value must not vouch for the second."""
+    values = _kubectl_raw_values(argv)
+    if not values:
+        return None
+    if verb[:1] != ("get",):
+        problem = f"--raw is admitted on get alone, not on {' '.join(verb)}"
+    else:
+        problem = next((p for p in map(_kubectl_raw_path_problem, values) if p is not None), None)
+    if problem is None:
+        return None
+    return Decision(
+        allowed=False,
+        rule_id=KUBERNETES_RAW_PATH_RULE,
+        message=f"{_RAW_SHAPE} Refused: {problem}. {_ACTION_BOUNDARY_NOTICE}",
+        verb_tuple=verb,
+        offending_flag=KUBECTL_RAW_FLAG,
+    )
+
+
+def _names_secret_resource(target: str) -> bool:
+    """Return True when any comma-separated segment of target names a Secret resource."""
+    for part in target.split(","):
+        kind = part.partition("/")[0].lower()
+        if kind in ("secret", "secrets") or kind.startswith(("secret.", "secrets.")):
+            return True
+    return False
+
+
+def _kubectl_secret_read_refusal(argv: list[str], verb: tuple[str, ...]) -> Decision | None:
+    """Refuse Secret reads and file-sourced resource targets on brokered kubectl reads.
+
+    The credential broker does not redact Secret payloads when it runs kubectl on
+    behalf of `/v1/exec` callers. Only `kube-proxy` strips `.data` and
+    `.stringData`, so the broker command policy refuses `Secret` reads and
+    `-f`/`-k` manifest inputs on `get`, `describe`, `events`, and `wait`.
+    """
+    if verb[:1] not in _KUBECTL_SECRET_READ_VERBS:
+        return None
+    for token in argv[1:]:
+        name, separator, value = token.partition("=")
+        if name in _KUBECTL_MANIFEST_INPUT_FLAGS:
+            return Decision(
+                allowed=False,
+                rule_id=KUBERNETES_SECRET_READ_RULE,
+                message=_KUBECTL_SECRET_READ_MESSAGE,
+                verb_tuple=verb,
+                offending_flag=name,
+            )
+        if len(token) > 2 and token.startswith("-") and not token.startswith("--"):
+            for character in token[1:]:
+                if character in ("f", "k"):
+                    return Decision(
+                        allowed=False,
+                        rule_id=KUBERNETES_SECRET_READ_RULE,
+                        message=_KUBECTL_SECRET_READ_MESSAGE,
+                        verb_tuple=verb,
+                        offending_flag=f"-{character}",
+                    )
+                if character not in _KUBECTL_BOOLEAN_SHORTHANDS:
+                    break
+        target = value if (separator and name == "--for") else (token if not token.startswith("-") else "")
+        if target and _names_secret_resource(target):
+            return Decision(
+                allowed=False,
+                rule_id=KUBERNETES_SECRET_READ_RULE,
+                message=_KUBECTL_SECRET_READ_MESSAGE,
+                verb_tuple=verb,
+            )
+    return None
+
+
 def _kubectl_refuses_file_write(argv: list[str]) -> str | None:
     """Return the offending sidecar-filesystem-writing flag, or None."""
     for token in argv[1:]:
@@ -1295,6 +1905,7 @@ def local_render(argv: list[str]) -> bool:
     here; the policy refuses the write either way, the runtime appends
     guidance instead of halting.
     """
+    argv = kubectl_canonical_flag_names(argv)
     own = argv[: argv.index("--")] if "--" in argv else argv
     dry_runs = [t for t in own if t == "--dry-run" or t.startswith("--dry-run=")]
     if dry_runs and dry_runs[-1].partition("=")[2].lower() not in _DRY_RUN_WRITE_VALUES:
@@ -1306,6 +1917,118 @@ def local_render(argv: list[str]) -> bool:
     verb, _ = _kubectl_verb_and_flag(argv)
     return verb is not None and verb[:2] == ("apply", _LOCAL_RENDER_SUBCOMMAND)
 
+
+# The kubectl verbs that change state (``debug`` starts a pod or container), and
+# the verbs whose second word decides. A ``kubernetes.read-only`` refusal of one
+# of these, not a local render, is a definitive write refusal: the broker marks
+# its refusal body so (credential_proxy.read_only_refusal, ``write_refusal``),
+# and a profile worker stops its task on the in-pod client's record of it. The
+# Hermes runtime's text stop holds the same two tables
+# (deploy/docker/patches/permission_refusal_stop.py MUTATING_VERBS and
+# MUTATING_SUBVERBS); test_permission_refusal_stop holds them equal.
+KUBECTL_MUTATING_VERBS = frozenset({
+    "scale", "patch", "edit", "apply", "replace", "autoscale", "annotate", "label", "create",
+    "delete", "set", "run", "expose", "cordon", "uncordon", "drain", "taint", "debug",
+})
+KUBECTL_MUTATING_SUBVERBS: dict[str, frozenset[str]] = {
+    "rollout": frozenset({"restart", "undo", "pause", "resume"}),
+    "auth": frozenset({"reconcile"}),
+    "certificate": frozenset({"approve", "deny"}),
+}
+
+
+def _short_help_cluster(token: str) -> bool:
+    """Whether ``token`` is a short-flag cluster carrying the help letter (`-hv=9`).
+
+    Plain string parsing: one dash, then ASCII letters up to an optional `=`.
+    """
+    if not token.startswith("-") or token.startswith("--"):
+        return False
+    letters = token[1:].split("=", 1)[0]
+    return letters.isascii() and letters.isalpha() and "h" in letters
+
+
+def kubectl_definitive_write(argv: list[str]) -> tuple[str, ...] | None:
+    """The verb words of a kubectl ``argv`` that tries a change, or None.
+
+    A mutating verb as the policy resolves it, that is not a local render.
+    The verb words alone (one, or two for a verb whose second word decides),
+    never the object they name. A policy rule that refuses such an argv has
+    refused a write outright, whichever rule it is.
+    """
+    if not argv or argv[0] != "kubectl" or local_render(argv):
+        return None
+    own = argv[: argv.index("--")] if "--" in argv else argv
+    # The verb parser stops at the first flag it can't size, so `apply -f m.yaml
+    # view-last-applied` reads as `apply`, though kubectl skips the flag and
+    # runs the read. A help flag inside a short cluster (`-hv=9`) also only
+    # prints help. Neither is marked: a missed mark only lets the task run on.
+    if _LOCAL_RENDER_SUBCOMMAND in own[1:] or any(_short_help_cluster(t) for t in own[1:]):
+        return None
+    verb, _ = _kubectl_verb_and_flag(argv)
+    if not kubectl_verb_is_mutating(verb):
+        return None
+    return verb[:2] if verb[0] in KUBECTL_MUTATING_SUBVERBS else verb[:1]
+
+
+def kubectl_verb_is_mutating(verb_words) -> bool:
+    """Whether the kubectl verb the policy resolved (``Decision.verb_tuple``) changes state."""
+    if not verb_words:
+        return False
+    head = verb_words[0]
+    if head in KUBECTL_MUTATING_SUBVERBS:
+        return len(verb_words) > 1 and verb_words[1] in KUBECTL_MUTATING_SUBVERBS[head]
+    return head in KUBECTL_MUTATING_VERBS
+
+
+# The kube-proxy modes under which a session pod's mutating kubectl call can
+# only fail (k8s-api-proxy/pkg/k8sapiproxy/policy.go). Under read-only-dry-run
+# kube-proxy lets a server-side dry run through only for create, update and
+# patch (`dryRunVerbs`), and on the status and scale subresources, so only a
+# kubectl verb that sends one of those is not an attempted change when it dry
+# runs on the server.
+KUBE_PROXY_MODE_READ_ONLY = "read-only"
+KUBE_PROXY_MODE_READ_ONLY_DRY_RUN = "read-only-dry-run"
+_SERVER_DRY_RUN = "server"
+# The kubectl verbs whose server-side dry run kube-proxy lets through under
+# read-only-dry-run: each sends a create, an update or a patch, or writes the
+# scale subresource. Not here, so still an attempted change when it dry runs:
+# `delete` (a DELETE), `drain` (a create on pods/eviction), `debug` (the
+# ephemeralcontainers subresource) and `certificate approve|deny` (the approval
+# subresource), which kube-proxy refuses in that mode as in read-only.
+_KUBECTL_SERVER_DRY_RUN_PASSES = frozenset({
+    "scale", "patch", "edit", "apply", "replace", "autoscale", "annotate", "label", "create",
+    "set", "run", "expose", "cordon", "uncordon", "taint", "rollout", "auth",
+})
+
+
+def kubectl_write_attempt(argv: list[str], proxy_mode: str) -> tuple[str, ...] | None:
+    """The verb of a kubectl ``argv`` that tries a change ``proxy_mode`` refuses, or None.
+
+    Reads the argv alone, never what the command printed. A definitive write
+    as ``kubectl_definitive_write`` has it (a mutating verb, not a local
+    render or a misread read); under ``read-only-dry-run`` a server-side dry
+    run of a verb kube-proxy lets through in that mode (create, update, patch,
+    or the scale subresource) is not one, and any other verb's still is. Any mode but the two read-only
+    ones answers None, so a proxy that allows writes never makes a failed
+    write look refused.
+    """
+    if proxy_mode not in (KUBE_PROXY_MODE_READ_ONLY, KUBE_PROXY_MODE_READ_ONLY_DRY_RUN):
+        return None
+    verb = kubectl_definitive_write(argv)
+    if verb is None:
+        return None
+    if proxy_mode == KUBE_PROXY_MODE_READ_ONLY_DRY_RUN:
+        argv = kubectl_canonical_flag_names(argv)
+        own = argv[: argv.index("--")] if "--" in argv else argv
+        dry_runs = [t for t in own if t == "--dry-run" or t.startswith("--dry-run=")]
+        if (
+            dry_runs
+            and dry_runs[-1].partition("=")[2].lower() == _SERVER_DRY_RUN
+            and verb[0] in _KUBECTL_SERVER_DRY_RUN_PASSES
+        ):
+            return None
+    return verb
 
 def _refused_flags(tool: str) -> frozenset[str]:
     """Every flag the policy refuses by name for `tool`, whatever the command."""
@@ -1505,13 +2228,30 @@ def evaluate(argv: list[str]) -> Decision:
     return _evaluate(argv)
 
 
-def _evaluate(argv: list[str], readings: bool = True) -> Decision:
+def _evaluate(argv: list[str], readings: bool = True, as_written: bool = False) -> Decision:
     """Allow or refuse a command on read-only grounds.
 
-    Never raises. Anything unrecognised is refused.
+    Never raises. Anything unrecognised is refused. `as_written` judges a
+    kubectl argv's flag names as they are spelled, with no second reading;
+    only this function passes it, for the two readings it compares.
     """
     if not argv or argv[0] not in _GOVERNED_TOOLS:
         return _ALLOWED
+
+    if argv[0] == "kubectl" and not as_written:
+        # Before the first check that reads a flag name, the impersonation
+        # one included. The checks below match names as they find them, so
+        # they are run on kubectl's reading of the argv first (`--as_group`
+        # is `--as-group`), and then, only if that is allowed, on the argv as
+        # written. A refusal of either refuses the command: nothing is allowed
+        # in an underscore spelling that is refused in the hyphenated one, and
+        # nothing refused as written (`--request_timeout` ahead of the verb,
+        # a flag the verb walk cannot size) is allowed by the other reading.
+        canonical = kubectl_canonical_flag_names(argv)
+        decision = _evaluate(canonical, readings, as_written=True)
+        if decision.allowed and canonical != argv:
+            return _evaluate(argv, readings, as_written=True)
+        return decision
 
     impersonation_flag = _refuses_impersonation(argv)
     if impersonation_flag:
@@ -1565,7 +2305,7 @@ def _evaluate(argv: list[str], readings: bool = True) -> Decision:
                 file_write_flag,
             )
 
-        verb, unknown_flag = _kubectl_verb_and_flag(argv)
+        verb, unknown_flag = _kubectl_verb_and_flag_as_written(argv)
         if verb is None:
             return Decision(
                 allowed=False,
@@ -1573,15 +2313,24 @@ def _evaluate(argv: list[str], readings: bool = True) -> Decision:
                 message="Could not identify a kubectl verb, so the command was refused.",
                 offending_flag=unknown_flag,
             )
-        if verb in KUBECTL_REFUSED_SUBCOMMANDS:
+        # Not `verb in KUBECTL_REFUSED_SUBCOMMANDS`: a flag between the two
+        # words stops the walk at the first, and kubectl runs the second.
+        refused_subcommand = _kubectl_refused_subcommand(argv)
+        if refused_subcommand is not None:
             return Decision(
                 allowed=False,
                 rule_id=KUBERNETES_READ_ONLY_RULE,
                 message=_KUBECTL_READ_ONLY_MESSAGE,
-                verb_tuple=verb,
+                verb_tuple=refused_subcommand,
             )
         if verb in KUBECTL_READ_VERBS or verb[:1] in KUBECTL_READ_VERBS:
-            return _ALLOWED
+            # A read verb's `--raw` is the one target the verb table cannot
+            # see; a write's is refused with the write, below.
+            raw_refusal = _kubectl_raw_refusal(argv, verb)
+            if raw_refusal is not None:
+                return raw_refusal
+            secret_refusal = _kubectl_secret_read_refusal(argv, verb)
+            return _ALLOWED if secret_refusal is None else secret_refusal
         return Decision(
             allowed=False,
             rule_id=KUBERNETES_READ_ONLY_RULE,
@@ -1700,6 +2449,63 @@ def _evaluate(argv: list[str], readings: bool = True) -> Decision:
                 offending_flag=_ASSET_SEARCH_TYPE_FLAG,
             )
 
+        if (
+            tuple(words[: len(_RECOMMENDER_RECOMMENDATIONS_LIST_VERB)]) == _RECOMMENDER_RECOMMENDATIONS_LIST_VERB
+            and _gcloud_single_flag_value(argv, _RECOMMENDER_FLAG) not in RECOMMENDER_ALLOWED_RECOMMENDERS
+        ):
+            allowed = ", ".join(sorted(RECOMMENDER_ALLOWED_RECOMMENDERS))
+            return Decision(
+                allowed=False,
+                rule_id=_RECOMMENDER_TYPE_REQUIRED_RULE,
+                message=(
+                    "recommender recommendations list is restricted to the audit recommenders: pass "
+                    f"one {_RECOMMENDER_FLAG} value from {{{allowed}}}. Every other recommender stays "
+                    "closed to the sandbox."
+                ),
+                offending_flag=_RECOMMENDER_FLAG,
+            )
+
+        if (
+            tuple(words[: len(_RECOMMENDER_INSIGHTS_LIST_VERB)]) == _RECOMMENDER_INSIGHTS_LIST_VERB
+            and _gcloud_single_flag_value(argv, _INSIGHT_TYPE_FLAG) not in RECOMMENDER_ALLOWED_INSIGHT_TYPES
+        ):
+            allowed = ", ".join(sorted(RECOMMENDER_ALLOWED_INSIGHT_TYPES))
+            return Decision(
+                allowed=False,
+                rule_id=_INSIGHT_TYPE_REQUIRED_RULE,
+                message=(
+                    "recommender insights list is restricted to the upgrade-readiness insight type: pass "
+                    f"one {_INSIGHT_TYPE_FLAG} value from {{{allowed}}}. Every other insight type stays "
+                    "closed to the sandbox."
+                ),
+                offending_flag=_INSIGHT_TYPE_FLAG,
+            )
+
+        if tuple(words[: len(_QUOTA_LIST_VERB)]) == _QUOTA_LIST_VERB:
+            if _gcloud_single_flag_value(argv, _QUOTA_SERVICE_FLAG) not in QUOTA_LIST_ALLOWED_SERVICES:
+                allowed = ", ".join(sorted(QUOTA_LIST_ALLOWED_SERVICES))
+                return Decision(
+                    allowed=False,
+                    rule_id=_QUOTA_SERVICE_RULE,
+                    message=(
+                        "alpha services quota list is restricted to the capacity reads: pass one "
+                        f"{_QUOTA_SERVICE_FLAG} value from {{{allowed}}}."
+                    ),
+                    offending_flag=_QUOTA_SERVICE_FLAG,
+                )
+            consumer = _gcloud_single_flag_value(argv, _QUOTA_CONSUMER_FLAG)
+            if consumer is None or not QUOTA_PROJECT_CONSUMER_RE.match(consumer):
+                return Decision(
+                    allowed=False,
+                    rule_id=_QUOTA_CONSUMER_RULE,
+                    message=(
+                        "alpha services quota list reads one project's quotas: pass one "
+                        f"{_QUOTA_CONSUMER_FLAG}=projects/<project-id>. A folder or organization "
+                        "consumer is a scope above a project and stays closed to the sandbox."
+                    ),
+                    offending_flag=_QUOTA_CONSUMER_FLAG,
+                )
+
         if not _gcloud_is_read_only(words):
             nearest = _nearest_gcloud_read(words)
             return Decision(
@@ -1708,6 +2514,30 @@ def _evaluate(argv: list[str], readings: bool = True) -> Decision:
                 message=_GCLOUD_READ_ONLY_MESSAGE
                 + (_NEAREST_READ_HINT.format(command=nearest) if nearest else ""),
                 verb_tuple=_gcloud_verb_tuple(words),
+            )
+
+        # Only on a command the lines above found to be an allowed read, so a write keeps its own
+        # refusal.
+        if (
+            _gcloud_names_flag(argv, _QUOTA_CONSUMER_FLAG)
+            and tuple(words[: len(_QUOTA_LIST_VERB)]) != _QUOTA_LIST_VERB
+        ):
+            return Decision(
+                allowed=False,
+                rule_id=_QUOTA_CONSUMER_RULE,
+                message=f"{_QUOTA_CONSUMER_FLAG} selects a quota consumer and is allowed on `gcloud alpha services quota list` only.",
+                offending_flag=_QUOTA_CONSUMER_FLAG,
+            )
+        if (
+            _gcloud_names_flag(argv, _BILLING_ACCOUNT_FLAG)
+            and tuple(words[: len(_BILLING_ACCOUNT_VERB)]) != _BILLING_ACCOUNT_VERB
+        ):
+            return _flag_refusal(
+                argv,
+                _BILLING_ACCOUNT_RULE_ID,
+                _BILLING_ACCOUNT_REASON,
+                _BILLING_ACCOUNT_REMOVAL,
+                _BILLING_ACCOUNT_FLAG,
             )
         return _ALLOWED
 

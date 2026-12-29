@@ -47,23 +47,23 @@ func layoutOf(r chatmsg.Reading) *chatmsg.Message {
 
 // readChat reads carrier c's chat message out of parts, logging and counting
 // what it dropped.
-func (g *Gateway) readChat(conversation, taskID string, c chatmsg.Carrier, parts []lib.Part) chatmsg.Reading {
+func (g *Gateway) readChat(rec *SessionRecord, taskID string, c chatmsg.Carrier, parts []lib.Part) chatmsg.Reading {
 	r := chatmsg.Read(c, parts)
-	g.noteChatProblems(conversation, taskID, c, r)
+	g.noteChatProblems(rec, taskID, c, r)
 	return r
 }
 
 // readChatArtifact is readChat for a result or turn published in chunks,
 // whose chat message rides only its last chunk.
-func (g *Gateway) readChatArtifact(conversation, taskID string, c chatmsg.Carrier, chunks []lib.ArtifactUpdate) chatmsg.Reading {
+func (g *Gateway) readChatArtifact(rec *SessionRecord, taskID string, c chatmsg.Carrier, chunks []lib.ArtifactUpdate) chatmsg.Reading {
 	r := chatmsg.ReadArtifact(c, chunks)
-	g.noteChatProblems(conversation, taskID, c, r)
+	g.noteChatProblems(rec, taskID, c, r)
 	return r
 }
 
 // noteChatProblems logs each rule a reading broke, and counts the reading
 // once as invalid when it broke any: the spec's "logged and counted".
-func (g *Gateway) noteChatProblems(conversation, taskID string, c chatmsg.Carrier, r chatmsg.Reading) {
+func (g *Gateway) noteChatProblems(rec *SessionRecord, taskID string, c chatmsg.Carrier, r chatmsg.Reading) {
 	if len(r.Problems) == 0 {
 		return
 	}
@@ -71,7 +71,7 @@ func (g *Gateway) noteChatProblems(conversation, taskID string, c chatmsg.Carrie
 	what := chatDroppedWhat(c, r)
 	for _, p := range r.Problems {
 		g.log.Warn(what,
-			"conversation", conversation, "taskId", taskID, "carrier", string(c),
+			"conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "carrier", string(c),
 			"rule", truncateRunes(p.Error(), chatProblemMax))
 	}
 }
@@ -96,6 +96,9 @@ func chatDroppedWhat(c chatmsg.Carrier, r chatmsg.Reading) string {
 // exactly the post the relay made before chat messages existed. An answer
 // marked for feedback keeps the mark on the text too, on its last chunk.
 func (g *Gateway) postMessage(conversation string, m OutMessage) {
+	if g.unpostableTrigger(conversation) {
+		return
+	}
 	if m.Chat != nil && strings.TrimSpace(m.Text) != "" {
 		_, err := g.adapter.PostMessage(conversation, m)
 		if g.chatOutcome(conversation, err) {
@@ -106,21 +109,92 @@ func (g *Gateway) postMessage(conversation string, m OutMessage) {
 		g.post(conversation, m.Text)
 		return
 	}
-	chunks := chatChunks(m.Text, discordChunk)
+	chunks := chatChunks(m.Text, pieceSizeOf(g.adapter, conversation))
 	last := len(chunks) - 1
-	for _, chunk := range chunks[:last] {
-		if _, err := g.adapter.Post(conversation, chunk); err != nil {
-			g.log.Error("post failed", "conversation", conversation, "err", err)
+	for i, chunk := range chunks[:last] {
+		if _, err := g.postChunk(conversation, chunk, i > 0); err != nil {
+			g.log.Error("post failed", "conversation", conversation, ratedLogKey(m.Feedback), m.Feedback, "err", err)
 			return
 		}
 	}
 	// A backend that draws no rating controls posts the text as Post would
 	// (postTextOnly); one whose API refuses them leaves the chunk to Post.
-	if _, err := g.adapter.PostMessage(conversation, OutMessage{Text: chunks[last], Feedback: m.Feedback}); err != nil {
+	if _, err := g.adapter.PostMessage(conversation, OutMessage{Text: chunks[last], Feedback: m.Feedback, Continues: last > 0}); err != nil {
 		g.log.Warn("posting an answer's last chunk with its rating controls failed; posting it as text",
-			"conversation", conversation, "err", err)
+			"conversation", conversation, ratedLogKey(m.Feedback), m.Feedback, "err", err)
 		g.post(conversation, chunks[last])
 	}
+}
+
+// answerLineFor is the live message a completed task ends on a backend
+// that answers on the line (LineAnswerer): the task's own line, or the
+// line of a delegating turn whose child took the active task; "" when the
+// backend posts its answers, the task has no line (its placeholder post
+// failed, or the backend shows the status itself), or its requester asked
+// to stop it (TaskRef.Canceled): that line says "cancel sent", a later
+// stale press rewrites it as canceled (chatStopStale), and an
+// acknowledgement there could be written over, so such a task keeps the
+// post and the terminal edit.
+func (g *Gateway) answerLineFor(rec *SessionRecord, taskID string) string {
+	answerer, ok := g.adapter.(LineAnswerer)
+	if !ok || !answerer.AnswersOnLine(rec.Key) {
+		return ""
+	}
+	ref, known := rec.TaskRefFor(taskID)
+	if known && ref.Canceled {
+		return ""
+	}
+	if active := rec.ActiveTask; active != nil && active.TaskID == taskID {
+		return active.StatusMsgID
+	}
+	if known {
+		return ref.StatusMsgID
+	}
+	return ""
+}
+
+// answersWholeOnLine reports a direct answer the backend takes whole on the
+// task's live message (WholeLineAnswerer): one within the backend's piece
+// size (PieceSizer), so the edit carries all of it. A longer one posts, in
+// pieces, and the line ends as lineDoneMark.
+func (g *Gateway) answersWholeOnLine(conversation string, m OutMessage) bool {
+	answerer, ok := g.adapter.(WholeLineAnswerer)
+	if !ok || !answerer.AnswersWholeOnLine(conversation) {
+		return false
+	}
+	// Bytes, the unit chatChunks, truncateRunes and the Teams activity
+	// budget measure in: counted in runes, a long answer in a multi-byte
+	// script would fit the piece and overflow the activity.
+	return len(m.Text) <= pieceSizeOf(g.adapter, conversation)
+}
+
+// answerOnLine edits messageID, the task's live message, into m, the
+// acknowledgement of a turn that handed the ask to cards: laid out when m
+// carries a chat message the backend lays out, as text otherwise. The edit
+// carries no Stop, so the control comes off as at the terminal edit, and
+// it carries m's feedback mark, so a whole answer taken on the line
+// (WholeLineAnswerer) is rated as a posted one is; an acknowledgement has
+// none. It reports whether the line carries the acknowledgement. An edit that does
+// not land (a refused layout retries as text first, as a refused post does)
+// posts m as postMessage would, without a layout the edit already had
+// refused, and reports false, so the caller makes the terminal edit. taskID
+// and correlationID name the task of the line on the log line of such an edit.
+func (g *Gateway) answerOnLine(conversation, messageID string, m OutMessage, taskID, correlationID string) bool {
+	if m.Chat != nil && strings.TrimSpace(m.Text) != "" {
+		err := g.adapter.EditMessage(conversation, messageID, OutMessage{Text: m.Text, Chat: m.Chat, Feedback: m.Feedback})
+		if g.chatOutcome(conversation, err) {
+			return true
+		}
+		if errors.Is(err, ErrLayoutRefused) {
+			m.Chat = nil
+		}
+	}
+	if err := g.adapter.EditMessage(conversation, messageID, OutMessage{Text: m.Text, Feedback: m.Feedback}); err != nil {
+		g.log.Warn("editing the acknowledgement onto the task's line failed; posting it", "conversation", conversation, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
+		g.postMessage(conversation, m)
+		return false
+	}
+	return true
 }
 
 // chatOutcome counts what became of one chat message the adapter was handed,
@@ -150,13 +224,15 @@ func (g *Gateway) chatOutcome(conversation string, err error) bool {
 // chat message to lay out, is the text edit the relay always made. One that
 // was laid out and has none now is replaced by its text, layout cleared. A
 // chat message the adapter will not lay out falls back to the text edit.
-func (g *Gateway) renderLine(conversation, messageID, line string, rs *relayState) bool {
-	line = truncateRunes(line, discordChunk)
+// stop is editLine's: the running task's id keeps the Stop control on its
+// line, and none takes it off at the terminal.
+func (g *Gateway) renderLine(conversation, messageID, line string, rs *relayState, stop string) bool {
+	line = truncateRunes(line, pieceSizeOf(g.adapter, conversation))
 	if rs.lineTextOnly || (rs.lineChat == nil && !rs.lineLaidOut) {
-		return g.editLine(conversation, messageID, line)
+		return g.editLine(conversation, messageID, line, stop)
 	}
 	if rs.lineChat != nil {
-		err := g.adapter.EditMessage(conversation, messageID, OutMessage{Text: line, Chat: rs.lineChat})
+		err := g.adapter.EditMessage(conversation, messageID, OutMessage{Text: line, Chat: rs.lineChat, Stop: stop})
 		if g.chatOutcome(conversation, err) {
 			rs.lineLaidOut = true
 			return true
@@ -182,12 +258,12 @@ func (g *Gateway) renderLine(conversation, messageID, line string, rs *relayStat
 				// message changed, and this backend did not lay it out.
 				return true
 			}
-			return g.editLine(conversation, messageID, line)
+			return g.editLine(conversation, messageID, line, stop)
 		}
 	}
 	// The line shows a layout it should not any more: replace it whole.
-	if err := g.adapter.EditMessage(conversation, messageID, OutMessage{Text: line}); err != nil {
-		g.log.Warn("rolling line edit failed", "conversation", conversation, "err", err)
+	if err := g.adapter.EditMessage(conversation, messageID, OutMessage{Text: line, Stop: stop}); err != nil {
+		g.log.Warn("rolling line edit failed", "conversation", conversation, taskAttr(stop), "err", err)
 		return false
 	}
 	rs.lineLaidOut = false
@@ -217,12 +293,12 @@ func lineKey(line string, rs *relayState) string {
 // (assertion 27) cannot be applied to it: a chat message an executor put on
 // an earlier chunk drops on the live path and is read on this one. The
 // whole reading, for its mark beside its layout (layoutOf).
-func (g *Gateway) resultChat(conversation, taskID string, rs *relayState, replayed []lib.Part) chatmsg.Reading {
+func (g *Gateway) resultChat(rec *SessionRecord, taskID string, rs *relayState, replayed []lib.Part) chatmsg.Reading {
 	switch {
 	case replayed != nil:
-		return g.readChat(conversation, taskID, chatmsg.Result, replayed)
+		return g.readChat(rec, taskID, chatmsg.Result, replayed)
 	case len(rs.resultChunks) > 0:
-		return g.readChatArtifact(conversation, taskID, chatmsg.Result, rs.resultChunks)
+		return g.readChatArtifact(rec, taskID, chatmsg.Result, rs.resultChunks)
 	}
 	return chatmsg.Reading{}
 }

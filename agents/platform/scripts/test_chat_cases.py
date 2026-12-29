@@ -48,10 +48,10 @@ class SharedCasesTest(unittest.TestCase):
         after = cases["report-after-capped-at-five"]
         self.assertEqual(len(after["expected"][0]["chat"]["after"]), 5)
         self.assertGreater(len(after["input"]["after_rows"].splitlines()), 5)
-        # G2: every incident reply starts with its button's text.
-        for name in ("incident-lettered-options", "incident-single-fix"):
+        # G2: every incident reply is a fixed option reply, with no word of its button's text.
+        for name in ("incident-lettered-options", "incident-single-fix", "incident-indented-block"):
             for choice in cases[name]["expected"][0]["chat"]["choices"]:
-                self.assertTrue(choice["reply"].startswith(choice["text"] + " — apply"), choice)
+                self.assertRegex(choice["reply"], r"\Aapply( Option [A-Z])?\Z", choice)
 
 
 class CheckCaseTest(unittest.TestCase):
@@ -119,6 +119,28 @@ class CheckCaseTest(unittest.TestCase):
             for name in ("a-case-twice", "a-case"):
                 Path(tmp, f"{name}.json").write_text(json.dumps({**_case(), "name": name}))
             self.assertEqual([c["name"] for c in cc.load(Path(tmp))], ["a-case", "a-case-twice"])
+
+
+class LintTest(unittest.TestCase):
+    def test_the_shared_lint_cases(self):
+        cases = json.loads(cc.LINT_CASES.read_text(encoding="utf-8"))["cases"]
+        self.assertGreater(len(cases), 0)
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                cc.check_chat(case["chat"], case["name"])
+                self.assertEqual([rule for rule, _field, _what in cc.lint(case["chat"])], case["findings"])
+
+    def test_every_shared_case_breaks_no_rule(self):
+        for case in cc.load():
+            for i, out in enumerate(case["expected"]):
+                if out is not None:
+                    self.assertEqual(cc.lint(out["chat"]), [], f"{case['name']}.expected[{i}]")
+
+    def test_a_finding_names_the_field(self):
+        chat = {"schema": cc.SCHEMA, "headline": "Done.", "choices": [{"text": "Roll back"}, {"text": "/approve"}]}
+        self.assertEqual(
+            cc.lint(chat), [(cc.LINT_CHOICE_RAW_COMMAND, "choices[1].text", "'/approve' is a slash command")]
+        )
 
 
 if __name__ == "__main__":

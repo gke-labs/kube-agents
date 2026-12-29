@@ -9,6 +9,16 @@ This directory contains the configuration and deployment manifests for integrati
 
 These manifests mint on github.com only. For a GitHub Enterprise Server, use the chart, which sets the minter's API URL (`SOURCE_SYSTEM_API_BASE_URL`) and CA (`SSL_CERT_DIR`) from the GitHub forge: see [GitHub Enterprise Server in INSTALL.md](../../../../INSTALL.md#github-enterprise-server).
 
+## The policy ConfigMaps
+
+Minty reads its rules from nine ConfigMaps through one projected volume (`deployment.yaml.template`): `github-token-minter-config` (`configmap.yaml.template`) and `github-token-minter-config-1` to `-8` (`policy-shards.yaml`), which ship empty for the operator to fill. Re-applying these manifests keeps what the operator wrote. Going back to a release without the eight, delete them (in the namespace the manifests went to, `kubeagents-system` unless `NAMESPACE` said otherwise), so no policy copy outlives the operator that keeps it in step:
+
+```bash
+kubectl delete configmap -n kubeagents-system github-token-minter-config-1 github-token-minter-config-2 \
+  github-token-minter-config-3 github-token-minter-config-4 github-token-minter-config-5 \
+  github-token-minter-config-6 github-token-minter-config-7 github-token-minter-config-8
+```
+
 ## How It All Works
 
 Minty acts as a secure broker between Google Cloud IAM (Workload Identity) and GitHub. When an agent requires access to a GitHub repository, the following flow occurs:
@@ -62,7 +72,7 @@ When deploying manually via the Kustomize Makefile target (`make deploy-github`)
 
 Minty was originally designed for integration with GitHub Actions, which inherently provides OIDC tokens containing a specific `"repository"` claim. Deploying Minty in GKE introduces specific constraints regarding this validation model:
 
-- **Single-Organization Boundary:** Minty's rule ConfigMap is mounted in-container at `/etc/minty/<GITHUB_ORG>`. A single PlatformAgent instance and its associated Minty deployment manage multiple repositories within the primary GitHub Organization where the GitHub App is installed. Additional repositories registered in the `gitops-state` ConfigMap must belong to this primary organization.
+- **Single-Organization Boundary:** Minty's rule ConfigMaps are mounted in-container at `/etc/minty/<GITHUB_ORG>`. A single PlatformAgent instance and its associated Minty deployment manage multiple repositories within the primary GitHub Organization where the GitHub App is installed. Additional repositories registered in the `gitops-state` ConfigMap must belong to this primary organization.
 - **KSA Tokens are Unsupported:** Native Kubernetes Service Account (KSA) tokens do not support the injection of arbitrary custom claims such as `"repository"`. Consequently, Minty's default validation engine will reject KSA tokens due to the missing claim.
 - **GSA Tokens (The Solution):** To resolve this, Workload Identity is utilized to provide Google Service Account (GSA) OIDC tokens. Minty implements a specific exemption for tokens where the issuer is `https://accounts.google.com`. When processing a Google-issued token, Minty bypasses the `"repository"` claim requirement. Instead, it validates the caller's identity via the `assertion.email` rule and derives the target repository directly from the JSON POST payload.
 
@@ -70,7 +80,7 @@ Minty was originally designed for integration with GitHub Actions, which inheren
 
 The GitHub Token Minter requires an asymmetric signing key (`rsa-sign-pkcs1-2048-sha256` or `rsa-sign-pkcs1-4096-sha512`) in Google Cloud KMS with your GitHub App private key imported (Version 1 `ENABLED`).
 
-- **Key Coordinates:** By default, `kube-agents` expects the key ring `github-token-minter-keyring` and crypto key `github-token-minter-key` in your cluster's Cloud KMS region (`KMS_LOCATION`).
+- **Key Coordinates:** On this Kustomize path, `kube-agents` expects the key ring `github-token-minter-keyring` and crypto key `github-token-minter-key` in your cluster's Cloud KMS region (`KMS_LOCATION`). The installer gives a new install per-install names instead (`<cluster>-minter-keyring`, `<cluster>-minter-key`).
 - **Permanence:** Cloud KMS key rings and crypto keys cannot be destroyed or deleted in GCP. Once Version 1 is imported and `ENABLED`, it persists permanently across cluster teardowns (`uninstall.sh`) and re-installations.
 - **Import Methods:**
   - **Option 1 (Automated via `install.sh`):** Pass `--github-pem-path="/path/to/app-private-key.pem"` during install. `install.sh` provisions the key and uses the Minty CLI to import it into Cloud KMS. Once imported, delete the local `.pem` file. Subsequent runs skip the import.

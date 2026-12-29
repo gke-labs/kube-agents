@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
@@ -22,7 +23,10 @@ import (
 // the click into a text turn from
 // the clicker, as the Slack adapter does (slack_interactive.go): its text is
 // the choice's reply, handed to the gateway like a typed message, so it
-// passes the allowlist like one and carries no intent of its own. Once the
+// passes the allowlist like one and carries no intent of its own. An
+// incident option that an earlier release drew still sends its label ahead of
+// its fixed option reply; where the adapter has that label, the turn is the
+// reply alone (chattext.CutLedOptionReply). Once the
 // gateway says the clicker is verified (VerifiedObserver), the clicked
 // message is rewritten: its choice buttons go, its link buttons stay, and
 // "✓ <name>: <label>" is added under its text, the clicker named by their
@@ -38,11 +42,12 @@ import (
 // message is laid out again with choices (a card asking again on its update
 // key), which opens it anew. A message laid out again without choices, or
 // replaced by text, closes it. What the adapter remembers lives in this
-// process: the layout of each message with choices it posted, so the
-// rewrite keeps the message's text and links, and which questions are
-// answered. The click event carries the clicked message itself, text and
-// buttons, so a question posted before a restart is rewritten from that:
-// its text, the link buttons it shows, and the clicked button's own label.
+// process: each message's one layout record (gchat_layout.go), which the
+// rewrite reads as its base so the message keeps its text, links and row
+// buttons, which questions it posted with choices, and which are answered.
+// The click event carries the clicked message itself, text and buttons, so
+// a question posted before a restart is rewritten from that copy, and the
+// clicked button's own label names the choice.
 const (
 	// gchatEventTypeClick is the normalized type of a button click
 	// (decodeGchatEvent), Chat's own name for the interaction.
@@ -59,11 +64,21 @@ const (
 )
 
 // gchatCommonEvent is commonEventObject of the add-on event object (and
-// `common` of the legacy one): the function a clicked button named and its
-// parameters.
+// `common` of the legacy one): the function a clicked button named, its
+// parameters, and the values of the card's inputs.
 type gchatCommonEvent struct {
 	InvokedFunction string            `json:"invokedFunction"`
 	Parameters      map[string]string `json:"parameters"`
+	// FormInputs is nil when the event carries no formInputs object, and
+	// empty when it carries one with no values.
+	FormInputs map[string]gchatFormInput `json:"formInputs"`
+}
+
+// gchatFormInput is one card input's value in formInputs.
+type gchatFormInput struct {
+	StringInputs struct {
+		Value []string `json:"value"`
+	} `json:"stringInputs"`
 }
 
 // gchatLegacyAction is `action` of the legacy CARD_CLICKED event: the
@@ -87,7 +102,11 @@ type gchatAccessoryWidget struct {
 }
 
 type gchatButton struct {
-	Text    string `json:"text"`
+	Text string `json:"text"`
+	// Type is FILLED on an emphasised button and empty otherwise; AltText
+	// is a rating button's accessible label.
+	Type    string `json:"type"`
+	AltText string `json:"altText"`
 	OnClick struct {
 		OpenLink struct {
 			URL string `json:"url"`
@@ -110,34 +129,53 @@ type gchatClick struct {
 	Function   string
 	Parameters map[string]string
 	EventTime  string
+	FormInputs map[string]gchatFormInput
 }
 
-// gchatQuestion is a posted message with choice buttons, remembered so its
-// answer can rewrite it.
+// formValue is the value of the card input name, and whether the click
+// carried the card's inputs at all.
+func (c *gchatClick) formValue(name string) (value string, present bool) {
+	if c.FormInputs == nil {
+		return "", false
+	}
+	if v := c.FormInputs[name].StringInputs.Value; len(v) > 0 {
+		value = v[0]
+	}
+	return value, true
+}
+
+// gchatQuestion is a posted message with choice buttons, remembered so a
+// click or a typed reply can answer it: the conversation it binds to,
+// whether it asks (takes a typed answer), and its choices' labels, which a
+// click names by index. Its layout is the message's one record
+// (gchat_layout.go).
 type gchatQuestion struct {
 	conversation string
-	// thread is the thread the post landed in (createLaidOut's landed,
-	// EditNotifyMessage's thread; "" for an edit that names its
-	// conversation), read for a home post, whose conversation is empty.
-	thread  string
-	asks    bool
-	layout  gchatChatLayout
-	choices []string
-	links   []chatmsg.Link
+	asks         bool
+	choices      []string
+	// gateway is a message whose choices are the gateway's to answer
+	// (chatmsg.Choice.Gateway): a click on it is the gateway's even when
+	// its parameters lost their mark.
+	gateway bool
 }
 
 // gchatPendingClick is a click handed to the gateway and not yet verified:
-// the message it is on, and what the rewrite needs, taken from the question
-// when it is remembered and from the event's message otherwise.
+// the message it is on, who answered and with what, and what the rewrite
+// needs when the adapter has no record of the message.
 type gchatPendingClick struct {
 	message string
 	clicker string
 	label   string
-	text    string
-	links   []chatmsg.Link
 	// click is set for a click, which claims the question while it waits
 	// (waiting); a typed reply claims nothing and releases nothing.
 	click bool
+	// layout is the message as the click's event carried it, text and
+	// buttons: the rewrite's base when the adapter has no record of the
+	// message (posted before a restart). A typed reply carries none.
+	layout gchatChatLayout
+	// rating is the rating buttons the message carries as the click saw
+	// it: the adapter's record, or the event's copy after a restart.
+	rating gchatRating
 }
 
 // gchatUX is the click state, held under the adapter's lock. Each ring holds
@@ -160,12 +198,52 @@ type gchatUX struct {
 	answered     map[string]bool
 	lines        map[string]string
 	answeredRing []string
+	// layouts is each message's one layout record: the layout it shows
+	// now, as this process last created or patched it, rating buttons
+	// included (gchat_layout.go). layoutsOrder is its ring.
+	layouts      map[string]gchatChatLayout
+	layoutsOrder []string
+	// rated is the rating buttons each rated answer carries, by message
+	// name (gchat_feedback.go), and ratedOrder its ring.
+	rated      map[string]gchatRating
+	ratedOrder []string
+	// tapped is the newest event time of a rating tap taken from each rater
+	// on each message (gchatTapKey), set when the tap is taken, before it
+	// is recorded, and tappedOrder its ring (gchat_feedback.go).
+	tapped      map[string]string
+	tappedOrder []string
+	// rewriting is the lock each message's rewrite holds from computing
+	// its layout to patching it (lockRewrite), by message name, held only
+	// while a rewrite holds or waits on it, so it needs no ring.
+	rewriting map[string]*gchatRewriteLock
+	// boardTaps is the board rows being tapped or settled, by message and
+	// row, each holding the tap that claimed it; and boardMoved the
+	// messages laid out again without rows that act while their record
+	// drew a row's Retry or Drop, which a tap in flight must not draw on
+	// (gchat_board.go). boardTapsOrder and boardMovedOrder are their rings.
+	boardTaps       map[string]string
+	boardTapsOrder  []string
+	boardMoved      map[string]bool
+	boardMovedOrder []string
+}
+
+// gchatRewriteLock orders the patches of one message: a rating tap, an
+// answered rewrite and an edit each compute their layout and patch it under
+// it, so each reads the state the previous patch left and none lands over a
+// later one. holders counts the rewrites holding or waiting on it, under the
+// adapter's lock.
+type gchatRewriteLock struct {
+	mu      sync.Mutex
+	holders int
 }
 
 func (a *GoogleChatAdapter) uxLocked() *gchatUX {
 	if a.ux == nil {
 		a.ux = &gchatUX{questions: map[string]gchatQuestion{}, open: map[string]string{}, pending: map[string]gchatPendingClick{},
-			waiting: map[string]bool{}, answered: map[string]bool{}, lines: map[string]string{}}
+			waiting: map[string]bool{}, answered: map[string]bool{}, lines: map[string]string{},
+			layouts: map[string]gchatChatLayout{}, rated: map[string]gchatRating{},
+			tapped: map[string]string{}, rewriting: map[string]*gchatRewriteLock{},
+			boardTaps: map[string]string{}, boardMoved: map[string]bool{}}
 	}
 	return a.ux
 }
@@ -173,22 +251,21 @@ func (a *GoogleChatAdapter) uxLocked() *gchatUX {
 // trackQuestion remembers a laid-out message with choices, keyed by its
 // name and bound to conversation, so a click or a typed reply can rewrite
 // it. A home post has no conversation here (its space's kind is not known
-// without a read) but keeps its thread, so its click is bound to that thread
-// in the kind the event names (classifyClick), and a typed reply in its
-// thread does not answer it. Laying
+// without a read), so its click binds to the event's surface (classifyClick),
+// and a typed reply in its thread does not answer it. Laying
 // choices out on a message opens it, even one answered before: a card
 // asking again on its update key is a fresh question, so the earlier answer
 // and its line are forgotten. Laying a message out again without choices
 // closes it, so a late click on buttons a client still shows does not write
 // the old question back.
-func (a *GoogleChatAdapter) trackQuestion(name, conversation, thread string, m *chatmsg.Message, layout gchatChatLayout) {
+func (a *GoogleChatAdapter) trackQuestion(name, conversation string, m *chatmsg.Message) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	ux := a.uxLocked()
 	if m == nil || len(m.Choices) == 0 {
 		// A click waiting on the message, remembered or not (one from
-		// before a restart is not), would patch its stale snapshot of the
-		// text over this layout once verified.
+		// before a restart is not), would answer a question the message
+		// no longer asks once verified.
 		ux.forgetClicksLocked(name)
 		if _, ok := ux.questions[name]; ok {
 			ux.dropQuestionLocked(name)
@@ -200,7 +277,8 @@ func (a *GoogleChatAdapter) trackQuestion(name, conversation, thread string, m *
 	for i, c := range m.Choices {
 		labels[i] = c.Text
 	}
-	q := gchatQuestion{conversation: conversation, thread: thread, asks: asksQuestion(m.Choices), layout: layout, choices: labels, links: m.Links}
+	q := gchatQuestion{conversation: conversation, asks: asksQuestion(m.Choices), choices: labels,
+		gateway: chatmsg.MessageGatewayOwned(m)}
 	ux.questions[name] = q
 	remember(&ux.questionsOrder, name, func(k string) { ux.dropQuestionLocked(k) })
 	switch {
@@ -262,8 +340,7 @@ func (a *GoogleChatAdapter) noteTypedAnswer(msg InboundMessage, sender gchatSend
 	defer a.mu.Unlock()
 	ux := a.uxLocked()
 	name := ux.open[msg.Conversation]
-	q, ok := ux.questions[name]
-	if name == "" || !ok {
+	if _, ok := ux.questions[name]; name == "" || !ok {
 		return
 	}
 	clicker := sender.DisplayName
@@ -273,7 +350,7 @@ func (a *GoogleChatAdapter) noteTypedAnswer(msg InboundMessage, sender gchatSend
 	// A typed reply claims nothing: a click on the question while the
 	// typer awaits verification is still a turn, and whichever the gateway
 	// verifies first answers (InboundVerified).
-	ux.pending[msg.MessageID] = gchatPendingClick{message: name, clicker: clicker, label: slackTypedWords(msg.Text), text: q.layout.Text, links: q.links}
+	ux.pending[msg.MessageID] = gchatPendingClick{message: name, clicker: clicker, label: slackTypedWords(msg.Text)}
 }
 
 // classifyClick normalizes one button click to an InboundMessage, or names
@@ -284,7 +361,20 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 	if click == nil {
 		return InboundMessage{}, "a click event with no click"
 	}
-	if click.Function != gchatChatFunction {
+	switch click.Function {
+	case gchatStopFunction:
+		return a.classifyStop(ev)
+	case gchatFeedbackFunction:
+		// A rating tap is never a turn (gchat_feedback.go).
+		return InboundMessage{}, a.feedbackClick(ev)
+	case gchatFeedbackNoteFunction:
+		// Nor is a click on the note card a 👎 asks for.
+		return InboundMessage{}, a.feedbackNoteClick(ev)
+	case gchatBoardFunction:
+		// Nor is a board-health row's Retry or Drop (gchat_board.go).
+		return InboundMessage{}, a.boardClick(ev)
+	case gchatChatFunction:
+	default:
 		return InboundMessage{}, "a click on a button this adapter did not draw (" + strconv.Quote(click.Function) + ")"
 	}
 	reply := strings.TrimSpace(click.Parameters[gchatChatParamReply])
@@ -297,7 +387,7 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 	if ev.Space.Name == "" || ev.Message.Name == "" {
 		return InboundMessage{}, "click names no space or no message"
 	}
-	kind, thread := gchatSurface(ev)
+	kind, _ := gchatSurface(ev)
 	index, err := strconv.Atoi(click.Parameters[gchatChatParamChoice])
 	if err != nil {
 		index = gchatChoiceUnknown
@@ -312,6 +402,37 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		a.mu.Unlock()
 		return InboundMessage{}, "duplicate delivery of click " + id
 	}
+	if q, ok := ux.questions[ev.Message.Name]; click.Parameters[gchatChatParamGateway] == gchatChatParamGatewayValue || (ok && q.gateway) {
+		// The gateway's to answer (#8959), by the button's mark or by the
+		// adapter's record of the message (so a click whose mark was
+		// stripped is the gateway's too): the clicker's message alone. No
+		// claim, so the next click is a turn too; nothing waits on the
+		// verdict, so the message is never drawn answered here. The
+		// parameters are the event's, so this is never authority: the
+		// gateway decides who may answer, and edits the message itself.
+		if click.EventTime == "" {
+			// No claim stands in for the dedupe ring here, so a click with
+			// no id of its own could be delivered as a turn twice.
+			a.mu.Unlock()
+			return InboundMessage{}, "a click on a gateway-owned choice with no event time"
+		}
+		bound := a.clickConversationLocked(ev)
+		a.rememberUserLocked(click.User)
+		a.mu.Unlock()
+		// The clicker's user name travels beside the email, for the line a
+		// refused answer tells them alone (InboundMessage.Viewer), as a
+		// Stop press's does (gchat_stop.go).
+		return InboundMessage{
+			Conversation:   bound,
+			Kind:           kind,
+			AuthorID:       click.User.Email,
+			MessageID:      id,
+			Text:           reply,
+			Click:          true,
+			GatewayPressOn: ev.Message.Name,
+			Viewer:         gatewayPressViewer(click.User.Name),
+		}, ""
+	}
 	if ux.answered[ev.Message.Name] {
 		a.mu.Unlock()
 		return InboundMessage{}, "the question is already answered (" + ev.Message.Name + ")"
@@ -320,39 +441,24 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		a.mu.Unlock()
 		return InboundMessage{}, "a click on the question is already waiting (" + ev.Message.Name + ")"
 	}
-	p := gchatPendingClick{message: ev.Message.Name, clicker: click.User.DisplayName, label: reply, click: true}
+	// The event's copy of the message, text and buttons, is the rewrite's
+	// base only when the adapter has no record of it (posted before a
+	// restart); the record is read under the rewrite lock, not here.
+	p := gchatPendingClick{message: ev.Message.Name, clicker: click.User.DisplayName, label: reply, click: true,
+		layout: gchatEventLayout(ev.Message)}
 	if p.clicker == "" {
 		p.clicker = namelessClicker
 	}
-	bound := ""
+	bound := a.clickConversationLocked(ev)
 	if q, ok := ux.questions[ev.Message.Name]; ok {
-		// A remembered question binds its click to the conversation it was
-		// posted in; the event's surface is read only for one it does not
-		// remember (a home post, or one from before a restart).
-		bound = q.conversation
-		if bound == "" && q.thread != "" && (thread != "" || kind == sessionKindDM) {
-			// A home post is bound to no conversation but to its thread: a
-			// click on the head of a thread in a DM home space (the alert,
-			// edited into its triage) carries no threadReply, which would
-			// bind it to the DM's root, where a typed reply in the thread
-			// does not go.
-			bound = gchatConversationID(ev.Space.Name, q.thread, kind)
-		}
-		p.text, p.links = q.layout.Text, q.links
+		p.rating = ux.rated[ev.Message.Name]
 		if index >= 0 && index < len(q.choices) {
 			p.label = q.choices[index]
 		}
 	} else {
-		// Posted before a restart: the message the event carries is what
-		// Chat shows, text and buttons.
-		p.text = ev.Message.Text
-		p.links, p.label = gchatMessageButtons(ev.Message, index, p.label)
-		if click.Parameters[gchatChatParamHome] != "" && ev.Message.Thread.Name != "" && (thread != "" || kind == sessionKindDM) {
-			// A home card says so on its buttons (gchatHomeButtons), so its
-			// click binds to the thread the event names, as a remembered
-			// one's does, rather than to a DM's root.
-			bound = gchatConversationID(ev.Space.Name, ev.Message.Thread.Name, kind)
-		}
+		// Posted before a restart: the clicked button's own label names
+		// the choice, and the message's buttons its rating.
+		p.label, p.rating = gchatMessageButtons(ev.Message, index, p.label)
 	}
 	ux.pending[id] = p
 	ux.waiting[ev.Message.Name] = true
@@ -360,9 +466,10 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 	// email from here, as after a typed message.
 	a.rememberUserLocked(click.User)
 	a.mu.Unlock()
-	if bound == "" {
-		bound = gchatConversationID(ev.Space.Name, thread, kind)
-	}
+	// A button drawn before an incident option's reply named the option
+	// alone still sends its label ahead of the reply; the turn is the reply.
+	// With no label found for the button, the reply stays as it came.
+	reply = chattext.CutLedOptionReply(reply, p.label)
 	return InboundMessage{
 		Conversation: bound,
 		Kind:         kind,
@@ -370,7 +477,36 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		MessageID:    id,
 		Text:         reply,
 		Click:        true,
+		Clicked:      ev.Message.Name,
+		// The mark of a card held to its thread's newest report is one of
+		// the clicked button's parameters (gchatChatParamNewestOnly), in
+		// either wire layout. The parameters are the event's, so this is
+		// never authority: the gateway holds the click to the stricter rule,
+		// or to the rule of each click when the mark is absent (routeTurn).
+		NewestOnly: click.Parameters[gchatChatParamNewestOnly] == gchatChatParamNewestOnlyValue,
 	}, ""
+}
+
+// gatewayPressViewer is a gateway-owned press's clicker as Chat addresses a
+// private message (InboundMessage.Viewer), as the Stop press reads it: a
+// name that is not a user's is no viewer.
+func gatewayPressViewer(name string) string {
+	if !strings.HasPrefix(name, gchatUsersToken) {
+		return ""
+	}
+	return name
+}
+
+// clickConversationLocked is the conversation a click on ev's message binds
+// to: a remembered question binds it to the conversation it was posted in,
+// and the event's surface binds any other click (a home post, which has no
+// conversation, or one from before a restart). Called under a.mu.
+func (a *GoogleChatAdapter) clickConversationLocked(ev *gchatEvent) string {
+	if q, ok := a.uxLocked().questions[ev.Message.Name]; ok && q.conversation != "" {
+		return q.conversation
+	}
+	kind, thread := gchatSurface(ev)
+	return gchatConversationID(ev.Space.Name, thread, kind)
 }
 
 // gchatClickID names one click for the audit chain and the pending map: the
@@ -385,28 +521,51 @@ func gchatClickID(message, eventTime string) string {
 	return message + gchatClickIDSep + eventTime
 }
 
-// gchatMessageButtons reads a clicked message's own buttons: the link
-// buttons it shows, as links, and the label of the choice at index, or
-// fallback when no button carries that index (or the index is unknown).
-func gchatMessageButtons(m gchatMessage, index int, fallback string) (links []chatmsg.Link, label string) {
+// gchatClickMessage is the message a click id names (gchatClickID): the
+// message a stale Stop press is answered on (chatStopStale).
+func gchatClickMessage(id string) string {
+	message, _, _ := strings.Cut(id, gchatClickIDSep)
+	return message
+}
+
+// gchatMessageButtons reads a clicked message's own buttons, told apart by
+// their function (classifyGchatButton): the label of the choice at index,
+// or fallback when no button carries that index (or the index is unknown),
+// and its rating buttons, the task they rate and the one drawn filled. The
+// buttons themselves are the rewrite's base as a layout (gchatEventLayout).
+func gchatMessageButtons(m gchatMessage, index int, fallback string) (label string, rating gchatRating) {
 	label = fallback
 	for _, w := range m.AccessoryWidgets {
 		for _, b := range w.ButtonList.Buttons {
-			if b.OnClick.OpenLink.URL != "" {
-				links = append(links, chatmsg.Link{Text: b.Text, URL: b.OnClick.OpenLink.URL})
-				continue
-			}
-			if b.OnClick.Action.Function != gchatChatFunction || index == gchatChoiceUnknown {
-				continue
-			}
-			for _, param := range b.OnClick.Action.Parameters {
-				if param.Key == gchatChatParamChoice && param.Value == strconv.Itoa(index) && b.Text != "" {
+			switch classifyGchatButton(b) {
+			case gchatButtonRating:
+				params := buttonParameters(b)
+				if task := params[gchatFeedbackParamTask]; task != "" {
+					rating.task = task
+				}
+				if b.Type == gchatChatButtonFilled {
+					rating.chosen = params[gchatFeedbackParamRating]
+				}
+			case gchatButtonChoice:
+				if index == gchatChoiceUnknown {
+					continue
+				}
+				if params := buttonParameters(b); params[gchatChatParamChoice] == strconv.Itoa(index) && b.Text != "" {
 					label = b.Text
 				}
 			}
 		}
 	}
-	return links, label
+	return label, rating
+}
+
+// buttonParameters is a decoded button's action parameters by key.
+func buttonParameters(b gchatButton) map[string]string {
+	out := make(map[string]string, len(b.OnClick.Action.Parameters))
+	for _, p := range b.OnClick.Action.Parameters {
+		out[p.Key] = p.Value
+	}
+	return out
 }
 
 // InboundVerified learns whether a click, or a typed reply to an open
@@ -416,6 +575,9 @@ func gchatMessageButtons(m gchatMessage, index int, fallback string) (links []ch
 // open. The relay call runs off the
 // inbox worker, so a slow relay does not hold the clicked turn.
 func (a *GoogleChatAdapter) InboundVerified(conversation, messageID string, verified bool) {
+	// A verified ask typed at the top of a space: the one turn that can set
+	// the home space (gchat_home_channel.go).
+	a.homeVerified(conversation, messageID, verified)
 	a.mu.Lock()
 	ux := a.uxLocked()
 	p, ok := ux.pending[messageID]
@@ -439,8 +601,30 @@ func (a *GoogleChatAdapter) InboundVerified(conversation, messageID string, veri
 	ux.dropQuestionLocked(p.message)
 	forget(&ux.questionsOrder, p.message)
 	a.mu.Unlock()
-	layout := gchatAnsweredLayout(gchatChatLayout{Text: p.text}, p.links, line)
-	a.goRewrite(func() { a.rewriteAnswered(conversation, p.message, layout, line) })
+	a.goRewrite(func() {
+		defer a.lockRewrite(p.message)()
+		// The adapter's records win: the layout the message shows now
+		// (gchat_layout.go), and its rating buttons, which a tap since the
+		// click may have filled. A message it has no record of (posted
+		// before a restart) is rewritten from the click's copy, and keeps
+		// the rating buttons that copy showed, on record from here, so a
+		// later edit keeps them as drawn (answeredLayout). A question
+		// closes with its record (closeUnrecordedLocked), so a typed reply
+		// meets one only when the record went while the reply was pending;
+		// it has no copy to rewrite from, so its line goes in the
+		// conversation instead.
+		base, remembered, _ := a.layoutOf(p.message)
+		if !remembered {
+			base = p.layout
+		}
+		rating := a.rememberRatingIfAbsent(p.message, p.rating)
+		if !remembered && !p.click {
+			a.log.Warn("gchat: an answered question has no layout on record; posting the answer in its conversation", "message", p.message)
+			a.postAnsweredLine(conversation, line)
+			return
+		}
+		a.rewriteAnswered(conversation, p.message, gchatAnsweredLayout(base, rating, line), line)
+	})
 }
 
 // rewriteAnswered patches an answered question to layout, and, when the
@@ -456,17 +640,50 @@ func (a *GoogleChatAdapter) rewriteAnswered(conversation, messageID string, layo
 	if err == nil {
 		// Only once it is on the message: a later edit keeps the line it
 		// shows (answeredLayout), and one posted in the conversation
-		// instead, below, must not show twice.
+		// instead, below, must not show twice. The layout is what the
+		// message shows now, whichever rewrite comes next.
 		a.mu.Lock()
-		if ux := a.uxLocked(); ux.answered[messageID] {
+		ux := a.uxLocked()
+		if ux.answered[messageID] {
 			ux.lines[messageID] = line
 		}
+		ux.rememberLayoutLocked(messageID, layout)
 		a.mu.Unlock()
 		return
 	}
 	a.log.Warn("gchat: rewriting an answered question failed; posting the answer in its conversation", "message", messageID, "err", err)
+	a.postAnsweredLine(conversation, line)
+}
+
+// postAnsweredLine posts an answered line in its conversation, for a
+// question whose message cannot be rewritten.
+func (a *GoogleChatAdapter) postAnsweredLine(conversation, line string) {
 	if _, err := a.Post(conversation, line); err != nil {
 		a.log.Warn("gchat: posting an answered line failed", "conversation", conversation, "err", err)
+	}
+}
+
+// lockRewrite takes message's rewrite lock and returns its release. The
+// adapter's lock is held only to find or drop the entry, never while waiting
+// or patching; the entry goes once no rewrite holds or waits on it.
+func (a *GoogleChatAdapter) lockRewrite(message string) (unlock func()) {
+	a.mu.Lock()
+	ux := a.uxLocked()
+	l := ux.rewriting[message]
+	if l == nil {
+		l = &gchatRewriteLock{}
+		ux.rewriting[message] = l
+	}
+	l.holders++
+	a.mu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		a.mu.Lock()
+		if l.holders--; l.holders == 0 {
+			delete(ux.rewriting, message)
+		}
+		a.mu.Unlock()
 	}
 }
 
@@ -476,24 +693,34 @@ func (a *GoogleChatAdapter) goRewrite(f func()) {
 		f()
 		return
 	}
-	go f()
+	a.rewrites.Add(1)
+	go func() {
+		defer a.rewrites.Done()
+		f()
+	}()
 }
 
-// gchatAnsweredLayout is a question's layout with its choice buttons gone,
-// its links kept, and line under its text.
-func gchatAnsweredLayout(layout gchatChatLayout, links []chatmsg.Link, line string) gchatChatLayout {
+// gchatAnsweredLayout is layout with its choice buttons gone, every other
+// button (links, a row's Retry and Drop, Stop) kept in place, rating's
+// buttons at the end in place of any it carried, and line under its text.
+func gchatAnsweredLayout(layout gchatChatLayout, rating gchatRating, line string) gchatChatLayout {
 	text := strings.TrimRight(layout.Text, "\n")
 	if text != "" {
 		text += gchatChatSectionGap
 	}
-	return gchatChatLayout{Text: text + line, Widgets: gchatChatWidgets(nil, links)}
+	widgets := gchatWithoutButtons(layout.Widgets, func(b map[string]any) bool {
+		function := gchatButtonFunction(b)
+		return function == gchatChatFunction || function == gchatFeedbackFunction
+	})
+	return gchatChatLayout{Text: text + line, Widgets: gchatWithRating(widgets, rating)}
 }
 
 // answeredLayout keeps an answered question's line through a later edit of
 // the message that lays out no choices (the card settling it on the notify
-// route, laid out or as text): the line stays under the new text. An edit
-// that lays choices out asks anew and is left as laid out (trackQuestion
-// then forgets the answer).
+// route, laid out or as text): the line stays under the new text, the new
+// layout's links and row buttons stay, and a rated message keeps its rating
+// buttons, as last rated. An edit that lays choices out asks anew and is
+// left as laid out (trackQuestion then forgets the answer).
 func (a *GoogleChatAdapter) answeredLayout(messageID string, m OutMessage, layout gchatChatLayout) gchatChatLayout {
 	a.mu.Lock()
 	line := a.uxLocked().lines[messageID]
@@ -501,11 +728,7 @@ func (a *GoogleChatAdapter) answeredLayout(messageID string, m OutMessage, layou
 	if line == "" || (m.Chat != nil && len(m.Chat.Choices) > 0) {
 		return layout
 	}
-	var links []chatmsg.Link
-	if m.Chat != nil {
-		links = m.Chat.Links
-	}
-	return gchatAnsweredLayout(layout, links, line)
+	return gchatAnsweredLayout(layout, a.ratingOf(messageID), line)
 }
 
 // gchatSurface binds an event to its conversation's kind and thread: a DM
@@ -513,11 +736,10 @@ func (a *GoogleChatAdapter) answeredLayout(messageID string, m OutMessage, layou
 // thread in it to one session; no thread in a space whose threading state
 // does not support replies or in a group chat, where every message has its
 // own thread resource and binding those would fragment the chat into one
-// session per ask; and in a DM, which Chat threads too, only a message
-// typed inside an existing thread (threadReply) has one, so top-level DMs
-// share the space's one conversation and are answered top-level, the
-// default-mode Hermes Google Chat rule read from Chat's own flag
-// (spec-chatops-gateway.md, "The Google Chat adapter").
+// session per ask; and a DM message keys on the thread Chat attached to it,
+// top-level or reply, as a Slack DM keys on its thread timestamp, so each
+// top-level ask is its own conversation and a reply typed in its thread
+// joins it (spec-chatops-gateway.md, "The Google Chat adapter").
 func gchatSurface(ev *gchatEvent) (kind, thread string) {
 	kind = sessionKindGroup
 	if ev.Space.SpaceType == gchatSpaceTypeDM || ev.Space.Type == gchatLegacySpaceTypeDM {
@@ -525,9 +747,6 @@ func gchatSurface(ev *gchatEvent) (kind, thread string) {
 	}
 	thread = ev.Message.Thread.Name
 	if ev.Space.SpaceThreadingState == gchatThreadingUnthreaded || ev.Space.SpaceType == gchatSpaceTypeGroupChat {
-		thread = ""
-	}
-	if kind == sessionKindDM && !ev.Message.ThreadReply {
 		thread = ""
 	}
 	return kind, thread
@@ -542,7 +761,7 @@ func decodeGchatClick(payload, user, eventTime json.RawMessage, common gchatComm
 	if err := json.Unmarshal(payload, &mp); err != nil {
 		return nil, fmt.Errorf("chat.%s: %w", gchatAddonClickKey, err)
 	}
-	click := &gchatClick{Function: common.InvokedFunction, Parameters: common.Parameters}
+	click := &gchatClick{Function: common.InvokedFunction, Parameters: common.Parameters, FormInputs: common.FormInputs}
 	if len(user) > 0 {
 		_ = json.Unmarshal(user, &click.User)
 	}
@@ -562,7 +781,8 @@ func decodeGchatClick(payload, user, eventTime json.RawMessage, common gchatComm
 // same as one on the add-on layout.
 func decodeGchatLegacyClick(wire *gchatWireEvent) *gchatEvent {
 	click := &gchatClick{User: wire.User, EventTime: wire.EventTime,
-		Function: wire.LegacyCommon.InvokedFunction, Parameters: wire.LegacyCommon.Parameters}
+		Function: wire.LegacyCommon.InvokedFunction, Parameters: wire.LegacyCommon.Parameters,
+		FormInputs: wire.LegacyCommon.FormInputs}
 	if click.Function == "" {
 		click.Function = wire.Action.ActionMethodName
 	}

@@ -5,6 +5,18 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export REPO_ROOT
 
+# Every cosign signature a release writes goes through the retry script the
+# publish workflows sign with (.github/scripts/cosign_retry.sh): a transient
+# Sigstore error (a Rekor 5xx, an HTML error page, a reset connection or a
+# timeout) is tried again, at most 3 attempts in all; any other failure, and
+# the third, returns cosign's own status. Its path is fixed here, from this
+# file's own location, so a script that reassigns REPO_ROOT after sourcing this
+# file (build_release_binaries.sh does) still finds it.
+readonly COSIGN_RETRY_SCRIPT="${REPO_ROOT}/.github/scripts/cosign_retry.sh"
+cosign_with_retry() {
+  "${COSIGN_RETRY_SCRIPT}" cosign "$@"
+}
+
 # gke_dns_endpoint_flag, so release automation reaches a cluster over the same
 # endpoint the installer would.
 # shellcheck source=scripts/installer/gke_dns_endpoint.sh
@@ -50,32 +62,70 @@ readonly GIT_FETCH_HEAD_REF="FETCH_HEAD"
 readonly REQUIRED_RELEASE_IMAGES_PATH="scripts/release/common.sh"
 readonly REQUIRED_RELEASE_IMAGES_NAME="REQUIRED_RELEASE_IMAGES"
 
-# The registry the docker-free existence probe below knows how to query, and the
-# manifest media types that probe must accept. Omitting the OCI types gets a
-# MANIFEST_UNKNOWN carrying "Accept header does not support OCI manifests" — a
-# 404 that reads as a missing image rather than as a wrong header.
+# The registry the anonymous docker-free existence probe below queries, and the
+# manifest media types it and the Artifact Registry probe must accept. Omitting
+# the OCI types gets a MANIFEST_UNKNOWN carrying "Accept header does not support
+# OCI manifests" — a 404 that reads as a missing image rather than as a wrong
+# header.
 export GHCR_REGISTRY_HOST="ghcr.io"
 export GHCR_MANIFEST_ACCEPT="application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json"
-# The two registry answers ghcr_image_status tells apart; anything else is an error.
+# The two registry answers ghcr_image_status and ar_image_status tell apart;
+# anything else is an error.
 readonly HTTP_STATUS_OK="200"
 readonly HTTP_STATUS_NOT_FOUND="404"
+# An Artifact Registry Docker host, whole (us-docker.pkg.dev,
+# us-central1-docker.pkg.dev): the registry the second docker-free probe queries,
+# with the caller's Google credentials. Anchored at both ends and held to host
+# characters, because the probe sends an access token to whatever host matches:
+# `evil.example?x-docker.pkg.dev` ends the right way and is another host.
+readonly AR_REGISTRY_HOST_PATTERN='^[a-z0-9-]+-docker\.pkg\.dev$'
+# curl's spelling of "read this header from stdin", which keeps the access token
+# out of argv.
+readonly CURL_HEADER_FROM_STDIN="@-"
+# The reference a registry reads into an image named with no tag and no digest.
+readonly DEFAULT_IMAGE_REFERENCE="latest"
+# Bounds on each registry HTTP probe, in seconds, so a stalled TCP connection
+# or silent registry cannot hang a release job indefinitely. Callers such as
+# scripts/installer/installer_common.sh's target_image_statuses may override
+# either bound through the environment before sourcing this file; the defaults
+# match IMAGE_CHECK_CONNECT_TIMEOUT / IMAGE_CHECK_REQUEST_TIMEOUT there.
+readonly REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS="${REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS:-10}"
+readonly REGISTRY_PROBE_MAX_TIME_SECONDS="${REGISTRY_PROBE_MAX_TIME_SECONDS:-30}"
 
 # Declarative registry of all required release container images
 export REQUIRED_RELEASE_IMAGES=(
   "k8s-operator"
   "platform-agent"
   "credential-proxy"
+  "kube-proxy"
+  "k8s-api-proxy"
+  "github-token-minter"
   "agent-sandbox"
-  "replay-proxy"
   "pubsub-platform"
   "gke-stockout-investigator"
   "a2a-gateway"
   "a2a-worker"
+  "persona-cluster"
+  "persona-tse"
+  "persona-fleet-audit"
+  "persona-helpers"
+  "persona-helpers-cluster"
+  "persona-project-planner"
+  "persona-triage"
   "a2a-authcallout"
   "a2a-verifier"
-  "a2a-console"
+  "a2a-dispatcher"
+  "a2a-tools"
+  "a2a-teams-inbound"
   "hermes-bridge"
   "web-console"
+)
+
+# Container images previously shipped in REQUIRED_RELEASE_IMAGES that are no
+# longer published by new releases, kept as known names for bounded historical
+# statements in scripts/release/openvex_statements.json (e.g. 0.64.x patches).
+export RETIRED_RELEASE_IMAGES=(
+  "replay-proxy"
 )
 
 # Declarative registry of release bundle directories, root files, and Helm charts
@@ -97,6 +147,29 @@ export RELEASE_INSTALLER_SCRIPTS=(
 export RELEASE_HELM_CHARTS=(
   "charts/kube-agents"
 )
+
+# The images of the chart's shipped profiles (charts/kube-agents/templates/
+# profiles.yaml) whose digests the stamped release commit records, so the
+# chart renders them as repository:tag@sha256:<digest> (kube-agents.profileImage).
+# Persona and worker images only: tools images are not pinned yet. The stamp and
+# the verify step take only the names the candidate's own list carries
+# (release_profile_digest_images_at), so a patch on a line cut before an image
+# existed records the images that line ships.
+export RELEASE_PROFILE_DIGEST_IMAGES=(
+  "persona-tse"
+  "persona-cluster"
+  "persona-fleet-audit"
+  "persona-helpers"
+  "persona-helpers-cluster"
+  "persona-project-planner"
+  "a2a-worker"
+)
+# The chart file the stamp writes and the chart reads (.Files.Get). It is
+# absent on main, so an install of a main commit renders by tag. It is a file,
+# not values, so a --set cannot hand the chart a digest.
+readonly RELEASE_DIGESTS_CHART="charts/kube-agents"
+readonly RELEASE_DIGESTS_FILE="${RELEASE_DIGESTS_CHART}/release-digests.yaml"
+readonly RELEASE_DIGEST_PATTERN='^sha256:[a-f0-9]{64}$'
 
 export RELEASE_TERRAFORM_EXAMPLE_VARS="terraform/examples/full-install/variables.tf"
 export RELEASE_TERRAFORM_EXAMPLE_TFVARS="terraform/examples/full-install/terraform.tfvars.example"
@@ -606,17 +679,72 @@ get_registry_prefix() {
   fi
 }
 
+# Resolves the registry a release reads a commit's built images from:
+# CANDIDATE_REGISTRY_PREFIX when set, else the registry prefix itself. The
+# release's own reads take it (the eligibility check, the source-commit
+# resolution and the promotion), and so does the publish decision
+# (decide_image_publish.sh), which asks the registry the publish workflow
+# pushes to; every other caller of check_commit_images_exist installs from
+# get_registry_prefix and checks there.
+get_candidate_registry_prefix() {
+  if [ -n "${CANDIDATE_REGISTRY_PREFIX:-}" ]; then
+    echo "${CANDIDATE_REGISTRY_PREFIX%/}"
+  else
+    get_registry_prefix
+  fi
+}
+
+# Lists the registries a release is published to, one per line: the registry
+# prefix, then ADDITIONAL_RELEASE_REGISTRY_PREFIX when it is set and names
+# another registry. The promotion, the image signing and the chart publication
+# each walk this list, so a release is the same set of artifacts in each.
+release_registry_prefixes() {
+  local registry_prefix additional_prefix
+  registry_prefix="$(get_registry_prefix)"
+  additional_prefix="${ADDITIONAL_RELEASE_REGISTRY_PREFIX:-}"
+  additional_prefix="${additional_prefix%/}"
+  echo "${registry_prefix}"
+  if [ -n "${additional_prefix}" ] && [ "${additional_prefix}" != "${registry_prefix}" ]; then
+    echo "${additional_prefix}"
+  fi
+}
+
+# Whether a registry host is an Artifact Registry Docker host
+# (AR_REGISTRY_HOST_PATTERN).
+# Arguments: $1 = registry host
+is_artifact_registry_host() {
+  [[ "${1:-}" =~ ${AR_REGISTRY_HOST_PATTERN} ]]
+}
+
 # Checks whether one fully-qualified image reference exists in its registry.
 #
-# `docker manifest inspect` is the preferred probe and the only one here that
-# works against every registry. It is guarded because not every caller has
-# docker: the Prow job image has none — hack/ci-deploy.sh builds through
-# `gcloud builds submit` for exactly that reason — and an unguarded call there
-# fails for every image, so the caller reports a publish outage when the real
-# problem is a missing binary. The fallback is the GHCR registry API, which
-# needs only curl and answers anonymously for a public package.
+# `docker manifest inspect` is the only probe here that works against every
+# registry, and the preferred one for all but Artifact Registry, which is
+# asked over its API first (the body says why). It is guarded because not
+# every caller has docker: the Prow job image has none — hack/ci-deploy.sh
+# builds through `gcloud builds submit` for exactly that reason — and an
+# unguarded call there fails for every image, so the caller reports a publish
+# outage when the real problem is a missing binary. The docker-free probes are
+# the two registry APIs this file speaks with curl alone: GHCR, which answers
+# anonymously for a public package, and Artifact Registry (ar_image_status),
+# asked as the caller's Google identity.
 registry_image_exists() {
   local img="$1"
+
+  # Artifact Registry is asked over its API first, docker or not: a runner's
+  # docker reads a private repository only after a `docker login`, while the
+  # job's Google credential is what `gcloud` already holds. Either definite
+  # answer ends it; a probe that could not ask falls through to docker.
+  local ar_status=""
+  if is_artifact_registry_host "${img%%/*}"; then
+    ar_status="$(ar_image_status "${img}")"
+    if [ "${ar_status}" = "present" ]; then
+      return 0
+    fi
+    if [ "${ar_status}" = "absent" ]; then
+      return 1
+    fi
+  fi
 
   if command -v docker >/dev/null 2>&1; then
     # Spelled out rather than `docker manifest inspect ...; return`, which
@@ -627,6 +755,17 @@ registry_image_exists() {
     if docker manifest inspect "${img}" >/dev/null 2>&1; then
       return 0
     fi
+    # docker's "no" for an image the API could not be asked about is as
+    # likely a missing login as a missing image, so the caller's "not found"
+    # gets its other possible cause named.
+    if [ -n "${ar_status}" ]; then
+      echo "⚠️ Warning: ${img} may not be missing: Artifact Registry could not be asked (no gcloud, no access token, or it refused the request), and docker reads a private repository only after a login to it." >&2
+    fi
+    return 1
+  fi
+
+  if [ -n "${ar_status}" ]; then
+    echo "⚠️ Warning: cannot probe ${img}: no docker on PATH, and Artifact Registry could not be asked (no gcloud, no access token, or it refused the request)." >&2
     return 1
   fi
 
@@ -638,35 +777,10 @@ registry_image_exists() {
       ;;
   esac
 
-  # Split the reference the way the registry API does, so this branch accepts
-  # what the docker branch above accepts. A digest reference separates on `@`,
-  # a tag on the last `:` — but only when that colon comes after the last `/`,
-  # since a registry host may carry a port. Anything else is the whole path with
-  # no reference, which the API spells `latest`.
-  local path="${img#"${GHCR_REGISTRY_HOST}"/}"
-  local last_segment="${path##*/}"
-  local repo reference
-  if [ "${path}" != "${path#*@}" ]; then
-    repo="${path%%@*}"
-    reference="${path#*@}"
-  elif [ "${last_segment}" != "${last_segment%:*}" ]; then
-    repo="${path%:*}"
-    reference="${path##*:}"
-  else
-    repo="${path}"
-    reference="latest"
+  if [ "$(ghcr_image_status "${img}")" = "present" ]; then
+    return 0
   fi
-
-  local token
-  token="$(curl -fsSL "https://${GHCR_REGISTRY_HOST}/token?scope=repository:${repo}:pull&service=${GHCR_REGISTRY_HOST}" 2>/dev/null |
-    sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
-  if [ -z "${token}" ]; then
-    return 1
-  fi
-  curl -fsSL -o /dev/null -I \
-    -H "Authorization: Bearer ${token}" \
-    -H "Accept: ${GHCR_MANIFEST_ACCEPT}" \
-    "https://${GHCR_REGISTRY_HOST}/v2/${repo}/manifests/${reference}" >/dev/null 2>&1
+  return 1
 }
 
 # Whether a GHCR image is there, with the answer the boolean probe above
@@ -688,30 +802,28 @@ ghcr_image_status() {
       ;;
   esac
 
-  local path="${img#"${GHCR_REGISTRY_HOST}"/}"
-  local last_segment="${path##*/}"
   local repo reference
-  if [ "${path}" != "${path#*@}" ]; then
-    repo="${path%%@*}"
-    reference="${path#*@}"
-  elif [ "${last_segment}" != "${last_segment%:*}" ]; then
-    repo="${path%:*}"
-    reference="${path##*:}"
-  else
-    repo="${path}"
-    reference="latest"
-  fi
+  {
+    IFS= read -r repo
+    IFS= read -r reference
+  } < <(image_repository_and_reference "${img#*/}")
 
   local token
-  token="$(curl -fsSL "https://${GHCR_REGISTRY_HOST}/token?scope=repository:${repo}:pull&service=${GHCR_REGISTRY_HOST}" 2>/dev/null |
-    sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
+  token="$(curl -fsSL \
+    --connect-timeout "${REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS}" \
+    --max-time "${REGISTRY_PROBE_MAX_TIME_SECONDS}" \
+    "https://${GHCR_REGISTRY_HOST}/token?scope=repository:${repo}:pull&service=${GHCR_REGISTRY_HOST}" 2>/dev/null |
+    sed -n 's/.*"token":"\([^"]*\)".*/\1/p' || true)"
   if [ -z "${token}" ]; then
     echo "error"
     return 0
   fi
 
   local http_code
-  if ! http_code="$(curl -sS -o /dev/null -I -w '%{http_code}' \
+  if ! http_code="$(curl -sS \
+    --connect-timeout "${REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS}" \
+    --max-time "${REGISTRY_PROBE_MAX_TIME_SECONDS}" \
+    -o /dev/null -I -w '%{http_code}' \
     -H "Authorization: Bearer ${token}" \
     -H "Accept: ${GHCR_MANIFEST_ACCEPT}" \
     "https://${GHCR_REGISTRY_HOST}/v2/${repo}/manifests/${reference}" 2>/dev/null)"; then
@@ -723,6 +835,96 @@ ghcr_image_status() {
     "${HTTP_STATUS_NOT_FOUND}") echo "absent" ;;
     *) echo "error" ;;
   esac
+}
+
+# Splits an image path (a reference with its registry host removed) into the
+# repository and the tag or digest, one per line, the way the registry API
+# does: a digest separates on `@`, a tag on the last `:` when that colon comes
+# after the last `/`, and a path with neither is read at DEFAULT_IMAGE_REFERENCE.
+# Arguments: $1 = image path
+image_repository_and_reference() {
+  local path="${1:-}"
+  local last_segment="${path##*/}"
+  if [ "${path}" != "${path#*@}" ]; then
+    printf '%s\n%s\n' "${path%%@*}" "${path#*@}"
+  elif [ "${last_segment}" != "${last_segment%:*}" ]; then
+    printf '%s\n%s\n' "${path%:*}" "${path##*:}"
+  else
+    printf '%s\n%s\n' "${path}" "${DEFAULT_IMAGE_REFERENCE}"
+  fi
+}
+
+# Whether an Artifact Registry image is there, with ghcr_image_status's three
+# answers: `present`, `absent` (the registry said 404) or `error` (no gcloud, no
+# access token, or any other answer, a 401 or 403 included). The registry is
+# asked over its API as the caller's Google identity (`gcloud auth
+# print-access-token`), so this works where docker is absent and against a
+# private repository. The token reaches curl on stdin, never in argv, and only
+# for a host is_artifact_registry_host accepts. In a project the caller can
+# read, a repository that does not exist answers 404 as a missing image does,
+# so a mistyped repository reads `absent`; in a project it cannot read the
+# answer is 403, which is `error`. Always exits 0 and prints one word.
+# Arguments: $1 = image reference on an Artifact Registry Docker host
+ar_image_status() {
+  local img="${1:-}"
+  local host="${img%%/*}"
+
+  if ! is_artifact_registry_host "${host}"; then
+    echo "error"
+    return 0
+  fi
+
+  local repo reference
+  {
+    IFS= read -r repo
+    IFS= read -r reference
+  } < <(image_repository_and_reference "${img#*/}")
+
+  # No gcloud and a gcloud with no credential end the same way: no token.
+  local token
+  token="$(gcloud auth print-access-token 2>/dev/null || true)"
+  if [ -z "${token}" ]; then
+    echo "error"
+    return 0
+  fi
+
+  local http_code
+  if ! http_code="$(curl -sS \
+    --connect-timeout "${REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS}" \
+    --max-time "${REGISTRY_PROBE_MAX_TIME_SECONDS}" \
+    -o /dev/null -I -w '%{http_code}' \
+    -H "${CURL_HEADER_FROM_STDIN}" \
+    -H "Accept: ${GHCR_MANIFEST_ACCEPT}" \
+    "https://${host}/v2/${repo}/manifests/${reference}" 2>/dev/null <<<"Authorization: Bearer ${token}")"; then
+    echo "error"
+    return 0
+  fi
+  case "${http_code}" in
+    "${HTTP_STATUS_OK}") echo "present" ;;
+    "${HTTP_STATUS_NOT_FOUND}") echo "absent" ;;
+    *) echo "error" ;;
+  esac
+}
+
+# `present`, `absent` or `error` for an image on either registry the two
+# functions above speak; `error` for any other registry, which neither can ask.
+# The installer calls it too: check_target_images_exist in
+# scripts/installer/installer_common.sh sources this file in a shell of its own
+# and reads these three words, so they are a contract
+# (tests/test_installer_common.py).
+# Arguments: $1 = image reference
+registry_image_status() {
+  local img="${1:-}"
+
+  local host="${img%%/*}"
+
+  if [ "${host}" = "${GHCR_REGISTRY_HOST}" ]; then
+    ghcr_image_status "${img}"
+  elif is_artifact_registry_host "${host}"; then
+    ar_image_status "${img}"
+  else
+    echo "error"
+  fi
 }
 
 # ─── Required images, as the candidate lists them ─────────────────────────────
@@ -827,13 +1029,15 @@ required_release_images_for_release() {
   required_release_images_at "${release_commit}"
 }
 
-# Checks if all required candidate container images exist in GHCR for a specific
-# commit SHA: the images the commit's own scripts/release/common.sh lists
+# Checks if all required candidate container images exist in the registry
+# (the second argument, else get_registry_prefix) for a specific commit SHA: the images the commit's own scripts/release/common.sh lists
 # (required_release_images_at), since those are what its publish run built.
 check_commit_images_exist() {
   local sha="$1"
-  local registry_prefix
-  registry_prefix="$(get_registry_prefix)"
+  local registry_prefix="${2:-}"
+  if [ -z "${registry_prefix}" ]; then
+    registry_prefix="$(get_registry_prefix)"
+  fi
 
   local images=() img
   while IFS= read -r img; do images+=("${img}"); done < <(required_release_images_at "${sha}")
@@ -1318,11 +1522,11 @@ find_latest_built_commit() {
       echo "$sha"
       return 0
     else
-      echo "  ⏳ Images not ready yet in GHCR for commit ${sha:0:7}, checking previous commit..." >&2
+      echo "  ⏳ Images not ready yet in ${registry_prefix} for commit ${sha:0:7}, checking previous commit..." >&2
     fi
   done
 
-  echo "❌ ERROR: Could not find any commit in the last 30 commits on main with published images in GHCR (${registry_prefix})!" >&2
+  echo "❌ ERROR: Could not find any commit in the last 30 commits on main with published images in ${registry_prefix}!" >&2
   return 1
 }
 
@@ -2042,12 +2246,166 @@ stamp_release_versions() {
   stamp_terraform_release_versions "${version}" "${repo_dir}" || return 1
 }
 
+# The RELEASE_PROFILE_DIGEST_IMAGES the candidate commit publishes
+# (required_release_images_at), one per line, in this checkout's order.
+# Arguments: $1 = candidate commit-ish
+release_profile_digest_images_at() {
+  local sha="${1:-}" listed img
+  listed="$(required_release_images_at "${sha}")"
+  for img in "${RELEASE_PROFILE_DIGEST_IMAGES[@]}"; do
+    if grep -Fxq "${img}" <<<"${listed}"; then
+      echo "${img}"
+    fi
+  done
+}
+
+# The digest the registry names for an image reference: .Manifest.Digest only,
+# for the stamp and its verify step. Unlike get_image_manifest_digest it never
+# hashes a re-serialised manifest, which can name a digest nothing pulls.
+get_image_primary_digest() {
+  local img="${1:-}" digest
+  if [ -z "${img}" ] || ! command -v docker >/dev/null 2>&1; then
+    return 1
+  fi
+  if digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${img}" 2>/dev/null)" && [ -n "${digest}" ] && [ "${digest}" != "<no value>" ]; then
+    echo "${digest}"
+    return 0
+  fi
+  return 1
+}
+
+# Writes RELEASE_DIGESTS_FILE: the chart appVersion and, for each image in
+# RELEASE_PROFILE_DIGEST_IMAGES that the candidate publishes, the digest of the candidate's image
+# (<candidate prefix>/<image>:<candidate commit>, the source the promotion
+# copies). Runs only when RELEASE_STAMP_IMAGE_DIGESTS is "true", as the release
+# workflow's tag step sets it; elsewhere (tests, local dry runs) it writes
+# nothing. A lookup that fails, or a digest of another shape, fails the stamp:
+# a release with some images pinned and some silently not is worse than none.
+stamp_release_image_digests() {
+  local version="${1:-}"
+  local target_sha="${2:-}"
+  local repo_dir="${3:-${REPO_ROOT}}"
+
+  if [ "${RELEASE_STAMP_IMAGE_DIGESTS:-}" != "true" ]; then
+    return 0
+  fi
+  if [ -z "${version}" ] || [ -z "${target_sha}" ]; then
+    echo "❌ ERROR: version and target_sha are required for stamp_release_image_digests." >&2
+    return 1
+  fi
+
+  local candidate_prefix img digest images=()
+  candidate_prefix="$(get_candidate_registry_prefix)"
+  while IFS= read -r img; do
+    [ -n "${img}" ] && images+=("${img}")
+  done < <(release_profile_digest_images_at "${target_sha}")
+  if [ "${#images[@]}" -eq 0 ]; then
+    echo "❌ ERROR: ${target_sha:0:7} publishes none of the shipped profile images; nothing to record." >&2
+    return 1
+  fi
+  local body
+  body="# Written by the release stamp (scripts/release/common.sh, stamp_release_image_digests).
+# The digests of this release's shipped profile images, which the chart renders
+# as repository:tag@sha256:<digest> (kube-agents.profileImage). Not on main.
+appVersion: \"${version}\"
+images:"
+  for img in "${images[@]}"; do
+    if ! digest="$(get_image_primary_digest "${candidate_prefix}/${img}:${target_sha}")"; then
+      echo "❌ ERROR: Failed to read the digest of ${candidate_prefix}/${img}:${target_sha} for the release stamp." >&2
+      return 1
+    fi
+    if ! [[ "${digest}" =~ ${RELEASE_DIGEST_PATTERN} ]]; then
+      echo "❌ ERROR: ${candidate_prefix}/${img}:${target_sha} has digest '${digest}', which is not sha256:<64 hex>." >&2
+      return 1
+    fi
+    body="${body}
+  ${img}: ${digest}"
+  done
+  printf '%s\n' "${body}" > "${repo_dir}/${RELEASE_DIGESTS_FILE}"
+  echo "📌 Recorded ${#images[@]} profile image digests in ${RELEASE_DIGESTS_FILE}." >&2
+}
+
+# Prints RELEASE_DIGESTS_FILE as a commit records it, when that file is the
+# given version's (its `appVersion: "<version>"` line). Otherwise prints a
+# reason on stderr and fails. A commit on a release line carries the previous
+# release's file, so a file that is merely present is not proof.
+# Arguments: $1 = commit-ish, $2 = version, $3 = repository directory (optional)
+release_digests_at() {
+  local commit="${1:-}" version="${2:-}" repo_dir="${3:-.}" recorded
+  if ! recorded="$(git -C "${repo_dir}" show "${commit}:${RELEASE_DIGESTS_FILE}" 2>/dev/null)"; then
+    echo "${commit:0:7} carries no ${RELEASE_DIGESTS_FILE}" >&2
+    return 1
+  fi
+  if ! grep -qxF "appVersion: \"${version}\"" <<<"${recorded}"; then
+    echo "${RELEASE_DIGESTS_FILE} at ${commit:0:7} is not for ${version}" >&2
+    return 1
+  fi
+  printf '%s\n' "${recorded}"
+}
+
+# Checks, after promotion, that each digest the release commit records is what
+# the promoted <prefix>/<image>:<version> names in every registry the release
+# is published to (release_registry_prefixes): the same manifest, or an index
+# that lists it. Fails when the release commit carries no digest file,
+# so a stamp that did not run is caught here rather than shipping by tag.
+verify_release_image_digests() {
+  local version="${1:-}"
+  local release_commit="${2:-}"
+
+  if [ -z "${version}" ] || [ -z "${release_commit}" ]; then
+    echo "❌ ERROR: version and release_commit are required for verify_release_image_digests." >&2
+    return 1
+  fi
+
+  local recorded
+  if ! recorded="$(release_digests_at "${release_commit}" "${version}")"; then
+    echo "❌ ERROR: Release commit ${release_commit:0:7} does not record ${version}'s profile image digests (above), so its profile images would not render by them." >&2
+    return 1
+  fi
+
+  local registry_prefix img digest promoted raw failed=0 images=() prefixes=()
+  while IFS= read -r registry_prefix; do
+    [ -n "${registry_prefix}" ] && prefixes+=("${registry_prefix}")
+  done < <(release_registry_prefixes)
+  while IFS= read -r img; do
+    [ -n "${img}" ] && images+=("${img}")
+  done < <(release_profile_digest_images_at "${release_commit}")
+  if [ "${#images[@]}" -eq 0 ]; then
+    echo "❌ ERROR: ${release_commit:0:7} publishes none of the shipped profile images; nothing to verify." >&2
+    return 1
+  fi
+  for img in "${images[@]}"; do
+    digest="$(sed -n -E "s/^  ${img}: (sha256:[a-f0-9]{64})$/\1/p" <<<"${recorded}")"
+    if [ -z "${digest}" ]; then
+      echo "❌ ERROR: ${RELEASE_DIGESTS_FILE} records no digest for ${img}." >&2
+      failed=1
+      continue
+    fi
+    for registry_prefix in "${prefixes[@]}"; do
+      promoted="$(get_image_primary_digest "${registry_prefix}/${img}:${version}" || true)"
+      if [ "${promoted}" = "${digest}" ]; then
+        echo "    ✅ ${registry_prefix}/${img}:${version} is ${digest}"
+        continue
+      fi
+      if raw="$(docker buildx imagetools inspect --raw "${registry_prefix}/${img}:${version}" 2>/dev/null)" && grep -qF "\"${digest}\"" <<<"${raw}"; then
+        echo "    ✅ ${registry_prefix}/${img}:${version} lists ${digest}"
+        continue
+      fi
+      echo "❌ ERROR: ${registry_prefix}/${img}:${version} is '${promoted:-unreadable}', not the recorded ${digest}." >&2
+      failed=1
+    done
+  done
+  return "${failed}"
+}
+
 # Validates if a release tag commit is either directly the candidate commit
-# or a single-parent stamped child commit derived from the candidate.
+# or a single-parent stamped child commit derived from the candidate, in
+# repo_dir (the working directory when not given).
 is_valid_stamped_or_direct_release_commit() {
   local candidate_sha="${1:-}"
   local tag_commit="${2:-}"
   local version="${3:-}"
+  local repo_dir="${4:-.}"
 
   if [ -z "${candidate_sha}" ] || [ -z "${tag_commit}" ] || [ -z "${version}" ]; then
     echo "❌ ERROR: candidate_sha, tag_commit, and version are all required for is_valid_stamped_or_direct_release_commit." >&2
@@ -2061,13 +2419,13 @@ is_valid_stamped_or_direct_release_commit() {
 
   # Case 2: Direct single-parent stamped child
   local parent_sha
-  if ! parent_sha="$(git rev-parse --verify "${tag_commit}^1" 2>/dev/null)"; then
+  if ! parent_sha="$(git -C "${repo_dir}" rev-parse --verify "${tag_commit}^1" 2>/dev/null)"; then
     echo "⚠️ Tag commit ${tag_commit:0:7} has no resolvable parent commit in repository." >&2
     return 1
   fi
 
   # Reject merge commits (must have no second parent)
-  if git rev-parse --verify "${tag_commit}^2" >/dev/null 2>&1; then
+  if git -C "${repo_dir}" rev-parse --verify "${tag_commit}^2" >/dev/null 2>&1; then
     echo "⚠️ Tag commit ${tag_commit:0:7} is a merge commit; expected single-parent stamped release commit." >&2
     return 1
   fi
@@ -2078,7 +2436,7 @@ is_valid_stamped_or_direct_release_commit() {
   fi
 
   local commit_subject
-  commit_subject="$(git log -1 --format=%s "${tag_commit}" 2>/dev/null || echo "")"
+  commit_subject="$(git -C "${repo_dir}" log -1 --format=%s "${tag_commit}" 2>/dev/null || echo "")"
   local expected_subject="${RELEASE_STAMP_SUBJECT_PREFIX} ${version}"
   if [ "${commit_subject}" != "${expected_subject}" ]; then
     echo "⚠️ Tag commit ${tag_commit:0:7} subject '${commit_subject}' does not match expected stamped subject '${expected_subject}'." >&2
@@ -2102,7 +2460,15 @@ create_stamped_release_commit() {
   # Idempotency check: if release tag already exists and is a valid release commit for target_sha, reuse it
   local existing_tag_sha
   if existing_tag_sha="$(git -C "${repo_dir}" rev-parse --verify "refs/tags/${version}^{commit}" 2>/dev/null)"; then
-    if is_valid_stamped_or_direct_release_commit "${target_sha}" "${existing_tag_sha}" "${version}"; then
+    if is_valid_stamped_or_direct_release_commit "${target_sha}" "${existing_tag_sha}" "${version}" "${repo_dir}"; then
+      # A tag cut without the digest file (before the stamp recorded them, or
+      # placed on the candidate directly) would be promoted and then fail the
+      # verify step on every re-run. Stop here, before anything is pushed.
+      local digests_reason
+      if [ "${RELEASE_STAMP_IMAGE_DIGESTS:-}" = "true" ] && ! digests_reason="$(release_digests_at "${existing_tag_sha}" "${version}" "${repo_dir}" 2>&1 >/dev/null)"; then
+        echo "❌ ERROR: Release tag '${version}' is a stale tag: ${digests_reason}. Its profile images would ship unpinned and fail the digest verify step on every re-run. Release the next version from a new commit on its line instead: the eligibility check refuses this candidate under any other version, since it is already published as ${version}; deleting the tag does not move the release line it was pushed with; and any Go module tag pushed for it is permanent." >&2
+        return 1
+      fi
       echo "ℹ️ Release tag '${version}' already exists on valid release commit ${existing_tag_sha:0:7}. Reusing existing release commit." >&2
       echo "${existing_tag_sha}"
       return 0
@@ -2118,6 +2484,7 @@ create_stamped_release_commit() {
   candidate_files+=(
     "${RELEASE_TERRAFORM_EXAMPLE_VARS}"
     "${RELEASE_TERRAFORM_EXAMPLE_TFVARS}"
+    "${RELEASE_DIGESTS_FILE}"
   )
 
   # Refuse to proceed if any release candidate files have uncommitted changes
@@ -2135,7 +2502,13 @@ create_stamped_release_commit() {
   orig_ref="$(git -C "${repo_dir}" symbolic-ref --short -q HEAD 2>/dev/null || git -C "${repo_dir}" rev-parse HEAD 2>/dev/null || echo "")"
   if [ -n "${orig_ref}" ]; then
     # shellcheck disable=SC2064,SC2154 # expand now on purpose; f is the trap's own loop variable
-    trap "for f in \"\${candidate_files[@]}\"; do git -C '${repo_dir}' checkout -- \"\$f\" >/dev/null 2>&1 || true; done; git -C '${repo_dir}' checkout '${orig_ref}' >/dev/null 2>&1 || true" RETURN
+    # Each file goes back to HEAD's tree, index and working copy both, so a
+    # stamp staged before a failed commit can't ride back onto orig_ref. A file
+    # HEAD's tree lacks (the digest file, new to every stamp) is unstaged and
+    # removed: the dirty check above refused to start over any of these files,
+    # so one HEAD lacks is this run's. On success HEAD is the release commit,
+    # and this changes nothing.
+    trap "for f in \"\${candidate_files[@]}\"; do if git -C '${repo_dir}' cat-file -e HEAD:\"\$f\" 2>/dev/null; then git -C '${repo_dir}' checkout HEAD -- \"\$f\" >/dev/null 2>&1 || true; else git -C '${repo_dir}' rm -q --cached --ignore-unmatch -- \"\$f\" >/dev/null 2>&1 || true; rm -f -- '${repo_dir}'/\"\$f\"; fi; done; git -C '${repo_dir}' checkout '${orig_ref}' >/dev/null 2>&1 || true" RETURN
   fi
 
   # 1. Checkout detached HEAD at candidate commit
@@ -2147,6 +2520,11 @@ create_stamped_release_commit() {
   # 2. Stamp release versions across installer scripts, Helm Chart.yaml, and Terraform defaults
   if ! stamp_release_versions "${version}" "${repo_dir}"; then
     echo "❌ ERROR: Failed to stamp release versions." >&2
+    return 1
+  fi
+  # 2b. Record the shipped profile images' digests (RELEASE_STAMP_IMAGE_DIGESTS).
+  if ! stamp_release_image_digests "${version}" "${target_sha}" "${repo_dir}"; then
+    echo "❌ ERROR: Failed to stamp release image digests." >&2
     return 1
   fi
 
@@ -2161,8 +2539,17 @@ create_stamped_release_commit() {
   if [ ${#modified_files[@]} -gt 0 ]; then
     echo "📝 Stamping release version '${version}' in release tag commit..." >&2
     setup_git_bot_user
-    git -C "${repo_dir}" add "${modified_files[@]}"
-    git -C "${repo_dir}" commit -m "${RELEASE_STAMP_SUBJECT_PREFIX} ${version}" >/dev/null
+    # Checked, not left to errexit: the tagger calls this in a command
+    # substitution, where errexit is off, so a failed commit would otherwise
+    # hand back the unstamped candidate to be tagged.
+    if ! git -C "${repo_dir}" add "${modified_files[@]}"; then
+      echo "❌ ERROR: Failed to stage the stamped release files." >&2
+      return 1
+    fi
+    if ! git -C "${repo_dir}" commit -m "${RELEASE_STAMP_SUBJECT_PREFIX} ${version}" >/dev/null; then
+      echo "❌ ERROR: Failed to commit the stamped release files." >&2
+      return 1
+    fi
     git -C "${repo_dir}" rev-parse HEAD
   else
     echo "${target_sha}"
@@ -2251,11 +2638,13 @@ resolve_source_image_commit() {
     local parent_commit=""
     if parent_commit="$(git rev-parse --verify "${tag_commit}^" 2>/dev/null)"; then
       if is_ci_pipeline && command -v docker >/dev/null 2>&1; then
-        if check_commit_images_exist "${tag_commit}" 2>/dev/null; then
+        local candidate_prefix
+        candidate_prefix="$(get_candidate_registry_prefix)"
+        if check_commit_images_exist "${tag_commit}" "${candidate_prefix}" 2>/dev/null; then
           echo "${tag_commit}"
           return 0
         fi
-        if check_commit_images_exist "${parent_commit}" 2>/dev/null; then
+        if check_commit_images_exist "${parent_commit}" "${candidate_prefix}" 2>/dev/null; then
           echo "${parent_commit}"
           return 0
         fi
@@ -2276,7 +2665,61 @@ resolve_source_image_commit() {
   return 1
 }
 
-# Clean Promotion: Tags verified container images in GHCR without rebuilding
+# Whether a version is the newest GA release the repository's tags know: the
+# highest X.Y.Z tag is the version itself. The GA tag is pushed before the
+# images are promoted, so a release cut from main answers yes and a patch cut
+# from an older release line, with a higher version already tagged, answers no.
+# A version with no tag of its own is not the newest: nothing says it was
+# released.
+release_is_newest_ga() {
+  local version="${1:-}"
+  [ -n "${version}" ] && [ "$(get_latest_ga_tag)" = "${version}" ]
+}
+
+# Gives one image a second tag without rebuilding: target_image names what
+# source_image names, in the same registry or another. A target that already
+# names the source is left alone, so a re-run resumes; one that names anything
+# else is refused.
+promote_image_tag() {
+  local source_image="${1:-}"
+  local target_image="${2:-}"
+  local commit_sha="${3:-}"
+
+  # Safety Guard: Check if target image tag already exists in registry
+  local target_digest=""
+  if target_digest="$(get_image_manifest_digest "${target_image}")"; then
+    local source_digest=""
+    if ! source_digest="$(get_image_manifest_digest "${source_image}")"; then
+      echo "❌ ERROR: Target image '${target_image}' already exists in registry, but failed to inspect source image '${source_image}'!" >&2
+      return 1
+    fi
+
+    local raw_target=""
+    if [ "${target_digest}" = "${source_digest}" ] || \
+       ( [ -n "${source_digest}" ] && raw_target="$(docker buildx imagetools inspect --raw "${target_image}" 2>/dev/null)" && grep -q "${source_digest}" <<<"${raw_target}" ); then
+      echo "    ℹ️ Target image '${target_image}' already exists in registry and matches source image (${commit_sha:0:7}). Skipping duplicate promotion."
+      return 0
+    fi
+    echo "❌ ERROR: Target image '${target_image}' already exists in registry (digest: ${target_digest}) but does NOT match source image '${source_image}' (digest: ${source_digest})!" >&2
+    echo "Release promotion blocked to prevent artifact mismatch across commits." >&2
+    return 1
+  fi
+
+  docker buildx imagetools create --prefer-index=false --tag "${target_image}" "${source_image}"
+}
+
+# Clean Promotion: tags a commit's verified container images with the release
+# version without rebuilding. The images are read from the candidate registry
+# (get_candidate_registry_prefix) and published to each release registry
+# (release_registry_prefixes), all from the one source, one registry after
+# another: every image is in the registry prefix before the first is written
+# to an additional registry, so a failure there leaves the registry prefix
+# whole. When the candidate registry is not the registry prefix it gets the
+# version tag too, before the registry prefix does: rollback_environment.sh
+# looks for the previous release's version in the registry an environment is
+# installed from. Each release registry's `latest` then moves to the version
+# when it is the newest GA release (release_is_newest_ga); the candidate
+# registry has no `latest`.
 promote_release_images() {
   local commit_sha="${1:-}"
   local release_version="${2:-}"
@@ -2303,8 +2746,9 @@ promote_release_images() {
   local resolved_commit
   resolved_commit="$(git rev-parse --verify "${commit_sha}^{commit}" 2>/dev/null || echo "${commit_sha}")"
 
-  local registry_prefix
+  local registry_prefix candidate_prefix
   registry_prefix="$(get_registry_prefix)"
+  candidate_prefix="$(get_candidate_registry_prefix)"
 
   echo "🚀 Promoting verified container images (${resolved_commit:0:7}) -> (${release_version})..."
 
@@ -2323,33 +2767,42 @@ promote_release_images() {
     return 1
   fi
 
-  for img in "${images[@]}"; do
-    local source_image="${registry_prefix}/${img}:${resolved_commit}"
-    local target_image="${registry_prefix}/${img}:${release_version}"
-    echo "  • Promoting ${img}..."
+  local moves_latest="false"
+  if release_is_newest_ga "${release_version}"; then
+    moves_latest="true"
+  fi
 
-    # Safety Guard: Check if target image tag already exists in registry
-    local target_digest=""
-    if target_digest="$(get_image_manifest_digest "${target_image}")"; then
-      local source_digest=""
-      if ! source_digest="$(get_image_manifest_digest "${source_image}")"; then
-        echo "❌ ERROR: Target image '${target_image}' already exists in registry, but failed to inspect source image '${source_image}'!" >&2
-        return 1
-      fi
+  local release_prefixes=() release_prefix release_prefix_lines
+  release_prefix_lines="$(release_registry_prefixes)" || return 1
+  while IFS= read -r release_prefix; do release_prefixes+=("${release_prefix}"); done <<<"${release_prefix_lines}"
 
-      local raw_target=""
-      if [ "${target_digest}" = "${source_digest}" ] || \
-         ( [ -n "${source_digest}" ] && raw_target="$(docker buildx imagetools inspect --raw "${target_image}" 2>/dev/null)" && printf '%s' "${raw_target}" | grep -q "${source_digest}" ); then
-        echo "    ℹ️ Target image '${target_image}' already exists in registry and matches source image (${resolved_commit:0:7}). Skipping duplicate promotion."
-        continue
+  for release_prefix in "${release_prefixes[@]}"; do
+    for img in "${images[@]}"; do
+      local source_image="${candidate_prefix}/${img}:${resolved_commit}"
+      if [ "${release_prefix}" = "${registry_prefix}" ]; then
+        echo "  • Promoting ${img}..."
       else
-        echo "❌ ERROR: Target image '${target_image}' already exists in registry (digest: ${target_digest}) but does NOT match source image '${source_image}' (digest: ${source_digest})!" >&2
-        echo "Release promotion blocked to prevent artifact mismatch across commits." >&2
-        return 1
+        echo "  • Publishing ${img} to ${release_prefix}..."
       fi
-    fi
+      if [ "${release_prefix}" = "${registry_prefix}" ] && [ "${candidate_prefix}" != "${registry_prefix}" ]; then
+        promote_image_tag "${source_image}" "${candidate_prefix}/${img}:${release_version}" "${resolved_commit}" || return 1
+      fi
+      promote_image_tag "${source_image}" "${release_prefix}/${img}:${release_version}" "${resolved_commit}" || return 1
+      if [ "${release_prefix}" = "${registry_prefix}" ]; then
+        echo "    ✅ Promoted ${img} to ${release_version}"
+      fi
+    done
 
-    docker buildx imagetools create --prefer-index=false --tag "${target_image}" "${source_image}"
-    echo "    ✅ Promoted ${img} to ${release_version}"
+    # `latest` in a release registry is the newest release, moved here once
+    # the registry holds every image of the version. A patch from an older
+    # release line leaves it where it is.
+    if [ "${moves_latest}" = "true" ]; then
+      for img in "${images[@]}"; do
+        docker buildx imagetools create --prefer-index=false \
+          --tag "${release_prefix}/${img}:${DEFAULT_IMAGE_REFERENCE}" \
+          "${candidate_prefix}/${img}:${resolved_commit}" || return 1
+      done
+      echo "  • ${release_prefix}: ${DEFAULT_IMAGE_REFERENCE} is ${release_version}"
+    fi
   done
 }

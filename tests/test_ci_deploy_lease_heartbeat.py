@@ -20,6 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlparse
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _CI_DEPLOY = _REPO_ROOT / "hack" / "ci-deploy.sh"
 
@@ -68,7 +70,7 @@ class CiDeployLeaseHeartbeatTest(unittest.TestCase):
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeBoskos)
         cls.boskos_host = f"http://127.0.0.1:{cls.server.server_port}"
-        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
 
     @classmethod
     def tearDownClass(cls):
@@ -149,9 +151,21 @@ class CiDeployLeaseHeartbeatTest(unittest.TestCase):
         text = _text()
         traps = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("trap ") and ln.strip().endswith(" EXIT")]
         self.assertEqual(traps, ["trap deploy_exit EXIT", "trap cleanup_pf_and_dump EXIT", "trap deploy_exit EXIT"], traps)
-        self.assertIn("deploy_exit() {\n  dump_prow_artifacts_on_failure\n  stop_deploy_heartbeat\n}", text)
+        # The web console gate's tunnel (6a) is killed after the daemon stops;
+        # the dump still runs before the daemon stops, on the exit status it
+        # was armed with (re-set after a failed deploy stops the presubmit's
+        # background cache fetch).
         self.assertIn(
-            "cleanup_pf_and_dump() {\n  kill \"${PF_PID:-}\" 2>/dev/null || true\n  dump_prow_artifacts_on_failure\n  stop_deploy_heartbeat\n}",
+            "deploy_exit() {\n  local exit_code=$?\n  set +e\n"
+            "  # A failed deploy runs no eval to wait for the background fetch.\n"
+            "  [ \"${exit_code}\" -eq 0 ] || stop_replay_presubmit_fetch\n  (exit \"${exit_code}\")\n"
+            "  dump_prow_artifacts_on_failure\n  stop_deploy_heartbeat\n  # The web console gate's tunnel (6a), if a failure left one open.\n  kill \"${WEB_CONSOLE_PF_PID:-}\" 2>/dev/null || true\n}",
+            text,
+        )
+        self.assertIn(
+            "cleanup_pf_and_dump() {\n  local exit_code=$?\n  set +e\n  kill \"${PF_PID:-}\" 2>/dev/null\n"
+            "  [ \"${exit_code}\" -eq 0 ] || stop_replay_presubmit_fetch\n  (exit \"${exit_code}\")\n"
+            "  dump_prow_artifacts_on_failure\n  stop_deploy_heartbeat\n}",
             text,
         )
         self.assertLess(text.index("trap deploy_exit EXIT"), text.index('"${SCRIPT_DIR}/boskos_heartbeat.sh" &'))

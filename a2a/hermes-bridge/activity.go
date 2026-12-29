@@ -54,7 +54,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,7 +64,9 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 	"github.com/gke-labs/kube-agents/a2a/lib/stepmsg"
+	"github.com/gke-labs/kube-agents/a2a/lib/taskguard"
 )
 
 const (
@@ -82,7 +83,7 @@ const (
 	// (the `secret_env` of the hooks.outbound entry); the bridge sets it per
 	// child. In a single-profile CLI process hermes's secret scope falls
 	// through to the process environment, which is what makes this work.
-	ActivitySecretEnv = "A2A_ACTIVITY_SECRET"
+	ActivitySecretEnv = "A2A_ACTIVITY_SECRET" // #nosec G101 -- an env var name, not a credential
 	// ActivityURLEnv tells the child where its deliveries go. hermes reads
 	// the URL from the managed config the bridge writes; the variable is for
 	// the record and for test stubs standing in for hermes.
@@ -205,20 +206,29 @@ const (
 	ActivityStatusError       = "error"
 	ActivityStatusInterrupted = "interrupted"
 
-	redactedValue = "[redacted]"
+	redactedValue = answerscrub.Redacted
 )
 
-// What of an input reaches the bus is decided twice, because this stream
-// is retained for days and copied into eval records. redactedKeyPattern
-// and its siblings name input keys whose values never go on the bus, so
-// the trace still says a secret-looking key was there. Then every string
-// value becomes its shape (shapeValue): the graders on the inject lane
-// read tool names (an entry's tool, a tool_call wrapper's calls[].name)
-// and nothing of the arguments, and no grammar tells a resource name from
-// a credential under the same key, so no string value leaves the pod
-// whatever its key, and no value scrub is attempted. A credential a model
-// pastes into a terminal command is one string under "command", and ships
-// as a length.
+// What of an input reaches the bus does not depend on the executor mode,
+// because this stream is retained for days and copied into eval records.
+// First, answerscrub.SecretLookingKey names input keys whose values
+// never go on the bus, so the trace still says a secret-looking key was
+// there. Then every remaining string value becomes its shape (shapeValue):
+// the graders on the inject lane read tool names (an entry's tool, a
+// tool_call wrapper's calls[].name) and nothing of the arguments, so no
+// string value leaves the pod whatever its key. Results are not published
+// either, and neither is a failed call's error text: the entry carries the
+// call's status and hermes's own errorType word. The api executor (a
+// sessionID bound) adds attribution on top of the same entry: the step
+// title the call was planned under, the session, the worker or card it ran
+// for, and, on a kanban_create that made a card, the card's id. A title is
+// the one place a value taken from the arguments is published, and it is a
+// short identifier the renderer needs (a cluster, a file's tail, a search
+// query, a card's title), given the task's full scrub (titleText) as a net. The
+// model's reasoning is read for the step boundary it marks and is not
+// published: a model that has read a secret may restate it, and a scrubber
+// is not a contract.
+//
 // activityEntryBudget bounds the parts one task publishes on its trace and
 // its heartbeat together. Both ride the task's own events subject, which
 // the TASKS stream caps at 4096 messages per subject with discard-old, so a
@@ -251,33 +261,6 @@ var taskIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 // writeScopeFile writes one file of a child scope; a variable only so a
 // test can observe the order the two files are written in.
 var writeScopeFile = os.WriteFile
-
-var (
-	// A key is secret-looking when one of the words is a whole component of
-	// it (access_token, AWS_SECRET_ACCESS_KEY, api-key, private_key, and in camelCase
-	// accessToken, clientSecret, dbPassword), not a substring (tokenizer,
-	// secretName): the latter are names, and blanking them would put
-	// "[redacted]" where the worker adapter's trace carries the value.
-	// A count or a path that ends in the word (max_tokens, credentials_file,
-	// accessTokenExpiry) is blanked too; that is the accepted price of
-	// catching SECRET_KEY. The camelCase form is case-sensitive: the word
-	// starts a component when any letter or digit precedes its capital (so
-	// an acronym prefix counts: AWSSecretAccessKey, DBPassword, IDToken), and
-	// ends one at the end, a separator or the next capital. A key that opens
-	// with the word is handled apart (redactedCamelHeadPattern below).
-	redactedKeyPattern = regexp.MustCompile(`(?i)(?:^|[_.-])(?:token|secret|password|passwd|passphrase|authorization|cookie|set-cookie|api[_-]?key|private[_-]?key|ssh[_-]?key|signing[_-]?key|key[_-]?data|credential)s?(?:$|[_.-])`)
-	// An all-caps key with the word as an unseparated suffix (PGPASSWORD,
-	// DBPASSWORD, MYSQLPASSWORD): the libpq spelling, not an exotic one.
-	redactedUpperSuffixPattern = regexp.MustCompile(`[A-Z0-9](?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|COOKIE|CREDENTIAL)S?$`)
-	redactedCamelKeyPattern    = regexp.MustCompile(`[A-Za-z0-9](?:Token|Secret|Password|Passwd|Passphrase|Authorization|Cookie|Api[_-]?Key|APIKey|Private[_-]?Key|Ssh[_-]?Key|SSHKey|Signing[_-]?Key|Key[_-]?Data|Credential)s?(?:$|[_.-]|[A-Z])`)
-	// A camelCase key that opens with the word and goes on in another
-	// component (secretAccessKey, SecretKey, tokenValue, passwordHash) is a
-	// credential unless the next component says it is a name, a reference
-	// or a location of one: secretName, SecretRef, tokenPath, credentialsFile,
-	// passwordId stay.
-	redactedCamelHeadPattern = regexp.MustCompile(`^(?i:token|secret|password|passwd|passphrase|authorization|cookie|api[_-]?key|private[_-]?key|ssh[_-]?key|signing[_-]?key|key[_-]?data|credential)s?[A-Z]`)
-	camelHeadNamePattern     = regexp.MustCompile(`^(?i:token|secret|password|passwd|passphrase|authorization|cookie|api[_-]?key|private[_-]?key|ssh[_-]?key|signing[_-]?key|key[_-]?data|credential)s?(?:Name|Names|Ref|Refs|Path|Paths|File|Files|Id|Ids)?$`)
-)
 
 // schemaKeyPattern is what an object key must look like to be published
 // under shape mode: a tool schema's key, letters, digits, underscore or dash,
@@ -354,8 +337,9 @@ func shapeOf(s string) string {
 
 // ActivityEntry is one data part of the activity artifact: one tool
 // invocation. tool and input are the worker adapter's shape; the rest is
-// what hermes's hook adds. Results are deliberately absent - no check reads
-// them and they are the riskiest payload in the pod.
+// what hermes's hook adds. Under the cli executor, results are omitted;
+// under the api executor, one-line scrubbed result/error previews and
+// worker/card attribution are populated for interactive step rendering.
 type ActivityEntry struct {
 	Tool   string          `json:"tool"`
 	Input  json.RawMessage `json:"input,omitempty"`
@@ -365,9 +349,15 @@ type ActivityEntry struct {
 	// status word (blocked, cancelled, timeout, error) or error_type
 	// (tool_error), so a guardrail refusal stays distinguishable from a
 	// tool failure in the trace.
-	ErrorType  string `json:"errorType,omitempty"`
-	DurationMs int64  `json:"durationMs,omitempty"`
-	At         string `json:"at,omitempty"`
+	ErrorType     string `json:"errorType,omitempty"`
+	ErrorMessage  string `json:"errorMessage,omitempty"`
+	ResultPreview string `json:"resultPreview,omitempty"`
+	SessionID     string `json:"sessionId,omitempty"`
+	Worker        string `json:"worker,omitempty"`
+	Title         string `json:"title,omitempty"`
+	CardID        string `json:"cardId,omitempty"`
+	DurationMs    int64  `json:"durationMs,omitempty"`
+	At            string `json:"at,omitempty"`
 	// Dropped is set only on the activityTruncatedTool entry: how many
 	// calls are missing from the trace, past the budget, failed to publish,
 	// or left unreported by the drain's deadline.
@@ -385,18 +375,19 @@ type hookDelivery struct {
 	// SessionID is the hermes session the call ran in, top-level in the
 	// payload; the door attributes an API-executor delivery by it.
 	SessionID string `json:"session_id"`
+	Cwd       string `json:"cwd"`
+	Profile   string `json:"profile"`
 	Extra     struct {
-		ToolCallID string      `json:"tool_call_id"`
-		DurationMs json.Number `json:"duration_ms"`
-		Status     string      `json:"status"`
-		ErrorType  string      `json:"error_type"`
-		// A post_api_request's: how the request ended, its ordinal in the
-		// turn, and hermes's sanitized response, of which the door reads
-		// the finish reason and whether any call was planned, and nothing
-		// else (synthesisLocked).
-		FinishReason string          `json:"finish_reason"`
-		APICallCount json.Number     `json:"api_call_count"`
-		Response     json.RawMessage `json:"response"`
+		ToolCallID       string          `json:"tool_call_id"`
+		DurationMs       json.Number     `json:"duration_ms"`
+		Status           string          `json:"status"`
+		ErrorType        string          `json:"error_type"`
+		ErrorMessage     string          `json:"error_message"`
+		Result           json.RawMessage `json:"result"`
+		FinishReason     string          `json:"finish_reason"`
+		APICallCount     json.Number     `json:"api_call_count"`
+		AssistantMessage json.RawMessage `json:"assistant_message"`
+		Response         json.RawMessage `json:"response"`
 	} `json:"extra"`
 }
 
@@ -417,6 +408,8 @@ func (d *hookDelivery) UnmarshalJSON(b []byte) error {
 	d.Timestamp = lenientString(top["timestamp"])
 	d.DeliveryID = lenientString(top["delivery_id"])
 	d.SessionID = lenientString(top["session_id"])
+	d.Cwd = lenientString(top["cwd"])
+	d.Profile = lenientString(top["profile"])
 	var extra map[string]json.RawMessage
 	if raw, ok := top["extra"]; ok {
 		_ = json.Unmarshal(raw, &extra)
@@ -425,8 +418,11 @@ func (d *hookDelivery) UnmarshalJSON(b []byte) error {
 	d.Extra.DurationMs = lenientNumber(extra["duration_ms"])
 	d.Extra.Status = lenientString(extra["status"])
 	d.Extra.ErrorType = lenientString(extra["error_type"])
+	d.Extra.ErrorMessage = lenientString(extra["error_message"])
+	d.Extra.Result = extra["result"]
 	d.Extra.FinishReason = lenientString(extra["finish_reason"])
 	d.Extra.APICallCount = lenientNumber(extra["api_call_count"])
+	d.Extra.AssistantMessage = extra["assistant_message"]
 	d.Extra.Response = extra["response"]
 	return nil
 }
@@ -479,18 +475,25 @@ type activityState struct {
 	// cardsFiled says a kanban_create call of this task's ended without an
 	// error: the turn handed work to cards, so its terminal keeps the ask
 	// marked (cardsMark in bridge.go).
-	cardsFiled atomic.Bool
+	cardsFiled  atomic.Bool
+	waitingCard atomic.Bool
+	waitInTurn  atomic.Bool
 
 	// traced says a delivery can reach this task at all: the door is open
 	// and the task has a key, or, on the API executor, the shared secret
 	// to check a session's delivery against.
 	traced bool
 
-	mu         sync.Mutex
-	open       map[string]ActivityEntry // calls started and not yet ended
-	openOrder  []string                 // their ids, in start order
-	seen       map[string]struct{}      // delivery ids, so a hermes retry is one call
-	seenRing   []string                 // the ids in arrival order, the oldest forgotten past activitySeenCap
+	mu        sync.Mutex
+	open      map[string]ActivityEntry // calls started and not yet ended
+	openOrder []string                 // their ids, in start order
+	// openRaw is the raw tool input of each open call, kept in memory for
+	// the api executor's attribution when the call's end carries none (the
+	// nested tool name in hermes's wrapper, the worker-to-card mapping);
+	// it is never published.
+	openRaw    map[string]json.RawMessage
+	seen       map[string]struct{} // delivery ids, so a hermes retry is one call
+	seenRing   []string            // the ids in arrival order, the oldest forgotten past activitySeenCap
 	seenNext   int
 	calls      int
 	published  int // trace parts sent, against the budget less the reserve
@@ -499,6 +502,7 @@ type activityState struct {
 	lastTool   string
 	startedAt  time.Time
 	appended   map[string]bool // artifact name -> a first part went out
+	trace      sessionTrace
 
 	// openStep is the plan step the current run of one tool's calls is
 	// building, published when it closes (activity_steps.go); turnSession
@@ -516,6 +520,11 @@ type activityState struct {
 	// has said so; one line per task (publishSteps).
 	stepRefused atomic.Bool
 
+	// secrets is the secret values this task's tool results carried
+	// (answerscrub.Seen), redacted out of its answer and cleared when it
+	// finalizes.
+	secrets answerscrub.Seen
+
 	// The heartbeat goroutine's lifecycle. Entries are not queued: the door
 	// publishes each one on the delivering request, under run.mu, so no
 	// entry can sit between a queue and a drain when finalize runs.
@@ -527,12 +536,14 @@ type activityState struct {
 func newActivityState(withKey bool) *activityState {
 	a := &activityState{
 		open:      make(map[string]ActivityEntry),
+		openRaw:   make(map[string]json.RawMessage),
 		seen:      make(map[string]struct{}),
 		startedAt: time.Now(),
 		appended:  make(map[string]bool),
 		stop:      make(chan struct{}),
 		done:      make(chan struct{}),
 	}
+	a.waitInTurn.Store(true)
 	if withKey {
 		raw := make([]byte, activityKeyBytes)
 		// crypto/rand.Read does not fail (it crashes the program if the
@@ -622,13 +633,20 @@ func hookSigned(key, sig string, body []byte) bool {
 // observe records one delivery. A start opens a call; an end closes it and
 // yields the entry to publish. Ends are the entries (one per invocation, the
 // spec's rule); starts exist so an interrupted call can still be reported.
+// The steps are the step records the delivery closed or planned
+// (activity_steps.go, activity_thinking.go).
 func (a *activityState) observe(d hookDelivery) (ActivityEntry, bool, []stepmsg.Step) {
 	id := d.Extra.ToolCallID
 	if id == "" {
 		// Inline executors carry no call id; the tool name pairs start to
 		// end well enough for the interrupted flush, which is all the id
-		// is for.
-		id = "tool:" + d.ToolName
+		// is for. Include SessionID on API session tasks so concurrent
+		// specialist workers do not collide on a.open["tool:<name>"].
+		if a.sessionID != "" && d.SessionID != "" {
+			id = "tool:" + d.SessionID + ":" + d.ToolName
+		} else {
+			id = "tool:" + d.ToolName
+		}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -647,31 +665,38 @@ func (a *activityState) observe(d hookDelivery) (ActivityEntry, bool, []stepmsg.
 		}
 		a.seen[d.DeliveryID] = struct{}{}
 	}
-	steps := a.observeStepsLocked(d)
+	steps := a.observeExecutorStepsLocked(d)
 	switch d.Event {
 	case hookPreToolCall:
 		a.lastTool = capRunes(d.ToolName, activityToolNameCap)
 		if _, seen := a.open[id]; !seen {
 			a.openOrder = append(a.openOrder, id)
 		}
-		a.open[id] = ActivityEntry{
+		// The input goes on the bus as its shape under both executors
+		// (the note above redactInput); the api executor keeps the raw
+		// arguments of an open call in memory for its attribution only.
+		entry := ActivityEntry{
 			Tool:   capRunes(d.ToolName, activityToolNameCap),
 			Input:  redactInput(d.ToolName, d.ToolInput),
 			CallID: capRunes(d.Extra.ToolCallID, activityCallIDCap),
 			At:     capRunes(d.Timestamp, activityWordCap),
 		}
+		a.enrichPreToolCallLocked(d, &entry)
+		a.open[id] = entry
+		if a.sessionID != "" && len(d.ToolInput) > 0 {
+			a.openRaw[id] = d.ToolInput
+		}
 		return ActivityEntry{}, false, steps
 	case hookPostToolCall:
 		a.lastTool = capRunes(d.ToolName, activityToolNameCap)
-		if _, seen := a.open[id]; seen {
-			delete(a.open, id)
-			a.openOrder = slices.DeleteFunc(a.openOrder, func(v string) bool { return v == id })
-		}
+		openEntry, openRaw := a.popOpenCallLocked(id, d)
 		a.calls++
-		a.turnCalls++
 		status := activityStatus(d)
-		if d.ToolName == kanbanCreateTool && status != ActivityStatusError {
-			a.cardsFiled.Store(true)
+		if a.sessionID == "" || d.SessionID == "" || d.SessionID == a.sessionID {
+			a.turnCalls++
+			if d.ToolName == kanbanCreateTool && status != ActivityStatusError {
+				a.cardsFiled.Store(true)
+			}
 		}
 		e := ActivityEntry{
 			Tool:       capRunes(d.ToolName, activityToolNameCap),
@@ -683,7 +708,9 @@ func (a *activityState) observe(d hookDelivery) (ActivityEntry, bool, []stepmsg.
 		}
 		if status == ActivityStatusError {
 			e.ErrorType = capRunes(activityErrorType(d), activityWordCap)
+			e.ErrorMessage = debugErrorText(d)
 		}
+		a.enrichPostToolCallLocked(d, openEntry, openRaw, status, &e)
 		return e, true, steps
 	}
 	return ActivityEntry{}, false, steps
@@ -697,10 +724,14 @@ func (a *activityState) interrupted() []ActivityEntry {
 	out := make([]ActivityEntry, 0, len(a.openOrder))
 	for _, id := range a.openOrder {
 		e := a.open[id]
+		if a.sessionID != "" && e.SessionID != "" && e.SessionID != a.sessionID {
+			continue
+		}
 		e.Status = ActivityStatusInterrupted
 		out = append(out, e)
 	}
 	a.open = make(map[string]ActivityEntry)
+	a.openRaw = make(map[string]json.RawMessage)
 	a.openOrder = nil
 	return out
 }
@@ -778,6 +809,43 @@ func (a *activityState) signalStop() {
 	a.stopOnce.Do(func() { close(a.stop) })
 }
 
+// debugErrorTextEnv turns on a failed call's error text in its activity
+// entry, for debugging. Off by default: error text is free text a tool wrote,
+// which can carry a value the tool was handed, and the entries go to TASKS.
+// It is the bridge container's own variable, set by hand while debugging:
+// the operator's rendered bridge drops any inherited copy and sets it false
+// itself, so it is never on in a customer's install by configuration.
+const debugErrorTextEnv = "BRIDGE_DEBUG_ERROR_TEXT"
+
+// debugErrorTextCap bounds the debug error text: its first line, scrubbed.
+const debugErrorTextCap = 320
+
+// debugErrorText is a failed call's error text for its activity entry: ""
+// unless BRIDGE_DEBUG_ERROR_TEXT is true, else the first line of hermes's
+// error_message (or of the result, when hermes gave none), run through
+// answerscrub.ScrubInline and capped.
+func debugErrorText(d hookDelivery) string {
+	if !debugErrorTextOn() {
+		return ""
+	}
+	text := d.Extra.ErrorMessage
+	if text == "" {
+		var s string
+		if json.Unmarshal(d.Extra.Result, &s) == nil {
+			text = s
+		} else {
+			text = string(d.Extra.Result)
+		}
+	}
+	return oneLinePreview(answerscrub.ScrubInline(text), debugErrorTextCap)
+}
+
+// debugErrorTextOn reports whether the BRIDGE_DEBUG_ERROR_TEXT switch is on.
+func debugErrorTextOn() bool {
+	on, _ := strconv.ParseBool(os.Getenv(debugErrorTextEnv))
+	return on
+}
+
 // activityErrorType is hermes's own verdict for a failed call: its status
 // word when that is not the generic "error", else its error_type.
 func activityErrorType(d hookDelivery) string {
@@ -812,16 +880,6 @@ func durationMillis(n json.Number) int64 {
 	return 0
 }
 
-// secretLookingKey says whether a value under this key never goes on the
-// bus: a secret word as a whole component in any spelling, or a camelCase
-// key that opens with the word and goes on in something other than a name.
-func secretLookingKey(k string) bool {
-	if redactedKeyPattern.MatchString(k) || redactedCamelKeyPattern.MatchString(k) || redactedUpperSuffixPattern.MatchString(k) {
-		return true
-	}
-	return redactedCamelHeadPattern.MatchString(k) && !camelHeadNamePattern.MatchString(k)
-}
-
 // redactInput returns the tool input fit for the bus: the structure with
 // the values under secret-looking keys blanked and every other string
 // replaced by its shape, at every depth, and the whole thing capped. Over
@@ -852,7 +910,7 @@ func redactInput(tool string, raw json.RawMessage) json.RawMessage {
 		return out
 	}
 	if tool == hermesToolCallWrapper {
-		if capped, ok := capWrapperCalls(red); ok {
+		if capped, ok := capWrapperCalls(red, activityInputCap); ok {
 			return capped
 		}
 	}
@@ -876,7 +934,7 @@ func truncatedStandIn(out []byte, headLen int) map[string]any {
 // small calls still keeps its names. False when the wrapper still does not
 // fit, or when the input is not the wrapper's shape, and the caller falls
 // back to the whole stand-in.
-func capWrapperCalls(red any) (json.RawMessage, bool) {
+func capWrapperCalls(red any, maxBytes int) (json.RawMessage, bool) {
 	m, ok := red.(map[string]any)
 	if !ok {
 		return nil, false
@@ -915,7 +973,7 @@ func capWrapperCalls(red any) (json.RawMessage, bool) {
 		if err != nil {
 			return nil, false
 		}
-		if len(out) <= activityInputCap {
+		if len(out) <= maxBytes {
 			return out, true
 		}
 	}
@@ -978,7 +1036,7 @@ func redactKeys(v any) any {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, val := range t {
-			if secretLookingKey(k) {
+			if answerscrub.SecretLookingKey(k) {
 				t[k] = redactedValue
 			} else {
 				t[k] = redactKeys(val)
@@ -1037,7 +1095,7 @@ func (b *Bridge) childManagedScope(taskID string) (dir string, err error) {
 	var env []byte
 	src := b.cfg.ManagedScopeDir
 	if src != "" {
-		raw, rerr := os.ReadFile(filepath.Join(src, managedConfigFile))
+		raw, rerr := os.ReadFile(filepath.Join(src, managedConfigFile)) // #nosec G304 -- the operator-set managed scope directory, not task data
 		switch {
 		case rerr == nil:
 			// UseNumber: the copy has to carry the operator's pins as written,
@@ -1052,7 +1110,7 @@ func (b *Bridge) childManagedScope(taskID string) (dir string, err error) {
 		case !errors.Is(rerr, os.ErrNotExist):
 			return "", fmt.Errorf("managed config %s: %w", src, rerr)
 		}
-		raw, rerr = os.ReadFile(filepath.Join(src, managedEnvFile))
+		raw, rerr = os.ReadFile(filepath.Join(src, managedEnvFile)) // #nosec G304 -- same directory as above
 		switch {
 		case rerr == nil:
 			env = raw
@@ -1159,6 +1217,11 @@ func (b *Bridge) listenActivity() error {
 	b.activityLn = ln
 	b.activityDone = make(chan struct{})
 	b.activitySrv = &http.Server{
+		// net/http logs a handler panic it recovers with the panic's value,
+		// which may carry model or user text. The handler's own stages are
+		// guarded (taskguard), and anything net/http still recovers is
+		// logged here without it.
+		ErrorLog:          quietServerLog(b.cfg.Logger),
 		Handler:           mux,
 		ReadHeaderTimeout: activityReadHeaderTimeout,
 		ReadTimeout:       activityReadTimeout,
@@ -1249,8 +1312,10 @@ func (b *Bridge) closeActivity() {
 
 // handleActivity is the door. Every answer past the method check is 204:
 // hermes retries connection errors and 5xx and warns on 4xx, and a delivery
-// the door cannot use (unsigned, unmatched, unparseable) is not the sender's
-// problem to hear about per call. An entry is published on this request,
+// the door cannot use (unsigned, unmatched, unparseable, or one whose
+// routing or handling panicked: routeGuarded, takeDelivery) is not the
+// sender's problem to hear
+// about per call. An entry is published on this request,
 // under run.mu: hermes delivers from one background thread in order, so
 // the trace keeps call order, a publish costs the tool call nothing, and
 // there is no queue for finalize to race.
@@ -1271,13 +1336,47 @@ func (b *Bridge) handleActivity(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	run := b.runForSignature(r.Header.Get(hookSignatureHeader), body)
-	if run == nil {
+	sig := r.Header.Get(hookSignatureHeader)
+	run, decoded, runs, ok := b.routeGuarded(sig, body)
+	if !ok {
+		// Routing panicked: the delivery is dropped and its candidate runs
+		// are marked (routeGuarded). Still 204, so hermes doesn't retry a
+		// panic one delivery triggers into one per retry.
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if run == nil {
+		if decoded != nil {
+			b.collectCardWorkerSecrets(runs, decoded)
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	b.takeDelivery(run, body, decoded)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// takeDelivery is the door's work for a delivery routed to run, under
+// taskguard.Guard: a panic anywhere in it, the decode and the tool result's
+// secret collection included, is recovered, logged and counted once, and
+// marks the run panicked (markPanicked), so it ends failed with no answer
+// (panic.go) rather than publish one whose scrub missed a value. The
+// delivery is dropped, and the sender still gets the door's 204: the run
+// is already marked, and a 5xx would only make hermes retry it.
+func (b *Bridge) takeDelivery(run *taskRun, body []byte, decoded *hookDelivery) {
+	if taskguard.Guard(b.cfg.Logger, "activity delivery", []any{"task", run.origin.TaskID}, func() {
+		b.takeDeliveryUnguarded(run, body, decoded)
+	}) != nil {
+		markPanicked(run)
+	}
+}
+
+// takeDeliveryUnguarded is takeDelivery's work.
+func (b *Bridge) takeDeliveryUnguarded(run *taskRun, body []byte, decoded *hookDelivery) {
 	var d hookDelivery
-	if err := json.Unmarshal(body, &d); err != nil {
+	if decoded != nil {
+		d = *decoded
+	} else if err := json.Unmarshal(body, &d); err != nil {
 		// Signed for this task and unreadable, and which event it was
 		// cannot be known: an unreadable pre costs the trace nothing (the
 		// post carries the record whole), an unreadable post leaves its
@@ -1285,7 +1384,6 @@ func (b *Bridge) handleActivity(w http.ResponseWriter, r *http.Request) {
 		// trace either way and the marker does not count it. Said in the
 		// log.
 		b.cfg.Logger.Warn("activity delivery unparseable", "task", run.origin.TaskID, "err", err)
-		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	// observe under run.mu: it closes the call, and a finalize slipping in
@@ -1293,8 +1391,59 @@ func (b *Bridge) handleActivity(w http.ResponseWriter, r *http.Request) {
 	// and the entry would then be dropped as post-terminal - present in the
 	// trace neither as completed nor as interrupted.
 	act := run.act.Load()
+	// The result's secret values, for the answer's scrub, read before
+	// run.mu: the read is CPU only and bounded, and holding run.mu over it
+	// would hold the heartbeat and a finalize behind it. A value that lands
+	// after the answer was published scrubs nothing; the answer is out.
+	if d.Event == hookPostToolCall {
+		b.collectToolResult(act, d.Extra.Result)
+	}
+	b.observeDelivery(run, act, d)
+}
+
+// collectToolResult reads a tool result's secret values into the task's
+// seen set, for the answer's scrub; b.collectResult when a test set it.
+func (b *Bridge) collectToolResult(act *activityState, result json.RawMessage) {
+	if b.collectResult != nil {
+		b.collectResult(act, result)
+		return
+	}
+	act.secrets.CollectToolResult(result)
+}
+
+// markPanicked marks run touched by a recovered panic, under run.mu, so a
+// finalize that takes mu after it publishes no answer. A finalize already
+// past its check has published what it had, as for a secret value that
+// lands after the answer.
+func markPanicked(run *taskRun) {
 	run.mu.Lock()
-	entry, ok, steps := act.observe(d)
+	defer run.mu.Unlock()
+	run.panicked.Store(true)
+}
+
+// observeDelivery is the door's critical section: under run.mu, released by
+// defer, it observes the delivery and publishes what it closed. A panic in
+// it is recovered here, still under run.mu, and marks the run panicked
+// before the lock is released, so a finalize that takes mu next already
+// sees the mark and publishes no answer.
+func (b *Bridge) observeDelivery(run *taskRun, act *activityState, d hookDelivery) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if taskguard.Guard(b.cfg.Logger, "activity observation", []any{"task", run.origin.TaskID}, func() {
+		b.observeDeliveryLocked(run, act, d)
+	}) != nil {
+		run.panicked.Store(true)
+	}
+}
+
+// observeDeliveryLocked observes the delivery and publishes what it
+// closed. Caller holds run.mu.
+func (b *Bridge) observeDeliveryLocked(run *taskRun, act *activityState, d hookDelivery) {
+	observe := b.observe
+	if observe == nil {
+		observe = (*activityState).observe
+	}
+	entry, ok, steps := observe(act, d)
 	b.publishSteps(run, act, steps)
 	if ok {
 		if run.state == stateRunning {
@@ -1307,8 +1456,6 @@ func (b *Bridge) handleActivity(w http.ResponseWriter, r *http.Request) {
 			b.cfg.Logger.Warn("activity delivery after the terminal; dropped", "task", run.origin.TaskID, "tool", entry.Tool)
 		}
 	}
-	run.mu.Unlock()
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // runForSignature finds the in-flight task a delivery belongs to: the CLI
@@ -1317,33 +1464,152 @@ func (b *Bridge) handleActivity(w http.ResponseWriter, r *http.Request) {
 // session id is read only after the signature verifies, so an unsigned body
 // cannot pick a task.
 func (b *Bridge) runForSignature(sig string, body []byte) *taskRun {
+	run, _, _ := b.routeDelivery(sig, body)
+	return run
+}
+
+// routeDelivery is runForSignature, also handing back what it read on the
+// way, so the door neither verifies nor decodes a body twice: the delivery,
+// when the pod's shared secret signed it and it decoded (nil otherwise),
+// and the snapshot of tasks it matched against.
+func (b *Bridge) routeDelivery(sig string, body []byte) (*taskRun, *hookDelivery, []*taskRun) {
+	return b.routeDeliveryNarrowing(sig, body, nil)
+}
+
+// routeDeliveryNarrowing is routeDelivery, keeping in *cands, when cands
+// is set, the runs the delivery could still be for as routing narrows
+// them: every run in flight, then, once a pod-wide delivery's session is
+// read and some run is on it, the runs on that session. A card worker's
+// delivery is on the worker's own session, which no run holds, so it
+// narrows nothing. routeGuarded marks those runs if
+// routing panics.
+func (b *Bridge) routeDeliveryNarrowing(sig string, body []byte, cands *[]*taskRun) (*taskRun, *hookDelivery, []*taskRun) {
 	if sig == "" {
-		return nil
+		return nil, nil, nil
 	}
+	runs := b.runsInFlight()
+	if cands != nil {
+		*cands = runs
+	}
+	b.routeStage("in-flight")
+	for _, r := range runs {
+		if a := r.act.Load(); a != nil && a.signed(sig, body) {
+			return r, nil, runs
+		}
+	}
+	if !hookSigned(b.cfg.ActivitySecret, sig, body) {
+		return nil, nil, runs
+	}
+	d := new(hookDelivery)
+	if err := json.Unmarshal(body, d); err != nil {
+		return nil, nil, runs
+	}
+	if d.SessionID == "" {
+		return nil, d, runs
+	}
+	if cands != nil {
+		if on := runsOnSession(runs, d.SessionID); len(on) > 0 {
+			*cands = on
+		}
+	}
+	b.routeStage("session")
+	for _, r := range runs {
+		if a := r.act.Load(); a != nil && a.sessionID == d.SessionID && (a.inTurn.Load() || a.waitingCard.Load()) {
+			return r, d, runs
+		}
+	}
+	return matchWorkerDeliveryRun(runs, *d), d, runs
+}
+
+// routeStage calls b.routeHook, when a test set it, at a routing stage.
+func (b *Bridge) routeStage(stage string) {
+	if b.routeHook != nil {
+		b.routeHook(stage)
+	}
+}
+
+// runsInFlight is every task run the bridge holds, read under b.mu,
+// released by defer.
+func (b *Bridge) runsInFlight() []*taskRun {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	runs := make([]*taskRun, 0, len(b.tasks))
 	for _, r := range b.tasks {
 		runs = append(runs, r)
 	}
-	b.mu.Unlock()
+	return runs
+}
+
+// runsOnSession is the runs of runs whose hermes session is session.
+func runsOnSession(runs []*taskRun, session string) []*taskRun {
+	var on []*taskRun
 	for _, r := range runs {
-		if a := r.act.Load(); a != nil && a.signed(sig, body) {
-			return r
+		if a := r.act.Load(); a != nil && a.sessionID == session {
+			on = append(on, r)
 		}
 	}
-	if !hookSigned(b.cfg.ActivitySecret, sig, body) {
-		return nil
+	return on
+}
+
+// routeGuarded is routeDelivery under taskguard.Guard. A panic in routing
+// is recovered, logged and counted, and the delivery is dropped (ok is
+// false). Which task it was for can't be known, and a dropped
+// post_tool_call can carry a secret value the answer's scrub needed, so
+// every run it could still have been for is marked panicked (fails closed:
+// each ends failed internal-panic with no answer). That is the runs on its
+// session once routing had read one that some run holds, and otherwise
+// every run in flight (a card worker's delivery, or a panic before the
+// session was read).
+// One bad delivery can so fail several concurrent tasks, deliberately: a
+// missed secret is worse than a failed task. The count marked is logged,
+// never their ids or the delivery's text.
+func (b *Bridge) routeGuarded(sig string, body []byte) (run *taskRun, decoded *hookDelivery, runs []*taskRun, ok bool) {
+	var cands []*taskRun
+	if taskguard.Guard(b.cfg.Logger, "activity routing", nil, func() {
+		run, decoded, runs = b.routeDeliveryNarrowing(sig, body, &cands)
+	}) == nil {
+		return run, decoded, runs, true
 	}
-	var d hookDelivery
-	if err := json.Unmarshal(body, &d); err != nil || d.SessionID == "" {
-		return nil
+	if len(cands) == 0 {
+		// Routing panicked before it named any candidate (or named none):
+		// an empty set would fail nothing closed, so every run in flight.
+		cands = b.runsInFlight()
 	}
-	for _, r := range runs {
-		if a := r.act.Load(); a != nil && a.sessionID == d.SessionID && a.inTurn.Load() {
-			return r
-		}
+	for _, r := range cands {
+		markPanicked(r)
 	}
-	return nil
+	b.cfg.Logger.Error("activity routing panic: delivery dropped and its candidate runs failed closed", "marked", len(cands))
+	return nil, nil, nil, false
+}
+
+// collectCardWorkerSecrets reads the Secret values of a post_tool_call
+// that matched no task's trace because its card's worker ran before the
+// task started waiting on its cards (a card runs as soon as it is filed,
+// while the coordinator's turn goes on), into the set of the task that
+// filed or tracks the card (cardWorkerRun), whose answer folds the card's
+// report in. Nothing else of the delivery is used: it stays out of the
+// trace, as before. d is the delivery routeDelivery verified and decoded,
+// and runs the tasks it matched against.
+func (b *Bridge) collectCardWorkerSecrets(runs []*taskRun, d *hookDelivery) {
+	if d.Event != hookPostToolCall || d.SessionID == "" {
+		return
+	}
+	// Matching the delivery to a run comes first, guarded on its own: no
+	// task is known yet, and a panic there leaves the delivery unused, as
+	// a delivery that matched nothing.
+	var run *taskRun
+	if taskguard.Guard(b.cfg.Logger, "card worker match", nil, func() {
+		run = cardWorkerRun(runs, *d)
+	}) != nil || run == nil {
+		return
+	}
+	// A panic in the collection marks the run, as takeDelivery does: that
+	// run's answer folds the card's report in. The record names its task.
+	if taskguard.Guard(b.cfg.Logger, "card worker delivery", []any{"task", run.origin.TaskID}, func() {
+		b.collectToolResult(run.act.Load(), d.Extra.Result)
+	}) != nil {
+		markPanicked(run)
+	}
 }
 
 // --- the heartbeat ---
@@ -1365,12 +1631,25 @@ func (b *Bridge) runActivity(run *taskRun) {
 		case <-a.stop:
 			return
 		case <-tick:
-			run.mu.Lock()
-			if run.state == stateRunning && a.heartbeatUnderBudget() {
-				b.publishProgress(run, a.progressLine(time.Now()))
-			}
-			run.mu.Unlock()
+			// A panicking tick is logged and counted and skipped; the
+			// heartbeat goes on (panic.go).
+			_ = taskguard.Guard(b.cfg.Logger, "heartbeat", []any{"task", run.origin.TaskID}, func() {
+				b.heartbeatTick(run, a)
+			})
 		}
+	}
+}
+
+// heartbeatTick is one heartbeat publish, under run.mu, released by defer.
+func (b *Bridge) heartbeatTick(run *taskRun, a *activityState) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.state == stateRunning && a.heartbeatUnderBudget() {
+		line := b.progressLine
+		if line == nil {
+			line = (*activityState).progressLine
+		}
+		b.publishProgress(run, line(a, time.Now()))
 	}
 }
 
@@ -1462,7 +1741,7 @@ func (b *Bridge) publishArtifactParts(run *taskRun, name string, parts ...lib.Pa
 
 // publishArtifactPartsCtx is publishArtifactParts on the caller's context,
 // for a publish that has to share a budget (publishHandoff, inside
-// finalizeResult's result+terminal budget).
+// finalizeResult's result window).
 func (b *Bridge) publishArtifactPartsCtx(ctx context.Context, run *taskRun, name string, parts ...lib.Part) bool {
 	a := run.act.Load()
 	payload, err := json.Marshal(lib.ArtifactUpdate{
@@ -1489,7 +1768,7 @@ func (b *Bridge) publishArtifactPartsCtx(ctx context.Context, run *taskRun, name
 	// the next part a non-append that replaces the artifact in every fold.
 	// A lost first part costs one entry; a reset costs the whole trace.
 	a.appended[name] = true
-	if err := b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, run.origin.TaskID), env); err != nil {
+	if err := b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, run.origin.TaskID), env, lib.WithResend()); err != nil {
 		b.cfg.Logger.Warn("artifact publish failed", "task", run.origin.TaskID, "name", name, "err", err)
 		return false
 	}

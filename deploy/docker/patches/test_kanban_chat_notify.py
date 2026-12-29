@@ -84,12 +84,14 @@ class SharedHomeFileContractTest(unittest.TestCase):
             sys.path.pop(0)
         self.assertEqual(kanban_chat_notify.HOME_FILE_DIR, chat_notify.HOME_FILE_DIR)
         self.assertEqual(kanban_chat_notify.HOME_FILE_KEY, chat_notify.HOME_FILE_KEY)
+        self.assertEqual(kanban_chat_notify.GCHAT_HOME_FILE_KEY, chat_notify.GCHAT_HOME_FILE_KEY)
+        self.assertEqual(kanban_chat_notify.GCHAT_HOME_FILE_PLATFORM, chat_notify.GCHAT_PLATFORM)
 
 
 class RoutedPlatformFromTheFileTest(unittest.TestCase):
     """A learned Slack home channel reaches the stand-in through the operator's
     projected file, not the env: routed when the gateway holds Slack and the
-    file names a channel, and the env still wins when it is set."""
+    file names a channel, beside any platform the env lists."""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -109,29 +111,182 @@ class RoutedPlatformFromTheFileTest(unittest.TestCase):
             handle.write(text)
 
     def test_the_file_routes_slack(self):
-        self.assertEqual(kanban_chat_notify.routed_platform(), "")
+        # No file and an empty one leave the armed route, for the digest.
+        self.assertEqual(kanban_chat_notify.routed_platforms(), ["slack"])
         self._write("")
-        self.assertEqual(kanban_chat_notify.routed_platform(), "")
+        self.assertEqual(kanban_chat_notify.routed_platforms(), ["slack"])
         self._write("C0FILE\n")
-        self.assertEqual(kanban_chat_notify.routed_platform(), "slack")
+        self.assertEqual(kanban_chat_notify.routed_platforms(), ["slack"])
         self.assertTrue(kanban_chat_notify.routes("slack"))
         self.assertIn("slack", kanban_chat_notify.served_platforms())
 
-    def test_a_file_that_is_not_text_routes_nothing(self):
+    def test_a_file_that_is_not_text_leaves_the_armed_route(self):
         with open(os.path.join(self.dir, kanban_chat_notify.HOME_FILE_KEY), "wb") as handle:
             handle.write(b"\xff\xfe\x00C0")
-        self.assertEqual(kanban_chat_notify.routed_platform(), "")
+        self.assertEqual(kanban_chat_notify.routed_platforms(), ["slack"])
 
-    def test_the_env_wins_and_another_platform_ignores_the_file(self):
+    def test_the_file_adds_slack_to_the_env_and_another_platform_ignores_it(self):
         self._write("C0FILE\n")
         with mock.patch.dict(os.environ, {kanban_chat_notify.NOTIFY_PLATFORM_ENV: "google_chat"}):
-            self.assertEqual(kanban_chat_notify.routed_platform(), "google_chat")
+            self.assertEqual(kanban_chat_notify.routed_platforms(), ["google_chat", "slack"])
         with mock.patch.dict(os.environ, {kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV: "google_chat"}):
-            self.assertEqual(kanban_chat_notify.routed_platform(), "")
+            self.assertEqual(kanban_chat_notify.routed_platforms(), ["google_chat"])
 
-    def test_an_absent_directory_routes_nothing(self):
+    def test_an_absent_directory_leaves_the_armed_route(self):
         with mock.patch.object(kanban_chat_notify, "HOME_FILE_DIR", os.path.join(self.dir, "absent")):
-            self.assertEqual(kanban_chat_notify.routed_platform(), "")
+            self.assertEqual(kanban_chat_notify.routed_platforms(), ["slack"])
+        with mock.patch.dict(os.environ, {kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV: ""}):
+            self.assertEqual(kanban_chat_notify.routed_platforms(), [])
+
+
+class HomePostPlatformsTest(unittest.TestCase):
+    """The stand-in computes the home-post list as chat_notify does: the CR
+    list, plus Slack when the projected file names a channel; with no CR list,
+    Slack's file channel alone or else every armed route. The home-channel
+    variables count for nothing."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", self.dir], check=False))
+        env = mock.patch.dict(os.environ, {
+            kanban_chat_notify.NOTIFY_PLATFORM_ENV: "",
+            kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV: "google_chat,slack",
+            "GOOGLE_CHAT_HOME_CHANNEL": "",
+            "SLACK_HOME_CHANNEL": "",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        directory = mock.patch.object(kanban_chat_notify, "HOME_FILE_DIR", self.dir)
+        directory.start()
+        self.addCleanup(directory.stop)
+
+    def _write(self, text):
+        with open(os.path.join(self.dir, kanban_chat_notify.HOME_FILE_KEY), "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def test_a_chat_home_alone_takes_the_home_posts(self):
+        os.environ[kanban_chat_notify.NOTIFY_PLATFORM_ENV] = "google_chat"
+        self._write("")
+        self.assertEqual(kanban_chat_notify.routed_platforms(), ["google_chat"])
+        # Conversation reports still reach Slack.
+        self.assertIn("slack", kanban_chat_notify.served_platforms())
+
+    def test_a_learned_slack_channel_joins_a_chat_home(self):
+        os.environ[kanban_chat_notify.NOTIFY_PLATFORM_ENV] = "google_chat"
+        self._write("C1\n")
+        self.assertEqual(kanban_chat_notify.routed_platforms(), ["google_chat", "slack"])
+
+    def test_with_no_cr_home_a_slack_file_channel_takes_the_home_posts(self):
+        self._write("C1\n")
+        self.assertEqual(kanban_chat_notify.routed_platforms(), ["slack"])
+
+    def test_with_no_home_anywhere_every_armed_route_keeps_its_posts(self):
+        self._write("")
+        self.assertEqual(kanban_chat_notify.routed_platforms(), ["google_chat", "slack"])
+
+    def test_a_home_less_chat_only_install_stays_routed(self):
+        os.environ[kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV] = "google_chat"
+        self.assertEqual(kanban_chat_notify.routed_platforms(), ["google_chat"])
+
+    def test_slack_is_not_added_twice(self):
+        os.environ[kanban_chat_notify.NOTIFY_PLATFORM_ENV] = "slack"
+        self._write("C1\n")
+        self.assertEqual(kanban_chat_notify.routed_platforms(), ["slack"])
+
+    def test_both_cr_homes_are_the_list(self):
+        os.environ[kanban_chat_notify.NOTIFY_PLATFORM_ENV] = "google_chat,slack"
+        self.assertEqual(kanban_chat_notify.routed_platforms(), ["google_chat", "slack"])
+        self._write("C1\n")
+        self.assertEqual(kanban_chat_notify.routed_platforms(), ["google_chat", "slack"])
+
+    def test_no_armed_route_routes_nothing(self):
+        os.environ[kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV] = ""
+        self._write("C1\n")
+        self.assertEqual(kanban_chat_notify.routed_platforms(), [])
+
+    def test_the_home_channel_variables_count_for_nothing(self):
+        os.environ[kanban_chat_notify.NOTIFY_PLATFORM_ENV] = "google_chat,slack"
+        os.environ["GOOGLE_CHAT_HOME_CHANNEL"] = "spaces/A"
+        self.assertEqual(kanban_chat_notify.routed_platforms(), ["google_chat", "slack"])
+        os.environ[kanban_chat_notify.NOTIFY_PLATFORM_ENV] = ""
+        os.environ["SLACK_HOME_CHANNEL"] = "C1"
+        self.assertEqual(kanban_chat_notify.routed_platforms(), ["google_chat", "slack"])
+
+
+class RoutedPlatformsCopiesAgreeTest(unittest.TestCase):
+    """The patch cannot import chat_notify, so it carries its own
+    routed_platforms; over every env and projected-file combination the two
+    copies give the same list."""
+
+    PLATFORM_VALUES = (None, "google_chat", "slack", "google_chat,slack")
+    CONVERSATIONS_VALUES = (None, "google_chat", "slack", "google_chat,slack")
+    FILE_VALUES = (None, "", "C0BUCG2F43E")
+    GCHAT_FILE_VALUES = (None, "", "spaces/AAA")
+
+    def setUp(self):
+        scripts = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "agents", "platform", "scripts")
+        sys.path.insert(0, os.path.abspath(scripts))
+        try:
+            import chat_notify
+        finally:
+            sys.path.pop(0)
+        self.chat_notify = chat_notify
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", self.dir], check=False))
+        for module in (kanban_chat_notify, chat_notify):
+            directory = mock.patch.object(module, "HOME_FILE_DIR", self.dir)
+            directory.start()
+            self.addCleanup(directory.stop)
+
+    def _set_file(self, value, key=kanban_chat_notify.HOME_FILE_KEY):
+        path = os.path.join(self.dir, key)
+        if value is None:
+            if os.path.exists(path):
+                os.remove(path)
+            return
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(value)
+
+    def test_the_two_copies_agree_on_every_cell(self):
+        for platform in self.PLATFORM_VALUES:
+            for conversations in self.CONVERSATIONS_VALUES:
+                for file_value in self.FILE_VALUES:
+                    for gchat_value in self.GCHAT_FILE_VALUES:
+                        env = {
+                            kanban_chat_notify.NOTIFY_PLATFORM_ENV: platform,
+                            kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV: conversations,
+                        }
+                        with self.subTest(platform=platform, conversations=conversations, file=file_value, gchat=gchat_value):
+                            self._set_file(file_value)
+                            self._set_file(gchat_value, kanban_chat_notify.GCHAT_HOME_FILE_KEY)
+                            with mock.patch.dict(os.environ, {}):
+                                for name, value in env.items():
+                                    os.environ.pop(name, None)
+                                    if value is not None:
+                                        os.environ[name] = value
+                                self.assertEqual(kanban_chat_notify.routed_platforms(),
+                                                 self.chat_notify.routed_platforms())
+
+    def test_a_learned_home_never_outranks_a_configured_one(self):
+        # (A2A_NOTIFY_PLATFORM, slack_home, gchat_home, expected): configured
+        # platforms first, then learned ones, Chat before Slack in each group.
+        rows = (
+            ("slack", "C1\n", "spaces/AAA\n", ["slack", "google_chat"]),
+            ("slack", "", "spaces/AAA\n", ["slack", "google_chat"]),
+            ("google_chat", "C1\n", "spaces/AAA\n", ["google_chat", "slack"]),
+            ("google_chat", "C1\n", "", ["google_chat", "slack"]),
+            ("", "C1\n", "spaces/AAA\n", ["google_chat", "slack"]),
+            ("", "", "spaces/AAA\n", ["google_chat"]),
+            ("google_chat,slack", "C1\n", "spaces/AAA\n", ["google_chat", "slack"]),
+        )
+        for listed, slack_file, gchat_file, expected in rows:
+            with self.subTest(listed=listed, slack=slack_file, gchat=gchat_file):
+                self._set_file(slack_file, kanban_chat_notify.HOME_FILE_KEY)
+                self._set_file(gchat_file, kanban_chat_notify.GCHAT_HOME_FILE_KEY)
+                with mock.patch.dict(os.environ, {kanban_chat_notify.NOTIFY_PLATFORM_ENV: listed,
+                                                  kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV: "google_chat,slack"}):
+                    self.assertEqual(kanban_chat_notify.routed_platforms(), expected)
+                    self.assertEqual(self.chat_notify.routed_platforms(), expected)
 
 
 class _Runner:
@@ -256,8 +411,10 @@ class ResolveTest(unittest.TestCase):
         with mock.patch.dict(os.environ, conv_only):
             got = kanban_chat_notify.resolve(_Runner(), Platform.GOOGLE_CHAT, None, sub)
             self.assertIsInstance(got, kanban_chat_notify.ConversationNotifyAdapter)
-            # A home-thread subscription is not served by the conversation switch.
-            self.assertIsNone(kanban_chat_notify.resolve(_Runner(), Platform.GOOGLE_CHAT, None, {"thread_id": "spaces/H/threads/T"}))
+            # A home-thread subscription is served by the home stand-in: with
+            # no CR home anywhere, every armed route keeps its home posts.
+            self.assertIsInstance(kanban_chat_notify.resolve(_Runner(), Platform.GOOGLE_CHAT, None, {"thread_id": "spaces/H/threads/T"}),
+                                  kanban_chat_notify.ChatNotifyAdapter)
             self.assertEqual(kanban_chat_notify.active_platforms(set()), {"google_chat", "console"})
         with mock.patch.dict(os.environ, ROUTED):
             # A2A_NOTIFY_PLATFORM alone does not route conversations.
@@ -280,6 +437,45 @@ class ResolveTest(unittest.TestCase):
             # Another platform's conversation is still gated by the variable.
             self.assertIsNone(kanban_chat_notify.resolve(_Runner(), Platform.GOOGLE_CHAT, None,
                                                          {"thread_id": "gchat:spaces/A/threads/B", "chat_id": "a2a-ctx-1"}))
+
+    def test_an_inject_conversation_is_served_only_where_the_operator_names_it(self):
+        # The eval inject door's key is a conversation key, so its card is a
+        # conversation post. Unlike the console's, its route is not served by
+        # default: only an A2A_NOTIFY_CONVERSATIONS naming it arms the stand-in.
+        inject = types.SimpleNamespace(value="inject")
+        sub = {"thread_id": "inject:eval-1", "chat_id": "a2a-ctx-1"}
+        self.assertTrue(kanban_chat_notify.is_conversation(sub))
+        conv_only = {kanban_chat_notify.NOTIFY_PLATFORM_ENV: "", kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV: "google_chat"}
+        for env in (UNROUTED, ROUTED, conv_only):
+            with mock.patch.dict(os.environ, env):
+                self.assertIsNone(kanban_chat_notify.resolve(_Runner(), inject, None, sub), env)
+                self.assertNotIn("inject", kanban_chat_notify.active_platforms(set()), env)
+        with mock.patch.dict(os.environ, {kanban_chat_notify.NOTIFY_PLATFORM_ENV: "",
+                                          kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV: "inject"}):
+            got = kanban_chat_notify.resolve(_Runner(), inject, None, sub)
+            self.assertIsInstance(got, kanban_chat_notify.ConversationNotifyAdapter)
+
+    def test_a_list_routes_every_named_platform(self):
+        with mock.patch.dict(os.environ, {kanban_chat_notify.NOTIFY_PLATFORM_ENV: "google_chat,slack",
+                                          kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV: "slack"}, clear=False):
+            self.assertEqual(kanban_chat_notify.routed_platforms(), ["google_chat", "slack"])
+            self.assertTrue(kanban_chat_notify.routes("slack"))
+            self.assertEqual(kanban_chat_notify.served_platforms(), {"google_chat", "slack", kanban_chat_notify.CONSOLE_PLATFORM})
+
+    def test_home_stand_ins_are_kept_one_per_platform(self):
+        # Both routed, the two platforms' home stand-ins are cached apart: a
+        # Slack resolve between two Google Chat ones does not rebuild Google
+        # Chat's (and re-probe its route).
+        runner = _Runner()
+        both = {kanban_chat_notify.NOTIFY_PLATFORM_ENV: "google_chat,slack"}
+        with mock.patch.dict(os.environ, both):
+            chat = kanban_chat_notify.resolve(runner, Platform.GOOGLE_CHAT, None)
+            slack = kanban_chat_notify.resolve(runner, Platform.SLACK, None)
+            self.assertIsInstance(chat, kanban_chat_notify.ChatNotifyAdapter)
+            self.assertIsInstance(slack, kanban_chat_notify.ChatNotifyAdapter)
+            self.assertIsNot(chat, slack)
+            self.assertIs(kanban_chat_notify.resolve(runner, Platform.GOOGLE_CHAT, None), chat)
+            self.assertIs(kanban_chat_notify.resolve(runner, Platform.SLACK, None), slack)
 
     def test_a_chat_and_a_console_conversation_each_keep_their_stand_in(self):
         # Served side by side, the two platforms' stand-ins are cached apart:
@@ -324,6 +520,71 @@ class ResolveTest(unittest.TestCase):
         self.assertIsNotNone(entry, "console was not registered")
         self.assertEqual(entry.source, "builtin", "a plugin-scoped entry is invisible to other profiles")
         self.assertIsNone(entry.adapter_factory(None))
+
+
+class InjectPlatformTest(unittest.TestCase):
+    """The eval inject door's agent side: armed only where A2A_NOTIFY_CONVERSATIONS names inject."""
+
+    def _registry(self):
+        registered = {}
+        registry = types.SimpleNamespace(
+            is_registered=lambda name: name in registered,
+            register=lambda entry: registered.__setitem__(entry.name, entry),
+        )
+        module = types.SimpleNamespace(PlatformEntry=lambda **kw: types.SimpleNamespace(**kw), platform_registry=registry)
+        return registered, module
+
+    def test_the_inject_platform_is_registered_only_where_the_list_names_it(self):
+        for listed in ("", "google_chat,slack", "console", "injected"):
+            registered, module = self._registry()
+            with mock.patch.dict(os.environ, {kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV: listed}), \
+                    mock.patch.dict(sys.modules, {"gateway.platform_registry": module}):
+                kanban_chat_notify._register_conversation_platforms()
+            self.assertIn("console", registered, listed)
+            self.assertNotIn("inject", registered, listed)
+        registered, module = self._registry()
+        with mock.patch.dict(os.environ, {kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV: "slack,inject"}), \
+                mock.patch.dict(sys.modules, {"gateway.platform_registry": module}):
+            kanban_chat_notify._register_conversation_platforms()
+        entry = registered.get("inject")
+        self.assertIsNotNone(entry, "inject was not registered")
+        self.assertEqual(entry.source, "builtin")
+        self.assertIsNone(entry.adapter_factory(None))
+
+    def test_an_inject_report_names_the_turn_it_answers(self):
+        adapter = kanban_chat_notify.ConversationNotifyAdapter(types.SimpleNamespace(value="inject"), _Runner())
+        with mock.patch.object(kanban_chat_notify, "conversation_context", return_value="ctx-1"):
+            self.assertEqual(adapter.notify_target("a2a-ctx-1", "inject:case#3#task-7"),
+                             ["--conversation", "inject:case#3", "--context", "ctx-1", "--reply-to", "task-7"])
+            self.assertEqual(adapter.notify_target("a2a-ctx-1", "inject:case-8#"),
+                             ["--conversation", "inject:case-8", "--context", "ctx-1"])
+            self.assertEqual(adapter.notify_target("a2a-ctx-1", "inject:case-9"),
+                             ["--conversation", "inject:case-9", "--context", "ctx-1"])
+
+    def test_inject_is_never_a_home_post_route(self):
+        # With no home channel anywhere, home posts go to every armed route;
+        # the inject door serves conversations only, so it is left out, in
+        # both copies of the rule.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "agents" / "platform" / "scripts"))
+        try:
+            import chat_notify
+        finally:
+            sys.path.pop(0)
+        self.assertEqual(kanban_chat_notify.CONVERSATION_ONLY_PLATFORMS, chat_notify.CONVERSATION_ONLY_PLATFORMS)
+        with mock.patch.dict(os.environ, {kanban_chat_notify.NOTIFY_PLATFORM_ENV: "",
+                                          kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV: "slack,inject"}), \
+                mock.patch.object(kanban_chat_notify, "_home_file_value", return_value=""), \
+                mock.patch.object(chat_notify, "home_file_value", return_value=""):
+            self.assertEqual(kanban_chat_notify.routed_platforms(), ["slack"])
+            self.assertEqual(chat_notify.routed_platforms(), ["slack"])
+            self.assertFalse(kanban_chat_notify.routes("inject"))
+            self.assertIn("inject", kanban_chat_notify.served_platforms())
+        with mock.patch.dict(os.environ, {kanban_chat_notify.NOTIFY_PLATFORM_ENV: "",
+                                          kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV: "inject"}), \
+                mock.patch.object(kanban_chat_notify, "_home_file_value", return_value=""), \
+                mock.patch.object(chat_notify, "home_file_value", return_value=""):
+            self.assertEqual(kanban_chat_notify.routed_platforms(), [])
+            self.assertEqual(chat_notify.routed_platforms(), [])
 
 
 class _Proc:
@@ -494,6 +755,102 @@ class SendTest(unittest.TestCase):
         self.assertEqual(argv[-2:], ["--", "3 nodes"])
         self.assertFalse(Path(seen["path"]).exists(), "the chat file outlived the send")
 
+    def test_the_report_post_carries_the_report_flag_and_a_note_does_not(self):
+        # kanban_progress_lines marks the settled card's report post; a rolling
+        # note on a console card shares the thread and the --reply-to task but
+        # not the mark, so the gateway can tell them apart.
+        adapter = kanban_chat_notify.ConversationNotifyAdapter(types.SimpleNamespace(value="console"), _Runner())
+        calls = []
+
+        async def fake_exec(*argv, **kwargs):
+            calls.append(list(argv))
+            return _Proc(0, b'{"message_id":"n-1"}')
+
+        thread = {"thread_id": "console:tab-1#task-7"}
+        with mock.patch.object(kanban_chat_notify, "conversation_context", return_value="ctx-1"), \
+                mock.patch.object(kanban_chat_notify.asyncio, "create_subprocess_exec", fake_exec):
+            asyncio.run(adapter.send("a2a-ctx-1", "np-quartz-7 is at 92%",
+                                     metadata={**thread, kanban_chat_notify.REPORT_METADATA_KEY: True}))
+            asyncio.run(adapter.send("a2a-ctx-1", "⏳ reading pod state", metadata=thread))
+        report, note = calls
+        self.assertIn("--report", report)
+        self.assertEqual(report[report.index("--reply-to") + 1], "task-7")
+        self.assertNotIn("--report", note)
+        self.assertEqual(note[note.index("--reply-to") + 1], "task-7")
+
+    def _report_argv(self, adapter, chat_id, content, metadata):
+        calls = []
+
+        async def fake_exec(*argv, **kwargs):
+            calls.append(list(argv))
+            return _Proc(0, b'{"message_id":"n-1"}')
+
+        with mock.patch.object(kanban_chat_notify, "conversation_context", return_value="ctx-1"), \
+                mock.patch.object(kanban_chat_notify.asyncio, "create_subprocess_exec", fake_exec):
+            asyncio.run(adapter.send(chat_id, content, metadata=metadata))
+        return calls[0]
+
+    def test_a_completed_cards_actionable_report_carries_the_card_source(self):
+        # The report kanban_notifier.store_incident_report stores a row for: a
+        # completed card's, offering an option. --source kanban-triage rides
+        # with --report and before the "--" that ends the flags, on every
+        # conversation route.
+        actionable = "@platform completed\n\n## What to do\n- **Option A**: roll back\n**To authorize:** reply `apply`."
+        self.assertTrue(kanban_notifier.actionable_report(actionable))
+        marks = {kanban_chat_notify.REPORT_METADATA_KEY: True, kanban_chat_notify.COMPLETED_REPORT_METADATA_KEY: True}
+        for platform, thread in (("console", "console:tab-1#task-7"), ("slack", "slack:C1/1.2"), ("inject", "inject:eval-1")):
+            adapter = kanban_chat_notify.ConversationNotifyAdapter(types.SimpleNamespace(value=platform), _Runner())
+            argv = self._report_argv(adapter, "a2a-ctx-1", actionable, {"thread_id": thread, **marks})
+            flags = argv[:argv.index("--")]
+            self.assertEqual(flags.count("--source"), 1, platform)
+            self.assertEqual(flags[flags.index("--source") + 1], "kanban-triage", platform)
+            self.assertIn("--report", flags, platform)
+            self.assertEqual(argv[-1], actionable, platform)
+
+    def test_no_other_post_carries_a_source(self):
+        # Each half of store_incident_report's condition is needed: a report
+        # mark, the completed mark (a hard-wall block's reason has the report
+        # mark alone) and an actionable text; a home-thread post never carries
+        # --report, so never --source. A value in the metadata is never sent.
+        actionable = "## What to do\n- Option A: roll back\n- Option B: scale up"
+        plain = "Both pods are up. Seeded-a runs two."
+        report = kanban_chat_notify.REPORT_METADATA_KEY
+        completed = kanban_chat_notify.COMPLETED_REPORT_METADATA_KEY
+        conversation = kanban_chat_notify.ConversationNotifyAdapter(types.SimpleNamespace(value="console"), _Runner())
+        thread = {"thread_id": "console:tab-1#task-7"}
+        for name, content, metadata in (
+            ("a hard-wall reason", actionable, {**thread, report: True}),
+            ("a completed report offering nothing", plain, {**thread, report: True, completed: True}),
+            ("a progress note", actionable, {**thread, completed: True}),
+            ("a completed mark that is not True", actionable, {**thread, report: True, completed: "yes"}),
+            ("a value in the metadata", plain, {**thread, report: True, "source": "kanban-triage", "kage_source": "x"}),
+        ):
+            argv = self._report_argv(conversation, "a2a-ctx-1", content, metadata)
+            self.assertNotIn("--source", argv[:argv.index("--")], name)
+        home = kanban_chat_notify.ChatNotifyAdapter(Platform.SLACK, _Runner())
+        argv = self._report_argv(home, "C1", actionable, {"thread_id": "1.2", report: True, completed: True})
+        self.assertNotIn("--report", argv[:argv.index("--")])
+        self.assertNotIn("--source", argv[:argv.index("--")])
+
+    def test_without_the_notifier_module_the_report_carries_no_source(self):
+        actionable = "## What to do\n- Option A: roll back"
+        marks = {kanban_chat_notify.REPORT_METADATA_KEY: True, kanban_chat_notify.COMPLETED_REPORT_METADATA_KEY: True}
+        with mock.patch.dict(sys.modules, {"kanban_notifier": None, "gateway.kanban_notifier": None}):
+            self.assertFalse(kanban_chat_notify.stored_card_report(marks, actionable))
+        with mock.patch.object(kanban_notifier, "actionable_report", side_effect=RuntimeError("boom")):
+            self.assertFalse(kanban_chat_notify.stored_card_report(marks, actionable))
+        self.assertTrue(kanban_chat_notify.stored_card_report(marks, actionable))
+
+    def test_the_card_source_is_the_gateways_listed_one(self):
+        # a2a/lib/cardsource.go spells the one value the gateway keeps a card's
+        # report with; the notifier's row source, where it names one, is the
+        # same word.
+        go = (Path(__file__).resolve().parents[3] / "a2a" / "lib" / "cardsource.go").read_text(encoding="utf-8")
+        self.assertIn(f'const IncidentSourceKanbanTriage = "{kanban_chat_notify.CARD_REPORT_SOURCE}"', go)
+        self.assertIn("cardReportSources = []string{IncidentSourceKanbanTriage}", go)
+        stored = getattr(kanban_notifier, "INCIDENT_SOURCE", kanban_chat_notify.CARD_REPORT_SOURCE)
+        self.assertEqual(stored, kanban_chat_notify.CARD_REPORT_SOURCE)
+
     def test_a_chat_message_never_rides_without_its_text(self):
         adapter = kanban_chat_notify.ChatNotifyAdapter(Platform.SLACK, _Runner())
         calls = []
@@ -548,8 +905,41 @@ class SendTest(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertIn("posted nothing", result.error)
 
+    def test_an_inject_report_goes_to_the_inject_route_and_a_bus_refusal_fails_it(self):
+        # A card on an inject conversation is sent with --platform inject,
+        # which the CLI publishes on chat.notify.inject. With no grant there
+        # (any install rendered without the operator's eval flag) the bus
+        # refuses it; the CLI exits 1 saying so, and the send fails as any
+        # refused notify does: counted against the destination, the route
+        # not marked down, and not read as "may have posted".
+        adapter = kanban_chat_notify.ConversationNotifyAdapter(types.SimpleNamespace(value="inject"), _Runner())
+        calls = []
+
+        async def fake_exec(*argv, **kwargs):
+            calls.append(list(argv))
+            return _Proc(1, err=b"a2a: notify: the bus refused it, so nothing was posted: permissions violation")
+
+        with mock.patch.object(kanban_chat_notify, "conversation_context", return_value="ctx-1"), \
+                mock.patch.object(kanban_chat_notify.asyncio, "create_subprocess_exec", fake_exec):
+            result = asyncio.run(adapter.send("a2a-ctx-1", "np-quartz-7 is at 92%",
+                                              metadata={"thread_id": "inject:eval-1",
+                                                        kanban_chat_notify.REPORT_METADATA_KEY: True}))
+        self.assertFalse(result.success)
+        self.assertIn("refused", result.error)
+        self.assertFalse(adapter.route_down())
+        argv = calls[0]
+        self.assertEqual(argv[argv.index("--platform") + 1], "inject")
+        self.assertEqual(argv[argv.index("--conversation") + 1], "inject:eval-1")
+        self.assertEqual(argv[argv.index("--context") + 1], "ctx-1")
+        self.assertIn("--report", argv)
+        self.assertNotIn("--thread", argv)
+
     def test_outcome_unknown_is_not_a_failure(self):
         result, _ = self._send(kanban_chat_notify.NOTIFY_OUTCOME_UNKNOWN)
+        self.assertTrue(result.success)
+
+    def test_kept_by_the_gateway_is_not_a_failure(self):
+        result, _ = self._send(kanban_chat_notify.NOTIFY_KEPT, err=b"kept for the digest")
         self.assertTrue(result.success)
 
     def test_route_unavailable_fails_and_marks_the_route_down(self):
@@ -692,10 +1082,20 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(kanban_chat_notify.A2A_CLI, chat_notify.A2A_CLI)
         self.assertEqual(kanban_chat_notify.NOTIFY_OUTCOME_UNKNOWN, chat_notify.NOTIFY_OUTCOME_UNKNOWN)
         self.assertEqual(kanban_chat_notify.NOTIFY_ROUTE_UNAVAILABLE, chat_notify.NOTIFY_ROUTE_UNAVAILABLE)
+        self.assertEqual(kanban_chat_notify.NOTIFY_KEPT, chat_notify.NOTIFY_KEPT)
         self.assertEqual(kanban_chat_notify.NOTIFY_WAIT_SECONDS, chat_notify.NOTIFY_WAIT_SECONDS)
         self.assertEqual(kanban_chat_notify.NOTIFY_CONNECT_SECONDS, chat_notify.NOTIFY_CONNECT_SECONDS)
         self.assertEqual(kanban_chat_notify.NOTIFY_MARGIN_SECONDS, chat_notify.NOTIFY_MARGIN_SECONDS)
         self.assertEqual(kanban_chat_notify.SEND_TIMEOUT_SECONDS, chat_notify.NOTIFY_SUBPROCESS_TIMEOUT_SECONDS)
+        self.assertEqual(kanban_chat_notify.NOTIFY_CONVERSATIONS_ENV, chat_notify.NOTIFY_CONVERSATIONS_ENV)
+        self.assertEqual(kanban_chat_notify.PLATFORM_LIST_SEPARATOR, chat_notify.PLATFORM_LIST_SEPARATOR)
+        self.assertEqual(kanban_chat_notify.platform_list("a, b,,a"), ["a", "b"])
+        self.assertEqual(kanban_chat_notify.platform_list("a, b,,a"), chat_notify.platform_list("a, b,,a"))
+        import kanban_event_routing
+        listed = "google_chat, slack,,slack"
+        with mock.patch.dict(os.environ, {kanban_event_routing.NOTIFY_CONVERSATIONS_ENV: listed}):
+            self.assertEqual(kanban_event_routing._served_conversation_platforms(), ["google_chat", "slack"])
+        self.assertEqual(chat_notify.platform_list(listed), ["google_chat", "slack"])
 
     def test_the_conversation_route_is_spelled_alike_where_it_is_written_and_read(self):
         # session_kv_server writes it, kanban_event_routing addresses the card
@@ -708,6 +1108,8 @@ class ContractTest(unittest.TestCase):
                   for t in node.targets if isinstance(t, ast.Name)}
         self.assertEqual(ast.literal_eval(consts["CONVERSATION_ROUTE_KEY"]), kanban_chat_notify.CONVERSATION_ROUTE_KEY)
         self.assertEqual(kanban_event_routing.CONVERSATION_ROUTE_KEY, kanban_chat_notify.CONVERSATION_ROUTE_KEY)
+        self.assertEqual(kanban_event_routing.PLATFORM_LIST_SEPARATOR, kanban_chat_notify.PLATFORM_LIST_SEPARATOR)
+        self.assertEqual(kanban_notifier.GATEWAY_PLATFORM_SEPARATOR, kanban_chat_notify.PLATFORM_LIST_SEPARATOR)
         self.assertEqual(sorted(ast.literal_eval(consts["CONVERSATION_KEY_PREFIXES"]).values()),
                          sorted(kanban_chat_notify.CONVERSATION_KEY_PREFIXES))
         self.assertEqual(ast.literal_eval(consts["SESSION_KV_DB_PATH"].args[1]) if isinstance(consts["SESSION_KV_DB_PATH"], ast.Call)

@@ -17,8 +17,8 @@
 # none of them inline, and a point of use reads its DEFAULT_* key rather than
 # repeating the value. The exception is a fallback that deliberately differs
 # from the fresh-install default because it describes an install that already
-# exists -- `${ENABLE_GVISOR:-false}` here and in install.sh's control panel,
-# each with the argument beside it. Precedence is
+# exists -- ENABLE_GVISOR, which resolve_existing_install_gvisor reads from the
+# live cluster for both this file and install.sh's control panel. Precedence is
 # install.defaults.env → an exported environment variable → install.env → a flag.
 # install.env is sourced with `set -a`, which is what puts it above the export.
 #
@@ -86,6 +86,14 @@ readonly KUBECTL_PROBE_REQUEST_TIMEOUT="10s"
 # Secret, because the minter reads its CA when it starts.
 readonly GITHUB_MINTER_DEPLOYMENT="github-token-minter"
 readonly GITHUB_APP_CREDENTIALS_SECRET="github-app-credentials"
+# The run's own kubeconfig (isolate_kubeconfig): a mode-0700 directory under
+# TMPDIR named with this prefix, holding one file.
+readonly RUN_KUBECONFIG_DIR_PREFIX="kube-agents-kubeconfig"
+readonly RUN_KUBECONFIG_FILE="config"
+
+# Where the re-run commands find the printers when the caller has no copy that
+# outlives the run, relative to the root of a checkout.
+readonly CHAT_CHECKLIST_CHECKOUT_PRINTERS_DIR="scripts/installer"
 
 # ─── Scope cap ─────────────────────────────────────
 # The bounds the PlatformAgent puts on spec.scope.maxProjects (SCOPE_MAX_PROJECTS),
@@ -93,11 +101,129 @@ readonly GITHUB_APP_CREDENTIALS_SECRET="github-app-credentials"
 readonly SCOPE_MAX_PROJECTS_MIN=1
 readonly SCOPE_MAX_PROJECTS_MAX=5000
 readonly SCOPE_MAX_PROJECTS_DEFAULT=100
+# The least a spend ceiling can be when it is on, in US dollars. The chart
+# splits the amount across the gateway replicas and renders each share with
+# four decimals, refusing a share that rounds to 0; a cent keeps the share above
+# that floor at up to 100 replicas, and the refusal happens here, before any
+# apply, rather than in the Helm render. The chart's values.schema.json and the
+# composition's litellm_budget validation carry the same floor.
+readonly LITELLM_BUDGET_MIN_USD="0.01"
 
 # ─── Data volume size ─────────────────────────────
 # The largest PLATFORM_AGENT_STORAGE_SIZE, in Mi: 64Ti, the largest persistent
 # disk, which the admission webhook and the chart also take as the limit.
+readonly PLATFORM_AGENT_STORAGE_MI_PER_MI=1
+readonly PLATFORM_AGENT_STORAGE_MI_PER_GI=1024
+readonly PLATFORM_AGENT_STORAGE_MI_PER_TI=1048576
 readonly PLATFORM_AGENT_STORAGE_SIZE_MAX_MI=67108864
+
+# ─── Runtime & fleet sizing presets ───────────────
+# spec.deployment.sizingProfile accepted values and the cluster-count
+# thresholds where the operator's "auto" mode steps up to medium and fleet
+# (held equal to sizingMediumClusterThreshold and sizingFleetClusterThreshold in
+# k8s-operator/internal/controller/sizing_profile.go by
+# tests/test_sizing_profile_parity.py).
+readonly PLATFORM_AGENT_CRD_NAME="platformagents.kubeagents.x-k8s.io"
+readonly PLATFORM_AGENT_SIZING_PROFILE_VALUES="small medium fleet auto"
+readonly CAI_GKE_CLUSTER_ASSET_TYPE="container.googleapis.com/Cluster"
+readonly SIZING_TIER_SMALL="small"
+readonly SIZING_TIER_MEDIUM="medium"
+readonly SIZING_TIER_FLEET="fleet"
+readonly SIZING_PROFILE_AUTO="auto"
+readonly GKE_CLUSTER_MODE_STANDARD="standard"
+readonly SIZING_SCAN_CONTEXT_INSTALL="install"
+readonly SIZING_SCAN_CONTEXT_UPGRADE="upgrade"
+readonly SIZING_SCAN_SKIP_FLAG="skip_scan"
+readonly SIZING_SCAN_PROJ_TMP_TEMPLATE="kube-agents-scan-proj.XXXXXX"
+readonly SIZING_SCAN_ASSET_TMP_TEMPLATE="kube-agents-scan-asset.XXXXXX"
+readonly SIZING_SCAN_CR_TMP_TEMPLATE="kube-agents-scan-cr.XXXXXX"
+readonly CRD_SIZING_PROFILE_JQ='[.spec.versions[]? | select(.storage == true or .served == true) | .schema.openAPIV3Schema.properties.spec.properties.deployment.properties.sizingProfile] | map(select(. != null)) | length > 0'
+readonly CRD_PROBE_SUPPORTED_RC=0
+readonly CRD_PROBE_MISSING_FIELD_RC=1
+readonly CRD_PROBE_UNREADABLE_RC=2
+readonly SIZING_MEDIUM_CLUSTER_THRESHOLD=10
+readonly SIZING_FLEET_CLUSTER_THRESHOLD=25
+readonly SIZING_SCAN_MAX_PROJECT_PROBES=50
+readonly SIZING_FLEET_STORAGE_SIZE_RECOMMENDATION="100Gi"
+readonly SIZING_FLEET_STORAGE_RECOMMENDATION_MI=102400
+readonly SIZING_AGENT_BASE_STORAGE_MI=8192
+readonly SIZING_AGENT_PER_PROFILE_MI=400
+readonly SIZING_SCAN_GCLOUD_CLUSTER_COLUMNS=3
+readonly SIZING_SCAN_LOC_REGEX='^[a-z]+-[a-z0-9-]+$'
+readonly SIZING_SCAN_ASSET_NAME_REGEX='^//container\.googleapis\.com/projects/([^/]+)/(?:locations|zones)/([^/]+)/clusters/([^/]+)$'
+# A GSA account id is 6-30 characters. A cluster name too long for
+# "<cluster>-minter" keeps this many of its characters, plus this many hex
+# characters of its hash (minter_derived_names).
+readonly MINTER_GSA_ID_MAX_LEN=30
+readonly MINTER_GSA_CLUSTER_PREFIX_LEN=18
+readonly MINTER_GSA_HASH_LEN=4
+# The platform names the home-channel warning uses, as the operator's
+# HomeChannelUnset condition spells them.
+readonly GATEWAY_HOME_CHANNEL_GCHAT_PLATFORM="Google Chat"
+readonly GATEWAY_HOME_CHANNEL_SLACK_PLATFORM="Slack"
+
+# ─── Release footprint summary ────────────────────
+# What install.sh's pre-flight summary prints about the cluster footprint and
+# its modeled cost (print_footprint_summary). The chart owns the arithmetic
+# (kube-agents.footprintSummary in charts/kube-agents/templates/_helpers.tpl);
+# the installer renders that template through a throwaway chart holding only
+# the chart's helpers, values and footprint file plus a one-template probe, so
+# it prints the figures the chart's notes carry without crossing any other
+# template's gates (a minter without an App ID, a console on a cluster without
+# NetworkPolicy), told the cluster's shape the way the chart probes it, since
+# the notes on an Autopilot cluster count the credential proxy at the
+# operator's Autopilot requests. The apply goes through Terraform, which shows no notes, so
+# this summary is the one place the front door prints them; after the apply,
+# `helm get notes` is the command that does.
+readonly FOOTPRINT_CHART_SUBDIR="charts/kube-agents"
+readonly FOOTPRINT_HELPERS_TEMPLATE="templates/_helpers.tpl"
+readonly FOOTPRINT_SCHEMA_FILE="values.schema.json"
+readonly FOOTPRINT_PROBE_TEMPLATE="templates/footprint-summary.yaml"
+readonly FOOTPRINT_PROBE_KEY="summary"
+readonly FOOTPRINT_SUMMARY_TEMPLATE="kube-agents.footprintSummary"
+readonly FOOTPRINT_PROBE_RELEASE="footprint-summary"
+# The block scalar's indent in the probe: what the template indents the summary
+# by, and what the extractor strips.
+readonly FOOTPRINT_PROBE_INDENT=4
+# The tfvars key the cluster shape is written under; the rates the summary
+# applies are Autopilot's, which price pod requests, and a Standard cluster is
+# billed for its node pools instead.
+readonly FOOTPRINT_CLUSTER_MODE_KEY="cluster_mode"
+readonly FOOTPRINT_STANDARD_CLUSTER_MODE="standard"
+# The API the chart's kube-agents.gkeAutopilot probes to count the credential
+# proxy at the operator's Autopilot requests. `helm template` sees no cluster,
+# so the render is told the cluster serves it whenever the tfvars' cluster_mode
+# is not standard; otherwise the installer's figure would carry the Standard
+# pair footprint.yaml records while the notes on the cluster carry the
+# Autopilot pair.
+readonly FOOTPRINT_AUTOPILOT_API_VERSION="auto.gke.io/v1/AllowlistedWorkload"
+# The tfvars key the release namespace is written under, for the `helm get
+# notes` hint; the placeholder stands in when the file does not carry it.
+readonly FOOTPRINT_NAMESPACE_KEY="namespace"
+readonly FOOTPRINT_NAMESPACE_PLACEHOLDER="<namespace>"
+# The variables files Terraform loads on its own from the directory holding the
+# generated terraform.tfvars; an extra_helm_values carried in one reaches the
+# apply but not the footprint render. Assigned, then marked readonly (bash 3.2).
+FOOTPRINT_AUTOLOADED_TFVARS_GLOBS=("*.auto.tfvars" "*.auto.tfvars.json" "terraform.tfvars.json")
+readonly FOOTPRINT_AUTOLOADED_TFVARS_GLOBS
+# The variables Terraform reads extra command-line arguments from: a
+# -var-file=<path> in one brings a file from anywhere on disk to the apply, and
+# a -var can carry extra_helm_values itself. Either reaches the apply and not
+# the footprint render; -auto-approve alone (the route lifecycle.sh reads from
+# TF_CLI_ARGS_apply) carries no values and is not matched.
+FOOTPRINT_TF_CLI_ARGS_VARS=("TF_CLI_ARGS" "TF_CLI_ARGS_plan" "TF_CLI_ARGS_apply")
+readonly FOOTPRINT_TF_CLI_ARGS_VARS
+readonly FOOTPRINT_TF_CLI_ARGS_EXTRA_VALUES_PATTERN='-var-file|-var[=[:space:]]+[[:punct:]]?extra_helm_values'
+# The footprint-shaping settings, read from the terraform.tfvars the generator
+# wrote (the composition's input) and passed to the chart under the key
+# terraform/examples/full-install/main.tf maps each to: tfvars key=chart value,
+# one pair per line.
+readonly FOOTPRINT_TFVARS_VALUE_MAP="platform_agent_storage_size=platformAgent.storage.size
+platform_agent_sizing_profile=platformAgent.deployment.sizingProfile
+memory_provider=platformAgent.harness.memory.provider
+hermes_dashboard_enabled=platformAgent.harness.hermes.dashboardEnabled
+web_console_enabled=webConsole.enabled
+enable_github_minter=githubMinter.enabled"
 
 # ─── OpenAI-compatible model server ───────────────────────────────────────────
 # The ports a base URL without one is dialled on, and the TCP port range.
@@ -224,25 +350,39 @@ readonly LITELLM_DEPLOYMENT="litellm"
 readonly PLATFORM_AGENT_SHELL_STATEFULSET="platform-agent-shell"
 # shellcheck disable=SC2034
 readonly PLATFORM_AGENT_CREDENTIAL_PROXY_DEPLOYMENT="platform-agent-credential-proxy"
-# The A2A gateway Deployment that holds Slack under spec.mode next, and its
-# container.
+# The A2A gateway Deployment that holds Google Chat, and Slack when Google
+# Chat is off, and its container.
 # shellcheck disable=SC2034  # read by print_instructions_slack.sh
 readonly PLATFORM_AGENT_A2A_GATEWAY_DEPLOYMENT="platform-agent-a2a-gateway"
 # shellcheck disable=SC2034  # read by print_instructions_slack.sh
 readonly PLATFORM_AGENT_A2A_GATEWAY_CONTAINER="gateway"
-# The operator's page for a spec.mode switch, which links the design document
-# (docs/designs/spec-mode-switch.md) for what the switch changes inside.
-readonly PLATFORM_AGENT_MODE_SWITCH_DOC="https://gke-labs.github.io/kube-agents/install/upgrade/#switching-specmode"
+# PLATFORM_AGENT_MODE in install.env once chose the PlatformAgent's spec.mode,
+# which picked between two component stacks. Every install runs the A2A stack
+# now, so the loaders read the key, say so once, and ignore it. The notice.
+readonly PLATFORM_AGENT_MODE_IGNORED_NOTICE="still sets PLATFORM_AGENT_MODE, which is no longer read: every install runs the A2A stack (the NATS bus and the A2A gateway in front of the agent). You may remove the key."
+# Whether note_ignored_platform_agent_mode_key has spoken this run.
+PLATFORM_AGENT_MODE_IGNORED_NOTED="false"
+# The spec.mode an operator before 0.32.0 reads an absent field as, and the
+# merge patch that stores it (pin_unset_platform_agent_mode).
+readonly PLATFORM_AGENT_MODE_TODAY="today"
+readonly PLATFORM_AGENT_MODE_TODAY_PATCH="{\"spec\":{\"mode\":\"${PLATFORM_AGENT_MODE_TODAY}\"}}"
+# One "<namespace> <name> <spec.mode>" line per PlatformAgent; kubectl prints
+# an absent field as nothing.
+readonly PLATFORM_AGENT_MODE_LIST_JSONPATH='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.spec.mode}{"\n"}{end}'
+# Whether pin_unset_platform_agent_mode has finished this run. upgrade.sh runs
+# it before its apply gate, and apply_crd_upgrades then does not read again.
+PLATFORM_AGENT_MODE_PINNED="false"
 # The Slack app setup page's allowlist section, which says how to find a
-# member ID; refuse_next_slack_gateway_settings points at it.
-readonly SLACK_ALLOWLIST_DOC="https://gke-labs.github.io/kube-agents/install/slack-app/#allowed-users"
-# The same page's home channel section, which next_home_channel_unset_remedy
+# member ID; refuse_slack_gateway_settings points at it.
+readonly SLACK_ALLOWLIST_DOC="https://kubeagents.dev/install/slack-app/#allowed-users"
+# The same page's home channel section, which gateway_home_channel_unset_remedy
 # points at.
-readonly SLACK_HOME_CHANNEL_DOC="https://gke-labs.github.io/kube-agents/install/slack-app/#home-channel"
+readonly SLACK_HOME_CHANNEL_DOC="https://kubeagents.dev/install/slack-app/#home-channel"
 # A Slack home channel the A2A gateway arms its notify route on: a public
 # (C...) or private (G...) channel id, the prefix letter then two or more of
-# A-Z0-9. This mirrors the gateway's slackIsHomeChannelID and
-# slackMinChannelIDLen (a2a/gateway/slack.go). The operator's
+# A-Z0-9. This mirrors the gateway's slackIsHomeChannelID, which is
+# SlackIsHomeChannelID and slackMinChannelIDLen in
+# a2a/lib/schedule_destinations.go. The operator's
 # a2aSlackHomeChannel (k8s-operator platformagent_a2a_manifests.go) holds
 # the same rule. Keep the three in step (docs/README.md lists them; a test
 # checks all three agree).
@@ -255,6 +395,11 @@ readonly SLACK_HOME_CHANNEL_ID_RE='^[CG][A-Z0-9]{2,}$'
 # slack_home_channel_policy validation holds the same three values.
 readonly SLACK_HOME_CHANNEL_POLICY_AUTO="auto"
 readonly SLACK_HOME_CHANNEL_POLICY_MANUAL="manual"
+# spec.integration.googleChat.homeChannelPolicy takes the same two values on
+# the same terms; Terraform's google_chat_home_channel_policy validation holds
+# the same three.
+readonly GOOGLE_CHAT_HOME_CHANNEL_POLICY_AUTO="$SLACK_HOME_CHANNEL_POLICY_AUTO"
+readonly GOOGLE_CHAT_HOME_CHANNEL_POLICY_MANUAL="$SLACK_HOME_CHANNEL_POLICY_MANUAL"
 # The prefix of a Google Chat space's resource name, the only home channel
 # form the A2A gateway arms its notify route on (gchat_home_channel_not_a_space_name).
 # The gateway and the operator hold the same rule; keep the three in step
@@ -273,21 +418,11 @@ GO_TRIMSPACE_CHARS=(
   $'\xe2\x80\xa8' $'\xe2\x80\xa9' $'\xe2\x80\xaf' $'\xe2\x81\x9f' $'\xe3\x80\x80'
 )
 readonly GO_TRIMSPACE_CHARS
-# What platform_agent_mode_in_values and platform_agent_mode_on_cr print for
-# a field that is not there: a record that carries no platformAgent.mode, or a
-# CR with no spec.mode. Told apart from printing nothing, which means there is
-# no CR.
-readonly PLATFORM_AGENT_MODE_UNSET="unset"
 # How each of read_platform_agent_install_state's reads came out.
 readonly PLATFORM_AGENT_READ_OK="ok"
 readonly PLATFORM_AGENT_READ_NONE="none"
 readonly PLATFORM_AGENT_READ_FAILED="failed"
 readonly PLATFORM_AGENT_READ_NO_CONTEXT="no-context"
-# The front doors pass this to announce_platform_agent_mode_for_apply when
-# no confirmation stands between the notice and the apply (upgrade.sh's full
-# arm, the Day-2 menu's apply, install.sh -y), so the notice does not offer
-# "run again" as a way out of a run that will not wait for one.
-readonly PLATFORM_AGENT_MODE_NOTICE_UNGATED="ungated"
 # The composition's two Helm releases, by their Terraform type and name: the
 # front doors ask the state whether it manages one before deciding what a
 # cert-manager or kube-agents release already on the cluster means.
@@ -405,12 +540,27 @@ readonly SCOPE_PROBE_DENIED=1
 readonly SCOPE_PROBE_UNDECIDED=2
 # kubectl's answers for a cluster that serves no PlatformAgent type at all, and
 # helm's for a release that does not exist: on a first adoption both mean there
-# is nothing live to protect, not that the read failed.
-readonly KUBECTL_NO_RESOURCE_TYPE_PATTERN="the server doesn't have a resource type|could not find the requested resource"
+# is nothing live to protect, not that the read failed. kubectl's are anchored
+# to the start of its own failure line: when client-go's discovery meets
+# another API group that answers 404, it logs "couldn't get resource list for
+# <group>: the server could not find the requested resource" to the same
+# stderr, whatever became of the read.
+readonly KUBECTL_NO_RESOURCE_TYPE_PATTERN="^(error: the server doesn't have a resource type|Error from server \\(NotFound\\): .*the server could not find the requested resource)"
 readonly HELM_RELEASE_NOT_FOUND_PATTERN="release: not found"
 # gcloud's answer for a cluster that does not exist. Any other describe failure
 # (auth expiry, a 403, a network blip) is a cluster that could not be read.
 readonly GKE_CLUSTER_NOT_FOUND_PATTERN="not.?found|404"
+# gcloud's answer when the Kubernetes Engine API is off in the project it
+# names (reason SERVICE_DISABLED). A cluster cannot exist in such a project:
+# disabling the API deletes every cluster in it, and creating one needs it on.
+# So a refusal that names the target project is absence, which a fresh
+# project reaches on its first install; one that names another project (the
+# caller's quota project) says nothing about the target and stays unread.
+# The same grammar scripts/verify_ci_pool_project.py reads for the Gemini key
+# (GEMINI_KEY_SERVICE_DISABLED, GEMINI_KEY_DISABLED_IN); its tests pin the
+# project-extraction pattern equal to this one.
+readonly GKE_API_DISABLED_PATTERN="API has not been used in project [a-z0-9-]+ before or it is disabled|SERVICE_DISABLED"
+readonly GKE_API_DISABLED_PROJECT_PATTERN="API has not been used in project ([a-z0-9-]+) before or it is disabled|consumer: projects/([a-z0-9-]+)"
 # The two verdicts refuse_apply_over_undeclared_scope's python half prints
 # on its first line.
 readonly SCOPE_VERDICT_OK="ok"
@@ -419,6 +569,53 @@ readonly SCOPE_VERDICT_REFUSE="refuse"
 # which applies nothing).
 readonly SCOPE_CHECK_MODE_REFUSE="refuse"
 readonly SCOPE_CHECK_MODE_WARN="warn"
+
+# The target image check (check_target_images_exist): before an upgrade's first
+# write, it asks the registry for each image this project builds, at the tag
+# and under the prefix the run is about to render.
+# The inventory of images an install pulls, and the origin of the ones that
+# follow the registry prefix and the release tag.
+readonly IMAGE_CHECK_INVENTORY="images.json"
+readonly IMAGE_CHECK_ORIGIN="first-party"
+# The release library, whose registry_image_status is the probe: it answers
+# present, absent or error for GHCR and Artifact Registry with curl alone.
+readonly IMAGE_CHECK_PROBE_LIBRARY="scripts/release/common.sh"
+readonly IMAGE_CHECK_PRESENT="present"
+readonly IMAGE_CHECK_ABSENT="absent"
+# Its two modes, as the scope check has: refuse (an apply) or warn (--plan).
+readonly IMAGE_CHECK_MODE_REFUSE="refuse"
+readonly IMAGE_CHECK_MODE_WARN="warn"
+# Where the install names the images it pulls: the workloads and pods of its
+# namespace, and the kube-agents resources that carry an image reference.
+readonly IMAGE_CHECK_WORKLOAD_KINDS="deployments,statefulsets,daemonsets,cronjobs,jobs,pods"
+readonly IMAGE_CHECK_CUSTOM_KINDS="platformagents.kubeagents.x-k8s.io agentprofiles.kubeagents.x-k8s.io agentplugins.kubeagents.x-k8s.io"
+readonly IMAGE_CHECK_KUBECTL_TIMEOUT="30s"
+# upgrade.sh's flag that turns the check off, named in the refusal.
+readonly IMAGE_CHECK_SKIP_FLAG="--skip-image-check"
+# What surrounds an image name in a reference, which is one whole quoted
+# value in kubectl's JSON. Before the name: a registry host, an optional port
+# and any repository path. After it: a tag, a digest, or both. A URL (a
+# scheme), a file path (a leading slash), a path list or a message (a slash
+# or a space after the colon) does not fit, though it carries the name.
+readonly IMAGE_CHECK_REFERENCE_START='"[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?(/[A-Za-z0-9._-]+)*/'
+readonly IMAGE_CHECK_DIGEST='@[A-Za-z0-9]+:[a-f0-9]+'
+readonly IMAGE_CHECK_REFERENCE_END="(:[A-Za-z0-9_][A-Za-z0-9_.-]*(${IMAGE_CHECK_DIGEST})?|${IMAGE_CHECK_DIGEST})\""
+# The indent of a reference in the lists the check prints.
+readonly IMAGE_CHECK_LIST_INDENT="    "
+# Bounds on each registry request, in seconds, so a registry that does not
+# answer costs the run seconds and then reads as "could not ask".
+readonly IMAGE_CHECK_CONNECT_TIMEOUT="${IMAGE_CHECK_CONNECT_TIMEOUT:-10}"
+readonly IMAGE_CHECK_REQUEST_TIMEOUT="${IMAGE_CHECK_REQUEST_TIMEOUT:-30}"
+# The image of one named container of a Deployment (running_deployment_image),
+# and the operator Deployment's container it is read for beside the agent's
+# (PLATFORM_AGENT_CONTAINER, above).
+readonly RUNNING_IMAGE_JSONPATH_FORMAT='{.spec.template.spec.containers[?(@.name=="%s")].image}'
+readonly KUBE_AGENTS_OPERATOR_CONTAINER="manager"
+# The upgrade mode that moves the operator image and leaves the agent's.
+readonly IMAGE_CHECK_OPERATOR_MODE="operator"
+# Says the registry asked is the one the running install pulls from, which an
+# operator or harness upgrade keeps whatever REGISTRY_PREFIX holds.
+readonly IMAGE_CHECK_REGISTRY_SERVED="served"
 
 # Suffix appended when deriving Google Chat Pub/Sub subscription name from a custom topic (#1397).
 readonly CHAT_SUBSCRIPTION_SUFFIX="-sub"
@@ -649,7 +846,7 @@ openai_compatible_cidr_refusal() {
   fi
   if [[ "$address" == *:* ]]; then
     local groups
-    if ! groups="$(ipv6_groups "$address")" || [ "$prefix" -gt "$IPV6_ADDRESS_BITS" ]; then
+    if ! groups="$(trap - ERR; ipv6_groups "$address")" || [ "$prefix" -gt "$IPV6_ADDRESS_BITS" ]; then
       printf "'%s' is not an IPv6 CIDR" "$cidr"
       return 0
     fi
@@ -752,7 +949,7 @@ validate_openai_compatible_inputs() {
     return 1
   fi
   local host_port host port
-  if ! host_port="$(openai_compatible_url_host_port "$api_base")"; then
+  if ! host_port="$(trap - ERR; openai_compatible_url_host_port "$api_base")"; then
     # Not echoed: the userinfo this refuses may be the key itself.
     print_error "OPENAI_COMPATIBLE_API_BASE is not an http:// or https:// URL with a host, an optional port from ${TCP_PORT_MIN} to ${TCP_PORT_MAX}, and no userinfo, query or fragment before the path (a key belongs in OPENAI_COMPATIBLE_API_KEY)."
     return 1
@@ -848,16 +1045,25 @@ is_non_negative_integer() {
   [[ "${1:-}" =~ ^[0-9]+$ ]]
 }
 
+# LITELLM_BUDGET_USD: a non-negative amount in US dollars, digits with an
+# optional decimal part, 0 meaning no ceiling. The same shape the chart's
+# litellm.budget.usd schema (a number at or above 0) and the composition's
+# litellm_budget validation take; refused here first, for the MODEL_MAX_TOKENS
+# reason.
+is_non_negative_decimal() {
+  [[ "${1:-}" =~ ^[0-9]+(\.[0-9]+)?$ ]]
+}
+
+# LITELLM_BUDGET_PERIOD: a LiteLLM duration, a whole number above zero and a
+# unit of s, m, h, d, w or mo, the chart's litellm.budget.period.
+is_valid_litellm_budget_period() {
+  [[ "${1:-}" =~ ^[1-9][0-9]*(s|m|h|d|w|mo)$ ]]
+}
+
 # LITELLM_REDACTION_IP_ACTION: what the gateway does with IP literals, the
 # chart's litellm.redaction.ip.action.
 is_valid_redaction_ip_action() {
   [[ "${1:-}" =~ ^(mask|pseudonym|off)$ ]]
-}
-
-# PLATFORM_AGENT_MODE: the PlatformAgent CRD's spec.mode enum, which the
-# chart's platformAgent.mode and the composition's platform_agent_mode take too.
-is_valid_platform_agent_mode() {
-  [[ "${1:-}" =~ ^(today|next)$ ]]
 }
 
 # PLATFORM_AGENT_STORAGE_SIZE: a whole number of Mi, Gi or Ti above zero and at
@@ -865,26 +1071,198 @@ is_valid_platform_agent_mode() {
 # takes. The CRD's spec.storage.size takes any quantity; this is the narrower
 # subset a disk is sized in. A number with more digits than the limit in Mi is
 # over it in every unit, which keeps the multiply inside Bash's int64.
+_platform_agent_storage_unit_mi() {
+  case "${1:-}" in
+    Mi) printf '%s' "$PLATFORM_AGENT_STORAGE_MI_PER_MI" ;;
+    Gi) printf '%s' "$PLATFORM_AGENT_STORAGE_MI_PER_GI" ;;
+    Ti) printf '%s' "$PLATFORM_AGENT_STORAGE_MI_PER_TI" ;;
+    *) return 1 ;;
+  esac
+}
+
 is_valid_platform_agent_storage_size() {
   [[ "${1:-}" =~ ^[1-9][0-9]*(Mi|Gi|Ti)$ ]] || return 1
   local unit="${BASH_REMATCH[1]}" number mi_per_unit
   number="${1%"$unit"}"
   [ "${#number}" -le "${#PLATFORM_AGENT_STORAGE_SIZE_MAX_MI}" ] || return 1
-  case "$unit" in
-    Mi) mi_per_unit=1 ;;
-    Gi) mi_per_unit=1024 ;;
-    Ti) mi_per_unit=1048576 ;;
-  esac
+  mi_per_unit="$(_platform_agent_storage_unit_mi "$unit")" || return 1
   [ $((number * mi_per_unit)) -le "$PLATFORM_AGENT_STORAGE_SIZE_MAX_MI" ]
 }
 
-# The PlatformAgent and its release, read once for the scope check and the
-# mode notice beside it. Each front door calls refuse_apply_over_undeclared_scope
-# and then announce_platform_agent_mode_for_apply against the same namespace,
-# with nothing applied in between, so the reads this fills are held for the
-# notice (PLATFORM_AGENT_READS_HELD_FOR) and the notice takes and clears them
-# instead of asking the cluster again. A run whose scope check did not run
-# (an install.sh --dry-run, a first install) has the notice read for itself.
+# PLATFORM_AGENT_SIZING_PROFILE: one of small, medium, fleet, or auto.
+is_valid_platform_agent_sizing_profile() {
+  local value="${1:-}" item
+  for item in $PLATFORM_AGENT_SIZING_PROFILE_VALUES; do
+    [ "$value" = "$item" ] && return 0
+  done
+  return 1
+}
+
+# Maps a visible or live cluster count to the operator's sizing tier.
+sizing_tier_for_cluster_count() {
+  local count="${1:-0}"
+  [[ "$count" =~ ^[0-9]+$ ]] || count=0
+  if [ "$count" -ge "$SIZING_FLEET_CLUSTER_THRESHOLD" ]; then
+    printf '%s' "$SIZING_TIER_FLEET"
+  elif [ "$count" -ge "$SIZING_MEDIUM_CLUSTER_THRESHOLD" ]; then
+    printf '%s' "$SIZING_TIER_MEDIUM"
+  else
+    printf '%s' "$SIZING_TIER_SMALL"
+  fi
+}
+
+# Converts a whole Mi/Gi/Ti quantity to MiB (0 when empty or unparseable).
+storage_quantity_to_mi() {
+  local value="${1:-}" unit number mi_per_unit
+  [[ "$value" =~ ^([1-9][0-9]*)(Mi|Gi|Ti)$ ]] || { printf '0'; return 0; }
+  number="${BASH_REMATCH[1]}"
+  unit="${BASH_REMATCH[2]}"
+  mi_per_unit="$(_platform_agent_storage_unit_mi "$unit")" || { printf '0'; return 0; }
+  printf '%s' "$((number * mi_per_unit))"
+}
+
+# Checks whether the cluster's PlatformAgent CRD declares
+# spec.deployment.sizingProfile.
+# Returns: 0 = supported, 1 = CRD present without field, 2 = unreadable/absent.
+crd_supports_platform_agent_sizing_profile() {
+  command -v kubectl >/dev/null 2>&1 || return "$CRD_PROBE_UNREADABLE_RC"
+  command -v jq >/dev/null 2>&1 || return "$CRD_PROBE_UNREADABLE_RC"
+  local ctx_args=() expected_ctx=""
+  if [ -n "${PROJECT_ID:-}" ] && [ -n "${REGION:-}" ] && [ -n "${CLUSTER_NAME:-}" ]; then
+    expected_ctx="$(gke_context_name)"
+    kubectl config get-contexts "$expected_ctx" >/dev/null 2>&1 || return "$CRD_PROBE_UNREADABLE_RC"
+    ctx_args=(--context "$expected_ctx")
+  fi
+  local crd_json
+  crd_json="$(trap - ERR; kubectl ${ctx_args[@]+"${ctx_args[@]}"} get crd "$PLATFORM_AGENT_CRD_NAME" -o json --request-timeout="${KUBECTL_PROBE_REQUEST_TIMEOUT}" 2>/dev/null)" || return "$CRD_PROBE_UNREADABLE_RC"
+  [ -n "$crd_json" ] || return "$CRD_PROBE_UNREADABLE_RC"
+  if printf '%s' "$crd_json" | jq -e "$CRD_SIZING_PROFILE_JQ" >/dev/null 2>&1; then
+    return "$CRD_PROBE_SUPPORTED_RC"
+  fi
+  return "$CRD_PROBE_MISSING_FIELD_RC"
+}
+
+# The value of a top-level `key = value` assignment in a terraform.tfvars file,
+# unquoted, or nothing when the key is absent. Only the scalar shape the
+# generator writes (write_tfvars_from_state): a quoted string or a bare
+# boolean on one line, with an optional trailing comment.
+tfvars_scalar() {
+  local file="$1" key="$2"
+  [ -r "$file" ] || return 0
+  sed -n -E "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*\"?([^\"#]*[^\"# ])\"?.*$/\1/p" "$file" | head -n 1
+}
+
+# Renders the chart's footprint summary for the install terraform.tfvars
+# describes, to stdout, as the chart's NOTES.txt prints it. $1 is the checkout,
+# $2 the tfvars file. Fails, with the cause on stderr, when helm is missing,
+# the chart is not in the checkout, a step of the probe chart's build fails
+# (the probe directory is removed), or the render refuses; the caller decides
+# whether that is worth more than a warning.
+render_footprint_summary() {
+  local repo_dir="$1" tfvars_file="$2" chart_dir probe_dir pair key value
+  chart_dir="${repo_dir}/${FOOTPRINT_CHART_SUBDIR}"
+  if ! command -v helm >/dev/null 2>&1; then
+    echo "helm is not on PATH" >&2
+    return 1
+  fi
+  if [ ! -f "${chart_dir}/${FOOTPRINT_HELPERS_TEMPLATE}" ] || [ ! -f "${chart_dir}/Chart.yaml" ]; then
+    echo "the chart at ${chart_dir} has no Chart.yaml or ${FOOTPRINT_HELPERS_TEMPLATE}" >&2
+    return 1
+  fi
+  probe_dir="$(trap - ERR; mktemp -d "${TMPDIR:-/tmp}/kube-agents-footprint.XXXXXX")" || return 1
+  # Chart.yaml, values and files/footprint.yaml as they are; the helpers as the
+  # only template beside the probe. values.schema.json comes too, so a value
+  # the chart would refuse is refused here as well.
+  cp "${chart_dir}/Chart.yaml" "${chart_dir}/values.yaml" "$probe_dir/" || { rm -rf "$probe_dir"; return 1; }
+  [ ! -f "${chart_dir}/${FOOTPRINT_SCHEMA_FILE}" ] || cp "${chart_dir}/${FOOTPRINT_SCHEMA_FILE}" "$probe_dir/" || { rm -rf "$probe_dir"; return 1; }
+  cp -R "${chart_dir}/files" "$probe_dir/files" || { rm -rf "$probe_dir"; return 1; }
+  mkdir -p "$probe_dir/${FOOTPRINT_HELPERS_TEMPLATE%/*}" || { rm -rf "$probe_dir"; return 1; }
+  cp "${chart_dir}/${FOOTPRINT_HELPERS_TEMPLATE}" "$probe_dir/${FOOTPRINT_HELPERS_TEMPLATE}" || { rm -rf "$probe_dir"; return 1; }
+  # A ConfigMap, so the output is one YAML document helm's manifest sorter
+  # reads; the block scalar keeps the summary's lines as they are.
+  printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: %s\ndata:\n  %s: |\n{{ include "%s" . | indent %s }}\n' \
+    "$FOOTPRINT_PROBE_RELEASE" "$FOOTPRINT_PROBE_KEY" "$FOOTPRINT_SUMMARY_TEMPLATE" "$FOOTPRINT_PROBE_INDENT" > "$probe_dir/${FOOTPRINT_PROBE_TEMPLATE}" \
+    || { rm -rf "$probe_dir"; return 1; }
+  local -a set_args=()
+  while IFS= read -r pair; do
+    [ -n "$pair" ] || continue
+    key="${pair%%=*}"
+    value="$(tfvars_scalar "$tfvars_file" "$key")"
+    [ -n "$value" ] || continue
+    set_args+=(--set "${pair#*=}=${value}")
+  done <<< "$FOOTPRINT_TFVARS_VALUE_MAP"
+  if [ "$(tfvars_scalar "$tfvars_file" "$FOOTPRINT_CLUSTER_MODE_KEY")" != "$FOOTPRINT_STANDARD_CLUSTER_MODE" ]; then
+    set_args+=(--api-versions "$FOOTPRINT_AUTOPILOT_API_VERSION")
+  fi
+  local rendered rc=0
+  rendered="$(trap - ERR; helm template "$FOOTPRINT_PROBE_RELEASE" "$probe_dir" ${set_args[@]+"${set_args[@]}"} 2>&1)" || rc=$?
+  rm -rf "$probe_dir"
+  if [ "$rc" -ne 0 ]; then
+    printf '%s\n' "$rendered" >&2
+    return "$rc"
+  fi
+  # The block scalar's lines, their indent removed.
+  local pad
+  printf -v pad '%*s' "$FOOTPRINT_PROBE_INDENT" ''
+  printf '%s\n' "$rendered" | sed -n -E "/^  ${FOOTPRINT_PROBE_KEY}: \|\$/,\$ { /^  ${FOOTPRINT_PROBE_KEY}: \|\$/d; s/^${pad}//p; }"
+}
+
+# install.sh's step 11 entry for the footprint: the rendered summary, indented
+# under the bullet the caller printed, or a warning naming why it could not be
+# rendered. Never fails: the summary informs the confirmation and decides
+# nothing, so a chart that cannot be rendered here is reported and the run goes
+# on to the apply, where the same render failing is the error that stops it.
+# Two things the render cannot see are said under it when they apply: a
+# Standard cluster, whose bill is its node pools rather than the pod requests
+# the Autopilot rates price, and chart values carried through the
+# composition's extra_helm_values (TF_VAR_extra_helm_values, a -var or
+# -var-file in a TF_CLI_ARGS* variable, or a variables file Terraform
+# auto-loads beside the generated one), which reach the apply but not this
+# render.
+#
+# True when extra_helm_values may reach the apply unseen: TF_VAR_extra_helm_values
+# is set, a FOOTPRINT_TF_CLI_ARGS_VARS variable carries a -var-file or a -var
+# naming it, or a file matching FOOTPRINT_AUTOLOADED_TFVARS_GLOBS sits beside $1.
+footprint_extra_values_may_apply_unseen() {
+  local tfvars_dir glob name
+  [ -z "${TF_VAR_extra_helm_values:-}" ] || return 0
+  for name in "${FOOTPRINT_TF_CLI_ARGS_VARS[@]}"; do
+    if [[ "${!name:-}" =~ $FOOTPRINT_TF_CLI_ARGS_EXTRA_VALUES_PATTERN ]]; then
+      return 0
+    fi
+  done
+  tfvars_dir="$(dirname "$1")"
+  for glob in "${FOOTPRINT_AUTOLOADED_TFVARS_GLOBS[@]}"; do
+    if compgen -G "${tfvars_dir}/${glob}" >/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The apply goes through Terraform, which renders the chart's notes and shows
+# none, so the hints name the one command that prints them afterwards.
+print_footprint_summary() {
+  local repo_dir="$1" tfvars_file="$2" summary err_file namespace notes_cmd
+  namespace="$(tfvars_scalar "$tfvars_file" "$FOOTPRINT_NAMESPACE_KEY")"
+  notes_cmd="helm get notes ${KUBE_AGENTS_HELM_RELEASE} -n ${namespace:-$FOOTPRINT_NAMESPACE_PLACEHOLDER}"
+  err_file="$(trap - ERR; mktemp "${TMPDIR:-/tmp}/kube-agents-footprint-err.XXXXXX")" || return 0
+  if summary="$(trap - ERR; render_footprint_summary "$repo_dir" "$tfvars_file" 2>"$err_file")"; then
+    printf '%s\n' "$summary" | sed 's/^/      /'
+    if [ "$(tfvars_scalar "$tfvars_file" "$FOOTPRINT_CLUSTER_MODE_KEY")" = "$FOOTPRINT_STANDARD_CLUSTER_MODE" ]; then
+      print_info "This is a GKE Standard cluster: the modeled cost prices pod requests at Autopilot rates, and a Standard cluster is billed for its node pools whatever the pods request."
+    fi
+    if footprint_extra_values_may_apply_unseen "$tfvars_file"; then
+      print_info "Chart values set through the composition's extra_helm_values are not in this figure; after the apply, '${notes_cmd}' prints it for the release as applied."
+    fi
+  else
+    print_warning "Could not render the release footprint summary: $(tr '\n' ' ' < "$err_file" | sed 's/[[:space:]]*$//')"
+    print_info "The chart's notes carry the same figures, and the apply shows none (Terraform discards them); after the apply, '${notes_cmd}' prints them."
+  fi
+  rm -f "$err_file"
+}
+
+# The PlatformAgent and its release, read for the scope check.
 #
 # Fills, for $1 namespace:
 #   PLATFORM_AGENT_CR_READ      PLATFORM_AGENT_READ_OK, _NONE (no PlatformAgent
@@ -894,26 +1272,20 @@ is_valid_platform_agent_storage_size() {
 #                               nothing was asked)
 #   PLATFORM_AGENT_CR_JSON      the `kubectl get platformagents -o json` list
 #   PLATFORM_AGENT_RECORD_READ  _OK, _NONE (no release) or _FAILED; empty when
-#                               the CR read did not answer, or $2 is "cr-only"
+#                               the CR read did not answer
 #   PLATFORM_AGENT_RECORD_JSON  the latest revision's values ({} with no release)
 #   PLATFORM_AGENT_SERVED_JSON  the last served revision's values, only when
 #                               the latest did not serve (a failed or pending
 #                               upgrade); {} otherwise
-#   PLATFORM_AGENT_SERVED_REVISION  that revision's number, else empty
-#   PLATFORM_AGENT_SERVED_READ  _FAILED when the release history, or that
-#                               revision's values, could not be read, else
-#                               empty
 #   PLATFORM_AGENT_READ_ERROR   the failed read's stderr, on one line
 # A missing type and a missing release are answers, told apart from a read
 # that failed by kubectl's and helm's exit status and their own error text,
 # never by empty output. Caller has PROJECT_ID, REGION and CLUSTER_NAME set
 # (gke_context_name).
 read_platform_agent_install_state() {
-  local namespace="${1:-${NAMESPACE:-$DEFAULT_NAMESPACE}}" scope="${2:-}" expected_ctx err_file served_rev history_json
-  PLATFORM_AGENT_READS_HELD_FOR="$namespace"
+  local namespace="${1:-${NAMESPACE:-$DEFAULT_NAMESPACE}}" expected_ctx err_file served_rev history_json
   PLATFORM_AGENT_CR_READ="" PLATFORM_AGENT_CR_JSON="" PLATFORM_AGENT_RECORD_READ=""
-  PLATFORM_AGENT_RECORD_JSON="{}" PLATFORM_AGENT_SERVED_JSON="{}" PLATFORM_AGENT_SERVED_READ=""
-  PLATFORM_AGENT_SERVED_REVISION=""
+  PLATFORM_AGENT_RECORD_JSON="{}" PLATFORM_AGENT_SERVED_JSON="{}"
   PLATFORM_AGENT_READ_ERROR=""
   expected_ctx="$(gke_context_name)"
   if ! kubectl config get-contexts "$expected_ctx" >/dev/null 2>&1; then
@@ -935,10 +1307,6 @@ read_platform_agent_install_state() {
     return 0
   fi
   PLATFORM_AGENT_CR_READ="$PLATFORM_AGENT_READ_OK"
-  if [ "$scope" = "cr-only" ]; then
-    rm -f "$err_file"
-    return 0
-  fi
   if ! PLATFORM_AGENT_RECORD_JSON="$(trap - ERR; helm get values "$KUBE_AGENTS_HELM_RELEASE" -n "$namespace" --kube-context "$expected_ctx" -o json 2>"$err_file")"; then
     if grep -qiE "$HELM_RELEASE_NOT_FOUND_PATTERN" "$err_file"; then
       PLATFORM_AGENT_RECORD_READ="$PLATFORM_AGENT_READ_NONE"
@@ -956,9 +1324,8 @@ read_platform_agent_install_state() {
   # what Helm diffs the next render against. On a healthy release the latest
   # revision is the one record, so a hand edit that happens to restore an
   # earlier scope is still a hand edit. A history that cannot be read, or
-  # parsed, is PLATFORM_AGENT_SERVED_READ failed: the scope check compares
-  # against the latest revision alone, but the mode notice, which picks one
-  # record, says it did not run rather than guess the latest served.
+  # parsed, names the failure in PLATFORM_AGENT_READ_ERROR: the scope check
+  # compares against the latest revision alone.
   if ! history_json="$(trap - ERR; helm history "$KUBE_AGENTS_HELM_RELEASE" -n "$namespace" --kube-context "$expected_ctx" -o json 2>"$err_file")" \
     || ! served_rev="$(trap - ERR; printf '%s' "$history_json" | python3 -c '
 import json, sys
@@ -970,174 +1337,35 @@ served = [] if latest is None or latest.get("status") in statuses else [
 ]
 print(max(served) if served else "")
 ' "$HELM_SERVED_REVISION_STATUSES" 2>>"$err_file")"; then
-    PLATFORM_AGENT_SERVED_READ="$PLATFORM_AGENT_READ_FAILED"
     PLATFORM_AGENT_READ_ERROR="the release history did not answer: $(tr '\n' ' ' <"$err_file" | sed 's/[[:space:]]*$//')"
     rm -f "$err_file"
     return 0
   fi
   rm -f "$err_file"
-  PLATFORM_AGENT_SERVED_REVISION="$served_rev"
   if [ -n "$served_rev" ]; then
     if ! PLATFORM_AGENT_SERVED_JSON="$(trap - ERR; helm get values "$KUBE_AGENTS_HELM_RELEASE" -n "$namespace" --kube-context "$expected_ctx" --revision "$served_rev" -o json 2>/dev/null)"; then
       PLATFORM_AGENT_SERVED_JSON="{}"
-      PLATFORM_AGENT_SERVED_READ="$PLATFORM_AGENT_READ_FAILED"
       PLATFORM_AGENT_READ_ERROR="revision ${served_rev}, the last one that served, did not answer"
     fi
   fi
 }
 
-# The held reads for $1 namespace when the scope check just made them, or
-# fresh ones; either way none are held afterwards, so a later call (the
-# menu's next apply) reads again.
-take_platform_agent_install_state() {
-  local namespace="${1:-${NAMESPACE:-$DEFAULT_NAMESPACE}}"
-  if [ -z "${PLATFORM_AGENT_READS_HELD_FOR:-}" ] || [ "$PLATFORM_AGENT_READS_HELD_FOR" != "$namespace" ]; then
-    read_platform_agent_install_state "$namespace" "${2:-}"
-  fi
-  PLATFORM_AGENT_READS_HELD_FOR=""
-}
-
-# The spec.mode of the one PlatformAgent in $1 (a `kubectl get -o json`
-# list), PLATFORM_AGENT_MODE_UNSET when it carries none, nothing when the
-# list is empty. The CR, not the record, is the mode the install runs: a mode
-# set by hand with kubectl is on the CR and in no record.
-platform_agent_mode_on_cr() {
-  printf '%s' "${1:-}" | (trap - ERR; python3 -c '
-import json, sys
-items = (json.load(sys.stdin) or {}).get("items") or []
-if items:
-    sys.stdout.write((items[0].get("spec") or {}).get("mode") or sys.argv[1])
-' "$PLATFORM_AGENT_MODE_UNSET" 2>/dev/null) || true
-}
-
-# The platformAgent.mode of $1 (a release's values as JSON),
-# PLATFORM_AGENT_MODE_UNSET when it records none.
-platform_agent_mode_in_values() {
-  printf '%s' "${1:-}" | (trap - ERR; python3 -c '
-import json, sys
-values = json.load(sys.stdin) or {}
-sys.stdout.write((values.get("platformAgent") or {}).get("mode") or sys.argv[1])
-' "$PLATFORM_AGENT_MODE_UNSET" 2>/dev/null) || true
-}
-
-# A mode as the operator reads it: an absent one is today.
-effective_platform_agent_mode() {
-  if [ "${1:-}" = "$PLATFORM_AGENT_MODE_UNSET" ]; then
-    printf '%s' "$DEFAULT_PLATFORM_AGENT_MODE"
-  else
-    printf '%s' "${1:-}"
-  fi
-}
-
-# The spec.mode the CR carries after a full apply of PLATFORM_AGENT_MODE: $1
-# the record's (the served revision's platformAgent.mode), $2 the live CR's,
-# $3 the key.
-# The composition renders "next" as mode: next and "today" as no field, and
-# Helm patches a custom resource from the difference between the served
-# render and the new one. So a render that changes the mode sets it, one
-# that drops a recorded mode removes it, and one the record already matches
-# changes nothing, leaving whatever the CR carries, a mode set by hand
-# included. The render is modelled from the key alone: a platformAgent.mode
-# in the composition's extra_helm_values is merged over it and wins, and is
-# not seen here (platform_agent_mode_extra_values_caveat says so).
-platform_agent_mode_after_apply() {
-  local record="${1:-}" live="${2:-}" key="${3:-}" rendered="$PLATFORM_AGENT_MODE_UNSET"
-  [ "$key" = "next" ] && rendered="$key"
-  if [ "$rendered" = "$record" ]; then
-    printf '%s' "$live"
-  else
-    printf '%s' "$rendered"
-  fi
-}
-
-# Said under every mode notice that names what an apply does: the
-# composition merges extra_helm_values over the document it computes from
-# PLATFORM_AGENT_MODE, so a platformAgent.mode set there decides, and the
-# installer cannot read it (it lives in a *.auto.tfvars or
-# TF_VAR_extra_helm_values, beside the tfvars the generator writes).
-platform_agent_mode_extra_values_caveat() {
-  print_info "This compares PLATFORM_AGENT_MODE in install.env with the cluster. A platformAgent.mode set through the composition's extra_helm_values wins over the key, and this check does not see it."
-}
-
-# Says what a full apply does to the install's spec.mode: $1 the record's
-# mode, $2 the live CR's, $3 what PLATFORM_AGENT_MODE resolves to now, $4
-# PLATFORM_AGENT_MODE_NOTICE_UNGATED when no confirmation follows. A
-# switch is a rollout of a different component stack, not a setting, and the
-# only trace of it in install.env is the one key someone edited, so the run
-# that applies it names it first. A key the apply cannot bring the CR to,
-# because the CR carries a mode set outside this installer, is named too.
-# Silent when either value is empty (no CR, no release: a first install),
-# and on a re-apply of the same mode. Sets PLATFORM_AGENT_MODE_SWITCH_ANNOUNCED
-# to true when it names a switch, so install.sh -y can refuse one nobody chose. A read that failed is not empty: the
-# front-door call says so itself (announce_platform_agent_mode_for_apply).
-# Caller defines print_warning / print_info.
-announce_platform_agent_mode_switch() {
-  local record="${1:-}" live="${2:-}" key="${3:-}" route="${4:-}" from to
-  # Read by install.sh's -y refusal.
-  # shellcheck disable=SC2034
-  PLATFORM_AGENT_MODE_SWITCH_ANNOUNCED="false"
-  [ -n "$record" ] && [ -n "$live" ] || return 0
-  from="$(effective_platform_agent_mode "$live")"
-  to="$(effective_platform_agent_mode "$(platform_agent_mode_after_apply "$record" "$live" "$key")")"
-  if [ "$from" = "$to" ]; then
-    if [ "$to" != "$key" ]; then
-      print_warning "install.env sets PLATFORM_AGENT_MODE=${key}, but the PlatformAgent carries spec.mode ${to}, set outside this installer, and this apply leaves it there: the release already renders ${key}, so Helm has no change to send."
-      print_info "To switch it, patch spec.mode on the CR, or apply once with PLATFORM_AGENT_MODE=${to} and then with ${key} (${PLATFORM_AGENT_MODE_SWITCH_DOC})."
-      platform_agent_mode_extra_values_caveat
-    fi
-    return 0
-  fi
-  # shellcheck disable=SC2034
-  PLATFORM_AGENT_MODE_SWITCH_ANNOUNCED="true"
-  print_warning "This apply switches the install from spec.mode ${from} to ${to} (PLATFORM_AGENT_MODE in install.env): a mode switch, not a settings change."
-  if [ "$to" = "next" ]; then
-    print_info "The operator renders the NATS bus and the A2A gateway beside today's stack and rolls the agent onto them. Under next, chat moves from the agent to the A2A gateway: Google Chat, or Slack when it is the only chat platform enabled."
-  else
-    print_info "The operator retires the A2A stack and rolls the agent back onto today's path."
-  fi
-  if [ "$route" = "$PLATFORM_AGENT_MODE_NOTICE_UNGATED" ]; then
-    print_info "What a switch does, either way: ${PLATFORM_AGENT_MODE_SWITCH_DOC}. This run applies it without asking first: to keep spec.mode ${from}, stop it now (Ctrl-C) and set PLATFORM_AGENT_MODE=${from} in install.env. ./upgrade.sh --plan previews an apply without making it."
-  else
-    print_info "What a switch does, either way: ${PLATFORM_AGENT_MODE_SWITCH_DOC}. To keep spec.mode ${from}, set PLATFORM_AGENT_MODE=${from} in install.env and run again."
-  fi
-  platform_agent_mode_extra_values_caveat
-}
-
-# The retag modes' half: upgrade.sh --upgrade-mode=harness or operator moves
-# image tags on the release's recorded values and applies no tfvars, so the
-# CR keeps the mode it has whatever PLATFORM_AGENT_MODE says. Said when a full
-# upgrade would move it, rather than left for that upgrade to switch the
-# install without a word from this run. $1 the record's mode, $2 the live
-# CR's, $3 the key, $4 the upgrade mode. Silent when either is empty.
-note_platform_agent_mode_not_applied() {
-  local record="${1:-}" live="${2:-}" key="${3:-}" upgrade_mode="${4:-}" running full
-  [ -n "$record" ] && [ -n "$live" ] || return 0
-  running="$(effective_platform_agent_mode "$live")"
-  full="$(effective_platform_agent_mode "$(platform_agent_mode_after_apply "$record" "$live" "$key")")"
-  [ "$running" != "$full" ] || return 0
-  print_warning "install.env sets PLATFORM_AGENT_MODE=${key}, but this --upgrade-mode=${upgrade_mode} run re-tags the release's recorded values and leaves it at spec.mode ${running}."
-  print_info "A full upgrade applies the switch to ${full} (${PLATFORM_AGENT_MODE_SWITCH_DOC}). To stay on ${running}, set PLATFORM_AGENT_MODE=${running} in install.env."
-  platform_agent_mode_extra_values_caveat
-}
-
 # Whether Slack is consumed by the A2A gateway after this apply: the
 # operator's a2aSlackArmed (k8s-operator platformagent_a2a_manifests.go),
-# which is spec.mode next, Slack enabled and Google Chat not armed. Chat holds
-# the gateway when both are on, and Slack stays on the today path. $1 the
-# mode the apply renders, $2 SLACK_ENABLED, $3 GOOGLE_CHAT_ENABLED.
+# which is Slack enabled. The gateway runs Google Chat beside it, so Chat
+# does not change the answer. $1 SLACK_ENABLED.
 slack_moves_to_a2a_gateway() {
-  [ "${1:-}" = "next" ] && is_truthy "${2:-}" && ! is_truthy "${3:-}"
+  is_truthy "${1:-}"
 }
 
 # Whether Google Chat is consumed by the A2A gateway after this apply: the
 # operator's a2aChatArmed (k8s-operator platformagent_a2a_manifests.go),
-# spec.mode next with Google Chat enabled. $1 the mode the apply renders, $2
-# GOOGLE_CHAT_ENABLED.
+# Google Chat enabled. $1 GOOGLE_CHAT_ENABLED.
 google_chat_moves_to_a2a_gateway() {
-  [ "${1:-}" = "next" ] && is_truthy "${2:-}"
+  is_truthy "${1:-}"
 }
 
-# The three checks behind refuse_next_slack_gateway_settings, one per
+# The three checks behind refuse_slack_gateway_settings, one per
 # setting, which the install.sh interview also uses to re-ask. Each prints
 # nothing for a setting that passes.
 #
@@ -1180,7 +1408,8 @@ trim_go_space() {
 
 # A Google Chat home channel ($1), trimmed, when it is set and is not a bare
 # space name: "spaces/" and an id with no further "/". The gateway's
-# gchatIsSpaceName (a2a/gateway/gchat.go) refuses anything else and leaves
+# gchatIsSpaceName (GchatIsSpaceName in a2a/lib/schedule_destinations.go)
+# refuses anything else and leaves
 # its notify route unarmed; the operator's a2aGchatHomeSpace holds the same
 # rule.
 gchat_home_channel_not_a_space_name() {
@@ -1221,8 +1450,8 @@ slack_bot_token_has_separator() {
   return 1
 }
 
-# Three Slack settings that the today path accepts and the A2A gateway does
-# not. They are refused before the front door applies anything (#2812), and
+# Three Slack settings that the Hermes Slack platform accepts and the A2A
+# gateway does not. They are refused before the front door applies anything (#2812), and
 # only when Slack moves to the gateway (slack_moves_to_a2a_gateway). Every
 # failing setting is reported in one run. There is no email-to-ID lookup.
 #
@@ -1230,7 +1459,7 @@ slack_bot_token_has_separator() {
 #   The installer's prompt in 0.7 and 0.8 asked for "User IDs / Emails", and
 #   an email matches nobody, so that person is refused after the switch. A
 #   list of only emails is non-empty, so it does not fall back to allow-all.
-#   The today path (Hermes) never matched an email either.
+#   The Hermes Slack platform never matched an email either.
 # - SLACK_HOME_CHANNEL, when set, must be a channel id
 #   (SLACK_HOME_CHANNEL_ID_RE). With anything else, a DM (D...) or a user
 #   (U...), the gateway leaves its notify route unarmed, so proactive posts
@@ -1244,16 +1473,16 @@ slack_bot_token_has_separator() {
 #   recovered from the live Secret later, so the front doors call again
 #   after recovery.
 #
-# $1 the mode the apply renders, $2 SLACK_ENABLED, $3 GOOGLE_CHAT_ENABLED,
-# $4 the allowlist, $5 the home channel, $6 the bot token. $7 is "flags"
-# when install.sh's flags can set them too, so the remedy names each flag.
-# $8 is SCOPE_CHECK_MODE_WARN for a run that applies nothing (upgrade.sh
-# --plan, install.sh --dry-run): it warns, as the scope check does, and
-# returns 0.
-refuse_next_slack_gateway_settings() {
-  local allowlist="${4:-}" home="${5:-}" token="${6:-}" flags="${7:-}" mode="${8:-}"
-  local emails bad_home count refused=false via keep_today say=print_error lead=""
-  slack_moves_to_a2a_gateway "${1:-}" "${2:-}" "${3:-}" || return 0
+# $1 SLACK_ENABLED, $2 GOOGLE_CHAT_ENABLED (read by nothing here: the gateway
+# holds Slack with Chat or without), $3 the allowlist, $4 the home channel,
+# $5 the bot token. $6 is "flags" when install.sh's flags can set them too, so
+# the remedy names each flag. $7 is SCOPE_CHECK_MODE_WARN for a run that
+# applies nothing (upgrade.sh --plan, install.sh --dry-run): it warns, as the
+# scope check does, and returns 0.
+refuse_slack_gateway_settings() {
+  local allowlist="${3:-}" home="${4:-}" token="${5:-}" flags="${6:-}" mode="${7:-}"
+  local emails bad_home count refused=false via say=print_error lead=""
+  slack_moves_to_a2a_gateway "${1:-}" || return 0
   if [ "$mode" = "$SCOPE_CHECK_MODE_WARN" ]; then
     say=print_warning
     lead="An applying run would be refused: "
@@ -1261,31 +1490,26 @@ refuse_next_slack_gateway_settings() {
   emails="$(slack_allowlist_emails "$allowlist")"
   if [ -n "$emails" ]; then
     via="install.env"; [ "$flags" = "flags" ] && via="install.env or --slack-allowed-users"
-    "$say" "${lead}SLACK_ALLOWED_USERS holds entries that look like emails: ${emails}. Under spec.mode next the A2A gateway matches this allowlist against Slack member IDs exactly (such as U0123ABCD), so an email matches nobody and the person it names would be locked out after this apply."
-    print_info "Find each person's member ID in Slack: open their profile, choose ⋮ (More), then Copy member ID. Replace the emails with those IDs in ${via} and run again. Slack app setup for next: ${SLACK_ALLOWLIST_DOC}"
+    "$say" "${lead}SLACK_ALLOWED_USERS holds entries that look like emails: ${emails}. The A2A gateway matches this allowlist against Slack member IDs exactly (such as U0123ABCD), so an email matches nobody and the person it names would be locked out after this apply."
+    print_info "Find each person's member ID in Slack: open their profile, choose ⋮ (More), then Copy member ID. Replace the emails with those IDs in ${via} and run again. Slack app setup for the A2A gateway: ${SLACK_ALLOWLIST_DOC}"
     refused=true
   fi
   bad_home="$(slack_home_channel_not_an_id "$home")"
   if [ -n "$bad_home" ]; then
     via="install.env"; [ "$flags" = "flags" ] && via="install.env or --slack-home-channel"
-    "$say" "${lead}SLACK_HOME_CHANNEL is '${bad_home}', which is not a Slack channel id (C... or G...). Under spec.mode next the A2A gateway does not arm its notify route with it, so the agent's proactive posts and every board card's report back stop."
+    "$say" "${lead}SLACK_HOME_CHANNEL is '${bad_home}', which is not a Slack channel id (C... or G...). The A2A gateway does not arm its notify route with it, so the agent's proactive posts and every board card's report back stop."
     print_info "Use the channel's id: in Slack, open the channel's details; the id is at the bottom of the About tab. Set it in ${via} and run again."
     refused=true
   fi
   count="$(slack_bot_token_list_count "$token")"
   if [ -n "$count" ]; then
-    via="install.env"; keep_today="PLATFORM_AGENT_MODE=today"
-    if [ "$flags" = "flags" ]; then
-      via="install.env or --slack-bot-token"
-      # A first install is next by default, so the flag is the way to stay on today.
-      keep_today="PLATFORM_AGENT_MODE=today (--mode=today on a first install with no install.env)"
-    fi
-    "$say" "${lead}SLACK_BOT_TOKEN holds ${count} tokens, a list for several workspaces. Under spec.mode next the A2A gateway's Slack backend takes one workspace's bot token, and Slack refuses a list, so that backend retries without end and nothing answers on Slack."
-    print_info "Set SLACK_BOT_TOKEN to one workspace's bot token (xoxb-...) in ${via} and run again, or keep this install on ${keep_today}."
+    via="install.env"; [ "$flags" = "flags" ] && via="install.env or --slack-bot-token"
+    "$say" "${lead}SLACK_BOT_TOKEN holds ${count} tokens, a list for several workspaces. The A2A gateway's Slack backend takes one workspace's bot token, and Slack refuses a list, so that backend retries without end and nothing answers on Slack."
+    print_info "The gateway serves one Slack workspace: set SLACK_BOT_TOKEN to one workspace's bot token (xoxb-...) in ${via} and run again, or turn Slack off (SLACK_ENABLED=false)."
     refused=true
   elif slack_bot_token_has_separator "$token"; then
     via="install.env"; [ "$flags" = "flags" ] && via="install.env or --slack-bot-token"
-    "$say" "${lead}SLACK_BOT_TOKEN holds one token with a comma or space left in it. Under spec.mode next the A2A gateway's Slack backend takes the value whole, and Slack refuses it, so that backend retries without end and nothing answers on Slack."
+    "$say" "${lead}SLACK_BOT_TOKEN holds one token with a comma or space left in it. The A2A gateway's Slack backend takes the value whole, and Slack refuses it, so that backend retries without end and nothing answers on Slack."
     print_info "Remove the comma or space from SLACK_BOT_TOKEN in ${via} and run again."
     refused=true
   fi
@@ -1293,97 +1517,141 @@ refuse_next_slack_gateway_settings() {
   return 0
 }
 
-# refuse_next_slack_gateway_settings on the exported keys: what install.env
+# refuse_slack_gateway_settings on the exported keys: what install.env
 # loaded, or what install.sh exported, plus a token the tfvars generator
-# recovered from the live Secret. $1 and $2 are the other's $7 and $8.
-refuse_next_slack_gateway_settings_from_env() {
-  refuse_next_slack_gateway_settings "${PLATFORM_AGENT_MODE:-$DEFAULT_PLATFORM_AGENT_MODE}" \
+# recovered from the live Secret. $1 and $2 are the other's $6 and $7.
+refuse_slack_gateway_settings_from_env() {
+  refuse_slack_gateway_settings \
     "${SLACK_ENABLED:-$DEFAULT_SLACK_ENABLED}" "${GOOGLE_CHAT_ENABLED:-$DEFAULT_GOOGLE_CHAT_ENABLED}" \
     "${SLACK_ALLOWED_USERS:-}" "${SLACK_HOME_CHANNEL:-}" "${SLACK_BOT_TOKEN:-}" "${1:-}" "${2:-}"
 }
 
-# Under spec.mode next the A2A gateway, not the agent, makes the agent's
+# The A2A gateway, not the agent, makes the agent's
 # proactive posts (alerts, drift reports, scheduled reports), and it arms them
 # only on a home channel. A reply in a conversation still arrives without one,
-# so an install with none looks healthy while every unprompted post is dropped
-# (#3320). The front doors warn rather than refuse: some installs want chat
-# with no posts, and a CI install never posts. The operator reports the same
+# so an install with none looks healthy while every unprompted post is refused
+# by the gateway and kept for one digest (#3320). With two platforms on the
+# gateway and one home set, the agent sends home posts to that home instead.
+# The front doors warn rather than refuse: some installs want chat with no
+# posts, and a CI install never posts. The operator reports the same
 # state as the HomeChannelUnset condition.
 #
-# The install.env key of the home channel the gateway's chat backend lacks,
-# or nothing: $1 the mode the apply renders, $2 SLACK_ENABLED, $3
-# GOOGLE_CHAT_ENABLED, $4 SLACK_HOME_CHANNEL, $5 GOOGLE_CHAT_HOME_CHANNEL.
-# The backend follows the operator: Chat holds the gateway when enabled, and
-# Slack only when Chat is not (slack_moves_to_a2a_gateway).
-next_home_channel_unset_key() {
+# The install.env keys of the home channels the gateway's chat backends lack,
+# one per line, Google Chat first as in the operator's condition, or nothing:
+# $1 SLACK_ENABLED, $2 GOOGLE_CHAT_ENABLED, $3 SLACK_HOME_CHANNEL, $4
+# GOOGLE_CHAT_HOME_CHANNEL. The backends follow the operator: the gateway
+# holds each platform that is enabled (google_chat_moves_to_a2a_gateway,
+# slack_moves_to_a2a_gateway).
+gateway_home_channel_unset_key() {
   local home
-  [ "${1:-}" = "next" ] || return 0
-  if is_truthy "${3:-}"; then
-    home="${5:-}"
-    home="$(trim_go_space "$home")"
-    [ -n "$home" ] || printf '%s' GOOGLE_CHAT_HOME_CHANNEL
-    return 0
-  fi
-  if is_truthy "${2:-}"; then
+  if google_chat_moves_to_a2a_gateway "${2:-}"; then
     home="${4:-}"
     home="$(trim_go_space "$home")"
-    [ -n "$home" ] || printf '%s' SLACK_HOME_CHANNEL
+    [ -n "$home" ] || printf '%s\n' GOOGLE_CHAT_HOME_CHANNEL
+  fi
+  if slack_moves_to_a2a_gateway "${1:-}"; then
+    home="${3:-}"
+    home="$(trim_go_space "$home")"
+    [ -n "$home" ] || printf '%s\n' SLACK_HOME_CHANNEL
   fi
   return 0
 }
 
-# The warning for that key ($1), one line.
-next_home_channel_unset_message() {
-  printf '%s' "${1} is empty, and under spec.mode next the A2A gateway posts the agent's alerts, drift reports and scheduled reports only to a home channel, so it will drop every one of them; replies in a conversation still arrive. The PlatformAgent carries the HomeChannelUnset condition until it is set."
+# The gateway platform that has a home channel, as the operator names it in
+# the HomeChannelUnset condition, or nothing: gateway_home_channel_unset_key's
+# four arguments. Google Chat first, as the agent picks where home posts go
+# (chat_notify.routed_platforms). A Chat home counts only as a space name, and
+# a Slack home only as a channel id: the gateway arms no route for anything
+# else (the operator's slackChannelID). It cannot see a Slack channel or a
+# Chat space the gateway learned from a mention, which only the cluster
+# records: with one learned, the warning for the other platform still says the
+# gateway keeps its posts, while the agent sends them to the learned home.
+# Called when a key is unset, so the platform it prints is the other one.
+gateway_home_channel_set_platform() {
+  local home
+  if google_chat_moves_to_a2a_gateway "${2:-}"; then
+    home="$(trim_go_space "${4:-}")"
+    if [ -n "$home" ] && [ -z "$(gchat_home_channel_not_a_space_name "$home")" ]; then
+      printf '%s' "$GATEWAY_HOME_CHANNEL_GCHAT_PLATFORM"
+      return 0
+    fi
+  fi
+  if slack_moves_to_a2a_gateway "${1:-}"; then
+    home="$(trim_go_space "${3:-}")"
+    if [ -n "$home" ] && [ -z "$(slack_home_channel_not_an_id "$home")" ]; then
+      printf '%s' "$GATEWAY_HOME_CHANNEL_SLACK_PLATFORM"
+    fi
+  fi
+  return 0
+}
+
+# The warning for one of those keys ($1), one line. $2 is
+# gateway_home_channel_set_platform's answer: the agent sends home posts to every
+# routed platform with a home channel, so with one set the posts go there, and
+# the gateway keeps them only when no platform has one.
+gateway_home_channel_unset_message() {
+  if [ -n "${2:-}" ]; then
+    printf '%s' "${1} is empty, and the A2A gateway posts the agent's alerts, drift reports and scheduled reports only to a home channel, so until one is set they go to ${2}'s home channel meanwhile; replies in a conversation still arrive. The PlatformAgent carries the HomeChannelUnset condition until it is set."
+    return 0
+  fi
+  printf '%s' "${1} is empty, and the A2A gateway posts the agent's alerts, drift reports and scheduled reports only to a home channel, so until one is set it refuses them and keeps them for one digest; replies in a conversation still arrive. The PlatformAgent carries the HomeChannelUnset condition until it is set."
 }
 
 # What to set for that key ($1); $2 is "flags" when install.sh's flags can
 # set it too.
-next_home_channel_unset_remedy() {
+gateway_home_channel_unset_remedy() {
   local via="install.env"
   case "${1:-}" in
     SLACK_HOME_CHANNEL)
       [ "${2:-}" = "flags" ] && via="install.env or --slack-home-channel"
-      printf '%s' "Set SLACK_HOME_CHANNEL to a channel id (C... or G..., at the bottom of the channel details' About tab) in ${via} and run again, with the app invited to that channel. Slack app setup: ${SLACK_HOME_CHANNEL_DOC}"
+      printf '%s' "Set SLACK_HOME_CHANNEL to a channel id (C... or G..., at the bottom of the channel details' About tab) in ${via} and run again, with the app invited to that channel; or, under homeChannelPolicy auto (the default), mention the agent once, top-level, in the channel you want. Slack app setup: ${SLACK_HOME_CHANNEL_DOC}"
       ;;
     GOOGLE_CHAT_HOME_CHANNEL)
       [ "${2:-}" = "flags" ] && via="install.env or --google-chat-home-channel"
-      printf '%s' "Set GOOGLE_CHAT_HOME_CHANNEL to a space name (spaces/<id>, from the space's URL) in ${via} and run again, with the app added to that space."
+      printf '%s' "Set GOOGLE_CHAT_HOME_CHANNEL to a space name (spaces/<id>, from the space's URL) in ${via} and run again, with the app added to that space; or, under homeChannelPolicy auto (the default), mention the agent once, top-level, in the named space you want."
       ;;
   esac
 }
 
-# Set by warn_next_home_channel_unset, and again by install.sh from the mode
-# after the apply, so the front door's closing summary can say it again where
-# the reader of a non-interactive run's log will see it.
-NEXT_HOME_CHANNEL_UNSET_KEY=""
+# Set by warn_gateway_home_channel_unset, and again by install.sh after the
+# apply, so the front door's closing summary can say it again where the
+# reader of a non-interactive run's log will see it. One key per line.
+GATEWAY_HOME_CHANNEL_UNSET_KEY=""
+# Set beside it: gateway_home_channel_set_platform's answer for the same apply.
+GATEWAY_HOME_CHANNEL_SET_PLATFORM=""
 
-# Warns when the apply leaves the gateway's chat backend without a home
-# channel, and records the key for the closing summary. Takes
-# next_home_channel_unset_key's five arguments, then "flags" as $6. Never
+# Warns for each of the gateway's chat backends the apply leaves without a
+# home channel, and records the keys for the closing summary. Takes
+# gateway_home_channel_unset_key's four arguments, then "flags" as $5. Never
 # refuses.
-warn_next_home_channel_unset() {
-  NEXT_HOME_CHANNEL_UNSET_KEY="$(next_home_channel_unset_key "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}")"
-  [ -n "$NEXT_HOME_CHANNEL_UNSET_KEY" ] || return 0
-  print_warning "$(next_home_channel_unset_message "$NEXT_HOME_CHANNEL_UNSET_KEY")"
-  print_info "$(next_home_channel_unset_remedy "$NEXT_HOME_CHANNEL_UNSET_KEY" "${6:-}")"
+warn_gateway_home_channel_unset() {
+  local key
+  GATEWAY_HOME_CHANNEL_UNSET_KEY="$(gateway_home_channel_unset_key "${1:-}" "${2:-}" "${3:-}" "${4:-}")"
+  GATEWAY_HOME_CHANNEL_SET_PLATFORM="$(gateway_home_channel_set_platform "${1:-}" "${2:-}" "${3:-}" "${4:-}")"
+  for key in $GATEWAY_HOME_CHANNEL_UNSET_KEY; do
+    print_warning "$(gateway_home_channel_unset_message "$key" "$GATEWAY_HOME_CHANNEL_SET_PLATFORM")"
+    print_info "$(gateway_home_channel_unset_remedy "$key" "${5:-}")"
+  done
   return 0
 }
 
-# warn_next_home_channel_unset on the exported keys; $1 is its $6.
-warn_next_home_channel_unset_from_env() {
-  warn_next_home_channel_unset "${PLATFORM_AGENT_MODE:-$DEFAULT_PLATFORM_AGENT_MODE}" \
+# warn_gateway_home_channel_unset on the exported keys; $1 is its $5.
+warn_gateway_home_channel_unset_from_env() {
+  warn_gateway_home_channel_unset \
     "${SLACK_ENABLED:-$DEFAULT_SLACK_ENABLED}" "${GOOGLE_CHAT_ENABLED:-$DEFAULT_GOOGLE_CHAT_ENABLED}" \
     "${SLACK_HOME_CHANNEL:-}" "${GOOGLE_CHAT_HOME_CHANNEL:-}" "${1:-}"
 }
 
-# The closing summary's block, when warn_next_home_channel_unset found the
-# key empty: printed last, so a non-interactive log ends on it. $1 "flags".
-print_next_home_channel_unset_summary() {
-  [ -n "$NEXT_HOME_CHANNEL_UNSET_KEY" ] || return 0
+# The closing summary's block, when warn_gateway_home_channel_unset found a key
+# empty: printed last, so a non-interactive log ends on it. $1 "flags".
+print_gateway_home_channel_unset_summary() {
+  local key
+  [ -n "$GATEWAY_HOME_CHANNEL_UNSET_KEY" ] || return 0
   echo ""
-  print_warning "No home channel: proactive posts are dropped. $(next_home_channel_unset_message "$NEXT_HOME_CHANNEL_UNSET_KEY")"
-  print_info "$(next_home_channel_unset_remedy "$NEXT_HOME_CHANNEL_UNSET_KEY" "${1:-}")"
+  for key in $GATEWAY_HOME_CHANNEL_UNSET_KEY; do
+    print_warning "No home channel: proactive posts are not delivered there yet. $(gateway_home_channel_unset_message "$key" "$GATEWAY_HOME_CHANNEL_SET_PLATFORM")"
+    print_info "$(gateway_home_channel_unset_remedy "$key" "${1:-}")"
+  done
 }
 
 # Set by print_chat_setup_checklists: "true" when it printed a checklist.
@@ -1392,10 +1660,18 @@ CHAT_SETUP_CHECKLIST_PRINTED="false"
 # The commands that print the chat setup checklist for each chat platform that
 # is on, one per line, for a reader to paste later. They name the run's
 # install.env, which need not be the checkout's; the front door has made
-# INSTALL_ENV_FILE absolute.
+# INSTALL_ENV_FILE absolute. They name the printers beside this file, unless
+# the caller's copy of it is removed when it exits (upgrade.sh on a temporary
+# engine): that caller sets CHAT_CHECKLIST_TEMP_ENGINE_RELEASE to the release it
+# applied, and the commands run from a checkout at that release instead.
 print_chat_checklist_commands() {
   local printers
-  printers="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [ -n "${CHAT_CHECKLIST_TEMP_ENGINE_RELEASE:-}" ]; then
+    printers="$CHAT_CHECKLIST_CHECKOUT_PRINTERS_DIR"
+    echo "    From a kube-agents checkout at ${CHAT_CHECKLIST_TEMP_ENGINE_RELEASE} (this run's copy was temporary):"
+  else
+    printers="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  fi
   if is_truthy "${GOOGLE_CHAT_ENABLED:-}"; then
     printf '    KUBE_AGENTS_INSTALL_ENV=%q bash %q\n' "${INSTALL_ENV_FILE:-}" "${printers}/print_instructions_gchat.sh"
   fi
@@ -1405,18 +1681,19 @@ print_chat_checklist_commands() {
   return 0
 }
 
-# The chat setup checklists after an apply, and the closing summary's key: $1
-# the spec.mode the CR is on after it. The chat keys, NAMESPACE, PROJECT_NUMBER
-# and INSTALL_ENV_FILE are read from the environment the apply rendered from,
-# which every caller has exported by then; what the apply used wins over
-# install.env in the printers. Returns 0 whatever it printed, because the
-# front doors call it bare under set -e.
+# The chat setup checklists after an apply, and the closing summary's key.
+# The chat keys, NAMESPACE, PROJECT_NUMBER and INSTALL_ENV_FILE are read from
+# the environment the apply rendered from, which every caller has exported by
+# then; what the apply used wins over install.env in the printers. Returns 0
+# whatever it printed, because the front doors call it bare under set -e.
 # shellcheck disable=SC2034  # both globals are read by install.sh
 print_chat_setup_checklists() {
-  local mode="${1:-}" printers failed="false"
+  local printers failed="false"
   printers="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   CHAT_SETUP_CHECKLIST_PRINTED="false"
-  NEXT_HOME_CHANNEL_UNSET_KEY="$(next_home_channel_unset_key "$mode" "${SLACK_ENABLED:-}" \
+  GATEWAY_HOME_CHANNEL_UNSET_KEY="$(gateway_home_channel_unset_key "${SLACK_ENABLED:-}" \
+    "${GOOGLE_CHAT_ENABLED:-}" "${SLACK_HOME_CHANNEL:-}" "${GOOGLE_CHAT_HOME_CHANNEL:-}")"
+  GATEWAY_HOME_CHANNEL_SET_PLATFORM="$(gateway_home_channel_set_platform "${SLACK_ENABLED:-}" \
     "${GOOGLE_CHAT_ENABLED:-}" "${SLACK_HOME_CHANNEL:-}" "${GOOGLE_CHAT_HOME_CHANNEL:-}")"
   # --dry-run: a printer changes nothing, yet load_state would otherwise ask
   # for REGISTRY_PREFIX on a terminal when no file records it, and write it to
@@ -1424,22 +1701,22 @@ print_chat_setup_checklists() {
   if is_truthy "${GOOGLE_CHAT_ENABLED:-}"; then
     echo ""
     KUBE_AGENTS_INSTALL_ENV="${INSTALL_ENV_FILE:-}" \
-      GCHAT_STEPS_PLATFORM_AGENT_MODE="$mode" \
       GCHAT_STEPS_GOOGLE_CHAT_ENABLED="${GOOGLE_CHAT_ENABLED:-}" \
+      GCHAT_STEPS_CHAT_PROJECT_ID="${CHAT_PROJECT_ID:-}" \
+      GCHAT_STEPS_CHAT_MANAGE_PROJECT="${CHAT_MANAGE_PROJECT:-}" \
+      GCHAT_STEPS_CHAT_PROJECT_NUMBER="${CHAT_PROJECT_NUMBER:-}" \
+      GCHAT_STEPS_CHAT_GSA_NAME="${CHAT_GSA_NAME:-}" \
       GCHAT_STEPS_HOME_CHANNEL="${GOOGLE_CHAT_HOME_CHANNEL:-}" \
       GCHAT_STEPS_ALLOWED_USERS="${ALLOWED_USERS:-}" \
       GCHAT_STEPS_TOPIC_NAME="${CHAT_TOPIC_NAME:-}" \
       GCHAT_STEPS_SUB_NAME="${CHAT_SUB_NAME:-}" \
-      GCHAT_STEPS_NAMESPACE="${NAMESPACE:-}" \
       bash "${printers}/print_instructions_gchat.sh" --dry-run || failed="true"
     CHAT_SETUP_CHECKLIST_PRINTED="true"
   fi
   if is_truthy "${SLACK_ENABLED:-}"; then
     echo ""
     KUBE_AGENTS_INSTALL_ENV="${INSTALL_ENV_FILE:-}" \
-      SLACK_STEPS_PLATFORM_AGENT_MODE="$mode" \
       SLACK_STEPS_SLACK_ENABLED="${SLACK_ENABLED:-}" \
-      SLACK_STEPS_GOOGLE_CHAT_ENABLED="${GOOGLE_CHAT_ENABLED:-false}" \
       SLACK_STEPS_HOME_CHANNEL="${SLACK_HOME_CHANNEL:-}" \
       SLACK_STEPS_NAMESPACE="${NAMESPACE:-}" \
       bash "${printers}/print_instructions_slack.sh" --dry-run || failed="true"
@@ -1450,121 +1727,6 @@ print_chat_setup_checklists() {
     print_chat_checklist_commands
   fi
   return 0
-}
-
-# Said when a read the notice needs failed, so the run does not go on as if
-# the notice had been weighed and found nothing to say. $1 what could not be
-# read, $2 the key, $3 namespace.
-_platform_agent_mode_unread() {
-  print_warning "The mode-switch check did not run: ${1}. This apply renders spec.mode from PLATFORM_AGENT_MODE=${2} in install.env whatever the PlatformAgent carries now, so if that differs it is a mode switch (${PLATFORM_AGENT_MODE_SWITCH_DOC})."
-  print_info "Check before confirming: kubectl get platformagents -n ${3} --context $(gke_context_name) -o jsonpath='{.items[*].spec.mode}' (empty is today)."
-}
-
-# The spec.mode the CR carries after this apply, for the chat checklists that
-# follow it: the key, unless the reads below show a CR the apply leaves on
-# another mode (platform_agent_mode_after_apply). A platformAgent.mode in the
-# composition's extra_helm_values is not followed: the installer cannot read
-# it (platform_agent_mode_extra_values_caveat).
-PLATFORM_AGENT_MODE_AFTER_APPLY=""
-
-# The front door's call, after the scope check beside it: $1 namespace, $2
-# the key, $3 PLATFORM_AGENT_MODE_NOTICE_UNGATED on a route with no
-# confirmation after the notice. Quiet where there is nothing to switch (a cluster the tfvars
-# generator found NOT_FOUND, so TFVARS_CLUSTER_EXISTS=false, which is every
-# first install: nothing is read, since a kubeconfig context left by an
-# earlier install of the same name points at an endpoint that is gone; no
-# PlatformAgent type, no CR, no release), loud where a read failed. Past that
-# guard the cluster exists, so a kubeconfig with no context for it (kubectl
-# absent, or a get-credentials that did not land on the --dry-run and
-# --generate-only routes the scope check skips) is a read that did not
-# happen, and is said with the scope check's remedy.
-# shellcheck disable=SC2034  # PLATFORM_AGENT_MODE_AFTER_APPLY is read by install.sh
-announce_platform_agent_mode_for_apply() {
-  local namespace="${1:-${NAMESPACE:-$DEFAULT_NAMESPACE}}" key="${2:-}" live record
-  # Read by install.sh's -y refusal.
-  # shellcheck disable=SC2034
-  PLATFORM_AGENT_MODE_SWITCH_ANNOUNCED="false"
-  PLATFORM_AGENT_MODE_AFTER_APPLY="$(effective_platform_agent_mode "$key")"
-  if [ "${TFVARS_CLUSTER_EXISTS:-}" = "false" ]; then
-    PLATFORM_AGENT_READS_HELD_FOR=""
-    return 0
-  fi
-  take_platform_agent_install_state "$namespace"
-  case "$PLATFORM_AGENT_CR_READ" in
-    "$PLATFORM_AGENT_READ_FAILED")
-      _platform_agent_mode_unread "the PlatformAgent in namespace '${namespace}' could not be read (${PLATFORM_AGENT_READ_ERROR})" "$key" "$namespace"
-      return 0
-      ;;
-    "$PLATFORM_AGENT_READ_NO_CONTEXT")
-      _platform_agent_mode_unread "the kubeconfig has no context '$(gke_context_name)' to read the PlatformAgent through (run: gcloud container clusters get-credentials ${CLUSTER_NAME} --location ${REGION} --project ${PROJECT_ID})" "$key" "$namespace"
-      return 0
-      ;;
-    "$PLATFORM_AGENT_READ_OK") ;;
-    *) return 0 ;;
-  esac
-  live="$(platform_agent_mode_on_cr "$PLATFORM_AGENT_CR_JSON")"
-  [ -n "$live" ] || return 0
-  if [ "$PLATFORM_AGENT_RECORD_READ" = "$PLATFORM_AGENT_READ_FAILED" ] || [ "$PLATFORM_AGENT_SERVED_READ" = "$PLATFORM_AGENT_READ_FAILED" ]; then
-    _platform_agent_mode_unread "the values of release '${KUBE_AGENTS_HELM_RELEASE}' in namespace '${namespace}' could not be read (${PLATFORM_AGENT_READ_ERROR})" "$key" "$namespace"
-    return 0
-  fi
-  [ "$PLATFORM_AGENT_RECORD_READ" = "$PLATFORM_AGENT_READ_OK" ] || return 0
-  if [ -n "$PLATFORM_AGENT_SERVED_REVISION" ]; then
-    record="$(platform_agent_mode_in_values "$PLATFORM_AGENT_SERVED_JSON")"
-  else
-    record="$(platform_agent_mode_in_values "$PLATFORM_AGENT_RECORD_JSON")"
-  fi
-  PLATFORM_AGENT_MODE_AFTER_APPLY="$(effective_platform_agent_mode "$(platform_agent_mode_after_apply "$record" "$live" "$key")")"
-  announce_platform_agent_mode_switch "$record" "$live" "$key" "${3:-}"
-}
-
-# After announce_platform_agent_mode_for_apply, from the reads it left:
-# succeeds unless they show that no install runs next, that is no cluster, no
-# PlatformAgent type, a CR on today, or, with the CR gone, no release or one
-# that records today (the next apply recreates the CR from it). A read that
-# failed or did not happen is not today. upgrade.sh refuses a keyless
-# install.env on this, since such a file renders today.
-platform_agent_install_may_run_next() {
-  local live record
-  [ "${TFVARS_CLUSTER_EXISTS:-}" = "false" ] && return 1
-  case "${PLATFORM_AGENT_CR_READ:-}" in
-    "$PLATFORM_AGENT_READ_NONE") return 1 ;;
-    "$PLATFORM_AGENT_READ_OK") ;;
-    *) return 0 ;;
-  esac
-  live="$(platform_agent_mode_on_cr "$PLATFORM_AGENT_CR_JSON")"
-  if [ -n "$live" ]; then
-    [ "$(effective_platform_agent_mode "$live")" = "next" ]
-    return
-  fi
-  case "${PLATFORM_AGENT_RECORD_READ:-}" in
-    "$PLATFORM_AGENT_READ_NONE") return 1 ;;
-    "$PLATFORM_AGENT_READ_OK") ;;
-    *) return 0 ;;
-  esac
-  [ "${PLATFORM_AGENT_SERVED_READ:-}" = "$PLATFORM_AGENT_READ_FAILED" ] && return 0
-  if [ -n "${PLATFORM_AGENT_SERVED_REVISION:-}" ]; then
-    record="$(platform_agent_mode_in_values "$PLATFORM_AGENT_SERVED_JSON")"
-  else
-    record="$(platform_agent_mode_in_values "$PLATFORM_AGENT_RECORD_JSON")"
-  fi
-  [ "$(effective_platform_agent_mode "$record")" = "next" ]
-}
-
-# upgrade.sh's retag arms, after retag_values: $1 namespace, $2 the key, $3
-# the upgrade mode, $4 RETAG_VALUES_JSON, the values the retag re-applies and
-# so the record a later full upgrade diffs against. Only the CR is read here.
-note_platform_agent_mode_for_retag() {
-  local namespace="${1:-${NAMESPACE:-$DEFAULT_NAMESPACE}}" live
-  read_platform_agent_install_state "$namespace" cr-only
-  PLATFORM_AGENT_READS_HELD_FOR=""
-  if [ "$PLATFORM_AGENT_CR_READ" = "$PLATFORM_AGENT_READ_FAILED" ]; then
-    print_info "Whether a full upgrade would switch spec.mode was not checked: the PlatformAgent in namespace '${namespace}' could not be read (${PLATFORM_AGENT_READ_ERROR}). This run leaves the mode where it is either way."
-    return 0
-  fi
-  [ "$PLATFORM_AGENT_CR_READ" = "$PLATFORM_AGENT_READ_OK" ] || return 0
-  live="$(platform_agent_mode_on_cr "$PLATFORM_AGENT_CR_JSON")"
-  note_platform_agent_mode_not_applied "$(platform_agent_mode_in_values "${4:-}")" "$live" "${2:-}" "${3:-}"
 }
 
 # The GCP IAM role bundles the install knows how to grant. Kubernetes RBAC is
@@ -1790,20 +1952,20 @@ load_install_env() {
   # inherited SCOPED_SA_POOL_ENABLED=true would arm the pool for one run, on
   # accounts the next run from a clean shell deletes again.
   unset SCOPED_SA_POOL_ENABLED SCOPED_SA_POOL_MAX_ACCOUNTS
-  # The PlatformAgent's mode too: an inherited PLATFORM_AGENT_MODE=next would
-  # switch the install's component stack for one run, and the next run from a
-  # clean shell would switch it back and retire the A2A stack.
-  unset PLATFORM_AGENT_MODE
   # The data volume size too: an inherited PLATFORM_AGENT_STORAGE_SIZE would
   # grow both data claims for one run, and the next run from a clean shell
   # would drop the field again, leaving claims larger than the CR says.
   unset PLATFORM_AGENT_STORAGE_SIZE
+  # The runtime sizing profile too: once install.env exists, only install.env
+  # (or an explicit front-door flag) sets it.
+  unset PLATFORM_AGENT_SIZING_PROFILE
   # The GitOps forge keys too: an inherited GITOPS_FORGE=gitlab would render a
   # GitLab forge, and drop the GitHub alias and minter, for one run of an
   # install the file records as GitHub, and an inherited GITOPS_HOST would
   # move a GitHub install to a GitHub Enterprise Server. --gitops-forge and
   # --gitops-host are the per-run way in.
-  unset GITOPS_FORGE GITOPS_HOST GITLAB_TOKEN_SECRET GITOPS_CA_SECRET
+  unset GITOPS_FORGE GITOPS_HOST GITLAB_TOKEN_SECRET GITOPS_CA_SECRET GITOPS_IDENTITY \
+    GITOPS_SWITCH_FROM_FORGE GITOPS_SWITCH_FROM_SECRET
   [ -n "$file" ] && [ -f "$file" ] || return 1
   # Checked before sourcing: a stray quote would otherwise abort the caller
   # through its ERR trap with a bash parse error naming no file.
@@ -1816,7 +1978,25 @@ load_install_env() {
   # shellcheck disable=SC1090
   . "$file"
   set +a
+  note_ignored_platform_agent_mode_key "$file"
   return 0
+}
+
+# PLATFORM_AGENT_MODE is read and ignored: a file from before every install
+# ran the A2A stack still assigns it, and a loader says so once rather than
+# refuse the file or apply anything from the key. Detected from the file, not
+# the variable, so a shell export says nothing; the variable is unset either
+# way, as the loaders do for every key only the file may set, so nothing
+# downstream can read it. $1 the install.env just loaded. Caller defines
+# print_info.
+note_ignored_platform_agent_mode_key() {
+  local file="${1:-}"
+  unset PLATFORM_AGENT_MODE
+  [ "$PLATFORM_AGENT_MODE_IGNORED_NOTED" != "true" ] || return 0
+  [ -n "$file" ] && [ -f "$file" ] || return 0
+  grep -Eq "^[[:space:]]*(export[[:space:]]+)?PLATFORM_AGENT_MODE=" "$file" 2>/dev/null || return 0
+  PLATFORM_AGENT_MODE_IGNORED_NOTED="true"
+  print_info "${file} ${PLATFORM_AGENT_MODE_IGNORED_NOTICE}"
 }
 
 # ─── install.env Persistence ──────────────────────────────────────────────────
@@ -1828,8 +2008,8 @@ load_install_env() {
 # any key here: "Save & Apply Configuration Changes" is an explicit instruction
 # to record a change, not the installer quietly overwriting an input. install.sh
 # itself writes only as scripts/installer/README.md ("install.env") lists: the
-# file on a first install, a chat key or PLATFORM_AGENT_MODE it lacks, and the
-# GitOps keys a run applies differently.
+# file on a first install, a chat key it lacks, and the GitOps keys a run
+# applies differently.
 #
 # No `export` keyword in the output: install.env is a dotenv, loaded with
 # `set -a`. The value is still %q-quoted, so spaces and quotes survive.
@@ -2106,8 +2286,8 @@ check_github_org_is_organization() {
   local where="GitHub"
   [ -n "$host" ] && where="$host"
   [ -z "$org" ] && return 0
-  # A GitLab install has no token minter, so no GitHub account to check.
-  [ "${GITOPS_FORGE:-${DEFAULT_GITOPS_FORGE:-github}}" = "gitlab" ] && return 0
+  # A GitLab or Bitbucket install has no token minter, so no GitHub account to check.
+  [ "${GITOPS_FORGE:-${DEFAULT_GITOPS_FORGE:-github}}" = "github" ] || return 0
 
   if is_truthy "${SKIP_GITHUB_ORG_CHECK:-false}"; then
     print_warning "SKIP_GITHUB_ORG_CHECK=true is set; not verifying that '${org}' is an organization."
@@ -2202,7 +2382,7 @@ retry_kms_create() {
       [ -n "$output" ] && printf '%s\n' "$output"
       return 0
     fi
-    if printf '%s\n' "$output" | grep -Eq "$KMS_API_PROPAGATION_PATTERN"; then
+    if grep -Eq "$KMS_API_PROPAGATION_PATTERN" <<<"$output"; then
       if [ "$attempt" -ge "$max_attempts" ]; then
         if type print_warning >/dev/null 2>&1; then
           print_warning "Cloud KMS still rejects requests $attempt attempts after enabling it." >&2
@@ -2240,11 +2420,64 @@ kms_key_enabled_version() {
       --filter='state=ENABLED' --format='value(name.basename())' 2>/dev/null || true; } | head -1
 }
 
+# The basename of the first DESTROY_SCHEDULED version of a Cloud KMS key, or
+# nothing: what any destroy of the key leaves (a raw `terraform destroy`, or an
+# apply with enable_github_minter = false), and what a restore can still undo
+# until the destruction time. Every failure reads as "none".
+kms_key_scheduled_version() {
+  local key="$1" keyring="$2" location="$3" project="$4"
+  { gcloud kms keys versions list --key "$key" --keyring "$keyring" \
+      --location "$location" --project "$project" \
+      --filter='state=DESTROY_SCHEDULED' --format='value(name.basename())' 2>/dev/null || true; } | head -1
+}
+
+# The basename of the first DISABLED version of a Cloud KMS key, or nothing:
+# what a restore leaves until the version is enabled. Every failure reads as
+# "none".
+kms_key_disabled_version() {
+  local key="$1" keyring="$2" location="$3" project="$4"
+  { gcloud kms keys versions list --key "$key" --keyring "$keyring" \
+      --location "$location" --project "$project" \
+      --filter='state=DISABLED' --format='value(name.basename())' 2>/dev/null || true; } | head -1
+}
+
+# For a minter key with no ENABLED version: when its versions are scheduled for
+# destruction, prints how to restore them and returns 0; when they are only
+# disabled, prints how to enable them and returns 0; otherwise prints nothing
+# and returns 1, so the caller's import advice stands. The advice is gcloud's
+# restore and enable, which work whether or not the key is in Terraform state:
+# the next apply's adopt_kms imports a key that is out of it. A lifecycle.sh
+# adopt-kms run would need this install's checkout and state backend, which
+# install.sh and upgrade.sh do not have in hand at this point.
+print_minter_restore_advice() {
+  local key="$1" keyring="$2" location="$3" project="$4"
+  if [ -n "$(kms_key_scheduled_version "$key" "$keyring" "$location" "$project")" ]; then
+    print_info "Its versions are scheduled for destruction, as a destroy of the key leaves them."
+    print_info "Restore them rather than re-importing the key; a restore works only until their destruction time."
+    print_info "Restore and enable each version with gcloud, then re-run:"
+    print_info "  gcloud kms keys versions restore <version> --key $key --keyring $keyring --location $location --project $project"
+    print_info "  gcloud kms keys versions enable <version> --key $key --keyring $keyring --location $location --project $project"
+    return 0
+  fi
+  [ -n "$(kms_key_disabled_version "$key" "$keyring" "$location" "$project")" ] || return 1
+  print_info "Its versions are disabled, as a restore leaves them."
+  print_info "Enable each version with gcloud rather than re-importing the key, then re-run:"
+  print_info "  gcloud kms keys versions enable <version> --key $key --keyring $keyring --location $location --project $project"
+  print_info "If a version was disabled on purpose, for example a revoked App key, import the new App key into a new Cloud KMS key with install.sh --kms-key instead."
+  return 0
+}
+
 # ─── terraform.tfvars Generation ──────────────────────────────────────────────
 # HCL string literal with backslashes and double quotes escaped.
 hcl_str() {
   local s="${1//\\/\\\\}"
   s="${s//\"/\\\"}"
+  # HCL reads ${ and %{ in a quoted string as a template sequence; doubling
+  # the first character writes them literally. Through variables, because
+  # bash 3.2 and bash 5 read escapes in a replacement string differently.
+  local tpl='${' tpl_lit='$${' dir='%{' dir_lit='%%{'
+  s="${s//"$tpl"/$tpl_lit}"
+  s="${s//"$dir"/$dir_lit}"
   printf '"%s"' "$s"
 }
 
@@ -2331,6 +2564,20 @@ require_slack_home_channel_policy() {
   esac
   [ "${2:-}" = "flags" ] && via="install.env or --slack-home-channel-policy"
   print_error "SLACK_HOME_CHANNEL_POLICY is '${value}', which is not ${SLACK_HOME_CHANNEL_POLICY_AUTO} or ${SLACK_HOME_CHANNEL_POLICY_MANUAL} (empty means ${SLACK_HOME_CHANNEL_POLICY_AUTO}). It sets spec.integration.slack.homeChannelPolicy on the PlatformAgent, whose CRD accepts only those two spellings. Set it in ${via} and run again."
+  return 1
+}
+
+# GOOGLE_CHAT_HOME_CHANNEL_POLICY, on require_slack_home_channel_policy's
+# terms: it renders spec.integration.googleChat.homeChannelPolicy, whose CRD
+# enum accepts the same two spellings. $1 the value; $2 is "flags" when
+# install.sh's flag can set it too, so the remedy names it.
+require_google_chat_home_channel_policy() {
+  local value="${1:-}" via="install.env"
+  case "$value" in
+    "" | "$GOOGLE_CHAT_HOME_CHANNEL_POLICY_AUTO" | "$GOOGLE_CHAT_HOME_CHANNEL_POLICY_MANUAL") return 0 ;;
+  esac
+  [ "${2:-}" = "flags" ] && via="install.env or --google-chat-home-channel-policy"
+  print_error "GOOGLE_CHAT_HOME_CHANNEL_POLICY is '${value}', which is not ${GOOGLE_CHAT_HOME_CHANNEL_POLICY_AUTO} or ${GOOGLE_CHAT_HOME_CHANNEL_POLICY_MANUAL} (empty means ${GOOGLE_CHAT_HOME_CHANNEL_POLICY_AUTO}). It sets spec.integration.googleChat.homeChannelPolicy on the PlatformAgent, whose CRD accepts only those two spellings. Set it in ${via} and run again."
   return 1
 }
 
@@ -2808,7 +3055,10 @@ print("true" if ((values.get("githubMinter") or {}).get("enabled") is True) else
 # absent): a live true the key does not record would be disarmed by the apply,
 # its members destroyed and the broker put on the ambient credential, so it
 # weighs like a cap off the default, an armed pool alone included. The members
-# list is derived from the scope and is not compared.
+# list is derived from the scope and is not compared. spec.hold, an operator's
+# pause, sits outside spec.scope and is not read here: no install.env key
+# carries it, the chart never renders it, and Helm's three-way patch leaves it
+# on the CR.
 # Anything that stops the read -- no context for this install in the
 # kubeconfig, the CR or the record unreadable -- is a refusal, because the
 # apply itself needs no kubeconfig (the helm provider authenticates with a
@@ -2820,9 +3070,6 @@ refuse_apply_over_undeclared_scope() {
   local namespace="${1:-${NAMESPACE:-$DEFAULT_NAMESPACE}}" mode="${2:-$SCOPE_CHECK_MODE_REFUSE}"
   local expected_ctx cr_json record_json served_json err_file verdict first_line
   expected_ctx="$(gke_context_name)"
-  # The reads stay held for the mode notice each front door calls next
-  # (announce_platform_agent_mode_for_apply), which takes them rather than
-  # asking the cluster the same questions again.
   read_platform_agent_install_state "$namespace"
   case "$PLATFORM_AGENT_CR_READ" in
     "$PLATFORM_AGENT_READ_NO_CONTEXT")
@@ -3001,10 +3248,12 @@ check_scope_container_access() {
   # Every probe below is called in a `||` list: the front doors run under
   # `set -eE` with an ERR trap, and a probe answering "denied" is an answer,
   # not an error, on the bare call upgrade.sh --plan makes as well as on the
-  # `|| exit 1` call the applying modes make.
+  # `|| exit 1` call the applying modes make. Each clears the ERR trap inside
+  # its substitution: bash 3.2 fires an inherited one there on the probe's
+  # non-zero return, before the `||` is consulted.
   if ! _scope_asset_api_enabled "$project"; then
     rc=0
-    constraint="$(_scope_policy_denying_asset_api "$project")" || rc=$?
+    constraint="$(trap - ERR; _scope_policy_denying_asset_api "$project")" || rc=$?
     if [ "$rc" -eq "$SCOPE_PROBE_DENIED" ]; then
       failures+=("${SCOPE_ASSET_API} cannot be enabled in project '${project}': the effective organisation policy ${constraint} denies it, and the reconcile resolves a folder or organisation through that API. Ask the organisation's administrator for an exception, or declare explicit SCOPE_PROJECTS instead.")
     elif [ "$rc" -eq "$SCOPE_PROBE_UNDECIDED" ]; then
@@ -3015,7 +3264,7 @@ check_scope_container_access() {
     undecided+=("whether ${identity} can set IAM policy on the declared containers (curl is not installed)")
   elif properties="$(_scope_gcloud_auth_properties_in_the_way)" && [ -n "$properties" ]; then
     undecided+=("whether ${identity} can set IAM policy on the declared containers (gcloud's active configuration sets ${properties}, which its token mint honours and Terraform does not; run: gcloud config unset <property>, or set GOOGLE_IMPERSONATE_SERVICE_ACCOUNT to apply as that account)")
-  elif ! token="$(_scope_terraform_access_token)" || [ -z "$token" ]; then
+  elif ! token="$(trap - ERR; _scope_terraform_access_token)" || [ -z "$token" ]; then
     undecided+=("whether ${identity} can set IAM policy on the declared containers ($(_scope_terraform_token_remedy))")
   else
     local IFS=$', \t\n'
@@ -3024,7 +3273,7 @@ check_scope_container_access() {
     for entry in $folders; do
       [ -n "$entry" ] || continue
       rc=0
-      reason="$(_scope_container_can_set_iam "folders/${entry}" "$SCOPE_FOLDER_SET_IAM_PERMISSION" "$token")" || rc=$?
+      reason="$(trap - ERR; _scope_container_can_set_iam "folders/${entry}" "$SCOPE_FOLDER_SET_IAM_PERMISSION" "$token")" || rc=$?
       if [ "$rc" -eq "$SCOPE_PROBE_DENIED" ]; then
         failures+=("${identity} cannot set IAM policy on folders/${entry} (${SCOPE_FOLDER_SET_IAM_PERMISSION}), or the folder does not exist; the apply would fail binding the agent's roles there. Ask for roles/resourcemanager.folderIamAdmin on the folder for that identity, or drop it from SCOPE_FOLDERS.")
       elif [ "$rc" -ne "$SCOPE_PROBE_GRANTED" ]; then
@@ -3034,7 +3283,7 @@ check_scope_container_access() {
       fi
       $pool_lists || continue
       rc=0
-      reason="$(_scope_container_can_set_iam "folders/${entry}" "$SCOPE_CONTAINER_ASSET_SEARCH_PERMISSION" "$token")" || rc=$?
+      reason="$(trap - ERR; _scope_container_can_set_iam "folders/${entry}" "$SCOPE_CONTAINER_ASSET_SEARCH_PERMISSION" "$token")" || rc=$?
       if [ "$rc" -eq "$SCOPE_PROBE_DENIED" ]; then
         failures+=("${identity} cannot list the members of folders/${entry} (${SCOPE_CONTAINER_ASSET_SEARCH_PERMISSION}); the plan ${SCOPE_POOL_CONTAINER_READ_REASON} and would refuse. Ask for ${SCOPE_CONTAINER_ASSET_SEARCH_ROLE} on the folder for that identity, set SCOPED_SA_POOL_ENABLED=false, or drop it from SCOPE_FOLDERS.")
       elif [ "$rc" -ne "$SCOPE_PROBE_GRANTED" ]; then
@@ -3044,7 +3293,7 @@ check_scope_container_access() {
     for entry in $organizations; do
       [ -n "$entry" ] || continue
       rc=0
-      reason="$(_scope_container_can_set_iam "organizations/${entry}" "$SCOPE_ORGANIZATION_SET_IAM_PERMISSION" "$token")" || rc=$?
+      reason="$(trap - ERR; _scope_container_can_set_iam "organizations/${entry}" "$SCOPE_ORGANIZATION_SET_IAM_PERMISSION" "$token")" || rc=$?
       if [ "$rc" -eq "$SCOPE_PROBE_DENIED" ]; then
         failures+=("${identity} cannot set IAM policy on organizations/${entry} (${SCOPE_ORGANIZATION_SET_IAM_PERMISSION}), or the organisation is not visible to it; the apply would fail binding the agent's roles there. Ask for roles/resourcemanager.organizationAdmin for that identity, or drop it from SCOPE_ORGANIZATIONS.")
       elif [ "$rc" -ne "$SCOPE_PROBE_GRANTED" ]; then
@@ -3054,7 +3303,7 @@ check_scope_container_access() {
       fi
       $pool_lists || continue
       rc=0
-      reason="$(_scope_container_can_set_iam "organizations/${entry}" "$SCOPE_CONTAINER_ASSET_SEARCH_PERMISSION" "$token")" || rc=$?
+      reason="$(trap - ERR; _scope_container_can_set_iam "organizations/${entry}" "$SCOPE_CONTAINER_ASSET_SEARCH_PERMISSION" "$token")" || rc=$?
       if [ "$rc" -eq "$SCOPE_PROBE_DENIED" ]; then
         failures+=("${identity} cannot list the members of organizations/${entry} (${SCOPE_CONTAINER_ASSET_SEARCH_PERMISSION}); the plan ${SCOPE_POOL_CONTAINER_READ_REASON} and would refuse. Ask for ${SCOPE_CONTAINER_ASSET_SEARCH_ROLE} on the organisation for that identity, set SCOPED_SA_POOL_ENABLED=false, or drop it from SCOPE_ORGANIZATIONS.")
       elif [ "$rc" -ne "$SCOPE_PROBE_GRANTED" ]; then
@@ -3171,11 +3420,12 @@ check_scope_export_sink_access() {
     undecided+=("whether ${identity} can create a Log Router sink in the scope's projects (curl is not installed)")
   elif properties="$(_scope_gcloud_auth_properties_in_the_way)" && [ -n "$properties" ]; then
     undecided+=("whether ${identity} can create a Log Router sink in the scope's projects (gcloud's active configuration sets ${properties}, which its token mint honours and Terraform does not; run: gcloud config unset <property>, or set GOOGLE_IMPERSONATE_SERVICE_ACCOUNT to apply as that account)")
-  elif ! token="$(_scope_terraform_access_token)" || [ -z "$token" ]; then
+  elif ! token="$(trap - ERR; _scope_terraform_access_token)" || [ -z "$token" ]; then
     undecided+=("whether ${identity} can create a Log Router sink in the scope's projects ($(_scope_terraform_token_remedy))")
   else
     # Each probe is called in a `||` list: a denied answer is an answer, not
-    # an error, under the front doors' ERR trap. Globbing off around the
+    # an error, under the front doors' ERR trap, which each clears inside its
+    # substitution as the container preflight does. Globbing off around the
     # unquoted split, as the container preflight has it: an entry carrying a
     # glob character would otherwise be replaced by the files it matches.
     case "$-" in *f*) had_noglob=true ;; esac
@@ -3186,7 +3436,7 @@ check_scope_export_sink_access() {
         continue
       fi
       rc=0
-      reason="$(_scope_container_can_set_iam "projects/${entry}" "$SCOPE_SINK_CREATE_PERMISSION" "$token")" || rc=$?
+      reason="$(trap - ERR; _scope_container_can_set_iam "projects/${entry}" "$SCOPE_SINK_CREATE_PERMISSION" "$token")" || rc=$?
       if [ "$rc" -eq "$SCOPE_PROBE_DENIED" ]; then
         # The state is read on the first denial alone: a run with every
         # project granted never reads it.
@@ -3199,7 +3449,7 @@ check_scope_export_sink_access() {
           # it: the plan refreshes it, and a 403 or 404 above may mean the
           # project itself is not visible.
           rc=0
-          reason="$(_scope_container_can_set_iam "projects/${entry}" "$SCOPE_SINK_GET_PERMISSION" "$token")" || rc=$?
+          reason="$(trap - ERR; _scope_container_can_set_iam "projects/${entry}" "$SCOPE_SINK_GET_PERMISSION" "$token")" || rc=$?
           if [ "$rc" -eq "$SCOPE_PROBE_DENIED" ]; then
             failures+=("${identity} cannot read this install's drift audit-log sink in project '${entry}' (${SCOPE_SINK_GET_PERMISSION}), or the project is not visible to it, and cannot create one (${SCOPE_SINK_CREATE_PERMISSION}); the plan reads the sink and would fail there, or the apply would at that project's read, after the host's resources and the other projects' sinks have changed. Ask for ${SCOPE_SINK_CREATE_ROLE} in project '${entry}' for that identity, or ${SCOPE_SINK_READ_ROLE} there for an apply that leaves the sink as it is.")
           else
@@ -3345,7 +3595,7 @@ enable_scope_selector_apis() {
   [ -n "$(scope_selector_apis)" ] || return 0
   local project="${1:-${PROJECT_ID:-}}" missing rc=0 reason
   reason="$(scope_selector_apis_reason)"
-  missing="$(scope_selector_apis_missing "$project")" || rc=$?
+  missing="$(trap - ERR; scope_selector_apis_missing "$project")" || rc=$?
   if [ "$rc" -ne 0 ]; then
     missing="$(scope_selector_apis)"
     print_info "The enabled APIs of project '${project}' could not be listed; enabling ${missing// /, }, which the plan reads when it ${reason}, and which is idempotent..."
@@ -3642,11 +3892,11 @@ sys.exit(granted if sys.argv[1] in held else denied)
       # cloud-platform scope (the remedy is the token's scope, not a grant),
       # and the Resource Manager API being off in the credential's quota
       # project (the apply enables that API before it binds).
-      if printf '%s' "$body" | grep -qE "$SCOPE_PROBE_TOKEN_SCOPE_PATTERN"; then
+      if grep -qE "$SCOPE_PROBE_TOKEN_SCOPE_PATTERN" <<<"$body"; then
         printf '%s' "$SCOPE_PROBE_TOKEN_SCOPE_REASON"
         return "$SCOPE_PROBE_UNDECIDED"
       fi
-      if printf '%s' "$body" | grep -qE "$SCOPE_PROBE_NOT_A_PERMISSION_ANSWER_PATTERN"; then
+      if grep -qE "$SCOPE_PROBE_NOT_A_PERMISSION_ANSWER_PATTERN" <<<"$body"; then
         printf '%s' "$SCOPE_PROBE_API_OFF_REASON"
         return "$SCOPE_PROBE_UNDECIDED"
       fi
@@ -3677,6 +3927,57 @@ _scope_check_failed() {
   return 1
 }
 
+# Stores spec.mode "today" on each PlatformAgent that has no spec.mode, before
+# apply_crd_upgrades applies the chart's CRDs. An operator before 0.32.0 reads
+# an absent spec.mode as "today"; the CRD from 0.32.0 on defaults it to "next",
+# and the API server applies a default on every read of a stored object. The
+# new CRD would therefore move that operator onto the A2A stack at its own
+# image tag before this run replaces it, and keep it there if a step after the
+# CRDs fails. The operator from 0.32.0 on moves a stored "today" to "next" on
+# its first pass (k8s-operator mode_migration.go), so a run that completes ends
+# as before. Every namespace, because the CRD is cluster-wide. A stored value is
+# left alone, and under a CRD that defaults the field none reads as empty. No
+# PlatformAgent type served is a first install: nothing to store. A read or a
+# patch that fails returns 1, and apply_crd_upgrades then applies no CRD. Once
+# per run: upgrade.sh calls it before its apply gate, because a failure here
+# has applied none of the new release, and the call in apply_crd_upgrades then
+# returns at once. It answers the chart CRD's default on spec.mode, and goes
+# when that default goes (CrdApplyPinsAnUnsetModeTest checks the pair).
+pin_unset_platform_agent_mode() {
+  local ctx err_file agent_modes namespace name mode
+  [ "$PLATFORM_AGENT_MODE_PINNED" != "true" ] || return 0
+  ctx="$(gke_context_name)"
+  err_file="$(trap - ERR; mktemp)" || return 1
+  # `trap - ERR` for the bash 3.2 reason write_tfvars_from_state gives: a type
+  # that is not served is an answer, not an abort.
+  if ! agent_modes="$(trap - ERR; kubectl --context "$ctx" --request-timeout="$KUBECTL_PROBE_REQUEST_TIMEOUT" \
+    get "$PLATFORM_AGENT_CRD_NAME" --all-namespaces -o "jsonpath=${PLATFORM_AGENT_MODE_LIST_JSONPATH}" 2>"$err_file")"; then
+    if grep -qiE "$KUBECTL_NO_RESOURCE_TYPE_PATTERN" "$err_file"; then
+      rm -f "$err_file"
+      PLATFORM_AGENT_MODE_PINNED="true"
+      return 0
+    fi
+    print_error "Could not read spec.mode from the cluster's PlatformAgents, so no CRD was applied: $(tr '\n' ' ' <"$err_file" | sed 's/[[:space:]]*$//')"
+    print_info "Fix the read (kubectl --context ${ctx} get ${PLATFORM_AGENT_CRD_NAME} --all-namespaces) and re-run the same command."
+    rm -f "$err_file"
+    return 1
+  fi
+  rm -f "$err_file"
+  while read -r namespace name mode; do
+    if [ -z "$name" ] || [ -n "$mode" ]; then
+      continue
+    fi
+    if ! kubectl --context "$ctx" patch "$PLATFORM_AGENT_CRD_NAME" "$name" -n "$namespace" \
+      --type=merge -p "$PLATFORM_AGENT_MODE_TODAY_PATCH" >/dev/null </dev/null; then
+      print_error "Could not set spec.mode to ${PLATFORM_AGENT_MODE_TODAY} on PlatformAgent ${namespace}/${name}, so no CRD was applied: the new CRD would default the absent field to next, which the operator running now would act on."
+      print_info "Set it, then re-run the same command: kubectl --context ${ctx} patch ${PLATFORM_AGENT_CRD_NAME} ${name} -n ${namespace} --type=merge -p '${PLATFORM_AGENT_MODE_TODAY_PATCH}'"
+      return 1
+    fi
+    print_info "Set spec.mode to ${PLATFORM_AGENT_MODE_TODAY} on PlatformAgent ${namespace}/${name}: it had none, which the operator running now reads as ${PLATFORM_AGENT_MODE_TODAY} and the new CRD would default to next. The operator this run installs moves it to next."
+  done <<<"$agent_modes"
+  PLATFORM_AGENT_MODE_PINNED="true"
+}
+
 # Helm never touches the crds/ directory on upgrade -- that is Helm's own
 # documented behaviour, and the Terraform helm provider inherits it -- so CRD
 # schema changes are applied here first, by every front door that re-applies
@@ -3690,6 +3991,7 @@ _scope_check_failed() {
 # install's own context by name, never the current one. $1 is the checkout.
 apply_crd_upgrades() {
   local repo_dir="${1:?repository directory}"
+  pin_unset_platform_agent_mode || return 1
   print_info "Applying CRD updates from charts/kube-agents/crds..."
   kubectl --context "$(gke_context_name)" apply --server-side --force-conflicts \
     -f "${repo_dir}/charts/kube-agents/crds/" >/dev/null
@@ -3721,7 +4023,7 @@ tf_state_read() {
   if ! state="$(gcloud storage cat "$object" 2>"$err_file")"; then
     err="$(cat "$err_file" 2>/dev/null)"
     rm -f "$err_file"
-    if printf '%s' "$err" | grep -qiE "$GCS_OBJECT_ABSENT_PATTERN"; then
+    if grep -qiE "$GCS_OBJECT_ABSENT_PATTERN" <<<"$err"; then
       return 1
     fi
     # >&2 because the front doors' print_warning writes to stdout, and this
@@ -3888,6 +4190,136 @@ sys.exit(0)
 ' "$TF_PUBSUB_SUBSCRIPTION_TYPE" "$TF_CHAT_EVENTS_SUBSCRIPTION_NAME" "$TF_RESOURCE_MODE_MANAGED" "$TF_STATE_RC_UNREADABLE"
 }
 
+# ─── The minter's per-install names (#3504) ──────────────────────────────────
+# The token minter's key ring, key and GSA used to default to one fixed name
+# per project, so a second install that took the defaults adopted the first
+# install's App key. A new install now derives them from its cluster, and its
+# KSA too (#5282): Workload Identity's member names the project, namespace and
+# KSA but no cluster, so with one KSA name every install in a project could act
+# as every install's minter GSA. An install whose state already holds a
+# minter keeps the names in its state: a KMS key ring or key cannot be deleted,
+# and renaming one plans a replacement that would leave the old key and its
+# versions behind.
+
+# The names a new install derives from its cluster, separated by |: key ring,
+# key, GSA, KSA. A GSA id is 6-30 characters, so a cluster name too long for
+# "<cluster>-minter" keeps its first 18 characters and gains four hex
+# characters of its hash, which keeps two long names that share a prefix apart.
+# The KSA needs no such cut: a GKE cluster name is at most 40 characters, so
+# "<cluster>-github-minter" fits a 63-character DNS label.
+minter_derived_names() {
+  local cluster=$1 gsa prefix hash
+  gsa="${cluster}-minter"
+  if [ "${#gsa}" -gt "$MINTER_GSA_ID_MAX_LEN" ]; then
+    # python3 rather than shasum, which needs perl: slim images lack it.
+    hash="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:int(sys.argv[2])])' \
+      "$cluster" "$MINTER_GSA_HASH_LEN")"
+    prefix="${cluster:0:$MINTER_GSA_CLUSTER_PREFIX_LEN}"
+    prefix="${prefix%-}"
+    gsa="${prefix}-${hash}-minter"
+  fi
+  printf '%s|%s|%s|%s\n' "${cluster}-minter-keyring" "${cluster}-minter-key" "$gsa" "${cluster}-github-minter"
+}
+
+# The minter's key ring, key, GSA and KSA names as this install's state
+# records them (module.github_minter[0]; the KSA is the one its Workload
+# Identity member names), separated by |; a field the state doesn't hold is
+# empty, and all four are when there is no minter in state or no state.
+# tf_state_read's return code when the state could not be read.
+# shellcheck disable=SC2120
+tf_state_minter_names() {
+  trap - ERR
+  local state
+  state=$(tf_state_read "$@") || return $?
+  printf '%s' "$state" | python3 -c '
+import json, re, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    sys.exit(int(sys.argv[1]))
+want = {"google_kms_key_ring": "name", "google_kms_crypto_key": "name", "google_service_account": "account_id"}
+found = {}
+ksa = ""
+for r in doc.get("resources", []):
+    if r.get("module") != "module.github_minter[0]" or r.get("mode") != "managed":
+        continue
+    if r.get("type") == "google_service_account_iam_member" and r.get("name") == "workload_identity":
+        for i in r.get("instances", []):
+            # serviceAccount:<project>.svc.id.goog[<namespace>/<ksa>]
+            m = re.search(r"\[[^/\]]+/([^\]]+)\]$", (i.get("attributes") or {}).get("member") or "")
+            if m:
+                ksa = m.group(1)
+        continue
+    attr = want.get(r.get("type"))
+    if not attr or r.get("name") != "minter":
+        continue
+    for i in r.get("instances", []):
+        value = (i.get("attributes") or {}).get(attr)
+        if value:
+            found[r["type"]] = value
+print("|".join([found.get(t, "") for t in want] + [ksa]))
+' "$TF_STATE_RC_UNREADABLE"
+}
+
+# The install a minter key's owner labels name, as <cluster>/<namespace>
+# (lifecycle.sh's MINTER_OWNER_*_LABEL; set by the composition's owner_labels),
+# or nothing for a key with no owner labels. Returns 1 when the key can't be
+# described (absent, or not readable by this identity: lifecycle.sh's own check
+# decides then), 2 when it exists and its labels can't be read.
+minter_key_owner() {
+  local ring=$1 key=$2 location=$3 project=$4 labels pair cluster="" namespace=""
+  (trap - ERR; gcloud kms keys describe "$key" --keyring "$ring" --location "$location" \
+    --project "$project" --format='value(name)' >/dev/null 2>&1) || return 1
+  labels="$(trap - ERR; gcloud kms keys describe "$key" --keyring "$ring" --location "$location" \
+    --project "$project" --format='value(labels)' 2>/dev/null)" || return 2
+  local IFS=';'
+  for pair in $labels; do
+    case "$pair" in
+      kube-agents-cluster=*)   cluster="${pair#*=}" ;;
+      kube-agents-namespace=*) namespace="${pair#*=}" ;;
+    esac
+  done
+  unset IFS
+  if [ -n "${cluster}${namespace}" ]; then
+    printf '%s/%s\n' "${cluster:-?}" "${namespace:-?}"
+  fi
+}
+
+# This install's default minter names, separated by |: key ring, key, GSA,
+# KSA. An install with a minter in its state gets the names it holds (a field
+# the state lacks falls back to the project-wide default it was created under). An
+# install with none gets the names derived from its cluster. When the state
+# can't be read, nothing can be said about which install this is, so it gets
+# the project-wide defaults an existing install was created with, and says so:
+# a new install there should set its names.
+minter_name_defaults() {
+  local project=$1 cluster=$2 names rc=0 ring="" key="" gsa="" ksa=""
+  names="$(tf_state_minter_names "$project" "$cluster")" || rc=$?
+  if [ "$rc" -eq "$TF_STATE_RC_UNREADABLE" ]; then
+    print_warning "Could not read this install's Terraform state, so the token minter keeps the project-wide default names (${DEFAULT_KMS_KEYRING}/${DEFAULT_KMS_KEY}, ${DEFAULT_GITHUB_MINTER_GSA_NAME}, KSA ${DEFAULT_GITHUB_MINTER_KSA_NAME}). On a new install, set KMS_KEYRING, KMS_KEY, GITHUB_MINTER_GSA_NAME and GITHUB_MINTER_KSA_NAME to names of its own." >&2
+    printf '%s|%s|%s|%s\n' "$DEFAULT_KMS_KEYRING" "$DEFAULT_KMS_KEY" "$DEFAULT_GITHUB_MINTER_GSA_NAME" "$DEFAULT_GITHUB_MINTER_KSA_NAME"
+    return 0
+  fi
+  IFS='|' read -r ring key gsa ksa <<<"$names"
+  if [ -n "${ring}${key}${gsa}${ksa}" ]; then
+    # A state with no binding yet is an apply that stopped partway. Its KSA is
+    # the derived one when its GSA is, since both came from one run's names:
+    # the shared default here would hand a new install the name #5282 exists
+    # to retire.
+    if [ -z "$ksa" ]; then
+      local derived_gsa derived_ksa
+      IFS='|' read -r _ _ derived_gsa derived_ksa <<<"$(minter_derived_names "$cluster")"
+      if [ -n "$gsa" ] && [ "$gsa" = "$derived_gsa" ]; then
+        ksa="$derived_ksa"
+      fi
+    fi
+    printf '%s|%s|%s|%s\n' "${ring:-$DEFAULT_KMS_KEYRING}" "${key:-$DEFAULT_KMS_KEY}" \
+      "${gsa:-$DEFAULT_GITHUB_MINTER_GSA_NAME}" "${ksa:-$DEFAULT_GITHUB_MINTER_KSA_NAME}"
+    return 0
+  fi
+  minter_derived_names "$cluster"
+}
+
 # Refuse an apply that would stop on a service account this install does not
 # own. Every GSA the composition creates has ONE fixed name per project while
 # state is kept per cluster, so the second install in a project -- or a
@@ -3913,15 +4345,21 @@ sys.exit(0)
 # tell a healthy install to delete its own account, so the check stands down
 # and says so. Caller defines print_error / print_info / print_warning.
 check_service_account_ownership() {
-  local in_state line label key account_id email state_rc=0 agent_id marker members
+  local in_state line label key account_id target_project email state_rc=0 agent_id marker members
   local -a candidates=() foreign=()
   agent_id="${PLATFORM_AGENT_GSA_NAME:-$DEFAULT_PLATFORM_AGENT_GSA_NAME}"
-  candidates+=("the agent	PLATFORM_AGENT_GSA_NAME	${agent_id}")
+  candidates+=("the agent	PLATFORM_AGENT_GSA_NAME	${agent_id}	${PROJECT_ID}")
   if [ "${TFVARS_ENABLE_GITHUB_MINTER:-false}" = "true" ]; then
-    candidates+=("the GitHub token minter	GITHUB_MINTER_GSA_NAME	${GITHUB_MINTER_GSA_NAME:-$DEFAULT_GITHUB_MINTER_GSA_NAME}")
+    candidates+=("the GitHub token minter	GITHUB_MINTER_GSA_NAME	${GITHUB_MINTER_GSA_NAME:-$DEFAULT_GITHUB_MINTER_GSA_NAME}	${PROJECT_ID}")
   fi
   if [ "${MODEL_PROVIDER:-$DEFAULT_MODEL_PROVIDER}" = "vertex_ai" ]; then
-    candidates+=("the LiteLLM gateway	LITELLM_GSA_NAME	${LITELLM_GSA_NAME:-$DEFAULT_LITELLM_GSA_NAME}")
+    candidates+=("the LiteLLM gateway	LITELLM_GSA_NAME	${LITELLM_GSA_NAME:-$DEFAULT_LITELLM_GSA_NAME}	${PROJECT_ID}")
+  fi
+  if is_truthy "${GOOGLE_CHAT_ENABLED:-$DEFAULT_GOOGLE_CHAT_ENABLED}" \
+     && is_truthy "${CHAT_MANAGE_PROJECT:-$DEFAULT_CHAT_MANAGE_PROJECT}" \
+     && [ -n "${CHAT_PROJECT_ID:-}" ] \
+     && [ "$CHAT_PROJECT_ID" != "$PROJECT_ID" ]; then
+    candidates+=("the Google Chat integration	CHAT_GSA_NAME	${CHAT_GSA_NAME:-$DEFAULT_CHAT_GSA_NAME}	${CHAT_PROJECT_ID}")
   fi
   in_state="$(tf_state_service_account_ids)" || state_rc=$?
   if [ "$state_rc" -eq "$TF_STATE_RC_UNREADABLE" ]; then
@@ -3929,15 +4367,15 @@ check_service_account_ownership() {
     return 0
   fi
   for line in "${candidates[@]}"; do
-    IFS=$'\t' read -r label key account_id <<<"$line"
-    if printf '%s\n' "$in_state" | grep -Fxq "$account_id"; then
+    IFS=$'\t' read -r label key account_id target_project <<<"$line"
+    if grep -Fxq "$account_id" <<<"$in_state"; then
       continue
     fi
-    email="${account_id}@${PROJECT_ID}.iam.gserviceaccount.com"
+    email="${account_id}@${target_project}.iam.gserviceaccount.com"
     # `trap - ERR` for the bash 3.2 reason write_tfvars_from_state gives: the
     # miss is the ordinary fresh-install answer, not an abort.
-    if (trap - ERR; gcloud iam service-accounts describe "$email" --project "${PROJECT_ID}" >/dev/null 2>&1); then
-      foreign+=("${label}	${key}	${account_id}	${email}")
+    if (trap - ERR; gcloud iam service-accounts describe "$email" --project "${target_project}" >/dev/null 2>&1); then
+      foreign+=("${label}	${key}	${account_id}	${email}	${target_project}")
     fi
   done
   # The scoped pool's members (scoped_pool.tf) are derived from the agent's id
@@ -3955,21 +4393,94 @@ check_service_account_ownership() {
   while IFS= read -r email; do
     [ -n "$email" ] || continue
     account_id="${email%%@*}"
-    if printf '%s\n' "$in_state" | grep -Fxq "$account_id"; then
+    if grep -Fxq "$account_id" <<<"$in_state"; then
       continue
     fi
     # Keyed on PLATFORM_AGENT_GSA_NAME: members derive their ids from the
     # agent's, so renaming the agent is what un-collides them.
-    foreign+=("a scoped pool member	PLATFORM_AGENT_GSA_NAME	${account_id}	${email}")
+    foreign+=("a scoped pool member	PLATFORM_AGENT_GSA_NAME	${account_id}	${email}	${PROJECT_ID}")
   done <<<"$members"
   [ "${#foreign[@]}" -eq 0 ] && return 0
 
   for line in ${foreign[@]+"${foreign[@]}"}; do
-    IFS=$'\t' read -r label key account_id email <<<"$line"
-    print_error "Service account '${account_id}' (${label}) already exists in project '${PROJECT_ID}' and is not managed by this install's Terraform state (gs://$(tf_state_bucket)/$(tf_state_prefix))."
-    print_info "Applying would stop on a 409 creating it. If another kube-agents install in this project owns it, give this install its own name: set ${key}=<a-different-name> in install.env, or on a first install, which has no install.env yet, run ${key}=<a-different-name> ./install.sh ... and the name is recorded in the install.env it creates. If it is left over from an install removed without uninstall.sh, delete it first: gcloud iam service-accounts delete ${email} --project ${PROJECT_ID}"
+    IFS=$'\t' read -r label key account_id email target_project <<<"$line"
+    print_error "Service account '${account_id}' (${label}) already exists in project '${target_project}' and is not managed by this install's Terraform state (gs://$(tf_state_bucket)/$(tf_state_prefix))."
+    # A minter GSA names the install that owns it in its description (#3504);
+    # say whose it is when it does. A describe that fails says nothing extra.
+    if [ "$key" = "GITHUB_MINTER_GSA_NAME" ]; then
+      local owner
+      owner="$(trap - ERR; gcloud iam service-accounts describe "$email" --project "${target_project}" \
+        --format='value(description)' 2>/dev/null)" || owner=""
+      if [[ "$owner" == *"for install "* ]]; then
+        print_info "Its description names its owner: ${owner}."
+      fi
+    fi
+    print_info "Applying would stop on a 409 creating it. If another kube-agents install in this project owns it, give this install its own name: set ${key}=<a-different-name> in install.env, or on a first install, which has no install.env yet, run ${key}=<a-different-name> ./install.sh ... and the name is recorded in the install.env it creates. If it is left over from an install removed without uninstall.sh, delete it first: gcloud iam service-accounts delete ${email} --project ${target_project}"
   done
   return 1
+}
+
+# Whether the install this state records runs the agent sandboxed, for
+# resolve_existing_install_gvisor when install.env is silent. Prints true when
+# the state holds the gVisor node pool (Standard) or the agent release renders
+# runtimeClassName gvisor (Autopilot's sandbox, which has no pool), false when
+# it holds the release without either, and nothing when there is no state to
+# read or no release in it: the caller decides what an unknown means.
+tf_state_runs_gvisor() {
+  local state
+  state=$(tf_state_read "$@") || return 0
+  printf '%s' "$state" | python3 -c '
+import json, re, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+release = None
+for res in doc.get("resources", []):
+    if res.get("mode") != "managed" or not res.get("instances"):
+        continue
+    if res.get("type") == "google_container_node_pool" and res.get("name") == "gvisor":
+        print("true")
+        sys.exit(0)
+    if res.get("type") == "helm_release" and res.get("name") == "kube_agents":
+        release = res
+if release is None:
+    sys.exit(0)
+values = (release["instances"][0].get("attributes") or {}).get("values") or []
+# The composition\x27s own document is the first; a later one is
+# extra_helm_values, which is intentionally ignored here. Within values[0],
+# accept runtimeClassName: gvisor under shellSandbox (current layout) or under
+# availability (pre-fix Autopilot states upgrading to the new layout), strictly
+# scoped by YAML indentation so keys cannot bleed across sibling blocks.
+GVISOR_RUNTIME_CLASS = "gvisor"
+SANDBOX_BLOCK_KEYS = ("shellSandbox", "availability")
+RUNTIME_CLASS_RE = re.compile(
+    r"^\s*[\"\x27]?runtimeClassName[\"\x27]?\s*:\s*([\"\x27]?)"
+    + re.escape(GVISOR_RUNTIME_CLASS)
+    + r"\1(?:\s*(?:#.*)?)?$"
+)
+
+def block_has_gvisor(text, block_key):
+    lines = text.splitlines()
+    block_re = re.compile(r"^(\s*)[\"\x27]?" + re.escape(block_key) + r"[\"\x27]?\s*:")
+    for idx, line in enumerate(lines):
+        m = block_re.match(line)
+        if not m:
+            continue
+        indent = len(m.group(1))
+        for child in lines[idx + 1:]:
+            stripped = child.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if len(child) - len(child.lstrip()) <= indent:
+                break
+            if RUNTIME_CLASS_RE.match(child):
+                return True
+    return False
+
+first = values[0] if values and isinstance(values[0], str) else ""
+print("true" if any(block_has_gvisor(first, key) for key in SANDBOX_BLOCK_KEYS) else "false")
+'
 }
 
 # The image tag this install's Terraform state RECORDS, which is not the tag
@@ -4000,6 +4511,358 @@ if isinstance(value, str) and value:
 '
 }
 
+# The Standard node-pool sizing_profile recorded in Terraform state (empty when
+# unset or unavailable).
+tf_state_sizing_profile() {
+  local state
+  state=$(tf_state_read) || return 0
+  printf '%s' "$state" | python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+value = (doc.get("outputs", {}).get("sizing_profile") or {}).get("value")
+if isinstance(value, str) and value:
+    sys.stdout.write(value)
+'
+}
+
+# Scans GKE clusters visible to this shell across PROJECT_ID, SCOPE_PROJECTS,
+# SCOPE_FOLDERS and SCOPE_ORGANIZATIONS (honoring SCOPE_EXCLUDE_PROJECTS and
+# SCOPE_EXCLUDE_CLUSTERS), and optionally folds in the live PlatformAgent's
+# status.usage cluster counters when $2 is "true". Best-effort: fails open if
+# gcloud or Cloud Asset API cannot be read so installs/upgrades never abort on
+# advisory telemetry.
+# Sets SIZING_SCAN_* and LIVE_CR_* globals.
+SIZING_SCAN_CLUSTER_COUNT=""
+SIZING_SCAN_GCLOUD_COUNT=""
+SIZING_SCAN_LIVE_CR_COUNT=""
+SIZING_SCAN_TIER=""
+SIZING_SCAN_SOURCE=""
+SIZING_SCAN_INCOMPLETE="false"
+LIVE_CR_SIZING_PROFILE=""
+LIVE_CR_EFFECTIVE_TIER=""
+LIVE_CR_STORAGE_SIZE=""
+LIVE_CR_EXPECTED_CLUSTER_PROFILES=""
+# shellcheck disable=SC2034  # read by upgrade.sh (--upgrade-mode=operator notice)
+LIVE_CR_PRESENT="false"
+
+scan_visible_clusters_in_scope() {
+  local project_id="${1:-${PROJECT_ID:-}}" include_host_cr="${2:-false}"
+  SIZING_SCAN_CLUSTER_COUNT=""
+  SIZING_SCAN_GCLOUD_COUNT=""
+  SIZING_SCAN_LIVE_CR_COUNT=""
+  SIZING_SCAN_TIER=""
+  SIZING_SCAN_SOURCE=""
+  SIZING_SCAN_INCOMPLETE="false"
+  SIZING_SCAN_INCOMPLETE_DETAIL=""
+  LIVE_CR_SIZING_PROFILE=""
+  LIVE_CR_EFFECTIVE_TIER=""
+  LIVE_CR_STORAGE_SIZE=""
+  LIVE_CR_EXPECTED_CLUSTER_PROFILES=""
+  # shellcheck disable=SC2034  # read by upgrade.sh (--upgrade-mode=operator notice)
+  LIVE_CR_PRESENT="false"
+
+  local probe_ok="0" probe_failed="0" scan_incomplete="false" projects_incomplete="false" scope_incomplete="false"
+  local gcloud_proj_file gcloud_asset_file cr_json_file parsed
+  gcloud_proj_file="$(trap - ERR; mktemp "${TMPDIR:-/tmp}/${SIZING_SCAN_PROJ_TMP_TEMPLATE}")" || return 0
+  gcloud_asset_file="$(trap - ERR; mktemp "${TMPDIR:-/tmp}/${SIZING_SCAN_ASSET_TMP_TEMPLATE}")" || { rm -f "$gcloud_proj_file"; return 0; }
+  cr_json_file="$(trap - ERR; mktemp "${TMPDIR:-/tmp}/${SIZING_SCAN_CR_TMP_TEMPLATE}")" || { rm -f "$gcloud_proj_file" "$gcloud_asset_file"; return 0; }
+
+  if command -v gcloud >/dev/null 2>&1; then
+    local -a projects=()
+    local item seen_projects=""
+    for item in "$project_id" $(csv_list_items "${SCOPE_PROJECTS:-}"); do
+      [ -n "$item" ] || continue
+      case " ${seen_projects} " in
+        *" ${item} "*) continue ;;
+      esac
+      seen_projects="${seen_projects:+${seen_projects} }${item}"
+      projects+=("$item")
+    done
+
+    local probed=0 proj out loc c_name
+    for proj in "${projects[@]}"; do
+      if [ "$probed" -ge "$SIZING_SCAN_MAX_PROJECT_PROBES" ]; then
+        scan_incomplete="true"
+        projects_incomplete="true"
+        break
+      fi
+      probed=$((probed + 1))
+      if out="$(trap - ERR; gcloud container clusters list --project="$proj" --format="value(name,location)" 2>/dev/null)"; then
+        probe_ok=1
+        while IFS=$'\t' read -r c_name loc _; do
+          [ -n "$c_name" ] && [ -n "$loc" ] || continue
+          printf '%s\t%s\t%s\n' "$proj" "$loc" "$c_name" >> "$gcloud_proj_file"
+        done <<< "$out"
+      else
+        probe_failed=1
+        projects_incomplete="true"
+      fi
+    done
+
+    local folder org
+    for folder in $(csv_list_items "${SCOPE_FOLDERS:-}"); do
+      [ -n "$folder" ] || continue
+      if out="$(trap - ERR; gcloud asset search-all-resources --scope="folders/${folder}" --asset-types="$CAI_GKE_CLUSTER_ASSET_TYPE" --format="value(name)" 2>/dev/null)"; then
+        probe_ok=1
+        [ -z "$out" ] || printf '%s\n' "$out" >> "$gcloud_asset_file"
+      else
+        probe_failed=1
+        scan_incomplete="true"
+        scope_incomplete="true"
+      fi
+    done
+    for org in $(csv_list_items "${SCOPE_ORGANIZATIONS:-}"); do
+      [ -n "$org" ] || continue
+      if out="$(trap - ERR; gcloud asset search-all-resources --scope="organizations/${org}" --asset-types="$CAI_GKE_CLUSTER_ASSET_TYPE" --format="value(name)" 2>/dev/null)"; then
+        probe_ok=1
+        [ -z "$out" ] || printf '%s\n' "$out" >> "$gcloud_asset_file"
+      else
+        probe_failed=1
+        scan_incomplete="true"
+        scope_incomplete="true"
+      fi
+    done
+  fi
+
+  if [ -n "${SCOPE_SHARED_VPC_HOSTS:-}" ] || [ -n "${SCOPE_METRICS_SCOPES:-}" ]; then
+    scan_incomplete="true"
+    scope_incomplete="true"
+  fi
+
+  local has_cr_json="false"
+  if [ "$include_host_cr" = "true" ] && command -v kubectl >/dev/null 2>&1; then
+    local cr_ctx_ok="true" cr_ctx_args=() cr_ctx=""
+    if [ -n "${PROJECT_ID:-}" ] && [ -n "${REGION:-}" ] && [ -n "${CLUSTER_NAME:-}" ]; then
+      cr_ctx="$(gke_context_name)"
+      if kubectl config get-contexts "$cr_ctx" >/dev/null 2>&1; then
+        cr_ctx_args=(--context "$cr_ctx")
+      else
+        cr_ctx_ok="false"
+      fi
+    fi
+    if [ "$cr_ctx_ok" = "true" ] && \
+       kubectl ${cr_ctx_args[@]+"${cr_ctx_args[@]}"} get crd "$PLATFORM_AGENT_CRD_NAME" --request-timeout="${KUBECTL_PROBE_REQUEST_TIMEOUT}" >/dev/null 2>&1 && \
+       kubectl ${cr_ctx_args[@]+"${cr_ctx_args[@]}"} get platformagents -n "${NAMESPACE:-$DEFAULT_NAMESPACE}" -o json --request-timeout="${KUBECTL_PROBE_REQUEST_TIMEOUT}" > "$cr_json_file" 2>/dev/null; then
+      has_cr_json="true"
+    fi
+  fi
+
+  parsed="$(python3 -c '
+import fnmatch, json, pathlib, re, sys
+
+proj_file, asset_file, cr_file = sys.argv[1:4]
+has_cr_json = sys.argv[4] == "true"
+probe_ok = sys.argv[5] == "1"
+host_project_id, host_project_number = sys.argv[6], sys.argv[7]
+excl_projects_raw, excl_clusters_raw = sys.argv[8], sys.argv[9]
+gcloud_cluster_col_count = int(sys.argv[10])
+loc_re = re.compile(sys.argv[11])
+asset_re = re.compile(sys.argv[12])
+
+def csv_tokens(raw):
+    return [t for t in re.split(r"[\s,]+", raw.strip()) if t]
+
+excl_projects = csv_tokens(excl_projects_raw)
+excl_clusters = set(csv_tokens(excl_clusters_raw))
+
+def canonical_project(tok):
+    if host_project_number and host_project_id and tok == host_project_number:
+        return host_project_id
+    return tok
+
+def is_excluded(proj, loc, name):
+    if any(fnmatch.fnmatchcase(proj, pat) for pat in excl_projects):
+        return True
+    return f"{proj}/{loc}/{name}" in excl_clusters
+
+clusters = set()
+for line in pathlib.Path(proj_file).read_text(encoding="utf-8").splitlines():
+    parts = line.split("\t")
+    if len(parts) != gcloud_cluster_col_count:
+        continue
+    proj, loc, name = (p.strip() for p in parts)
+    if not (proj and name and loc_re.match(loc)):
+        continue
+    proj = canonical_project(proj)
+    if not is_excluded(proj, loc, name):
+        clusters.add((proj, loc, name))
+
+for line in pathlib.Path(asset_file).read_text(encoding="utf-8").splitlines():
+    m = asset_re.match(line.strip())
+    if not m:
+        continue
+    proj, loc, name = m.group(1), m.group(2), m.group(3)
+    proj = canonical_project(proj)
+    if not is_excluded(proj, loc, name):
+        clusters.add((proj, loc, name))
+
+live_cr_count = ""
+cr_sizing = ""
+cr_tier = ""
+cr_storage = ""
+cr_expected = ""
+cr_present = "false"
+if has_cr_json:
+    try:
+        data = json.loads(pathlib.Path(cr_file).read_text(encoding="utf-8"))
+        items = data.get("items") or []
+        if items:
+            cr_present = "true"
+            item = items[0]
+            spec = item.get("spec") or {}
+            status = item.get("status") or {}
+            dep = spec.get("deployment") or {}
+            storage = spec.get("storage") or {}
+            usage = status.get("usage") or {}
+            if isinstance(dep.get("sizingProfile"), str):
+                cr_sizing = dep["sizingProfile"]
+            if isinstance(status.get("effectiveSizingTier"), str):
+                cr_tier = status["effectiveSizingTier"]
+            if isinstance(storage.get("size"), str):
+                cr_storage = storage["size"]
+            if isinstance(storage.get("expectedClusterProfiles"), int):
+                cr_expected = str(storage["expectedClusterProfiles"])
+            counts = []
+            for key in ("clustersRegistered", "clustersMonitored"):
+                val = usage.get(key)
+                if isinstance(val, int) and val >= 0:
+                    counts.append(val)
+            if counts:
+                live_cr_count = str(max(counts))
+    except Exception:
+        pass
+
+gcloud_count = str(len(clusters)) if probe_ok else ""
+best = ""
+if gcloud_count and live_cr_count:
+    best = str(max(int(gcloud_count), int(live_cr_count)))
+elif gcloud_count:
+    best = gcloud_count
+elif live_cr_count:
+    best = live_cr_count
+
+print(f"{best}|{gcloud_count}|{live_cr_count}|{cr_sizing}|{cr_tier}|{cr_storage}|{cr_expected}|{cr_present}")
+' "$gcloud_proj_file" "$gcloud_asset_file" "$cr_json_file" "$has_cr_json" "$probe_ok" "$project_id" "${PROJECT_NUMBER:-}" "${SCOPE_EXCLUDE_PROJECTS:-}" "${SCOPE_EXCLUDE_CLUSTERS:-}" "$SIZING_SCAN_GCLOUD_CLUSTER_COLUMNS" "$SIZING_SCAN_LOC_REGEX" "$SIZING_SCAN_ASSET_NAME_REGEX" 2>/dev/null)" || parsed=""
+
+  rm -f "$gcloud_proj_file" "$gcloud_asset_file" "$cr_json_file"
+  [ -n "$parsed" ] || return 0
+
+  # shellcheck disable=SC2034  # LIVE_CR_PRESENT is read by upgrade.sh (--upgrade-mode=operator notice)
+  IFS='|' read -r SIZING_SCAN_CLUSTER_COUNT SIZING_SCAN_GCLOUD_COUNT SIZING_SCAN_LIVE_CR_COUNT \
+    LIVE_CR_SIZING_PROFILE LIVE_CR_EFFECTIVE_TIER LIVE_CR_STORAGE_SIZE LIVE_CR_EXPECTED_CLUSTER_PROFILES LIVE_CR_PRESENT <<< "$parsed"
+
+  if [ -n "$SIZING_SCAN_CLUSTER_COUNT" ]; then
+    SIZING_SCAN_TIER="$(sizing_tier_for_cluster_count "$SIZING_SCAN_CLUSTER_COUNT")"
+    if [ -n "$SIZING_SCAN_GCLOUD_COUNT" ] && [ -n "$SIZING_SCAN_LIVE_CR_COUNT" ]; then
+      SIZING_SCAN_SOURCE="${SIZING_SCAN_GCLOUD_COUNT} visible via gcloud, ${SIZING_SCAN_LIVE_CR_COUNT} in live PlatformAgent status.usage"
+    elif [ -n "$SIZING_SCAN_GCLOUD_COUNT" ]; then
+      SIZING_SCAN_SOURCE="discovered across configured GCP scope"
+    else
+      SIZING_SCAN_SOURCE="live PlatformAgent status.usage"
+    fi
+  fi
+  if [ "$scan_incomplete" = "true" ] || [ "$probe_failed" -gt 0 ]; then
+    SIZING_SCAN_INCOMPLETE="true"
+    if [ "$projects_incomplete" = "true" ] && [ "$scope_incomplete" = "true" ]; then
+      SIZING_SCAN_INCOMPLETE_DETAIL="listed SCOPE_PROJECTS targets or folder, organization, Shared VPC, or Metrics Scope targets"
+    elif [ "$projects_incomplete" = "true" ]; then
+      SIZING_SCAN_INCOMPLETE_DETAIL="listed SCOPE_PROJECTS targets (probe failure or >${SIZING_SCAN_MAX_PROJECT_PROBES} project cap)"
+    else
+      SIZING_SCAN_INCOMPLETE_DETAIL="some folder, organization, Shared VPC, or Metrics Scope targets"
+    fi
+  fi
+}
+
+# Prints cluster-count scan findings and actionable runtime / Standard node-pool /
+# storage recommendations across install.sh and upgrade.sh.
+# Args: <context: install|upgrade> <project_id> <cluster_mode> [create_cluster] [skip_scan]
+report_cluster_sizing_guidance() {
+  local context="${1:-$SIZING_SCAN_CONTEXT_INSTALL}" project_id="${2:-${PROJECT_ID:-}}" cluster_mode="${3:-}" create_cluster="${4:-false}" skip_scan="${5:-false}"
+  local include_cr="false"
+  if [ "$context" = "$SIZING_SCAN_CONTEXT_UPGRADE" ] || [ "$create_cluster" = "false" ]; then
+    include_cr="true"
+  fi
+
+  if [ "$skip_scan" != "$SIZING_SCAN_SKIP_FLAG" ]; then
+    scan_visible_clusters_in_scope "$project_id" "$include_cr"
+  fi
+  local configured_profile="${PLATFORM_AGENT_SIZING_PROFILE:-$DEFAULT_PLATFORM_AGENT_SIZING_PROFILE}"
+  local effective_storage="${PLATFORM_AGENT_STORAGE_SIZE:-${LIVE_CR_STORAGE_SIZE:-$DEFAULT_PLATFORM_AGENT_STORAGE_SIZE}}"
+
+  if [ -n "$SIZING_SCAN_CLUSTER_COUNT" ]; then
+    local live_note=""
+    if [ -n "$LIVE_CR_SIZING_PROFILE" ] && [ "$LIVE_CR_SIZING_PROFILE" != "$configured_profile" ]; then
+      live_note="; live CR currently sets '${LIVE_CR_SIZING_PROFILE}'"
+    fi
+    print_info "Cluster sizing scan: ${SIZING_SCAN_CLUSTER_COUNT} cluster(s) in scope (${SIZING_SCAN_SOURCE}) -> recommended runtime tier '${SIZING_SCAN_TIER}' (spec.deployment.sizingProfile='${configured_profile}'${live_note})."
+    if [ "$SIZING_SCAN_INCOMPLETE" = "true" ]; then
+      local incomplete_detail="${SIZING_SCAN_INCOMPLETE_DETAIL:-some folder, organization, Shared VPC, or Metrics Scope targets}"
+      if [ "$configured_profile" = "$SIZING_PROFILE_AUTO" ]; then
+        print_info "Note: ${incomplete_detail} could not be enumerated yet; once registered, spec.deployment.sizingProfile='${SIZING_PROFILE_AUTO}' adjusts upward automatically where quota allows."
+      else
+        print_info "Note: ${incomplete_detail} could not be enumerated yet; visible count excludes unprobed targets (runtime profile is pinned at '${configured_profile}')."
+      fi
+    fi
+
+    if { [ "$configured_profile" = "$SIZING_TIER_SMALL" ] && [ "$SIZING_SCAN_CLUSTER_COUNT" -ge "$SIZING_MEDIUM_CLUSTER_THRESHOLD" ]; } || \
+       { [ "$configured_profile" = "$SIZING_TIER_MEDIUM" ] && [ "$SIZING_SCAN_CLUSTER_COUNT" -ge "$SIZING_FLEET_CLUSTER_THRESHOLD" ]; }; then
+      print_warning "Configured PLATFORM_AGENT_SIZING_PROFILE='${configured_profile}' pins runtime pods below the '${SIZING_SCAN_TIER}' tier recommended for ${SIZING_SCAN_CLUSTER_COUNT} cluster(s)."
+      print_info "Omit PLATFORM_AGENT_SIZING_PROFILE (defaults to '${SIZING_PROFILE_AUTO}') or set PLATFORM_AGENT_SIZING_PROFILE='${SIZING_SCAN_TIER}' in install.env."
+    fi
+
+    local runtime_is_fleet="false"
+    if [ "$configured_profile" = "$SIZING_TIER_FLEET" ] || \
+       { [ "$configured_profile" = "$SIZING_PROFILE_AUTO" ] && [ "$SIZING_SCAN_CLUSTER_COUNT" -ge "$SIZING_FLEET_CLUSTER_THRESHOLD" ]; } || \
+       [ "$LIVE_CR_EFFECTIVE_TIER" = "$SIZING_TIER_FLEET" ]; then
+      runtime_is_fleet="true"
+    fi
+
+    if [ "$cluster_mode" = "$GKE_CLUSTER_MODE_STANDARD" ] && \
+       { [ "$runtime_is_fleet" = "true" ] || [ "$SIZING_SCAN_CLUSTER_COUNT" -ge "$SIZING_FLEET_CLUSTER_THRESHOLD" ]; }; then
+      local tf_node_profile="${TF_VAR_sizing_profile:-}"
+      if [ -z "$tf_node_profile" ] && [ "$create_cluster" != "true" ]; then
+        tf_node_profile="$(tf_state_sizing_profile 2>/dev/null || true)"
+      fi
+      if [ -z "${TF_VAR_standard_machine_type:-}" ] && [ "$tf_node_profile" != "$SIZING_TIER_FLEET" ]; then
+        if [ "$runtime_is_fleet" = "true" ]; then
+          local fleet_trigger="configured/live '${SIZING_TIER_FLEET}' runtime profile"
+          if [ "$SIZING_SCAN_CLUSTER_COUNT" -ge "$SIZING_FLEET_CLUSTER_THRESHOLD" ] && [ "$configured_profile" = "$SIZING_PROFILE_AUTO" ]; then
+            fleet_trigger="${SIZING_SCAN_CLUSTER_COUNT} cluster(s) trigger the '${SIZING_TIER_FLEET}' runtime tier"
+          fi
+          if [ "$create_cluster" = "true" ]; then
+            print_info "GKE Standard host recommendation: ${fleet_trigger}; set TF_VAR_sizing_profile=${SIZING_TIER_FLEET} (or >= 8 vCPU nodes such as e2-standard-8) so the credential proxy's 4 vCPU request schedules."
+          else
+            print_warning "GKE Standard fleet host note: ${fleet_trigger} (credential-proxy requests 4 vCPU), which does not fit on default '${SIZING_TIER_SMALL}' e2-standard-4 nodes."
+            print_info "Ensure a Standard node pool has >= 8 vCPU nodes (for example, set TF_VAR_sizing_profile=${SIZING_TIER_FLEET} in install.env alongside any explicit standard_*/gvisor_* inputs kept by guard_node_pool_shape; changing a pool's machine type replaces its nodes)."
+          fi
+        else
+          print_info "GKE Standard host note: ${SIZING_SCAN_CLUSTER_COUNT} cluster(s) sit in the '${SIZING_TIER_FLEET}' range (>= ${SIZING_FLEET_CLUSTER_THRESHOLD}), but runtime is pinned to '${configured_profile}'; raising to '${SIZING_PROFILE_AUTO}' or '${SIZING_TIER_FLEET}' later will require >= 8 vCPU Standard nodes (TF_VAR_sizing_profile=${SIZING_TIER_FLEET})."
+        fi
+      fi
+    fi
+
+    local storage_mi
+    storage_mi="$(storage_quantity_to_mi "$effective_storage")"
+    if [ "$SIZING_SCAN_CLUSTER_COUNT" -ge "$SIZING_FLEET_CLUSTER_THRESHOLD" ] && [ "$storage_mi" -gt 0 ] && [ "$storage_mi" -lt "$SIZING_FLEET_STORAGE_RECOMMENDATION_MI" ]; then
+      print_info "Storage sizing recommendation: at ${SIZING_SCAN_CLUSTER_COUNT} cluster(s), set PLATFORM_AGENT_STORAGE_SIZE=${SIZING_FLEET_STORAGE_SIZE_RECOMMENDATION} in install.env (current effective size: ${effective_storage})."
+    fi
+
+    local formula_mi crossover_profiles cr_expected="${LIVE_CR_EXPECTED_CLUSTER_PROFILES:-0}"
+    [[ "$cr_expected" =~ ^[0-9]+$ ]] || cr_expected=0
+    formula_mi=$((SIZING_AGENT_BASE_STORAGE_MI + SIZING_SCAN_CLUSTER_COUNT * SIZING_AGENT_PER_PROFILE_MI))
+    if [ "$storage_mi" -gt 0 ] && [ "$formula_mi" -gt "$storage_mi" ] && [ "$cr_expected" -lt "$SIZING_SCAN_CLUSTER_COUNT" ]; then
+      crossover_profiles=0
+      if [ "$storage_mi" -gt "$SIZING_AGENT_BASE_STORAGE_MI" ]; then
+        crossover_profiles=$(( (storage_mi - SIZING_AGENT_BASE_STORAGE_MI) / SIZING_AGENT_PER_PROFILE_MI ))
+      fi
+      print_info "Large-fleet storage recommendation: at ${SIZING_SCAN_CLUSTER_COUNT} cluster(s), the 8Gi + N x 400Mi provisioning formula passes ${effective_storage} (~${crossover_profiles} profiles); set spec.storage.expectedClusterProfiles=${SIZING_SCAN_CLUSTER_COUNT} on the PlatformAgent CR (or platformAgent.storage.expectedClusterProfiles=${SIZING_SCAN_CLUSTER_COUNT} via TF_VAR_extra_helm_values) to size the agent volume to 8Gi + N x 400Mi."
+    fi
+  fi
+}
+
 # The image tag an install is currently serving, read off the agent Deployment.
 #
 # The Deployment rather than the Helm release: `helm get values` reports what
@@ -4012,12 +4875,8 @@ if isinstance(value, str) and value:
 # reordering away from pinning the composition's image_tag to a sidecar's
 # version — on a scheduled apply, silently.
 running_image_tag() {
-  local namespace="${1:-$DEFAULT_NAMESPACE}" image=""
-  command -v kubectl >/dev/null 2>&1 || return 0
-  if ! image="$(trap - ERR; kubectl get deployment "${PLATFORM_AGENT_DEPLOYMENT}" -n "${namespace}" \
-    -o jsonpath='{.spec.template.spec.containers[?(@.name=="platform-agent")].image}' 2>/dev/null)"; then
-    return 0
-  fi
+  local image=""
+  image="$(running_deployment_image "${1:-$DEFAULT_NAMESPACE}" "${PLATFORM_AGENT_DEPLOYMENT}" "${PLATFORM_AGENT_CONTAINER}")"
   [ -n "${image}" ] || return 0
   # Everything after the last colon, unless that colon belongs to a registry
   # port (no slash may follow it).
@@ -4025,6 +4884,250 @@ running_image_tag() {
     */*) return 0 ;;
     *) printf '%s\n' "${image##*:}" ;;
   esac
+}
+
+# The image of container $3 on Deployment $2 in namespace $1; empty when it
+# cannot be read.
+running_deployment_image() {
+  local namespace="$1" deployment="$2" container="$3" image="" jsonpath=""
+  command -v kubectl >/dev/null 2>&1 || return 0
+  # The format is the constant's: the container name is its one argument.
+  # shellcheck disable=SC2059
+  jsonpath="$(printf "${RUNNING_IMAGE_JSONPATH_FORMAT}" "${container}")"
+  if ! image="$(trap - ERR; kubectl get deployment "${deployment}" -n "${namespace}" \
+    -o jsonpath="${jsonpath}" 2>/dev/null)"; then
+    return 0
+  fi
+  printf '%s\n' "${image}"
+}
+
+# The registry prefix an install is currently serving for the images upgrade
+# mode $2 moves: the image without its last path segment, read off the operator
+# Deployment in operator mode and off the agent Deployment otherwise. The chart
+# takes the two repositories as separate values, so they can differ. Empty when
+# it cannot be read.
+running_image_registry() {
+  local namespace="${1:-$DEFAULT_NAMESPACE}" image=""
+  if [ "${2:-}" = "$IMAGE_CHECK_OPERATOR_MODE" ]; then
+    image="$(running_deployment_image "$namespace" "${KUBE_AGENTS_OPERATOR_DEPLOYMENT}" "${KUBE_AGENTS_OPERATOR_CONTAINER}")"
+  else
+    image="$(running_deployment_image "$namespace" "${PLATFORM_AGENT_DEPLOYMENT}" "${PLATFORM_AGENT_CONTAINER}")"
+  fi
+  case "${image}" in
+    */*) printf '%s\n' "${image%/*}" ;;
+  esac
+}
+
+# The names of the images that follow the registry prefix and the release tag,
+# one per line, from the inventory of the tree at $1. Every one: the installer
+# takes no per-image override, so each renders as <prefix>/<name>:<tag>.
+target_image_names() {
+  local inventory="${1}/${IMAGE_CHECK_INVENTORY}"
+  [ -f "$inventory" ] || return 0
+  (trap - ERR; python3 - "$inventory" "$IMAGE_CHECK_ORIGIN" <<'PY' 2>/dev/null || true
+import json, sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    images = json.load(handle).get("images", [])
+for image in images:
+    if image.get("origin") == sys.argv[2]:
+        print(image["name"])
+PY
+  )
+}
+
+# Asks the registry for each image: prints "<name> <status>" per line, the
+# status being the release library's (present, absent, error). Run in a shell
+# of its own, because that library declares its own constants and options, and
+# in parallel, because each question is one or two HTTP requests. Both bounds
+# are passed into the library's timeout env vars (so checkouts whose common.sh
+# passes --connect-timeout / --max-time use these bounds instead of overriding
+# them via curl's last-wins rule) and prepended by a curl wrapper (for older
+# release checkouts whose common.sh sets no timeout). Prints nothing when the
+# tree at $1 has no probe library.
+# Arguments: $1 = tree, $2 = registry prefix, $3 = tag, $4... = image names
+target_image_statuses() {
+  local library="${1}/${IMAGE_CHECK_PROBE_LIBRARY}"
+  [ -f "$library" ] || return 0
+  (trap - ERR; bash -c '
+    library="$1"; connect_timeout="$2"; request_timeout="$3"; prefix="$4"; tag="$5"; shift 5
+    REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS="$connect_timeout"
+    REGISTRY_PROBE_MAX_TIME_SECONDS="$request_timeout"
+    # shellcheck disable=SC1090
+    source "$library" >/dev/null 2>&1 || exit 0
+    declare -F registry_image_status >/dev/null || exit 0
+    set +e
+    curl() { command curl --connect-timeout "$connect_timeout" --max-time "$request_timeout" "$@"; }
+    for name in "$@"; do
+      (printf "%s %s\n" "$name" "$(registry_image_status "${prefix}/${name}:${tag}" 2>/dev/null)") &
+    done
+    wait
+  ' _ "$library" "$IMAGE_CHECK_CONNECT_TIMEOUT" "$IMAGE_CHECK_REQUEST_TIMEOUT" "${@:2}" 2>/dev/null || true)
+}
+
+# Everything the install's namespace says about the images it pulls, as text:
+# the workloads and pods, then each kube-agents kind the cluster serves. Fails
+# when the workloads cannot be listed; a kind that is not served is skipped.
+live_image_references() {
+  local namespace="$1" kind
+  command -v kubectl >/dev/null 2>&1 || return 1
+  (trap - ERR; kubectl get "$IMAGE_CHECK_WORKLOAD_KINDS" -n "$namespace" -o json \
+    --request-timeout="$IMAGE_CHECK_KUBECTL_TIMEOUT" 2>/dev/null) || return 1
+  for kind in $IMAGE_CHECK_CUSTOM_KINDS; do
+    (trap - ERR; kubectl get "$kind" -n "$namespace" -o json \
+      --request-timeout="$IMAGE_CHECK_KUBECTL_TIMEOUT" 2>/dev/null) || true
+  done
+}
+
+# Set by check_target_images_exist when it found something to say, for the
+# line a plan ends on (print_target_image_check_summary).
+TARGET_IMAGE_CHECK_SUMMARY=""
+
+# Checks, before an upgrade writes anything, that the registry holds the images
+# the run is about to render: each name of target_image_names at
+# <prefix>/<name>:<tag>.
+#
+# Only a definite answer stops a run. An image the registry says it does not
+# have, and that this install names today, refuses the upgrade (or, in warn
+# mode, is reported): the new pods could not pull it. An image the registry
+# does not have and the install does not name is a warning, since an install
+# pulls only the images of the features it turns on, and a registry filled by
+# hand may hold only those. When an image is missing and the install's
+# workloads cannot be read, the run cannot tell the two apart and refuses. A
+# registry that cannot be asked (another registry than GHCR or Artifact
+# Registry, no login, no network, no probe library in the tree) is a warning:
+# a check that cannot see must not stop a good upgrade.
+# Every name is asked for in every upgrade mode, though operator and harness
+# move only some images: which ones follow which tag is the operator's rule,
+# and a copy of it here could pass an image the run does move.
+# Arguments: $1 = target tree, $2 = registry prefix, $3 = tag,
+#            $4 = the install's namespace, $5 = mode (refuse, the default, or warn),
+#            $6 = "served" when $2 was read off the running install
+check_target_images_exist() {
+  local repo_dir="$1" prefix="${2%/}" tag="$3" namespace="$4" mode="${5:-$IMAGE_CHECK_MODE_REFUSE}"
+  local other_registry_advice="set REGISTRY_PREFIX to the registry that holds them"
+  if [ "${6:-}" = "$IMAGE_CHECK_REGISTRY_SERVED" ]; then
+    other_registry_advice="to move the install to a registry that holds them, upgrade with --upgrade-mode=full and REGISTRY_PREFIX set to it"
+  fi
+  local names="" statuses="" references="" name status
+  local absent="" absent_used="" absent_unused="" no_reply="" no_reply_used="" asked="false" references_read="true"
+  TARGET_IMAGE_CHECK_SUMMARY=""
+
+  names="$(target_image_names "$repo_dir")"
+  if [ -z "$names" ] || [ -z "$prefix" ] || [ -z "$tag" ]; then
+    return 0
+  fi
+  print_info "Asking ${prefix} for the images at ${tag}..."
+  # Unquoted on purpose: one argument per name.
+  # shellcheck disable=SC2086
+  statuses="$(target_image_statuses "$repo_dir" "$prefix" "$tag" $names)"
+
+  for name in $names; do
+    status="$(awk -v n="$name" '$1 == n { print $2; exit }' <<<"$statuses")"
+    case "$status" in
+      "$IMAGE_CHECK_PRESENT") asked="true" ;;
+      "$IMAGE_CHECK_ABSENT")
+        asked="true"
+        absent="${absent} ${name}"
+        ;;
+      *) no_reply="${no_reply} ${name}" ;;
+    esac
+  done
+
+  if [ "$asked" = "false" ]; then
+    print_warning "Could not ask ${prefix} whether it holds the images at ${tag}; the upgrade goes on without that check."
+    print_info "The check reads GHCR, and Artifact Registry with your gcloud login. Make sure ${prefix} holds every image at ${tag} before an apply."
+    return 0
+  fi
+  if [ -z "${absent}${no_reply}" ]; then
+    print_success "${prefix} holds every image at ${tag}."
+    return 0
+  fi
+
+  # Read only now: a registry that holds every image needs no second question.
+  if ! references="$(live_image_references "$namespace")"; then
+    references_read="false"
+  fi
+
+  # An image the registry would not answer for is named only when the install
+  # uses it, or when that cannot be told.
+  for name in $no_reply; do
+    if [ "$references_read" = "false" ] || target_image_is_referenced "$name" "$references"; then
+      no_reply_used="${no_reply_used} ${name}"
+    fi
+  done
+  if [ -n "$no_reply_used" ] && [ "$references_read" = "false" ]; then
+    print_warning "${prefix} did not answer for these images at ${tag}, and the workloads in namespace ${namespace} could not be read to tell which of them this install uses. The upgrade goes on; make sure the registry holds the ones it uses:"
+    target_image_lines "$prefix" "$tag" "$no_reply_used"
+  elif [ -n "$no_reply_used" ]; then
+    print_warning "${prefix} did not answer for these images at ${tag}, which this install uses. The upgrade goes on; make sure the registry holds them:"
+    target_image_lines "$prefix" "$tag" "$no_reply_used"
+  fi
+  if [ -z "$absent" ]; then
+    [ -n "$no_reply_used" ] || print_success "${prefix} holds every image this install uses at ${tag}."
+    return 0
+  fi
+
+  if [ "$references_read" = "false" ]; then
+    TARGET_IMAGE_CHECK_SUMMARY="${prefix} does not hold these images at ${tag}, and the workloads in namespace ${namespace} could not be read to tell which of them this install uses:${absent}"
+  else
+    for name in $absent; do
+      if target_image_is_referenced "$name" "$references"; then
+        absent_used="${absent_used} ${name}"
+      else
+        absent_unused="${absent_unused} ${name}"
+      fi
+    done
+    if [ -n "$absent_unused" ]; then
+      print_warning "${prefix} does not hold these images at ${tag}, which this install does not use today:"
+      target_image_lines "$prefix" "$tag" "$absent_unused"
+      print_info "A feature that uses one of them cannot start until the registry holds it."
+    fi
+    if [ -z "$absent_used" ]; then
+      [ -n "$no_reply_used" ] || print_success "${prefix} holds every image this install uses at ${tag}."
+      return 0
+    fi
+    absent="$absent_used"
+    TARGET_IMAGE_CHECK_SUMMARY="${prefix} does not hold these images at ${tag}, which this install uses:${absent}"
+  fi
+
+  if [ "$mode" = "$IMAGE_CHECK_MODE_WARN" ]; then
+    print_warning "${TARGET_IMAGE_CHECK_SUMMARY%:*}:"
+    target_image_lines "$prefix" "$tag" "$absent"
+    print_info "An upgrade to ${tag} from ${prefix} will stop before it changes anything. Build or copy the images there first, or set REGISTRY_PREFIX to the registry that holds them."
+    return 0
+  fi
+  print_error "Refusing to upgrade: ${TARGET_IMAGE_CHECK_SUMMARY%:*}:"
+  target_image_lines "$prefix" "$tag" "$absent"
+  print_info "Nothing was changed. Build or copy the images to ${prefix} at ${tag} (make mirror-images copies a release), or ${other_registry_advice}. To upgrade without this check, pass ${IMAGE_CHECK_SKIP_FLAG}."
+  return 1
+}
+
+# Whether the install's references ($2, live_image_references) name the image
+# $1: a quoted value that is an image reference and nothing else, with the
+# name as its last path segment, so a2a-worker is not read into
+# a2a-worker-next, nor proxy into kube-proxy, and a URL, a file path or a
+# message that carries the name is not a reference.
+target_image_is_referenced() {
+  grep -Eq "${IMAGE_CHECK_REFERENCE_START}${1}${IMAGE_CHECK_REFERENCE_END}" <<<"$2"
+}
+
+# One full image reference per line, for a reader to copy.
+# Arguments: $1 = registry prefix, $2 = tag, $3 = image names, space-separated
+target_image_lines() {
+  local name
+  for name in $3; do
+    echo "${IMAGE_CHECK_LIST_INDENT}${1}/${name}:${2}"
+  done
+}
+
+# A plan's last word on the image check, so the log of a plan that reads as
+# one clean change ends on the images its apply would stop for.
+print_target_image_check_summary() {
+  [ -n "$TARGET_IMAGE_CHECK_SUMMARY" ] || return 0
+  echo ""
+  print_warning "$TARGET_IMAGE_CHECK_SUMMARY"
+  print_info "An apply of this plan will stop before it changes anything, until the registry holds them or the workloads can be read."
 }
 
 # Returns the status of a Helm release (e.g., 'deployed', 'pending-upgrade', etc.),
@@ -4294,6 +5397,53 @@ ensure_clean_helm_release() {
 # could touch another cluster checks the current context against it first.
 gke_context_name() { printf 'gke_%s_%s_%s' "$PROJECT_ID" "$REGION" "$CLUSTER_NAME"; }
 
+# Pin every later kubectl and helm call in this run, and in every process it
+# starts, to this install's cluster. Call it right after each
+# `gcloud container clusters get-credentials`. It copies that one context, as
+# the current one, into a private file (mode 0600, in a mode-0700 mktemp
+# directory) and exports KUBECONFIG to it. Without it, a run follows the
+# kubeconfig's current context, which another shell or session may switch to
+# another cluster mid-run: the run then reads that cluster, and its writes
+# (Secret patches, restarts, `helm upgrade`, `helm uninstall`, `helm rollback`)
+# land there. The copy carries whatever credential the context does (GKE's
+# entry calls gke-gcloud-auth-plugin and holds none). The user's own
+# kubeconfig is only read. Returns non-zero, leaving KUBECONFIG as it was,
+# when the context is not there to copy. remove_run_kubeconfig deletes the
+# copy; install.sh, upgrade.sh and uninstall.sh call it on exit.
+# Set only by isolate_kubeconfig in this process, never from the environment,
+# so cleanup removes nothing this run did not make.
+KUBE_AGENTS_RUN_KUBECONFIG_DIR=""
+isolate_kubeconfig() {
+  local ctx file created=""
+  ctx="$(gke_context_name)"
+  command -v kubectl >/dev/null 2>&1 || return 1
+  kubectl config get-contexts "$ctx" >/dev/null 2>&1 || return 1
+  if [ -z "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ] || [ ! -d "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ]; then
+    KUBE_AGENTS_RUN_KUBECONFIG_DIR="$(umask 077; mktemp -d "${TMPDIR:-/tmp}/${RUN_KUBECONFIG_DIR_PREFIX}.XXXXXX")" || return 1
+    created=true
+  fi
+  file="${KUBE_AGENTS_RUN_KUBECONFIG_DIR}/${RUN_KUBECONFIG_FILE}"
+  # An empty copy would point every later call at no cluster at all.
+  if ! (umask 077; kubectl config view --raw --minify --flatten --context "$ctx" >"${file}.tmp" 2>/dev/null) \
+    || [ ! -s "${file}.tmp" ]; then
+    rm -f -- "${file}.tmp"
+    if [ -n "$created" ]; then
+      rmdir -- "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" 2>/dev/null || true
+      KUBE_AGENTS_RUN_KUBECONFIG_DIR=""
+    fi
+    return 1
+  fi
+  mv -f -- "${file}.tmp" "$file"
+  export KUBECONFIG="$file"
+}
+
+remove_run_kubeconfig() {
+  if [ -n "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ] && [ -d "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ]; then
+    rm -rf -- "$KUBE_AGENTS_RUN_KUBECONFIG_DIR"
+  fi
+  return 0
+}
+
 # Whether this install's cluster is running the Hindsight memory store.
 #
 # Sets LIVE_HINDSIGHT_STATE to one of:
@@ -4364,7 +5514,7 @@ live_hindsight_state() {
     out="$({ trap - ERR; kubectl get "$kind" "$name" -n "$namespace" --context "$expected_ctx" \
       --request-timeout="${KUBECTL_PROBE_REQUEST_TIMEOUT}" --ignore-not-found -o name; } 2>&1)" || rc=$?
     if [ "$rc" -eq 0 ]; then
-      if printf '%s\n' "$out" | grep -qE "(^|/)${name}\$"; then
+      if grep -qE "(^|/)${name}\$" <<<"$out"; then
         LIVE_HINDSIGHT_STATE="present"
         return 0
       fi
@@ -4375,7 +5525,7 @@ live_hindsight_state() {
     # function is entitled to believe -- it can only come from a server that
     # answered -- and it still arrives on older kubectl builds, and for a
     # namespace that does not exist, where --ignore-not-found does not apply.
-    if printf '%s' "$out" | grep -qF 'Error from server (NotFound)'; then
+    if grep -qF 'Error from server (NotFound)' <<<"$out"; then
       absent=$((absent + 1))
       continue
     fi
@@ -4477,7 +5627,29 @@ sys.exit(0 if any(r.get("status") in served for r in revisions) else 1)
 # says the cluster does not exist. The tfvars generator and install.sh's mode
 # settle both ask this, so they cannot disagree about what absence is.
 gke_describe_error_is_not_found() {
-  printf '%s' "${1:-}" | grep -qiE "$GKE_CLUSTER_NOT_FOUND_PATTERN"
+  grep -qiE "$GKE_CLUSTER_NOT_FOUND_PATTERN" <<<"${1:-}"
+}
+
+# Whether $1, the stderr of a failed `gcloud container clusters describe`,
+# says the Kubernetes Engine API is disabled in the target project ($2, by id;
+# $3 its number when known), and in no other. Read as the cluster being
+# absent: nothing can exist there until the apply's google_project_service
+# turns the API on. A refusal that names only another project, or none, is
+# not this answer.
+gke_describe_error_is_api_disabled_for() {
+  local err="${1:-}" project_id="${2:-}" project_number="${3:-}"
+  grep -qiE "$GKE_API_DISABLED_PATTERN" <<<"$err" || return 1
+  local named
+  named="$(grep -oE "$GKE_API_DISABLED_PROJECT_PATTERN" <<<"$err" \
+    | sed -E 's/^API has not been used in project ([a-z0-9-]+) .*$/\1/; s#^consumer: projects/##' | sort -u)"
+  [ -n "$named" ] || return 1
+  local name
+  while IFS= read -r name; do
+    [ "$name" = "$project_id" ] && continue
+    [ -n "$project_number" ] && [ "$name" = "$project_number" ] && continue
+    return 1
+  done <<<"$named"
+  return 0
 }
 
 is_existing_cluster_network_policy_satisfied() {
@@ -4501,6 +5673,201 @@ is_existing_cluster_network_policy_satisfied() {
   return 0
 }
 
+
+# How much of kubectl's stderr a refused Secret read quotes back.
+readonly SECRET_READ_ERR_MAX_BYTES=400
+# The credentials install.env may not carry (PERSIST_SECRETS_ON_DISK=false),
+# which write_tfvars_from_state recovers from the live Secret.
+readonly RECOVERED_SECRET_KEYS="API_SERVER_KEY GEMINI_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY OPENAI_COMPATIBLE_API_KEY SLACK_BOT_TOKEN SLACK_APP_TOKEN SESSION_KV_API_KEY SESSION_KV_SALT"
+
+# recover_secret_keys_from_live_secret CONTEXT exports each RECOVERED_SECRET_KEYS
+# key the environment leaves empty from the live platform agent Secret, and
+# refuses to let a key the live Secret holds be written empty (#6126).
+#
+# One read of the whole Secret, not one per key: a per-key read that failed
+# (a timeout, a dropped connection, an RBAC denial) looked exactly like an
+# absent key, and Terraform then rendered that key empty over the live value.
+# Here only a key missing from a Secret that was read is absent. A Secret that
+# doesn't exist (NotFound: a first install onto an existing cluster) has
+# nothing to recover. Any other failure stops the run, naming the keys it
+# couldn't recover, unless each of them is set in the environment or named in
+# ALLOW_EMPTY_SECRET_KEYS (comma- or space-separated), the one way to accept
+# writing a key empty on purpose.
+#
+# Stopping is for the callers that APPLY, which opt in with
+# KUBE_AGENTS_REQUIRE_SECRET_ANSWER=true beside KUBE_AGENTS_REQUIRE_MEMORY_ANSWER
+# (install.sh and upgrade.sh). A caller that doesn't, uninstall.sh, gets a
+# warning and goes on: a destroy has no use for the keys, and an install has
+# to keep a working way to remove itself.
+#
+# Returns 1 to stop the run; prints why on stderr.
+recover_secret_keys_from_live_secret() {
+  local ctx="$1"
+  local ns="${NAMESPACE:-$DEFAULT_NAMESPACE}"
+  # Through :- first: bash 4+ under set -u rejects ${unset//,/ }.
+  local allow_raw="${ALLOW_EMPTY_SECRET_KEYS:-}"
+  local key missing=() allow=" ${allow_raw//[,$'\t']/ } "
+  LIVE_SECRET_NONEMPTY_KEYS=""
+  for key in $RECOVERED_SECRET_KEYS; do
+    [ -n "${!key:-}" ] || missing+=("$key")
+  done
+  # Every key already in the environment: nothing to read, so an operator
+  # whose RBAC can't read Secrets can still run by exporting the keys.
+  [ "${#missing[@]}" -gt 0 ] || return 0
+
+  local err_file secret_json read_rc=0
+  err_file="$(mktemp)"
+  # trap - ERR: install.sh runs an inherited ERR trap (set -E); a failed read
+  # is handled below, not by the trap. --request-timeout bounds a context
+  # whose cluster black-holes TCP.
+  secret_json="$(trap - ERR; kubectl get secret "${PLATFORM_AGENT_SECRET}" -n "$ns" \
+    --context "$ctx" --request-timeout="${KUBECTL_PROBE_REQUEST_TIMEOUT}" \
+    -o json 2>"$err_file")" || read_rc=$?
+  local read_err
+  read_err="$(head -c "$SECRET_READ_ERR_MAX_BYTES" "$err_file" | tr '\n' ' ')"
+  rm -f "$err_file"
+
+  if [ "$read_rc" -ne 0 ]; then
+    # This Secret's own 404 only: kubectl prints (NotFound) for any 404,
+    # including a proxy or gateway in front of the API server.
+    if [[ "$read_err" == *"secrets \"${PLATFORM_AGENT_SECRET}\" not found"* ]]; then
+      return 0
+    fi
+    if ! is_truthy "${KUBE_AGENTS_REQUIRE_SECRET_ANSWER:-false}"; then
+      print_warning "Could not read the live '${PLATFORM_AGENT_SECRET}' Secret (${read_err:-exit ${read_rc}}); going on without its keys." >&2
+      return 0
+    fi
+    local unknown=()
+    for key in ${missing[@]+"${missing[@]}"}; do
+      [[ "$allow" == *" ${key} "* ]] || unknown+=("$key")
+    done
+    [ "${#unknown[@]}" -gt 0 ] || return 0
+    print_error "Could not read the live '${PLATFORM_AGENT_SECRET}' Secret in '${ns}' to recover ${unknown[*]-}: ${read_err:-kubectl exited ${read_rc}}" >&2
+    print_error "Going on would write those keys empty over their live values. Re-run once the cluster answers, export the keys yourself, or name the ones to leave empty in ALLOW_EMPTY_SECRET_KEYS." >&2
+    return 1
+  fi
+
+  # KEY<TAB>value lines for the listed keys the Secret holds, decoded here so
+  # a value that isn't base64 fails the read rather than recovering garbage.
+  local decoded
+  if ! decoded="$(trap - ERR; printf '%s' "$secret_json" | python3 -c '
+import base64, json, sys
+keys = sys.argv[1].split()
+data = (json.load(sys.stdin).get("data") or {})
+for k in keys:
+    if k in data:
+        v = base64.b64decode(data[k], validate=True).decode()
+        if "\n" in v or "\t" in v:
+            sys.exit("value of %s holds a tab or newline" % k)
+        print(k + "\t" + v)
+' "${missing[*]-}")"; then
+    if ! is_truthy "${KUBE_AGENTS_REQUIRE_SECRET_ANSWER:-false}"; then
+      print_warning "Could not decode the live '${PLATFORM_AGENT_SECRET}' Secret's keys; going on without them." >&2
+      return 0
+    fi
+    print_error "Could not decode the live '${PLATFORM_AGENT_SECRET}' Secret's keys; going on would write them empty." >&2
+    return 1
+  fi
+
+  local val
+  while IFS=$'\t' read -r key val; do
+    [ -n "$key" ] || continue
+    if [ -n "$val" ]; then
+      export "${key}=${val}"
+      LIVE_SECRET_NONEMPTY_KEYS="${LIVE_SECRET_NONEMPTY_KEYS} ${key}"
+      print_info "Recovered ${key} from the live '${PLATFORM_AGENT_SECRET}' Secret (install.env does not persist it)."
+    fi
+  done <<<"$decoded"
+
+  return 0
+}
+
+# The guard, run just before the generator renders: a key the live Secret held
+# non-empty (LIVE_SECRET_NONEMPTY_KEYS, set by the recovery above) may only be
+# replaced by a non-empty value, unless ALLOW_EMPTY_SECRET_KEYS names it. It
+# checks the values as they will be rendered, so a later change between the
+# recovery and the render can't reopen #6126 without failing here.
+refuse_blanking_live_secret_keys() {
+  local allow_raw="${ALLOW_EMPTY_SECRET_KEYS:-}"
+  local key allow=" ${allow_raw//[,$'\t']/ } "
+  for key in ${LIVE_SECRET_NONEMPTY_KEYS:-}; do
+    if [ -z "${!key:-}" ] && [[ "$allow" != *" ${key} "* ]]; then
+      print_error "${key} is set in the live '${PLATFORM_AGENT_SECRET}' Secret but would be written empty; refusing. Name it in ALLOW_EMPTY_SECRET_KEYS to empty it on purpose." >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+# What ENABLE_GVISOR means for an install that already exists, read the same
+# way by every caller that re-renders one: the Terraform variables below and
+# install.sh's control panel. A set, non-empty ENABLE_GVISOR wins, from
+# install.env, the environment or a flag. With no key, the answer is what the
+# cluster runs, not a default: install.sh defaults a fresh install ON, and a
+# fallback of false here planned the destruction of a Standard install's
+# gVisor pool on the next upgrade whenever its install.env lacked the line.
+# The Terraform state answers first, for both shapes: the gVisor pool on
+# Standard, the agent release's runtimeClassName on Autopilot. With no state,
+# Standard lists its node pools; Autopilot has none to list and keeps the
+# sandbox, since a fresh install defaults it on and only an explicit
+# ENABLE_GVISOR="false" may turn it off. A cluster that does not exist yet has nothing
+# to read; install.sh exports its own default before reaching here, and
+# uninstall.sh exports false, so neither falls through to the probe.
+# Prints true or false on stdout; everything it says goes to stderr.
+resolve_existing_install_gvisor() { # <project> <cluster> <location> [cluster_mode]
+  local project="$1" cluster="$2" location="$3" mode="${4:-}"
+  if [ -n "${ENABLE_GVISOR:-}" ]; then
+    printf '%s' "$ENABLE_GVISOR"
+    return 0
+  fi
+  # The Terraform state first: it is what the apply will diff against, and it
+  # answers for both shapes (the pool on Standard, the release's
+  # runtimeClassName on Autopilot).
+  local recorded
+  recorded="$(tf_state_runs_gvisor "$project" "$cluster")"
+  if [ "$recorded" = "true" ]; then
+    print_info "install.env has no ENABLE_GVISOR; this install's Terraform state runs the agent sandboxed (gVisor), so this run keeps it. Add ENABLE_GVISOR=\"true\" to install.env to say so." >&2
+    printf 'true'
+    return 0
+  fi
+  # A state that holds the release and no sandbox answers for either shape: a
+  # live pool it does not record is not this install's to plan around.
+  if [ "$recorded" = "false" ]; then
+    printf 'false'
+    return 0
+  fi
+  if [ -z "$mode" ]; then
+    local autopilot
+    autopilot="$(trap - ERR; gcloud container clusters describe "$cluster" --location "$location" \
+      --project "$project" --format="value(autopilot.enabled)" 2>/dev/null || true)"
+    case "${autopilot//[[:space:]]/}" in
+      True|true) mode="autopilot" ;;
+      *) mode="standard" ;;
+    esac
+  fi
+  if [ "$mode" = "autopilot" ]; then
+    # No state to read. Autopilot has no pool to list, and a fresh install
+    # defaults the sandbox on (install.defaults.env DEFAULT_ENABLE_GVISOR), so
+    # the sandbox stays on: only an explicit ENABLE_GVISOR="false" turns it off.
+    print_warning "install.env has no ENABLE_GVISOR and this install's Terraform state could not be read or records no release, so this run keeps the agent sandboxed on Autopilot cluster '${cluster}'. If it runs on the standard runtime on purpose, add ENABLE_GVISOR=\"false\" to install.env." >&2
+    printf 'true'
+    return 0
+  fi
+  local pool="${GVISOR_POOL_NAME:-$DEFAULT_GVISOR_POOL_NAME}" pools rc=0
+  pools="$(trap - ERR; gcloud container node-pools list --cluster "$cluster" --location "$location" \
+    --project "$project" --format="value(name)" 2>/dev/null)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    print_warning "install.env has no ENABLE_GVISOR, and the node pools of '${cluster}' could not be listed to tell whether it runs the gVisor pool '${pool}'. Reading it as off; the apply refuses to destroy a gVisor pool it finds in state. Add ENABLE_GVISOR=\"true\" or \"false\" to install.env to say which." >&2
+    printf 'false'
+    return 0
+  fi
+  if grep -Fxq "$pool" <<<"$pools"; then
+    print_info "install.env has no ENABLE_GVISOR; cluster '${cluster}' runs the gVisor pool '${pool}', so this run keeps it. Add ENABLE_GVISOR=\"true\" to install.env to say so." >&2
+    printf 'true'
+  else
+    printf 'false'
+  fi
+}
 
 # Writes the terraform.tfvars the full-install composition consumes, from the
 # install.env variable set in the environment (load it first). The same
@@ -4591,7 +5958,18 @@ write_tfvars_from_state() {
     describe_err="$({ gcloud container clusters describe "${CLUSTER_NAME}" \
       --location "${REGION}" --project "${PROJECT_ID}" \
       --format="value(name)" 2>&1 >/dev/null || true; })"
-    if ! gke_describe_error_is_not_found "$describe_err"; then
+    # The refusal may name the project by number; the front doors that reach
+    # this generator before main() exports PROJECT_NUMBER (the menu, upgrade,
+    # uninstall) resolve it here, and only for a refusal of that shape.
+    local probe_number="${PROJECT_NUMBER:-}"
+    if [ -z "$probe_number" ] && grep -qiE "$GKE_API_DISABLED_PATTERN" <<<"$describe_err"; then
+      probe_number="$(trap - ERR; gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)' 2>/dev/null || true)"
+    fi
+    if gke_describe_error_is_api_disabled_for "$describe_err" "${PROJECT_ID}" "${probe_number}"; then
+      # A fresh project: the Kubernetes Engine API is off, so no cluster can
+      # be there, and the apply enables the API before it creates one.
+      print_info "The Kubernetes Engine API is not enabled in project '${PROJECT_ID}' yet, so no cluster exists there; the apply enables it."
+    elif ! gke_describe_error_is_not_found "$describe_err"; then
       print_error "Could not probe cluster '${CLUSTER_NAME}': ${describe_err:-unknown gcloud failure}"
       print_info "Refusing to guess between creating and adopting — a wrong guess can plan a live cluster's replacement. Fix the gcloud error and re-run."
       return 1
@@ -4644,6 +6022,7 @@ write_tfvars_from_state() {
     # shellcheck disable=SC2086
     gcloud container clusters get-credentials "${CLUSTER_NAME}" --location "${REGION}" \
       --project "${PROJECT_ID}" $GKE_DNS_ENDPOINT_FLAG >/dev/null 2>&1 || true
+    isolate_kubeconfig || true
   fi
 
   # install.env does not always carry the credentials: PERSIST_SECRETS_ON_DISK=false
@@ -4654,40 +6033,24 @@ write_tfvars_from_state() {
   # re-install must keep the live salt: regenerating it re-anonymises every
   # chat user, severing their past sessions from their future ones.
   #
-  # Only when kubectl's CURRENT context is this install's cluster (the name
-  # get-credentials writes — set just above for adoption, and by upgrade.sh
-  # and uninstall.sh before they generate). A stale context pointing at some
-  # other install would otherwise silently donate that environment's
-  # credentials to this one.
-  local secret_key secret_val
-  local expected_ctx
-  expected_ctx="$(gke_context_name)"
-  if command -v kubectl >/dev/null 2>&1 &&
-    [ "$(kubectl config current-context 2>/dev/null || true)" = "$expected_ctx" ]; then
-    for secret_key in API_SERVER_KEY GEMINI_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY OPENAI_COMPATIBLE_API_KEY SLACK_BOT_TOKEN SLACK_APP_TOKEN SESSION_KV_API_KEY SESSION_KV_SALT; do
-      [ -z "${!secret_key:-}" ] || continue
-      # Every stage exits 0 on its own (|| true inside the substitution):
-      # install.sh runs an inherited ERR trap (set -E), and a failing kubectl
-      # here — no cluster yet, stale context — must be a silent no-op, not a
-      # trap-and-abort the outer || can never see. --request-timeout bounds
-      # the other stale-context failure mode: a context whose cluster was
-      # just destroyed black-holes TCP instead of refusing, and eight keys
-      # times a hung connect stalls the install for minutes.
-      secret_val="$({ kubectl get secret "${PLATFORM_AGENT_SECRET}" -n "${NAMESPACE:-$DEFAULT_NAMESPACE}" \
-        --context "$expected_ctx" \
-        --request-timeout="${KUBECTL_PROBE_REQUEST_TIMEOUT}" \
-        -o jsonpath="{.data.${secret_key}}" 2>/dev/null || true; } | base64 --decode 2>/dev/null || true)"
-      if [ -n "$secret_val" ]; then
-        export "${secret_key}=${secret_val}"
-        print_info "Recovered ${secret_key} from the live '${PLATFORM_AGENT_SECRET}' Secret (install.env does not persist it)."
-      fi
-    done
+  # Only when the probe above found the cluster: a confirmed-absent cluster
+  # has no Secret, and a kubeconfig context left behind by an uninstall would
+  # otherwise send the read to an endpoint that is gone and stop a fresh
+  # install. The read names this install's context, so it can only reach this
+  # cluster, whatever current-context says (get-credentials above is
+  # best-effort, and a shared kubeconfig can be switched underneath). A
+  # context that is missing then fails the read, which stops an applying run.
+  LIVE_SECRET_NONEMPTY_KEYS=""
+  if [ "$cluster_exists" = "true" ] && command -v kubectl >/dev/null 2>&1; then
+    recover_secret_keys_from_live_secret "$(gke_context_name)" || return 1
   fi
 
   # MEMORY is the one key whose absence from install.env costs DATA rather than
   # re-creatable infrastructure. Every other key the generator defaults --
-  # ENABLE_GVISOR, ENABLE_GKE_BACKUP_PLAN, ENABLE_STOCKOUT_INVESTIGATOR and the
-  # rest -- names something Terraform can build again; this one names the
+  # ENABLE_GKE_BACKUP_PLAN, ENABLE_STOCKOUT_INVESTIGATOR and the rest -- names
+  # something Terraform can build again (ENABLE_GVISOR, also read from the live
+  # install, does so for the sandbox rather than for data:
+  # resolve_existing_install_gvisor); this one names the
   # hindsight-postgresql StatefulSet and the volume holding the database. So it
   # is the one the generator goes and asks the cluster about when nobody told
   # it, rather than taking the project default.
@@ -4828,9 +6191,9 @@ write_tfvars_from_state() {
   # import mutating anything before the confirmation (or on a dry run).
   # With no key and no PEM, defer the minter loudly rather than wedge.
   local enable_github_minter="false"
-  # A GitLab install has no GitHub App: the GitOps repository is on GitLab and
-  # the composition refuses the minter beside it.
-  if [ "${GITOPS_FORGE:-${DEFAULT_GITOPS_FORGE:-github}}" = "gitlab" ]; then
+  # A GitLab or Bitbucket install has no GitHub App: the GitOps repository is
+  # on that forge and the composition refuses the minter beside it.
+  if [ "${GITOPS_FORGE:-${DEFAULT_GITOPS_FORGE:-github}}" != "github" ]; then
     :
   elif [ -n "${GITOPS_ORG:-}" ] && [ -n "${GITOPS_REPO:-}" ] && [ -n "${GITHUB_APP_ID:-}" ]; then
     local minter_key_version=""
@@ -4840,7 +6203,9 @@ write_tfvars_from_state() {
       enable_github_minter="true"
     else
       print_warning "GitHub minter deferred: its KMS signing key has no ENABLED version, no App private key PEM is at hand (GITHUB_PEM_PATH), and a minter deployed without the key never passes readiness."
-      print_info "Provide the PEM via --github-pem-path (or pre-import the key into Cloud KMS: https://github.com/abcxyz/github-token-minter) and re-run — the next run adds the minter to the existing install."
+      print_minter_restore_advice "${KMS_KEY:-$DEFAULT_KMS_KEY}" "${KMS_KEYRING:-$DEFAULT_KMS_KEYRING}" \
+        "$(derive_kms_location "${REGION}")" "${PROJECT_ID}" ||
+        print_info "Provide the PEM via --github-pem-path (or pre-import the key into Cloud KMS: https://github.com/abcxyz/github-token-minter) and re-run — the next run adds the minter to the existing install."
     fi
   fi
 
@@ -4856,23 +6221,19 @@ write_tfvars_from_state() {
   # module for one there fails the plan. Deriving both from the probed
   # cluster_mode keeps --enable-gvisor=true meaning the same thing on either shape.
   #
-  # The fallback stays false even though a fresh install now defaults to the
-  # sandbox. install.sh owns that default and exports ENABLE_GVISOR before
-  # calling this function, so the fallback here
-  # never decides a new install — it only decides the callers that read an
-  # install that already exists. uninstall.sh is the one that matters:
-  # install.env is optional there, and the documented `curl … | bash` teardown
-  # runs from a fresh clone that has none. Defaulting on for that caller would
-  # let the Autopilot version-floor check below abort a destroy, leaving an
-  # install with no working way to remove itself.
-  #
-  # The fallback only reaches the teardown that has no install.env, which is not
-  # the ordinary one — a teardown from the checkout that installed loads an
-  # install.env saying ENABLE_GVISOR="true". uninstall.sh therefore exports false
-  # itself before calling this, and the comment there is where that argument
-  # lives. Do not read the fallback as protecting the teardown on its own.
-  local gvisor_node_pool="false" agent_runtime_class=""
-  if is_truthy "${ENABLE_GVISOR:-false}"; then
+  # With no ENABLE_GVISOR, an existing cluster's own state decides
+  # (resolve_existing_install_gvisor, above), never a default in either
+  # direction. A cluster this run creates has none to read: install.sh exports
+  # its default before calling this, so the false below decides only a caller
+  # that brings neither, and uninstall.sh exports false itself so the
+  # Autopilot version-floor check below can never abort a teardown.
+  local gvisor_node_pool="false" agent_runtime_class="" gvisor_intent="false"
+  if [ "$cluster_exists" = "true" ]; then
+    gvisor_intent="$(resolve_existing_install_gvisor "${PROJECT_ID}" "${CLUSTER_NAME}" "${REGION}" "$cluster_mode")"
+  elif [ -n "${ENABLE_GVISOR:-}" ]; then
+    gvisor_intent="$ENABLE_GVISOR"
+  fi
+  if is_truthy "$gvisor_intent"; then
     agent_runtime_class="gvisor"
     if [ "$cluster_mode" = "standard" ]; then
       gvisor_node_pool="true"
@@ -4927,6 +6288,31 @@ write_tfvars_from_state() {
     print_error "MODEL_MAX_TOKENS='${model_max_tokens}' is not a whole number of tokens. Set a non-negative integer, or leave it empty, in install.env."
     return 1
   fi
+  # The gateway's spend ceiling, checked for the MODEL_MAX_TOKENS reason. Empty
+  # takes the defaults (0, no ceiling), and the period is read only beside an
+  # amount above zero, as it is in the chart. The amount is compared as text:
+  # 0 and 0.0 both mean off, and the variable reaches terraform.tfvars only
+  # when it is on, so an install without a ceiling keeps the file it had.
+  local litellm_budget_usd="${LITELLM_BUDGET_USD:-$DEFAULT_LITELLM_BUDGET_USD}"
+  local litellm_budget_period="${LITELLM_BUDGET_PERIOD:-$DEFAULT_LITELLM_BUDGET_PERIOD}"
+  if ! is_non_negative_decimal "$litellm_budget_usd"; then
+    print_error "LITELLM_BUDGET_USD='${litellm_budget_usd}' is not an amount in US dollars. Set a number at or above 0, such as 25 or 2.50, or leave it empty, in install.env."
+    return 1
+  fi
+  local litellm_budget_on="false"
+  if [[ ! "$litellm_budget_usd" =~ ^0+(\.0+)?$ ]]; then
+    litellm_budget_on="true"
+    # Below the floor the chart's per-replica share rounds to nothing and its
+    # render refuses the value at helm_release apply; refused here instead.
+    if awk -v amount="$litellm_budget_usd" -v floor="$LITELLM_BUDGET_MIN_USD" 'BEGIN { exit !(amount + 0 < floor + 0) }'; then
+      print_error "LITELLM_BUDGET_USD='${litellm_budget_usd}' is under ${LITELLM_BUDGET_MIN_USD} USD, the least a ceiling can be when it is on (the chart splits it across the gateway replicas and renders each share with four decimals). Set 0 for no ceiling, or at least ${LITELLM_BUDGET_MIN_USD}, in install.env."
+      return 1
+    fi
+    if ! is_valid_litellm_budget_period "$litellm_budget_period"; then
+      print_error "LITELLM_BUDGET_PERIOD='${litellm_budget_period}' is not a LiteLLM duration. Set a whole number and s, m, h, d, w or mo, such as 1d, or leave it empty, in install.env."
+      return 1
+    fi
+  fi
   # The daily alert ceilings, checked for the MODEL_MAX_TOKENS reason. An
   # empty key is not written, so the agent image keeps its default for that
   # bucket. No install.defaults.env entry exists for these keys, because
@@ -4952,6 +6338,7 @@ write_tfvars_from_state() {
   # would name the variable after the interview, or after the Day-2 menu has
   # rewritten install.env. Every route to Terraform passes here.
   require_slack_home_channel_policy "${SLACK_HOME_CHANNEL_POLICY:-}" || return 1
+  require_google_chat_home_channel_policy "${GOOGLE_CHAT_HOME_CHANNEL_POLICY:-}" || return 1
   # Checked here for the MODEL_MAX_TOKENS reason: the chart refuses to render
   # openai_compatible without these, and upgrade.sh regenerates without
   # install.sh's interview.
@@ -4967,20 +6354,29 @@ write_tfvars_from_state() {
   # is refused rather than read as off, which would forward requests
   # unredacted while the file says otherwise. While it is off the other three
   # keys are inert, as they are in the chart, and are neither read nor checked.
+  # Empty is unset, the chart's default (on), and is rendered as no enabled
+  # key at all: the chart reads an explicit true as an opt-in that keeps IP
+  # pseudonymisation when no IP action is set, and the default as IP off.
   local redaction_enabled="${LITELLM_REDACTION_ENABLED:-$DEFAULT_LITELLM_REDACTION_ENABLED}"
-  if ! is_bool_spelling "$redaction_enabled"; then
+  if [ -n "$redaction_enabled" ] && ! is_bool_spelling "$redaction_enabled"; then
     print_error "LITELLM_REDACTION_ENABLED='${redaction_enabled}' is neither true nor false. Fix it in install.env."
     return 1
   fi
+  local redaction_on="false"
+  if [ -z "$redaction_enabled" ] || is_truthy "$redaction_enabled"; then
+    redaction_on="true"
+  fi
   local redaction_ip_action="" redaction_rules="[]"
-  if is_truthy "$redaction_enabled"; then
+  if [ "$redaction_on" = "true" ]; then
     redaction_ip_action="${LITELLM_REDACTION_IP_ACTION:-$DEFAULT_LITELLM_REDACTION_IP_ACTION}"
-    if ! is_valid_redaction_ip_action "$redaction_ip_action"; then
+    # Empty is unset, the chart's default: "off" at the gateway while enabled
+    # is unset, "pseudonym" while it is true.
+    if [ -n "$redaction_ip_action" ] && ! is_valid_redaction_ip_action "$redaction_ip_action"; then
       print_error "LITELLM_REDACTION_IP_ACTION='${redaction_ip_action}' is not one of mask, pseudonym, off. Fix it in install.env."
       return 1
     fi
     if [ -n "${LITELLM_REDACTION_RULES:-}" ]; then
-      redaction_rules="$(hcl_redaction_rules "$LITELLM_REDACTION_RULES")" || return 1
+      redaction_rules="$(trap - ERR; hcl_redaction_rules "$LITELLM_REDACTION_RULES")" || return 1
     fi
   fi
   # The scoped service account pool, for the same reason: a misspelt switch
@@ -4993,6 +6389,10 @@ write_tfvars_from_state() {
     print_error "SCOPED_SA_POOL_ENABLED='${scoped_pool_enabled}' is neither true nor false. Fix it in install.env."
     return 1
   fi
+  if [ -n "${DISALLOW_SECRETS_READ:-}" ] && ! is_bool_spelling "$DISALLOW_SECRETS_READ"; then
+    print_error "DISALLOW_SECRETS_READ='${DISALLOW_SECRETS_READ}' is neither true nor false. Fix it in install.env."
+    return 1
+  fi
   require_scoped_sa_pool_max_accounts "${SCOPED_SA_POOL_MAX_ACCOUNTS:-}" || return 1
   # The same reason, with a sharper edge: read as off, a misspelt value
   # revokes the gateway's role on the serving project at the next apply, and
@@ -5003,19 +6403,31 @@ write_tfvars_from_state() {
     print_error "VERTEX_MANAGE_SERVING_PROJECT='${vertex_manage_serving_project}' is neither true nor false. Fix it in install.env."
     return 1
   fi
-  # The mode, for the MODEL_MAX_TOKENS reason: upgrade.sh and the Day-2 menu
-  # regenerate from install.env without install.sh's check, and the variable's
-  # validation would otherwise refuse it at plan, naming neither the key nor
-  # the file.
-  local platform_agent_mode="${PLATFORM_AGENT_MODE:-$DEFAULT_PLATFORM_AGENT_MODE}"
-  if ! is_valid_platform_agent_mode "$platform_agent_mode"; then
-    print_error "PLATFORM_AGENT_MODE='${platform_agent_mode}' is not one of today, next. Fix it in install.env."
+  local chat_manage_project="${CHAT_MANAGE_PROJECT:-$DEFAULT_CHAT_MANAGE_PROJECT}"
+  if ! is_bool_spelling "$chat_manage_project"; then
+    print_error "CHAT_MANAGE_PROJECT='${chat_manage_project}' is neither true nor false. Fix it in install.env."
     return 1
   fi
-  # The data volume size, for the same reason.
+  # The same again: read as off, a misspelt value leaves the release's
+  # upgrade_install off, and the apply it was set to rescue fails with the
+  # "cannot re-use a name" it was set to prevent, naming nothing (#4108).
+  local helm_upgrade_install="${HELM_UPGRADE_INSTALL:-$DEFAULT_HELM_UPGRADE_INSTALL}"
+  if ! is_bool_spelling "$helm_upgrade_install"; then
+    print_error "HELM_UPGRADE_INSTALL='${helm_upgrade_install}' is neither true nor false. Fix it in install.env."
+    return 1
+  fi
+  # The data volume size, for the MODEL_MAX_TOKENS reason: upgrade.sh and the
+  # Day-2 menu regenerate from install.env without install.sh's check, and
+  # the variable's validation would otherwise refuse it at plan, naming
+  # neither the key nor the file.
   local platform_agent_storage_size="${PLATFORM_AGENT_STORAGE_SIZE:-$DEFAULT_PLATFORM_AGENT_STORAGE_SIZE}"
   if ! is_valid_platform_agent_storage_size "$platform_agent_storage_size"; then
     print_error "PLATFORM_AGENT_STORAGE_SIZE='${platform_agent_storage_size}' is not a whole number of Mi, Gi or Ti above zero and at most 64Ti, for example 80Gi. Fix it in install.env, or on a first install, in the value this shell exports."
+    return 1
+  fi
+  local platform_agent_sizing_profile="${PLATFORM_AGENT_SIZING_PROFILE:-$DEFAULT_PLATFORM_AGENT_SIZING_PROFILE}"
+  if ! is_valid_platform_agent_sizing_profile "$platform_agent_sizing_profile"; then
+    print_error "PLATFORM_AGENT_SIZING_PROFILE='${platform_agent_sizing_profile}' must be one of small, medium, fleet, or auto (empty defaults to '${DEFAULT_PLATFORM_AGENT_SIZING_PROFILE}'). Fix it in install.env, or on a first install, in the value this shell exports."
     return 1
   fi
   # Refused when the web console is on and the operator has accepted an
@@ -5053,6 +6465,7 @@ write_tfvars_from_state() {
   # Published for the front doors' ERR traps: the partial file below is mode
   # 600 and holds every secret this run was given, and it sits one character
   # from the real terraform.tfvars. Cleared after the mv succeeds.
+  refuse_blanking_live_secret_keys || { umask "$old_umask"; return 1; }
   TFVARS_TMP_FILE="${dest}.tmp"
   {
     echo "# Generated by the kube-agents installer from install.env — regenerated on every"
@@ -5067,6 +6480,11 @@ write_tfvars_from_state() {
     echo "agent_service_account_id         = $(hcl_str "${PLATFORM_AGENT_GSA_NAME:-$DEFAULT_PLATFORM_AGENT_GSA_NAME}")"
     echo "github_minter_service_account_id = $(hcl_str "${GITHUB_MINTER_GSA_NAME:-$DEFAULT_GITHUB_MINTER_GSA_NAME}")"
     echo "litellm_service_account_id       = $(hcl_str "${LITELLM_GSA_NAME:-$DEFAULT_LITELLM_GSA_NAME}")"
+    if [ -n "${CHAT_GSA_NAME:-}" ]; then
+      echo "chat_service_account_id          = $(hcl_str "$CHAT_GSA_NAME")"
+    fi
+    echo "# The minter's KSA, the other half of its Workload Identity binding."
+    echo "github_minter_ksa_name           = $(hcl_str "${GITHUB_MINTER_KSA_NAME:-$DEFAULT_GITHUB_MINTER_KSA_NAME}")"
     echo ""
     echo "# GKE database encryption. install.sh's existing-cluster step reads the"
     echo "# same two keys, so a create and an adoption encrypt with one key."
@@ -5121,25 +6539,37 @@ write_tfvars_from_state() {
       echo "alert_daily_limits = {}"
     fi
     echo ""
-    echo "# The PlatformAgent's spec.mode (PLATFORM_AGENT_MODE in install.env). The"
-    echo "# composition passes the chart nothing for \"today\", so its CR carries no mode."
-    echo "platform_agent_mode = $(hcl_str "$platform_agent_mode")"
-    echo ""
     echo "# The PlatformAgent's spec.storage.size (PLATFORM_AGENT_STORAGE_SIZE in"
     echo "# install.env). The composition passes the chart nothing for the default."
     echo "platform_agent_storage_size = $(hcl_str "$platform_agent_storage_size")"
     echo ""
-    echo "# Gateway redaction (LITELLM_REDACTION_* in install.env). The composition"
-    echo "# renders nothing into the chart while enabled is false."
-    if is_truthy "$redaction_enabled"; then
+    echo "# The PlatformAgent's spec.deployment.sizingProfile"
+    echo "# (PLATFORM_AGENT_SIZING_PROFILE in install.env, default auto)."
+    echo "platform_agent_sizing_profile = $(hcl_str "$platform_agent_sizing_profile")"
+    echo ""
+    echo "# Gateway redaction (LITELLM_REDACTION_* in install.env), on by default."
+    echo "# An unset ip_action leaves IP literals alone at the gateway, unless"
+    echo "# enabled is set true, which keeps pseudonymising them."
+    if [ "$redaction_on" = "true" ]; then
       echo "litellm_redaction = {"
-      echo "  enabled     = true"
-      echo "  ip_action   = $(hcl_str "$redaction_ip_action")"
+      if [ -n "$redaction_enabled" ]; then
+        echo "  enabled     = true"
+      fi
+      if [ -n "$redaction_ip_action" ]; then
+        echo "  ip_action   = $(hcl_str "$redaction_ip_action")"
+      fi
       echo "  allow_cidrs = $(hcl_csv_list "${LITELLM_REDACTION_IP_ALLOW_CIDRS:-}")"
       echo "  rules       = ${redaction_rules}"
       echo "}"
     else
       echo "litellm_redaction = { enabled = false }"
+    fi
+    # Only while on, so an install without a ceiling keeps the file it had.
+    if [ "$litellm_budget_on" = "true" ]; then
+      echo ""
+      echo "# The gateway's spend ceiling (LITELLM_BUDGET_USD, LITELLM_BUDGET_PERIOD in"
+      echo "# install.env), split across the gateway's replicas by the chart."
+      echo "litellm_budget = { usd = ${litellm_budget_usd}, period = $(hcl_str "$litellm_budget_period") }"
     fi
     echo ""
     echo "# The scoped service account pool (SCOPED_SA_POOL_ENABLED,"
@@ -5148,6 +6578,9 @@ write_tfvars_from_state() {
     echo "scoped_pool_enabled      = $(hcl_bool "$scoped_pool_enabled")"
     if [ -n "${SCOPED_SA_POOL_MAX_ACCOUNTS:-}" ]; then
       echo "scoped_pool_max_accounts = ${SCOPED_SA_POOL_MAX_ACCOUNTS}"
+    fi
+    if [ -n "${DISALLOW_SECRETS_READ:-}" ]; then
+      echo "disallow_secrets_read    = $(hcl_bool "$DISALLOW_SECRETS_READ")"
     fi
     echo ""
     if is_truthy "${PERSIST_SECRETS_ON_DISK:-$DEFAULT_PERSIST_SECRETS_ON_DISK}"; then
@@ -5174,6 +6607,10 @@ write_tfvars_from_state() {
     if [ "${PLATFORM_AGENT_PERMISSION_SET:-}" = "custom" ]; then
       echo "project_roles  = $(hcl_csv_list "${PLATFORM_AGENT_CUSTOM_ROLES:-}")"
     fi
+    # Beside the set, not in it: the one-permission compute.advice.calendarMode
+    # custom role (ENABLE_CALENDAR_MODE_ADVICE in install.env). Always written,
+    # like enable_gke_backup_plan, so the key absent destroys the role.
+    echo "enable_calendar_mode_advice = $(hcl_bool "${ENABLE_CALENDAR_MODE_ADVICE:-$DEFAULT_ENABLE_CALENDAR_MODE_ADVICE}")"
     echo ""
     echo "# The projects, folders, organisations, Shared VPC hosts and Metrics Scopes"
     echo "# beyond project_id whose GKE clusters get a Cluster Agent, and what to leave"
@@ -5202,10 +6639,13 @@ write_tfvars_from_state() {
       fi
     fi
     echo "enable_google_chat        = $(hcl_bool "${GOOGLE_CHAT_ENABLED:-$DEFAULT_GOOGLE_CHAT_ENABLED}")"
+    echo "chat_project_id           = $(hcl_str "${CHAT_PROJECT_ID:-}")"
+    echo "chat_manage_project       = $(hcl_bool "$chat_manage_project")"
     echo "chat_topic_name           = $(hcl_str "$chat_topic")"
     echo "chat_subscription_name    = $(hcl_str "$chat_sub")"
     echo "google_chat_allowed_users = $(hcl_csv_list "${ALLOWED_USERS:-}")"
     echo "google_chat_home_channel  = $(hcl_str "${GOOGLE_CHAT_HOME_CHANNEL:-}")"
+    echo "google_chat_home_channel_policy = $(hcl_str "${GOOGLE_CHAT_HOME_CHANNEL_POLICY:-}")"
     echo "google_chat_mode          = $(hcl_str "${GOOGLE_CHAT_MODE:-$DEFAULT_GOOGLE_CHAT_MODE}")"
     echo ""
     echo "enable_slack            = $(hcl_bool "${SLACK_ENABLED:-$DEFAULT_SLACK_ENABLED}")"
@@ -5230,6 +6670,19 @@ write_tfvars_from_state() {
       if [ -n "${GITOPS_CA_SECRET:-}" ]; then
         echo "gitlab_ca_secret_name     = $(hcl_str "${GITOPS_CA_SECRET}")"
       fi
+    elif [ "${GITOPS_FORGE:-}" = "bitbucket" ] || [ "${GITOPS_FORGE:-}" = "bitbucket-datacenter" ]; then
+      # A Bitbucket install, Cloud or Data Center: the neutral variables.
+      # GITOPS_REPO is workspace/slug on Cloud and KEY/slug on Data Center.
+      echo "gitops_forge              = $(hcl_str "${GITOPS_FORGE}")"
+      echo "gitops_host               = $(hcl_str "${GITOPS_HOST:-}")"
+      echo "gitops_repo_path          = $(hcl_str "${GITOPS_REPO:-}")"
+      echo "gitops_token_secret_name  = $(hcl_str "${GITLAB_TOKEN_SECRET:-${DEFAULT_BITBUCKET_TOKEN_SECRET:-bitbucket-forge-token}}")"
+      if [ -n "${GITOPS_CA_SECRET:-}" ]; then
+        echo "gitops_ca_secret_name     = $(hcl_str "${GITOPS_CA_SECRET}")"
+      fi
+      if [ -n "${GITOPS_IDENTITY:-}" ]; then
+        echo "gitops_identity           = $(hcl_str "${GITOPS_IDENTITY}")"
+      fi
     elif [ -n "${GITOPS_ORG:-}" ] && [ -n "${GITOPS_REPO:-}" ]; then
       echo "github_repo = $(hcl_str "${GITOPS_ORG}/${GITOPS_REPO}")"
       # A GitHub Enterprise Server: the composition declares the github forge
@@ -5250,8 +6703,27 @@ write_tfvars_from_state() {
     if [ -n "${KMS_KEY:-}" ]; then
       echo "github_minter_kms_key = $(hcl_str "${KMS_KEY}")"
     fi
+    # An unlabelled minter key this run named explicitly, which lifecycle.sh
+    # adopts as this install's own and the apply labels (confirm_minter_key_owner).
+    if [ -n "${MINTER_ADOPT_KEY:-}" ]; then
+      echo "github_minter_adopt_unlabelled_kms_key = $(hcl_str "${MINTER_ADOPT_KEY}")"
+    fi
+    # The one minter key lifecycle.sh may adopt from another install, or from
+    # outside any install, as <keyring>/<key> (#3504). Unset adopts only this
+    # install's own.
+    if [ -n "${MINTER_SHARED_KEY:-}" ]; then
+      echo "github_minter_shared_kms_key = $(hcl_str "${MINTER_SHARED_KEY}")"
+    fi
     echo ""
     echo "enable_gke_backup_plan = $(hcl_bool "${ENABLE_GKE_BACKUP_PLAN:-$DEFAULT_ENABLE_GKE_BACKUP_PLAN}")"
+    echo ""
+    # Read from install.env (or the environment) only: no flag or interview
+    # question sets it, so install.sh exports nothing over it. See the variable.
+    echo "helm_upgrade_install = $(hcl_bool "$helm_upgrade_install")"
+    echo ""
+    # The same: install.env (or the environment) only. Unset, or any spelling
+    # is_truthy does not take, renders false, the stop's default.
+    echo "card_stop_enabled = $(hcl_bool "${CARD_STOP_ENABLED:-}")"
     echo ""
     echo "# The CRD defaults dashboardEnabled to true; the installer has always"
     echo "# defaulted it to false and asks. Memory settings mirror --memory."

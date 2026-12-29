@@ -16,8 +16,10 @@ server is what stops serving a removed version — node pools do not enter into 
 Read-only against every repository. It reads one revision of each through the credential
 broker's `/v1/vcs/snapshot` into a temporary directory of its own, with no history, and
 deletes it after the read. The broker chooses the credential by the repository's role, so
-a managed, a context and a public repository are all read. The broker refuses a whole
-tree over its snapshot ceiling, and that repository is listed under errors. When
+a managed, a context and a public repository are all read. A tree over the broker's
+snapshot ceiling is read in parts: the refusal names the entries below it, and the scan
+takes those that hold manifests, in at most NARROW_SNAPSHOT_CAP snapshots after the refused
+one; a part it could not read is listed as not read and sets exit code 1. When
 CREDENTIAL_PROXY_URL is not set (a run outside the pod), it reads GitHub repositories
 through a leased checkout on the shared volume, under a lease of its own, so the reset
 that positions that checkout on the base branch never touches the session's working tree,
@@ -58,6 +60,7 @@ sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 
 import gitops_workspace  # noqa: E402
 import vcs_client  # noqa: E402
+import workspace_paths  # noqa: E402
 
 # The lease owner name written beside a directory-mode checkout, so a stale
 # lease names the skill that took it, and the prefix that makes the scan's lease
@@ -95,12 +98,65 @@ SECONDS_PER_HOUR = 3600.0
 
 # Bounds on what the scan reads from one repository, so a repository nobody sized
 # cannot fill its context. Both are reported when they bite; a capped scan is a
-# partial scan and the section says so. Through the broker, its snapshot ceiling
-# applies first, to the whole tree: a repository over it is not scanned at all.
+# partial scan and the section says so.
 DEFAULT_MAX_FILES = 5000
 DEFAULT_MAX_BYTES = 64 << 20
 STOPPED_MAX_FILES = "maxFiles"
 STOPPED_MAX_BYTES = "maxBytes"
+
+# A tree over the broker's snapshot ceiling is read in parts. The refusal names
+# the entries one level down, each with what a snapshot of it measures and its
+# count of manifest files; the scan asks for the entries that hold manifests,
+# as many to a snapshot as fit under the ceiling, and asks for an entry over
+# the ceiling alone, so its own refusal names the entries below it. Each
+# snapshot is a broker clone of a large revision, so one repository takes at
+# most NARROW_SNAPSHOT_CAP of them after the refused whole-tree one; what is
+# left is listed as not read and the exit code is 1. The two path bounds are
+# the broker's MAX_SNAPSHOT_PATHS and MAX_SNAPSHOT_PATHS_BYTES (each path and
+# its separator), and CEILING_ENV and MANIFEST_SUFFIXES are its names too;
+# test_api_deprecation_scan holds them equal.
+NARROW_SNAPSHOT_CAP = 16
+NARROW_PATHS_PER_SNAPSHOT = 256
+NARROW_PATH_BYTES_PER_SNAPSHOT = 64 << 10
+# A name the broker refuses in `paths` (its `validate_path`, or longer than
+# its MAX_SNAPSHOT_PATH_BYTES) refuses the whole request, so such an entry is
+# listed as not read on its own and never put in a batch.
+NARROW_PATH_BYTES = 4096
+UNREAD_NAME_TOO_LONG = "its name is longer than the {limit} bytes the broker takes in `paths`"
+ENTRY_TREE = "tree"
+NARROW_PART_NAME = "part-{index}"
+CEILING_ENV = "CREDENTIAL_PROXY_MAX_SNAPSHOT_BYTES"
+# A part is sized to the lower of the broker's ceiling and vcs_client's own
+# unpack bound (SNAPSHOT_MAX_UNPACKED_BYTES). vcs_client sends that bound with
+# each snapshot, so the broker refuses past it with entries; a broker too old
+# to read it serves the part, and the client then refuses it with none.
+UNREAD_OVER_CEILING = (
+    "a file over the {limit}-byte snapshot bound on its own "
+    "(the lower of the broker's {env} and the client's unpack bound)"
+)
+UNREAD_PAST_CAP = "past the cap of {cap} snapshots for one repository"
+UNREAD_NO_LISTING = "refused as too large, and the refusal named no entries below it: {refusal}"
+# The broker decodes its listing with replacement, so a name that is not UTF-8
+# comes back with U+FFFD and names nothing when it is asked for.
+REPLACEMENT_CHARACTER = "\ufffd"
+UNREAD_NOT_UTF8 = "its name is not UTF-8, so the broker's listing could not name it to ask for"
+UNREAD_NO_MEASURE = "the broker's refusal gave no size for it, so it could not be put in a part"
+# The broker marks an entry whose name its listing could not decode as UTF-8
+# with this field, holding why; the scan lists it as not read and never asks
+# for it. The scan's own U+FFFD check stays for a broker too old to mark it.
+ENTRY_UNNAMED = "unnamed"
+# A batch the broker refuses as a whole with PATH_NOT_FOUND (the branch moved
+# and one of its paths is gone), or as too large with no entries to continue
+# from, is asked for again in two halves, each a snapshot inside
+# NARROW_SNAPSHOT_CAP. The halves wait until no other batch or listed subtree
+# is left to ask for, so one bad name costs the cap's last snapshots and not
+# the rest of the tree.
+# A refused entry that stands alone is listed with its own refusal, and what
+# the cap leaves is listed as past it. Any other refusal (authentication, an
+# unavailable broker, a timeout) is not about one entry, and the batch is
+# listed as not read.
+PATH_NOT_FOUND = "PATH_NOT_FOUND"
+UNREAD_PART_ERROR = "its part could not be unpacked: {error}"
 
 # `[v]MAJOR.MINOR[.PATCH][-gke.BUILD]`: the GKE form Phase 1 prints, and the bare
 # minor the removal table and a human's `--target-version 1.27` use. Only the
@@ -137,9 +193,9 @@ SHA_UNKNOWN = "unknown sha"
 
 # Where live usage of deprecated APIs is read, which this script does not do:
 # GKE builds Deprecation Insights from audit logs of what clients actually call.
-# The command is for a human or a later change; `recommender insights list` is
-# not in the agent's gcloud read allowlist and the read-only permission set does
-# not carry the role it needs.
+# `fleet_upgrade_report.py --readiness` and `patch_readiness.py` run this
+# read-only command once per `(project, location)` when `roles/recommender.viewer`
+# is granted; this script stays focused on static manifest scanning.
 DEPRECATION_INSIGHTS_URL = (
     "https://cloud.google.com/kubernetes-engine/docs/deprecations/"
     "viewing-deprecation-insights-and-recommendations"
@@ -171,6 +227,30 @@ HIT_COLUMNS = (
 )
 JSON_INDENT = 2
 NO_REPOS_HEADING = "## No managed repositories configured"
+# A report over this many sources or fewer prints one section for each, as it
+# always has. Over it, the printed report keeps the section of every source
+# that needs attention and counts the clean ones: at 2,000 repositories the
+# clean sections were about 339 KB of the report. The --output file is not
+# shortened.
+FULL_LIST_MOST = 50
+ALL_REPOSITORIES_FLAG = "--all-repositories"
+# A clean section with nothing else to say is this many lines: the heading, a
+# blank, the `Clean:` line, a blank. A partial read, a skipped file or a moved
+# branch adds a line, and that section then needs attention. So does a source
+# in which no manifest was read, whether it holds no file or only files with
+# no Kubernetes document: "clean" would say nothing about it.
+CLEAN_SECTION_LINES = 4
+SOURCES_HEADING = "## Sources"
+SOURCES_SUMMARY = (
+    "{scanned:,} sources scanned, {attention}; {quiet}. Clean here means that at least one "
+    "Kubernetes document was read, none declares an apiVersion removed after {floor} up to {target}, and "
+    "no file was skipped or left unread. Every source that needs attention has its section below. "
+    "The clean ones are counted, not listed: --output writes a file that names each with the "
+    "commit it was read at, and " + ALL_REPOSITORIES_FLAG + " prints a section for each."
+)
+# Each pair is the form for a count of one, then for any other count.
+SOURCES_ATTENTION = ("{count:,} needs attention", "{count:,} need attention")
+SOURCES_QUIET = ("{count:,} source scanned and clean", "{count:,} sources scanned and clean")
 
 # Exit codes: the Phase 1 contract. A repository that could not be read is
 # reported and does not abort the others; the exit code says whether every
@@ -311,6 +391,14 @@ class Snapshot:
     files: dict[str, bytes] = field(default_factory=dict)
     skipped: list[dict] = field(default_factory=list)
     stopped: str | None = None
+    # A tree read in parts: that it was, the commit the whole tree was refused
+    # at, how many snapshots, the revisions the parts were read from (more than
+    # one when the branch moved between them), and the parts not read.
+    in_parts: bool = False
+    refused_revision: str | None = None
+    parts: int = 0
+    revisions: list[str] = field(default_factory=list)
+    unread: list[dict] = field(default_factory=list)
 
 
 def is_manifest_path(path: str) -> bool:
@@ -359,13 +447,178 @@ def read_repo_content(
     remove_stale_scan_copies()
     with tempfile.TemporaryDirectory(prefix=CLONE_DIR_PREFIX, dir=vcs_client.ROOT) as scratch:
         tree = Path(scratch) / SNAPSHOT_TREE_NAME
-        answer = snapshot(repo, into=tree)
+        try:
+            answer = snapshot(repo, into=tree)
+        except vcs_client.VcsError as refused:
+            if refused.code != vcs_client.SNAPSHOT_TOO_LARGE or refused.entries is None or refused.ceiling is None:
+                raise
+            return read_repo_in_parts(
+                repo, refused.entries, refused.ceiling, Path(scratch), snapshot, max_files, max_bytes,
+                revision=refused.revision,
+            )
         sha = answer.get("revision") or None
         # A tree that is gone would read as a clean section with nothing in it.
         if not tree.is_dir():
             raise FileNotFoundError(f"the snapshot of {repo} is not at {tree}")
         read = read_tree(tree, SOURCE_REPO.format(sha=sha or SHA_UNKNOWN), sha, max_files, max_bytes, skip_links=True)
     read.skipped = list(answer.get("skipped") or []) + read.skipped
+    return read
+
+
+def _holds_manifests(entry: dict) -> bool:
+    """An entry the broker counted no manifest files under is left out; one it did not count is not."""
+    return entry.get("manifests") != 0
+
+
+def _name_refusal(path: str) -> str | None:
+    """Why the broker would refuse ``path`` in `paths`, or None when it takes it."""
+    if len(path.encode()) > NARROW_PATH_BYTES:
+        return UNREAD_NAME_TOO_LONG.format(limit=NARROW_PATH_BYTES)
+    if REPLACEMENT_CHARACTER in path:
+        return UNREAD_NOT_UTF8
+    try:
+        workspace_paths.validate_path(path)
+    except workspace_paths.WorkspaceError as refused:
+        return str(refused)
+    return None
+
+
+def _batches(entries: list[dict], ceiling: int) -> list[list[dict]]:
+    """Entries that fit under ``ceiling``, in path order, as few snapshots as their measures allow.
+
+    Each entry's measure counts the tar's start and end, so the sum is never
+    under the measure of the snapshot that asks for them together.
+    """
+    batches: list[list[dict]] = []
+    total = names = 0
+    for entry in sorted(entries, key=lambda e: e["path"]):
+        name = len(entry["path"].encode()) + 1
+        if (
+            not batches
+            or total + entry["bytes"] > ceiling
+            or len(batches[-1]) >= NARROW_PATHS_PER_SNAPSHOT
+            or names + name > NARROW_PATH_BYTES_PER_SNAPSHOT
+        ):
+            batches.append([])
+            total = names = 0
+        batches[-1].append(entry)
+        total += entry["bytes"]
+        names += name
+    return batches
+
+
+def read_repo_in_parts(
+    repo: str,
+    entries: list[dict],
+    ceiling: int,
+    scratch: Path,
+    snapshot: Callable,
+    max_files: int = DEFAULT_MAX_FILES,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    revision: str | None = None,
+) -> Snapshot:
+    """Broker mode, for a tree over the snapshot ceiling: the parts that hold manifests.
+
+    ``entries``, ``ceiling`` and ``revision`` are the refusal's. Every part the
+    scan could not read is listed under ``unread`` with its reason: never a
+    section that reads as whole when it is not.
+    """
+    read = Snapshot(source="", sha=None, in_parts=True, refused_revision=revision or None)
+    limit = min(ceiling, vcs_client.SNAPSHOT_MAX_UNPACKED_BYTES)
+    pending = [entry for entry in entries if _holds_manifests(entry)]
+    total_bytes = 0
+    # Halves of a refused batch, asked for only in a pass that has nothing
+    # else to ask for, so every batch and every subtree a refusal lists is
+    # read first.
+    halves: list[list[dict]] = []
+    requests: list[list[dict]] = []
+    # Each split entry's refusal, so one still queued when the scan stops is
+    # listed with it: the broker refused it once already.
+    refused_with: dict[str, str] = {}
+    while (pending or halves) and not read.stopped:
+        for entry in list(pending):
+            reason = entry.get(ENTRY_UNNAMED) or _name_refusal(entry["path"])
+            if reason is None and (isinstance(entry.get("bytes"), bool) or not isinstance(entry.get("bytes"), int)):
+                reason = UNREAD_NO_MEASURE
+            if reason is not None:
+                pending.remove(entry)
+                read.unread.append({"path": entry["path"], "reason": reason})
+        alone = [entry for entry in pending if entry["bytes"] > limit]
+        requests = _batches([entry for entry in pending if entry["bytes"] <= limit], limit)
+        pending = []
+        for entry in alone:
+            if entry.get("type") == ENTRY_TREE:
+                requests.append([entry])
+            else:
+                read.unread.append(
+                    {"path": entry["path"], "reason": UNREAD_OVER_CEILING.format(limit=limit, env=CEILING_ENV)}
+                )
+        if not requests:
+            requests, halves = halves, []
+        while requests:
+            batch = requests.pop(0)
+            # Checked before the next clone, not only inside `read_tree` after it.
+            if len(read.files) >= max_files:
+                read.stopped = STOPPED_MAX_FILES
+            elif total_bytes >= max_bytes:
+                read.stopped = STOPPED_MAX_BYTES
+            if read.stopped:
+                requests.insert(0, batch)
+                break
+            if read.parts >= NARROW_SNAPSHOT_CAP:
+                read.unread.extend(
+                    {"path": entry["path"], "reason": UNREAD_PAST_CAP.format(cap=NARROW_SNAPSHOT_CAP)} for entry in batch
+                )
+                continue
+            read.parts += 1
+            part = scratch / NARROW_PART_NAME.format(index=read.parts)
+            try:
+                answer = snapshot(repo, paths=[entry["path"] for entry in batch], into=part)
+            except vcs_client.VcsError as refused:
+                if refused.code == vcs_client.SNAPSHOT_TOO_LARGE and refused.entries is not None:
+                    # The entries below every asked path, whatever the batch's size
+                    # (a part can grow past the ceiling when the branch moves).
+                    pending.extend(entry for entry in refused.entries if _holds_manifests(entry))
+                elif len(batch) > 1 and refused.code in (PATH_NOT_FOUND, vcs_client.SNAPSHOT_TOO_LARGE):
+                    half = len(batch) // 2
+                    halves.extend([batch[:half], batch[half:]])
+                    refused_with.update((entry["path"], str(refused)) for entry in batch)
+                elif refused.code == vcs_client.SNAPSHOT_TOO_LARGE and len(batch) == 1:
+                    read.unread.append(
+                        {"path": batch[0]["path"], "reason": UNREAD_NO_LISTING.format(refusal=refused)}
+                    )
+                else:
+                    read.unread.extend({"path": entry["path"], "reason": str(refused)} for entry in batch)
+                continue
+            except OSError as e:
+                # One part's unpack failing (a full scratch volume, say) loses
+                # that part, not the parts already read.
+                shutil.rmtree(part, ignore_errors=True)
+                read.unread.extend(
+                    {"path": entry["path"], "reason": UNREAD_PART_ERROR.format(error=e)} for entry in batch
+                )
+                continue
+            if answer.get("revision") and answer["revision"] not in read.revisions:
+                read.revisions.append(answer["revision"])
+            got = read_tree(
+                part, "", None, max_files - len(read.files), max_bytes - total_bytes, skip_links=True
+            )
+            shutil.rmtree(part, ignore_errors=True)
+            read.files.update(got.files)
+            total_bytes += sum(len(data) for data in got.files.values())
+            read.skipped.extend(list(answer.get("skipped") or []) + got.skipped)
+            read.stopped = got.stopped
+    if read.stopped:
+        read.unread.extend(
+            {"path": entry["path"], "reason": refused_with[entry["path"]]}
+            for batch in requests + halves
+            for entry in batch
+            if entry["path"] in refused_with
+        )
+    # The section names a commit its files came from; the refused one only
+    # when no part was read.
+    read.sha = read.revisions[0] if read.revisions else read.refused_revision
+    read.source = SOURCE_REPO.format(sha=read.sha or SHA_UNKNOWN)
     return read
 
 
@@ -548,6 +801,11 @@ def scan_snapshot(snapshot: Snapshot, in_range: list[Removal], members: list[Mem
         "hits": hits,
         "skipped": skipped,
         "stopped": snapshot.stopped,
+        "in_parts": snapshot.in_parts,
+        "refused_revision": snapshot.refused_revision,
+        "parts": snapshot.parts,
+        "revisions": list(snapshot.revisions),
+        "unread": list(snapshot.unread),
         "error": None,
     }
 
@@ -562,6 +820,11 @@ def error_section(message: str) -> dict:
         "hits": [],
         "skipped": [],
         "stopped": None,
+        "in_parts": False,
+        "refused_revision": None,
+        "parts": 0,
+        "revisions": [],
+        "unread": [],
         "error": message,
     }
 
@@ -607,6 +870,22 @@ def render_section(name: str, section: dict, floor: Version, target: Version) ->
             f"up to {format_version(target)}; {section['files_read']} file(s), "
             f"{section['documents']} document(s) read."
         )
+    if section["in_parts"]:
+        lines.append(
+            f"- read in parts ({section['parts']} snapshot(s)): the whole tree is over the broker's "
+            "snapshot ceiling, so the scan took the parts that hold manifests"
+            + ("" if section["parts"] or section["unread"] else "; no part of it holds one")
+        )
+    refused = section["refused_revision"]
+    if len(section["revisions"]) > 1 or (refused and section["revisions"] and section["revisions"] != [refused]):
+        lines.append(
+            "- the branch moved during the read: "
+            + (f"the whole tree was measured at {refused} and refused; " if refused else "")
+            + "the parts were read from "
+            + MEMBER_SEPARATOR.join(section["revisions"])
+        )
+    for unread in section["unread"]:
+        lines.append(f"- partial: {unread['path']} was not read: {unread['reason']}")
     if section["stopped"]:
         lines.append(
             f"- partial: the scan stopped at the {section['stopped']} cap; "
@@ -618,7 +897,25 @@ def render_section(name: str, section: dict, floor: Version, target: Version) ->
     return lines
 
 
-def render_report(report: dict) -> str:
+def section_is_quiet(section: dict, rendered: list[str]) -> bool:
+    """Whether a source's section plainly says "read whole, nothing found".
+
+    Not one that failed to read, has a hit, read no Kubernetes document at
+    all (no manifest file, or only files that hold none), or
+    carries any line beyond the clean verdict (read in parts, the branch
+    moved, a part unread, a cap reached, a file skipped).
+    """
+    return (
+        not section["error"]
+        and not section["hits"]
+        and section["documents"] > 0
+        and len(rendered) == CLEAN_SECTION_LINES
+    )
+
+
+def render_report(report: dict, all_repositories: bool = False) -> str:
+    """The report as text. Over `FULL_LIST_MOST` sources the clean ones are counted, not listed,
+    unless `all_repositories` asks for every section."""
     floor = tuple(report["floor_version"])
     target = tuple(report["target_version"])
     table = report["table"]
@@ -652,8 +949,29 @@ def render_report(report: dict) -> str:
                 "",
             ]
         )
-    for name, section in report["sources"].items():
-        lines.extend(render_section(name, section, floor, target))
+    sections = [(section, render_section(name, section, floor, target)) for name, section in report["sources"].items()]
+    if len(sections) > FULL_LIST_MOST and not all_repositories:
+        attention = [rendered for section, rendered in sections if not section_is_quiet(section, rendered)]
+        lines.extend(
+            [
+                SOURCES_HEADING,
+                "",
+                SOURCES_SUMMARY.format(
+                    scanned=len(sections),
+                    attention=SOURCES_ATTENTION[0 if len(attention) == 1 else 1].format(count=len(attention)),
+                    quiet=SOURCES_QUIET[0 if len(sections) - len(attention) == 1 else 1].format(
+                        count=len(sections) - len(attention)
+                    ),
+                    floor=format_version(floor),
+                    target=format_version(target),
+                ),
+                "",
+            ]
+        )
+    else:
+        attention = [rendered for _section, rendered in sections]
+    for rendered in attention:
+        lines.extend(rendered)
     lines.extend(
         [
             "---",
@@ -662,9 +980,9 @@ def render_report(report: dict) -> str:
             f"(as of Kubernetes {table['as_of']}, source {table['source_url']}). "
             "Files that did not parse are listed as skipped above and were not scanned. "
             "Live client usage of deprecated APIs is read from the audit log, not from Git: "
-            "`fleet_upgrade_report.py --readiness` reads seven days of it per member, and GKE "
-            f"Deprecation Insights read thirty: {DEPRECATION_INSIGHTS_URL} in the console, or "
-            f"`{DEPRECATION_INSIGHTS_COMMAND}` run by a human; this script does not run it.",
+            "`fleet_upgrade_report.py --readiness` reads seven days of it per member and also "
+            f"reads GKE Diagnosis Insights (`{DEPRECATION_INSIGHTS_COMMAND}`), which read thirty "
+            f"days ({DEPRECATION_INSIGHTS_URL} in the console); this script scans Git manifests only.",
         ]
     )
     return "\n".join(lines)
@@ -719,6 +1037,7 @@ def build_report(
             "hits": sum(len(s["hits"]) for s in sources.values()),
             "skipped": sum(len(s["skipped"]) for s in sources.values()),
             "errors": sum(1 for s in sources.values() if s["error"]),
+            "unread": sum(len(s["unread"]) for s in sources.values()),
         },
     }
 
@@ -765,6 +1084,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-files", type=int, default=DEFAULT_MAX_FILES, help="Manifest files read per source before the scan stops and says so.")
     parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES, help="Bytes read per source before the scan stops and says so.")
     parser.add_argument("--output", help="Path to write the report as JSON.")
+    parser.add_argument(
+        ALL_REPOSITORIES_FLAG,
+        action="store_true",
+        help=f"Print a section for every source when more than {FULL_LIST_MOST} were scanned (the default counts the clean ones).",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -837,7 +1161,7 @@ def main(argv: list[str] | None = None) -> int:
     broker_mode = reads_repos and bool(proxy_endpoint())
     readers = build_readers(args, broker_mode)
     report = build_report(table, floor, target, members, readers)
-    print(render_report(report))
+    print(render_report(report, all_repositories=args.all_repositories))
 
     if args.output:
         try:
@@ -849,7 +1173,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write(f"failed to write {args.output}: {e}\n")
             return EXIT_PARTIAL
 
-    return EXIT_PARTIAL if report["summary"]["errors"] else EXIT_OK
+    return EXIT_PARTIAL if report["summary"]["errors"] or report["summary"]["unread"] else EXIT_OK
 
 
 if __name__ == "__main__":

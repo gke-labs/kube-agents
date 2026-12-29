@@ -19,10 +19,10 @@ if [ -z "$CONTEXT" ]; then
     exit 1
 fi
 
-# AGENT_NAMESPACE is what the scenario harness (scenarios/lib/common.sh) and the E2E
-# suite's fixture both call this, and the suite runs verify.sh in the same breath as its
-# own kubectl probes -- so reading a different variable makes the two disagree on any
-# non-default namespace. Same default either way.
+# AGENT_NAMESPACE is what the scenario harness (tests/e2e/stockout_scenarios/lib/common.sh)
+# and the E2E suite's fixture both call this, and the suite runs verify.sh in the same
+# breath as its own kubectl probes -- so reading a different variable makes the two
+# disagree on any non-default namespace. Same default either way.
 NAMESPACE="${AGENT_NAMESPACE:-kubeagents-system}"
 CLUSTER_NAME="${TARGET_CLUSTER_NAME:-}"
 if [ -z "$CLUSTER_NAME" ]; then
@@ -128,7 +128,7 @@ LOGS="$(kubectl --context="$CONTEXT" logs -n "$NAMESPACE" deployment/platform-ag
 # deduplicated alert — the two outcomes this script exists to catch. Match on what the
 # adapter DID instead.
 ROUTE_LOGS="$(printf '%s\n' "$LOGS" | grep -i -- "$ROUTE_NAME" || true)"
-saw() { printf '%s\n' "$ROUTE_LOGS" | grep -qi -- "$1"; }
+saw() { grep -qi -- "$1" <<<"$ROUTE_LOGS"; }
 
 STATUS=1
 echo ""

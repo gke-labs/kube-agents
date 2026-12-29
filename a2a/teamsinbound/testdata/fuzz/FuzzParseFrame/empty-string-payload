@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"type\":1,\"target\":\"0000000000000000\",\"arguments\":[{\"payload\":\"\"}]}\x1e")

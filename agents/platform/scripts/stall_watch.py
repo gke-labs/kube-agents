@@ -23,7 +23,13 @@ no model. Each tick:
    profile, one the reconciler pruned for ``spec.scope.exclude.clusters`` or
    ``RECONCILE_EXCLUDE`` or has not yet scaffolded, is left unread: the
    exclusion is the operator keeping a model turn off that cluster, and this
-   watch follows the same roster;
+   watch follows the same roster. Under ``spec.mode: next`` the scope
+   publisher's resolved scope names the fleet instead
+   (``fleet_scope_targets.list_scope_clusters``, #5621): the management and
+   explicit projects are listed as above, a member project's clusters come
+   from the publisher's list, a member it holds no list for is held as a
+   failed listing is, and a cluster in scope and not excluded is swept
+   whether or not it has a profile;
 2. per cluster, points a per-cluster kubeconfig at the cluster and lists the
    namespaces that are not system namespaces and not excluded (see "What an
    install can tune" below). The credentials behind that
@@ -32,8 +38,17 @@ no model. Each tick:
    changed; otherwise the kubeconfig is reused, because a ``get-credentials``
    through the shim is a real gcloud run at the credential proxy every time
    and the proxy serves kubectl from its own managed kubeconfig regardless;
-3. per namespace, runs the Cluster Agent's ``stall_report.py --json`` over a
-   bounded list of controller kinds;
+3. per cluster, runs the Cluster Agent's ``stall_report.py`` once, in its
+   cluster mode, over every namespace it reads there and a bounded list of
+   controller kinds: each kind is read once across the cluster (paged, for
+   the kinds the broker pages; one chunked ``kubectl get`` for the rest) and
+   split per namespace, so a cluster costs kinds-plus-one reads rather than
+   that many per namespace. A kind the cluster-wide read could not read whole
+   (the broker cut the reply at its output cap, or the read failed) is read
+   per namespace as before, in the namespaces that asked for it; a cluster
+   read that fails outright is read per namespace throughout. Clusters are
+   read ``SCAN_WORKERS`` at a time, the listing's width, within the broker's
+   admission cap;
 4. diffs the rows against the ledger the previous tick left, and on a new
    stall episode in a namespace hands it to the Session KV server as a
    ``controller-stall`` inject: the route ``k8s-event-watcher`` and the drift
@@ -45,8 +60,12 @@ no model. Each tick:
    attached (docs/designs/stall-watch-inject.md). The watch files no card
    itself: a card it filed would have no session, and so no thread. It finds
    the card by the session that filed it, and from then on a new object in
-   the namespace is a comment on that card, and when every object has
-   cleared the card gets a closing comment and is completed. At most
+   the namespace is a comment on that card, or, once the card has finished,
+   a line in the alert's thread (a ``controller-stall-update`` inject, #8868)
+   for as long as the episode holds, at most ``EPISODE_MAX_AGE_SECONDS``; and
+   when every object has cleared the card gets a closing comment and is
+   completed. The server folds a stall into its workload's open event
+   incident and answers ``folded``: such an episode has no card of its own. At most
    ``MAX_ALERTS_PER_TICK`` alerts are raised per tick; the namespaces past
    that wait for the next one. Chat gets the alert for a new episode, and the
    watch's own lines: a stall cleared, namespaces held for the next tick,
@@ -69,6 +88,14 @@ library, the per-cluster kubeconfigs stay in ``hermes``'s own home where the
 model cannot reach them, and the sandbox image's copy of the script being
 older than the agent image's stops mattering. Nothing here mutates a cluster.
 
+That is the Hermes job. On the helpers profile the script runs instead as a
+script-run task (see "the helpers profile's script-run task" below): the
+parent keeps its ledger in its run record and reads no cluster, and each
+cluster is a ``stall-scan`` script child on helpers-cluster. A child has no
+sandbox and no kubeconfig: its kubectl goes through the worker's broker shims
+(``script_task_exec``), it passes ``stall_report.py --skip-secret-referents``,
+and both read their settings from ``KA_SCHEDULE_SETTINGS_FILE``.
+
 Why a bounded kind list. ``stall_report.py`` defaults to every namespaced kind
 the API server knows, one ``kubectl get`` each, which is right for one
 namespace a user asked about and wrong for a fleet sweep every half hour.
@@ -77,6 +104,37 @@ namespace a user asked about and wrong for a fleet sweep every half hour.
 Pods are left out on purpose: a Pod that cannot start raises the Warning
 reasons the event watcher is gated on, and its owner shows here through its
 own condition or reference.
+
+Why a group wildcard. Config Connector serves some three hundred namespaced
+kinds under groups ending in ``.cnrm.cloud.google.com``, and a managed
+resource whose reconcile fails shows it in two places only: its controller
+does not crash and logs only on the object; it records at most a Warning
+event there, which the event watcher forwards, and it sets the object's own
+``Ready`` condition, which ``stall_report.py``'s stale-condition heuristic
+reads, event or no event. Config Connector's
+``ConfigConnector`` status reports the controller's health, not the managed
+resources'. So the default list carries ``*.cnrm.cloud.google.com``, which
+stands for every served kind in such a group. Listing all of them in every
+namespace would be three hundred reads a namespace, so per cluster the watch
+discovers once which of those kinds have objects and in which namespaces
+(``discover_kinds``: batches of kinds in one ``kubectl get`` over every
+namespace), keeps that in the ledger, redoes it after
+``DISCOVERY_REFRESH_SECONDS`` or when it left kinds unknown, and reads in a
+namespace only the kinds found there, at most ``WILDCARD_KINDS_CAP``. A kind
+discovery could not read, or that appeared since, is held as unread, so its
+rows are never judged absent; a kind that gained its first object between
+refreshes is read from the next refresh. A namespace with more kinds than
+the cap is read in turns: the cap's worth this tick, the next ones the next
+tick, round and round, every kind within a few ticks and never one left out
+for good; the ledger's ``unreadable`` entry for the namespace says so while
+it lasts. The discovery lists every namespace in one request (metadata
+only), but only the namespaces the watch reads reach its record: the system
+namespaces, ``STALL_WATCH_EXCLUDE_NAMESPACES`` and the exempt annotation
+keep theirs out of it. A cluster with no namespace to watch asks for no
+kind, so it gets no discovery: its record stays as it was, and is redone
+when the cluster has a namespace to watch again and the refresh is due. An
+explicit ``STALL_WATCH_KINDS`` replaces the wildcard with the rest of the
+default list, and may name it.
 
 What an install can tune. The CR's ``spec.harness.stallWatch`` reaches this
 script as three variables the operator pins in the managed .env on every
@@ -122,12 +180,16 @@ tick it falls short, and chat hears it once, on the tick the sweep first falls
 short, and once more when the fleet fits in one tick again. On a fleet the
 budget does not cover, a cluster is read across consecutive ticks, so the
 interval the operator has is the ticks a full pass takes, not the schedule;
-the budget entry is where to read it.
+the budget entry is where to read it, and the ledger's ``cluster_timings``
+and ``tick_timing`` entries say what each cluster and the tick cost, so the
+cluster that takes the time and the ticks a pass takes are read from the
+ledger rather than timed by hand.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import http.client
 import json
 import os
@@ -136,6 +198,7 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -148,8 +211,11 @@ from pathlib import Path
 # Siblings in `$HERMES_HOME/scripts`, this script's own directory and therefore
 # already on `sys.path` when the scheduler runs it as a plain subprocess.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import credential_proxy_client  # noqa: E402
+import fleet_scope_targets  # noqa: E402
 import gitops_workspace  # noqa: E402
 import sandbox_exec  # noqa: E402
+import script_task_exec
 from gke_endpoint import dns_endpoint_args  # noqa: E402
 
 # --------------------------------------------------------------------------
@@ -193,6 +259,15 @@ ALL_KINDS = "all"
 EXEMPT_ANNOTATION = "kubeagents.x-k8s.io/stall-watch"
 EXEMPT_VALUE = "exempt"
 EXEMPT_FIELD = "exempt"
+#: The suffix every Config Connector API group ends in
+#: (`sql.cnrm.cloud.google.com`, `pubsub.cnrm.cloud.google.com`, ...).
+KCC_GROUP_SUFFIX = ".cnrm.cloud.google.com"
+#: A kind-list item of the form `*.<group suffix>` stands for every namespaced
+#: kind the cluster serves whose group ends in the suffix. It is expanded per
+#: cluster from the `kubectl api-resources` listing the list is filtered on,
+#: and read only in the namespaces discovery found its objects in.
+GROUP_WILDCARD_PREFIX = "*."
+KCC_KINDS_WILDCARD = GROUP_WILDCARD_PREFIX + KCC_GROUP_SUFFIX[1:]
 #: Controllers whose silent stalls this watch exists for. Per cluster, the
 #: list is cut to what the cluster serves before it is handed to the script.
 DEFAULT_KINDS = (
@@ -203,6 +278,7 @@ DEFAULT_KINDS = (
     "gateways.gateway.networking.k8s.io",
     "httproutes.gateway.networking.k8s.io",
     "certificates.cert-manager.io",
+    KCC_KINDS_WILDCARD,
 )
 KINDS_SEPARATOR = ","
 # Kinds the watch never asks stall_report.py to read, whatever STALL_WATCH_KINDS
@@ -281,14 +357,48 @@ NAMESPACES_ARGV = (
     "{\"" + NAMESPACE_LIST_MARKER + "\\n\"}",
 )
 #: What the credential proxy client writes to stderr when the broker cut a
-#: reply at its output cap. kubectl's exit code still comes back 0.
+#: reply at its output cap. The shim exits 74 with it (an older one exited as
+#: kubectl did), so the listing reads the marker before the exit code.
 PROXY_TRUNCATED_TEXT = "credential proxy output truncated"
 #: The kind list is filtered to what a cluster serves, from one
-#: `kubectl api-resources` per cluster, so a warning from the report script
+#: `kubectl api-resources` per cluster that has a namespace to watch, so a
+#: warning from the report script
 #: about a kind it could not scan is always a failure and never "this cluster
 #: has no cert-manager".
 API_RESOURCES_ARGV = ("kubectl", "api-resources", "--namespaced=true", "--verbs=list", "-o", "name")
 API_RESOURCES_TIMEOUT_SECONDS = 60
+#: Discovery of a wildcard's objects on one cluster: `kubectl get` over a
+#: batch of served kinds and every namespace, one line per object with its
+#: namespace, Kind and apiVersion, which `resource_for` maps back to the
+#: api-resources name. A batch is one proxied command, and kubectl lists its
+#: kinds one request after another inside it. The broker ends a one-shot
+#: kubectl at 60 s (credential_proxy.DEFAULT_KUBECTL_TIMEOUT_SECONDS, noted
+#: with the other caps below), and the fleet-audit collector measured each
+#: list request through the proxy at more than a second on a cluster with the
+#: add-on (kcc_health.py: 230 requests outran its 240 s read). Ten kinds a
+#: batch fits that bound with each request allowed up to 6 s; the add-on's
+#: 300-odd kinds are then thirty commands, DISCOVERY_WORKERS at a time. The
+#: local timeout holds one broker admission wait and one such run.
+DISCOVERY_ARGV = ("kubectl", "get")
+DISCOVERY_FLAGS = ("--all-namespaces", "--no-headers", "-o", "custom-columns=NAMESPACE:.metadata.namespace,KIND:.kind,API:.apiVersion")
+DISCOVERY_BATCH_KINDS = 10
+DISCOVERY_TIMEOUT_SECONDS = 120
+DISCOVERY_COLUMNS = 3
+#: How long a cluster's discovery stands before it is redone, how soon one
+#: that left kinds unknown (a batch that failed or was cut) is retried, and
+#: how many such redos one tick runs, so a fleet's refreshes spread over the
+#: ticks rather than all landing on one. A cluster with no record discovers
+#: at once: nothing of the wildcard's is read there until it does.
+DISCOVERY_REFRESH_SECONDS = 6 * 60 * 60
+DISCOVERY_RETRY_SECONDS = 60 * 60
+DISCOVERY_REFRESHES_PER_TICK = 2
+#: The most wildcard kinds read in one namespace on one tick, the cap the CR
+#: puts on an explicit kind list. A namespace with more is read in turns:
+#: this many this tick, the next ones the next tick, wrapping, so every kind
+#: is read within ceil(kinds / cap) ticks and none is left out by its name.
+#: The kinds not read this tick are held, and the ledger's unreadable entry
+#: for the namespace says so.
+WILDCARD_KINDS_CAP = 20
 #: stall_report.py exits 0 after skipping a kind or the events it could not
 #: read and says so on stderr, naming the resource; such a scan clears no
 #: row of that kind (or no repeating-warnings row, for the events) and every
@@ -323,6 +433,50 @@ CURSOR_KEY = "cursor"
 #: is this old, or until a read the kubeconfig could not serve, after which
 #: the tick fetches once more and retries that one call.
 CREDENTIALS_KEY = "credentials"
+#: Ledger key for each swept cluster's wildcard discovery: {cluster id:
+#: {DISCOVERY_AT_KEY: when, DISCOVERY_KINDS_KEY: {resource: [namespaces with
+#: objects]}, DISCOVERY_UNKNOWN_KEY: [resources it could not read]}}.
+DISCOVERED_KINDS_KEY = "discovered_kinds"
+DISCOVERY_AT_KEY = "at"
+DISCOVERY_KINDS_KEY = "kinds"
+DISCOVERY_UNKNOWN_KEY = "unknown"
+#: Per namespace, where the next tick's window of WILDCARD_KINDS_CAP kinds
+#: starts in that namespace's sorted kind list; absent or stale means 0.
+DISCOVERY_TURN_KEY = "turn"
+#: Ledger key for what each cluster cost to read, one record per cluster the
+#: sweep reached, kept across ticks on the credentials' terms (a cluster the
+#: budget did not reach keeps its last record; one gone from the listing
+#: loses it): {cluster id: {TIMING_AT_KEY: the tick that read it,
+#: TIMING_SECONDS_KEY: wall-clock seconds from its first call to its last,
+#: TIMING_NAMESPACES_KEY: namespaces in the watch's scope (system, excluded
+#: and exempt ones left out), TIMING_SCANS_KEY: namespaces scanned,
+#: TIMING_CUT_KEY: whether the budget stopped the sweep inside it}}. A tick
+#: that resumes a cut cluster at the cursor carries the cut record's seconds
+#: and scans forward, so the record it leaves is the whole pass over the
+#: cluster, not the tick's slice. Scans short of the namespaces without the
+#: cut is a namespace that could not be read, and the unreadable entry says
+#: which; the span from the oldest `at` to the newest, over the schedule, is
+#: how many ticks a full pass takes; the largest `seconds` is where the
+#: budget goes. The scheduler discards a script's stderr on exit 0, so the
+#: ledger is the one durable place for these figures (#5259).
+CLUSTER_TIMINGS_KEY = "cluster_timings"
+TIMING_AT_KEY = "at"
+TIMING_SECONDS_KEY = "seconds"
+TIMING_NAMESPACES_KEY = "namespaces"
+TIMING_SCANS_KEY = "scans"
+TIMING_CUT_KEY = "cut"
+#: Ledger key for the figures of the last tick whose sweep ran (a failed
+#: sweep leaves the previous entry, and `at` says which): {TIMING_AT_KEY,
+#: TIMING_SECONDS_KEY: the whole tick, the sweep and the alerts it raised or
+#: closed, TIMING_SWEEP_KEY: the sweep alone, TIMING_LISTING_KEY: the cluster
+#: listing alone, TIMING_CLUSTERS_KEY: clusters read, TIMING_SCANS_KEY:
+#: namespaces scanned}; `sweep_seconds` at the budget on every tick is the
+#: signature of a fleet the budget does not cover.
+TICK_TIMING_KEY = "tick_timing"
+TIMING_SWEEP_KEY = "sweep_seconds"
+TIMING_LISTING_KEY = "listing_seconds"
+TIMING_CLUSTERS_KEY = "clusters"
+TIMING_DECIMALS = 1
 CREDENTIALS_REFRESH_SECONDS = 24 * 60 * 60
 #: What a failed first read on a reused kubeconfig says when the kubeconfig
 #: itself is the problem, so one more fetch repairs it: the shim's refusal of
@@ -401,13 +555,53 @@ SYSTEM_NAMESPACE_PREFIXES = ("gke-", "gke-managed-", "config-management-")
 #: goes dark mid-sweep costs one scan timeout rather than one per namespace.
 PROJECT_LOOKUP_TIMEOUT_SECONDS = 30
 CLUSTER_LIST_TIMEOUT_SECONDS = 120
+# A project's cluster list is read first through the broker's read-only Cloud API
+# relay, from one sandbox process (`gke_cluster_reads.py`, the reader
+# cluster_agent_reconcile uses), which starts no `gcloud` in the broker. The relay
+# answers name, location and status, which is all this listing keeps, and its
+# `missingZones` says when a list is partial. Any other answer, a helper that is
+# missing (a sandbox image older than this script) or cannot run, or a relay this
+# caller may not use, falls back to `gcloud container clusters list` as before; a
+# helper that could not run at all turns the relay off for the rest of the process.
+# The root-owned copy the shell may run (gke_cluster_reads.SANDBOX_GKE_READS;
+# test_stall_watch holds the two equal).
+GKE_READS_HELPER = "/opt/vcs/libexec/platform/gke_cluster_reads.py"
+# The relay read gets at most this, and at most half of the listing's budget, so a
+# helper that stalls leaves gcloud the rest.
+RELAY_LIST_TIMEOUT_SECONDS = 30
+RELAY_LIST_BUDGET_SHARE = 0.5
+# What the helper's own deadline leaves for the sandbox login and the interpreter.
+RELAY_STARTUP_SECONDS = 3.0
+RELAY_INCOMPLETE_LISTING = "the cluster list did not answer for {zones}"
+# The broker's refusals that are about the relay, not one project: a caller role it
+# does not serve, a handler with no relay, a host it does not take (a broker older
+# than the routes). The relay is off for the rest of the process. The same sets as
+# cluster_agent_reconcile's (test_stall_watch holds them equal).
+RELAY_OFF_CODES = frozenset({"CALLER_ROLE_FORBIDDEN", "API_RELAY_DISABLED"})
+RELAY_OFF_RULES = frozenset({"gcp.api.host", "gcp.api.host-refused"})
+# A project the helper may put in a URL path; anything else is listed with gcloud,
+# so a malformed name can never be read as some other path (the reconcile's rule).
+RELAY_SEGMENT = re.compile(r"[a-z0-9][a-z0-9.:-]*")
+#: The broker bounds one gcloud it runs at 300 s (its ``--timeout-seconds``
+#: default) and a one-shot kubectl at 60 s. No cap in this file holds more than
+#: one broker admission wait and one such run. The shim retries a refusal on
+#: its own (credential_proxy_client, keeping a retry's admission wait, not its
+#: run, inside a deadline the caller may shorten), and under these caps a retry
+#: would carry past the cap, where TimeoutExpired stands in for the broker's
+#: reason. Every hop tells the shim the longest cap less the gcloud run bound,
+#: under which no retry fits (the kubectl hops' 60 s caps less their 60 s run
+#: bound give the same), so a refused hop reads the refusal's text at once, as
+#: cluster_preflight.sh's calls do.
+BROKER_GCLOUD_RUN_SECONDS = 300
+SHIM_RETRY_DEADLINE_SECONDS = max(0, CLUSTER_LIST_TIMEOUT_SECONDS - BROKER_GCLOUD_RUN_SECONDS)
 #: Projects are listed the way the reconciler lists them: the management
 #: project first and alone, since its ssh opens the connection the rest share,
 #: then LIST_WORKERS at a time, each gcloud timeout cut to the budget left. A
 #: listing still running at the deadline is unlisted this tick. One at a time,
 #: a hundred projects (the scope's cap) each hanging to the gcloud timeout would
 #: outlast the whole tick.
-#: Every listing is a gcloud process the credential proxy runs. The pool was
+#: A listing the relay cannot answer (GKE_READS_HELPER) is a gcloud process the
+#: credential proxy runs; the relay's is one sandbox process and no gcloud. The pool was
 #: sized to the four requests the proxy admitted at its old 1Gi default
 #: (docs/designs/credential-proxy-child-memory-budget.md §2.2), past which a
 #: listing queues at the proxy and one still waiting at its 60 s admission
@@ -416,6 +610,21 @@ CLUSTER_LIST_TIMEOUT_SECONDS = 120
 #: workers' commands have four slots, and none if cluster_agent_reconcile.py's
 #: four-wide pool is listing at the same time.
 LIST_WORKERS = 4
+#: Discovery batches run this many at a time, for the same slot arithmetic.
+DISCOVERY_WORKERS = LIST_WORKERS
+#: Clusters are read this many at a time once the listing is in. The bound
+#: is the broker's: it admits CREDENTIAL_PROXY_MAX_CONCURRENT_COMMANDS
+#: commands at once (eight as the operator deploys it), and the shell role
+#: this watch runs under is interactive there, admitted while fewer than all
+#: but one slot are taken, so seven of the eight; the eighth is the reserve
+#: for the other roles. Four of those seven keeps three for the kanban
+#: workers' commands and the reconciler, the same share LIST_WORKERS takes
+#: while the projects list. A width past seven would have the shim refused
+#: busy at admission and the cluster read unread. Every brokered hop this
+#: process makes, the discovery pool's batches included, passes through
+#: BROKER_SLOTS, so nested pools never add up past this width.
+SCAN_WORKERS = 4
+BROKER_SLOTS = threading.BoundedSemaphore(SCAN_WORKERS)
 #: 12 s per listing at four wide: the per-listing share the 150 s budget gave
 #: at eight. The listing runs inside TICK_BUDGET_SECONDS, so it leaves the
 #: scans at least 1500 - 300 - LIST_GRACE_SECONDS.
@@ -424,9 +633,58 @@ LIST_GRACE_SECONDS = 5
 GET_CREDENTIALS_TIMEOUT_SECONDS = 60
 NAMESPACE_LIST_TIMEOUT_SECONDS = 60
 NAMESPACE_SCAN_TIMEOUT_SECONDS = 300
+#: One cluster's read in stall_report.py's cluster mode: one kubectl per
+#: kind across every namespace (pages, for the kinds the broker pages), one
+#: for the Warning events, and one per referent kind the dangling-reference
+#: heuristic resolves, at most five (a referent kind whose cluster-wide
+#: listing failed adds one listing per namespace with a reference, until
+#: one is refused too). The broker ends a one-shot kubectl at
+#: 60 s, so ten minutes holds ten such calls at the bound, past the default
+#: list's eight kinds plus events; a cluster that outruns it is read per
+#: namespace under the cursor instead, so a slow cluster is still read, a
+#: namespace at a time, across ticks. Every scan's timeout is also cut to the
+#: budget left, and a timeout at the budget is the cursor's resume point
+#: rather than a failure: with SCAN_WORKERS clusters in flight the check
+#: between scans alone would let a tick run SCAN_WORKERS reads past the
+#: budget.
+CLUSTER_SCAN_TIMEOUT_SECONDS = 600
+SCAN_TIMEOUT_FLOOR_SECONDS = 1
+#: Every hop through `run_sandbox` runs its remote command under coreutils
+#: `timeout` (in the sandbox image's base; the endpoint helper's own hop in
+#: `gke_endpoint` is not wrapped) at the hop's own bound plus this grace, TERM then KILL after
+#: REMOTE_TIMEOUT_KILL_AFTER_SECONDS. A local timeout ends the ssh and frees
+#: the broker slot, but not the `stall_report.py` or `kubectl` it started on
+#: the other side; without the wrapper a few timeouts leave more readers in
+#: the sandbox than SCAN_WORKERS admits. The grace keeps the local timeout
+#: first, so a timed-out hop still reads as one here.
+REMOTE_TIMEOUT_COMMAND = "timeout"
+REMOTE_TIMEOUT_KILL_FLAG = "-k"
+REMOTE_TIMEOUT_KILL_AFTER_SECONDS = 5
+REMOTE_TIMEOUT_GRACE_SECONDS = 2
 #: stall_report.py exits 2 when it could read no kind at all; anything else
 #: non-zero is a crash, and both leave the namespace unread this tick.
 REPORT_UNREADABLE_EXIT = 2
+#: The cluster report's shape (stall_report.py names the same keys): the
+#: per-namespace reports, the kinds no cluster-wide read could read whole,
+#: and whether the events were among them. A kind under `fallback` is read
+#: per namespace as before, in the namespaces that asked for it; events
+#: under fallback send every namespace to the per-namespace read, which reads
+#: its own events. A cluster report that cannot be had at all (the script
+#: failed, or its output could not be parsed) sends the cluster to the
+#: per-namespace read too, so the cluster-wide read never costs coverage.
+CLUSTER_NAMESPACES_FLAG = "--namespaces"
+CLUSTER_KIND_FLAG = "--kind"
+CLUSTER_EXTRA_KINDS_FLAG = "--extra-kinds"
+CLUSTER_EXTRA_KINDS_SEPARATOR = "="
+CLUSTER_REPORT_NAMESPACES_KEY = "namespaces"
+CLUSTER_REPORT_FALLBACK_KEY = "fallback"
+CLUSTER_REPORT_EVENTS_FALLBACK_KEY = "events_fallback"
+CLUSTER_REPORT_FINDINGS_KEY = "findings"
+#: How a credential record changes on a cluster's read (`ClusterPart`): a
+#: fetch this tick that stands is recorded as the tick's time, a fetch that
+#: failed or whose kubeconfig the read indicted loses the record.
+CREDENTIAL_SET = "set"
+CREDENTIAL_DROP = "drop"
 
 #: Where the ledger keeps an open alert and its card per `cluster/namespace` scope.
 EPISODES_KEY = "episodes"
@@ -469,6 +727,10 @@ MAX_ROWS_IN_RECORD = 500
 SESSION_KV_URL = "http://127.0.0.1:8699"
 SESSION_KV_AUTH_ENV = "SESSION_KV_API_KEY"
 SESSION_KV_TIMEOUT_SECONDS = 30
+#: The server is on the pod's loopback: a proxy from the environment must not
+#: get the request and its bearer token, and urllib does not leave out a
+#: loopback host by itself.
+_SESSION_KV_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 CONTENT_TYPE_HEADER = "Content-Type"
 JSON_CONTENT_TYPE = "application/json"
 AUTH_HEADER = "Authorization"
@@ -478,6 +740,25 @@ SESSIONS_PATH = "/sessions"
 INJECT_SUFFIX = "/inject"
 INJECT_KIND = "controller-stall"
 INJECTED_STATUS = "injected"
+# The Session KV server's answer for a record whose every object folded into
+# its workload's open event incident (#8868): handled, with no alert of its own
+# and so no card to wait for (FOLDED_KEY on the episode).
+FOLDED_STATUS = "folded"
+FOLDED_KEY = "folded"
+# The note an open episode sends for an object that joined it (#8868): one line
+# in the alert's chat thread (never its card), never a second alert; and the answer
+# for one that landed.
+UPDATE_KIND = "controller-stall-update"
+UPDATED_STATUS = "updated"
+# How long one episode holds its namespace (#8868). Within it, an object that
+# joins after the alert's card finished is an update in the alert's thread; past
+# it, the next object raises a fresh alert that names everything still stalled.
+# A day: the watch ticks every thirty minutes and a triage card finishes in
+# minutes, so without a bound a stall that never clears would make every later
+# stall in its namespace a quiet line forever; a day is past any fix the first
+# alert's triage proposed, and one fresh alert a day is the most a stalled
+# namespace costs a person's attention.
+EPISODE_MAX_AGE_SECONDS = 24 * 60 * 60
 #: The Session KV server's field names: what /healthz lists, what POST
 #: /sessions answers, the inject envelope's one field, and its answer.
 INJECT_KINDS_KEY = "inject_kinds"
@@ -498,8 +779,9 @@ INJECT_FAILED_PREFIX = "⚠️ **Controller stall watch — alerts not raised:**
 INJECT_RECOVERED_LINE = "✅ **Controller stall watch** — alerts are raised again."
 #: The ledger's record of the last refusal, so its chat line is said once.
 INJECT_ERROR_KEY = "inject_error"
-#: A card's status once it is no longer being worked; a new object then raises
-#: a new alert rather than commenting on a finished card.
+#: A card's status once it is no longer being worked; a new object then goes in
+#: the alert's thread inside the episode's day, and raises a fresh alert past
+#: it, rather than commenting on a finished card (#8868).
 TERMINAL_CARD_STATUSES = frozenset({"done", "archived", "cancelled", "failed"})
 #: The board is whatever Hermes' own kanban_db_path() resolves (HERMES_KANBAN_DB,
 #: then kanban/current), falling back to the agent home's kanban.db, the same
@@ -507,6 +789,12 @@ TERMINAL_CARD_STATUSES = frozenset({"done", "archived", "cancelled", "failed"})
 BOARD_DB_NAME = "kanban.db"
 BOARD_BUSY_TIMEOUT_SECONDS = 10
 NOTICED_PREFIX = "🧭 stall noticed"
+# A stall swept under spec.mode: next on a cluster with no Cluster Agent
+# profile to assign its alert to (#5621): no alert is raised, and each such
+# namespace is said in chat once while its rows stay ledgered (UNROUTED_KEY
+# holds the ones said), until #5622 moves the alert to the cluster profile.
+UNROUTED_MARK = "with no Cluster Agent profile to alert"
+UNROUTED_KEY = "unrouted"
 CLEARED_PREFIX = "✅ stall cleared"
 DRY_RUN_PREFIX = "dry run:"
 #: A card the board no longer has, or cannot describe for this many ticks
@@ -568,17 +856,54 @@ STDERR_EXCERPT_CHARS = 200
 # --------------------------------------------------------------------------
 
 
+def seconds_since(start: float) -> float:
+    """Wall-clock seconds since `start`, a `time.perf_counter` reading, for
+    the ledger's timings. A clock apart from the budget's `time.monotonic`,
+    which the tests drive with fixed readings to place the budget's cut."""
+    return round(time.perf_counter() - start, TIMING_DECIMALS)
+
+
+def timing_record(now: str, start: float, namespaces: int, scans: int, cut: bool = False, carried_seconds: float = 0.0) -> dict:
+    """A cluster's CLUSTER_TIMINGS_KEY record. `carried_seconds` is what the
+    tick that the budget cut inside this cluster had already spent there, so
+    the record a resume completes is the whole pass over the cluster."""
+    seconds = round(carried_seconds + seconds_since(start), TIMING_DECIMALS)
+    return {TIMING_AT_KEY: now, TIMING_SECONDS_KEY: seconds, TIMING_NAMESPACES_KEY: namespaces, TIMING_SCANS_KEY: scans, TIMING_CUT_KEY: cut}
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
 def run_sandbox(
-    argv: list[str], *, timeout: float, kubeconfig: str | None = None, stdin: str | None = None
+    argv: list[str], *, timeout: float, kubeconfig: str | None = None, stdin: str | None = None, deadline: float | None = None
 ) -> subprocess.CompletedProcess:
-    """One hop into the shell sandbox. Only KUBECONFIG crosses; the rest of
-    this process's environment has no business on the other side."""
-    remote_env = {"KUBECONFIG": kubeconfig} if kubeconfig else None
-    return sandbox_exec.run(argv, remote_env=remote_env, timeout=timeout, check=False, stdin=stdin)
+    """One hop into the shell sandbox. Only KUBECONFIG and the shim's retry
+    deadline cross; the rest of this process's environment has no business on
+    the other side. In a stall-scan child there is no sandbox: the command runs
+    here through script_task_exec, with the hand-off environment and no
+    KUBECONFIG. `deadline`, a `time.monotonic` reading, is the budget's
+    end: the timeout is cut to it once the slot is held, so a wait for the
+    slot is not added on top of a timeout sized before the wait."""
+    remote_env = {credential_proxy_client.RETRY_DEADLINE_ENV: str(SHIM_RETRY_DEADLINE_SECONDS)}
+    if kubeconfig:
+        remote_env["KUBECONFIG"] = kubeconfig
+    # One of SCAN_WORKERS brokered commands at a time, whichever pool asks.
+    with BROKER_SLOTS:
+        if deadline is not None:
+            timeout = min(timeout, max(SCAN_TIMEOUT_FLOOR_SECONDS, deadline - time.monotonic()))
+        # The remote command runs under `timeout` for the same bound plus a
+        # grace: the local side gives up first, so a timeout here still
+        # reads as one (the budget cut, the cluster's slice skipped), and
+        # the reader in the sandbox ends within the grace rather than
+        # running on past the slot it was counted against.
+        if _child_mode:
+            # A stall-scan child on a profile worker: no sandbox, and no
+            # kubeconfig (the broker holds every read to the task's target).
+            remote_env.pop("KUBECONFIG", None)
+            return script_task_exec.run(argv, timeout=timeout, extra_env=remote_env, stdin=stdin)
+        remote = [REMOTE_TIMEOUT_COMMAND, REMOTE_TIMEOUT_KILL_FLAG, str(REMOTE_TIMEOUT_KILL_AFTER_SECONDS), f"{timeout + REMOTE_TIMEOUT_GRACE_SECONDS:g}", *argv]
+        return sandbox_exec.run(remote, remote_env=remote_env, timeout=timeout, check=False, stdin=stdin)
 
 
 def stderr_excerpt(text: str | None) -> str:
@@ -627,10 +952,36 @@ def report_source() -> str:
     raise RuntimeError(f"stall_report.py not found at {', '.join(candidates)}")
 
 
+#: stall_report.py's flag for a reader whose kubectl refuses every Secret read.
+SKIP_SECRET_REFERENTS_FLAG = "--skip-secret-referents"
+
+
+def child_report_flags() -> list[str]:
+    """A stall-scan child reads through the broker, which refuses Secret
+    reads: it asks stall_report.py for no Secret names (a listed difference
+    from the Hermes job on the install's own cluster; fleet clusters grant no
+    Secret access either way)."""
+    return [SKIP_SECRET_REFERENTS_FLAG] if _child_mode else []
+
+
 def report_argv(namespace: str, kinds: str | None = None) -> list[str]:
-    cmd = [PYTHON_EXECUTABLE, PYTHON_ISOLATED_FLAG, STDIN_SCRIPT_ARG, "--namespace", namespace, "--json"]
+    cmd = [PYTHON_EXECUTABLE, PYTHON_ISOLATED_FLAG, STDIN_SCRIPT_ARG, "--namespace", namespace, "--json", *child_report_flags()]
     if kinds:
-        cmd += ["--kind", kinds]
+        cmd += [CLUSTER_KIND_FLAG, kinds]
+    return cmd
+
+
+def cluster_report_argv(namespaces: list[str], kinds: str | None, extra_kinds: dict[str, list[str]]) -> list[str]:
+    """stall_report.py's cluster mode over `namespaces`: `kinds` for every
+    namespace (None is every namespaced kind; an empty list is passed as
+    such, so a namespace with only its extras is asked only those), and each
+    namespace's extra kinds beside it."""
+    cmd = [PYTHON_EXECUTABLE, PYTHON_ISOLATED_FLAG, STDIN_SCRIPT_ARG, CLUSTER_NAMESPACES_FLAG, NAMESPACES_SEPARATOR.join(namespaces), "--json", *child_report_flags()]
+    if kinds is not None:
+        cmd += [CLUSTER_KIND_FLAG, kinds]
+    for namespace in sorted(extra_kinds):
+        if extra_kinds[namespace]:
+            cmd += [CLUSTER_EXTRA_KINDS_FLAG, f"{namespace}{CLUSTER_EXTRA_KINDS_SEPARATOR}{KINDS_SEPARATOR.join(extra_kinds[namespace])}"]
     return cmd
 
 
@@ -639,32 +990,88 @@ def env_list(name: str, separator: str) -> list[str]:
     return [item.strip() for item in os.environ.get(name, "").split(separator) if item.strip()]
 
 
+#: The watch's settings when a script task was handed them (the gateway's
+#: settings section, record_settings): kinds, excludeNamespaces and
+#: minStallAgeMinutes, in place of the STALL_WATCH_* variables the Hermes job
+#: reads. None on the Hermes path.
+_settings: dict | None = None
+
+
+def _setting(env_name: str) -> str:
+    """One setting as the STALL_WATCH_* variable would spell it: from the
+    handed settings when there are some, else the environment."""
+    if _settings is None:
+        return os.environ.get(env_name, "")
+    if env_name == KINDS_ENV:
+        return KINDS_SEPARATOR.join(_settings.get("kinds") or [])
+    if env_name == EXCLUDE_NAMESPACES_ENV:
+        return NAMESPACES_SEPARATOR.join(_settings.get("excludeNamespaces") or [])
+    if env_name == MIN_AGE_ENV:
+        age = _settings.get("minStallAgeMinutes")
+        return "" if age is None else str(age)
+    return ""
+
+
+def _setting_list(env_name: str, separator: str) -> list[str]:
+    return [item.strip() for item in _setting(env_name).split(separator) if item.strip()]
+
+
 def kinds_argument() -> str | None:
     """The --kind value for stall_report.py, or None to let it scan every kind.
     A value with no item in it, or only refused ones, is the default list, not
     every kind."""
-    raw = os.environ.get(KINDS_ENV, "").strip()
+    raw = _setting(KINDS_ENV).strip()
     if raw.lower() == ALL_KINDS:
         return None
-    configured = env_list(KINDS_ENV, KINDS_SEPARATOR)
-    refused = [k for k in configured if k.lower().split("/", 1)[0].split(".", 1)[0] in REFUSED_KINDS]
+    configured = _setting_list(KINDS_ENV, KINDS_SEPARATOR)
+    refused = [k for k in configured if refused_kind(k)]
     if refused:
         sys.stderr.write(f"stall_watch: {KINDS_ENV} names kinds the watch never reads, ignored: {', '.join(refused)}\n")
     kept = [k for k in configured if k not in refused]
     return KINDS_SEPARATOR.join(kept or DEFAULT_KINDS)
 
 
+def is_wildcard(kind: str) -> bool:
+    return kind.startswith(GROUP_WILDCARD_PREFIX)
+
+
+def wildcard_kinds() -> list[str]:
+    """The group wildcards in the kind list; none when the list is `all`."""
+    configured = kinds_argument()
+    if configured is None:
+        return []
+    return [k for k in configured.split(KINDS_SEPARATOR) if is_wildcard(k)]
+
+
+def matches_wildcard(resource: str, wildcard: str) -> bool:
+    """Whether an api-resources name (`sqlinstances.sql.cnrm.cloud.google.com`)
+    is in a group the wildcard's suffix ends."""
+    return resource.endswith(wildcard[len(GROUP_WILDCARD_PREFIX) - 1 :])
+
+
+def join_kinds(base: str | None, extra: list[str] | None) -> str | None:
+    """The --kind value for one namespace: the cluster's list and the wildcard
+    kinds discovery found there. None keeps "every kind" (`all`); an empty
+    string is a namespace nothing is asked about."""
+    if base is None:
+        return None
+    # A plain kind the wildcard also found in this namespace is read once.
+    return KINDS_SEPARATOR.join(dict.fromkeys([k for k in base.split(KINDS_SEPARATOR) if k] + list(extra or [])))
+
+
 def excluded_namespaces() -> frozenset[str]:
-    """The namespaces STALL_WATCH_EXCLUDE_NAMESPACES names, matched exactly."""
-    return frozenset(env_list(EXCLUDE_NAMESPACES_ENV, NAMESPACES_SEPARATOR))
+    """The namespaces STALL_WATCH_EXCLUDE_NAMESPACES names, or on a helpers
+    run the handed settings' excludeNamespaces, matched exactly."""
+    return frozenset(_setting_list(EXCLUDE_NAMESPACES_ENV, NAMESPACES_SEPARATOR))
 
 
 def min_age_seconds() -> int:
     """How old a namespace's oldest stall must be before a new alert, from
-    STALL_WATCH_MIN_AGE_MINUTES. Empty is the default; a value that is not a
+    STALL_WATCH_MIN_AGE_MINUTES (on a helpers run, the handed settings'
+    minStallAgeMinutes). Empty is the default; a value that is not a
     whole number of minutes, or is negative, is the default too, and says so on
     stderr: a typo must not stop the watch."""
-    raw = os.environ.get(MIN_AGE_ENV, "").strip()
+    raw = _setting(MIN_AGE_ENV).strip()
     if not raw:
         return DEFAULT_MIN_AGE_MINUTES * SECONDS_PER_MINUTE
     try:
@@ -687,14 +1094,83 @@ def project_id() -> str | None:
         value = os.environ.get(name, "").strip()
         if value:
             return value
+    if _record_mode:
+        # A helper run's project is its management_project parameter alone:
+        # gcloud's own config is not a helper's to read (SW-5).
+        return None
     r = run_sandbox(["gcloud", "config", "get-value", "project"], timeout=PROJECT_LOOKUP_TIMEOUT_SECONDS)
     return r.stdout.strip() or None
 
 
+_relay_off = False
+
+
+def list_clusters_by_relay(project: str, timeout: float) -> tuple[list[dict], str | None] | None:
+    """`list_clusters`'s answer read through the relay, or None for gcloud to read it."""
+    global _relay_off
+    if _relay_off or timeout < RELAY_STARTUP_SECONDS + 1:
+        return None
+    if not RELAY_SEGMENT.fullmatch(project) or ".." in project:
+        return None
+    request = {"projects": [project], "workers": 1, "budget_seconds": timeout - RELAY_STARTUP_SECONDS}
+    try:
+        result = run_sandbox(["python3", GKE_READS_HELPER], timeout=timeout, stdin=json.dumps(request))
+    except sandbox_exec.SandboxUnavailable:
+        raise
+    except subprocess.TimeoutExpired:
+        return None
+    try:
+        if result.returncode != 0:
+            raise ValueError(f"exit {result.returncode}")
+        row = json.loads(result.stdout or "")["lists"][project]
+    except (ValueError, KeyError, TypeError):
+        _relay_off = True
+        return None
+    if not isinstance(row, dict):
+        _relay_off = True
+        return None
+    error = row.get("error") if isinstance(row.get("error"), dict) else {}
+    if error.get("code") in RELAY_OFF_CODES or (
+        error.get("code") == "SECURITY_POLICY_BLOCKED" and error.get("rule") in RELAY_OFF_RULES
+    ):
+        _relay_off = True
+        return None
+    names, statuses = row.get("clusters"), row.get("statuses")
+    if row.get("status") == http.client.OK and isinstance(names, list) and statuses is None:
+        # A sandbox image whose helper predates the statuses: it will not change
+        # within this process.
+        _relay_off = True
+        return None
+    if (
+        row.get("status") != http.client.OK
+        or not isinstance(names, list)
+        or not isinstance(statuses, list)
+        or len(names) != len(statuses)
+    ):
+        return None
+    clusters = [
+        {"name": pair[0], "location": pair[1], "status": status}
+        for pair, status in zip(names, statuses)
+        if isinstance(pair, list) and len(pair) == 2 and all(isinstance(x, str) and x for x in pair)
+        and isinstance(status, str)
+    ]
+    if len(clusters) != len(names):
+        return None
+    missing = [z for z in row.get("missingZones") or [] if isinstance(z, str)]
+    return clusters, (RELAY_INCOMPLETE_LISTING.format(zones=", ".join(missing)) if missing else None)
+
+
 def list_clusters(project: str, timeout: float = CLUSTER_LIST_TIMEOUT_SECONDS) -> tuple[list[dict], str | None]:
     """Every cluster as {name, location, status}, and why the listing is
-    incomplete when gcloud said so. Raises on a list that could not be read,
-    so the caller can tell an empty project from a failed call."""
+    incomplete when gcloud (or the relay's missingZones) said so. Raises on a
+    list that could not be read, so the caller can tell an empty project from a
+    failed call. The relay is tried first (`list_clusters_by_relay`)."""
+    if not _relay_off:
+        started = time.monotonic()
+        relayed = list_clusters_by_relay(project, min(RELAY_LIST_TIMEOUT_SECONDS, timeout * RELAY_LIST_BUDGET_SHARE))
+        if relayed is not None:
+            return relayed
+        timeout = max(1.0, timeout - (time.monotonic() - started))
     r = run_sandbox(
         ["gcloud", "container", "clusters", "list", f"--project={project}", "--format=json"],
         timeout=timeout,
@@ -787,15 +1263,219 @@ def kinds_for(served: set[str] | None) -> tuple[str | None, set[str]]:
     kinds the filter removed. A removed kind is never asked for, so its rows
     are held as unread in every namespace of the cluster rather than judged
     absent: a discovery listing that dropped a served group must not close a
-    card under a live stall."""
+    card under a live stall. Group wildcards are not in the value: they are
+    expanded per namespace from what `discover_kinds` found (`wildcard_kinds_for`)."""
     configured = kinds_argument()
-    if configured is None or served is None:
-        return configured, set()
-    kept = [k for k in configured.split(KINDS_SEPARATOR) if k in served]
-    dropped = {k for k in configured.split(KINDS_SEPARATOR) if k not in served}
+    if configured is None:
+        return None, set()
+    plain = [k for k in configured.split(KINDS_SEPARATOR) if not is_wildcard(k)]
+    if served is None:
+        return KINDS_SEPARATOR.join(plain), set()
+    kept = [k for k in plain if k in served]
+    dropped = {k for k in plain if k not in served}
     if not kept:
-        return configured, set()
+        return KINDS_SEPARATOR.join(plain), set()
     return KINDS_SEPARATOR.join(kept), dropped
+
+
+def refused_kind(kind: str) -> bool:
+    """Whether the kind list never carries this resource, by the part before
+    its group, as `kinds_argument` and the CRD's own rule read it."""
+    return kind.lower().split("/", 1)[0].split(".", 1)[0] in REFUSED_KINDS
+
+
+def wildcard_candidates(served: set[str] | None, wildcards: list[str]) -> list[str]:
+    """The served resources the wildcards stand for, by name, less the kinds
+    the watch never reads: a wildcard passes the refusal in `kinds_argument`
+    and in the CRD, so its expansion is where `leases.coordination.k8s.io`
+    under `*.k8s.io` is refused."""
+    if served is None:
+        return []
+    return sorted(r for r in served if any(matches_wildcard(r, w) for w in wildcards) and not refused_kind(r))
+
+
+def resource_group(resource: str) -> str:
+    return resource.split(".", 1)[1] if "." in resource else ""
+
+
+def lost_kinds(record: dict | None, candidates: list[str]) -> set[str]:
+    """The kinds a discovery record names whose whole group is absent from
+    the candidates this tick's api-resources listing gave. A listing gap
+    until a listing shows the group again: their rows are held, and they
+    are not read. A kind missing while its group is still served is not in
+    this set: a deleted CRD took its objects with it, and its rows clear."""
+    if not isinstance(record, dict):
+        return set()
+    known = record.get(DISCOVERY_KINDS_KEY) if isinstance(record.get(DISCOVERY_KINDS_KEY), dict) else {}
+    served_groups = {resource_group(c) for c in candidates}
+    return {r for r in set(known) | set(record.get(DISCOVERY_UNKNOWN_KEY) or []) if resource_group(r) not in served_groups}
+
+
+def discovery_due(record: dict | None, now: str, refreshed: int, candidates: list[str] = ()) -> bool:
+    """Whether a cluster's wildcard discovery runs this tick: at once with no
+    record, after DISCOVERY_RETRY_SECONDS when the record left kinds unknown
+    that a discovery could read now (their group is among the candidates; a
+    lost group's kinds wait for a listing that shows it again, not for a
+    retry that cannot list them), and after DISCOVERY_REFRESH_SECONDS
+    otherwise, the last two only while fewer than DISCOVERY_REFRESHES_PER_TICK
+    ran this tick."""
+    if not isinstance(record, dict) or not isinstance(record.get(DISCOVERY_KINDS_KEY), dict):
+        return True
+    try:
+        age = datetime.fromisoformat(now) - datetime.fromisoformat(str(record.get(DISCOVERY_AT_KEY)))
+    except (TypeError, ValueError):
+        return True
+    served_groups = {resource_group(c) for c in candidates}
+    retry = any(resource_group(u) in served_groups for u in record.get(DISCOVERY_UNKNOWN_KEY) or [])
+    wait = DISCOVERY_RETRY_SECONDS if retry else DISCOVERY_REFRESH_SECONDS
+    return not (timedelta(0) <= age < timedelta(seconds=wait)) and refreshed < DISCOVERY_REFRESHES_PER_TICK
+
+
+def resource_for(kind: str, api_version: str, batch: list[str]) -> str | None:
+    """The api-resources name in `batch` for an object's Kind and apiVersion,
+    matched by group and plural, or None when the plural rule derives none of
+    them: the record then names only resources the listing served, and the
+    object is noted on stderr rather than recorded under a name the listing
+    never showed."""
+    group = api_version.split("/", 1)[0]
+    for resource in batch:
+        if resource.endswith("." + group) and resource_names_kind(resource, kind):
+            return resource
+    return None
+
+
+def discover_kinds(kubeconfig: str, candidates: list[str], now: str, previous: dict | None = None, namespaces: set[str] | None = None) -> dict:
+    """Which of `candidates` have objects on the cluster, and in which of
+    `namespaces` (the ones the watch reads; every namespace when None), from
+    DISCOVERY_BATCH_KINDS kinds per `kubectl get`. The listing is one request
+    over every namespace, metadata only, and an object in a namespace the
+    watch does not read (a system namespace, an excluded one, an exempt one)
+    is dropped before the record is made, so the record names no namespace
+    the operator kept the watch out of. A kind
+    the `previous` record names whose group is not among the candidates
+    (`lost_kinds`) is not listed and is carried into the new record as it
+    was, unknown if it was unknown: the api-resources listing lost the
+    group, and a listing gap must not clear a card, on a refresh tick any
+    more than on another. A known kind is carried as known, so a group gone
+    for good costs no hourly retry; `wildcard_kinds_for` holds it from the
+    listing each tick. A kind
+    that printed an object is read wherever it printed one. Every kind in a
+    batch that exited 0 and was not cut is known: empty where it printed
+    nothing. Every kind in any other batch is unknown as well, the ones that
+    printed included: kubectl lists the rest of a batch past a kind it cannot
+    read without saying which failed, and a cut listing stops mid-kind, so
+    what did not print may still exist. An unknown kind's rows are held rather
+    than cleared (`wildcard_kinds_for`). A batch that timed out or could not
+    run leaves every kind in it unknown; the sandbox being gone raises, as
+    every other hop does."""
+    batches = [candidates[i : i + DISCOVERY_BATCH_KINDS] for i in range(0, len(candidates), DISCOVERY_BATCH_KINDS)]
+
+    def run(batch: list[str]):
+        argv = [*DISCOVERY_ARGV, KINDS_SEPARATOR.join(batch), *DISCOVERY_FLAGS]
+        try:
+            return batch, run_sandbox(argv, timeout=DISCOVERY_TIMEOUT_SECONDS, kubeconfig=kubeconfig)
+        except sandbox_exec.SandboxUnavailable:
+            raise
+        except READ_FAILURES:
+            return batch, None
+
+    pool = ThreadPoolExecutor(max_workers=max(1, min(DISCOVERY_WORKERS, len(batches))))
+    try:
+        results = list(pool.map(run, batches))
+    finally:
+        pool.shutdown(wait=False)
+    kinds: dict[str, list[str]] = {}
+    unknown: list[str] = []
+    for batch, r in results:
+        seen: dict[str, set[str]] = {}
+        unmapped: set[str] = set()
+        if r is not None:
+            for line in r.stdout.splitlines():
+                parts = line.split()
+                if len(parts) < DISCOVERY_COLUMNS:
+                    continue
+                namespace, kind, api_version = parts[:DISCOVERY_COLUMNS]
+                resource = resource_for(kind, api_version, batch)
+                if resource is None:
+                    unmapped.add(f"{kind}.{api_version.split('/', 1)[0]}")
+                    continue
+                if namespaces is not None and namespace not in namespaces:
+                    continue
+                seen.setdefault(resource, set()).add(namespace)
+        if unmapped:
+            sys.stderr.write(f"stall_watch: discovery listed objects of {', '.join(sorted(unmapped))} that match no listed resource name; not read\n")
+        complete = r is not None and r.returncode == 0 and PROXY_TRUNCATED_TEXT not in (r.stderr or "")
+        for resource, found in seen.items():
+            kinds[resource] = sorted(found)
+        for resource in batch:
+            if complete:
+                kinds.setdefault(resource, [])
+            else:
+                unknown.append(resource)
+    turns: dict = {}
+    if isinstance(previous, dict):
+        before = previous.get(DISCOVERY_KINDS_KEY) if isinstance(previous.get(DISCOVERY_KINDS_KEY), dict) else {}
+        before_unknown = set(previous.get(DISCOVERY_UNKNOWN_KEY) or [])
+        # Where each crowded namespace's window stands carries over: a
+        # refresh changes what is known, not which kinds were read last.
+        turns = dict(previous.get(DISCOVERY_TURN_KEY) or {}) if isinstance(previous.get(DISCOVERY_TURN_KEY), dict) else {}
+        for resource in lost_kinds(previous, candidates):
+            # Carried as it was: a kind the previous record could not read
+            # stays unknown, so its rows stay held and the hourly retry
+            # re-checks it once its group is listed again.
+            kinds.setdefault(resource, list(before.get(resource) or []))
+            if resource in before_unknown and resource not in unknown:
+                unknown.append(resource)
+    return {DISCOVERY_AT_KEY: now, DISCOVERY_KINDS_KEY: kinds, DISCOVERY_UNKNOWN_KEY: sorted(unknown), DISCOVERY_TURN_KEY: turns}
+
+
+def wildcard_kinds_for(record: dict | None, candidates: list[str], wildcards: list[str], label: str) -> tuple[dict[str, list[str]], set[str], dict[str, set[str]], dict[str, int]]:
+    """From a cluster's discovery record: the wildcard kinds to read in each
+    namespace (at most WILDCARD_KINDS_CAP, by name); the kinds whose rows are
+    held as unread wherever they are not read this tick (unknown to the
+    record, served since it was made, or in a group the api-resources listing
+    no longer shows, which is a listing gap until a discovery says otherwise);
+    the kinds held in one namespace because they wait their turn there; and,
+    per crowded namespace, where the window starts once this one has been
+    read. A namespace with more kinds than WILDCARD_KINDS_CAP is read a
+    window at a time, from where DISCOVERY_TURN_KEY on the record says; the
+    caller moves that pointer only after the namespace's scan returned
+    (`sweep_fleet`), so a tick the budget ends before the namespace, or that
+    resumes past it, consumes no window, and every kind is read within a few
+    reads of the namespace and none is left out by where its name sorts. A
+    kind the record names is read where
+    the record saw it even when it is held: held stops a row clearing, not a
+    read. A kind the record names that the listing no longer serves while
+    its group is served is neither read nor held: a deleted CRD took its
+    objects with it, and its rows clear against the scan."""
+    known = (record or {}).get(DISCOVERY_KINDS_KEY) if isinstance(record, dict) else None
+    if not isinstance(known, dict):
+        return {}, set(candidates), {}, {}
+    stale = lost_kinds(record, candidates)
+    held = (set(candidates) - set(known)) | (set((record or {}).get(DISCOVERY_UNKNOWN_KEY) or []) & set(candidates)) | stale
+    by_namespace: dict[str, list[str]] = {}
+    for resource, namespaces in sorted(known.items()):
+        if resource in stale or resource not in candidates or not any(matches_wildcard(resource, w) for w in wildcards):
+            continue
+        for namespace in namespaces or []:
+            by_namespace.setdefault(str(namespace), []).append(resource)
+    cut: dict[str, set[str]] = {}
+    turns = record.get(DISCOVERY_TURN_KEY) if isinstance(record.get(DISCOVERY_TURN_KEY), dict) else {}
+    next_turns: dict[str, int] = {}
+    for namespace, resources in by_namespace.items():
+        if len(resources) <= WILDCARD_KINDS_CAP:
+            continue
+        start = turns.get(namespace, 0)
+        start = start % len(resources) if isinstance(start, int) else 0
+        window = (resources + resources)[start : start + WILDCARD_KINDS_CAP]
+        cut[namespace] = set(resources) - set(window)
+        by_namespace[namespace] = window
+        next_turns[namespace] = (start + WILDCARD_KINDS_CAP) % len(resources)
+        sys.stderr.write(
+            f"stall_watch: {label} namespace {namespace} has objects of {len(resources)} kinds under {', '.join(wildcards)}; "
+            f"{WILDCARD_KINDS_CAP} are read this tick and the rest wait their turn\n"
+        )
+    return by_namespace, held, cut, next_turns
 
 
 def is_system_namespace(name: str) -> bool:
@@ -810,12 +1490,15 @@ def list_namespaces(kubeconfig: str, excluded: frozenset[str]) -> tuple[list[str
     the exempt annotation, so their open alerts close as excluded rather than
     cleared."""
     r = run_sandbox(list(NAMESPACES_ARGV), timeout=NAMESPACE_LIST_TIMEOUT_SECONDS, kubeconfig=kubeconfig)
-    if r.returncode != 0:
-        raise ReadFailed(f"kubectl get namespaces exited {r.returncode}: {stderr_excerpt(r.stderr)}", r.stderr)
     lines = r.stdout.splitlines()
     # A cut listing would read the namespaces past the cut as deleted and
-    # close their cards as cleared.
-    if PROXY_TRUNCATED_TEXT in (r.stderr or "") or lines.count(NAMESPACE_LIST_MARKER) != NAMESPACE_LIST_MARKERS or lines[-1] != NAMESPACE_LIST_MARKER:
+    # close their cards as cleared. The marker before the exit code: the shim
+    # exits 74 on a cut reply, and the cut is what the ledger should name.
+    if PROXY_TRUNCATED_TEXT in (r.stderr or ""):
+        raise ReadFailed(f"kubectl get namespaces returned an incomplete listing: {stderr_excerpt(r.stderr)}", r.stderr)
+    if r.returncode != 0:
+        raise ReadFailed(f"kubectl get namespaces exited {r.returncode}: {stderr_excerpt(r.stderr)}", r.stderr)
+    if lines.count(NAMESPACE_LIST_MARKER) != NAMESPACE_LIST_MARKERS or lines[-1] != NAMESPACE_LIST_MARKER:
         raise ReadFailed(f"kubectl get namespaces returned an incomplete listing: {stderr_excerpt(r.stderr)}", r.stderr)
     cut = lines.index(NAMESPACE_LIST_MARKER)
     exempt = set(lines[cut + 1 : -1])
@@ -844,26 +1527,50 @@ def resource_names_kind(resource: str, kind: str) -> bool:
     """Whether a kubectl resource name (`deployments`, `gateways.gateway...`)
     is the plural of an object's Kind (`Deployment`, `Gateway`)."""
     plural = resource.split(".", 1)[0].lower()
+    singulars = {plural, plural.rstrip("s")}
     if plural.endswith(PLURAL_IES):
-        singular = plural[: -len(PLURAL_IES)] + "y"
-    elif plural.endswith(PLURAL_ES_SUFFIXES):
-        singular = plural[: -len(PLURAL_ES)]
-    else:
-        singular = plural.rstrip("s")
-    return singular == kind.lower()
+        singulars.add(plural[: -len(PLURAL_IES)] + "y")
+    if plural.endswith(PLURAL_ES_SUFFIXES):
+        # `addresses` -> `address`; but a CRD may pluralise `cache` as
+        # `caches`, so the bare `-s` cut above stays a candidate too.
+        singulars.add(plural[: -len(PLURAL_ES)])
+    return kind.lower() in singulars
 
 
-def scan_namespace(kubeconfig: str, namespace: str, source: str, kinds: str | None) -> tuple[list[dict], set[str]]:
+def scan_namespace(kubeconfig: str, namespace: str, source: str, kinds: str | None, timeout: float = NAMESPACE_SCAN_TIMEOUT_SECONDS, deadline: float | None = None) -> tuple[list[dict], set[str]]:
     """The findings stall_report.py reports for one namespace, and the
     resources it could not read. Raises when the namespace could not be read
     at all, so the caller keeps its ledger rows."""
-    r = run_sandbox(report_argv(namespace, kinds), timeout=NAMESPACE_SCAN_TIMEOUT_SECONDS, kubeconfig=kubeconfig, stdin=source)
+    r = run_sandbox(report_argv(namespace, kinds), timeout=timeout, kubeconfig=kubeconfig, stdin=source, deadline=deadline)
     if r.returncode == REPORT_UNREADABLE_EXIT:
         raise RuntimeError(f"no kind could be read: {stderr_excerpt(r.stderr)}")
     if r.returncode != 0:
         raise RuntimeError(f"stall_report.py exited {r.returncode}: {stderr_excerpt(r.stderr)}")
     report = parse_json(r.stdout, "stall_report.py") or {}
-    return report.get("findings") or [], skipped_in(r.stderr)
+    return report.get(CLUSTER_REPORT_FINDINGS_KEY) or [], skipped_in(r.stderr)
+
+
+def scan_cluster(kubeconfig: str, namespaces: list[str], source: str, kinds: str | None, extra_kinds: dict[str, list[str]], timeout: float, label: str, deadline: float | None = None) -> dict | None:
+    """The cluster report stall_report.py's cluster mode gives for
+    `namespaces`: each kind read once across the cluster, the findings split
+    per namespace. None, with a note on stderr, when the report cannot be
+    had (the script failed, or printed something that is not a report), in
+    which case the caller reads the cluster per namespace as before; the
+    cluster-wide read saves calls and never costs coverage. A timeout and a
+    lost sandbox are raised, as from every other hop."""
+    r = run_sandbox(cluster_report_argv(namespaces, kinds, extra_kinds), timeout=timeout, kubeconfig=kubeconfig, stdin=source, deadline=deadline)
+    if r.returncode != 0:
+        sys.stderr.write(f"stall_watch: {label} cluster read exited {r.returncode}; reading per namespace: {stderr_excerpt(r.stderr)}\n")
+        return None
+    try:
+        report = parse_json(r.stdout, "stall_report.py --namespaces")
+    except RuntimeError as exc:
+        sys.stderr.write(f"stall_watch: {label} cluster read: {exc}; reading per namespace\n")
+        return None
+    if not isinstance(report, dict) or not isinstance(report.get(CLUSTER_REPORT_NAMESPACES_KEY), dict):
+        sys.stderr.write(f"stall_watch: {label} cluster read printed no report; reading per namespace\n")
+        return None
+    return report
 
 
 # --------------------------------------------------------------------------
@@ -879,9 +1586,13 @@ def empty_state() -> dict:
         EPISODES_KEY: {},
         "sweep_error": None,
         INJECT_ERROR_KEY: None,
+        UNROUTED_KEY: None,
         "updated_at": None,
         CURSOR_KEY: None,
         CREDENTIALS_KEY: {},
+        DISCOVERED_KINDS_KEY: {},
+        CLUSTER_TIMINGS_KEY: {},
+        TICK_TIMING_KEY: None,
         BUDGET_EXHAUSTED_KEY: False,
         BUDGET_EXHAUSTED_VIEW_KEY: None,
         BUDGET_HELD_TICKS_KEY: 0,
@@ -898,6 +1609,12 @@ def load_state(path: Path, project: str | None = None) -> dict:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
         return empty_state()
+    return parse_state(data, project)
+
+
+def parse_state(data: object, project: str | None = None) -> dict:
+    """`load_state` on a ledger already read: the file's, or a run record's
+    state."""
     if not isinstance(data, dict):
         return empty_state()
     if data.get("version") == PROJECTLESS_SCHEMA_VERSION and project:
@@ -951,6 +1668,8 @@ def with_project(data: dict, project: str) -> dict:
         EPISODES_KEY: {prefix + k: v for k, v in (data.get(EPISODES_KEY) or {}).items()},
         CURSOR_KEY: cursor,
         CREDENTIALS_KEY: {prefix + k: v for k, v in (data.get(CREDENTIALS_KEY) or {}).items()},
+        DISCOVERED_KINDS_KEY: {prefix + k: v for k, v in (data.get(DISCOVERED_KINDS_KEY) or {}).items()},
+        CLUSTER_TIMINGS_KEY: {prefix + k: v for k, v in (data.get(CLUSTER_TIMINGS_KEY) or {}).items()},
     }
 
 
@@ -1025,6 +1744,13 @@ class Sweep:
         #: ledger: the records this tick reused or renewed, less the clusters a
         #: fresh fetch did not make readable and the ones no longer listed.
         self.credentials: dict[str, str] = {}
+        #: Each listed cluster's wildcard discovery, for the ledger, kept on
+        #: the same terms as the credentials.
+        self.discovered: dict[str, dict] = {}
+        #: What each cluster the sweep reached cost (CLUSTER_TIMINGS_KEY),
+        #: kept on the same terms, and the tick's own figures (TICK_TIMING_KEY).
+        self.cluster_timings: dict[str, dict] = {}
+        self.tick_timing: dict = {}
 
     @property
     def clusters(self) -> int:
@@ -1058,6 +1784,14 @@ class Sweep:
         project, name, location = split_cluster_id(cid)
         if project in self.unlisted_projects:
             return True
+        if fleet_scope_targets.UNRESOLVED_SCOPE_ROW in self.unlisted_projects and project not in self.projects:
+            # The resolved scope could not be read, so which projects are its
+            # members is unknown this tick: a project it does not name is held.
+            return True
+        if _record_mode:
+            # A script task's roster is the gateway's sweep window: a cut one
+            # holds every project above, and a whole one vouches for absence.
+            return False
         return project not in self.projects and cluster_agent_for(project, name, location) is not None
 
     def verdict(self, entry: dict) -> str:
@@ -1093,21 +1827,63 @@ class Sweep:
         cid, namespace = split_scope(scope)
         return namespace in self.excluded_namespaces.get(cid, set())
 
-    def out_of_budget(self, started: float, cid: str, namespace: str | None = None) -> bool:
+    def budget_remaining(self, started: float) -> float:
+        """Seconds of TICK_BUDGET_SECONDS left, 0 once it is spent; the one
+        reading of the clock a worker takes before a scan, so the same reading
+        both decides whether to start it and bounds its timeout. The flag is a
+        bool the workers share: a reader past the budget sets it, and every
+        later reading, on any worker, is 0."""
         if self.budget_exhausted:
-            return True
-        if time.monotonic() - started <= TICK_BUDGET_SECONDS:
-            return False
+            return 0.0
+        remaining = (CHILD_BUDGET_SECONDS if _child_mode else TICK_BUDGET_SECONDS) - (time.monotonic() - started)
+        if remaining > 0:
+            return remaining
         self.budget_exhausted = True
-        self.cursor = {"cluster": cid, "namespace": namespace}
-        self.unreadable[BUDGET_SCOPE] = self.coverage_text()
-        return True
+        return 0.0
+
+    def out_of_budget(self, started: float) -> bool:
+        return self.budget_remaining(started) <= 0
+
+    def absorb(self, part: "ClusterPart") -> None:
+        """Fold what one worker brought back from one cluster into the sweep.
+        Called on the main thread, in sweep order, once every worker is done,
+        so the sweep's maps are written by one thread and in one order
+        whatever order the clusters finished in."""
+        self.unreadable.update(part.unreadable)
+        self.rows.update(part.rows)
+        self.read_scopes |= part.read_scopes
+        self.partial_scopes.update(part.partial_scopes)
+        self.exempt_objects |= part.exempt_objects
+        if part.failed:
+            self.failed_clusters.add(part.cid)
+        if part.namespaces is not None:
+            self.read_clusters.add(part.cid)
+            if not part.listing_omitted:
+                self.listed_namespaces[part.cid] = set(part.namespaces)
+                self.excluded_namespaces[part.cid] = set(part.excluded)
+
+    def settle_budget(self, parts: list["ClusterPart"]) -> None:
+        """Set the cursor and the budget entry from the parts in sweep order:
+        the first cluster a worker did not start, or that the budget cut
+        inside, is where the next tick resumes. Clusters after it that a
+        worker had already begun when the budget ran out were read whole and
+        are read again next tick, which is the price of reading several at
+        once. A flag raised by a reading that every worker then outran is
+        lowered: everything was read, so the fleet fit."""
+        for part in parts:
+            if part.started and not part.cut:
+                continue
+            self.cursor = {"cluster": part.cid, "namespace": part.cut_namespace}
+            self.budget_exhausted = True
+            self.unreadable[BUDGET_SCOPE] = self.coverage_text()
+            return
+        self.budget_exhausted = False
 
     def coverage_text(self) -> str:
         """What an exhausted sweep covered and where the next tick picks up:
         the clusters read of the ones it could sweep (listed, in a status it
         reads), the namespaces read, the clusters it tried and could not read,
-        and where the cursor stands. Called by `out_of_budget` once it has set
+        and where the cursor stands. Called by `settle_budget` once it has set
         the cursor. On a fleet the budget does not cover, a cluster is read
         across consecutive ticks, so this is the operator's interval, not the
         schedule."""
@@ -1115,8 +1891,11 @@ class Sweep:
         if self.cursor.get("namespace"):
             resume += f" at namespace `{self.cursor['namespace']}`"
         failed = f"; {len(self.failed_clusters)} could not be read" if self.failed_clusters else ""
+        # On a helpers run the tick's reach is the delegate round's width,
+        # not a time budget, so the line says that.
+        reach = "one delegate round" if _record_mode else f"sweep budget of {TICK_BUDGET_SECONDS}s"
         return (
-            f"sweep budget of {TICK_BUDGET_SECONDS}s exhausted: read {self.clusters} of "
+            f"{reach} exhausted: read {self.clusters} of "
             f"{len(self.sweepable_clusters)} clusters ({self.namespaces} namespaces){failed}; "
             f"the rest were not read this tick; the next tick resumes at {resume}"
         )
@@ -1151,23 +1930,14 @@ def profile_identity(home: Path) -> dict[str, str] | None:
         return None
 
 
-def roster_projects() -> tuple[set[str], dict[str, str]]:
+def roster_projects(scope: fleet_scope_targets.ScopeClusters | None = None) -> tuple[set[str], dict[str, str]]:
     """The projects the Cluster Agent profiles' identities name, and a ledger
-    entry for each profile whose identity names none."""
-    from cluster_agent_profile import RESERVED_PROFILES  # lazy, as in cluster_agent_for
-
-    base = Path(gitops_workspace.agent_home()) / PROFILES_DIR
-    if not base.is_dir():
-        return set(), {}
-    projects, unread = set(), {}
-    for home in base.iterdir():
-        if home.name in RESERVED_PROFILES or home.name.startswith(".") or not home.is_dir():
-            continue
-        identity = profile_identity(home)
-        if identity:
-            projects.add(identity["project"])
-        else:
-            unread[f"{PROFILE_SCOPE} {home.name}"] = NO_IDENTITY_REASON
+    entry for each profile whose identity names none: the profiles walk
+    `fleet_scope_targets.list_scope_clusters` makes outside spec.mode: next."""
+    if scope is None:
+        scope = fleet_scope_targets.list_scope_clusters(gitops_workspace.agent_home())
+    projects = {entry.project for entry in scope.projects}
+    unread = {f"{PROFILE_SCOPE} {name}": NO_IDENTITY_REASON for name in scope.unidentified_profiles}
     return projects, unread
 
 
@@ -1202,72 +1972,119 @@ def list_projects(projects: list[str], first: str, started: float) -> dict[str, 
     return results
 
 
-def sweep_fleet(
-    management_project: str,
-    cursor: dict | None = None,
-    credentials: dict[str, str] | None = None,
-    now: str | None = None,
-) -> Sweep:
-    """Sweep the management project and every project on the roster. One
-    project's listing failing holds that project's rows; every listing failing
-    fails the sweep. `credentials` is the ledger's record of when each
-    cluster's kubeconfig was last fetched (see CREDENTIALS_KEY) and `now` the
-    tick's time, which a fetch this tick is recorded as."""
-    projects, unread_profiles = roster_projects()
-    sweep = Sweep({management_project} | projects)
-    sweep.unread_profiles = set(unread_profiles)
-    sweep.unreadable.update(unread_profiles)
-    records = dict(credentials or {})
-    now = now or now_iso()
-    started = time.monotonic()
-    source = report_source()
-    excluded = excluded_namespaces()
-    failures: dict[str, Exception] = {}
-    listings = list_projects(sorted(sweep.projects), management_project, started)
-    # Every listed cluster is registered before any is read: a cluster the
-    # budget never reaches is unread, not gone.
-    sweepable = []
-    for project in sorted(sweep.projects):
-        listing = listings[project]
-        if isinstance(listing, Exception):
-            failures[project] = listing
-            sweep.unlisted_projects.add(project)
-            sweep.unreadable[f"{LISTING_SCOPE} {project}"] = failure_text(listing)
-            continue
-        clusters, incomplete = listing
-        if incomplete:
-            sweep.unlisted_projects.add(project)
-            sweep.unreadable[f"{LISTING_SCOPE} {project}"] = f"incomplete: {incomplete}"
-        for cluster in clusters:
-            cid = cluster_id(project, cluster["name"], cluster["location"])
-            if cluster_agent_for(project, cluster["name"], cluster["location"]) is None:
-                sweep.unmanaged.add(cid)
-                sweep.unreadable[scope_key(cid)] = NO_PROFILE_REASON
-                continue
-            sweep.listed_clusters.add(cid)
-            if cluster["status"] in SWEEPABLE_CLUSTER_STATUSES:
-                sweepable.append((cid, cluster))
-                sweep.sweepable_clusters.add(cid)
-            else:
-                sweep.unreadable[scope_key(cid)] = f"status={cluster['status'] or 'unknown'}"
-    if len(failures) == len(sweep.projects):
-        raise failures[management_project]
-    for cid, cluster in rotate_to_cursor(sweepable, cursor):
-        project, name, location = split_cluster_id(cid)
-        if sweep.out_of_budget(started, cid):
-            break
-        fetched = False  # a fetch was attempted this tick: at most one per cluster
-        wrote = False  # that fetch returned, so gcloud wrote the kubeconfig
-        readable = False  # the namespace read on it returned
-        try:
-            if credentials_current(records.get(cid), now):
+class ClusterPart:
+    """What one worker brought back from one cluster. The workers write
+    nothing shared: each fills a part, and `Sweep.absorb` folds the parts in
+    sweep order on the main thread."""
+
+    def __init__(self, cid: str) -> None:
+        self.cid = cid
+        #: The worker got to the cluster before the budget ran out.
+        self.started = False
+        #: The budget stopped the sweep in this cluster: before its read
+        #: (resume at the cluster) or before a namespace's per-namespace read
+        #: (resume at that namespace).
+        self.cut = False
+        self.cut_namespace: str | None = None
+        #: The namespaces its listing showed, None when the cluster could not
+        #: be read, and the ones left unread as excluded or exempt.
+        self.namespaces: list[str] | None = None
+        #: A child's part too big to carry its whole listing: only the
+        #: namespaces it read came back, so no row reads as GONE from it.
+        self.listing_omitted = False
+        self.excluded: set[str] = set()
+        self.failed = False
+        self.unreadable: dict[str, str] = {}
+        self.rows: dict[str, dict] = {}
+        self.read_scopes: set[str] = set()
+        self.partial_scopes: dict[str, set[str]] = {}
+        self.exempt_objects: set[tuple[str, str, str]] = set()
+        #: CREDENTIAL_SET, CREDENTIAL_DROP or None: how the cluster's
+        #: credential record changes.
+        self.credential: str | None = None
+        #: A discovery this tick ran or moved a window in, else None.
+        self.discovery: dict | None = None
+        #: The cluster's CLUSTER_TIMINGS_KEY record, None when not started.
+        self.timing: dict | None = None
+
+
+class SweepContext:
+    """What every worker reads and none writes: the tick's time and clock,
+    the ledger's records as the tick began, the script source, the knobs,
+    the cursor, and the sweep whose budget flag they share. The discovery
+    refresh count is the one thing they take turns on."""
+
+    def __init__(self, sweep: Sweep, now: str, started: float, source: str, cursor: dict | None, records: dict, discoveries: dict, timings: dict) -> None:
+        self.sweep = sweep
+        self.now = now
+        self.started = started
+        self.source = source
+        self.cursor = cursor
+        self.records = records
+        self.discoveries = discoveries
+        self.timings = timings
+        self.excluded = excluded_namespaces()
+        self.wildcards = wildcard_kinds()
+        self._refreshed = 0
+        self._refresh_lock = threading.Lock()
+
+    def claim_refresh(self, record: dict | None, candidates: list[str]) -> bool:
+        """Whether this cluster's discovery runs this tick (`discovery_due`),
+        counting a refresh of an existing record against
+        DISCOVERY_REFRESHES_PER_TICK under a lock, so two workers cannot both
+        take the last refresh."""
+        with self._refresh_lock:
+            if not discovery_due(record, self.now, self._refreshed, candidates):
+                return False
+            if record is not None:
+                self._refreshed += 1
+            return True
+
+
+def read_cluster(ctx: SweepContext, cid: str) -> ClusterPart:
+    """One cluster's sweep, on a worker: its credentials and its namespaces,
+    then, when it has a namespace to watch, its served kinds, its wildcard
+    discovery when due, the cluster-wide read, and the per-namespace read for
+    whatever that could not read whole.
+    Returns the part; raises only for a lost sandbox, which ends the tick: the
+    raising worker lowers the budget flag itself, so every other worker stops
+    at its next check rather than when the main thread sees the exception."""
+    try:
+        return read_cluster_part(ctx, cid)
+    except BaseException:
+        ctx.sweep.budget_exhausted = True
+        raise
+
+
+def read_cluster_part(ctx: SweepContext, cid: str) -> ClusterPart:
+    part = ClusterPart(cid)
+    sweep = ctx.sweep
+    if sweep.out_of_budget(ctx.started):
+        return part
+    part.started = True
+    now = ctx.now
+    project, name, location = split_cluster_id(cid)
+    cluster_clock = time.perf_counter()
+    scans = 0  # namespaces scanned on this cluster, for its timing record
+    carried_seconds = 0.0  # what the tick the budget cut here had already spent
+    fetched = False  # a fetch was attempted this tick: at most one per cluster
+    wrote = False  # that fetch returned, so gcloud wrote the kubeconfig
+    readable = False  # the namespace read on it returned
+    try:
+        if _child_mode:
+            # A stall-scan child reads through the broker, which fetches and
+            # holds the target's kubeconfig itself: nothing to fetch here.
+            kubeconfig = None
+            namespaces, left_out = list_namespaces(kubeconfig, ctx.excluded)
+        else:
+            if credentials_current(ctx.records.get(cid), now):
                 kubeconfig = kubeconfig_path(project, name, location)
             else:
                 fetched = True
                 kubeconfig = fetch_credentials(project, name, location)
                 wrote = True
             try:
-                namespaces, left_out = list_namespaces(kubeconfig, excluded)
+                namespaces, left_out = list_namespaces(kubeconfig, ctx.excluded)
             except READ_FAILURES as exc:
                 # A reused kubeconfig the shim or the cluster refused -- the
                 # sandbox restarted and the file is gone, or the cluster was
@@ -1286,80 +2103,337 @@ def sweep_fleet(
                 fetched = True
                 kubeconfig = fetch_credentials(project, name, location)
                 wrote = True
-                namespaces, left_out = list_namespaces(kubeconfig, excluded)
-            # The namespace read is what proves the kubeconfig: a fetch whose
-            # kubeconfig just listed namespaces is recorded here, before the
-            # discovery call, whose failure says nothing about the kubeconfig.
-            readable = True
-            if fetched:
-                records[cid] = now
-            kinds, dropped = kinds_for(served_kinds(kubeconfig))
+                namespaces, left_out = list_namespaces(kubeconfig, ctx.excluded)
+        # The namespace read is what proves the kubeconfig: a fetch whose
+        # kubeconfig just listed namespaces is recorded here, before the
+        # discovery call, whose failure says nothing about the kubeconfig.
+        readable = True
+        if fetched:
+            part.credential = CREDENTIAL_SET
+        kinds, dropped = None, set()
+        # The wildcard's kinds, per namespace, from this cluster's
+        # discovery record, redone when due. A discovery that fails holds
+        # the kinds it could not read; it never makes the cluster unreadable.
+        extra_kinds, held, cut, next_turns = {}, set(), {}, {}
+        record = ctx.discoveries.get(cid)
+        # A cluster with no namespace to watch asks for no kind, so the
+        # served-kinds call and the wildcard discovery are skipped. It is
+        # still read: its listing stands, with 0 namespaces. Its discovery
+        # record stays as it was until it has a namespace to watch again.
+        if namespaces:
+            served = served_kinds(kubeconfig)
+            kinds, dropped = kinds_for(served)
+            candidates = wildcard_candidates(served, ctx.wildcards)
+            if candidates and not sweep.out_of_budget(ctx.started) and ctx.claim_refresh(record, candidates):
+                record = discover_kinds(kubeconfig, candidates, now, record, set(namespaces))
+                part.discovery = record
+            if ctx.wildcards and (candidates or record is not None):
+                extra_kinds, held, cut, next_turns = wildcard_kinds_for(record, candidates, ctx.wildcards, cluster_label(cid))
+    except sandbox_exec.SandboxUnavailable:
+        raise
+    except READ_FAILURES as exc:
+        part.unreadable[scope_key(cid)] = failure_text(exc)
+        part.failed = True
+        # A fetch that failed, or whose kubeconfig the read indicted (a
+        # REFETCH_SIGNALS failure), is no record to reuse. Every other
+        # record stays, and a fetch gcloud completed whose read then failed
+        # for a reason no fetch repairs is recorded as if it had read: the
+        # kubeconfig is written, and a dark cluster on its fetch tick would
+        # otherwise pay the describe and the fetch on every tick it stays
+        # dark. The trade is a kubeconfig gcloud wrote but that is wrong
+        # without saying so, held for a day rather than re-described every
+        # tick. The next tick reads on it again, and one bad tick does not
+        # put the fleet back on the fetch-everything path.
+        if fetched and not readable:
+            part.credential = CREDENTIAL_SET if wrote and not refetch_repairs(exc) else CREDENTIAL_DROP
+        part.timing = timing_record(now, cluster_clock, 0, 0)
+        return part
+    part.namespaces = list(namespaces)
+    part.excluded = set(left_out)
+    if ctx.cursor and ctx.cursor.get("cluster") == cid:
+        # The tick the budget cut here: the timing record carries on from the
+        # cut, so what this tick adds completes the pass over the cluster
+        # and the record says what the whole pass cost rather than this
+        # tick's slice of it. The reads resume at the cursor's namespace; the
+        # namespaces before it were read then and are unknown now, not gone.
+        previous = ctx.timings.get(cid)
+        if previous and previous.get(TIMING_CUT_KEY):
+            carried_seconds = previous.get(TIMING_SECONDS_KEY) or 0.0
+            scans = previous.get(TIMING_SCANS_KEY) or 0
+        if ctx.cursor.get("namespace") in namespaces:
+            namespaces = namespaces[namespaces.index(ctx.cursor["namespace"]):]
+    # The cluster-wide read, over the namespaces that ask for a kind: one
+    # with nothing to ask (an explicit list of wildcards alone, none of whose
+    # kinds have objects there) is read without a call, as before.
+    report: dict | None = None
+    wanted = [ns for ns in namespaces if join_kinds(kinds, extra_kinds.get(ns)) != ""]
+    deadline = ctx.started + TICK_BUDGET_SECONDS
+    remaining = sweep.budget_remaining(ctx.started)
+    if remaining <= 0:
+        part.cut = True
+        namespaces = []
+    elif wanted:
+        try:
+            report = scan_cluster(kubeconfig, wanted, ctx.source, kinds, extra_kinds, min(CLUSTER_SCAN_TIMEOUT_SECONDS, remaining), cluster_label(cid), deadline)
         except sandbox_exec.SandboxUnavailable:
             raise
-        except READ_FAILURES as exc:
-            sweep.unreadable[scope_key(cid)] = failure_text(exc)
-            sweep.failed_clusters.add(cid)
-            # A fetch that failed, or whose kubeconfig the read indicted (a
-            # REFETCH_SIGNALS failure), is no record to reuse. Every other
-            # record stays, and a fetch gcloud completed whose read then failed
-            # for a reason no fetch repairs is recorded as if it had read: the
-            # kubeconfig is written, and a dark cluster on its fetch tick would
-            # otherwise pay the describe and the fetch on every tick it stays
-            # dark. The trade is a kubeconfig gcloud wrote but that is wrong
-            # without saying so, held for a day rather than re-described every
-            # tick. The next tick reads on it again, and one bad tick does not
-            # put the fleet back on the fetch-everything path.
-            if fetched and not readable:
-                if wrote and not refetch_repairs(exc):
-                    records[cid] = now
-                else:
-                    records.pop(cid, None)
-            continue
-        sweep.read_clusters.add(cid)
-        sweep.listed_namespaces[cid] = set(namespaces)
-        sweep.excluded_namespaces[cid] = left_out
-        if cursor and cursor.get("cluster") == cid and cursor.get("namespace") in namespaces:
-            # Resume inside the cluster the last tick stopped in; the namespaces
-            # before the cursor were read then and are unknown now, not gone.
-            namespaces = namespaces[namespaces.index(cursor["namespace"]):]
-        for namespace in namespaces:
-            if sweep.out_of_budget(started, cid, namespace):
+        except subprocess.TimeoutExpired as exc:
+            if sweep.out_of_budget(ctx.started):
+                # The budget, not the cluster: resume here next tick.
+                part.cut = True
+                namespaces = []
+            else:
+                sys.stderr.write(f"stall_watch: {cluster_label(cid)} cluster read {failure_text(exc)}; reading per namespace\n")
+    for namespace in namespaces:
+        namespace_kinds = join_kinds(kinds, extra_kinds.get(namespace))
+        findings: list[dict] = []
+        unread: set[str] = set()
+        # What the per-namespace read is still asked for: nothing when the
+        # namespace asks for no kind (an explicit list of wildcards alone,
+        # none with objects here); the kinds the cluster-wide read could not
+        # read whole, of the ones this namespace asks for, when the report
+        # covers the namespace; everything, when it does not.
+        # `needed` is the --kind value of the namespace's own read: "" when
+        # there is nothing left to read here, None for every kind (the
+        # `all` list), as join_kinds spells them.
+        covered = False  # the report has this namespace: its rows stand whatever the leftover read does
+        pending: list[str] = []
+        if namespace_kinds == "":
+            needed = ""
+        elif report is not None and not report.get(CLUSTER_REPORT_EVENTS_FALLBACK_KEY) and namespace in report[CLUSTER_REPORT_NAMESPACES_KEY]:
+            covered = True
+            findings = list((report[CLUSTER_REPORT_NAMESPACES_KEY][namespace] or {}).get(CLUSTER_REPORT_FINDINGS_KEY) or [])
+            asked = None if namespace_kinds is None else set(namespace_kinds.split(KINDS_SEPARATOR))
+            pending = [k for k in report.get(CLUSTER_REPORT_FALLBACK_KEY) or [] if asked is None or k in asked]
+            needed = KINDS_SEPARATOR.join(pending)
+        else:
+            needed = namespace_kinds
+        if needed != "":
+            remaining = sweep.budget_remaining(ctx.started)
+            if remaining <= 0:
+                part.cut = True
+                part.cut_namespace = namespace
                 break
             try:
-                findings, unread = scan_namespace(kubeconfig, namespace, source, kinds)
+                more, unread = scan_namespace(kubeconfig, namespace, ctx.source, needed, min(NAMESPACE_SCAN_TIMEOUT_SECONDS, remaining), deadline)
             except sandbox_exec.SandboxUnavailable:
                 raise
             except subprocess.TimeoutExpired as exc:
-                sweep.unreadable[scope_key(cid)] = (
+                if sweep.out_of_budget(ctx.started):
+                    part.cut = True
+                    part.cut_namespace = namespace
+                    break
+                part.unreadable[scope_key(cid)] = (
                     f"namespace {namespace} {failure_text(exc)}; the cluster's remaining namespaces were skipped this tick"
                 )
                 break
             except READ_FAILURES as exc:
-                sweep.unreadable[scope_key(cid, namespace)] = failure_text(exc)
-                continue
-            sweep.read_scopes.add(scope_key(cid, namespace))
-            # A kind the cluster does not serve holds its rows without making
-            # the namespace unreadable: most clusters lack some optional CRD.
-            if unread | dropped:
-                sweep.partial_scopes[scope_key(cid, namespace)] = unread | dropped
-            if unread:
-                sweep.unreadable[scope_key(cid, namespace)] = f"partial: {', '.join(sorted(unread))} not read"
-            for f in findings:
-                # An object with the exempt annotation: its rows are not the
-                # watch's to alert on, and its ledger rows go this tick.
-                if f.get(EXEMPT_FIELD):
-                    sweep.exempt_objects.add((cid, f.get("namespace", namespace), f.get("object", "")))
+                if not covered:
+                    part.unreadable[scope_key(cid, namespace)] = failure_text(exc)
                     continue
-                sweep.rows[ledger_key(cid, f)] = {
-                    "cluster": cid,
-                    "namespace": f.get("namespace", namespace),
-                    "object": f.get("object", ""),
-                    "heuristic": f.get("heuristic", ""),
-                    "detail": f.get("detail", ""),
-                    "stalled_for": f.get("stalled_for", ""),
-                    # The object's own age, which the minimum-age gate reads.
-                    "stalled_seconds": f.get("stalled_seconds", 0),
-                }
+                # The leftover kinds failed here too (a kind no identity can
+                # list fails at both scopes, and a read of those kinds alone
+                # exits 2). The report's rows for the other kinds stand, the
+                # namespace was read, and the leftover kinds are held, as a
+                # kind the old single read skipped was.
+                more, unread = [], set(pending)
+            findings += more
+        scans += 1
+        part.read_scopes.add(scope_key(cid, namespace))
+        if namespace in next_turns and isinstance(record, dict):
+            # The namespace was read: its window moves on for the next
+            # tick that reads it, and only then. On a copy: the ledger's
+            # record is the main thread's to write.
+            turns = dict(record.get(DISCOVERY_TURN_KEY) or {}) if isinstance(record.get(DISCOVERY_TURN_KEY), dict) else {}
+            turns[namespace] = next_turns[namespace]
+            record = {**record, DISCOVERY_TURN_KEY: turns}
+            part.discovery = record
+        # A kind the cluster does not serve holds its rows without making
+        # the namespace unreadable: most clusters lack some optional CRD.
+        # So does a wildcard kind discovery could not read or the cap cut.
+        not_asked = unread | dropped | (held - set(extra_kinds.get(namespace, []))) | cut.get(namespace, set())
+        if not_asked:
+            part.partial_scopes[scope_key(cid, namespace)] = not_asked
+        if unread:
+            part.unreadable[scope_key(cid, namespace)] = f"partial: {', '.join(sorted(unread))} not read"
+        elif cut.get(namespace):
+            part.unreadable[scope_key(cid, namespace)] = (
+                f"partial: {len(cut[namespace])} wildcard kinds wait their turn behind the {WILDCARD_KINDS_CAP} read this tick: "
+                f"{', '.join(sorted(cut[namespace]))}"
+            )
+        for f in findings:
+            # An object with the exempt annotation: its rows are not the
+            # watch's to alert on, and its ledger rows go this tick.
+            if f.get(EXEMPT_FIELD):
+                part.exempt_objects.add((cid, f.get("namespace", namespace), f.get("object", "")))
+                continue
+            part.rows[ledger_key(cid, f)] = {
+                "cluster": cid,
+                "namespace": f.get("namespace", namespace),
+                "object": f.get("object", ""),
+                "heuristic": f.get("heuristic", ""),
+                "detail": f.get("detail", ""),
+                "stalled_for": f.get("stalled_for", ""),
+                # The object's own age, which the minimum-age gate reads.
+                "stalled_seconds": f.get("stalled_seconds", 0),
+            }
+    # Recorded whether the loop ran out or the budget cut it; the cut is
+    # its own field, because a cluster with a namespace it could not read
+    # also scans fewer than it listed.
+    part.timing = timing_record(now, cluster_clock, len(part.namespaces), scans, part.cut, carried_seconds)
+    return part
+
+
+def sweep_fleet(
+    management_project: str,
+    cursor: dict | None = None,
+    credentials: dict[str, str] | None = None,
+    now: str | None = None,
+    discovered: dict[str, dict] | None = None,
+    cluster_timings: dict[str, dict] | None = None,
+) -> Sweep:
+    """Sweep the management project and every project on the roster. One
+    project's listing failing holds that project's rows; every listing failing
+    fails the sweep. `credentials` is the ledger's record of when each
+    cluster's kubeconfig was last fetched (see CREDENTIALS_KEY), `discovered`
+    its record of each cluster's wildcard discovery (DISCOVERED_KINDS_KEY),
+    `cluster_timings` its record of what each cluster cost to read
+    (CLUSTER_TIMINGS_KEY), and `now` the tick's time, which a fetch, a
+    discovery or a read this tick is recorded as."""
+    # A script task on the helpers profile lists nothing itself: its clusters
+    # are the gateway's scope-checked sweep part (record_listing).
+    listed = record_listing(management_project) if _record_mode else None
+    if listed is not None:
+        sweep, listed_sweepable = listed
+        return _read_and_settle(sweep, listed_sweepable, management_project, cursor, credentials, now, discovered, cluster_timings, listing_seconds=0.0)
+    scope = fleet_scope_targets.list_scope_clusters(gitops_workspace.agent_home(), management_project=management_project)
+    # Under spec.mode: next the resolved scope answers (#5621): the management
+    # and explicit projects are listed live, a member project's clusters come
+    # from the scope publisher's list, and a member nothing listed is held as
+    # a failed listing is. Outside it, the profiles' projects are listed live.
+    entries = scope.by_project() if scope.next_mode else {}
+    if scope.next_mode:
+        sweep = Sweep({management_project} | set(entries))
+        live = {management_project} | {p for p, e in entries.items() if e.status == fleet_scope_targets.STATUS_LIST_LIVE}
+    else:
+        projects, unread_profiles = roster_projects(scope)
+        sweep = Sweep({management_project} | projects)
+        sweep.unread_profiles = set(unread_profiles)
+        sweep.unreadable.update(unread_profiles)
+        live = sweep.projects
+    started = time.monotonic()
+    clock = time.perf_counter()
+    failures: dict[str, Exception] = {}
+    listings = list_projects(sorted(live), management_project, started)
+    listing_seconds = seconds_since(clock)
+    # Every listed cluster is registered before any is read: a cluster the
+    # budget never reaches is unread, not gone.
+    sweepable = []
+    resolved_listed = False
+    for project in sorted(sweep.projects):
+        resolved = False
+        if project in listings:
+            listing = listings[project]
+        elif entries[project].status == fleet_scope_targets.STATUS_UNREAD:
+            sweep.unlisted_projects.add(project)
+            sweep.unreadable[f"{LISTING_SCOPE} {project}"] = entries[project].reason or ""
+            continue
+        else:
+            # The publisher's probe listed names and locations, not statuses:
+            # each is swept, and one that is not serving fails its read.
+            listing = ([{"name": name, "location": location, "status": ""} for _, location, name in entries[project].clusters or ()], None)
+            resolved = resolved_listed = True
+        if isinstance(listing, Exception):
+            failures[project] = listing
+            sweep.unlisted_projects.add(project)
+            sweep.unreadable[f"{LISTING_SCOPE} {project}"] = failure_text(listing)
+            continue
+        clusters, incomplete = listing
+        if scope.next_mode:
+            # The reader leaves an excluded cluster out of a member's listing; it
+            # has left the roster all the same, so an alert open on it closes as
+            # the roster's, not as a stall that cleared.
+            for excluded_project, location, name in scope.excluded_clusters:
+                if excluded_project == project:
+                    sweep.unmanaged.add(cluster_id(project, name, location))
+        if incomplete:
+            sweep.unlisted_projects.add(project)
+            sweep.unreadable[f"{LISTING_SCOPE} {project}"] = f"incomplete: {incomplete}"
+        for cluster in clusters:
+            cid = cluster_id(project, cluster["name"], cluster["location"])
+            if scope.next_mode:
+                # The cluster agent is one `cluster` AgentProfile with a target
+                # now (#3658): a cluster in the resolved scope and not excluded
+                # is swept, profile or none. An excluded one is not a gap.
+                if not scope.admits(project, cluster["location"], cluster["name"]):
+                    sweep.unmanaged.add(cid)
+                    continue
+            elif cluster_agent_for(project, cluster["name"], cluster["location"]) is None:
+                sweep.unmanaged.add(cid)
+                sweep.unreadable[scope_key(cid)] = NO_PROFILE_REASON
+                continue
+            sweep.listed_clusters.add(cid)
+            if resolved or cluster["status"] in SWEEPABLE_CLUSTER_STATUSES:
+                sweepable.append((cid, cluster))
+                sweep.sweepable_clusters.add(cid)
+            else:
+                sweep.unreadable[scope_key(cid)] = f"status={cluster['status'] or 'unknown'}"
+    if len(failures) == len(live) and not resolved_listed:
+        raise failures[management_project]
+    return _read_and_settle(sweep, sweepable, management_project, cursor, credentials, now, discovered, cluster_timings,
+                            listing_seconds=listing_seconds, started=started, clock=clock)
+
+
+def _read_and_settle(sweep: Sweep, sweepable: list, management_project: str, cursor: dict | None,
+                     credentials: dict[str, str] | None, now: str | None, discovered: dict[str, dict] | None,
+                     cluster_timings: dict[str, dict] | None, *, listing_seconds: float,
+                     started: float | None = None, clock: float | None = None) -> Sweep:
+    """Read the listed clusters and fold their parts into the sweep: the half
+    of sweep_fleet after the listing, shared by the live listing and a script
+    task's gateway-listed one."""
+    records = dict(credentials or {})
+    discoveries = dict(discovered or {})
+    timings = dict(cluster_timings or {})
+    now = now or now_iso()
+    started = time.monotonic() if started is None else started
+    clock = time.perf_counter() if clock is None else clock
+    source = report_source()
+    # Clusters are read SCAN_WORKERS at a time, in cursor order. Each worker
+    # fills a ClusterPart and shares nothing but the budget flag; the parts
+    # are folded here, in sweep order, once every worker is done, so the
+    # ledger reads the same whatever order the clusters finished in. A lost
+    # sandbox on any worker ends the tick: the pending clusters are dropped
+    # and the tick reports one sweep failure, as before.
+    order = [cid for cid, _ in rotate_to_cursor(sweepable, cursor)]
+    ctx = SweepContext(sweep, now, started, source, cursor, records, discoveries, timings)
+    parts: list[ClusterPart] = []
+    if order and _record_mode:
+        parts = delegate_parts(ctx, order)
+    elif order:
+        pool = ThreadPoolExecutor(max_workers=min(SCAN_WORKERS, len(order)))
+        futures = [pool.submit(read_cluster, ctx, cid) for cid in order]
+        try:
+            parts = [future.result() for future in futures]
+        except BaseException:
+            # A worker raised (a lost sandbox): the budget flag stops every
+            # other worker at its next check, the pending clusters are
+            # dropped, and the running ones are waited for, so no worker is
+            # still reading when the tick records the failure.
+            sweep.budget_exhausted = True
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
+    for part in parts:
+        sweep.absorb(part)
+        if part.credential == CREDENTIAL_SET:
+            records[part.cid] = now
+        elif part.credential == CREDENTIAL_DROP:
+            records.pop(part.cid, None)
+        if part.discovery is not None:
+            discoveries[part.cid] = part.discovery
+        if part.timing is not None:
+            timings[part.cid] = part.timing
+    sweep.settle_budget(parts)
     # Clusters the budget never reached keep their records, and so does every
     # unlisted cluster whose rows `verdict` holds (`holds_unlisted`): a listing
     # that fails once, or an identity file unreadable for one tick, must not
@@ -1369,6 +2443,27 @@ def sweep_fleet(
         cid: at
         for cid, at in records.items()
         if cid in sweep.listed_clusters or sweep.holds_unlisted(cid)
+    }
+    sweep.discovered = {
+        cid: record
+        for cid, record in discoveries.items()
+        if cid in sweep.listed_clusters or sweep.holds_unlisted(cid)
+    }
+    sweep.cluster_timings = {
+        cid: record
+        for cid, record in timings.items()
+        if cid in sweep.listed_clusters or sweep.holds_unlisted(cid)
+    }
+    # `tick` fills TIMING_SECONDS_KEY once the alerts are raised and closed; a
+    # ledger saved before then (an alert's persist, then a tick that died)
+    # shows None there, which says the tick did not reach its end.
+    sweep.tick_timing = {
+        TIMING_AT_KEY: now,
+        TIMING_SECONDS_KEY: None,
+        TIMING_SWEEP_KEY: seconds_since(clock),
+        TIMING_LISTING_KEY: listing_seconds,
+        TIMING_CLUSTERS_KEY: sweep.clusters,
+        TIMING_SCANS_KEY: sweep.namespaces,
     }
     return sweep
 
@@ -1447,7 +2542,7 @@ def session_kv(path: str, body: dict | None = None, method: str = "") -> dict:
     # Callers handle HTTPError, OSError and ValueError, so every other way the
     # answer can fail to arrive whole is a ValueError here.
     try:
-        with urllib.request.urlopen(request, timeout=SESSION_KV_TIMEOUT_SECONDS) as response:
+        with _SESSION_KV_OPENER.open(request, timeout=SESSION_KV_TIMEOUT_SECONDS) as response:
             answer = json.loads(response.read().decode("utf-8") or "{}")
     except http.client.HTTPException as exc:  # a body cut short, a status line that is not HTTP
         if isinstance(exc, OSError):
@@ -1535,8 +2630,9 @@ def open_session() -> str:
         raise AlertRefused(f"the Session KV server could not be reached: {exc}") from exc
 
 
-def inject(session_id: str, payload: dict) -> None:
-    """Hand the record to the session; raises AlertRefused unless it was taken."""
+def inject(session_id: str, payload: dict) -> str:
+    """Hand the record to the session and return the answer, INJECTED_STATUS or
+    FOLDED_STATUS (#8868); raises AlertRefused unless it was taken."""
     try:
         status = inject_status(session_id, payload)
     except urllib.error.HTTPError as exc:
@@ -1545,10 +2641,53 @@ def inject(session_id: str, payload: dict) -> None:
         raise AlertRefused(f"the inject failed: {exc}") from exc
     except (OSError, ValueError) as exc:
         raise AlertRefused(f"the inject failed: {exc}") from exc
-    if status != INJECTED_STATUS:
+    if status not in (INJECTED_STATUS, FOLDED_STATUS):
         # No session id in the text: the ledger compares it with the last
         # refusal to say each refusal once, and every attempt has a new session.
         raise AlertRefused(f"the Session KV server answered {status!r} to the inject")
+    return status
+
+
+def episode_update_payload(project: str, cluster: str, location: str, namespace: str, objects: list[str]) -> dict:
+    """The note an open episode sends for objects that joined it (#8868)."""
+    return {
+        "kind": UPDATE_KIND,
+        "cluster": cluster,
+        "project": project,
+        "location": location,
+        "namespace": namespace,
+        "objects": [{"object": name[:MAX_NAME_CHARS]} for name in sorted(objects)[:MAX_ROWS_IN_RECORD]],
+    }
+
+
+def send_episode_update(episode: dict, project: str, cluster: str, location: str, namespace: str, objects: list[str]) -> bool:
+    """Say objects that joined an open episode in its alert's thread (#8868);
+    whether the server took the note. A note it did not take leaves them
+    pending for the next tick."""
+    session = episode.get(SESSION_KEY)
+    if not session or not objects:
+        return False
+    try:
+        if UPDATE_KIND not in healthz_kinds():
+            # A server without the kind would take the note down its event
+            # path and post a Pod alert naming nothing.
+            sys.stderr.write(f"stall_watch: the Session KV server does not advertise {UPDATE_KIND}; the update for {namespace} waits\n")
+            return False
+        status = inject_status(str(session), episode_update_payload(project, cluster, location, namespace, objects))
+    except (urllib.error.HTTPError, OSError, ValueError) as exc:
+        sys.stderr.write(f"stall_watch: the update for {namespace} was not taken: {exc}\n")
+        return False
+    return status == UPDATED_STATUS
+
+
+def episode_within_age(episode: dict, now: str) -> bool:
+    """Whether an episode is younger than EPISODE_MAX_AGE_SECONDS (#8868); an
+    unreadable opening time is past it, so a fresh alert is never held back."""
+    try:
+        age = (datetime.fromisoformat(now) - datetime.fromisoformat(str(episode.get("opened_at")))).total_seconds()
+    except (ValueError, TypeError):
+        return False
+    return age < EPISODE_MAX_AGE_SECONDS
 
 
 def kanban(command: str) -> str:
@@ -1647,7 +2786,12 @@ def card_for_session(session_id: str, assignee: str = "", db_path: Path | None =
 
 def cluster_agent_for(project: str, cluster: str, location: str) -> str | None:
     """The cluster's Cluster Agent profile when the reconciler has scaffolded
-    one, else None. Named the way cluster_agent_profile.py names profiles."""
+    one, else None. Named the way cluster_agent_profile.py names profiles.
+    On a helper run every cluster in scope routes to the one `cluster`
+    AgentProfile, with the cluster as its target: there are no per-cluster
+    profile directories to find."""
+    if _record_mode:
+        return RUN_RECORD_TRIAGE_PROFILE
     from cluster_agent_profile import profile_name  # lazy: pulls the scaffold module's imports
 
     name = profile_name(project, cluster, location)
@@ -1803,7 +2947,8 @@ def adopt_cards(state: dict, now: str) -> set[str]:
     expired: set[str] = set()
     for scope in sorted(episodes):
         episode = episodes[scope]
-        if episode.get("card") or not episode.get(SESSION_KEY):
+        if episode.get("card") or not episode.get(SESSION_KEY) or episode.get(FOLDED_KEY):
+            # A folded episode (#8868) filed no card and waits for none.
             continue
         try:
             if episode_card(episode):
@@ -1822,7 +2967,7 @@ def restore_episode(episodes: dict, scope: str, previous: dict | None) -> None:
         episodes[scope] = previous
 
 
-def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scope: dict, now: str, *, dry_run: bool = False, persist) -> list[str]:
+def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scope: dict, now: str, *, dry_run: bool = False, persist, seed_before: datetime | None = None) -> list[str]:
     """Raise alerts for the tick's new episodes, and comment on and close the
     cards earlier alerts produced; return the chat lines. A new episode gets no
     line of its own, because the alert is its notice; a closed card gets one,
@@ -1837,6 +2982,8 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
     lines: list[str] = []
     expired = set() if dry_run else adopt_cards(state, now)
     min_age = min_age_seconds()
+    if seed_before is not None and not dry_run:
+        _record_seeded[RUN_RECORD_SEEDED_KEY] = seed_cutover_episodes(state, sweep, now, seed_before, min_age)
     # Every scope read this tick that has rows and no episode, or an episode
     # whose alert expired with no card, is a candidate, whether its objects
     # appeared now or it has waited: past the cap, after a refused alert, or
@@ -1846,13 +2993,21 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
         scope = scope_key(entry["cluster"], entry["namespace"])
         if scope not in candidates and (scope not in episodes or scope in expired) and would_raise(state, sweep, scope, now, min_age):
             candidates[scope] = []
-    # Objects held for a card go through the same card check as new ones, so a
-    # card finished before they reach it gets a new alert, not a comment.
-    # A cleared scope is left to the clearing step.
+    # Objects held for a card go through the same card check as new ones: a
+    # card finished before they reach it means a line in the alert's thread
+    # inside the episode's day, a fresh alert past it (#8868). A cleared scope
+    # is left to the clearing step.
+    # A folded episode past its day goes to the server again (#8868); a dry run
+    # says so too, so it reports what the tick would do.
+    for scope, episode in episodes.items():
+        if episode.get(FOLDED_KEY) and scope not in candidates and scope_rows(state, scope) and not episode_within_age(episode, now):
+            candidates[scope] = []
     for scope, episode in episodes.items():
         if not dry_run and episode.get("pending") and scope not in candidates and scope_rows(state, scope):
             candidates[scope] = []
-    raised = held = 0
+    raised = held = folds = 0
+    unrouted: list[str] = []
+    opened: set[str] = set()
     refusal: str | None = None
     for scope in sorted(candidates, key=lambda sc: (scope_first_seen(state, sc), sc)):
         new_rows = candidates[scope]
@@ -1867,18 +3022,43 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
         seen = {(r["object"], r["heuristic"], r["detail"]) for r in new_rows}
         rows = new_rows + [e for e in scope_rows(state, scope) if (e["object"], e["heuristic"], e["detail"]) not in seen]
         if dry_run:
-            if episode:
-                what, shown = f"would comment on card `{episode.get('card') or 'not yet filed'}` for", new_rows
+            if episode and episode.get(FOLDED_KEY) and not episode_within_age(episode, now):
+                what, shown = "would send the whole namespace of a folded episode past its day to the server for", rows
+            elif episode and episode.get(FOLDED_KEY):
+                if not new_rows:
+                    continue
+                what, shown = "would send the objects that joined a folded episode to the server for", new_rows
+            elif episode:
+                what, shown = f"would comment on card `{episode.get('card') or 'not yet filed'}`, or say in the alert's thread once it finished, for", new_rows
             elif not would_raise(state, sweep, scope, now, min_age):
                 continue
-            elif raised < MAX_ALERTS_PER_TICK:
-                what, shown = "would raise an alert for", rows
-                raised += 1
-            else:
+            elif cluster_agent_for(project, name, location) is None:
+                # The same check a real alert makes, in the same place: no
+                # profile, no alert, and no promise of one at the cap.
+                unrouted.append(scope)
+                continue
+            elif raised >= MAX_ALERTS_PER_TICK:
                 held += 1
                 continue
+            else:
+                what, shown = "would raise an alert for", rows
+                raised += 1
             lines.append(f"{DRY_RUN_PREFIX} {what} {scope_label_text(scope)}: {names_text(object_names(shown))}")
             continue
+        folded_resend = False
+        if episode and episode.get(FOLDED_KEY):
+            # Folded into the workload's event incident (#8868): nothing of its
+            # own was said. A new object goes to the server like a new episode,
+            # which folds what an open incident covers and alerts the rest. It
+            # waits as pending until an attempt is sent, so one held at the
+            # cap or refused is tried again. Past EPISODE_MAX_AGE_SECONDS the
+            # whole scope goes again, as a fresh episode's would.
+            episode["pending"] = sorted(set(episode.get("pending", [])) | set(object_names(new_rows)))
+            within = episode_within_age(episode, now)
+            if within and not episode["pending"]:
+                continue
+            folded_resend = within
+            previous, episode = episode, None
         if episode:
             try:
                 card = episode_card(episode)
@@ -1901,12 +3081,38 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
                 comment_pending(episode, namespace, card)
                 continue
             if status is not None:
-                # The finished card's episode is replaced only by an alert that
-                # is sent. Until then the new objects wait as pending, which
-                # keeps the scope a candidate, and a clear still finds it.
+                # The alert's card finished (a triage card finishes once its
+                # report is in, in minutes), but the namespace's stall has not
+                # cleared: within EPISODE_MAX_AGE_SECONDS the joining objects are
+                # a line in the alert's thread, not a second alert (#8868).
                 episode["pending"] = sorted(set(episode.get("pending", [])) | set(object_names(new_rows)))
+                if episode_within_age(episode, now):
+                    # Said when an alert would be: on a tick that read the
+                    # namespace, for objects past the minimum age.
+                    if not would_raise(state, sweep, scope, now, min_age):
+                        continue
+                    joined = sorted(set(episode["pending"]) - set(episode.get("objects", [])))
+                    if not joined or send_episode_update(episode, project, name, location, namespace, joined):
+                        episode["objects"] = sorted(set(episode.get("objects", [])) | set(episode["pending"]))
+                        episode["pending"] = []
+                    continue
+                # Past it, the finished card's episode is replaced only by an
+                # alert that is sent, naming everything still stalled. Until then
+                # the new objects wait as pending, which keeps the scope a
+                # candidate, and a clear still finds it.
                 previous = episode
         if not would_raise(state, sweep, scope, now, min_age):
+            continue
+        # The profile is checked before the cap and a refusal, so a stall no
+        # alert can follow for is never counted among those held for one.
+        assignee = cluster_agent_for(project, name, location)
+        if assignee is None:
+            # Outside next mode the profile went between the sweep and the
+            # alert, and the next sweep leaves the cluster out. Under next mode
+            # the cluster is swept whether or not it has a profile, so the
+            # stall is said in chat rather than lost (below).
+            sys.stderr.write(f"stall_watch: {cid} has no Cluster Agent profile; no alert for {scope}\n")
+            unrouted.append(scope)
             continue
         if refusal is not None:
             # The server refused this tick's first alert; the rest wait for the
@@ -1915,12 +3121,11 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
         if raised >= MAX_ALERTS_PER_TICK:
             held += 1
             continue
-        assignee = cluster_agent_for(project, name, location)
-        if assignee is None:
-            # The profile went between the sweep and the alert; the next sweep
-            # leaves the cluster out and its rows clear.
-            sys.stderr.write(f"stall_watch: {cid} has no Cluster Agent profile; no alert for {scope}\n")
-            continue
+        if folded_resend:
+            # Only the objects that joined: the rest folded already, and
+            # sending them again would say them in their incident's thread twice.
+            joined = set(previous.get("pending", []))
+            rows = [row for row in rows if row["object"] in joined]
         payload = stall_payload(project, name, location, namespace, assignee, rows, scope_first_seen(state, scope) or now)
         try:
             if board_records_sessions() is False:
@@ -1931,7 +3136,16 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
             episodes[scope] = {SESSION_KEY: session, "card": None, "assignee": assignee, "opened_at": now, "objects": object_names(rows)}
             # An OSError stops the tick; the scheduler reports the failure.
             persist()
-            inject(session, payload)
+            folded = inject(session, payload) == FOLDED_STATUS
+            if folded:
+                # Every object folded into its workload's open event incident,
+                # and was said in that incident's thread: no alert, no card,
+                # and nothing spent of the tick's alert allowance. A folded
+                # episode that folded again keeps its age and its objects.
+                episodes[scope][FOLDED_KEY] = True
+                if folded_resend:
+                    episodes[scope]["opened_at"] = previous.get("opened_at") or now
+                    episodes[scope]["objects"] = sorted(set(previous.get("objects", [])) | set(episodes[scope].get("objects", [])))
         except RecordRefused as exc:
             # This record's fault, not the server's: the next namespace in line
             # still gets its alert.
@@ -1943,7 +3157,25 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
             refusal = str(exc)
             sys.stderr.write(f"stall_watch: no alert for {scope}: {refusal}\n")
             continue
-        raised += 1
+        if folded:
+            folds += 1
+        else:
+            raised += 1
+        opened.add(scope)
+    # A namespace already said stays said while its rows stay ledgered: a tick
+    # that did not read it, held it at the cap, or saw only some of the set
+    # clear is not news. It is forgotten once its rows go or this tick's alert
+    # opens an episode for it, so a stall that comes back is said again; an
+    # older episode it still holds (an expired alert, a finished card) does
+    # not make it news again.
+    ledgered = {scope_key(e["cluster"], e["namespace"]) for e in state["stalls"].values()}
+    said = {scope for scope in state.get(UNROUTED_KEY) or [] if scope in ledgered and scope not in opened}
+    fresh = sorted(set(unrouted) - said)
+    if fresh:
+        shown = names_text([scope_label_text(scope) for scope in fresh])
+        text = f"{NOTICED_PREFIX} in {len(fresh)} namespace{'s' if len(fresh) > 1 else ''} {UNROUTED_MARK} ({shown}); no alert was raised, and each is said once while it stays stalled"
+        lines.append(f"{DRY_RUN_PREFIX} {text}" if dry_run else text)
+    state[UNROUTED_KEY] = sorted(said | set(unrouted)) or None
     if held:
         text = f"{NOTICED_PREFIX} in {held} more namespace{'s' if held > 1 else ''}; alerts follow on later ticks, {MAX_ALERTS_PER_TICK} a tick"
         lines.append(f"{DRY_RUN_PREFIX} {text}" if dry_run else text)
@@ -1951,7 +3183,7 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
         if state.get(INJECT_ERROR_KEY) != refusal:
             lines.append(f"{INJECT_FAILED_PREFIX} {refusal}")
         state[INJECT_ERROR_KEY] = refusal
-    elif raised and not dry_run:
+    elif (raised or folds) and not dry_run:
         # Only a sent alert shows the server is taking them again; a tick whose
         # one attempt was a refused record proves nothing either way.
         if state.get(INJECT_ERROR_KEY):
@@ -2010,8 +3242,12 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
         if card is None:
             # No card came of the alert, so there is nothing to close. A card
             # filed later still runs the scan and reports the recovery itself.
+            # A folded episode said nothing of its own (#8868), so its clear
+            # isn't news either: the incident it folded into closes its own.
+            said_folded = episode.get(FOLDED_KEY)
             end_episode(state, scope)
-            lines.append(f"{CLEARED_PREFIX} in {scope_label_text(scope)}: {cleared}")
+            if not said_folded:
+                lines.append(f"{CLEARED_PREFIX} in {scope_label_text(scope)}: {cleared}")
             continue
         status = card_status(card)
         if status is None:
@@ -2081,6 +3317,11 @@ def object_exempt(kubeconfig: str, namespace: str, obj: str) -> bool:
     object is named `Kind/name`, as stall_report.py names it, so where two API
     groups serve the same kind kubectl may read the other one and the close
     says "cleared" rather than "exempt"."""
+    if _record_mode:
+        # A script parent reads no cluster (its credential has no target):
+        # the child's part is the evidence, and an object it did not report
+        # exempt this tick is not held exempt.
+        return False
     argv = [*EXEMPT_READ_ARGV, obj, NAMESPACE_FLAG, namespace, *EXEMPT_READ_FLAGS]
     try:
         r = run_sandbox(argv, timeout=EXEMPT_READ_TIMEOUT_SECONDS, kubeconfig=kubeconfig)
@@ -2093,8 +3334,47 @@ def namespace_of(scope: str) -> str:
     return split_scope(scope)[1] or ""
 
 
-def tick(state_path: Path, *, dry_run: bool) -> list[str]:
+class FileLedger:
+    """The Hermes job's ledger: a file on the agent's data volume."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def load(self, project: str | None) -> dict:
+        return load_state(self.path, project)
+
+    def save(self, state: dict) -> None:
+        save_state(self.path, state)
+
+
+class RecordLedger:
+    """A helper run's ledger: the state its run record loaded, held in memory.
+    A save keeps the state for the one save the run makes at its end
+    (helper_state allows one per run), so an alert's persist is a copy, not a
+    write."""
+
+    def __init__(self, loaded: object) -> None:
+        self.loaded = loaded
+        self.saved: dict | None = None
+
+    def load(self, project: str | None) -> dict:
+        return parse_state(self.loaded, project) if self.loaded else empty_state()
+
+    def save(self, state: dict) -> None:
+        self.saved = json.loads(json.dumps(state))
+
+
+def tick(ledger: FileLedger | RecordLedger | Path, *, dry_run: bool, persist: bool | None = None, seed_before: datetime | None = None) -> list[str]:
+    """One sweep, its alerts and its clears; the chat lines. A dry run raises
+    nothing and closes nothing. ``persist`` (default: not a dry run) saves the
+    ledger at the end: a canary saves it to its own stream though it raises
+    nothing, so its rows age and its cursor moves as the live run's would."""
+    if isinstance(ledger, Path):
+        ledger = FileLedger(ledger)
+    if persist is None:
+        persist = not dry_run
     now = now_iso()
+    clock = time.perf_counter()
     lines: list[str] = []
     try:
         project = project_id()
@@ -2102,12 +3382,19 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
         project, lookup_error = None, exc
     else:
         lookup_error = None if project else RuntimeError(f"no GCP project: set {PROJECT_ENVS[0]} or configure gcloud in the sandbox")
-    state = load_state(state_path, project)
+    state = ledger.load(project)
     try:
         if lookup_error:
             raise lookup_error
-        sweep = sweep_fleet(project, state.get(CURSOR_KEY), state.get(CREDENTIALS_KEY), now)
-    except Exception as exc:  # noqa: BLE001 - a failed sweep is reported once, not raised every tick
+        sweep = sweep_fleet(project, state.get(CURSOR_KEY), state.get(CREDENTIALS_KEY), now, state.get(DISCOVERED_KINDS_KEY), state.get(CLUSTER_TIMINGS_KEY))
+    except Exception as exc:  # noqa: BLE001 - on the Hermes path a failed sweep is reported once, not raised every tick
+        if _record_mode:
+            # A helper run records every sweep failure, its own delegate
+            # failures included, as a failed run at its stage: said once and
+            # silent while it stands, with the loaded record kept. Stored here
+            # as sweep_error, it would save as a good run, and spend the
+            # stream's first good run on a sweep of nothing.
+            raise
         text = failure_text(exc)
         if state.get("sweep_error") != text:
             lines.append(f"{SWEEP_FAILED_PREFIX} {text}")
@@ -2119,6 +3406,9 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
         state["sweep_error"] = None
         state[CURSOR_KEY] = sweep.cursor
         state[CREDENTIALS_KEY] = sweep.credentials
+        state[DISCOVERED_KINDS_KEY] = sweep.discovered
+        state[CLUSTER_TIMINGS_KEY] = sweep.cluster_timings
+        state[TICK_TIMING_KEY] = sweep.tick_timing
         view = sweep.view()
         if sweep.budget_exhausted:
             if not state.get(BUDGET_EXHAUSTED_KEY):
@@ -2152,19 +3442,887 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
                 state[BUDGET_EXHAUSTED_VIEW_KEY] = None
                 state[BUDGET_HELD_TICKS_KEY] = 0
         new_by_scope, cleared_by_scope = diff_and_update(state, sweep, now)
-        lines += episode_lines(state, sweep, new_by_scope, cleared_by_scope, now, dry_run=dry_run, persist=lambda: save_state(state_path, state))
-    if not dry_run:
-        save_state(state_path, state)
+        lines += episode_lines(state, sweep, new_by_scope, cleared_by_scope, now, dry_run=dry_run, persist=lambda: ledger.save(state), seed_before=seed_before)
+        # The whole tick, alerts included: what the scheduler's run time shows.
+        state[TICK_TIMING_KEY][TIMING_SECONDS_KEY] = seconds_since(clock)
+    if persist:
+        ledger.save(state)
     return lines
+
+
+# --------------------------------------------------------------------------
+# the helpers profile's script-run task (#5622)
+# --------------------------------------------------------------------------
+#
+# Scheduled on the helpers profile, the watch is a script-run task: no Hermes
+# home, no data volume, no sandbox, and an environment cleared to PATH, HOME,
+# the credential proxy's variables and the task's KA_PARAM_* values. Its
+# ledger is the state of its run record on the schedule's own stream
+# (helper_state, over the broker's report store), its chat lines are its
+# stdout, and a quiet tick prints exactly RUN_RECORD_SILENT. It reads no
+# cluster itself: each cluster's read is a script child on the helpers-cluster
+# profile, asked of the gateway through the worker's delegate client, and the
+# parent keeps the ledger, the cursor, the alert cap and every chat line.
+
+RUN_RECORD_STREAM = "stall-watch"
+RUN_RECORD_SILENT = "[SILENT]"
+TASK_TOKEN_FILE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
+HERMES_HOME_ENV = "HERMES_HOME"
+#: The helpers card's parameters this script reads (SW-5): one token each.
+MANAGEMENT_PROJECT_PARAM_ENV = "KA_PARAM_MANAGEMENT_PROJECT"
+MIN_AGE_PARAM_ENV = "KA_PARAM_MIN_AGE_MINUTES"
+#: Every cluster routes to the one `cluster` AgentProfile, with the cluster
+#: as its target (SW-2).
+RUN_RECORD_TRIAGE_PROFILE = "cluster"
+#: A cluster's read: the stall-scan script on the helpers-cluster profile,
+#: one child per cluster, its target in the three target parameters.
+CHILD_PROFILE = "helpers-cluster"
+CHILD_SCRIPT = "stall-scan"
+CHILD_TARGET_PARAMS = ("project", "location", "cluster")
+#: One round's width when the gateway advertises none, a conservative fallback
+#: (the gateway gives a script parent scriptDelegationWidth, 16, in
+#: a2a/gateway/config.go, and advertises it), and the most any round carries
+#: (DelegateBatchMax in a2a/lib/payload.go).
+DEFAULT_ROUND_WIDTH = 10
+DELEGATE_BATCH_MAX = 16
+#: The run record summary's key for how many clusters this tick read of
+#: those it could sweep: a round reads at most round_width of them.
+RUN_RECORD_COVERAGE_KEY = "coverage"
+#: The child's state the delegate client reports for a child that finished.
+CHILD_COMPLETED = "completed"
+#: The child's printed part: its schema version and its keys.
+CHILD_PART_VERSION = 1
+CHILD_PART_VERSION_KEY = "v"
+#: The most a child prints: the worker keeps 64 KiB of a script's output
+#: (scriptStdoutCap, ChildResultTextCap), less room for the line's end and
+#: the result's framing. A part past it is made smaller (fit_child_part).
+CHILD_PART_MAX_BYTES = 60 * 1024
+#: The part's listing: every namespace once, as read, unread or excluded.
+LISTING_FULL = "full"
+#: Only the namespaces read: the whole listing did not fit.
+LISTING_OMITTED = "omitted"
+#: The state record's cap: helper_state writes the state as its own
+#: state-<task> record, refused over 1 MiB (report_status.STATE_MAX_BYTES)
+#: before anything is written. The record wraps the state in its own fields
+#: (run_id, v, a failure whose detail is at most 2 KiB, last_good_run), so the
+#: state stops short of the cap by a margin those fit in. The summary goes in
+#: a separate body with its own cap and never holds the state.
+RUN_RECORD_BODY_MAX_BYTES = 1024 * 1024
+RUN_RECORD_FIELDS_MARGIN_BYTES = 16 * 1024
+RUN_RECORD_STATE_MAX_BYTES = RUN_RECORD_BODY_MAX_BYTES - RUN_RECORD_FIELDS_MARGIN_BYTES
+RUN_RECORD_FAILURE_DETAIL_MAX = 2048
+#: A failed run's stage in the run record: plain tokens, as helper_state requires.
+RUN_RECORD_STAGE_TICK = "tick"
+RUN_RECORD_STAGE_DELEGATE = "delegate-unavailable"
+RUN_RECORD_STAGE_NO_CLUSTER_READ = "no-cluster-read"
+RUN_RECORD_LINES_KEY = "lines"
+RUN_RECORD_TRIMMED_KEY = "trimmed_discoveries"
+RUN_RECORD_FAILED_LINE = "Stall watch: the tick failed ({error_class}); it runs again on the next tick."
+RUN_RECORD_UNSAVED_LINE = "⚠️ Stall watch: the run record was not saved ({error_class}); the next tick starts from the last saved record."
+RUN_RECORD_RECOVERED_LINE = "Stall watch: the tick runs again after a failure."
+EXPORT_STATE_FLAG = "--export-state"
+#: The state seed's record shape (helper_state's run record).
+SEED_RUN_ID = "seed"
+SEED_RECORD_VERSION = 1
+
+_record_mode = False
+#: A stall-scan child: one cluster's read on the helpers-cluster profile.
+_child_mode = False
+#: A child's budget: under helpers-cluster's 600 s script deadline, with room
+#: to print its part. Clusters it can't finish say so in the part (cut).
+CHILD_BUDGET_SECONDS = 480
+#: This tick's coverage in record mode: {"read": asked, "sweepable": all}.
+_record_coverage: dict[str, int] = {}
+#: Rounds to step past the saved cursor: the loaded run's count of standing
+#: no-cluster-read failures. A failed run keeps the loaded state, cursor and
+#: all, so without this every run would ask the same clusters again and the
+#: ones behind them would never be read.
+_record_skip_rounds = 0
+#: The cutover seed (iv'): the live row's first runs, while the Hermes job's
+#: alerts are fresh, mark as already raised every open stall the Hermes job
+#: would have alerted on, so the flip does not alert them a second time. The
+#: operator renders the time the Hermes job yielded to this row as
+#: `cutover_at`; the Hermes job ticked at most one interval before it, so a
+#: stall that reached the minimum age by cutover - interval was alerted. A
+#: stall younger than that, a missing or unparseable cutover, or a first run
+#: later than one interval plus slack after it alerts as usual: a duplicate is
+#: the safe failure, a missed stall is not.
+CUTOVER_PARAM_ENV = "KA_PARAM_CUTOVER_AT"
+#: Before the yield the Hermes job still alerts, and the operator renders
+#: `hermes_owner=true` instead: the live row stays quiet, sweeping nothing and
+#: saving nothing, so its first run after the yield is a first run. Only that
+#: exact value is quiet; absent, any other value, or both parameters set
+#: alerts everything, so an operator bug that drops a parameter never
+#: silences the watch.
+HERMES_OWNER_PARAM_ENV = "KA_PARAM_HERMES_OWNER"
+HERMES_OWNER_QUIET = "true"
+#: The Hermes job's interval (agents/platform/cron/jobs.json: stall-watch,
+#: "*/30 * * * *").
+HERMES_INTERVAL_SECONDS = 30 * 60
+#: Over one interval: the agent applies the yield list a kubelet sync after
+#: the operator renders it, and a scheduled run may start late.
+CUTOVER_SLACK_SECONDS = 10 * 60
+#: The run record summary's key for how many namespaces the seed marked.
+RUN_RECORD_SEEDED_KEY = "seeded"
+_record_seeded: dict[str, int] = {}
+
+
+class DelegateUnavailable(RuntimeError):
+    """The run cannot ask for read children at all: no delegate socket (an
+    older worker), a gateway that does not advertise script children on the
+    read profile, or a refused round. The tick's failure, said once through
+    the run record, never once per cluster."""
+
+
+def _delegate_targets_part(targets: object) -> dict:
+    """The targets file's delegateTargets part (a2a/lib/scriptdelegate.go's
+    ScriptDelegateTargets), or {} when it carries none."""
+    part = targets.get("delegateTargets") if isinstance(targets, dict) else None
+    return part if isinstance(part, dict) else {}
+
+
+def script_children_advertised(targets: object) -> bool:
+    """Whether the delegate client's targets advertise script children and
+    list the read profile with the read script. The client refuses a script
+    entry otherwise; asking first keeps that refusal one failure, not one
+    per cluster."""
+    part = _delegate_targets_part(targets)
+    if part.get("scriptChildren") is not True:
+        return False
+    for entry in part.get("targets") or []:
+        if isinstance(entry, dict) and entry.get("name") == CHILD_PROFILE and CHILD_SCRIPT in (entry.get("scripts") or []):
+            return True
+    return False
+
+
+def run_record_mode() -> bool:
+    """A script-run task on the helpers profile: the worker hands the script
+    its task credential's file, and no Hermes home exists there."""
+    return bool(os.environ.get(TASK_TOKEN_FILE_ENV)) and not os.environ.get(HERMES_HOME_ENV)
+
+
+def child_task(cid: str) -> dict:
+    """One cluster's read as a delegate entry: a script child, no text, its
+    target in parameters (fanout-plan §6a; the gateway checks the script
+    against the child profile's own spec.scripts and the target against the
+    run's scope)."""
+    project, name, location = split_cluster_id(cid)
+    return {
+        "addressee": CHILD_PROFILE,
+        "script": CHILD_SCRIPT,
+        "parameters": dict(zip(CHILD_TARGET_PARAMS, (project, location, name))),
+    }
+
+
+#: The targets file's parts a script parent reads its clusters from: the
+#: gateway's scope-checked sweep window, and the page beside it, which names
+#: the projects in scope that no listing covers (a2a/lib/payload_sweep.go,
+#: a2a/lib/payload.go ScopeClusters).
+SWEEP_PART = "scopeClustersSweep"
+PAGE_PART = "scopeClusters"
+NOT_LISTED_REASON = "in scope, but no cluster listing names it"
+
+
+#: The schedule settings file the worker writes for a script parent and its
+#: script children alike (#10787), from the gateway's scheduleSettings part,
+#: which carries the built-in row's settings (the operator fills them from the
+#: PlatformAgent's spec.harness.stallWatch): {"v": 1, "settings": {"stallWatch":
+#: {...}}}, an unset field left out.
+SETTINGS_FILE_ENV = "KA_SCHEDULE_SETTINGS_FILE"
+SETTINGS_VERSION = 1
+SETTINGS_KEY = "stallWatch"
+#: The operator always renders the section on the row ({} when the install
+#: set nothing), so a run without it is version skew: a failure said once as
+#: one, standing silent after, never a sweep that excludes nothing. The line
+#: quotes no settings value.
+RUN_RECORD_STAGE_SETTINGS = "settings-unavailable"
+RUN_RECORD_SETTINGS_LINE = (
+    "⚠️ Stall watch: the tick failed: this install's stall-watch settings did not reach the run, "
+    "so it did not sweep. It runs again on the next tick."
+)
+
+
+class NoClusterRead(RuntimeError):
+    """A round in which every cluster asked came back failed: a read every
+    child is refused (its memory cap, a policy) fails each cluster the same
+    way. The tick's failure, said once through the run record, never a quiet
+    tick that read nothing."""
+
+
+class SettingsUnavailable(RuntimeError):
+    """The run was handed no stall-watch settings: skipped, never swept with
+    nothing excluded."""
+
+
+def record_settings(document: object) -> dict:
+    """The watch's settings from the schedule settings file's content. A
+    stallWatch object that is present and empty is an install that set
+    nothing (the defaults); an absent one, another version, or a field not
+    in its CRD-validated shape is SettingsUnavailable."""
+    if not isinstance(document, dict) or document.get("v") != SETTINGS_VERSION:
+        raise SettingsUnavailable("the schedule settings file is not version 1")
+    section = document.get("settings")
+    settings = section.get(SETTINGS_KEY) if isinstance(section, dict) else None
+    if not isinstance(settings, dict):
+        raise SettingsUnavailable(f"no settings.{SETTINGS_KEY} in the schedule settings file")
+    out: dict = {}
+    kinds = settings.get("kinds")
+    if isinstance(kinds, list) and all(isinstance(k, str) for k in kinds):
+        # `all` arrives as the one-item list, as the CR holds it.
+        out["kinds"] = kinds
+    elif kinds is not None:
+        raise SettingsUnavailable("kinds is not a list of names")
+    excluded = settings.get("excludeNamespaces")
+    if isinstance(excluded, list) and all(isinstance(n, str) for n in excluded):
+        out["excludeNamespaces"] = excluded
+    elif excluded is not None:
+        raise SettingsUnavailable("excludeNamespaces is not a list of names")
+    age = settings.get("minStallAgeMinutes")
+    if isinstance(age, int) and not isinstance(age, bool) and age >= 0:
+        out["minStallAgeMinutes"] = age
+    elif age is not None:
+        raise SettingsUnavailable("minStallAgeMinutes is not a whole number of minutes")
+    return out
+
+
+def record_listing(management_project: str) -> tuple[Sweep, list]:
+    """A script task's clusters, from the gateway: every cluster in this
+    run's sweep window, each swept (the publisher listed names and
+    locations, not statuses, so one not serving fails its read). The
+    gateway applied the scope's exclusions before cutting the window. When
+    the window is cut (truncated, clusters not listed today, or a count that
+    is only a lower bound), no cluster is vouched gone: every project is held
+    as unlisted, so a row on a cluster outside the window stays UNKNOWN.
+    No sweep part (an older gateway, or a card without delegates) is the
+    tick's one failure, never a sweep of nothing."""
+    try:
+        import delegate_client  # in the worker image only
+
+        targets = delegate_client.targets()
+    except Exception as exc:  # no socket or no targets file: the tick's failure
+        raise DelegateUnavailable(f"{type(exc).__name__}: {exc}") from exc
+    part = targets.get(SWEEP_PART) if isinstance(targets, dict) else None
+    if not isinstance(part, dict) or not isinstance(part.get("clusters"), list):
+        raise DelegateUnavailable(f"the gateway sends no {SWEEP_PART} part, so this run has no clusters to sweep")
+    page = targets.get(PAGE_PART)
+    page = page if isinstance(page, dict) else {}
+    clusters: list[tuple[str, str, str]] = []
+    for c in part["clusters"]:
+        if isinstance(c, dict) and all(isinstance(c.get(k), str) and c.get(k) for k in ("project", "location", "cluster")):
+            clusters.append((c["project"], c["location"], c["cluster"]))
+    unlisted = sorted(p for p in page.get("unlistedProjects") or [] if isinstance(p, str) and p)
+    sweep = Sweep({management_project} | {p for p, _, _ in clusters} | set(unlisted))
+    for project in unlisted:
+        sweep.unlisted_projects.add(project)
+        sweep.unreadable[f"{LISTING_SCOPE} {project}"] = NOT_LISTED_REASON
+    not_listed = part.get("notListed") if isinstance(part.get("notListed"), int) else 0
+    # The page names at most a few unlisted projects; one it counts but does
+    # not name is still unlisted, so the window is held as cut, never read as
+    # those projects' clusters being gone.
+    unnamed = page.get("unlistedCount")
+    unnamed = isinstance(unnamed, int) and not isinstance(unnamed, bool) and unnamed > len(unlisted)
+    cut = part.get("truncated") is True or part.get("unknown") is True or not_listed > 0 or unnamed
+    if cut:
+        sweep.unlisted_projects.update(sweep.projects)
+        sweep.unlisted_projects.add(fleet_scope_targets.UNRESOLVED_SCOPE_ROW)
+    _record_coverage.update({"not_listed": not_listed, "window_cut": cut})
+    sweepable = []
+    for project, location, name in sorted(set(clusters)):
+        cid = cluster_id(project, name, location)
+        sweep.listed_clusters.add(cid)
+        sweep.sweepable_clusters.add(cid)
+        sweepable.append((cid, {"name": name, "location": location, "status": ""}))
+    return sweep, sweepable
+
+
+def round_width(targets: object) -> int:
+    """How many children one round may ask for: the gateway's advertised
+    widthMax, else the fallback. This run asks one round, so this is also how
+    many clusters one tick reads; the cursor carries the rest to the next. The
+    gateway would give a script parent more rounds (roundsMax, #11056); asking
+    for them is a later change."""
+    width = _delegate_targets_part(targets).get("widthMax")
+    if isinstance(width, int) and not isinstance(width, bool) and 0 < width <= DELEGATE_BATCH_MAX:
+        return width
+    return DEFAULT_ROUND_WIDTH
+
+
+def _str_set(value: object) -> set[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError("not a list of strings")
+    return set(value)
+
+
+def _in_cluster(cid: str, scope: str) -> bool:
+    return split_scope(scope)[0] == cid
+
+
+def part_from_child(cid: str, text: object) -> ClusterPart:
+    """A child's printed part, read as data: every field type-checked and
+    every scope held to the child's own cluster, so one child can neither
+    clear nor raise another cluster's rows. Raises ValueError for text that
+    is not a part."""
+    data = json.loads(text) if isinstance(text, str) else None
+    if not isinstance(data, dict) or data.get(CHILD_PART_VERSION_KEY) != CHILD_PART_VERSION:
+        raise ValueError("not a stall-scan part")
+    part = ClusterPart(cid)
+    part.started = data.get("started") is True
+    part.cut = data.get("cut") is True
+    cut_namespace = data.get("cut_namespace")
+    part.cut_namespace = cut_namespace if isinstance(cut_namespace, str) else None
+    read = _str_set(data.get("read", []))
+    listing = data.get("listing")
+    if listing == LISTING_FULL:
+        part.excluded = _str_set(data.get("excluded"))
+        part.namespaces = sorted(read | _str_set(data.get("unread")))
+    elif listing == LISTING_OMITTED:
+        part.listing_omitted = True
+        part.namespaces = sorted(read)
+    elif listing is not None:
+        raise ValueError("an unknown listing")
+    part.failed = data.get("failed") is True
+    unreadable, partial = ({} if data.get(k) is None else data[k] for k in ("unreadable", "partial_scopes"))
+    if not all(isinstance(m, dict) for m in (unreadable, partial)):
+        raise ValueError("a map field is not a map")
+    rows = [] if data.get("rows") is None else data["rows"]
+    if not isinstance(rows, list):
+        raise ValueError("rows is not a list")
+    part.unreadable = {k: v for k, v in unreadable.items() if isinstance(v, str) and _in_cluster(cid, k)}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("cluster") != cid:
+            continue
+        kept = {
+            "cluster": cid,
+            "namespace": str(row.get("namespace", "")),
+            "object": str(row.get("object", "")),
+            "heuristic": str(row.get("heuristic", "")),
+            "detail": str(row.get("detail", "")),
+            "stalled_for": str(row.get("stalled_for", "")),
+            "stalled_seconds": row.get("stalled_seconds") if isinstance(row.get("stalled_seconds"), (int, float)) else 0,
+        }
+        # The key is rebuilt from the kept fields, never the child's: a key
+        # of its own could name another cluster's row and overwrite it.
+        part.rows[ledger_key(cid, kept)] = kept
+    part.read_scopes = {scope_key(cid, namespace) for namespace in read}
+    part.partial_scopes = {k: _str_set(v) for k, v in partial.items() if _in_cluster(cid, k)}
+    exempt = data.get("exempt_objects", [])
+    if not isinstance(exempt, list):
+        raise ValueError("exempt_objects is not a list")
+    part.exempt_objects = {(cid, str(e[1]), str(e[2])) for e in exempt if isinstance(e, list) and len(e) == 3 and e[0] == cid}
+    discovery = data.get("discovery")
+    part.discovery = discovery if isinstance(discovery, dict) else None
+    timing = data.get("timing")
+    part.timing = timing if isinstance(timing, dict) else None
+    return part
+
+
+def part_to_child_text(part: ClusterPart) -> str:
+    """What a stall-scan child prints: its part, compact, for
+    `part_from_child`. The credential record has no place on this path."""
+    # Each namespace is named once, by its bare name: the parent prefixes
+    # its own cluster, so a scope is never another cluster's.
+    read = sorted({namespace for scope in part.read_scopes if (namespace := split_scope(scope)[1]) is not None})
+    listing = None
+    unread = excluded = None
+    if part.namespaces is not None:
+        listing = LISTING_OMITTED if part.listing_omitted else LISTING_FULL
+        if not part.listing_omitted:
+            excluded = sorted(part.excluded)
+            unread = sorted(set(part.namespaces) - part.excluded - set(read))
+    return json.dumps({
+        CHILD_PART_VERSION_KEY: CHILD_PART_VERSION,
+        "started": part.started,
+        "cut": part.cut,
+        "cut_namespace": part.cut_namespace,
+        "listing": listing,
+        "read": read,
+        "unread": unread,
+        "excluded": excluded,
+        "failed": part.failed,
+        "unreadable": part.unreadable,
+        # The parent keys each row from its fields, so the child's key would
+        # only take room.
+        "rows": [part.rows[k] for k in sorted(part.rows)],
+        "partial_scopes": {k: sorted(v) for k, v in part.partial_scopes.items()},
+        "exempt_objects": sorted([list(e) for e in part.exempt_objects]),
+        "discovery": part.discovery,
+        "timing": part.timing,
+    }, separators=(",", ":"), sort_keys=True)
+
+
+def fit_child_part(part: ClusterPart, limit: int = CHILD_PART_MAX_BYTES) -> str:
+    """The part's text, at most `limit` bytes. Too big whole, it drops the
+    namespaces it did not read from the listing, so no row reads as GONE
+    from it. Still too big, it cuts the namespaces it read from the end,
+    with their rows, so their rows are held. Past that, the cluster fails.
+    Every step holds rows; none clears one."""
+    def fits(candidate: ClusterPart) -> str | None:
+        # json.dumps escapes every non-ASCII character, so characters are bytes.
+        text = part_to_child_text(candidate)
+        return text if len(text) <= limit else None
+
+    if (text := fits(part)) is not None:
+        return text
+    if part.namespaces is not None:
+        part.listing_omitted = True
+        if (text := fits(part)) is not None:
+            return text
+        read = sorted(part.read_scopes)
+
+        def cut_at(keep: int) -> str | None:
+            kept = set(read[:keep])
+            trial = copy.copy(part)
+            trial.read_scopes = kept
+            trial.rows = {k: v for k, v in part.rows.items() if scope_key(v.get("cluster", ""), v.get("namespace")) in kept}
+            trial.partial_scopes = {k: v for k, v in part.partial_scopes.items() if k in kept}
+            trial.cut, trial.cut_namespace = True, split_scope(read[keep])[1]
+            return fits(trial)
+
+        # The most namespaces, from the start, that fit; the part says it was
+        # cut at the first one it dropped. At least one is kept: a part that
+        # keeps none read nothing, so the cluster fails below rather than
+        # counting as read.
+        low, high, best = 1, len(read) - 1, None
+        while low <= high:
+            mid = (low + high) // 2
+            if (text := cut_at(mid)) is not None:
+                low, best = mid + 1, text
+            else:
+                high = mid - 1
+        if best is not None:
+            return best
+    return part_to_child_text(failed_part(part.cid, "its part was over the child output cap"))
+
+
+def failed_part(cid: str, reason: str) -> ClusterPart:
+    """A cluster whose child brought back no part: read and failed, so its
+    rows are held, not cleared."""
+    part = ClusterPart(cid)
+    part.started = True
+    part.failed = True
+    part.unreadable[scope_key(cid)] = reason
+    return part
+
+
+def delegate_parts(ctx: SweepContext, order: list[str]) -> list[ClusterPart]:
+    """Every cluster's part from a script child: one delegate round for the
+    first round_width clusters in cursor order, then a wait for all of them.
+    A child that failed, was cut, or printed something that is not a part
+    fails its cluster; a cluster the round never reached (past the round's
+    width, or the budget ran out before it was asked) is left unstarted, so
+    the cursor resumes there."""
+    _record_coverage.update({"read": 0, "sweepable": len(order)})
+    if ctx.sweep.out_of_budget(ctx.started):
+        return [ClusterPart(cid) for cid in order]
+    try:
+        import delegate_client  # noqa: PLC0415 - in the worker image only; the Hermes path never imports it
+
+        targets = delegate_client.targets()
+        if not script_children_advertised(targets):
+            raise DelegateUnavailable(f"the gateway does not advertise {CHILD_SCRIPT} children on {CHILD_PROFILE}")
+        width = round_width(targets)
+        # After all-failed rounds the saved cursor has not moved: step one
+        # round past it for each, so the next clusters get their read.
+        step = (_record_skip_rounds * width) % len(order)
+        order = order[step:] + order[:step]
+        asked = order[:width]
+        delegate_client.delegate([child_task(cid) for cid in asked])
+        results = delegate_client.wait()
+    except DelegateUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - no socket, an older worker, a refused round: the tick's failure, not a cluster's
+        raise DelegateUnavailable(f"{type(exc).__name__}: {exc}") from exc
+    _record_coverage["read"] = len(asked)
+    # Results pair with the tasks by entry, the task's 1-based place in the
+    # round; the target is the child profile's name, the same for every one.
+    by_cluster: dict[str, dict] = {}
+    for result in results if isinstance(results, list) else []:
+        entry = result.get("entry") if isinstance(result, dict) else None
+        if isinstance(entry, int) and not isinstance(entry, bool) and 1 <= entry <= len(asked):
+            by_cluster.setdefault(asked[entry - 1], result)
+    parts: list[ClusterPart] = []
+    for cid in asked:
+        result = by_cluster.get(cid)
+        if result is None:
+            parts.append(failed_part(cid, "its read child brought back no result"))
+            continue
+        state = result.get("state")
+        if state != CHILD_COMPLETED:
+            parts.append(failed_part(cid, f"its read child ended {state if isinstance(state, str) else 'unknown'}"))
+            continue
+        try:
+            parts.append(part_from_child(cid, result.get("text")))
+        except (ValueError, TypeError):
+            parts.append(failed_part(cid, "its read child printed no readable part"))
+    # The clusters past the round's width are left unstarted, so the cursor
+    # resumes at the first of them on the next tick.
+    parts.extend(ClusterPart(cid) for cid in order[len(asked):])
+    # A child keeps no discovery record between ticks, so each one that
+    # reads a wildcard kind discovers again: counted, so the cost is a number.
+    _record_coverage["discovery_reads"] = sum(1 for p in parts if p.discovery is not None)
+    # Asked and failed: counted, so a round that read little says so. A round
+    # whose every cluster failed read nothing, which is the tick's failure.
+    failed = sum(1 for p in parts[: len(asked)] if p.failed)
+    _record_coverage["failed"] = failed
+    if asked and failed == len(asked):
+        reasons = sorted({reason for p in parts[: len(asked)] for reason in p.unreadable.values()})
+        raise NoClusterRead(f"every one of the {len(asked)} clusters asked failed its read: {'; '.join(reasons)[:RUN_RECORD_FAILURE_DETAIL_MAX]}")
+    return parts
+
+
+def trim_state(state: dict) -> tuple[dict, list[str]]:
+    """The state a run record can hold: no kubeconfig records (none exist on
+    this path) and, past the broker's cap, the oldest wildcard discoveries
+    dropped first. Rows are never dropped: a dropped row reads as cleared.
+    Returns the state and the clusters whose discovery was dropped."""
+    state = dict(state)
+    state[CREDENTIALS_KEY] = {}
+    discovered = dict(state.get(DISCOVERED_KINDS_KEY) or {})
+    dropped: list[str] = []
+
+    def size() -> int:
+        return len(json.dumps({**state, DISCOVERED_KINDS_KEY: discovered}, separators=(",", ":"), sort_keys=True).encode())
+
+    def at(cid: str) -> str:
+        record = discovered[cid]
+        return str(record.get(DISCOVERY_AT_KEY) or "") if isinstance(record, dict) else ""
+
+    while discovered and size() > RUN_RECORD_STATE_MAX_BYTES:
+        oldest = min(discovered, key=lambda cid: (at(cid), cid))
+        discovered.pop(oldest)
+        dropped.append(oldest)
+    state[DISCOVERED_KINDS_KEY] = discovered
+    return state, dropped
+
+
+def emit(lines: list[str]) -> None:
+    """A script-run task's output: the chat lines, or RUN_RECORD_SILENT when
+    there are none, on stdout (the task's text result)."""
+    print("\n".join(lines) if lines else RUN_RECORD_SILENT)
+
+
+#: The helpers-cluster profile's target parameters (KA_PARAM_<NAME>).
+CHILD_TARGET_ENVS = ("KA_PARAM_PROJECT", "KA_PARAM_LOCATION", "KA_PARAM_CLUSTER")
+
+
+def child_target_from_env() -> str | None:
+    """The cluster a stall-scan child reads, from its three target
+    parameters; None when any is missing (not a child)."""
+    values = [os.environ.get(name, "").strip() for name in CHILD_TARGET_ENVS]
+    if not all(values):
+        return None
+    project, location, name = values
+    return cluster_id(project, name, location)
+
+
+def run_as_child(cid: str) -> int:
+    """A stall-scan child: read one cluster, with the run's schedule
+    settings, and print its part for the parent (part_from_child). Every
+    outcome is a part: settings that did not arrive, or a read that failed,
+    fail the cluster with the reason; nothing is printed but the part."""
+    global _child_mode, _settings
+    part = ClusterPart(cid)
+    try:
+        _settings = handed_settings()
+        _child_mode = True
+        ctx = SweepContext(Sweep({split_cluster_id(cid)[0]}), now_iso(), time.monotonic(), report_source(), None, {}, {}, {})
+        part = read_cluster(ctx, cid)
+    except SettingsUnavailable as exc:
+        part = failed_part(cid, f"skipped: {exc}")
+    except Exception as exc:  # noqa: BLE001 - the parent reads a failed part, never a traceback
+        part = failed_part(cid, redacted_detail(f"{type(exc).__name__}: {exc}"))
+    finally:
+        _child_mode = False
+        _settings = None
+    print(fit_child_part(part))
+    return 0
+
+
+def handed_settings() -> dict:
+    """This run's settings from the schedule settings file, with the row's
+    min_age_minutes parameter standing in for a minimum age the file leaves
+    out. SettingsUnavailable when the file is not named, can't be read, or
+    has no stallWatch settings."""
+    path = os.environ.get(SETTINGS_FILE_ENV, "").strip()
+    if not path:
+        raise SettingsUnavailable(f"{SETTINGS_FILE_ENV} is not set")
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SettingsUnavailable(f"the schedule settings file can't be read: {type(exc).__name__}") from exc
+    settings = record_settings(document)
+    if "minStallAgeMinutes" not in settings and os.environ.get(MIN_AGE_PARAM_ENV, "").strip().isdigit():
+        settings["minStallAgeMinutes"] = int(os.environ[MIN_AGE_PARAM_ENV].strip())
+    return settings
+
+
+def redacted_detail(text: str) -> str:
+    """A failure's detail as the run record may hold it (helper_state stores
+    detail as given). It is tool output (kubectl's or gcloud's stderr inside
+    an exception), so the tool-output forms are redacted, wrapped tokens
+    first, then the log forms; then it is cut, and a shape the cut left partial at the end is
+    masked too."""
+    import credential_shapes  # only on a failure
+
+    text, _ = credential_shapes.redact_wrapped_tokens(text)
+    text, _ = credential_shapes.redact_tool_output_counted(text)
+    # The log-form pass too, so every shape `redact` masks (a header's value
+    # among them) is still masked here.
+    text, _ = credential_shapes.redact_counted(text)
+    if len(text) > RUN_RECORD_FAILURE_DETAIL_MAX:
+        text, _ = credential_shapes.redact_cut_tail(text[:RUN_RECORD_FAILURE_DETAIL_MAX])
+    return text
+
+
+def failure_stage(exc: BaseException) -> str:
+    if isinstance(exc, SettingsUnavailable):
+        return RUN_RECORD_STAGE_SETTINGS
+    if isinstance(exc, DelegateUnavailable):
+        return RUN_RECORD_STAGE_DELEGATE
+    if isinstance(exc, NoClusterRead):
+        return RUN_RECORD_STAGE_NO_CLUSTER_READ
+    return RUN_RECORD_STAGE_TICK
+
+
+def failure_line(failure: dict) -> str:
+    """What a failed run says: a skip for missing settings, else the tick's failure."""
+    if failure.get("stage") == RUN_RECORD_STAGE_SETTINGS:
+        return RUN_RECORD_SETTINGS_LINE
+    return RUN_RECORD_FAILED_LINE.format(error_class=failure["error_class"])
+
+
+def no_read_rounds(record: dict) -> int:
+    """How many runs in a row the loaded record's failure read no cluster: 0
+    unless its stage is no-cluster-read."""
+    failure = record.get("failure") if isinstance(record, dict) else None
+    if not isinstance(failure, dict) or failure.get("stage") != RUN_RECORD_STAGE_NO_CLUSTER_READ:
+        return 0
+    runs = failure.get("runs")
+    return runs if isinstance(runs, int) and not isinstance(runs, bool) and runs > 0 else 1
+
+
+def never_ran_good(loaded) -> bool:
+    """Whether the stream has had no good run: no record, or only failed
+    runs' records (a failure and no last good run). A seed is a starting
+    state, not an empty one."""
+    if loaded is None:
+        return True
+    run, record = loaded
+    if run == SEED_RUN_ID or not isinstance(record, dict):
+        return False
+    return isinstance(record.get("failure"), dict) and record.get("last_good_run") is None
+
+
+def hermes_owns_the_job() -> bool:
+    """Whether the operator says the Hermes job still alerts: exactly
+    `hermes_owner=true` and no cutover. Anything else is not quiet."""
+    return os.environ.get(HERMES_OWNER_PARAM_ENV) == HERMES_OWNER_QUIET and not os.environ.get(CUTOVER_PARAM_ENV, "").strip()
+
+
+def cutover_seed_before(loaded, now: str) -> datetime | None:
+    """The time before which a stall reaching the minimum age was alerted by
+    the Hermes job, or None when this run seeds nothing: a stream that has
+    had a good run, or a cutover that is missing, does not parse, is ahead of
+    now, or is more than one interval plus slack behind it."""
+    if not never_ran_good(loaded) or os.environ.get(HERMES_OWNER_PARAM_ENV) is not None:
+        # Both parameters set is no state the operator renders: alert.
+        return None
+    raw = os.environ.get(CUTOVER_PARAM_ENV, "").strip()
+    try:
+        cutover = datetime.fromisoformat(raw) if raw else None
+        elapsed = (datetime.fromisoformat(now) - cutover).total_seconds() if cutover else None
+    except (ValueError, TypeError):  # TypeError: a time with no timezone
+        return None
+    if elapsed is None or elapsed < 0 or elapsed > HERMES_INTERVAL_SECONDS + CUTOVER_SLACK_SECONDS:
+        return None
+    return cutover - timedelta(seconds=HERMES_INTERVAL_SECONDS)
+
+
+def seed_cutover_episodes(state: dict, sweep: Sweep, now: str, before: datetime, min_age: float) -> int:
+    """Mark as already raised each namespace read this tick, with no episode,
+    holding a row that reached the minimum age by ``before``; return how
+    many. The episode is export_state's: no session and no card, so no alert
+    and no card wait, and its clear still posts. Its objects are the rows that
+    began by ``before``; a later row joins it as a new object would."""
+    episodes = state.setdefault(EPISODES_KEY, {})
+    stamp = datetime.fromisoformat(now)
+    began: dict[str, list[tuple[datetime, str]]] = {}
+    for entry in state["stalls"].values():
+        scope = scope_key(entry["cluster"], entry["namespace"])
+        if scope in episodes or scope not in sweep.read_scopes or entry.get("missed"):
+            continue
+        began.setdefault(scope, []).append((stamp - timedelta(seconds=row_age_seconds(entry, now)), entry["object"]))
+    seeded = 0
+    for scope, rows in sorted(began.items()):
+        earliest = min(start for start, _ in rows)
+        if earliest + timedelta(seconds=min_age) > before:
+            continue
+        episodes[scope] = {
+            SESSION_KEY: None,
+            "card": None,
+            "assignee": None,
+            "opened_at": (earliest + timedelta(seconds=min_age)).replace(microsecond=0).isoformat(),
+            "objects": sorted({obj for start, obj in rows if start <= before}),
+        }
+        seeded += 1
+    return seeded
+
+
+def run_as_script(dry_run: bool) -> int:
+    """A scheduled run on the run record, in helper_state's order: load,
+    classify, print, save. A canary row's dry_run parameter puts the run on
+    the canary's own stream (helper_state.stream_name) and raises nothing,
+    but saves its ledger there. The --dry-run flag (a hand run) saves
+    nothing. A tick that raised is announced once: a standing failure says
+    nothing, and the first good run after one says it recovered."""
+    global _record_mode, _settings, _record_skip_rounds
+    import helper_state  # noqa: PLC0415 - in the worker image only
+
+    stream = helper_state.stream_name(RUN_RECORD_STREAM)
+    canary = stream != RUN_RECORD_STREAM
+    if not canary and hermes_owns_the_job():
+        # The Hermes job alerts until it yields: nothing to say, read or save.
+        emit([])
+        return 0
+    try:
+        loaded = helper_state.load(stream)
+    except Exception as exc:  # noqa: BLE001 - a stream not this task's, a record not record-shaped, the store down
+        # Nothing can be saved without a load: said on every run until it reads.
+        sys.stderr.write(f"stall_watch: the run record did not load: {redacted_detail(f'{type(exc).__name__}: {exc}')}\n")
+        emit([RUN_RECORD_FAILED_LINE.format(error_class=type(exc).__name__)])
+        return 1
+    record = loaded[1] if loaded is not None else {}
+    ledger = RecordLedger(record.get("state"))
+    _record_skip_rounds = no_read_rounds(record)
+    pinned = {
+        PROJECT_ENVS[0]: os.environ.get(MANAGEMENT_PROJECT_PARAM_ENV, ""),
+        MIN_AGE_ENV: os.environ.get(MIN_AGE_PARAM_ENV, ""),
+    }
+    before = {name: os.environ.get(name) for name in (*pinned, PROJECT_ENVS[1])}
+    failure = None
+    lines: list[str] = []
+    try:
+        os.environ.update(pinned)
+        os.environ.pop(PROJECT_ENVS[1], None)
+        _record_coverage.clear()
+        _record_seeded.clear()
+        _record_mode = True
+        try:
+            _settings = handed_settings()
+            # A dry tick, a canary's included, seeds nothing (episode_lines).
+            lines = tick(ledger, dry_run=dry_run or canary, persist=not dry_run, seed_before=cutover_seed_before(loaded, now_iso()))
+        except Exception as exc:  # noqa: BLE001 - one line and a failure record, never a traceback
+            failure = {"stage": failure_stage(exc), "detail": redacted_detail(f"{type(exc).__name__}: {exc}"), "error_class": type(exc).__name__}
+            if isinstance(exc, NoClusterRead):
+                # One fingerprint whatever the clusters' reasons, so the
+                # failure stands and its run count steps the next round on.
+                failure["signature"] = RUN_RECORD_STAGE_NO_CLUSTER_READ
+    finally:
+        _record_mode = False
+        _settings = None
+        for name, value in before.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+    if dry_run:
+        if failure is not None:
+            # No record keeps a dry run's failure, so its detail goes here.
+            sys.stderr.write(f"stall_watch: {failure['detail']}\n")
+        emit(lines if failure is None else [failure_line(failure)])
+        return 0
+    try:
+        transition = helper_state.classify(loaded, failure)
+    except Exception as exc:  # noqa: BLE001 - a record classify refuses: one line, nothing saved
+        sys.stderr.write(f"stall_watch: the run could not be classified: {redacted_detail(f'{type(exc).__name__}: {exc}')}\n")
+        print(RUN_RECORD_UNSAVED_LINE.format(error_class=type(exc).__name__))
+        return 1
+    if failure is not None:
+        emit([failure_line(failure)] if transition.new_failure else [])
+        return save_once(lambda: helper_state.save_failed(stream, loaded, transition.failure), helper_state)
+    if transition.recovered:
+        lines = [RUN_RECORD_RECOVERED_LINE, *lines]
+    # Printed before the save: a save that fails repeats an announcement rather than losing it.
+    emit(lines)
+    state, dropped = trim_state(ledger.saved or empty_state())
+    summary = {RUN_RECORD_LINES_KEY: lines}
+    if dropped:
+        summary[RUN_RECORD_TRIMMED_KEY] = dropped
+    if _record_coverage:
+        summary[RUN_RECORD_COVERAGE_KEY] = dict(_record_coverage)
+    if _record_seeded.get(RUN_RECORD_SEEDED_KEY):
+        summary[RUN_RECORD_SEEDED_KEY] = _record_seeded[RUN_RECORD_SEEDED_KEY]
+    return save_once(lambda: helper_state.save_ok(stream, state, summary), helper_state)
+
+
+def save_once(save, helper_state) -> int:
+    """Save the run's record. A retried run whose task already saved one gets
+    RunAlreadySaved: that record stands, and the retry is done."""
+    already = getattr(helper_state, "RunAlreadySaved", None)
+    try:
+        save()
+    except Exception as exc:  # noqa: BLE001 - said in one line, never a traceback
+        if already is not None and isinstance(exc, already):
+            return 0
+        sys.stderr.write(f"stall_watch: the run record was not saved: {redacted_detail(f'{type(exc).__name__}: {exc}')}\n")
+        print(RUN_RECORD_UNSAVED_LINE.format(error_class=type(exc).__name__))
+        return 1
+    return 0
+
+
+def export_state(path: Path) -> int:
+    """Print this pod's ledger as the run record's state seed, once, before
+    the helper's first run; change nothing. An open episode's session and
+    card mean nothing on the new path, so each becomes "alert already
+    raised, no triage task": no re-alert, and its clear still posts. A
+    ledger that is not one is refused, never exported as an empty one."""
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        data = None
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"stall_watch: refusing to export {path}: {exc}\n")
+        return 1
+    if data is not None and (not isinstance(data, dict) or data.get("version") not in (STATE_SCHEMA_VERSION, PROJECTLESS_SCHEMA_VERSION)):
+        sys.stderr.write(f"stall_watch: refusing to export {path}: not a stall-watch ledger this version reads\n")
+        return 1
+    state = parse_state(data, project_id_from_env()) if data is not None else empty_state()
+    for episode in (state.get(EPISODES_KEY) or {}).values():
+        if isinstance(episode, dict):
+            episode[SESSION_KEY] = None
+            episode["card"] = None
+            episode.pop("pending", None)
+    state, _ = trim_state(state)
+    # The seed is record-shaped, as helper_state reads a run record.
+    seed = {"run_id": SEED_RUN_ID, "v": SEED_RECORD_VERSION, "state": state, "failure": None}
+    print(json.dumps(seed, separators=(",", ":"), sort_keys=True))
+    return 0
+
+
+def project_id_from_env() -> str | None:
+    """The management project from the environment alone, no gcloud."""
+    for name in PROJECT_ENVS:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true", help="sweep and print; write no state and raise no alert")
     parser.add_argument("--state", type=Path, help=f"ledger path (default: <home>/{PROFILES_DIR}/{PLATFORM_PROFILE}/{CRON_DIR}/{STATE_FILE_NAME}, or ${STATE_PATH_ENV})")
+    parser.add_argument(EXPORT_STATE_FLAG, action="store_true", help="print the ledger as the helper run record's state seed, once, before its first run; change nothing")
     args = parser.parse_args(argv)
+    if run_record_mode() and not args.export_state:
+        child = child_target_from_env()
+        if child is not None:
+            return run_as_child(child)
+        return run_as_script(dry_run=args.dry_run)
     agent_home = Path(gitops_workspace.agent_home())
     state_path = args.state or Path(os.environ.get(STATE_PATH_ENV) or agent_home / PROFILES_DIR / PLATFORM_PROFILE / CRON_DIR / STATE_FILE_NAME)
+    if args.export_state:
+        return export_state(state_path)
     lines = tick(state_path, dry_run=args.dry_run)
     if lines:
         print("\n".join(lines))

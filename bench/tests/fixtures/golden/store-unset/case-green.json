@@ -44,6 +44,7 @@
       },
       "latency": 46.67580479523167,
       "turn1_s": null,
+      "llm_s": null,
       "total_tokens": 135281,
       "not_applicable_checks": []
     },
@@ -63,6 +64,7 @@
       },
       "latency": 47.00481715425849,
       "turn1_s": null,
+      "llm_s": null,
       "total_tokens": 135195,
       "not_applicable_checks": []
     },
@@ -82,17 +84,19 @@
       },
       "latency": 46.67580479523167,
       "turn1_s": null,
+      "llm_s": null,
       "total_tokens": 135281,
       "not_applicable_checks": []
     }
   ],
   "admission_reason": "admitted by BOOTSTRAP_ADMITTED (transition bridge)",
   "version_key": {
-    "setup_id": "gemini-3-1-pro-preview-kubeagents-mcp",
+    "setup_id": "setup-x",
     "scoring_version": "v1",
-    "judge_model": "gemini-3.1-pro-preview",
+    "judge_model": "model-x",
     "fleet": 1,
-    "verifiers": 1
+    "verifiers": 1,
+    "mode": "next"
   },
   "baseline_judged": null,
   "baseline_runs": 0,

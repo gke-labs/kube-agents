@@ -12,6 +12,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
 
+	lib "github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
 )
 
@@ -63,14 +64,27 @@ const (
 	// 'PING'" — which names nothing about authorization at all. See handle.
 	authDecisionBudget = 1500 * time.Millisecond
 
-	// taskCredentialSkew is the clock skew a task credential's expiry and
-	// issue time are allowed against this callout's clock: the dispatcher
-	// that signed it runs on another node.
-	taskCredentialSkew = 30 * time.Second
+	// calloutWorkers is how many authorization requests one replica decides
+	// at once. nats.go dispatches one subscription's callbacks from one
+	// goroutine, so without this a replica answered strictly one at a time
+	// and a fleet reconnecting together queued past the server's first-ping
+	// timer (#4332: twelve workers per replica were enough). Sixteen keeps
+	// a replica's TokenReviews inside the client's own rate limit (see
+	// cmd/authcallout) with the API server's latency as the only other
+	// bound; the queue behind the slots is still bounded by
+	// authDecisionBudget, measured from receipt.
+	calloutWorkers = 16
 
-	// defaultTaskCredentialMaxLifetime bounds how far out a task
-	// credential's expiry may be. See Config.TaskCredentialMaxLifetime.
-	defaultTaskCredentialMaxLifetime = 6 * time.Hour
+	// TaskCredentialSkew is the clock skew a task credential's expiry and
+	// issue time are allowed against this callout's clock: the dispatcher
+	// that signed it runs on another node. The dispatcher adds the same
+	// allowance to a task's deadline when it mints the credential.
+	TaskCredentialSkew = taskcred.Skew
+
+	// DefaultTaskCredentialMaxLifetime bounds how far out a task
+	// credential's expiry may be. See Config.TaskCredentialMaxLifetime. The
+	// dispatcher caps the expiries it mints at the same default.
+	DefaultTaskCredentialMaxLifetime = taskcred.DefaultMaxLifetime
 
 	// maxTaskCredentialMaxLifetime is the most TaskCredentialMaxLifetime may
 	// be set to; see ParseTaskCredentialMaxLifetime.
@@ -96,11 +110,14 @@ type Config struct {
 	// GrantTTL bounds an issued connection's life.
 	//
 	// This is the deployment's revocation window, and it is the only one it
-	// has. Permissions are fixed when a connection authenticates and the
-	// callout is never consulted again, so a narrowed grant or a removed
-	// identity does not reach a connection that is already established —
-	// until it expires and the client reconnects, re-presenting a token the
-	// cluster gets to refuse. Zero means the default; a grant that never
+	// has. Permissions are fixed when a connection authenticates, so a
+	// narrowed grant or a removed identity does not reach a connection that
+	// is already established — until it expires and the client reconnects,
+	// re-presenting a token the cluster gets to refuse. The one other time
+	// the callout is consulted for a live connection is a server config
+	// reload, which runs it again for every connection it authenticated. On
+	// nats-server 2.10.29 those connections were dropped at the reload and
+	// reconnected through the callout within a second. Zero means the default; a grant that never
 	// expires means a map change never reaches anything already connected.
 	GrantTTL time.Duration
 
@@ -158,7 +175,7 @@ type Config struct {
 
 // envTaskCredentialMaxLifetimeName is the variable ParseTaskCredentialMaxLifetime
 // reads, named in its errors so a refusal says which setting to fix.
-const envTaskCredentialMaxLifetimeName = "A2A_TASK_CREDENTIAL_MAX_LIFETIME"
+const envTaskCredentialMaxLifetimeName = "A2A_TASK_CREDENTIAL_MAX_LIFETIME" // #nosec G101 -- an env var name, not a credential
 
 // ParseTaskCredentialMaxLifetime reads the task credential lifetime #4121's
 // operator will render (time.Duration.String, e.g. "6h0m0s"). Empty is
@@ -189,32 +206,12 @@ func ParseTaskCredentialMaxLifetime(raw string) (time.Duration, error) {
 	return d, nil
 }
 
-// taskSigningKeySeparator separates the keys in ParseTaskSigningKeys' input.
-const taskSigningKeySeparator = ","
-
 // ParseTaskSigningKeys reads the task-signing public keys the operator renders
 // for the callout, comma separated. Empty is allowed and means none (no task
 // connection is honoured); an empty element, a key that is not a task-signing
 // public key, or more than taskcred.MaxTrustedKeys is refused.
 func ParseTaskSigningKeys(raw string) ([]string, error) {
-	if strings.TrimSpace(raw) == "" {
-		return nil, nil
-	}
-	var keys []string
-	for _, field := range strings.Split(raw, taskSigningKeySeparator) {
-		key := strings.TrimSpace(field)
-		if key == "" {
-			return nil, fmt.Errorf("the task-signing key list %q has an empty element", raw)
-		}
-		if !taskcred.ValidPublicKey(key) {
-			return nil, fmt.Errorf("%q is not a task-signing public key (C...)", key)
-		}
-		keys = append(keys, key)
-	}
-	if len(keys) > taskcred.MaxTrustedKeys {
-		return nil, fmt.Errorf("%d task-signing keys; at most %d (the current one and the one it replaces)", len(keys), taskcred.MaxTrustedKeys)
-	}
-	return keys, nil
+	return taskcred.ParseTrustedKeys(raw)
 }
 
 // Service answers the server's authorization requests.
@@ -234,6 +231,12 @@ type Service struct {
 	reserved        map[string]reservedKind
 	now             func() time.Time
 	log             *slog.Logger
+	// slots bounds the decisions in flight at once; see calloutWorkers.
+	slots chan struct{}
+	// decisionBudget is authDecisionBudget. It is a field so the suite's
+	// harness, which lifts the server's own two-second ceilings, can lift
+	// this one with them.
+	decisionBudget time.Duration
 }
 
 // NewService builds the callout.
@@ -290,6 +293,9 @@ func NewService(store *Store, validator *TokenValidator, cfg Config, log *slog.L
 		reserved:  reserved,
 		now:       cfg.Now,
 		log:       log,
+		slots:     make(chan struct{}, calloutWorkers),
+
+		decisionBudget: authDecisionBudget,
 	}
 	if svc.grantTTL <= 0 {
 		svc.grantTTL = defaultGrantTTL
@@ -304,7 +310,7 @@ func NewService(store *Store, validator *TokenValidator, cfg Config, log *slog.L
 	case cfg.TaskCredentialMaxLifetime < 0:
 		svc.taskLifetimeErr = fmt.Errorf("the task credential max lifetime %s is negative", cfg.TaskCredentialMaxLifetime)
 	case cfg.TaskCredentialMaxLifetime == 0:
-		svc.taskMaxLifetime = defaultTaskCredentialMaxLifetime
+		svc.taskMaxLifetime = DefaultTaskCredentialMaxLifetime
 	default:
 		svc.taskMaxLifetime = cfg.TaskCredentialMaxLifetime
 	}
@@ -349,10 +355,27 @@ func (s *Service) Subscribe(nc *nats.Conn) (*nats.Subscription, error) {
 
 func (s *Service) handle(m *nats.Msg) {
 	// The server's own first-ping timer, not authorization.timeout, is what
-	// actually bounds everything below. See authDecisionBudget.
-	ctx, cancel := context.WithTimeout(context.Background(), authDecisionBudget)
-	defer cancel()
+	// actually bounds everything below. See authDecisionBudget. The budget
+	// starts here, on receipt, so time spent waiting for a slot counts
+	// against it: a request that waited past the point the client has
+	// already given up is not worth a TokenReview.
+	ctx, cancel := context.WithTimeout(context.Background(), s.decisionBudget)
 
+	// nats.go delivers this subscription's messages from one goroutine, so
+	// the callback itself does nothing slow: it hands the request on and
+	// returns, which is what lets calloutWorkers requests proceed at once.
+	// One goroutine per request, each alive for at most the budget, so a
+	// burst holds at most its own arrival count of them.
+	go func() {
+		defer cancel()
+		s.decide(ctx, m)
+	}()
+}
+
+// decide takes a worker slot and answers one request. Decoding comes before
+// the slot: it is cheap, and a refusal needs the decoded user nkey to be
+// addressed to anything.
+func (s *Service) decide(ctx context.Context, m *nats.Msg) {
 	req, serverXKey, err := s.decode(m)
 	if err != nil {
 		// Nothing to answer to: without a decoded request there is no user
@@ -365,13 +388,36 @@ func (s *Service) handle(m *nats.Msg) {
 	resp := jwt.NewAuthorizationResponseClaims(req.UserNkey)
 	resp.Audience = req.Server.ID
 
+	select {
+	case s.slots <- struct{}{}:
+		defer func() { <-s.slots }()
+	case <-ctx.Done():
+		// Refused rather than decided late: by now the client has failed
+		// on the server's timer, and a TokenReview for it would only hold
+		// a slot the next request needs. No holder keeps a slot past its
+		// own budget (authorize returns at ctx's deadline), so a waiter
+		// normally sees a slot free inside its window and this is the
+		// floor: the budget and a slot coming ready together, or a slow
+		// path between. The floor still has to answer, or the client
+		// hangs to the server's timer.
+		s.log.Warn("refusing a connection",
+			"reason", "the decision budget lapsed before a worker was free",
+			"host", req.ClientInformation.Host,
+			"map_version", s.store.Version())
+		resp.Error = "authorization timed out"
+		s.respond(m, resp, serverXKey)
+		return
+	}
+
 	d, err := s.authorize(ctx, req)
 	if err != nil {
 		// This string never reaches the client. The client sees a bare
 		// "Authorization Violation" whether its token was bad, the callout
 		// was down, or the response was malformed — so this log line and
 		// the $SYS disconnect advisory are the only places the reason
-		// exists. Log the identity, never the token.
+		// exists. Log the identity, never the token nor the password: the
+		// reason is built from what the client sent, so no step below may
+		// format either into it (ParseDispatcherBucketCredential once did).
 		s.log.Warn("refusing a connection",
 			"reason", err,
 			"host", req.ClientInformation.Host,
@@ -388,11 +434,17 @@ func (s *Service) handle(m *nats.Msg) {
 				"user", d.user,
 				"account", d.account,
 				"task", d.task,
+				"review", d.review,
 				"host", req.ClientInformation.Host,
 				"map_version", s.store.Version())
 		}
 	}
+	s.respond(m, resp, serverXKey)
+}
 
+// respond signs the response and sends it, sealed to the server's curve key
+// when the request arrived encrypted.
+func (s *Service) respond(m *nats.Msg, resp *jwt.AuthorizationResponseClaims, serverXKey string) {
 	out, err := resp.Encode(s.issuer)
 	if err != nil {
 		s.log.Error("could not encode the authorization response", "error", err)
@@ -446,11 +498,15 @@ type decision struct {
 	perms   *jwt.Permissions
 	user    string
 
-	// task and notAfter are set on a profile worker's task connection
-	// alone: the task its grants are scoped to, and its credential's
-	// expiry, which caps the minted JWT's (see mint).
+	// task is set on a profile worker's task connection alone: the task
+	// its grants are scoped to. notAfter caps the minted JWT's expiry (see
+	// mint): the task credential's expiry there, or the entry's NotAfter.
 	task     string
 	notAfter time.Time
+
+	// review says whether the token was reviewed by the API server on this
+	// connection or remembered from a recent one (see TokenValidator).
+	review reviewSource
 }
 
 // authorize resolves the presented token to a mapped identity.
@@ -467,8 +523,9 @@ func (s *Service) authorize(ctx context.Context, req *jwt.AuthorizationRequestCl
 	// A profile worker's task connection presents a second credential, the
 	// task credential, and it rides the password beside a token. So: a token
 	// is the ServiceAccount token and the password, if any, the task
-	// credential; with no token, the password is the ServiceAccount token
-	// and there is no task credential.
+	// credential (or, on the dispatcher's entry, a bucket selector "<b>/32",
+	// which is not a credential); with no token, the password is the
+	// ServiceAccount token and there is no task credential.
 	//
 	// Why the password and not CONNECT's jwt field, which nats-server
 	// v2.15.1 also forwards to the callout in this (non-operator) mode:
@@ -496,30 +553,80 @@ func (s *Service) authorize(ctx context.Context, req *jwt.AuthorizationRequestCl
 		return decision{}, fmt.Errorf("no token presented")
 	}
 
-	att, err := s.validator.Validate(ctx, token)
+	// A review this request's budget cuts short goes on without it, bounded
+	// by a budget of its own (see TokenValidator): the slot is given back
+	// here, the answer is remembered when it arrives, and the client's
+	// reconnect is served from memory rather than queued for a second one.
+	att, review, err := s.validator.validate(ctx, token)
 	if err != nil {
 		return decision{}, fmt.Errorf("token rejected: %w", err)
 	}
 
-	id, ok := m.Lookup(att.ServiceAccount)
+	id, ok := m.Lookup(att.ServiceAccount, att.Audience)
 	if !ok {
 		// The cluster vouches for this identity and this deployment has no
 		// entry for it. Named in the log because it is the single most
 		// likely thing to be wrong after a rename.
+		if att.Audience != "" {
+			return decision{}, fmt.Errorf("%s has no identity map entry for audience %q (version %s)", att.ServiceAccount, att.Audience, m.Version)
+		}
 		return decision{}, fmt.Errorf("%s is not in the identity map (version %s)", att.ServiceAccount, m.Version)
 	}
 
-	// A task credential means something only on a profile worker's entry.
-	// Anywhere else it is refused, not ignored: a client presenting one
-	// believes it is getting a task's scope.
-	if taskToken != "" && id.Narrowing != NarrowingProfile {
-		return decision{}, fmt.Errorf("%s presented a task credential, but its entry is not a profile worker's", att.ServiceAccount)
+	// A password beside a token means something only on a profile worker's
+	// entry (a task credential) or the dispatcher's (a bucket). Anywhere else
+	// it is refused, not ignored: a client presenting one believes it is
+	// getting a narrower scope.
+	if taskToken != "" && id.Narrowing != NarrowingProfile && id.Narrowing != NarrowingDispatcher {
+		return decision{}, fmt.Errorf("%s presented a task credential, but its entry is not a profile worker's or the dispatcher's", att.ServiceAccount)
 	}
 
 	grants, user := id.Grants, id.User
 	var task string
 	var notAfter time.Time
-	if id.Narrowing != "" {
+	// An entry past its NotAfter authenticates nothing, whatever the map
+	// still says; one before it mints no JWT that outlives it.
+	if id.NotAfter != nil {
+		if !s.now().Before(*id.NotAfter) {
+			return decision{}, fmt.Errorf("%s's entry expired at %s", att.ServiceAccount, id.NotAfter.UTC().Format(time.RFC3339))
+		}
+		notAfter = *id.NotAfter
+	}
+	if id.Narrowing == NarrowingDispatcher {
+		// The dispatcher's users are the map's own (its entry's user, or
+		// that user's bucket users, which the map reserves), not a pod
+		// name, so the narrowed-pod reserved check below does not apply.
+		if taskToken != "" {
+			bucket, err := lib.ParseDispatcherBucketCredential(taskToken)
+			if err != nil {
+				// Refused, never served the control connection's grants:
+				// the client asked for a bucket and gets it or nothing.
+				return decision{}, fmt.Errorf("%s presented a dispatcher bucket that was refused: %w", att.ServiceAccount, err)
+			}
+			user = dispatcherBucketUser(id.User, bucket)
+			// The map reserves the bucket users against its own entries and
+			// profiles (validateIdentities), but not against the static
+			// principals and addressees this callout was started with. Nor
+			// can it check the draining names against them, and a draining
+			// name becomes a2a.tasks.<name>.*.supervisor. A bucket user that
+			// is a reserved name refuses the connection. A draining name
+			// that is one is left out of the grants rather than refusing:
+			// one such name must not stop every bucket (#5553, round 1).
+			if kind, ok := s.reserved[user]; ok {
+				return decision{}, fmt.Errorf("%s asked for dispatcher bucket user %q, which is the name of %s", att.ServiceAccount, user, kind)
+			}
+			kept := id
+			kept.Draining = nil
+			for _, p := range id.Draining {
+				if kind, ok := s.reserved[p]; ok {
+					s.log.Warn("dispatcher draining profile left out of its bucket grants: it is a reserved name", "profile", p, "reserved", kind)
+					continue
+				}
+				kept.Draining = append(kept.Draining, p)
+			}
+			grants = dispatcherBucketGrants(m, kept, bucket)
+		}
+	} else if id.Narrowing != "" {
 		// A narrowed entry holds no grants; they are built here from what
 		// the cluster attested about this connection specifically. The
 		// default arm cannot be reached through a parsed map — validate
@@ -555,9 +662,8 @@ func (s *Service) authorize(ctx context.Context, req *jwt.AuthorizationRequestCl
 				return decision{}, fmt.Errorf("%s narrows on its profile's pod, but the token attests no pod UID", att.ServiceAccount)
 			}
 			if taskToken == "" {
-				// The pod connection: hand-off, lease and topics, and,
-				// until #3889's worker PR, the profile-wide task plane
-				// (see the TODO on profileWorkerGrants).
+				// The pod connection: hand-off, lease, inbox and topics,
+				// and no task subject (profileWorkerGrants).
 				var topics TopicGrants
 				if id.Topics != nil {
 					topics = *id.Topics
@@ -565,6 +671,13 @@ func (s *Service) authorize(ctx context.Context, req *jwt.AuthorizationRequestCl
 				g, err := profileGrants(id.Profile, id.Tier, att.PodName, topics)
 				if err != nil {
 					return decision{}, fmt.Errorf("%s narrows on profile %q, but %w", att.ServiceAccount, id.Profile, err)
+				}
+				// The helpers profile's scripts reach the decision-memory
+				// curator, while it is rendered (#9951): never a task
+				// connection, never another profile.
+				if c, ok := helpersCuratorGrants(m, id.Profile, id.Tier, att.PodName); ok {
+					g.Publish = append(g.Publish, c.Publish...)
+					g.Subscribe = append(g.Subscribe, c.Subscribe...)
 				}
 				grants, user = g, att.PodName
 				break
@@ -608,7 +721,7 @@ func (s *Service) authorize(ctx context.Context, req *jwt.AuthorizationRequestCl
 			att.ServiceAccount, len(grants.Publish), len(grants.Subscribe))
 	}
 
-	return decision{account: id.Account, perms: permissionsFor(grants), user: user, task: task, notAfter: notAfter}, nil
+	return decision{account: id.Account, perms: permissionsFor(grants), user: user, task: task, notAfter: notAfter, review: review}, nil
 }
 
 // verifyTaskCredential checks a task credential against the connection that
@@ -635,7 +748,7 @@ func (s *Service) verifyTaskCredential(raw string, id Identity, att Attested) (t
 		return taskcred.Claims{}, fmt.Errorf("this callout trusts no task-signing key")
 	}
 	now := s.now()
-	c, err := taskcred.Verify(raw, s.taskKeys, taskcred.AudienceNATS, now, s.taskMaxLifetime, taskCredentialSkew)
+	c, err := taskcred.Verify(raw, s.taskKeys, taskcred.AudienceNATS, now, s.taskMaxLifetime, TaskCredentialSkew)
 	if err != nil {
 		return taskcred.Claims{}, err
 	}
@@ -698,6 +811,9 @@ func permissionsFor(grants Grants) *jwt.Permissions {
 	p := &jwt.Permissions{}
 	p.Pub.Allow.Add(grants.Publish...)
 	p.Sub.Allow.Add(grants.Subscribe...)
+	// The entry's own denies, on top of its allows (Grants.DenyPublish).
+	p.Pub.Deny.Add(grants.DenyPublish...)
+	p.Sub.Deny.Add(grants.DenySubscribe...)
 	if len(p.Pub.Allow) == 0 {
 		p.Pub.Deny.Add(">")
 	}
@@ -732,6 +848,6 @@ func (s *Service) mint(req *jwt.AuthorizationRequestClaims, d decision) (string,
 }
 
 func (s *Service) grantExpiry() time.Time {
-	jitter := time.Duration(rand.Float64() * grantTTLJitter * float64(s.grantTTL))
+	jitter := time.Duration(rand.Float64() * grantTTLJitter * float64(s.grantTTL)) // #nosec G404 -- jitter on an expiry, not a secret
 	return s.now().Add(s.grantTTL - jitter)
 }

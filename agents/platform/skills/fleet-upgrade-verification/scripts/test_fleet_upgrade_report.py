@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Unit tests for fleet_upgrade_report.py, with gcloud replaced by canned JSON."""
 
+import base64
 import errno
 import io
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -17,7 +19,36 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
+# The audit-log reads ask the credential broker's relay first when its URL is set
+# (audit_log._relay_page); with it unset they make no request, so no test here reaches
+# the network or depends on the host's broker.
+os.environ.pop("CREDENTIAL_PROXY_URL", None)  # module-level, on purpose
 import fleet_upgrade_report as report  # noqa: E402
+import test_collector_run as _shared_run_tests  # noqa: E402
+
+# The report pages its JSON reads through `kubectl get --raw`; FakeReadinessCommands
+# below still answers the one-shot `kubectl get <kinds> -A -o json` by its resource
+# argument, and the adapter feeds the real paging from it
+# (test_collector_run.paged_dump_over). The test that asserts the paged argv
+# itself patches the real `paged_dump` back in.
+def paged_dump_adapter():
+    """A patcher joining the report's paging to FakeReadinessCommands' one-shot answers.
+    Every module that drives `report.main` with the fake starts one in its own
+    `setUpModule`: unittest runs this module's hooks for this module alone, so a
+    sibling that imports the fake without the adapter sends the fake a `--raw` read
+    it does not answer."""
+    return patch.object(report, "paged_dump", _shared_run_tests.paged_dump_over())
+
+
+_PAGED_DUMP = paged_dump_adapter()
+
+
+def setUpModule():
+    _PAGED_DUMP.start()
+
+
+def tearDownModule():
+    _PAGED_DUMP.stop()
 import credential_proxy_client  # noqa: E402 -- on sys.path through the reporter's SHARED_SCRIPT_DIRS
 import readiness_rules  # noqa: E402
 import upgrade_readiness as readiness  # noqa: E402
@@ -71,7 +102,7 @@ class FakeGcloud:
     find the fleet's own versions valid there unless a test says otherwise.
     """
 
-    def __init__(self, clusters_by_project, config_by_location, failing_projects=(), failing_locations=(), backend_services_by_project=None, instances_by_project=None, operations_by_project=None, failing_project_reads=()):
+    def __init__(self, clusters_by_project, config_by_location, failing_projects=(), failing_locations=(), backend_services_by_project=None, instances_by_project=None, operations_by_project=None, failing_project_reads=(), quotas_by_region=None, diagnosis_insights_by_location=None, diagnosis_insight_errors=None):
         self.clusters_by_project = clusters_by_project
         self.config_by_location = config_by_location
         self.failing_projects = set(failing_projects)
@@ -79,7 +110,10 @@ class FakeGcloud:
         self.backend_services_by_project = backend_services_by_project or {}
         self.instances_by_project = instances_by_project or {}
         self.operations_by_project = operations_by_project or {}
-        self.failing_project_reads = set(failing_project_reads)  # the read names (`backend-services`, `instances`, `operations`) whose list fails
+        self.quotas_by_region = quotas_by_region or {}
+        self.failing_project_reads = set(failing_project_reads)  # the read names (`backend-services`, `instances`, `operations`, `region-quotas`) whose list fails
+        self.diagnosis_insights_by_location = diagnosis_insights_by_location or {}
+        self.diagnosis_insight_errors = diagnosis_insight_errors or {}
         self.calls = []
 
     def default_instances(self, project):
@@ -115,6 +149,20 @@ class FakeGcloud:
                 if name == "instances" and project not in lists:
                     return 0, json.dumps(self.default_instances(project)), ""
                 return 0, json.dumps(lists.get(project, [])), ""
+        if cmd[:4] == ["gcloud", "compute", "regions", "describe"]:
+            region = cmd[4]
+            project = cmd[cmd.index("--project") + 1] if "--project" in cmd else ""
+            if "region-quotas" in self.failing_project_reads or (project, region) in self.failing_project_reads:
+                return 1, "", f"ERROR: (gcloud.compute.regions.describe) PERMISSION_DENIED on {project}/{region}"
+            quotas = self.quotas_by_region.get((project, region), self.quotas_by_region.get(region, []))
+            return 0, json.dumps({"quotas": quotas}), ""
+        if cmd[:4] == ["gcloud", "recommender", "insights", "list"]:
+            project = next((a.split("=", 1)[1] for a in cmd if a.startswith("--project=")), "")
+            location = next((a.split("=", 1)[1] for a in cmd if a.startswith("--location=")), "")
+            err = self.diagnosis_insight_errors.get((project, location)) or self.diagnosis_insight_errors.get(project)
+            if err:
+                return 1, "", err
+            return 0, json.dumps(self.diagnosis_insights_by_location.get((project, location), self.diagnosis_insights_by_location.get(location, []))), ""
         raise AssertionError(f"unexpected command {cmd}")
 
 
@@ -797,6 +845,30 @@ class OutputShapeTest(unittest.TestCase):
                 self.assertTrue(rows)
                 self.assertEqual(all(e.get(report.ERROR_READ_KEY) == report.WEBHOOK_READ for e in rows), expect_tag)
 
+    def test_an_excluded_member_is_graded_on_versions_with_its_in_cluster_reads_skipped(self):
+        # spec.scope.exclude.clusters: the broker refuses the cluster's API, so the report
+        # reads nothing in it and says why on the member, not as a failure row.
+        read = {"kubeconfig": "k", "items": [], "error": None, "webhook_items": [], "webhook_error": None,
+                "webhook_skipped": False, "credentials_error": None, "directory_error": None,
+                "read_errors": {kind: None for kind in report.readiness_rules.READ_KINDS}}
+        with patch.object(report, "run_cmd", self.fake), \
+                patch.object(report, "read_cluster_objects", return_value=read) as reads, \
+                patch.object(report, "readiness_excluded", frozenset({("p1", "us-central1", "seeded-b")})):
+            data = report.build_report(["p1"], self.target, {"at": report.utc_now(), "kubeconfig_dir": tempfile.mkdtemp()})
+        self.assertEqual([c.args[0]["name"] for c in reads.call_args_list], ["seeded-a"])
+        excluded = next(m for m in data["members"] if m["cluster"] == "seeded-b")
+        self.assertEqual(excluded["status"], report.STATUS_LAGGING)
+        self.assertIn(report.NOTE_EXCLUDED_CLUSTER, excluded["readiness"]["note"])
+        self.assertNotIn(report.NOTE_CREDENTIALS_FAILED, excluded["readiness"]["note"])
+        self.assertEqual([e for e in data["errors"] if e.get("cluster") == "seeded-b"], [])
+
+    def test_main_refuses_a_malformed_readiness_exclusion(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = report.main(["--project", "p1", "--readiness", "--scope-readiness-excluded-clusters", "p1/scratch"])
+        self.assertEqual(rc, report.EXIT_USAGE)
+        self.assertIn("--scope-readiness-excluded-clusters", err.getvalue())
+
     def test_main_returns_partial_when_output_cannot_be_written(self):
         out_dir = tempfile.mkdtemp()
         # A directory where the file should go: the temp file is written beside it and the rename
@@ -1202,6 +1274,50 @@ def owned_by(path, uid):
         yield
 
 
+class KubeconfigDirOverrideTest(unittest.TestCase):
+    """$KUBE_AGENTS_KUBECONFIG_DIR (#7462): the default directory is the one
+    `credential_proxy_client.kubeconfig_dir` resolves, made 0700 when the override names it, and a
+    symlink there is refused as at `$HERMES_HOME/.kubeconfigs`."""
+
+    CASES = (
+        ("unset", {}, "/opt/data/.kubeconfigs"),
+        ("empty", {"KUBE_AGENTS_KUBECONFIG_DIR": ""}, "/opt/data/.kubeconfigs"),
+        ("override", {"KUBE_AGENTS_KUBECONFIG_DIR": "/scratch/.kubeconfigs"}, "/scratch/.kubeconfigs"),
+        ("home only", {"HERMES_HOME": "/home/h"}, "/home/h/.kubeconfigs"),
+        ("both", {"HERMES_HOME": "/home/h", "KUBE_AGENTS_KUBECONFIG_DIR": "/scratch/k"}, "/scratch/k"),
+    )
+
+    def test_the_default_directory_is_the_shims(self):
+        for name, env, want in self.CASES:
+            with self.subTest(name), patch.dict(os.environ, env, clear=True):
+                self.assertEqual((report.default_kubeconfig_dir(), str(credential_proxy_client.kubeconfig_dir())), (want, want))
+
+    def test_a_missing_override_directory_is_made_0700_whatever_the_umask(self):
+        for umask in (0o022, 0o077, 0o000):
+            with self.subTest(umask=oct(umask)), tempfile.TemporaryDirectory() as tmp:
+                directory = os.path.join(tmp, "scratch", ".kubeconfigs")
+                previous = os.umask(umask)
+                try:
+                    with patch.dict(os.environ, {"KUBE_AGENTS_KUBECONFIG_DIR": directory}):
+                        shared = report.default_kubeconfig_dir()
+                        self.assertIsNone(report.prepare_kubeconfig(shared, report.kubeconfig_path(shared, "p1", "c", "l")))
+                finally:
+                    os.umask(previous)
+                self.assertEqual((shared, os.stat(directory).st_mode & report.KUBECONFIG_DIR_MODE_MASK), (directory, 0o700))
+
+    def test_a_symlinked_override_directory_is_refused_not_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            elsewhere = os.path.join(tmp, "elsewhere")
+            os.mkdir(elsewhere, 0o755)
+            directory = os.path.join(tmp, ".kubeconfigs")
+            os.symlink(elsewhere, directory)
+            with patch.dict(os.environ, {"KUBE_AGENTS_KUBECONFIG_DIR": directory}):
+                shared = report.default_kubeconfig_dir()
+                note = report.prepare_kubeconfig(shared, report.kubeconfig_path(shared, "p1", "c", "l"))
+            self.assertEqual(note, report.KUBECONFIG_IS_SYMLINK_FORMAT.format(directory=directory))
+            self.assertEqual((os.stat(elsewhere).st_mode & 0o7777, os.listdir(elsewhere)), (0o755, []))
+
+
 class PrepareKubeconfigTest(unittest.TestCase):
     def test_the_default_directory_is_shared_and_a_named_one_keeps_the_umask(self):
         # The default `$HERMES_HOME/.kubeconfigs` follows the fleet-audit collectors' rule: sticky and
@@ -1487,6 +1603,18 @@ class DeclaredScopeFromTheToolTest(unittest.TestCase):
             self.assertEqual(report.get_target_projects(["123456789012"], errors), [])
         self.assertIn("got no collector_args", errors[0])
 
+    def test_a_profile_task_runs_the_project_it_names_and_refuses_to_discover_one(self):
+        # A profile worker pod says "profile-task": the task's one project, named, runs as
+        # given (the broker confines it); a run naming none refuses and lists nothing.
+        errors: list[str] = []
+        with mock.patch.dict(os.environ, {**self.ENV, "KUBEAGENTS_SCOPE_DECLARED": "profile-task"}), mock.patch.object(report, "run_cmd", side_effect=lambda *a, **k: (1, "", "")):
+            report.declared_scope.set(None, None)
+            self.assertEqual(report.get_target_projects(["payments-prod"], errors), ["payments-prod"])
+            self.assertFalse(any("profile task" in e or "collector_args" in e for e in errors), errors)
+            self.assertEqual(report.get_target_projects(None, errors), [])
+        self.assertTrue(any("this is a profile task" in e for e in errors), errors)
+        self.assertFalse(any("fleet_scope" in e for e in errors), errors)
+
     def test_a_project_number_whose_describe_fails_is_reported_as_unresolved_not_outside(self):
         errors: list[str] = []
         report.declared_scope.set("ops-mgmt", None)
@@ -1685,13 +1813,16 @@ def node_line(node):
 
 
 # Literal resource lists and the literal node template, not the constants: a list that drops a
-# kind, or a template that moves, drops or renames a field, must fail here.
+# kind, or a template that moves, drops or renames a field, must fail here. The JSON reads
+# reach the fake in this one-shot shape through the paging adapter (always `-A`, since a
+# paged collection read is cluster-wide); the argv the report really issues, one
+# `kubectl get --raw` page per kind, is asserted by `test_the_json_reads_are_paged_raw_reads`.
 PDB_READ_CMD = ["kubectl", "get", "pdb,deploy,statefulset", "-A", "-o", "json"]
 WEBHOOK_READ_CMD = ["kubectl", "get", "validatingwebhookconfigurations,mutatingwebhookconfigurations,services,endpointslices,namespaces", "-A", "-o", "json"]
 NAMESPACED_READ_CMD = ["kubectl", "get", "daemonset,cronjob,pvc,networkpolicy,namespace", "-A", "-o", "json"]
 POD_READ_CMD = ["kubectl", "get", "pods", "-A", "-o", "json"]
 NODE_READ_CMD = ["kubectl", "get", "node", "-o", 'jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.spec.providerID}{"\\t"}{.metadata.creationTimestamp}{"\\t"}{.spec.podCIDR}{"\\t"}{.metadata.labels}{"\\t"}{.spec.taints}{"\\t"}{.spec.unschedulable}{"\\t"}{.status.nodeInfo}{"\\t"}{.status.allocatable}{"\\t"}{.status.conditions}{"\\n"}{end}']
-CLUSTER_READ_CMD = ["kubectl", "get", "storageclass,pv", "-o", "json"]
+CLUSTER_READ_CMD = ["kubectl", "get", "storageclass,pv", "-A", "-o", "json"]
 MEMBER_READS = [PDB_READ_CMD, WEBHOOK_READ_CMD, NAMESPACED_READ_CMD, POD_READ_CMD, NODE_READ_CMD, CLUSTER_READ_CMD]
 CUT_AT_CAP = "output was cut at the credential proxy's output cap"
 
@@ -1829,6 +1960,47 @@ class ReadinessTest(unittest.TestCase):
             data = json.load(f)
         return rc, stdout.getvalue(), data
 
+    def test_the_json_reads_are_paged_raw_reads(self):
+        """The real paging, not the adapter: every JSON read is one `kubectl get --raw`
+        collection read per kind with a page limit, a pods continue token is followed, the
+        node read keeps its jsonpath projection, and a page the shim cut (exit 74 with its
+        marker) is that read's error naming the cap."""
+        inner = FakeReadinessCommands(self.clusters, {}, objects_by_cluster={}, pods_by_cluster={})
+        raw = []
+
+        def fake(cmd, timeout=None, env=None):
+            if cmd[:3] == ["kubectl", "get", "--raw"]:
+                raw.append(cmd[3])
+                path, _, query = cmd[3].partition("?")
+                if path == "/api/v1/pods" and "continue=" not in query:
+                    return 0, json.dumps({"metadata": {"continue": "more"}, "items": [{"metadata": {"name": "p1", "namespace": "ns", "managedFields": [{}]}, "spec": {"nodeName": "n1"}}]}), ""
+                if path == "/api/v1/persistentvolumeclaims":
+                    return 74, '{"items": [{"metadata": {"name": "c', "credential proxy output truncated at 8388608 bytes (kept 8388608 bytes of stdout; exit 74)\n"
+                return 0, json.dumps({"metadata": {}, "items": []}), ""
+            if cmd[:2] == ["kubectl", "get"]:
+                self.assertEqual("node", cmd[2], f"a one-shot JSON read was issued: {cmd}")
+            return inner(cmd, timeout=timeout, env=env)
+
+        with patch.object(report, "paged_dump", _shared_run_tests.cr.paged_dump):
+            rc, _, data = self._run(fake)
+        self.assertIn("/apis/policy/v1/poddisruptionbudgets?limit=500", raw)
+        self.assertIn("/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations?limit=500", raw)
+        self.assertIn("/api/v1/pods?limit=500", raw)
+        self.assertIn("/api/v1/pods?limit=500&continue=more", raw)
+        self.assertIn("/apis/storage.k8s.io/v1/storageclasses?limit=500", raw)
+        self.assertFalse(any(p.startswith("/api/v1/nodes") for p in raw), raw)
+        self.assertTrue(any(c[:3] == ["kubectl", "get", "node"] for c in inner.calls))
+        self.assertTrue(data["members"])
+        for member in data["members"]:
+            errors = member["readiness"]["read_errors"]
+            self.assertIsNone(errors["pods"])
+            # The page that failed is the one named, not the chain of every kind's first page.
+            self.assertEqual(f"{report.paged_command_text(['pvc'])} {CUT_AT_CAP}, so the list did not fit in one read", errors["pvc"])
+            self.assertEqual("kubectl get --raw '/api/v1/persistentvolumeclaims?limit=500' output was cut", errors["pvc"][:len("kubectl get --raw '/api/v1/persistentvolumeclaims?limit=500' output was cut")])
+            self.assertNotIn("daemonsets", errors["pvc"])
+            self.assertEqual(errors["pvc"], errors["networkpolicy"])
+        self.assertEqual(0, rc)
+
     def test_without_readiness_no_credentials_or_kubectl_call_and_no_readiness_key(self):
         fake = FakeGcloud(self.clusters, {})  # raises on any command it does not know
         stdout = io.StringIO()
@@ -1876,6 +2048,7 @@ class ReadinessTest(unittest.TestCase):
         self.assertEqual(a["status"], "ready")
         self.assertEqual(a["webhooks"]["blocking"], [])
         self.assertEqual(a["webhooks"]["evaluated"], 1)
+        self.assertEqual([f["webhook"] for f in a["webhooks"]["answered"]], ["healthy-gate/ok.example.com"])
         self.assertEqual(a["webhooks"]["fail_open"], 1)
         self.assertEqual(a["skew"]["pools"][0]["verdict"], "ok")
         self.assertEqual(data["readiness"]["summary"], {"blocked": 2, "ready": 1, "unknown": 0})
@@ -1942,7 +2115,7 @@ class ReadinessTest(unittest.TestCase):
         self.assertTrue(by_name["seeded-a"]["webhook_read_error"].startswith(report.WEBHOOK_READ_SKIPPED))
         # The skipped read is reported as skipped, not failed: one error row, and a note that says why the webhooks are unread.
         self.assertEqual([e["cluster"] for e in data["errors"]], ["seeded-a"])
-        self.assertIn("- read failed for p1 (us-central1-a) cluster seeded-a: kubectl get pdb,deploy,statefulset -A -o json failed (1)", text)
+        self.assertIn(f"- read failed for p1 (us-central1-a) cluster seeded-a: {report.paged_command_text(['pdb'])} failed (1): Unable to connect to the server: dial tcp: i/o timeout", text)
         self.assertEqual([l for l in text.splitlines() if l.startswith("- read failed") and "skipped" in l], [])
         self.assertIn("PDB read failed; PDBs not graded; webhook read skipped: the PDB read failed before the API server answered it (a connection, credential-plugin or certificate failure, or the credential proxy unreachable); webhooks not graded", by_name["seeded-a"]["note"])
         self.assertNotIn("webhook read failed", by_name["seeded-a"]["note"])
@@ -2089,7 +2262,7 @@ class ReadinessTest(unittest.TestCase):
         self.assertIn("webhook read failed; webhooks not graded", host["note"])
         row = next(l for l in text.splitlines() if l.startswith("| p1 | robot-host |") and "| blocked |" in l)
         self.assertIn("(2 replicas)) | read failed |", row)
-        self.assertIn("kubectl get validatingwebhookconfigurations,mutatingwebhookconfigurations,services,endpointslices,namespaces -A -o json failed (1)", text)
+        self.assertIn(f"{report.paged_command_text(['validatingwebhookconfigurations'])} failed (1): Error from server (Timeout)", text)
 
     def test_the_namespace_read_feeds_the_selector(self):
         # A dead Role gate that exempts kube-system and kube-public by a label the installer
@@ -2106,6 +2279,33 @@ class ReadinessTest(unittest.TestCase):
         self.assertEqual(([f["webhook"] for f in webhooks["seeded-a"]["outage"]], webhooks["seeded-a"]["blocking"]), (["policy-gate/roles.example.com"], []))
         blocking = {f["webhook"]: f["upgrade_path"] for f in webhooks["robot-host"]["blocking"]}
         self.assertEqual(blocking["policy-gate/roles.example.com"], ["CREATE roles in kube-system,kube-public"])
+
+    def test_system_crd_webhook_blocks_on_gke_1_35_and_stays_outage_below_1_35(self):
+        crd_gate = k8s_webhook(
+            "ValidatingWebhookConfiguration",
+            "seeded-crd-gate",
+            "crd-gate.seeded.invalid",
+            "Fail",
+            ("seeded-upgrade", "nonexistent-crd-gate"),
+            ["capacitybuffers"],
+        )
+        crd_gate["webhooks"][0]["rules"][0]["apiGroups"] = ["autoscaling.x-k8s.io"]
+        crd_gate["webhooks"][0]["rules"][0]["apiVersions"] = ["*"]
+        crd_gate["webhooks"][0]["rules"][0]["operations"] = ["CREATE", "UPDATE"]
+        crd_gate["webhooks"][0]["rules"][0]["scope"] = "Namespaced"
+        objects = {**self.objects, "seeded-a": self.objects["seeded-a"] + [crd_gate]}
+        # Default self.clusters has seeded-a on 1.35.1-gke.1000 (self.TARGET >= 1.35): graded blocking.
+        _, on135_text, on135_data = self._run(FakeReadinessCommands(self.clusters, {}, objects))
+        on135_a = next(m for m in on135_data["members"] if m["cluster"] == "seeded-a")["readiness"]
+        self.assertEqual([f["webhook"] for f in on135_a["webhooks"]["blocking"]], ["seeded-crd-gate/crd-gate.seeded.invalid"])
+        self.assertEqual(on135_a["status"], "blocked")
+        self.assertIn("or (on clusters running or upgrading to GKE >= 1.35) intercepting non-add-on system CRD writes", on135_text)
+        # Both master and target below 1.35: stays outage, not blocking.
+        below_clusters = {"p1": [cluster("seeded-a", "us-central1-a", "1.34.11-gke.1000", [("default-pool", "1.34.11-gke.1000")])]}
+        _, _, below_data = self._run(FakeReadinessCommands(below_clusters, {}, objects), "--target-version", "1.34.11-gke.1000")
+        below_a = next(m for m in below_data["members"] if m["cluster"] == "seeded-a")["readiness"]
+        self.assertEqual([f["webhook"] for f in below_a["webhooks"]["outage"]], ["seeded-crd-gate/crd-gate.seeded.invalid"])
+        self.assertEqual(below_a["webhooks"]["blocking"], [])
 
     def test_url_backend_is_counted_in_the_json_and_not_noted(self):
         url_hook = {"kind": "ValidatingWebhookConfiguration", "metadata": {"name": "warden"}, "webhooks": [{"name": "warden.example.com", "failurePolicy": "Fail", "rules": [{"apiGroups": [""], "operations": ["CREATE"], "resources": ["pods"]}], "clientConfig": {"url": "https://localhost:5443/validate"}}]}
@@ -2156,7 +2356,7 @@ class ReadinessTest(unittest.TestCase):
         self.assertIn("retry with backoff", cells[risks])
         host_row = next(l for l in lines if l.startswith("| p1 | robot-host |") and "| blocked |" in l)
         self.assertNotIn("control plane is zonal", host_row)
-        self.assertIn(f"Readiness at 2026-09-14T15:00:00Z: 2 blocked, 1 ready, 0 unknown; {with_risks} with risks; a maintenance exclusion holds back GKE's automatic upgrades only, a drain-blocking PDB, a fail-closed webhook with an unreachable backend in the upgrade's path or able to refuse the control plane's bootstrap RBAC writes (ClusterRoles and ClusterRoleBindings; Roles and RoleBindings in kube-system and kube-public), skew or an other blocker any upgrade; a risk does not block.", text)
+        self.assertIn(f"Readiness at 2026-09-14T15:00:00Z: 2 blocked, 1 ready, 0 unknown; {with_risks} with risks; a maintenance exclusion holds back GKE's automatic upgrades only, a drain-blocking PDB, a fail-closed webhook with an unreachable backend in the upgrade's path, able to refuse the control plane's bootstrap RBAC writes (ClusterRoles and ClusterRoleBindings; Roles and RoleBindings in kube-system and kube-public), or (on clusters running or upgrading to GKE >= 1.35) intercepting non-add-on system CRD writes, skew or an other blocker any upgrade; a risk does not block.", text)
 
     def test_an_unknown_from_a_rule_that_cannot_block_stays_in_the_note(self):
         odd = cluster("odd", "everywhere", self.TARGET, [("p", self.TARGET)])
@@ -2270,10 +2470,11 @@ class ReadinessTest(unittest.TestCase):
             self.assertIsNone(a["read_errors"]["node"])
             self.assertIsNone(a["read_errors"]["pv"])
             self.assertEqual([(u["rule"], u["can_block"]) for u in a["unknown"]], [("needs-netpol", True)])
-            self.assertIn("the networkpolicy read failed (kubectl get daemonset,cronjob,pvc,networkpolicy,namespace -A -o json failed (1)", a["unknown"][0]["reason"])
+            self.assertIn(f"the networkpolicy read failed ({report.paged_command_text(['daemonset'])} failed (1): Error from server (Forbidden)", a["unknown"][0]["reason"])
             self.assertEqual(a["rules"]["needs-netpol"], {"entry": 0, "can_block": True, "blocking": 0, "risks": 0, "unknown": 1, "notes": 0})
             self.assertEqual(a["rules"]["needs-pods"]["notes"], 1)
-            self.assertIn("daemonset, cronjob, pvc, networkpolicy, namespace not read (kubectl get daemonset,cronjob,pvc,networkpolicy,namespace -A -o json failed (1)", a["note"])
+            # The note's 160-character excerpt reaches the reason once the error names one page.
+            self.assertIn("daemonset, cronjob, pvc, networkpolicy, namespace not read (kubectl get --raw '/apis/apps/v1/daemonsets?limit=500' failed (1): Error from server (Forbidden)", a["note"])
             self.assertIn("; the per-entry rules that need them say so", a["note"])
             self.assertEqual(data["errors"], [])
             self.assertNotIn("read failed for", text)
@@ -2283,7 +2484,7 @@ class ReadinessTest(unittest.TestCase):
             self.assertEqual(rc, report.EXIT_OK)
             a = data["members"][0]["readiness"]
             self.assertEqual([u["rule"] for u in a["unknown"]], ["needs-pods"])
-            self.assertIn("kubectl get pods -A -o json failed (1)", a["read_errors"]["pods"])
+            self.assertIn(f"{report.paged_command_text(['pods'])} failed (1)", a["read_errors"]["pods"])
             self.assertIsNone(a["read_errors"]["networkpolicy"])
             # The node and cluster-scoped reads refused: the pv rule cannot block, so its unknown
             # is reported and the node rule's is what makes the member unknown.
@@ -2321,12 +2522,12 @@ class ReadinessTest(unittest.TestCase):
             rc, text, data = self._run(fake)
             self.assertEqual(rc, report.EXIT_OK)
             a = data["members"][0]["readiness"]
-            self.assertEqual(a["read_errors"]["pods"], f"kubectl get pods -A -o json {CUT_AT_CAP}, so the list did not fit in one read")
+            self.assertEqual(a["read_errors"]["pods"], f"{report.paged_command_text(['pods'])} {CUT_AT_CAP}, so the list did not fit in one read")
             self.assertNotIn("unparsable", a["read_errors"]["pods"])
             self.assertEqual({k: v for k, v in a["read_errors"].items() if k != "pods"}, {kind: None for kind in readiness_rules.READ_KINDS if kind != "pods"})
             self.assertEqual([u["rule"] for u in a["unknown"]], ["needs-pods"])
             self.assertEqual(a["notes"], ["needs-netpol: saw 0 networkpolicy(s)", "needs-nodes: saw 3 node(s)"])
-            self.assertIn(f"pods not read (kubectl get pods -A -o json {CUT_AT_CAP}", a["note"])
+            self.assertIn(f"pods not read ({report.paged_command_text(['pods'])} {CUT_AT_CAP}", a["note"])
             self.assertEqual(data["errors"], [])
             # The node read cut on a line boundary: the lines before the cut parse, and the read is
             # still recorded as cut rather than as a short list.
@@ -2394,7 +2595,7 @@ class ReadinessTest(unittest.TestCase):
         rc, text, data = self._run(fake)
         self.assertEqual(rc, report.EXIT_OK)
         listed = [tuple(c[:4]) for c in fake.calls if c[:2] == ["gcloud", "compute"] or c[:3] == ["gcloud", "container", "operations"]]
-        self.assertEqual(sorted(listed), [("gcloud", "compute", "backend-services", "list"), ("gcloud", "compute", "instances", "list"), ("gcloud", "container", "operations", "list")])
+        self.assertEqual(sorted(listed), [("gcloud", "compute", "backend-services", "list"), ("gcloud", "compute", "instances", "list"), ("gcloud", "compute", "regions", "describe"), ("gcloud", "container", "operations", "list")])
         self.assertEqual([c[4:] for c in fake.calls if c[:4] == ["gcloud", "compute", "instances", "list"]], [["--project=p1", "--format=json(name,zone,status)"]])
         self.assertEqual(sorted(c[3] for c in fake.calls if c[:3] == ["gcloud", "container", "get-server-config"]), ["--location=us-central1", "--location=us-central1-a"])
         by_name = {m["cluster"]: m["readiness"] for m in data["members"]}
@@ -2431,10 +2632,58 @@ class ReadinessTest(unittest.TestCase):
 
     def test_a_project_list_cut_at_the_proxy_cap_is_an_error_naming_the_cap(self):
         cmd = ["gcloud", "compute", "instances", "list", "--project=p1", "--format=json(name,zone,status)"]
-        with patch.object(report, "run_cmd", return_value=(0, "[{\"name\": \"n", "credential proxy output truncated\n")):
-            data, error = report.run_gcloud_json(cmd)
-        self.assertIsNone(data)
-        self.assertEqual(error, report.GCLOUD_OUTPUT_CUT.format(cmd=" ".join(cmd)))
+        # The shim exits 74 on a cut reply; an older one exited 0. The cap is
+        # named either way, before the exit code is read.
+        for rc in (0, 74):
+            with self.subTest(rc=rc), patch.object(report, "run_cmd", return_value=(rc, "[{\"name\": \"n", "credential proxy output truncated at 8388608 bytes (kept 8388608 bytes of stdout; exit 74)\n")):
+                data, error = report.run_gcloud_json(cmd)
+            self.assertIsNone(data)
+            self.assertEqual(error, report.GCLOUD_OUTPUT_CUT.format(cmd=" ".join(cmd)))
+
+    def test_a_node_read_the_shim_cut_names_the_cap_not_the_exit_code(self):
+        with patch.object(report, "run_cmd", return_value=(74, "n1\t", "credential proxy output truncated at 8388608 bytes (kept 8388608 bytes of stdout; exit 74)\n")):
+            nodes, error = report._kubectl_nodes({})
+        self.assertIsNone(nodes)
+        self.assertEqual(error, report.KUBECTL_OUTPUT_CUT.format(cmd="kubectl get node"))
+
+    def test_a_page_that_exited_0_and_failed_is_worded_with_the_readers_reason(self):
+        """A non-list, non-JSON or empty page is named by the paged reader's own text for
+        it, not by a class the report infers from the `Run`'s shape."""
+        cr = _shared_run_tests.cr
+        pages = {"/apis/apps/v1/deployments": '{"kind": "Status", "code": 403}', "/api/v1/pods": "{not json", "/api/v1/namespaces": ""}
+
+        def fake(cmd, timeout=None, env=None):
+            return 0, pages[cmd[3].partition("?")[0]], "Warning: a kubectl notice on stderr"
+
+        with patch.object(report, "run_cmd", fake), patch.object(report, "paged_dump", cr.paged_dump):
+            for kind, reason in (("deploy", cr.PAGE_NOT_A_LIST_TEXT), ("pods", cr.PAGE_NOT_JSON_TEXT), ("namespaces", cr.PAGE_EMPTY_TEXT)):
+                with self.subTest(kind=kind):
+                    items, error = report._kubectl_get(kind, {})
+                    self.assertIsNone(items)
+                    self.assertEqual(f"{report.paged_command_text([kind])} failed: Warning: a kubectl notice on stderr\n{reason}", error)
+
+    def test_a_failed_later_page_is_named_with_its_continue_token_elided(self):
+        """The error names the page that failed, not the kind's clean first page, and elides
+        the `continue` token's value: a real token is base64 of the server's cursor, a hundred
+        or more characters, so named whole the command alone would overrun the member note
+        and the reason would never reach it."""
+        token = base64.urlsafe_b64encode(json.dumps({"v": "meta.k8s.io/v1", "rv": 123456789, "start": "shop/web-7d9f8c6b5-abcde\u0000"}).encode()).decode()
+        seen = []
+
+        def fake(cmd, timeout=None, env=None):
+            seen.append(cmd)
+            path, _, query = cmd[3].partition("?")
+            if "continue=" in query:
+                return 1, "", "Error from server (Expired): The provided continue parameter is too old"
+            return 0, json.dumps({"metadata": {"continue": token} if path == "/api/v1/pods" else {}, "items": []}), ""
+
+        with patch.object(report, "run_cmd", fake), patch.object(report, "paged_dump", _shared_run_tests.cr.paged_dump):
+            items, error = report._kubectl_get("daemonset,pods", {})
+        self.assertIsNone(items)
+        self.assertGreater(len(shlex.join(seen[-1])), report.NOTE_ERROR_CHARS)  # the page as run would not fit
+        self.assertEqual(f"kubectl get --raw '/api/v1/pods?limit=500&continue={_shared_run_tests.cr.CONTINUE_ELIDED}' failed (1): Error from server (Expired): The provided continue parameter is too old", error)
+        self.assertLessEqual(len(error), report.NOTE_ERROR_CHARS)
+        self.assertNotIn(token[:12], error)
 
     def test_the_addon_inventory_is_in_the_json_and_the_table_and_a_ghost_node_blocks(self):
         fluentbit = {"kind": "DaemonSet", "metadata": {"namespace": "kube-system", "name": "fluentbit-gke"}, "spec": {"template": {"spec": {"containers": [{"name": "fluentbit", "image": "gke.gcr.io/fluent-bit:v0.0.422-gke.21@sha256:abc"}, {"name": "exporter", "image": "gke.gcr.io/fluent-bit-gke-exporter:v0.27.17-gke.36"}]}}}}
@@ -2623,6 +2872,15 @@ class ReadinessTest(unittest.TestCase):
             self.assertEqual(report.default_kubeconfig_dir(), "/opt/data/.kubeconfigs")
         self.assertEqual(report.kubeconfig_path("/d", "p", "../x", ""), "/d/kubeconfig_p_.._x_unset.yaml")
 
+    def test_autopilot_members_skip_regional_quota_read(self):
+        ap = cluster("ap-only", "us-central1", self.TARGET, [("default-pool", self.TARGET)])
+        ap["autopilot"] = {"enabled": True}
+        fake = FakeReadinessCommands({"p1": [ap]}, {}, {"ap-only": []}, failing_project_reads=["region_quotas"])
+        rc, _, data = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        self.assertEqual([c for c in fake.calls if c[:4] == ["gcloud", "compute", "regions", "describe"]], [])
+        self.assertEqual(data["errors"], [])
+
     def test_bad_at_is_a_usage_error_and_at_needs_readiness(self):
         fake = FakeReadinessCommands(self.clusters, {}, self.objects)
         with patch.object(report, "run_cmd", fake), redirect_stdout(io.StringIO()):
@@ -2630,3 +2888,223 @@ class ReadinessTest(unittest.TestCase):
             self.assertEqual(report.main(self._args("--at", self.AT)), report.EXIT_USAGE)
             self.assertEqual(report.main(self._args("--kubeconfig-dir", self.kubeconfig_dir)), report.EXIT_USAGE)
         self.assertEqual(fake.calls, [])
+
+    def test_diagnosis_insights_are_cached_per_location_and_attached_as_evidence(self):
+        two_clusters = {
+            "p1": [
+                cluster("c1", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c2", "us-central1", self.TARGET, [("default", self.TARGET)]),
+            ]
+        }
+        objects = {"c1": [], "c2": []}
+        insight_name = "projects/123/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/wh-1"
+        insights = {
+            ("p1", "us-central1"): [
+                {
+                    "name": insight_name,
+                    "insightSubtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE",
+                    "severity": "HIGH",
+                    "description": "Webhook service has no ready endpoints",
+                    "stateInfo": {"state": "ACTIVE"},
+                    "targetResources": ["//container.googleapis.com/projects/123/locations/us-central1/clusters/c1"],
+                    "content": {},
+                }
+            ]
+        }
+        fake = FakeReadinessCommands(two_clusters, {}, objects, diagnosis_insights_by_location=insights)
+        rc, _, written = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        diag_calls = [c for c in fake.calls if c[:4] == ["gcloud", "recommender", "insights", "list"]]
+        self.assertEqual(len(diag_calls), 1, "must cache DiagnosisInsight once per (project, location)")
+        by_cluster = {m["cluster"]: m["readiness"] for m in written["members"]}
+        self.assertEqual(by_cluster["c1"]["status"], readiness.READINESS_READY)
+        self.assertEqual(len(by_cluster["c1"]["diagnosis_insights"]), 1)
+        self.assertEqual(by_cluster["c1"]["diagnosis_insights"][0]["insight"], insight_name)
+        self.assertIn("diagnosis-insights:", by_cluster["c1"]["note"])
+        self.assertEqual(by_cluster["c2"]["diagnosis_insights"], [])
+
+    def test_diagnosis_insights_permission_denied_degrades_cleanly_without_exit_1(self):
+        two_locations = {
+            "p1": [
+                cluster("c1", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c2", "us-east1", self.TARGET, [("default", self.TARGET)]),
+            ]
+        }
+        fake = FakeReadinessCommands(
+            two_locations,
+            {},
+            {"c1": [], "c2": []},
+            diagnosis_insight_errors={"p1": "ERROR: PERMISSION_DENIED: recommender.containerDiagnosisInsights.list"},
+        )
+        rc, _, written = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        diag_calls = [c for c in fake.calls if c[:4] == ["gcloud", "recommender", "insights", "list"]]
+        self.assertEqual(len(diag_calls), 1, "project-level 403 must short-circuit subsequent locations")
+        self.assertEqual(written["errors"], [])
+        for member in written["members"]:
+            self.assertEqual(member["readiness"]["status"], readiness.READINESS_READY)
+            self.assertIn("roles/recommender.viewer", member["readiness"]["diagnosis_insights_limitation"])
+
+    def test_diagnosis_insights_api_disabled_degrades_without_limitation(self):
+        fake = FakeReadinessCommands(
+            self.clusters,
+            {},
+            self.objects,
+            diagnosis_insight_errors={"p1": "ERROR: SERVICE_DISABLED: Recommender API has not been used in project 123"},
+        )
+        rc, _, written = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        self.assertEqual(written["errors"], [])
+        self.assertIsNone(written["members"][0]["readiness"]["diagnosis_insights_limitation"])
+        self.assertIn("Recommender API is disabled", written["members"][0]["readiness"]["note"])
+
+    def test_skip_diagnosis_insights_flag_suppresses_recommender_call(self):
+        fake = FakeReadinessCommands(self.clusters, {}, self.objects)
+        rc, _, written = self._run(fake, report.SKIP_DIAGNOSIS_INSIGHTS_FLAG)
+        self.assertEqual(rc, report.EXIT_OK)
+        diag_calls = [c for c in fake.calls if c[:4] == ["gcloud", "recommender", "insights", "list"]]
+        self.assertEqual(diag_calls, [])
+        self.assertEqual(written["members"][0]["readiness"]["diagnosis_insights"], [])
+
+    def test_diagnosis_insights_partial_location_denied_preserves_cache_and_queries_remaining(self):
+        insight_central = "projects/123/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/ins-central"
+        insight_west = "projects/123/locations/us-west1/insightTypes/google.container.DiagnosisInsight/insights/ins-west"
+        clusters = {
+            "p1": [
+                cluster("c1", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c2", "us-east1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c3", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c4", "us-west1", self.TARGET, [("default", self.TARGET)]),
+            ]
+        }
+        objects = {name: [] for name in ("c1", "c2", "c3", "c4")}
+        insights = {
+            ("p1", "us-central1"): [
+                {
+                    "name": insight_central,
+                    "insightSubtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE",
+                    "stateInfo": {"state": "ACTIVE"},
+                    "targetResources": [
+                        "//container.googleapis.com/projects/123/locations/us-central1/clusters/c1",
+                        "//container.googleapis.com/projects/123/locations/us-central1/clusters/c3",
+                    ],
+                    "content": {},
+                }
+            ],
+            ("p1", "us-west1"): [
+                {
+                    "name": insight_west,
+                    "insightSubtype": "K8S_API_DEPRECATION",
+                    "stateInfo": {"state": "ACTIVE"},
+                    "targetResources": ["//container.googleapis.com/projects/123/locations/us-west1/clusters/c4"],
+                    "content": {},
+                }
+            ],
+        }
+        fake = FakeReadinessCommands(
+            clusters,
+            {},
+            objects,
+            diagnosis_insights_by_location=insights,
+            diagnosis_insight_errors={("p1", "us-east1"): "ERROR: PERMISSION_DENIED: location restricted"},
+        )
+        rc, _, written = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        diag_locs = [
+            arg.split("=", 1)[1]
+            for c in fake.calls
+            if c[:4] == ["gcloud", "recommender", "insights", "list"]
+            for arg in c
+            if arg.startswith("--location=")
+        ]
+        self.assertEqual(diag_locs, ["us-central1", "us-east1", "us-west1"])
+        by_cluster = {m["cluster"]: m["readiness"] for m in written["members"]}
+        self.assertEqual(by_cluster["c1"]["diagnosis_insights"][0]["insight"], insight_central)
+        self.assertIsNone(by_cluster["c1"]["diagnosis_insights_limitation"])
+        self.assertEqual(by_cluster["c2"]["diagnosis_insights"], [])
+        self.assertIn("roles/recommender.viewer", by_cluster["c2"]["diagnosis_insights_limitation"])
+        self.assertEqual(by_cluster["c3"]["diagnosis_insights"][0]["insight"], insight_central)
+        self.assertIsNone(by_cluster["c3"]["diagnosis_insights_limitation"])
+        self.assertEqual(by_cluster["c4"]["diagnosis_insights"][0]["insight"], insight_west)
+        self.assertIsNone(by_cluster["c4"]["diagnosis_insights_limitation"])
+
+    def test_diagnosis_insights_later_service_disabled_preserves_cached_location_and_blocks_new(self):
+        insight_central = "projects/123/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/ins-central"
+        clusters = {
+            "p1": [
+                cluster("c1", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c2", "us-east1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c3", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c4", "us-west1", self.TARGET, [("default", self.TARGET)]),
+            ]
+        }
+        objects = {name: [] for name in ("c1", "c2", "c3", "c4")}
+        insights = {
+            ("p1", "us-central1"): [
+                {
+                    "name": insight_central,
+                    "insightSubtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE",
+                    "stateInfo": {"state": "ACTIVE"},
+                    "targetResources": [
+                        "//container.googleapis.com/projects/123/locations/us-central1/clusters/c1",
+                        "//container.googleapis.com/projects/123/locations/us-central1/clusters/c3",
+                    ],
+                    "content": {},
+                }
+            ],
+        }
+        fake = FakeReadinessCommands(
+            clusters,
+            {},
+            objects,
+            diagnosis_insights_by_location=insights,
+            diagnosis_insight_errors={("p1", "us-east1"): "ERROR: SERVICE_DISABLED: Recommender API has not been used"},
+        )
+        rc, _, written = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        diag_locs = [
+            arg.split("=", 1)[1]
+            for c in fake.calls
+            if c[:4] == ["gcloud", "recommender", "insights", "list"]
+            for arg in c
+            if arg.startswith("--location=")
+        ]
+        self.assertEqual(diag_locs, ["us-central1", "us-east1"])
+        by_cluster = {m["cluster"]: m["readiness"] for m in written["members"]}
+        self.assertEqual(by_cluster["c1"]["diagnosis_insights"][0]["insight"], insight_central)
+        self.assertEqual(by_cluster["c3"]["diagnosis_insights"][0]["insight"], insight_central)
+        self.assertIn("Recommender API is disabled", by_cluster["c2"]["note"])
+        self.assertIn("Recommender API is disabled", by_cluster["c4"]["note"])
+
+    def test_multi_pool_topology_audit_grades_25_specialized_node_pools_and_renders_table(self):
+        v134 = "1.34.13-gke.1051000"
+        v135 = "1.35.8-gke.1796000"
+        v132 = "1.32.1-gke.1000"
+        pool_specs = [(f"pool-{i:02d}", v134) for i in range(1, 26)]
+        rec = cluster("seeded-c", "us-central1", v134, pool_specs)
+        # Pool 01: untainted ComputeClass pool; Pool 02: tainted ComputeClass pool; Pool 03: skew-blocked pool.
+        rec["nodePools"][0]["config"] = {"labels": {"cloud.google.com/compute-class": "general-ccc"}}
+        rec["nodePools"][1]["config"] = {
+            "labels": {"cloud.google.com/compute-class": "reserved-ccc"},
+            "taints": [{"key": "cloud.google.com/compute-class", "value": "reserved-ccc", "effect": "NO_SCHEDULE"}],
+        }
+        rec["nodePools"][2]["version"] = v132
+        fake = FakeReadinessCommands(
+            {"p1": [rec]},
+            {"us-central1": {"channels": [{"channel": "REGULAR", "defaultVersion": v135, "validVersions": [v134, v135, v132]}]}},
+            {"seeded-c": []},
+        )
+        rc, text, written = self._run(fake, "--target-version", v135)
+        self.assertEqual(rc, report.EXIT_OK)
+        node_pools = written["members"][0]["readiness"]["node_pools"]
+        self.assertEqual(len(node_pools), 25)
+        by_pool = {p["name"]: p for p in node_pools}
+        self.assertEqual(by_pool["pool-01"]["status"], readiness.READINESS_READY)
+        self.assertEqual([ri["rule"] for ri in by_pool["pool-01"]["risks"]], ["compute-class-pool-taint"])
+        self.assertEqual(by_pool["pool-02"]["status"], readiness.READINESS_READY)
+        self.assertEqual(by_pool["pool-02"]["risks"], [])
+        self.assertEqual(by_pool["pool-03"]["status"], readiness.READINESS_BLOCKED)
+        self.assertEqual(by_pool["pool-03"]["skew"]["verdict"], readiness.SKEW_BLOCKS)
+        self.assertIn(report.NODE_POOL_READINESS_HEADING, text)
+        self.assertIn("| p1 | seeded-c | us-central1 | pool-01 |", text)
+        self.assertIn("compute-class-pool-taint: pool pool-01 carries label cloud.google.com/compute-class=general-ccc", text)

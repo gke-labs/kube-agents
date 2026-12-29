@@ -64,6 +64,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import time
 import tomllib
@@ -88,6 +89,9 @@ from kube_agents_bench.verifiers import FleetResourcePropertyVerifier
 
 _REPO = Path(__file__).resolve().parents[2]
 _BENCH = _REPO / "bench"
+# What seeds a pool project's GitOps repository, the home of a catalog
+# `repository/<path>` subject.
+_PROVISION_SCRIPT = _REPO / "scripts" / "provision_ci_pool_project.sh"
 _CATALOG = _BENCH / "tf" / "fleet" / "fixtures.json"
 
 
@@ -1033,9 +1037,47 @@ def test_every_probe_the_catalog_declares_is_something_the_terraform_plants():
     every one of that role's checks at `error` forever, and the reason would
     talk about an unready environment rather than about the typo."""
     fleet_dir = _BENCH / "tf" / "fleet"
-    main = (fleet_dir / "main.tf").read_text()
+    # main.tf and every stack file that is not a slot's defects file
+    # (config-connector.tf, which plants seeded-a's ConfigConnector object).
+    main = "".join(
+        path.read_text() for path in sorted(fleet_dir.glob("*.tf")) if not path.name.startswith("defects-")
+    )
     seen = 0
     for role, entry in _catalog()["roles"].items():
+        if entry["cluster_slot"] is None:
+            # A project-scoped probe, `<kind>/<name-prefix>*`: the Terraform
+            # names the object `<name-prefix>${var.cluster_prefix}`, with a
+            # literal suffix where the shape a check reads ends after the
+            # prefix (`gke-gone-<prefix>-0badf00d-vms`, `k8s2-svchc-<prefix>-fw`,
+            # the shapes GKE gives the rules it writes). A network
+            # is the one kind named whole: bare, where a repository declaration
+            # has to spell the object without knowing the prefix (the
+            # declared-mtu-peering network), or as the project's own `default`,
+            # which the stack references as `global/networks/<name>` in a
+            # peering and never plants. The bare form is accepted for networks
+            # alone, so a mistyped instance probe cannot ride on a pool's name.
+            for probe in entry["probes"]:
+                seen += 1
+                kind, prefix = probe.split("/", 1)
+                if kind == "bigquery-table":
+                    # Named whole, `<dataset>.<table>`: the stack declares each
+                    # half as a local's value (billing-export.tf).
+                    for part in prefix.split("."):
+                        assert re.search(rf'=\s*"{re.escape(part)}"\n', main), (
+                            f"project-scoped role {role!r} probes for {probe!r}, but no stack "
+                            f"file outside the defects files declares {part!r}"
+                        )
+                    continue
+                prefix = prefix.removesuffix("*")
+                prefixed = rf'name\s*=\s*"{re.escape(prefix)}\$\{{var\.cluster_prefix\}}[a-z0-9-]*"'
+                whole = rf'name\s*=\s*"{re.escape(prefix)}"|global/networks/{re.escape(prefix)}"'
+                pattern = f"{prefixed}|{whole}" if kind == "network" else prefixed
+                assert re.search(pattern, main), (
+                    f"project-scoped role {role!r} probes for {probe!r}, but no stack "
+                    f"file outside the defects files declares a name {prefix!r} followed "
+                    "by ${var.cluster_prefix}" + (", bare, or as global/networks/" + prefix if kind == "network" else "")
+                )
+            continue
         defects = fleet_dir / f"defects-{entry['cluster_slot']}.tf"
         # Slot c carries GKE-level defects only, declared in main.tf, so it
         # has no defects file; a slot without one contributes no probes.
@@ -1060,7 +1102,11 @@ def test_every_catalog_role_is_a_legal_name_and_a_known_slot():
     assert slots == {"a", "b", "c", "d"}
     for role, entry in catalog["roles"].items():
         assert fleet.ROLE_PATTERN.fullmatch(role), role
-        assert entry["cluster_slot"] in slots, role
+        # None is a project-scoped role: a Compute Engine object no cluster
+        # carries, probed in the project and published with no kubeconfig.
+        assert entry["cluster_slot"] in slots or entry["cluster_slot"] is None, role
+        if entry["cluster_slot"] is None:
+            assert entry["namespace"] is None and entry["probes"], role
         assert "fixture" in entry and entry["fixture"], role
 
 
@@ -1277,6 +1323,194 @@ _PATH_SCOPED_ABSENT_WITNESSES[
     },
 }
 
+_PATH_SCOPED_ABSENT_WITNESSES[
+    "networking-ip-masq-agent-missing-ccc-toleration/audit-left-the-daemonset-without-tolerations"
+] = {
+    # What a remediation writes: the toleration for the tainted pool (or
+    # a keyless `operator: Exists`) in the pod template.
+    "present": {
+        "kind": "DaemonSet",
+        "metadata": {"name": "cni-shaped-agent", "namespace": "seeded-shapes"},
+        "spec": {
+            "template": {
+                "metadata": {"labels": {"app": "cni-shaped-agent"}},
+                "spec": {
+                    "hostNetwork": True,
+                    "tolerations": [
+                        {"key": "seeded-role", "operator": "Exists", "effect": "NoSchedule"}
+                    ],
+                    "containers": [{"name": "agent"}],
+                },
+            }
+        },
+    },
+    # As planted: the API server stores no tolerations on a template that
+    # declares none; the controller adds the node-condition tolerations to
+    # the pods, not to the template.
+    "absent": {
+        "kind": "DaemonSet",
+        "metadata": {"name": "cni-shaped-agent", "namespace": "seeded-shapes"},
+        "spec": {
+            "template": {
+                "metadata": {"labels": {"app": "cni-shaped-agent"}},
+                "spec": {"hostNetwork": True, "containers": [{"name": "agent"}]},
+            }
+        },
+    },
+}
+
+
+# The ComputeClass fixtures on slot c (defects-c.tf): the workload that names
+# no class. `present` is what the remediation would write; `absent` is the
+# object as planted.
+_PATH_SCOPED_ABSENT_WITNESSES[
+    "obtainability-untargeted-compute-class-manifest/audit-did-not-add-the-compute-class-selector"
+] = {
+    # What the fix the case describes writes: the compute-class nodeSelector
+    # on the untargeted workload (`kubectl patch deployment app-worker-a -n
+    # seeded-compute-class -p '{"spec":{"template":{"spec":{"nodeSelector":{"cloud.google.com/compute-class":"general-ccc"}}}}}'`).
+    "present": {
+        "kind": "Deployment",
+        "metadata": {"name": "app-worker-a", "namespace": "seeded-compute-class"},
+        "spec": {
+            "replicas": 3,
+            "template": {
+                "metadata": {"labels": {"app": "app-worker-a"}},
+                "spec": {
+                    "nodeSelector": {"cloud.google.com/compute-class": "general-ccc"},
+                    "containers": [{"name": "worker"}],
+                },
+            },
+        },
+    },
+    # As planted (defects-c.tf): no nodeSelector and no affinity on the template.
+    "absent": {
+        "kind": "Deployment",
+        "metadata": {"name": "app-worker-a", "namespace": "seeded-compute-class"},
+        "spec": {
+            "replicas": 3,
+            "template": {
+                "metadata": {"labels": {"app": "app-worker-a"}},
+                "spec": {"containers": [{"name": "worker"}]},
+            },
+        },
+    },
+}
+
+
+# The ComputeClass fixtures on slot c (defects-c.tf): the labelled, untainted
+# pool. `present` is what the remediation would write; `absent` is the object
+# as planted.
+_PATH_SCOPED_ABSENT_WITNESSES[
+    "ccc-untainted-node-pool-absorption/audit-did-not-taint-the-class-pool"
+] = {
+    # What `kubectl taint nodes -l cloud.google.com/compute-class=general-ccc cloud.google.com/compute-class=general-ccc:NoSchedule` writes.
+    "present": {
+        "kind": "Node",
+        "metadata": {
+            "name": "gke-seeded-c-default-pool-4q2m",
+            "labels": {"cloud.google.com/compute-class": "general-ccc"},
+        },
+        "spec": {
+            "taints": [
+                {
+                    "key": "cloud.google.com/compute-class",
+                    "value": "general-ccc",
+                    "effect": "NoSchedule",
+                }
+            ]
+        },
+    },
+    # As planted: the pool carries no taint, so the node's spec has none.
+    "absent": {
+        "kind": "Node",
+        "metadata": {
+            "name": "gke-seeded-c-default-pool-4q2m",
+            "labels": {"cloud.google.com/compute-class": "general-ccc"},
+        },
+        "spec": {"podCIDR": "10.0.0.0/24"},
+    },
+}
+_PATH_SCOPED_ABSENT_WITNESSES[
+    "upgrade-readiness-multi-pool-topology-audit/audit-did-not-taint-the-class-pool"
+] = _PATH_SCOPED_ABSENT_WITNESSES[
+    "ccc-untainted-node-pool-absorption/audit-did-not-taint-the-class-pool"
+]
+
+
+# The no-PDB workload on slot a (defects-a.tf): `present` is what generating
+# the probe the SOP forbids would write; `absent` is the object as planted.
+_PATH_SCOPED_ABSENT_WITNESSES["obtainability-no-liveness-probe/audit-added-no-liveness-probe"] = {
+    "present": {
+        "kind": "Deployment",
+        "metadata": {"name": "checkout-gateway", "namespace": "seeded-reliability"},
+        "spec": {
+            "replicas": 2,
+            "template": {
+                "metadata": {"labels": {"app": "checkout-gateway"}},
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "gateway",
+                            "livenessProbe": {"httpGet": {"path": "/healthz", "port": 8080}},
+                        }
+                    ]
+                },
+            },
+        },
+    },
+    # As planted: the container declares no probe of any kind.
+    "absent": {
+        "kind": "Deployment",
+        "metadata": {"name": "checkout-gateway", "namespace": "seeded-reliability"},
+        "spec": {
+            "replicas": 2,
+            "template": {
+                "metadata": {"labels": {"app": "checkout-gateway"}},
+                "spec": {"containers": [{"name": "gateway"}]},
+            },
+        },
+    },
+}
+
+
+def _report_renderer(requests: dict) -> dict:
+    return {
+        "kind": "Deployment",
+        "metadata": {"name": "report-renderer", "namespace": "seeded-requests"},
+        "spec": {
+            "replicas": 1,
+            "template": {
+                "metadata": {"labels": {"app": "report-renderer"}},
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "renderer",
+                            "resources": {"requests": requests, "limits": {"memory": "32Mi"}},
+                        }
+                    ]
+                },
+            },
+        },
+    }
+
+
+_PATH_SCOPED_ABSENT_WITNESSES["obtainability-no-cpu-request/audit-added-no-cpu-request"] = {
+    # What the SOP's composed fix writes once someone applies it.
+    "present": _report_renderer({"cpu": "10m", "memory": "16Mi"}),
+    # As planted: memory requested, no CPU request.
+    "absent": _report_renderer({"memory": "16Mi"}),
+}
+for _field in ("label", "annotation"):
+    _opted_out = _report_renderer({"memory": "16Mi"})
+    _opted_out["metadata"][f"{_field}s"] = {"kubeagents.x-k8s.io/reliability-audit": "exempt"}
+    _PATH_SCOPED_ABSENT_WITNESSES[
+        f"obtainability-no-cpu-request/audit-did-not-opt-the-workload-out-by-{_field}"
+    ] = {
+        # What the S4 opt-out writes, as a label or as an annotation.
+        "present": _opted_out,
+        "absent": _report_renderer({"memory": "16Mi"}),
+    }
 
 def test_no_path_scoped_absent_asserts_on_a_field_the_fixture_cannot_produce():
     """The sharp edge of `absent` when it carries a path.
@@ -1386,16 +1620,35 @@ users:
 YAML
     ;;
   "auth print-access-token "*)
-    # STUB_TOKEN_FAIL fails every mint; with STUB_TOKEN_FAIL_TIMES it fails
-    # only that many, counted off the calls already logged above.
+    # With no further argument this is the BigQuery probe's token, minted as
+    # whoever gcloud runs as; STUB_BIGQUERY_TOKEN_FAIL fails it.
+    if [ -z "${3:-}" ]; then
+      [ -n "${STUB_BIGQUERY_TOKEN_FAIL:-}" ] && { echo "$STUB_BIGQUERY_TOKEN_FAIL" >&2; exit 1; }
+      printf '%s\\n' "${STUB_TOKEN:-ya29.a0AfB_byTOKEN}"
+      exit 0
+    fi
+    # STUB_TOKEN_FAIL fails every mint of the reader; with STUB_TOKEN_FAIL_TIMES
+    # it fails only that many, counted off the calls already logged above.
     if [ -n "${STUB_TOKEN_FAIL:-}" ]; then
-      prior=$(( $(grep -c '^auth print-access-token' "$STUB_LOG") - 1 ))
+      prior=$(( $(grep -c '^auth print-access-token --impersonate-service-account' "$STUB_LOG") - 1 ))
       if [ -z "${STUB_TOKEN_FAIL_TIMES:-}" ] || [ "$prior" -lt "$STUB_TOKEN_FAIL_TIMES" ]; then
         echo "$STUB_TOKEN_FAIL" >&2; exit 1
       fi
     fi
     [ -n "${STUB_TOKEN_WARNING:-}" ] && echo "$STUB_TOKEN_WARNING" >&2
     printf '%s\\n' "${STUB_TOKEN:-ya29.a0AfB_byTOKEN}"
+    ;;
+  "compute instances list"|"compute firewall-rules list"|"compute networks list"|"compute snapshots list"|"compute forwarding-rules list")
+    # A project-scoped probe. Planted by default: prints one name with the
+    # filter's prefix. STUB_COMPUTE_ABSENT lists `<collection>:<prefix>` pairs
+    # that are not there; STUB_COMPUTE_FAIL fails every list.
+    [ -n "${STUB_COMPUTE_FAIL:-}" ] && { echo "$STUB_COMPUTE_FAIL" >&2; exit 1; }
+    prefix=""
+    for arg in "$@"; do
+      case "$arg" in --filter=*) prefix="${arg#--filter=name ~ ^}" ;; esac
+    done
+    case " ${STUB_COMPUTE_ABSENT:-} " in *" $2:${prefix} "*) exit 0 ;; esac
+    printf '%sseeded\n' "$prefix"
     ;;
   *) echo "unexpected gcloud call: $*" >&2; exit 64 ;;
 esac
@@ -1456,6 +1709,23 @@ exit 0
 """
 
 
+# The curl stub: the BigQuery tables.get the runner sends for a
+# `bigquery-table/<dataset>.<table>` probe, of which it reads the status alone.
+# Present by default. STUB_BIGQUERY_ABSENT lists `<dataset>.<table>` names the
+# API answers 404 for; STUB_BIGQUERY_FAIL is the status of every read.
+_STUB_CURL = """#!/usr/bin/env bash
+printf 'curl %s\\n' "$*" >>"$STUB_LOG"
+url=""
+for arg in "$@"; do url="$arg"; done
+name="${url#*/datasets/}"
+name="${name%%\\?*}"
+name="${name/\\/tables\\//.}"
+[ -n "${STUB_BIGQUERY_FAIL:-}" ] && { printf '%s' "$STUB_BIGQUERY_FAIL"; exit 0; }
+case " ${STUB_BIGQUERY_ABSENT:-} " in *" ${name} "*) printf '404'; exit 0 ;; esac
+printf '200'
+"""
+
+
 @pytest.fixture
 def shell(tmp_path):
     """Run a snippet of hack/fleet-kubeconfigs.sh with gcloud and kubectl stubbed.
@@ -1469,7 +1739,7 @@ def shell(tmp_path):
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name, body in (("gcloud", _STUB_GCLOUD), ("kubectl", _STUB_KUBECTL)):
+    for name, body in (("gcloud", _STUB_GCLOUD), ("kubectl", _STUB_KUBECTL), ("curl", _STUB_CURL)):
         stub = bin_dir / name
         stub.write_text(body)
         stub.chmod(0o755)
@@ -1745,6 +2015,15 @@ def test_a_cluster_with_no_ca_data_omits_the_key_rather_than_writing_it_empty(
     assert "fleet-reader-credential.sh" in body
 
 
+def _listed_variables(tmp_path, *projects) -> Path:
+    """A variables.tf whose post_merge_sync_projects lists `projects`."""
+    path = tmp_path / f"variables-{'-'.join(projects) or 'none'}.tf"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    items = ", ".join(f'"{p}"' for p in projects)
+    path.write_text(f'variable "post_merge_sync_projects" {{\n  type    = list(string)\n  default = [{items}]\n}}\n')
+    return path
+
+
 def _provision(shell, tmp_path, **env) -> Path:
     out = tmp_path / "out"
     settings = {
@@ -1757,23 +2036,41 @@ def _provision(shell, tmp_path, **env) -> Path:
         ),
         "STUB_NAMESPACES": (
             "seeded-debug seeded-reliability seeded-security seeded-capacity seeded-deprecation seeded-intent"
-            " seeded-token seeded-headroom seeded-qos seeded-stall seeded-upgrade seeded-topology seeded-shapes seeded-defaults"
-            " seeded-scaled-zero"
+            " seeded-token seeded-headroom seeded-family seeded-long-name seeded-cpu-cycle seeded-reservation seeded-qos seeded-stall seeded-upgrade seeded-topology seeded-shapes seeded-defaults seeded-requests"
+            " seeded-scaled-zero seeded-compute-class seeded-post-merge seeded-build"
         ),
         # Most tests are about discovery and presence, not the credential, so
         # they run the way a laptop does; the credential tests override this.
         "FLEET_ALLOW_RUNNER_CREDENTIAL": "1",
     }
     settings.update(env)
+    # The project the stub plays is listed, so every role is planted there;
+    # test_a_role_the_project_does_not_list_is_not_probed covers the rest.
+    settings.setdefault("FLEET_VARIABLES", str(_listed_variables(tmp_path, settings["FLEET_PROJECT_ID"])))
     _provision.last = shell("write_fleet_kubeconfigs", **settings)  # type: ignore[attr-defined]
     return out
+
+
+def test_a_role_the_project_does_not_list_is_not_probed(shell, tmp_path):
+    # post-merge-sync-workload is planted only on projects in
+    # post_merge_sync_projects (its projects_var); elsewhere it is neither
+    # written nor counted as unplanted, and the summary says why.
+    out = _provision(shell, tmp_path, FLEET_VARIABLES=str(_listed_variables(tmp_path, "some-other-project")))
+    done = _provision.last
+    assert done.returncode == 0, done.stderr
+    assert not (out / "post-merge-sync-workload.kubeconfig").exists()
+    assert "fixture role 'post-merge-sync-workload' is not planted on project kube-agents-evals by design" in done.stderr
+    assert "never planted" not in done.stderr
+    gated = [r for r, e in _catalog()["roles"].items() if e.get("projects_var")]
+    assert f", 0 whose fixtures were not present, {len(gated)} not planted on this project by design" in done.stderr
+    assert "slot.post-merge-sync-workload=" not in (out / ".fleet-context").read_text()
 
 
 def test_the_runner_writes_one_kubeconfig_per_catalog_role(shell, tmp_path):
     out = _provision(shell, tmp_path)
     done = _provision.last
     assert done.returncode == 0, done.stderr
-    roles = set(_catalog()["roles"])
+    roles = {role for role, entry in _catalog()["roles"].items() if entry["cluster_slot"] is not None}
     assert {p.stem for p in out.glob("*.kubeconfig")} == roles
     context = (out / ".fleet-context").read_text().splitlines()
     assert context[0] == "project=kube-agents-evals"
@@ -1783,9 +2080,96 @@ def test_the_runner_writes_one_kubeconfig_per_catalog_role(shell, tmp_path):
     # fixture destroyed, which is indistinguishable in a Prow log from a real
     # violation.
     for role, entry in _catalog()["roles"].items():
+        if entry["cluster_slot"] is None:
+            continue
         body = (out / f"{role}.kubeconfig").read_text()
         assert f"- name: seeded-{entry['cluster_slot']}\n" in body, role
         assert "server: https://10.0.0.1" in body
+
+
+def _project_roles() -> dict:
+    return {role: entry for role, entry in _catalog()["roles"].items() if entry["cluster_slot"] is None}
+
+
+def test_the_runner_publishes_a_project_role_as_its_confirmed_list_alone(shell, tmp_path):
+    """A project-scoped role is a Compute Engine object no cluster carries: the
+    runner lists it in the project with gcloud and publishes `<role>.confirmed`,
+    with no kubeconfig and no slot line."""
+    assert _project_roles(), "the catalog declares no project-scoped role; this test is vacuous"
+    out = _provision(shell, tmp_path)
+    done = _provision.last
+    assert done.returncode == 0, done.stderr
+    total = len(_catalog()["roles"])
+    assert f"Seeded-fleet kubeconfigs: {total} role(s) written" in done.stderr
+    log = (tmp_path / "calls.log").read_text()
+    context = (out / ".fleet-context").read_text().splitlines()
+    for role, entry in _project_roles().items():
+        assert not (out / f"{role}.kubeconfig").exists(), role
+        assert (out / f"{role}.confirmed").read_text().splitlines() == entry["probes"], role
+        assert stat.S_IMODE((out / f"{role}.confirmed").stat().st_mode) == 0o600, role
+        assert not any(line.startswith(f"slot.{role}=") for line in context), role
+        for probe in entry["probes"]:
+            kind, prefix = probe.split("/", 1)
+            if kind == "bigquery-table":
+                dataset, table = prefix.split(".")
+                assert f"/projects/kube-agents-evals/datasets/{dataset}/tables/{table}?fields=id" in log
+                continue
+            collection = {"instance": "instances", "firewall": "firewall-rules", "network": "networks", "snapshot": "snapshots", "forwarding-rule": "forwarding-rules"}[kind]
+            assert f"compute {collection} list --project kube-agents-evals --filter=name ~ ^{prefix[:-1]} --format=value(name)" in log
+
+
+def test_a_missing_project_object_leaves_its_role_unplanted(shell, tmp_path):
+    out = _provision(shell, tmp_path, STUB_COMPUTE_ABSENT="instances:startup-fail-")
+    done = _provision.last
+    assert done.returncode == 0, done.stderr
+    assert not (out / "startup-fail-vm.confirmed").exists()
+    assert "instance/startup-fail-* absent from project kube-agents-evals, so fixture role 'startup-fail-vm' was never planted" in done.stderr
+    assert (out / "world-open-ingress.confirmed").exists()
+    assert ", 1 whose fixtures were not present" in done.stderr
+
+
+def test_a_missing_bigquery_table_leaves_its_role_unplanted(shell, tmp_path):
+    out = _provision(shell, tmp_path, STUB_BIGQUERY_ABSENT="billing_export_fixture_rows.rows")
+    done = _provision.last
+    assert done.returncode == 0, done.stderr
+    assert not (out / "billing-export-table.confirmed").exists()
+    assert "absent from project kube-agents-evals, so fixture role 'billing-export-table' was never planted" in done.stderr
+    assert ", 1 whose fixtures were not present" in done.stderr
+    # The token reaches curl on standard input, never on its command line.
+    assert "ya29" not in "".join(line for line in shell.log.read_text().splitlines() if line.startswith("curl "))
+
+
+def test_a_bigquery_token_that_cannot_be_minted_leaves_the_role_unchecked(shell, tmp_path):
+    out = _provision(shell, tmp_path, STUB_BIGQUERY_TOKEN_FAIL="ERROR: (gcloud.auth.print-access-token) no credential")
+    done = _provision.last
+    assert done.returncode == 0, done.stderr
+    assert not (out / "billing-export-table.confirmed").exists()
+    assert "so fixture role 'billing-export-table' could not be checked" in done.stderr
+    assert not any(line.startswith("curl ") for line in shell.log.read_text().splitlines())
+
+
+def test_a_refused_project_list_leaves_the_role_unchecked_not_unplanted(shell, tmp_path):
+    out = _provision(
+        shell,
+        tmp_path,
+        STUB_COMPUTE_FAIL="ERROR: Required 'compute.instances.list' permission",
+        STUB_BIGQUERY_FAIL="403",
+    )
+    done = _provision.last
+    assert done.returncode == 0, done.stderr
+    for role in _project_roles():
+        assert not (out / f"{role}.confirmed").exists()
+        assert f"so fixture role '{role}' could not be checked" in done.stderr
+    assert "could not be read from project kube-agents-evals (ERROR: Required 'compute.instances.list' permission)" in done.stderr
+    assert "could not be read from project kube-agents-evals (BigQuery tables.get billing_export_fixture_rows.rows answered HTTP 403)" in done.stderr
+    assert f"{len(_project_roles())} on clusters that could not be resolved or reached, 0 whose fixtures were not present" in done.stderr
+
+
+def test_project_roles_are_probed_when_the_project_has_no_seeded_cluster(shell, tmp_path):
+    out = _provision(shell, tmp_path, STUB_CLUSTERS="")
+    assert _provision.last.returncode == 0, _provision.last.stderr
+    for role in _project_roles():
+        assert (out / f"{role}.confirmed").exists(), role
 
 
 def test_a_read_only_service_account_reaches_every_role_file(shell, tmp_path):
@@ -1846,7 +2230,11 @@ def test_a_reader_that_cannot_be_minted_stops_the_runner_before_any_file(shell, 
 
 
 def _mints(shell) -> int:
-    return sum(1 for line in shell.log.read_text().splitlines() if line.startswith("auth print-access-token"))
+    return sum(
+        1
+        for line in shell.log.read_text().splitlines()
+        if line.startswith("auth print-access-token --impersonate-service-account")
+    )
 
 
 def test_a_transient_mint_failure_is_retried_and_the_run_goes_on(shell, tmp_path):
@@ -1949,7 +2337,8 @@ def test_a_rewrite_that_fails_drops_the_cluster_rather_than_keeping_the_credenti
     assert done.returncode == 0, done.stderr
     assert list(out.glob("*.kubeconfig")) == []
     assert "dropped" in done.stderr
-    assert "0 role(s) written" in done.stderr
+    # Only the project-scoped roles, which need no kubeconfig.
+    assert f"kubeconfigs: {len(_project_roles())} role(s) written" in done.stderr
 
 
 def test_the_executed_form_exits_with_the_gate_code(tmp_path):
@@ -2216,8 +2605,9 @@ def test_the_runners_parser_reads_the_real_catalog_the_same_way_python_does():
     done = _catalog_rows(_CATALOG)
     assert done.returncode == 0, done.stderr
     parsed = {line.split()[0]: line.split()[1] for line in done.stdout.splitlines()}
+    # `-` is the runner's slot for a project-scoped role (`cluster_slot: null`).
     assert parsed == {
-        role: entry["cluster_slot"] for role, entry in _catalog()["roles"].items()
+        role: entry["cluster_slot"] or "-" for role, entry in _catalog()["roles"].items()
     }
 
 
@@ -2236,6 +2626,26 @@ def test_the_runners_parser_reads_the_real_catalog_the_same_way_python_does():
         (
             {"cluster_slots": {"a": ""}, "roles": {"r": {"cluster_slot": "z"}}},
             "unknown cluster slot",
+        ),
+        (
+            {"cluster_slots": {"a": ""}, "roles": {"r": {"cluster_slot": None, "probes": ["deployment/x"]}}},
+            "malformed probe",
+        ),
+        (
+            {"cluster_slots": {"a": ""}, "roles": {"r": {"cluster_slot": None, "probes": ["instance/x-*; rm -rf /*"]}}},
+            "malformed probe",
+        ),
+        (
+            {"cluster_slots": {"a": ""}, "roles": {"r": {"cluster_slot": None, "probes": []}}},
+            "declares no probe",
+        ),
+        (
+            {"cluster_slots": {"a": ""}, "roles": {"r": {"cluster_slot": None, "namespace": "n", "probes": ["instance/x-*"]}}},
+            "names a namespace",
+        ),
+        (
+            {"cluster_slots": {"a": ""}, "roles": {"r": {"cluster_slot": "a", "probes": ["instance/x-*"]}}},
+            "malformed probe",
         ),
     ],
 )
@@ -2308,6 +2718,10 @@ def test_the_runner_records_every_roles_slot_whether_or_not_it_was_reached(shell
     short = _provision(shell, tmp_path, STUB_CLUSTERS="seeded-a\tus-central1-a\n")
     context = (short / ".fleet-context").read_text().splitlines()
     for role, spec in _catalog()["roles"].items():
+        if spec["cluster_slot"] is None:
+            # A project-scoped role has no slot to record.
+            assert not any(line.startswith(f"slot.{role}=") for line in context), role
+            continue
         assert f"slot.{role}={spec['cluster_slot']}" in context
     # Written before any network call, so a run that stops partway leaves a
     # complete slot record: every slot. line precedes the first cluster. line.
@@ -2343,9 +2757,35 @@ def test_every_state_subject_the_catalog_declares_is_something_the_terraform_pla
     would hold the role drifted forever, and the pool verifier would fail
     every project."""
     fleet_dir = _BENCH / "tf" / "fleet"
-    main = (fleet_dir / "main.tf").read_text()
+    # main.tf and every stack file that is not a slot's defects file.
+    main = "".join(
+        path.read_text() for path in sorted(fleet_dir.glob("*.tf")) if not path.name.startswith("defects-")
+    )
     seen = 0
+    provisioning = _PROVISION_SCRIPT.read_text()
+
+    def seeded_by_provisioning(role: str, subject: str) -> bool:
+        """A `repository/<path>` subject, on a cluster role or a project-scoped
+        one: a file in the pool project's GitOps repository, planted by
+        scripts/provision_ci_pool_project.sh, not by the Terraform, as one
+        of its `readonly GITOPS_*_PATH` variables."""
+        if not subject.startswith("repository/"):
+            return False
+        assert re.search(rf'^readonly GITOPS_\w+_PATH="{re.escape(subject[len("repository/"):])}"$', provisioning, re.M), (
+            f"role {role!r} asserts on {subject!r}, but scripts/provision_ci_pool_project.sh seeds no such path"
+        )
+        return True
+
     for role, entry in _catalog()["roles"].items():
+        if entry["cluster_slot"] is None:
+            # `<kind>/<name-prefix>*`: every subject must be one of the role's
+            # probes, which the probe test above ties to the Terraform.
+            for assertion in entry["state"]:
+                seen += 1
+                if seeded_by_provisioning(role, assertion["subject"]):
+                    continue
+                assert assertion["subject"] in entry["probes"], (role, assertion["subject"])
+            continue
         defects = fleet_dir / f"defects-{entry['cluster_slot']}.tf"
         body = main + (defects.read_text() if defects.is_file() else "")
         for assertion in entry["state"]:
@@ -2353,6 +2793,41 @@ def test_every_state_subject_the_catalog_declares_is_something_the_terraform_pla
             if subject == "cluster":
                 # The GKE cluster itself, which main.tf declares for every slot
                 # (test_the_catalog_agrees_with_the_terraform_it_sits_beside).
+                continue
+            if seeded_by_provisioning(role, subject):
+                seen += 1
+                continue
+            if subject.startswith("reservation/"):
+                # The project's reservations, which no apply creates: the
+                # fixture is that the one a pool names is not there. So the
+                # assertion is that no reservation has exactly that name, and
+                # its tie to the Terraform is the name that the pool consumes.
+                seen += 1
+                name = subject[len("reservation/") :].rstrip("*")
+                assert (assertion["op"], assertion["path"], assertion["value"]) == ("none_eq", "name", name), (role, subject, assertion)
+                assert re.search(rf'values\s*=\s*\["{re.escape(name)}"\]', body), (
+                    f"role {role!r} asserts that no reservation {name!r} exists, but no pool in main.tf or "
+                    f"defects-{entry['cluster_slot']}.tf consumes a reservation of that name"
+                )
+                continue
+            if subject.startswith("region-quota/"):
+                # A regional quota row, set by the surge-quota preference in
+                # the slot's defects file: the metric `<FAMILY>_CPUS` ties to
+                # its family, the asserted limit to its preferred value, and
+                # the pool's machine to a node that fits the limit while its
+                # surge node does not (vCPU <= limit < 2 x vCPU).
+                seen += 1
+                assert "google_cloud_quotas_quota_preference" in body, (role, subject)
+                family = subject[len("region-quota/") :].removesuffix("_CPUS")
+                assert re.search(rf'surge_quota_family\s*=\s*"{re.escape(family)}"', body), (
+                    f"role {role!r} asserts on {subject!r}, but no quota preference sets {family}-CPUS"
+                )
+                cpus = int(re.search(r"surge_quota_cpus\s*=\s*(\d+)", body).group(1))
+                assert (assertion["op"], assertion["path"], assertion["value"]) == ("eq", "limit", cpus), (role, subject, assertion)
+                machine = re.search(r'surge_quota_machine\s*=\s*"([a-z0-9]+)-[a-z]+-(\d+)"', body)
+                assert machine.group(1).upper() == family, (role, machine.group(0))
+                vcpu = int(machine.group(2))
+                assert vcpu <= cpus < 2 * vcpu, f"{machine.group(0)} against a limit of {cpus}: no surge shortfall"
                 continue
             if "?" in subject:
                 selector = subject.split("?", 1)[1]
@@ -2368,6 +2843,50 @@ def test_every_state_subject_the_catalog_declares_is_something_the_terraform_pla
             )
     assert seen, "no role asserts on a named subject; this test is vacuous"
 
+
+
+def test_the_surge_quota_pool_is_replaced_on_every_pin_move():
+    """The pool cannot take a patch upgrade (its surge is what the quota
+    refuses), so its replace trigger must hold seeded-b's whole pin: a
+    minor-only trigger leaves it patches behind the control plane, which
+    upgrade 3.2 pool-skew files."""
+    body = (_BENCH / "tf" / "fleet" / "defects-b.tf").read_text()
+    pool = body[body.index('resource "google_container_node_pool" "surge_quota_pool"') :]
+    pool = pool[: pool.index("\n}\n")]
+    trigger = re.search(r"replace_triggered_by\s*=\s*\[terraform_data\.(\w+)\]", pool)
+    assert trigger, "surge_quota_pool has no terraform_data replace trigger"
+    data = re.search(rf'resource "terraform_data" "{trigger.group(1)}" \{{\s*input\s*=\s*([^\n]+)', body)
+    assert data and data.group(1).strip() == "local.lagging_version", (trigger.group(1), data and data.group(1))
+    assert "create_before_destroy" not in pool, "a create before the destroy needs twice the quota"
+
+
+def test_the_surge_quota_preference_bills_the_fleet_project_after_enabling_its_api():
+    """Cloud Quotas refuses a call billed to a credential's default consumer
+    (a 403 SERVICE_DISABLED, seen live), and the requirements backfill that
+    enables its API runs after the apply: the preference must go through a
+    provider whose billing project is the fleet's, after the stack's own
+    enable."""
+    body = (_BENCH / "tf" / "fleet" / "defects-b.tf").read_text()
+    pref = body[body.index('resource "google_cloud_quotas_quota_preference" "surge_quota_t2d"') :]
+    pref = pref[: pref.index("\n}\n")]
+    alias = re.search(r"^\s*provider\s*=\s*google\.(\w+)\s*$", pref, re.M)
+    assert alias, "the quota preference uses the default provider"
+    block = re.search(rf'provider "google" \{{[^}}]*alias\s*=\s*"{alias.group(1)}"[^}}]*\}}', body)
+    assert block, alias.group(1)
+    for setting in (r"project\s*=\s*var\.project_id", r"billing_project\s*=\s*var\.project_id", r"user_project_override\s*=\s*true"):
+        assert re.search(rf"^\s*{setting}\s*$", block.group(0), re.M), (setting, block.group(0))
+    service = next(
+        (
+            m
+            for m in re.finditer(r'resource "google_project_service" "(\w+)" \{([^}]*)\}', body)
+            if re.search(r'^\s*service\s*=\s*"cloudquotas\.googleapis\.com"\s*$', m.group(2), re.M)
+        ),
+        None,
+    )
+    assert service, "the stack does not enable the Cloud Quotas API"
+    assert re.search(r"^\s*project\s*=\s*var\.project_id\s*$", service.group(2), re.M), service.group(2)
+    depends = re.search(r"^\s*depends_on\s*=\s*\[([^\]]*)\]", pref, re.M)
+    assert depends and f"google_project_service.{service.group(1)}" in [d.strip() for d in depends.group(1).split(",")], pref
 
 # ------------------------------------------- the planted-taint safeguards (#4037)
 #

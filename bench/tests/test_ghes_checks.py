@@ -42,6 +42,8 @@ from kube_agents_bench.verifiers import (
     PullRequestOpenedVerifier,
 )
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HOST = "ghes.eval.internal"
 REPO = "gke-agentic/kube-agents-evals-4-infra"
@@ -342,7 +344,7 @@ def private_ca_server(tmp_path):
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certs / "tls.crt", certs / "tls.key")
     server.socket = context.wrap_socket(server.socket, server_side=True)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
     thread.start()
     yield f"https://localhost:{server.server_address[1]}", certs / "ca.crt"
     # tls.crt sits beside ca.crt; the leaf test below reads it from there.
@@ -392,6 +394,32 @@ def test_the_server_certificate_is_refused_as_the_ca(private_ca_server):
     leaf = ca.parent / "tls.crt"
     with pytest.raises(forges.UnknownForge, match="no CA certificate"):
         forges.forge_ssl_context({forges.FORGE_CA_FILE_ENV_VAR: str(leaf)})
+
+
+def test_make_certs_asks_for_a_named_curve_in_each_key(tmp_path):
+    """LibreSSL, the openssl of macOS, writes a key's curve parameters in full
+    unless the key options ask for the curve's name, and a TLS client on
+    OpenSSL 3 refuses such a key. OpenSSL names the curve by default, so on
+    Linux only the options show that the script asks. The encoding option
+    must come after the curve option."""
+    real = shutil.which("openssl")
+    if not real:
+        pytest.skip("openssl is not on PATH")
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    log = tmp_path / "openssl.log"
+    (fake / "openssl").write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\nexec "{real}" "$@"\n')
+    (fake / "openssl").chmod(0o755)
+    subprocess.run(
+        ["bash", str(REPO_ROOT / "hack" / "ghes-proxy" / "make-certs.sh"), "localhost", str(tmp_path / "out")],
+        check=True,
+        capture_output=True,
+        env={"PATH": f"{fake}:/usr/bin:/bin"},
+    )
+    new_keys = [call for call in log.read_text().splitlines() if "-newkey ec" in call]
+    assert len(new_keys) == 2, new_keys
+    for call in new_keys:
+        assert "-pkeyopt ec_paramgen_curve:prime256v1 -pkeyopt ec_param_enc:named_curve" in call, call
 
 
 def test_make_certs_shows_why_openssl_failed(tmp_path):

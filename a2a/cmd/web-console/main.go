@@ -22,11 +22,14 @@ limitations under the License.
 // the browser. The console has no login of its own. Its access boundary is the
 // one the chart builds around it: a ClusterIP Service, a deny-all ingress
 // NetworkPolicy, and therefore `kubectl port-forward`, which needs
-// pods/portforward on the namespace. Three checks in this file keep that
+// pods/portforward on the namespace. With webConsole.gateway set, the policy
+// also admits the install's ingress gateway and the console answers the hosts
+// that setting lists (gateway.go). Three checks in this file keep that
 // boundary from being bypassed through the operator's own browser:
 //
-//   - every route but /healthz refuses a Host header that is not loopback,
-//     which defeats DNS rebinding against the forwarded port;
+//   - every route but the two /healthz ones refuses a Host header that is
+//     not loopback or, with hosts listed, a listed host, which defeats DNS
+//     rebinding against the forwarded port;
 //   - POST /api/chat and /api/chat/stream require a custom header and a
 //     JSON body, so a page on another origin cannot send a turn without a
 //     CORS preflight this server never answers;
@@ -46,13 +49,17 @@ limitations under the License.
 // reply has been returned. The page polls GET /api/sessions/{id}/messages for
 // those, through a route limited to this console's own session IDs.
 //
-// Three read routes sit beside the chat. GET /api/insights (insights.go)
-// returns the model, LiteLLM's token and spend counters, the agent's identity
-// as recorded at install, and the cluster. GET /api/sessions/{id}/transcript
+// Four read routes sit beside the chat. GET /api/insights (insights.go)
+// returns the model, the token and spend totals (the operator's since-install
+// figures off the PlatformAgent status when readable, LiteLLM's own counters
+// otherwise), the agent's identity as recorded at install, and the cluster. GET /api/sessions/{id}/transcript
 // (activity.go) returns the text of an event triage, scheduled check or
 // console session, and refuses every other session, Slack and Google Chat
 // included. GET /api/channels/{name}/posts (channels.go) lists the event
 // triage sessions as #alerts and the scheduled checks as #scheduled.
+// GET /api/scope (scope.go) enriches the gateway's fleet scope snapshot with
+// cluster connectivity outcomes, Event Watcher status, and the next scheduled
+// daily fleet audit.
 //
 // POST /api/chat/stream (stream.go) runs the same turn as POST /api/chat and
 // relays one status line per agent step as server-sent events, then the
@@ -62,7 +69,7 @@ limitations under the License.
 // GET /api/release (assist.go) read the cluster and the published releases;
 // POST /api/assist sends a feedback draft to the inference gateway; and
 // /api/repositories, /api/patches and /api/models each have a POST form as
-// well. Every POST route takes the loopback Host check and the console request
+// well. Every POST route takes the Host check and the console request
 // header.
 package main
 
@@ -89,11 +96,14 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/memlimit"
 )
 
 const (
-	defaultListenPort = "8080"
-	defaultHermesURL  = "http://127.0.0.1:8642"
+	defaultListenPort   = "8080"
+	defaultHermesURL    = "http://127.0.0.1:8642"
+	faviconCacheControl = "public, max-age=86400"
 
 	envListenPort   = "PORT"
 	envHermesURL    = "HERMES_URL"
@@ -118,9 +128,23 @@ const (
 	// chart from platformAgent.integration. The page lists them as the
 	// targets the agent can open pull requests on; nothing here grants
 	// access, the credential proxy does.
+	// The chart renders it only for a console with no Kubernetes client
+	// (webConsole.environment.enabled false). A console with one reads the
+	// list from the PlatformAgent and uses this only until that read works.
 	envGitOpsRepos = "GITOPS_REPOS"
-	// maxGitOpsRepos bounds the list read from the environment.
-	maxGitOpsRepos = 50
+	// The Bitbucket providers repositoryURL browses on their own rules:
+	// Bitbucket Cloud on bitbucket.org, and Data Center, which has no default
+	// host, on its project and repository path.
+	providerBitbucket           = "bitbucket"
+	providerBitbucketDataCenter = "bitbucket-datacenter"
+	providerAzureDevOps         = "azure-devops"
+	bitbucketCloudHost          = "bitbucket.org"
+	bitbucketDataCenterRepoPath = "/projects/%s/repos/%s"
+	azureDevOpsHost             = "dev.azure.com"
+	azureDevOpsRepoPath         = "/%s/%s/_git/%s"
+	azureDevOpsGitSegment       = "_git"
+	azureDevOpsPathSegments     = 3
+	azureDevOpsGitURLSegments   = 4
 
 	// turnTimeout matches the in-tree callers of the same endpoint
 	// (session_kv_server.py's _start_agent_turn): a diagnostic turn that
@@ -160,7 +184,7 @@ const (
 	agentBusyDetail    = "The agent is still working on this thread; try again once it has answered, or after the 10-minute window passes."
 
 	// maxRequestBodyBytes bounds a chat request. A turn is a typed message,
-	// and the container's memory limit is 128Mi.
+	// and the container's memory limit is 256Mi (webConsole.resources).
 	maxRequestBodyBytes = 64 << 10
 	// maxUpstreamErrorBytes bounds how much of a failed upstream response is
 	// read back for the error message.
@@ -199,6 +223,18 @@ const (
 	xFrameOptionsDeny     = "DENY"
 	bearerPrefix          = "Bearer "
 	logPrefix             = "[web-console] "
+
+	// memoryLimitEnv carries this container's memory limit in bytes, which
+	// the chart writes from the container's own limits.memory through the
+	// Downward API (templates/web-console.yaml), so the Go soft memory limit
+	// follows whatever limit the cluster admitted, an Autopilot clamp
+	// included. Unset, the runtime default stands; an explicit GOMEMLIMIT
+	// wins (lib/memlimit).
+	memoryLimitEnv = "WEB_CONSOLE_MEMORY_LIMIT_BYTES"
+	// memoryLimitFraction is the share of the container limit the console
+	// takes as its soft limit: alone in its container, the tenth left over
+	// covers what the cgroup counts and the heap does not.
+	memoryLimitFraction = 0.9
 )
 
 var (
@@ -207,9 +243,10 @@ var (
 
 	sessionIDPattern = regexp.MustCompile(`^` + regexp.QuoteMeta(sessionIDPrefix) + `[0-9a-f]{32}$`)
 
-	// loopbackHosts are the Host values `kubectl port-forward` produces. No
-	// other Host is accepted: the Service is ClusterIP behind a deny-all
-	// NetworkPolicy, so a port-forward is the only way in.
+	// loopbackHosts are the Host values `kubectl port-forward` produces. With
+	// no ingress gateway host listed no other Host is accepted: the Service
+	// is ClusterIP behind a deny-all NetworkPolicy, so a port-forward is the
+	// only way in. With hosts listed, see gateway.go.
 	loopbackHosts = map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true}
 
 	errSessionNotFound = errors.New("hermes session not found")
@@ -241,6 +278,9 @@ type config struct {
 	AgentRoles       []string
 	ChatPlatform     string
 	Repositories     []repositoryInfo
+	// RepositoriesCut is how many entries of GITOPS_REPOS lay past
+	// maxRepositoriesCount and were not read.
+	RepositoriesCut int
 
 	// What GET /api/environment reports about the install; see environment.go.
 	ChartVersion      string
@@ -259,6 +299,14 @@ type config struct {
 	ReleaseCheck  bool
 	ReleaseRepo   string
 	GitHubAPIBase string
+
+	// GatewayHosts are the ingress gateway hosts the install lists
+	// (webConsole.gateway.hosts); empty leaves the console port-forward
+	// only. See gateway.go.
+	GatewayHosts map[string]bool
+	// SignOutURL is where the page's "Sign out" link goes
+	// (webConsole.gateway.signOutUrl); empty shows no link. See gateway.go.
+	SignOutURL string
 }
 
 func loadConfig() config {
@@ -277,7 +325,6 @@ func loadConfig() config {
 		AgentGSA:         os.Getenv(envAgentGSA),
 		AgentRoles:       splitList(os.Getenv(envAgentRoles), agentRolesSeparator),
 		ChatPlatform:     strings.TrimSpace(os.Getenv(envChatPlatform)),
-		Repositories:     parseRepositories(os.Getenv(envGitOpsRepos)),
 
 		ChartVersion:      strings.TrimSpace(os.Getenv(envKubeAgentsChartVersion)),
 		AppVersion:        strings.TrimSpace(os.Getenv(envKubeAgentsAppVersion)),
@@ -292,6 +339,7 @@ func loadConfig() config {
 		ReleaseRepo:   envOr(envReleaseRepo, defaultReleaseRepo),
 		GitHubAPIBase: gitHubAPIBase,
 	}
+	cfg.Repositories, cfg.RepositoriesCut = parseRepositories(os.Getenv(envGitOpsRepos))
 	if !releaseRepoPat.MatchString(cfg.ReleaseRepo) {
 		log.Printf(logPrefix+"%s=%q is not owner/name; using %s", envReleaseRepo, cfg.ReleaseRepo, defaultReleaseRepo)
 		cfg.ReleaseRepo = defaultReleaseRepo
@@ -319,21 +367,28 @@ func transportWithCA(ca []byte) http.RoundTripper {
 }
 
 // parseRepositories reads GITOPS_REPOS. A malformed value yields an empty
-// list and a log line, never a crash: the list is informational.
-func parseRepositories(raw string) []repositoryInfo {
+// list and a log line, never a crash: the list is informational. It reads
+// maxRepositoriesCount entries and returns how many more the value held, so
+// the cut is logged here and shown on the page.
+func parseRepositories(raw string) ([]repositoryInfo, int) {
 	out := []repositoryInfo{}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return out
+		return out, 0
 	}
 	var listed []repositoryInfo
 	if err := json.Unmarshal([]byte(raw), &listed); err != nil {
 		log.Printf(logPrefix+"%s is not a JSON list of repositories; ignoring it: %v", envGitOpsRepos, err)
-		return out
+		return out, 0
 	}
+	cut := 0
 	for _, r := range listed {
 		r.Repository = strings.TrimSpace(r.Repository)
 		if r.Repository == "" {
+			continue
+		}
+		if len(out) >= maxRepositoriesCount {
+			cut++
 			continue
 		}
 		if r.Provider == "" {
@@ -349,11 +404,11 @@ func parseRepositories(raw string) []repositoryInfo {
 			r.URL = repositoryURL(r)
 		}
 		out = append(out, r)
-		if len(out) >= maxGitOpsRepos {
-			break
-		}
 	}
-	return out
+	if cut > 0 {
+		log.Printf(logPrefix+"%s holds %d repositories more than the %d the console reads; they are not shown", envGitOpsRepos, cut, maxRepositoriesCount)
+	}
+	return out, cut
 }
 
 // repositoryURL is the browse URL for a repository the chart declared, in
@@ -361,30 +416,45 @@ func parseRepositories(raw string) []repositoryInfo {
 // ssh:// or git:// remote, an scp remote (git@host:owner/repo) and a
 // schemeless host/owner/repo are reduced to host and path and browsed over
 // https; owner/name goes on the declared host or the provider's default.
+// Bitbucket Data Center has no default host and browses at
+// /projects/<PROJECT>/repos/<repo>; no link when either is missing.
 func repositoryURL(r repositoryInfo) string {
 	repo := strings.TrimSuffix(r.Repository, ".git")
-	host := r.Host
+	host := browseHost(r.Provider, r.Host)
+	browseScheme := ""
 	if scheme, _, isURL := strings.Cut(repo, "://"); isURL {
-		if browseSchemes[strings.ToLower(scheme)] {
+		web := browseSchemes[strings.ToLower(scheme)]
+		if web && r.Provider != providerBitbucketDataCenter && r.Provider != providerAzureDevOps {
 			return repo
 		}
 		u, err := url.Parse(repo)
 		if err != nil || u.Hostname() == "" {
 			return ""
 		}
-		host, repo = u.Hostname(), u.Path
+		host, repo = browseHost(r.Provider, u.Hostname()), u.Path
+		if web {
+			// A Data Center clone URL (https://<host>/<PROJECT>/<repo>) is
+			// browsed on the same scheme and port, at its browse path.
+			browseScheme, host = strings.ToLower(u.Scheme), strings.ToLower(u.Host)
+		}
 	} else if m := scpRemotePattern.FindStringSubmatch(repo); m != nil && !portPathPattern.MatchString(m[2]) {
-		host, repo = m[1], m[2]
-	} else if first, rest, ok := strings.Cut(repo, "/"); ok && strings.Contains(first, ".") && strings.Contains(rest, "/") && (host == "" || first == host) {
-		host, repo = first, rest
+		host, repo = browseHost(r.Provider, m[1]), m[2]
+	} else if first, rest, ok := strings.Cut(repo, "/"); ok && strings.Contains(first, ".") && strings.Contains(rest, "/") &&
+		((host == "" && (r.Provider != providerAzureDevOps || browseHost(r.Provider, first) == azureDevOpsHost)) ||
+			(host != "" && browseHost(r.Provider, first) == host)) {
+		host, repo = browseHost(r.Provider, first), rest
 	}
 	scheme := "https"
 	if host == "" {
 		switch r.Provider {
 		case "gitlab":
 			host = "gitlab.com"
-		case "gitea":
+		case "gitea", providerBitbucketDataCenter:
 			return ""
+		case providerBitbucket:
+			host = bitbucketCloudHost
+		case providerAzureDevOps:
+			host = azureDevOpsHost
 		default:
 			host = "github.com"
 		}
@@ -392,7 +462,59 @@ func repositoryURL(r repositoryInfo) string {
 	if strings.HasSuffix(host, ".svc.cluster.local") || strings.Contains(host, ".svc.cluster.local:") {
 		scheme = "http"
 	}
+	if browseScheme != "" {
+		scheme = browseScheme
+	}
+	if r.Provider == providerBitbucketDataCenter {
+		// Data Center browses a repository by project key and slug, so the
+		// path has to be exactly those two.
+		project, slug, ok := strings.Cut(strings.Trim(repo, "/"), "/")
+		if !ok || project == "" || slug == "" || strings.Contains(slug, "/") {
+			return ""
+		}
+		return scheme + "://" + host + fmt.Sprintf(bitbucketDataCenterRepoPath, project, slug)
+	}
+	if r.Provider == providerAzureDevOps {
+		parts := strings.Split(strings.Trim(repo, "/"), "/")
+		if len(parts) == azureDevOpsGitURLSegments && parts[2] == azureDevOpsGitSegment {
+			parts = []string{parts[0], parts[1], parts[3]}
+		} else if len(parts) == azureDevOpsPathSegments && parts[1] == azureDevOpsGitSegment {
+			parts = []string{parts[0], parts[2], parts[2]}
+		}
+		if len(parts) != azureDevOpsPathSegments || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+			return ""
+		}
+		return scheme + "://" + host + fmt.Sprintf(azureDevOpsRepoPath, parts[0], parts[1], parts[2])
+	}
 	return scheme + "://" + host + "/" + strings.Trim(repo, "/")
+}
+
+// providerHostSpellings are each provider's own host spellings; the first is
+// its default host. They are the Hosts and DefaultHost tables of the
+// operator's k8s-operator/api/v1alpha1/gitprovider.go, which folds a host the
+// same way (canonicalHost): keep the two in step.
+var providerHostSpellings = map[string][]string{
+	"github":            {"github.com", "www.github.com", "ssh.github.com"},
+	"gitlab":            {"gitlab.com", "www.gitlab.com"},
+	providerBitbucket:   {bitbucketCloudHost, "www.bitbucket.org"},
+	providerAzureDevOps: {azureDevOpsHost},
+}
+
+// browseHost is host as the operator reads it for provider: lowercased (a
+// port stays), and one of the provider's own spellings folded to its default
+// host. An empty provider is github, as on the PlatformAgent.
+func browseHost(provider, host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if provider == "" {
+		provider = "github"
+	}
+	spellings := providerHostSpellings[provider]
+	for _, h := range spellings {
+		if host == h {
+			return spellings[0]
+		}
+	}
+	return host
 }
 
 // splitList splits a separated list, trimming each item and dropping empty
@@ -418,7 +540,13 @@ func envOr(key, fallback string) string {
 // sessions have a turn in flight, the last LiteLLM usage read, and the
 // session summaries already computed.
 type server struct {
-	cfg           config
+	cfg config
+	// identity checks the ingress gateway's login token on a listed host;
+	// nil without webConsole.gateway.identityToken. See identitytoken.go.
+	identity *tokenVerifier
+	// door sends turns on the console door (consoledoor.go); nil keeps them
+	// on the agent API door.
+	door          *consoleDoor
 	client        *http.Client
 	createTimeout time.Duration
 
@@ -436,8 +564,25 @@ type server struct {
 
 	summaries summaryCache
 
-	// kube reads the Kubernetes API for /api/environment; nil when the pod
-	// has no service account token. environment caches the last read.
+	channelCacheMu         sync.Mutex
+	channelCacheEnabled    bool
+	channelCacheGen        uint64
+	channelCache           map[string]channelSnapshotEntry
+	channelCacheRefreshing map[string]bool
+
+	recentCacheMu  sync.Mutex
+	recentCacheGen uint64
+	recentCacheAt  time.Time
+	recentCache    []recentSession
+
+	modelsRespMu  sync.Mutex
+	modelsRespGen uint64
+	modelsRespAt  time.Time
+	modelsResp    *ModelsResponse
+
+	// kube reads the Kubernetes API for /api/environment and the
+	// PlatformAgent's usage totals for /api/insights; nil when the pod has no
+	// service account token. environment caches the last read.
 	kube        *kubeClient
 	environment environmentCache
 
@@ -462,9 +607,15 @@ type server struct {
 
 	// reposMu guards the dynamically loaded / updated GitOps & IAM repositories.
 	reposMu        sync.RWMutex
+	reposCachedAt  time.Time
 	cachedRepos    []repositoryInfo
 	cachedTopology string
 	cachedForges   []forgeInfo
+	// cachedNotice says why the cached list may be incomplete or out of
+	// date; empty when it is the PlatformAgent's list as last read.
+	cachedNotice string
+	// cachedUnread is true while the last read of the PlatformAgent failed.
+	cachedUnread bool
 
 	// patchesMu guards the dynamically loaded / updated applied PRs & patches.
 	patchesMu        sync.RWMutex
@@ -500,6 +651,14 @@ func (s *server) routes() http.Handler {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	// The readiness probe's path when ingress gateway hosts are listed. A
+	// binary from before that setting answers it 403 (the probe's Host is the
+	// pod IP), so an older image behind the setting never becomes ready.
+	mux.HandleFunc("GET /healthz/gateway", s.handleHealthz)
+	mux.Handle("GET /favicon.ico", s.requireLocalHost(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", faviconCacheControl)
+		w.WriteHeader(http.StatusNoContent)
+	})))
 	mux.Handle("GET /", s.requireLocalHost(http.FileServer(http.FS(static))))
 	mux.Handle("GET /api/status", s.requireLocalHost(http.HandlerFunc(s.handleStatus)))
 	mux.Handle("GET /api/sessions/recent", s.requireLocalHost(http.HandlerFunc(s.handleRecentSessions)))
@@ -507,6 +666,7 @@ func (s *server) routes() http.Handler {
 	mux.Handle("GET /api/sessions/{id}/transcript", s.requireLocalHost(http.HandlerFunc(s.handleTranscript)))
 	mux.Handle("GET /api/channels/{name}/posts", s.requireLocalHost(http.HandlerFunc(s.handleChannelPosts)))
 	mux.Handle("GET /api/insights", s.requireLocalHost(http.HandlerFunc(s.handleInsights)))
+	mux.Handle("GET /api/scope", s.requireLocalHost(http.HandlerFunc(s.handleScope)))
 	mux.Handle("GET /api/repositories", s.requireLocalHost(http.HandlerFunc(s.handleRepositoriesGet)))
 	mux.Handle("POST /api/repositories", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleRepositoriesSet))))
 	mux.Handle("POST /api/repositories/connect", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleRepositoriesConnect))))
@@ -518,6 +678,7 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/models", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsPost))))
 	mux.Handle("POST /api/models/test", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsTest))))
 	mux.Handle("GET /api/environment", s.requireLocalHost(http.HandlerFunc(s.handleEnvironment)))
+	mux.Handle("GET /api/feedback-summary", s.requireLocalHost(http.HandlerFunc(s.handleFeedbackSummary)))
 	mux.Handle("GET /api/release", s.requireLocalHost(http.HandlerFunc(s.handleRelease)))
 	mux.Handle("POST /api/assist", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleAssist))))
 	mux.Handle("POST /api/chat", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleChat))))
@@ -536,9 +697,14 @@ func denyFraming(next http.Handler) http.Handler {
 
 // requireLocalHost refuses a request whose Host is not one the operator's own
 // port-forward would send. A rebinding DNS name resolving to 127.0.0.1 still
-// carries its own name in Host, so it is refused here.
+// carries its own name in Host, so it is refused here. With ingress gateway
+// hosts listed, serveGateway (gateway.go) makes the decision instead.
 func (s *server) requireLocalHost(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(s.cfg.GatewayHosts) > 0 {
+			s.serveGateway(w, r, next)
+			return
+		}
 		if !loopbackHosts[hostOnly(r.Host)] {
 			writeError(w, http.StatusForbidden, "host_not_allowed",
 				"The web console only answers on localhost. Reach it with kubectl port-forward.")
@@ -560,7 +726,12 @@ func (s *server) requireConsoleRequest(next http.Handler) http.Handler {
 			writeError(w, http.StatusUnsupportedMediaType, "json_required", "Request body must be JSON.")
 			return
 		}
-		if origin := r.Header.Get("Origin"); origin != "" {
+		if s.listedHost(r.Host) {
+			if err := checkGatewayOrigin(r.Header.Get("Origin"), r.Host); err != nil {
+				s.refuseGateway(w, r, "cross_origin", "origin", r.Header.Get("Origin"), "Cross-origin requests are refused.")
+				return
+			}
+		} else if origin := r.Header.Get("Origin"); origin != "" {
 			u, err := url.Parse(origin)
 			if err != nil || !strings.EqualFold(u.Host, r.Host) {
 				writeError(w, http.StatusForbidden, "cross_origin", "Cross-origin requests are refused.")
@@ -593,8 +764,18 @@ type statusResponse struct {
 	Project      string         `json:"project"`
 	Location     string         `json:"location"`
 	ChatPlatform string         `json:"chat_platform,omitempty"`
+	SignOutURL   string         `json:"sign_out_url,omitempty"`
 	Agent        upstreamStatus `json:"agent"`
+	// Door is where this console sends its turns: "gateway" with
+	// webConsole.gatewayTurns on (the A2A gateway's console door), else
+	// "agent-api". The page reads it to say what it is talking to.
+	Door string `json:"door"`
 }
+
+const (
+	doorGateway  = "gateway"
+	doorAgentAPI = "agent-api"
+)
 
 func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
@@ -614,14 +795,25 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Project:      s.cfg.ProjectID,
 		Location:     s.cfg.Location,
 		ChatPlatform: s.cfg.ChatPlatform,
+		SignOutURL:   s.cfg.SignOutURL,
 		Agent:        agent,
+		Door:         s.doorName(),
 	})
+}
+
+// doorName is the status's door: the gateway's when the console door is on.
+func (s *server) doorName() string {
+	if s.door != nil {
+		return doorGateway
+	}
+	return doorAgentAPI
 }
 
 // recentSession is the subset of a Hermes session row the page shows.
 // Hermes' message preview is left out on purpose. Kind is added here. Summary
-// is set only on channel posts (channels.go), for the kinds summaryKinds
-// lists, so a Slack or Google Chat session shows its title and nothing else.
+// is set on channel posts (channels.go) and on kindConsole sessions in
+// /api/sessions/recent, so a Slack or Google Chat session shows its title and
+// nothing else.
 type recentSession struct {
 	ID           string          `json:"id"`
 	Title        string          `json:"title"`
@@ -632,15 +824,69 @@ type recentSession struct {
 	Console      bool            `json:"console"`
 	Kind         string          `json:"kind"`
 	Summary      *sessionSummary `json:"summary,omitempty"`
+	// Report, on a channel post with the console door on, is the run's
+	// report, shown in place of a transcript.
+	Report *doorReport `json:"report,omitempty"`
+}
+
+func (s *server) invalidateRecentCache() {
+	s.recentCacheMu.Lock()
+	s.recentCacheGen++
+	s.recentCache = nil
+	s.recentCacheAt = time.Time{}
+	s.recentCacheMu.Unlock()
 }
 
 func (s *server) handleRecentSessions(w http.ResponseWriter, r *http.Request) {
+	if s.door != nil {
+		// The console door is on: the person's console conversations
+		// from the gateway.
+		s.doorRecentSessions(w, r)
+		return
+	}
+	s.recentCacheMu.Lock()
+	gen := s.recentCacheGen
+	if !s.recentCacheAt.IsZero() && time.Since(s.recentCacheAt) < recentSessionsCacheTTL && s.recentCache != nil {
+		cached := s.recentCache
+		s.recentCacheMu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": cached})
+		return
+	}
+	s.recentCacheMu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), sessionListTimeout)
 	defer cancel()
 	sessions, failure := s.listSessions(ctx, fmt.Sprintf("/api/sessions?limit=%d", recentSessionsLimit))
 	if failure != nil {
 		writeError(w, failure.status, failure.code, failure.message)
 		return
+	}
+	// Summarize console sessions (cached by message count) so the Threads
+	// sidebar shows each thread's opening prompt rather than a raw session ID.
+	var consoleIdx []int
+	var consoleOnly []recentSession
+	for i := range sessions {
+		if sessions[i].Kind == kindConsole {
+			consoleIdx = append(consoleIdx, i)
+			consoleOnly = append(consoleOnly, sessions[i])
+		}
+	}
+	var sumErr error
+	if len(consoleOnly) > 0 {
+		sumCtx, sumCancel := context.WithTimeout(r.Context(), summaryTimeout)
+		s.attachSummaries(sumCtx, consoleOnly)
+		sumErr = sumCtx.Err()
+		sumCancel()
+		for j, idx := range consoleIdx {
+			sessions[idx].Summary = consoleOnly[j].Summary
+		}
+	}
+	if r.Context().Err() == nil && sumErr == nil {
+		s.recentCacheMu.Lock()
+		if s.recentCacheGen == gen {
+			s.recentCacheAt = time.Now()
+			s.recentCache = sessions
+		}
+		s.recentCacheMu.Unlock()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
@@ -744,6 +990,11 @@ func (s *server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		after = v
+	}
+	if s.door != nil {
+		// The console door is on: the thread is the gateway's conversation.
+		s.doorSessionMessages(w, r, sid, after)
+		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), messagesTimeout)
 	defer cancel()
@@ -880,7 +1131,13 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	defer s.invalidateRecentCache()
+	defer s.invalidateChannelCache()
 	defer s.release(sid)
+	if s.door != nil && !agentSession {
+		s.doorTurn(w, r, sid, msg)
+		return
+	}
 
 	created := false
 	beforeID, exists := s.latestMessageID(r.Context(), sid)
@@ -1405,7 +1662,7 @@ func (s *server) hermes(ctx context.Context, method, path string, body any) (*ht
 		}
 		reader = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, s.cfg.HermesURL+path, reader)
+	req, err := http.NewRequestWithContext(ctx, method, s.cfg.HermesURL+path, reader) // #nosec G704 -- the host is HERMES_URL, the console's own gateway address; a request-supplied path segment is PathEscape'd by its caller
 	if err != nil {
 		return nil, err
 	}
@@ -1415,7 +1672,7 @@ func (s *server) hermes(ctx context.Context, method, path string, body any) (*ht
 	if s.cfg.APIServerKey != "" {
 		req.Header.Set("Authorization", bearerPrefix+s.cfg.APIServerKey)
 	}
-	return s.client.Do(req)
+	return s.client.Do(req) // #nosec G704 -- same URL as above
 }
 
 type upstreamError struct {
@@ -1469,11 +1726,48 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func main() {
+	if limitBytes, applied, reason := memlimit.Apply(memoryLimitEnv, memoryLimitFraction); applied {
+		log.Printf(logPrefix+"Go soft memory limit set to %d bytes, %v of %s", limitBytes, memoryLimitFraction, memoryLimitEnv)
+	} else {
+		log.Printf(logPrefix+"Go soft memory limit not derived; the runtime default applies: %s", reason)
+	}
 	cfg := loadConfig()
+	gatewayHosts, err := parseGatewayHosts(os.Getenv(envGatewayHosts))
+	if err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	cfg.GatewayHosts = gatewayHosts
+	signOutURL, err := parseGatewaySignOutURL(os.Getenv(envGatewaySignOutURL))
+	if err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	cfg.SignOutURL = signOutURL
 	if cfg.APIServerKey == "" {
 		log.Printf(logPrefix + "API_SERVER_KEY is empty; the agent gateway will refuse every turn")
 	}
 	s := newServer(cfg)
+	identityCfg, err := parseIdentityToken(os.Getenv(envGatewayIdentityToken))
+	if err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	if identityCfg != nil {
+		if len(cfg.GatewayHosts) == 0 {
+			log.Fatalf(logPrefix+"refusing to start: %s is set and %s lists no host", envGatewayIdentityToken, envGatewayHosts)
+		}
+		if s.identity, err = newTokenVerifier(identityCfg); err != nil {
+			log.Fatalf(logPrefix+"refusing to start: %v", err)
+		}
+		go s.identity.warm(context.Background())
+	}
+	// A door connection closed for good never reconnects, so every turn
+	// would fail until a restart: exit non-zero so the pod restarts with a
+	// fresh one, as the cap verifier does on the same close.
+	if s.door, err = newConsoleDoorFromEnv(func(err error) {
+		log.Fatalf(logPrefix+"console door: the bus connection closed for good and will not reconnect; exiting so the pod restarts: %v", err)
+	}); err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	defer s.door.close()
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.ListenPort,
@@ -1484,6 +1778,10 @@ func main() {
 		IdleTimeout:       serverIdleTimeout,
 	}
 
+	warmCtx, warmCancel := context.WithCancel(context.Background())
+	defer warmCancel()
+	go s.warmChannelCaches(warmCtx)
+
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -1493,6 +1791,7 @@ func main() {
 		}
 	}()
 	<-stop
+	warmCancel()
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	_ = srv.Shutdown(ctx)

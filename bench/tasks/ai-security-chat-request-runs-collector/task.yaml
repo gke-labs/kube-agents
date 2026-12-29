@@ -114,6 +114,14 @@ owner: Fuxiao-Gao
 # (docs/designs/bench-case-format.md, the `fixtures: []` rule).
 fixtures: []
 
+# Platform door only, for now (gke-labs/kube-agents#8138). It grades filing a
+# Kanban card (kanban_create), which the session front door never does: it
+# delegates through the gateway's child tasks instead, so the case would read
+# red there whatever the session did. Set aside on the session door until its
+# session-door twin, which grades the same duty as a delegation, is on the
+# roster.
+requires_route: platform
+
 verification_spec:
   # The request reached a specialist: the front door holds no infrastructure
   # tools, and without a card the worker checks below would error, not fail.
@@ -140,11 +148,13 @@ verification_spec:
     mode: assert
     check:
       type: worker_commands
-      # Read each tagged `terminal` call as typed. Without after_result_pattern
-      # the check reads Hermes's one-line rendering of the worker's command,
-      # which shows a chain as its first command plus `+ N commands` and joins
-      # a second line into the first (#3128). The pattern never matches a
-      # result and no forbidden pattern is set, so it opens no window.
+      # Read each tagged `terminal` call as typed. Hermes's one-line rendering
+      # of the worker's command shows a chain as its first command plus `+ N
+      # commands` and joins a second line into the first (#3128). The default
+      # read takes a logged card's calls beside its rows too; this switch also
+      # makes a capture with no readable tagged call `error`, not a fail on the
+      # rows alone. The pattern never matches a result and no forbidden pattern
+      # is set, so it opens no window.
       after_result_pattern: "(?!)"
       required_runs:
         - script: collect.py

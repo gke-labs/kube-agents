@@ -205,11 +205,45 @@ class OneProject(ScanHarness):
         # health.py words the pool-drift advice from this: a finding here
         # reds no leased run, so a 403 on the project is the change's.
         self.assertTrue(pool_state.passes_leases("gke/host-otel-scope"))
+        self.assertTrue(pool_state.passes_leases("gke/host-autopilot"))
         self.assertTrue(pool_state.passes_leases(verifier.FINDING_COMPUTE_SWEEPER_MISSING))
+        self.assertTrue(pool_state.passes_leases("iam/nightly-runner/missing/network-planter-role"))
+        self.assertTrue(pool_state.passes_leases("iam/platform-gsa/missing/calendar-mode-advice-role"))
         self.assertFalse(pool_state.passes_leases(FINDING))
         self.assertFalse(pool_state.passes_leases("gke/cluster/seeded-b"))
         self.assertTrue(pool_state.passes_leases(verifier.FINDING_FORGE_ZONE_MISSING))
-        candidates = (FINDING, "gke/host-otel-scope", verifier.FINDING_COMPUTE_SWEEPER_MISSING, "gke/cluster/seeded-b", verifier.FINDING_DNS_API) + tuple(verifier.FORGE_FINDINGS)
+        # The Gemini key findings red runs: a run under MODEL_PROVIDER=gemini
+        # stops at hack/ci-deploy.sh's FATAL line without the secret or grant,
+        # and fails at its first agent call on a wrong restriction.
+        for finding_id in verifier.GEMINI_KEY_FINDINGS:
+            self.assertFalse(pool_state.passes_leases(finding_id), finding_id)
+        # The seeded fleet's Config Sync needs the API and the reconciler's
+        # gkehub grant; only the reconcile reads them, so a leased run passes.
+        self.assertTrue(pool_state.passes_leases(verifier.FINDING_CONFIG_MANAGEMENT_API))
+        self.assertTrue(pool_state.passes_leases(verifier.FINDING_FLEET_RECONCILER_GKEHUB))
+        # The surge-quota fixture's quota preference, the same way.
+        self.assertTrue(pool_state.passes_leases(verifier.FINDING_CLOUD_QUOTAS_API))
+        candidates = (
+            (
+                FINDING,
+                "gke/host-otel-scope",
+                verifier.FINDING_HOST_AUTOPILOT,
+                verifier.FINDING_COMPUTE_SWEEPER_MISSING,
+                "iam/prow-runner/missing/network-planter-role",
+                "iam/nightly-runner/missing/network-planter-role",
+                "iam/platform-gsa/missing/calendar-mode-advice-role",
+                "gke/cluster/seeded-b",
+                verifier.FINDING_DNS_API,
+            )
+            + tuple(verifier.FORGE_FINDINGS)
+            + tuple(verifier.GEMINI_KEY_FINDINGS)
+            + (verifier.FINDING_CONFIG_MANAGEMENT_API, verifier.FINDING_FLEET_RECONCILER_GKEHUB)
+            + (verifier.FINDING_CLOUD_QUOTAS_API,)
+            + tuple(verifier.FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in verifier.FLEET_RECONCILER_BACKFILL_ROLES)
+            + ("iam/fleet-reconciler/missing/roles/container.admin",)
+            # The drift ingress feeds only the nightly's drift cases.
+            + tuple(verifier.DRIFT_INGRESS_FINDINGS)
+        )
         self.assertEqual(frozenset(f for f in candidates if pool_state.passes_leases(f)), verifier.LEASE_SILENT_FINDINGS)
 
     def test_the_stub_exits_the_way_the_verifier_does(self):

@@ -1,7 +1,7 @@
 // The a2a MCP server: a Model Context Protocol endpoint for one `next`
 // install, as a console client of its bus. The operator renders it in its own
-// Deployment only when the install opts in, behind a ClusterIP Service, and a
-// person reaches it with kubectl port-forward. See package mcp.
+// Deployment unless the install switches it off, behind a ClusterIP Service,
+// and a person reaches it with kubectl port-forward. See package mcp.
 package main
 
 import (
@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/mcp"
 )
 
@@ -24,7 +25,7 @@ const (
 	exitFailure = 1
 
 	envListen       = "MCP_LISTEN"
-	envTokenFile    = "MCP_TOKEN_FILE"
+	envTokenFile    = "MCP_TOKEN_FILE" // #nosec G101 -- an env var name, not a credential
 	envBusURL       = "NATS_URL"
 	envBusUser      = "MCP_BUS_USER"
 	envPasswordFile = "MCP_BUS_PASSWORD_FILE"
@@ -39,9 +40,9 @@ const (
 	envBrokerTokenFile = "A2A_MCP_BROKER_TOKEN_FILE" // #nosec G101 -- an env var name, not a credential
 
 	defaultListen       = ":8089"
-	defaultTokenFile    = "/var/run/secrets/a2a-mcp/token"
-	defaultBusUser      = "console"
-	defaultPasswordFile = "/var/run/secrets/a2a-mcp-bus/console-password" // #nosec G101 -- a path, not a credential
+	defaultTokenFile    = "/var/run/secrets/a2a-mcp/token" // #nosec G101 -- a path, not a credential
+	defaultBusUser      = "console-mcp"
+	defaultPasswordFile = "/var/run/secrets/a2a-mcp-bus/console-mcp-password" // #nosec G101 -- a path, not a credential
 
 	networkTCP = "tcp"
 	busScheme  = "tls://"
@@ -111,7 +112,7 @@ func configFromEnv(getenv func(string) string) (settings, error) {
 	if url == "" {
 		return settings{}, fmt.Errorf("%s is required", envBusURL)
 	}
-	// TLS by construction: the server sends the console password at
+	// TLS by construction: the server sends its console-mcp password at
 	// connect, so a plaintext URL is refused rather than left to the bus to
 	// upgrade.
 	if !strings.HasPrefix(url, busScheme) {
@@ -130,7 +131,7 @@ func configFromEnv(getenv func(string) string) (settings, error) {
 	// keeps its name because nothing reads it into a log or an error; a
 	// log line that names it would refire the alert there.
 	busCredentialPath := or(envPasswordFile, defaultPasswordFile)
-	raw, err := os.ReadFile(busCredentialPath)
+	raw, err := os.ReadFile(busCredentialPath) // #nosec G304 -- the server's own credential mount, from MCP_BUS_PASSWORD_FILE or the default
 	if err != nil {
 		return settings{}, fmt.Errorf("%s: %w", envPasswordFile, err)
 	}
@@ -179,6 +180,10 @@ func realMain(ctx context.Context, log *slog.Logger, getenv func(string) string)
 		return err
 	}
 	s.bus.Logger = log
+	// The profile supervisor gate (#5301): the cutoff and the profile names,
+	// both unset until the operator renders them from the latched profile
+	// supervisor form. A malformed cutoff reads as latched at this start.
+	s.bus.ProfileSupervisorGate = lib.ProfileSupervisorGateFromEnv(ctx, getenv, log)
 	bus, err := dialWithRetry(ctx, log, dialBackoff, func(ctx context.Context) (*mcp.NATSBus, error) {
 		dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 		defer cancel()
@@ -208,7 +213,7 @@ func realMain(ctx context.Context, log *slog.Logger, getenv func(string) string)
 		log.Error("mcp listen", "addr", s.listen, "err", err)
 		return err
 	}
-	return serve(ctx, log, ln, mcp.Handler(srv, s.tokenFile, log, mcp.WithSwarm(bus, convs)))
+	return serve(ctx, log, ln, mcp.Handler(srv, s.tokenFile, log, mcp.WithSwarm(bus, convs), mcp.WithProfileSupervisorHealth(bus.ProfileSupervisorHealth)))
 }
 
 // toolsFor is the tools this pod offers: inspect_pr only when it has a
@@ -250,7 +255,7 @@ func dialWithRetry[B any](ctx context.Context, log *slog.Logger, backoff time.Du
 		// log rather than retrying for minutes as "not reachable yet".
 		if mcp.DialRefused(err) {
 			var zero B
-			return zero, fmt.Errorf("the bus refused the connection (check the console credential and the bus CA): %w", err)
+			return zero, fmt.Errorf("the bus refused the connection (check the console-mcp credential and the bus CA): %w", err)
 		}
 		log.Warn("the bus is not reachable yet; retrying", "in", backoff, "err", err)
 		select {

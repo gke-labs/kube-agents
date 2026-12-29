@@ -32,6 +32,29 @@ fleet-reconcile.json (mode, commit, tree, per-project outcomes with times, a
 summary), under $ARTIFACTS when Prow sets it, for the CI health bot
 (scripts/eval_dashboard/periodics.py); each applied project also gets
 `applied.json` in its state bucket, the record of which commit it is at.
+
+After each project whose state it read, the run resets the planted
+startup-fail VM (bench/tf/fleet/main.tf `google_compute_instance.startup_fail`)
+so that the guest prints the startup-script failure line again: it prints it
+at boot only, and the serial buffer the GCE audit reads rotates it out within
+about three weeks. Only the one instance the project's state records at that
+address is reset; a reset that fails is a warning on the project's outcome,
+never a failure of it. `--no-fixture-refresh` skips the reset. The serial-flood
+VM (`google_compute_instance.serial_flood`) is never reset: its designed state
+is a console whose boot lines have rotated out, which the VM renews itself,
+and a reset would put a fresh failure line on it.
+
+Last, on an `--all` run, under the same lease and whatever the plan outcome,
+the run adds what the project lacks of the requirement lists
+scripts/pool_requirements.py owns: a required API that is not enabled, a
+platform GSA role that is not bound, and the calendar-mode advice role when
+it is not bound, created and then bound. So a merge that grows one of those
+lists reaches the registered projects on the next pass, without a hand
+backfill. It adds only, never removes; a backfill that fails is a warning on
+the project's outcome, and the pool-state scan still reports the gap. An
+interrupted project is not backfilled. `--dry-run` names what is missing and
+adds nothing; `--no-requirements-backfill` skips the step; `--project` and
+`--drifted` runs never backfill.
 """
 
 import argparse
@@ -56,6 +79,7 @@ import boskos_pool  # noqa: E402
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 from eval_dashboard import fixture_state  # noqa: E402
+import pool_requirements  # noqa: E402
 
 FLEET_DIR = REPO_ROOT / "bench" / "tf" / "fleet"
 # The convention every apply of the stack has used (bench/tf/fleet/README.md,
@@ -145,19 +169,25 @@ MAIN_CHECK_INTERVAL_SECONDS = 60
 DEFAULT_WORKERS = 1
 # How long the threads get to return their projects after a termination
 # interrupted their applies, before the children are killed outright.
-WORKER_DRAIN_SECONDS = INTERRUPT_GRACE_SECONDS + 30
+# The margin past the grace is the time a worker has to release its
+# project once its child has stopped.
+WORKER_DRAIN_MARGIN_SECONDS = 30
+WORKER_DRAIN_SECONDS = INTERRUPT_GRACE_SECONDS + WORKER_DRAIN_MARGIN_SECONDS
 WORKER_JOIN_STEP_SECONDS = 0.2
 FLEET_SUBDIR = "bench/tf/fleet"
 # The files that change what a run applies: the stack and its lock file, the
-# allowlist the inspection reads, the program the stack's `external` data
-# source runs for seeded-b's pin, and the one the scaled-zero-gateway
-# fixture's local-exec runs. README.md and fixtures.json live beside
+# allowlist the inspection reads, the programs the stack's two `external` data
+# sources run (seeded-b's pin, and the orphaned snapshots' probe), and the
+# four the local-execs run (the scaled-zero-gateway fixture's status,
+# seeded-a's ConfigConnector object, seeded-a's RepoSync, and the orphaned
+# snapshots' planter,
+# the probe's own file). README.md and fixtures.json live beside
 # them and tofu never reads them, so they do not move the fleet tree: a
 # docs-only merge neither stops a running reconcile nor needs one. A new input
 # kind (a tfvars file, a templatefile source) goes here, into the postsubmit's
 # run_if_changed in oss-test-infra, and into docs/ci-pool-projects.md 6.2.
 FLEET_INPUT_SUFFIXES = (".tf", ".hcl")
-FLEET_INPUT_NAMES = ("reconcile-allow.json", "seeded_b_pin.py", "gateway_status.py")
+FLEET_INPUT_NAMES = ("reconcile-allow.json", "seeded_b_pin.py", "gateway_status.py", "config_connector.py", "orphan_snapshot.py", "repo_sync.py")
 GIT_TIMEOUT_SECONDS = 120
 # Prow's identifiers for the build, kept in the report and the markers.
 BUILD_ID_ENV = "BUILD_ID"
@@ -223,6 +253,7 @@ REASON_CEILING = "did not finish within %ds; tofu was interrupted, and killed if
 # (they run one at a time), which its ceiling was charged for.
 REASON_CEILING_INIT = "did not finish within %ds: its init was cut after %ds queued for the init slot behind other projects' inits; nothing was changed and nothing is locked"
 REASON_RUNNER = "could not run tofu (%s: %s)"
+REASON_NO_STDERR = "no error output"
 REASON_NOT_REACHED_BUDGET = "not started: %ds left in the run's budget, under the %ds per-project ceiling; the next run takes it"
 REASON_NOT_REACHED_BUDGET_MARK = "left in the run's budget"
 REASON_NOT_REACHED_MOVED = "not started: the fleet stack under bench/tf/fleet on %s is now %s and this run applies %s; the next run takes it"
@@ -244,6 +275,92 @@ REASON_RUN_ERROR = "the run hit an error at this project: %s"
 REASON_VISITED_NONE = "visited no project of the %d asked for: every one was busy for the whole budget, is not registered in Boskos under its mapped name, or the budget ran out polling them"
 REASON_RESTAMP = "re-stamp of seeded-b's maintenance exclusion only"
 WARNING_MARKER = "applied.json not written: %s"
+# The startup-fail fixture's refresh: the one resource address it reads from
+# the project's state, and the shapes its name and zone must have before
+# either goes on a gcloud command line.
+STARTUP_FAIL_ADDRESS = "google_compute_instance.startup_fail"
+STARTUP_FAIL_NAME_RE = re.compile(r"startup-fail-[a-z0-9]([-a-z0-9]*[a-z0-9])?")
+ZONE_RE = re.compile(r"[a-z]+-[a-z]+[0-9]+-[a-z]")
+# A reset waits for its zone operation, which takes seconds. No reset starts
+# once a termination is under way, but one already in flight runs to this
+# ceiling, so it ends inside the drain with the release margin left over.
+RESET_TIMEOUT_SECONDS = WORKER_DRAIN_SECONDS - WORKER_DRAIN_MARGIN_SECONDS
+REPORT_KEY_REFRESH = "startup_fail_reset"
+# The keys of that report field.
+REFRESH_RESULT_KEY = "result"
+REFRESH_DETAIL_KEY = "detail"
+REFRESH_INSTANCE_KEY = "instance"
+REFRESH_ZONE_KEY = "zone"
+# The state read before the plan has its own ceiling inside the project's, so
+# a hung read costs the reset and leaves the plan its time. `tofu show` of a
+# state takes seconds.
+STATE_READ_TIMEOUT_SECONDS = 120
+REFRESH_RESET = "reset"
+REFRESH_FAILED = "failed"
+REFRESH_SKIPPED = "skipped"
+WARNING_REFRESH = "startup-fail VM not reset: %s"
+REASON_REFRESH_NOT_IN_STATE = "the state records no %s" % STARTUP_FAIL_ADDRESS
+REASON_REFRESH_TERMINATING = "the run is terminating"
+REASON_REFRESH_TERMINATED = "terminated during the reset"
+# The `extras` keys the state read writes for the reset: the VM's (name,
+# zone), None when the state records none, or why the read failed.
+EXTRA_STARTUP_FAIL_INSTANCE = "startup_fail_instance"
+EXTRA_STARTUP_FAIL_LOOKUP_ERROR = "startup_fail_lookup_error"
+# The requirements backfill: after the plan, under the same lease, the run
+# adds what the project lacks of the lists scripts/pool_requirements.py owns
+# (REQUIRED_APIS, PLATFORM_GSA_ROLES and the calendar-mode advice role),
+# so a merge that grows one reaches the registered projects without a hand
+# pass. It only adds: an extra API or role is the verifier's to report.
+REPORT_KEY_BACKFILL = "requirements_backfill"
+BACKFILL_RESULT_KEY = "result"
+BACKFILL_ADDED_KEY = "added"
+BACKFILL_MISSING_KEY = "missing"
+BACKFILL_DETAIL_KEY = "detail"
+BACKFILL_NONE_MISSING = "none_missing"
+BACKFILL_ADDED = "added"
+BACKFILL_PLANNED = "planned"
+BACKFILL_FAILED = "failed"
+BACKFILL_SKIPPED = "skipped"
+# What a missing piece is called in the report and on the project's line.
+BACKFILL_API_LABEL = "api:%s"
+BACKFILL_ROLE_LABEL = "role:%s"
+# One gcloud call's ceiling. `services enable` waits for its operation, the
+# slow one at about a minute. No call starts once a termination is under
+# way (checked before each read and each command), and one in flight ends
+# inside the drain like the reset above.
+BACKFILL_COMMAND_TIMEOUT_SECONDS = RESET_TIMEOUT_SECONDS
+BACKFILL_ROLE_TITLE = pool_requirements.PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE
+BACKFILL_ROLE_STAGE = pool_requirements.ROLE_STAGE_LIVE
+WARNING_BACKFILL = "requirements not backfilled: %s"
+NOTE_BACKFILL_ADDED = "requirements backfilled: %s"
+NOTE_BACKFILL_PLANNED = "requirements missing: %s"
+REASON_BACKFILL_TERMINATING = "the run is terminating"
+REASON_BACKFILL_TERMINATED = "terminated during the backfill"
+REASON_BACKFILL_STOPPED = "stopped before %s: the run is terminating"
+# A command that may fail and did, kept for the reason of the required one
+# after it: a refused create reads as the update's "not found" otherwise.
+REASON_BACKFILL_AFTER = "%s (after %s)"
+# A read that answers with nothing is a read that failed: a project with no
+# enabled service or no binding does not exist, and acting on the empty
+# answer would enable every API and bind every role.
+REASON_BACKFILL_NO_SERVICES = "the enabled services read listed none"
+REASON_BACKFILL_NO_BINDINGS = "the project IAM policy read held no binding"
+REASON_BACKFILL_READ = "%s not read: %s"
+# How gcloud opens the line that says what went wrong.
+GCLOUD_ERROR_PREFIX = "ERROR:"
+BACKFILL_READ_SERVICES = "enabled services"
+BACKFILL_READ_POLICY = "project IAM policy"
+# A failed command's reason: what it is called below, what it was adding,
+# and gcloud's own words.
+REASON_BACKFILL_COMMAND = "%s for %s: %s"
+BACKFILL_ENABLE = "gcloud services enable"
+BACKFILL_BIND = "gcloud projects add-iam-policy-binding"
+BACKFILL_ROLE_UNDELETE = "gcloud iam roles undelete"
+BACKFILL_ROLE_CREATE = "gcloud iam roles create"
+BACKFILL_ROLE_UPDATE = "gcloud iam roles update"
+BACKFILL_LIST_SEPARATOR = ", "
+# Between the reasons of two requirements that both failed.
+BACKFILL_REASON_SEPARATOR = "; "
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -444,7 +561,7 @@ class TerminatedBeforeTofu(boskos_pool.Terminated):
         self.step = step
 
 
-def _tofu(args, runner, deadline, ok=(0,), env=None):
+def _tofu(args, runner, deadline, ok=(0,), env=None, stdout_in_errors=True):
     # A worker between two steps, or just out of its acquire, when the
     # termination landed: the forward reached only the children alive then,
     # so the next child is simply not started.
@@ -453,7 +570,10 @@ def _tofu(args, runner, deadline, ok=(0,), env=None):
     timeout = max(1, deadline - clock())
     result = runner([TOFU] + list(args), cwd=str(FLEET_DIR), env=env, timeout=timeout, capture_output=True, text=True)
     if result.returncode not in ok:
-        raise ReconcileError("tofu %s exited %d: %s" % (args[0], result.returncode, _tail(result.stderr or result.stdout)))
+        # `stdout_in_errors=False` for a command whose output holds secrets
+        # (`tofu show -json` of a state): its stdout never reaches a message.
+        detail = (result.stderr or (result.stdout if stdout_in_errors else "")).strip()
+        raise ReconcileError("tofu %s exited %d: %s" % (args[0], result.returncode, _tail(detail) if detail else REASON_NO_STDERR))
     return result
 
 
@@ -615,9 +735,34 @@ def unused_allowlist(allow, changes):
     needed = {c.address for c in changes if c.actions == [ACTION_DELETE] or c.actions in REPLACE_ACTIONS}
     return sorted(entry.address for entry in allow or () if not entry.standing and not any(_listed(address, {entry.address}) for address in needed))
 
-def reconcile_project(project, runner=tofu_runner, dry_run=False, timeout=PROJECT_TIMEOUT_SECONDS, allow=None, extras=None):
+def startup_fail_instance(state_json):
+    """(name, zone) of the startup-fail VM in `tofu show -json` state output,
+    None when the state records none. ReconcileError on a document or a value
+    this script will not act on; the message never carries the state, which
+    holds the stack's secrets."""
+    try:
+        doc = json.loads(state_json)
+    except ValueError as exc:
+        raise ReconcileError("tofu show -json printed no JSON document (%s)" % type(exc).__name__)
+    root = ((doc.get("values") or {}).get("root_module") or {}) if isinstance(doc, dict) else {}
+    resources = root.get("resources") or [] if isinstance(root, dict) else []
+    for resource in resources:
+        if not isinstance(resource, dict) or resource.get("address") != STARTUP_FAIL_ADDRESS or resource.get("mode") != "managed":
+            continue
+        values = resource.get("values") or {}
+        name, zone = str(values.get("name") or ""), str(values.get("zone") or "")
+        if not STARTUP_FAIL_NAME_RE.fullmatch(name) or not ZONE_RE.fullmatch(zone):
+            raise ReconcileError("%s has a name or zone outside the expected shape" % STARTUP_FAIL_ADDRESS)
+        return name, zone
+    return None
+
+
+def reconcile_project(project, runner=tofu_runner, dry_run=False, timeout=PROJECT_TIMEOUT_SECONDS, allow=None, extras=None, refresh=False):
     """init, plan, inspect, apply, under one deadline. Returns (outcome, detail);
-    with `extras`, records the allowlist entries the plan did not need."""
+    with `extras`, records the allowlist entries the plan did not need. With
+    `refresh`, reads the startup-fail VM from the state before the plan, into
+    `extras` for the caller's reset: before, so a termination in the read
+    lands where nothing has changed yet."""
     deadline = clock() + timeout
     # No allowlist given means the committed one; a caller that means "nothing" passes [].
     allow = load_allowlist(ALLOWLIST_FILE) if allow is None else allow
@@ -645,6 +790,17 @@ def reconcile_project(project, runner=tofu_runner, dry_run=False, timeout=PROJEC
                     deadline,
                     env=env,
                 )
+            if refresh and extras is not None and not dry_run:
+                # A state read that fails, runs past its own ceiling or cannot
+                # start costs the reset only: a warning, and the plan runs. A
+                # termination still propagates.
+                try:
+                    state = _tofu(["show", "-json", "-no-color"], runner, min(deadline, clock() + STATE_READ_TIMEOUT_SECONDS), env=env, stdout_in_errors=False)
+                    extras[EXTRA_STARTUP_FAIL_INSTANCE] = startup_fail_instance(state.stdout)
+                except ReconcileError as exc:
+                    extras[EXTRA_STARTUP_FAIL_LOOKUP_ERROR] = str(exc)
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    extras[EXTRA_STARTUP_FAIL_LOOKUP_ERROR] = "tofu show: %s: %s" % (type(exc).__name__, exc)
             planned = _tofu(
                 [
                     "plan",
@@ -794,9 +950,20 @@ class Run:
     run stop, with the rest not reached, once that ref's fleet tree is no
     longer the one this checkout applies. `extras` keeps per-project times
     and the allowlist entries the plan did not need, for the report.
+
+    The pool install reconcile walks the pool with a subclass: `tree_of`
+    and the three texts below are what it replaces, for its own stack.
     """
 
-    def __init__(self, budget_seconds=None, ceiling_seconds=PROJECT_TIMEOUT_SECONDS, main_ref=None, allow=None, workers=DEFAULT_WORKERS, commit=None, fleet_tree=None, build=None, job=None, publish=False):
+    reason_moved = REASON_NOT_REACHED_MOVED
+    reason_moved_away = REASON_NOT_REACHED_MOVED_AWAY
+    tree_name = "fleet tree"
+
+    def tree_of(self, rev):
+        """The hash of the stack's inputs at `rev`."""
+        return fleet_tree(rev)
+
+    def __init__(self, budget_seconds=None, ceiling_seconds=PROJECT_TIMEOUT_SECONDS, main_ref=None, allow=None, workers=DEFAULT_WORKERS, commit=None, fleet_tree=None, build=None, job=None, publish=False, refresh_fixtures=False, backfill=False):
         # The budget clock starts at the first project, not here: the main
         # fetch and the Boskos reset before the walk are not charged to it,
         # so a budget of exactly one ceiling still starts one project.
@@ -811,6 +978,12 @@ class Run:
         self.build = build
         self.job = job
         self.publish = publish
+        # Reset the startup-fail VM after each project whose state it read
+        # (reset_startup_fail).
+        self.refresh_fixtures = refresh_fixtures
+        # Add what each held project lacks of the pool's requirement
+        # lists (backfill_requirements).
+        self.backfill = backfill
         self.extras = {}
         self.lock = threading.Lock()
         # The last failure of the main-moved check, for the report: a run
@@ -885,7 +1058,7 @@ class Run:
         try:
             if self.fleet_tree is None:
                 try:
-                    self.fleet_tree = fleet_tree("HEAD")
+                    self.fleet_tree = self.tree_of("HEAD")
                 except NoStackError as exc:
                     # The checkout's own tree, not main's: a definite reading,
                     # fatal at the first check.
@@ -895,7 +1068,7 @@ class Run:
             # and a hand run with this flag uses the operator's own checkout.
             git_output(["fetch", "--quiet", remote, branch])
             try:
-                current = fleet_tree("FETCH_HEAD")
+                current = self.tree_of("FETCH_HEAD")
             except NoStackError as exc:
                 if first:
                     # A definite reading, not a failed one: no warning here;
@@ -905,16 +1078,16 @@ class Run:
                 # The fetch answered and the tree holds no stack: main has
                 # moved to a state this run must not apply over, a stop.
                 self.main_moved = True
-                return REASON_NOT_REACHED_MOVED_AWAY % (self.main_ref, self.fleet_tree)
+                return self.reason_moved_away % (self.main_ref, self.fleet_tree)
         except ReconcileError as exc:
             # Not knowing is not the same as having moved: the run goes on
             # and tries again at the next check, and the report says so.
             self.main_check_error = str(exc)
-            print("WARNING: could not read %s's fleet tree: %s" % (self.main_ref, exc), file=sys.stderr)
+            print("WARNING: could not read %s's %s: %s" % (self.main_ref, self.tree_name, exc), file=sys.stderr)
             return None
         if current != self.fleet_tree:
             self.main_moved = True
-            return REASON_NOT_REACHED_MOVED % (self.main_ref, current, self.fleet_tree)
+            return self.reason_moved % (self.main_ref, current, self.fleet_tree)
         return None
 
     def mark(self, project, **fields):
@@ -944,6 +1117,167 @@ def publish_applied(project, outcome, run):
     return None
 
 
+def reset_startup_fail(project, extras):
+    """Reset the startup-fail VM `extras` names. Returns (report field, warning
+    or None). Only the one instance the state recorded, by name and zone."""
+    if terminating():
+        # The drain waits for this worker to release its project.
+        return {REFRESH_RESULT_KEY: REFRESH_SKIPPED, REFRESH_DETAIL_KEY: REASON_REFRESH_TERMINATING}, None
+    if EXTRA_STARTUP_FAIL_LOOKUP_ERROR in extras:
+        why = extras[EXTRA_STARTUP_FAIL_LOOKUP_ERROR]
+        return {REFRESH_RESULT_KEY: REFRESH_FAILED, REFRESH_DETAIL_KEY: why}, WARNING_REFRESH % why
+    instance = extras.get(EXTRA_STARTUP_FAIL_INSTANCE)
+    if not instance:
+        return {REFRESH_RESULT_KEY: REFRESH_SKIPPED, REFRESH_DETAIL_KEY: REASON_REFRESH_NOT_IN_STATE}, None
+    name, zone = instance
+    field = {REFRESH_INSTANCE_KEY: name, REFRESH_ZONE_KEY: zone}
+    argv = ["gcloud", "compute", "instances", "reset", name, "--zone=%s" % zone, "--project=%s" % project, "--quiet"]
+    try:
+        result = gcloud_runner(argv, capture_output=True, text=True, timeout=RESET_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError) as exc:
+        why = "%s: %s" % (type(exc).__name__, exc)
+    else:
+        if result.returncode == 0:
+            return dict(field, **{REFRESH_RESULT_KEY: REFRESH_RESET}), None
+        why = _tail(result.stderr or result.stdout)
+    return dict(field, **{REFRESH_RESULT_KEY: REFRESH_FAILED, REFRESH_DETAIL_KEY: why}), WARNING_REFRESH % why
+
+
+def _gcloud(argv):
+    """One gcloud call of the backfill: (stdout, None), or (None, why it failed)."""
+    try:
+        result = gcloud_runner(argv, capture_output=True, text=True, timeout=BACKFILL_COMMAND_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, "%s: %s" % (type(exc).__name__, exc)
+    if result.returncode != 0:
+        return None, _gcloud_error(result.stderr or result.stdout)
+    return result.stdout or "", None
+
+
+def _gcloud_error(text):
+    """gcloud's own error sentence when it printed one, else the output's
+    tail: the sentence comes first and a structured trailer of ids follows,
+    so the tail alone would drop the one line that says what was refused."""
+    for line in (text or "").splitlines():
+        if line.startswith(GCLOUD_ERROR_PREFIX):
+            return line[:OUTPUT_TAIL_CHARS]
+    return _tail(text)
+
+
+def missing_requirements(project):
+    """What the project lacks of the requirement lists: ((apis, roles, custom
+    role or None), None), or (None, why a read failed). Two reads, no write.
+    A conditional binding is not counted as held, as in the verifier."""
+    out, why = _gcloud(["gcloud", "services", "list", "--project=%s" % project, "--enabled", "--format=value(config.name)"])
+    if why:
+        return None, REASON_BACKFILL_READ % (BACKFILL_READ_SERVICES, why)
+    enabled = set(out.split())
+    if not enabled:
+        return None, REASON_BACKFILL_NO_SERVICES
+    if terminating():
+        return None, REASON_BACKFILL_STOPPED % BACKFILL_READ_POLICY
+    out, why = _gcloud(["gcloud", "projects", "get-iam-policy", project, "--format=json"])
+    if why:
+        return None, REASON_BACKFILL_READ % (BACKFILL_READ_POLICY, why)
+    try:
+        bindings = json.loads(out).get("bindings") or []
+    except (ValueError, AttributeError) as exc:
+        return None, REASON_BACKFILL_READ % (BACKFILL_READ_POLICY, exc)
+    if not bindings:
+        return None, REASON_BACKFILL_NO_BINDINGS
+    member = pool_requirements.PLATFORM_GSA_MEMBER_TEMPLATE.format(project_id=project)
+    held = {b.get("role") for b in bindings if not b.get("condition") and member in (b.get("members") or [])}
+    custom = pool_requirements.PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE.format(project_id=project)
+    return (sorted(pool_requirements.REQUIRED_APIS - enabled), sorted(pool_requirements.PLATFORM_GSA_ROLES - held), None if custom in held else custom), None
+
+
+def _backfill_steps(project, apis, roles, custom):
+    """The commands that add what is missing, in order, as (labels, commands):
+    the labels are added once every command of the group has run, and a
+    command is (name, argv, required), where one that is not required may fail."""
+    member = pool_requirements.PLATFORM_GSA_MEMBER_TEMPLATE.format(project_id=project)
+    scope = "--project=%s" % project
+
+    def bind(role):
+        return (BACKFILL_BIND, ["gcloud", "projects", "add-iam-policy-binding", project, "--member=%s" % member, "--role=%s" % role, "--condition=None", "--quiet", "--format=none"], True)
+
+    steps = []
+    if apis:
+        steps.append(([BACKFILL_API_LABEL % api for api in apis], [(BACKFILL_ENABLE, ["gcloud", "services", "enable"] + list(apis) + [scope], True)]))
+    for role in roles:
+        steps.append(([BACKFILL_ROLE_LABEL % role], [bind(role)]))
+    if custom:
+        # The verifier's own repair (REPAIR_CALENDAR_MODE_ROLE), as argv: a
+        # soft-deleted role is brought back (an error on a live or absent
+        # one), an absent one created (an error on one that exists), and the
+        # update sets what the role grants whichever of the two it was.
+        role_id = pool_requirements.PLATFORM_GSA_CALENDAR_MODE_ROLE_ID
+        permissions = "--permissions=%s" % pool_requirements.PLATFORM_GSA_CALENDAR_MODE_PERMISSION
+        stage = "--stage=%s" % BACKFILL_ROLE_STAGE
+        steps.append((
+            [BACKFILL_ROLE_LABEL % custom],
+            [
+                (BACKFILL_ROLE_UNDELETE, ["gcloud", "iam", "roles", "undelete", role_id, scope], False),
+                (BACKFILL_ROLE_CREATE, ["gcloud", "iam", "roles", "create", role_id, scope, "--title=%s" % BACKFILL_ROLE_TITLE, permissions, stage, "--quiet"], False),
+                (BACKFILL_ROLE_UPDATE, ["gcloud", "iam", "roles", "update", role_id, scope, stage, permissions, "--quiet"], True),
+                bind(custom),
+            ],
+        ))
+    return steps
+
+
+def _backfill_group(labels, commands):
+    """Run one requirement's commands in order; None, or why it was not added."""
+    named = BACKFILL_LIST_SEPARATOR.join(labels)
+    tolerated = []
+    for name, argv, required in commands:
+        if terminating():
+            return REASON_BACKFILL_STOPPED % named
+        _, why = _gcloud(argv)
+        if not why:
+            continue
+        why = REASON_BACKFILL_COMMAND % (name, named, why)
+        if not required:
+            tolerated.append(why)
+            continue
+        return REASON_BACKFILL_AFTER % (why, BACKFILL_LIST_SEPARATOR.join(tolerated)) if tolerated else why
+    return None
+
+
+def backfill_requirements(project, dry_run=False):
+    """Add what the project lacks of the pool's requirement lists. Returns
+    (report field, note for the project's line or None, whether the note is a
+    warning). A dry run reads and names what is missing, and adds nothing.
+    One requirement that cannot be added does not stop the ones after it: an
+    API the run may not enable leaves the role bindings no less wanted."""
+    if terminating():
+        return {BACKFILL_RESULT_KEY: BACKFILL_SKIPPED, BACKFILL_DETAIL_KEY: REASON_BACKFILL_TERMINATING}, None, False
+    missing, why = missing_requirements(project)
+    if why:
+        return {BACKFILL_RESULT_KEY: BACKFILL_FAILED, BACKFILL_DETAIL_KEY: why}, WARNING_BACKFILL % why, True
+    steps = _backfill_steps(project, *missing)
+    wanted = [label for labels, _ in steps for label in labels]
+    if not wanted:
+        return {BACKFILL_RESULT_KEY: BACKFILL_NONE_MISSING}, None, False
+    if dry_run:
+        return {BACKFILL_RESULT_KEY: BACKFILL_PLANNED, BACKFILL_MISSING_KEY: wanted}, NOTE_BACKFILL_PLANNED % BACKFILL_LIST_SEPARATOR.join(wanted), False
+    added, reasons = [], []
+    for labels, commands in steps:
+        if terminating():
+            reasons.append(REASON_BACKFILL_STOPPED % BACKFILL_LIST_SEPARATOR.join(labels))
+            break
+        why = _backfill_group(labels, commands)
+        if why:
+            reasons.append(why)
+        else:
+            added.extend(labels)
+    if reasons:
+        why = BACKFILL_REASON_SEPARATOR.join(reasons)
+        field = {BACKFILL_RESULT_KEY: BACKFILL_FAILED, BACKFILL_ADDED_KEY: added, BACKFILL_MISSING_KEY: [label for label in wanted if label not in added], BACKFILL_DETAIL_KEY: why}
+        return field, WARNING_BACKFILL % why, True
+    return {BACKFILL_RESULT_KEY: BACKFILL_ADDED, BACKFILL_ADDED_KEY: added}, NOTE_BACKFILL_ADDED % BACKFILL_LIST_SEPARATOR.join(added), False
+
+
 def _line(project, outcome):
     """One project's result, printed as it happens: a run that is terminated
     or loses Boskos mid-walk has still named every project it reached."""
@@ -956,7 +1290,7 @@ def _record(project, outcomes, runner, dry_run, run=None):
     extras = {}
     run.mark(project, started_at=_iso(time.time()))
     try:
-        outcome = reconcile_project(project, runner=runner, dry_run=dry_run, timeout=run.ceiling, allow=run.allow, extras=extras)
+        outcome = reconcile_project(project, runner=runner, dry_run=dry_run, timeout=run.ceiling, allow=run.allow, extras=extras, refresh=run.refresh_fixtures)
     except TerminatedBeforeTofu as exc:
         outcomes[project] = (OUTCOME_INTERRUPTED, REASON_INTERRUPTED_BEFORE % (exc, exc.step))
         run.mark(project, finished_at=_iso(time.time()))
@@ -985,6 +1319,36 @@ def _record(project, outcomes, runner, dry_run, run=None):
             raise
         if warning:
             outcomes[project] = (outcome[0], "%s; %s" % (outcome[1], warning))
+    state_read = EXTRA_STARTUP_FAIL_INSTANCE in extras or EXTRA_STARTUP_FAIL_LOOKUP_ERROR in extras
+    if state_read and not dry_run and run.refresh_fixtures:
+        # After the marker: the reset is a fixture's refresh, not part of
+        # being at the tree, so it neither gates the marker nor the outcome.
+        # Whatever the plan outcome: a refused or failed plan leaves the VM
+        # as it was, and its serial console still rotates.
+        try:
+            field, warning = reset_startup_fail(project, extras)
+        except boskos_pool.Terminated:
+            run.mark(project, **{REPORT_KEY_REFRESH: {REFRESH_RESULT_KEY: REFRESH_FAILED, REFRESH_DETAIL_KEY: REASON_REFRESH_TERMINATED}})
+            outcomes[project] = (outcomes[project][0], "%s; %s" % (outcomes[project][1], WARNING_REFRESH % REASON_REFRESH_TERMINATED))
+            _line(project, outcomes[project])
+            raise
+        run.mark(project, **{REPORT_KEY_REFRESH: field})
+        if warning:
+            outcomes[project] = (outcomes[project][0], "%s; %s" % (outcomes[project][1], warning))
+    if run.backfill:
+        # Last, and whatever the plan outcome, like the reset: the project is
+        # held either way, and what it lacks does not depend on the fleet. A
+        # failed backfill is a warning; the pool-state scan reports the gap.
+        try:
+            field, note, _ = backfill_requirements(project, dry_run=dry_run)
+        except boskos_pool.Terminated:
+            run.mark(project, **{REPORT_KEY_BACKFILL: {BACKFILL_RESULT_KEY: BACKFILL_FAILED, BACKFILL_DETAIL_KEY: REASON_BACKFILL_TERMINATED}})
+            outcomes[project] = (outcomes[project][0], "%s; %s" % (outcomes[project][1], WARNING_BACKFILL % REASON_BACKFILL_TERMINATED))
+            _line(project, outcomes[project])
+            raise
+        run.mark(project, **{REPORT_KEY_BACKFILL: field})
+        if note:
+            outcomes[project] = (outcomes[project][0], "%s; %s" % (outcomes[project][1], note))
     _line(project, outcomes[project])
 
 def report(outcomes):
@@ -1006,8 +1370,12 @@ def report(outcomes):
     )
     return failing
 
-def reconcile_named(projects, server, owner, lease=True, runner=tofu_runner, dry_run=False, known=None, outcomes=None, run=None):
+def reconcile_named(projects, server, owner, lease=True, runner=tofu_runner, dry_run=False, known=None, outcomes=None, run=None, hold_state=None, record=None):
     """Each named project, held through Boskos unless `lease` is off.
+
+    `hold_state` and `record` are for the pool install reconcile, which
+    walks the pool the same way under its own Boskos state and with its own
+    per-project visit; unset, they are HOLD_STATE and _record.
 
     A name outside the pool mapping is failed before Boskos is asked: Boskos
     answers 404 for a leased project and for one it has never heard of alike,
@@ -1021,6 +1389,7 @@ def reconcile_named(projects, server, owner, lease=True, runner=tofu_runner, dry
     outcomes = {} if outcomes is None else outcomes
     run = run or Run()
     run.mapped = len(projects)
+    record = record or _record
 
     def not_reached(rest, reason):
         for project in rest:
@@ -1037,13 +1406,13 @@ def reconcile_named(projects, server, owner, lease=True, runner=tofu_runner, dry
                 not_reached(projects[index:], stop)
                 break
             if not lease:
-                _record(project, outcomes, runner, dry_run, run)
+                record(project, outcomes, runner, dry_run, run)
                 continue
             if project not in known:
                 outcomes[project] = (OUTCOME_FAILED, REASON_UNMAPPED)
                 _line(project, outcomes[project])
                 continue
-            if _hold_named(project, server, owner, runner, dry_run, run, outcomes) is boskos_pool.NOT_ACQUIRED:
+            if _hold_named(project, server, owner, runner, dry_run, run, outcomes, hold_state, record) is boskos_pool.NOT_ACQUIRED:
                 outcomes[project] = (OUTCOME_BUSY, REASON_BUSY)
                 _line(project, outcomes[project])
         except boskos_pool.Terminated:
@@ -1061,21 +1430,23 @@ def reconcile_named(projects, server, owner, lease=True, runner=tofu_runner, dry
     return outcomes
 
 
-def _hold_named(project, server, owner, runner, dry_run, run, outcomes):
+def _hold_named(project, server, owner, runner, dry_run, run, outcomes, hold_state=None, record=None):
     """Acquire `project` by name, reconcile it held, release it; NOT_ACQUIRED when it is not free."""
     release_failures = {}
+    hold_state = hold_state or HOLD_STATE
+    record = record or _record
 
     def visit(p):
         # Recorded and printed inside the hold, so a termination that lands
         # during the release still leaves this project's apply on record.
-        _record(p, outcomes, runner, dry_run, run)
+        record(p, outcomes, runner, dry_run, run)
 
     try:
         return boskos_pool.acquire_and_hold(
             server,
             owner,
-            HOLD_STATE,
-            lambda: boskos_pool.acquire(server, owner, HOLD_STATE, name=project),
+            hold_state,
+            lambda: boskos_pool.acquire(server, owner, hold_state, name=project),
             visit,
             release_failures,
             heartbeat=True,
@@ -1087,7 +1458,7 @@ def _hold_named(project, server, owner, runner, dry_run, run, outcomes):
         if project in release_failures:
             _merge_release_failure(outcomes, project, release_failures[project])
 
-def reconcile_pool(server, owner, runner=tofu_runner, dry_run=False, known=None, outcomes=None, run=None):
+def reconcile_pool(server, owner, runner=tofu_runner, dry_run=False, known=None, outcomes=None, run=None, hold_state=None, record=None, stray_check=True):
     """Every mapped project once, by name, until all are visited or the
     budget is spent; `run.workers` projects at a time.
 
@@ -1099,6 +1470,10 @@ def reconcile_pool(server, owner, runner=tofu_runner, dry_run=False, known=None,
     (_check_for_stray_registration). What is
     still busy, or not started, when the budget runs out or main's fleet tree
     moves is `not_reached`, for the next run.
+
+    `hold_state`, `record` and `stray_check` are for
+    the pool install reconcile (see reconcile_named), which leaves the
+    stray check to this script's own daily pass.
     """
     known = pool_projects() if known is None else known
     outcomes = {} if outcomes is None else outcomes
@@ -1129,12 +1504,16 @@ def reconcile_pool(server, owner, runner=tofu_runner, dry_run=False, known=None,
             with run.lock:
                 if not pending:
                     return
+                # Re-check under the lock: a sibling worker may have called
+                # run.stop() (which also holds run.lock) or a termination may
+                # have landed after stop_reason() returned None.
+                stop = stop or run._stop or (REASON_NOT_REACHED_TERMINATED if terminating() else None)
                 if stop:
                     drain(stop)
                     return
                 project = pending.pop(0)
             try:
-                acquired = _hold_named(project, server, owner, runner, dry_run, run, outcomes) is not boskos_pool.NOT_ACQUIRED
+                acquired = _hold_named(project, server, owner, runner, dry_run, run, outcomes, hold_state, record) is not boskos_pool.NOT_ACQUIRED
             except boskos_pool.Terminated:
                 # Deferred across the acquire and raised before the visit: the
                 # project was popped, held and released, and never planned.
@@ -1190,7 +1569,7 @@ def reconcile_pool(server, owner, runner=tofu_runner, dry_run=False, known=None,
     # A pass that asked for every project makes the check even when the
     # budget ran low during its last one: the check leases nothing for long
     # and runs no tofu. A drain (budget, main moved) or a termination skips it.
-    if not drained and not terminating():
+    if stray_check and not drained and not terminating():
         _check_for_stray_registration(server, owner, runner, dry_run, run, outcomes)
     return outcomes
 
@@ -1302,6 +1681,8 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="projects reconciled at once, each under its own lease (default: %(default)s)")
     parser.add_argument("--stop-when-moved", metavar="REMOTE/BRANCH", help="stop, with the rest not reached, once this ref's fleet tree (a hash of the stack's files under %s: %s, %s) differs from the checkout's (the jobs pass origin/main)" % (FLEET_SUBDIR, ", ".join("*" + s for s in FLEET_INPUT_SUFFIXES), ", ".join(FLEET_INPUT_NAMES)))
     parser.add_argument("--no-publish", action="store_true", help="do not write applied.json to the project's state bucket")
+    parser.add_argument("--no-fixture-refresh", action="store_true", help="do not reset the startup-fail VM after each project whose state it read")
+    parser.add_argument("--no-requirements-backfill", action="store_true", help="with --all: do not add the required APIs and platform GSA roles a held project lacks (scripts/pool_requirements.py's lists); --project and --drifted never do")
     parser.add_argument(
         "--report",
         default=os.path.join(os.environ[ARTIFACTS_ENV], REPORT_FILE) if os.environ.get(ARTIFACTS_ENV) else None,
@@ -1402,6 +1783,11 @@ def _start(args, error):
         build=os.environ.get(BUILD_ID_ENV),
         job=os.environ.get(JOB_NAME_ENV),
         publish=not args.no_publish,
+        refresh_fixtures=not args.no_fixture_refresh,
+        # The scheduled pass over the pool, and no other mode: a hand run
+        # on one project (a dev project, or a branch proved on a leased one)
+        # must not be given the pool's requirements, or a branch's lists.
+        backfill=args.all and not args.no_requirements_backfill,
     )
     try:
         run.require_main_readable()

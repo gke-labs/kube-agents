@@ -6,22 +6,518 @@ unparseable or unreadable state fails safe), the comma-or-space splitting
 behind --custom-roles, and the API_SERVER_KEY guard in the tfvars generator.
 """
 
+import atexit
+import base64
 import datetime
+import functools
 import json
+import os
 import pathlib
 import re
+import select
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 
-from tests.testing.common import create_minimal_tools_bin, get_isolated_test_env
+import yaml
+
+from tests.testing.common import (
+    NOTES_PROBE_TEMPLATE,
+    chart_with_notes_probe,
+    create_minimal_tools_bin,
+    get_isolated_test_env,
+)
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _INSTALLER_COMMON = _REPO_ROOT / "scripts" / "installer" / "installer_common.sh"
 _GKE_DNS_ENDPOINT = _REPO_ROOT / "scripts" / "installer" / "gke_dns_endpoint.sh"
+
+_BASH_BIN = shutil.which("bash") or "/bin/bash"
+_ENV_BASH_SHEBANG = "#!/usr/bin/env bash\n"
+# Linux's BINPRM_BUF_SIZE caps shebang lines at 128 bytes; stay well under it.
+_SHEBANG_PATH_MAX_LEN = 100
+_BASH_SHEBANG = (
+    f"#!{_BASH_BIN}\n"
+    if len(_BASH_BIN) <= _SHEBANG_PATH_MAX_LEN and not any(c.isspace() for c in _BASH_BIN)
+    else _ENV_BASH_SHEBANG
+)
+_WORKER_DIR_PREFIX = "kube-agents-bash-worker-"
+_WORKER_READY_LINE = "READY"
+_WORKER_DONE_PREFIX = "DONE "
+_WORKER_REQ_FILENAME = "req.sh"
+_WORKER_OUT_FILENAME = "out"
+_WORKER_ERR_FILENAME = "err"
+_WORKER_STARTUP_ERR_FILENAME = "startup.err"
+_WORKER_VARS_BEFORE_FILENAME = "vars_before"
+_WORKER_VARS_AFTER_FILENAME = "vars_after"
+_WORKER_VARS_RO_FILENAME = "vars_ro"
+_WORKER_START_TIMEOUT_SECONDS = 30.0
+_WORKER_CALL_TIMEOUT_SECONDS = 60.0
+_WORKER_CLOSE_GRACE_SECONDS = 2.0
+_WORKER_TERM_GRACE_SECONDS = 2.0
+_WORKER_READ_CHUNK_BYTES = 4096
+_WORKER_DONE_FIELDS = 2
+_WORKER_INLINE_STATE_MAX_BYTES = 32768
+_ENV_STUB_USAGE_EXIT = 125
+_WORKER_DEFAULT_PREFIX = "DEFAULT_"
+_WORKER_PATH_VAR = "PATH"
+_WORKER_FN_STUB_BINS = frozenset({"gcloud", "kubectl", "helm"})
+_BASH_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+_READONLY_VAR_RE = re.compile(
+    r"^(?:declare\s+-[a-zA-Z]*r[a-zA-Z]*|readonly(?:\s+-[a-zA-Z]+)*)\s+([A-Za-z_][A-Za-z0-9_]*)(?:=|$)"
+)
+_BASH_SPECIAL_VARS = frozenset(
+    {
+        "PWD",
+        "OLDPWD",
+        "SHLVL",
+        "_",
+        "UID",
+        "EUID",
+        "PPID",
+        "BASHOPTS",
+        "SHELLOPTS",
+        "BASHPID",
+        "RANDOM",
+        "SECONDS",
+        "LINENO",
+        "IFS",
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "__ka_common",
+        "__ka_dir",
+        "__ka_seq",
+        "__ka_req",
+        "KUBE_AGENTS_INSTALL_DEFAULTS",
+    }
+)
+# Bash 3.2-compatible persistent worker loop: sources installer_common.sh once
+# under `set -u`, then runs each test request inside a plain `( ... )` subshell
+# (never on the left of `||`, which would suppress `set -e` and ERR traps inside
+# the subshell) with stdin from /dev/null and stdout/stderr redirected to per-call
+# regular files so large outputs never block a pipe buffer.
+_WORKER_SCRIPT = (
+    '__ka_common="$1"\n'
+    '__ka_dir="$2"\n'
+    "shift 2\n"
+    f'compgen -v >"${{__ka_dir}}/{_WORKER_VARS_BEFORE_FILENAME}"\n'
+    "set -u\n"
+    f'if ! . "$__ka_common" >/dev/null 2>"${{__ka_dir}}/{_WORKER_STARTUP_ERR_FILENAME}"; then\n'
+    "  exit 1\n"
+    "fi\n"
+    "set +u\n"
+    "unset __ka_common\n"
+    f'compgen -v >"${{__ka_dir}}/{_WORKER_VARS_AFTER_FILENAME}"\n'
+    f'readonly -p >"${{__ka_dir}}/{_WORKER_VARS_RO_FILENAME}"\n'
+    # Every python3 invocation in installer_common.sh uses stdlib modules only;
+    # skipping user/site-packages startup via -sS trims per-call interpreter cost
+    # while `command python3` still honours PATH stubs (e.g. python_noise tests).
+    # Uses ${1+"$@"} for bash 3.2 `set -u` safety when called with zero args.
+    # A test asserting that `python3` is absent from PATH must `unset -f python3`
+    # or run via fresh subprocess.run.
+    'python3() { command python3 -sS ${1+"$@"}; }\n'
+    f"printf '{_WORKER_READY_LINE}\\n'\n"
+    "while IFS= read -r __ka_seq; do\n"
+    "  (\n"
+    f'    __ka_req="${{__ka_dir}}/{_WORKER_REQ_FILENAME}"\n'
+    "    unset __ka_dir __ka_seq\n"
+    '    . "$__ka_req"\n'
+    f'  ) </dev/null >"${{__ka_dir}}/{_WORKER_OUT_FILENAME}" 2>"${{__ka_dir}}/{_WORKER_ERR_FILENAME}"\n'
+    f"  printf '{_WORKER_DONE_PREFIX}%s %s\\n' \"$__ka_seq\" \"$?\"\n"
+    "done\n"
+)
+
+
+def _stub_executable_text(content):
+    """Replace `#!/usr/bin/env bash` with the resolved bash path when safe.
+
+    Avoids an extra `/usr/bin/env` exec per stub call while still invoking the
+    exact `bash` first on PATH (including macOS bash-floor CI's bash 3.2).
+    """
+    if content.startswith(_ENV_BASH_SHEBANG):
+        return _BASH_SHEBANG + content[len(_ENV_BASH_SHEBANG):]
+    return content
+
+
+def _bash_stub_function(name, script_body):
+    """Wrap a bash stub body in a subshell-bodied shell function.
+
+    Resets shell options and ERR trap inside the subshell so the stub matches a
+    standalone `#!/usr/bin/env bash` script even when the caller enabled
+    `set -u`, `set -e`, `set -E`, `set -f`, or `pipefail`. Leaves `body`
+    unindented so heredoc terminators remain at column 0.
+    """
+    body = script_body
+    if body.startswith(_ENV_BASH_SHEBANG):
+        body = body[len(_ENV_BASH_SHEBANG):]
+    if body and not body.endswith("\n"):
+        body += "\n"
+    return (
+        f"{name}() (\n"
+        "  set +euEf\n"
+        "  set +o pipefail\n"
+        "  trap - ERR\n"
+        "  IFS=$' \\t\\n'\n"
+        f"{body}"
+        ")\n"
+    )
+
+
+def _env_stub_function(log_argv=False):
+    """Build a POSIX/BSD-faithful `env` shell-function stub.
+
+    Parses options (`-u VAR`, `--`) strictly before any `NAME=VALUE` operand,
+    then valid identifier `NAME=VALUE` assignments, then dispatches to `"$@"`,
+    exiting `_ENV_STUB_USAGE_EXIT` (125) on malformed usage, unknown flags,
+    options after assignments, invalid assignment names, or missing command.
+    """
+    rc = _ENV_STUB_USAGE_EXIT
+    log_line = 'echo "ENV-ARGV:$*" >>"$SCOPE_PROBE_LOG"\n' if log_argv else ""
+    body = (
+        f"{log_line}"
+        "while [ $# -gt 0 ]; do\n"
+        '  case "$1" in\n'
+        "    -u)\n"
+        f"      [ $# -ge 2 ] || exit {rc}\n"
+        f'      case "$2" in "" | [0-9]* | *[!A-Za-z0-9_]*) exit {rc} ;; esac\n'
+        f'      unset "$2" || exit {rc}\n'
+        "      shift 2\n"
+        "      ;;\n"
+        "    --)\n"
+        "      shift\n"
+        "      break\n"
+        "      ;;\n"
+        f"    -*) exit {rc} ;;\n"
+        "    *) break ;;\n"
+        "  esac\n"
+        "done\n"
+        "while [ $# -gt 0 ]; do\n"
+        '  case "$1" in\n'
+        "    *=*)\n"
+        '      __k="${1%%=*}"\n'
+        f'      case "$__k" in "" | [0-9]* | *[!A-Za-z0-9_]*) exit {rc} ;; esac\n'
+        f'      export "${{__k}}=${{1#*=}}" || exit {rc}\n'
+        "      shift\n"
+        "      ;;\n"
+        "    *) break ;;\n"
+        "  esac\n"
+        "done\n"
+        f"[ $# -gt 0 ] || exit {rc}\n"
+        f'case "$1" in -*) exit {rc} ;; esac\n'
+        '"$@"\n'
+    )
+    return _bash_stub_function("env", body)
+
+
+def _drain_stdout_eof(proc, timeout_seconds):
+    """Wait up to `timeout_seconds` for `proc.stdout` to hit EOF without reaping `proc`."""
+    if proc.stdout is None or proc.stdout.closed:
+        return
+    fd = proc.stdout.fileno()
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        try:
+            ready, _, _ = select.select([fd], [], [], remaining)
+        except (OSError, ValueError):
+            return
+        if not ready:
+            return
+        try:
+            chunk = os.read(fd, _WORKER_READ_CHUNK_BYTES)
+        except OSError:
+            return
+        if not chunk:
+            return
+
+
+def _killpg_quiet(pgid, sig):
+    """Send `sig` to process group `pgid`, ignoring exited/zombie-only groups.
+
+    Linux raises ProcessLookupError (ESRCH) once a group is gone, while Darwin
+    raises PermissionError (EPERM) when only the unreaped zombie leader remains.
+    """
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _terminate_proc_group(proc, grace_seconds):
+    """Terminate and reap a session-leader child process and all its descendants.
+
+    Always sends SIGKILL to the process group before reaping `proc` so `proc.pid`
+    pins the PGID until every SIGTERM-ignoring or detached descendant is gone.
+    """
+    if proc.returncode is not None:
+        return
+    try:
+        _killpg_quiet(proc.pid, signal.SIGTERM)
+        _drain_stdout_eof(proc, grace_seconds)
+        _killpg_quiet(proc.pid, signal.SIGKILL)
+    finally:
+        try:
+            proc.wait(timeout=grace_seconds)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+class _InstallerCommonBashWorker:
+    """Persistent bash worker that sources installer_common.sh once and runs
+    each test snippet inside an isolated `( ... )` subshell."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc = None
+        self._dir = None
+        self._base_env = None
+        self._reserved_vars = frozenset()
+        self._seq = 0
+        self._buf = bytearray()
+
+    def _ensure_started(self):
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        if self._proc is not None:
+            self._kill_and_reset()
+        worker_dir = pathlib.Path(tempfile.mkdtemp(prefix=_WORKER_DIR_PREFIX))
+        base_env = get_isolated_test_env()
+        try:
+            proc = subprocess.Popen(
+                ["bash", "-c", _WORKER_SCRIPT, "bash", str(_INSTALLER_COMMON), str(worker_dir)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=base_env,
+                cwd=str(_REPO_ROOT),
+                start_new_session=True,
+            )
+        except Exception:
+            shutil.rmtree(worker_dir, ignore_errors=True)
+            raise
+        self._proc = proc
+        self._dir = worker_dir
+        self._base_env = base_env
+        self._buf.clear()
+        ready = self._read_line(_WORKER_START_TIMEOUT_SECONDS)
+        if ready != _WORKER_READY_LINE:
+            try:
+                _terminate_proc_group(self._proc, _WORKER_TERM_GRACE_SECONDS)
+                startup_err_path = worker_dir / _WORKER_STARTUP_ERR_FILENAME
+                startup_err = (
+                    startup_err_path.read_text(encoding="utf-8", errors="replace")
+                    if startup_err_path.exists()
+                    else ""
+                )
+            finally:
+                self._cleanup_after_exit()
+            raise RuntimeError(
+                f"installer_common.sh bash worker failed to start (ready={ready!r}): {startup_err}"
+            )
+        try:
+            before = set((worker_dir / _WORKER_VARS_BEFORE_FILENAME).read_text().splitlines())
+            after = set((worker_dir / _WORKER_VARS_AFTER_FILENAME).read_text().splitlines())
+            ro_vars = {
+                m.group(1)
+                for line in (worker_dir / _WORKER_VARS_RO_FILENAME).read_text().splitlines()
+                if (m := _READONLY_VAR_RE.match(line))
+            }
+        except Exception:
+            self._kill_and_reset()
+            raise
+        self._reserved_vars = frozenset((after - before) | ro_vars | _BASH_SPECIAL_VARS)
+
+    def _read_line(self, timeout):
+        fd = self._proc.stdout.fileno()
+        deadline = time.monotonic() + timeout
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._buf[:nl]).decode("utf-8", errors="replace")
+                del self._buf[: nl + 1]
+                return line
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                return None
+            chunk = os.read(fd, _WORKER_READ_CHUNK_BYTES)
+            if not chunk:
+                return ""
+            self._buf.extend(chunk)
+
+    def _env_diff(self, target_env):
+        removed = [k for k in self._base_env if k not in target_env]
+        changed = {k: v for k, v in target_env.items() if self._base_env.get(k) != v}
+        for key in removed:
+            if not _BASH_IDENT_RE.match(key) or key in self._reserved_vars or key.startswith(_WORKER_DEFAULT_PREFIX):
+                return None
+        for key, val in changed.items():
+            if (
+                not _BASH_IDENT_RE.match(key)
+                or key in self._reserved_vars
+                or key.startswith(_WORKER_DEFAULT_PREFIX)
+                or "\x00" in val
+            ):
+                return None
+        return removed, changed
+
+    def _run_fresh(self, body, target_env, target_cwd, args, timeout):
+        cmd = ["bash", "-c", f'source "{_INSTALLER_COMMON}"\n{body}']
+        if args:
+            cmd.extend(["_", *args])
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            env=target_env,
+            cwd=target_cwd,
+            timeout=timeout,
+        )
+
+    def run(self, body, env=None, cwd=None, args=(), timeout=_WORKER_CALL_TIMEOUT_SECONDS):
+        target_env = get_isolated_test_env() if env is None else env
+        target_cwd = str(_REPO_ROOT) if cwd is None else str(cwd)
+        with self._lock:
+            self._ensure_started()
+            diff = self._env_diff(target_env)
+            if diff is None:
+                return self._run_fresh(body, target_env, target_cwd, args, timeout)
+            removed, changed = diff
+            preamble = ["unset __ka_req"]
+            if removed:
+                preamble.append("unset " + " ".join(removed))
+            for key, val in changed.items():
+                preamble.append(f"export {key}={shlex.quote(val)}")
+            if _WORKER_PATH_VAR in changed:
+                preamble.append("hash -r")
+            if target_cwd != str(_REPO_ROOT):
+                preamble.append(f"CDPATH= cd -- {shlex.quote(target_cwd)} || exit 1")
+            if args:
+                preamble.append("set -- " + " ".join(shlex.quote(a) for a in args))
+            preamble.append(body)
+            req_text = "\n".join(preamble)
+            if not req_text.endswith("\n"):
+                req_text += "\n"
+            req_path = self._dir / _WORKER_REQ_FILENAME
+            out_path = self._dir / _WORKER_OUT_FILENAME
+            err_path = self._dir / _WORKER_ERR_FILENAME
+            req_path.write_text(req_text)
+            self._seq += 1
+            expected_seq = str(self._seq)
+            try:
+                self._proc.stdin.write(f"{expected_seq}\n".encode("ascii"))
+                self._proc.stdin.flush()
+            except OSError:
+                self._kill_and_reset()
+                raise
+            line = self._read_line(timeout)
+            if line is None:
+                try:
+                    _terminate_proc_group(self._proc, _WORKER_TERM_GRACE_SECONDS)
+                    out_text = (
+                        out_path.read_text(encoding="utf-8", errors="replace")
+                        if out_path.exists()
+                        else ""
+                    )
+                    err_text = (
+                        err_path.read_text(encoding="utf-8", errors="replace")
+                        if err_path.exists()
+                        else ""
+                    )
+                finally:
+                    self._cleanup_after_exit()
+                raise subprocess.TimeoutExpired(
+                    cmd=["bash", "-c", body], timeout=timeout, output=out_text, stderr=err_text
+                )
+            if not line.startswith(_WORKER_DONE_PREFIX):
+                self._kill_and_reset()
+                raise RuntimeError(f"installer_common.sh bash worker protocol error: {line!r}")
+            parts = line[len(_WORKER_DONE_PREFIX):].split()
+            if len(parts) != _WORKER_DONE_FIELDS or parts[0] != expected_seq:
+                self._kill_and_reset()
+                raise RuntimeError(
+                    f"installer_common.sh bash worker sequence mismatch: got {line!r}, expected seq {expected_seq}"
+                )
+            rc = int(parts[1])
+            out_text = out_path.read_text() if out_path.exists() else ""
+            err_text = err_path.read_text() if err_path.exists() else ""
+            return subprocess.CompletedProcess(
+                args=["bash", "-c", body],
+                returncode=rc,
+                stdout=out_text,
+                stderr=err_text,
+            )
+
+    def _cleanup_after_exit(self):
+        if self._proc is not None:
+            for stream in (self._proc.stdin, self._proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            self._proc = None
+        if self._dir is not None:
+            shutil.rmtree(self._dir, ignore_errors=True)
+            self._dir = None
+        self._buf.clear()
+
+    def _kill_and_reset(self):
+        try:
+            if self._proc is not None:
+                _terminate_proc_group(self._proc, _WORKER_TERM_GRACE_SECONDS)
+        finally:
+            self._cleanup_after_exit()
+
+    def close(self):
+        with self._lock:
+            try:
+                if self._proc is not None:
+                    if self._proc.stdin is not None:
+                        try:
+                            self._proc.stdin.close()
+                        except OSError:
+                            pass
+                    # Wait for the worker to exit on stdin EOF without reaping yet,
+                    # then SIGKILL its PGID before proc.wait() frees the PID so any
+                    # detached or SIGTERM-ignoring descendants cannot outlive close().
+                    try:
+                        _drain_stdout_eof(self._proc, _WORKER_CLOSE_GRACE_SECONDS)
+                        if self._proc.returncode is None:
+                            _killpg_quiet(self._proc.pid, signal.SIGKILL)
+                    finally:
+                        if self._proc.returncode is None:
+                            try:
+                                self._proc.wait(timeout=_WORKER_TERM_GRACE_SECONDS)
+                            except subprocess.TimeoutExpired:
+                                pass
+            finally:
+                self._cleanup_after_exit()
+
+
+_INSTALLER_WORKER = _InstallerCommonBashWorker()
+
+
+def _close_bash_worker():
+    _INSTALLER_WORKER.close()
+
+
+atexit.register(_close_bash_worker)
+
+
+def tearDownModule():
+    _close_bash_worker()
 
 # The two ERR-trap tests below are real only on a bash that runs an inherited
 # ERR trap inside a `$(...)` whose failure the caller handles: bash 3.2 does,
@@ -37,6 +533,7 @@ _INHERITED_TRAP_PROBE = (
 )
 
 
+@functools.lru_cache(maxsize=1)
 def _bash_runs_inherited_err_trap_in_substitution():
     proc = subprocess.run(["bash", "-c", _INHERITED_TRAP_PROBE], capture_output=True, text=True)
     return "FIRED" in proc.stderr
@@ -179,10 +676,13 @@ class InstallerCommonTest(unittest.TestCase):
     ):
         """Source installer_common.sh with print stubs and run `script`.
 
-        A stub `gcloud` on PATH prints `gcloud_stdout` (when given) and exits
-        `gcloud_exit` for `storage cat` calls on the state object;
-        `clusters describe` runs `describe_stub` (default: exit 1, meaning
-        the cluster does not exist).
+        Stubs `gcloud` and `kubectl` as subshell-bodied bash functions in the
+        fast path, falling back to executables on PATH when `env` overrides
+        `PATH`, `kubectl_script` uses a non-`#!/usr/bin/env bash` shebang, or
+        `gcloud_stdout` exceeds `_WORKER_INLINE_STATE_MAX_BYTES`. The `gcloud`
+        stub prints `gcloud_stdout` (when given) and exits `gcloud_exit` for
+        `storage cat` calls on the state object; `clusters describe` runs
+        `describe_stub` (default: exit 1, meaning the cluster does not exist).
 
         `gcloud_extra_cases` is spliced in ahead of those arms, for a caller
         that needs to answer a subcommand none of them match — `get-credentials`
@@ -196,30 +696,89 @@ class InstallerCommonTest(unittest.TestCase):
                 "ERROR: (gcloud.storage.cat) The following URLs matched no objects or files"
                 if gcloud_exit else ""
             )
+        get_cred_case = (
+            f'  *"clusters get-credentials"*) {get_credentials_stub} ;;\n'
+            if get_credentials_stub
+            else ""
+        )
+        overrides = {
+            "PROJECT_ID": "test-project",
+            "CLUSTER_NAME": "test-cluster",
+            "REGION": "us-central1",
+            # The generator reads both as ${VAR:-}, so empty is unset;
+            # a developer's exported memory mode must not steer a test.
+            "MEMORY": "",
+            "MEMORY_PROVIDER": "",
+            # Same reasoning, and the same ${VAR:-} read in
+            # write_tfvars_from_state. get_isolated_test_env already strips CI
+            # variables and SEEDED_INSTALLER_ENV_KEYS, and these blanks also
+            # insulate non-seeded keys (MEMORY, SCOPED_SA_POOL_MAX_ACCOUNTS,
+            # PLATFORM_AGENT_STORAGE_SIZE, PLATFORM_AGENT_SIZING_PROFILE) and
+            # guard the seeded ones defensively so a shell export never steers
+            # a case. Blanking is "unset" here: `:-` takes the default for an
+            # empty value as well as an absent one.
+            "ENABLE_DRIFT_DETECTOR": "",
+            # Same again for the scoped pool's two keys, read as
+            # ${VAR:-} and refused (rc=1, no tfvars) on a malformed
+            # value: a shell exporting SCOPED_SA_POOL_MAX_ACCOUNTS=0
+            # would otherwise fail every generator case that does not
+            # set them, and SCOPED_SA_POOL_ENABLED=true would arm the
+            # pool in every file the cases read.
+            "SCOPED_SA_POOL_ENABLED": "",
+            "SCOPED_SA_POOL_MAX_ACCOUNTS": "",
+            "WEB_CONSOLE_ENABLED": "",
+            "ACCEPT_NO_NETWORK_POLICY": "",
+            # And the data volume size and sizing profile, refused when malformed.
+            "PLATFORM_AGENT_STORAGE_SIZE": "",
+            "PLATFORM_AGENT_SIZING_PROFILE": "",
+            "CHAT_PROJECT_ID": "",
+            "CHAT_MANAGE_PROJECT": "",
+            **(env or {}),
+        }
+        use_fn_stubs = (
+            (kubectl_script is None or kubectl_script.startswith(_ENV_BASH_SHEBANG))
+            and _WORKER_PATH_VAR not in (env or {})
+        )
+        if use_fn_stubs and (gcloud_stdout is None or len(gcloud_stdout) <= _WORKER_INLINE_STATE_MAX_BYTES):
+            state_emit = "" if gcloud_stdout is None else f"printf '%s' {shlex.quote(gcloud_stdout)}\n"
+            gcloud_body = (
+                'case "$*" in\n'
+                f"{gcloud_extra_cases}"
+                f'  *"clusters describe"*) {describe_stub} ;;\n'
+                f"{get_cred_case}"
+                f'  *"keys versions list"*) printf \'%s\' {shlex.quote(kms_versions)}; exit 0 ;;\n'
+                f'  *"service-accounts describe"*) {sa_describe_stub} ;;\n'
+                f'  *"service-accounts list"*) {sa_list_stub} ;;\n'
+                "esac\n"
+                f"printf '%s' {shlex.quote(gcloud_stderr)} >&2\n"
+                f"{state_emit}"
+                f"exit {gcloud_exit}\n"
+            )
+            stubs = (
+                _bash_stub_function("gcloud", gcloud_body)
+                + _bash_stub_function("kubectl", kubectl_script or "exit 1\n")
+            )
+            full_env = get_isolated_test_env(overrides=overrides)
+            return _INSTALLER_WORKER.run(f"set -u\n{_PRINT_STUBS}\n{stubs}{script}", env=full_env)
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = pathlib.Path(tmp) / "bin"
             bin_dir.mkdir()
             state_file = pathlib.Path(tmp) / "default.tfstate"
             if gcloud_stdout is not None:
                 state_file.write_text(gcloud_stdout)
-            get_cred_case = (
-                f"  *\"clusters get-credentials\"*) {get_credentials_stub} ;;\n"
-                if get_credentials_stub
-                else ""
-            )
             gcloud = bin_dir / "gcloud"
             gcloud.write_text(
-                "#!/usr/bin/env bash\n"
+                f"{_BASH_SHEBANG}"
                 'case "$*" in\n'
                 f"{gcloud_extra_cases}"
-                f"  *\"clusters describe\"*) {describe_stub} ;;\n"
+                f'  *"clusters describe"*) {describe_stub} ;;\n'
                 f"{get_cred_case}"
-                f"  *\"keys versions list\"*) printf '%s' '{kms_versions}'; exit 0 ;;\n"
-                f"  *\"service-accounts describe\"*) {sa_describe_stub} ;;\n"
-                f"  *\"service-accounts list\"*) {sa_list_stub} ;;\n"
+                f'  *"keys versions list"*) printf \'%s\' {shlex.quote(kms_versions)}; exit 0 ;;\n'
+                f'  *"service-accounts describe"*) {sa_describe_stub} ;;\n'
+                f'  *"service-accounts list"*) {sa_list_stub} ;;\n'
                 "esac\n"
-                f"printf '%s' '{gcloud_stderr}' >&2\n"
-                f"[ -f '{state_file}' ] && cat '{state_file}'\n"
+                f"printf '%s' {shlex.quote(gcloud_stderr)} >&2\n"
+                f"[ -f {shlex.quote(str(state_file))} ] && cat {shlex.quote(str(state_file))}\n"
                 f"exit {gcloud_exit}\n"
             )
 
@@ -228,52 +787,10 @@ class InstallerCommonTest(unittest.TestCase):
             # live Secret when it can, and a developer's real kube context
             # must never answer a unit test.
             kubectl = bin_dir / "kubectl"
-            kubectl.write_text(kubectl_script or "#!/usr/bin/env bash\nexit 1\n")
+            kubectl.write_text(_stub_executable_text(kubectl_script or f"{_BASH_SHEBANG}exit 1\n"))
             kubectl.chmod(kubectl.stat().st_mode | stat.S_IEXEC)
-            full_env = get_isolated_test_env(
-                overrides={
-                    "PROJECT_ID": "test-project",
-                    "CLUSTER_NAME": "test-cluster",
-                    "REGION": "us-central1",
-                    # The generator reads both as ${VAR:-}, so empty is unset;
-                    # a developer's exported memory mode must not steer a test.
-                    "MEMORY": "",
-                    "MEMORY_PROVIDER": "",
-                    # Same reasoning, and the same ${VAR:-} read in
-                    # write_tfvars_from_state. get_isolated_test_env filters
-                    # the CI names and nothing else, so without this a shell
-                    # exporting ENABLE_DRIFT_DETECTOR=false reaches every case
-                    # that does not set it -- including the arm below that
-                    # asserts the drift keys are written when nobody asks.
-                    # Blanking it is "unset", which that arm wants: `:-` takes
-                    # the default for an empty value as well as an absent one.
-                    "ENABLE_DRIFT_DETECTOR": "",
-                    # Same again for the scoped pool's two keys, read as
-                    # ${VAR:-} and refused (rc=1, no tfvars) on a malformed
-                    # value: a shell exporting SCOPED_SA_POOL_MAX_ACCOUNTS=0
-                    # would otherwise fail every generator case that does not
-                    # set them, and SCOPED_SA_POOL_ENABLED=true would arm the
-                    # pool in every file the cases read.
-                    "SCOPED_SA_POOL_ENABLED": "",
-                    "SCOPED_SA_POOL_MAX_ACCOUNTS": "",
-                    # And the mode, refused on a value outside the CRD's enum.
-                    "PLATFORM_AGENT_MODE": "",
-                    "WEB_CONSOLE_ENABLED": "",
-                    "ACCEPT_NO_NETWORK_POLICY": "",
-                    # And the data volume size, refused when malformed.
-                    "PLATFORM_AGENT_STORAGE_SIZE": "",
-                    **(env or {}),
-                },
-                bin_dir=str(bin_dir),
-            )
-            body = f'set -u\n{_PRINT_STUBS}\nsource "{_INSTALLER_COMMON}"\n{script}'
-            return subprocess.run(
-                ["bash", "-c", body],
-                capture_output=True,
-                text=True,
-                env=full_env,
-                cwd=str(_REPO_ROOT),
-            )
+            full_env = get_isolated_test_env(overrides=overrides, bin_dir=str(bin_dir))
+            return _INSTALLER_WORKER.run(f"set -u\n{_PRINT_STUBS}\n{script}", env=full_env)
 
     # ── tf_state_has_cluster: the create_cluster re-run probe ────────────────
 
@@ -440,7 +957,7 @@ class InstallerCommonTest(unittest.TestCase):
         """The ingress and the consumer travel together, on every truthy
         spelling install.env accepts.
 
-        The composition's helm_release precondition refuses
+        The composition's values-output precondition refuses
         enable_drift_detector without enable_drift_pubsub, so one key here has
         to produce both. The spellings are the point of the loop: every other
         boolean in this generator reaches is_truthy through hcl_bool, and a
@@ -473,6 +990,24 @@ class InstallerCommonTest(unittest.TestCase):
                 content = self._drift_tfvars(ENABLE_DRIFT_DETECTOR=value)
                 self.assertNotIn("enable_drift_pubsub", content)
                 self.assertNotIn("enable_drift_detector", content)
+
+    # ── the calendar-mode advice role: always written, off unless asked ──────
+
+    def test_tfvars_writes_the_calendar_mode_advice_key_on_and_off(self):
+        """ENABLE_CALENDAR_MODE_ADVICE reaches enable_calendar_mode_advice the
+        way enable_gke_backup_plan does: always written, so the key absent from
+        install.env reads false and a later apply deletes the role, and every
+        truthy spelling install.env accepts turns it on.
+        """
+        for value in ("true", "True", "yes", "1", "on"):
+            with self.subTest(value=value):
+                content = self._drift_tfvars(ENABLE_CALENDAR_MODE_ADVICE=value)
+                self.assertIn("enable_calendar_mode_advice = true", content)
+        for value in ("false", "no", "0", "off", ""):
+            with self.subTest(value=repr(value)):
+                content = self._drift_tfvars(ENABLE_CALENDAR_MODE_ADVICE=value)
+                self.assertIn("enable_calendar_mode_advice = false", content)
+                self.assertNotIn("enable_calendar_mode_advice = true", content)
 
     def test_tfvars_writes_both_drift_keys_when_nobody_says_anything(self):
         """Saying nothing provisions the trio, which is what flipping
@@ -545,6 +1080,22 @@ class InstallerCommonTest(unittest.TestCase):
             self.assertIn("enable_drift_pubsub   = true", content)
             self.assertIn("enable_drift_detector = true", content)
             self.assertNotIn("exported-project", content)
+
+    def test_tfvars_names_the_minter_key_to_adopt_and_to_share(self):
+        """MINTER_ADOPT_KEY (an explicitly named unlabelled key) and MINTER_SHARED_KEY reach lifecycle.sh (#3504)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = pathlib.Path(tmp) / "terraform.tfvars"
+            proc = self._run(
+                f'write_tfvars_from_state "{dest}"; echo "rc=$?"',
+                env={"API_SERVER_KEY": "k", "GITOPS_ORG": "o", "GITOPS_REPO": "r", "GITHUB_APP_ID": "7",
+                     "KMS_KEYRING": "ring", "KMS_KEY": "key", "MINTER_ADOPT_KEY": "ring/key",
+                     "MINTER_SHARED_KEY": "other-ring/other-key"},
+                describe_stub=_autopilot_describe_stub(),
+            )
+            self.assertIn("rc=0", proc.stdout, proc.stderr)
+            content = dest.read_text()
+            self.assertIn('github_minter_adopt_unlabelled_kms_key = "ring/key"', content)
+            self.assertIn('github_minter_shared_kms_key = "other-ring/other-key"', content)
 
     # ── the web console switch ───────────────────────────────────────────────
 
@@ -783,6 +1334,19 @@ class InstallerCommonTest(unittest.TestCase):
         self.assertIn("kubeagents-platform-gsa", proc.stderr)
         self.assertIn("PLATFORM_AGENT_GSA_NAME", proc.stderr)
 
+    def test_a_foreign_minter_gsa_is_named_by_its_owner(self):
+        """The minter GSA's description names the install that owns it (#3504)."""
+        stub = ('if [[ "$*" == *"value(description)"* ]]; then '
+                'echo "kube-agents GitHub token minter for install cluster-a/kubeagents-system"; fi; exit 0')
+        proc = self._run(
+            self._SHOW_REMEDY,
+            gcloud_exit=1,
+            sa_describe_stub=stub,
+            env={"TFVARS_ENABLE_GITHUB_MINTER": "true"},
+        )
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("Its description names its owner: kube-agents GitHub token minter for install cluster-a/kubeagents-system", proc.stderr)
+
     def test_service_account_ownership_stands_down_when_state_is_unreadable(self):
         # A transient GCS failure is not "no state": refusing on it would tell a
         # healthy install to delete its own account.
@@ -915,6 +1479,49 @@ class InstallerCommonTest(unittest.TestCase):
         self.assertIn("rc=1", proc.stdout, proc.stderr)
         self.assertIn("LITELLM_GSA_NAME", proc.stderr)
 
+    def test_service_account_ownership_covers_the_chat_gsa_in_the_chat_project(self):
+        stub = '[[ "$*" == *"kubeagents-chat-gsa@workspace-chat-proj.iam.gserviceaccount.com"* && "$*" == *"--project workspace-chat-proj"* ]] && exit 0; exit 1'
+        proc = self._run(
+            'check_service_account_ownership; echo "rc=$?"',
+            gcloud_exit=1, sa_describe_stub=stub,
+        )
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        proc = self._run(
+            'check_service_account_ownership; echo "rc=$?"',
+            gcloud_exit=1, sa_describe_stub=stub,
+            env={
+                "GOOGLE_CHAT_ENABLED": "true",
+                "CHAT_PROJECT_ID": "workspace-chat-proj",
+                "CHAT_MANAGE_PROJECT": "false",
+            },
+        )
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        proc = self._run(
+            self._SHOW_REMEDY,
+            gcloud_exit=1, sa_describe_stub=stub,
+            env={
+                "GOOGLE_CHAT_ENABLED": "true",
+                "CHAT_PROJECT_ID": "workspace-chat-proj",
+            },
+        )
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("CHAT_GSA_NAME", proc.stderr)
+        self.assertIn("already exists in project 'workspace-chat-proj'", proc.stderr)
+        self.assertIn("--project workspace-chat-proj", proc.stderr)
+        custom_stub = '[[ "$*" == *"custom-chat-gsa@workspace-chat-proj.iam.gserviceaccount.com"* && "$*" == *"--project workspace-chat-proj"* ]] && exit 0; exit 1'
+        proc = self._run(
+            self._SHOW_REMEDY,
+            gcloud_exit=1, sa_describe_stub=custom_stub,
+            env={
+                "GOOGLE_CHAT_ENABLED": "true",
+                "CHAT_PROJECT_ID": "workspace-chat-proj",
+                "CHAT_GSA_NAME": "custom-chat-gsa",
+            },
+        )
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("custom-chat-gsa", proc.stderr)
+        self.assertIn("CHAT_GSA_NAME", proc.stderr)
+
     # A `service-accounts list` stub that answers only a filter carrying this
     # install's marker, the way the real API applies the --filter: a member
     # whose description names another install's agent is never listed.
@@ -1004,18 +1611,8 @@ class InstallerCommonTest(unittest.TestCase):
         env = get_isolated_test_env(overrides={} if home is None else {"HOME": home})
         if home is None:
             env.pop("HOME", None)
-        body = (
-            f"set -u\n{_PRINT_STUBS}\n"
-            f'source "{_INSTALLER_COMMON}"\n'
-            f'expand_tilde_path "{path}"'
-        )
-        return subprocess.run(
-            ["bash", "-c", body],
-            capture_output=True,
-            text=True,
-            env=env,
-            cwd=str(_REPO_ROOT),
-        )
+        body = f'set -u\n{_PRINT_STUBS}\nexpand_tilde_path "{path}"'
+        return _INSTALLER_WORKER.run(body, env=env)
 
     def test_expand_tilde_path_resolves_a_leading_tilde(self):
         for path, expected in (("~/app.pem", "/home/me/app.pem"), ("~", "/home/me")):
@@ -1285,6 +1882,65 @@ class InstallerCommonTest(unittest.TestCase):
                         self.assertIn("install.env", proc.stderr + proc.stdout)
                         self.assertFalse(dest.exists(), "no tfvars is written for a value Terraform would refuse")
 
+    # LITELLM_BUDGET_USD and LITELLM_BUDGET_PERIOD are in SEEDED_INSTALLER_ENV_KEYS,
+    # so a developer's own exported value never reaches these runs.
+    def test_tfvars_carry_litellm_budget_only_while_it_is_on(self):
+        # Off (unset, empty, 0 or 0.0) writes no litellm_budget line at all, so
+        # an install without a ceiling keeps the file it had, whatever a
+        # leftover period says; on, the amount is a bare HCL number and the
+        # period a string, the default 1d when empty.
+        with tempfile.TemporaryDirectory() as out_dir:
+            dest = pathlib.Path(out_dir) / "terraform.tfvars"
+            for env, expected in (
+                ({}, None),
+                ({"LITELLM_BUDGET_USD": "0"}, None),
+                ({"LITELLM_BUDGET_USD": "0.0", "LITELLM_BUDGET_PERIOD": "not-a-duration"}, None),
+                ({"LITELLM_BUDGET_USD": "25"}, 'litellm_budget = { usd = 25, period = "1d" }\n'),
+                ({"LITELLM_BUDGET_USD": "0.01"}, 'litellm_budget = { usd = 0.01, period = "1d" }\n'),
+                ({"LITELLM_BUDGET_USD": "2.50", "LITELLM_BUDGET_PERIOD": "7d"}, 'litellm_budget = { usd = 2.50, period = "7d" }\n'),
+            ):
+                with self.subTest(env=env):
+                    proc = self._run(
+                        f'write_tfvars_from_state "{dest}"; echo "rc=$?"',
+                        env={"API_SERVER_KEY": "k", **env},
+                        describe_stub="printf '\\n'; exit 0",
+                    )
+                    self.assertIn("rc=0", proc.stdout, proc.stderr)
+                    text = dest.read_text()
+                    if expected is None:
+                        self.assertNotIn("litellm_budget", text)
+                    else:
+                        self.assertIn(expected, text)
+
+    def test_tfvars_refuse_litellm_budget_values_terraform_or_the_chart_would(self):
+        # upgrade.sh regenerates from install.env without install.sh's
+        # interview, so the generator is the check that reaches it. The period
+        # is checked only beside an amount above zero, as the chart reads it.
+        with tempfile.TemporaryDirectory() as out_dir:
+            dest = pathlib.Path(out_dir) / "terraform.tfvars"
+            for env, key in (
+                ({"LITELLM_BUDGET_USD": "-1"}, "LITELLM_BUDGET_USD"),
+                ({"LITELLM_BUDGET_USD": "$25"}, "LITELLM_BUDGET_USD"),
+                ({"LITELLM_BUDGET_USD": "25."}, "LITELLM_BUDGET_USD"),
+                # Under the floor the chart's per-replica share rounds to nothing
+                # and its render would refuse at the apply; refused here first.
+                ({"LITELLM_BUDGET_USD": "0.005"}, "under 0.01 USD"),
+                ({"LITELLM_BUDGET_USD": "0.0099"}, "under 0.01 USD"),
+                ({"LITELLM_BUDGET_USD": "0.00009"}, "under 0.01 USD"),
+                ({"LITELLM_BUDGET_USD": "5", "LITELLM_BUDGET_PERIOD": "1x"}, "LITELLM_BUDGET_PERIOD"),
+                ({"LITELLM_BUDGET_USD": "5", "LITELLM_BUDGET_PERIOD": "0d"}, "LITELLM_BUDGET_PERIOD"),
+            ):
+                with self.subTest(env=env):
+                    proc = self._run(
+                        f'rc=0; write_tfvars_from_state "{dest}" || rc=$?; echo "rc=$rc"',
+                        env={"API_SERVER_KEY": "k", **env},
+                        describe_stub="printf '\\n'; exit 0",
+                    )
+                    self.assertIn("rc=1", proc.stdout, proc.stderr)
+                    self.assertIn(key, proc.stderr + proc.stdout)
+                    self.assertIn("install.env", proc.stderr + proc.stdout)
+                    self.assertFalse(dest.exists(), "no tfvars is written for a value Terraform would refuse")
+
     # Empty reads as unset, so a developer's own exported value cannot stand in.
     _REDACTION_UNSET = {
         "LITELLM_REDACTION_ENABLED": "",
@@ -1294,13 +1950,31 @@ class InstallerCommonTest(unittest.TestCase):
     }
 
     def test_tfvars_carry_litellm_redaction(self):
-        # Off writes the toggle alone: the other keys are inert, so a leftover
-        # value is neither read nor checked. The composition renders nothing
-        # into the chart while enabled is false.
+        # On by default (#8467), with an unset toggle and an unset IP action
+        # left out so the chart's own defaults apply: the chart reads an
+        # explicit true as an opt-in that keeps IP pseudonymisation, so only a
+        # recorded true renders enabled = true. Off writes the toggle alone:
+        # the other keys are inert, so a leftover value is neither read nor
+        # checked.
         with tempfile.TemporaryDirectory() as out_dir:
             dest = pathlib.Path(out_dir) / "terraform.tfvars"
             for env, expected in (
-                ({}, "litellm_redaction = { enabled = false }\n"),
+                ({}, "litellm_redaction = {\n  allow_cidrs = []\n  rules       = []\n}\n"),
+                (
+                    {"LITELLM_REDACTION_ENABLED": "true"},
+                    "litellm_redaction = {\n  enabled     = true\n  allow_cidrs = []\n  rules       = []\n}\n",
+                ),
+                (
+                    # An install.env from before #8467 that opted in: explicit
+                    # either way, so it keeps pseudonym.
+                    {"LITELLM_REDACTION_ENABLED": "true", "LITELLM_REDACTION_IP_ACTION": "pseudonym"},
+                    "litellm_redaction = {\n"
+                    "  enabled     = true\n"
+                    '  ip_action   = "pseudonym"\n'
+                    "  allow_cidrs = []\n"
+                    "  rules       = []\n"
+                    "}\n",
+                ),
                 (
                     {
                         "LITELLM_REDACTION_ENABLED": "off",
@@ -1409,24 +2083,19 @@ class InstallerCommonTest(unittest.TestCase):
                     self.assertFalse(dest.exists(), "no tfvars is written for a value Terraform would refuse")
 
     def test_the_scoped_sa_pool_cap_is_a_whole_number_of_at_least_one(self):
+        printers = 'print_error() { echo "ERROR: $*"; }; print_info() { :; }; print_warning() { :; }; print_success() { :; }\n'
         for bad in ("0", "00", "abc", "2.5", "-3", " 12", "1e3"):
             with self.subTest(bad=bad):
-                proc = subprocess.run(
-                    ["bash", "-c",
-                     'print_error() { echo "ERROR: $*"; }; print_info() { :; }; print_warning() { :; }; print_success() { :; }\n'
-                     f'source "{_INSTALLER_COMMON}"\nrequire_scoped_sa_pool_max_accounts {shlex.quote(bad)}; echo "rc=$?"'],
-                    capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT),
+                proc = _INSTALLER_WORKER.run(
+                    f'{printers}require_scoped_sa_pool_max_accounts {shlex.quote(bad)}; echo "rc=$?"'
                 )
                 self.assertIn("rc=1", proc.stdout, proc.stdout + proc.stderr)
                 self.assertIn(f"SCOPED_SA_POOL_MAX_ACCOUNTS='{bad}' is not a whole number of at least 1", proc.stdout)
                 self.assertIn("default (100)", proc.stdout)
         for good in ("", "1", "100", "0250", "5000"):
             with self.subTest(good=good):
-                proc = subprocess.run(
-                    ["bash", "-c",
-                     'print_error() { echo "ERROR: $*"; }; print_info() { :; }; print_warning() { :; }; print_success() { :; }\n'
-                     f'source "{_INSTALLER_COMMON}"\nrequire_scoped_sa_pool_max_accounts {shlex.quote(good)}; echo "rc=$?"'],
-                    capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT),
+                proc = _INSTALLER_WORKER.run(
+                    f'{printers}require_scoped_sa_pool_max_accounts {shlex.quote(good)}; echo "rc=$?"'
                 )
                 self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
 
@@ -1499,18 +2168,15 @@ class InstallerCommonTest(unittest.TestCase):
         self.assertIn("rc=1 out=[]", proc.stdout)
         self.assertIn("LITELLM_REDACTION_RULES is not valid JSON", proc.stderr)
 
-    # ── PLATFORM_AGENT_MODE: the PlatformAgent's spec.mode ──────────────────
+    # ── PLATFORM_AGENT_MODE: read and ignored ────────────────────────────────
 
-    def test_tfvars_carry_the_platform_agent_mode(self):
-        # Written on every run, the default included, so upgrade.sh carries the
-        # recorded mode forward; the composition renders nothing for "today".
+    def test_tfvars_carry_no_platform_agent_mode_whatever_the_key_says(self):
+        # The key once chose the component stack; every install runs the A2A
+        # stack, so the generator writes nothing for it and refuses no value.
         with tempfile.TemporaryDirectory() as out_dir:
             dest = pathlib.Path(out_dir) / "terraform.tfvars"
-            for env, expected in (
-                ({}, 'platform_agent_mode = "today"\n'),
-                ({"PLATFORM_AGENT_MODE": "today"}, 'platform_agent_mode = "today"\n'),
-                ({"PLATFORM_AGENT_MODE": "next"}, 'platform_agent_mode = "next"\n'),
-            ):
+            for env in ({}, {"PLATFORM_AGENT_MODE": "today"}, {"PLATFORM_AGENT_MODE": "next"},
+                        {"PLATFORM_AGENT_MODE": "later"}):
                 with self.subTest(env=env):
                     proc = self._run(
                         f'write_tfvars_from_state "{dest}"; echo "rc=$?"',
@@ -1518,63 +2184,40 @@ class InstallerCommonTest(unittest.TestCase):
                         describe_stub="printf '\\n'; exit 0",
                     )
                     self.assertIn("rc=0", proc.stdout, proc.stderr)
-                    self.assertIn(expected, dest.read_text())
+                    self.assertNotIn("platform_agent_mode", dest.read_text())
+                    self.assertNotIn("PLATFORM_AGENT_MODE", proc.stderr)
 
-    def test_tfvars_refuse_a_platform_agent_mode_outside_the_crd_enum(self):
-        # upgrade.sh and the menu regenerate from install.env without
-        # install.sh's check: the generator names the key and writes nothing.
-        with tempfile.TemporaryDirectory() as out_dir:
-            dest = pathlib.Path(out_dir) / "terraform.tfvars"
-            for value in ("Next", "later", "today "):
-                with self.subTest(value=value):
-                    proc = self._run(
-                        f'rc=0; write_tfvars_from_state "{dest}" || rc=$?; echo "rc=$rc"',
-                        env={"API_SERVER_KEY": "k", "PLATFORM_AGENT_MODE": value},
-                        describe_stub="printf '\\n'; exit 0",
-                    )
-                    self.assertIn("rc=1", proc.stdout, proc.stderr)
-                    self.assertIn(f"PLATFORM_AGENT_MODE='{value}' is not one of today, next. Fix it in install.env.", proc.stderr)
-                    self.assertFalse(dest.exists(), "no tfvars is written for a value Terraform would refuse")
-
-    def test_load_install_env_reads_the_mode_from_the_file_alone(self):
-        # An inherited PLATFORM_AGENT_MODE would switch the install for one run;
-        # the file's own key still loads.
+    def test_load_install_env_says_once_that_a_recorded_mode_is_ignored(self):
+        # A file from before every install ran the A2A stack still assigns the
+        # key. It loads, the variable is unset, and the run says so once; a
+        # file without the key, or a shell export alone, says nothing.
+        loud = 'print_info() { echo "INFO: $*"; }; '
         with tempfile.TemporaryDirectory() as tmp:
             silent = pathlib.Path(tmp) / "silent.env"
             silent.write_text("PROJECT_ID=p\n")
             recorded = pathlib.Path(tmp) / "recorded.env"
-            recorded.write_text("PLATFORM_AGENT_MODE=next\n")
-            for file, expected in ((silent, "MODE=[]"), (recorded, "MODE=[next]")):
-                with self.subTest(file=file.name):
+            for spelling in ("PLATFORM_AGENT_MODE=next", "PLATFORM_AGENT_MODE=today", "PLATFORM_AGENT_MODE=",
+                             "export PLATFORM_AGENT_MODE=next"):
+                recorded.write_text(f"PROJECT_ID=p\n{spelling}\n")
+                with self.subTest(spelling=spelling):
                     proc = self._run(
-                        f'load_install_env "{file}"; echo "MODE=[${{PLATFORM_AGENT_MODE:-}}]"',
-                        env={"PLATFORM_AGENT_MODE": "next" if file is silent else "today"},
+                        f'{loud}rc=0; load_install_env "{recorded}" || rc=$?; echo "rc=$rc MODE=[${{PLATFORM_AGENT_MODE:-}}]"',
+                        env={"PLATFORM_AGENT_MODE": "today"},
                     )
-                    self.assertIn(expected, proc.stdout, proc.stderr)
-
-    def test_a_recorded_mode_is_carried_into_the_regenerated_tfvars(self):
-        # upgrade.sh's full path, and the menu's: load install.env, then
-        # regenerate. The recorded mode reaches the tfvars; an exported one
-        # over a file that records none does not.
-        with tempfile.TemporaryDirectory() as tmp:
-            dest = pathlib.Path(tmp) / "terraform.tfvars"
-            recorded = pathlib.Path(tmp) / "recorded.env"
-            recorded.write_text("PLATFORM_AGENT_MODE=next\n")
-            silent = pathlib.Path(tmp) / "silent.env"
-            silent.write_text("PROJECT_ID=test-project\n")
-            for file, exported, expected in (
-                (recorded, "", 'platform_agent_mode = "next"\n'),
-                (recorded, "today", 'platform_agent_mode = "next"\n'),
-                (silent, "next", 'platform_agent_mode = "today"\n'),
-            ):
-                with self.subTest(file=file.name, exported=exported):
-                    proc = self._run(
-                        f'load_install_env "{file}"; write_tfvars_from_state "{dest}"; echo "rc=$?"',
-                        env={"API_SERVER_KEY": "k", "PLATFORM_AGENT_MODE": exported},
-                        describe_stub="printf '\\n'; exit 0",
+                    self.assertIn("rc=0 MODE=[]", proc.stdout, proc.stderr)
+                    self.assertIn(
+                        f"{recorded} still sets PLATFORM_AGENT_MODE, which is no longer read: every install runs the A2A stack",
+                        proc.stdout + proc.stderr,
                     )
-                    self.assertIn("rc=0", proc.stdout, proc.stderr)
-                    self.assertIn(expected, dest.read_text())
+                    self.assertIn("You may remove the key.", proc.stdout + proc.stderr)
+            proc = self._run(f'{loud}load_install_env "{recorded}"; load_install_env "{recorded}"; echo "rc=$?"')
+            self.assertEqual((proc.stdout + proc.stderr).count("still sets PLATFORM_AGENT_MODE"), 1, proc.stdout + proc.stderr)
+            proc = self._run(
+                f'{loud}load_install_env "{silent}"; echo "rc=$? MODE=[${{PLATFORM_AGENT_MODE:-}}]"',
+                env={"PLATFORM_AGENT_MODE": "next"},
+            )
+            self.assertIn("rc=0 MODE=[]", proc.stdout, proc.stderr)
+            self.assertNotIn("PLATFORM_AGENT_MODE", proc.stdout + proc.stderr)
 
     # ── PLATFORM_AGENT_STORAGE_SIZE: the PlatformAgent's spec.storage.size ──
 
@@ -1659,380 +2302,73 @@ class InstallerCommonTest(unittest.TestCase):
                     self.assertIn("rc=0", proc.stdout, proc.stderr)
                     self.assertIn(expected, dest.read_text())
 
-    _CONTEXT_KUBECTL = '#!/usr/bin/env bash\ncase "$*" in *"config get-contexts"*) exit 0 ;; esac\nexit 1\n'
 
-    # A CR list as `kubectl get platformagents -o json` prints it: no CR, a CR
-    # with no mode, or a CR with the mode given.
-    @staticmethod
-    def _cr_list(mode=None, present=True):
-        if not present:
-            return '{"items": []}'
-        spec = f'{{"mode": "{mode}"}}' if mode else "{}"
-        return f'{{"items": [{{"metadata": {{"name": "platform-agent"}}, "spec": {spec}}}]}}'
+    # ── PLATFORM_AGENT_SIZING_PROFILE: spec.deployment.sizingProfile ─────────
 
-    _NO_TYPE = "error: the server doesn't have a resource type platformagents"
-    _UNREACHABLE = "Unable to connect to the server: dial tcp: i/o timeout"
+    def test_tfvars_carry_the_platform_agent_sizing_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for env_vars, expected in (
+                ({}, 'platform_agent_sizing_profile = "auto"\n'),
+                ({"PLATFORM_AGENT_SIZING_PROFILE": ""}, 'platform_agent_sizing_profile = "auto"\n'),
+                ({"PLATFORM_AGENT_SIZING_PROFILE": "small"}, 'platform_agent_sizing_profile = "small"\n'),
+                ({"PLATFORM_AGENT_SIZING_PROFILE": "medium"}, 'platform_agent_sizing_profile = "medium"\n'),
+                ({"PLATFORM_AGENT_SIZING_PROFILE": "fleet"}, 'platform_agent_sizing_profile = "fleet"\n'),
+                ({"PLATFORM_AGENT_SIZING_PROFILE": "auto"}, 'platform_agent_sizing_profile = "auto"\n'),
+            ):
+                with self.subTest(env_vars=env_vars):
+                    dest = pathlib.Path(tmp) / f"{env_vars.get('PLATFORM_AGENT_SIZING_PROFILE', 'unset') or 'empty'}.tfvars"
+                    proc = self._run(
+                        f'write_tfvars_from_state "{dest}"; echo "rc=$?"',
+                        env={"API_SERVER_KEY": "k", **env_vars},
+                        describe_stub="printf '\\n'; exit 0",
+                    )
+                    self.assertIn("rc=0", proc.stdout, proc.stderr)
+                    self.assertIn(expected, dest.read_text())
 
-    @staticmethod
-    def _cr_kubectl(listing, exit_code=0, stderr=""):
-        """A kubectl with this cluster's context whose CR read prints
-        `listing` (and `stderr`) and exits `exit_code`. Every CR read leaves a
-        line in $KUBECTL_LOG when the caller sets one."""
-        return (
-            "#!/usr/bin/env bash\n"
-            'case "$*" in\n'
-            '  *"config get-contexts"*) exit 0 ;;\n'
-            '  *"get platformagents"*) [ -n "${KUBECTL_LOG:-}" ] && echo cr >> "$KUBECTL_LOG"\n'
-            f"    printf '%s' '{listing}'; printf '%s' \"{stderr}\" >&2; exit {exit_code} ;;\n"
-            "esac\nexit 1\n"
-        )
+    def test_tfvars_refuse_a_malformed_platform_agent_sizing_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in ("large", "autoscaling", "AUTO"):
+                with self.subTest(bad=bad):
+                    dest = pathlib.Path(tmp) / f"bad-{bad}.tfvars"
+                    proc = self._run(
+                        f'write_tfvars_from_state "{dest}"; echo "rc=$?"',
+                        env={"API_SERVER_KEY": "k", "PLATFORM_AGENT_SIZING_PROFILE": bad},
+                        describe_stub="printf '\\n'; exit 0",
+                    )
+                    self.assertIn("rc=1", proc.stdout, proc.stderr)
+                    self.assertIn(f"PLATFORM_AGENT_SIZING_PROFILE='{bad}'", proc.stderr)
+                    self.assertFalse(dest.exists())
 
-    # A helm stub, as a function: `history` prints the revisions given, `get
-    # values` the values of the revision asked for, or `latest` without
-    # --revision. A value of None fails that read; `latest="norelease"` is
-    # Helm's missing-release answer. Each call leaves a line in $HELM_LOG.
-    @staticmethod
-    def _helm(history, values_by_revision, latest="{}"):
-        history_arm = (
-            "echo 'Error: Kubernetes cluster unreachable' >&2; return 1"
-            if history is None else f"printf '%s' '{history}'"
-        )
+    def test_load_install_env_reads_the_sizing_profile_from_the_file_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            silent = pathlib.Path(tmp) / "silent.env"
+            silent.write_text("PROJECT_ID=p\n")
+            recorded = pathlib.Path(tmp) / "recorded.env"
+            recorded.write_text("PLATFORM_AGENT_SIZING_PROFILE=medium\n")
+            for file, expected in ((silent, "PROFILE=[]"), (recorded, "PROFILE=[medium]")):
+                with self.subTest(file=file.name):
+                    proc = self._run(
+                        f'load_install_env "{file}"; echo "PROFILE=[${{PLATFORM_AGENT_SIZING_PROFILE:-}}]"',
+                        env={"PLATFORM_AGENT_SIZING_PROFILE": "fleet"},
+                    )
+                    self.assertIn(expected, proc.stdout, proc.stderr)
 
-        def arm(vals):
-            if vals is None:
-                return "echo 'Error: Kubernetes cluster unreachable' >&2; return 1"
-            if vals == "norelease":
-                return "echo 'Error: release: not found' >&2; return 1"
-            return f"printf '%s' '{vals}'"
-        cases = "".join(
-            f'      *"--revision {rev}"*) {arm(vals)} ;;\n' for rev, vals in values_by_revision.items()
-        )
-        return (
-            "helm() {\n"
-            '  [ -n "${HELM_LOG:-}" ] && echo "$*" >> "$HELM_LOG"\n'
-            '  case "$1" in\n'
-            f"    history) {history_arm} ;;\n"
-            '    get) case "$*" in\n'
-            f"{cases}"
-            '      *"--revision"*) return 1 ;;\n'
-            f"      *) {arm(latest)} ;;\n"
-            "    esac ;;\n"
-            "    *) return 1 ;;\n"
-            "  esac\n"
-            "}\n"
-        )
 
-    _HEALTHY = '[{"revision": 1, "status": "superseded"}, {"revision": 2, "status": "deployed"}]'
-
-    @staticmethod
-    def _no_helm(log):
-        """A helm that must not run: each call leaves a line in `log`, which
-        a command substitution cannot swallow the way it swallows stdout, so
-        the case asserts `log` was never created."""
-        return f'helm() {{ echo "$*" >> "{log}"; return 99; }}\n'
     _LOUD_PRINTS = 'print_warning() { echo "WARN: $*"; }\nprint_info() { echo "INFO: $*"; }\n'
 
-    def _announce(self, kubectl, helm_stub, key="next", call=None):
-        call = call or f"announce_platform_agent_mode_for_apply kubeagents-system {key}"
-        return self._run(f"{self._LOUD_PRINTS}{helm_stub}{call}", kubectl_script=kubectl)
+    def test_a_today_recorded_install_is_refused_for_an_email_in_slack_allowed_users(self):
+        # A leftover PLATFORM_AGENT_MODE=today is not read: the install meets the
+        # gateway's rule like any other.
+        proc = self._run(f"{self._LOUD_PRINTS}PLATFORM_AGENT_MODE=today SLACK_ENABLED=true GOOGLE_CHAT_ENABLED=false "
+                         'SLACK_ALLOWED_USERS=alice@example.com SLACK_BOT_TOKEN=xoxb-1; refuse_slack_gateway_settings_from_env; echo "rc=$?"')
+        self.assertIn("SLACK_ALLOWED_USERS holds entries that look like emails", proc.stdout + proc.stderr)
+        self.assertIn("rc=1", proc.stdout)
 
-    def test_the_notice_compares_the_cr_with_the_served_revision(self):
-        failed_latest = '[{"revision": 1, "status": "deployed"}, {"revision": 2, "status": "failed"}]'
-        for kubectl, helm_stub, expect in (
-            # Installed today; the key now asks for next.
-            (self._cr_kubectl(self._cr_list()), self._helm(self._HEALTHY, {}, latest="{}"),
-             "WARN: This apply switches the install from spec.mode today to next"),
-            # A failed latest revision records next, but Helm patches from the
-            # one that served, which has no mode: still a switch.
-            (self._cr_kubectl(self._cr_list()),
-             self._helm(failed_latest, {1: "{}"}, latest='{"platformAgent":{"mode":"next"}}'),
-             "WARN: This apply switches the install from spec.mode today to next"),
-            # Recorded and running next: a re-apply says nothing.
-            (self._cr_kubectl(self._cr_list("next")),
-             self._helm(self._HEALTHY, {}, latest='{"platformAgent":{"mode":"next"}}'), None),
-        ):
-            with self.subTest(helm_stub=helm_stub, kubectl=kubectl):
-                proc = self._announce(kubectl, helm_stub)
-                if expect is None:
-                    self.assertEqual(proc.stdout, "", proc.stderr)
-                else:
-                    self.assertIn(expect, proc.stdout, proc.stderr)
-
-    def test_a_first_install_is_quiet(self):
-        # Nothing to switch: no PlatformAgent type, no CR, or no release. A
-        # first install's missing cluster is the TFVARS_CLUSTER_EXISTS=false
-        # case below, which reads nothing.
-        with tempfile.TemporaryDirectory() as tmp:
-            log = pathlib.Path(tmp) / "helm-must-not-run.log"
-            for kubectl, helm_stub, helm_runs in (
-                (self._cr_kubectl("", exit_code=1, stderr=self._NO_TYPE), self._no_helm(log), False),
-                (self._cr_kubectl(self._cr_list(present=False)), self._helm(self._HEALTHY, {}, latest="norelease"), True),
-                (self._cr_kubectl(self._cr_list()), self._helm(self._HEALTHY, {}, latest="norelease"), True),
-            ):
-                with self.subTest(kubectl=kubectl, helm_stub=helm_stub):
-                    log.unlink(missing_ok=True)
-                    proc = self._announce(kubectl, helm_stub)
-                    self.assertEqual(proc.stdout, "", proc.stderr)
-                    if not helm_runs:
-                        self.assertFalse(log.exists(), log.read_text() if log.exists() else "")
-
-    def test_a_cluster_with_no_context_says_the_check_did_not_run(self):
-        # The generator found the cluster, but the kubeconfig has no context
-        # for it (kubectl absent, or a get-credentials that did not land, on
-        # the --dry-run and --generate-only routes the scope check skips). Not
-        # a first install, so the notice says it did not run, with the fix.
-        with tempfile.TemporaryDirectory() as tmp:
-            hlog = pathlib.Path(tmp) / "helm.log"
-            proc = self._run(
-                f"{self._LOUD_PRINTS}{self._no_helm(hlog)}"
-                "TFVARS_CLUSTER_EXISTS=true announce_platform_agent_mode_for_apply kubeagents-system next\n",
-                kubectl_script=None,
-            )
-            self.assertIn("WARN: The mode-switch check did not run: the kubeconfig has no context", proc.stdout, proc.stderr)
-            self.assertIn("gcloud container clusters get-credentials", proc.stdout)
-            self.assertFalse(hlog.exists())
-
-    def test_a_cluster_the_generator_found_absent_is_not_read(self):
-        # A reinstall under a name used before: the tfvars generator's describe
-        # said NOT_FOUND (TFVARS_CLUSTER_EXISTS=false), but the kubeconfig
-        # still has the old install's context, whose endpoint is gone. Nothing
-        # is asked and nothing is said; with the cluster there, the same
-        # failed read still says the check did not run.
-        unreachable = self._cr_kubectl("", exit_code=1, stderr=self._UNREACHABLE)
-        with tempfile.TemporaryDirectory() as tmp:
-            klog = pathlib.Path(tmp) / "kubectl.log"
-            hlog = pathlib.Path(tmp) / "helm.log"
-            proc = self._run(
-                f'export KUBECTL_LOG="{klog}"\n{self._LOUD_PRINTS}{self._no_helm(hlog)}'
-                "TFVARS_CLUSTER_EXISTS=false announce_platform_agent_mode_for_apply kubeagents-system next\n",
-                kubectl_script=unreachable,
-            )
-            self.assertEqual(proc.stdout, "", proc.stderr)
-            self.assertFalse(klog.exists(), "the PlatformAgent was read through a stale context")
-            self.assertFalse(hlog.exists())
-            loud = self._run(
-                f"{self._LOUD_PRINTS}{self._no_helm(hlog)}"
-                "TFVARS_CLUSTER_EXISTS=true announce_platform_agent_mode_for_apply kubeagents-system next\n",
-                kubectl_script=unreachable,
-            )
-            self.assertIn("WARN: The mode-switch check did not run: the PlatformAgent", loud.stdout, loud.stderr)
-
-    def test_a_read_that_fails_says_the_check_did_not_run(self):
-        # Told apart from no CR by kubectl's and helm's exit status: the apply
-        # goes on, so the run says the notice was not weighed.
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        log = pathlib.Path(tmp.name) / "helm-must-not-run.log"
-        failed_next = '{"platformAgent":{"mode":"next"}}'
-        for kubectl, helm_stub, what in (
-            (self._cr_kubectl("", exit_code=1, stderr=self._UNREACHABLE),
-             self._no_helm(log),
-             "the PlatformAgent in namespace 'kubeagents-system' could not be read (Unable to connect to the server"),
-            (self._cr_kubectl(self._cr_list()), self._helm(self._HEALTHY, {}, latest=None),
-             "the values of release 'kube-agents' in namespace 'kubeagents-system' could not be read (Error: Kubernetes cluster unreachable"),
-            (self._cr_kubectl(self._cr_list()),
-             self._helm('[{"revision": 1, "status": "deployed"}, {"revision": 2, "status": "failed"}]', {1: None}),
-             "the values of release 'kube-agents' in namespace 'kubeagents-system' could not be read (revision 1, the last one that served, did not answer)"),
-            # The history that names the served revision: without it the
-            # notice would model from the latest revision (a failed one that
-            # recorded next) and announce a switch to today that Helm, diffing
-            # the served revision, does not make.
-            (self._cr_kubectl(self._cr_list("next")), self._helm(None, {}, latest=failed_next),
-             "the values of release 'kube-agents' in namespace 'kubeagents-system' could not be read (the release history did not answer: Error: Kubernetes cluster unreachable)"),
-            (self._cr_kubectl(self._cr_list("next")), self._helm("not json", {}, latest=failed_next),
-             "the values of release 'kube-agents' in namespace 'kubeagents-system' could not be read (the release history did not answer: Traceback"),
-        ):
-            with self.subTest(what=what):
-                log.unlink(missing_ok=True)
-                proc = self._announce(kubectl, helm_stub, key="today")
-                self.assertIn(f"WARN: The mode-switch check did not run: {what}", proc.stdout, proc.stderr)
-                self.assertIn("renders spec.mode from PLATFORM_AGENT_MODE=today in install.env", proc.stdout)
-                # The by-hand check names the context the reads asked.
-                self.assertIn(
-                    "kubectl get platformagents -n kubeagents-system"
-                    " --context gke_test-project_us-central1_test-cluster -o jsonpath=",
-                    proc.stdout,
-                )
-                self.assertNotIn("This apply switches", proc.stdout)
-                self.assertFalse(log.exists(), log.read_text() if log.exists() else "")
-
-    def test_the_reads_ask_this_clusters_context(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            log = pathlib.Path(tmp) / "helm.log"
-            self._announce(
-                self._cr_kubectl(self._cr_list()),
-                f'HELM_LOG="{log}"\n'
-                + self._helm('[{"revision": 1, "status": "deployed"}, {"revision": 2, "status": "failed"}]', {1: "{}"}),
-            )
-            calls = log.read_text()
-        ctx = "--kube-context gke_test-project_us-central1_test-cluster"
-        self.assertIn(f"get values kube-agents -n kubeagents-system {ctx} -o json", calls)
-        self.assertIn(f"history kube-agents -n kubeagents-system {ctx} -o json", calls)
-        self.assertIn(f"get values kube-agents -n kubeagents-system {ctx} --revision 1 -o json", calls)
-
-    def test_the_notice_takes_the_scope_checks_reads(self):
-        # The scope check beside it has just read the CR and the release: the
-        # notice asks neither again, and a later notice (the menu's next
-        # apply) reads afresh.
-        with tempfile.TemporaryDirectory() as tmp:
-            klog = pathlib.Path(tmp) / "kubectl.log"
-            hlog = pathlib.Path(tmp) / "helm.log"
-            proc = self._run(
-                f'export KUBECTL_LOG="{klog}"; HELM_LOG="{hlog}"\n'
-                + self._LOUD_PRINTS
-                + 'print_error() { echo "ERR: $*"; }\n'
-                + self._helm(self._HEALTHY, {}, latest="{}")
-                + "refuse_apply_over_undeclared_scope kubeagents-system; echo \"scope rc=$?\"\n"
-                + 'echo "after scope: $(wc -l < "$KUBECTL_LOG") $(wc -l < "$HELM_LOG")"\n'
-                + "announce_platform_agent_mode_for_apply kubeagents-system next\n"
-                + 'echo "after notice: $(wc -l < "$KUBECTL_LOG") $(wc -l < "$HELM_LOG")"\n'
-                + "announce_platform_agent_mode_for_apply kubeagents-system next >/dev/null\n"
-                + 'echo "after second notice: $(wc -l < "$KUBECTL_LOG") $(wc -l < "$HELM_LOG")"\n',
-                kubectl_script=self._cr_kubectl(self._cr_list()),
-            )
-        out = proc.stdout
-        self.assertIn("scope rc=0", out, proc.stderr)
-        before = re.search(r"after scope: +(\d+) +(\d+)", out)
-        after = re.search(r"after notice: +(\d+) +(\d+)", out)
-        again = re.search(r"after second notice: +(\d+) +(\d+)", out)
-        self.assertIsNotNone(before, out)
-        self.assertEqual(before.groups(), after.groups(), out)
-        self.assertIn("WARN: This apply switches the install from spec.mode today to next", out)
-        self.assertGreater(int(again.group(1)), int(after.group(1)), out)
-
-    def test_the_notice_names_the_extra_helm_values_caveat(self):
-        for args in ("unset unset next", "unset next today"):
-            with self.subTest(args=args):
-                proc = self._run(f"{self._LOUD_PRINTS}announce_platform_agent_mode_switch {args}")
-                self.assertIn("This compares PLATFORM_AGENT_MODE in install.env with the cluster.", proc.stdout)
-                self.assertIn("extra_helm_values wins over the key", proc.stdout)
-        proc = self._run(f"{self._LOUD_PRINTS}note_platform_agent_mode_not_applied unset unset next harness")
-        self.assertIn("extra_helm_values wins over the key", proc.stdout)
-
-    def test_a_mode_switch_is_announced_from_what_the_cr_runs(self):
-        # record, live CR, key -> what the warning says.
-        for args, expect in (
-            # Installed today through the installer; the key now asks for next.
-            ("unset unset next", ("WARN: This apply switches the install from spec.mode today to next",
-                                  "renders the NATS bus and the A2A gateway", "chat moves from the agent to the A2A gateway: Google Chat, or Slack")),
-            # Installed next through the installer; the key now asks for today,
-            # which renders nothing and so removes the recorded field.
-            ("next next today", ("WARN: This apply switches the install from spec.mode next to today",
-                                 "retires the A2A stack", "set PLATFORM_AGENT_MODE=next in install.env")),
-            # A render that drops a recorded today removes the field from a CR
-            # patched to next since.
-            ("today next today", ("WARN: This apply switches the install from spec.mode next to today",)),
-        ):
-            with self.subTest(args=args):
-                proc = self._run(f"{self._LOUD_PRINTS}announce_platform_agent_mode_switch {args}")
-                for line in expect:
-                    self.assertIn(line, proc.stdout)
-                self.assertIn("https://gke-labs.github.io/kube-agents/install/upgrade/#switching-specmode", proc.stdout)
-
-    def test_an_ungated_switch_does_not_offer_run_again(self):
-        # upgrade.sh's full arm, the menu's apply and install.sh -y apply with
-        # no confirmation after the notice: "run again" is not a way out there.
-        for args in ("next next today", "unset unset next"):
-            with self.subTest(args=args):
-                gated = self._run(f"{self._LOUD_PRINTS}announce_platform_agent_mode_switch {args}")
-                self.assertIn("in install.env and run again.", gated.stdout)
-                ungated = self._run(
-                    f'{self._LOUD_PRINTS}announce_platform_agent_mode_switch {args} "$PLATFORM_AGENT_MODE_NOTICE_UNGATED"'
-                )
-                self.assertIn("WARN: This apply switches the install", ungated.stdout)
-                self.assertIn("This run applies it without asking first", ungated.stdout)
-                self.assertIn("stop it now (Ctrl-C)", ungated.stdout)
-                self.assertIn("./upgrade.sh --plan previews", ungated.stdout)
-                self.assertNotIn("run again", ungated.stdout)
-        # And through the front door's call, which passes its third argument on.
-        proc = self._announce(
-            self._cr_kubectl(self._cr_list()),
-            self._helm(self._HEALTHY, {}, latest="{}"),
-            call='announce_platform_agent_mode_for_apply kubeagents-system next "$PLATFORM_AGENT_MODE_NOTICE_UNGATED"',
-        )
-        self.assertIn("This run applies it without asking first", proc.stdout, proc.stderr)
-
-    def test_a_re_apply_and_an_unread_install_are_silent(self):
-        for args in ("unset unset today", "next next next", "unset next next", '"" unset next', 'unset "" next'):
-            with self.subTest(args=args):
-                proc = self._run(f"{self._LOUD_PRINTS}announce_platform_agent_mode_switch {args}")
-                self.assertEqual(proc.stdout, "")
-
-    def test_a_mode_set_by_hand_is_named_rather_than_announced_as_a_switch(self):
-        # The release renders the key already, so Helm sends no change and a
-        # mode set on the CR by hand stays: a CR patched to next under a
-        # record with no mode, and one patched back to today under a record
-        # of next (a rollback round trip's state).
-        for args, running, key in (("unset next today", "next", "today"), ("next today next", "today", "next"), ("next unset next", "today", "next")):
-            with self.subTest(args=args):
-                proc = self._run(f"{self._LOUD_PRINTS}announce_platform_agent_mode_switch {args}")
-                self.assertNotIn("This apply switches", proc.stdout)
-                self.assertIn(
-                    f"WARN: install.env sets PLATFORM_AGENT_MODE={key}, but the PlatformAgent carries spec.mode {running}, set outside this installer",
-                    proc.stdout,
-                )
-
-    def test_the_mode_after_the_apply_is_kept_for_the_chat_checklists(self):
-        # The chat checklists follow the mode the CR is left on: the key,
-        # unless the CR carries a mode set by hand that the apply leaves there.
-        # Every early return, a first install's included, leaves the key.
-        echo = '; echo "AFTER=$PLATFORM_AGENT_MODE_AFTER_APPLY"'
-        for listing, latest, key, after in (
-            (self._cr_list("next"), "{}", "today", "next"),
-            (self._cr_list(), '{"platformAgent":{"mode":"next"}}', "next", "today"),
-            (self._cr_list(), "{}", "next", "next"),
-            (self._cr_list("next"), '{"platformAgent":{"mode":"next"}}', "next", "next"),
-            (self._cr_list(), "norelease", "next", "next"),
-        ):
-            with self.subTest(listing=listing, latest=latest, key=key):
-                proc = self._announce(self._cr_kubectl(listing), self._helm(self._HEALTHY, {}, latest=latest),
-                                      call=f"announce_platform_agent_mode_for_apply kubeagents-system {key}{echo}")
-                self.assertIn(f"AFTER={after}\n", proc.stdout, proc.stderr)
-        first = self._run(f"{self._LOUD_PRINTS}PLATFORM_AGENT_MODE_AFTER_APPLY=stale; TFVARS_CLUSTER_EXISTS=false "
-                          f"announce_platform_agent_mode_for_apply kubeagents-system today{echo}", kubectl_script=None)
-        self.assertIn("AFTER=today\n", first.stdout, first.stderr)
-
-    def test_a_retag_says_what_a_full_upgrade_would_do(self):
-        proc = self._run(f"{self._LOUD_PRINTS}note_platform_agent_mode_not_applied unset unset next harness")
-        self.assertIn("WARN: install.env sets PLATFORM_AGENT_MODE=next, but this --upgrade-mode=harness run", proc.stdout)
-        self.assertIn("leaves it at spec.mode today", proc.stdout)
-        self.assertIn("A full upgrade applies the switch to next", proc.stdout)
-        # Quiet where a full upgrade would not move the CR either: the same
-        # mode, a hand-set mode the key cannot reach, or nothing read.
-        for args in ("next next next harness", "unset unset today operator", "unset next today harness", "next today next harness", '"" unset next operator', 'unset "" next operator'):
-            with self.subTest(args=args):
-                quiet = self._run(f"{self._LOUD_PRINTS}note_platform_agent_mode_not_applied {args}")
-                self.assertEqual(quiet.stdout, "")
-
-    def test_the_retag_note_reads_the_record_from_the_retag_values(self):
-        # The values the retag re-applies are the record a later full upgrade
-        # diffs against, so they are passed in and helm is not asked again.
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        log = pathlib.Path(tmp.name) / "helm-must-not-run.log"
-        no_helm = self._no_helm(log)
-        for kubectl, values, key, expect in (
-            (self._cr_kubectl(self._cr_list()), "{}", "next", "WARN: install.env sets PLATFORM_AGENT_MODE=next, but this --upgrade-mode=harness run"),
-            (self._cr_kubectl(self._cr_list("next")), '{"platformAgent":{"mode":"next"}}', "next", None),
-            # The record decides here: a recorded next that the key drops is a
-            # switch a full upgrade makes; with no recorded mode it would make none.
-            (self._cr_kubectl(self._cr_list("next")), '{"platformAgent":{"mode":"next"}}', "today", "A full upgrade applies the switch to today"),
-            (self._cr_kubectl(self._cr_list("next")), "{}", "today", None),
-            (self._cr_kubectl(self._cr_list(present=False)), "{}", "next", None),
-            (self._cr_kubectl("", exit_code=1, stderr=self._UNREACHABLE), "{}", "next",
-             "INFO: Whether a full upgrade would switch spec.mode was not checked: the PlatformAgent in namespace 'kubeagents-system' could not be read (Unable to connect"),
-        ):
-            with self.subTest(values=values, key=key, kubectl=kubectl):
-                log.unlink(missing_ok=True)
-                proc = self._announce(
-                    kubectl, no_helm,
-                    call=f"note_platform_agent_mode_for_retag kubeagents-system {key} harness '{values}'",
-                )
-                self.assertFalse(log.exists(), log.read_text() if log.exists() else "")
-                if expect is None:
-                    self.assertEqual(proc.stdout, "", proc.stderr)
-                else:
-                    self.assertIn(expect, proc.stdout, proc.stderr)
+    def test_a_today_chat_install_with_no_home_channel_key_is_warned(self):
+        proc = self._run(f"{self._LOUD_PRINTS}PLATFORM_AGENT_MODE=today GOOGLE_CHAT_ENABLED=true SLACK_ENABLED=false GOOGLE_CHAT_HOME_CHANNEL=; "
+                         'warn_gateway_home_channel_unset_from_env; echo "KEY=$GATEWAY_HOME_CHANNEL_UNSET_KEY"')
+        self.assertIn("WARN:", proc.stdout)
+        self.assertIn("KEY=GOOGLE_CHAT_HOME_CHANNEL", proc.stdout)
 
     def test_tfvars_gvisor_on_autopilot_asks_for_runtime_class_only(self):
         # enable_gvisor_node_pool fails the plan on Autopilot, which ships the
@@ -2118,12 +2454,151 @@ class InstallerCommonTest(unittest.TestCase):
             self.assertIn("rc=0", proc.stdout, proc.stderr)
             self.assertIn("enable_gvisor_node_pool    = true", dest.read_text())
 
+    def _tfvars_unset_gvisor(self, pools_behaviour, autopilot=False, env_extra=None, state=None):
+        # An existing cluster (the describe answers), with `node-pools list`
+        # answering pools_behaviour, and no ENABLE_GVISOR unless env_extra
+        # sets one.
+        with tempfile.TemporaryDirectory() as out_dir:
+            dest = pathlib.Path(out_dir) / "terraform.tfvars"
+            proc = self._run(
+                # The harness stubs the printers silent; these two say what
+                # the resolver tells the operator.
+                'print_info() { echo "INFO: $*" >&2; }; print_warning() { echo "WARN: $*" >&2; }; '
+                f'write_tfvars_from_state "{dest}"; echo "rc=$?"',
+                env={"API_SERVER_KEY": "k", **(env_extra or {})},
+                describe_stub=_autopilot_describe_stub() if autopilot else "printf '\\n'; exit 0",
+                gcloud_extra_cases=f'  *"node-pools list"*) {pools_behaviour} ;;\n',
+                **({"gcloud_stdout": state} if state is not None else {}),
+            )
+            self.assertIn("rc=0", proc.stdout, proc.stderr)
+            return proc, dest.read_text()
+
+    def test_tfvars_unset_gvisor_keeps_a_live_standard_gvisor_pool(self):
+        # #5824: a supplied install.env with no ENABLE_GVISOR, on a Standard
+        # install that install.sh had built with the pool (the fresh-install
+        # default), planned the pool's destruction on the next upgrade.
+        proc, content = self._tfvars_unset_gvisor("printf 'default-pool\\ngvisor-pool\\n'")
+        self.assertIn("enable_gvisor_node_pool    = true", content)
+        self.assertIn('agent_runtime_class        = "gvisor"', content)
+        self.assertIn("runs the gVisor pool 'gvisor-pool', so this run keeps it", proc.stderr)
+
+    def test_tfvars_unset_gvisor_reads_a_standard_cluster_without_the_pool_as_off(self):
+        proc, content = self._tfvars_unset_gvisor("printf 'default-pool\\n'")
+        self.assertIn("enable_gvisor_node_pool    = false", content)
+        self.assertIn('agent_runtime_class        = ""', content)
+
+    def test_tfvars_unset_gvisor_warns_when_the_pools_cannot_be_listed(self):
+        proc, content = self._tfvars_unset_gvisor("echo 'ERROR: permission denied' >&2; exit 1")
+        self.assertIn("enable_gvisor_node_pool    = false", content)
+        self.assertIn("could not be listed", proc.stderr)
+        self.assertIn("refuses to destroy a gVisor pool it finds in state", proc.stderr)
+
+    def test_tfvars_unset_gvisor_on_autopilot_without_state_keeps_the_sandbox(self):
+        # No state to read: Autopilot has no pool to list, so the sandbox a
+        # fresh install defaults on stays on; only an explicit false turns it off.
+        proc, content = self._tfvars_unset_gvisor("printf 'should-not-be-asked\\n'", autopilot=True)
+        self.assertIn('agent_runtime_class        = "gvisor"', content)
+        self.assertIn("enable_gvisor_node_pool    = false", content)
+        self.assertIn("keeps the agent sandboxed on Autopilot", proc.stderr)
+
+    @staticmethod
+    def _release_state(runtime_class, extra_values=None, quote='"', cluster="autopilot",
+                       shell_sandbox_runtime_class=None):
+        q = quote
+        if shell_sandbox_runtime_class is None:
+            values = (f'{q}platformAgent{q}:\n  {q}deployment{q}:\n    {q}availability{q}:\n'
+                      f'      {q}runtimeClassName{q}: {q}{runtime_class}{q}\n'
+                      f'{q}harness{q}:\n  {q}enabled{q}: true\n')
+        else:
+            values = (f'{q}platformAgent{q}:\n  {q}deployment{q}:\n    {q}availability{q}:\n'
+                      f'      {q}runtimeClassName{q}: {q}{runtime_class}{q}\n'
+                      f'  {q}harness{q}:\n    {q}experimental{q}:\n      {q}shellSandbox{q}:\n'
+                      f'        {q}runtimeClassName{q}: {q}{shell_sandbox_runtime_class}{q}\n')
+        return _state_doc([
+            {"mode": "managed", "type": "google_container_cluster", "name": cluster,
+             "instances": [_cluster_instance()]},
+            {"mode": "managed", "type": "helm_release", "name": "kube_agents",
+             "instances": [{"attributes": {"values": [values] + (extra_values or [])}}]},
+        ])
+
+    def test_tfvars_unset_gvisor_reads_only_the_agents_own_runtime_class(self):
+        # extra_helm_values is the second document; a runtimeClassName placed
+        # there rather than in the composition's own values[0] is ignored.
+        extra = '"harness":\n  "experimental":\n    "shellSandbox":\n      "runtimeClassName": "gvisor"\n'
+        proc, content = self._tfvars_unset_gvisor("exit 1", autopilot=True,
+                                                  state=self._release_state("", extra_values=[extra]))
+        self.assertIn('agent_runtime_class        = ""', content)
+
+    def test_tfvars_unset_gvisor_on_autopilot_reads_shell_sandbox_runtime_class_in_state(self):
+        # Current installs record gvisor under harness.experimental.shellSandbox
+        # in values[0] while leaving deployment.availability.runtimeClassName
+        # empty; upgrades with ENABLE_GVISOR unset must keep gVisor on.
+        state = self._release_state("", shell_sandbox_runtime_class="gvisor")
+        proc, content = self._tfvars_unset_gvisor("exit 1", autopilot=True, state=state)
+        self.assertIn('agent_runtime_class        = "gvisor"', content)
+        self.assertIn("enable_gvisor_node_pool    = false", content)
+        self.assertIn("Terraform state runs the agent sandboxed", proc.stderr)
+
+    def test_tfvars_unset_gvisor_ignores_custom_gvisor_prefixed_runtime_class(self):
+        state = self._release_state("", shell_sandbox_runtime_class="gvisor-custom")
+        proc, content = self._tfvars_unset_gvisor("exit 1", autopilot=True, state=state)
+        self.assertIn('agent_runtime_class        = ""', content)
+
+    def test_tfvars_unset_gvisor_reads_a_single_quoted_release(self):
+        proc, content = self._tfvars_unset_gvisor("exit 1", autopilot=True,
+                                                  state=self._release_state("gvisor", quote="\x27"))
+        self.assertIn('agent_runtime_class        = "gvisor"', content)
+
+    def test_tfvars_unset_gvisor_trusts_a_standard_state_without_the_pool(self):
+        # The state holds the release and no pool: a live pool it does not
+        # record is not this install's, and planning it would 409.
+        proc, content = self._tfvars_unset_gvisor("printf 'default-pool\\ngvisor-pool\\n'",
+                                                  state=self._release_state("", cluster="standard"))
+        self.assertIn("enable_gvisor_node_pool    = false", content)
+        self.assertNotIn("so this run keeps it", proc.stderr)
+
+    def test_tfvars_unset_gvisor_on_autopilot_keeps_a_sandbox_the_state_records(self):
+        # A fresh Autopilot install defaults the sandbox on too
+        # (install.defaults.env DEFAULT_ENABLE_GVISOR); its release renders
+        # runtimeClassName gvisor, and reading a missing key as off would turn
+        # the sandbox off on upgrade.
+        proc, content = self._tfvars_unset_gvisor("exit 1", autopilot=True,
+                                                  state=self._release_state("gvisor"))
+        self.assertIn('agent_runtime_class        = "gvisor"', content)
+        self.assertIn("enable_gvisor_node_pool    = false", content)
+        self.assertIn("Terraform state runs the agent sandboxed", proc.stderr)
+
+    def test_tfvars_unset_gvisor_on_autopilot_reads_an_unsandboxed_release_as_off(self):
+        proc, content = self._tfvars_unset_gvisor("exit 1", autopilot=True,
+                                                  state=self._release_state(""))
+        self.assertIn('agent_runtime_class        = ""', content)
+
+    def test_tfvars_unset_gvisor_reads_a_pool_in_state_without_listing(self):
+        state = _state_doc([
+            {"mode": "managed", "type": "google_container_cluster", "name": "standard",
+             "instances": [_cluster_instance()]},
+            {"module": "module.gke_cluster", "mode": "managed", "type": "google_container_node_pool",
+             "name": "gvisor", "instances": [{"attributes": {"name": "gvisor-pool"}}]},
+        ])
+        proc, content = self._tfvars_unset_gvisor("echo 'should not be asked' >&2; exit 1", state=state)
+        self.assertIn("enable_gvisor_node_pool    = true", content)
+        self.assertNotIn("could not be listed", proc.stderr)
+
+    def test_tfvars_explicit_gvisor_false_is_not_overruled_by_a_live_pool(self):
+        # An explicit value wins: uninstall.sh exports false on purpose, and
+        # an operator's ENABLE_GVISOR="false" is theirs to make (the apply's
+        # pool guard asks them to confirm the destroy).
+        proc, content = self._tfvars_unset_gvisor("printf 'default-pool\\ngvisor-pool\\n'",
+                                                  env_extra={"ENABLE_GVISOR": "false"})
+        self.assertIn("enable_gvisor_node_pool    = false", content)
+        self.assertNotIn("so this run keeps it", proc.stderr)
+
     def test_tfvars_leaves_the_agent_unsandboxed_when_gvisor_is_unset(self):
         # install.sh owns the default-on policy and always exports the result
-        # before calling this, so an unset ENABLE_GVISOR here is not a
-        # fresh install -- it is a caller reading an install that already
-        # exists, and such an install is not sandboxed. Deciding otherwise
-        # would make the generator disagree with the running cluster.
+        # before calling this, so an unset ENABLE_GVISOR here is a caller
+        # reading an install that already exists. With no gVisor pool in the
+        # cluster's listing (this stub lists none), that install is not
+        # sandboxed, and the generator must agree with the running cluster.
         with tempfile.TemporaryDirectory() as out_dir:
             dest = pathlib.Path(out_dir) / "terraform.tfvars"
             proc = self._run(
@@ -2136,20 +2611,28 @@ class InstallerCommonTest(unittest.TestCase):
             self.assertIn("enable_gvisor_node_pool    = false", content)
             self.assertIn('agent_runtime_class        = ""', content)
 
-    def test_tfvars_unset_gvisor_skips_the_autopilot_floor(self):
-        # uninstall.sh treats install.env as optional -- the documented
-        # `curl ... | bash` teardown runs from a fresh clone that has none --
-        # and calls this bare under `set -e` before lifecycle.sh destroy. If an
-        # unset ENABLE_GVISOR defaulted on, the floor check would abort the
-        # teardown of an old Autopilot cluster and leave the install with no
-        # working way to remove itself.
+    def test_tfvars_unset_gvisor_on_a_sub_floor_autopilot_keeps_the_sandbox_and_its_floor(self):
+        # With no ENABLE_GVISOR and no state to read, an existing Autopilot
+        # install keeps the sandbox (#5824: only an explicit false turns it
+        # off), so the version floor applies. uninstall.sh is not exposed: it
+        # exports ENABLE_GVISOR=false itself before calling this (uninstall.sh,
+        # "export ENABLE_GVISOR=\"false\""), which
+        # test_tfvars_gvisor_off_clears_the_floor_on_a_sub_floor_autopilot covers.
         proc = self._run(
             'rc=0; write_tfvars_from_state /dev/null || rc=$?; echo "rc=$rc"',
             env={"API_SERVER_KEY": "k"},
             describe_stub=_autopilot_describe_stub("1.26.9-gke.9999"),
         )
-        self.assertIn("rc=0", proc.stdout, proc.stderr)
-        self.assertNotIn("1.27.4-gke.800", proc.stderr)
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("1.27.4-gke.800", proc.stderr)
+
+    def test_uninstall_exports_gvisor_false_before_rendering(self):
+        text = (_REPO_ROOT / "uninstall.sh").read_text()
+        export = text.index('export ENABLE_GVISOR="false"')
+        calls = [i for i in range(len(text)) if text.startswith("write_tfvars_from_state", i)
+                 and not text[text.rfind("\n", 0, i) + 1:i].lstrip().startswith("#")]
+        self.assertTrue(calls, "uninstall.sh renders no tfvars")
+        self.assertLess(export, min(calls), "the export must come before every render")
 
     def _tfvars(self, env, **run_kwargs):
         """Generate a terraform.tfvars and return its text.
@@ -2568,6 +3051,88 @@ class InstallerCommonTest(unittest.TestCase):
         self.assertIn("rc=1", proc.stdout, proc.stderr)
         self.assertIn("Could not probe cluster", proc.stderr)
 
+    _API_DISABLED_IN = (
+        'echo "ERROR: (gcloud.container.clusters.describe) ResponseError: code=403, '
+        "message=Kubernetes Engine API has not been used in project {project} before or it is disabled. "
+        'Enable it by visiting https://console.developers.google.com/apis/api/container.googleapis.com/overview?project={project} then retry." >&2; exit 1'
+    )
+
+    def test_tfvars_reads_a_disabled_gke_api_in_the_target_project_as_absence(self):
+        # A fresh project's first install: the Kubernetes Engine API is off, so
+        # no cluster can exist there, and the apply enables the API before it
+        # creates one. The generator must not refuse this as an unreadable
+        # cluster (the pool's new projects and a fresh standalone project both
+        # stopped here on 2026-11-13 and 2026-11-16).
+        proc = self._run(
+            'rc=0; write_tfvars_from_state /dev/null || rc=$?; echo "rc=$rc"',
+            env={"API_SERVER_KEY": "k"},
+            describe_stub=self._API_DISABLED_IN.format(project="test-project"),
+        )
+        # The harness stubs print_info, so the absence line is not readable
+        # here; the exit code and the missing refusal are the assertion.
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertNotIn("Could not probe cluster", proc.stderr)
+
+    def test_tfvars_reads_a_disabled_gke_api_named_by_project_number_as_absence(self):
+        # gcloud names the project by number in the ErrorInfo consumer line.
+        stub = (
+            'echo "ERROR: (gcloud.container.clusters.describe) PERMISSION_DENIED: SERVICE_DISABLED" >&2; '
+            'echo "  consumer: projects/123456789" >&2; exit 1'
+        )
+        proc = self._run(
+            'rc=0; write_tfvars_from_state /dev/null || rc=$?; echo "rc=$rc"',
+            env={"API_SERVER_KEY": "k", "PROJECT_NUMBER": "123456789"},
+            describe_stub=stub,
+        )
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertNotIn("Could not probe cluster", proc.stderr)
+
+    def test_tfvars_refuses_a_disabled_gke_api_that_names_no_project(self):
+        # A bare SERVICE_DISABLED with no project named (a quota-project
+        # refusal without its consumer line) says nothing about the target.
+        proc = self._run(
+            'rc=0; write_tfvars_from_state /dev/null || rc=$?; echo "rc=$rc"',
+            env={"API_SERVER_KEY": "k"},
+            describe_stub='echo "ERROR: (gcloud.container.clusters.describe) PERMISSION_DENIED: SERVICE_DISABLED" >&2; exit 1',
+        )
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("Could not probe cluster", proc.stderr)
+
+    def test_tfvars_reads_a_disabled_gke_api_named_by_number_in_the_message_as_absence(self):
+        # The message line itself can carry the number rather than the id.
+        proc = self._run(
+            'rc=0; write_tfvars_from_state /dev/null || rc=$?; echo "rc=$rc"',
+            env={"API_SERVER_KEY": "k", "PROJECT_NUMBER": "123456789"},
+            describe_stub=self._API_DISABLED_IN.format(project="123456789"),
+        )
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertNotIn("Could not probe cluster", proc.stderr)
+
+    def test_tfvars_resolves_the_project_number_when_the_front_door_did_not_export_it(self):
+        # upgrade.sh, uninstall.sh and the menu reach the generator before
+        # PROJECT_NUMBER is exported; a refusal by number is then resolved
+        # with one `projects describe`, and only for a refusal of that shape.
+        proc = self._run(
+            'rc=0; write_tfvars_from_state /dev/null || rc=$?; echo "rc=$rc"',
+            env={"API_SERVER_KEY": "k"},
+            describe_stub=self._API_DISABLED_IN.format(project="123456789"),
+            gcloud_extra_cases='  *"projects describe test-project"*) printf "123456789\\n"; exit 0 ;;\n',
+        )
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertNotIn("Could not probe cluster", proc.stderr)
+
+    def test_tfvars_refuses_when_the_disabled_gke_api_is_another_projects(self):
+        # The refusal names the caller's quota project, not the target: it says
+        # nothing about whether the target holds a cluster, so the generator
+        # keeps refusing to guess.
+        proc = self._run(
+            'rc=0; write_tfvars_from_state /dev/null || rc=$?; echo "rc=$rc"',
+            env={"API_SERVER_KEY": "k"},
+            describe_stub=self._API_DISABLED_IN.format(project="someone-elses-quota-project"),
+        )
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("Could not probe cluster", proc.stderr)
+
     def test_tfvars_generation_recovers_credentials_from_live_secret(self):
         # PERSIST_SECRETS_ON_DISK=false leaves install.env without the keys; the
         # live Secret is their home, so the generator reads them back from it.
@@ -2575,11 +3140,12 @@ class InstallerCommonTest(unittest.TestCase):
         kubectl_stub = (
             "#!/usr/bin/env bash\n"
             'case "$*" in\n'
-            # Recovery is gated on the current context being this install's
-            # cluster; the stub answers with the expected gke_<p>_<r>_<c> name
-            # and asserts that secret reads explicitly pass --context.
+            # Recovery runs when the cluster exists, and the stub asserts that
+            # the Secret read names this install's context explicitly.
             '  *"config current-context"*) printf "gke_test-project_us-central1_test-cluster" ;;\n'
-            f'  *"get secret platform-agent-secrets"*--context\\ gke_test-project_us-central1_test-cluster*) printf "%s" "{recovered_b64}" ;;\n'
+            # One read of the whole Secret (-o json), on this install's context.
+            f'  *"get secret platform-agent-secrets"*--context\\ gke_test-project_us-central1_test-cluster*"-o json"*) '
+            f"printf '%s' '{{\"data\": {{\"API_SERVER_KEY\": \"{recovered_b64}\", \"SESSION_KV_SALT\": \"{recovered_b64}\", \"SESSION_KV_API_KEY\": \"{recovered_b64}\"}}}}' ;;\n"
             "  *) exit 1 ;;\n"
             "esac\n"
         )
@@ -2588,6 +3154,8 @@ class InstallerCommonTest(unittest.TestCase):
             proc = self._run(
                 f'write_tfvars_from_state "{dest}"; echo "rc=$?"',
                 kubectl_script=kubectl_stub,
+                describe_stub=self._CLUSTER_EXISTS,
+                gcloud_extra_cases="  *get-credentials*) exit 0 ;;\n",
             )
             self.assertIn("rc=0", proc.stdout, proc.stderr)
             content = dest.read_text()
@@ -2595,6 +3163,188 @@ class InstallerCommonTest(unittest.TestCase):
             # SESSION_KV_* recover too: an adoption re-install must keep the
             # live salt or every chat identity re-pseudonymises.
             self.assertIn('session_kv_salt    = "recovered-key"', content)
+
+    # ── #6126: a Secret read that fails is not an absent key ────────────────
+
+    _CTX = "gke_test-project_us-central1_test-cluster"
+    _ALL_SECRET_KEYS = ("API_SERVER_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+                        "OPENAI_COMPATIBLE_API_KEY", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN",
+                        "SESSION_KV_API_KEY", "SESSION_KV_SALT")
+
+    def _secret_read_stub(self, read_arm, log=None, current_ctx=None):
+        """kubectl on this install's context; the whole-Secret read runs read_arm."""
+        rec = f'echo "$*" >> "{log}"; ' if log else ""
+        return (
+            "#!/usr/bin/env bash\n"
+            f"{rec}"
+            'case "$*" in\n'
+            f'  *"config current-context"*) printf "{current_ctx or self._CTX}" ;;\n'
+            f'  *"get secret platform-agent-secrets"*"-o json"*) {read_arm} ;;\n'
+            "  *) exit 1 ;;\n"
+            "esac\n"
+        )
+
+    # The cluster probe finds the cluster: recovery runs only then.
+    _CLUSTER_EXISTS = "printf 'False\\n'; exit 0"
+
+    def _recover(self, read_arm, env=None, log=None, current_ctx=None, **run_kwargs):
+        run_kwargs.setdefault("describe_stub", self._CLUSTER_EXISTS)
+        run_kwargs.setdefault("gcloud_extra_cases", "  *get-credentials*) exit 0 ;;\n")
+        with tempfile.TemporaryDirectory() as out_dir:
+            dest = pathlib.Path(out_dir) / "terraform.tfvars"
+            proc = self._run(
+                'print_warning() { echo "WARN: $*" >&2; }; print_error() { echo "ERROR: $*" >&2; }; '
+                f'rc=0; write_tfvars_from_state "{dest}" || rc=$?; echo "rc=$rc"',
+                env={"KUBE_AGENTS_REQUIRE_SECRET_ANSWER": "true", "SLACK_BOT_TOKEN": "", **(env or {})},
+                kubectl_script=self._secret_read_stub(read_arm, log, current_ctx),
+                **run_kwargs,
+            )
+            return proc, (dest.read_text() if dest.exists() else None)
+
+    def test_a_timed_out_secret_read_stops_an_applying_run_rather_than_blank_keys(self):
+        # The ka-today-1 failure: the read failed and SLACK_BOT_TOKEN went out
+        # empty. An applying caller now stops, names what it couldn't recover,
+        # and writes no tfvars for the apply to take.
+        proc, tfvars = self._recover(
+            'echo "Unable to connect to the server: net/http: request canceled (Client.Timeout exceeded)" >&2; exit 1')
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("Could not read the live 'platform-agent-secrets' Secret", proc.stderr)
+        self.assertIn("SLACK_BOT_TOKEN", proc.stderr)
+        self.assertIn("Client.Timeout exceeded", proc.stderr)
+        self.assertIsNone(tfvars, "tfvars were written after a failed Secret read")
+
+    def test_an_rbac_denied_secret_read_stops_an_applying_run(self):
+        proc, tfvars = self._recover(
+            "echo 'Error from server (Forbidden): secrets \"platform-agent-secrets\" is forbidden: User \"u\" cannot get resource \"secrets\"' >&2; exit 1")
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("(Forbidden)", proc.stderr)
+        self.assertIsNone(tfvars)
+
+    def test_a_key_absent_from_a_secret_that_was_read_is_absent(self):
+        # A read that succeeded and lacks the key is a real absence: the run
+        # goes on with it empty, and the keys the Secret holds are recovered.
+        api = base64.b64encode(b"live-api-key").decode()
+        proc, tfvars = self._recover(f"printf '%s' '{{\"data\": {{\"API_SERVER_KEY\": \"{api}\"}}}}'")
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn('api_server_key    = "live-api-key"', tfvars)
+        self.assertNotIn("xoxb", tfvars)
+
+    def test_a_secret_that_does_not_exist_has_nothing_to_recover(self):
+        # A first install onto an existing cluster: NotFound is a real answer.
+        proc, tfvars = self._recover(
+            "echo 'Error from server (NotFound): secrets \"platform-agent-secrets\" not found' >&2; exit 1",
+            env={"API_SERVER_KEY": "k"})
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIsNotNone(tfvars)
+
+    def test_a_caller_that_does_not_apply_warns_and_goes_on(self):
+        # uninstall.sh doesn't opt in: a destroy has no use for the keys.
+        proc, tfvars = self._recover(
+            'echo "Unable to connect to the server: i/o timeout" >&2; exit 1',
+            env={"KUBE_AGENTS_REQUIRE_SECRET_ANSWER": "", "API_SERVER_KEY": "k"})
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn("WARN: Could not read the live 'platform-agent-secrets' Secret", proc.stderr)
+
+    def test_no_secret_read_when_the_environment_holds_every_key(self):
+        # An operator whose RBAC can't read Secrets runs by exporting them.
+        with tempfile.TemporaryDirectory() as tmp:
+            log = pathlib.Path(tmp) / "kubectl.log"
+            log.touch()
+            env = {k: "v" for k in self._ALL_SECRET_KEYS}
+            proc, _ = self._recover('echo "Unable to connect" >&2; exit 1', env=env, log=log)
+            self.assertIn("rc=0", proc.stdout, proc.stderr)
+            self.assertNotIn("get secret", log.read_text())
+
+    def test_allow_empty_secret_keys_lets_named_keys_go_out_empty(self):
+        # The one way to accept writing keys empty on purpose: every key the
+        # failed read left unknown is named.
+        missing = [k for k in self._ALL_SECRET_KEYS if k != "API_SERVER_KEY"]
+        proc, tfvars = self._recover(
+            'echo "Unable to connect to the server: i/o timeout" >&2; exit 1',
+            env={"API_SERVER_KEY": "k", "ALLOW_EMPTY_SECRET_KEYS": ",".join(missing)})
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIsNotNone(tfvars)
+        # Naming all but one still stops, and names the one left.
+        proc, _ = self._recover(
+            'echo "Unable to connect to the server: i/o timeout" >&2; exit 1',
+            env={"API_SERVER_KEY": "k", "ALLOW_EMPTY_SECRET_KEYS": ",".join(m for m in missing if m != "SESSION_KV_SALT")})
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("SESSION_KV_SALT", proc.stderr)
+
+    def test_an_existing_cluster_is_read_by_name_when_current_context_is_elsewhere(self):
+        # The adoption get-credentials is best-effort, and a shared kubeconfig
+        # can be switched underneath. Skipping recovery on a context mismatch
+        # would write the keys empty, so an existing cluster is read through
+        # its own context by name whatever current-context says.
+        exists = dict(
+            gcloud_extra_cases="  *get-credentials*) exit 1 ;;\n",
+            current_ctx="gke_other-project_us-east1_other-cluster",
+        )
+        proc, tfvars = self._recover(
+            'echo "Unable to connect to the server: i/o timeout" >&2; exit 1', **exists)
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("SLACK_BOT_TOKEN", proc.stderr)
+        self.assertIsNone(tfvars)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = pathlib.Path(tmp) / "kubectl.log"
+            log.touch()
+            api = base64.b64encode(b"live-api-key").decode()
+            proc, tfvars = self._recover(
+                f"printf '%s' '{{\"data\": {{\"API_SERVER_KEY\": \"{api}\"}}}}'", log=log, **exists)
+            self.assertIn("rc=0", proc.stdout, proc.stderr)
+            self.assertIn('api_server_key    = "live-api-key"', tfvars)
+            self.assertIn(f"--context {self._CTX}", log.read_text())
+
+    def test_a_cluster_the_probe_found_absent_is_not_read_whatever_the_context(self):
+        # After an uninstall the context stays current, pointing at an endpoint
+        # that is gone. A fresh install with the same names must not read it,
+        # fail, and stop: a confirmed-absent cluster has no Secret.
+        with tempfile.TemporaryDirectory() as tmp:
+            log = pathlib.Path(tmp) / "kubectl.log"
+            log.touch()
+            proc, tfvars = self._recover(
+                'echo "Unable to connect to the server: dial tcp: lookup gone: no such host" >&2; exit 1',
+                env={"API_SERVER_KEY": "k"}, log=log,
+                describe_stub='echo "ERROR: (gcloud.container.clusters.describe) NOT_FOUND" >&2; exit 1')
+            self.assertIn("rc=0", proc.stdout, proc.stderr)
+            self.assertIsNotNone(tfvars)
+            self.assertNotIn("get secret", log.read_text())
+
+    def test_a_404_that_is_not_this_secrets_own_is_not_an_absence(self):
+        # kubectl prints (NotFound) for any 404, a proxy's included; only the
+        # Secret's own "not found" means there is nothing to recover.
+        proc, tfvars = self._recover(
+            "echo 'Error from server (NotFound): the server could not find the requested resource' >&2; exit 1",
+            env={"API_SERVER_KEY": "k"})
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIsNone(tfvars)
+
+    def test_the_guard_refuses_to_render_a_live_key_empty(self):
+        # Checked against the values as rendered, so a change between the
+        # recovery and the render can't blank a key the live Secret held.
+        for value, allow, want in (("", "", "rc=1"), ("", "SLACK_BOT_TOKEN", "rc=0"), ("xoxb-1", "", "rc=0")):
+            with self.subTest(value=value, allow=allow):
+                proc = self._run(
+                    'print_error() { echo "ERROR: $*" >&2; }; '
+                    'LIVE_SECRET_NONEMPTY_KEYS=" API_SERVER_KEY SLACK_BOT_TOKEN"; '
+                    'rc=0; refuse_blanking_live_secret_keys || rc=$?; echo "rc=$rc"',
+                    env={"API_SERVER_KEY": "k", "SLACK_BOT_TOKEN": value, "ALLOW_EMPTY_SECRET_KEYS": allow})
+                self.assertIn(want, proc.stdout, proc.stderr)
+                if want == "rc=1":
+                    self.assertIn("SLACK_BOT_TOKEN is set in the live", proc.stderr)
+
+    def test_allow_empty_secret_keys_unset_under_set_u(self):
+        # bash 4+ rejects ${unset//,/ } under set -u; the read must not abort.
+        proc, _ = self._recover('echo "Unable to connect" >&2; exit 1',
+                                env={"API_SERVER_KEY": "k"})
+        self.assertNotIn("unbound variable", proc.stderr)
+
+    def test_a_value_that_is_not_base64_stops_an_applying_run(self):
+        proc, tfvars = self._recover("printf '%s' '{\"data\": {\"SLACK_BOT_TOKEN\": \"not*base64\"}}'",
+                                     env={"API_SERVER_KEY": "k"})
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("Could not decode", proc.stderr)
+        self.assertIsNone(tfvars)
 
     # ── the adoption fetch: which control-plane endpoint it writes ───────────
 
@@ -2828,14 +3578,17 @@ class InstallerCommonTest(unittest.TestCase):
             "#!/usr/bin/env bash\n"
             'case "$*" in\n'
             '  *"config current-context"*) printf "gke_test-project_us-central1_test-cluster" ;;\n'
-            f'  *"get secret platform-agent-secrets"*"{{.data.OPENAI_COMPATIBLE_API_KEY}}"*) printf "%s" "{recovered_b64}" ;;\n'
+            f'  *"get secret platform-agent-secrets"*"-o json"*) '
+            f"printf '%s' '{{\"data\": {{\"OPENAI_COMPATIBLE_API_KEY\": \"{recovered_b64}\"}}}}' ;;\n"
             "  *) exit 1 ;;\n"
             "esac\n"
         )
         env = dict(self._OPENAI_COMPATIBLE_ENV, OPENAI_COMPATIBLE_API_KEY="")
         with tempfile.TemporaryDirectory() as out_dir:
             dest = pathlib.Path(out_dir) / "terraform.tfvars"
-            proc = self._run(f'write_tfvars_from_state "{dest}"; echo "rc=$?"', env=env, kubectl_script=kubectl_stub)
+            proc = self._run(f'write_tfvars_from_state "{dest}"; echo "rc=$?"', env=env, kubectl_script=kubectl_stub,
+                             describe_stub=self._CLUSTER_EXISTS,
+                             gcloud_extra_cases="  *get-credentials*) exit 0 ;;\n")
             self.assertIn("rc=0", proc.stdout, proc.stderr)
             self.assertIn('openai_compatible_api_key = "recovered-key"', dest.read_text())
 
@@ -3007,6 +3760,112 @@ class InstallerCommonTest(unittest.TestCase):
         self.assertIn("rc=0", proc.stdout, proc.stderr)
         self.assertIn("sub= rc=0", proc.stdout)
 
+    # The minter's per-install names (#3504).
+    _MINTER_STATE = [
+        {"module": "module.github_minter[0]", "mode": "managed", "type": "google_kms_key_ring",
+         "name": "minter", "instances": [{"attributes": {"name": "github-token-minter-keyring"}}]},
+        {"module": "module.github_minter[0]", "mode": "managed", "type": "google_kms_crypto_key",
+         "name": "minter", "instances": [{"attributes": {"name": "github-token-minter-key"}}]},
+        {"module": "module.github_minter[0]", "mode": "managed", "type": "google_service_account",
+         "name": "minter", "instances": [{"attributes": {"account_id": "kubeagents-github-minter-gsa"}}]},
+        {"module": "module.github_minter[0]", "mode": "managed", "type": "google_service_account_iam_member",
+         "name": "workload_identity", "instances": [{"attributes": {
+             "member": "serviceAccount:test-project.svc.id.goog[kubeagents-system/kubeagents-github-minter]"}}]},
+    ]
+    _EXISTING = ["github-token-minter-keyring", "github-token-minter-key", "kubeagents-github-minter-gsa",
+                 "kubeagents-github-minter"]
+
+    def test_minter_derived_names_follow_the_cluster(self):
+        proc = self._run('minter_derived_names ka-today-1')
+        self.assertEqual(proc.stdout.strip().split("|"),
+                         ["ka-today-1-minter-keyring", "ka-today-1-minter-key", "ka-today-1-minter",
+                          "ka-today-1-github-minter"])
+
+    def test_the_longest_cluster_name_still_gives_a_valid_ksa_name(self):
+        """A GKE cluster name is at most 40 characters; the KSA must stay a DNS-1123 label."""
+        ksa = self._run(f"minter_derived_names {'a' * 40}").stdout.strip().split("|")[3]
+        self.assertRegex(ksa, r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+
+    def test_a_long_cluster_name_still_gives_a_valid_distinct_gsa_id(self):
+        """A GSA id is 6-30 characters; two long names sharing a prefix stay apart."""
+        ids = []
+        for cluster in ("production-europe-west4-primary", "production-europe-west4-standby"):
+            gsa = self._run(f"minter_derived_names {cluster}").stdout.strip().split("|")[2]
+            self.assertRegex(gsa, r"^[a-z][-a-z0-9]{4,28}[a-z0-9]$")
+            ids.append(gsa)
+        self.assertNotEqual(ids[0], ids[1])
+
+    def test_tf_state_minter_names_reads_the_four_names(self):
+        """The KSA is the one the Workload Identity member names."""
+        proc = self._run('tf_state_minter_names; echo "rc=$?"', gcloud_stdout=_state_doc(self._MINTER_STATE))
+        self.assertIn("|".join(self._EXISTING), proc.stdout)
+        self.assertIn("rc=0", proc.stdout)
+
+    def test_an_install_with_a_minter_in_state_keeps_its_names(self):
+        """The existing install: the names its state holds, whatever the cluster is called."""
+        proc = self._run("minter_name_defaults test-project ka-today-1", gcloud_stdout=_state_doc(self._MINTER_STATE))
+        self.assertEqual(proc.stdout.strip().split("|"), self._EXISTING)
+
+    def test_an_install_keeps_the_ksa_its_binding_names(self):
+        """A KSA set on an earlier run is read back from the binding, not re-derived."""
+        state = self._MINTER_STATE[:3] + [dict(self._MINTER_STATE[3], instances=[{"attributes": {
+            "member": "serviceAccount:test-project.svc.id.goog[kubeagents-system/c1-github-minter]"}}])]
+        proc = self._run("minter_name_defaults test-project ka-today-1", gcloud_stdout=_state_doc(state))
+        self.assertEqual(proc.stdout.strip().split("|")[3], "c1-github-minter")
+
+    def test_a_state_holding_only_some_minter_names_keeps_each_in_its_place(self):
+        """An interrupted destroy leaves only the GSA: the empty ring and key fields stay empty."""
+        proc = self._run("minter_name_defaults test-project ka-today-1",
+                         gcloud_stdout=_state_doc(self._MINTER_STATE[2:3]))
+        self.assertEqual(proc.stdout.strip().split("|"), self._EXISTING)
+        custom_gsa = [dict(self._MINTER_STATE[2], instances=[{"attributes": {"account_id": "my-minter"}}])]
+        proc = self._run("minter_name_defaults test-project ka-today-1", gcloud_stdout=_state_doc(custom_gsa))
+        self.assertEqual(proc.stdout.strip().split("|"),
+                         ["github-token-minter-keyring", "github-token-minter-key", "my-minter",
+                          "kubeagents-github-minter"])
+
+    def test_a_new_minter_stopped_before_its_binding_keeps_the_derived_ksa(self):
+        """The GSA is this cluster's derived one and no binding exists yet: the KSA is derived too."""
+        state = [dict(self._MINTER_STATE[2], instances=[{"attributes": {"account_id": "ka-today-1-minter"}}])]
+        proc = self._run("minter_name_defaults test-project ka-today-1", gcloud_stdout=_state_doc(state))
+        self.assertEqual(proc.stdout.strip().split("|")[2:], ["ka-today-1-minter", "ka-today-1-github-minter"])
+
+    def test_an_install_without_a_minter_in_state_derives_its_names(self):
+        proc = self._run("minter_name_defaults test-project ka-today-1", gcloud_stdout=_state_doc([]))
+        self.assertEqual(proc.stdout.strip().split("|")[0], "ka-today-1-minter-keyring")
+
+    def test_a_first_install_with_no_state_derives_its_names(self):
+        proc = self._run("minter_name_defaults test-project ka-today-1", gcloud_exit=1)
+        self.assertEqual(proc.stdout.strip().split("|")[1], "ka-today-1-minter-key")
+
+    def test_unreadable_state_keeps_the_project_wide_names_and_says_so(self):
+        """Not knowing whether this install has a minter, it must not rename one."""
+        proc = self._run('print_warning() { echo "WARN: $*"; }; minter_name_defaults test-project ka-today-1',
+                         gcloud_exit=1, gcloud_stderr="ERROR: 503 Service Unavailable")
+        self.assertEqual(proc.stdout.strip().splitlines()[-1].split("|"), self._EXISTING)
+        self.assertIn("keeps the project-wide default names", proc.stderr + proc.stdout)
+
+    def _key_owner(self, describe_rc=0, labels="", labels_rc=0):
+        stub = (
+            'if [[ "$*" == *"kms keys describe"* && "$*" == *"value(labels)"* ]]; then '
+            f'echo "{labels}"; exit {labels_rc}; fi; '
+            f'if [[ "$*" == *"kms keys describe"* ]]; then exit {describe_rc}; fi'
+        )
+        return self._run('owner="$(minter_key_owner ring key us-central1 p)"; echo "owner=$owner rc=$?"',
+                         gcloud_extra_cases=f'  *"kms keys describe"*) {stub} ;;\n')
+
+    def test_minter_key_owner_reads_the_owner_labels(self):
+        proc = self._key_owner(labels="kube-agents-cluster=cluster-a;kube-agents-namespace=team-one")
+        self.assertIn("owner=cluster-a/team-one rc=0", proc.stdout, proc.stderr)
+
+    def test_minter_key_owner_is_empty_for_an_unlabelled_key(self):
+        proc = self._key_owner(labels="")
+        self.assertIn("owner= rc=0", proc.stdout, proc.stderr)
+
+    def test_minter_key_owner_returns_1_for_a_key_it_cannot_describe(self):
+        proc = self._key_owner(describe_rc=1)
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+
     def test_minter_deferred_without_an_enabled_key_version(self):
         # A minter whose KMS key holds no ENABLED version never passes
         # readiness, and the apply waits on it — the generator defers.
@@ -3027,6 +3886,51 @@ class InstallerCommonTest(unittest.TestCase):
             proc = self._run(f'write_tfvars_from_state "{dest}"', env=env, kms_versions="1")
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("enable_github_minter = true", dest.read_text())
+
+    def test_minter_deferred_names_the_restore_for_scheduled_versions(self):
+        # A key whose versions a destroy scheduled: the generator still defers,
+        # but names the restore instead of asking for the PEM again.
+        with tempfile.TemporaryDirectory() as out_dir:
+            dest = pathlib.Path(out_dir) / "terraform.tfvars"
+            env = {
+                "API_SERVER_KEY": "k",
+                "GITOPS_ORG": "org",
+                "GITOPS_REPO": "repo",
+                "GITHUB_APP_ID": "42",
+            }
+            proc = self._run(
+                'print_info() { echo "INFO: $*"; }; print_warning() { echo "WARN: $*"; }; '
+                f'write_tfvars_from_state "{dest}"', env=env, kms_versions="",
+                gcloud_extra_cases="  *\"state=DESTROY_SCHEDULED\"*) printf '2'; exit 0 ;;\n",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("enable_github_minter = false", dest.read_text())
+            out = proc.stdout + proc.stderr
+            self.assertIn("Its versions are scheduled for destruction", out)
+            self.assertNotIn("Provide the PEM via --github-pem-path", out)
+
+    def test_minter_deferred_names_the_enable_for_disabled_versions(self):
+        # A key a restore left DISABLED: the generator still defers, but names
+        # the enable instead of asking for the PEM again.
+        with tempfile.TemporaryDirectory() as out_dir:
+            dest = pathlib.Path(out_dir) / "terraform.tfvars"
+            env = {
+                "API_SERVER_KEY": "k",
+                "GITOPS_ORG": "org",
+                "GITOPS_REPO": "repo",
+                "GITHUB_APP_ID": "42",
+            }
+            proc = self._run(
+                'print_info() { echo "INFO: $*"; }; print_warning() { echo "WARN: $*"; }; '
+                f'write_tfvars_from_state "{dest}"', env=env, kms_versions="",
+                gcloud_extra_cases="  *\"state=DISABLED\"*) printf '1'; exit 0 ;;\n",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("enable_github_minter = false", dest.read_text())
+            out = proc.stdout + proc.stderr
+            self.assertIn("Its versions are disabled", out)
+            self.assertIn("gcloud kms keys versions enable <version>", out)
+            self.assertNotIn("Provide the PEM via --github-pem-path", out)
 
     def test_tfvars_recovery_refuses_a_foreign_kube_context(self):
         # A stale context pointing at some other install must not donate that
@@ -3093,6 +3997,115 @@ class InstallerCommonTest(unittest.TestCase):
             self.assertIn("enable_pubsub_platform       = true", content)
             self.assertIn("enable_stockout_investigator = true", content)
 
+    def test_tfvars_generation_includes_helm_upgrade_install(self):
+        """HELM_UPGRADE_INSTALL reaches the composition's helm_upgrade_install.
+
+        Off unless install.env (or the environment) says otherwise, because
+        upgrade_install also adopts a release this install's state does not
+        own (#4108). The key has no flag and no interview question, so the
+        generator's own fallback is the only default it has.
+        """
+        with tempfile.TemporaryDirectory() as out_dir:
+            dest = pathlib.Path(out_dir) / "terraform.tfvars"
+            proc = self._run(
+                f'write_tfvars_from_state "{dest}"',
+                env={"API_SERVER_KEY": "k"},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("helm_upgrade_install = false\n", dest.read_text())
+
+            for spelling in ("true", "True", "yes", "1"):
+                with self.subTest(spelling=spelling):
+                    proc = self._run(
+                        f'write_tfvars_from_state "{dest}"',
+                        env={"API_SERVER_KEY": "k", "HELM_UPGRADE_INSTALL": spelling},
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn("helm_upgrade_install = true\n", dest.read_text())
+
+            proc = self._run(
+                f'write_tfvars_from_state "{dest}"',
+                env={"API_SERVER_KEY": "k", "HELM_UPGRADE_INSTALL": "false"},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("helm_upgrade_install = false\n", dest.read_text())
+
+    def test_tfvars_refuse_a_helm_upgrade_install_spelling_that_is_neither_true_nor_false(self):
+        # Read as off, a typo leaves upgrade_install off on the environment it
+        # was set to rescue, and the apply fails as before naming nothing.
+        with tempfile.TemporaryDirectory() as out_dir:
+            dest = pathlib.Path(out_dir) / "terraform.tfvars"
+            for value in ("ture", "enabled", "t", " "):
+                with self.subTest(value=value):
+                    proc = self._run(
+                        f'rc=0; write_tfvars_from_state "{dest}" || rc=$?; echo "rc=$rc"',
+                        env={"API_SERVER_KEY": "k", "HELM_UPGRADE_INSTALL": value},
+                        describe_stub="printf '\\n'; exit 0",
+                    )
+                    self.assertIn("rc=1", proc.stdout, proc.stderr)
+                    self.assertIn(f"HELM_UPGRADE_INSTALL='{value}'", proc.stderr + proc.stdout)
+                    self.assertIn("is neither true nor false", proc.stderr + proc.stdout)
+                    self.assertFalse(dest.exists(), "no tfvars is written for a misspelt switch")
+
+    def test_helm_upgrade_install_reaches_the_kube_agents_release(self):
+        """The tfvars key is inert unless main.tf hands it to the release."""
+        composition = _REPO_ROOT / "terraform" / "examples" / "full-install"
+        main_tf = (composition / "main.tf").read_text()
+        release = main_tf.split('resource "helm_release" "kube_agents" {', 1)[1]
+        release = release.split("\n}\n", 1)[0]
+        self.assertIsNotNone(
+            re.search(r"(?m)^  upgrade_install\s*=\s*var\.helm_upgrade_install\s*$", release),
+            "helm_release.kube_agents does not set upgrade_install = var.helm_upgrade_install",
+        )
+        # With upgrade_install on and version unset, the provider's plan reads the
+        # installed release's version from the cluster: a from-nothing install
+        # cannot plan, and a chart version change fails the apply (#4108).
+        self.assertIsNotNone(
+            re.search(r"(?m)^  version\s*=\s*local\.kube_agents_chart_version\s*$", release),
+            "helm_release.kube_agents does not pin version to local.kube_agents_chart_version",
+        )
+        self.assertIsNotNone(
+            re.search(
+                r'(?m)^  kube_agents_chart_version\s*=\s*yamldecode\(file\("\$\{local\.kube_agents_chart_dir\}/Chart\.yaml"\)\)\.version\s*$',
+                main_tf,
+            ),
+            "local.kube_agents_chart_version is not the chart's Chart.yaml version",
+        )
+        variables_tf = (composition / "variables.tf").read_text()
+        block = variables_tf.split('variable "helm_upgrade_install" {', 1)[1].split("\n}\n", 1)[0]
+        self.assertIsNotNone(
+            re.search(r"(?m)^\s*default\s*=\s*false\s*$", block),
+            "helm_upgrade_install must default to false",
+        )
+
+    def test_tfvars_generation_includes_card_stop_enabled(self):
+        """CARD_STOP_ENABLED reaches card_stop_enabled; unset or not truthy is false."""
+        with tempfile.TemporaryDirectory() as out_dir:
+            dest = pathlib.Path(out_dir) / "terraform.tfvars"
+            for value, want in ((None, "false"), ("true", "true"), ("on", "true"),
+                                ("false", "false"), ("ture", "false")):
+                with self.subTest(value=value):
+                    env = {"API_SERVER_KEY": "k"}
+                    if value is not None:
+                        env["CARD_STOP_ENABLED"] = value
+                    proc = self._run(f'write_tfvars_from_state "{dest}"', env=env)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn(f"card_stop_enabled = {want}\n", dest.read_text())
+
+    def test_card_stop_enabled_reaches_the_chart_value(self):
+        """main.tf hands the tfvars key to operator.cardStop.enabled, and only while it is on."""
+        composition = _REPO_ROOT / "terraform" / "examples" / "full-install"
+        main_tf = (composition / "main.tf").read_text()
+        self.assertIsNotNone(
+            re.search(r"(?m)^      var\.card_stop_enabled \? \{\n        cardStop = \{\n          enabled = true\n"
+                      r"        \}\n      \} : \{\},$", main_tf),
+            "kube_agents_helm_values does not set operator.cardStop.enabled only when card_stop_enabled is on",
+        )
+        variables_tf = (composition / "variables.tf").read_text()
+        block = variables_tf.split('variable "card_stop_enabled" {', 1)[1].split("\n}\n", 1)[0]
+        self.assertIsNotNone(re.search(r"(?m)^\s*default\s*=\s*false\s*$", block),
+                             "card_stop_enabled must default to false")
+
     def test_tfvars_carries_namespace_identity_and_cmek_names(self):
         # Every one of these used to be a fixed name the generator never wrote,
         # so install.env's NAMESPACE reached nothing and a second install in a
@@ -3153,6 +4166,57 @@ class InstallerCommonTest(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("vertex_manage_serving_project = false", dest.read_text())
+
+    def test_tfvars_generation_carries_chat_project_id_and_chat_manage_project(self):
+        with tempfile.TemporaryDirectory() as out_dir:
+            dest = pathlib.Path(out_dir) / "terraform.tfvars"
+            proc = self._run(
+                f'write_tfvars_from_state "{dest}"; echo "rc=$?"',
+                env={"API_SERVER_KEY": "k"},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            content = dest.read_text()
+            self.assertIn('chat_project_id           = ""', content)
+            self.assertIn("chat_manage_project       = true", content)
+            self.assertNotIn("chat_service_account_id", content)
+
+            proc = self._run(
+                f'write_tfvars_from_state "{dest}"; echo "rc=$?"',
+                env={
+                    "API_SERVER_KEY": "k",
+                    "CHAT_PROJECT_ID": "workspace-chat-proj",
+                    "CHAT_MANAGE_PROJECT": "false",
+                    "CHAT_GSA_NAME": "custom-chat-two-gsa",
+                },
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            content = dest.read_text()
+            self.assertIn('chat_project_id           = "workspace-chat-proj"', content)
+            self.assertIn("chat_manage_project       = false", content)
+            self.assertIn('chat_service_account_id          = "custom-chat-two-gsa"', content)
+
+    def test_tfvars_refuse_a_misspelt_chat_manage_project(self):
+        with tempfile.TemporaryDirectory() as out_dir:
+            dest = pathlib.Path(out_dir) / "terraform.tfvars"
+            for value in ("ture", "flase", "managed"):
+                with self.subTest(value=value):
+                    proc = self._run(
+                        f'rc=0; write_tfvars_from_state "{dest}" || rc=$?; echo "rc=$rc"',
+                        env={"API_SERVER_KEY": "k", "CHAT_MANAGE_PROJECT": value},
+                        describe_stub="printf '\\n'; exit 0",
+                    )
+                    self.assertIn("rc=1", proc.stdout, proc.stderr)
+                    self.assertIn(f"CHAT_MANAGE_PROJECT='{value}'", proc.stderr + proc.stdout)
+                    self.assertIn("is neither true nor false", proc.stderr + proc.stdout)
+                    self.assertFalse(dest.exists(), "no tfvars is written for a misspelt switch")
+            for value, expected in (("False", "false"), ("yes", "true")):
+                with self.subTest(value=value):
+                    proc = self._run(
+                        f'write_tfvars_from_state "{dest}"; echo "rc=$?"',
+                        env={"API_SERVER_KEY": "k", "CHAT_MANAGE_PROJECT": value},
+                    )
+                    self.assertIn("rc=0", proc.stdout, proc.stderr)
+                    self.assertIn(f"chat_manage_project       = {expected}", dest.read_text())
 
 
 class InstallDefaultsFileTest(unittest.TestCase):
@@ -3255,12 +4319,10 @@ class InstallDefaultsFileTest(unittest.TestCase):
         keeps its own copy of the per-provider default models for a
         hand-driven Helm install, because a chart cannot source this file. The copy is allowed only while it is
         equal, and this is what makes that true."""
-        proc = subprocess.run(
-            ["bash", "-c",
-             f'set -u; source "{self._INSTALLER_COMMON}"; '
-             'for p in gemini openai anthropic vertex_ai sap; do '
-             'echo "$p=$(default_model_for_provider "$p")"; done'],
-            capture_output=True, text=True, cwd=str(_REPO_ROOT),
+        proc = _INSTALLER_WORKER.run(
+            'set -u\n'
+            'for p in gemini openai anthropic vertex_ai sap; do '
+            'echo "$p=$(default_model_for_provider "$p")"; done'
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         defaults = dict(line.split("=", 1) for line in proc.stdout.split())
@@ -3269,18 +4331,28 @@ class InstallDefaultsFileTest(unittest.TestCase):
         self.assertIsNotNone(table, "_helpers.tpl no longer declares $defaultModels")
         chart_models = dict(re.findall(r'"(\w+)" "([^"]+)"', table.group(1)))
         self.assertEqual(chart_models, defaults)
+        # Two more copies of the Gemini default: the operator's providers file,
+        # which the admin console shows, and the web console's fallback.
+        providers = json.loads(
+            (_REPO_ROOT / "k8s-operator" / "config" / "integrations" / "litellm" / "providers.json").read_text()
+        )["providers"]
+        for provider in providers:
+            if provider["id"] in ("gemini", "vertex_ai"):
+                self.assertEqual(provider["defaultModel"], defaults[provider["id"]], provider["id"])
+        console = (_REPO_ROOT / "a2a" / "cmd" / "web-console" / "models.go").read_text()
+        fallback = re.search(r'defaultGeminiModel = "([^"]+)"', console)
+        self.assertIsNotNone(fallback, "models.go no longer declares defaultGeminiModel")
+        self.assertEqual(fallback.group(1), defaults["gemini"])
 
     def test_the_state_location_derives_from_the_defaults(self):
         """installer_common.sh and lifecycle.sh both derive the bucket and the
         prefix; both read these values, so the two cannot name different
         objects. The literal here is the contract every existing install's
         state already sits under."""
-        proc = subprocess.run(
-            ["bash", "-c",
-             f'set -u; source "{self._INSTALLER_COMMON}"; '
-             'PROJECT_ID=p CLUSTER_NAME=c; echo "$(tf_state_bucket) $(tf_state_prefix)"; '
-             'KUBE_AGENTS_STATE_BUCKET=named; echo "$(tf_state_bucket)"'],
-            capture_output=True, text=True, cwd=str(_REPO_ROOT),
+        proc = _INSTALLER_WORKER.run(
+            'set -u\n'
+            'PROJECT_ID=p CLUSTER_NAME=c; echo "$(tf_state_bucket) $(tf_state_prefix)"; '
+            'KUBE_AGENTS_STATE_BUCKET=named; echo "$(tf_state_bucket)"'
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.split("\n")[:2],
@@ -3304,12 +4376,9 @@ class NormalizeMemoryVarsTest(unittest.TestCase):
     _INSTALLER_COMMON = _REPO_ROOT / "scripts" / "installer" / "installer_common.sh"
 
     def _normalize(self, assignments):
-        proc = subprocess.run(
-            ["bash", "-c",
-             f'set -u; {_PRINT_STUBS}\nsource "{self._INSTALLER_COMMON}"\n'
-             f'{assignments}\nnormalize_memory_vars\n'
-             'echo "P=${MEMORY_PROVIDER:-}"'],
-            capture_output=True, text=True, cwd=str(_REPO_ROOT),
+        proc = _INSTALLER_WORKER.run(
+            f'set -u\n{_PRINT_STUBS}\n{assignments}\nnormalize_memory_vars\necho "P=${{MEMORY_PROVIDER:-}}"',
+            env=get_isolated_test_env(absent=("MEMORY", "MEMORY_PROVIDER")),
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout.strip()
@@ -3378,30 +4447,38 @@ class HelmReleaseSelfHealingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = pathlib.Path(tmp) / "bin"
             bin_dir.mkdir()
-            helm = bin_dir / "helm"
-            helm.write_text(helm_script)
-            helm.chmod(helm.stat().st_mode | stat.S_IEXEC)
+            fn_stubs = []
+            if helm_script.startswith(_ENV_BASH_SHEBANG):
+                fn_stubs.append(_bash_stub_function("helm", helm_script))
+            else:
+                helm = bin_dir / "helm"
+                helm.write_text(_stub_executable_text(helm_script))
+                helm.chmod(helm.stat().st_mode | stat.S_IEXEC)
             if extra_bins:
                 for name, content in extra_bins.items():
-                    target = bin_dir / name
-                    target.write_text(content)
-                    target.chmod(target.stat().st_mode | stat.S_IEXEC)
-            full_env = get_isolated_test_env(overrides=env_overrides or {}, bin_dir=str(bin_dir))
+                    if name in _WORKER_FN_STUB_BINS and content.startswith(_ENV_BASH_SHEBANG):
+                        fn_stubs.append(_bash_stub_function(name, content))
+                    else:
+                        target = bin_dir / name
+                        target.write_text(_stub_executable_text(content))
+                        target.chmod(target.stat().st_mode | stat.S_IEXEC)
+            # An empty kubeconfig of the test's own: ensure_clean_helm_release
+            # asks kubectl for a pending release's Secret, and a developer's
+            # default context must never answer a unit test.
+            kubeconfig = pathlib.Path(tmp) / "kubeconfig"
+            kubeconfig.touch()
+            full_env = get_isolated_test_env(
+                overrides={"KUBECONFIG": str(kubeconfig), **(env_overrides or {})}, bin_dir=str(bin_dir)
+            )
             body = (
-                f'set -u\n'
-                f'{_PRINT_STUBS}\n'
-                f'print_warning() {{ echo "WARNING: $*" >&2; }}\n'
-                f'print_success() {{ echo "SUCCESS: $*" >&2; }}\n'
-                f'source "{_INSTALLER_COMMON}"\n'
-                f'{script}'
+                "set -u\n"
+                f"{_PRINT_STUBS}\n"
+                'print_warning() { echo "WARNING: $*" >&2; }\n'
+                'print_success() { echo "SUCCESS: $*" >&2; }\n'
+                f"{''.join(fn_stubs)}"
+                f"{script}"
             )
-            return subprocess.run(
-                ["bash", "-c", body],
-                capture_output=True,
-                text=True,
-                env=full_env,
-                cwd=str(_REPO_ROOT),
-            )
+            return _INSTALLER_WORKER.run(body, env=full_env)
 
     def test_clean_deployed_release_is_noop(self):
         helm_script = (
@@ -3959,10 +5036,22 @@ class ToleratedProbesClearErrTrapTest(unittest.TestCase):
         (_INSTALLER_COMMON, 'out="$({ trap - ERR; kubectl get ', 1),
         (_GKE_DNS_ENDPOINT, 'described=$(trap - ERR; gcloud container clusters describe ', 1),
         (_INSTALLER_COMMON, 'PLATFORM_AGENT_CR_JSON="$(trap - ERR; kubectl --context ', 1),
+        (_INSTALLER_COMMON, 'agent_modes="$(trap - ERR; kubectl --context ', 1),
         (_INSTALLER_COMMON, 'PLATFORM_AGENT_RECORD_JSON="$(trap - ERR; helm get values ', 1),
         (_INSTALLER_COMMON, 'served_rev="$(trap - ERR; printf ', 1),
         (_INSTALLER_COMMON, 'PLATFORM_AGENT_SERVED_JSON="$(trap - ERR; helm get values ', 1),
         (_INSTALLER_COMMON, 'verdict="$(trap - ERR; printf ', 1),
+        (_INSTALLER_COMMON, 'constraint="$(trap - ERR; _scope_policy_denying_asset_api ', 1),
+        (_INSTALLER_COMMON, 'reason="$(trap - ERR; _scope_container_can_set_iam ', 6),
+        (_INSTALLER_COMMON, 'token="$(trap - ERR; _scope_terraform_access_token)"', 2),
+        (_INSTALLER_COMMON, 'rendered="$(trap - ERR; helm template ', 1),
+        (_INSTALLER_COMMON, 'summary="$(trap - ERR; render_footprint_summary ', 1),
+        (_INSTALLER_COMMON, 'groups="$(trap - ERR; ipv6_groups ', 1),
+        (_INSTALLER_COMMON, 'missing="$(trap - ERR; scope_selector_apis_missing ', 1),
+        (_INSTALLER_COMMON, 'host_port="$(trap - ERR; openai_compatible_url_host_port ', 1),
+        (_INSTALLER_COMMON, 'redaction_rules="$(trap - ERR; hcl_redaction_rules ', 1),
+        (_INSTALLER_COMMON, 'probe_dir="$(trap - ERR; mktemp -d ', 1),
+        (_INSTALLER_COMMON, 'err_file="$(trap - ERR; mktemp ', 1),
     )
 
     def test_each_tolerated_probe_clears_the_trap_inside_its_substitution(self):
@@ -4033,23 +5122,18 @@ class ScopeKeysReachTheTfvarsTest(unittest.TestCase):
             self.assertFalse(dest.exists())
 
     def test_a_cap_outside_the_crds_bounds_stops_the_run_naming_the_key(self):
+        printers = 'print_error() { echo "ERROR: $*"; }; print_info() { :; }; print_warning() { :; }; print_success() { :; }\n'
         for bad in ("0", "abc", "5001", "2.5", "-3", " 12", "18446744073709551716"):
             with self.subTest(bad=bad):
-                proc = subprocess.run(
-                    ["bash", "-c",
-                     'print_error() { echo "ERROR: $*"; }; print_info() { :; }; print_warning() { :; }; print_success() { :; }\n'
-                     f'source "{_INSTALLER_COMMON}"\nrequire_scope_max_projects {shlex.quote(bad)}; echo "rc=$?"'],
-                    capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT),
+                proc = _INSTALLER_WORKER.run(
+                    f'{printers}require_scope_max_projects {shlex.quote(bad)}; echo "rc=$?"'
                 )
                 self.assertIn("rc=1", proc.stdout, proc.stdout + proc.stderr)
                 self.assertIn(f"SCOPE_MAX_PROJECTS='{bad}' is not a whole number from 1 to 5000", proc.stdout)
         for good in ("", "1", "250", "5000", "0250"):
             with self.subTest(good=good):
-                proc = subprocess.run(
-                    ["bash", "-c",
-                     'print_error() { echo "ERROR: $*"; }; print_info() { :; }; print_warning() { :; }; print_success() { :; }\n'
-                     f'source "{_INSTALLER_COMMON}"\nrequire_scope_max_projects {shlex.quote(good)}; echo "rc=$?"'],
-                    capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT),
+                proc = _INSTALLER_WORKER.run(
+                    f'{printers}require_scope_max_projects {shlex.quote(good)}; echo "rc=$?"'
                 )
                 self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
 
@@ -4127,6 +5211,20 @@ class ScopeKeysReachTheTfvarsTest(unittest.TestCase):
                 self.assertFalse(dest.exists())
 
 
+# What kubectl prints to stderr for a PlatformAgent list that fails.
+# client-go's discovery line for another API group that answers 404, which
+# comes before kubectl's own line whenever discovery meets such a group:
+_KUBECTL_DISCOVERY_404 = ('E1209 10:15:07.529902   78671 memcache.go:287] "Unhandled Error" err="couldn\'t get '
+                          'resource list for external.metrics.k8s.io/v1beta1: the server could not find the '
+                          'requested resource"\n')
+# A discovery cache that still lists the type after its CRD went:
+_KUBECTL_STALE_DISCOVERY = ('Error from server (NotFound): Unable to list "kubeagents.x-k8s.io/v1alpha1, '
+                            'Resource=platformagents": the server could not find the requested resource '
+                            "(get platformagents.kubeagents.x-k8s.io)\n")
+# RBAC refuses the list:
+_KUBECTL_LIST_DENIED = ('Error from server (Forbidden): platformagents.kubeagents.x-k8s.io is forbidden: User "x" '
+                        'cannot list resource "platformagents" in API group "kubeagents.x-k8s.io" at the cluster scope\n')
+
 _LIVE_SCOPE_CR = (
     '{"items":[{"metadata":{"name":"platform-agent"},"spec":{"scope":{"projects":["p3-project","p2-project"],'
     '"exclude":{"clusters":[{"projectId":"p2-project","location":"us-central1","clusterName":"c1"}]}}}}]}'
@@ -4152,74 +5250,74 @@ class PreApplyScopeCheckTest(unittest.TestCase):
     def _run(self, cr, record, keys=None, mode="", context_present=True, served=None, latest_failed=True,
              python_noise=False):
         """cr / record: a JSON string the stub prints, or one of the failure
-        spellings: 'notype', 'norelease', 'err'. served: the values of the
+        spellings: 'notype', 'norelease', 'err', and for the CR 'stale' and
+        'denied', each after client-go's discovery 404 line. served: the values of the
         previous revision; with latest_failed the history reads deployed then
         failed, otherwise superseded then deployed."""
-        with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = pathlib.Path(tmp) / "bin"
-            bin_dir.mkdir()
-            ctx_rc = 0 if context_present else 1
-            cr_case = {
-                "notype": 'echo "error: the server doesn\x27t have a resource type \\"platformagents\\"" >&2; exit 1',
-                "err": 'echo "Unable to connect to the server: dial tcp: i/o timeout" >&2; exit 1',
-            }.get(cr, f"printf '%s\\n' '{cr}'; exit 0")
-            record_case = {
-                "norelease": 'echo "Error: release: not found" >&2; exit 1',
-                "err": 'echo "Error: Kubernetes cluster unreachable" >&2; exit 1',
-            }.get(record, f"printf '%s\\n' '{record}'; exit 0")
-            (bin_dir / "kubectl").write_text(
-                "#!/usr/bin/env bash\n"
-                'case "$*" in\n'
-                f'  *"config get-contexts"*) exit {ctx_rc} ;;\n'
-                f'  *"get platformagents"*) {cr_case} ;;\n'
-                "esac\nexit 1\n"
-            )
-            if served is None:
-                history = '[{"revision": 3, "status": "deployed"}]'
-                served_case = "exit 1"
-            else:
-                history = ('[{"revision": 3, "status": "deployed"}, {"revision": 4, "status": "failed"}]'
-                           if latest_failed else
-                           '[{"revision": 3, "status": "superseded"}, {"revision": 4, "status": "deployed"}]')
-                served_case = f"printf '%s\\n' '{served}'; exit 0"
-            (bin_dir / "helm").write_text(
-                "#!/usr/bin/env bash\n"
-                'case "$*" in\n'
-                f'  *"get values"*"--revision 3"*) {served_case} ;;\n'
-                f'  *"get values"*) {record_case} ;;\n'
-                f"  *\"history\"*) printf '%s\\n' '{history}'; exit 0 ;;\n"
-                "esac\nexit 1\n"
-            )
-            if python_noise:
+        ctx_rc = 0 if context_present else 1
+        cr_case = {
+            "notype": 'echo "error: the server doesn\x27t have a resource type \\"platformagents\\"" >&2; exit 1',
+            "err": 'echo "Unable to connect to the server: dial tcp: i/o timeout" >&2; exit 1',
+            "stale": f"printf '%s' {shlex.quote(_KUBECTL_DISCOVERY_404 + _KUBECTL_STALE_DISCOVERY)} >&2; exit 1",
+            "denied": f"printf '%s' {shlex.quote(_KUBECTL_DISCOVERY_404 + _KUBECTL_LIST_DENIED)} >&2; exit 1",
+        }.get(cr, f"printf '%s\\n' '{cr}'; exit 0")
+        record_case = {
+            "norelease": 'echo "Error: release: not found" >&2; exit 1',
+            "err": 'echo "Error: Kubernetes cluster unreachable" >&2; exit 1',
+        }.get(record, f"printf '%s\\n' '{record}'; exit 0")
+        kubectl_body = (
+            'case "$*" in\n'
+            f'  *"config get-contexts"*) exit {ctx_rc} ;;\n'
+            f'  *"get platformagents"*) {cr_case} ;;\n'
+            "esac\nexit 1\n"
+        )
+        if served is None:
+            history = '[{"revision": 3, "status": "deployed"}]'
+            served_case = "exit 1"
+        else:
+            history = ('[{"revision": 3, "status": "deployed"}, {"revision": 4, "status": "failed"}]'
+                       if latest_failed else
+                       '[{"revision": 3, "status": "superseded"}, {"revision": 4, "status": "deployed"}]')
+            served_case = f"printf '%s\\n' '{served}'; exit 0"
+        helm_body = (
+            'case "$*" in\n'
+            f'  *"get values"*"--revision 3"*) {served_case} ;;\n'
+            f'  *"get values"*) {record_case} ;;\n'
+            f'  *"history"*) printf \'%s\\n\' \'{history}\'; exit 0 ;;\n'
+            "esac\nexit 1\n"
+        )
+        env = {"PROJECT_ID": "test-project", "CLUSTER_NAME": "test-cluster", "REGION": "us-central1",
+               "SCOPE_PROJECTS": "", "SCOPE_FOLDERS": "", "SCOPE_ORGANIZATIONS": "",
+               "SCOPE_SHARED_VPC_HOSTS": "", "SCOPE_METRICS_SCOPES": "",
+               "SCOPE_EXCLUDE_PROJECTS": "", "SCOPE_EXCLUDE_CLUSTERS": "",
+               # Read as ${VAR:-} like the scope keys: a developer's exported
+               # switch must not arm the declaration a case compares against.
+               "SCOPED_SA_POOL_ENABLED": ""}
+        env.update(keys or {})
+        body = (
+            "set -u\n"
+            'print_error() { echo "ERROR: $*"; }; print_info() { echo "INFO: $*"; }\n'
+            'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
+            + _bash_stub_function("kubectl", kubectl_body)
+            + _bash_stub_function("helm", helm_body)
+            + f'refuse_apply_over_undeclared_scope kubeagents-system {mode}; echo "rc=$?"\n'
+        )
+        if python_noise:
+            with tempfile.TemporaryDirectory() as tmp:
+                bin_dir = pathlib.Path(tmp) / "bin"
+                bin_dir.mkdir()
                 # An interpreter that writes to stderr and exits 0: PYTHONWARNINGS,
                 # -X dev, a half-installed prefix. The verdict must not read it.
                 real = shutil.which("python3")
-                (bin_dir / "python3").write_text(
-                    "#!/usr/bin/env bash\n"
+                py_stub = bin_dir / "python3"
+                py_stub.write_text(
+                    f"{_BASH_SHEBANG}"
                     'echo "warning: stderr noise from the interpreter" >&2\n'
                     f'exec "{real}" "$@"\n'
                 )
-            for stub in ("kubectl", "helm") + (("python3",) if python_noise else ()):
-                path = bin_dir / stub
-                path.chmod(path.stat().st_mode | stat.S_IEXEC)
-            env = {"PROJECT_ID": "test-project", "CLUSTER_NAME": "test-cluster", "REGION": "us-central1",
-                   "SCOPE_PROJECTS": "", "SCOPE_FOLDERS": "", "SCOPE_ORGANIZATIONS": "",
-                   "SCOPE_SHARED_VPC_HOSTS": "", "SCOPE_METRICS_SCOPES": "",
-                   "SCOPE_EXCLUDE_PROJECTS": "", "SCOPE_EXCLUDE_CLUSTERS": "",
-                   # Read as ${VAR:-} like the scope keys: a developer's exported
-                   # switch must not arm the declaration a case compares against.
-                   "SCOPED_SA_POOL_ENABLED": ""}
-            env.update(keys or {})
-            body = (
-                "set -u\n"
-                'print_error() { echo "ERROR: $*"; }; print_info() { echo "INFO: $*"; }\n'
-                'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
-                f'source "{_INSTALLER_COMMON}"\n'
-                f'refuse_apply_over_undeclared_scope kubeagents-system {mode}; echo "rc=$?"\n'
-            )
-            return subprocess.run(["bash", "-c", body], capture_output=True, text=True,
-                                  env=get_isolated_test_env(overrides=env, bin_dir=str(bin_dir)),
-                                  cwd=str(_REPO_ROOT))
+                py_stub.chmod(py_stub.stat().st_mode | stat.S_IEXEC)
+                return _INSTALLER_WORKER.run(body, env=get_isolated_test_env(overrides=env, bin_dir=str(bin_dir)))
+        return _INSTALLER_WORKER.run(body, env=get_isolated_test_env(overrides=env))
 
     def _assert_rc(self, proc, rc):
         self.assertIn(f"rc={rc}", proc.stdout, proc.stdout + proc.stderr)
@@ -4227,9 +5325,14 @@ class PreApplyScopeCheckTest(unittest.TestCase):
     def test_nothing_live_to_protect_passes_silently(self):
         for label, cr in (
             ("no PlatformAgent type served", "notype"),
+            ("a type the discovery cache still lists", "stale"),
             ("no PlatformAgent", '{"items":[]}'),
             ("a CR without a scope block", '{"items":[{"metadata":{"name":"platform-agent"},"spec":{}}]}'),
             ("a present but empty block", '{"items":[{"metadata":{"name":"platform-agent"},"spec":{"scope":{}}}]}'),
+            # spec.hold is an operator's pause outside spec.scope that the chart
+            # never renders and Helm's patch leaves alone: not part of the declaration.
+            ("a hold alone", '{"items":[{"metadata":{"name":"platform-agent"},"spec":'
+                             '{"hold":{"all":true,"reason":"INC-1"}}}]}'),
         ):
             with self.subTest(case=label):
                 proc = self._run(cr, "norelease")
@@ -4363,6 +5466,10 @@ class PreApplyScopeCheckTest(unittest.TestCase):
         for keys in ({}, {"SCOPE_PROJECTS": "p2-project"}, {"SCOPE_PROJECTS": "p2-project p3-project p4-project"}):
             with self.subTest(keys=keys):
                 self._assert_rc(self._run(_LIVE_SCOPE_CR, record, keys=keys), 0)
+        held = _LIVE_SCOPE_CR.replace('"spec":{"scope":{', '"spec":{"hold":{"clusters":[{"projectId":"p2-project",'
+                                      '"location":"us-central1","clusterName":"c2"}]},"scope":{')
+        self.assertNotEqual(held, _LIVE_SCOPE_CR)
+        self._assert_rc(self._run(held, record), 0)
 
     def test_a_failed_upgrades_values_do_not_make_the_served_scope_a_hand_edit(self):
         # Revision 4 failed with projects [p2]; the CR still holds revision 3's
@@ -4496,6 +5603,8 @@ class PreApplyScopeCheckTest(unittest.TestCase):
     def test_a_read_that_cannot_decide_fails_closed_unless_warning(self):
         for label, cr, record in (
             ("the CR", "err", "norelease"),
+            # The discovery line carries the 404 text of a type not served.
+            ("the CR, refused beside a discovery 404", "denied", "norelease"),
             ("the record", _LIVE_SCOPE_CR, "err"),
             ("two PlatformAgents",
              '{"items":[{"metadata":{"name":"a"},"spec":{"scope":{"projects":["p2-project"]}}},{"metadata":{"name":"b"},"spec":{}}]}',
@@ -4508,6 +5617,175 @@ class PreApplyScopeCheckTest(unittest.TestCase):
                 proc = self._run(cr, record, mode="warn")
                 self._assert_rc(proc, 0)
                 self.assertIn("WARN: The scope check did not run:", proc.stdout)
+
+
+def _kubectl_verb(call):
+    for verb in ("get", "patch", "apply"):
+        if f" {verb} " in f" {call} ":
+            return verb
+    return call
+
+
+class CrdApplyPinsAnUnsetModeTest(unittest.TestCase):
+    """apply_crd_upgrades stores spec.mode "today" on each PlatformAgent that has
+    none, then applies the chart's CRDs. The CRD from 0.32.0 on defaults an absent
+    spec.mode to "next", and an operator before 0.32.0, which reads an absent field
+    as "today", would deploy the A2A stack at its own tag for it before the run
+    replaces it, and keep it when a later step fails (#8638). A stored mode is left
+    alone, a cluster that serves no PlatformAgent type is a first install, and a
+    read or a patch that fails applies no CRD. Only kubectl's own failure line
+    says the type is not served, and the pin reads once per run.
+    """
+
+    _CONTEXT = "gke_test-project_us-central1_test-cluster"
+    _NOT_SERVED = "not-served"
+    _STALE_DISCOVERY = "stale-discovery"
+    _UNREACHABLE = "unreachable"
+    _DENIED = "denied"
+    _LIST_ERRORS = {
+        _NOT_SERVED: 'error: the server doesn\'t have a resource type "platformagents"\n',
+        _STALE_DISCOVERY: _KUBECTL_STALE_DISCOVERY,
+        _UNREACHABLE: "Unable to connect to the server: dial tcp: i/o timeout\n",
+        _DENIED: _KUBECTL_LIST_DENIED,
+    }
+
+    def _run(self, listing, patch_rc=0, errexit=False, discovery_404=False, pinned_first=False):
+        """listing: what kubectl prints for the list's jsonpath, one
+        "<namespace> <name> <mode>" line per PlatformAgent, or a key of
+        _LIST_ERRORS, printed after client-go's discovery 404 line with
+        discovery_404. pinned_first runs the pin before apply_crd_upgrades, as
+        upgrade.sh does. Returns the process and kubectl's calls in order."""
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = pathlib.Path(tmp) / "kubectl-calls"
+            list_case = f"printf '%s' {shlex.quote(listing)}; exit 0"
+            if listing in self._LIST_ERRORS:
+                list_stderr = pathlib.Path(tmp) / "list-stderr"
+                list_stderr.write_text((_KUBECTL_DISCOVERY_404 if discovery_404 else "") + self._LIST_ERRORS[listing])
+                list_case = f"cat {shlex.quote(str(list_stderr))} >&2; exit 1"
+            kubectl_body = (
+                f"printf '%s\\n' \"$*\" >> {shlex.quote(str(calls))}\n"
+                'case "$*" in\n'
+                f'  *" get platformagents.kubeagents.x-k8s.io "*) {list_case} ;;\n'
+                f'  *" patch platformagents.kubeagents.x-k8s.io "*) exit {patch_rc} ;;\n'
+                '  *" apply --server-side "*) exit 0 ;;\n'
+                "esac\nexit 1\n"
+            )
+            body = (
+                ("set -e\n" if errexit else "")
+                + 'print_error() { echo "ERROR: $*"; }; print_info() { echo "INFO: $*"; }\n'
+                'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
+                + _bash_stub_function("kubectl", kubectl_body)
+                + ("pin_unset_platform_agent_mode\n" if pinned_first else "")
+                + f'apply_crd_upgrades "{_REPO_ROOT}"\n'
+                'echo "rc=$?"\n'
+            )
+            env = {"PROJECT_ID": "test-project", "REGION": "us-central1", "CLUSTER_NAME": "test-cluster"}
+            proc = _INSTALLER_WORKER.run(body, env=get_isolated_test_env(overrides=env))
+            return proc, (calls.read_text().splitlines() if calls.exists() else [])
+
+    def _patch_call(self, namespace, name):
+        return (f"--context {self._CONTEXT} patch platformagents.kubeagents.x-k8s.io {name} -n {namespace} "
+                '--type=merge -p {"spec":{"mode":"today"}}')
+
+    def test_an_unset_mode_is_stored_before_the_crds_are_applied(self):
+        proc, calls = self._run("kubeagents-system platform-agent \n")
+        self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
+        self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "patch", "apply"], calls)
+        self.assertIn(f"--context {self._CONTEXT} ", calls[0])
+        self.assertIn(" --all-namespaces ", calls[0])
+        # The listing the loop reads: namespace, name, then spec.mode, which
+        # kubectl prints as nothing when the field is absent.
+        self.assertIn(' -o jsonpath={range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}'
+                      '{.spec.mode}{"\\n"}{end}', calls[0])
+        self.assertEqual(calls[1], self._patch_call("kubeagents-system", "platform-agent"))
+        self.assertTrue(calls[2].startswith(f"--context {self._CONTEXT} apply --server-side --force-conflicts "), calls[2])
+        self.assertIn("INFO: Set spec.mode to today on PlatformAgent kubeagents-system/platform-agent", proc.stdout)
+
+    def test_a_stored_mode_is_left_alone(self):
+        for mode in ("today", "next"):
+            with self.subTest(mode=mode):
+                proc, calls = self._run(f"kubeagents-system platform-agent {mode}\n")
+                self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
+                self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "apply"], calls)
+
+    def test_no_type_served_or_no_agent_applies_the_crds_alone(self):
+        for label, listing, discovery_404 in (
+            ("no PlatformAgent type served", self._NOT_SERVED, False),
+            ("no PlatformAgent type served, beside a discovery 404", self._NOT_SERVED, True),
+            ("a type the discovery cache still lists", self._STALE_DISCOVERY, False),
+            ("no PlatformAgent", "", False),
+        ):
+            with self.subTest(case=label):
+                proc, calls = self._run(listing, discovery_404=discovery_404)
+                self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
+                self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "apply"], calls)
+                self.assertNotIn("ERROR", proc.stdout)
+
+    def test_a_failed_read_beside_a_discovery_404_applies_no_crd(self):
+        # The discovery line carries the 404 text of a type that is not served,
+        # so only kubectl's own failure line may decide.
+        for label, listing in (("denied", self._DENIED), ("unreachable", self._UNREACHABLE)):
+            with self.subTest(failed=label):
+                proc, calls = self._run(listing, discovery_404=True)
+                self.assertIn("rc=1", proc.stdout, proc.stdout + proc.stderr)
+                self.assertEqual([_kubectl_verb(c) for c in calls], ["get"], calls)
+                self.assertIn("ERROR: Could not read spec.mode from the cluster's PlatformAgents", proc.stdout)
+
+    def test_a_pin_that_has_run_does_not_read_again(self):
+        # upgrade.sh runs the pin before its apply gate, so the call in
+        # apply_crd_upgrades makes no second read that could refuse after it.
+        proc, calls = self._run("kubeagents-system platform-agent \n", pinned_first=True)
+        self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
+        self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "patch", "apply"], calls)
+
+    def test_the_pin_goes_with_the_crd_default_it_answers(self):
+        # The pin exists for the chart CRD's default on spec.mode. Without the
+        # default there is nothing to pin, and once the field goes the API server
+        # prunes it on read: every PlatformAgent would read empty, and every
+        # upgrade would patch each one with a notice that is not true.
+        crd = yaml.safe_load((_REPO_ROOT / "charts" / "kube-agents" / "crds" /
+                              "kubeagents.x-k8s.io_platformagents.yaml").read_text())
+        storage = next(version for version in crd["spec"]["versions"] if version.get("storage"))
+        mode = storage["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"].get("mode", {})
+        self.assertEqual(mode.get("default"), "next",
+                         "the chart's PlatformAgent CRD no longer defaults spec.mode to next: remove "
+                         "pin_unset_platform_agent_mode and its calls (installer_common.sh, upgrade.sh), the "
+                         "by-hand step that the upgrade page, INSTALL.md, the chart and composition READMEs "
+                         "and install.sh's --generate-only handoff give, and this test")
+
+    def test_each_unset_agent_is_patched_in_its_own_namespace(self):
+        proc, calls = self._run("team-a agent-a \nteam-b agent-b next\nteam-c agent-c \n")
+        self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
+        self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "patch", "patch", "apply"], calls)
+        self.assertEqual(calls[1:3], [self._patch_call("team-a", "agent-a"), self._patch_call("team-c", "agent-c")])
+
+    def test_a_failed_patch_applies_no_crd(self):
+        proc, calls = self._run("kubeagents-system platform-agent \n", patch_rc=1)
+        self.assertIn("rc=1", proc.stdout, proc.stdout + proc.stderr)
+        self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "patch"], calls)
+        self.assertIn("ERROR: Could not set spec.mode to today on PlatformAgent kubeagents-system/platform-agent, "
+                      "so no CRD was applied", proc.stdout)
+        self.assertIn(f"INFO: Set it, then re-run the same command: kubectl --context {self._CONTEXT} patch "
+                      "platformagents.kubeagents.x-k8s.io platform-agent -n kubeagents-system --type=merge "
+                      """-p '{"spec":{"mode":"today"}}'""", proc.stdout)
+
+    def test_a_failed_read_applies_no_crd(self):
+        proc, calls = self._run(self._UNREACHABLE)
+        self.assertIn("rc=1", proc.stdout, proc.stdout + proc.stderr)
+        self.assertEqual([_kubectl_verb(c) for c in calls], ["get"], calls)
+        self.assertIn("ERROR: Could not read spec.mode from the cluster's PlatformAgents, so no CRD was applied: "
+                      "Unable to connect to the server: dial tcp: i/o timeout", proc.stdout)
+
+    def test_a_refusal_stops_a_caller_under_errexit(self):
+        # The front doors call apply_crd_upgrades bare under `set -e`, so its
+        # return stops them before the step after it.
+        for label, listing, patch_rc in (("patch", "kubeagents-system platform-agent \n", 1),
+                                         ("read", self._UNREACHABLE, 0)):
+            with self.subTest(failed=label):
+                proc, calls = self._run(listing, patch_rc=patch_rc, errexit=True)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn("rc=", proc.stdout)
+                self.assertNotIn("apply", [_kubectl_verb(c) for c in calls])
 
 
 # Every variable the preflight's token minting, or the gcloud that does it,
@@ -4538,19 +5816,15 @@ class ScopeSelectorApisTest(unittest.TestCase):
 
     def _run(self, keys, enabled=ALL, list_fails=False, enable_fails=False):
         with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = pathlib.Path(tmp) / "bin"
-            bin_dir.mkdir()
             log = pathlib.Path(tmp) / "gcloud.log"
             log.write_text("")
             listing = "exit 1" if list_fails else "printf '%s\\n' " + " ".join(enabled.split()) + "; exit 0"
-            (bin_dir / "gcloud").write_text(
-                "#!/usr/bin/env bash\n"
+            gcloud_body = (
                 'case "$*" in\n'
                 f'  *"services list --enabled"*) {listing} ;;\n'
                 f'  *"services enable"*) echo "$*" >>"$GCLOUD_LOG"; exit {1 if enable_fails else 0} ;;\n'
                 "esac\nexit 1\n"
             )
-            (bin_dir / "gcloud").chmod(0o755)
             # Every key the helper reads is blanked here, the pool's switch and
             # the container keys beside the selectors', so a developer's shell
             # (`set -a; source install.env`) cannot arm the pool in a case that
@@ -4563,11 +5837,10 @@ class ScopeSelectorApisTest(unittest.TestCase):
                 "set -u\n"
                 'print_info() { echo "INFO: $*"; }; print_error() { echo "ERROR: $*"; }\n'
                 'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
-                f'source "{_INSTALLER_COMMON}"\n'
-                'trap \'echo TRAP-FIRED\' ERR; set -eEo pipefail; enable_scope_selector_apis; echo "rc=$?"\n'
+                + _bash_stub_function("gcloud", gcloud_body)
+                + 'trap \'echo TRAP-FIRED\' ERR; set -eEo pipefail; enable_scope_selector_apis; echo "rc=$?"\n'
             )
-            proc = subprocess.run(["bash", "-c", body], capture_output=True, text=True,
-                                  env=get_isolated_test_env(overrides=env, bin_dir=str(bin_dir)), cwd=str(_REPO_ROOT))
+            proc = _INSTALLER_WORKER.run(body, env=get_isolated_test_env(overrides=env))
             return proc, log.read_text()
 
     def test_no_selector_calls_nothing(self):
@@ -4715,12 +5988,9 @@ class ScopeContainerPreflightTest(unittest.TestCase):
         probe = probe or {}
         search_probe = search_probe or {}
         with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = pathlib.Path(tmp) / "bin"
-            bin_dir.mkdir()
             policy_json = "<not json>" if policy_garbage else json.dumps(policy or {"spec": {"rules": []}})
             services = "cloudasset.googleapis.com" if api_enabled else ""
-            (bin_dir / "gcloud").write_text(
-                "#!/usr/bin/env bash\n"
+            gcloud_body = (
                 'case "$*" in\n'
                 f'  *"services list"*) printf "%s\\n" "{services}"; exit 0 ;;\n'
                 + ('  *"org-policies describe"*) echo "ERROR: PERMISSION_DENIED" >&2; exit 1 ;;\n' if policy_error else
@@ -4742,6 +6012,7 @@ class ScopeContainerPreflightTest(unittest.TestCase):
                 + '  *"config get-value auth/access_token_file"*) echo "${CLOUDSDK_AUTH_ACCESS_TOKEN_FILE:-${STUB_PROPERTY_TOKEN_FILE:-}}"; exit 0 ;;\n'
                 "esac\nexit 1\n"
             )
+            curl_fn = ""
             if curl_present:
                 cases = []
                 # The request body (-d) precedes the URL on curl's argv, so a
@@ -4767,21 +6038,21 @@ class ScopeContainerPreflightTest(unittest.TestCase):
                         cases.append(f"  *\"/{resource}:testIamPermissions\"*) printf '%s\\n%s' '{body}' '{status}'; exit 0 ;;")
                 # Records the bearer read from the header file, and refuses a
                 # token on argv, before answering.
-                (bin_dir / "curl").write_text(
-                    "#!/usr/bin/env bash\n"
+                curl_body = (
                     'case "$*" in *"Bearer "*) echo "TOKEN-ON-ARGV" >>"$SCOPE_PROBE_LOG"; exit 99 ;; esac\n'
-                    'for a in "$@"; do case "$a" in @-) echo "BEARER:$(sed -n \'s/^Authorization: Bearer //p\')" >>"$SCOPE_PROBE_LOG" ;; @*) echo "BEARER-FROM-FILE" >>"$SCOPE_PROBE_LOG" ;; "{\\"permissions\\""*) echo "PROBED:$(printf \'%s\' "$a" | sed \'s/.*\\["\\(.*\\)"\\].*/\\1/\')" >>"$SCOPE_PROBE_LOG" ;; esac; done\n'
-                    "case \"$*\" in\n" + "\n".join(cases) + "\nesac\nexit 22\n")
+                    '__open=\'["\'; __close=\'"]\'\n'
+                    'for a in "$@"; do case "$a" in\n'
+                    '  @-) __b=""; while IFS= read -r __l || [ -n "$__l" ]; do case "$__l" in "Authorization: Bearer "*) __b="${__b:+${__b}$\'\n\'}${__l#Authorization: Bearer }" ;; esac; done; echo "BEARER:$__b" >>"$SCOPE_PROBE_LOG" ;;\n'
+                    '  @*) echo "BEARER-FROM-FILE" >>"$SCOPE_PROBE_LOG" ;;\n'
+                    '  \'{"permissions"\'*) __p="${a#*"$__open"}"; __q="${__p%"$__close"*}"; [ "$__p" != "$a" ] && [ "$__q" != "$__p" ] && __p="$__q" || __p="$a"; echo "PROBED:${__p}" >>"$SCOPE_PROBE_LOG" ;;\n'
+                    'esac; done\n'
+                    "case \"$*\" in\n" + "\n".join(cases) + "\nesac\nexit 22\n"
+                )
+                curl_fn = _bash_stub_function("curl", curl_body)
             # env is an external binary whose argv any local user can read: the
-            # stub records what it was handed, then hands over to the real one.
-            (bin_dir / "env").write_text(
-                "#!/usr/bin/env bash\n"
-                'echo "ENV-ARGV:$*" >>"$SCOPE_PROBE_LOG"\n'
-                'exec /usr/bin/env "$@"\n'
-            )
-            for stub in ("gcloud", "env") + (("curl",) if curl_present else ()):
-                path = bin_dir / stub
-                path.chmod(path.stat().st_mode | stat.S_IEXEC)
+            # stub records what it was handed, applies -u/VAR=VAL inside its
+            # subshell, and dispatches directly to the gcloud stub function.
+            env_fn = _env_stub_function(log_argv=True)
             # The library discards the stubs' stderr, so what they saw is
             # recorded in a file the test reads back into proc.stderr.
             probe_log = pathlib.Path(tmp) / "probe.log"
@@ -4803,18 +6074,19 @@ class ScopeContainerPreflightTest(unittest.TestCase):
                 "set -u\n"
                 'print_error() { echo "ERROR: $*"; }; print_info() { echo "INFO: $*"; }\n'
                 'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
-                f'source "{_INSTALLER_COMMON}"\n'
+                + _bash_stub_function("gcloud", gcloud_body)
+                + env_fn
+                + curl_fn
                 + call
             )
-            # For a curl-absent run PATH is the stubs plus a minimal toolbox
-            # (bash, coreutils, python3), so the real curl is not found behind it.
-            isolated = get_isolated_test_env(overrides=env, bin_dir=str(bin_dir))
+            # For a curl-absent run PATH is a minimal toolbox (bash, coreutils,
+            # python3) with no curl, so `command -v curl` fails.
+            isolated = get_isolated_test_env(overrides=env)
             if not curl_present:
                 tools = create_minimal_tools_bin(pathlib.Path(tmp) / "tools")
                 (tools / "python3").symlink_to(shutil.which("python3"))
-                isolated["PATH"] = f"{bin_dir}:{tools}"
-            proc = subprocess.run(["bash", "-c", body], capture_output=True, text=True,
-                                  env=isolated, cwd=str(_REPO_ROOT))
+                isolated["PATH"] = str(tools)
+            proc = _INSTALLER_WORKER.run(body, env=isolated)
             proc.stderr += probe_log.read_text()
             return proc
 
@@ -5165,16 +6437,13 @@ class ScopeExportSinkPreflightTest(unittest.TestCase):
         probe = probe or {}
         get_probe = get_probe or {}
         with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = pathlib.Path(tmp) / "bin"
-            bin_dir.mkdir()
             if state_unreadable:
                 state_case = '  *"storage cat"*) echo "ERROR: HTTPError 503: Service Unavailable" >&2; exit 1 ;;\n'
             elif state is None:
                 state_case = '  *"storage cat"*) echo "ERROR: matched no objects" >&2; exit 1 ;;\n'
             else:
                 state_case = f"  *\"storage cat\"*) printf '%s' '{state}'; exit 0 ;;\n"
-            (bin_dir / "gcloud").write_text(
-                "#!/usr/bin/env bash\n"
+            gcloud_body = (
                 'case "$*" in\n'
                 + state_case
                 + ('  *"application-default print-access-token"*) echo "tok"; exit 0 ;;\n' if token else
@@ -5184,6 +6453,7 @@ class ScopeExportSinkPreflightTest(unittest.TestCase):
                 + '  *"config get-value auth/access_token_file"*) echo ""; exit 0 ;;\n'
                 "esac\nexit 1\n"
             )
+            curl_fn = ""
             if curl_present:
                 cases = []
                 # The request body (-d) precedes the URL on curl's argv, so a
@@ -5208,14 +6478,18 @@ class ScopeExportSinkPreflightTest(unittest.TestCase):
                         cases.append(f'  *"/projects/{project}:testIamPermissions"*) exit 7 ;;')
                     else:
                         cases.append(f"  *\"/projects/{project}:testIamPermissions\"*) printf '%s\\n%s' '{body}' '{status}'; exit 0 ;;")
-                (bin_dir / "curl").write_text(
-                    "#!/usr/bin/env bash\n"
+                curl_body = (
                     'case "$*" in *"Bearer "*) echo "TOKEN-ON-ARGV" >>"$SCOPE_PROBE_LOG"; exit 99 ;; esac\n'
-                    'for a in "$@"; do case "$a" in @-) echo "BEARER:$(sed -n \'s/^Authorization: Bearer //p\')" >>"$SCOPE_PROBE_LOG" ;; "{\\"permissions\\""*) echo "PROBED:$(printf \'%s\' "$a" | sed \'s/.*\\["\\(.*\\)"\\].*/\\1/\')" >>"$SCOPE_PROBE_LOG" ;; https://*:testIamPermissions) echo "RESOURCE:${a#*/v3/}" >>"$SCOPE_PROBE_LOG" ;; esac; done\n'
-                    "case \"$*\" in\n" + "\n".join(cases) + "\nesac\nexit 22\n")
-            for stub in ("gcloud",) + (("curl",) if curl_present else ()):
-                path = bin_dir / stub
-                path.chmod(path.stat().st_mode | stat.S_IEXEC)
+                    '__open=\'["\'; __close=\'"]\'\n'
+                    'for a in "$@"; do case "$a" in\n'
+                    '  @-) __b=""; while IFS= read -r __l || [ -n "$__l" ]; do case "$__l" in "Authorization: Bearer "*) __b="${__b:+${__b}$\'\n\'}${__l#Authorization: Bearer }" ;; esac; done; echo "BEARER:$__b" >>"$SCOPE_PROBE_LOG" ;;\n'
+                    '  \'{"permissions"\'*) __p="${a#*"$__open"}"; __q="${__p%"$__close"*}"; [ "$__p" != "$a" ] && [ "$__q" != "$__p" ] && __p="$__q" || __p="$a"; echo "PROBED:${__p}" >>"$SCOPE_PROBE_LOG" ;;\n'
+                    '  https://*:testIamPermissions) echo "RESOURCE:${a#*/v3/}" >>"$SCOPE_PROBE_LOG" ;;\n'
+                    'esac; done\n'
+                    "case \"$*\" in\n" + "\n".join(cases) + "\nesac\nexit 22\n"
+                )
+                curl_fn = _bash_stub_function("curl", curl_body)
+            env_fn = _env_stub_function(log_argv=False)
             probe_log = pathlib.Path(tmp) / "probe.log"
             probe_log.write_text("")
             env = {"PROJECT_ID": "test-project", "CLUSTER_NAME": "test-cluster", "REGION": "us-central1",
@@ -5233,16 +6507,17 @@ class ScopeExportSinkPreflightTest(unittest.TestCase):
                 "set -u\n"
                 'print_error() { echo "ERROR: $*"; }; print_info() { echo "INFO: $*"; }\n'
                 'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
-                f'source "{_INSTALLER_COMMON}"\n'
+                + _bash_stub_function("gcloud", gcloud_body)
+                + env_fn
+                + curl_fn
                 + call
             )
-            isolated = get_isolated_test_env(overrides=env, bin_dir=str(bin_dir))
+            isolated = get_isolated_test_env(overrides=env)
             if not curl_present:
                 tools = create_minimal_tools_bin(pathlib.Path(tmp) / "tools")
                 (tools / "python3").symlink_to(shutil.which("python3"))
-                isolated["PATH"] = f"{bin_dir}:{tools}"
-            proc = subprocess.run(["bash", "-c", body], capture_output=True, text=True,
-                                  env=isolated, cwd=str(cwd or _REPO_ROOT))
+                isolated["PATH"] = str(tools)
+            proc = _INSTALLER_WORKER.run(body, env=isolated, cwd=str(cwd or _REPO_ROOT))
             proc.stderr += probe_log.read_text()
             return proc
 
@@ -5462,8 +6737,8 @@ class ScopeExportSinkPreflightTest(unittest.TestCase):
 
 
 class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
-    """refuse_next_slack_gateway_settings (#2812). Under spec.mode next with
-    Slack on and Google Chat off, the A2A gateway takes Slack
+    """refuse_slack_gateway_settings (#2812). Under spec.mode next with
+    Slack on, the A2A gateway takes Slack whether Google Chat is on or off
     (a2aSlackArmed in k8s-operator), and three settings that the today path
     accepts break it:
 
@@ -5472,29 +6747,22 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
     - a SLACK_HOME_CHANNEL that is not a channel id leaves the notify route
       unarmed;
     - a comma-separated SLACK_BOT_TOKEN list makes the Slack backend fail
-      at connect.
+      at connect."""
 
-    With Chat on too, Chat holds the gateway and Slack stays on the today
-    path, so nothing is refused."""
-
-    _DOC = "https://gke-labs.github.io/kube-agents/install/slack-app/#allowed-users"
+    _DOC = "https://kubeagents.dev/install/slack-app/#allowed-users"
     _TOKEN = "xoxb-1-secretpart"
 
-    def _run(self, mode="next", slack="true", chat="false", allowlist="", home="", token="", flags=False, cwd=None):
-        args = " ".join(shlex.quote(a) for a in (mode, slack, chat, allowlist, home, token) + (("flags",) if flags else ()))
+    def _run(self, slack="true", chat="false", allowlist="", home="", token="", flags=False, cwd=None):
+        args = " ".join(shlex.quote(a) for a in (slack, chat, allowlist, home, token) + (("flags",) if flags else ()))
         script = (
             'print_info() { echo "INFO: $*"; }\n'
             'print_success() { :; }\n'
             'print_warning() { echo "WARN: $*"; }\n'
             'print_error() { echo "ERROR: $*"; }\n'
-            f'source "{_INSTALLER_COMMON}"\n'
-            f'rc=0; refuse_next_slack_gateway_settings {args} || rc=$?; echo "rc=$rc"\n'
+            f'rc=0; refuse_slack_gateway_settings {args} || rc=$?; echo "rc=$rc"\n'
             'case "$-" in *f*) echo "noglob-left-on" ;; esac\n'
         )
-        return subprocess.run(
-            ["bash", "-c", script], capture_output=True, text=True,
-            env=get_isolated_test_env(), cwd=str(cwd or _REPO_ROOT),
-        )
+        return _INSTALLER_WORKER.run(script, cwd=str(cwd or _REPO_ROOT))
 
     def _passes(self, **kw):
         proc = self._run(**kw)
@@ -5508,7 +6776,7 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
         self.assertIn("rc=1", proc.stdout, out)
         self.assertIn(
             "ERROR: SLACK_ALLOWED_USERS holds entries that look like emails: alice@example.com. "
-            "Under spec.mode next the A2A gateway matches this allowlist against Slack member IDs "
+            "The A2A gateway matches this allowlist against Slack member IDs "
             "exactly (such as U0123ABCD), so an email matches nobody and the person it names "
             "would be locked out after this apply.",
             out,
@@ -5516,7 +6784,7 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
         self.assertIn(
             "INFO: Find each person's member ID in Slack: open their profile, choose \u22ee (More), "
             "then Copy member ID. Replace the emails with those IDs in install.env and run again. "
-            f"Slack app setup for next: {self._DOC}",
+            f"Slack app setup for the A2A gateway: {self._DOC}",
             out,
         )
 
@@ -5560,10 +6828,9 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
                              "the match must run in the C locale")
         for locale in ("en_US.UTF-8", "C"):
             with self.subTest(locale=locale):
-                proc = subprocess.run(
-                    ["bash", "-c", f'source "{_INSTALLER_COMMON}"; export LC_ALL={locale}; '
-                     'echo "[$(slack_home_channel_not_an_id C0lower)] [$(slack_home_channel_not_an_id C0HOME)] LC_ALL=$LC_ALL"'],
-                    capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT),
+                proc = _INSTALLER_WORKER.run(
+                    f'export LC_ALL={locale}; '
+                    'echo "[$(slack_home_channel_not_an_id C0lower)] [$(slack_home_channel_not_an_id C0HOME)] LC_ALL=$LC_ALL"'
                 )
                 self.assertIn(f"[C0lower] [] LC_ALL={locale}", proc.stdout, proc.stderr)
 
@@ -5583,7 +6850,7 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
                 self.assertIn("rc=1", proc.stdout, out)
                 self.assertIn(
                     f"ERROR: SLACK_HOME_CHANNEL is '{home}', which is not a Slack channel id (C... or G...). "
-                    "Under spec.mode next the A2A gateway does not arm its notify route with it, so the "
+                    "The A2A gateway does not arm its notify route with it, so the "
                     "agent's proactive posts and every board card's report back stop.",
                     out,
                 )
@@ -5607,29 +6874,29 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
                 out = proc.stdout + proc.stderr
                 self.assertIn("rc=1", proc.stdout, out)
                 self.assertIn(
-                    f"ERROR: SLACK_BOT_TOKEN holds {count} tokens, a list for several workspaces. Under "
-                    "spec.mode next the A2A gateway's Slack backend takes one workspace's bot token, "
+                    f"ERROR: SLACK_BOT_TOKEN holds {count} tokens, a list for several workspaces. The "
+                    "A2A gateway's Slack backend takes one workspace's bot token, "
                     "and Slack refuses a list, so that backend retries without end and nothing answers on Slack.",
                     out,
                 )
                 self.assertIn(
-                    "INFO: Set SLACK_BOT_TOKEN to one workspace's bot token (xoxb-...) in install.env "
-                    "and run again, or keep this install on PLATFORM_AGENT_MODE=today.",
+                    "INFO: The gateway serves one Slack workspace: set SLACK_BOT_TOKEN to one workspace's "
+                    "bot token (xoxb-...) in install.env and run again, or turn Slack off (SLACK_ENABLED=false).",
                     out,
                 )
                 self.assertNotIn("secretpart", out)
 
-    def test_a_list_of_bot_tokens_through_flags_names_the_mode_flag(self):
-        # A first install is next by default, so the way to keep the list is --mode=today.
+    def test_a_list_of_bot_tokens_through_flags_names_the_token_flag(self):
+        # There is no mode to switch to: the remedy is one token or Slack off.
         proc = self._run(token="xoxb-1-secretpart,xoxb-2-secretpart", flags=True)
         out = proc.stdout + proc.stderr
         self.assertIn("rc=1", proc.stdout, out)
         self.assertIn(
-            "INFO: Set SLACK_BOT_TOKEN to one workspace's bot token (xoxb-...) in install.env or "
-            "--slack-bot-token and run again, or keep this install on PLATFORM_AGENT_MODE=today "
-            "(--mode=today on a first install with no install.env).",
+            "INFO: The gateway serves one Slack workspace: set SLACK_BOT_TOKEN to one workspace's "
+            "bot token (xoxb-...) in install.env or --slack-bot-token and run again, or turn Slack off (SLACK_ENABLED=false).",
             out,
         )
+        self.assertNotIn("PLATFORM_AGENT_MODE=today", out)
 
     def test_one_bot_token_or_none_passes(self):
         for token in (self._TOKEN, f" {self._TOKEN} ", ""):
@@ -5657,14 +6924,13 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
     def test_warn_mode_names_every_setting_and_refuses_nothing(self):
         # upgrade.sh --plan and install.sh --dry-run apply nothing, so they
         # warn the way the scope check does.
-        args = " ".join(shlex.quote(a) for a in ("next", "true", "false", "alice@example.com", "D0DM", "a,b", "", "warn"))
+        args = " ".join(shlex.quote(a) for a in ("true", "false", "alice@example.com", "D0DM", "a,b", "", "warn"))
         script = (
             'print_info() { echo "INFO: $*"; }\nprint_success() { :; }\n'
             'print_warning() { echo "WARN: $*"; }\nprint_error() { echo "ERROR: $*"; }\n'
-            f'source "{_INSTALLER_COMMON}"\n'
-            f'rc=0; refuse_next_slack_gateway_settings {args} || rc=$?; echo "rc=$rc"\n'
+            f'rc=0; refuse_slack_gateway_settings {args} || rc=$?; echo "rc=$rc"\n'
         )
-        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT))
+        proc = _INSTALLER_WORKER.run(script)
         self.assertIn("rc=0", proc.stdout, proc.stderr)
         self.assertNotIn("ERROR:", proc.stdout)
         for said in (
@@ -5677,25 +6943,31 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
     def test_nothing_is_refused_unless_slack_moves_to_the_gateway(self):
         bad = dict(allowlist="alice@example.com", home="D0DM", token="xoxb-a,xoxb-b")
         for gate in (
-            dict(mode="today"),
-            dict(mode=""),
             dict(slack="false"),
             dict(slack=""),
             dict(slack="no"),
-            # Chat holds the gateway; Slack stays on the today path.
-            dict(chat="true"),
-            dict(chat="True"),
         ):
             with self.subTest(**gate):
                 self._passes(**{**bad, **gate})
+
+    def test_google_chat_beside_slack_does_not_lift_the_refusal(self):
+        # Both platforms share the gateway, so Slack's settings still reach it.
+        bad = dict(allowlist="alice@example.com", home="D0DM", token="xoxb-a,xoxb-b")
+        for chat in ("true", "True"):
+            with self.subTest(chat=chat):
+                proc = self._run(**bad, chat=chat)
+                self.assertIn("rc=1", proc.stdout, proc.stderr)
+                for said in ("SLACK_ALLOWED_USERS holds entries that look like emails",
+                             "SLACK_HOME_CHANNEL is 'D0DM'", "SLACK_BOT_TOKEN holds 2 tokens"):
+                    self.assertIn(said, proc.stdout)
 
 
 class SlackHomeChannelRuleMatchesTheGatewayTest(unittest.TestCase):
     """The installer refuses a next switch whose SLACK_HOME_CHANNEL the A2A
     gateway would not arm on (#2812). Its regex copies the gateway's
-    slackIsHomeChannelID and the operator's a2aSlackHomeChannel; this keeps
-    the copy from drifting in either direction (docs/README.md lists the
-    rule's three homes)."""
+    slackIsHomeChannelID, which is lib.SlackIsHomeChannelID, and the
+    operator's a2aSlackHomeChannel; this keeps the copy from drifting in
+    either direction (docs/README.md lists the rule's three homes)."""
 
     def _rule(self, path, func, var, min_const):
         """The (prefix letters, minimum length) a Go copy of the rule holds,
@@ -5716,7 +6988,10 @@ class SlackHomeChannelRuleMatchesTheGatewayTest(unittest.TestCase):
         shell = (_REPO_ROOT / "scripts/installer/installer_common.sh").read_text()
         regex = re.search(r"^readonly SLACK_HOME_CHANNEL_ID_RE='([^']+)'$", shell, re.MULTILINE)
         self.assertIsNotNone(regex, "SLACK_HOME_CHANNEL_ID_RE not found")
-        gateway = self._rule("a2a/gateway/slack.go", "slackIsHomeChannelID", "id", "slackMinChannelIDLen")
+        # The gateway's check is the shared one, which holds the rule.
+        self.assertIn("func slackIsHomeChannelID(id string) bool { return lib.SlackIsHomeChannelID(id) }\n",
+                      (_REPO_ROOT / "a2a/gateway/slack.go").read_text())
+        gateway = self._rule("a2a/lib/schedule_destinations.go", "SlackIsHomeChannelID", "id", "slackMinChannelIDLen")
         operator = self._rule("k8s-operator/internal/controller/platformagent_a2a_manifests.go",
                               "slackChannelID", "home", "a2aSlackMinChannelIDLen")
         self.assertEqual(gateway, operator, "the gateway's and the operator's rules differ")
@@ -5727,19 +7002,24 @@ class SlackHomeChannelRuleMatchesTheGatewayTest(unittest.TestCase):
 class GchatHomeChannelRuleMatchesTheGatewayTest(unittest.TestCase):
     """The Google Chat checklist names a GOOGLE_CHAT_HOME_CHANNEL the A2A
     gateway would not arm its notify route on. The installer's check copies
-    the gateway's gchatIsSpaceName and the operator's a2aGchatHomeSpace; this
-    keeps the copy from drifting (docs/README.md lists the rule's three
-    homes)."""
+    the gateway's gchatIsSpaceName, which is lib.GchatIsSpaceName, and the
+    operator's a2aGchatHomeSpace; this keeps the copy from drifting
+    (docs/README.md lists the rule's three homes)."""
 
     def test_the_rule_is_the_gateways_and_the_operators(self):
-        gateway = (_REPO_ROOT / "a2a/gateway/gchat.go").read_text()
-        self.assertRegex(gateway, r'\n\tgchatSpacesToken\s*=\s*"spaces/"\n')
-        self.assertIn("func gchatIsSpaceName(s string) bool {\n"
-                      "\tid, found := strings.CutPrefix(s, gchatSpacesToken)\n"
-                      "\treturn found && id != \"\" && !strings.Contains(id, \"/\")\n}\n", gateway)
+        # The gateway's check is the shared one, which holds the rule.
+        self.assertIn("func gchatIsSpaceName(s string) bool { return lib.GchatIsSpaceName(s) }\n",
+                      (_REPO_ROOT / "a2a/gateway/gchat.go").read_text())
+        gateway = (_REPO_ROOT / "a2a/lib/schedule_destinations.go").read_text()
+        self.assertRegex(gateway, r'\n\tgchatSpacesPrefix\s*=\s*"spaces/"\n')
+        self.assertRegex(gateway, r'\n\tgchatNameSep\s*=\s*"/"\n')
+        self.assertIn("func GchatIsSpaceName(s string) bool {\n"
+                      "\tid, found := strings.CutPrefix(s, gchatSpacesPrefix)\n"
+                      "\treturn found && id != \"\" && !strings.Contains(id, gchatNameSep)\n}\n", gateway)
         operator = (_REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_manifests.go").read_text()
         self.assertRegex(operator, r'\n\ta2aGchatSpacePrefix\s*=\s*"spaces/"\n')
-        self.assertIn("\thome := strings.TrimSpace(agent.Spec.Integration.GoogleChat.HomeChannel)\n"
+        self.assertIn("\treturn gchatSpaceName(agent.Spec.Integration.GoogleChat.HomeChannel)\n", operator)
+        self.assertIn("\thome := strings.TrimSpace(s)\n"
                       "\tid, ok := strings.CutPrefix(home, a2aGchatSpacePrefix)\n"
                       "\tif !ok || id == \"\" || strings.Contains(id, \"/\") {\n", operator)
         shell = (_REPO_ROOT / "scripts/installer/installer_common.sh").read_text()
@@ -5752,58 +7032,108 @@ class GchatHomeChannelRuleMatchesTheGatewayTest(unittest.TestCase):
                  "spaces/A\u00a0A": ""}
         script = "".join(f'printf "[%s]\\n" "$(gchat_home_channel_not_a_space_name {shlex.quote(v)})"\n'
                          for v in cases)
-        proc = subprocess.run(["bash", "-c", f'source "{_INSTALLER_COMMON}"\n{script}'],
-                              capture_output=True, text=True, timeout=60)
+        proc = _INSTALLER_WORKER.run(script)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.splitlines(), [f"[{v}]" for v in cases.values()])
 
 
-class NextHomeChannelUnsetWarningTest(unittest.TestCase):
-    """warn_next_home_channel_unset (#3320). Under spec.mode next the A2A
-    gateway makes the proactive posts and arms them only on a home channel,
-    so a chat backend the gateway holds with none drops every alert while
-    conversations keep working. The front doors warn, never refuse, and the
-    closing summary says it again. The backend follows the operator's
-    a2aChatArmed / a2aSlackArmed: Chat holds the gateway when enabled."""
+class GatewayHomeChannelUnsetWarningTest(unittest.TestCase):
+    """warn_gateway_home_channel_unset (#3320). The A2A gateway makes the
+    proactive posts and arms them only on a home channel,
+    so a chat backend the gateway holds with none refuses and keeps every
+    alert for a digest while conversations keep working. The front doors warn, never refuse, and the
+    closing summary says it again. The backends follow the operator's
+    a2aChatArmed / a2aSlackArmed: with both on, each needs its own home."""
 
-    def _run(self, mode="next", slack="true", chat="false", slack_home="", chat_home="", flags=False, summary=False):
-        args = " ".join(shlex.quote(a) for a in (mode, slack, chat, slack_home, chat_home) + (("flags",) if flags else ()))
+    def _run(self, slack="true", chat="false", slack_home="", chat_home="", flags=False, summary=False):
+        args = " ".join(shlex.quote(a) for a in (slack, chat, slack_home, chat_home) + (("flags",) if flags else ()))
         script = (
             'print_info() { echo "INFO: $*"; }\n'
             'print_warning() { echo "WARN: $*"; }\n'
             'print_error() { echo "ERROR: $*"; }\n'
-            f'source "{_INSTALLER_COMMON}"\n'
-            f'rc=0; warn_next_home_channel_unset {args} || rc=$?; echo "rc=$rc key=$NEXT_HOME_CHANNEL_UNSET_KEY"\n'
-            + (f'print_next_home_channel_unset_summary {"flags" if flags else ""}\n' if summary else "")
+            f'rc=0; warn_gateway_home_channel_unset {args} || rc=$?; echo "rc=$rc key=$GATEWAY_HOME_CHANNEL_UNSET_KEY"\n'
+            + (f'print_gateway_home_channel_unset_summary {"flags" if flags else ""}\n' if summary else "")
         )
-        return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
-                              env=get_isolated_test_env(), cwd=str(_REPO_ROOT))
+        return _INSTALLER_WORKER.run(script)
 
-    def test_next_slack_without_a_home_channel_warns_and_names_the_key(self):
+    def test_slack_without_a_home_channel_warns_and_names_the_key(self):
         proc = self._run()
         self.assertIn("rc=0 key=SLACK_HOME_CHANNEL", proc.stdout, proc.stderr)
         self.assertIn("WARN: SLACK_HOME_CHANNEL is empty", proc.stdout)
-        self.assertIn("drop every one of them", proc.stdout)
+        self.assertIn("keeps them for one digest", proc.stdout)
         self.assertIn("HomeChannelUnset", proc.stdout)
         self.assertIn("INFO: Set SLACK_HOME_CHANNEL to a channel id", proc.stdout)
         self.assertIn("slack-app/#home-channel", proc.stdout)
 
-    def test_next_chat_without_a_home_channel_names_the_chat_key(self):
+    def test_chat_without_a_home_channel_names_the_chat_key(self):
         proc = self._run(slack="false", chat="true")
         self.assertIn("rc=0 key=GOOGLE_CHAT_HOME_CHANNEL", proc.stdout, proc.stderr)
         self.assertIn("INFO: Set GOOGLE_CHAT_HOME_CHANNEL to a space name", proc.stdout)
+        # As for Slack: the learn is offered beside the key.
+        self.assertIn("under homeChannelPolicy auto (the default), mention the agent once, top-level, in the named space you want", proc.stdout)
 
-    def test_chat_holds_the_gateway_when_both_are_on(self):
-        # Slack stays on the today path then, so only Chat's home counts.
-        self.assertIn("key=GOOGLE_CHAT_HOME_CHANNEL", self._run(chat="true", slack_home="C0123ABCD").stdout)
-        self.assertEqual(self._run(chat="true", chat_home="spaces/AAA").stdout, "rc=0 key=\n")
+    def test_both_platforms_share_the_gateway(self):
+        # Each backend needs its own home; with both unset both keys are named, Chat first.
+        self.assertIn("rc=0 key=GOOGLE_CHAT_HOME_CHANNEL\n", self._run(chat="true", slack_home="C0123ABCD").stdout)
+        self.assertIn("rc=0 key=SLACK_HOME_CHANNEL\n", self._run(chat="true", chat_home="spaces/AAA").stdout)
+        self.assertEqual(self._run(chat="true", chat_home="spaces/AAA", slack_home="C0123ABCD").stdout, "rc=0 key=\n")
+        proc = self._run(chat="true", flags=True, summary=True)
+        out = proc.stdout
+        self.assertIn("rc=0 key=GOOGLE_CHAT_HOME_CHANNEL\nSLACK_HOME_CHANNEL\n", out, proc.stderr)
+        self.assertLess(out.index("WARN: GOOGLE_CHAT_HOME_CHANNEL is empty"), out.index("WARN: SLACK_HOME_CHANNEL is empty"))
+        self.assertIn("INFO: Set GOOGLE_CHAT_HOME_CHANNEL to a space name", out)
+        self.assertIn("INFO: Set SLACK_HOME_CHANNEL to a channel id", out)
+        # The summary repeats both, in the same order, and ends on Slack's remedy.
+        lines = [l for l in out.splitlines() if l]
+        self.assertEqual(sum(l.startswith("WARN: No home channel:") for l in lines), 2, out)
+        self.assertTrue(lines[-1].startswith("INFO: Set SLACK_HOME_CHANNEL"), out)
+
+    def test_with_one_home_the_other_platforms_posts_go_there(self):
+        # Home posts go to every platform with a home channel, so with one set
+        # the other's posts are not kept; the summary says the same.
+        for kw, there in (({"chat": "true", "slack_home": "C0123ABCD"}, "Slack's home channel"),
+                          ({"chat": "true", "chat_home": "spaces/AAA"}, "Google Chat's home channel")):
+            with self.subTest(**kw):
+                out = self._run(summary=True, **kw).stdout
+                self.assertEqual(out.count(f"go to {there} meanwhile"), 2, out)
+                self.assertNotIn("keeps them for one digest", out)
+        both_unset = self._run(chat="true").stdout
+        self.assertEqual(both_unset.count("keeps them for one digest"), 2, both_unset)
+        self.assertNotIn("meanwhile", both_unset)
+
+    def test_a_chat_home_that_is_not_a_space_name_is_no_home(self):
+        # The gateway arms no Chat route for it, so Slack's posts are kept,
+        # as the operator's HomeChannelUnset condition says.
+        for chat_home in ("AAAA", "spaces/AAA/threads/T"):
+            with self.subTest(chat_home=chat_home):
+                out = self._run(chat="true", chat_home=chat_home).stdout
+                self.assertIn("WARN: SLACK_HOME_CHANNEL is empty", out)
+                self.assertIn("keeps them for one digest", out)
+                self.assertNotIn("meanwhile", out)
+
+    def test_a_slack_home_that_is_not_a_channel_id_is_no_home(self):
+        # The operator's slackChannelID arms no Slack route for it, so Google
+        # Chat's posts are kept for the digest, not sent to Slack.
+        for slack_home in ("#general", "D0123ABCD", "c0123abcd"):
+            with self.subTest(slack_home=slack_home):
+                out = self._run(chat="true", slack_home=slack_home, summary=True).stdout
+                self.assertIn("rc=0 key=GOOGLE_CHAT_HOME_CHANNEL\n", out)
+                self.assertEqual(out.count("keeps them for one digest"), 2, out)
+                self.assertNotIn("meanwhile", out)
+
+    def test_the_message_names_no_hermes_fallback(self):
+        for kw in ({}, {"slack": "false", "chat": "true"}, {"chat": "true"}):
+            with self.subTest(**kw):
+                out = self._run(**kw).stdout
+                self.assertIn("keeps them for one digest", out)
+                self.assertNotIn("Hermes", out)
 
     def test_flags_name_the_flag(self):
         self.assertIn("install.env or --slack-home-channel", self._run(flags=True).stdout)
         self.assertIn("install.env or --google-chat-home-channel", self._run(slack="false", chat="true", flags=True).stdout)
 
     def test_silent_when_nothing_is_dropped(self):
-        for kw in ({"slack_home": "C0123ABCD"}, {"slack_home": "  ", "mode": "today"}, {"mode": "today"},
+        for kw in ({"slack_home": "C0123ABCD"},
                    {"slack": "false"}, {"slack": "false", "chat": "true", "chat_home": "spaces/AAA"}):
             with self.subTest(**kw):
                 self.assertEqual(self._run(**kw).stdout, "rc=0 key=\n")
@@ -5817,20 +7147,18 @@ class NextHomeChannelUnsetWarningTest(unittest.TestCase):
         # C locale [[:space:]] matches none of them, and glibc's UTF-8 locales
         # leave U+00A0 out, so the result must not depend on the locale.
         for locale in ("C", "en_US.UTF-8"):
-            for args, key in (('next false true "" "\u00a0"', "GOOGLE_CHAT_HOME_CHANNEL"),
-                              ('next true false "\u3000\u202f" ""', "SLACK_HOME_CHANNEL")):
+            for args, key in (('false true "" "\u00a0"', "GOOGLE_CHAT_HOME_CHANNEL"),
+                              ('true false "\u3000\u202f" ""', "SLACK_HOME_CHANNEL")):
                 with self.subTest(locale=locale, key=key):
-                    proc = subprocess.run(
-                        ["bash", "-c", f'source "{_INSTALLER_COMMON}"; export LC_ALL={locale}; '
-                         f'echo "key=$(next_home_channel_unset_key {args})"'],
-                        capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT),
+                    proc = _INSTALLER_WORKER.run(
+                        f'export LC_ALL={locale}; echo "key=$(gateway_home_channel_unset_key {args})"'
                     )
                     self.assertIn(f"key={key}", proc.stdout, proc.stderr)
 
     def test_the_summary_repeats_it_last(self):
         proc = self._run(summary=True)
         lines = [l for l in proc.stdout.splitlines() if l]
-        self.assertTrue(lines[-2].startswith("WARN: No home channel: proactive posts are dropped."), proc.stdout)
+        self.assertTrue(lines[-2].startswith("WARN: No home channel: proactive posts are not delivered there yet."), proc.stdout)
         self.assertTrue(lines[-1].startswith("INFO: Set SLACK_HOME_CHANNEL"), proc.stdout)
         self.assertEqual(self._run(slack_home="C0123ABCD", summary=True).stdout, "rc=0 key=\n")
 
@@ -5932,6 +7260,1158 @@ class SlackHomeChannelPolicyTest(unittest.TestCase):
         self.assertIn("rc=1", proc.stdout, proc.stderr)
         self.assertIn("SLACK_HOME_CHANNEL_POLICY is 'sometimes'", proc.stdout + proc.stderr)
         self.assertIsNone(content, "the file must be left untouched")
+
+class GoogleChatHomeChannelPolicyTest(unittest.TestCase):
+    """GOOGLE_CHAT_HOME_CHANNEL_POLICY renders
+    spec.integration.googleChat.homeChannelPolicy on SLACK_HOME_CHANNEL_POLICY's
+    terms: the same exact enum, refused by the generator before a file is
+    written."""
+
+    _run = InstallerCommonTest._run
+    _tfvars = SlackHomeChannelPolicyTest._tfvars
+
+    def _check(self, value, flags=""):
+        return self._run(f'require_google_chat_home_channel_policy {shlex.quote(value)} {flags}; echo "rc=$?"')
+
+    def test_the_three_accepted_values_pass_silently(self):
+        for value in ("", "auto", "manual"):
+            with self.subTest(value=value):
+                proc = self._check(value)
+                self.assertIn("rc=0", proc.stdout, proc.stderr)
+                self.assertNotIn("GOOGLE_CHAT_HOME_CHANNEL_POLICY", proc.stdout + proc.stderr)
+
+    def test_any_other_spelling_is_refused_as_the_crd_would(self):
+        for value in ("Auto", " auto", "manual ", "MANUAL", "sometimes"):
+            with self.subTest(value=value):
+                proc = self._check(value)
+                out = proc.stdout + proc.stderr
+                self.assertIn("rc=1", proc.stdout, out)
+                self.assertIn(f"GOOGLE_CHAT_HOME_CHANNEL_POLICY is '{value}', which is not auto or manual (empty means auto)", out)
+                self.assertIn("spec.integration.googleChat.homeChannelPolicy", out)
+                self.assertIn("Set it in install.env and run again", out)
+                self.assertNotIn("--google-chat-home-channel-policy", out)
+
+    def test_the_remedy_names_the_flag_when_install_sh_can_set_it(self):
+        proc = self._check("sometimes", "flags")
+        self.assertIn("Set it in install.env or --google-chat-home-channel-policy and run again", proc.stdout + proc.stderr)
+
+    def test_the_generator_renders_the_policy_beside_the_chat_home_channel(self):
+        for value in ("", "auto", "manual"):
+            with self.subTest(value=value):
+                proc, content = self._tfvars({"GOOGLE_CHAT_HOME_CHANNEL_POLICY": value})
+                self.assertIn("rc=0", proc.stdout, proc.stderr)
+                self.assertIn(f'google_chat_home_channel  = ""\ngoogle_chat_home_channel_policy = "{value}"\n', content)
+
+    def test_the_generator_refuses_a_policy_outside_the_enum_with_no_file_written(self):
+        proc, content = self._tfvars({"GOOGLE_CHAT_HOME_CHANNEL_POLICY": "sometimes"})
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("GOOGLE_CHAT_HOME_CHANNEL_POLICY is 'sometimes'", proc.stdout + proc.stderr)
+        self.assertIsNone(content, "the file must be left untouched")
+
+
+# ── print_footprint_summary: the step 11 footprint and modeled-cost block ───
+
+_FOOTPRINT_TFVARS = """# generated
+platform_agent_storage_size = "200Gi"
+enable_github_minter = true
+hermes_dashboard_enabled = false
+web_console_enabled      = true   # trailing comment
+memory_provider          = "kube_agents_memory"
+cluster_mode = "autopilot"
+namespace    = "agents-ns"
+"""
+_MAIN_TF = _REPO_ROOT / "terraform" / "examples" / "full-install" / "main.tf"
+_FOOTPRINT_PROFILES = _REPO_ROOT / "tests" / "data" / "footprint_profiles.json"
+
+# The `--set` each tfvars key becomes, as terraform/examples/full-install/main.tf
+# maps them onto the chart.
+_FOOTPRINT_EXPECTED_SETS = [
+    "--set platformAgent.storage.size=200Gi",
+    "--set platformAgent.harness.memory.provider=kube_agents_memory",
+    "--set platformAgent.harness.hermes.dashboardEnabled=false",
+    "--set webConsole.enabled=true",
+    "--set githubMinter.enabled=true",
+]
+
+# The chart keys kube-agents.quotaRequirements take
+# their figures from and the composition can set from a tfvar: a `var.` the composition
+# puts under one of these, or under a `resources` subtree of a summed workload, has to
+# be a line in FOOTPRINT_TFVARS_VALUE_MAP, or the installer's figure drifts from the
+# notes' while every test stays green.
+_FOOTPRINT_READ_KEYS = {
+    "operator.enabled", "operator.replicaCount",
+    "litellm.enabled", "litellm.replicaCount",
+    "hindsight.enabled", "hindsight.postgresql.storage",
+    "githubMinter.enabled", "githubMinter.replicaCount",
+    "webConsole.enabled",
+    "platformAgent.enabled", "platformAgent.cleanupHook.enabled",
+    "platformAgent.storage.size",
+    "platformAgent.deployment.sizingProfile",
+    "platformAgent.harness.memory.provider",
+    "platformAgent.harness.hermes.dashboardEnabled",
+    "platformAgent.deployment.availability.replicas",
+}
+_FOOTPRINT_READ_SUBTREES = (
+    "operator.resources", "litellm.resources", "githubMinter.resources", "webConsole.resources",
+    "hindsight.api.resources", "hindsight.postgresql.resources",
+    "platformAgent.deployment.credentialProxy.resources",
+    "platformAgent.deployment.kubeProxy.resources",
+    "platformAgent.deployment.agentAPIAuth.resources",
+    "platformAgent.harness.experimental.shellSandbox.resources",
+)
+_HCL_IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
+_HCL_TOKEN = re.compile(
+    r'"[^"\\]*(?:\\.[^"\\]*)*"|#[^\n]*|\b(' + _HCL_IDENT + r')\s*=(?![=>])'
+    r"|\bmerge\(|\bvar\.(" + _HCL_IDENT + r")"
+    r"|\b((?:local|module|data|each)\." + _HCL_IDENT + r"(?:\." + _HCL_IDENT + r")*)|[{}()\[\]]"
+)
+# A `{` that opens a `for` comprehension is an expression, not an object literal.
+_HCL_FOR_AHEAD = re.compile(r"\s*for\b")
+# A `${` that is not the `$${` escape: the string is a template, not a literal.
+_HCL_INTERPOLATION = re.compile(r"(?<!\$)\$\{")
+
+
+def _hcl_chart_vars(src, pos=0):
+    """Every (chart key, reference) pair the HCL object opening at src[pos] assigns.
+
+    The reference is the bare tfvar name for `var.x`; for anything else the walker cannot
+    follow to a tfvar it is the text itself, so a caller can tell the two apart with
+    `_HCL_IDENT`: a `local.x`, `module.x.y`, `data.x.y` or `each.x` chain, or a string
+    carrying an interpolation (`"${var.x}"`, `"${local.p}-suffix"`; the `$${` escape is a
+    literal). The map test fails on one under a footprint key rather than resolving it,
+    because a local or a template can be anything.
+
+    Walks the object with a stack of enclosing keys: `key = {` and `key = merge(` push the
+    key, `(`, `[` and a `{ for` comprehension push an anonymous frame, and a reference
+    anywhere in the right-hand side of `leaf =` records the path: right after the `=`, or
+    inside anonymous frames under it (`leaf = try(var.x, false)`, `leaf = [for r in var.x : ...]`,
+    `leaf = { for k in var.x : k => ... }`), never past a named one.
+    A closer ends the leaves inside and at the frame it closes, and the next `key =` at a
+    depth ends the leaf there, so a `var.x` that follows a block (the condition in
+    `}, var.x ? {} : {`) has no leaf and is skipped: it decides whether a block renders,
+    and the block's own assignments record what it sets.
+    """
+    stack, closers, pairs, leaf_at = [], [], set(), {}
+    while True:
+        m = _HCL_TOKEN.search(src, pos)
+        assert m is not None, "unterminated values block"
+        tok, pos = m.group(0), m.end()
+        if tok.startswith("#") or (tok.startswith('"') and not _HCL_INTERPOLATION.search(tok)):
+            continue
+        depth = len(stack)
+        if m.group(1):
+            leaf_at[depth] = m.group(1)
+            continue
+        if tok in ("merge(", "{", "(", "["):
+            named = tok == "merge(" or (tok == "{" and not _HCL_FOR_AHEAD.match(src, pos))
+            stack.append(leaf_at.get(depth) if named else None)
+            closers.append("}" if tok == "{" else ")" if tok.endswith("(") else "]")
+            continue
+        if tok in "})]":
+            closers.pop()
+            stack.pop()
+            if not closers:
+                return pairs
+            leaf_at = {d: k for d, k in leaf_at.items() if d < len(stack)}
+            continue
+        ref = m.group(2) or m.group(3) or tok
+        while depth not in leaf_at and depth > 0 and stack[depth - 1] is None:
+            depth -= 1
+        if depth in leaf_at:
+            pairs.add((".".join([*(k for k in stack[:depth] if k), leaf_at[depth]]), ref))
+
+
+def _composition_chart_vars():
+    """Every (chart key, tfvar) the kube_agents release's first values document assigns.
+
+    The documents are local.kube_agents_helm_values, which the release and the
+    kube_agents_helm_values output both read."""
+    src = _MAIN_TF.read_text()
+    opener = "kube_agents_helm_values = [yamlencode("
+    return _hcl_chart_vars(src, src.index(opener) + len(opener))
+
+
+def _footprint_value_map():
+    """FOOTPRINT_TFVARS_VALUE_MAP as installer_common.sh declares it: {tfvar: chart key}."""
+    text = _INSTALLER_COMMON.read_text()
+    match = re.search(r'readonly FOOTPRINT_TFVARS_VALUE_MAP="([^"]*)"', text)
+    assert match, "FOOTPRINT_TFVARS_VALUE_MAP not declared"
+    return dict(line.split("=", 1) for line in match.group(1).splitlines() if line)
+
+# A helm that answers `template` with the probe ConfigMap's shape, the arguments it
+# was given as the summary's one line, so the test reads the --set mapping and the
+# block-scalar extraction off the helper's stdout.
+_ECHO_HELM = (
+    "#!/usr/bin/env bash\n"
+    "printf 'apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: footprint-summary\\n'\n"
+    "printf 'data:\\n  summary: |\\n    args: %s\\n    second line\\n' \"$*\"\n"
+)
+
+_FOOTPRINT_LABEL = "(modeled from us-central1 list prices, excluding LLM tokens)"
+# The resource kube-agents.gkeAutopilot probes; the installer tells its render the cluster
+# serves it unless the tfvars say standard, and the notes' parity render here does the same.
+_AUTOPILOT_API = "auto.gke.io/v1/AllowlistedWorkload"
+_NOTES_SETS = [
+    "--set", "platformAgent.harness.clusterName=ci-cluster",
+    "--set", "platformAgent.harness.location=us-central1",
+    "--set", "platformAgent.harness.projectId=ci-project",
+    "--set", "platformAgent.storage.size=200Gi",
+    "--set", "platformAgent.harness.memory.provider=kube_agents_memory",
+    "--set", "platformAgent.harness.hermes.dashboardEnabled=false",
+    "--set", "githubMinter.enabled=true",
+    "--set", "githubMinter.org=foo",
+    "--set", "githubMinter.repo=bar",
+    "--set", "platformAgent.integration.github.gitRepo=foo/bar",
+    "--set", "platformAgent.integration.github.org=foo",
+    "--set", "webConsole.enabled=true",
+]
+
+
+class CompositionChartVarsWalkerTest(unittest.TestCase):
+    """The HCL walker the map-completeness test rests on, over the shapes main.tf uses."""
+
+    def test_a_var_inside_a_function_or_a_for_expression_is_credited_to_its_leaf(self):
+        src = """{
+          a = try(var.x, false)
+          b = coalesce(var.y, "50Gi")
+          c = [for r in var.z.rules : { for k, v in r : k => v if v != null }]
+          d = [{ e = local.n }, var.w]
+          e = { for k in var.v : k => k }
+          f = {
+            for k, v in var.u : k => v
+          }
+        }"""
+        self.assertEqual(
+            _hcl_chart_vars(src),
+            {("a", "x"), ("b", "y"), ("c", "z"), ("d", "w"), ("e", "local.n"), ("e", "v"), ("f", "u")},
+        )
+
+    def test_a_local_a_module_output_or_a_template_string_is_recorded_as_itself(self):
+        # The shapes the walker cannot follow to a tfvar: recorded verbatim, so the map
+        # test fails on one under a footprint key instead of staying green.
+        src = """{
+          a = local.n
+          b = { size = "${var.x}" }
+          c = "${local.p}-suffix"
+          d = module.m.out
+          e = "$${literal}"
+          f = each.value.g
+          g = var.y
+        }"""
+        self.assertEqual(
+            _hcl_chart_vars(src),
+            {
+                ("a", "local.n"), ("b.size", '"${var.x}"'), ("c", '"${local.p}-suffix"'),
+                ("d", "module.m.out"), ("f", "each.value.g"), ("g", "y"),
+            },
+        )
+        self.assertEqual([ref for _, ref in _hcl_chart_vars(src) if re.fullmatch(_HCL_IDENT, ref)], ["y"])
+
+    def test_a_var_in_a_condition_after_a_block_is_not_credited_to_the_previous_leaf(self):
+        # main.tf's shape: a leaf set from a local, then a merge() argument gated on a var.
+        src = """{
+          root = merge({
+            integration = local.integration
+          }, var.size == local.default_size ? {} : {
+            storage = { size = var.size }
+          }, var.mode == "today" ? {} : {
+            mode = var.mode
+          })
+        }"""
+        self.assertEqual(
+            _hcl_chart_vars(src),
+            {("root.integration", "local.integration"), ("root.storage.size", "size"), ("root.mode", "mode")},
+        )
+
+    def test_nested_blocks_and_bare_vars_record_the_full_path(self):
+        src = """{
+          a = {
+            b = { c = var.x }
+            d = var.y ? { e = 1 } : {}
+            f = local.g
+          }
+          h = var.z
+        }"""
+        self.assertEqual(_hcl_chart_vars(src), {("a.b.c", "x"), ("a.d", "y"), ("a.f", "local.g"), ("h", "z")})
+
+
+class FootprintSummaryTest(unittest.TestCase):
+    def _run(self, script, helm_script=None, tfvars=_FOOTPRINT_TFVARS, without_helm=False):
+        """Source installer_common.sh and run `script` with a tfvars file at $TFVARS.
+
+        `helm_script` stubs `helm` (as a bash function for `#!/usr/bin/env bash`
+        stubs, or first on PATH otherwise); `without_helm` runs on a PATH of the
+        essential tools only, where no helm exists. Otherwise the real helm
+        answers.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            tfvars_path = pathlib.Path(tmp) / "terraform.tfvars"
+            tfvars_path.write_text(tfvars)
+            helm_fn = ""
+            if without_helm:
+                bin_dir = create_minimal_tools_bin(tmp)
+                env = get_isolated_test_env(overrides={"TFVARS": str(tfvars_path)})
+                env["PATH"] = str(bin_dir)
+            elif helm_script and helm_script.startswith(_ENV_BASH_SHEBANG):
+                helm_fn = _bash_stub_function("helm", helm_script)
+                env = get_isolated_test_env(overrides={"TFVARS": str(tfvars_path)})
+            else:
+                bin_dir = pathlib.Path(tmp) / "bin"
+                bin_dir.mkdir()
+                if helm_script:
+                    helm = bin_dir / "helm"
+                    helm.write_text(_stub_executable_text(helm_script))
+                    helm.chmod(helm.stat().st_mode | stat.S_IEXEC)
+                env = get_isolated_test_env(overrides={"TFVARS": str(tfvars_path)}, bin_dir=str(bin_dir))
+            body = (
+                f'set -u\n{_PRINT_STUBS}\nprint_warning() {{ echo "WARN: $*"; }}\n'
+                f'print_info() {{ echo "INFO: $*"; }}\n{helm_fn}{script}'
+            )
+            return _INSTALLER_WORKER.run(body, env=env)
+
+    def test_tfvars_scalar_reads_the_generator_shapes(self):
+        proc = self._run(
+            'for k in platform_agent_storage_size enable_github_minter hermes_dashboard_enabled '
+            'web_console_enabled memory_provider absent_key; do '
+            'printf "%s=[%s]\\n" "$k" "$(tfvars_scalar "$TFVARS" "$k")"; done'
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("platform_agent_storage_size=[200Gi]", proc.stdout)
+        self.assertIn("enable_github_minter=[true]", proc.stdout)
+        self.assertIn("hermes_dashboard_enabled=[false]", proc.stdout)
+        self.assertIn("web_console_enabled=[true]", proc.stdout)
+        self.assertIn("memory_provider=[kube_agents_memory]", proc.stdout)
+        self.assertIn("absent_key=[]", proc.stdout)
+
+    def test_render_passes_each_tfvars_setting_under_its_chart_key(self):
+        proc = self._run(
+            f'render_footprint_summary "{_REPO_ROOT}" "$TFVARS"; echo "rc=$?"', helm_script=_ECHO_HELM
+        )
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        args_line = next((line for line in proc.stdout.splitlines() if line.startswith("args: ")), None)
+        self.assertIsNotNone(args_line, proc.stdout)
+        self.assertTrue(args_line.startswith("args: template footprint-summary "), args_line)
+        for item in _FOOTPRINT_EXPECTED_SETS:
+            self.assertIn(item, args_line)
+        # The tfvars say autopilot: the render is told the cluster serves the resource the
+        # chart probes, so the credential proxy is counted at its Autopilot requests.
+        self.assertIn(f"--api-versions {_AUTOPILOT_API}", args_line)
+        # The block scalar's indent is stripped and nothing but its lines come out.
+        self.assertIn("\nsecond line\n", proc.stdout)
+        self.assertNotIn("kind: ConfigMap", proc.stdout)
+
+    def test_render_passes_nothing_for_a_key_the_tfvars_lacks(self):
+        proc = self._run(
+            f'render_footprint_summary "{_REPO_ROOT}" "$TFVARS"; echo "rc=$?"',
+            helm_script=_ECHO_HELM,
+            tfvars='platform_agent_storage_size = "80Gi"\n',
+        )
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn("--set platformAgent.storage.size=80Gi", proc.stdout)
+        for item in _FOOTPRINT_EXPECTED_SETS[1:]:
+            self.assertNotIn(item.split("=")[0], proc.stdout)
+
+    def test_the_map_carries_every_footprint_key_the_composition_sets_from_a_tfvar(self):
+        # Checked against main.tf, the mapping's owner, rather than against a copy of
+        # the map: a composition variable that reaches a key the summary reads and is
+        # not forwarded makes the installer's figure differ from the notes'.
+        pairs = _composition_chart_vars()
+        self.assertGreater(len(pairs), 20, pairs)
+        value_map = _footprint_value_map()
+        footprint_pairs = {
+            (key, ref) for key, ref in pairs
+            if key in _FOOTPRINT_READ_KEYS or key.startswith(tuple(f"{s}." for s in _FOOTPRINT_READ_SUBTREES))
+        }
+        self.assertTrue(footprint_pairs)
+        # A footprint key set from a local, a module output or a template string is one
+        # the walker cannot follow to a tfvar; it fails here rather than passing unseen.
+        unfollowed = sorted((key, ref) for key, ref in footprint_pairs if not re.fullmatch(_HCL_IDENT, ref))
+        self.assertFalse(
+            unfollowed,
+            f"main.tf sets footprint keys from something this test cannot follow to a tfvar: {unfollowed}. "
+            "Set them from var.<name> and carry the pair in FOOTPRINT_TFVARS_VALUE_MAP, or the installer's "
+            "figure drifts from the notes'.",
+        )
+        for key, var in sorted(footprint_pairs):
+            self.assertEqual(value_map.get(var), key, f"main.tf sets {key} from var.{var}; FOOTPRINT_TFVARS_VALUE_MAP must carry {var}={key}")
+        for var, key in value_map.items():
+            self.assertIn((key, var), pairs, f"the map forwards {var} to {key}, which main.tf does not set from var.{var}")
+
+    def test_a_standard_cluster_is_told_the_rates_price_pods_not_nodes(self):
+        standard = _FOOTPRINT_TFVARS.replace('cluster_mode = "autopilot"', 'cluster_mode = "standard"')
+        proc = self._run(f'print_footprint_summary "{_REPO_ROOT}" "$TFVARS"; echo "rc=$?"', helm_script=_ECHO_HELM, tfvars=standard)
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn("This is a GKE Standard cluster", proc.stdout)
+        # The install creates a gVisor pool only when asked; the sentence claims no pool.
+        self.assertNotIn("gVisor", proc.stdout)
+        # And its render is not told the cluster is Autopilot.
+        self.assertNotIn("--api-versions", proc.stdout)
+        proc = self._run(f'print_footprint_summary "{_REPO_ROOT}" "$TFVARS"; echo "rc=$?"', helm_script=_ECHO_HELM)
+        self.assertNotIn("GKE Standard cluster", proc.stdout)
+        self.assertIn(f"--api-versions {_AUTOPILOT_API}", proc.stdout)
+
+    def test_extra_helm_values_are_named_as_outside_the_figure(self):
+        script = f'print_footprint_summary "{_REPO_ROOT}" "$TFVARS"; echo "rc=$?"'
+        caveat = "Chart values set through the composition's extra_helm_values are not in this figure"
+        proc = self._run(script, helm_script=_ECHO_HELM)
+        self.assertNotIn(caveat, proc.stdout)
+        proc = self._run("export TF_VAR_extra_helm_values='{litellm={replicaCount=4}}'\n" + script, helm_script=_ECHO_HELM)
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn(caveat, proc.stdout)
+        # The apply goes through Terraform, which shows no notes: the hint names the
+        # command that prints them, for the namespace the tfvars carry.
+        self.assertIn("'helm get notes kube-agents -n agents-ns' prints it", proc.stdout)
+        self.assertNotIn("install notes", proc.stdout)
+        # Every variables file Terraform auto-loads beside the generated terraform.tfvars.
+        for name in ("extra.auto.tfvars", "extra.auto.tfvars.json", "terraform.tfvars.json"):
+            proc = self._run(f'touch "$(dirname "$TFVARS")/{name}"\n' + script, helm_script=_ECHO_HELM)
+            self.assertIn(caveat, proc.stdout, name)
+        proc = self._run('touch "$(dirname "$TFVARS")/notes.json"\n' + script, helm_script=_ECHO_HELM)
+        self.assertNotIn(caveat, proc.stdout)
+        # Terraform's extra command-line arguments: a -var-file from anywhere on disk in
+        # any of the three, or the variable itself; -auto-approve alone, the route
+        # lifecycle.sh reads, carries no values and prints no caveat.
+        for name in ("TF_CLI_ARGS", "TF_CLI_ARGS_plan", "TF_CLI_ARGS_apply"):
+            proc = self._run(f'export {name}="-var-file=$HOME/kube-agents.tfvars"\n' + script, helm_script=_ECHO_HELM)
+            self.assertIn(caveat, proc.stdout, name)
+        proc = self._run("export TF_CLI_ARGS_apply=\"-input=false -var 'extra_helm_values={litellm={replicaCount=4}}'\"\n" + script, helm_script=_ECHO_HELM)
+        self.assertIn(caveat, proc.stdout)
+        proc = self._run('export TF_CLI_ARGS_apply="-var=extra_helm_values={}"\n' + script, helm_script=_ECHO_HELM)
+        self.assertIn(caveat, proc.stdout)
+        proc = self._run('export TF_CLI_ARGS_apply="-auto-approve -input=false"\n' + script, helm_script=_ECHO_HELM)
+        self.assertNotIn(caveat, proc.stdout)
+
+    def test_render_fails_naming_the_cause_when_helm_refuses(self):
+        proc = self._run(
+            f'render_footprint_summary "{_REPO_ROOT}" "$TFVARS"; echo "rc=$?"',
+            helm_script="#!/usr/bin/env bash\necho 'Error: values don'\"'\"'t meet the specifications' >&2\nexit 1\n",
+        )
+        self.assertIn("rc=1", proc.stdout)
+        self.assertIn("values don't meet the specifications", proc.stderr)
+        self.assertNotIn("Release footprint", proc.stdout)
+
+    def _failed_step(self, break_step, function="render_footprint_summary"):
+        """Run the render on a copy of the chart with one step of the probe build made to fail.
+
+        `break_step` is shell that runs after the copy exists at $CHECKOUT and before the
+        call. $TMPDIR is a directory of the run's own, listed after the call, so a probe
+        directory that stays behind shows on the `left:` line.
+        """
+        chart = _REPO_ROOT / "charts" / "kube-agents"
+        script = (
+            # C messages: the tests read cp's own error text.
+            'export LC_ALL=C\n'
+            'work="$(mktemp -d)"; CHECKOUT="$work/checkout"; export TMPDIR="$work/tmp"\n'
+            'mkdir -p "$CHECKOUT/charts/kube-agents/templates" "$TMPDIR"\n'
+            f'cp "{chart}/Chart.yaml" "{chart}/values.yaml" "{chart}/values.schema.json" "$CHECKOUT/charts/kube-agents/"\n'
+            f'cp -R "{chart}/files" "$CHECKOUT/charts/kube-agents/files"\n'
+            f'cp "{chart}/templates/_helpers.tpl" "$CHECKOUT/charts/kube-agents/templates/"\n'
+            f"{break_step}\n"
+            f'{function} "$CHECKOUT" "$TFVARS"; echo "rc=$?"\n'
+            'echo "left: $(ls -A "$TMPDIR" | tr "\\n" " ")"\n'
+            'chmod -R u+rwx "$work"; rm -rf "$work"\n'
+        )
+        return self._run(script, helm_script=_ECHO_HELM)
+
+    # The four steps of the probe build that had no handler: each must end the render
+    # with a non-zero status, with the step's own error and no helm call after it, and
+    # leave no probe directory behind.
+    _UNREADABLE_SCHEMA = 'chmod 000 "$CHECKOUT/charts/kube-agents/values.schema.json"'
+    _UNREADABLE_HELPERS = 'chmod 000 "$CHECKOUT/charts/kube-agents/templates/_helpers.tpl"'
+    _FAILING_MKDIR = 'mkdir() { case "$*" in */templates) echo "mkdir: cannot create the templates directory" >&2; return 1 ;; *) command mkdir "$@" ;; esac; }'
+    _FAILING_PROBE_WRITE = (
+        'printf() { case "$1" in "apiVersion: v1"*) echo "printf: write error" >&2; return 1 ;; *) builtin printf "$@" ;; esac; }'
+    )
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a file whatever its mode")
+    def test_render_stops_at_an_unreadable_schema(self):
+        proc = self._failed_step(self._UNREADABLE_SCHEMA)
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("values.schema.json", proc.stderr)
+        self.assertIn("Permission denied", proc.stderr)
+        # The render did not go on without the schema: helm was not called.
+        self.assertNotIn("args: ", proc.stdout)
+        self.assertIn("left: \n", proc.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a file whatever its mode")
+    def test_render_stops_at_an_unreadable_helpers_template(self):
+        proc = self._failed_step(self._UNREADABLE_HELPERS)
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("_helpers.tpl", proc.stderr)
+        self.assertIn("Permission denied", proc.stderr)
+        self.assertNotIn("args: ", proc.stdout)
+        self.assertIn("left: \n", proc.stdout)
+
+    def test_render_stops_when_the_templates_directory_cannot_be_made(self):
+        proc = self._failed_step(self._FAILING_MKDIR)
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        # The step's own error and nothing after it: without the handler the next copy
+        # fails into the directory that is not there, and its handler ends the render.
+        self.assertEqual(proc.stderr, "mkdir: cannot create the templates directory\n")
+        self.assertNotIn("args: ", proc.stdout)
+        self.assertIn("left: \n", proc.stdout)
+
+    def test_render_stops_when_the_probe_template_cannot_be_written(self):
+        proc = self._failed_step(self._FAILING_PROBE_WRITE)
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertEqual(proc.stderr, "printf: write error\n")
+        self.assertNotIn("args: ", proc.stdout)
+        self.assertIn("left: \n", proc.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a file whatever its mode")
+    def test_print_names_the_failed_step_and_nothing_after_it(self):
+        # The warning carries the step's error alone: no summary rendered without the
+        # schema, and no helm error for a template the copy never delivered.
+        for break_step, name in ((self._UNREADABLE_SCHEMA, "values.schema.json"), (self._UNREADABLE_HELPERS, "_helpers.tpl")):
+            with self.subTest(name=name):
+                proc = self._failed_step(break_step, function="print_footprint_summary")
+                self.assertIn("rc=0", proc.stdout, proc.stderr)
+                warning = next((line for line in proc.stdout.splitlines() if line.startswith("WARN: ")), "")
+                self.assertIn("Could not render the release footprint summary: ", warning)
+                self.assertIn(name, warning)
+                self.assertTrue(warning.rstrip().endswith("Permission denied"), warning)
+                self.assertNotIn("args: ", proc.stdout)
+                self.assertIn("left: \n", proc.stdout)
+
+    def test_print_warns_and_goes_on_without_helm(self):
+        proc = self._run(
+            f'print_footprint_summary "{_REPO_ROOT}" "$TFVARS"; echo "rc=$?"', without_helm=True
+        )
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn("WARN: Could not render the release footprint summary: helm is not on PATH", proc.stdout)
+        self.assertNotIn("Release footprint", proc.stdout)
+        # The fallback is the one command that shows the notes after a Terraform apply,
+        # not the notes the apply never prints nor a dry run the operator cannot value.
+        self.assertIn("'helm get notes kube-agents -n agents-ns' prints them", proc.stdout)
+        self.assertNotIn("install notes", proc.stdout)
+        self.assertNotIn("helm install", proc.stdout)
+        # Without a namespace in the tfvars the hint carries the placeholder.
+        proc = self._run(
+            f'print_footprint_summary "{_REPO_ROOT}" "$TFVARS"; echo "rc=$?"',
+            tfvars=_FOOTPRINT_TFVARS.replace('namespace    = "agents-ns"\n', ""), without_helm=True,
+        )
+        self.assertIn("'helm get notes kube-agents -n <namespace>' prints them", proc.stdout)
+
+    def test_print_warns_and_goes_on_when_the_chart_is_not_in_the_checkout(self):
+        proc = self._run('print_footprint_summary /nonexistent "$TFVARS"; echo "rc=$?"', helm_script=_ECHO_HELM)
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn("WARN: Could not render the release footprint summary: the chart at /nonexistent/", proc.stdout)
+
+    @unittest.skipIf(shutil.which("helm") is None, "helm is required to render the chart")
+    def test_real_render_prints_the_notes_block_for_the_tfvars(self):
+        proc = self._run(f'print_footprint_summary "{_REPO_ROOT}" "$TFVARS"; echo "rc=$?"')
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn("      Release footprint (standing pod requests, as the quota preflight sums them; the session pods are counted below):", proc.stdout)
+        self.assertIn(_FOOTPRINT_LABEL, proc.stdout)
+        # The expected totals are the installer profile's in tests/data/footprint_profiles.json,
+        # which `make docs-generate` renders from the same chart template with these
+        # tfvars' --set values (held equal to _FOOTPRINT_EXPECTED_SETS below), and docs-check
+        # keeps current. So this checks that the tfvars reach the render under the right
+        # keys and that the installer prints what the notes print, not the arithmetic,
+        # which tests/test_quota_preflight.py pins from hand-kept constants. The tfvars say
+        # autopilot, so the credential proxy is counted at the operator's Autopilot
+        # requests; on standard the same tfvars sum footprint.yaml's.
+        profiles = json.loads(_FOOTPRINT_PROFILES.read_text())["profiles"]
+        for key, output in (("installer-autopilot", proc), ("installer-standard", None)):
+            profile = profiles[key]
+            self.assertEqual(
+                [f"--set {item}" for item in profile["sets"]], _FOOTPRINT_EXPECTED_SETS,
+                f"{key} in {_FOOTPRINT_PROFILES.name} renders other values than the installer passes",
+            )
+            if output is None:
+                output = self._run(
+                    f'print_footprint_summary "{_REPO_ROOT}" "$TFVARS"; echo "rc=$?"',
+                    tfvars=_FOOTPRINT_TFVARS.replace('cluster_mode = "autopilot"', 'cluster_mode = "standard"'),
+                )
+                self.assertIn("rc=0", output.stdout, output.stderr)
+            r = profile["requirements"]
+            gib = 1024**3
+            # The summary prints the standing release; the session pods' share, which the
+            # totals carry, is on its own line.
+            self.assertIn(f"CPU requests:        {(r['requestsCpu'] - r['sessionRequestsCpu']) / 1000:.3f} cores", output.stdout, key)
+            self.assertIn(f"Memory requests:     {(r['requestsMemory'] - r['sessionRequestsMemory']) / gib:.2f} GiB", output.stdout, key)
+            self.assertIn(f"Pods:                {r['pods'] - r['sessionPods']}\n", output.stdout, key)
+            self.assertIn(
+                f"Persistent storage:  {r['requestsStorage'] / gib:.0f} GiB over {r['persistentVolumeClaims']} claims",
+                output.stdout, key,
+            )
+        # Autopilot counts the credential proxy higher, so the two profiles differ.
+        self.assertGreater(
+            profiles["installer-autopilot"]["requirements"]["requestsCpu"],
+            profiles["installer-standard"]["requirements"]["requestsCpu"],
+        )
+        # The tfvars say next, so the installer prints the caveat the notes print.
+        self.assertIn("Not in these figures or the cost: the session pods", proc.stdout)
+        # Byte for byte what NOTES.txt prints for the same values: one arithmetic, one
+        # wording. NOTES.txt is captured through a ConfigMap, as the chart tests do.
+        with tempfile.TemporaryDirectory() as tmp:
+            chart = chart_with_notes_probe(_REPO_ROOT / "charts" / "kube-agents", pathlib.Path(tmp) / "kube-agents")
+            rendered = subprocess.run(
+                ["helm", "template", "test-release", str(chart), "--show-only",
+                 NOTES_PROBE_TEMPLATE, "--api-versions", _AUTOPILOT_API, *_NOTES_SETS],
+                capture_output=True, text=True, check=True,
+            )
+            notes_text = json.loads(rendered.stdout.split("notes: ", 1)[1].strip())
+        summary_lines = [line[6:] for line in proc.stdout.splitlines() if line.startswith("      ")]
+        self.assertTrue(summary_lines, proc.stdout)
+        self.assertIn("\n".join(summary_lines), notes_text)
+
+
+class ClusterSizingScanTest(unittest.TestCase):
+    """scan_visible_clusters_in_scope, crd_supports_platform_agent_sizing_profile,
+    and report_cluster_sizing_guidance."""
+
+    def _run(self, script, env=None, gcloud_script=None, kubectl_script=None):
+        stubs = []
+        if gcloud_script is not None:
+            stubs.append(_bash_stub_function("gcloud", gcloud_script))
+        if kubectl_script is not None:
+            stubs.append(_bash_stub_function("kubectl", kubectl_script))
+        full_env = get_isolated_test_env(
+            overrides={
+                "PLATFORM_AGENT_STORAGE_SIZE": "",
+                "PLATFORM_AGENT_SIZING_PROFILE": "",
+                **(env or {}),
+            },
+        )
+        body = (
+            f'set -u\n{_PRINT_STUBS}\nprint_warning() {{ echo "WARN: $*"; }}\n'
+            f'print_info() {{ echo "INFO: $*"; }}\n'
+            f"{''.join(stubs)}{script}"
+        )
+        return _INSTALLER_WORKER.run(body, env=full_env)
+
+    def test_sizing_tier_for_cluster_count(self):
+        proc = self._run(
+            'for n in 0 9 10 24 25 200; do '
+            'printf "%s=%s\\n" "$n" "$(sizing_tier_for_cluster_count "$n")"; done'
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            ["0=small", "9=small", "10=medium", "24=medium", "25=fleet", "200=fleet"],
+        )
+
+    def test_crd_supports_platform_agent_sizing_profile_tri_state(self):
+        with_field = '{"spec":{"versions":[{"storage":true,"schema":{"openAPIV3Schema":{"properties":{"spec":{"properties":{"deployment":{"properties":{"sizingProfile":{"type":"string"}}}}}}}}}]}}'
+        without_field = '{"spec":{"versions":[{"storage":true,"schema":{"openAPIV3Schema":{"properties":{"spec":{"properties":{"deployment":{"properties":{}}}}}}}}]}}'
+        for rc_cmd, stdout_json, expected_rc in (
+            (0, with_field, 0),
+            (0, without_field, 1),
+            (1, "", 2),
+        ):
+            with self.subTest(expected_rc=expected_rc):
+                kubectl = f'printf "%s" {shlex.quote(stdout_json)}\nexit {rc_cmd}\n'
+                proc = self._run(
+                    'rc=0; crd_supports_platform_agent_sizing_profile || rc=$?; echo "rc=$rc"',
+                    kubectl_script=kubectl,
+                )
+                self.assertIn(f"rc={expected_rc}", proc.stdout, proc.stderr)
+
+    def test_scan_deduplicates_scopes_exclusions_and_live_usage(self):
+        gcloud = '''
+if [ "${1:-}" = "container" ] && [ "${2:-}" = "clusters" ] && [ "${3:-}" = "list" ]; then
+  proj="${4#--project=}"
+  case "$proj" in
+    host-proj)
+      printf "c1\\tus-central1\\nc2\\tus-east1\\n"
+      ;;
+    scoped-a)
+      printf "c3\\tus-west1\\nexcl-c\\tus-west1\\n"
+      ;;
+  esac
+  exit 0
+fi
+if [ "${1:-}" = "asset" ] && [ "${2:-}" = "search-all-resources" ]; then
+  printf "//container.googleapis.com/projects/111/locations/us-central1/clusters/c1\\n"
+  printf "//container.googleapis.com/projects/child-1/zones/europe-west1-b/clusters/c4\\n"
+  printf "//container.googleapis.com/projects/dev-sandbox/locations/us-east4/clusters/c5\\n"
+  exit 0
+fi
+exit 1
+'''
+        cr_json = '{"items":[{"spec":{"deployment":{"sizingProfile":"auto"},"storage":{"size":"50Gi"}},"status":{"effectiveSizingTier":"small","usage":{"clustersRegistered":8,"clustersMonitored":12}}}]}'
+        kubectl = f'''
+if [ "${{1:-}}" = "config" ] && [ "${{2:-}}" = "get-contexts" ]; then
+  [ "${{3:-}}" = "gke_host-proj_us-central1_c" ] && exit 0
+  exit 1
+fi
+if [ "${{1:-}}" = "--context" ] && [ "${{2:-}}" = "gke_host-proj_us-central1_c" ]; then
+  shift 2
+  if [ "${{1:-}}" = "get" ] && [ "${{2:-}}" = "crd" ] && [ "${{3:-}}" = "platformagents.kubeagents.x-k8s.io" ]; then
+    exit 0
+  fi
+  if [ "${{1:-}}" = "get" ] && [ "${{2:-}}" = "platformagents" ]; then
+    printf '%s' {shlex.quote(cr_json)}
+    exit 0
+  fi
+fi
+exit 1
+'''
+        proc = self._run(
+            'scan_visible_clusters_in_scope host-proj true\n'
+            'echo "count=$SIZING_SCAN_CLUSTER_COUNT gcloud=$SIZING_SCAN_GCLOUD_COUNT live=$SIZING_SCAN_LIVE_CR_COUNT tier=$SIZING_SCAN_TIER inc=$SIZING_SCAN_INCOMPLETE"\n',
+            env={
+                "PROJECT_ID": "host-proj",
+                "REGION": "us-central1",
+                "CLUSTER_NAME": "c",
+                "PROJECT_NUMBER": "111",
+                "SCOPE_PROJECTS": "scoped-a",
+                "SCOPE_FOLDERS": "999",
+                "SCOPE_EXCLUDE_PROJECTS": "*-sandbox",
+                "SCOPE_EXCLUDE_CLUSTERS": "scoped-a/us-west1/excl-c",
+            },
+            gcloud_script=gcloud,
+            kubectl_script=kubectl,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("count=12 gcloud=4 live=12 tier=medium inc=false", proc.stdout, proc.stdout + proc.stderr)
+
+    def test_scan_marks_incomplete_without_any_gcloud_ok_and_avoids_wrong_context(self):
+        cr_json = '{"items":[{"spec":{"deployment":{"sizingProfile":"small"}},"status":{"usage":{"clustersRegistered":14,"clustersMonitored":14}}}]}'
+        # 1. Missing GKE context skips kubectl instead of reading ambient current-context.
+        kubectl_no_ctx = '''
+if [ "${1:-}" = "config" ] && [ "${2:-}" = "get-contexts" ]; then
+  exit 1
+fi
+echo "UNEXPECTED_AMBIENT_KUBECTL" >&2
+exit 0
+'''
+        proc_no_ctx = self._run(
+            'rc=0; crd_supports_platform_agent_sizing_profile || rc=$?; '
+            'scan_visible_clusters_in_scope host-proj true; '
+            'echo "crd_rc=$rc count=[$SIZING_SCAN_CLUSTER_COUNT]"',
+            env={"PROJECT_ID": "host-proj", "REGION": "us-central1", "CLUSTER_NAME": "c"},
+            kubectl_script=kubectl_no_ctx,
+            gcloud_script="exit 1\n",
+        )
+        self.assertNotIn("UNEXPECTED_AMBIENT_KUBECTL", proc_no_ctx.stderr)
+        self.assertIn("crd_rc=2 count=[]", proc_no_ctx.stdout)
+
+        # 2. Failed gcloud probe + live CR count marks incomplete and says pinned for small.
+        kubectl_ctx = f'''
+if [ "${{1:-}}" = "config" ] && [ "${{2:-}}" = "get-contexts" ]; then
+  exit 0
+fi
+if [ "${{1:-}}" = "--context" ]; then
+  shift 2
+  [ "${{1:-}}" = "get" ] && [ "${{2:-}}" = "crd" ] && [ "${{3:-}}" = "platformagents.kubeagents.x-k8s.io" ] && exit 0
+  [ "${{1:-}}" = "get" ] && [ "${{2:-}}" = "platformagents" ] && [ "${{3:-}}" = "-n" ] && [ "${{4:-}}" = "custom-ns" ] && {{
+    printf '%s' {shlex.quote(cr_json)}
+    exit 0
+  }}
+fi
+exit 1
+'''
+        proc_inc = self._run(
+            'PLATFORM_AGENT_SIZING_PROFILE=small\n'
+            'NAMESPACE=custom-ns\n'
+            'report_cluster_sizing_guidance upgrade host-proj autopilot false\n'
+            'echo "inc=$SIZING_SCAN_INCOMPLETE live=$SIZING_SCAN_LIVE_CR_COUNT present=$LIVE_CR_PRESENT prof=[$LIVE_CR_SIZING_PROFILE]"\n',
+            env={"PROJECT_ID": "host-proj", "REGION": "us-central1", "CLUSTER_NAME": "c"},
+            kubectl_script=kubectl_ctx,
+            gcloud_script="exit 1\n",
+        )
+        out = proc_inc.stdout + proc_inc.stderr
+        self.assertEqual(proc_inc.returncode, 0, out)
+        self.assertIn("inc=true live=14 present=true prof=[small]", out)
+        self.assertIn("listed SCOPE_PROJECTS targets", out)
+        self.assertIn("pinned at 'small'", out)
+        self.assertNotIn("adjusts upward automatically", out)
+        self.assertNotIn("folder, organization, Shared VPC", out)
+
+        # 3. Pre-sizingProfile live CR (lacks spec.deployment.sizingProfile) still sets LIVE_CR_PRESENT=true.
+        pre_sizing_cr = '{"items": [{"spec": {"deployment": {}}, "status": {}}]}'
+        kubectl_pre = kubectl_ctx.replace(shlex.quote(cr_json), shlex.quote(pre_sizing_cr))
+        proc_pre = self._run(
+            'NAMESPACE=custom-ns\n'
+            'scan_visible_clusters_in_scope host-proj true\n'
+            'echo "present=$LIVE_CR_PRESENT prof=[$LIVE_CR_SIZING_PROFILE]"\n',
+            env={"PROJECT_ID": "host-proj", "REGION": "us-central1", "CLUSTER_NAME": "c"},
+            kubectl_script=kubectl_pre,
+            gcloud_script="exit 1\n",
+        )
+        self.assertEqual(proc_pre.returncode, 0, proc_pre.stdout + proc_pre.stderr)
+        self.assertIn("present=true prof=[]", proc_pre.stdout)
+
+    def test_scan_ignores_dummy_single_column_gcloud_and_fails_open(self):
+        proc = self._run(
+            'scan_visible_clusters_in_scope host-proj false\n'
+            'echo "count=[$SIZING_SCAN_CLUSTER_COUNT] tier=[$SIZING_SCAN_TIER] present=$LIVE_CR_PRESENT"\n',
+            gcloud_script='echo "123456"; exit 1\n',
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("count=[] tier=[] present=false", proc.stdout)
+
+    def test_report_cluster_sizing_guidance_flags_standard_fleet_storage_and_pinned_tier(self):
+        lines = "\\n".join(f"cluster-{i}\\tus-central1" for i in range(1, 30))
+        gcloud = f'''
+if [ "${{1:-}}" = "container" ] && [ "${{2:-}}" = "clusters" ] && [ "${{3:-}}" = "list" ]; then
+  printf "{lines}\\n"
+  exit 0
+fi
+exit 1
+'''
+        proc = self._run(
+            'PLATFORM_AGENT_SIZING_PROFILE=small\n'
+            'report_cluster_sizing_guidance upgrade host-proj standard false\n',
+            gcloud_script=gcloud,
+        )
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("29 cluster(s) in scope", out)
+        self.assertIn("recommended runtime tier 'fleet'", out)
+        self.assertIn("Configured PLATFORM_AGENT_SIZING_PROFILE='small' pins runtime pods below the 'fleet' tier", out)
+        self.assertNotIn("trigger the 'fleet' runtime tier (credential-proxy requests 4 vCPU)", out)
+        self.assertIn("runtime is pinned to 'small'; raising to 'auto' or 'fleet' later will require >= 8 vCPU Standard nodes", out)
+        self.assertIn("PLATFORM_AGENT_STORAGE_SIZE=100Gi", out)
+
+        proc_auto = self._run(
+            'PLATFORM_AGENT_SIZING_PROFILE=auto\n'
+            'TF_VAR_gvisor_machine_type=n2-standard-8\n'
+            'report_cluster_sizing_guidance upgrade host-proj standard false\n',
+            gcloud_script=gcloud,
+        )
+        out_auto = proc_auto.stdout + proc_auto.stderr
+        self.assertEqual(proc_auto.returncode, 0, out_auto)
+        self.assertIn("GKE Standard fleet host note: 29 cluster(s) trigger the 'fleet' runtime tier", out_auto)
+
+    def test_explicit_fleet_below_25_and_large_volume_formula_accuracy(self):
+        two_lines = "c1\\tus-central1\\nc2\\tus-central1\\n"
+        gcloud_two = f'''
+if [ "${{1:-}}" = "container" ] && [ "${{2:-}}" = "clusters" ] && [ "${{3:-}}" = "list" ]; then
+  printf "{two_lines}"
+  exit 0
+fi
+exit 1
+'''
+        proc_two = self._run(
+            'PLATFORM_AGENT_SIZING_PROFILE=fleet\n'
+            'report_cluster_sizing_guidance install host-proj standard true\n',
+            gcloud_script=gcloud_two,
+        )
+        self.assertIn("configured/live 'fleet' runtime profile", proc_two.stdout)
+        self.assertNotIn("2 cluster(s) trigger", proc_two.stdout)
+
+        many_lines = "\\n".join(f"c-{i}\\tus-central1" for i in range(1, 251))
+        gcloud_250 = f'''
+if [ "${{1:-}}" = "container" ] && [ "${{2:-}}" = "clusters" ] && [ "${{3:-}}" = "list" ]; then
+  printf "{many_lines}\\n"
+  exit 0
+fi
+exit 1
+'''
+        proc_500gi = self._run(
+            'PLATFORM_AGENT_STORAGE_SIZE=500Gi\n'
+            'report_cluster_sizing_guidance install host-proj autopilot true\n',
+            gcloud_script=gcloud_250,
+        )
+        self.assertNotIn("Large-fleet storage recommendation", proc_500gi.stdout)
+
+        proc_100gi = self._run(
+            'PLATFORM_AGENT_STORAGE_SIZE=100Gi\n'
+            'report_cluster_sizing_guidance install host-proj autopilot true\n',
+            gcloud_script=gcloud_250,
+        )
+        self.assertIn(
+            "Large-fleet storage recommendation: at 250 cluster(s), the 8Gi + N x 400Mi provisioning formula passes 100Gi (~235 profiles); set spec.storage.expectedClusterProfiles=250 on the PlatformAgent CR (or platformAgent.storage.expectedClusterProfiles=250 via TF_VAR_extra_helm_values)",
+            proc_100gi.stdout,
+        )
+
+
+class TargetImageCheckTest(unittest.TestCase):
+    """check_target_images_exist: before an upgrade's first write, the registry
+    is asked for each first-party image of the target tree's images.json at the
+    run's prefix and tag. Only a definite "absent" for an image the install
+    names stops the run. The tree here is a fixture: its images.json, and a
+    probe library that answers from a table, so no test reaches a registry."""
+
+    _PREFIX = "registry.example.com/mirror"
+    _TAG = "1.2.3"
+    _NAMES = ("platform-agent", "k8s-operator", "a2a", "a2a-worker", "github-token-minter")
+    # What the install names: the agent and the operator by tag, a2a-worker by
+    # digest, and a longer name that only starts with "a2a".
+    _REFERENCES = {
+        "items": [
+            {"spec": {"image": f"{_PREFIX}/platform-agent:1.2.2"}},
+            {"spec": {"image": f"{_PREFIX}/k8s-operator:1.2.2"}},
+            {"spec": {"image": f"{_PREFIX}/a2a-worker@sha256:abc"}},
+            # Not references, though each carries an image's name after a parent
+            # segment and before a colon: a URL, a path list and a status message.
+            {"spec": {"env": [{"value": "https://example.com/github-token-minter:8080"},
+                              {"value": "/opt/github-token-minter:/usr/bin"}]},
+             "status": {"message": "dial unix /run/github-token-minter: connect: no such file"}},
+        ]
+    }
+
+    def _tree(self, tmp, statuses, library=True):
+        tree = pathlib.Path(tmp) / "tree"
+        (tree / "scripts" / "release").mkdir(parents=True)
+        images = [{"name": n, "origin": "first-party", "override": f"{n.upper().replace('-', '_')}_IMAGE"} for n in self._NAMES]
+        images.append({"name": "litellm", "origin": "third-party", "tag": "v1"})
+        (tree / "images.json").write_text(json.dumps({"images": images}))
+        if library:
+            table = "\n".join(f'    "{self._PREFIX}/{n}:{self._TAG}") echo {s} ;;' for n, s in statuses.items())
+            (tree / "scripts" / "release" / "common.sh").write_text(
+                "set -euo pipefail\nreadonly IMAGE_CHECK_PRESENT=library-owned\n"
+                f'registry_image_status() {{\n  case "$1" in\n{table}\n    *) echo error ;;\n  esac\n}}\n'
+            )
+        return tree
+
+    def _run(self, statuses, mode="", kubectl="references", library=True, env=None, summary=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = self._tree(tmp, statuses, library)
+            calls = pathlib.Path(tmp) / "kubectl.calls"
+            body = {
+                "references": f"case \"$*\" in *deployments,*) cat <<'JSON'\n{json.dumps(self._REFERENCES)}\nJSON\n;; *) exit 1 ;; esac",
+                "fails": "exit 1",
+            }[kubectl]
+            kubectl_fn = _bash_stub_function("kubectl", f'echo "$*" >> "{calls}"\n{body}\n')
+            script = (
+                'print_info() { echo "INFO: $*"; }\nprint_warning() { echo "WARN: $*"; }\n'
+                'print_error() { echo "ERROR: $*"; }\nprint_success() { echo "OK: $*"; }\n'
+                f"{kubectl_fn}"
+                f'rc=0; check_target_images_exist "{tree}" "{self._PREFIX}/" "{self._TAG}" kube-agents {mode} || rc=$?\n'
+                'echo "rc=$rc"\n' + ("print_target_image_check_summary\n" if summary else "")
+            )
+            proc = _INSTALLER_WORKER.run(script, env=get_isolated_test_env(env))
+            proc.kubectl_calls = calls.read_text() if calls.exists() else ""
+            return proc
+
+    def _all(self, status, **other):
+        return {**{n: status for n in self._NAMES}, **other}
+
+    def test_a_full_set_passes_and_does_not_read_the_cluster(self):
+        proc = self._run(self._all("present"))
+        self.assertEqual(
+            proc.stdout,
+            f"INFO: Asking {self._PREFIX} for the images at {self._TAG}...\nOK: {self._PREFIX} holds every image at {self._TAG}.\nrc=0\n",
+            proc.stderr,
+        )
+        self.assertEqual(proc.kubectl_calls, "")
+
+    def test_a_missing_image_the_install_names_refuses_and_lists_each_reference(self):
+        proc = self._run(self._all("present", **{"k8s-operator": "absent", "a2a-worker": "absent"}))
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("ERROR: Refusing to upgrade:", proc.stdout)
+        self.assertIn(f"\n    {self._PREFIX}/k8s-operator:{self._TAG}\n    {self._PREFIX}/a2a-worker:{self._TAG}\n", proc.stdout)
+        self.assertIn("Nothing was changed.", proc.stdout)
+        self.assertIn("--skip-image-check", proc.stdout)
+        self.assertNotIn("platform-agent:", proc.stdout)
+
+    def test_the_refusal_names_the_registry_setting_the_mode_reads(self):
+        statuses = self._all("present", **{"k8s-operator": "absent"})
+        proc = self._run(statuses)
+        self.assertIn("or set REGISTRY_PREFIX to the registry that holds them.", proc.stdout, proc.stderr)
+        # A retag keeps the registry the install serves from: REGISTRY_PREFIX alone changes nothing there.
+        proc = self._run(statuses, mode="refuse served")
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertNotIn("or set REGISTRY_PREFIX", proc.stdout)
+        self.assertIn("upgrade with --upgrade-mode=full and REGISTRY_PREFIX set to it.", proc.stdout)
+
+    def test_a_partial_set_the_install_does_not_name_warns_and_goes_on(self):
+        proc = self._run(self._all("present", **{"github-token-minter": "absent"}))
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn("WARN: ", proc.stdout)
+        self.assertIn("which this install does not use today:", proc.stdout)
+        self.assertIn(f"\n    {self._PREFIX}/github-token-minter:{self._TAG}\n", proc.stdout)
+        self.assertNotIn("ERROR", proc.stdout)
+
+    def test_a_name_that_starts_another_name_is_not_read_into_it(self):
+        # The install names a2a-worker; "a2a" is another image, which it does not name.
+        proc = self._run(self._all("present", a2a="absent"))
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn(f"\n    {self._PREFIX}/a2a:{self._TAG}\n", proc.stdout)
+        self.assertNotIn("ERROR", proc.stdout)
+
+    def test_a_url_or_a_path_that_carries_the_name_is_not_a_reference(self):
+        cases = {
+            '"image": "x/web-console:1"': True, '"x/web-console@sha256:ab"': True, '"host:5000/web-console:1"': True,
+            '"ghcr.io/gke-labs/kube-agents/web-console:1.2.3@sha256:ab"': True,
+            '"http://web-console:8080"': False, '"/web-console"': False, '"/var/lib/web-console"': False,
+            '"x/web-console-next:1"': False, '"x/my-web-console:1"': False,
+            # A parent segment before the name and a colon after it, in a value that is not a reference.
+            '"https://example.com/web-console:8080"': False, '"value": "/opt/web-console:/usr/bin"': False,
+            '"/var/lib/web-console:ro"': False, '"message": "dial unix /run/web-console: connect: no such file"': False,
+            '"pulling x/web-console:1 failed"': False, '"--from=x/web-console:1/bin"': False,
+            # What is left: a value that is not an image but has a reference's whole shape counts as one.
+            # The error goes one way: the check refuses or warns for it, and never passes a missing image.
+            '"value": "example.com/web-console:8080"': True,
+        }
+        for text, referenced in cases.items():
+            with self.subTest(text=text):
+                proc = _INSTALLER_WORKER.run('target_image_is_referenced web-console "$1"', args=(text,))
+                self.assertEqual(proc.returncode == 0, referenced, proc.stderr)
+
+    def test_a_missing_image_with_unreadable_workloads_refuses(self):
+        proc = self._run(self._all("present", **{"github-token-minter": "absent"}), kubectl="fails")
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("the workloads in namespace kube-agents could not be read", proc.stdout)
+
+    def test_a_registry_that_cannot_be_asked_warns_once_and_goes_on(self):
+        for library in (True, False):
+            with self.subTest(library=library):
+                proc = self._run({}, library=library)
+                self.assertIn("rc=0", proc.stdout, proc.stderr)
+                self.assertEqual(proc.stdout.count("WARN: "), 1, proc.stdout)
+                self.assertIn("the upgrade goes on without that check", proc.stdout)
+                self.assertIn(f"WARN: Could not ask {self._PREFIX} whether it holds the images", proc.stdout)
+                self.assertNotIn("ERROR", proc.stdout)
+
+    def test_an_image_that_cannot_be_asked_is_named_only_when_the_install_names_it(self):
+        proc = self._run(self._all("present", **{"github-token-minter": "error"}))
+        self.assertTrue(proc.stdout.endswith(f"...\nOK: {self._PREFIX} holds every image this install uses at {self._TAG}.\nrc=0\n"), proc.stdout + proc.stderr)
+        proc = self._run(self._all("present", **{"k8s-operator": "error"}))
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn(f"WARN: {self._PREFIX} did not answer for these images", proc.stdout)
+        self.assertIn("The upgrade goes on", proc.stdout)
+        self.assertNotIn("does not hold", proc.stdout)
+        self.assertIn(f"\n    {self._PREFIX}/k8s-operator:{self._TAG}\n", proc.stdout)
+
+    def test_no_answer_with_unreadable_workloads_says_the_workloads_were_not_read(self):
+        proc = self._run(self._all("present", **{"github-token-minter": "error"}), kubectl="fails")
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn("did not answer for these images", proc.stdout)
+        self.assertIn("the workloads in namespace kube-agents could not be read", proc.stdout)
+        self.assertNotIn("which this install uses.", proc.stdout)
+        self.assertIn(f"\n    {self._PREFIX}/github-token-minter:{self._TAG}\n", proc.stdout)
+
+    def test_the_served_registry_is_read_off_the_deployment_the_mode_moves(self):
+        kubectl = (
+            'case "$*" in\n'
+            '  *"deployment kube-agents-controller-manager "*\'@.name=="manager"\'*) echo "operator.example.com/x/k8s-operator:1" ;;\n'
+            '  *"deployment platform-agent-gateway "*\'@.name=="platform-agent"\'*) echo "agent.example.com:5000/y/platform-agent:1" ;;\n'
+            "  *) exit 1 ;;\n"
+            "esac\n"
+        )
+        script = (
+            _bash_stub_function("kubectl", kubectl)
+            + 'for mode in operator harness full ""; do echo "$mode=$(running_image_registry kube-agents "$mode")"; done\n'
+            'echo "tag=$(running_image_tag kube-agents)"\n'
+        )
+        proc = _INSTALLER_WORKER.run(script)
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            ["operator=operator.example.com/x", "harness=agent.example.com:5000/y", "full=agent.example.com:5000/y",
+             "=agent.example.com:5000/y", "tag=1"],
+            proc.stderr,
+        )
+
+    def test_warn_mode_reports_and_the_summary_says_it_again(self):
+        proc = self._run(self._all("present", **{"k8s-operator": "absent"}), mode="warn", summary=True)
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertNotIn("ERROR", proc.stdout)
+        before, after = proc.stdout.split("rc=0\n")
+        self.assertIn(f"\n    {self._PREFIX}/k8s-operator:{self._TAG}\n", before)
+        self.assertIn("will stop before it changes anything", before)
+        self.assertIn("WARN: ", after)
+        self.assertIn("k8s-operator", after)
+        self.assertEqual(self._run(self._all("present"), mode="warn", summary=True).stdout.split("rc=0\n")[1], "")
+
+    def test_a_per_image_variable_in_the_environment_hides_no_image(self):
+        # The installer takes no *_IMAGE override: the apply renders <prefix>/<name>:<tag> whatever the shell holds.
+        proc = self._run(self._all("present", **{"k8s-operator": "absent"}), env={"K8S_OPERATOR_IMAGE": "elsewhere/op:1"})
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn(f"\n    {self._PREFIX}/k8s-operator:{self._TAG}\n", proc.stdout)
+
+    def test_the_names_are_the_first_party_entries_of_the_inventory(self):
+        proc = _INSTALLER_WORKER.run(f'target_image_names "{_REPO_ROOT}"')
+        inventory = json.loads((_REPO_ROOT / "images.json").read_text())["images"]
+        self.assertEqual(proc.stdout.split(), [i["name"] for i in inventory if i["origin"] == "first-party"], proc.stderr)
+        self.assertIn("k8s-operator", proc.stdout.split())
+
+    def test_the_release_library_answers_in_the_three_words_the_check_reads(self):
+        """The probe is scripts/release/common.sh's registry_image_status, run
+        in a shell of its own. Against a stub curl that answers 200, 404 and
+        500, this tree's library must give present, absent and error, through
+        the function the check calls; a library that loses the function, or
+        changes a word, fails here."""
+        curl = (
+            f"{_BASH_SHEBANG}"
+            'case "$*" in "--connect-timeout 10 --max-time 30 "*) ;; *) exit 28 ;; esac\n'
+            'case "$*" in\n'
+            '  *"/token?"*) echo \'{"token":"t"}\' ;;\n'
+            "  *platform-agent/manifests/*) printf 200 ;;\n"
+            "  *k8s-operator/manifests/*) printf 404 ;;\n"
+            "  *) printf 500 ;;\n"
+            "esac\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = create_minimal_tools_bin(tmp)
+            (bin_dir / "curl").write_text(curl)
+            (bin_dir / "curl").chmod(0o755)
+            script = (
+                f'target_image_statuses "{_REPO_ROOT}" ghcr.io/example/kube-agents 1.2.3 platform-agent k8s-operator a2a-worker | sort\n'
+                'echo "options=$-"\n'
+            )
+            env = get_isolated_test_env()
+            env["PATH"] = str(bin_dir)
+            proc = _INSTALLER_WORKER.run(script, env=env, cwd=tmp)
+        self.assertEqual(
+            proc.stdout.splitlines()[:3],
+            ["a2a-worker error", "k8s-operator absent", "platform-agent present"],
+            proc.stderr,
+        )
+        # The library's `set -euo pipefail` stays in its own shell.
+        self.assertNotIn("e", proc.stdout.splitlines()[3].split("=")[1])
+        self.assertEqual(proc.stderr, "")
+
+    def test_target_image_statuses_bounds_effective_curl_timeouts_when_overridden(self):
+        """curl uses last-wins for repeated timeout flags, so a custom
+        IMAGE_CHECK_CONNECT_TIMEOUT / IMAGE_CHECK_REQUEST_TIMEOUT must win as
+        the last --connect-timeout / --max-time seen by curl (not be silently
+        overridden by common.sh's default 10/30)."""
+        curl = (
+            "#!/usr/bin/env bash\n"
+            'all_args="$*"\n'
+            'last_connect=""; last_max=""\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    --connect-timeout) last_connect="$2"; shift 2 ;;\n'
+            '    --max-time) last_max="$2"; shift 2 ;;\n'
+            '    *) shift ;;\n'
+            '  esac\n'
+            'done\n'
+            'if [ "$last_connect" != "7" ] || [ "$last_max" != "19" ]; then exit 28; fi\n'
+            'case "$all_args" in\n'
+            '  *"/token?"*) echo \'{"token":"t"}\' ;;\n'
+            "  *platform-agent/manifests/*) printf 200 ;;\n"
+            "  *) printf 500 ;;\n"
+            "esac\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = create_minimal_tools_bin(tmp)
+            (bin_dir / "curl").write_text(curl)
+            (bin_dir / "curl").chmod(0o755)
+            script = (
+                f'source "{_INSTALLER_COMMON}"\n'
+                f'target_image_statuses "{_REPO_ROOT}" ghcr.io/example/kube-agents 1.2.3 platform-agent\n'
+            )
+            env = get_isolated_test_env(
+                overrides={
+                    "PATH": str(bin_dir),
+                    "IMAGE_CHECK_CONNECT_TIMEOUT": "7",
+                    "IMAGE_CHECK_REQUEST_TIMEOUT": "19",
+                }
+            )
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, cwd=tmp)
+        self.assertEqual(proc.stdout.strip(), "platform-agent present", proc.stderr)
+        self.assertEqual(proc.stderr, "")
+
+
+class InstallerCommonBashWorkerTest(unittest.TestCase):
+    """Regression checks on `_InstallerCommonBashWorker`'s env-diff safety."""
+
+    def test_env_diff_rejects_trailing_newline_variable_names(self):
+        worker = _InstallerCommonBashWorker()
+        worker._base_env = {"EXISTING": "1"}
+        worker._reserved_vars = frozenset()
+        self.assertIsNone(_BASH_IDENT_RE.match("FOO\n"))
+        self.assertIsNotNone(_BASH_IDENT_RE.match("FOO"))
+        self.assertIsNone(worker._env_diff({"EXISTING": "1", "FOO\n": "bar"}))
+        worker._base_env = {"FOO\n": "bar"}
+        self.assertIsNone(worker._env_diff({}))
+
 
 if __name__ == "__main__":
     unittest.main()

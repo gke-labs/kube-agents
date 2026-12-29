@@ -106,6 +106,22 @@ GITHUB_PATH_DEPTH = 2
 #: the install's to declare and is not known here.
 GITLAB_CANONICAL_HOST = "gitlab.com"
 
+#: The one host of the Bitbucket Cloud provider. A Bitbucket Data Center host is
+#: the install's to declare and is not known here.
+BITBUCKET_CANONICAL_HOST = "bitbucket.org"
+
+#: The default host of the Azure DevOps provider. A self-hosted Azure DevOps
+#: Server host is the install's to declare and is not known here.
+AZURE_DEVOPS_CANONICAL_HOST = "dev.azure.com"
+
+#: Path segment Azure DevOps inserts into clone and web URLs:
+#: `<org>/<project>/_git/<repo>` or `<org>/_git/<project>` (default repo).
+AZURE_DEVOPS_GIT_SEGMENT = "_git"
+AZURE_DEVOPS_GIT_PATH_DEPTH = 4
+AZURE_DEVOPS_GIT_SEGMENT_INDEX = 2
+AZURE_DEVOPS_DEFAULT_REPO_GIT_DEPTH = 3
+AZURE_DEVOPS_DEFAULT_REPO_GIT_INDEX = 1
+
 #: Hosts a schemeless value may name in its first segment — see "On the host".
 #: Spelled out rather than aliased to `GITHUB_HOSTS`: this set is the shorthand
 #: an operator types, not the set of remotes git can produce, and the two grow
@@ -116,7 +132,14 @@ GITLAB_CANONICAL_HOST = "gitlab.com"
 #: self-managed host is not here: it is lifted by the broker's registry, which
 #: knows the hosts this install configured, and `repo_ref.go` lifts it from the
 #: forge it was declared on.
-KNOWN_HOSTS = frozenset({GITHUB_CANONICAL_HOST, GITLAB_CANONICAL_HOST})
+KNOWN_HOSTS = frozenset(
+    {
+        GITHUB_CANONICAL_HOST,
+        GITLAB_CANONICAL_HOST,
+        BITBUCKET_CANONICAL_HOST,
+        AZURE_DEVOPS_CANONICAL_HOST,
+    }
+)
 
 #: Matches `forge.RepoUnparseable`, whose reason codes are operator-facing.
 REASON_UNPARSEABLE = "GIT_REPO_UNPARSEABLE"
@@ -202,6 +225,27 @@ def _trim(path: str) -> str:
     return path.strip(PATH_SEPARATOR)
 
 
+def normalize_azure_devops_git_path(segments: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """Collapse Azure DevOps `/_git/` URL segments to canonical `<org>/<project>/<repo>`.
+
+    Collapses `<org>/<project>/_git/<repo>` -> `<org>/<project>/<repo>` and
+    `<org>/_git/<project>` -> `<org>/<project>/<project>`. Leaves any other
+    segment sequence unchanged.
+    """
+    if (
+        len(segments) == AZURE_DEVOPS_GIT_PATH_DEPTH
+        and segments[AZURE_DEVOPS_GIT_SEGMENT_INDEX] == AZURE_DEVOPS_GIT_SEGMENT
+    ):
+        return (segments[0], segments[1], segments[AZURE_DEVOPS_GIT_PATH_DEPTH - 1])
+    if (
+        len(segments) == AZURE_DEVOPS_DEFAULT_REPO_GIT_DEPTH
+        and segments[AZURE_DEVOPS_DEFAULT_REPO_GIT_INDEX] == AZURE_DEVOPS_GIT_SEGMENT
+    ):
+        project = segments[AZURE_DEVOPS_DEFAULT_REPO_GIT_DEPTH - 1]
+        return (segments[0], project, project)
+    return tuple(segments)
+
+
 def parse(value: object) -> RepoRef:
     """A `RepoRef` from a URL, an scp-style remote, or a bare path.
 
@@ -255,9 +299,16 @@ def parse(value: object) -> RepoRef:
         if first.lower() in KNOWN_HOSTS and rest:
             host, path, inferred = first, rest, True
 
-    if not path or not all(_safe_segment(s) for s in path.split(PATH_SEPARATOR)):
+    if not path:
         raise RepoRefError(value)
-    return RepoRef(host=host.lower(), path=path, host_inferred=inferred)
+    segments = path.split(PATH_SEPARATOR)
+    if not all(_safe_segment(s) for s in segments):
+        raise RepoRefError(value)
+    host_lower = host.lower()
+    if host_lower == AZURE_DEVOPS_CANONICAL_HOST:
+        segments = list(normalize_azure_devops_git_path(segments))
+    path = PATH_SEPARATOR.join(segments)
+    return RepoRef(host=host_lower, path=path, host_inferred=inferred)
 
 
 def try_parse(value: object) -> RepoRef | None:

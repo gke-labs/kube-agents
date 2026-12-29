@@ -473,8 +473,8 @@ func TestReconcileWritesNoVolumesDroppedConditionWithoutAHostPath(t *testing.T) 
 }
 
 // TestADroppedHostPathIsReportedOnAReconcileThatParksDegraded is the gap the
-// Ready-only condition write left. Three refusals render the workload in full
-// and then park the CR on Degraded (ModeNotRecognized, A2AProvisionFailed,
+// Ready-only condition write left. Two refusals render the workload in full
+// and then park the CR on Degraded (A2AProvisionFailed,
 // ShellSandboxKeysMissing), and on those passes updateStatusReady never runs.
 // The one used here is the one a chart-default install sits on indefinitely:
 // the chart renders the sandbox's authorized-keys Secret only when a public
@@ -572,8 +572,8 @@ func TestADroppedHostPathIsReportedOnAReconcileThatParksDegraded(t *testing.T) {
 // is present exactly when the caller could see the roll was unfinished.
 func TestTheDroppedVolumeMessageQualifiesItselfWhileTheRollIsUnfinished(t *testing.T) {
 	agent := hostPathAgent()
-	settled := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete)
-	rolling := hostPathDroppedMessage(agent, rolloutIncomplete)
+	settled := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete, noPluginVolumes)
+	rolling := hostPathDroppedMessage(agent, rolloutIncomplete, noPluginVolumes)
 
 	if strings.Contains(settled, hostPathDroppedRollingClause) {
 		t.Errorf("the unqualified message carries the rollout clause: %s", settled)
@@ -658,7 +658,7 @@ func TestTheDroppedVolumeConditionFollowsTheGatewayRollout(t *testing.T) {
 			r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
 			ctx := context.Background()
 
-			if _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), a2aProvisionState{}); err != nil {
+			if _, _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), a2aProvisionState{}); err != nil {
 				t.Fatalf("updateStatusReady failed: %v", err)
 			}
 			cond := meta.FindStatusCondition(agent.Status.Conditions, hostPathDroppedConditionType)
@@ -681,7 +681,7 @@ func TestTheDroppedVolumeConditionFollowsTheGatewayRollout(t *testing.T) {
 				t.Fatalf("reading the PlatformAgent back: %v", err)
 			}
 			settledVersion := stored.ResourceVersion
-			if _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), a2aProvisionState{}); err != nil {
+			if _, _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), a2aProvisionState{}); err != nil {
 				t.Fatalf("updateStatusReady (settled) failed: %v", err)
 			}
 			if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), stored); err != nil {
@@ -828,7 +828,7 @@ func TestTheDroppedVolumeMessageStaysUnderTheConditionCap(t *testing.T) {
 	agent.Spec.Deployment = hostPathFloodDeploymentSpec(floodedHostPathCount, floodedHostPathNameLen)
 	// rolloutIncomplete because it is the longer of the two forms: the cap has
 	// to hold for the message as it is at its widest.
-	msg := hostPathDroppedMessage(agent, rolloutIncomplete)
+	msg := hostPathDroppedMessage(agent, rolloutIncomplete, noPluginVolumes)
 
 	if len(msg) > conditionMessageMaxLength {
 		t.Errorf("message is %d characters, over the %d the CRD schema allows: every status write on this CR fails, not just this condition", len(msg), conditionMessageMaxLength)
@@ -858,7 +858,7 @@ func TestTheDroppedVolumeMessageStaysUnderTheConditionCap(t *testing.T) {
 func TestASingleOversizedHostPathEntryIsTruncated(t *testing.T) {
 	agent := brokerPodAgent()
 	agent.Spec.Deployment = hostPathFloodDeploymentSpec(1, 64*1024)
-	msg := hostPathDroppedMessage(agent, rolloutIncomplete)
+	msg := hostPathDroppedMessage(agent, rolloutIncomplete, noPluginVolumes)
 
 	if len(msg) > conditionMessageMaxLength {
 		t.Errorf("message is %d characters, over the %d the CRD schema allows", len(msg), conditionMessageMaxLength)

@@ -14,6 +14,17 @@ from pydantic import Field
 from mcp.server import MCPServer
 from session_manager import SessionManager
 
+# The configuration defaults and the child-process environment are defined in
+# agent_common_env.py, which needs no MCP package. They are imported here so
+# that a name read on this module, as platform_mcp_server.py reads _run_env, is
+# the same object.
+from agent_common_env import (  # noqa: F401
+    CONFIG_PATH,
+    DOTENV_PATH,
+    _WITHHELD_FROM_CHILDREN,
+    _run_env,
+)
+
 # Initialize the MCP server
 mcp = MCPServer("Agent Common")
 
@@ -23,16 +34,15 @@ def log(msg: str):
 
 SESSION_MANAGER = SessionManager()
 
-# Shared Configuration Defaults
-CONFIG_PATH = os.environ.get("PLATFORM_AGENT_CONFIG_PATH", "/opt/data/config.yaml")
-DOTENV_PATH = os.environ.get("PLATFORM_AGENT_DOTENV_PATH", "/opt/data/.env")
+# The target agent is an in-cluster Service: a proxy from the environment must
+# not get the call, with its prompt and headers, and urllib does not leave out
+# a cluster host by itself.
+_AGENT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 # This module must not spawn a subprocess at import. platform_mcp_server.py
 # imports it, so module scope runs twice per platform-profile kanban worker
 # spawn — once in the agent_common MCP child (deploy/shared/defaults/config.yaml)
-# and once in platform_control (agents/platform/config.yaml) — and once more per
-# pod in session_kv_server, which the entrypoint backgrounds as uvicorn
-# (deploy/shared/docker-entrypoint.sh step 5) rather than starting per worker.
+# and once in platform_control (agents/platform/config.yaml).
 # Spawning from here therefore buys an extra sandboxed interpreter start on
 # every worker, which under gVisor is the dominant per-process cost.
 #
@@ -57,45 +67,6 @@ DOTENV_PATH = os.environ.get("PLATFORM_AGENT_DOTENV_PATH", "/opt/data/.env")
 # wrong once already. Pinned by
 # TestNoSubprocessAtImport in test_agent_common_server.py.
 
-def _run_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """Build a subprocess env with HOME redirected to /tmp for GKE container compatibility.
-
-    This hands the child *the caller's entire environment*. That is safe today,
-    but it is safe because of two facts outside this file rather than anything
-    this function does, and both are worth stating because the day either stops
-    holding, every call site here becomes a credential leak at once.
-
-    1. The sandbox container holds no credentials. The operator gives it exactly
-       two Secret-backed variables — SESSION_KV_API_KEY and SESSION_KV_SALT,
-       both pod-scoped: neither authenticates nor pseudonymises anything outside
-       this Pod. Its API_SERVER_KEY is the non-secret sentinel
-       `cluster-internal-trusted`, and the real credentials live in the
-       credential-proxy container. See docs/credential-isolation-design.md,
-       "The loopback-only exception", which owns this and is the page to change
-       if it moves. The allowlist is enforced on the Go side by
-       TestBuildDeployment in platformagent_manifests_test.go, and pinned here
-       by TestRunEnvInheritanceContract in test_agent_common_server.py, which
-       also covers the envFrom bulk-mount the Go loop cannot see.
-
-    2. No call site crosses a privilege boundary. Callers are either an MCP
-       child, whose own environment Hermes has already narrowed to an allowlist
-       (`_build_safe_env` in hermes tools/mcp_tool.py, and the `env:` blocks in
-       agents/platform/config.yaml), or session_kv_server spawning `hermes send`
-       (or `a2a notify`, under next) as the same UID in the same container — a child that could read
-       /proc/self/environ anyway. Note that session_kv_server has two shapes:
-       the uvicorn instance the entrypoint backgrounds holds the whole container
-       environment, while the fallback instance platform_mcp_server spawns
-       inherits the stdio MCP allowlist instead, which names SESSION_KV_API_KEY
-       and not the salt. Narrower, so the argument holds either way — but do not
-       read this docstring as a promise that the salt is always present.
-
-    A new caller that spawns across a UID or container boundary, or a third
-    variable added to the sandbox's Secret allowlist, invalidates this. Narrow
-    the environment explicitly at that call site rather than reaching for this.
-    """
-    return {**os.environ, "HOME": "/tmp", **(extra or {})}
-
-
 
 def resolve_agent_credentials(agent_id: str) -> tuple[str, str]:
     """Retrieve the target agent's endpoint and primary API key."""
@@ -110,6 +81,12 @@ def resolve_agent_credentials(agent_id: str) -> tuple[str, str]:
         )
 
     if agent_id.lower() == "platform":
+        # No profile mounts this tool now, so this default has no caller. It is
+        # a Service URL, which a caller on another pod can use, so it differs
+        # from the loopback default of the callers on the gateway's pod
+        # (session_kv_server's PLATFORM_API_URL_DEFAULT). It does not follow the
+        # endpoint that the operator publishes, which is http with the Service
+        # name and the namespace of the PlatformAgent.
         endpoint = (
             os.environ.get("PLATFORM_API_URL")
             or "https://platform-agent.kubeagents-system.svc.cluster.local:8642"
@@ -193,7 +170,7 @@ def call_agent(
 
     try:
         # 5-minute timeout to accommodate complex reasoning loops
-        with urllib.request.urlopen(req, timeout=300) as response:
+        with _AGENT_OPENER.open(req, timeout=300) as response:
             resp_data = json.loads(response.read().decode("utf-8"))
             return resp_data["choices"][0]["message"]["content"]
     except urllib.error.HTTPError as e:

@@ -21,6 +21,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -40,11 +41,19 @@ import (
 // (a2a/authcallout/profile_narrowing.go). The map therefore holds no subject a
 // profile pod can reach, exactly as for the session entry.
 //
-// The operator's entry IS static, and it is the narrowest principal in the map:
-// publish on the directory, read the directory, its own inbox. It exists to
-// publish profile cards and their tombstones, which the spec gives to the
-// operator because a card is presence derived from desired state, and the
-// operator is the one component that holds the desired state.
+// The operator's entry IS static: publish on the directory, read the
+// directory, append missing rendered subjects to TOPICS-STATE on upgrade
+// (STREAM.INFO and STREAM.UPDATE on TOPICS-STATE), and its own inbox. It
+// exists to publish profile cards and their tombstones, which the spec gives
+// to the operator because a card is presence derived from desired state, and
+// the operator is the one component that holds the desired state, and to
+// converge TOPICS-STATE's rendered subject list while provision remains
+// create-only. At the NATS layer, STREAM.UPDATE.TOPICS-STATE is not narrow: it
+// permits changing any TOPICS-STATE config field (including limits, retention,
+// subject removal, and RePublish onto a2a.tasks.>), and only
+// StreamPolicy.CheckSubjectAppend in our code holds the update to added
+// subjects (accepted on the operator because it already renders the callout
+// identity map).
 
 const (
 	// a2aNarrowingProfile is the callout's NarrowingProfile, duplicated here
@@ -149,8 +158,9 @@ type agentProfileTierIdentity struct {
 //     A profile is not the route to borrowing them.
 //
 // Each is reserved whether or not this agent renders it now (the session
-// account only on next, the MCP account only under A2A_MCP_DOOR, the scope
-// publisher's only while a publisher may run): a flip or a flag turned on
+// account only on next, the MCP account only while A2A_MCP_DOOR is not false, the scope
+// publisher's only while a publisher may run, the dispatcher's only while it
+// is switched on): a flip or a flag turned on
 // later must not find a profile or an override already holding the name.
 //
 // `default` is reserved because every pod in the namespace that names no
@@ -163,12 +173,17 @@ func reservedProfileServiceAccounts(agent *agentv1alpha1.PlatformAgent) map[stri
 		gatewayServiceAccountName(agent):      "the platform agent gateway's own ServiceAccount",
 		a2aSessionServiceAccountName(agent):   "the gateway's session pods' ServiceAccount",
 		a2aProvisionServiceAccountName(agent): "the bus provisioner's ServiceAccount",
+		a2aKVCompactServiceAccountName(agent): "the session-state compact Job's ServiceAccount, which carries its bus principal",
 		a2aGatewayName(agent):                 "the A2A gateway's ServiceAccount",
 		a2aVerifierName(agent):                "the capability verifier's ServiceAccount",
 		a2aCalloutName(agent):                 "the auth callout's ServiceAccount",
 		shellSandboxServiceAccountName(agent): "the shell sandbox's ServiceAccount",
 		a2aMCPServiceAccountName(agent):       "the A2A MCP server's ServiceAccount, the broker's mcp caller",
+		a2aCuratorName(agent):                 "the OKF memory curator's ServiceAccount",
 		scopePublisherName(agent):             "the scope publisher's ServiceAccount, the broker's scope caller",
+		a2aDispatcherName(agent):              "the profile dispatcher's ServiceAccount, which carries its bus principal and Jobs RBAC",
+		teamsInboundName(agent):               "the Teams inbound receiver's ServiceAccount, the broker's teams-inbound caller",
+		webConsoleServiceAccountName(agent):   "the web console's ServiceAccount, which carries its bus principal",
 	}
 }
 
@@ -200,20 +215,19 @@ func resolveAgentProfileIdentities(agent *agentv1alpha1.PlatformAgent, profiles 
 	// whole map, so the check is against the rendered set rather than a
 	// list someone has to remember to extend.
 	mapKeys := map[string]string{}
-	for _, id := range calloutIdentities(agent) {
-		mapKeys[id.serviceAccount] = id.user
+	for _, id := range mappedIdentities(agent) {
+		// A ServiceAccount with an entry for an extra audience also holds
+		// one for the bus audience (triageWatchersIdentity beside
+		// agentIdentity), the key a profile would collide on, so the first
+		// entry's user is the one a refusal names.
+		if _, held := mapKeys[id.serviceAccount]; !held {
+			mapKeys[id.serviceAccount] = id.user
+		}
 	}
 	// Oldest first, so an incumbent keeps a contested ServiceAccount and a
 	// newcomer naming it is the one refused; name breaks ties, so the answer
 	// never depends on list order.
-	sorted := append([]agentv1alpha1.AgentProfile(nil), profiles...)
-	sort.Slice(sorted, func(i, j int) bool {
-		ti, tj := sorted[i].CreationTimestamp, sorted[j].CreationTimestamp
-		if !ti.Equal(&tj) {
-			return ti.Before(&tj)
-		}
-		return sorted[i].Name < sorted[j].Name
-	})
+	sorted := sortedOldestFirst(profiles)
 
 	out := make(map[string]agentProfileResolution, len(sorted))
 	claimedBy := map[string]string{}
@@ -222,7 +236,72 @@ func resolveAgentProfileIdentities(agent *agentv1alpha1.PlatformAgent, profiles 
 		p := &sorted[i]
 		out[p.Name] = resolveOneAgentProfile(p, agent, reserved, mapKeys, claimedBy, profilesNS)
 	}
+	// While the dispatcher runs, only as many profiles as its identity can
+	// carry are bound, oldest first (gke-labs/kube-agents#5381).
+	if a2aDispatcherEnabled() {
+		refuseOverDispatcherCeiling(agent, sorted, out)
+	}
 	return out
+}
+
+// sortedOldestFirst is profiles by creation time, name breaking ties, so an
+// answer that depends on order never depends on list order.
+func sortedOldestFirst(profiles []agentv1alpha1.AgentProfile) []agentv1alpha1.AgentProfile {
+	sorted := append([]agentv1alpha1.AgentProfile(nil), profiles...)
+	sort.Slice(sorted, func(i, j int) bool {
+		ti, tj := sorted[i].CreationTimestamp, sorted[j].CreationTimestamp
+		if !ti.Equal(&tj) {
+			return ti.Before(&tj)
+		}
+		return sorted[i].Name < sorted[j].Name
+	})
+	return sorted
+}
+
+// boundProfileUnattendedTier is the first tier of the unattended mode that p,
+// a narrowed copy with spec.targetShape, lists; "" for a profile with no mark
+// or with no such tier. It reads each listed tier, not only the one that
+// renders: decideTiers leaves out two such tiers that conflict, and the
+// profile that lists them is refused all the same.
+func boundProfileUnattendedTier(p *agentv1alpha1.AgentProfile) string {
+	if p.Spec.TargetShape == "" {
+		return ""
+	}
+	tier, _, _ := strings.Cut(p.Annotations[listedUnattendedTiersAnnotation], ",")
+	return tier
+}
+
+// boundProfileTierRefusal refuses a profile with spec.targetShape that lists
+// tier, a tier of the unattended mode.
+func boundProfileTierRefusal(tier string) agentProfileResolution {
+	return agentProfileResolution{refused: fmt.Errorf("spec.targetShape is set, and allowedTiers lists %q, a tier of the unattended mode: a profile with spec.targetShape takes no unattended-mode tier", tier), reason: reasonAgentProfileInvalid}
+}
+
+// helperProfileModeTier is the first tier of the unattended mode other than
+// the built-in unattended that p, a narrowed copy, lists when p is a helper
+// profile (helpers or helpers-cluster) without spec.scriptsOnly, "" otherwise.
+// The CRD holds a helper profile listing the built-in name to scriptsOnly; it
+// reads the name only, so a Tier of the unattended mode under another name,
+// which the gateway also hands a scheduled run's children (#9769), is refused
+// here. The built-in name is left to the CRD and its ratchet, which keeps a
+// helper profile an earlier chart rendered without scriptsOnly serving until
+// the chart's next apply.
+func helperProfileModeTier(p *agentv1alpha1.AgentProfile) string {
+	if (p.Name != "helpers" && p.Name != "helpers-cluster") || p.Spec.ScriptsOnly {
+		return ""
+	}
+	for _, tier := range strings.Split(p.Annotations[listedUnattendedTiersAnnotation], ",") {
+		if tier != "" && tier != agentv1alpha1.AgentProfileTierUnattended {
+			return tier
+		}
+	}
+	return ""
+}
+
+// helperProfileTierRefusal refuses a helper profile without spec.scriptsOnly
+// that lists tier, a Tier of the unattended mode.
+func helperProfileTierRefusal(tier string) agentProfileResolution {
+	return agentProfileResolution{refused: fmt.Errorf("allowedTiers lists %q, a tier of the unattended mode, and spec.scriptsOnly is not set: a helper profile takes scheduled work only as scripts", tier), reason: reasonAgentProfileInvalid}
 }
 
 // resolveOneAgentProfile decides one profile's identities, recording each
@@ -238,14 +317,42 @@ func resolveOneAgentProfile(p *agentv1alpha1.AgentProfile, agent *agentv1alpha1.
 		// profile admitted by an older or edited CRD drops out of the map
 		// instead of failing the whole render.
 		return agentProfileResolution{refused: fmt.Errorf("profile name %q is not a dot-free DNS-1123 label", p.Name), reason: reasonAgentProfileInvalid}
+	case !agentProfileHarnessSupported(p.Spec.Harness.Type):
+		// No worker for a harness the worker image can't run: with none
+		// available (renderableHarness), every profile is refused here and
+		// dispatch has nothing to send it.
+		return agentProfileResolution{refused: agentProfileHarnessRefusal(p.Spec.Harness.Type), reason: reasonAgentProfileHarnessNotSupported}
+	case boundProfileUnattendedTier(p) != "":
+		// The CRD refuses the tier name unattended for a profile with
+		// spec.targetShape. It reads the name only, so a Tier of the
+		// unattended mode under another name is refused here, and so is the
+		// built-in name that an edited CRD admitted
+		// (docs/designs/profile-namespace-bound.md, "The profile and the
+		// binding").
+		return boundProfileTierRefusal(boundProfileUnattendedTier(p))
+	case helperProfileModeTier(p) != "":
+		return helperProfileTierRefusal(helperProfileModeTier(p))
 	case malformedTopicGrant(p) != "":
 		return agentProfileResolution{refused: fmt.Errorf("topic grant %q is not shared.{topic} or agent.{agent}.{topic}", malformedTopicGrant(p)), reason: reasonAgentProfileInvalid}
 	case foreignPublishTopic(p) != "":
 		return agentProfileResolution{refused: fmt.Errorf("publish topic %q is another agent's: an agent-scoped topic has one writer, the agent it names, so a profile publishes only agent.%s.<topic>", foreignPublishTopic(p), p.Name), reason: reasonAgentProfileInvalid}
+	case a2aDispatcherEnabled() && a2aDispatcherBucketedGrants() && isDispatcherBucketUser(p.Name):
+		// With bucketed grants, the dispatcher's bucket users are names no
+		// profile may hold (validateA2AAuthMapIdentities' set rule): one
+		// profile named for one would fail the whole map. Refused here so
+		// it is isolated with a condition instead (#5553, round 1).
+		return agentProfileResolution{refused: fmt.Errorf("profile name %q is one of the dispatcher's bucket users (%s-b0 to %s-b%d)", p.Name, a2aDispatcherUser, a2aDispatcherUser, a2aDispatcherBuckets-1), reason: reasonAgentProfileInvalid}
 	case p.Name == a2aBridgeAddressee:
 		// The CRD refuses this name too; the operator does not rely on
 		// admission alone, because CRD validation can be bypassed by an
 		// older CRD left on the cluster.
+		//
+		// `session` (agentv1alpha1.DefaultRouteSession, the gateway's session
+		// route) is reserved too, but deliberately not refused here. The
+		// CRD refuses a new profile of that name at create only, so a
+		// profile created under the name before the rule existed keeps its
+		// identity across the upgrade; refusing it here would drop that
+		// profile from the identity map on the first pass after the upgrade.
 		return agentProfileResolution{refused: fmt.Errorf("profile name %q is the Hermes bridge's addressee", p.Name), reason: reasonAgentProfileInvalid}
 	case named != "" && len(tiers) > 1:
 		// The CRD refuses this too: one named ServiceAccount can't be the
@@ -422,6 +529,38 @@ func ReservedServiceAccountOverride(agent *agentv1alpha1.PlatformAgent) string {
 	return ""
 }
 
+// restrictedServiceAccountNames are ServiceAccount names the broker may not
+// run as: the names of the cluster's own highest-privilege identities.
+var restrictedServiceAccountNames = map[string]bool{
+	"cluster-admin": true,
+	"system:admin":  true,
+}
+
+// RestrictedServiceAccountName reports whether spec.security.serviceAccountName
+// may not be name. One rule for both: the webhook refuses such a name at
+// admission, and RestrictedServiceAccountOverride parks the reconcile before
+// any ServiceAccount is written, as ReservedServiceAccountOverride does. It is
+// a name check, not RBAC enforcement.
+func RestrictedServiceAccountName(name string) bool {
+	return restrictedServiceAccountNames[name]
+}
+
+// RestrictedServiceAccountMessage is the refusal for a restricted name, the
+// same text from the webhook and the controller.
+func RestrictedServiceAccountMessage(name string) string {
+	return fmt.Sprintf("binding to privileged service account %q is forbidden", name)
+}
+
+// RestrictedServiceAccountOverride returns why spec.security.serviceAccountName
+// names a ServiceAccount the broker may not run as (RestrictedServiceAccountName),
+// or "" when it does not.
+func RestrictedServiceAccountOverride(agent *agentv1alpha1.PlatformAgent) string {
+	if agent.Spec.Security == nil || !RestrictedServiceAccountName(agent.Spec.Security.ServiceAccountName) {
+		return ""
+	}
+	return RestrictedServiceAccountMessage(agent.Spec.Security.ServiceAccountName)
+}
+
 // operatorServiceAccountNames are the ServiceAccounts the operator mints for its
 // own workloads, other than the credential broker's. spec.security.serviceAccountName
 // names the broker's identity, and naming one of these instead would put the
@@ -442,4 +581,51 @@ func operatorServiceAccountNames(agent *agentv1alpha1.PlatformAgent) []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// isDispatcherBucketUser reports whether name is one of the dispatcher's
+// bucket users, <a2aDispatcherUser>-b<n> for n below a2aDispatcherBuckets.
+func isDispatcherBucketUser(name string) bool {
+	rest, ok := strings.CutPrefix(name, a2aDispatcherUser+"-b")
+	if !ok || rest == "" || (len(rest) > 1 && rest[0] == '0') {
+		return false
+	}
+	n, err := strconv.Atoi(rest)
+	return err == nil && n >= 0 && n < a2aDispatcherBuckets
+}
+
+// renderableHarness is the harness the worker image runs for a profile that
+// names none, and the only one the operator renders workers for: core-agent.
+var renderableHarness = agentv1alpha1.AgentProfileHarnessCoreAgent
+
+// agentProfileHarnessRefusal is the refusal for a profile whose harness the
+// worker image can't run.
+func agentProfileHarnessRefusal(t string) error {
+	// renderableHarness is core-agent today, so this can't fire: it guards a
+	// future build whose worker image carries no harness.
+	if renderableHarness == "" {
+		return fmt.Errorf("no harness is available for profile workers: the worker image carries none until another harness is available (spec.harness.type %q)", t)
+	}
+	return fmt.Errorf("spec.harness.type %q is not a harness this operator renders (supported: %s)", t, renderableHarness)
+}
+
+// agentProfileHarnessSupported is whether the operator renders workers for a
+// profile's spec.harness.type: absent, meaning the install's default harness,
+// or that harness by name, and only when there is one (renderableHarness).
+// claude-code, the prototype harness removed from the worker image, is
+// refused like any other type the image can't run.
+func agentProfileHarnessSupported(t string) bool {
+	return renderableHarness != "" && agentProfileEffectiveHarness(t) == renderableHarness
+}
+
+// agentProfileEffectiveHarness is the harness a profile's worker runs for
+// its spec.harness.type: the type it names, or for none the default the
+// worker image runs (renderableHarness). Every decision that follows the
+// harness (whether it renders, its persona render and mount) reads it, so
+// an unset type and the default named explicitly can't render differently.
+func agentProfileEffectiveHarness(t string) string {
+	if t == "" {
+		return renderableHarness
+	}
+	return t
 }

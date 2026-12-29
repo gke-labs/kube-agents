@@ -1,3 +1,7 @@
 id: case-red-extended
 domain: capacity
 owner: alice
+verification_spec:
+  - name: a-check
+  - name: b-check
+  - name: front-door-stays-out-of-the-worker-verbs

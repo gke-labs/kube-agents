@@ -1,0 +1,152 @@
+{
+  "_comment": "Triage terms, v1: the kubeagents.x-k8s.io/triage-terms annotation a built-in AgentSchedule row carries. The operator renders each valid entry's terms to exactly its annotation and refuses each invalid entry's terms; the gateway parses each valid annotation and refuses each invalid one. Both sides read this file, so neither can change the format alone.",
+  "valid": [
+    {
+      "terms": {
+        "source": "stall-watch",
+        "profile": "triage",
+        "tier": "unattended",
+        "runCap": 3,
+        "episodeObjectsCap": 20
+      },
+      "annotation": "{\"v\":1,\"source\":\"stall-watch\",\"profile\":\"triage\",\"tier\":\"unattended\",\"runCap\":3,\"episodeObjectsCap\":20}"
+    },
+    {
+      "terms": {
+        "source": "a",
+        "profile": "p",
+        "tier": "read",
+        "runCap": 1,
+        "episodeObjectsCap": 1
+      },
+      "annotation": "{\"v\":1,\"source\":\"a\",\"profile\":\"p\",\"tier\":\"read\",\"runCap\":1,\"episodeObjectsCap\":1}"
+    },
+    {
+      "terms": {
+        "source": "xyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+        "profile": "helpers-cluster",
+        "tier": "read",
+        "runCap": 10,
+        "episodeObjectsCap": 50
+      },
+      "annotation": "{\"v\":1,\"source\":\"xyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\",\"profile\":\"helpers-cluster\",\"tier\":\"read\",\"runCap\":10,\"episodeObjectsCap\":50}"
+    }
+  ],
+  "invalid": [
+    {
+      "why": "source upper case",
+      "terms": {
+        "source": "Stall",
+        "profile": "triage",
+        "tier": "read",
+        "runCap": 1,
+        "episodeObjectsCap": 1
+      },
+      "annotation": "{\"v\":1,\"source\":\"Stall\",\"profile\":\"triage\",\"tier\":\"read\",\"runCap\":1,\"episodeObjectsCap\":1}"
+    },
+    {
+      "why": "source too long",
+      "terms": {
+        "source": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+        "profile": "triage",
+        "tier": "read",
+        "runCap": 1,
+        "episodeObjectsCap": 1
+      },
+      "annotation": "{\"v\":1,\"source\":\"ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss\",\"profile\":\"triage\",\"tier\":\"read\",\"runCap\":1,\"episodeObjectsCap\":1}"
+    },
+    {
+      "why": "source empty",
+      "terms": {
+        "source": "",
+        "profile": "triage",
+        "tier": "read",
+        "runCap": 1,
+        "episodeObjectsCap": 1
+      },
+      "annotation": "{\"v\":1,\"source\":\"\",\"profile\":\"triage\",\"tier\":\"read\",\"runCap\":1,\"episodeObjectsCap\":1}"
+    },
+    {
+      "why": "profile not a DNS label",
+      "terms": {
+        "source": "stall-watch",
+        "profile": "Triage_Profile",
+        "tier": "read",
+        "runCap": 1,
+        "episodeObjectsCap": 1
+      },
+      "annotation": "{\"v\":1,\"source\":\"stall-watch\",\"profile\":\"Triage_Profile\",\"tier\":\"read\",\"runCap\":1,\"episodeObjectsCap\":1}"
+    },
+    {
+      "why": "tier not read or unattended",
+      "terms": {
+        "source": "stall-watch",
+        "profile": "triage",
+        "tier": "write",
+        "runCap": 1,
+        "episodeObjectsCap": 1
+      },
+      "annotation": "{\"v\":1,\"source\":\"stall-watch\",\"profile\":\"triage\",\"tier\":\"write\",\"runCap\":1,\"episodeObjectsCap\":1}"
+    },
+    {
+      "why": "runCap zero",
+      "terms": {
+        "source": "stall-watch",
+        "profile": "triage",
+        "tier": "read",
+        "runCap": 0,
+        "episodeObjectsCap": 1
+      },
+      "annotation": "{\"v\":1,\"source\":\"stall-watch\",\"profile\":\"triage\",\"tier\":\"read\",\"runCap\":0,\"episodeObjectsCap\":1}"
+    },
+    {
+      "why": "runCap over 10",
+      "terms": {
+        "source": "stall-watch",
+        "profile": "triage",
+        "tier": "read",
+        "runCap": 11,
+        "episodeObjectsCap": 1
+      },
+      "annotation": "{\"v\":1,\"source\":\"stall-watch\",\"profile\":\"triage\",\"tier\":\"read\",\"runCap\":11,\"episodeObjectsCap\":1}"
+    },
+    {
+      "why": "episodeObjectsCap zero",
+      "terms": {
+        "source": "stall-watch",
+        "profile": "triage",
+        "tier": "read",
+        "runCap": 1,
+        "episodeObjectsCap": 0
+      },
+      "annotation": "{\"v\":1,\"source\":\"stall-watch\",\"profile\":\"triage\",\"tier\":\"read\",\"runCap\":1,\"episodeObjectsCap\":0}"
+    },
+    {
+      "why": "episodeObjectsCap over 50",
+      "terms": {
+        "source": "stall-watch",
+        "profile": "triage",
+        "tier": "read",
+        "runCap": 1,
+        "episodeObjectsCap": 51
+      },
+      "annotation": "{\"v\":1,\"source\":\"stall-watch\",\"profile\":\"triage\",\"tier\":\"read\",\"runCap\":1,\"episodeObjectsCap\":51}"
+    },
+    {
+      "why": "version 2",
+      "annotation": "{\"v\":2,\"source\":\"stall-watch\",\"profile\":\"triage\",\"tier\":\"read\",\"runCap\":1,\"episodeObjectsCap\":1}"
+    },
+    {
+      "why": "unknown field",
+      "annotation": "{\"v\":1,\"source\":\"stall-watch\",\"profile\":\"triage\",\"tier\":\"read\",\"runCap\":1,\"episodeObjectsCap\":1,\"extra\":1}"
+    },
+    {
+      "why": "two JSON values",
+      "annotation": "{\"v\":1,\"source\":\"stall-watch\",\"profile\":\"triage\",\"tier\":\"read\",\"runCap\":1,\"episodeObjectsCap\":1}{\"v\":1,\"source\":\"stall-watch\",\"profile\":\"triage\",\"tier\":\"read\",\"runCap\":1,\"episodeObjectsCap\":1}"
+    },
+    {
+      "why": "not JSON",
+      "annotation": "stall-watch"
+    }
+  ]
+}

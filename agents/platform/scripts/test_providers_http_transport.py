@@ -16,6 +16,7 @@ import http.client
 import io
 import json
 import ssl
+import subprocess
 import tempfile
 import unittest
 import urllib.error
@@ -23,12 +24,38 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
+import forge_budget
 import providers
 import vcs_broker
-from providers.transport import HttpTransport, _RefuseRedirect
+from providers.transport import _ERROR_BODY_BYTES, HttpTransport, _RefuseRedirect
 from workspace_paths import WorkspaceError
 
 BASE = "https://forge.example.test/api/v4"
+# The `max_bytes` of the answer that `nested_past_the_parser` builds; the search
+# tries no document larger than this.
+DEEP_ANSWER_MAX_BYTES = 1 << 20
+# Why a test skips when the search of `nested_past_the_parser` finds no document.
+NO_DOCUMENT_REFUSED = "the JSON parser of this Python parses %d levels, the deepest that this test tries"
+
+
+def nested_past_the_parser(levels, most):
+    """A JSON array nested `levels` deep or deeper that `json.loads` refuses for its
+    depth on this run, or None when one of `most` levels still parses.
+
+    The parser's depth limit is the interpreter's: about 10,000 levels on Python
+    3.12 and 3.13, and on 3.14 as many as the stack holds (more than 100,000
+    with a 16 MB stack). So no fixed depth is past it on every run.
+    """
+    depth = levels
+    while True:
+        text = "[" * depth + "]" * depth
+        try:
+            json.loads(text)
+        except RecursionError:
+            return text
+        if depth >= most:
+            return None
+        depth = min(2 * depth, most)
 
 
 class _Response(io.BytesIO):
@@ -408,11 +435,26 @@ class RefusalTest(unittest.TestCase):
 
     def test_a_body_nested_past_the_recursion_limit_keeps_the_status(self):
         # Review finding: RecursionError escaped and the 404 was lost.
-        deep = "[" * 100_000 + "]" * 100_000
-        err = self.refuse(404, deep)
-        self.assertEqual("FORGE_NOT_FOUND", err.fields["code"])
+        with self.subTest("a refusal's body"):
+            # The parser gets the first `_ERROR_BODY_BYTES` of a refusal's body, so
+            # it refuses that body for depth only where its limit is below them.
+            deep = "[" * 100_000 + "]" * 100_000
+            err = self.refuse(404, deep)
+            self.assertEqual("FORGE_NOT_FOUND", err.fields["code"])
+            try:
+                json.loads(deep[:_ERROR_BODY_BYTES])
+            except RecursionError:
+                pass
+            except json.JSONDecodeError:
+                self.skipTest(
+                    "the JSON parser of this Python parses the %d levels that the transport keeps of a refusal's body"
+                    % _ERROR_BODY_BYTES
+                )
+        deep = nested_past_the_parser(100_000, DEEP_ANSWER_MAX_BYTES // 2)
+        if deep is None:
+            self.skipTest(NO_DOCUMENT_REFUSED % (DEEP_ANSWER_MAX_BYTES // 2))
         with self.assertRaises(WorkspaceError) as caught:
-            transport(Opener(_Response(deep.encode())), max_bytes=1 << 20).api("GET", "projects")
+            transport(Opener(_Response(deep.encode())), max_bytes=DEEP_ANSWER_MAX_BYTES).api("GET", "projects")
         self.assertEqual("FORGE_CALL_FAILED", caught.exception.fields["code"])
 
     def test_a_body_the_parser_accepts_but_nests_past_the_frame_limit_keeps_the_status(self):
@@ -462,6 +504,342 @@ class WhoamiTest(unittest.TestCase):
         opener = Opener(refusal(401, {"message": "401 Unauthorized"}))
         with self.assertRaises(WorkspaceError):
             transport(opener, whoami_route=("user", "username")).whoami()
+
+
+GRAPHQL_URL = "https://forge.example.test/api/graphql"
+
+
+class GraphqlTest(unittest.TestCase):
+    """The combined request a batch listing sends: one POST to the forge's own endpoint."""
+
+    def test_the_document_and_its_variables_are_posted_to_the_declared_endpoint(self):
+        opener = Opener({"data": {"r0": {"id": 1}}})
+        built = transport(opener, graphql_url=GRAPHQL_URL)
+        self.assertEqual({"r0": {"id": 1}}, built.graphql("query($r0: ID!) { r0: project(fullPath: $r0) { id } }", {"r0": "acme/infra"}))
+        request = opener.requests[0]
+        self.assertEqual("POST", request.get_method())
+        self.assertEqual(GRAPHQL_URL, request.full_url)
+        self.assertEqual("t", request.get_header("Private-token"))
+        sent = json.loads(request.data)
+        self.assertEqual({"r0": "acme/infra"}, sent["variables"])
+        self.assertIn("project(fullPath: $r0)", sent["query"])
+        self.assertEqual(GRAPHQL_URL, built.graphql_path())
+
+    def test_an_answer_with_errors_is_a_refusal_even_with_status_200(self):
+        # How a forge answers a request it scores too costly to run.
+        for answer in (
+            {"errors": [{"message": "Query has complexity of 256, which exceeds max complexity of 250"}]},
+            {"data": {"r0": None}, "errors": [{"message": "partial"}]},
+            {"data": None},
+            [],
+        ):
+            with self.subTest(answer=answer):
+                with self.assertRaises(WorkspaceError) as caught:
+                    transport(Opener(answer), graphql_url=GRAPHQL_URL).graphql("query { x }")
+                self.assertEqual(502, caught.exception.status)
+                self.assertEqual("FORGE_CALL_FAILED", caught.exception.fields["code"])
+        with self.assertRaises(WorkspaceError) as caught:
+            transport(Opener({"errors": [{"message": "exceeds max complexity"}]}), graphql_url=GRAPHQL_URL).graphql("query { x }")
+        self.assertIn("exceeds max complexity", str(caught.exception))
+
+    def test_a_forge_refusal_passes_through_as_any_call_s_does(self):
+        opener = Opener(refusal(401, {"message": "401 Unauthorized"}))
+        with self.assertRaises(WorkspaceError) as caught:
+            transport(opener, graphql_url=GRAPHQL_URL).graphql("query { x }")
+        self.assertEqual(401, caught.exception.status)
+
+    def test_the_endpoint_must_be_on_the_forges_own_host_over_https(self):
+        # The credential's headers go with the call.
+        for url in ("https://elsewhere.example.test/api/graphql", "http://forge.example.test/api/graphql", "/api/graphql"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                transport(Opener(), graphql_url=url)
+
+    def test_a_transport_built_without_an_endpoint_sends_nothing(self):
+        opener = Opener()
+        with self.assertRaises(WorkspaceError):
+            transport(opener).graphql("query { x }")
+        self.assertEqual([], opener.requests)
+        self.assertEqual("", transport(opener).graphql_path())
+
+    def test_the_quota_an_answer_reports_is_read_as_on_any_call(self):
+        headers = {"RateLimit-Limit": "100", "RateLimit-Remaining": "97", "RateLimit-Reset": "1767225600"}
+        opener = Opener(_Response(json.dumps({"data": {}}).encode(), headers=headers))
+        built = transport(opener, graphql_url=GRAPHQL_URL, quota_from_headers=FORGES["gitlab"].quota_from_headers)
+        built.graphql("query { x }")
+        self.assertEqual((100, 97), (built.quota().limit, built.quota().remaining))
+
+
+FORGES = {cls.name: cls for cls in providers.AVAILABLE}
+GITHUB_CORE = {
+    "X-RateLimit-Limit": "5000",
+    "X-RateLimit-Remaining": "4321",
+    "X-RateLimit-Reset": "1767225600",
+    "X-RateLimit-Resource": "core",
+}
+
+
+def refusal_with(status: int, headers: dict) -> urllib.error.HTTPError:
+    message = http.client.HTTPMessage()
+    for name, value in headers.items():
+        message[name] = value
+    return urllib.error.HTTPError(f"{BASE}/x", status, "refused", message, io.BytesIO(b'{"message": "no"}'))
+
+
+class QuotaTest(unittest.TestCase):
+    """#4615: the transport keeps the quota the forge's headers report."""
+
+    def quota_transport(self, opener, forge="github"):
+        return transport(opener, quota_from_headers=FORGES[forge].quota_from_headers)
+
+    def test_a_success_answer_records_the_quota(self):
+        sender = self.quota_transport(Opener(_Response(b"{}", headers=GITHUB_CORE)))
+        self.assertIsNone(sender.quota())
+        sender.api("GET", "repos/acme/infra/pulls/1")
+        self.assertEqual(providers.QuotaReading(5000, 4321, 1767225600.0), sender.quota())
+
+    def test_a_refusal_records_the_quota_it_carried(self):
+        spent = {**GITHUB_CORE, "X-RateLimit-Remaining": "0"}
+        sender = self.quota_transport(Opener(refusal_with(403, spent)))
+        with self.assertRaises(WorkspaceError):
+            sender.api("GET", "repos/acme/infra/pulls/1")
+        self.assertEqual(providers.QuotaReading(5000, 0, 1767225600.0), sender.quota())
+
+    def test_a_refusal_keeps_the_wait_it_named_until_the_next_answer(self):
+        waited = {**GITHUB_CORE, "Retry-After": "30"}
+        sender = self.quota_transport(
+            Opener(refusal_with(429, waited), refusal_with(403, GITHUB_CORE), refusal_with(429, {"Retry-After": "soon"}),
+                   refusal_with(429, waited), _Response(b"{}", headers=GITHUB_CORE))
+        )
+        self.assertIsNone(sender.retry_after())
+        for wait in (30.0, None, None, 30.0):
+            with self.assertRaises(WorkspaceError):
+                sender.api("GET", "repos/acme/infra/pulls/1")
+            self.assertEqual(wait, sender.retry_after())
+        sender.api("GET", "user")
+        self.assertIsNone(sender.retry_after())
+
+    def test_an_answer_with_no_quota_headers_records_nothing(self):
+        sender = self.quota_transport(Opener(_Response(b"{}"), refusal(404, {"message": "Not Found"})))
+        sender.api("GET", "user")
+        with self.assertRaises(WorkspaceError):
+            sender.api("GET", "user")
+        self.assertIsNone(sender.quota())
+
+    def test_an_answer_with_no_quota_headers_keeps_the_reading_before(self):
+        sender = self.quota_transport(Opener(_Response(b"{}", headers=GITHUB_CORE), _Response(b"{}")))
+        sender.api("GET", "user")
+        sender.api("GET", "user")
+        self.assertEqual(4321, sender.quota().remaining)
+
+    def test_a_reading_with_no_remaining_keeps_the_reading_before(self):
+        limit_only = {"X-RateLimit-Limit": "5000", "X-RateLimit-Reset": "1767229200"}
+        sender = self.quota_transport(
+            Opener(_Response(b"{}", headers=GITHUB_CORE), _Response(b"{}", headers=limit_only))
+        )
+        sender.api("GET", "user")
+        sender.api("GET", "user")
+        self.assertEqual(providers.QuotaReading(5000, 4321, 1767225600.0), sender.quota())
+
+    def test_malformed_values_read_as_unknown_fields(self):
+        headers = {"X-RateLimit-Limit": "lots", "X-RateLimit-Remaining": "-3", "X-RateLimit-Reset": "12"}
+        self.assertEqual(
+            providers.QuotaReading(None, None, 12.0), FORGES["github"].quota_from_headers(
+                {name.lower(): value for name, value in headers.items()}
+            )
+        )
+        # With no `remaining`, the transport keeps none of it.
+        sender = self.quota_transport(Opener(_Response(b"{}", headers=headers)))
+        sender.api("GET", "user")
+        self.assertIsNone(sender.quota())
+
+    def test_a_github_answer_for_another_resource_is_not_read(self):
+        search = {**GITHUB_CORE, "X-RateLimit-Remaining": "3", "X-RateLimit-Resource": "search"}
+        sender = self.quota_transport(
+            Opener(_Response(b"{}", headers=GITHUB_CORE), _Response(b"{}", headers=search))
+        )
+        sender.api("GET", "user")
+        sender.api("GET", "search/issues")
+        self.assertEqual(4321, sender.quota().remaining, "the search quota overwrote the core one")
+
+    def test_no_reader_means_no_quota(self):
+        sender = transport(Opener(_Response(b"{}", headers=GITHUB_CORE)))
+        sender.api("GET", "user")
+        self.assertIsNone(sender.quota())
+
+    def test_a_reader_that_raises_never_fails_the_call(self):
+        def broken(headers):
+            raise KeyError("x")
+
+        sender = transport(Opener(_Response(b'{"ok": 1}', headers=GITHUB_CORE)), quota_from_headers=broken)
+        self.assertEqual({"ok": 1}, sender.api("GET", "user"))
+        self.assertIsNone(sender.quota())
+
+    def test_a_cli_transport_not_told_to_print_headers_knows_no_quota(self):
+        self.assertIsNone(providers.CliTransport(mock.Mock(), "gh").quota())
+
+    def test_the_broker_hands_its_http_transport_the_forges_reader(self):
+        class _Counted(_HttpForge):
+            quota_from_headers = staticmethod(FORGES["gitlab"].quota_from_headers)
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        opener = Opener(_Response(b"{}", headers={"RateLimit-Remaining": "7"}))
+        broker = vcs_broker.VcsBroker(Path(tmp.name), git_runner=lambda *a, **k: None, http_opener=opener)
+        built = broker._transport(_Counted(), "acme/infra")
+        built.api("GET", "user")
+        self.assertEqual(providers.QuotaReading(None, 7, None), built.quota())
+
+
+class ResourceQuotaTest(unittest.TestCase):
+    """The transport keeps the latest reading with the forge's name for the quota it described."""
+
+    GITHUB_SEARCH = {**GITHUB_CORE, "X-RateLimit-Limit": "30", "X-RateLimit-Remaining": "28",
+                     "X-RateLimit-Resource": "search"}
+
+    def sender(self, opener, forge="github"):
+        return transport(
+            opener,
+            quota_from_headers=FORGES[forge].quota_from_headers,
+            resource_quota_from_headers=FORGES[forge].resource_quota_from_headers,
+        )
+
+    def test_a_search_answer_is_kept_under_search_and_leaves_the_core_reading_alone(self):
+        sender = self.sender(Opener(_Response(b"{}", headers=GITHUB_CORE), _Response(b"{}", headers=self.GITHUB_SEARCH)))
+        sender.api("GET", "user")
+        core = sender.quota()
+        self.assertEqual(("core", core), sender.resource_quota())
+        sender.api("GET", "search/issues")
+        self.assertIs(core, sender.quota())
+        self.assertEqual(("search", providers.QuotaReading(30, 28, 1767225600.0)), sender.resource_quota())
+
+    def test_a_refusal_is_read_too(self):
+        sender = self.sender(Opener(refusal_with(403, self.GITHUB_SEARCH)))
+        with self.assertRaises(WorkspaceError):
+            sender.api("GET", "search/issues")
+        self.assertEqual("search", sender.resource_quota()[0])
+
+    def test_a_forge_with_one_quota_names_it_core(self):
+        sender = self.sender(Opener(_Response(b"{}", headers={"RateLimit-Remaining": "7"})), forge="gitlab")
+        sender.api("GET", "user")
+        self.assertEqual(("core", providers.QuotaReading(None, 7, None)), sender.resource_quota())
+
+    def test_no_reader_a_reader_that_raises_and_a_wrong_answer_keep_nothing(self):
+        def broken(headers):
+            raise KeyError("x")
+
+        for reader in (None, broken, lambda headers: "core", lambda headers: ("core", None), lambda headers: (1, 2)):
+            with self.subTest(reader=reader):
+                sender = transport(Opener(_Response(b'{"ok": 1}', headers=GITHUB_CORE)), resource_quota_from_headers=reader)
+                self.assertEqual({"ok": 1}, sender.api("GET", "user"))
+                self.assertIsNone(sender.resource_quota())
+
+    def test_whoami_names_the_graphql_route_only_when_it_asks_there(self):
+        self.assertEqual("", transport(Opener()).whoami_path())
+        graphql = f"{BASE}/graphql"
+        self.assertEqual(graphql, transport(Opener(), whoami_graphql=graphql).whoami_path())
+
+    def test_the_broker_hands_both_transports_the_forges_resource_reader(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        opener = Opener(_Response(b"{}", headers=self.GITHUB_SEARCH))
+        broker = vcs_broker.VcsBroker(Path(tmp.name), git_runner=lambda *a, **k: None, http_opener=opener)
+
+        class _Named(_HttpForge):
+            resource_quota_from_headers = FORGES["github"].resource_quota_from_headers
+
+        built = broker._transport(_Named(), "acme/infra")
+        built.api("GET", "user")
+        self.assertEqual("search", built.resource_quota()[0])
+
+
+class GitHubQuotaResourceTest(unittest.TestCase):
+    """GitHub counts search and GraphQL apart from everything else."""
+
+    def test_each_route_is_placed_on_the_quota_github_counts_it_against(self):
+        place = FORGES["github"].quota_resource
+        for path, resource in (
+            ("repos/acme/infra/pulls", "core"),
+            ("user", "core"),
+            ("search/issues", "search"),
+            ("/search/issues?q=is:pr", "search"),
+            ("graphql", "graphql"),
+            ("https://github.com/api/graphql", "graphql"),
+            ("https://ghe.example.com/api/graphql", "graphql"),
+            ("repos/acme/graphql/pulls", "core"),
+            ("repos/acme/graphql", "core"),
+            ("repos/acme/search/issues", "core"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(resource, place(path))
+
+    def test_every_other_forge_has_one_quota(self):
+        for name, cls in FORGES.items():
+            if name == "github":
+                continue
+            with self.subTest(forge=name):
+                self.assertEqual("core", cls.quota_resource("search/issues"))
+                self.assertEqual({}, dict(cls.quota_windows))
+
+    def test_the_search_quota_is_counted_per_minute(self):
+        self.assertEqual({"search": 60.0}, dict(FORGES["github"].quota_windows))
+        self.assertEqual(3600.0, FORGES["github"].quota_window_seconds)
+
+    def test_the_named_resource_is_read_and_an_unnamed_one_is_core(self):
+        read = FORGES["github"].resource_quota_from_headers
+        lower = {name.lower(): value for name, value in GITHUB_CORE.items()}
+        expected = providers.QuotaReading(5000, 4321, 1767225600.0)
+        self.assertEqual(("core", expected), read(lower))
+        self.assertEqual(("core", expected), read({k: v for k, v in lower.items() if k != "x-ratelimit-resource"}))
+        for resource in ("search", "graphql", "code_search"):
+            with self.subTest(resource=resource):
+                self.assertEqual((resource, expected), read({**lower, "x-ratelimit-resource": resource.upper()}))
+        self.assertIsNone(read({"content-type": "application/json"}))
+
+
+class ForgeQuotaHeadersTest(unittest.TestCase):
+    """Each forge reads the quota headers it documents, and only those."""
+
+    def test_github_reads_its_core_rate_limit_headers(self):
+        read = FORGES["github"].quota_from_headers
+        lower = {name.lower(): value for name, value in GITHUB_CORE.items()}
+        self.assertEqual(providers.QuotaReading(5000, 4321, 1767225600.0), read(lower))
+        unnamed = {k: v for k, v in lower.items() if k != "x-ratelimit-resource"}
+        self.assertEqual(providers.QuotaReading(5000, 4321, 1767225600.0), read(unnamed))
+        for resource in ("search", "graphql", "code_search"):
+            with self.subTest(resource=resource):
+                self.assertIsNone(read({**lower, "x-ratelimit-resource": resource}))
+        self.assertIsNone(read({}))
+        self.assertIsNone(read({"ratelimit-remaining": "5"}), "GitLab's spelling is not GitHub's")
+
+    def test_gitlab_reads_its_ratelimit_headers(self):
+        read = FORGES["gitlab"].quota_from_headers
+        self.assertEqual(
+            providers.QuotaReading(2000, 1999, 1767225600.0),
+            read({"ratelimit-limit": "2000", "ratelimit-remaining": "1999", "ratelimit-reset": "1767225600"}),
+        )
+        self.assertEqual(providers.QuotaReading(None, 12, None), read({"ratelimit-remaining": "12"}))
+        self.assertIsNone(read({}))
+        self.assertIsNone(read({"x-ratelimit-remaining": "5"}), "GitHub's spelling is not GitLab's")
+
+    def test_the_quota_scope_is_the_owner_on_github_and_the_host_elsewhere(self):
+        self.assertEqual("acme", FORGES["github"].quota_scope("Acme/infra"))
+        self.assertEqual("acme", FORGES["github"].quota_scope("acme/apps"))
+        for name in ("gitlab", "gitea", "bitbucket", "bitbucket-datacenter", "azure-devops"):
+            with self.subTest(forge=name):
+                self.assertEqual("", FORGES[name].quota_scope("acme/infra"))
+
+    def test_gitea_and_bitbucket_report_no_quota(self):
+        everything = {
+            "x-ratelimit-limit": "5000",
+            "x-ratelimit-remaining": "1",
+            "x-ratelimit-reset": "1767225600",
+            "ratelimit-limit": "5000",
+            "ratelimit-remaining": "1",
+            "ratelimit-reset": "1767225600",
+        }
+        for name in ("gitea", "bitbucket", "bitbucket-datacenter", "azure-devops"):
+            with self.subTest(forge=name):
+                self.assertIsNone(FORGES[name].quota_from_headers(everything))
 
 
 class _HttpForge(providers.Forge):
@@ -542,6 +920,18 @@ class BrokerBuildsItTest(unittest.TestCase):
         self.assertEqual((["acme/infra"], False), broker.credential_reach(_Reaches()))
         self.assertTrue(opener.requests[0].full_url.endswith("/projects"))
 
+    def test_the_brokers_transport_carries_the_forges_graphql_endpoint_and_counts_the_call(self):
+        opener = Opener({"data": {"ok": True}})
+        forge = _HttpForge()
+        forge.graphql_url = GRAPHQL_URL
+        broker = self.broker(http_opener=opener, budget=forge_budget.ForgeBudget())
+        built = broker._transport(forge, "acme/infra")
+        self.assertEqual({"ok": True}, built.graphql("query { ok }", {}))
+        self.assertEqual(GRAPHQL_URL, opener.requests[0].full_url)
+        # Through the budget's wrapper, so a combined request is one counted call.
+        self.assertIsInstance(built, forge_budget.MeteredTransport)
+        self.assertEqual({(1, "httpforge"): 1}, broker.forge_budget.calls())
+
     def test_an_http_forge_with_no_api_root_is_refused_by_name(self):
         with self.assertRaises(WorkspaceError) as caught:
             self.broker()._transport(_HttpForge(api_url=""), "acme/infra")
@@ -550,3 +940,20 @@ class BrokerBuildsItTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class CliTransportRawReadTest(unittest.TestCase):
+    """A forge's raw-read arguments reach a raw read, and nothing else."""
+
+    def argv(self, raw, raw_read_args=()):
+        runner = mock.Mock(return_value=subprocess.CompletedProcess(["cli"], 0, "body" if raw else "{}", ""))
+        providers.CliTransport(runner, "cli", raw_read_args=raw_read_args).api("GET", "repos/a/b/pulls/1", raw=raw)
+        return runner.call_args[0][0]
+
+    def test_a_raw_read_carries_the_forge_s_arguments(self):
+        self.assertEqual("--flag", self.argv("text/x-diff", ("--flag",))[-1])
+
+    def test_a_json_read_and_a_forge_without_them_do_not(self):
+        self.assertNotIn("--flag", self.argv(None, ("--flag",)))
+        self.assertEqual(["-H", "Accept: text/x-diff"], self.argv("text/x-diff")[-2:])

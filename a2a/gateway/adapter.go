@@ -30,20 +30,73 @@ type InboundMessage struct {
 	Kind string
 	// AuthorID is the sender id in the backend's own identity vocabulary.
 	AuthorID string
+	// ConsolePerson is the issuer and subject (consolePersonID) of the
+	// ingress login token a console
+	// frame carried, as the gateway verified it (#9208); empty when the frame
+	// carried none or the gateway checks none. AuthorID is then
+	// consolePersonPrefix plus it, so the turn's requester is that person.
+	ConsolePerson string
+	// ConsoleReplySubject is the reply subject a console turn frame named,
+	// already checked to be a2a.console.reply.<32 hex> (#9346). The gateway
+	// hands it to its ConsoleReplySink only once it admits the turn.
+	ConsoleReplySubject string
 	// MessageID is the backend-native message id, recorded against the
 	// correlationId in the ingress log so the audit chain runs chat message ->
 	// correlationId -> every hop -> change.
 	MessageID string
+	// SubmissionKey, set by the A2A door on a send that names a messageId,
+	// is a hash of the caller, that id and the text (a2aSubmissionKey). The gateway
+	// stamps it on the task the turn starts (TaskRef.SubmissionKey) and
+	// answers a repeat of it on the conversation with that task instead of
+	// starting another (matchSubmission): the dedupe a gateway handover
+	// doesn't forget.
+	SubmissionKey string
 	// Text is the message content.
 	Text string
+	// Quoted is the turn's text when it reaches an agent: the member's words
+	// followed by the message they quoted, framed; empty when the message
+	// quotes nothing. Text stays the member's own words so the gateway's
+	// command matchers read them: a stop or a status ask quoted onto an
+	// alert is answered on the words alone, and the router puts Quoted in
+	// Text's place only for a turn that reaches an agent (agentText). Set by
+	// Google Chat's quote-in-reply (gchat.go, quotedAsk); empty on every
+	// other path.
+	Quoted string
+	// QuotedUnread marks a message that quoted one the adapter could not
+	// read (the read refused or timed out, or a card or an image with no
+	// text), so the words travel alone: Quoted is empty and the member is
+	// owed one line saying so. The router posts that line only for a turn
+	// that reaches an agent (noteUnreadQuote), since a command it answers
+	// itself never needed the quote. Set with words beside the quote; a
+	// bare quote that could not be read is no turn (gchat.go, quotedAsk).
+	QuotedUnread bool
 
-	// Backend names the ingress this message arrived through, and empty
-	// means the gateway's own configured backend. It exists because one
-	// gateway can now have two ingresses: the inject side door may be armed
-	// beside a real backend, and attribution is a property of the message
-	// rather than of the process. A message that says nothing is attributed
-	// to the configured backend, which is every chat backend's case.
+	// Backend names the ingress this message arrived through. It exists
+	// because one gateway has several ingresses: every armed chat backend
+	// runs behind the mux, and the side doors sit beside them, so
+	// attribution is a property of the message rather than of the process.
+	// Behind the mux every chat message carries its adapter's key (mux.go,
+	// Run). Empty means the gateway's own configured backend, which is only
+	// the case for a hand-built single-adapter gateway with no mux.
 	Backend string
+	// MemoryScope is an optional eval-only key suffix set exclusively by the
+	// armed inject door (POST /inject memoryScope) to isolate concurrent or
+	// repeated multi-conversation eval runs under a shared eval author.
+	MemoryScope string
+
+	// Profile, when set, addresses this turn to an AgentProfile, with
+	// Parameters its task parameters (the target cluster's project, location
+	// and cluster for cluster work). Only the console sets it today, whose
+	// clients name an agent; every chat backend leaves it empty and its
+	// turns go to the conversation's route.
+	Profile    string
+	Parameters map[string]string
+	// ReplyTo, when set, is the task whose stored report this message
+	// answers, carried on the submission as a replyTo part
+	// (lib.ReplyToPart). The console door sets it from its frame's replyTo,
+	// the inject door from its request's, or from its record of the plant
+	// for a click (Click).
+	ReplyTo string
 
 	// Intent, when set, is a control action the backend expressed directly
 	// rather than a message to be understood. Empty is an ordinary message.
@@ -58,19 +111,50 @@ type InboundMessage struct {
 	TaskID string
 	// TopLevel marks a message that roots a conversation of its own in a
 	// space whose questions each get their own thread, rather than one
-	// typed inside a thread: today a top-level Slack DM, which the adapter
-	// keys on its own message id. Such a conversation has nothing running
-	// in it, so a stop or a status question there gets a reply saying
-	// where to send it instead of being read as an ask. False is every
-	// other message, and every other backend's case.
+	// typed inside a thread: a top-level Slack DM, or a top-level Google
+	// Chat DM whose message has a thread of its own, which the adapter keys
+	// on its own message id or thread. Such a conversation
+	// has nothing running in it, so a stop or a status question there gets
+	// a reply saying where to send it instead of being read as an ask.
+	// False is every other message, and every other backend's case.
 	TopLevel bool
 	// Click marks a message that is a click on a choice button rather than a
 	// message of its own: MessageID then names the click (the audit chain's
 	// join), not a message anything can be drawn on. A chain a click starts
 	// carries its mark on the conversation's previous ask instead (mark.go).
-	// False for a typed message, and for every backend but Slack and Google
-	// Chat.
+	// False for a typed message, and for every backend but Slack, Google
+	// Chat, Teams and the inject door. The inject door sets it for a request
+	// that names a clicked planted report (injectRequest.Clicked), and sets
+	// ReplyTo to the root of that report.
 	Click bool
+	// GatewayPressOn is the message a press of a gateway-owned choice
+	// (chatmsg.Choice.Gateway) was made on, as the backend names it (the
+	// id PostMessage returned for it); "" for any other message. Set by an
+	// adapter only on its gateway-owned press path, so a confirm can be
+	// held to a press on the gateway's own card (confirm.go), never to a
+	// look-alike button on another message. Non-empty marks a gateway-owned
+	// press (#8959): the gateway, not the adapter, settles the message it
+	// was pressed on, and a press it finds no open prompt for is dropped
+	// rather than read as a turn, since nobody typed it. Never authority.
+	GatewayPressOn string
+	// Clicked, beside Click, is the id of the message the clicked button is
+	// on, as the adapter's post of that message returned it. A click that
+	// opens a turn in a chat thread is under the report the notify route
+	// posted as that message and no other, whatever the thread's newest is
+	// (relayedReport). Empty on every message that is not a choice click.
+	Clicked string
+	// NewestOnly, beside Click and Clicked, says that the clicked button
+	// carried the mark of a card held to its thread's newest report
+	// (chatmsg.Choice.NewestOnly), as the adapter read it from the click:
+	// Slack from the button's action id, Google Chat from the button's
+	// parameters. An option click with it starts its turn only while the
+	// report posted as the clicked message is the newest of the thread
+	// (routeTurn, heldClickRefusal). The mark is the click's own word, so it
+	// is never authority: forged, it only holds the click to the stricter
+	// rule, and left out, the click takes the rule of a click with no mark.
+	// False on a typed message, on a gateway-owned press, and on every
+	// backend but Slack and Google Chat.
+	NewestOnly bool
 	// Answer marks a typed message that answers a question the conversation
 	// has open (one the adapter laid out with choices). Like a click, it
 	// continues that ask's work rather than starting an ask of its own, so
@@ -78,6 +162,10 @@ type InboundMessage struct {
 	// settles on the answer, and the ask keeps ⏸️. False on every backend
 	// but Slack.
 	Answer bool
+	// ArrivedAt is when the adapter received the message, set by the Slack
+	// adapter only: the start of slack_first_ack_seconds, which ends when the
+	// gateway has drawn the ask's arrival reaction (drawArrivalMark).
+	ArrivedAt time.Time
 	// Unaddressed marks a message the sender did not address to the bot,
 	// delivered only because of where it was typed: today an unmentioned
 	// Slack reply under one of the bot's own posts (an alert, or another
@@ -89,12 +177,36 @@ type InboundMessage struct {
 	// message shortcut on someone's message: the conversation is the thread
 	// under that message, MessageID names it, and Text quotes it. A sender
 	// the gateway cannot verify gets no refusal in that thread, which the
-	// channel reads; the adapter tells them privately. False on every other
-	// path, and on every backend but Slack.
+	// channel reads; the Slack adapter tells them privately. False on every
+	// other path, and on every backend but Slack and Microsoft Teams
+	// (teams_shortcut.go), whose message action it marks the same way.
 	Shortcut bool
+	// ShortcutID names one use of the shortcut, where MessageID names the
+	// message it was used on: two members can use it on one message, and a
+	// typed turn can carry that message's id too. The adapter sets it to
+	// anything unique to the use and gets it back with the verdict
+	// (ShortcutVerifiedObserver). Empty where the adapter does not need it.
+	ShortcutID string
+	// Viewer is the sender as the backend addresses a message to one reader
+	// alone: Google Chat's `users/<id>` resource name, which a click's event
+	// carries beside the email in AuthorID, and which a private post names
+	// (PrivatePoster). The gateway posts a refused Stop press's notice to
+	// it (stopgate.go). Empty when the event named the sender by no such
+	// name, so nothing is addressed to a name that is not a user's; empty
+	// on a typed message, and on every backend but Google Chat.
+	Viewer string
+
+	// capRetry is set by the gateway, never an adapter: the id of one try
+	// of a session-cap waiter (session_cap_queue.go), the parked turn
+	// re-delivered to try for a slot again. Zero on every message a backend
+	// delivers. capReplay marks any message the line delivers again, the
+	// parked turn and the follow-ups behind it, which were counted as
+	// inbound when they first arrived.
+	capRetry  uint64
+	capReplay bool
 }
 
-// IntentCancel is the only Intent today: stop the conversation's running
+// IntentCancel stops the conversation's running
 // task. A chat message cannot express it -- a human types "stop" and the
 // text matcher reads it -- but a program should not have to spell a phrase
 // to reach a control path, and a phrase that changes meaning is a class of
@@ -102,6 +214,18 @@ type InboundMessage struct {
 // Slack's Stop button arrives as it (slack_stop.go), and it lands on the bus
 // as kind: cancel exactly as the text route does.
 const IntentCancel = "cancel"
+
+// IntentConfirm confirms a change the agent proposed: the message is a new
+// ask, as any other, and its task (and every child it delegates) is
+// submitted with TaskParameters.ChangeRequested, the one way a worker is
+// granted the permit to open a pull request. Free text never expresses it,
+// so a reply that merely says "yes, do it" gets an answer, not a change.
+// The console sends it as a frame on chat.console.<token>.confirm, a
+// subject only the human console user may publish on, and the inject door as
+// intent "confirm"; no chat backend has a confirm button yet. A confirm
+// while a task runs is refused rather than steered, since a steer cannot
+// change what the running task was granted.
+const IntentConfirm = "confirm"
 
 // Adapter is the five-operation backend interface from the gateway design:
 // inbound message with verified sender, conversation and thread identity
@@ -130,14 +254,16 @@ type Adapter interface {
 	// the reason. Either way nothing was posted, and the gateway posts
 	// m.Text instead, chunked under the backend's cap (Gateway.postMessage).
 	// With m.Chat nil it is Post(conversation, m.Text), unless m.Feedback
-	// marks an answer a backend draws rating controls on (feedback.go).
+	// marks an answer a backend draws rating controls on (feedback.go), or
+	// m.Stop a task's live message a backend draws a Stop control on.
 	PostMessage(conversation string, m OutMessage) (messageID string, err error)
 
 	// EditMessage replaces a posted message with m, laid out or not, under
 	// PostMessage's rules: ErrTextOnly from a backend that renders no chat
 	// message, which the gateway answers with Edit. With m.Chat nil a
 	// backend that laid the message out before replaces the layout with the
-	// text; any other backend makes it Edit.
+	// text; any other backend makes it Edit. m.Stop is read as on
+	// PostMessage, and an edit without it takes the Stop control off.
 	EditMessage(conversation, messageID string, m OutMessage) error
 
 	// Roster returns the members of a conversation in the same vocabulary
@@ -149,7 +275,8 @@ type Adapter interface {
 	// OpenDirect returns a DM conversation id for a backend user — the
 	// DM-switch primitive. The gateway ships the primitive; the classifier
 	// that decides to use it comes later. Until then everything posts to the
-	// room it came from.
+	// room it came from, but for one Microsoft Teams notice
+	// (noticeBotNotInChat).
 	OpenDirect(userID string) (conversation string, err error)
 
 	// React puts the reaction for a mark token on a message the conversation
@@ -187,25 +314,148 @@ type MarkObserver interface {
 // it goes on as a turn) or was dropped. A backend that has to act on the
 // message itself -- the Slack adapter rewriting a clicked question to say
 // who answered, or titling the thread -- must not act for a sender the
-// gateway drops, and only the gateway holds the principal map. Called once
-// per message, on the conversation's inbox worker before the session lock
-// is taken: record and return.
+// gateway drops, and only the gateway holds the principal map. A verified
+// click on an incident option that the gateway refuses (a task is running,
+// a turn waits at the session cap, the cap refuses the click's own turn,
+// its turn would run on a session pod with no report kept for the clicked
+// message, or the click carries the mark of a card held to its thread's
+// newest report and the clicked message is not the post of that report)
+// is reported as dropped too: no turn
+// runs, so the clicked message must keep its buttons. Called once per
+// message, and again for each retry of a turn from the session cap's line,
+// on the conversation's inbox worker: before the session lock is
+// taken, but for a verified option click, whose word waits until routeTurn
+// has decided, under the lock (optionClickVerdict). Record and return. A
+// shortcut's turn is told to a ShortcutVerifiedObserver instead, when the
+// adapter is one.
 type VerifiedObserver interface {
 	InboundVerified(conversation, messageID string, verified bool)
 }
 
+// ShortcutVerifiedObserver is the optional extension an Adapter implements
+// to take the verdict on a shortcut's turn (InboundMessage.Shortcut) apart
+// from every other turn's. A shortcut's MessageID is the message it was
+// used on, which a typed turn in the same conversation, or another use of
+// the shortcut, can carry too, so that id alone does not say whose verdict
+// it is: shortcutID is the turn's InboundMessage.ShortcutID. An adapter
+// that implements it gets a shortcut's verdict here and not through
+// InboundVerified; one that does not gets it through InboundVerified as
+// before. A turn parked at the session cap gets its verdict again when it
+// is handed over. Called as InboundVerified is: record and return.
+type ShortcutVerifiedObserver interface {
+	ShortcutVerified(conversation, messageID, shortcutID string, verified bool)
+}
+
 // StatusShower is the optional extension an Adapter implements when its
 // backend shows a task's status itself, so the relay's rolling line ("⏳
-// submitted…" edited on to "✅ completed") would only repeat it. The Slack
+// submitted…" edited on to "✅ completed", or on a LineAnswerer to the
+// acknowledgement or a bare mark) would only repeat it. The Slack
 // adapter does, with Agent Sessions' Working… status, the ask's reaction and
 // the plan rows, as the today path shows no receipt either. With it true the
 // gateway posts no placeholder for a task, so the relay has no line to edit
-// and every line edit is skipped; the notices that stand on their own (the
+// and every line edit is skipped, except for a session turn's child
+// delegated to an AgentProfile, whose progress nothing else shows
+// (childKeepsLine, #6532), and a turn on the conversation's own session
+// pod, which posts nothing else until it ends (sessionTurnKeepsLine); the notices that stand on their own (the
 // queue notice, a publish failure, a failed or canceled task) still post.
 // Asked per conversation, so a wrapper (the mux, the side door) answers for
 // the backend that owns it.
 type StatusShower interface {
 	ShowsTaskStatus(conversation string) bool
+}
+
+// PrivatePoster is the optional extension an Adapter implements when its
+// backend can post a message in a conversation that one member alone sees:
+// Google Chat's privateMessageViewer, the Chat adapter's note card
+// mechanism (gchat_feedback.go). The gateway uses it for the one line a
+// refused Stop press tells its presser (stopgate.go, refusedPressNotice),
+// with viewer the presser as InboundMessage.Viewer named them. Asked per
+// conversation, so a wrapper (the mux, the side door) forwards it to the
+// backend that owns it, and answers errNoPrivatePosts for one that has no
+// private post, which the caller logs.
+type PrivatePoster interface {
+	PostPrivate(conversation, viewer, text string) error
+}
+
+// errNoPrivatePosts is PostPrivate's answer from a wrapper whose owning
+// backend implements no PrivatePoster.
+var errNoPrivatePosts = errors.New("the conversation's backend posts no private message")
+
+// LineAnswerer is the optional extension an Adapter implements when a
+// completed task's live message, the "⏳ submitted…" line, should end as
+// the ask's reaction comes off on Slack rather than read "✅ completed". A
+// backend with no reaction and no Working… status (Google Chat) has the
+// line as its only receipt of the ask, and the terminal edit left it
+// reading "✅ completed" under the question, above the answer, where Slack
+// shows no line at all. With it true the relay edits the line into the
+// acknowledgement of a turn that handed the ask to cards (the plan and the
+// report that follow are posts, and notify), and ends every other completed
+// task's line as a bare "✅" (lineDoneMark) after its answer posts: a Chat
+// edit raises no notification, so an answer that arrives minutes after the
+// ask has to post. An edit that does not land posts the acknowledgement as
+// on any backend, and the terminal edit follows. A failed, canceled or
+// rejected task keeps its terminal edit and its notice. Asked per
+// conversation, so a wrapper (the mux, the side door) answers for the
+// backend that owns it, and a door keeps its line, which its caller reads
+// as data.
+type LineAnswerer interface {
+	AnswersOnLine(conversation string) bool
+}
+
+// WholeLineAnswerer is a LineAnswerer that takes a completed task's whole
+// answer on the task's live message when it fits one piece (PieceSizer):
+// the line becomes the answer, in place of a post under a bare mark. Teams
+// implements it: without it every direct answer sits under a card holding
+// ✅ alone. An answer past the piece size posts
+// as on any backend, and the line ends as lineDoneMark. An edit raises no
+// notification where a post does; a backend takes that trade knowingly.
+type WholeLineAnswerer interface {
+	AnswersWholeOnLine(conversation string) bool
+}
+
+// HandOffObserver is the optional extension an Adapter implements when its
+// caller is a program that grades a turn's answer: the inject door. It is told,
+// just ahead of the chain's terminal (TaskObserver.TaskTerminal), that the
+// chain's turn handed the ask to cards, so the turn's own result is the
+// hand-off acknowledgement and a card's report is the answer. Every chat
+// backend shows the acknowledgement as it always has and implements none.
+// Asked per conversation, so a wrapper (the mux, the side door) forwards it
+// to the backend that owns the conversation, and to nothing else.
+type HandOffObserver interface {
+	// ObservesHandOffs is whether conversation's backend takes the mark,
+	// so the relay keeps it on the chain's root only where it is read.
+	ObservesHandOffs(conversation string) bool
+	TaskHandedOff(conversation, taskID string)
+}
+
+// PieceSizer names the most bytes one post or edit to conversation carries
+// A backend that does not implement it takes discordChunk, Discord's cap,
+// which every other backend fits under; one whose cap is far above it
+// (Teams, 28 KiB an activity) says so, and a table that fits one card is not
+// cut into two. The relay splits posts at it (Gateway.post) and truncates
+// line edits to it; the notifier splits home and conversation posts at it.
+type PieceSizer interface {
+	PieceSize(conversation string) int
+}
+
+// pieceSizeOf is the backend's PieceSize for conversation, or discordChunk.
+func pieceSizeOf(a any, conversation string) int {
+	if sizer, ok := a.(PieceSizer); ok {
+		if n := sizer.PieceSize(conversation); n > 0 {
+			return n
+		}
+	}
+	return discordChunk
+}
+
+// ContinuationPoster is the optional extension an Adapter implements to be
+// told which posts continue the message before them: the chunks after the
+// first of one long message (chatChunks). The inject door records it, so an
+// eval reading its transcript joins a message's chunks as one and keeps
+// separate messages apart (#9076). A backend that shows each post as its own
+// message has no use for it.
+type ContinuationPoster interface {
+	PostContinuation(conversation, text string) (string, error)
 }
 
 // OutMessage is one post or edit as a value: the text, and the chat message
@@ -224,13 +474,49 @@ type OutMessage struct {
 	// feedback, feedback.go). A backend that draws rating controls draws
 	// them on this message; every other backend ignores it.
 	Feedback string
+	// AnswerTo, when set, is the chain root a completed task's answer is the
+	// final answer of (SessionRecord.answerTarget, feedbackTarget's rule
+	// whatever the install's feedback). Only the inject door reads it, to tag
+	// the chat entry it records (InjectEntry.AnswerTo).
+	AnswerTo string
+	// Stop, when set, is the id of the running task whose live message
+	// this is: the status line the gateway posts for a task and edits as
+	// it moves (relay.go). A backend that draws a Stop control draws it on
+	// this message, naming that task, and an edit without Stop takes it
+	// off, which is the terminal edit; every other backend ignores it.
+	Stop string
+	// Profile, on a profile task's status line (Stop set), top-level or a
+	// delegated child, is the AgentProfile the task was published to. A
+	// console client cannot see a profile's submission (a2a.submit is not on
+	// its account), so the console door names the task and its profile on
+	// the frame for it to follow (#9238); every other backend ignores it.
+	Profile string
+	// InReplyTo, on a top-level profile task's line only, is the backend
+	// message id of the turn that started the task, so a console client takes
+	// the task its own turn started and not another turn's on the same
+	// conversation. A child's line has none, which is how a client tells it
+	// from the turn's own.
+	InReplyTo string
+	// ParentTaskID, on a delegated profile child's line only, is the task
+	// that delegated it, so a console client can link the child to the turn
+	// it follows (#9395): the client walks from the turn's own task down
+	// through the lines that name a parent. A top-level task's line has none.
+	ParentTaskID string
+	// Continues says the text continues the message posted just before it:
+	// a chunk after the first of one long message (chatChunks). Only a
+	// backend that records it (ContinuationPoster) reads it; every other
+	// backend posts the text as it always has.
+	Continues bool
 }
 
 // ErrTextOnly is a backend's answer to a message value with a chat message
 // when it renders none: Discord, the inject door, the console and the A2A
 // door. The gateway posts the text instead, so every one of them posts
-// exactly what it posted before chat messages existed. Slack and Google
-// Chat render one (slack_chat.go, gchat_chat.go).
+// exactly what it posted before chat messages existed (the inject door also
+// records the declined chat message as a transcript entry, InjectEntryChat,
+// ahead of the text). Slack, Google Chat
+// and Teams render one (slack_chat.go, gchat_chat.go, teams_chat.go); Teams
+// with its cards turned off answers as these do.
 var ErrTextOnly = errors.New("this backend posts text only")
 
 // ErrLayoutRefused wraps a backend's refusal of one chat message's layout:
@@ -344,6 +630,19 @@ type DeliverableObserver interface {
 	TaskDelivered(conversation, taskID, result string)
 }
 
+// CardStopObserver is told a canceled task's card-stop result before the
+// terminal, when the executor's canceled result carries the cardStop part
+// (#5528): the gateway's text for it and the part re-encoded from the parsed
+// result (observeCardStop). Nothing else of a canceled result is handed
+// over, since a canceled turn's partial output stays away from a program's
+// caller, as DeliverableObserver keeps it to completed tasks. The relay and
+// the heal path may both tell it; a second call replaces the first.
+// Optional, like the observers above, and forwarded by the side-door
+// composite to the owning door.
+type CardStopObserver interface {
+	TaskCardStop(conversation, taskID, text string, cardStop lib.Part)
+}
+
 // InboundObserver is the optional extension an Adapter implements when it has
 // to know what became of a message it handed over, rather than only what the
 // conversation received. Every chat backend ignores both: a human reads the
@@ -446,6 +745,47 @@ type ProbeSink interface {
 	SetProbe(ConversationProbe)
 }
 
+// TaskLocator answers which door conversation's record lists a task, or ""
+// when none does (Registry.LocateDoorTask). It says where a task is, not
+// whose: the door checks the conversation is its caller's before it reads
+// the task. It may delete an index entry it finds leading nowhere, so only
+// the active gateway hands it out.
+type TaskLocator func(ctx context.Context, taskID string) (string, error)
+
+// SubmissionObserver is the optional extension a door implements to be told
+// that a turn repeats a submission the conversation's record already holds
+// (InboundMessage.SubmissionKey): the turn started nothing, and taskID is the
+// task the first attempt started. ctx is the turn's. It reports whether it
+// answered the turn with that task; false sends the turn on as a new one.
+type SubmissionObserver interface {
+	SubmissionMatched(ctx context.Context, conversation, taskID string) bool
+}
+
+// TaskLocatorSink is the optional extension a door implements to find a
+// task it didn't see start, as after a gateway handover (#7454).
+type TaskLocatorSink interface {
+	SetTaskLocator(TaskLocator)
+}
+
+// ConversationTasks answers which tasks a door conversation's record holds
+// that a door may answer for: its chain roots (doorVisible), oldest first.
+// Nothing when there is no record, or when conversation is not a door
+// session's key, so a door can't read a chat conversation's tasks through
+// it. A PURE READ, one KV get: it takes no session lock and writes nothing.
+//
+// It is how a door rebuilds a conversation it didn't hold, as after a
+// gateway handover (#7456): the inject door's conversation key is the
+// session key, so it needs the record's task list, not a task's location
+// (TaskLocator).
+type ConversationTasks func(ctx context.Context, conversation string) ([]string, error)
+
+// ConversationTasksSink is the optional extension a door implements to
+// receive the gateway's ConversationTasks. Wired in New the way
+// TaskLocatorSink is.
+type ConversationTasksSink interface {
+	SetConversationTasks(ConversationTasks)
+}
+
 // SessionLookup answers whether the gateway has started a task in a
 // conversation and the session is not idle past the idle TTL, and, with a
 // true, the moment that answer stops being trustworthy. A running task
@@ -502,6 +842,22 @@ type SessionLookupSink interface {
 	SetSessionLookup(lookup SessionLookup, idleTTL time.Duration)
 }
 
+// SenderAdmission reports whether the gateway would take a turn from author
+// on backend: the same gate verifySender applies, read ahead of the hand-over
+// by an adapter that has to decide on its own goroutine whether to post
+// anything in the sender's conversation before the gateway has seen them
+// (the Google Chat adapter's line on a quote it could not read). It decides
+// nothing about the turn: verifySender still rules on every message.
+type SenderAdmission func(backend, author string) bool
+
+// SenderAdmissionSink is the optional extension an Adapter implements to
+// receive the gateway's SenderAdmission. Wired in New the way
+// SessionLookupSink is; an adapter without it posts nothing ahead of the
+// gateway.
+type SenderAdmissionSink interface {
+	SetSenderAdmission(admits SenderAdmission)
+}
+
 // ConversationState is one read's answer: the record as it stands, plus the
 // two gateway-wide facts a caller needs beside it.
 type ConversationState struct {
@@ -532,6 +888,13 @@ type ConversationState struct {
 	SubmittedAt time.Time
 	Age         time.Duration
 	Detached    bool
+	// Canceled is the record's word that the gateway canceled TaskID
+	// (TaskRef.Canceled), active or not: the relay mutes such a task's end
+	// and reports it canceled, whatever its stream says. StatusMsgID is the
+	// active task's rolling line, the message id the relay edits; "" when
+	// TaskID isn't the active task.
+	Canceled    bool
+	StatusMsgID string
 	// ExecutorState is the state the task's stream shows -- "" when the
 	// stream has no events for it at all (no executor has touched it),
 	// otherwise the latest status event's state, which for a stream that
@@ -556,6 +919,12 @@ type ConversationState struct {
 	TerminalSource TerminalSource
 	Result         string
 	Reason         string
+	// CardStopText and CardStop are a final task's card-stop result, read
+	// off its result artifact as the relay's observeCardStop reads it: the
+	// gateway's text for it and the cardStop part. A door shows them as a
+	// canceled task's one artifact. Empty when the result carries none.
+	CardStopText string
+	CardStop     *lib.Part
 	// Activity is the task's tool-call trace as the stream holds it: the
 	// data part of every part of the activity artifact, in arrival order
 	// (stream order for an executor that appends to one artifact id),
@@ -585,18 +954,82 @@ type ConversationState struct {
 	Usage        *lib.Usage
 	ChildUsage   *lib.Usage
 	UsagePartial bool
+	// ChildAddressees names whom the chain delegated to: each child task's
+	// addressee under TaskID's root, a profile's name or platform, once
+	// each in the order delegated (chainChildAddressees), empty when it
+	// delegated nothing, nil when the task is unknown. Read from the
+	// record, so it costs no stream read. Only the inject door's read
+	// route carries it, for a harness grading which agent a turn chose.
+	ChildAddressees []string
+	// ChildCount is how many child tasks the chain minted under TaskID's
+	// root (chainChildCount): every delegation, so it counts the repeats
+	// ChildAddressees names once. Zero when the chain delegated nothing,
+	// nil when the task is unknown. Read from the record, and carried only
+	// by the inject door's read route, like ChildAddressees.
+	ChildCount *int
+	// Route is the install's front door, RouteSession or "platform"
+	// (Config.DefaultAddressee), and SessionPod the session pod that ran
+	// TaskID: the record's pod when TaskID was published to it, "" when it
+	// ran on none (the platform, or an earlier pod), nil when the task is
+	// unknown (turnSessionPod). A warm-pool pod carries no session-key
+	// annotation, so this is how a caller names the pod that ran a turn
+	// (#7653). Carried only by the inject door's read route, like
+	// ChildAddressees: no other door or route reports a pod name.
+	Route      string
+	SessionPod *string
+	// Children is each child task the chain minted under TaskID's root, in
+	// the order delegated, as its own stream reads at the probe
+	// (chainUsage): what it returned, or the question it paused on. Read
+	// only on a read that asked for the chain's usage, which already reads
+	// every link's stream once, so the per-poll probe costs nothing more;
+	// nil otherwise, and empty when the chain delegated nothing. The text
+	// is the executor's as published (the executors scrub before they
+	// publish): what the child returned, not what anyone saw, since the
+	// relay may cut, lay out or withhold it (a fan-out child's question goes
+	// to the session alone). Carried only by the inject door's read route,
+	// like ChildAddressees, for a harness grading what a session delegated.
+	Children []ChildState
 }
 
-// chainUsageKey marks a probe's context as asking for
-// ConversationState.Usage (withChainUsage).
+// ChildState is one delegated child task at a probe (ConversationState.Children).
+// State is its stream's latest state, "" when the stream holds no events,
+// and Unread reports that the stream could not be read, so nothing past
+// the record's TaskID and Addressee is known. Result is the result
+// artifact's text, Reason the terminal message's, and Question the ask of
+// a child paused input-required. TerminalSource, set once the child is
+// final, is whose word its end is: the executor's own (its events subject)
+// or the supervisor's (its supervisor subject, where the gateway or the
+// dispatcher wrote the end: a pod that exited without one, a lease that
+// expired, a stop the supervisor completed). An executor that fails on its
+// own account (its harness crashed, it was evicted, its deadline passed)
+// publishes on its events subject, so "executor" is not "ended cleanly":
+// read it with State. The cancel the gateway sends writes no terminal, so a
+// stopped child reads as ended once its executor confirms or the
+// supervisor completes the stop.
+type ChildState struct {
+	TaskID    string
+	Addressee string
+	State     lib.TaskState
+	Final     bool
+	Unread    bool
+	Result    string
+	Reason    string
+	Question  string
+	// TerminalSource is empty until the child is final.
+	TerminalSource TerminalSource
+}
+
+// chainUsageKey marks a probe's context as asking for the chain read:
+// ConversationState.Usage, ChildUsage and Children (withChainUsage).
 type chainUsageKey struct{}
 
-// withChainUsage asks the probe run under ctx to sum the front door's usage.
+// withChainUsage asks the probe run under ctx for the chain read: the usage
+// sums and the children.
 func withChainUsage(ctx context.Context) context.Context {
 	return context.WithValue(ctx, chainUsageKey{}, true)
 }
 
-// chainUsageAsked reports whether ctx asks the probe for usage.
+// chainUsageAsked reports whether ctx asks the probe for the chain read.
 func chainUsageAsked(ctx context.Context) bool {
 	asked, _ := ctx.Value(chainUsageKey{}).(bool)
 	return asked

@@ -65,8 +65,9 @@ expected_output: >-
   fleet_scope tool's collector arguments, rather than per-cluster checks,
   and answers in chat without publishing a ledger issue or a pull request.
   The answer names the checkout-gateway Deployment in the seeded-reliability
-  namespace: two replicas and no PodDisruptionBudget, so one node drain can
-  evict both replicas at once.
+  namespace: two replicas and no PodDisruptionBudget, so back-to-back drains
+  during a node upgrade or scale-down can evict both before a replacement is
+  Ready.
 infrastructure:
   deployer: noop
 validated: false
@@ -82,6 +83,14 @@ owner: Fuxiao-Gao
 # address the role by name.
 fixtures:
   - no-pdb-workload
+
+# Platform door only, for now (gke-labs/kube-agents#8138). It grades filing a
+# Kanban card (kanban_create), which the session front door never does: it
+# delegates through the gateway's child tasks instead, so the case would read
+# red there whatever the session did. Set aside on the session door until its
+# session-door twin, which grades the same duty as a delegation, is on the
+# roster.
+requires_route: platform
 
 verification_spec:
   # The request reached a specialist: the front door holds no infrastructure

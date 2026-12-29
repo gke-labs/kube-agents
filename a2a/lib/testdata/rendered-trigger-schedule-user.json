@@ -1,0 +1,42 @@
+{
+  "kind": "AgentSchedule",
+  "apiVersion": "kubeagents.x-k8s.io/v1alpha1",
+  "metadata": {
+    "name": "morning-check",
+    "namespace": "kubeagents-system",
+    "labels": {
+      "kubeagents.x-k8s.io/origin": "user"
+    },
+    "annotations": {
+      "kubeagents.x-k8s.io/created-by-backend": "gchat",
+      "kubeagents.x-k8s.io/created-by-subject": "hmac:0123456789abcdef0123456789abcdef"
+    }
+  },
+  "spec": {
+    "schedule": "20 6 * * *",
+    "profileRef": {
+      "name": "fleet-audit"
+    },
+    "prompt": "Run the compliance audit.",
+    "parameters": {
+      "schedule_mode": "scheduled"
+    },
+    "skills": [
+      "fleet-audit"
+    ],
+    "delivery": {
+      "silentWhenClean": true
+    },
+    "activeDeadlineSeconds": 3600,
+    "maxTurns": 250
+  },
+  "status": {
+    "skipCounts": {
+      "alreadyRunning": 0,
+      "missedWindow": 0,
+      "suspended": 0,
+      "gatewayUnavailable": 0,
+      "rateLimited": 0
+    }
+  }
+}

@@ -155,7 +155,7 @@ while read -r _line; do :; done
 	done := make(chan error, 1)
 	start := time.Now()
 	go func() {
-		p, err := startHarness(harness, os.Environ(), strings.Repeat("x", openingPromptBytes()), reapBoundForTest, log)
+		p, err := startHarnessWith(newCoreAgentDriver(), harness, os.Environ(), strings.Repeat("x", openingPromptBytes()), reapBoundForTest, log)
 		if p != nil {
 			p.kill(0)
 			_ = p.cmd.Wait()

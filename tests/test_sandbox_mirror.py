@@ -18,7 +18,9 @@ hop replaced by `sh -c`.
 """
 
 import importlib.util
+import io
 import json
+import math
 import os
 import pathlib
 import subprocess
@@ -301,6 +303,267 @@ class OneProfile(unittest.TestCase):
                 self.assertEqual(pushed, {"skeleton": [], "identities": []})
                 self.assertTrue(any("not a profile directory" in m for m in self.logged))
 
+
+
+class RemoveProfile(unittest.TestCase):
+    """--remove-profile: a deleted profile's home leaves the sandbox too (#4389)."""
+
+    def drive(self, *extra, profiles=("platform", "cluster-a"), prepare=lambda root: None, answers=True):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        build_home(root, profiles=profiles)
+        prepare(root)
+        config = root / "managed.yaml"
+        config.write_text("terminal:\n  backend: ssh\n  ssh_host: sandbox.invalid\n")
+        self.commands = []
+        self.pushed = []
+        self.logged = []
+
+        def remote(ssh, command, check=True):
+            self.commands.append(command)
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        patches = [
+            unittest.mock.patch.object(sm, "remote", remote),
+            unittest.mock.patch.object(sm, "wait_for_sandbox", lambda *a, **k: answers),
+            unittest.mock.patch.object(sm, "push_skeleton", lambda ssh, rr, homes: self.pushed.append(homes)),
+            unittest.mock.patch.object(sm, "push_cluster_identities", lambda *a, **k: self.pushed.append("identities")),
+            unittest.mock.patch.object(sm, "log", self.logged.append),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return sm.main(["--agent-home", str(root), "--config", str(config), *extra])
+
+    def removals(self):
+        return [c for c in self.commands if c.startswith("rm ")]
+
+    def test_a_deleted_profile_s_home_is_removed_and_nothing_is_pushed(self):
+        code = self.drive("--skeleton-only", "--remove-profile", "cluster-gone")
+        self.assertEqual(code, sm.EXIT_OK)
+        self.assertEqual(len(self.removals()), 1)
+        self.assertTrue(self.removals()[0].startswith("rm -rf -- /opt/data/profiles/cluster-gone; "), self.removals())
+        self.assertEqual(self.pushed, [])
+
+    def test_a_profile_that_still_exists_keeps_its_sandbox_home(self):
+        # The race the profile lock closes, refused here as well: a scaffold of the
+        # same name has recreated the home, and its kubeconfig lands in the sandbox one.
+        code = self.drive("--skeleton-only", "--remove-profile", "cluster-a")
+        self.assertEqual(code, sm.EXIT_RETRY)
+        self.assertEqual(self.removals(), [])
+        self.assertTrue(any("left in place" in m for m in self.logged), self.logged)
+
+    def test_anything_left_under_the_name_counts_as_still_there(self):
+        # lexists, not is_dir: a file, or a dangling symlink, is still a name in use.
+        leftovers = {
+            "file": lambda path: path.write_text("x"),
+            "dangling symlink": lambda path: path.symlink_to(path.parent / "nowhere"),
+        }
+        for kind, make in leftovers.items():
+            with self.subTest(leftover=kind):
+                code = self.drive(
+                    "--skeleton-only", "--remove-profile", "cluster-x",
+                    prepare=lambda root: make(root / "profiles" / "cluster-x"),
+                )
+                self.assertEqual(code, sm.EXIT_RETRY)
+                self.assertEqual(self.removals(), [])
+
+    def test_a_name_that_is_not_one_deleted_profile_is_refused(self):
+        # "no-such/x": nothing exists there and it has no leading dot, so only the
+        # one-component rule refuses it.
+        for bad in ("../cluster-a", "cluster-a/workspace", "no-such/x", ".hidden", ".", "..", "", "platform"):
+            with self.subTest(name=bad):
+                # No platform on this volume, so only the fixed-home rule refuses it.
+                code = self.drive("--skeleton-only", "--remove-profile", bad, profiles=("cluster-a",))
+                self.assertEqual(code, sm.EXIT_RETRY)
+                self.assertEqual(self.removals(), [])
+
+    def test_a_sandbox_that_never_answers_is_not_reported_as_removed(self):
+        # No later start redoes a removal: the full push only creates homes the agent
+        # side has. So the delete has to hear that nothing happened.
+        code = self.drive("--skeleton-only", "--remove-profile", "cluster-gone", answers=False)
+        self.assertEqual(code, sm.EXIT_RETRY)
+        self.assertEqual(self.removals(), [])
+
+    def test_removal_is_its_own_mode(self):
+        for extra in (("--remove-profile", "cluster-gone"),
+                      ("--skeleton-only", "--remove-profile", "cluster-gone", "--profile", "cluster-a")):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.drive(*extra), sm.EXIT_RETRY)
+                self.assertEqual(self.removals(), [])
+                self.assertEqual(self.pushed, [])
+
+
+class RemoveProfileOnDisk(unittest.TestCase):
+    """The removal and the next full layout push, on a real filesystem with `sh -c` as the hop."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        self.agent = root / "agent"
+        self.sandbox = root / "sandbox"
+        self.agent.mkdir()
+        self.sandbox.mkdir()
+        (self.sandbox / sm.SANDBOX_MARKER).write_text("")
+        build_home(self.agent, profiles=("platform", "cluster-a", "cluster-b"))
+        self.config = root / "managed.yaml"
+        self.config.write_text("terminal:\n  backend: ssh\n  ssh_host: sandbox.invalid\n")
+        patches = [
+            unittest.mock.patch.object(sm, "ssh_base_command", lambda terminal: ["sh", "-c"]),
+            unittest.mock.patch.object(sm, "wait_for_sandbox", lambda *a, **k: True),
+            unittest.mock.patch.object(sm, "log", lambda message: None),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def mirror(self, *extra):
+        return sm.main(["--agent-home", str(self.agent), "--remote-root", str(self.sandbox),
+                        "--config", str(self.config), "--skeleton-only", *extra])
+
+    def test_after_a_delete_the_layout_push_leaves_no_directory_for_the_profile(self):
+        self.assertEqual(self.mirror(), sm.EXIT_OK)
+        self.assertTrue((self.sandbox / "profiles" / "cluster-b" / "workspace").is_dir())
+
+        # delete_profile's order: the agent's home first, then the sandbox's.
+        import shutil
+
+        shutil.rmtree(self.agent / "profiles" / "cluster-b")
+        self.assertEqual(self.mirror("--remove-profile", "cluster-b"), sm.EXIT_OK)
+        # The entrypoint's start-time pass, every home on the volume.
+        self.assertEqual(self.mirror(), sm.EXIT_OK)
+
+        self.assertFalse(os.path.lexists(self.sandbox / "profiles" / "cluster-b"))
+        self.assertTrue((self.sandbox / "profiles" / "cluster-a" / "workspace").is_dir())
+        self.assertTrue((self.sandbox / "profiles" / "platform" / "workspace").is_dir())
+
+    def result(self, out):
+        lines = [line for line in out.splitlines() if line.startswith(sm.REMOVE_RESULT_PREFIX)]
+        self.assertEqual(len(lines), 1, out)
+        return json.loads(lines[0][len(sm.REMOVE_RESULT_PREFIX):])
+
+    def batch(self, *names):
+        args = [a for n in names for a in ("--remove-profile", n)]
+        with unittest.mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            code = self.mirror(*args)
+        return code, self.result(out.getvalue())
+
+    def test_a_batch_removes_every_deleted_home_in_one_call_and_says_so_by_name(self):
+        # #4574: one mirror start and one hop for a prune's worth of names.
+        self.assertEqual(self.mirror(), sm.EXIT_OK)
+        import shutil
+
+        for name in ("cluster-a", "cluster-b"):
+            shutil.rmtree(self.agent / "profiles" / name)
+        code, result = self.batch("cluster-a", "cluster-b")
+        self.assertEqual(code, sm.EXIT_OK)
+        self.assertEqual(result, {"removed": ["cluster-a", "cluster-b"], "left": [], "refused": []})
+        for name in ("cluster-a", "cluster-b"):
+            self.assertFalse(os.path.lexists(self.sandbox / "profiles" / name))
+
+    def test_a_home_the_rm_cannot_take_is_left_and_named_and_the_rest_go(self):
+        if os.geteuid() == 0:
+            self.skipTest("root removes a read-only directory's contents anyway")
+        self.assertEqual(self.mirror(), sm.EXIT_OK)
+        import shutil
+
+        for name in ("cluster-a", "cluster-b"):
+            shutil.rmtree(self.agent / "profiles" / name)
+        stuck = self.sandbox / "profiles" / "cluster-a" / "sealed"
+        stuck.mkdir()
+        (stuck / "file").write_text("x")
+        stuck.chmod(0o500)
+        self.addCleanup(stuck.chmod, 0o700)
+        code, result = self.batch("cluster-a", "cluster-b")
+        self.assertEqual(code, sm.EXIT_RETRY)
+        self.assertEqual(result, {"removed": ["cluster-b"], "left": ["cluster-a"], "refused": []})
+        self.assertFalse(os.path.lexists(self.sandbox / "profiles" / "cluster-b"))
+
+    def test_a_home_whose_name_holds_a_line_break_is_still_reported_left(self):
+        # Reported by position, not by path: a \r or \n in a name cannot split the
+        # reply into rows that match nothing and so read as removed.
+        if os.geteuid() == 0:
+            self.skipTest("root removes a read-only directory's contents anyway")
+        odd = "cluster-odd\rname"
+        home = self.sandbox / "profiles" / odd
+        sealed = home / "sealed"
+        sealed.mkdir(parents=True)
+        (sealed / "file").write_text("x")
+        sealed.chmod(0o500)
+        self.addCleanup(sealed.chmod, 0o700)
+        code, result = self.batch(odd)
+        self.assertEqual(code, sm.EXIT_RETRY)
+        self.assertEqual(result, {"removed": [], "left": [odd], "refused": []})
+        self.assertTrue(home.is_dir())
+
+    def test_a_name_still_on_the_agent_side_is_refused_by_name_and_the_rest_go(self):
+        self.assertEqual(self.mirror(), sm.EXIT_OK)
+        import shutil
+
+        shutil.rmtree(self.agent / "profiles" / "cluster-b")
+        code, result = self.batch("cluster-a", "cluster-b")
+        self.assertEqual(code, sm.EXIT_RETRY)
+        self.assertEqual(result, {"removed": ["cluster-b"], "left": [], "refused": ["cluster-a"]})
+        self.assertTrue((self.sandbox / "profiles" / "cluster-a" / "workspace").is_dir())
+
+    def test_a_batch_with_nothing_removable_still_reports_the_refusals(self):
+        code, result = self.batch("cluster-a")
+        self.assertEqual(code, sm.EXIT_RETRY)
+        self.assertEqual(result, {"removed": [], "left": [], "refused": ["cluster-a"]})
+
+    def test_a_home_the_model_swapped_for_a_symlink_is_unlinked_not_followed(self):
+        precious = self.sandbox / "profiles" / "cluster-a"
+        precious.mkdir(parents=True)
+        (precious / "kubeconfig").write_text("live")
+        (self.sandbox / "profiles" / "cluster-gone").symlink_to(precious)
+        sm.remove_profile_homes(["sh", "-c"], str(self.sandbox), ["profiles/cluster-gone"])
+        self.assertFalse(os.path.lexists(self.sandbox / "profiles" / "cluster-gone"))
+        self.assertEqual((precious / "kubeconfig").read_text(), "live")
+
+    def test_remove_profile_homes_batches_large_profile_sets_under_argument_limit(self):
+        calls = []
+
+        def record_remote(ssh, command, **kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(ssh, 0, "", "")
+
+        homes = [
+            f"profiles/cluster-project-test-long-name-domain-us-central1-b-cl-{i}"
+            for i in range(260)
+        ]
+        with unittest.mock.patch.object(sm, "remote", record_remote):
+            left = sm.remove_profile_homes(["sh", "-c"], str(self.sandbox), homes)
+
+        expected_batches = math.ceil(260 / sm.HOMES_BATCH_SIZE)
+        self.assertEqual(expected_batches, len(calls))
+        self.assertEqual([], left)
+        for cmd in calls:
+            self.assertLess(len(cmd), 131072, "command argument exceeds MAX_ARG_STRLEN")
+            self.assertLess(len(cmd), 50000, "command argument exceeded safe margin")
+
+    def test_remove_profile_homes_batches_across_batch_boundaries(self):
+        with unittest.mock.patch.object(sm, "HOMES_BATCH_SIZE", 2):
+            test_homes = [f"profiles/cluster-{n}" for n in ("a", "b", "c")]
+            for h in test_homes:
+                (self.sandbox / h).mkdir(parents=True, exist_ok=True)
+            left = sm.remove_profile_homes(["sh", "-c"], str(self.sandbox), test_homes)
+            self.assertEqual([], left)
+            for h in test_homes:
+                self.assertFalse((self.sandbox / h).exists())
+
+    def test_remove_profile_homes_batches_survivor_mapping_across_batches(self):
+        with unittest.mock.patch.object(sm, "HOMES_BATCH_SIZE", 2):
+            test_homes = [f"profiles/cluster-{n}" for n in ("a", "b", "c", "d")]
+
+            def mock_remote(ssh, command, **kwargs):
+                stdout = "left 1\n" if "profiles/cluster-c" in command else ""
+                return subprocess.CompletedProcess(ssh, 0, stdout, "")
+
+            with unittest.mock.patch.object(sm, "remote", mock_remote):
+                left = sm.remove_profile_homes(["sh", "-c"], str(self.sandbox), test_homes)
+            self.assertEqual(["profiles/cluster-c"], left)
 
 class Candidates(unittest.TestCase):
     def setUp(self):
@@ -736,6 +999,36 @@ class Skeleton(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             sm.push_skeleton(["sh", "-c"], "/proc/nonexistent-and-unwritable", [""])
 
+    def test_push_skeleton_batches_large_profile_sets_under_argument_limit(self):
+        # Linux limits a single process argument to MAX_ARG_STRLEN (128 KiB).
+        # An install with ~260 cluster homes must not fail with E2BIG (gke-labs#8116).
+        calls = []
+
+        def record_remote(ssh, command, **kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(ssh, 0, "", "")
+
+        homes = [
+            f"profiles/cluster-project-test-long-name-domain-us-central1-b-cl-{i}"
+            for i in range(260)
+        ]
+        with unittest.mock.patch.object(sm, "remote", record_remote):
+            self.push(homes=homes)
+
+        expected_batches = math.ceil(260 / sm.HOMES_BATCH_SIZE)
+        self.assertEqual(expected_batches, len(calls))
+        for cmd in calls:
+            self.assertLess(len(cmd), 131072, "command argument exceeds MAX_ARG_STRLEN")
+            self.assertLess(len(cmd), 50000, "command argument exceeded safe margin")
+
+    def test_push_skeleton_batches_across_batch_boundaries(self):
+        with unittest.mock.patch.object(sm, "HOMES_BATCH_SIZE", 2):
+            homes = [f"profiles/cluster-{n}" for n in ("a", "b", "c", "d", "e")]
+            self.push(homes=homes)
+            for h in homes:
+                for name in sm.SKELETON_DIRS:
+                    self.assertTrue((self.root / h / name).is_dir(), f"{h}/{name} missing")
+
 
 class ClusterIdentities(unittest.TestCase):
     """The one file AGENT_POD_ONLY holds back and a Cluster Agent still needs.
@@ -865,6 +1158,36 @@ class ClusterIdentities(unittest.TestCase):
             sm.push_cluster_identities(
                 ["sh", "-c"], self.agent_home, "/proc/nonexistent-and-unwritable", [home]
             )
+
+    def test_push_cluster_identities_batches_large_profile_sets_under_argument_limit(self):
+        calls = []
+
+        def record_remote(ssh, command, **kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(ssh, 0, "", "")
+
+        homes = []
+        for i in range(260):
+            h = f"{sm.PROFILES_DIR}/cluster-project-test-long-name-domain-us-central1-b-cl-{i}"
+            (self.agent_home / h).mkdir(parents=True)
+            (self.agent_home / h / sm.CLUSTER_IDENTITY_FILE).write_text("cluster metadata info\n" * 20)
+            homes.append(h)
+
+        with unittest.mock.patch.object(sm, "remote", record_remote):
+            self.push(homes)
+
+        expected_batches = math.ceil(260 / sm.HOMES_BATCH_SIZE)
+        self.assertEqual(expected_batches, len(calls))
+        for cmd in calls:
+            self.assertLess(len(cmd), 131072, "command argument exceeds MAX_ARG_STRLEN")
+            self.assertLess(len(cmd), 50000, "command argument exceeded safe margin")
+
+    def test_push_cluster_identities_batches_across_batch_boundaries(self):
+        with unittest.mock.patch.object(sm, "HOMES_BATCH_SIZE", 2):
+            homes = [self.profile(f"cluster-{n}", f"identity {n}\n") for n in ("a", "b", "c")]
+            self.push(homes)
+            for h in homes:
+                self.assertEqual(f"identity {h.split('-')[-1]}\n", self.landed(h))
 
 
 class MirrorExitCodes(unittest.TestCase):

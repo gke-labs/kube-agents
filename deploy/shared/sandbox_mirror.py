@@ -23,6 +23,15 @@ move those files are still there and the model can no longer see them, which
 from a user's point of view is an upgrade that deleted their work. This copies
 them over once.
 
+**Removal.** ``--remove-profile NAME`` is the layout push's inverse, for a
+profile delete_profile has just removed from the agent pod (#4389): its home
+in the sandbox goes too, and the name is refused while anything of it is left
+on the agent side. Unlike the two steps below, no later start redoes a
+removal that missed the sandbox, so it exits non-zero instead. Several names
+in one call are removed with one ``rm``, and a ``remove-result:`` line says
+which went, which were left and which were refused, for a prune's batch
+(#4574).
+
 Neither step is fatal on its own. The sandbox is a separate pod with no ordering
 against this one, so "not up yet" is an ordinary outcome; both steps are
 idempotent and the next container start retries. That includes a copy that ran
@@ -89,6 +98,12 @@ MIGRATION_MARKER = ".sandbox-migrated"
 # them yet. Cheap, and it means a skill can write to $HERMES_HOME/artifacts
 # without a mkdir -p first, which is how it behaved before the shell moved.
 SKELETON_DIRS = ("artifacts", "gitops", "plans", "scratch", "tmp", "workspace")
+
+# The maximum number of homes pushed, created, or removed in a single remote
+# shell invocation. Kept well under Linux's MAX_ARG_STRLEN (128 KiB per argument)
+# so installs with hundreds of Cluster Agent profiles do not fail with E2BIG
+# (Argument list too long: 'ssh', gke-labs#8116).
+HOMES_BATCH_SIZE = 50
 
 # What this script returns, and what the agent pod's entrypoint does with it.
 #
@@ -308,7 +323,6 @@ RECURSIVE_EXCLUDES = (
     "gke_gcloud_auth_plugin_cache",
     "application_default_credentials.json",
     ".config/gcloud",
-    ".gsutil",
     ".mcp-auth",
     ".env",
     ".envrc",
@@ -341,9 +355,11 @@ RECURSIVE_EXCLUDES = (
 # The one cost is a dotfile the model *did* write at a home root, which this
 # leaves behind. That is logged as skipped rather than dropped silently.
 
-# No byte cap by default. The sandbox's volume is sized from the agent's
+# No byte cap by default. The sandbox's volume gets the agent's base size
 # (agentDataStorageSize in the operator), and what crosses is a subset of the
-# agent's volume, so the copy fits by construction. A fixed cap here could only
+# agent's volume, so the copy fits by construction. The agent's volume can be
+# larger by spec.storage.expectedClusterProfiles' budget, but that budget is for
+# the session stores, which HERMES_RUNTIME keeps from crossing. A fixed cap here could only
 # do one thing the free-space floor below does not: silently truncate a migration
 # on an install whose working directories are larger than the guess, which is the
 # "upgraded and lost my files" outcome this whole path exists to prevent.
@@ -629,40 +645,126 @@ def named_profile_homes(agent_home: Path, names: list[str]) -> tuple[list[str], 
     return homes, rejected
 
 
+def removable_profile_homes(agent_home: Path, names: list[str]) -> tuple[list[str], list[str]]:
+    """The homes for ``--remove-profile``: (profiles/<name> for each deleted profile, the rest).
+
+    The inverse of named_profile_homes: a name qualifies only when nothing is
+    left of it under the agent's profiles/, so a profile that still exists --
+    one a concurrent scaffold has just recreated -- never loses its sandbox
+    home to this. The same single-component rule, and never a fixed home: the
+    platform profile is a mount point the sandbox's own entrypoint creates.
+    """
+    homes: list[str] = []
+    rejected: list[str] = []
+    for name in names:
+        rel = f"{PROFILES_DIR}/{name}"
+        if (
+            not name
+            or "/" in name
+            or name.startswith(".")
+            or rel in FIXED_HOMES
+            or os.path.lexists(agent_home / PROFILES_DIR / name)
+        ):
+            rejected.append(name)
+        else:
+            homes.append(rel)
+    return homes, rejected
+
+
+# The line --remove-profile prints for a caller that removes several names at once
+# and needs each one's outcome (#4574). A prefix rather than all of stdout, because
+# log() writes there too.
+REMOVE_RESULT_PREFIX = "remove-result: "
+
+
+def remove_profile_homes(ssh: list[str], remote_root: str, homes: list[str]) -> list[str]:
+    """Remove each deleted profile's home from the sandbox, in batches of HOMES_BATCH_SIZE;
+    return the homes still there afterwards.
+
+    Over the same SSH hop and account the skeleton push uses, so the sandbox
+    side gains no new route and this can remove nothing the model in the
+    sandbox could not remove itself. No trailing slash on any path: a home the
+    model replaced with a symlink is unlinked, and what it points at is left.
+    One rm for every home, then each path checked: a home the rm could not
+    take is reported by name rather than failing the rest (#4574). The remote
+    script ends 0 itself, so only the hop failing raises.
+
+    Divided into batches of HOMES_BATCH_SIZE so that installs with hundreds of
+    deleted cluster profiles do not exceed the kernel's MAX_ARG_STRLEN (128 KiB)
+    on the remote ssh invocation (gke-labs#8116).
+    """
+    homes_list = list(homes)
+    if not homes_list:
+        return []
+    left: list[str] = []
+    for i in range(0, len(homes_list), HOMES_BATCH_SIZE):
+        batch = homes_list[i : i + HOMES_BATCH_SIZE]
+        paths = [f"{remote_root}/{home}" for home in batch]
+        targets = " ".join(shlex.quote(p) for p in paths)
+        # Survivors come back as their 1-based position in the argument list, never
+        # as their path: a name holding a line break would otherwise split into rows
+        # that match nothing and read as removed.
+        result = remote(
+            ssh,
+            f"rm -rf -- {targets}; i=0; for t in {targets}; do i=$((i+1)); "
+            "if [ -e \"$t\" ] || [ -L \"$t\" ]; then printf 'left %d\\n' \"$i\"; fi; done; exit 0",
+        )
+        left_at = {int(line[len("left "):]) for line in result.stdout.split("\n")
+                   if line.startswith("left ") and line[len("left "):].isdigit()}
+        left.extend(home for n, home in enumerate(batch, start=1) if n in left_at)
+    removed = [home for home in homes_list if home not in left]
+    if removed:
+        log(f"removed {len(removed)} deleted profile home(s) from the sandbox: {', '.join(removed)}")
+    if left:
+        log(f"could not remove {len(left)} deleted profile home(s) from the sandbox: {', '.join(left)}")
+    return left
+
+
+def _print_remove_result(removed: list[str], left: list[str], refused: list[str]) -> None:
+    names = lambda homes: [home.split("/", 1)[-1] for home in homes]  # noqa: E731
+    print(REMOVE_RESULT_PREFIX + json.dumps(
+        {"removed": names(removed), "left": names(left), "refused": list(refused)}), flush=True)
+
+
 def push_skeleton(ssh: list[str], remote_root: str, homes: list[str]) -> None:
     """Make every home's working directories exist, whatever is there now.
 
-    A single remote shell invocation rather than one per directory: nine homes
-    times seven directories is sixty-three SSH round trips otherwise, on a path
-    that runs on every container start.
+    Divided into batches of HOMES_BATCH_SIZE so that installs with hundreds of
+    cluster profiles do not exceed the kernel's MAX_ARG_STRLEN (128 KiB) on the
+    remote ssh invocation (gke-labs#8116).
 
     Targets are pushed parent-first, so a home root that has to be displaced is
     a directory again before its own skeleton is created inside it. Under the
     operator the machine home and ``profiles/platform`` are mount points, so
     they are always directories and never need it; a cluster-profile home can.
     """
-    targets = []
-    for home in homes:
-        base = f"{remote_root}/{home}" if home else remote_root
-        targets.append(base)
-        targets.extend(f"{base}/{d}" for d in SKELETON_DIRS)
-    suffix = f"{DISPLACED_SUFFIX}-{time.strftime(DISPLACED_STAMP_FORMAT)}"
-    result = remote(
-        ssh,
-        SKELETON_SHELL.format(
-            targets=" ".join(shlex.quote(t) for t in targets),
-            suffix=shlex.quote(suffix),
-        ),
-    )
-    for line in result.stdout.splitlines():
-        if line.startswith("displaced "):
-            path = line[len("displaced ") :]
-            log(
-                f"{path} was not a directory; moved it to {path}{suffix} and created "
-                "the directory. Nothing reads the moved copy -- delete it once you "
-                "know what put it there."
-            )
-    log(f"skeleton in place for {len(homes)} home(s): {', '.join(h or '<machine>' for h in homes)}")
+    homes_list = list(homes)
+    if not homes_list:
+        return
+    for i in range(0, len(homes_list), HOMES_BATCH_SIZE):
+        batch = homes_list[i : i + HOMES_BATCH_SIZE]
+        targets = []
+        for home in batch:
+            base = f"{remote_root}/{home}" if home else remote_root
+            targets.append(base)
+            targets.extend(f"{base}/{d}" for d in SKELETON_DIRS)
+        suffix = f"{DISPLACED_SUFFIX}-{time.strftime(DISPLACED_STAMP_FORMAT)}"
+        result = remote(
+            ssh,
+            SKELETON_SHELL.format(
+                targets=" ".join(shlex.quote(t) for t in targets),
+                suffix=shlex.quote(suffix),
+            ),
+        )
+        for line in result.stdout.splitlines():
+            if line.startswith("displaced "):
+                path = line[len("displaced ") :]
+                log(
+                    f"{path} was not a directory; moved it to {path}{suffix} and created "
+                    "the directory. Nothing reads the moved copy -- delete it once you "
+                    "know what put it there."
+                )
+    log(f"skeleton in place for {len(homes_list)} home(s): {', '.join(h or '<machine>' for h in homes_list)}")
 
 
 def push_cluster_identities(
@@ -676,9 +778,9 @@ def push_cluster_identities(
     recreated sandbox volume, a profile created after the last start, a
     re-scaffold that corrected an identity. Overwrites, for the last of those.
 
-    One remote call for the whole set. Nine cluster profiles is nine SSH round
-    trips otherwise, on a path that runs on every container start, and the
-    files are a few hundred bytes each.
+    Divided into batches of HOMES_BATCH_SIZE so that installs with hundreds of
+    cluster profiles do not exceed the kernel's MAX_ARG_STRLEN (128 KiB) on the
+    remote ssh invocation (gke-labs#8116).
 
     A profile whose USER.md is missing is skipped without comment: the scaffold
     writes it last, so this legitimately runs before it exists (the scaffold's
@@ -703,7 +805,9 @@ def push_cluster_identities(
         pushed.append(home)
     if not writes:
         return
-    remote(ssh, "\n".join(["set -e", *writes]))
+    for i in range(0, len(writes), HOMES_BATCH_SIZE):
+        batch = writes[i : i + HOMES_BATCH_SIZE]
+        remote(ssh, "\n".join(["set -e", *batch]))
     log(
         f"delivered {CLUSTER_IDENTITY_FILE} to {len(pushed)} cluster profile(s): "
         + ", ".join(pushed)
@@ -1000,7 +1104,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--skeleton-only",
         action="store_true",
-        help="create the directory layout and skip the one-shot migration",
+        help="create the directory layout and skip the one-shot migration; "
+        "--remove-profile also needs it, and creates nothing",
     )
     parser.add_argument(
         "--profile",
@@ -1009,6 +1114,14 @@ def main(argv: list[str] | None = None) -> int:
         metavar="NAME",
         help="push the layout for this profile only (repeatable); needs --skeleton-only. "
         "Without it every home is pushed, as the entrypoint does at start",
+    )
+    parser.add_argument(
+        "--remove-profile",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="remove this deleted profile's home from the sandbox (repeatable); refused for "
+        "a profile that still exists on the agent's volume. Pushes and migrates nothing",
     )
     parser.add_argument(
         "--force-migrate",
@@ -1036,7 +1149,28 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_OK
 
     ssh = ssh_base_command(terminal)
-    if args.profile:
+    removing: list[str] = []
+    refused: list[str] = []
+    if args.remove_profile:
+        # Its own mode: a removal that also pushed or migrated would be two
+        # decisions in one call. EXIT_RETRY on every refusal, as for --profile:
+        # delete_profile passes one name and reads non-zero as "not removed";
+        # delete_profiles passes a prune's batch and reads the remove-result line.
+        if args.profile or not args.skeleton_only:
+            log("--remove-profile needs --skeleton-only and no --profile; refusing")
+            return EXIT_RETRY
+        removing, refused = removable_profile_homes(agent_home, args.remove_profile)
+        if refused:
+            log(
+                f"not a deleted profile (one path component, no leading dot, not a fixed "
+                f"home, and nothing left under {agent_home / PROFILES_DIR}): "
+                f"{', '.join(refused)}; left in place"
+            )
+        if not removing:
+            _print_remove_result([], [], refused)
+            return EXIT_RETRY
+        homes = []
+    elif args.profile:
         # The migration reads every home, so a partial set there would copy part
         # of the model's files and then write the marker that stops the rest.
         # EXIT_RETRY, not EXIT_OK, on both refusals here: the scaffold reads a zero
@@ -1057,6 +1191,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         homes = home_relative_paths(agent_home)
 
+    if args.dry_run and removing:
+        print(json.dumps({"would_remove": removing}, indent=2, sort_keys=True))
+        return EXIT_OK
+
     if args.dry_run:
         include, skipped = migration_candidates(agent_home, homes)
         sizes = measure(agent_home, include)
@@ -1074,7 +1212,10 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_OK
 
     if not wait_for_sandbox(ssh, time.monotonic() + args.wait):
-        return EXIT_OK
+        # A start that misses the sandbox is redone by the next start's full push. A
+        # removal is not: that push only creates homes the agent side still has, so
+        # the caller has to hear that nothing was removed.
+        return EXIT_RETRY if removing else EXIT_OK
 
     # The sandbox writes this at the root of its own volume on every start. Its
     # absence means --remote-root does not name that volume, and every write
@@ -1098,6 +1239,17 @@ def main(argv: list[str] | None = None) -> int:
             "removed from it. Refusing to write, and leaving it for the next start."
         )
         return EXIT_RETRY
+
+    if removing:
+        try:
+            left = remove_profile_homes(ssh, args.remote_root, removing)
+        except RuntimeError as exc:
+            log(f"could not remove {', '.join(removing)} from the sandbox: {exc}; left in place")
+            return EXIT_RETRY
+        _print_remove_result([h for h in removing if h not in left], left, refused)
+        # Zero only when every name asked for went: a caller of one name reads
+        # non-zero as "not removed", the way it always has.
+        return EXIT_OK if not left and not refused else EXIT_RETRY
 
     # Not fatal, and this is the one call where that distinction earns its keep.
     # The sandbox has no start ordering against this pod, so it can be

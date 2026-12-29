@@ -127,44 +127,66 @@ func rewriteSecretRequest(h http.Header, info *request.RequestInfo) *secretRedac
 }
 
 // redactSecretResponse redacts resp in place. Anything it cannot redact, it replaces with a
-// 502 Status, or on a watch ends the stream with an ERROR event: a body that is not JSON, an encoding other than gzip, an object of an
-// unexpected kind, or a body over maxSecretResponseBytes.
-func redactSecretResponse(resp *http.Response, plan *secretRedaction) {
+// 502 Status, or on a watch ends the stream with an ERROR event: a body that is not JSON, an
+// encoding other than gzip, an object of an unexpected kind, or a body over
+// maxSecretResponseBytes. It passes the cause of each such refusal to onRefuse, which on a watch
+// runs when the stream ends. It reports whether it redacted resp rather than replacing it; a
+// watch that ends with an ERROR event later still counts as redacted.
+func redactSecretResponse(resp *http.Response, plan *secretRedaction, onRefuse func(error)) bool {
+	redact := func(obj map[string]any) error { return redactObject(obj, plan.view) }
+	return redactJSONResponse(resp, plan.verb, redact, redactionFailed, onRefuse)
+}
+
+// redactJSONResponse runs redact on each JSON object of resp, in place: the one object of a
+// buffered body, or each event's object on a watch. A body it cannot redact it replaces with a
+// 502 Status whose message is failedFormat with the cause; a watch ends with an ERROR event
+// instead. It reports whether it redacted resp rather than replacing it.
+func redactJSONResponse(resp *http.Response, verb string, redact func(map[string]any) error, failedFormat string, onRefuse func(error)) bool {
+	if err := redactJSONBody(resp, verb, redact, failedFormat, onRefuse); err != nil {
+		onRefuse(err)
+		replaceWithStatus(resp, failedFormat, err)
+		return false
+	}
+	return true
+}
+
+func redactJSONBody(resp *http.Response, verb string, redact func(map[string]any) error, failedFormat string, onRefuse func(error)) error {
 	body, err := decodedBody(resp)
 	if err != nil {
-		replaceWithStatus(resp, err)
-		return
+		return err
 	}
 	if mt, _, err := mime.ParseMediaType(resp.Header.Get(headerContentType)); err != nil || mt != contentTypeJSON {
 		_ = body.Close()
-		replaceWithStatus(resp, fmt.Errorf("content type %q is not JSON", resp.Header.Get(headerContentType)))
-		return
+		return fmt.Errorf("content type %q is not JSON", resp.Header.Get(headerContentType))
 	}
 
-	if plan.verb == verbWatch && resp.StatusCode == http.StatusOK {
+	if verb == verbWatch && resp.StatusCode == http.StatusOK {
 		resp.Header.Set(headerContentType, contentTypeJSON)
 		resp.Header.Del(headerContentLength)
 		resp.ContentLength = -1
-		resp.Body = newWatchRedactor(body, plan.view)
-		return
+		resp.Body = newWatchRedactor(body, redact, failedFormat, onRefuse)
+		return nil
 	}
 
 	defer body.Close()
 	raw, err := io.ReadAll(io.LimitReader(body, maxSecretResponseBytes+1))
 	if err != nil {
-		replaceWithStatus(resp, fmt.Errorf("reading the body: %w", err))
-		return
+		return fmt.Errorf("reading the body: %w", err)
 	}
 	if len(raw) > maxSecretResponseBytes {
-		replaceWithStatus(resp, fmt.Errorf("the body exceeds %d bytes", maxSecretResponseBytes))
-		return
+		return fmt.Errorf("the body exceeds %d bytes", maxSecretResponseBytes)
 	}
-	out, err := redactSecretJSON(raw, plan.view)
+	obj, err := parseJSONObject(raw)
 	if err != nil {
-		replaceWithStatus(resp, err)
-		return
+		return errors.New("the body is not one JSON object")
 	}
+	if err := redact(obj); err != nil {
+		return err
+	}
+	// An object decoded from JSON marshals back without error.
+	out, _ := json.Marshal(obj)
 	setBody(resp, out)
+	return nil
 }
 
 // decodedBody returns resp's body without its content encoding.
@@ -205,8 +227,8 @@ func setBody(resp *http.Response, body []byte) {
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 }
 
-func replaceWithStatus(resp *http.Response, cause error) {
-	code, body := statusBody(http.StatusBadGateway, metav1.StatusReasonInternalError, fmt.Sprintf(redactionFailed, cause))
+func replaceWithStatus(resp *http.Response, failedFormat string, cause error) {
+	code, body := statusBody(http.StatusBadGateway, metav1.StatusReasonInternalError, fmt.Sprintf(failedFormat, cause))
 	resp.StatusCode = code
 	resp.Status = strconv.Itoa(code) + " " + http.StatusText(code)
 	resp.Header.Del(headerContentEncoding)
@@ -303,32 +325,7 @@ func eachItem(list map[string]any, fn func(map[string]any) error) error {
 // redactTableRows redacts each row's embedded object, which is a full Secret when the
 // caller asked for includeObject=Object.
 func redactTableRows(table map[string]any) error {
-	raw, ok := table[fieldRows]
-	if !ok || raw == nil {
-		return nil
-	}
-	rows, ok := raw.([]any)
-	if !ok {
-		return errors.New("table rows are not an array")
-	}
-	for _, r := range rows {
-		row, ok := r.(map[string]any)
-		if !ok {
-			return errors.New("a table row is not an object")
-		}
-		embedded, ok := row[fieldObject]
-		if !ok || embedded == nil {
-			continue
-		}
-		obj, ok := embedded.(map[string]any)
-		if !ok {
-			return errors.New("a table row's object is not an object")
-		}
-		if err := redactObject(obj, viewPartial); err != nil {
-			return err
-		}
-	}
-	return nil
+	return eachTableObject(table, func(obj map[string]any) error { return redactObject(obj, viewPartial) })
 }
 
 // redactSecret replaces every value of a Secret with redactedValue, keeping its keys and type.
@@ -355,17 +352,7 @@ func setRedactedData(obj map[string]any, keys []string) {
 		}
 		obj[fieldData] = data
 	}
-	meta, _ := obj[fieldMetadata].(map[string]any)
-	if meta == nil {
-		meta = map[string]any{}
-		obj[fieldMetadata] = meta
-	}
-	annotations, _ := meta[fieldAnnotations].(map[string]any)
-	if annotations == nil {
-		annotations = map[string]any{}
-		meta[fieldAnnotations] = annotations
-	}
-	annotations[redactedAnnotation] = redactedAnnotationValue
+	markRedacted(obj, redactedAnnotationValue)
 }
 
 // stripLastApplied removes the annotations that hold a copy of the Secret: kubectl's
@@ -445,17 +432,19 @@ func secretDataKeys(obj map[string]any) []string {
 // maxWatchEventBytes, ends the stream with an ERROR event carrying a Status, as the API server
 // ends a failed watch.
 type watchRedactor struct {
-	src     io.ReadCloser
-	scanner *bufio.Scanner
-	view    secretView
-	buf     bytes.Buffer
-	err     error
+	src          io.ReadCloser
+	scanner      *bufio.Scanner
+	redact       func(map[string]any) error
+	failedFormat string
+	onRefuse     func(error)
+	buf          bytes.Buffer
+	err          error
 }
 
-func newWatchRedactor(src io.ReadCloser, view secretView) io.ReadCloser {
+func newWatchRedactor(src io.ReadCloser, redact func(map[string]any) error, failedFormat string, onRefuse func(error)) io.ReadCloser {
 	scanner := bufio.NewScanner(src)
 	scanner.Buffer(nil, maxWatchEventBytes)
-	return &watchRedactor{src: src, scanner: scanner, view: view}
+	return &watchRedactor{src: src, scanner: scanner, redact: redact, failedFormat: failedFormat, onRefuse: onRefuse}
 }
 
 func (w *watchRedactor) Read(p []byte) (int, error) {
@@ -495,7 +484,7 @@ func (w *watchRedactor) next() {
 		w.fail(errors.New("a watch event has no type or object"))
 		return
 	}
-	if err := redactObject(obj, w.view); err != nil {
+	if err := w.redact(obj); err != nil {
 		w.fail(err)
 		return
 	}
@@ -503,7 +492,8 @@ func (w *watchRedactor) next() {
 }
 
 func (w *watchRedactor) fail(cause error) {
-	_, status := statusBody(http.StatusBadGateway, metav1.StatusReasonInternalError, fmt.Sprintf(redactionFailed, cause))
+	w.onRefuse(cause)
+	_, status := statusBody(http.StatusBadGateway, metav1.StatusReasonInternalError, fmt.Sprintf(w.failedFormat, cause))
 	w.write(map[string]any{fieldType: watchEventError, fieldObject: json.RawMessage(status)})
 	w.err = io.EOF
 }

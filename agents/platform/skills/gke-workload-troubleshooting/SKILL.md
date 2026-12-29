@@ -13,6 +13,13 @@ workloads deployed in GKE clusters. This skill operates non-interactively and
 enforces a read-only diagnostics boundary before proposing manifest or config
 corrections.
 
+> **Execution Pattern:** Use stock `kubectl` with
+> `--context=gke_{project_id}_{cluster_location}_{cluster_name}` (routes through
+> `kube-proxy` with L7 `Secret` redaction and registers the cluster context
+> without calling `gcloud container clusters get-credentials`). Batch
+> independent read-only commands into one compound `terminal` call with `jq` and
+> `-o custom-columns` instead of chaining one command per turn.
+
 ## 🔍 Diagnostic Workflow
 
 ### Step 0: Non-Interactive Context Discovery & Time Window Definition
@@ -30,8 +37,23 @@ corrections.
 
 2.  **Cluster Credentials & Fallback Mode**:
 
-    -   Attempt credential fetch: `gcloud container clusters get-credentials
-        {cluster_name} --region/--zone {cluster_location}`
+    -   **Primary (`--context` via `kube-proxy`)**: Pass
+        `--context=gke_{project_id}_{cluster_location}_{cluster_name}` directly
+        on every `kubectl` command in Steps 1–4. The sandbox `kubectl` wrapper
+        registers that cluster context automatically and routes through
+        `kube-proxy` with L7 `Secret` redaction — no
+        `gcloud container clusters get-credentials` call is needed.
+    -   **Non-Sandbox Fallback**: Only when running outside the sandbox (where
+        `kube-proxy` is not configured and `--context` is not yet registered),
+        pin a per-target `KUBECONFIG` under `$HERMES_HOME/.kubeconfigs/` before
+        fetching credentials so concurrent cluster reads do not collide on a
+        shared `current-context`, and export that `KUBECONFIG` at the top of
+        each compound `terminal` call in Steps 1–4:
+
+        ```bash
+        export KUBECONFIG="$HERMES_HOME/.kubeconfigs/kubeconfig_{project_id}_{cluster_name}_{cluster_location}.yaml"
+        gcloud container clusters get-credentials {cluster_name} --location={cluster_location} --project={project_id}
+        ```
     -   **Fallback / Dry-Run Mode**: If the cluster is unreachable,
         non-existent, or live command execution fails (such as in sandboxed
         evaluations, dry-run mode, or offline analysis):
@@ -60,16 +82,20 @@ corrections.
 
 ### Step 1: Analyze Pod Status and Conditions
 
-Inspect the workload's active pod states and controller status.
+Inspect the workload's controller status, active pod states, and namespace
+events in one compound `terminal` call.
 
-**Diagnostic Commands:**
+**Diagnostic Commands (batch into one compound `terminal` call):**
 
 ```bash
-# 1. Inspect the deployment's actual selector labels:
-kubectl get deployment {workload_name} -n {workload_namespace} -o jsonpath='{.spec.selector.matchLabels}'
-# 2. Query the pods using the returned labels, for example:
-kubectl get pods -l {selector_labels} -n {workload_namespace}
-kubectl get deploy/{workload_name} -n {workload_namespace} -o yaml
+# Batch controller spec/status, selector-matched pods (including waiting/init reasons and lastState.terminated), and namespace events into one turn:
+DEPLOY_JSON=$(kubectl --context=gke_{project_id}_{cluster_location}_{cluster_name} get deploy/{workload_name} -n {workload_namespace} -o json)
+printf '%s\n' "$DEPLOY_JSON" | jq '{metadata: {name: .metadata.name, namespace: .metadata.namespace}, spec: {replicas: .spec.replicas, selector: .spec.selector, template: {spec: {containers: [.spec.template.spec.containers[] | {name, image, command, args, resources, volumeMounts, securityContext}], initContainers: [(.spec.template.spec.initContainers // [])[] | {name, image, command, args, resources, volumeMounts, securityContext}], volumes: .spec.template.spec.volumes, tolerations: .spec.template.spec.tolerations, nodeSelector: .spec.template.spec.nodeSelector, affinity: .spec.template.spec.affinity, imagePullSecrets: .spec.template.spec.imagePullSecrets}}}, status: .status}'
+SELECTOR=$(printf '%s\n' "$DEPLOY_JSON" | jq -r '.spec.selector.matchLabels // {} | to_entries | map("\(.key)=\(.value)") | join(",")')
+if [ -n "$SELECTOR" ]; then
+  kubectl --context=gke_{project_id}_{cluster_location}_{cluster_name} get pods -l "$SELECTOR" -n {workload_namespace} -o custom-columns='NAME:.metadata.name,PHASE:.status.phase,READY:.status.containerStatuses[*].ready,WAITING:.status.containerStatuses[*].state.waiting.reason,TERM:.status.containerStatuses[*].state.terminated.reason,LAST_TERM:.status.containerStatuses[*].lastState.terminated.reason,EXIT:.status.containerStatuses[*].lastState.terminated.exitCode,RESTARTS:.status.containerStatuses[*].restartCount,INIT:.status.initContainerStatuses[*].state.waiting.reason'
+fi
+kubectl --context=gke_{project_id}_{cluster_location}_{cluster_name} get events -n {workload_namespace} --sort-by='.metadata.creationTimestamp'
 ```
 
 #### Diagnostic Decision Tree:
@@ -79,11 +105,13 @@ kubectl get deploy/{workload_name} -n {workload_namespace} -o yaml
         Namespace Events)**.
 -   **State: CrashLoopBackOff / Error**:
 
-    -   Container is booting but exiting repeatedly. Check the terminated status
-        using:
+    -   Container is booting but exiting repeatedly. Read `lastState.terminated`
+        and its exit code from the Step 1 `custom-columns` pod output
+        (`LAST_TERM`, `EXIT`). If not already captured, fetch it in the same
+        compound `terminal` call as Step 3 logs:
 
     ```bash
-    kubectl get pod {pod_name} -n {workload_namespace} -o jsonpath='{.status.containerStatuses[*].lastState.terminated}'
+    kubectl --context=gke_{project_id}_{cluster_location}_{cluster_name} get pod {pod_name} -n {workload_namespace} -o jsonpath='{.status.containerStatuses[*].lastState.terminated}'
     ```
 
     -   **ExitCode: 137 (OOMKilled)**: Memory limit reached. Proceed to **Step 3
@@ -102,12 +130,15 @@ kubectl get deploy/{workload_name} -n {workload_namespace} -o yaml
 
 ### Step 2: Query Namespace Events
 
-Look for infrastructure, volume, image, or scheduling alerts in GKE.
+Look for infrastructure, volume, image, or scheduling alerts in GKE. Reuse the
+events if Step 1 already fetched them in the same compound call; use
+`gcloud logging read` only for historical events outside Kubernetes event
+retention, batching independent reads into one compound `terminal` call.
 
 **Diagnostic Command:**
 
 ```bash
-kubectl get events -n {workload_namespace} --sort-by='.metadata.creationTimestamp'
+kubectl --context=gke_{project_id}_{cluster_location}_{cluster_name} get events -n {workload_namespace} --sort-by='.metadata.creationTimestamp'
 # Or query Cloud Logging for historical GKE events within the time window:
 gcloud logging read "resource.type=\"k8s_cluster\" AND logName=\"projects/{project_id}/logs/events\" AND jsonPayload.involvedObject.namespace=\"{workload_namespace}\" AND timestamp>=\"{start_time}\" AND timestamp<=\"{end_time}\"" --project="{project_id}"
 ```
@@ -143,16 +174,16 @@ gcloud logging read "resource.type=\"k8s_cluster\" AND logName=\"projects/{proje
 
 ### Step 3: Inspect Application Logs
 
-Extract exceptions and stack traces from the application runtime.
+Extract exceptions and stack traces from the application runtime. Batch current
+and previous container logs into one compound `terminal` call (use `|| true` so
+a missing previous container does not mask current logs).
 
-**Diagnostic Commands:**
+**Diagnostic Commands (batch into one compound `terminal` call):**
 
 ```bash
-# Check current active log stream (handles multi-container pods)
-kubectl logs {pod_name} -n {workload_namespace} --all-containers --tail=100
-
-# Check logs from previously terminated container instances (handles multi-container pods)
-kubectl logs {pod_name} -n {workload_namespace} --all-containers -p --tail=100
+# Check current active and previously terminated log streams in one turn (handles multi-container pods)
+kubectl --context=gke_{project_id}_{cluster_location}_{cluster_name} logs {pod_name} -n {workload_namespace} --all-containers --tail=100 || true
+kubectl --context=gke_{project_id}_{cluster_location}_{cluster_name} logs {pod_name} -n {workload_namespace} --all-containers -p --tail=100 || true
 ```
 
 #### Signature Identifiers:
@@ -177,16 +208,15 @@ kubectl logs {pod_name} -n {workload_namespace} --all-containers -p --tail=100
 
 ### Step 4: Verify Service Connectivity and Network Policies
 
-Troubleshoot connection drops to other services.
+Troubleshoot connection drops to other services. Batch the target endpoints and
+namespace `NetworkPolicy` reads into one compound `terminal` call.
 
-**Diagnostic Commands:**
+**Diagnostic Commands (batch into one compound `terminal` call):**
 
 ```bash
-# Verify target endpoint is active
-kubectl get endpoints {target_service_name} -n {target_namespace}
-
-# Query network policies inside namespace
-kubectl get networkpolicies -n {workload_namespace} -o yaml
+# Verify target endpoint and query namespace network policies in one turn
+kubectl --context=gke_{project_id}_{cluster_location}_{cluster_name} get endpoints {target_service_name} -n {target_namespace}
+kubectl --context=gke_{project_id}_{cluster_location}_{cluster_name} get networkpolicies -n {workload_namespace} -o yaml
 ```
 
 #### Logic & Dry-Run Fallback:

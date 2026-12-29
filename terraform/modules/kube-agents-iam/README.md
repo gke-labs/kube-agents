@@ -11,10 +11,37 @@ module's defaults mirror them: the GSA `kubeagents-platform-gsa` and the namespa
 through `install.env`), the KSA `kubeagents-platform-agent` as a constant in
 `scripts/installer/common.sh` for the dev tooling.
 
+The `service_account_email` output is the GSA's email. `broker_service_account_unique_id` is the
+same account's numeric unique ID, for a binding that names the account by its ID rather than its
+email. In the agent's instance the GSA is the account the credential broker reaches clusters as by
+default, when no scoped service account pool is armed. The composition's LiteLLM instance of this
+module outputs its own account's ID under the same name.
+
 By default the module grants the read-only role set (the composition's
 `permission_set = "read-only"`, also the installer's default). Pass `project_roles = []` to grant
 nothing and manage roles yourself — but note the agent fails every GCP call until an
 equivalent role set exists.
+
+`calendar_mode_advice_enabled = true` adds one thing beside `project_roles`, not to it: a project
+custom role, `kubeAgentsCalendarModeAdvice`, holding `compute.advice.calendarMode` alone, bound to
+the agent. It is the permission behind `gcloud beta compute advice calendar-mode`, the
+capacity-obtainability skill's future-window probe, which no viewer role carries and every
+predefined role that carries it pairs with reservation writes. Off by default; the composition's
+`enable_calendar_mode_advice` and the installer's `ENABLE_CALENDAR_MODE_ADVICE` set it.
+
+`billing_export` adds the two custom roles the billing export queries need, also beside
+`project_roles`: `kubeAgentsBillingExportRead` (four BigQuery read permissions), created in each
+project that holds a named table and bound on that table's dataset, and
+`kubeAgentsBillingExportJobs` (`bigquery.jobs.create`), created and bound in `job_project`, where the
+BigQuery API is also enabled. `manage_iam_in_projects` limits the apply to the projects it
+administers; the `billing_export_grants_to_make` output lists what the owners of the other projects
+must create and bind. The two role ids are fixed and the module does not take over a role that
+already exists, so a second install that shares a project with one that created a role there leaves
+that project out of `manage_iam_in_projects` and makes the listed bindings by hand; a role the
+first install did not create there is still the owner's to create. The first install owns the roles:
+destroying it, or setting its `billing_export` to null, deletes them for both. Null by default; the
+composition's `billing_export` input sets it. See
+[Billing export queries](../../../docs/site/src/content/docs/deploy/billing-queries.md).
 
 There is no admin preset to mirror: the `gke-admin` bundle was removed (see
 [Security & IAM](../../../docs/site/src/content/docs/reference/security-and-iam.md)),
@@ -62,7 +89,7 @@ default, which the whole-set precondition in `main.tf` tests the counted set aga
 `exclude.clusters`, with the same caps and patterns the CRD enforces, checked at plan time. Each
 project in `projects` other than `project_id` gets the read allowlist in `scope.tf`
 (`roles/container.clusterViewer`, `roles/container.viewer`, `roles/compute.viewer`,
-`roles/monitoring.viewer`, `roles/logging.viewer`, `roles/gkehub.viewer`, `roles/iam.securityReviewer`)
+`roles/monitoring.viewer`, `roles/logging.viewer`, `roles/gkehub.viewer`, `roles/recommender.viewer`, `roles/iam.securityReviewer`)
 intersected with
 `project_roles`, never `project_roles` itself, so a `custom` list that carries an admin role at
 home carries none of it elsewhere, and `roles/cloudtrace.user` stays at home with the other
@@ -89,7 +116,7 @@ selector has no entry there, so a caller that skips the resolver is told so rath
 the host bound and its members not. Not resolved here because the composition calls this module
 with a module-level `depends_on`, which would defer a data source inside it to apply time and fail
 the bindings' `for_each` as unknown on a first install. Each scoping project is bound too, and a host
-not otherwise in scope gets `roles/compute.viewer` alone, because the reconcile's lookups read them
+not otherwise in scope gets `roles/compute.viewer` alone, because the reconcile's lookups read them (the networking audit also reads, with it, each such host the scope does not exclude)
 (`compute.projects.get` in the host; the two Resource Manager reads in the scoping project, which
 both managing roles carry), even when an exclude entry names them, and the plan is refused when
 `project_roles` carries no `roles/compute.viewer` beside a host. Binding a resolved project needs
@@ -108,18 +135,21 @@ is wide; the design is
 
 ## Tests
 
-`tests/*.tftest.hcl` plan the module against a mocked `google` provider and assert which bindings a
+`tftests/*.tftest.hcl` plan the module against a mocked `google` provider and assert which bindings a
 declaration plans (the intersected allowlist per project, the scoping project and a lookup-only host
 included, nothing in the management project) and which declarations the preconditions refuse,
-the whole-set cap's counting among them; which accounts the scoped service account pool derives
+the whole-set cap's counting among them; that `calendar_mode_advice_enabled` off plans no role and on
+plans the one-permission role and its binding with `project_roles` untouched
+(`tftests/calendar_mode_advice.tftest.hcl`); the roles, bindings and outputs a `billing_export`
+input plans, with and without `manage_iam_in_projects` (`tftests/billing_export.tftest.hcl`); which accounts the scoped service account pool derives
 from a declaration, keyed on the project, a container's listed members among them and bound
 nowhere else, the `scoped_pool_max_accounts` refusal and the refusal of an armed pool beside a
 container `scope_container_members` has no entry for
-(`tests/scoped_pool.tftest.hcl`); the role set is read from the module's own `scope_roles`
-rather than spelled out. `make terraform-test` runs them, as the `validate` job in `validate.yml`
-does on every pull request; the suites need Terraform 1.11 or newer (`mock_provider` from 1.7,
-`override_during` from 1.11), above the floor the module declares for
-an install. The repository's `tests/test_scope_iam.py` pins what a plan cannot see, the allowlist
+(`tftests/scoped_pool.tftest.hcl`); that `broker_service_account_unique_id` carries the created
+account's `unique_id` (`tftests/outputs.tftest.hcl`); the role set is read from the module's own
+`scope_roles` rather than spelled out. `make terraform-test` runs them, as the `validate` job in `validate.yml`
+does on every pull request; the suites need the Terraform the Makefile's
+`TERRAFORM_TEST_MIN_VERSION` names, above the floor the module declares for an install. The repository's `tests/test_scope_iam.py` pins what a plan cannot see, the allowlist
 against the default role list and the cap against the reconcile's constant among it.
 
 ## Usage

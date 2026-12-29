@@ -21,11 +21,11 @@ thinking replayed and is not touched. The gate reads the alias's own
 deployments only; a router fallback to a Claude group from a Gemini alias
 would receive the stripped history, and neither shipped config has one.
 
-Fixed upstream in BerriAI/litellm#44661, which LiteLLM v1.106.0 carries and
-images.json pins: the Gemini request no longer builds a part from
-``thinking_blocks``. The hook stays for now because it removes more than that
-fix does (the ``/v1/messages`` case above), and no thinking-enabled multi-turn
-session has been measured on the pinned release without it.
+Fixed upstream in BerriAI/litellm#44661, which LiteLLM carries from v1.106.0
+on, the release images.json pins included: the Gemini request no longer builds
+a part from ``thinking_blocks``. The hook stays for now because it removes more
+than that fix does (the ``/v1/messages`` case above), and no thinking-enabled
+multi-turn session has been measured on the pinned release without it.
 gke-labs/kube-agents#2836 tracks deleting this hook, its mounts and its
 callback entry once that measurement is on record.
 
@@ -101,10 +101,11 @@ def routes_to_gemini(model_name: str, router: Any) -> bool:
         return False
     models = [(d.get(DEPLOYMENT_PARAMS_KEY) or {}).get(DEPLOYMENT_MODEL_KEY, "") for d in deployments]
     if not models or not any(models):
-        # The proxy only asks about names it serves, so an alias with no
-        # deployments, or deployments with no model string, is a shape this
-        # hook no longer reads.
-        _warn_blind(f"the router returned no deployment model for {model_name!r}")
+        # No deployments is what the router answers for an alias it does not
+        # serve, which the proxy refuses right after this hook: not this hook's
+        # concern and not a sign it is blind, so no warning (it would spend
+        # the one-shot warning on a client's typo).
+        logger.debug("no deployment model for %r; request left as sent", model_name)
         return False
     return all(is_gemini_model(m) for m in models)
 

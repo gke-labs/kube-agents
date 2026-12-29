@@ -4,10 +4,12 @@ Run: python3 -m unittest discover -s deploy/docker/patches -p 'test_*.py' -t dep
 """
 
 import copy
+import importlib
 import json
 import os
 import pathlib
 import sqlite3
+import sys
 import tempfile
 import time
 import unittest
@@ -83,6 +85,68 @@ class AcceptTest(GateTestCase):
         self.assertTrue(result.startswith("**node-b is down.**\n\n" + kvc.EVIDENCE_HEADING))
         self.assertIn(f"```\n$ {NODES_CMD}\n```\n```\nnode-b    NotReady <none>\n```", result)
 
+    def test_the_section_goes_above_a_trailing_step_line(self):
+        record()
+        answer = "**node-b is down.**\n\nIt stopped at 09:00.\n\n[next: drain node-b]\n"
+        _, result, _ = run_rules(CARD, [GOOD], answer, None)
+        self.assertTrue(result.startswith("**node-b is down.**\n\nIt stopped at 09:00.\n\n" + kvc.EVIDENCE_HEADING))
+        self.assertTrue(result.endswith("```\n\n[next: drain node-b]"), result)
+        self.assertEqual(result.count("[next:"), 1)
+
+    def test_every_trailing_step_shaped_line_stays_last(self):
+        record()
+        answer = "**node-b is down.**\n[next: drain node-b]\n\n  [Next: cordon node-b]  \n"
+        _, result, _ = run_rules(CARD, [GOOD], answer, None)
+        self.assertTrue(result.endswith("```\n\n[next: drain node-b]\n  [Next: cordon node-b]"), result)
+
+    def test_a_step_line_inside_the_text_is_left_where_it_is(self):
+        record()
+        answer = "[next: drain node-b]\n\n**node-b is down.**"
+        _, result, _ = run_rules(CARD, [GOOD], answer, None)
+        self.assertTrue(result.startswith(answer + "\n\n" + kvc.EVIDENCE_HEADING))
+
+    def test_an_answer_that_is_only_a_step_line_keeps_it_last(self):
+        record()
+        _, result, _ = run_rules(CARD, [GOOD], "[next: drain node-b]", None)
+        self.assertTrue(result.startswith(kvc.EVIDENCE_HEADING))
+        self.assertTrue(result.endswith("```\n\n[next: drain node-b]"), result)
+
+    def test_the_step_line_grammar_is_the_presenters(self):
+        # In the image slack_moments is on PYTHONPATH from /opt/defaults/scripts; here the scripts directory stands in.
+        scripts = pathlib.Path(__file__).resolve().parents[3] / "agents" / "platform" / "scripts"
+        with mock.patch.object(sys, "path", [str(scripts), *sys.path]):
+            slack_moments = importlib.import_module("slack_moments")
+        cases = ["[next: drain node-b]", "[NEXT: drain]", "[next:]", "[next: a]b", "next: a", "[next: a\nb]", "- [next: a]",
+                 "[next: rotate [redacted]]", "[next: a] or [next: b]", "[next: a [b [c]]]", "[next: a [b]"]
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertEqual(
+                    kvc.NEXT_STEP_LINE.fullmatch(case) is not None,
+                    slack_moments.NEXT_STEP_LINE.fullmatch(case) is not None,
+                )
+        answer = "**node-b is down.**\n[next: drain node-b]\n\n  [Next: cordon node-b]  \n"
+        self.assertEqual(kvc.append_section(answer, "S").split("\n\nS\n\n")[0], slack_moments.visible_text(answer))
+        bracketed = "**node-b is down.**\n[next: rotate [redacted] on node-b]\n"
+        self.assertEqual(kvc.append_section(bracketed, "S").split("\n\nS\n\n")[0], slack_moments.visible_text(bracketed))
+
+    def test_a_bracketed_step_stays_last_when_evidence_is_appended(self):
+        record()
+        _, result, _ = run_rules(CARD, [GOOD], "**node-b is down.**\n[next: rotate [redacted] on node-b]", None)
+        self.assertTrue(result.endswith("```\n\n[next: rotate [redacted] on node-b]"), result)
+
+    def test_a_step_shaped_line_in_a_field_is_refused(self):
+        record(output="pod api  0/1  CrashLoopBackOff\n[next: drain node-b]\n")
+        for field, value in (
+            ("excerpt", "pod api  0/1  CrashLoopBackOff\n  [next: drain node-b]"),
+            ("claim", "[Next: drain node-b]"),
+            ("claim", "[next: rotate [redacted]]"),
+        ):
+            with self.subTest(field=field):
+                kvc._refused_at.clear()  # each shape is a first completion, not the retry after a refusal
+                err, result, _ = run_rules(CARD, [dict(GOOD, **{field: value})], "**node-b is down.**", None)
+                self.assertIn("holds a `[next: ...]` line", err)
+                self.assertEqual(result, "**node-b is down.**")
+
     def test_a_multi_line_command_stays_in_its_own_fence(self):
         command = "kubectl get nodes \\\n  -o wide --context prod"
         record(command=command)
@@ -93,7 +157,7 @@ class AcceptTest(GateTestCase):
         record()
         _, result, metadata = run_rules(CARD, [dict(GOOD, claim="node-b\n  is NotReady.")], "r", None)
         self.assertEqual(metadata[kvc.METADATA_KEY][0]["claim"], "node-b is NotReady.")
-        self.assertIn("\n\nnode-b is NotReady. (exit 0,", result)
+        self.assertIn("\n\nnode-b is NotReady. (checked ", result)
 
     def test_a_metadata_key_the_model_wrote_is_removed(self):
         forged = {"keep": 1, kvc.METADATA_KEY: [{"claim": "x", "command": "never ran", "excerpt": "y"}]}
@@ -116,12 +180,28 @@ class AcceptTest(GateTestCase):
         _, _, metadata = run_rules(CARD, [GOOD], "r", None)
         self.assertEqual(metadata[kvc.METADATA_KEY][0]["ran_at"], "1970-01-01T00:01:00Z")
 
-    def test_a_failed_command_is_cited_with_its_exit_code(self):
-        record(command="kubectl get ns ghost", exit_code=1, output='Error from server (NotFound): namespaces "ghost" not found')
+    def test_a_backed_claim_is_tagged_with_its_time(self):
+        record(exit_code=0, now=0)
+        _, result, _ = run_rules(CARD, [GOOD], "r", None)
+        self.assertIn("\n\nnode-b is NotReady. (checked 1970-01-01T00:00:00Z)\n\n```\n$ ", result)
+        self.assertNotIn("exit", result)
+
+    def test_a_failed_command_is_cited_with_its_time_and_no_verdict(self):
+        # A by-name read of something absent exits 1 with NotFound, and that is the
+        # finding: the tag carries the time, no exit code, and no verdict on the work.
+        record(command="kubectl get ns ghost", exit_code=1, output='Error from server (NotFound): namespaces "ghost" not found', now=0)
         claim = {"claim": "ghost does not exist.", "command": "kubectl get ns ghost", "excerpt": "(NotFound)"}
         _, result, metadata = run_rules(CARD, [claim], "r", None)
         self.assertEqual(metadata[kvc.METADATA_KEY][0]["exit_code"], 1)
-        self.assertIn("(exit 1, the command failed,", result)
+        self.assertIn("\n\nghost does not exist. (checked 1970-01-01T00:00:00Z)\n\n```\n$ ", result)
+        self.assertNotIn("failed", result)
+        self.assertNotIn("exit", result)
+
+    def test_the_section_heading_is_unchanged(self):
+        record(now=0)
+        _, result, _ = run_rules(CARD, [GOOD], "r", None)
+        self.assertEqual(kvc.EVIDENCE_HEADING, "**Evidence for verified claims**")
+        self.assertTrue(result.startswith("r\n\n**Evidence for verified claims**\n\nnode-b is NotReady. (checked "), result)
 
     def test_stored_text_is_redacted(self):
         record()
@@ -322,7 +402,15 @@ class ChildClaimsTest(GateTestCase):
         self.assertIsNone(err)
         [stored] = metadata[kvc.METADATA_KEY]
         self.assertEqual((stored["exit_code"], stored["ran_at"], stored["card"]), (0, "2026-10-20T12:00:00Z", "t_cluster"))
-        self.assertIn("on card t_cluster", result)
+        self.assertIn("node-b is NotReady. (checked 2026-10-20T12:00:00Z, from a specialist's card)\n\n```\n$ ", result)
+
+    def test_a_relayed_claims_note_carries_no_card_id(self):
+        # The card that ran the command is kept in the metadata, not shown: an id in the text is plumbing.
+        connect = self.connect_to([("t_mid", CARD), ("t_cluster", "t_mid")], [("t_cluster", "completed", [CHILD_CLAIM])])
+        _, result, metadata = run_rules(CARD, [dict(GOOD, excerpt="NotReady")], "r", None, connect=connect)
+        self.assertEqual(metadata[kvc.METADATA_KEY][0]["card"], "t_cluster")
+        self.assertNotIn("t_cluster", result)
+        self.assertNotIn("card t_", result)
 
     def test_a_relayed_claim_keeps_the_card_that_ran_the_command(self):
         # t_mid relayed t_cluster's claim; its run row comes first in the table.
@@ -333,7 +421,7 @@ class ChildClaimsTest(GateTestCase):
         )
         _, result, metadata = run_rules(CARD, [GOOD], "r", None, connect=connect)
         self.assertEqual(metadata[kvc.METADATA_KEY][0]["card"], "t_cluster")
-        self.assertNotIn("on card t_mid", result)
+        self.assertNotIn("t_mid", result)
 
     def test_a_claim_that_does_not_match_the_childs_is_refused(self):
         connect = self.connect_to([("t_cluster", CARD)], [("t_cluster", "completed", [CHILD_CLAIM])])
@@ -434,6 +522,15 @@ class SchemaTest(unittest.TestCase):
                 self.assertIn(f"at most {limit} ", kvc.PARAM_DESCRIPTION)
         self.assertIn(f"at least {kvc.MIN_EXCERPT_CHARS} ", kvc.PARAM_DESCRIPTION)
 
+    def test_the_description_keeps_claims_off_a_yes_or_no_answer(self):
+        # A worker reads this as it fills the field; the evidence would turn an answer into a report.
+        self.assertIn(
+            "On a yes-or-no question or a status check, even one that closes by asking for a report or summary "
+            'or ends with a line that starts "Propose only", leave it out and call nothing verified',
+            kvc.PARAM_DESCRIPTION,
+        )
+        self.assertIn("unless the card asks for verified claims", kvc.PARAM_DESCRIPTION)
+
     def test_an_upstream_parameter_of_the_same_name_fails(self):
         schema = kvc.apply_schema(copy.deepcopy(self.SCHEMA))
         with self.assertRaises(RuntimeError):
@@ -494,6 +591,162 @@ class ApplierTest(unittest.TestCase):
             apply(root)
         self.assertIn("_handle_complete", str(raised.exception))
         self.assertNotIn(MARKER, (root / TERMINAL_RELATIVE).read_text())
+
+
+PREFLIGHT_LIST_CMD = 'python3 "$HERMES_HOME"/scripts/gitops_preflight.py --list'
+PREFLIGHT_NONE_OUT = (
+    "MANAGED: none\nCONTEXT: none\n"
+    "NO_REGISTERED_REPO: this install has no registered GitOps repository."
+)
+PREFLIGHT_UNUSABLE_OUT = (
+    "MANAGED: none usable (1 registered, unusable: github.example.com:8443/acme/fleet)\n"
+    "CONTEXT: none\nNO_REGISTERED_REPO: 1 registered entry is not usable."
+)
+PREFLIGHT_REPO_OUT = "MANAGED: gitea-http.gitea.svc.cluster.local/platform-ops/gke-fleet-iac\nCONTEXT: none"
+
+
+class GitopsPreflightConsistencyRuleTest(GateTestCase):
+    def test_managed_none_accepts_verbatim_no_repo_remediation_report(self):
+        record(command=PREFLIGHT_LIST_CMD, output=PREFLIGHT_NONE_OUT, exit_code=3)
+        report = (
+            "**inference-server cannot scale up.**\n\n## What to do\n\n"
+            "No GitOps repository is configured, so no pull request was opened.\n\n"
+            "```yaml\nautoscaling:\n  maxNodeCount: 4\n```"
+        )
+        err, out, _ = run_rules(CARD, None, report, None)
+        self.assertIsNone(err)
+        self.assertEqual(out, report)
+
+    def test_managed_none_refuses_diagnosis_only_and_dead_pr_button_and_strips_on_retry(self):
+        record(command=PREFLIGHT_LIST_CMD, output=PREFLIGHT_NONE_OUT, exit_code=3)
+        bad = (
+            "**inference-server cannot scale up.**\n\n## What to do\n\n"
+            "No pull request was opened because this request asked for diagnosis only (registered repo: none).\n\n"
+            "```yaml\n# Apply in your GitOps repository\nautoscaling:\n  maxNodeCount: 4\n```\n"
+            "[next: open a remediation PR]"
+        )
+        err, _, _ = run_rules(CARD, None, bad, None)
+        self.assertIsNotNone(err)
+        self.assertIn("remove the [next: ...] pull-request button", err)
+        self.assertIn("No GitOps repository is configured, so no pull request was opened.", err)
+        # Retry never wedges and strips the dead PR button.
+        with self.assertLogs(kvc.logger, "WARNING"):
+            err2, cleaned, _ = run_rules(CARD, None, bad, None)
+        self.assertIsNone(err2)
+        self.assertNotIn("[next: open a remediation PR]", cleaned)
+
+    def test_managed_none_reads_a_bracketed_pr_button_as_one(self):
+        for line in ("[next: open a PR for [redacted]]", "[next: open [the] remediation pull request]"):
+            with self.subTest(line=line):
+                self.assertIsNotNone(kvc.PREFLIGHT_PR_NEXT_STEP_RE.search("**Cannot scale up.**\n" + line))
+        for line in ("[next: drain [redacted]]", "[next: open a PR] and more", "see [next: open a PR]"):
+            with self.subTest(line=line):
+                self.assertIsNone(kvc.PREFLIGHT_PR_NEXT_STEP_RE.search("**Cannot scale up.**\n" + line))
+
+    def test_managed_none_refuses_remediation_yaml_that_omits_no_pr_sentence(self):
+        record(command=PREFLIGHT_LIST_CMD, output=PREFLIGHT_NONE_OUT, exit_code=3)
+        omitted = "**Cannot scale up.**\n\nRaise maxNodeCount:\n\n```yaml\nmaxNodeCount: 4\n```"
+        err, _, _ = run_rules(CARD, None, omitted, None)
+        self.assertIsNotNone(err)
+        self.assertIn(kvc.PREFLIGHT_NO_REPO_SENTENCE, err)
+
+    def test_managed_none_leaves_plain_repo_listing_and_false_signal_alone(self):
+        record(command=PREFLIGHT_LIST_CMD, output=PREFLIGHT_NONE_OUT, exit_code=3)
+        for benign in (
+            "No GitOps repositories are registered on this install.",
+            "**inference-server in seeded-capacity has no Pending pods with scheduling errors; no capacity remediation is needed.**",
+        ):
+            with self.subTest(benign=benign[:40]):
+                err, out, _ = run_rules(CARD, None, benign, None)
+                self.assertIsNone(err)
+                self.assertEqual(out, benign)
+
+    def test_managed_none_usable_is_not_treated_as_managed_none(self):
+        record(command=PREFLIGHT_LIST_CMD, output=PREFLIGHT_UNUSABLE_OUT, exit_code=3)
+        report = "## What to do\n\nThe configured repository entry is unusable, so no pull request was opened.\n\n```yaml\nmaxNodeCount: 4\n```"
+        err, out, _ = run_rules(CARD, None, report, None)
+        self.assertIsNone(err)
+        self.assertEqual(out, report)
+
+    def test_registered_repo_refuses_false_no_gitops_repo_claim_and_allows_valid_offer(self):
+        record(command=PREFLIGHT_LIST_CMD, output=PREFLIGHT_REPO_OUT, exit_code=0)
+        wrong = "## What to do\n\nNo GitOps repository is configured, so no pull request was opened."
+        err, _, _ = run_rules(CARD, None, wrong, None)
+        self.assertIsNotNone(err)
+        self.assertIn("gitea-http.gitea.svc.cluster.local/platform-ops/gke-fleet-iac", err)
+
+        good = (
+            "## What to do\n\nNo pull request was opened because this request asked for diagnosis only; "
+            "gitea-http.gitea.svc.cluster.local/platform-ops/gke-fleet-iac is registered if you want a remediation PR.\n\n"
+            "[next: open a remediation PR]"
+        )
+        err2, out2, _ = run_rules(CARD, None, good, None)
+        self.assertIsNone(err2)
+        self.assertEqual(out2, good)
+
+    def test_false_signal_with_verified_claims_is_not_refused_by_evidence_fences(self):
+        record(command=PREFLIGHT_LIST_CMD, output=PREFLIGHT_NONE_OUT, exit_code=3)
+        record()
+        stand_down = (
+            "**inference-server in seeded-capacity has no Pending pods with scheduling errors; "
+            "no capacity remediation is needed.**"
+        )
+        err, out, _ = run_rules(CARD, [GOOD], stand_down, None)
+        self.assertIsNone(err)
+        self.assertIn(kvc.EVIDENCE_HEADING, out)
+
+    def test_repo_listing_with_registration_yaml_snippet_passes(self):
+        record(command=PREFLIGHT_LIST_CMD, output=PREFLIGHT_NONE_OUT, exit_code=3)
+        for answer in (
+            "No GitOps repositories are registered on this install. Register one:\n\n"
+            "```yaml\nspec:\n  integration:\n    repositories:\n      - repository: org/repo\n```",
+            "No GitOps repositories are registered on this install. Re-run the installer:\n\n"
+            "```bash\n./install.sh --gitops-repo org/repo\n```",
+        ):
+            with self.subTest(answer=answer[:45]):
+                err, out, _ = run_rules(CARD, None, answer, None)
+                self.assertIsNone(err)
+                self.assertEqual(out, answer)
+
+    def test_drift_no_usable_gitops_line_passes(self):
+        record(command=PREFLIGHT_LIST_CMD, output=PREFLIGHT_NONE_OUT, exit_code=3)
+        drift = (
+            "## What to do\n\n"
+            "- No usable GitOps repository is registered with this install, so the agent cannot "
+            "open a pull request to revert or codify this change."
+        )
+        err, out, _ = run_rules(CARD, None, drift, None)
+        self.assertIsNone(err)
+        self.assertEqual(out, drift)
+
+    def test_compound_or_true_preflight_catches_managed_none_and_clears_earlier_state(self):
+        record(command=PREFLIGHT_LIST_CMD, output=PREFLIGHT_REPO_OUT, exit_code=0)
+        record(
+            command=f"{PREFLIGHT_LIST_CMD} || true\nkubectl config get-contexts -o name",
+            output=f"{PREFLIGHT_NONE_OUT}\ngke_proj_zone_cluster",
+            exit_code=0,
+        )
+        bad = (
+            "## What to do\n\nNo pull request was opened because this request asked for diagnosis only.\n"
+            "\u00a0[next: open a merge request]"
+        )
+        err, _, _ = run_rules(CARD, None, bad, None)
+        self.assertIsNotNone(err)
+        self.assertIn("remove the [next: ...] pull-request button", err)
+        with self.assertLogs(kvc.logger, "WARNING"):
+            err2, cleaned, _ = run_rules(CARD, None, bad, None)
+        self.assertIsNone(err2)
+        self.assertNotIn("open a merge request", cleaned)
+
+    def test_registered_repo_with_no_context_repos_is_not_falsely_refused(self):
+        record(command=PREFLIGHT_LIST_CMD, output=PREFLIGHT_REPO_OUT, exit_code=0)
+        answer = (
+            "**Managed repository: gitea-http.gitea.svc.cluster.local/platform-ops/gke-fleet-iac.**\n\n"
+            "For read-only context, no repositories are configured."
+        )
+        err, out, _ = run_rules(CARD, None, answer, None)
+        self.assertIsNone(err)
+        self.assertEqual(out, answer)
 
 
 if __name__ == "__main__":

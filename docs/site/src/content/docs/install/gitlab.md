@@ -60,13 +60,24 @@ a Kubernetes Secret in the agent's namespace. Nothing else ever holds it.
   [Cloud Router custom advertisements](https://cloud.google.com/network-connectivity/docs/router/how-to/advertising-overview),
   or masquerade it with
   [the IP masquerade agent](https://cloud.google.com/kubernetes-engine/docs/how-to/ip-masquerade-agent).
-- **An HTTPS proxy.** If the cluster reaches GitLab through an HTTPS proxy, set `HTTPS_PROXY`,
+- **An HTTPS proxy.** If the cluster reaches GitLab through an HTTPS proxy, set the chart value
+  `platformAgent.proxy` ([`spec.proxy`](/operator/platformagent-crd/#specproxy)). It
+  gives the proxy to the credential broker, which makes the GitLab calls, and keeps the
+  cluster's own addresses off it.
+- **An HTTPS proxy, by environment variable.** An install can instead set `HTTPS_PROXY`,
   and `NO_PROXY` with the cluster's own addresses (for example `.svc,.cluster.local` and the
   Kubernetes API address), in the chart value `platformAgent.deployment.env`. On the Terraform
-  install, set that value through `extra_helm_values`, as [Operator settings](/kube-agents/install/quickstart-gke/#operator-settings) shows for `install.sh`. Do not edit the
+  install, set that value through `extra_helm_values`, as [Operator settings](/install/quickstart-gke/#operator-settings) shows for `install.sh`. Do not edit the
   PlatformAgent's `spec.deployment.env` directly, because a chart apply can replace it. These
   variables reach the credential broker container: its GitLab API client and the git commands that
   it runs use them.
+
+  Literal proxy entries there also forward to `<name>-a2a-gateway` ([Guarantee and
+  limitation](/reference/credential-isolation/#guarantee-and-limitation)); `valueFrom`
+  entries are ignored. The gateway's in-cluster Kubernetes API and Google Chat/Teams relay clients
+  bypass proxy variables; admit the proxy host and port with a NetworkPolicy selecting
+  `app: <name>-a2a-gateway` where the CNI enforces egress policies.
+
 - **The installer host.** `install.sh` never connects to GitLab. The machine that runs it needs
   no route to the GitLab host and no trust for its certificate.
 - **The certificate.** On a self-managed instance, the broker must trust the certificate. A
@@ -184,7 +195,7 @@ For an instance behind a private CA, add `--gitops-ca-file`, as
 
 | Flag                    | `install.env` key                      | Meaning                                                                                                                                                                                                                                |
 | ----------------------- | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--gitops-forge`        | `GITOPS_FORGE`                         | `github` (default) or `gitlab`.                                                                                                                                                                                                        |
+| `--gitops-forge`        | `GITOPS_FORGE`                         | `github` (default) or `gitlab`. For Bitbucket, see [Bitbucket as the GitOps forge](/install/bitbucket/).                                                                                                                               |
 | `--gitops-host`         | `GITOPS_HOST`                          | The GitLab hostname, with no scheme, port or path. Omit it for gitlab.com. The installer refuses a GitHub host.                                                                                                                        |
 | `--gitops-repo`         | `GITOPS_REPO`                          | The project's full path, `group/project` or `group/subgroup/project`, or its `https://` URL on that host. `--gitops-org` is not used.                                                                                                  |
 | `--gitlab-token-file`   | _never recorded_                       | A file, `/dev/stdin` (not under `curl … \| bash`) or `<(command)` that holds the token. The installer checks a regular file before the apply, reads the token once after the apply, and writes it only into the Secret.                |
@@ -362,20 +373,20 @@ the command in [Rotating the token](#rotating-the-token) keeps the `read-token` 
 same command to replace the read token. The broker checks for the file on each clone, so the
 change needs no restart. kubelet can take about a minute to write the file.
 
-To check it, open the repository from the shell sandbox:
+To check it, copy the repository from the shell sandbox:
 
 ```bash
 kubectl exec -n kubeagents-system -c shell platform-agent-shell-0 -- \
-  python3 /opt/data/skills/inspect-repository/scripts/inspect_repository.py open \
-  --repo https://gitlab.example.com/platform/infra/terraform --depth 1
+  python3 /opt/data/skills/inspect-repository/scripts/inspect_repository.py clone \
+  --repo https://gitlab.example.com/platform/infra/terraform --into /tmp/read-token-check --force
 ```
 
-The answer has a `handle` and a `sha`. Close the workspace with `close --handle <handle>`. If
-the clone fails, the broker's log shows whether it had a read token:
+The answer has a `sha` and `"role": "context"`. If the copy fails, the broker's log shows
+whether it had a read token:
 
 ```bash
 kubectl logs -n kubeagents-system deploy/platform-agent-credential-proxy \
-  -c envoy-credential-proxy | grep "role=context"
+  -c envoy-credential-proxy | grep "snapshot credential.*role=context"
 ```
 
 A line that says the forge "has no usable read-only token" means that the `read-token` file is
@@ -541,7 +552,7 @@ Notes:
   Deleting the PlatformAgent or uninstalling the release leaves them. A full teardown that
   deletes the cluster deletes them too. On a cluster that the teardown keeps, delete the
   namespace, or only these Secrets with the command in
-  [What a teardown leaves](/kube-agents/install/uninstall/#what-a-teardown-leaves). That command reads the
+  [What a teardown leaves](/install/uninstall/#what-a-teardown-leaves). That command reads the
   Secret names and the namespace from `install.env`.
 - After an uninstall, revoke the token in GitLab, and the read token if you made one.
 
@@ -550,7 +561,7 @@ Notes:
 The fleet audits put their ledger issue and their fix merge requests in the `--gitops-repo`
 project, which the install declares with `role: gitops`. They never use a context repository. If
 you register a second project, for example a Terraform project as `managed`, the audits still use
-the `gitops` project. [Which repository gets the ledger](/kube-agents/concepts/declarative-workflow/#which-repository-gets-the-ledger)
+the `gitops` project. [Which repository gets the ledger](/concepts/declarative-workflow/#which-repository-gets-the-ledger)
 says how to change it, and what happens with several projects and no `role: gitops`, with no
 project, or with a project that the token cannot reach.
 
@@ -560,7 +571,7 @@ merge it, so the list must also hold the `--gitops-repo` project with `role: git
 not, the install loses that project. Use the forge name `gitlab`, which is the name that the
 installer gives the forge. On an install made with `install.sh`, put the list in the
 `TF_VAR_extra_helm_values` line in `install.env`, as
-[Operator settings](/kube-agents/install/quickstart-gke/#operator-settings) shows, and run
+[Operator settings](/install/quickstart-gke/#operator-settings) shows, and run
 `install.sh` again. If `install.env` already has that line, add the key to the same object,
 because a second line replaces the first. Replace `platform/infra/gitops` with your
 `--gitops-repo` project:
@@ -581,6 +592,24 @@ projects:
 kubectl get platformagent platform-agent -n kubeagents-system -o jsonpath='{.spec.integration.repositories}'
 ```
 
+## Auto-merge pipeline
+
+kube-agents never merges a merge request itself. On GitLab, a `/label` quick action in a comment or description anyone writes can set any label, so kube-agents never applies `kube-agents:auto-merge`, `kube-agents:would-auto-merge`, or `risk:*` labels there. Earned fix recipes such as `no-pdb` rely on the `kube-agents:auto-merge` label and therefore stay human-reviewed on GitLab.
+
+Text kube-agents writes to GitLab, in merge request and issue descriptions and comments, has every line that starts with `/` moved one space in. GitLab shows such a line as text and doesn't run it as a quick action. Inside a code block the extra space shows.
+
+For risk-gated `max_risk` rules under `KUBEAGENTS_AUTOMERGE=on` and `KUBEAGENTS_AUTOMERGE_MAX_RISK` (`low` or `medium`), the credential broker posts a SHA-bound `kube-agents/auto-merge` commit status alongside `kube-agents/risk` on the merge request head commit. Your GitLab CI pipeline can merge on that commit status in a dedicated zero-approval `dev` or `test` project.
+
+The repository includes a reference pipeline at [`docs/samples/gitlab-ci-automerge.yml`](https://github.com/gke-labs/kube-agents/blob/main/docs/samples/gitlab-ci-automerge.yml). Host it in a separate protected CI repository via GitLab's external CI/CD configuration file setting (or a Pipeline Execution Policy) so merge request branches cannot edit the pipeline definition. Set the project's merge method to **Fast-forward merge** or **Merge commit with semi-linear history** (or enable Merge Trains) so GitLab enforces an up-to-date target branch at merge time. The sample checks the live merge request head SHA and target branch base SHA, and confirms the latest `kube-agents/auto-merge` commit status by kube-agents' token user is `success`. It also verifies commit authorship, refuses `.kube-agents/`, `.gitlab-ci.yml`, `.gitlab-ci.yaml`, and `.gitlab/` changes, and triggers GitLab auto-merge pinned to `sha`.
+
+Configure three CI/CD variables on that dedicated non-production project:
+
+- `GITLAB_AUTOMERGE_TOKEN` (Masked, Environment scope: `automerge`): a Project Access Token scoped only to that project, with the Maintainer role and `api` scope. Keep it separate from kube-agents' Developer token. Do not mark it Protected because `platform-agent/*` branches must stay unprotected for kube-agents to push. Scope it to environment `automerge` (not `All`) so validation jobs running merge-request code or plugins cannot read the token; only `kube-agents-automerge` declares `environment: automerge`.
+- `KUBE_AGENTS_BOT_USERNAME`: the GitLab username returned by `GET /api/v4/user` for kube-agents' token.
+- `KUBE_AGENTS_GIT_EMAILS`: optional comma-separated override if you changed `CREDENTIAL_PROXY_GIT_AUTHOR_EMAIL` (`platform-agent@kube-agents.invalid`) or `KUBE_AGENTS_VCS_AUTHOR_EMAIL` (`kube-agents@users.noreply.invalid`).
+
+GitLab 17.11 and later accept `"auto_merge": true` on the merge endpoint; on GitLab 16.11 through 17.10, use `"merge_when_pipeline_succeeds": true` instead. See [Automation rules file](/reference/automation-rules/) for the `.kube-agents/automation.yaml` format and switch settings.
+
 ## Limits
 
 - The skills read GitLab entries in `managed_repos`, but only GitHub entries in `context_repos`.
@@ -595,5 +624,5 @@ The installer writes the forge into the `PlatformAgent` as `spec.integration.for
 `spec.integration.repositories`, not the `github` alias: one forge with `provider: gitlab`,
 your host and the Secret as its `credentialsRef`, the CA Secret as its
 `caBundleRef` when `--gitops-ca-file` gave one, and the project as the `gitops`
-repository. The [PlatformAgent CRD reference](/kube-agents/operator/platformagent-crd/)
+repository. The [PlatformAgent CRD reference](/operator/platformagent-crd/)
 describes those fields, and a GitLab forge's limits, in full.

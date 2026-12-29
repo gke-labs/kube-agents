@@ -16,7 +16,7 @@ func TestCardStopResultNamesWhatDidNotStop(t *testing.T) {
 	}`), &r); err != nil {
 		t.Fatal(err)
 	}
-	out := cardStopResult(&r)
+	out := cardStopResult(&r, nil)
 	if out.Failed != 1 || out.Pending != 1 || out.Unresolved != 1 {
 		t.Fatalf("counts changed: %+v", out)
 	}
@@ -35,7 +35,7 @@ func TestCardStopResultNamesWhatDidNotStop(t *testing.T) {
 }
 
 func TestCardStopResultWithNothingUnstoppedNamesNone(t *testing.T) {
-	if out := cardStopResult(&cardStopResponse{}); out.NotStopped != nil {
+	if out := cardStopResult(&cardStopResponse{}, nil); out.NotStopped != nil {
 		t.Fatalf("an answer with every card stopped named some: %+v", out.NotStopped)
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -37,13 +38,29 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// Anything but an exact "true" leaves the door shut, the inject backend's
-// rule: a typo must not open a door.
-func TestTheMCPDoorFlagFailsShut(t *testing.T) {
-	for value, want := range map[string]bool{"true": true, "": false, "TRUE": false, "1": false, "yes": false, " true": false} {
+// The MCP server is on by default when A2A_MCP_DOOR is unset or empty, follows
+// strconv.ParseBool when set, and fails closed (off, logged once) on an
+// unparseable value.
+func TestTheMCPDoorEnvVar(t *testing.T) {
+	for value, want := range map[string]bool{
+		"": true, " \n\t ": true,
+		"true": true, "TRUE": true, "True": true, " true\n": true, "1": true, "t": true, "T": true,
+		"false": false, "FALSE": false, "False": false, " false\n": false, "0": false, "f": false, "F": false,
+		"no": false, "off": false, "yes": false, "on": false, "bogus": false, " bogus ": false,
+	} {
 		t.Setenv(a2aMCPDoorEnvVar, value)
 		if got := a2aMCPDoorEnabled(); got != want {
 			t.Errorf("%s=%q: enabled = %v, want %v", a2aMCPDoorEnvVar, value, got, want)
+		}
+	}
+	for _, valid := range []string{"", "true", "TRUE", "1", "false", "FALSE", "0"} {
+		if _, logged := a2aRefusedMCPDoorValues.Load(valid); logged {
+			t.Errorf("valid %s=%q was logged as unparseable", a2aMCPDoorEnvVar, valid)
+		}
+	}
+	for _, bad := range []string{"no", "off", "bogus"} {
+		if _, logged := a2aRefusedMCPDoorValues.Load(bad); !logged {
+			t.Errorf("unparseable %s=%q was not logged", a2aMCPDoorEnvVar, bad)
 		}
 	}
 }
@@ -73,19 +90,16 @@ func TestTheBusFenceAdmitsTheMCPServerOnlyUnderItsFlag(t *testing.T) {
 		return false
 	}
 
-	t.Setenv(a2aMCPDoorEnvVar, "")
+	t.Setenv(a2aMCPDoorEnvVar, "false")
 	off := buildA2ANATSNetworkPolicy(agent)
-	if admits(off, a2aNATSClientPort) || admits(off, a2aNATSWebSocketPort) {
+	if admits(off, a2aNATSClientPort) {
 		t.Error("the bus fence admits the MCP pod with the flag off")
 	}
 
-	t.Setenv(a2aMCPDoorEnvVar, "true")
+	t.Setenv(a2aMCPDoorEnvVar, "")
 	on := buildA2ANATSNetworkPolicy(agent)
 	if !admits(on, a2aNATSClientPort) {
 		t.Error("the bus fence does not admit the MCP pod on 4222 with the flag on")
-	}
-	if admits(on, a2aNATSWebSocketPort) {
-		t.Error("the bus fence admits the MCP pod on 9222; the console is that listener's one peer")
 	}
 }
 
@@ -104,8 +118,8 @@ func TestBuildA2AMCPDeployment(t *testing.T) {
 		t.Fatalf("containers = %d, want 1", len(pod.Containers))
 	}
 	c := pod.Containers[0]
-	if c.Image != a2aConsoleImage() || len(c.Command) != 1 || c.Command[0] != a2aMCPCommand {
-		t.Errorf("image %q command %v, want the console image running %s", c.Image, c.Command, a2aMCPCommand)
+	if c.Image != a2aToolsImage() || len(c.Command) != 1 || c.Command[0] != a2aMCPCommand {
+		t.Errorf("image %q command %v, want the tools image running %s", c.Image, c.Command, a2aMCPCommand)
 	}
 
 	env := map[string]string{}
@@ -121,8 +135,11 @@ func TestBuildA2AMCPDeployment(t *testing.T) {
 	if env[a2aNATSCAFileEnv] != a2aNATSCAFile() {
 		t.Errorf("%s = %q, want %q", a2aNATSCAFileEnv, env[a2aNATSCAFileEnv], a2aNATSCAFile())
 	}
-	if env[a2aMCPEnvBusUser] != a2aConsoleConfUser {
-		t.Errorf("bus user = %q, want the console principal", env[a2aMCPEnvBusUser])
+	if env[a2aMCPEnvBusUser] != a2aConsoleMCPUser {
+		t.Errorf("bus user = %q, want the console-mcp principal", env[a2aMCPEnvBusUser])
+	}
+	if want := path.Join(a2aMCPBusKeyMountDir, a2aConsoleMCPPasswordKey); env[a2aMCPEnvPasswordFile] != want {
+		t.Errorf("%s = %q, want %q", a2aMCPEnvPasswordFile, env[a2aMCPEnvPasswordFile], want)
 	}
 
 	// Every file the server reads sits in a mount of this pod.
@@ -149,17 +166,19 @@ func TestBuildA2AMCPDeployment(t *testing.T) {
 	if window := sp.PeriodSeconds * sp.FailureThreshold; window < 120 {
 		t.Errorf("the startup probe allows %ds for the first bus connect, want minutes", window)
 	}
+	assertWriterEphemeral(t, "a2a mcp container", c, emptyDirLogsAllowance)
 }
 
-// The creds Secret holds every static user's password. The MCP pod gets the
-// console's and nothing else, and its only other Secret is its own token.
-// With broker access on (A2A_MCP_DOOR=true on a next install) it also holds
+// The creds Secret holds every static user's password. The MCP pod gets its
+// own, console-mcp's, and nothing else, and its only other Secret is its own
+// token.
+// With broker access on (the default; off at A2A_MCP_DOOR=false) it also holds
 // exactly one projected token, for the broker's mcp audience and nothing else;
 // with it off, none.
-func TestTheMCPPodHoldsTheConsolePasswordAndItsOwnTokenOnly(t *testing.T) {
+func TestTheMCPPodHoldsItsBusPasswordAndItsOwnTokenOnly(t *testing.T) {
 	for _, brokerOn := range []bool{false, true} {
 		t.Run(map[bool]string{false: "broker access off", true: "broker access on"}[brokerOn], func(t *testing.T) {
-			t.Setenv(a2aMCPDoorEnvVar, map[bool]string{false: "", true: "true"}[brokerOn])
+			t.Setenv(a2aMCPDoorEnvVar, map[bool]string{false: "false", true: ""}[brokerOn])
 			agent := a2aTestAgent()
 			pod := buildA2AMCPDeployment(agent).Spec.Template.Spec
 			secrets := map[string]*corev1.SecretVolumeSource{}
@@ -175,7 +194,7 @@ func TestTheMCPPodHoldsTheConsolePasswordAndItsOwnTokenOnly(t *testing.T) {
 			if len(secrets) != 2 {
 				t.Fatalf("secret volumes = %v, want the creds Secret and the token Secret", secrets)
 			}
-			for name, key := range map[string]string{a2aCredsSecretName(agent): a2aConsolePasswordKey, a2aMCPAccessName(agent): a2aMCPAccessKey} {
+			for name, key := range map[string]string{a2aCredsSecretName(agent): a2aConsoleMCPPasswordKey, a2aMCPAccessName(agent): a2aMCPAccessKey} {
 				src := secrets[name]
 				if src == nil {
 					t.Errorf("no volume from Secret %s", name)
@@ -358,11 +377,11 @@ func TestTheMCPTokenIsMintedOnceAndNeverAdopted(t *testing.T) {
 	// ours: the removal skips it rather than failing the whole reconcile,
 	// and leaves it alone.
 	t.Run("with the flag off an unowned Secret is skipped, not fatal", func(t *testing.T) {
-		t.Setenv(a2aMCPDoorEnvVar, "")
+		t.Setenv(a2aMCPDoorEnvVar, "false")
 		squatter := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: a2aMCPAccessName(agent), Namespace: agent.Namespace},
 			Data: map[string][]byte{a2aMCPAccessKey: []byte("chosen-by-someone-else")}}
 		r, cl := mcpTestReconciler(t, squatter)
-		if _, err := r.reconcileA2AMCP(ctx, agent); err != nil {
+		if _, err := r.reconcileA2AMCP(ctx, agent, false); err != nil {
 			t.Fatalf("an unowned Secret under the reserved name stopped the reconcile: %v", err)
 		}
 		if got, err := readMCPToken(t, cl); err != nil || string(got.Data[a2aMCPAccessKey]) != "chosen-by-someone-else" {
@@ -404,8 +423,8 @@ func TestTheMCPServerComesAndGoesWithItsFlag(t *testing.T) {
 		return err == nil
 	}
 
-	t.Setenv(a2aMCPDoorEnvVar, "true")
-	if _, err := r.reconcileA2AMCP(ctx, agent); err != nil {
+	t.Setenv(a2aMCPDoorEnvVar, "")
+	if _, err := r.reconcileA2AMCP(ctx, agent, false); err != nil {
 		t.Fatal(err)
 	}
 	// The fence is reconcileA2ANetworkFences's; applied here as that pass
@@ -425,8 +444,8 @@ func TestTheMCPServerComesAndGoesWithItsFlag(t *testing.T) {
 		t.Fatal("the MCP server's objects are not all there with the flag on")
 	}
 
-	t.Setenv(a2aMCPDoorEnvVar, "")
-	if _, err := r.reconcileA2AMCP(ctx, agent); err != nil {
+	t.Setenv(a2aMCPDoorEnvVar, "false")
+	if _, err := r.reconcileA2AMCP(ctx, agent, false); err != nil {
 		t.Fatal(err)
 	}
 	for name, obj := range map[string]client.Object{
@@ -490,12 +509,12 @@ func TestTheMCPFenceWaitsForThePodToGo(t *testing.T) {
 // ours either: with no MCP pod left, the removal skips it rather than
 // failing the reconcile, and leaves it standing.
 func TestTheFlagOffMCPRemovalSkipsAnUnownedFence(t *testing.T) {
-	t.Setenv(a2aMCPDoorEnvVar, "")
+	t.Setenv(a2aMCPDoorEnvVar, "false")
 	ctx := context.Background()
 	agent := a2aTestAgent()
 	squatter := buildA2AMCPNetworkPolicy(agent)
 	r, cl := mcpTestReconciler(t, squatter)
-	if _, err := r.reconcileA2AMCP(ctx, agent); err != nil {
+	if _, err := r.reconcileA2AMCP(ctx, agent, false); err != nil {
 		t.Fatalf("an unowned NetworkPolicy under the fence's name stopped the reconcile: %v", err)
 	}
 	if err := cl.Get(ctx, client.ObjectKeyFromObject(squatter), &networkingv1.NetworkPolicy{}); err != nil {
@@ -547,7 +566,7 @@ func TestTheMCPRemovalReadsEachObjectOnce(t *testing.T) {
 func TestTheMCPPodCarriesNoOtherCredential(t *testing.T) {
 	for _, brokerOn := range []bool{false, true} {
 		t.Run(map[bool]string{false: "broker access off", true: "broker access on"}[brokerOn], func(t *testing.T) {
-			t.Setenv(a2aMCPDoorEnvVar, map[bool]string{false: "", true: "true"}[brokerOn])
+			t.Setenv(a2aMCPDoorEnvVar, map[bool]string{false: "false", true: ""}[brokerOn])
 			agent := a2aTestAgent()
 			pod := buildA2AMCPDeployment(agent).Spec.Template.Spec
 			if len(pod.Containers) != 1 || len(pod.InitContainers) != 0 || len(pod.EphemeralContainers) != 0 {
@@ -575,12 +594,41 @@ func TestTheMCPPodCarriesNoOtherCredential(t *testing.T) {
 	}
 }
 
+// A model drives the MCP server, so the console password, whose holder can
+// publish on chat.console.*.confirm, must not reach its pod through env
+// either: TestTheMCPPodHoldsItsBusPasswordAndItsOwnTokenOnly pins the
+// volumes and TestTheMCPPodCarriesNoOtherCredential refuses envFrom, and this
+// covers what neither does, an env value naming the console password key, an
+// env valueFrom reading it, and a bus user of console, on every container,
+// with broker access on and off.
+func TestTheMCPPodEnvCarriesNoConsolePassword(t *testing.T) {
+	for _, brokerOn := range []bool{false, true} {
+		t.Run(map[bool]string{false: "broker access off", true: "broker access on"}[brokerOn], func(t *testing.T) {
+			t.Setenv(a2aMCPDoorEnvVar, map[bool]string{false: "false", true: ""}[brokerOn])
+			pod := buildA2AMCPDeployment(a2aTestAgent()).Spec.Template.Spec
+			for _, c := range append(slices.Clone(pod.InitContainers), pod.Containers...) {
+				for _, e := range c.Env {
+					if strings.Contains(e.Value, a2aConsolePasswordKey) {
+						t.Errorf("container %s env %s = %q names the console password", c.Name, e.Name, e.Value)
+					}
+					if e.Name == a2aMCPEnvBusUser && e.Value == a2aConsoleConfUser {
+						t.Errorf("container %s logs in as the console user", c.Name)
+					}
+					if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && e.ValueFrom.SecretKeyRef.Key == a2aConsolePasswordKey {
+						t.Errorf("container %s env %s reads the console password", c.Name, e.Name)
+					}
+				}
+			}
+		})
+	}
+}
+
 // The MCP server's turns go through the gateway's console door. Every next
 // gateway runs on the console door (#3747), so the MCP flag adds nothing to
 // the gateway; what it must not do is add the console door a second time.
 func TestTheMCPDoorLeavesTheGatewaysConsoleDoorAlone(t *testing.T) {
 	agent := a2aTestAgent()
-	for _, flag := range []string{"", "true"} {
+	for _, flag := range []string{"false", "", "true"} {
 		t.Setenv(a2aMCPDoorEnvVar, flag)
 		n, value := 0, ""
 		for _, c := range buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers {
@@ -605,7 +653,7 @@ func TestTheMCPDoorLeavesTheGatewaysConsoleDoorAlone(t *testing.T) {
 func TestTheMCPGoMemLimitIs85PercentOfTheContainerLimit(t *testing.T) {
 	for _, brokerOn := range []bool{false, true} {
 		t.Run(map[bool]string{false: "broker access off", true: "broker access on"}[brokerOn], func(t *testing.T) {
-			t.Setenv(a2aMCPDoorEnvVar, map[bool]string{false: "", true: "true"}[brokerOn])
+			t.Setenv(a2aMCPDoorEnvVar, map[bool]string{false: "false", true: ""}[brokerOn])
 			pod := buildA2AMCPDeployment(a2aTestAgent()).Spec.Template.Spec
 			if len(pod.Containers) != 1 {
 				t.Fatalf("%d containers; want one", len(pod.Containers))

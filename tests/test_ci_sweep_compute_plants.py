@@ -2,12 +2,17 @@
 
 Verifies that:
 1. Resource identification strictly matches the fixed description prefix
-   ("kube-agents-bench plant") with age gating rooted on the parent VPC network
+   ("kube-agents-bench plant"), or the managed-by=kube-agents-bench label where
+   the kind takes one, with age gating rooted on the parent plant object
    (and standalone/orphan resources).
-2. Deletion order is strictly dependency-ordered:
+2. Deletion order, a kind before whatever it holds: clusters, then consumer
+   forwarding rules -> service attachments -> producer forwarding rules ->
+   backend services -> health checks (ChainSweepTest), then
    Addresses -> Subnets -> Networks, then alert policies labelled
    managed-by=kube-agents-bench (#3797), gated on their own creation time.
-3. Regional vs global addresses are correctly scoped.
+   Instances, security policies, routers and peerings slot into that order
+   where what they hold allows (NetworkingPlantSweepTest).
+3. Regional vs global addresses, rules, backend services and health checks are correctly scoped.
 4. Dry-run runs list commands and invokes no delete commands.
 5. Failures (list error, delete failure) are handled and reported without unhandled crashes.
 6. Boskos pool walk, stranded resets, and report generation follow repository standards.
@@ -24,6 +29,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from tests.testing import termination_handlers
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _MODULE_PATH = _REPO_ROOT / "hack" / "ci_sweep_compute_plants.py"
 
@@ -33,6 +40,15 @@ if _spec is None or _spec.loader is None:
 sweep = importlib.util.module_from_spec(_spec)
 sys.modules["ci_sweep_compute_plants"] = sweep
 _spec.loader.exec_module(sweep)
+
+
+def setUpModule():
+    global _TERMINATION_HANDLERS
+    _TERMINATION_HANDLERS = termination_handlers.install()
+
+
+def tearDownModule():
+    _TERMINATION_HANDLERS.uninstall()
 
 
 class MatchesPlantDescriptionTest(unittest.TestCase):
@@ -949,7 +965,7 @@ class AlertPolicySweepTest(unittest.TestCase):
         commands_run = []
         sweep.sweep_project("p", runner=self.runner_for([], commands_run), now=self.now)
         kinds = [cmd[1] for cmd in commands_run if "list" in cmd]
-        self.assertEqual(kinds, ["compute", "compute", "compute", "monitoring"])
+        self.assertEqual(kinds, ["container"] + ["compute"] * 10 + ["monitoring"])
         self.assertEqual(
             commands_run[-1], ["gcloud", "monitoring", "policies", "list", "--project=p", "--format=json"])
 
@@ -982,8 +998,8 @@ class AlertPolicySweepTest(unittest.TestCase):
             sweep.sweep_project("p", runner=runner, now=self.now)
         self.assertIn("alert_policies: list (could not list alert policies in p: denied)", str(ctx.exception))
         self.assertEqual(ctx.exception.deleted["networks"], ["bench-vpc-1"])
-        self.assertEqual(sweep._counts(ctx.exception.deleted), {"addresses": 0, "subnets": 0, "networks": 1, "alert_policies": 0})
-        self.assertEqual([cmd[1] for cmd in commands_run if "list" in cmd], ["compute"] * 3 + ["monitoring"])
+        self.assertEqual(sweep._counts(ctx.exception.deleted), {**_zero_counts(), "networks": 1})
+        self.assertEqual([cmd[1] for cmd in commands_run if "list" in cmd], ["container"] + ["compute"] * 10 + ["monitoring"])
 
     def test_nine_fractional_digit_creation_time_is_gated_by_age(self):
         # A protobuf Timestamp as the Monitoring API writes it; fromisoformat
@@ -1008,11 +1024,665 @@ class AlertPolicySweepTest(unittest.TestCase):
     def test_counts_include_policies_and_tolerate_the_old_shape(self):
         self.assertEqual(
             sweep._counts({"addresses": [], "subnets": [], "networks": [], "alert_policies": ["111"]}),
-            {"addresses": 0, "subnets": 0, "networks": 0, "alert_policies": 1})
+            {**_zero_counts(), "alert_policies": 1})
         self.assertEqual(
             sweep._counts({"addresses": ["a"], "subnets": [], "networks": []}),
-            {"addresses": 1, "subnets": 0, "networks": 0, "alert_policies": 0})
+            {**_zero_counts(), "addresses": 1})
         self.assertIsNone(sweep._counts({"addresses": [], "subnets": [], "networks": []}))
+
+
+def _zero_counts():
+    return {key: 0 for key in sweep.KIND_KEYS}
+
+
+REGION = "https://www.googleapis.com/compute/v1/projects/p/regions/us-central1"
+NETWORK_URL = "https://www.googleapis.com/compute/v1/projects/p/global/networks/"
+PLANT = "kube-agents-bench plant (networking-psc-routing-deadlock-baseline); safe to delete when no eval run holds the infra lock"
+LABELS = {"managed-by": "kube-agents-bench", "build-id": "7"}
+
+
+class ChainSweepTest(unittest.TestCase):
+    """The five kinds a per-run PSC plant and a cluster plant leave: clusters first, then
+    the load-balancing chain in the order each link holds the next, each by
+    its rule-8 mark, nothing else touched."""
+
+    def setUp(self):
+        self.now = datetime(2026, 11, 10, 12, 0, 0, tzinfo=timezone.utc)
+        self.old_ts = (self.now - timedelta(hours=6)).isoformat()
+        self.young_ts = (self.now - timedelta(minutes=10)).isoformat()
+        self.recent_ts = (self.now - timedelta(hours=1)).isoformat()
+
+    def chain(self, ts, network_ts=None):
+        """The S31 stack's objects: producer and consumer networks, the chain between them."""
+        network_ts = network_ts or ts
+        return {
+            "clusters": [{
+                "name": "ka-bench-s27-7", "location": "us-central1-a", "status": "RUNNING",
+                "resourceLabels": {"managed-by": "kube-agents-bench"}, "createTime": ts,
+                "nodeConfig": {"serviceAccount": "gke-nodes-ka-bench-s-ab12cd@p.iam.gserviceaccount.com"},
+            }],
+            "networks": [
+                {"name": "psc-producer", "description": PLANT, "creationTimestamp": network_ts},
+                {"name": "psc-consumer", "description": PLANT, "creationTimestamp": network_ts},
+            ],
+            "subnets": [
+                {"name": "psc-producer-sub", "description": PLANT, "creationTimestamp": ts, "region": REGION,
+                 "network": NETWORK_URL + "psc-producer"},
+                {"name": "psc-nat", "description": PLANT, "creationTimestamp": ts, "region": REGION,
+                 "network": NETWORK_URL + "psc-producer"},
+                {"name": "psc-consumer-sub", "description": PLANT, "creationTimestamp": ts, "region": REGION,
+                 "network": NETWORK_URL + "psc-consumer"},
+            ],
+            "addresses": [{
+                "name": "psc-endpoint-ip", "description": PLANT, "labels": LABELS, "creationTimestamp": ts,
+                "region": REGION, "network": NETWORK_URL + "psc-consumer",
+                "subnetwork": REGION + "/subnetworks/psc-consumer-sub",
+            }],
+            "forwarding-rules": [
+                {"name": "psc-endpoint", "description": PLANT, "labels": LABELS, "creationTimestamp": ts,
+                 "region": REGION, "network": NETWORK_URL + "psc-consumer",
+                 "target": REGION + "/serviceAttachments/psc-sa"},
+                {"name": "psc-producer-fr", "description": PLANT, "labels": LABELS, "creationTimestamp": ts,
+                 "region": REGION, "network": NETWORK_URL + "psc-producer",
+                 "loadBalancingScheme": "INTERNAL", "backendService": REGION + "/backendServices/psc-bs"},
+            ],
+            "service-attachments": [{
+                "name": "psc-sa", "description": PLANT, "creationTimestamp": ts, "region": REGION,
+                "targetService": REGION + "/forwardingRules/psc-producer-fr",
+            }],
+            "backend-services": [{
+                "name": "psc-bs", "description": PLANT, "creationTimestamp": ts, "region": REGION,
+                "network": NETWORK_URL + "psc-producer", "loadBalancingScheme": "INTERNAL",
+                "healthChecks": [REGION + "/healthChecks/psc-hc"],
+            }],
+            "health-checks": [{
+                "name": "psc-hc", "description": PLANT, "creationTimestamp": ts, "region": REGION,
+            }],
+        }
+
+    def runner_for(self, listed, commands_run, refuse=(), delete_rc=0):
+        """A gcloud that lists `listed` by kind and refuses the kinds in `refuse`."""
+        def mock_runner(cmd, capture_output=True, text=True, check=False):
+            commands_run.append(cmd)
+            if "list" in cmd:
+                if cmd[1] == "container":
+                    kind = "clusters"
+                elif cmd[1] == "monitoring":
+                    kind = "policies"
+                elif cmd[2] == "networks" and cmd[3] == "subnets":
+                    kind = "subnets"
+                else:
+                    kind = cmd[2]
+                if kind in refuse:
+                    return mock.Mock(returncode=1, stdout="", stderr="denied")
+                return mock.Mock(returncode=0, stdout=json.dumps(listed.get(kind, [])), stderr="")
+            return mock.Mock(returncode=delete_rc, stdout="", stderr="boom" if delete_rc else "")
+        return mock_runner
+
+    def test_clusters_then_the_psc_chain_go_before_the_four_kinds(self):
+        commands_run = []
+        res = sweep.sweep_project(
+            "p", max_age_hours=4.0, runner=self.runner_for(self.chain(self.old_ts), commands_run), now=self.now)
+        deletes = [cmd for cmd in commands_run if "delete" in cmd]
+        self.assertEqual(deletes[:6], [
+            ["gcloud", "container", "clusters", "delete", "ka-bench-s27-7",
+             "--project=p", "--location=us-central1-a", "--async", "--quiet"],
+            ["gcloud", "compute", "forwarding-rules", "delete", "psc-endpoint", "--project=p", "--region=us-central1", "--quiet"],
+            ["gcloud", "compute", "service-attachments", "delete", "psc-sa", "--project=p", "--region=us-central1", "--quiet"],
+            ["gcloud", "compute", "forwarding-rules", "delete", "psc-producer-fr", "--project=p", "--region=us-central1", "--quiet"],
+            ["gcloud", "compute", "backend-services", "delete", "psc-bs", "--project=p", "--region=us-central1", "--quiet"],
+            ["gcloud", "compute", "health-checks", "delete", "psc-hc", "--project=p", "--region=us-central1", "--quiet"],
+        ])
+        self.assertEqual([cmd[2] for cmd in deletes[6:]], ["addresses", "networks", "networks", "networks", "networks", "networks"])
+        self.assertEqual(res["clusters"], ["ka-bench-s27-7"])
+        self.assertEqual(res["forwarding_rules"], ["psc-endpoint", "psc-producer-fr"])
+        self.assertEqual(res["service_attachments"], ["psc-sa"])
+        self.assertEqual(res["backend_services"], ["psc-bs"])
+        self.assertEqual(res["health_checks"], ["psc-hc"])
+        self.assertEqual(res["networks"], ["psc-producer", "psc-consumer"])
+        self.assertEqual(res[sweep.ORPHANED_ACCOUNTS_KEY], ["gke-nodes-ka-bench-s-ab12cd@p.iam.gserviceaccount.com"])
+        self.assertEqual([cmd[1] for cmd in commands_run if "list" in cmd], ["container"] + ["compute"] * 10 + ["monitoring"])
+
+    def test_unmarked_endpoints_young_plants_and_a_deleting_cluster_survive(self):
+        """The mark comes before every other rule: an unmarked object on a selected
+        plant network, a cluster with another managed-by value, and the fleet's
+        standing objects survive; only the old plant network itself goes."""
+        listed = {
+            "networks": [{"name": "psc-producer", "description": PLANT, "creationTimestamp": self.old_ts}],
+            "clusters": [
+                {"name": "agent-harness-dev-cluster", "location": "us-central1", "status": "RUNNING",
+                 "resourceLabels": None, "createTime": self.old_ts, "nodeConfig": {"serviceAccount": "default"}},
+                # The seeded fleet's shape: the key is there, the value is another product's.
+                {"name": "seeded-b", "location": "us-central1-a", "status": "RUNNING",
+                 "resourceLabels": {"managed-by": "kube-agents-seeded-fleet", "environment": "seeded"},
+                 "createTime": self.old_ts},
+                {"name": "ka-bench-young", "location": "us-central1-a", "status": "RUNNING",
+                 "resourceLabels": {"managed-by": "kube-agents-bench"}, "createTime": self.recent_ts},
+                {"name": "ka-bench-going", "location": "us-central1-a", "status": "STOPPING",
+                 "resourceLabels": {"managed-by": "kube-agents-bench"}, "createTime": self.old_ts},
+            ],
+            "forwarding-rules": [
+                # An Autopilot cluster's own PSC endpoint: no description, no labels.
+                {"name": "gk3-agent-harness-dev-cluster-4753b4b0-f29b28c8-pe", "creationTimestamp": self.old_ts,
+                 "region": REGION, "network": NETWORK_URL + "default",
+                 "target": "https://www.googleapis.com/compute/v1/projects/a4f8a8f2f677f5af0p-tp/regions/us-central1/serviceAttachments/gke-sa"},
+                # A plant rule under no plant network, younger than the gate.
+                {"name": "psc-endpoint", "description": PLANT, "labels": LABELS, "creationTimestamp": self.recent_ts,
+                 "region": REGION, "network": NETWORK_URL + "default", "target": REGION + "/serviceAttachments/x"},
+                # An unmarked rule on the selected plant network: the mark decides, not the parent.
+                {"name": "shared-fr", "creationTimestamp": self.old_ts, "region": REGION,
+                 "network": NETWORK_URL + "psc-producer", "backendService": REGION + "/backendServices/shared-bs"},
+            ],
+            # The seeded fleet's standing objects, and an unmarked one on the plant network: no description.
+            "backend-services": [
+                {"name": "drain-timeout-seeded-b", "creationTimestamp": self.old_ts,
+                 "healthChecks": ["https://www.googleapis.com/compute/v1/projects/p/global/healthChecks/drain-timeout-seeded-b"]},
+                {"name": "shared-bs", "creationTimestamp": self.old_ts, "region": REGION, "network": NETWORK_URL + "psc-producer"},
+            ],
+            "health-checks": [{"name": "drain-timeout-seeded-b", "creationTimestamp": self.old_ts}],
+        }
+        commands_run = []
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            res = sweep.sweep_project("p", max_age_hours=4.0, runner=self.runner_for(listed, commands_run), now=self.now)
+        self.assertEqual([cmd for cmd in commands_run if "delete" in cmd], [
+            ["gcloud", "compute", "networks", "delete", "psc-producer", "--project=p", "--quiet"]])
+        self.assertEqual({key: value for key, value in res.items() if value}, {"networks": ["psc-producer"]})
+        self.assertIn("skipping cluster ka-bench-going: already deleting", out.getvalue())
+
+    def test_a_rule_marked_by_the_label_alone_is_a_plant(self):
+        listed = {"forwarding-rules": [{"name": "labelled-fr", "labels": LABELS, "creationTimestamp": self.old_ts,
+                                        "region": REGION, "network": NETWORK_URL + "default"}]}
+        commands_run = []
+        res = sweep.sweep_project("p", max_age_hours=4.0, runner=self.runner_for(listed, commands_run), now=self.now)
+        self.assertEqual(res["forwarding_rules"], ["labelled-fr"])
+
+    def test_a_selected_network_takes_its_young_chain_and_a_young_network_protects_it(self):
+        commands_run = []
+        res = sweep.sweep_project(
+            "p", max_age_hours=4.0,
+            runner=self.runner_for(self.chain(self.young_ts, network_ts=self.old_ts), commands_run), now=self.now)
+        self.assertEqual(res["forwarding_rules"], ["psc-endpoint", "psc-producer-fr"])
+        self.assertEqual(res["service_attachments"], ["psc-sa"])
+        self.assertEqual(res["backend_services"], ["psc-bs"])
+        self.assertEqual(res["health_checks"], ["psc-hc"])
+        self.assertEqual(res["networks"], ["psc-producer", "psc-consumer"])
+
+        commands_run = []
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            res = sweep.sweep_project(
+                "p", max_age_hours=4.0,
+                runner=self.runner_for(self.chain(self.old_ts, network_ts=self.recent_ts), commands_run), now=self.now)
+        self.assertEqual([cmd for cmd in commands_run if "delete" in cmd and cmd[1] == "compute"], [])
+        for line in (
+            "skipping forwarding rule psc-endpoint: parent plant psc-consumer is younger than 4.0h",
+            "skipping forwarding rule psc-producer-fr: parent plant psc-producer is younger than 4.0h",
+            "skipping service attachment psc-sa: parent plant psc-producer-fr is younger than 4.0h",
+            "skipping backend service psc-bs: parent plant psc-producer is younger than 4.0h",
+            "skipping health check psc-hc: parent plant psc-bs is younger than 4.0h",
+        ):
+            self.assertIn(line, out.getvalue())
+        self.assertEqual(res["clusters"], ["ka-bench-s27-7"])
+
+    def test_global_rule_backend_service_and_health_check_use_global(self):
+        listed = {
+            "forwarding-rules": [{"name": "ext-fr", "description": PLANT, "creationTimestamp": self.old_ts,
+                                  "target": "https://www.googleapis.com/compute/v1/projects/p/global/targetHttpProxies/ext"}],
+            "backend-services": [{"name": "ext-bs", "description": PLANT, "creationTimestamp": self.old_ts,
+                                  "healthChecks": ["https://www.googleapis.com/compute/v1/projects/p/global/healthChecks/ext-hc"]}],
+            "health-checks": [{"name": "ext-hc", "description": PLANT, "creationTimestamp": self.old_ts}],
+        }
+        commands_run = []
+        sweep.sweep_project("p", max_age_hours=4.0, runner=self.runner_for(listed, commands_run), now=self.now)
+        self.assertEqual([cmd for cmd in commands_run if "delete" in cmd], [
+            ["gcloud", "compute", "forwarding-rules", "delete", "ext-fr", "--project=p", "--global", "--quiet"],
+            ["gcloud", "compute", "backend-services", "delete", "ext-bs", "--project=p", "--global", "--quiet"],
+            ["gcloud", "compute", "health-checks", "delete", "ext-hc", "--project=p", "--global", "--quiet"],
+        ])
+
+    def test_dry_run_lists_the_five_kinds_and_deletes_nothing(self):
+        commands_run = []
+        res = sweep.sweep_project(
+            "p", max_age_hours=4.0, dry_run=True, runner=self.runner_for(self.chain(self.old_ts), commands_run), now=self.now)
+        self.assertEqual([cmd for cmd in commands_run if "delete" in cmd], [])
+        self.assertEqual(res["clusters"], ["ka-bench-s27-7"])
+        self.assertEqual(res["forwarding_rules"], ["psc-endpoint", "psc-producer-fr"])
+        self.assertEqual(res["health_checks"], ["psc-hc"])
+        self.assertNotIn(sweep.ORPHANED_ACCOUNTS_KEY, res)
+
+    def test_refused_cluster_list_is_the_failure_and_the_rest_still_sweeps(self):
+        commands_run = []
+        with self.assertRaises(sweep.SweepError) as ctx:
+            sweep.sweep_project(
+                "p", max_age_hours=4.0,
+                runner=self.runner_for(self.chain(self.old_ts), commands_run, refuse=("clusters",)), now=self.now)
+        self.assertIn("clusters: list (could not list clusters in p: denied)", str(ctx.exception))
+        self.assertEqual(ctx.exception.deleted["clusters"], [])
+        self.assertEqual(ctx.exception.deleted["service_attachments"], ["psc-sa"])
+        self.assertEqual(ctx.exception.deleted["networks"], ["psc-producer", "psc-consumer"])
+        self.assertEqual([cmd[1] for cmd in commands_run if "list" in cmd], ["container"] + ["compute"] * 10 + ["monitoring"])
+
+    def test_a_chain_delete_failure_is_reported_and_the_rest_still_sweeps(self):
+        commands_run = []
+
+        def runner(cmd, capture_output=True, text=True, check=False):
+            if "delete" in cmd and cmd[2] == "service-attachments":
+                commands_run.append(cmd)
+                return mock.Mock(returncode=1, stdout="", stderr="in use")
+            return self.runner_for(self.chain(self.old_ts), commands_run)(cmd, capture_output, text, check)
+
+        with self.assertRaises(sweep.SweepError) as ctx:
+            sweep.sweep_project("p", max_age_hours=4.0, runner=runner, now=self.now)
+        self.assertIn("service_attachments: psc-sa (in use)", str(ctx.exception))
+        self.assertEqual(ctx.exception.deleted["service_attachments"], [])
+        self.assertEqual(ctx.exception.deleted["health_checks"], ["psc-hc"])
+
+    def test_counts_and_the_exception_default_carry_every_kind(self):
+        self.assertEqual(sweep.SweepError("x").deleted, sweep.empty_kinds())
+        self.assertEqual(list(sweep.empty_kinds()), [
+            "clusters", "instances", "forwarding_rules", "service_attachments", "backend_services",
+            "security_policies", "health_checks", "routers", "addresses", "subnets", "peerings", "networks",
+            "alert_policies"])
+        self.assertEqual(
+            sweep._counts({**sweep.empty_kinds(), "clusters": ["a"], sweep.ORPHANED_ACCOUNTS_KEY: ["sa"]}),
+            {**_zero_counts(), "clusters": 1})
+
+
+class NetworkingPlantSweepTest(unittest.TestCase):
+    """The kinds a networking or GCE stack may plant: a VM and a router on a plant network, two
+    peered plant networks, and a security policy a plant backend service names. The VM, the router
+    and the peerings go before their network; the security policy goes after its backend service."""
+
+    # The chain tests' clock and fake gcloud, without running their tests a second time.
+    setUp = ChainSweepTest.setUp
+    runner_for = ChainSweepTest.runner_for
+
+    def plants(self, ts):
+        zone = "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a"
+        return {
+            "networks": [
+                {"name": "nat-vpc", "description": PLANT, "creationTimestamp": ts},
+                {"name": "mtu-a", "description": PLANT, "creationTimestamp": ts,
+                 "peerings": [{"name": "a-to-b"}]},
+                {"name": "mtu-b", "description": PLANT, "creationTimestamp": ts,
+                 "peerings": [{"name": "b-to-a"}]},
+            ],
+            "instances": [{
+                "name": "nat-vm", "description": PLANT, "creationTimestamp": ts, "zone": zone,
+                "networkInterfaces": [{"network": NETWORK_URL + "nat-vpc"}],
+            }],
+            "routers": [{
+                "name": "nat-router", "description": PLANT, "creationTimestamp": ts, "region": REGION,
+                "network": NETWORK_URL + "nat-vpc",
+            }],
+            "backend-services": [{
+                "name": "armor-bs", "description": PLANT, "creationTimestamp": ts,
+                "securityPolicy": "https://www.googleapis.com/compute/v1/projects/p/global/securityPolicies/armor",
+            }],
+            "security-policies": [{"name": "armor", "description": PLANT, "creationTimestamp": ts}],
+        }
+
+    def test_a_killed_networking_run_is_swept_in_dependency_order(self):
+        commands_run = []
+        res = sweep.sweep_project(
+            "p", runner=self.runner_for(self.plants(self.old_ts), commands_run), now=self.now)
+        deletes = [cmd for cmd in commands_run if "delete" in cmd]
+        self.assertEqual(deletes, [
+            ["gcloud", "compute", "instances", "delete", "nat-vm", "--project=p", "--zone=us-central1-a", "--quiet"],
+            ["gcloud", "compute", "backend-services", "delete", "armor-bs", "--project=p", "--global", "--quiet"],
+            ["gcloud", "compute", "security-policies", "delete", "armor", "--project=p", "--global", "--quiet"],
+            ["gcloud", "compute", "routers", "delete", "nat-router", "--project=p", "--region=us-central1", "--quiet"],
+            ["gcloud", "compute", "networks", "peerings", "delete", "a-to-b", "--network=mtu-a", "--project=p", "--quiet"],
+            ["gcloud", "compute", "networks", "peerings", "delete", "b-to-a", "--network=mtu-b", "--project=p", "--quiet"],
+            ["gcloud", "compute", "networks", "delete", "nat-vpc", "--project=p", "--quiet"],
+            ["gcloud", "compute", "networks", "delete", "mtu-a", "--project=p", "--quiet"],
+            ["gcloud", "compute", "networks", "delete", "mtu-b", "--project=p", "--quiet"],
+        ])
+        self.assertEqual(
+            (res["instances"], res["routers"], res["security_policies"], res["peerings"]),
+            (["nat-vm"], ["nat-router"], ["armor"], ["a-to-b", "b-to-a"]))
+
+    def test_a_young_plant_network_keeps_its_vm_router_and_peerings(self):
+        commands_run = []
+        listed = self.plants(self.old_ts)
+        for net in listed["networks"]:
+            net["creationTimestamp"] = self.young_ts
+        for kind in ("instances", "routers"):
+            listed[kind][0]["creationTimestamp"] = self.old_ts
+        sweep.sweep_project("p", runner=self.runner_for(listed, commands_run), now=self.now)
+        gone = [cmd[2] for cmd in commands_run if "delete" in cmd]
+        self.assertNotIn("instances", gone)
+        self.assertNotIn("routers", gone)
+        self.assertNotIn("peerings", [cmd[3] for cmd in commands_run if "delete" in cmd and cmd[2] == "networks"])
+
+    def test_an_object_without_the_plant_mark_is_never_touched(self):
+        commands_run = []
+        listed = self.plants(self.old_ts)
+        for kind in ("instances", "routers", "security-policies"):
+            listed[kind][0]["description"] = "someone's own"
+        sweep.sweep_project("p", runner=self.runner_for(listed, commands_run), now=self.now)
+        gone = {cmd[2] for cmd in commands_run if "delete" in cmd}
+        self.assertTrue(gone.isdisjoint({"instances", "routers", "security-policies"}), gone)
+
+    def test_a_bench_clusters_node_vm_is_never_deleted_by_its_label(self):
+        # A per-run cluster's nodes carry managed-by=kube-agents-bench and no plant
+        # description; they belong to the cluster's delete, not to the instance sweep.
+        commands_run = []
+        listed = self.plants(self.old_ts)
+        listed["instances"].append({
+            "name": "gke-ka-bench-s27-7-default-pool-1a2b", "labels": LABELS, "creationTimestamp": self.old_ts,
+            "zone": "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a",
+            "networkInterfaces": [{"network": NETWORK_URL + "default"}],
+        })
+        res = sweep.sweep_project("p", runner=self.runner_for(listed, commands_run), now=self.now)
+        self.assertEqual(res["instances"], ["nat-vm"])
+        self.assertEqual(
+            [cmd[4] for cmd in commands_run if "delete" in cmd and cmd[2] == "instances"], ["nat-vm"])
+
+    def test_a_refused_list_of_a_new_kind_is_that_kinds_failure_and_the_rest_sweeps(self):
+        for noun, key in (("instances", "instances"), ("routers", "routers"), ("security-policies", "security_policies")):
+            with self.subTest(kind=key):
+                commands_run = []
+                with self.assertRaises(sweep.SweepError) as ctx:
+                    sweep.sweep_project(
+                        "p", runner=self.runner_for(self.plants(self.old_ts), commands_run, refuse=(noun,)),
+                        now=self.now)
+                self.assertIn(f"{key}: list", str(ctx.exception))
+                self.assertEqual(ctx.exception.deleted[key], [])
+                self.assertEqual(ctx.exception.deleted["networks"], ["nat-vpc", "mtu-a", "mtu-b"])
+
+    def test_dry_run_names_the_new_kinds_and_deletes_nothing(self):
+        commands_run = []
+        res = sweep.sweep_project(
+            "p", dry_run=True, runner=self.runner_for(self.plants(self.old_ts), commands_run), now=self.now)
+        self.assertEqual([cmd for cmd in commands_run if "delete" in cmd], [])
+        self.assertEqual(
+            (res["instances"], res["routers"], res["security_policies"], res["peerings"]),
+            (["nat-vm"], ["nat-router"], ["armor"], ["a-to-b", "b-to-a"]))
+
+    def test_a_failed_peering_delete_is_reported_and_the_rest_still_sweeps(self):
+        commands_run = []
+
+        def runner(cmd, capture_output=True, text=True, check=False):
+            if "delete" in cmd and cmd[3] == "peerings" and cmd[5] == "a-to-b":
+                commands_run.append(cmd)
+                return mock.Mock(returncode=1, stdout="", stderr="in use")
+            return self.runner_for(self.plants(self.old_ts), commands_run)(cmd, capture_output, text, check)
+
+        with self.assertRaises(sweep.SweepError) as ctx:
+            sweep.sweep_project("p", runner=runner, now=self.now)
+        self.assertIn("peerings: a-to-b (in use)", str(ctx.exception))
+        self.assertEqual(ctx.exception.deleted["peerings"], ["b-to-a"])
+        self.assertEqual(ctx.exception.deleted["networks"], ["nat-vpc", "mtu-a", "mtu-b"])
+
+    def test_a_security_policy_goes_by_its_backend_service_not_its_own_age(self):
+        # A young policy under an old backend service goes with it.
+        listed = self.plants(self.old_ts)
+        listed["security-policies"][0]["creationTimestamp"] = self.young_ts
+        res = sweep.sweep_project("p", runner=self.runner_for(listed, []), now=self.now)
+        self.assertEqual(res["security_policies"], ["armor"])
+
+        # An old policy under a young backend service stays with it.
+        listed = self.plants(self.old_ts)
+        listed["backend-services"][0]["creationTimestamp"] = self.young_ts
+        commands_run = []
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            res = sweep.sweep_project("p", runner=self.runner_for(listed, commands_run), now=self.now)
+        self.assertEqual((res["backend_services"], res["security_policies"]), ([], []))
+        self.assertIn("skipping security policy armor: parent plant armor-bs is younger than 4.0h", out.getvalue())
+
+    def test_a_regional_security_policy_is_deleted_in_its_region(self):
+        listed = {"security-policies": [
+            {"name": "armor-regional", "description": PLANT, "creationTimestamp": self.old_ts, "region": REGION}]}
+        commands_run = []
+        sweep.sweep_project("p", runner=self.runner_for(listed, commands_run), now=self.now)
+        self.assertEqual([cmd for cmd in commands_run if "delete" in cmd], [
+            ["gcloud", "compute", "security-policies", "delete", "armor-regional",
+             "--project=p", "--region=us-central1", "--quiet"]])
+
+    def vm(self, ts, *nics):
+        zone = "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a"
+        return {"name": "vm", "description": PLANT, "creationTimestamp": ts, "zone": zone,
+                "networkInterfaces": [dict(nic) for nic in nics]}
+
+    def deleted_names(self, listed, noun):
+        commands_run = []
+        sweep.sweep_project("p", runner=self.runner_for(listed, commands_run), now=self.now)
+        return [cmd[4] for cmd in commands_run if "delete" in cmd and cmd[2] == noun]
+
+    def test_a_young_vm_in_an_old_plant_subnet_on_a_standing_network_goes_before_it(self):
+        listed = {
+            "subnets": [{"name": "sub", "description": PLANT, "creationTimestamp": self.old_ts,
+                         "region": REGION, "network": NETWORK_URL + "default"}],
+            "instances": [self.vm(self.young_ts, {
+                "network": NETWORK_URL + "default", "subnetwork": REGION + "/subnetworks/sub"})],
+        }
+        commands_run = []
+        sweep.sweep_project("p", runner=self.runner_for(listed, commands_run), now=self.now)
+        deletes = [cmd[2:5] for cmd in commands_run if "delete" in cmd]
+        self.assertEqual(deletes, [["instances", "delete", "vm"], ["networks", "subnets", "delete"]])
+
+    def test_a_vm_in_a_young_plant_subnet_is_protected(self):
+        listed = {
+            "subnets": [{"name": "sub", "description": PLANT, "creationTimestamp": self.young_ts,
+                         "region": REGION, "network": NETWORK_URL + "default"}],
+            "instances": [self.vm(self.old_ts, {
+                "network": NETWORK_URL + "default", "subnetwork": REGION + "/subnetworks/sub"})],
+        }
+        self.assertEqual(self.deleted_names(listed, "instances"), [])
+
+    def test_every_interface_of_a_vm_counts(self):
+        old_net = {"name": "old-vpc", "description": PLANT, "creationTimestamp": self.old_ts}
+        young_net = {"name": "young-vpc", "description": PLANT, "creationTimestamp": self.young_ts}
+        listed = {"networks": [old_net, young_net]}
+        # nic1 on a selected plant network takes a young VM with it.
+        listed["instances"] = [self.vm(self.young_ts, {"network": NETWORK_URL + "default"},
+                                       {"network": NETWORK_URL + "old-vpc"})]
+        self.assertEqual(self.deleted_names(listed, "instances"), ["vm"])
+        # nic1 on a young plant network protects a VM whose nic0 is on a selected one.
+        listed["instances"] = [self.vm(self.old_ts, {"network": NETWORK_URL + "old-vpc"},
+                                       {"network": NETWORK_URL + "young-vpc"})]
+        self.assertEqual(self.deleted_names(listed, "instances"), [])
+
+    def holders(self, **policy_refs):
+        """Two backend services; `policy_refs` maps a name to its fields."""
+        return [{"name": name, "description": PLANT, "creationTimestamp": ts_, **fields}
+                for name, (ts_, fields) in policy_refs.items()]
+
+    def test_a_policy_two_backends_share_waits_for_the_younger_one(self):
+        ref = "https://www.googleapis.com/compute/v1/projects/p/global/securityPolicies/armor"
+        policy = [{"name": "armor", "description": PLANT, "creationTimestamp": self.old_ts}]
+        for order in ((self.old_ts, self.young_ts), (self.young_ts, self.old_ts)):
+            listed = {
+                "backend-services": self.holders(
+                    a=(order[0], {"securityPolicy": ref}), b=(order[1], {"securityPolicy": ref})),
+                "security-policies": policy}
+            self.assertEqual(self.deleted_names(listed, "security-policies"), [], order)
+        listed["backend-services"] = self.holders(
+            a=(self.old_ts, {"securityPolicy": ref}), b=(self.old_ts, {"securityPolicy": ref}))
+        self.assertEqual(self.deleted_names(listed, "security-policies"), ["armor"])
+
+    def test_an_edge_security_policy_goes_with_its_backend_service(self):
+        ref = "https://www.googleapis.com/compute/v1/projects/p/global/securityPolicies/edge"
+        listed = {
+            "backend-services": self.holders(bs=(self.old_ts, {"edgeSecurityPolicy": ref})),
+            "security-policies": [{"name": "edge", "description": PLANT, "creationTimestamp": self.young_ts}]}
+        self.assertEqual(self.deleted_names(listed, "security-policies"), ["edge"])
+
+    def test_a_global_holder_does_not_speak_for_a_regional_policy_of_the_same_name(self):
+        ref = "https://www.googleapis.com/compute/v1/projects/p/global/securityPolicies/armor"
+        listed = {
+            "backend-services": self.holders(bs=(self.old_ts, {"securityPolicy": ref})),
+            "security-policies": [
+                {"name": "armor", "description": PLANT, "creationTimestamp": self.young_ts, "region": REGION}]}
+        self.assertEqual(self.deleted_names(listed, "security-policies"), [])
+
+    def test_the_half_another_network_holds_towards_a_swept_network_goes_too(self):
+        other_project = "https://www.googleapis.com/compute/v1/projects/other/global/networks/"
+        suffix_project = "https://www.googleapis.com/compute/v1/projects/x-p/global/networks/"
+        listed = {"networks": [
+            # A standing network: no mark, never deleted. Only its half towards the
+            # swept plant network goes; a same-named network of another project
+            # (one whose id ends in this project's too), a network whose name ends
+            # in the swept one's, a young plant network and a network that is no
+            # plant keep theirs.
+            {"name": "default", "creationTimestamp": self.old_ts, "peerings": [
+                {"name": "default-to-mtu", "network": NETWORK_URL + "mtu-a"},
+                {"name": "default-to-other-project", "network": other_project + "mtu-a"},
+                {"name": "default-to-suffix-project", "network": suffix_project + "mtu-a"},
+                {"name": "default-to-suffix-name", "network": NETWORK_URL + "x-mtu-a"},
+                {"name": "default-to-young", "network": NETWORK_URL + "mtu-young"},
+                {"name": "default-to-shared", "network": NETWORK_URL + "shared-vpc"},
+            ]},
+            {"name": "mtu-a", "description": PLANT, "creationTimestamp": self.old_ts,
+             "peerings": [{"name": "mtu-to-default", "network": NETWORK_URL + "default"}]},
+            # A plant network still young stays, and so does its half towards a
+            # network that stays; its half towards the swept one goes.
+            {"name": "mtu-young", "description": PLANT, "creationTimestamp": self.young_ts,
+             "peerings": [{"name": "young-to-default", "network": NETWORK_URL + "default"},
+                          {"name": "young-to-mtu", "network": NETWORK_URL + "mtu-a"}]},
+            # A peer given as a partial URL is the same network.
+            {"name": "shared-vpc", "creationTimestamp": self.old_ts,
+             "peerings": [{"name": "shared-to-mtu", "network": "projects/p/global/networks/mtu-a"}]},
+        ]}
+        commands_run = []
+        res = sweep.sweep_project("p", runner=self.runner_for(listed, commands_run), now=self.now)
+        self.assertEqual([cmd for cmd in commands_run if "delete" in cmd], [
+            ["gcloud", "compute", "networks", "peerings", "delete", "default-to-mtu", "--network=default", "--project=p", "--quiet"],
+            ["gcloud", "compute", "networks", "peerings", "delete", "mtu-to-default", "--network=mtu-a", "--project=p", "--quiet"],
+            ["gcloud", "compute", "networks", "peerings", "delete", "young-to-mtu", "--network=mtu-young", "--project=p", "--quiet"],
+            ["gcloud", "compute", "networks", "peerings", "delete", "shared-to-mtu", "--network=shared-vpc", "--project=p", "--quiet"],
+            ["gcloud", "compute", "networks", "delete", "mtu-a", "--project=p", "--quiet"],
+        ])
+        self.assertEqual(
+            (res["peerings"], res["networks"]),
+            (["default-to-mtu", "mtu-to-default", "young-to-mtu", "shared-to-mtu"], ["mtu-a"]))
+
+    def test_a_peering_entry_of_another_shape_is_skipped(self):
+        # Not a list, not an object, a name that is missing, empty or no string, on a peering or on
+        # the network itself: none is a peering to delete, none stops the sweep, and the
+        # well-formed entry after them still goes.
+        towards_swept = {"network": NETWORK_URL + "mtu-a"}
+        listed = {"networks": [
+            {"name": "default", "creationTimestamp": self.old_ts, "peerings": 5},
+            {"creationTimestamp": self.old_ts, "peerings": [{"name": "nameless-to-mtu", **towards_swept}]},
+            {"name": "", "creationTimestamp": self.old_ts, "peerings": [{"name": "empty-to-mtu", **towards_swept}]},
+            {"name": ["odd"], "creationTimestamp": self.old_ts,
+             "peerings": [{"name": "odd-to-mtu", **towards_swept}]},
+            {"name": "shared-vpc", "creationTimestamp": self.old_ts, "peerings": [
+                "mtu-a", {"name": 7, **towards_swept}, {"name": "", **towards_swept}, dict(towards_swept),
+                {"name": "shared-to-mtu", **towards_swept}]},
+            {"name": "mtu-a", "description": PLANT, "creationTimestamp": self.old_ts},
+        ]}
+        commands_run = []
+        res = sweep.sweep_project("p", runner=self.runner_for(listed, commands_run), now=self.now)
+        self.assertEqual([cmd for cmd in commands_run if "delete" in cmd], [
+            ["gcloud", "compute", "networks", "peerings", "delete", "shared-to-mtu", "--network=shared-vpc", "--project=p", "--quiet"],
+            ["gcloud", "compute", "networks", "delete", "mtu-a", "--project=p", "--quiet"]])
+        self.assertEqual((res["peerings"], res["networks"]), (["shared-to-mtu"], ["mtu-a"]))
+
+    def test_a_security_policy_marked_by_the_label_alone_is_a_plant(self):
+        # The kind takes labels (bench/README.md rule 8), so the label marks it as the description does.
+        listed = {"security-policies": [
+            {"name": "armor-labelled", "labels": LABELS, "creationTimestamp": self.old_ts},
+            {"name": "armor-unmarked", "creationTimestamp": self.old_ts}]}
+        res = sweep.sweep_project("p", runner=self.runner_for(listed, []), now=self.now)
+        self.assertEqual(res["security_policies"], ["armor-labelled"])
+
+
+class StackKindsAreSweptOrNamedTest(unittest.TestCase):
+    """Every Google resource kind a stack under bench/tf/prebuilt or a module under
+    bench/tf/modules declares is one the sweep deletes, or is named here with why a leftover is
+    accepted. Not read: a plant a case makes with its own commands, a module fetched from
+    another repository, the standing fleet, and the sized fleet (bench/tf/sized-fleet), which
+    hack/sized_fleet.py builds in the scale project and sweeps itself. Not checked: that a
+    declared object carries the plant mark (bench/README.md rule 8); a kind is accounted for
+    by its type."""
+
+    # Terraform resource type -> the kind the sweep deletes it as.
+    SWEPT = {
+        "google_container_cluster": "clusters",
+        "google_compute_instance": "instances",
+        "google_compute_forwarding_rule": "forwarding_rules",
+        "google_compute_global_forwarding_rule": "forwarding_rules",
+        "google_compute_service_attachment": "service_attachments",
+        "google_compute_backend_service": "backend_services",
+        "google_compute_region_backend_service": "backend_services",
+        "google_compute_security_policy": "security_policies",
+        "google_compute_region_security_policy": "security_policies",
+        "google_compute_health_check": "health_checks",
+        "google_compute_region_health_check": "health_checks",
+        "google_compute_router": "routers",
+        "google_compute_router_nat": "routers",
+        "google_compute_address": "addresses",
+        "google_compute_global_address": "addresses",
+        "google_compute_subnetwork": "subnets",
+        "google_compute_network_peering": "peerings",
+        "google_compute_network": "networks",
+        "google_monitoring_alert_policy": "alert_policies",
+    }
+    # Declared and not swept, wherever it is declared: a service account and a project IAM
+    # binding (a cluster's node account and its bindings, and the cluster module's optional
+    # binding for the agent's account; the sweeper role cannot touch IAM), and a node pool,
+    # which goes with its cluster.
+    NOT_SWEPT = {"google_service_account", "google_project_iam_member", "google_container_node_pool"}
+    # Declared and not swept, accepted in the named file only: the cluster module's IAP rule
+    # sits on the default network. A firewall rule on a plant network would hold that network.
+    NOT_SWEPT_ONLY_IN = {"google_compute_firewall": {"bench/tf/modules/cluster/gke/main.tf"}}
+    STACK_ROOTS = ("bench/tf/prebuilt", "bench/tf/modules")
+
+    def declared(self):
+        """Each (resource type, file) a per-run stack or its module declares."""
+        found = set()
+        for root in self.STACK_ROOTS:
+            for path in sorted((_REPO_ROOT / root).rglob("*.tf")):
+                if ".terraform" in path.parts:
+                    continue
+                text = path.read_text(encoding="utf-8")
+                for kind in re.findall(r'(?m)^\s*resource\s+"(google_[a-z0-9_]+)"', text):
+                    found.add((kind, path.relative_to(_REPO_ROOT).as_posix()))
+        return found
+
+    def unaccounted(self, declared):
+        return sorted(
+            (kind, path) for kind, path in declared
+            if kind not in self.SWEPT and kind not in self.NOT_SWEPT
+            and path not in self.NOT_SWEPT_ONLY_IN.get(kind, ()))
+
+    def test_every_kind_a_stack_declares_is_swept_or_named(self):
+        declared = self.declared()
+        # The scan reads both roots: the stack that plants a network, and the cluster module.
+        self.assertIn(("google_compute_network", "bench/tf/prebuilt/subnet-range-exhaustion/main.tf"), declared)
+        self.assertIn(("google_container_cluster", "bench/tf/modules/cluster/gke/main.tf"), declared)
+        self.assertEqual(
+            self.unaccounted(declared), [],
+            "a stack declares a kind the sweep neither deletes nor names: add the kind to the sweep "
+            "and to its role (the role update goes first, docs/ci-pool-projects.md section 5.7), or "
+            "name it here with why a leftover is accepted")
+
+    def test_a_firewall_rule_outside_the_cluster_module_is_not_accounted_for(self):
+        planted = {("google_compute_firewall", "bench/tf/prebuilt/nat-egress/main.tf"),
+                   ("google_compute_route", "bench/tf/prebuilt/nat-egress/main.tf"),
+                   ("google_compute_firewall", "bench/tf/modules/cluster/gke/main.tf"),
+                   ("google_compute_router", "bench/tf/prebuilt/nat-egress/main.tf")}
+        self.assertEqual(self.unaccounted(planted), [
+            ("google_compute_firewall", "bench/tf/prebuilt/nat-egress/main.tf"),
+            ("google_compute_route", "bench/tf/prebuilt/nat-egress/main.tf")])
+
+    def test_the_accepted_firewall_rule_is_alone_in_its_file_and_on_the_default_network(self):
+        for path in self.NOT_SWEPT_ONLY_IN["google_compute_firewall"]:
+            text = (_REPO_ROOT / path).read_text(encoding="utf-8")
+            # Every declaration of the kind in the file, indented or not, is the one block read.
+            self.assertEqual(len(re.findall(r'(?m)^\s*resource\s+"google_compute_firewall"', text)), 1, path)
+            rules = re.findall(r'(?ms)^resource\s+"google_compute_firewall".*?^\}', text)
+            self.assertEqual(len(rules), 1, path)
+            self.assertRegex(rules[0], r'(?m)^\s*network\s*=\s*"default"\s*(#.*)?$', path)
+
+    def test_the_table_names_every_kind_the_sweep_reports_and_no_other(self):
+        self.assertEqual(set(self.SWEPT.values()), set(sweep.empty_kinds()))
+        self.assertFalse(set(self.SWEPT) & (self.NOT_SWEPT | set(self.NOT_SWEPT_ONLY_IN)))
 
 
 class SweepPoolTest(unittest.TestCase):

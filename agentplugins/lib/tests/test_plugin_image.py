@@ -35,6 +35,24 @@ import tempfile
 import unittest
 
 LIB = pathlib.Path(__file__).resolve().parents[1] / "plugin_image.sh"
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+
+# The plugin Dockerfiles as they ship, and the command in them that only `docker build`
+# can run; the note crane prints when it skips it, and the flag that keeps docker from
+# answering it out of an old layer.
+SHIPPED_PLUGIN_DOCKERFILES = (
+    "agentplugins/pubsub-platform/Dockerfile",
+    "agentplugins/gke-stockout-investigator/Dockerfile",
+)
+UPGRADE_COMMAND = "apt-get upgrade"
+CRANE_SKIPPED_RUN_NOTE = "NOTE: crane cannot run the Dockerfile's RUN step"
+DOCKER_NO_CACHE_FLAG = "--no-cache"
+# What the skip path says of a tag that is already published, where the Dockerfile has a
+# RUN: the builder is not in the content tag, so the image may be crane's.
+ALREADY_PUBLISHED = "is already published"
+PUBLISHED_MAY_BE_CRANE_NOTE = "NOTE: the published image may be a crane build"
+# What a failed docker build adds to its error: the two things the RUN needs.
+DOCKER_FAILURE_NEEDS = ("Debian archive", "TARGET_PLATFORM", "emulation", "IMAGE_BUILDER=crane")
 
 # Resolved once, and invoked by absolute path: several tests hand the library a PATH with
 # no image builder on it, and looking bash itself up on that PATH would fail to start.
@@ -806,6 +824,75 @@ class DiscoverRegistryTests(unittest.TestCase):
     def test_no_agent_deployed_discovers_nothing(self):
         self.assertEqual(self.discover(None), ["", "", ""])
 
+    def test_an_agent_from_the_published_release_repository_discovers_nothing_and_says_so(self):
+        # An install from the release repository cannot write it, so its project and
+        # repository are not the plugin image's; the fallbacks apply, as for ghcr.io.
+        result = run_lib(
+            "plugin_image_discover_registry ctx ns agent\n"
+            'printf "|%s|%s|%s" "$PLUGIN_AR_LOCATION" "$PLUGIN_AR_PROJECT" "$PLUGIN_AR_REPOSITORY"',
+            env={
+                "PATH": "%s:%s" % (self.bin_dir, BASE_ENV["PATH"]),
+                "KUBECTL_CALLS": str(self.calls),
+                "AGENT_IMAGE": "us-docker.pkg.dev/kube-agents-release/kube-agents/platform-agent:1.2.3",
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        note, _, parts = result.stdout.partition("|")
+        self.assertEqual(parts.split("|"), ["", "", ""])
+        self.assertIn("published release repository", note)
+        self.assertIn("AR_PROJECT", note)
+
+    def test_the_untagged_reference_the_chart_writes_is_recognised(self):
+        result = run_lib(
+            "plugin_image_discover_registry ctx ns agent\n"
+            'printf "|%s|%s|%s" "$PLUGIN_AR_LOCATION" "$PLUGIN_AR_PROJECT" "$PLUGIN_AR_REPOSITORY"',
+            env={
+                "PATH": "%s:%s" % (self.bin_dir, BASE_ENV["PATH"]),
+                "KUBECTL_CALLS": str(self.calls),
+                "AGENT_IMAGE": "us-docker.pkg.dev/kube-agents-release/kube-agents/platform-agent",
+            },
+        )
+        self.assertEqual(result.stdout.partition("|")[2].split("|"), ["", "", ""])
+
+    def test_another_repository_in_the_release_project_is_still_copied(self):
+        # Only the published repository is the exception, by its full path.
+        self.assertEqual(
+            self.discover("us-docker.pkg.dev/kube-agents-release/kube-agents-other/platform-agent:1.2.3"),
+            ["us", "kube-agents-release", "kube-agents-other"],
+        )
+
+    def test_a_partial_pin_keeps_the_pin_copies_nothing_and_still_says_so(self):
+        result = run_lib(
+            "plugin_image_discover_registry ctx ns agent\n"
+            'printf "|%s|%s|%s" "$PLUGIN_AR_LOCATION" "$PLUGIN_AR_PROJECT" "$PLUGIN_AR_REPOSITORY"',
+            env={
+                "PATH": "%s:%s" % (self.bin_dir, BASE_ENV["PATH"]),
+                "KUBECTL_CALLS": str(self.calls),
+                "AGENT_IMAGE": "us-docker.pkg.dev/kube-agents-release/kube-agents/platform-agent:1.2.3",
+                "AR_PROJECT": "my-project",
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        note, _, parts = result.stdout.partition("|")
+        self.assertEqual(parts.split("|"), ["", "my-project", ""])
+        self.assertIn("is not copied", note)
+
+    def test_the_published_release_repository_is_the_one_the_release_page_names(self):
+        page = REPO_ROOT / "docs" / "site" / "src" / "content" / "docs" / "deploy" / "release-versioning.md"
+        lib = LIB.read_text()
+        match = re.search(r'^PLUGIN_PUBLISHED_RELEASE_REPOSITORY="([^"]+)"$', lib, re.MULTILINE)
+        self.assertIsNotNone(match)
+        self.assertIn(f"`{match.group(1)}`", page.read_text())
+
+    def test_a_pin_still_wins_on_an_agent_from_the_published_release_repository(self):
+        self.assertEqual(
+            self.discover(
+                "us-docker.pkg.dev/kube-agents-release/kube-agents/platform-agent:1.2.3",
+                env={"AR_LOCATION": "l", "AR_PROJECT": "p", "AR_REPOSITORY": "r"},
+            ),
+            ["l", "p", "r"],
+        )
+
     def test_a_pin_is_not_overwritten_by_discovery(self):
         self.assertEqual(
             self.discover(
@@ -986,6 +1073,130 @@ class PublishGuardTests(PluginTreeMixin, unittest.TestCase):
         calls = self.crane_calls.read_text()
         self.assertIn("append -f", calls)
         self.assertNotIn("-b", calls)
+
+    def test_crane_says_it_skipped_the_upgrade_a_shipped_dockerfile_runs(self):
+        # A shipped plugin Dockerfile upgrades the base's Debian packages in a RUN, which
+        # crane cannot run. Its image is still the plugin layer on the Dockerfile's base,
+        # and the install log says the packages are the base's, not upgraded.
+        for shipped in SHIPPED_PLUGIN_DOCKERFILES:
+            with self.subTest(dockerfile=shipped):
+                text = (REPO_ROOT / shipped).read_text()
+                self.assertIn(UPGRADE_COMMAND, text)
+                plugin = self.make_plugin(dockerfile=text, files={"files/a.txt": "a"})
+                result = self.publish_unresolved(plugin, self.crane_stub_without_published_tag())
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(CRANE_SKIPPED_RUN_NOTE, result.stdout)
+                self.assertIn("IMAGE_BUILDER=docker", result.stdout)
+                self.assertIn("append -b debian:trixie-slim@sha256:", self.crane_calls.read_text())
+
+    def test_crane_says_it_skipped_a_run_that_a_tab_follows(self):
+        # Docker reads a tab after the instruction as it reads a space, so the note is due.
+        plugin = self.make_plugin(
+            dockerfile="FROM busybox:musl\nRUN\ttrue\nCOPY files/ /\n",
+            files={"files/a.txt": "a"},
+        )
+        result = self.publish_unresolved(plugin, self.crane_stub_without_published_tag())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(CRANE_SKIPPED_RUN_NOTE, result.stdout)
+
+    def test_crane_says_nothing_of_an_upgrade_for_a_dockerfile_without_a_run(self):
+        # The control: the note is about a step that was skipped, so a Dockerfile with no
+        # RUN gets none. A comment that mentions RUN is not a step.
+        plugin = self.make_plugin(
+            dockerfile="FROM busybox:musl\n# RUN nothing: this image is a base and a copy\nCOPY files/ /\n",
+            files={"files/a.txt": "a"},
+        )
+        result = self.publish_unresolved(plugin, self.crane_stub_without_published_tag())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(CRANE_SKIPPED_RUN_NOTE, result.stdout)
+
+    def test_a_published_tag_says_it_may_be_a_crane_build_when_the_dockerfile_has_a_run(self):
+        # The tag exists, so nothing is built and no builder's note is printed. The content
+        # tag does not record the builder: the image may be crane's, without the upgrade,
+        # and the skip says so, with the way to publish a docker build.
+        for shipped in SHIPPED_PLUGIN_DOCKERFILES:
+            with self.subTest(dockerfile=shipped):
+                plugin = self.make_plugin(
+                    dockerfile=(REPO_ROOT / shipped).read_text(), files={"files/a.txt": "a"}
+                )
+                result = self.publish_unresolved(plugin, self.crane_stub())
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(ALREADY_PUBLISHED, result.stdout)
+                self.assertIn(PUBLISHED_MAY_BE_CRANE_NOTE, result.stdout)
+                self.assertIn("IMAGE_BUILDER=docker", result.stdout)
+                self.assertIn("PLUGIN_IMAGE_TAG", result.stdout)
+                self.assertIn("each later install", result.stdout)
+                self.assertNotIn("append", self.crane_calls.read_text())
+
+    def test_a_published_tag_says_nothing_of_crane_for_a_dockerfile_without_a_run(self):
+        # The control: with no RUN the two builders make the same image.
+        plugin = self.make_plugin(
+            dockerfile="FROM busybox:musl\n# RUN nothing: this image is a base and a copy\nCOPY files/ /\n",
+            files={"files/a.txt": "a"},
+        )
+        result = self.publish_unresolved(plugin, self.crane_stub())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(ALREADY_PUBLISHED, result.stdout)
+        self.assertNotIn(PUBLISHED_MAY_BE_CRANE_NOTE, result.stdout)
+
+    def test_a_failed_docker_build_names_what_the_upgrade_step_needs(self):
+        # The RUN made a docker build need the Debian archive and, for a foreign
+        # TARGET_PLATFORM, emulation. The failure names both and the builder that needs
+        # neither; a failed crane build, which runs nothing, does not.
+        plugin = self.make_plugin(files={"files/a.txt": "a"})
+        bin_dir = pathlib.Path(tempfile.mkdtemp(prefix="plugin-image-docker-"))
+        self.addCleanup(shutil.rmtree, bin_dir, ignore_errors=True)
+        stub = bin_dir / "docker"
+        stub.write_text('#!/bin/sh\ncase "$1" in\n    build|manifest) exit 1 ;;\n    *) exit 0 ;;\nesac\n')
+        stub.chmod(0o755)
+        result = self.publish_unresolved(
+            plugin, {"PATH": tool_only_path(self, bin_dir), "IMAGE_BUILDER": "docker"}
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not build and publish example.com/x/y:v1 with docker", result.stderr)
+        for needed in DOCKER_FAILURE_NEEDS:
+            self.assertIn(needed, result.stderr)
+
+        env = self.crane_stub()
+        pathlib.Path(env["CRANE_BIN"]).write_text(
+            '#!/bin/sh\ncase "$1" in\n    digest|append) exit 1 ;;\n    *) exit 0 ;;\nesac\n'
+        )
+        result = self.publish_unresolved(plugin, env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not build and publish example.com/x/y:v1 with crane", result.stderr)
+        for needed in DOCKER_FAILURE_NEEDS:
+            self.assertNotIn(needed, result.stderr)
+
+    def crane_stub_without_published_tag(self):
+        """crane_stub, with `crane digest` failing so the tag reads as not yet published."""
+        env = self.crane_stub()
+        stub = pathlib.Path(env["CRANE_BIN"])
+        stub.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CRANE_CALLS"\ncase "$1" in\n    digest) exit 1 ;;\n    *) exit 0 ;;\nesac\n'
+        )
+        stub.chmod(0o755)
+        return env
+
+    def test_docker_builds_without_its_layer_cache(self):
+        # The upgrade RUN's text never changes, so a daemon that built a plugin last month
+        # would answer it from the layer it kept, with last month's packages.
+        plugin = self.make_plugin(files={"files/a.txt": "a"})
+        bin_dir = pathlib.Path(tempfile.mkdtemp(prefix="plugin-image-docker-"))
+        self.addCleanup(shutil.rmtree, bin_dir, ignore_errors=True)
+        calls = bin_dir / "docker.calls"
+        stub = bin_dir / "docker"
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$DOCKER_CALLS"\nexit 0\n')
+        stub.chmod(0o755)
+        work = pathlib.Path(tempfile.mkdtemp(prefix="plugin-image-work-"))
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        result = run_lib(
+            'plugin_image_docker_publish "%s" example.com/x/y:v1 "%s"' % (plugin, work),
+            env={"PATH": tool_only_path(self, bin_dir), "DOCKER_CALLS": str(calls)},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        builds = [line for line in calls.read_text().splitlines() if line.startswith("build ")]
+        self.assertEqual(len(builds), 1, builds)
+        self.assertIn(DOCKER_NO_CACHE_FLAG, builds[0].split())
 
 
 class RecipeCounterTests(unittest.TestCase):

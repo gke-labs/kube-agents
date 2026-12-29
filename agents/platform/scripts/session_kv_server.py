@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import hmac
 import importlib.util
+import bisect
+import functools
 import json
 import math
 import os
 import hashlib
+import heapq
 import queue
 import random
 import re
@@ -21,26 +24,37 @@ import tempfile
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
+import unicodedata
 import uuid
-from datetime import datetime, timezone
-from typing import Any, Dict, NamedTuple, Optional, Sequence, Set
+from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
+from typing import Any, Callable, Dict, NamedTuple, Optional, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, wait as futures_wait
 from contextlib import ExitStack, asynccontextmanager, closing, nullcontext
 from pathlib import Path
 
 import logging
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
-from agent_common_server import _run_env, CONFIG_PATH, DOTENV_PATH
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
+from agent_common_env import _run_env, CONFIG_PATH, DOTENV_PATH
 import board_health_card
 import board_snapshot
 import chat_notify
+import clean_merges
+import dial_state
+import findings_key
+import untrusted_text
+from fix_recipes import registry as fix_recipes_registry
 import cron_schedule
+import findings_nudge_card
 import findings_queue
 import gitops_workspace
 import kanban_board_health
+import kanban_session_cards
 import slack_audit_report
 import slack_blocks_post
 import slack_presenter
@@ -58,12 +72,98 @@ logger = logging.getLogger("session_kv_server")
 # `spec.deployment.env` (the operator renders them on the container). The PVC
 # `.env` is agent-writable (`save_env_value`), and `load_dotenv` adds any key the
 # container env lacks, which on an install that did not opt in is exactly these.
-_OPERATOR_ONLY_ENV_KEYS = ("INCIDENT_TRIAGE_OPEN_PULL_REQUEST",)
-# The home channel a today-era `/sethome` or first chat mirrored into that
-# `.env` (Hermes' persist_home_channel). Under `next` with the operator's
+_OPERATOR_ONLY_ENV_KEYS = ("INCIDENT_TRIAGE_OPEN_PULL_REQUEST", "INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS")
+# The home channel a `/sethome` or first chat on an earlier release's Hermes Slack
+# platform mirrored into that `.env` (Hermes' persist_home_channel). With the operator's
 # projection mounted, the projected file is the channel the gateway posts
 # into, so the mirror must not fill the key the container env lacks.
 _PROJECTED_HOME_ENV_KEYS = ("SLACK_HOME_CHANNEL",)
+# Joins the per-platform no-route refusals when the gateway holds more than one
+# backend with no home channel; chat_delivery_watch reads refusals joined by it.
+NO_CHAT_ROUTE_JOIN = "; "
+
+# The origin of a unit of work (docs/designs/proposal-origin.md §2.1): one value
+# per session, written once under ORIGIN_KEY in its metadata, with the chat
+# platform beside it under ORIGIN_PLATFORM_KEY (`platform` is already a key the
+# alert path overwrites). ORIGIN_OTHER is what an unresolved unit reads as.
+ORIGIN_KEY = "origin"
+ORIGIN_PLATFORM_KEY = "origin_platform"
+ORIGINS = ("chat", "console", "api", "event", "drift", "audit", "scheduled", "issue", "other")
+ORIGIN_OTHER = "other"
+ORIGIN_EVENT = "event"
+ORIGIN_DRIFT = "drift"
+# The sessions this server opens for the event watcher (`create_session`); only
+# those take their origin from the first inject.
+WATCHER_SESSION_PREFIX = "k8s-evt-"
+# Bounds on what the origin and ledger routes store.
+ORIGIN_PLATFORM_MAX_CHARS = 64
+ORIGIN_JOB_ID_MAX_CHARS = 256
+PROPOSAL_URL_MAX_CHARS = 2048
+PROPOSAL_OPENED_AT_MAX_CHARS = 64
+# The post-merge check's records (design gke-labs/kube-agents#5054, step 1,
+# "Record it"): one row per fix pull request, written when its proposal is
+# claimed and the install's POST_MERGE_CHECK switch is not off. The kinds of
+# fix the check knows, by the fleet audit's check id, which is the first segment
+# of its finding id (`<check>.<cluster>.<namespace>.<object>`); the kind is
+# derived from that id here, never taken from the caller. Both this and the
+# pr_opened plugin read the kinds from fix_recipes/registry.py.
+POST_MERGE_KINDS = tuple(sorted(fix_recipes_registry.kinds()))
+POST_MERGE_RISK_PENDING_KIND = "risk:pending"
+POST_MERGE_BUDGET_FIELD = "budget"
+POST_MERGE_FIELD_MAX_CHARS = 256
+# The upward compression walk `_session_origin` takes, as
+# deploy/docker/patches/kanban_event_routing.py `_compression_ancestors` takes it.
+ORIGIN_COMPRESSION_END_REASON = "compression"
+ORIGIN_COMPRESSION_WALK_MAX = 32
+# The profile the gateway runs as, as the operator sets it for this container
+# (empty for the default profile). On a platform front-door install the gateway's
+# sessions are in that profile's `state.db`, not in this server's own.
+GATEWAY_PROFILE_ENV = "HERMES_GATEWAY_PROFILE"
+ORIGIN_DB_TIMEOUT_SECONDS = 5.0
+# The eval run tag of a session (deploy/docker/patches/eval_run_tag.py): which
+# eval run, case and repetition an API turn belongs to, as the harness sent it
+# in X-Kube-Agents-Eval-Run. Written only while the install has
+# KUBEAGENTS_EVAL_RUN_TAGS on, once per session (the first write wins), in a
+# table of its own so no session_metadata blob is rewritten for it. Read back
+# through compression, as the origin record is.
+SESSION_EVAL_RUNS_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS session_eval_runs ("
+    " session_id TEXT PRIMARY KEY, eval_run TEXT NOT NULL, recorded_at TEXT DEFAULT CURRENT_TIMESTAMP)"
+)
+SESSION_EVAL_RUN_KEY = "eval_run"
+# `<run>/<case>/<rep>`, the pattern eval_run_tag.TAG_RE and the replay proxy hold.
+SESSION_EVAL_RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[0-9]{1,6}")
+# The board's origin stamp (`_stamp_board_task_origin`, the drift backlog's
+# writer), a side table in the kanban database that the first stamp wins.
+KANBAN_TASK_ORIGINS_TABLE = "kanban_task_origins"
+KANBAN_TASK_ORIGINS_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS kanban_task_origins (
+        task_id TEXT PRIMARY KEY,
+        origin TEXT,
+        origin_platform TEXT,
+        stamped_at TEXT
+    )
+"""
+# One-time stamp tickets (`POST /v1/board/stamp-tickets`): an in-pod writer that
+# knows its card's origin mints one with the pod's key and hands it to its
+# in-process create through a ContextVar; the board's insert-time stamp
+# (deploy/docker/patches/kanban_origin.py) redeems it once. The ticket is an
+# unguessable reference, not an origin. Minting needs this server's key on the agent
+# container's loopback, which the shell-sandbox pod, where the model's commands
+# run, has neither of (docs/credential-isolation-design.md, "The loopback-only
+# exception").
+STAMP_TICKET_BYTES = 16  # os.urandom(16).hex(): 32 hex characters
+STAMP_TICKET_TTL_SECONDS = 300
+STAMP_TICKET_MAX_CHARS = 2 * STAMP_TICKET_BYTES
+# The managed scope's SQLite journal-mode pin, and the value of it that keeps this
+# store out of WAL. The operator renders `database.journal_mode: delete` whenever the
+# agent pod has a runtime class (renderConfigYAML in platformagent_manifests.go):
+# under gVisor the system-metadata volume is a gofer mount that accepts WAL and then
+# corrupts it. deploy/shared/sqlite_journal_migrate.py reads the same key and converts
+# a store that ran in WAL before the pin (entrypoint step 1.7, before this server starts).
+JOURNAL_MODE_CONFIG_SECTION = "database"
+JOURNAL_MODE_CONFIG_KEY = "journal_mode"
+JOURNAL_MODE_DELETE = "delete"
 
 
 def _load_dotenv_ignoring_operator_switches(path: str) -> None:
@@ -102,6 +202,11 @@ async def _lifespan(_app: FastAPI):
     # The data volume check runs on its own thread for the life of the server;
     # see check_data_volume.
     threading.Thread(target=_data_volume_monitor, name="data-volume-monitor", daemon=True).start()
+    # The autonomy dial's level, reported to the broker every minute while
+    # KUBEAGENTS_DIAL is on; the thread reads the switch each minute.
+    dial_state.start_reporter()
+    # The triage gate's one expiry sweep; it also hands on the rows a restart left.
+    threading.Thread(target=_gate_expiry_loop, name="triage-gate-expiry", daemon=True).start()
     yield
 
 
@@ -109,23 +214,33 @@ app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=_lifespa
 
 SESSION_KV_DB_PATH = os.getenv("SESSION_KV_DB_PATH", "/var/lib/kube-agents/session/session_kv.db")
 CLEANUP_TTL_DAYS = int(os.getenv("SESSION_KV_CLEANUP_TTL_DAYS", "14"))
+# How long a read of a thread's stored report waits on a locked database.
+INCIDENT_DB_TIMEOUT_SECONDS = 5.0
+# The report stored for one chat thread.
+INCIDENT_REPORT_QUERY = "SELECT report FROM incidents WHERE chat_id = ? AND thread_id = ?"
+# The same report with the source of its row, the name its writer gave.
+INCIDENT_REPORT_SOURCE_QUERY = "SELECT report, source FROM incidents WHERE chat_id = ? AND thread_id = ?"
 
 # The data volume warning. A full volume fails every kanban and session write
 # with a bare `disk I/O error` and nothing in chat says why, so this server, the
 # one long-running process of the agent's that already posts to the home
 # channel, checks the volume and says so once per crossing: at
-# DATA_VOLUME_WARN_PERCENT used, and not again until usage has dropped below
-# DATA_VOLUME_REARM_PERCENT. The operator reports the same reading on the CR as
-# the DataVolumeNearlyFull condition; this is the half a chat user sees.
-DATA_VOLUME_PATH = os.getenv("PLATFORM_AGENT_HOME", "/opt/data")
+# kanban_board_health.DATA_VOLUME_WARN_PERCENT used, in that module's words, so
+# the board health report says the same line. Once usage has dropped below
+# DATA_VOLUME_REARM_PERCENT it says that too, and the warning is re-armed. The
+# operator reports the same reading on the CR as the DataVolumeNearlyFull
+# condition; this is the half a chat user sees.
+DATA_VOLUME_PATH = os.getenv("PLATFORM_AGENT_HOME") or "/opt/data"
 DATA_VOLUME_CHECK_INTERVAL_SECONDS = 300
-DATA_VOLUME_WARN_PERCENT = 90
 DATA_VOLUME_REARM_PERCENT = 85
-DATA_VOLUME_WARNING = (
-    "The agent's data volume is {percent}% full ({used:.1f} of {total:.1f} GiB). "
-    "Remove unused cluster profiles, or ask an admin to raise spec.storage.size on the PlatformAgent."
-)
-BYTES_PER_GIB = 1 << 30
+DATA_VOLUME_CLEARED = "The agent's data volume is back to {percent}% full ({used:.1f} of {total:.1f} GiB)."
+# The states the data_volume_warning row holds: armed for the next crossing; the
+# warning delivered and standing; or back below the lower line with the
+# all-clear not delivered yet, which a refill past the warn line drops, so the
+# refill is a new crossing rather than a silence.
+DATA_VOLUME_ARMED = 0
+DATA_VOLUME_WARNED = 1
+DATA_VOLUME_CLEAR_PENDING = 2
 
 # Bounds on the index `/v1/incidents/recent` returns. Both axes matter because
 # its caller prepends the result to messages that carry no report of their own,
@@ -151,6 +266,9 @@ LEDGER_MAX_ROWS = int(os.getenv("SESSION_KV_LEDGER_MAX_ROWS", "200000"))
 LEDGER_MESSAGE_MAX_CHARS = int(os.getenv("SESSION_KV_LEDGER_MESSAGE_MAX_CHARS", "512"))
 # The GitOpsDrift daily alert ceiling when ALERT_DAILY_LIMIT_DRIFT is not set.
 DEFAULT_ALERT_DAILY_LIMIT_DRIFT = 20
+# The ComputeClass stockout daily alert ceiling when ALERT_DAILY_LIMIT_CCC_STOCKOUT
+# is not set.
+DEFAULT_ALERT_DAILY_LIMIT_CCC_STOCKOUT = 5
 
 # The read-only activity feed: `GET /v1/intercepted-events`, `GET /v1/tasks`,
 # `GET /v1/tasks/{id}` and `GET /v1/sessions/{id}/tasks`. It exists for an
@@ -170,6 +288,37 @@ SQLITE_INT64_MAX = (1 << 63) - 1
 # task's full report in one response.
 FEED_EVENTS_DEFAULT_LIMIT = 50
 FEED_EVENTS_MAX_LIMIT = 500
+# `since` on the feed: the ledger's own `created_at` form, UTC, no zone.
+FEED_EVENTS_SINCE_FORMAT = "%Y-%m-%d %H:%M:%S"
+# `GET /v1/events`: the ledger read the weekday recap makes through the
+# findings listener, with the events key (findings_key.derive_events) alone.
+# `since` is required and no older than the recap's longest window, Monday's
+# (eod_report_generator.WEEKEND_WINDOW_HOURS), so one request reads the last
+# three days of the ledger and no more; a holder of the key that asks again
+# every few days reads more over time. The skew is allowed at both ends: the recap
+# computes its `since` on another pod's clock, a moment before this server
+# reads its own.
+EVENTS_READ_MAX_AGE_HOURS = 72
+EVENTS_READ_CLOCK_SKEW_SECONDS = 300
+EVENTS_READ_MAX_LIMIT = FEED_EVENTS_MAX_LIMIT
+# The 503 of a ledger the read cannot open or query (no file, no table, no
+# index, a column the statement names). The SQLite message goes to the log.
+EVENTS_READ_UNREADABLE_DETAIL = "the events ledger cannot be read"
+# What a row of `GET /v1/events` carries when an older ledger lacks the column:
+# the recap's own readings (eod_report_generator.load_intercepted_events).
+# `delivery_error` was never migrated, and a table without it records no
+# failure; a ledger without `duplicate_of` or `excluded` folded and excluded
+# nothing.
+EVENTS_READ_TOLERATED_COLUMNS = (("delivery_error", ""), ("duplicate_of", None), ("excluded", 0))
+# The columns the recap reads with no fallback. A ledger without `cluster` or
+# `object_uid` is one record_intercepted_event cannot write to, so it stays
+# empty; it is refused with 503 rather than answered as a quiet day, as the
+# recap reports it as a failure. Without `id`, `created_at` or `reason`, which
+# the statement names, the read itself fails, and that is a 503 too.
+EVENTS_READ_REQUIRED_COLUMNS = (
+    "id", "cluster", "namespace", "workload", "object_uid", "object_kind", "reason", "message",
+    "severity", "occurrences", "notified", "created_at",
+)
 FEED_TASKS_DEFAULT_LIMIT = 50
 FEED_TASKS_MAX_LIMIT = 200
 # Per-task child rows `GET /v1/tasks/{id}` returns, the same ceilings the admin
@@ -209,7 +358,7 @@ PRE_KANBAN_STATUS_COMPLETED = "completed"
 PRE_KANBAN_STATUS_FAILED = "failed"
 # Upper bound for an unclosed front-door routing turn before it is treated as
 # stale rather than permanently `in_progress`. `_start_agent_turn` uses a 300s
-# client-side `urlopen` read timeout, but the Hermes gateway turn can continue
+# client-side read timeout, but the Hermes gateway turn can continue
 # running server-side (and a single MCP call in `agents/platform/config.yaml`
 # allows up to 420s: `connect_timeout: 120` + `timeout: 300`), so 900s (15m)
 # gives slow multi-step routing turns headroom before marking them stale.
@@ -242,6 +391,10 @@ FEED_STATUS_FOLDED = "folded"
 # others, because its `notified` is 0 and would otherwise read as suppressed. A
 # carded backlog row (DRIFT_BACKLOG_CARDED) reads as a live drift row does.
 FEED_STATUS_BACKLOG = "backlog"
+# A row an alert-exclude rule held back in the watcher (POST /v1/excluded-events).
+# Checked first: its `notified` is 0, and it was never offered to chat, so it is
+# neither suppressed nor filtered.
+FEED_STATUS_EXCLUDED = "excluded"
 # The alert was admitted and its triage turn never started: the retries ran out,
 # or the start was queued past `TRIAGE_QUEUE_WAIT_LIMIT_S` and its one attempt
 # failed (`triage_state = aborted`).
@@ -260,6 +413,42 @@ NOTIFIED_HEADLESS = 2
 TRIAGE_STATE_PENDING = "pending"
 TRIAGE_STATE_STARTED = "started"
 TRIAGE_STATE_ABORTED = "aborted"
+# A row the triage gate (`triage_gate`) allowed, waiting for the watcher's
+# /started, /legacy or /closed, or for the expiry that hands it to legacy; a row
+# handed back while its queued post runs stays here until the post ends
+# (GATE_HANDED_BACK_KEY).
+TRIAGE_STATE_GATE_ALLOWED = "gate-allowed"
+# A gate-allowed row /legacy handed back while its queued alert post was still
+# running carries this key in its gate_record: its triage starts when the post
+# ends, or from the sweep (`_take_gate_post_wait`). A flag beside the state, not
+# a state, so a release without it still reads the row as gate-allowed and its
+# expiry starts it.
+# Spelled `json_extract(gate_record, '$.handed_back')` in the queries, as
+# literals for check_sqlite_query_plans.py: every claim of a gate-allowed row,
+# the replay and the expiry skip a row that has it.
+GATE_HANDED_BACK_KEY = "handed_back"
+# A gate-allowed row its watcher closed (`/v1/triage-gate/<row>/closed`) carries
+# the close's reason under this key in its gate_record. The close also writes
+# `triage_state = aborted`, so every reader of the state, an older release
+# included, reads the row as an alert whose triage never started, and no
+# claim, replay or expiry takes it. The key is what tells a closed row from
+# one a failed start abandoned, so a repeated close is answered as done.
+# Spelled `json_extract(gate_record, '$.closed')` in the queries.
+GATE_CLOSED_KEY = "closed"
+# Set beside GATE_CLOSED_KEY by whoever takes the closed row's thread note, so
+# the note is sent, or found to have no thread, once.
+# Spelled `json_extract(gate_record, '$.close_noted')` in the queries.
+GATE_CLOSE_NOTED_KEY = "close_noted"
+# Set in a queued row's gate_record when `_post_alert_queued` finishes (to
+# `{platform, chat_id, thread_id}` when the alert landed in a thread, or an
+# empty object `{}` when it did not), so a `/closed` after the post ends reads
+# that row's own destination instead of a stale shared-session routing entry.
+GATE_POSTED_ALERT_KEY = "posted_alert"
+# Who started a row's triage (`triage_route`): '' for the inject path's own
+# start, `watcher` for a row the gate allowed, `legacy` for one the gate
+# allowed and the watcher (or the expiry) handed back to that start.
+TRIAGE_ROUTE_WATCHER = "watcher"
+TRIAGE_ROUTE_LEGACY = "legacy"
 
 # Triage starts (session create, then `/chat`) run on their own pool of this
 # many threads. Every `/chat` turn holds a worker of the gateway's default
@@ -291,6 +480,21 @@ TRIAGE_RETRY_MAX_DELAY_S = 60.0
 TRIAGE_RETRY_JITTER = (0.5, 1.0)
 # The gateway's loopback address, when PLATFORM_API_URL does not name one.
 PLATFORM_API_URL_DEFAULT = "http://127.0.0.1:8642"
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """A 3xx from the gateway API is an error, not a place to send the key to again."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+        return None
+
+
+# The gateway API is on the pod's loopback address by default: a proxy from the
+# environment must not get a turn's prompt, and urllib does not leave out a
+# loopback host by itself. It follows no redirect either: urllib sends the
+# `Authorization` header again to the next URL, and a 200 answer there reads as
+# a session made or a turn started.
+_GATEWAY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
 # A start queued longer than this still gets one attempt, then no retry, whatever
 # the budget says: the wait bounds the retries, never the first try.
 TRIAGE_QUEUE_WAIT_LIMIT_S = 1200.0
@@ -335,13 +539,90 @@ TRIAGE_NOTICE_BY_SOURCE = {
 # The opt-in that has an event triage open the pull request for its recommended
 # fix instead of waiting for a human `apply`. An install opts in with a
 # `spec.deployment.env` entry (chart: `platformAgent.deployment.env`), which the
-# operator's allowlist (`safeSandboxEnvOverrides`) passes to this container, the
-# same path INCIDENT_WORKLOAD_DEDUP_SECONDS takes; an install that never sets it
+# operator's allowlist (`safeSandboxEnvOverrides`) passes to this container, as
+# it passes INCIDENT_WORKLOAD_DEDUP_SECONDS; unlike that window, which the
+# operator renders at its default on every pod, an install that never sets this
 # renders the same pod as before. Read per call rather than at import, so a
 # test can flip it.
 INCIDENT_TRIAGE_OPEN_PR_ENV = "INCIDENT_TRIAGE_OPEN_PULL_REQUEST"
 # The value the operator writes. Anything else, unset included, is off.
 INCIDENT_TRIAGE_OPEN_PR_ON = "true"
+# The most triage pull requests open or being opened at once, with the opt-in
+# above on. At the limit a triage still runs, but the front door gets the
+# default query, whose report asks for an `apply`, and the alert's thread gets
+# TRIAGE_PR_CAP_NOTE. Set like the opt-in (chart:
+# `platformAgent.deployment.incidentMaxOpenPullRequests`). 0, unset, negative or not a
+# number is no limit. Read per call, so a test can change it.
+INCIDENT_TRIAGE_MAX_OPEN_PR_ENV = "INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS"
+# A triage pull request is one whose source branch starts with
+# INCIDENT_PR_BRANCH_PREFIX. Counted from the broker's shared listing of the
+# install's own open proposals (TRIAGE_PR_LISTING_VERB, proposal_listing.py):
+# one read of what the broker keeps, no forge call, answered within
+# TRIAGE_PR_COUNT_TIMEOUT_S.
+TRIAGE_PR_LISTING_VERB = "proposal-listing"
+TRIAGE_PR_COUNT_TIMEOUT_S = 10.0
+# The listing's answer: one entry per managed repository, with its state. A
+# listed repository gives its rows and the time they were read, one the broker
+# cannot list gives the rows the broker last knew of it (state
+# TRIAGE_PR_LISTING_NONE; never listed since the broker started, only those of
+# the proposals the broker opened in it), and any other state leaves the count unknown.
+TRIAGE_PR_LISTING_REPOSITORIES_FIELD = "repositories"
+TRIAGE_PR_LISTING_REPOSITORY_FIELD = "repository"
+# The repository's own name on its forge, casefolded, as the broker parsed its
+# key: what a row of the repository's own carries as its source repository.
+TRIAGE_PR_LISTING_PATH_FIELD = "path"
+TRIAGE_PR_LISTING_STATE_FIELD = "state"
+TRIAGE_PR_LISTING_REASON_FIELD = "reason"
+TRIAGE_PR_LISTING_READ_AT_FIELD = "readAt"
+TRIAGE_PR_LISTING_PROPOSALS_FIELD = "proposals"
+TRIAGE_PR_LISTING_FAILURES_FIELD = "failures"
+TRIAGE_PR_LISTING_SOURCE_FIELD = "source"
+TRIAGE_PR_LISTING_SOURCE_REPO_FIELD = "sourceRepo"
+TRIAGE_PR_LISTING_LISTED = "listed"
+TRIAGE_PR_LISTING_NONE = "none"
+# The reason beside a listed repository whose rows are kept from before it
+# grew past what a refresh reads: no refresh replaces them.
+TRIAGE_PR_LISTING_TOO_MANY_OPEN = "too_many_open"
+TRIAGE_PR_LISTING_STAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+# A branch a triage was routed to open counts from the routing on, before its
+# pull request exists: a node failure breaks many pods at once, and their
+# diagnoses finish minutes later. One reservation per triage and branch. It
+# ends when the branch shows an open pull request (counted as open from then),
+# when the triage's pull-request card (title TRIAGE_PR_CARD_TITLE_PREFIX) is
+# done or archived, when the triage does not start, or after
+# TRIAGE_PR_RESERVATION_MAX_S: for a card never filed, and for a card blocked,
+# or held behind a blocked triage card, that long. The time limit applies only
+# once every repository that has a listing was listed after the reservation was
+# made: until then a pull request it opened may be in a listing not yet read.
+# A listing kept through failed refreshes, or from before its repository grew
+# past what a refresh reads, is left out: the broker adds each pull request it
+# opens there to the kept rows.
+TRIAGE_PR_RESERVATION_MAX_S = 86400
+# The oldest listing of a repository the count accepts, sent as the verb's
+# TRIAGE_PR_LISTING_MAX_AGE_FIELD. A repository listed longer ago is answered
+# unknown, so the count is unknown. Tied to the reservation's time limit: every
+# listing the count reads is then newer than a reservation that has reached
+# the limit, so a listing that stopped refreshing cannot keep reservations past
+# it, nor release one on a settled card whose pull request it never read.
+TRIAGE_PR_LISTING_MAX_AGE_S = TRIAGE_PR_RESERVATION_MAX_S
+TRIAGE_PR_LISTING_MAX_AGE_FIELD = "maxAge"
+TRIAGE_PR_CARD_TITLE_PREFIX = "Open GitOps PR for "
+TRIAGE_PR_CARD_SETTLED_STATUSES = ("done", "archived")
+# When the listing cannot be read (the broker does not answer, the listing is
+# switched off, a repository's listing is unknown or older than
+# TRIAGE_PR_LISTING_MAX_AGE_S), the count is unknown. True
+# treats it as at the limit: a limit an outage could lift does not hold in an
+# outage, and a human can still `apply`.
+TRIAGE_PR_UNCOUNTED_AT_LIMIT = True
+# Posted in the alert's thread when the limit holds a triage's pull request back.
+TRIAGE_PR_CAP_NOTE = (
+    "ℹ️ **No automatic Pull Request for this incident.** This install already has {count} triage Pull Requests "
+    "open or being opened, and its limit is {limit}. The triage report proposes the fix and says how to open it."
+)
+TRIAGE_PR_UNCOUNTED_NOTE = (
+    "ℹ️ **No automatic Pull Request for this incident.** The open triage Pull Requests could not be counted "
+    "against this install's limit of {limit}. The triage report proposes the fix and says how to open it."
+)
 # The profile that holds the GitOps write path. The triage card goes to a
 # Cluster Agent, whose persona forbids `submit-suggestion`, so the pull request
 # is a second card for this profile, queued behind the triage card.
@@ -375,9 +656,9 @@ _INCIDENT_BRANCH_UNSAFE_RE = re.compile(r"[^a-z0-9-]+")
 # exact words, and no other report template uses them, so a report that keeps
 # them is read the same way by all three and one that drops them by none.
 TRIAGE_OPEN_PR_MARKER = "is being opened automatically"
-# What an event payload's missing fields read as. `_triage_task_body` and
-# `_build_agent_query` inline the same values; the pull-request card names
-# them so the three cards for one incident describe it the same way.
+# What an event payload's missing fields read as. `_event_prompt_fields` applies
+# them for every event prompt and card, so the three cards for one incident
+# describe it the same way.
 TRIAGE_DEFAULT_REASON = "Unknown"
 TRIAGE_DEFAULT_NAMESPACE = "default"
 TRIAGE_DEFAULT_KIND = "Pod"
@@ -413,8 +694,9 @@ CONVERSATION_HASHED_PREFIX = "h-"
 CONVERSATION_HASHED_HEX_CHARS = 32
 # The conversation key's prefix for each platform the A2A gateway can hold, as
 # the gateway spells its session-record keys (gchatConversationID,
-# slackConversationID); a key for another backend is refused.
-CONVERSATION_KEY_PREFIXES = {"google_chat": "gchat:", "slack": "slack:", "console": "console:"}
+# slackConversationID, teamsConversationID, and the eval inject door's
+# injectConversationKey); a key for another backend is refused.
+CONVERSATION_KEY_PREFIXES = {"google_chat": "gchat:", "slack": "slack:", "teams": "teams:", "console": "console:", "inject": "inject:"}
 # The metadata key the route is kept under. Its own key, not the row's
 # platform/chat_id/thread_id: those are a chat thread's address, which other
 # readers (send_notification, the delegation headers) use as one, and a
@@ -450,6 +732,9 @@ CONVERSATION_ROUTE_TASK_KEY = "task_id"
 # kanban_chat_notify.CONSOLE_THREAD_TASK_SEP spell it too). The card stop
 # matches such a thread to its conversation by the key before it.
 CONSOLE_CONVERSATION_PREFIX = "console:"
+# An eval install's inject conversations (the inject notify route), whose card
+# threads carry the turn's task after the key as a console card's do.
+INJECT_CONVERSATION_PREFIX = "inject:"
 CONSOLE_THREAD_TASK_SEP = "#"
 CONVERSATION_TASK_ID_TOKEN = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 
@@ -521,7 +806,9 @@ CHAT_REPORT_MAX_BYTES = 1024 * 1024
 # created at runtime keeps posting its final message.
 IMAGE_PLATFORM_ROSTER = "/opt/platform-template/cron/jobs.json"
 # The field the relay plugin (deploy/docker/plugins/chat/adapter.py) sends on
-# every scheduled delivery and `report_to_chat` never does.
+# every scheduled delivery, and onboarding's lost-summaries stage
+# (bootstrap_delivery.resend_lost_summaries) when it re-posts a first-run
+# audit that found no home channel; `report_to_chat` never does.
 SCHEDULER_LEG_KEY = "also_delivered_to"
 # deploy/docker/plugins/chat/adapter.py: SCHEDULER_FAILURE_FIELD, set when the
 # delivery is the scheduler's failure line for the run.
@@ -707,6 +994,85 @@ def verify_api_key(
         raise HTTPException(status_code=401, detail="invalid or missing API key")
 
 
+def _is_findings_key(authorization: str, x_api_key: str) -> bool:
+    return findings_key.matches(_presented_api_key(authorization, x_api_key), _expected_api_key())
+
+
+def verify_findings_key(
+    authorization: str = Header(default=""),
+    x_api_key: str = Header(default=""),
+) -> None:
+    """Admit the pod's session-KV key, or the findings key, on the findings routes.
+
+    The findings key (``findings_key.derive``) is the key the findings listener
+    in agent-api-auth (findings_listener.py) forwards with, and only the routes under
+    ``/v1/findings`` take it, so a path check in front of it is not the only
+    limit of what the key reaches. Fails closed as :func:`verify_api_key`
+    does: with the session-KV key unset there is no findings key, and every
+    request is refused.
+    """
+    try:
+        verify_api_key(authorization, x_api_key)
+    except HTTPException as refused:
+        if refused.status_code != HTTPStatus.UNAUTHORIZED or not _is_findings_key(authorization, x_api_key):
+            raise
+
+
+def verify_events_key(
+    authorization: str = Header(default=""),
+    x_api_key: str = Header(default=""),
+) -> None:
+    """Admit the events key alone, on `GET /v1/events`.
+
+    The events key (``findings_key.derive_events``) is the second key the
+    findings listener forwards with, and this route is the only one that takes
+    it. No other key passes here, not the session-KV key, not the findings key
+    and not the record insert key: the listener holds no session-KV key, and
+    each of the two other derived keys opens its own routes alone. Fails
+    closed as :func:`verify_api_key` does: with the session-KV key unset there
+    is no events key, and every request is refused.
+    """
+    expected = _expected_api_key()
+    if not expected:
+        logger.error(
+            "%s is not set — refusing every authenticated request. "
+            "Re-run provisioning so the pod secret carries a session KV key.",
+            SESSION_KV_AUTH_ENV,
+        )
+        raise HTTPException(status_code=503, detail="session KV authentication is not configured")
+    if not findings_key.matches_events(_presented_api_key(authorization, x_api_key), expected):
+        raise HTTPException(status_code=401, detail="invalid or missing API key")
+
+
+def _is_record_insert_key(authorization: str, x_api_key: str) -> bool:
+    return findings_key.matches_record_insert(_presented_api_key(authorization, x_api_key), _expected_api_key())
+
+
+def verify_record_insert_key(
+    authorization: str = Header(default=""),
+    x_api_key: str = Header(default=""),
+) -> bool:
+    """Admit the pod's session-KV key, or the record insert key, on `POST /v1/post-merge/records`.
+
+    The record insert key (``findings_key.derive_record_insert``) is the third
+    key the findings listener forwards with, and this route is the only one
+    that takes it. The session-KV key passes here as well: the ``pr_opened``
+    hook presents it. Neither the findings key nor the events key passes.
+    Fails closed as :func:`verify_api_key` does: with the session-KV key unset
+    there is no record insert key, and every request is refused.
+
+    Returns which key passed: True for the record insert key, False for the
+    session-KV key. The route writes no placeholder row for the first.
+    """
+    try:
+        verify_api_key(authorization, x_api_key)
+    except HTTPException as refused:
+        if refused.status_code != HTTPStatus.UNAUTHORIZED or not _is_record_insert_key(authorization, x_api_key):
+            raise
+        return True
+    return False
+
+
 # Identity fields that predate pseudonymisation. `user_id` is only plaintext on
 # Google Chat, where it *is* the address, so it is matched on content rather
 # than dropped outright — a Slack member id is opaque and stays.
@@ -828,6 +1194,13 @@ def _alert_daily_limit(env_var: str, default: int) -> int:
 # fan-out itself -- six cards for one `apply` is still six cards -- which needs
 # coalescing in the detector and is a design change rather than a constant.
 DRIFT_QUOTA_KEY = "GitOpsDrift"
+# The bucket ComputeClass stockout alerts (`ccc-stockout`) are billed to:
+# separate from Critical/Warning Pod events and GitOpsDrift so neither a Pod
+# storm nor a drift apply can starve ComputeClass stockout alerts, and vice
+# versa. Default 5 per UTC day; reads ALERT_DAILY_LIMIT_CCC_STOCKOUT from the
+# container environment (not yet on safeSandboxEnvOverrides or install-time
+# surfaces).
+CCC_STOCKOUT_QUOTA_KEY = "CCCStockout"
 
 ALERT_DAILY_LIMITS = {
     "Critical": _alert_daily_limit("ALERT_DAILY_LIMIT_CRITICAL", 10),
@@ -856,6 +1229,12 @@ ALERT_DAILY_LIMITS = {
     # detector also reads the audit logs of each scoped project, so a wider
     # scope sends more records. These are the reasons not to go higher.
     DRIFT_QUOTA_KEY: _alert_daily_limit("ALERT_DAILY_LIMIT_DRIFT", DEFAULT_ALERT_DAILY_LIMIT_DRIFT),
+    # ComputeClass stockout's own bucket (5/day default, fleet-wide). Declared
+    # explicitly rather than left to a `.get` miss for the same fail-open
+    # reason as GitOpsDrift.
+    CCC_STOCKOUT_QUOTA_KEY: _alert_daily_limit(
+        "ALERT_DAILY_LIMIT_CCC_STOCKOUT", DEFAULT_ALERT_DAILY_LIMIT_CCC_STOCKOUT
+    ),
 }
 
 # How long an admitted event holds its workload's incident open: within this
@@ -867,12 +1246,17 @@ ALERT_DAILY_LIMITS = {
 # every replacement pod and every reason in a cascade opens a triage of its own.
 # The window runs from the anchor, not from the latest duplicate, so a new pod
 # or reason from a workload that keeps failing is announced again once the
-# window has passed. 0, the default, turns
-# folding off; a negative or unparseable value reads as the default, the same
-# parse the daily ceilings use. Capped at a day, the watcher's own dedup window.
+# window has passed. On by default at an hour, which the operator also renders
+# into the container's env (platformagent_manifests.go) and the chart exposes
+# as platformAgent.deployment.incidentWorkloadDedupSeconds; 0 turns folding
+# off. A negative value reads as 0 and an unparseable one as the default, the
+# same parse the daily ceilings use. Capped at a day, the watcher's own dedup
+# window.
+INCIDENT_WORKLOAD_DEDUP_DEFAULT_SECONDS = 3600
 INCIDENT_WORKLOAD_DEDUP_MAX_SECONDS = 86400
 INCIDENT_WORKLOAD_DEDUP_SECONDS = min(
-    _alert_daily_limit("INCIDENT_WORKLOAD_DEDUP_SECONDS", 0), INCIDENT_WORKLOAD_DEDUP_MAX_SECONDS
+    _alert_daily_limit("INCIDENT_WORKLOAD_DEDUP_SECONDS", INCIDENT_WORKLOAD_DEDUP_DEFAULT_SECONDS),
+    INCIDENT_WORKLOAD_DEDUP_MAX_SECONDS,
 )
 # A pod named like a Deployment's for display: 8-10 hex characters, then the
 # pod's own suffix (`checkout-6cfdb6b98b-zwv24` -> `checkout`). clean_workload_name
@@ -891,6 +1275,38 @@ DEPLOYMENT_POD_NAME_RE = re.compile(r"^(.*?)-[a-f0-9]{8,10}-[a-z0-9]{5}$")
 # name segments (`log-bd`) and fold different owners together; a missed fold
 # only announces an event, a wrong one silences it.
 POD_TEMPLATE_HASH_POD_RE = re.compile(r"^(.*?)-[4-9bcdf]{8,10}-[a-z0-9]{5}$")
+# A Deployment pod's name that Kubernetes cut, for display like
+# DEPLOYMENT_POD_NAME_RE. The name generator keeps at most 58 characters of
+# `<deployment>-<hash>-` and appends its five with no separator. With a
+# ten-character hash, a Deployment named in 47 to 56 characters has pods that
+# end in a hyphen, what is left of the hash, and the five
+# (`...-55c6d97c65q5rwx`). Only a name of exactly 63 characters can be one. At
+# least four characters of the hash must be left: with fewer, the start of a
+# name segment (`db`, `cache`) passes for a hash, and such a name stays as it
+# is. A segment that starts with four or more of the hash's characters still
+# passes: nothing in a name tells it from a hash. No fold key is read from
+# this pattern.
+K8S_GENERATED_NAME_MAX = 63
+CUT_DEPLOYMENT_POD_NAME_RE = re.compile(r"^(.*)-[4-9bcdf]{4,10}[a-z0-9]{5}$")
+# The Pod's owning workload, as the watcher reads it from the Pod's controller
+# ownerReference (cmd/k8s-event-watcher/owner.go): `context.controller_ref`,
+# "<Kind>/<name>" in the event's namespace, or empty when the Pod has no
+# controller the watcher folds on or the lookup failed. A value of any other shape is ignored, and the Pod folds by
+# its name as before (_fold_key).
+PAYLOAD_CONTEXT_KEY = "context"
+CONTROLLER_REF_KEY = "controller_ref"
+CONTROLLER_REF_RE = re.compile(r"^([A-Z][A-Za-z0-9]*)/([a-z0-9](?:[-a-z0-9.]*[a-z0-9])?)$")
+# A Deployment's Pods fold on the bare Deployment name, the key the name
+# pattern gives them, so a Pod whose owner lookup failed and one whose lookup
+# answered still fold together, and so do rows written before the watcher sent
+# the field. Every other controller folds on "<Kind>/<name>".
+DEPLOYMENT_KIND = "Deployment"
+# The controllers whose Pods are one workload. A controller_ref of any other
+# kind is ignored: a static Pod's controller is its Node, and folding on it
+# would make every static Pod on a node one incident. The watcher sends a
+# Deployment's ReplicaSet as the Deployment and any other ReplicaSet as none,
+# so ReplicaSet is not one of them.
+FOLDABLE_CONTROLLER_KINDS = frozenset({DEPLOYMENT_KIND, "StatefulSet", "DaemonSet", "Job"})
 # The severity get_severity_details grades a blocker, which folds only into an
 # anchor of its own grade (_workload_incident_anchor).
 CRITICAL_SEVERITY = "Critical"
@@ -909,25 +1325,103 @@ INCIDENT_FOLD_DB_TIMEOUT_S = 5.0
 # arriving together cannot both find no anchor and both open a triage. The
 # route is a sync def served on a threadpool, so they can.
 _WORKLOAD_FOLD_LOCK = threading.Lock()
+# The WHERE terms of the fold's two partial indexes (init_db). The anchor and
+# open-fix lookups spell them verbatim beside their bound parameters, since
+# SQLite matches a partial index against the query's text; init_db replaces an
+# index of the same name whose SQL lacks the term.
+FOLD_ANCHOR_INDEX_TERM = "fold_key != '' AND (notified != 0 OR delivery_error != '')"
+WORKLOAD_INCIDENT_INDEX_TERM = (
+    "workload_key != '' AND duplicate_of IS NULL AND session_id != '' AND (notified != 0 OR delivery_error != '')"
+)
 # A workload that breaks again while the fix for its last incident waits for
 # review (_open_fix_pull_request): the event is recorded against that incident
 # with the pull request's URL instead of opening a second investigation. A pull
 # request a card opened is a `pr_opened` event on that card in kanban.db
 # (agents/platform/plugins/pr_opened). Same pattern as that plugin's
 # PROPOSAL_URL, copied because a plugin is loaded by file path: the repository
-# forge.call takes, then the number.
+# forge.call takes, then the number, for every forge the broker serves (GitHub
+# /pull/, GitLab /-/merge_requests/, Gitea /pulls/, Bitbucket /pull-requests/;
+# http for an in-cluster Gitea; the last marker before the number wins, and the
+# tail after it carries no further marker, `/-/` or `/issues/`).
 PR_OPENED_EVENT_KIND = "pr_opened"
-PROPOSAL_URL_RE = re.compile(r"^(https://[^/\s]+/\S+?)(?:/pull/|/-/merge_requests/)(\d+)(?:[/?#]\S*)?$")
+PROPOSAL_URL_RE = re.compile(r"^(https?://[^/\s]+/\S+)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|/pullrequest/)(\d+)(?:[/?#](?:(?!/-/|/issues/|/pull/|/pulls/|/pull-requests/|/pullrequest/|/merge_requests/)\S)*)?$")
 PROPOSAL_OPEN_STATE = "open"
+_PROPOSAL_URL_PREFIX_RE = re.compile(r"https?://[^/\s]+/")
+_PROPOSAL_URL_MARKERS = ("/pull/", "/-/merge_requests/", "/pulls/", "/pull-requests/", "/pullrequest/")
+_PROPOSAL_URL_TAIL_REFUSED = ("/-/", "/issues/", "/pull/", "/pulls/", "/pull-requests/", "/pullrequest/", "/merge_requests/")
+
+
+def proposal_url_parts(url: str) -> tuple[str, int] | None:
+    """``(repository url, number)``, PROPOSAL_URL_RE's two groups, when it matches ``url``; else None.
+
+    The same answer as that pattern, found by string search rather than a
+    backtracking match, for text a caller sends: its ``\\S+`` before the
+    marker alternation is polynomial on a crafted url.
+    """
+    prefix = _PROPOSAL_URL_PREFIX_RE.match(url)
+    if prefix is None or any(c.isspace() for c in url):
+        return None
+    rest = url[prefix.end():]
+    found = []
+    for marker in _PROPOSAL_URL_MARKERS:
+        at = rest.find(marker, 1)
+        while at != -1:
+            found.append((at, marker))
+            at = rest.find(marker, at + 1)
+    # The pattern's greedy group takes the last marker that leaves a valid tail.
+    for at, marker in sorted(found, reverse=True):
+        start = end = at + len(marker)
+        while end < len(rest) and rest[end].isdecimal():
+            end += 1
+        tail = rest[end:]
+        if end == start or (tail and tail[0] not in "/?#"):
+            continue
+        if any(refused in tail[1:] for refused in _PROPOSAL_URL_TAIL_REFUSED):
+            continue
+        return url[: prefix.end() + at], int(rest[start:end])
+    return None
 # How many of the workload's most recent incidents are searched for a fix.
 FIX_PR_INCIDENTS_SCANNED = 5
 # The forge lookup's budget for the whole search; past it the event is
 # announced as a new incident, the same answer as no fix at all.
 FIX_PR_LOOKUP_TIMEOUT_S = 8.0
+# The forge calls run on this many daemon workers (_FixPullRequestLookupPool)
+# rather than on a thread per call: a burst of events for workloads with a
+# fix in review would otherwise start one thread each. A worker's read is
+# bounded by FIX_PR_LOOKUP_TIMEOUT_S as well (forge.call's `timeout_s`, which
+# shortens the sandbox hop and skips the retry once the budget is spent), so a
+# forge that hangs holds a worker for the search budget rather than for the
+# hop's own FORWARD_TIMEOUT_S, and four workers clear a burst of hung reads at
+# the same pace their callers give up on them.
+FIX_PR_LOOKUP_WORKERS = 4
+# How many lookups may wait for a worker. A call that finds the queue full
+# answers None, which announces the event: the same fail-open answer as a
+# forge that is slow.
+FIX_PR_LOOKUP_QUEUE_MAX = 64
+# How long a pull request's state is reused for. Every replica of a workload
+# whose fix is in review asks about the same URL within seconds of each
+# other, so one forge call answers the burst; the cost is that a pull request
+# merged within the last minute can still hold one recurrence.
+FIX_PR_STATE_CACHE_TTL_S = 60.0
 # session_metadata key on the held incident's session: when its thread was last
 # reminded that the fix is waiting, so it is reminded at most once per window.
 FIX_PR_REMINDED_AT_KEY = "fix_pr_reminded_at"
 FIX_PR_REMINDER_SEND_TIMEOUT_S = 30.0
+# A human's `apply` (typed, or an option button's text) in an incident's thread,
+# recorded by agents/platform/plugins/incident_context (POST /v1/incidents/apply).
+# The fix it asks for is opened by a card the front door files from the thread,
+# in the front door's own session, so the incident-session read misses it, and
+# reading every card subscribed to the thread would count anything else asked
+# there. What counts instead is the first card assigned to INCIDENT_PR_ASSIGNEE
+# carrying the thread's subscription and created within this many seconds after
+# an `apply`: long enough for a front-door turn under gVisor, short enough that
+# an unrelated later card is not taken for the fix.
+INCIDENT_APPLY_CARD_WINDOW_S = 1800
+# How many of a thread's most recent `apply`s are read for their fix cards.
+INCIDENT_APPLIES_SCANNED = 5
+# incident_applies' columns for the fix card's own subscription, when the
+# apply came through the A2A gateway (record_incident_apply, #4381).
+INCIDENT_APPLY_CARD_COLUMNS = ("card_chat_id", "card_thread_id")
 
 # The `kind` a drift record carries, set by the drift detector
 # (`injectKindDrift` in k8s-operator/cmd/drift-detector/inject.go). It is the
@@ -953,6 +1447,18 @@ INJECT_KIND_DRIFT = "gitops-drift"
 # skips the check has its record taken down the event path as a Pod alert with
 # reason `Unknown`.
 INJECT_KIND_STALL = "controller-stall"
+# A stall producer's note on an open episode (#8868): an object that stopped
+# making progress in a namespace whose alert is already out, or one whose
+# workload's event incident is open. One line in the alert's chat thread, and
+# nowhere a model reads: never the card, so no text of it reaches a triage
+# agent. With no thread, a ledger row alone. No quota, no agent turn.
+INJECT_KIND_STALL_UPDATE = "controller-stall-update"
+# What `_inject_stall` answers for a record whose every object folded into its
+# workload's open event incident, and what the update answers; stall_watch.py
+# reads both (FOLDED_STATUS, UPDATED_STATUS there).
+STALL_FOLDED_STATUS = "folded"
+STALL_UPDATED_STATUS = "updated"
+STALL_UPDATE_EMOJI = "↳"
 
 # What `GET /healthz` advertises, so a producer can find out whether this daemon
 # understands its kind before it sends one.
@@ -988,7 +1494,13 @@ INJECT_KIND_STALL = "controller-stall"
 # event for the watcher's --quiet-after since the last sighting. It arrives on
 # the alert's own session, which is how `_inject_followup` finds the thread.
 INJECT_KIND_FOLLOWUP = "k8s-event-followup"
-INJECT_KINDS_SUPPORTED = ["k8s-event", INJECT_KIND_FOLLOWUP, INJECT_KIND_DRIFT, INJECT_KIND_STALL]
+# The watcher's incident kind, which POST /v1/excluded-events also takes.
+INJECT_KIND_EVENT = "k8s-event"
+# The Event Watcher's ComputeClass stockout alert kind, served only on
+# POST /v1/triage-gate (never on `/sessions/{id}/inject` and never handed to
+# legacy triage). Deliberately NOT in INJECT_KINDS_SUPPORTED.
+INJECT_KIND_CCC_STOCKOUT = "ccc-stockout"
+INJECT_KINDS_SUPPORTED = [INJECT_KIND_EVENT, INJECT_KIND_FOLLOWUP, INJECT_KIND_DRIFT, INJECT_KIND_STALL, INJECT_KIND_STALL_UPDATE]
 # What this daemon does with an event's session beyond posting the alert,
 # advertised twice: on the event path's `injected` answer, which the watcher
 # records per session (injectResponse.Features in injector.go), and under
@@ -1004,6 +1516,8 @@ INJECT_RESPONSE_FEATURES = [INJECT_FEATURE_FOLLOWUP]
 FOLLOWUP_EMOJI = "💤"
 WATCHDOG_EMOJI = "⏱️"
 SECONDS_PER_MINUTE = 60
+MINUTES_PER_HOUR = 60
+MINUTES_PER_DAY = 24 * MINUTES_PER_HOUR
 # How long after an alert posts the watchdog looks for a triage card on its
 # session and, finding none and no report in the thread, says so there. The
 # front door files the card inside a minute when its turn runs; an hour is
@@ -1016,6 +1530,11 @@ SECONDS_PER_MINUTE = 60
 # taking the whole server down with it.
 DEFAULT_TRIAGE_WATCHDOG_SECONDS = 3600
 TRIAGE_WATCHDOG_SECONDS = _alert_daily_limit("TRIAGE_WATCHDOG_SECONDS", DEFAULT_TRIAGE_WATCHDOG_SECONDS)
+DEFAULT_UNFILED_TRIAGE_RETRY_SECONDS = 300
+UNFILED_TRIAGE_RETRY_SECONDS = _alert_daily_limit("UNFILED_TRIAGE_RETRY_SECONDS", DEFAULT_UNFILED_TRIAGE_RETRY_SECONDS)
+DEFAULT_UNFILED_TRIAGE_MAX_RETRIES = 2
+UNFILED_TRIAGE_MAX_RETRIES = _alert_daily_limit("UNFILED_TRIAGE_MAX_RETRIES", DEFAULT_UNFILED_TRIAGE_MAX_RETRIES)
+UNFILED_TRIAGE_THREAD_NAME = "unfiled-triage-retry"
 # How long a quiet follow-up with no chat thread keeps waiting for the alert's
 # card, or for a board that would not answer, counted from the daemon's first
 # attempt (a 503 the watcher retries each sweep) before it is answered
@@ -1067,6 +1586,11 @@ DRIFT_ALERT_EMOJI = "🔀"
 # group on.
 DRIFT_LEDGER_REASON = "OutOfBandChange"
 
+# The titles a drift triage gives its two usual options. A title is the button
+# slack_ux_incident draws for the option, so these are what a person presses.
+DRIFT_REVERT_TITLE = "Put Git's version back"
+DRIFT_KEEP_TITLE = "Keep it · update Git"
+
 # What a drift card says when the install has no usable GitOps repository
 # registered (gitops_preflight's NO_REGISTERED_REPO, which also covers entries
 # that are all unusable). The object may well be synced from a repository by a
@@ -1085,9 +1609,10 @@ DRIFT_NO_GITOPS_LINE = (
 
 # The `join` value the detector sends when it actually read the live object's
 # `managedFields` (`joinEnriched` in k8s-operator/cmd/drift-detector/join.go).
-# Any other value means ownership is absent because the lookup did not happen,
-# which is a different fact from an object that has no other owners — and the
-# card has to say which.
+# Any other value the detector sends means ownership is absent because the
+# lookup did not happen, which is a different fact from an object that has no
+# other owners — and the card has to say which. One more value is the
+# daemon's own: DRIFT_JOIN_NOT_STORED, on a row stored without the list.
 DRIFT_JOIN_ENRICHED = "enriched"
 
 # What a card or chat line says where the detector sent a field empty. The
@@ -1104,9 +1629,9 @@ DRIFT_UNKNOWN_FIELD = "unknown"
 # misstate it. The title is stored on the session's routing row, where
 # gateway/slack_ux_incident.py reads it; Slack's rename refuses `·`, so " in ".
 SLACK_PLATFORM = "slack"
-# The platforms a cron report's card goes to: Slack, and Google Chat where the gateway
-# routes it (spec.mode: next) and lays the card out (kanban_notifier.CHAT_UX_PLATFORMS).
-CARD_PLATFORMS = (SLACK_PLATFORM, chat_notify.GCHAT_PLATFORM)
+# The platforms a cron report's card goes to: Slack, and Google Chat and Microsoft Teams
+# where the gateway routes it and lays the card out (kanban_notifier.CHAT_UX_PLATFORMS).
+CARD_PLATFORMS = (SLACK_PLATFORM, chat_notify.GCHAT_PLATFORM, chat_notify.TEAMS_PLATFORM)
 CRASHLOOP_REASON = "CrashLoopBackOff"
 BACKOFF_REASON = "BackOff"
 IMAGE_PULL_MARKER = "pulling image"
@@ -1114,6 +1639,21 @@ SLACK_CRASHLOOP_ALERT = "🚨 **{workload} in {cluster} keeps crashing.** Lookin
 ALERT_TITLE = "{workload} crashloop"
 ALERT_TITLE_CLUSTER = " in {cluster}"
 ALERT_TITLE_KEY = "title"
+# A drift alert's thread title, and the mark slack_ux_incident lays its triage out by.
+DRIFT_ALERT_TITLE = "{name} {kind} drift"
+DRIFT_ALERT_TITLE_CLUSTER = " in {cluster}"
+ALERT_KIND_KEY = "alert_kind"
+ALERT_KIND_DRIFT = "drift"
+# The kind a drift title names, by the audit record's resource; any other resource is named as recorded.
+DRIFT_TITLE_KINDS = {
+    "horizontalpodautoscalers": "HPA",
+    "deployments": "Deployment",
+    "statefulsets": "StatefulSet",
+    "daemonsets": "DaemonSet",
+    "services": "Service",
+    "configmaps": "ConfigMap",
+    "networkpolicies": "NetworkPolicy",
+}
 
 # The cluster name a drift card falls back to when the payload names none and
 # GKE_CLUSTER_NAME is unset -- the cluster the agent itself runs on. The event
@@ -1174,12 +1714,51 @@ DRIFT_MAX_RENDERED_PATHS = 12
 # principal with few of them are carded instead (DRIFT_BACKLOG_CARD_BELOW). An install queues such a
 # burst under the installer's own account, and triaging it one card at a time
 # spent the day's drift budget on kube-agents' own objects. A pod roll queues
-# whatever was published while it restarted.
+# whatever was published while it restarted. The route also takes live writes
+# to kube-agents' own objects (DRIFT_OWN_RELEASE_FEATURE and the comment above
+# DRIFT_OWN_RELEASE_KEY).
 #
 # Advertised in `/healthz` `features`, so a detector reading an older daemon
 # keeps sending every record as a card.
 DRIFT_BACKLOG_FEATURE = "drift-backlog"
-DAEMON_FEATURES = [DRIFT_BACKLOG_FEATURE, INJECT_FEATURE_FOLLOWUP]
+# The watcher posts the events its alert-exclude rules hold back to
+# POST /v1/excluded-events, for the daily recap's count, only when it reads this
+# feature: an older daemon has no such route.
+ALERT_EXCLUDED_FEATURE = "alert-excluded"
+# The detector marks a write to kube-agents' own objects, and sends a live one
+# to the digest route, only when it reads this feature: a daemon without it
+# digests by count alone and would word such a row as late.
+DRIFT_OWN_RELEASE_FEATURE = "drift-own-release"
+# Advertised in `/healthz` `features` once `POST /v1/triage-gate` is served: a
+# watcher that finds it may ask the gate and submit the triage itself; one that
+# does not keeps `/inject`, whose answer and triage start are unchanged.
+TRIAGE_GATE_FEATURE = "triage-gate"
+# Advertised beside it once `POST /v1/triage-gate/{row}/closed` is served: a
+# watcher calls the close only when it finds this. An older store has no such
+# route and answers 404 without a ledger row in its detail, so a watcher that
+# does not find the feature never sends it. `triage-gate` keeps its meaning.
+TRIAGE_GATE_CLOSE_FEATURE = "triage-gate-close"
+# Advertised beside them once `POST /v1/triage-gate` serves `ccc-stockout`
+# (with its own 5/day bucket, no `/legacy` fallback, and abort-on-expiry).
+# Event Watcher checks this feature before asking the gate for a ComputeClass
+# stockout alert; an older store answers 400 for the unknown kind.
+TRIAGE_GATE_CCC_STOCKOUT_FEATURE = "triage-gate-ccc-stockout"
+DAEMON_FEATURES = [
+    DRIFT_BACKLOG_FEATURE, INJECT_FEATURE_FOLLOWUP, ALERT_EXCLUDED_FEATURE, DRIFT_OWN_RELEASE_FEATURE, TRIAGE_GATE_FEATURE,
+    TRIAGE_GATE_CLOSE_FEATURE, TRIAGE_GATE_CCC_STOCKOUT_FEATURE,
+]
+# How far back POST /v1/excluded-events looks for the object's row to add to.
+# An hour, not a day: the daily recap selects rows by `created_at`, so a row
+# that kept collecting for a day after it was created would carry sightings
+# from after one recap that the next recap does not read. An hour bounds that
+# to one hour at the recap's edge, for at most 24 rows per object and reason a
+# day. The watcher sends one record per key per flush interval.
+EXCLUDED_ROW_FOLD_SECONDS = 60 * 60
+# The most sightings one record may carry. The watcher sends at most a flush
+# interval's worth; the bound keeps a bad caller from overflowing the column.
+EXCLUDED_OCCURRENCES_MAX = 1_000_000
+# The event type a record without one is graded as, as the inject route does.
+EXCLUDED_DEFAULT_EVENT_TYPE = "Warning"
 # `intercepted_events.backlog`. Zero for every row that is not backlog, which
 # includes every row written before the column existed. A pending row is owed a
 # digest or a card; the other three are terminal.
@@ -1190,14 +1769,17 @@ DRIFT_BACKLOG_HEADLESS = 3
 # Carded instead of digested (DRIFT_BACKLOG_CARD_BELOW). Its `notified` and
 # `session_id` then say what a live drift row's would.
 DRIFT_BACKLOG_CARDED = 4
-# A principal with fewer late rows than this in one digest gets a card for each
-# instead. The burst the digest exists for is one principal's install, tens of
+# A principal with fewer rows than this in one digest gets a card for each
+# late row and each CRD row instead. The burst the digest exists for is one principal's install, tens of
 # rows; one or two late rows are far more likely a person's edit made just
 # before a detector restart, which on main gets its triage.
 DRIFT_BACKLOG_CARD_BELOW = 3
-# The stored payload a carded row is rebuilt from. A backlog payload carries no
-# field ownership (the join is skipped), so it is small; one past this is
-# stored empty and its card is built from the row's columns.
+# The stored payload a carded row is rebuilt from. A late record carries no
+# field ownership (its join is skipped), so it is small. A live own-release
+# record is joined, and a CRD's ownership alone can pass this: such a payload
+# is stored without its ownership list, and one still past this is stored as
+# its decision keys (DRIFT_BACKLOG_DECISION_KEYS), with its card built from
+# the row's columns.
 DRIFT_BACKLOG_PAYLOAD_MAX_CHARS = 16384
 # The digest waits for the burst to stop (no new pending row for the quiet
 # period) so one install is one message, but no longer than the max wait after
@@ -1227,6 +1809,14 @@ DRIFT_BACKLOG_CARD_TITLE = "Drift backlog: {count} {noun} reached drift detectio
 DRIFT_BACKLOG_CARD_KEY_PREFIX = "drift-backlog-"
 DRIFT_BACKLOG_CARD_CREATED_BY = "drift-detector"
 DRIFT_BACKLOG_CARD_STATUS = "blocked"
+# The card's board stamp is `drift` (docs/designs/proposal-origin.md §2.1),
+# written here, in the board, once the create returns the id, through the same
+# `INSERT OR IGNORE` the board's insert-time stamp uses when it redeems a stamp
+# ticket, so the first stamp wins either way. Not a ticket in the subprocess's
+# environment: Hermes reloads `$HERMES_HOME/.env` with override on, so a value
+# planted there would replace it. The subprocess has no turn, so its insert
+# leaves the card unstamped and this stamp lands; a dedupe hit on a card that
+# already carries a stamp keeps it.
 # The CLI timeout is the send timeout, so the lease (sized from it) outlives
 # the call. A timeout counts as no card, unlike the chat send, because the rows
 # must not be marked without a task id; a create that committed before the kill
@@ -1260,6 +1850,147 @@ SECONDS_PER_DAY = 86400.0
 # The max wait as the digest words it. The detector owns the number
 # (`backlogMaxWait` in subscriber.go); this text has to change with it.
 DRIFT_BACKLOG_MAX_WAIT_TEXT = "30 minutes"
+# Why a row is in the digest and not on a card of its own. A late row is the
+# route's first reason. The detector also sends here a live write to
+# kube-agents' own objects, which an upgrade makes under the installer's
+# account while the detector is pulling (`ownRelease.wrote` in the detector's
+# ownrelease.go); "late" would be a false statement about those. It marks the
+# payload with DRIFT_OWN_RELEASE_KEY: `crd` for one of the product's CRDs,
+# `release` for anything else of the release.
+#
+# Where a write lands does not show that an upgrade made it, so a `release`
+# row is digested only inside an upgrade window of its own principal. Helm
+# creates its record Secret for a new revision first in every upgrade and
+# rollback, and updates that Secret when the upgrade ends; the detector marks
+# the create with DRIFT_OWN_RELEASE_REVISION_KEY and the update with
+# DRIFT_OWN_RELEASE_REVISION_END_KEY. The window runs between the two, by the
+# audit time each record carries, because Pub/Sub delivers in no order. With
+# no end seen it runs DRIFT_UPGRADE_WINDOW_SECONDS, above the ten minutes the
+# installer gives Helm. Outside a window a live `release` row is carded
+# whatever its principal's count. A `crd` row needs no window to be digested:
+# the installer applies the CRDs before Helm starts. It stays out of chat only
+# when an upgrade of its principal is seen that started at most
+# DRIFT_UPGRADE_WINDOW_SECONDS after the CRD was written and had not ended
+# when it was.
+DRIFT_OWN_RELEASE_KEY = "own_release"
+DRIFT_OWN_RELEASE_CRD = "crd"
+DRIFT_OWN_RELEASE_OBJECT = "release"
+DRIFT_OWN_RELEASE_REVISION_KEY = "own_release_revision"
+DRIFT_OWN_RELEASE_REVISION_END_KEY = "own_release_revision_end"
+# Set by the detector on a record that reached it late.
+DRIFT_LATE_KEY = "backlog"
+# When the change was made, RFC 3339 to the second.
+DRIFT_TIMESTAMP_KEY = "timestamp"
+DRIFT_UPGRADE_WINDOW_SECONDS = 900
+# Two records of one second cannot be put in order, and the audit time is cut
+# to the second on the way here.
+DRIFT_UPGRADE_SKEW_SECONDS = 2
+# How far back the ledger is read for the start and end of an upgrade: a row
+# decided now was made at most the digest's longest wait ago, and its upgrade
+# started at most a window before that.
+DRIFT_UPGRADE_LOOKBACK_SECONDS = DRIFT_UPGRADE_WINDOW_SECONDS + DRIFT_BACKLOG_MAX_WAIT_SECONDS
+# The payload keys a stored row keeps when the whole payload is over the cap:
+# what the digest decides on.
+DRIFT_BACKLOG_DECISION_KEYS = (
+    DRIFT_OWN_RELEASE_KEY,
+    DRIFT_OWN_RELEASE_REVISION_KEY,
+    DRIFT_OWN_RELEASE_REVISION_END_KEY,
+    DRIFT_LATE_KEY,
+    DRIFT_TIMESTAMP_KEY,
+)
+# What `_mark_drift_backlog_causes` writes on a claimed row: why it is here,
+# and for an upgrade row the upgrade it was made in.
+DRIFT_CAUSE_FIELD = "_cause"
+DRIFT_UPGRADE_FIELD = "_upgrade"
+DRIFT_CAUSE_LATE = "late"
+DRIFT_CAUSE_CRD = "crd"
+DRIFT_CAUSE_UPGRADE = "upgrade"
+# A live `release` row with no window that could not be carded (the ceiling
+# refused it, or its session could not be written), so the digest names it.
+DRIFT_CAUSE_NO_UPGRADE = "no-upgrade"
+# What the digest says of the rows of one cause, as (for one row, for several).
+# The late wording is the one the digest had before the other causes existed.
+DRIFT_BACKLOG_CAUSE_TEXT = {
+    DRIFT_CAUSE_NO_UPGRADE: (
+        "touched kube-agents' own objects with no Helm upgrade by the same principal seen under way and got no "
+        "drift alert (today's limit is spent, or the alert could not be recorded)",
+        "touched kube-agents' own objects with no Helm upgrade by the same principal seen under way and got no "
+        "drift alert (today's limit is spent, or the alert could not be recorded)",
+    ),
+    DRIFT_CAUSE_LATE: (
+        f"reached drift detection late (it queued before the detector started pulling, or waited over {DRIFT_BACKLOG_MAX_WAIT_TEXT})",
+        f"reached drift detection late (they queued before it started pulling, or waited over {DRIFT_BACKLOG_MAX_WAIT_TEXT})",
+    ),
+    DRIFT_CAUSE_CRD: (
+        "was made to kube-agents' own CRDs, as its installer makes them before an upgrade",
+        "were made to kube-agents' own CRDs, as its installer makes them before an upgrade",
+    ),
+    DRIFT_CAUSE_UPGRADE: (
+        "touched only kube-agents' own objects while a Helm upgrade by the same principal was under way",
+        "touched only kube-agents' own objects while a Helm upgrade by the same principal was under way",
+    ),
+}
+# The causes a chat digest leaves out when the row rests on an upgrade of its
+# principal (DRIFT_UPGRADE_FIELD): writes to kube-agents' own objects inside the
+# principal's Helm upgrade, and writes to its own CRDs before or during one. A
+# CRD row with no upgrade seen is posted, as a person's hand write would be.
+# The rows left out are still marked digested, listed by the feed, and kept in
+# the board card that an install with no chat route files.
+DRIFT_BACKLOG_CHAT_QUIET_CAUSES = frozenset({DRIFT_CAUSE_CRD, DRIFT_CAUSE_UPGRADE})
+# The order the causes are listed in when a digest holds more than one: the
+# cause that needs a person first.
+DRIFT_BACKLOG_CAUSE_ORDER = (DRIFT_CAUSE_NO_UPGRADE, DRIFT_CAUSE_LATE, DRIFT_CAUSE_CRD, DRIFT_CAUSE_UPGRADE)
+# Why the rows have no card each, for one row and for several.
+DRIFT_BACKLOG_OUTCOME_TEXT = (
+    "it is listed here instead of triaged on a card of its own",
+    "they are listed here instead of triaged one card each",
+)
+# Said on the first line of a digest of several causes when some of its rows
+# are of DRIFT_CAUSE_NO_UPGRADE, for one such row and for several: the other
+# causes need nothing from a person.
+DRIFT_BACKLOG_REVIEW_TEXT = ("{count} needs review", "{count} need review")
+# The line that names the DRIFT_CAUSE_NO_UPGRADE rows: the ledger does not
+# record a row's cause, so the full list cannot say which rows they are.
+DRIFT_BACKLOG_REVIEW_LINE = "Review: {objects}"
+DRIFT_BACKLOG_REVIEW_OBJECT = "{principal} changed {object}"
+# One line, so that tests/test_drift_own_release_contract.py can read it and hold the eval fixture's copy to it.
+DRIFT_UPGRADE_LINE = "Helm upgrade: {principal} started revision {revision} of release {namespace}/{release} at {started} UTC."
+# How Helm names the Secret that records one revision of a release:
+# sh.helm.release.v1.<release>.v<revision>. The upgrade line names the release.
+DRIFT_HELM_RECORD_PREFIX = "sh.helm.release.v1."
+DRIFT_HELM_RECORD_REVISION_INFIX = ".v"
+# The audit time on a payload ends in the UTC designator, which
+# datetime.fromisoformat reads only as an offset.
+DRIFT_TIMESTAMP_UTC_DESIGNATOR = "Z"
+DRIFT_TIMESTAMP_UTC_OFFSET = "+00:00"
+# How the upgrade line shows a time: the form the ledger's own times have.
+DRIFT_UPGRADE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+# How long the read of recent ledger rows waits on a locked database.
+DRIFT_UPGRADE_LEDGER_TIMEOUT_SECONDS = 5.0
+# The key of a payload's field ownership list, the part that grows with the object.
+DRIFT_OWNERS_KEY = "owners"
+# What a payload stored without that list says of its join, and what a card
+# made from it says of ownership: the join read it and the row does not hold
+# it, which is neither "not read" nor "read, and empty".
+# No longer than DRIFT_JOIN_ENRICHED, which it replaces, so the mark cannot
+# put a payload that the trim brought under the cap back over it.
+DRIFT_JOIN_KEY = "join"
+DRIFT_JOIN_NOT_STORED = "trimmed"
+DRIFT_OWNERS_NOT_STORED_LINE = (
+    "- **Field ownership: read, but too large to keep with this record.** Read the live object's "
+    "`managedFields` for it — do not treat its absence here as evidence that no other manager owns these fields."
+)
+# What the board card says after the count: why it is a card, and who acts on it.
+# Not named CARD_NOTE: CodeQL's clear-text queries read `card` followed by `no` as a card number.
+DRIFT_BACKLOG_BOARD_REMARK = (
+    "This install has no chat platform enabled, so this card is the digest. No agent acts on it: a person "
+    "reads it and archives it."
+)
+# The board card's title when its rows are not all late, for one row and for several.
+DRIFT_BACKLOG_MIXED_CARD_TITLE = (
+    "Drift backlog: {count} change listed here, not triaged on a card of its own",
+    "Drift backlog: {count} changes listed here, not triaged one card each",
+)
 
 # A stall's ledger row is graded Warning, on the watcher's scale, and claims no
 # alert quota: the producer's own per-tick cap is the only bound, by decision
@@ -1307,13 +2038,38 @@ STALL_TRUNCATION_MARKER = "..."
 _SQLITE_DUPLICATE_COLUMN_SUBSTR = "duplicate column"
 
 
+def _managed_journal_mode() -> str:
+    """The managed scope's `database.journal_mode`, lower-cased, or `""` when it does not say.
+
+    Read as sqlite_journal_migrate.configured_journal_mode reads it, so this store and
+    its conversion agree: an absent or unparsable file, a missing section and a value
+    that is not a string are all "no pin".
+    """
+    try:
+        import yaml
+        with open(MANAGED_CONFIG_PATH, "r") as handle:
+            cfg = yaml.safe_load(handle) or {}
+    except FileNotFoundError:
+        return ""
+    except Exception as exc:
+        logger.error(f"Failed to parse {MANAGED_CONFIG_PATH} for the journal mode: {exc}")
+        return ""
+    mode = _mapping(_mapping(cfg).get(JOURNAL_MODE_CONFIG_SECTION)).get(JOURNAL_MODE_CONFIG_KEY)
+    return mode.strip().lower() if isinstance(mode, str) else ""
+
+
 def init_db() -> None:
     db_dir = os.path.dirname(SESSION_KV_DB_PATH)
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         with conn:
-            conn.execute("PRAGMA journal_mode=WAL")
+            # WAL unless the managed scope pins DELETE. Under the pin a new store stays in
+            # SQLite's default rollback journal, and one already in WAL is left for
+            # entrypoint step 1.7 to convert: a switch here could race the gateway's
+            # session_store plugin, which opens the same file.
+            if _managed_journal_mode() != JOURNAL_MODE_DELETE:
+                conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS session_metadata (
@@ -1330,10 +2086,58 @@ def init_db() -> None:
                     thread_id TEXT NOT NULL,
                     report    TEXT NOT NULL,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    source    TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (chat_id, thread_id)
                 )
                 """
             )
+            # `source` names the writer whose `replace` may update a row
+            # (POST /v1/incidents); it arrived after the table shipped, so
+            # an existing database gains it here, every older row reading ''
+            # (the writers that never replace).
+            if "source" not in {row[1] for row in conn.execute("PRAGMA table_info(incidents)")}:
+                try:
+                    conn.execute("ALTER TABLE incidents ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            # One row per `apply` in an incident's thread (INCIDENT_APPLY_CARD_WINDOW_S).
+            # applied_at is epoch seconds, the unit kanban.db's tasks.created_at
+            # is compared in; created_at is what cleanup_old_records ages.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS incident_applies (
+                    chat_id    TEXT NOT NULL,
+                    thread_id  TEXT NOT NULL,
+                    applied_at REAL NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_incident_applies_thread ON incident_applies (chat_id, thread_id, applied_at)"
+            )
+            # The subscription the `apply`'s fix card carries, when it is not
+            # the incident's thread: an A2A gateway turn's card is subscribed
+            # to its session and conversation key (kanban_event_routing
+            # ._conversation_route), which the hermes-bridge sends (#4381).
+            # Nullable and added in place, so a row the hook wrote, and every
+            # row from before the columns, still matches on the thread alone.
+            # Each ALTER TABLE stays a string literal so check_sqlite_query_plans.py
+            # does not count it as an unreadable dynamic statement.
+            apply_columns = {row[1] for row in conn.execute("PRAGMA table_info(incident_applies)")}
+            if "card_chat_id" not in apply_columns:
+                try:
+                    conn.execute("ALTER TABLE incident_applies ADD COLUMN card_chat_id TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "card_thread_id" not in apply_columns:
+                try:
+                    conn.execute("ALTER TABLE incident_applies ADD COLUMN card_thread_id TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
             # Every event the watcher forwards, whether or not it was announced
             # in chat. This is the only durable record of one: the watcher's
             # dedup snapshot is a rolling window of *active* incidents keyed by
@@ -1401,6 +2205,21 @@ def init_db() -> None:
                 # live dispatcher, so startup stamps it to created_at below
                 # and NULL never means "old".
                 ("dispatched_at", "dispatched_at TEXT"),
+                # 1 on a row an alert-exclude rule held back in the watcher
+                # (POST /v1/excluded-events); 0 on every other row.
+                ("excluded", "excluded INTEGER NOT NULL DEFAULT 0"),
+                # The triage gate's (`triage_gate`): who starts the row's
+                # triage (TRIAGE_ROUTE_*), the watcher's task id once it has
+                # one, and the gate's record of its answer (JSON), which a
+                # retry replays and /legacy starts from. '' on every row the
+                # gate did not allow; a release without them ignores them.
+                ("triage_route", "triage_route TEXT NOT NULL DEFAULT ''"),
+                ("triage_task_id", "triage_task_id TEXT NOT NULL DEFAULT ''"),
+                ("gate_record", "gate_record TEXT NOT NULL DEFAULT ''"),
+                # What a retry of the gate's event matches on (_gate_fingerprint),
+                # kept apart from fold_key, which start-up clears and which a
+                # pod that does not fold never has.
+                ("gate_fingerprint", "gate_fingerprint TEXT NOT NULL DEFAULT ''"),
             ):
                 if column in ledger_columns:
                     continue
@@ -1474,6 +2293,66 @@ def init_db() -> None:
                 "CREATE INDEX IF NOT EXISTS idx_intercepted_events_session_id "
                 "ON intercepted_events (session_id)"
             )
+            # The triage gate's rows (`triage_gate`): its replay looks for an
+            # allowed row on every gate call, and the expiry sweep walks
+            # the waiting ones. Partial, so it holds only the rows the gate allowed;
+            # the queries spell `triage_route != ''` beside their parameters
+            # for the reason given for the fold's indexes below.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_intercepted_events_gate "
+                "ON intercepted_events (triage_route, triage_state, id DESC) WHERE triage_route != ''"
+            )
+            # The workload fold's lookups, both on the inject route and the
+            # first under _WORKLOAD_FOLD_LOCK, so every event waited on them.
+            # Without these the open-fix lookup and the start-up clear below
+            # scanned the whole ledger, and the anchor lookup ranged over the
+            # window's rows through idx_intercepted_events_created_at and
+            # sorted them, growing with the hour's event rate; the route's
+            # latency grew with the table until the watcher's inject timed out.
+            # Partial, so each holds only the rows that can answer, and nothing
+            # else is walked on a miss: an anchor has a fold_key and was
+            # admitted (`notified` non-zero or a `delivery_error`; the start-up
+            # clear below empties the first index again), an incident with a
+            # fix has a workload_key, is no duplicate, has a session and was
+            # admitted, and only a folded row has a duplicate_of. The admission
+            # term is in both because every forwarded event writes a row with
+            # both keys and the inject's session set whatever became of it: a
+            # workload refused all day by its severity's ceiling writes one
+            # row per sighting, none of which answers either lookup, and an
+            # index without the term would make each later sighting walk all
+            # of them, newest first, before concluding there is no anchor and
+            # no incident. The queries spell the WHERE
+            # terms as literals (`fold_key != ''`, `(notified != 0 OR
+            # delivery_error != '')`, `workload_key != ''`, `duplicate_of IS
+            # NULL`, `session_id != ''`, `duplicate_of > 0`) next to their
+            # bound parameters, because SQLite matches a partial index's WHERE
+            # against the query's text. `id DESC` serves the `ORDER BY id DESC
+            # LIMIT` without a sort.
+            # An index of either name that an earlier build created on the
+            # key alone is dropped first, since CREATE INDEX IF NOT EXISTS
+            # would keep it, terms and all.
+            for name, columns, term in (
+                (
+                    "idx_intercepted_events_fold_anchor",
+                    "(cluster, namespace, object_kind, fold_key, id DESC)",
+                    FOLD_ANCHOR_INDEX_TERM,
+                ),
+                (
+                    "idx_intercepted_events_workload_incident",
+                    "(cluster, namespace, object_kind, workload_key, id DESC)",
+                    WORKLOAD_INCIDENT_INDEX_TERM,
+                ),
+            ):
+                existing = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", (name,)
+                ).fetchone()
+                if existing and term not in (existing[0] or ""):
+                    conn.execute(f"DROP INDEX {name}")
+                conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON intercepted_events {columns} WHERE {term}")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_intercepted_events_duplicate_reason "
+                "ON intercepted_events (duplicate_of, reason) WHERE duplicate_of > 0"
+            )
             # Today's alert budget per severity. In the database rather than in
             # memory because this table's whole job is to survive a restart:
             # the session server goes down with its container, and an in-memory
@@ -1493,8 +2372,8 @@ def init_db() -> None:
                 )
                 """
             )
-            # One row: whether the data volume warning has been posted for the
-            # current crossing. On this database rather than in memory so that a
+            # One row: where the current crossing stands (DATA_VOLUME_ARMED,
+            # _WARNED or _CLEAR_PENDING). On this database rather than in memory so that a
             # restart while the volume is still full does not post it again, and
             # on this database rather than the data volume, which is the one that
             # is full.
@@ -1506,20 +2385,43 @@ def init_db() -> None:
                 )
                 """
             )
-            # The fleet-audit run whose report each audit job last posted, so a
-            # run's report is posted once and a later run that never reached
-            # `finish` gets the not-finished notice instead of it.
+            # The fleet-audit run each audit job last posted for, by its report
+            # or by a failure notice, so a run's report is posted once and a
+            # later run that never reached `finish` gets the not-finished notice
+            # instead of it. `run` and `posted_at` are the last post of either
+            # kind; `report_run` and `report_posted_at` are the last report
+            # post, which a failure notice leaves in place, so a reader
+            # (bootstrap_delivery._relay_posts) can still tell that it posted.
+            # A row a failure notice created has `report_run` '' until a report
+            # posts; NULL marks a row from before these columns.
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS audit_report_runs (
-                    profile   TEXT NOT NULL,
-                    job_id    TEXT NOT NULL,
-                    run       TEXT NOT NULL,
-                    posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    profile          TEXT NOT NULL,
+                    job_id           TEXT NOT NULL,
+                    run              TEXT NOT NULL,
+                    posted_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    report_run       TEXT,
+                    report_posted_at TIMESTAMP,
                     PRIMARY KEY (profile, job_id)
                 )
                 """
             )
+            # A database from before the report columns gains them NULL: its
+            # row's post cannot be told a report from a failure notice.
+            report_columns = {row[1] for row in conn.execute("PRAGMA table_info(audit_report_runs)")}
+            if "report_run" not in report_columns:
+                try:
+                    conn.execute("ALTER TABLE audit_report_runs ADD COLUMN report_run TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "report_posted_at" not in report_columns:
+                try:
+                    conn.execute("ALTER TABLE audit_report_runs ADD COLUMN report_posted_at TIMESTAMP")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
             # The failure each job last posted, and when, so a failure that
             # repeats is posted once: the next post is a different failure, or
             # the same one after a run that finished cleanly.
@@ -1534,6 +2436,149 @@ def init_db() -> None:
                 )
                 """
             )
+            # The branches triages were routed to open a pull request on, which
+            # count against INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS until their
+            # pull request is open or their card settles (_claim_triage_pull_request).
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS triage_pr_reservations (
+                    branch      TEXT NOT NULL,
+                    session_id  TEXT NOT NULL,
+                    reserved_at REAL NOT NULL,
+                    PRIMARY KEY (branch, session_id)
+                )
+                """
+            )
+            # A reservation is written before its triage starts, and a process
+            # that died in between leaves it with no turn behind it and nothing
+            # else to release it, as the fold anchors below. A triage that
+            # started keeps its reservation: its card may still open the pull
+            # request.
+            conn.execute(
+                "DELETE FROM triage_pr_reservations WHERE session_id NOT IN "
+                "(SELECT session_id FROM intercepted_events WHERE triage_state = ?)",
+                (TRIAGE_STATE_STARTED,),
+            )
+            # The origin each cron job id was created or last changed under,
+            # written from trusted context by the `cronjob` tool's handler
+            # (docs/designs/proposal-origin.md §2.1), and the ledger of
+            # proposals the agent verified it opened, one row per url (§2.2).
+            # Neither is idle-session state: `cleanup_old_records` leaves both.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cron_job_origins (
+                    job_id          TEXT PRIMARY KEY,
+                    origin          TEXT,
+                    origin_platform TEXT,
+                    recorded_at     TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS proposals_opened (
+                    url             TEXT PRIMARY KEY,
+                    origin          TEXT,
+                    origin_platform TEXT,
+                    opened_at       TEXT
+                )
+                """
+            )
+            # The post-merge check's records, one per fix pull request: what it
+            # fixes, where it came from and which thread asked, written at open
+            # (POST /v1/post-merge/records). The environment, merge, edit,
+            # revert and outcome columns are filled later by the check itself.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS post_merge_records (
+                    url             TEXT PRIMARY KEY,
+                    repo            TEXT,
+                    number          INTEGER,
+                    kind            TEXT,
+                    finding_id      TEXT,
+                    project         TEXT,
+                    location        TEXT,
+                    cluster         TEXT,
+                    namespace       TEXT,
+                    object          TEXT,
+                    environment     TEXT,
+                    origin          TEXT,
+                    origin_platform TEXT,
+                    opened_at       TEXT,
+                    task_id         TEXT,
+                    thread_platform TEXT,
+                    thread_chat_id  TEXT,
+                    thread_id       TEXT,
+                    merged_at       TEXT,
+                    merge_commit    TEXT,
+                    closed_at       TEXT,
+                    merge_checked_at TEXT,
+                    applied_at      TEXT,
+                    sync_state      TEXT,
+                    health_baseline TEXT,
+                    health_result   TEXT,
+                    health_detail   TEXT,
+                    health_at       TEXT,
+                    health_checked_at TEXT,
+                    human_edited    INTEGER,
+                    reverted_at     TEXT,
+                    outcome         TEXT,
+                    outcome_at      TEXT,
+                    outcome_detail  TEXT,
+                    reported_at     TEXT,
+                    followup_state  TEXT,
+                    followup_attempts INTEGER,
+                    followup_detail TEXT,
+                    changed_paths   TEXT,
+                    risk_level      TEXT,
+                    reason_codes    TEXT,
+                    budget          TEXT
+                )
+                """
+            )
+            # Columns added after the initial table: `changed_paths` (files changed
+            # by a merged fix), `risk_level`, and `reason_codes` (broker-verified
+            # classification metadata populated on merge for risk-gated proposals).
+            # Each ALTER TABLE stays a string literal so check_sqlite_query_plans.py
+            # does not count it as an unreadable dynamic statement.
+            existing_pm_cols = {row[1] for row in conn.execute("PRAGMA table_info(post_merge_records)")}
+            if "changed_paths" not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN changed_paths TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "risk_level" not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN risk_level TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "reason_codes" not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN reason_codes TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if POST_MERGE_BUDGET_FIELD not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN budget TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            # One-time stamp tickets for a card's board origin; spent or
+            # expired rows are removed by `cleanup_old_records`.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kanban_stamp_tickets (
+                    ticket          TEXT PRIMARY KEY,
+                    origin          TEXT,
+                    origin_platform TEXT,
+                    issued_at       REAL,
+                    redeemed_at     REAL NULL
+                )
+                """
+            )
             # A fold anchor is written as an intent, before its background task
             # runs, so a process that died in between (OOM, SIGKILL, a crash)
             # leaves a row anchoring its workload with no triage behind it and
@@ -1541,8 +2586,15 @@ def init_db() -> None:
             # all: a workload whose triage did start loses its window, which
             # costs one more triage (per severity: a Critical folds only into a
             # Critical) for a sibling that arrives after
-            # the restart, and is noise rather than silence.
-            conn.execute("UPDATE intercepted_events SET fold_key = '' WHERE fold_key != ''")
+            # the restart, and is noise rather than silence. The WHERE is the
+            # fold-anchor index's own term, so the clear walks that index and
+            # not the table; a row the index leaves out (refused, or folded)
+            # keeps its fold_key, and never anchors because it was never
+            # admitted, which is the same term.
+            conn.execute(
+                "UPDATE intercepted_events SET fold_key = '' "
+                "WHERE fold_key != '' AND (notified != 0 OR delivery_error != '')"
+            )
             findings_queue.init_findings_schema(conn)
             _purge_plaintext_identities(conn)
 
@@ -1551,6 +2603,9 @@ def cleanup_old_records(conn: sqlite3.Connection) -> None:
     # `findings` and `queue_publications` are deliberately absent: a backlog
     # with a TTL is not a backlog, and a `dismissed` row that ages out is one
     # the next sweep re-offers. Their lifecycle is `state`, not age.
+    # `cron_job_origins` and `proposals_opened` are absent too: a job's origin
+    # holds for as long as the job exists, and the ledger is a durable count.
+    # So is `post_merge_records`: each row is a durable record of a fix pull request.
     try:
         # Delete incident reports and session metadata older than CLEANUP_TTL_DAYS
         param = f"-{CLEANUP_TTL_DAYS} days"
@@ -1564,6 +2619,7 @@ def cleanup_old_records(conn: sqlite3.Connection) -> None:
         if undigested:
             logger.warning(f"Ledger cleanup is removing {undigested} drift backlog row(s) that were never digested")
         conn.execute("DELETE FROM incidents WHERE created_at < datetime('now', ?)", (param,))
+        conn.execute("DELETE FROM incident_applies WHERE created_at < datetime('now', ?)", (param,))
         conn.execute("DELETE FROM session_metadata WHERE updated_at < datetime('now', ?)", (param,))
         conn.execute("DELETE FROM intercepted_events WHERE created_at < datetime('now', ?)", (param,))
         # A row cap beside the TTL, because a time bound alone does not bound
@@ -1593,8 +2649,28 @@ def cleanup_old_records(conn: sqlite3.Connection) -> None:
         # is kept the same 14 days as everything else so an operator asked
         # "what did we drop last week" still has an answer.
         conn.execute("DELETE FROM alert_quota WHERE day < date('now', ?)", (param,))
+        # A ticket past its TTL can no longer be redeemed, spent or not.
+        conn.execute(
+            "DELETE FROM kanban_stamp_tickets WHERE issued_at < ?", (time.time() - STAMP_TICKET_TTL_SECONDS,)
+        )
     except Exception as exc:
         logger.error(f"Failed to clean up old DB records: {exc}")
+
+
+_INSERT_INTERCEPTED_EVENT = (
+    "INSERT INTO intercepted_events "
+    "(cluster, namespace, workload, object_uid, object_kind, reason, message, severity, "
+    "occurrences, notified, session_id, duplicate_of, fold_key, workload_key, pull_request) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+# The triage gate's admitted row: the same columns and its gate state, in one write.
+_INSERT_GATE_ADMITTED_EVENT = (
+    "INSERT INTO intercepted_events "
+    "(cluster, namespace, workload, object_uid, object_kind, reason, message, severity, "
+    "occurrences, notified, session_id, duplicate_of, fold_key, workload_key, pull_request, "
+    "triage_route, triage_state, gate_fingerprint, gate_record) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
 
 
 def record_intercepted_event(
@@ -1613,6 +2689,7 @@ def record_intercepted_event(
     fold_key: str = "",
     workload_key: str = "",
     pull_request: str = "",
+    gate: Optional["_GateColumns"] = None,
 ) -> Optional[int]:
     """Append one forwarded event to the ledger the daily recap reads.
 
@@ -1647,37 +2724,45 @@ def record_intercepted_event(
     rows that look alike. Only the UID separates those two cases, and it is the
     watcher's own dedup key.
 
+    `gate` is the triage gate's, for a row it admits (`_GateColumns`): the row
+    is written already allowed by the gate, its route, state, fingerprint and
+    pending record in the same INSERT as its fold anchor. So the row is either
+    never written or written where the gate's replay and expiry sweep find it;
+    no later write can fail and leave an anchor neither reaches. Every other
+    caller leaves it None and writes the row as before.
+
     `message` is truncated to `LEDGER_MESSAGE_MAX_CHARS` on the way in rather
     than on the way out. The reader's 120-character cut is a display choice and
     leaves the row itself unbounded, and the row is what the shared session PVC
     has to hold once a storm is writing one per sighting.
     """
     try:
+        values = (
+            cluster,
+            namespace,
+            workload,
+            object_uid,
+            object_kind,
+            reason,
+            message[:LEDGER_MESSAGE_MAX_CHARS],
+            severity,
+            int(occurrences),
+            1 if notified else 0,
+            session_id,
+            duplicate_of,
+            fold_key,
+            workload_key,
+            pull_request,
+        )
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
             with conn:
-                cursor = conn.execute(
-                    "INSERT INTO intercepted_events "
-                    "(cluster, namespace, workload, object_uid, object_kind, reason, message, severity, "
-                    "occurrences, notified, session_id, duplicate_of, fold_key, workload_key, pull_request) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        cluster,
-                        namespace,
-                        workload,
-                        object_uid,
-                        object_kind,
-                        reason,
-                        message[:LEDGER_MESSAGE_MAX_CHARS],
-                        severity,
-                        int(occurrences),
-                        1 if notified else 0,
-                        session_id,
-                        duplicate_of,
-                        fold_key,
-                        workload_key,
-                        pull_request,
-                    ),
-                )
+                if gate is None:
+                    cursor = conn.execute(_INSERT_INTERCEPTED_EVENT, values)
+                else:
+                    cursor = conn.execute(
+                        _INSERT_GATE_ADMITTED_EVENT,
+                        (*values, TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, gate.fingerprint, gate.record),
+                    )
                 return cursor.lastrowid
     except Exception as exc:
         logger.error(f"Failed to record intercepted event for {namespace}/{workload}: {exc}")
@@ -1781,14 +2866,45 @@ class FixPullRequest(NamedTuple):
     url: str
 
 
-def _incident_pull_request_urls(session_id: str) -> list[str]:
-    """The pull requests cards filed in an incident's own session opened, newest first.
+def _incident_apply_times(session_id: str) -> tuple[str, str, list[tuple[float, Optional[str], Optional[str]]]]:
+    """The incident's thread (chat_id, thread_id) and its most recent `apply`s, newest first.
 
-    The card the front door files in the incident's own session
-    (INCIDENT_TRIAGE_OPEN_PULL_REQUEST; Hermes stamps the filing session on
-    `tasks.session_id`) opens the fix, and a card that opened one has a
-    `pr_opened` event (agents/platform/plugins/pr_opened). Not the cards
-    subscribed to the incident's thread: anything asked for in the thread
+    Each `apply` is its time and the fix card's own subscription, (None, None)
+    unless the A2A gateway's bridge recorded one (INCIDENT_APPLY_CARD_COLUMNS).
+    Empty when the session has no thread or the thread no `apply`.
+    Best-effort, as _incident_pull_request_urls is.
+    """
+    _platform, chat_id, thread_id = _lookup_session_routing(session_id)
+    if not (chat_id and thread_id):
+        return chat_id, thread_id, []
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
+            rows = conn.execute(
+                "SELECT applied_at, card_chat_id, card_thread_id FROM incident_applies "
+                "WHERE chat_id = ? AND thread_id = ? ORDER BY applied_at DESC LIMIT ?",
+                (chat_id, thread_id, INCIDENT_APPLIES_SCANNED),
+            ).fetchall()
+    except Exception as exc:
+        logger.warning(f"Could not read session {session_id}'s applies: {exc!r}")
+        return chat_id, thread_id, []
+    return chat_id, thread_id, [(float(at), card_chat, card_thread) for (at, card_chat, card_thread) in rows]
+
+
+def _incident_pull_request_urls(session_id: str) -> list[str]:
+    """The pull requests an incident's fix cards opened, newest first.
+
+    Two cards open an incident's fix, and a card that opened one has a
+    `pr_opened` event (agents/platform/plugins/pr_opened):
+
+    - the card the front door files in the incident's own session
+      (INCIDENT_TRIAGE_OPEN_PULL_REQUEST; Hermes stamps the filing session on
+      `tasks.session_id`);
+    - the card it files for a human's `apply` in the incident's thread: the
+      first card assigned to INCIDENT_PR_ASSIGNEE that carries the thread's
+      subscription and was created within INCIDENT_APPLY_CARD_WINDOW_S after
+      an `apply` there (_incident_apply_times).
+
+    Not every card subscribed to the thread: anything asked for in the thread
     files one, so a pull request found that way need not be the fix.
     Best-effort: an unreadable board, or one without a table or column these
     read, contributes nothing.
@@ -1797,10 +2913,36 @@ def _incident_pull_request_urls(session_id: str) -> list[str]:
         "SELECT e.payload FROM task_events e JOIN tasks t ON t.id = e.task_id "
         "WHERE e.kind = ? AND t.session_id = ? ORDER BY e.created_at DESC, e.id DESC"
     )
+    # The card carries the incident's thread (the Hermes gateway's front door)
+    # or, for an `apply` through the A2A gateway, the subscription its bridge
+    # recorded with it; a row with no card address matches the thread alone.
+    apply_card_sql = (
+        "SELECT t.id FROM tasks t JOIN kanban_notify_subs s ON s.task_id = t.id "
+        "WHERE ((s.chat_id = ? AND s.thread_id = ?) OR (s.chat_id = ? AND s.thread_id = ?)) AND t.assignee = ? "
+        "AND t.created_at >= ? AND t.created_at <= ? ORDER BY t.created_at, t.id LIMIT 1"
+    )
+    card_sql = (
+        "SELECT payload FROM task_events WHERE kind = ? AND task_id = ? ORDER BY created_at DESC, id DESC"
+    )
+    chat_id, thread_id, applied = _incident_apply_times(session_id)
     urls: list[str] = []
     try:
         with closing(_read_only(_kanban_db_path())) as conn:
-            for (payload,) in conn.execute(sql, (PR_OPENED_EVENT_KIND, session_id)).fetchall():
+            payloads = [row[0] for row in conn.execute(sql, (PR_OPENED_EVENT_KIND, session_id)).fetchall()]
+            # Its own guard, so a board this read cannot use still answers
+            # with the incident session's cards above.
+            try:
+                for applied_at, card_chat_id, card_thread_id in applied:
+                    card = conn.execute(
+                        apply_card_sql,
+                        (chat_id, thread_id, card_chat_id, card_thread_id,
+                         INCIDENT_PR_ASSIGNEE, applied_at, applied_at + INCIDENT_APPLY_CARD_WINDOW_S),
+                    ).fetchone()
+                    if card:
+                        payloads += [row[0] for row in conn.execute(card_sql, (PR_OPENED_EVENT_KIND, card[0])).fetchall()]
+            except Exception as exc:
+                logger.warning(f"Could not read the board for session {session_id}'s apply card: {exc!r}")
+            for payload in payloads:
                 try:
                     data = json.loads(payload) if isinstance(payload, str) else payload
                 except ValueError:
@@ -1813,37 +2955,167 @@ def _incident_pull_request_urls(session_id: str) -> list[str]:
     return urls
 
 
-def _proposal_state(url: str, timeout: float) -> Optional[str]:
-    """The forge's state for the pull request at `url`, or None when it cannot say in time."""
-    match = PROPOSAL_URL_RE.match(url)
-    if match is None or timeout <= 0:
-        return None
-    # A daemon thread, not a ThreadPoolExecutor: a forge call that outlives the
-    # budget is abandoned, and an executor's worker would hold a restart until
-    # it ends (forge's own hop allows FORWARD_TIMEOUT_S an attempt).
-    answer: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
+class _FixPullRequestLookup:
+    """One pull request's state read in flight: whoever asks for the URL waits on it.
 
-    def _view() -> None:
+    `waiters` and `queued_at` are guarded by the pool's lock: a lookup still
+    queued when its last waiter has given up and FIX_PR_LOOKUP_TIMEOUT_S has
+    passed is dropped unread, so a forge brownout does not leave the workers
+    draining stale reads ahead of fresh callers.
+    """
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.state: Optional[str] = None
+        self.waiters = 0
+        self.queued_at = time.monotonic()
+
+
+class _FixPullRequestLookupPool:
+    """`FIX_PR_LOOKUP_WORKERS` daemon threads reading pull request states, with a per-URL cache.
+
+    Daemon threads, not a ThreadPoolExecutor: a forge call that outlives a
+    caller's budget is abandoned by that caller, and an executor's worker would
+    hold a restart until it ends. The worker's own read is bounded by
+    FIX_PR_LOOKUP_TIMEOUT_S (_read_proposal_state passes it to forge.call,
+    which shortens the sandbox hop from FORWARD_TIMEOUT_S and does not retry a
+    transient failure once that budget is spent), so a forge that hangs frees
+    its worker when its callers' budget ends rather than ninety seconds later;
+    with the sandbox off the direct broker request is bounded by the broker
+    client's connect timeout alone. The queue is bounded
+    (FIX_PR_LOOKUP_QUEUE_MAX), so a forge that stops answering cannot pile up
+    lookups behind the four workers.
+
+    A URL is asked of the forge once per FIX_PR_STATE_CACHE_TTL_S: a state read
+    within the window is answered from the cache, and callers that arrive while
+    a read is in flight wait on that read rather than starting their own. Only
+    a state the forge gave is cached; a failed or abandoned read leaves nothing
+    behind, so the next caller asks again. A read that has started when its
+    callers give up still lands in the cache; one still queued once every
+    caller has gone and the search budget has passed is dropped unread.
+    """
+
+    def __init__(self, workers: int, queue_max: int, ttl_s: float):
+        self._queue: "queue.Queue[tuple[str, _FixPullRequestLookup]]" = queue.Queue(maxsize=queue_max)
+        self._ttl_s = ttl_s
+        self._lock = threading.Lock()
+        # url -> (monotonic expiry, state)
+        self._cache: Dict[str, tuple[float, str]] = {}
+        self._in_flight: Dict[str, _FixPullRequestLookup] = {}
+        self.threads = [
+            threading.Thread(target=self._work, name=f"fix-pr-lookup-{i}", daemon=True) for i in range(workers)
+        ]
+        for thread in self.threads:
+            thread.start()
+
+    def state(self, url: str, timeout: float) -> Optional[str]:
+        """The cached or freshly read state of `url`, or None when it is not known within `timeout`."""
+        now = time.monotonic()
+        with self._lock:
+            cached = self._cache.get(url)
+            if cached is not None and cached[0] > now:
+                return cached[1]
+            lookup = self._in_flight.get(url)
+            if lookup is None:
+                lookup = _FixPullRequestLookup()
+                try:
+                    self._queue.put_nowait((url, lookup))
+                except queue.Full:
+                    logger.warning(f"Could not read the state of {url}: {self._queue.maxsize} lookups already waiting")
+                    return None
+                self._in_flight[url] = lookup
+            lookup.waiters += 1
         try:
-            import forge
+            answered = lookup.done.wait(timeout)
+        finally:
+            with self._lock:
+                lookup.waiters -= 1
+        if not answered:
+            logger.warning(f"Could not read the state of {url} within {timeout:.1f}s")
+            return None
+        return lookup.state
 
-            view = forge.call("proposal-view", {"number": int(match.group(2))}, match.group(1), retry_transient=True)
-            answer.put((True, view))
-        except Exception as exc:
-            answer.put((False, exc))
+    def forget(self) -> None:
+        """Drop every cached state (tests, between cases)."""
+        with self._lock:
+            self._cache.clear()
 
-    threading.Thread(target=_view, name="fix-pr-lookup", daemon=True).start()
+    def _work(self) -> None:
+        while True:
+            url, lookup = self._queue.get()
+            with self._lock:
+                stale = lookup.waiters == 0 and time.monotonic() - lookup.queued_at > FIX_PR_LOOKUP_TIMEOUT_S
+                if stale and self._in_flight.get(url) is lookup:
+                    del self._in_flight[url]
+            if stale:
+                lookup.done.set()
+                continue
+            state = None
+            try:
+                state = _read_proposal_state(url)
+            except Exception:
+                logger.exception(f"Pull request lookup worker raised on {url}")
+            with self._lock:
+                if state is not None:
+                    self._cache[url] = (time.monotonic() + self._ttl_s, state)
+                if self._in_flight.get(url) is lookup:
+                    del self._in_flight[url]
+            lookup.state = state
+            lookup.done.set()
+
+
+_FIX_PR_LOOKUP_POOL: Optional[_FixPullRequestLookupPool] = None
+_FIX_PR_LOOKUP_POOL_LOCK = threading.Lock()
+
+
+def _fix_pr_lookup_pool() -> _FixPullRequestLookupPool:
+    global _FIX_PR_LOOKUP_POOL
+    with _FIX_PR_LOOKUP_POOL_LOCK:
+        if _FIX_PR_LOOKUP_POOL is None:
+            _FIX_PR_LOOKUP_POOL = _FixPullRequestLookupPool(
+                FIX_PR_LOOKUP_WORKERS, FIX_PR_LOOKUP_QUEUE_MAX, FIX_PR_STATE_CACHE_TTL_S
+            )
+        return _FIX_PR_LOOKUP_POOL
+
+
+def _read_proposal_state(url: str) -> Optional[str]:
+    """Ask the forge for the state of the pull request at `url`; None when it has none to give.
+
+    Bounded by FIX_PR_LOOKUP_TIMEOUT_S for the call as a whole, retry
+    included: the pool's worker is held no longer than the callers it answers.
+    """
+    match = PROPOSAL_URL_RE.match(url)
+    if match is None:
+        return None
     try:
-        ok, result = answer.get(timeout=timeout)
-    except queue.Empty:
-        logger.warning(f"Could not read the state of {url} within {timeout:.1f}s")
+        import forge
+
+        view = forge.call(
+            "proposal-view",
+            {"number": int(match.group(2))},
+            match.group(1),
+            retry_transient=True,
+            timeout_s=FIX_PR_LOOKUP_TIMEOUT_S,
+        )
+    except Exception as exc:
+        logger.warning(f"Could not read the state of {url}: {exc!r}")
         return None
-    if not ok:
-        logger.warning(f"Could not read the state of {url}: {result!r}")
-        return None
-    proposal = (result.get("proposal") if isinstance(result, dict) else None) or {}
+    proposal = (view.get("proposal") if isinstance(view, dict) else None) or {}
     state = proposal.get("state") if isinstance(proposal, dict) else None
     return state if isinstance(state, str) else None
+
+
+def _proposal_state(url: str, timeout: float) -> Optional[str]:
+    """The forge's state for the pull request at `url`, or None when it cannot say in time.
+
+    Read through _FixPullRequestLookupPool: at most FIX_PR_LOOKUP_WORKERS forge
+    calls at once, one per URL per FIX_PR_STATE_CACHE_TTL_S. The caller waits
+    only its own `timeout`; a read that outlives it still lands in the cache
+    for the next caller.
+    """
+    if PROPOSAL_URL_RE.match(url) is None or timeout <= 0:
+        return None
+    return _fix_pr_lookup_pool().state(url, timeout)
 
 
 def _open_fix_pull_request(
@@ -1870,13 +3142,21 @@ def _open_fix_pull_request(
         return None
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
+            # `workload_key != ''`, `duplicate_of IS NULL`, `session_id != ''`
+            # and `(notified != 0 OR delivery_error != '')` are the
+            # workload-incident index's terms and `duplicate_of > 0` the
+            # duplicate index's (init_db); the correlated EXISTS reads the
+            # duplicate index once per candidate incident rather than
+            # materialising every folded row's anchor.
             incidents = conn.execute(
-                "SELECT id, session_id FROM intercepted_events "
-                "WHERE cluster = ? AND namespace = ? AND object_kind = ? AND workload_key = ? "
-                "AND (reason = ? OR id IN (SELECT duplicate_of FROM intercepted_events WHERE reason = ? AND duplicate_of > 0)) "
-                "AND (? != ? OR severity = ?) "
-                "AND duplicate_of IS NULL AND (notified != 0 OR delivery_error != '') AND session_id != '' "
-                "ORDER BY id DESC LIMIT ?",
+                "SELECT e.id, e.session_id FROM intercepted_events AS e "
+                "WHERE e.cluster = ? AND e.namespace = ? AND e.object_kind = ? "
+                "AND e.workload_key = ? AND e.workload_key != '' "
+                "AND (e.reason = ? OR EXISTS (SELECT 1 FROM intercepted_events AS d "
+                "WHERE d.duplicate_of = e.id AND d.duplicate_of > 0 AND d.reason = ?)) "
+                "AND (? != ? OR e.severity = ?) "
+                "AND e.duplicate_of IS NULL AND (e.notified != 0 OR e.delivery_error != '') AND e.session_id != '' "
+                "ORDER BY e.id DESC LIMIT ?",
                 (
                     cluster,
                     namespace,
@@ -1944,6 +3224,9 @@ def _remind_fix_pull_request(session_id: str, workload: str, reason: str, url: s
     platform, chat_id, thread_id = _lookup_session_routing(session_id)
     if not (platform and thread_id) or not _claim_fix_pull_request_reminder(session_id):
         return
+    # The workload and reason are the Event's own data, and the reminder can
+    # reach a model when a member quotes it in a reply, so both are defanged.
+    workload, reason = _defang_event_field(workload), _defang_event_field(reason)
     message = f"`{workload}` is still failing ({reason}). The fix is waiting for review: {url}"
     if _send_to_chat(platform, message, chat_id, thread_id, timeout=FIX_PR_REMINDER_SEND_TIMEOUT_S) is None:
         logger.warning(f"Could not remind session {session_id}'s thread that {url} is waiting for review")
@@ -1970,18 +3253,60 @@ def mark_triage_not_started(event_row_id: Optional[int]) -> None:
         logger.error(f"Failed to release the fold anchor on ledger row {event_row_id}: {exc}")
 
 
-def _fold_key(object_kind: str, object_name: str) -> str:
+def abandon_gate_row(event_row_id: Optional[int]) -> None:
+    """Release a gate row's fold anchor and mark its triage aborted, in one write.
+
+    One statement, so the row never ends up aborted with its anchor still set,
+    which would fold every retry into a triage nobody starts: either both
+    columns change, or neither does and the row stays where the expiry sweep
+    finds it. Best-effort, as the other ledger corrections.
+    """
+    if not event_row_id:
+        return
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE intercepted_events SET fold_key = '', triage_state = ? WHERE id = ?",
+                    (TRIAGE_STATE_ABORTED, int(event_row_id)),
+                )
+    except Exception as exc:
+        logger.error(f"Failed to abandon the triage of gate row {event_row_id}: {exc}")
+
+
+def _payload_controller_ref(payload: Dict[str, Any]) -> str:
+    """The event's `context.controller_ref` when it has the expected shape and a
+    kind in FOLDABLE_CONTROLLER_KINDS, else ""."""
+    context = payload.get(PAYLOAD_CONTEXT_KEY)
+    if not isinstance(context, dict):
+        return ""
+    ref = context.get(CONTROLLER_REF_KEY)
+    match = CONTROLLER_REF_RE.match(ref) if isinstance(ref, str) else None
+    return ref if match and match.group(1) in FOLDABLE_CONTROLLER_KINDS else ""
+
+
+def _fold_key(object_kind: str, object_name: str, controller_ref: str = "") -> str:
     """What an event folds on, or "" for an event that neither folds nor anchors.
 
-    A Deployment's pod (POD_TEMPLATE_HASH_POD_RE) folds on its workload. Any
-    other Pod name does not fold: a StatefulSet's `web-0` and `web-1` keep their
-    ordinals, a CronJob run's or a date-stamped Job's pod is not the same
-    workload as a same-named Deployment, and a DaemonSet's, a Job's or a bare
-    pod's last segment is not one workload's replica suffix. A non-Pod object
-    folds on its own name, which is exact.
+    A Pod with a controller_ref (_payload_controller_ref) folds on its owning
+    workload: the Pods of one Job, StatefulSet or DaemonSet are one incident, as
+    a Deployment's replicas are. A Deployment's folds on the bare Deployment
+    name (DEPLOYMENT_KIND), any other controller's on "<Kind>/<name>", so a
+    StatefulSet and a Deployment of the same name stay apart.
+
+    Without one, a Deployment's pod (POD_TEMPLATE_HASH_POD_RE) folds on its
+    workload by name, and any other Pod name does not fold: a StatefulSet's
+    `web-0` and `web-1` keep their ordinals, a CronJob run's or a date-stamped
+    Job's pod is not the same workload as a same-named Deployment, and a
+    DaemonSet's, a Job's or a bare pod's last segment is not one workload's
+    replica suffix. A non-Pod object folds on its own name, which is exact.
     """
     if object_kind.lower() != "pod":
         return object_name
+    ref = CONTROLLER_REF_RE.match(controller_ref or "")
+    if ref:
+        kind, name = ref.group(1), ref.group(2)
+        return name if kind == DEPLOYMENT_KIND else f"{kind}/{name}"
     m = POD_TEMPLATE_HASH_POD_RE.match(object_name)
     return m.group(1) if m else ""
 
@@ -2015,9 +3340,11 @@ def _workload_incident_anchor(
         return None
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
+            # `fold_key != ''` and `(notified != 0 OR delivery_error != '')`
+            # are the fold-anchor index's terms (init_db).
             row = conn.execute(
                 "SELECT id FROM intercepted_events "
-                "WHERE cluster = ? AND namespace = ? AND object_kind = ? AND fold_key = ? "
+                "WHERE cluster = ? AND namespace = ? AND object_kind = ? AND fold_key = ? AND fold_key != '' "
                 "AND (? != ? OR severity = ?) "
                 "AND (notified != 0 OR delivery_error != '') "
                 "AND created_at >= datetime('now', ?) "
@@ -2057,7 +3384,7 @@ def healthz() -> Dict[str, Any]:
 @app.post("/sessions", status_code=201, dependencies=[Depends(verify_api_key)])
 def create_session() -> Dict[str, str]:
     """Create a new session ID for the incoming incident."""
-    session_id = f"k8s-evt-{uuid.uuid4().hex[:8]}"
+    session_id = f"{WATCHER_SESSION_PREFIX}{uuid.uuid4().hex[:8]}"
     
     # Save the session to the local metadata DB
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
@@ -2076,6 +3403,11 @@ def clean_workload_name(kind: str, name: str) -> str:
         m = DEPLOYMENT_POD_NAME_RE.match(name)
         if m:
             return m.group(1)
+        # The same replica with a name that Kubernetes cut at 63 characters
+        if len(name) == K8S_GENERATED_NAME_MAX:
+            m = CUT_DEPLOYMENT_POD_NAME_RE.match(name)
+            if m:
+                return m.group(1)
         # Match pattern of statefulset/job/pod replica (e.g. -0 or -abcde)
         m = re.match(r"^(.*?)-[a-z0-9]{5}$", name)
         if m:
@@ -2142,7 +3474,9 @@ def get_severity_details(event_type: str, reason: str) -> tuple[str, str]:
 
 # The chat platforms this harness ships an egress path for, in the order a
 # message is posted to them and in the order a single-destination caller picks
-# one. Google Chat leads, and the ordering is the whole of #1094.
+# one. Google Chat leads, and the ordering is the whole of #1094. On an install
+# the A2A gateway serves, chat_notify.in_routed_order then puts a configured
+# home ahead of a learned one.
 #
 # #855 put Slack first, on the reasoning that a dual-platform install "resolves
 # the same way whichever branch answers". It does — and the answer it resolves
@@ -2155,16 +3489,25 @@ def get_severity_details(event_type: str, reason: str) -> tuple[str, str]:
 # This does not undo #855. That defect was a Slack-*only* install calling itself
 # google_chat, and resolution below is per platform: with Google Chat off,
 # nothing puts it in the list whatever the order says.
-CHAT_PLATFORMS = ("google_chat", "slack")
+CHAT_PLATFORMS = ("google_chat", "slack", "teams")
+
+# The platforms this resolver names only when the A2A gateway routes them
+# (`chat_notify.routes`); no config file or environment signal enables them
+# here. Teams on the Hermes path has its own cron delivery (`deliver: teams`)
+# and was never a destination of these callers; the gateway's Teams backend
+# is, through its chat.notify route. The gateway serves Teams unless
+# spec.integration.teams.backend is "hermes", or the CR names no backend and
+# the operator runs with A2A_TEAMS_BACKEND=false.
+# The twin in chat_platforms.py carries the same tuple.
+ROUTE_ONLY_PLATFORMS = ("teams",)
 
 # Per-platform environment signals, consulted only when no config file settles
-# the question. The relay URL leads each list because the operator sets it on
-# this container exactly when the matching `spec.integration.<p>.enabled` is
-# true and this pod is the platform's consumer (platformagent_manifests.go, the
-# GoogleChat/Slack blocks in buildPodTemplateSpec and renderManagedEnv), so it
-# answers the question rather than approximating it. Under `mode: next` Google
-# Chat moves to the A2A gateway and the variable is absent here, which reads as
-# Chat not being this pod's to post to.
+# the question. The relay URL leads each list: it says that this pod is the
+# platform's consumer. The operator renders neither relay URL now: Google Chat
+# and Slack are the A2A gateway's (platformagent_manifests.go,
+# buildPodTemplateSpec and renderManagedEnv), so on an operator install both
+# relay URLs are absent here. SLACK_HOME_CHANNEL, later in Slack's list, is
+# still rendered when the CR has a home channel.
 #
 # SLACK_BOT_TOKEN is kept, and is inert on a deployed pod: a token is a
 # credential, so it lives in the credential-proxy container and never reaches
@@ -2187,10 +3530,11 @@ DEFAULT_CHAT_PLATFORM = "google_chat"
 HOME_CHANNEL_SETTINGS: Dict[str, str] = {
     "google_chat": "spec.integration.googleChat.homeChannel / GOOGLE_CHAT_HOME_CHANNEL",
     "slack": "spec.integration.slack.homeChannel / SLACK_HOME_CHANNEL",
+    "teams": "spec.integration.teams.homeChannel",
 }
 # The refusal when no platform can be named: no chat at all, a malformed home
 # channel the gateway refuses, or a backend this file has no route for.
-NO_CHAT_ROUTE_ERROR = "no Google Chat or Slack route to post to; check the chat integration and homeChannel"
+NO_CHAT_ROUTE_ERROR = "no Google Chat, Slack or Microsoft Teams route to post to; check the chat integration and homeChannel"
 
 
 def _mapping(value: object) -> dict:
@@ -2264,12 +3608,13 @@ def _slack_home_channel() -> str:
 
     Environment first, so an install whose CR sets the channel resolves exactly
     as it did before; the files are consulted only when it is absent, which is
-    the case that was broken. Under `spec.mode: next` a channel the gateway
-    learned is never rendered into the pod: the operator projects it into a
-    file the kubelet refreshes in place (chat_notify.home_file). A mounted file
-    decides, empty or not, so this answer is the channel the gateway posts
-    into; the config files `/sethome` writes in today mode count only where no
-    file is mounted, since the data volume keeps them across a mode switch.
+    the case that was broken. A channel the gateway learned is never rendered
+    into the pod: the operator projects it into a file the kubelet refreshes in
+    place (chat_notify.home_file). A mounted file decides, empty or not, so
+    this answer is the channel the gateway posts into; the config files
+    a `/sethome` on an earlier release's Hermes Slack platform wrote count only
+    where no file is mounted, since the data volume keeps them from before the gateway
+    held Slack.
     """
     env = os.environ.get("SLACK_HOME_CHANNEL", "").strip()
     if env:
@@ -2285,7 +3630,7 @@ def _slack_home_channel() -> str:
 
 
 def enabled_chat_platforms() -> list[str]:
-    """Every chat platform this install posts to, in CHAT_PLATFORMS order.
+    """Every chat platform this install posts to, in CHAT_PLATFORMS order, the routed ones in routing order.
 
     Three sources, most specific first, resolved **per platform** rather than
     per source — so a file that names one platform cannot silence another that
@@ -2309,13 +3654,19 @@ def enabled_chat_platforms() -> list[str]:
        than dropped because it is the truth on the installs that do write it.
     3. The environment signals above, for an install neither file describes.
 
-    One thing outranks all three: the platform ``chat_notify.routed_platform()``
-    names, from ``A2A_NOTIFY_PLATFORM`` or the projected home-channel file. Under
-    ``spec.mode: next`` the
-    managed scope says that platform's Hermes consumer is off because the A2A
-    gateway holds the backend, and posts to it go through the gateway instead,
-    so it is still a platform this install posts to. The operator renders the
-    variable only then, and it is reserved against every other source.
+    One thing outranks all three: the platforms ``chat_notify.routed_platforms()``
+    names, from ``A2A_NOTIFY_PLATFORM``, ``A2A_NOTIFY_CONVERSATIONS`` and the
+    projected home-channel file. The managed scope says each such
+    platform's Hermes consumer is off because the
+    A2A gateway holds its backend, and posts to it go through the gateway
+    instead, so each is still a platform this install posts to. The operator
+    lists the armed routes with a CR home channel; ``routed_platforms()`` adds
+    a platform whose projected file names a learned home, after those, and takes every armed route when no
+    platform has a home, the gateway keeping the refused posts for a digest.
+    The routed platforms come back in that order (``chat_notify.in_routed_order``),
+    and the alert takes the first of them, so a configured home is picked
+    ahead of a learned one. The variables are the operator's, and
+    they are reserved against every other source.
 
     Never returns an empty list — an install that resolves to nothing gets
     DEFAULT_CHAT_PLATFORM.
@@ -2358,10 +3709,11 @@ def enabled_chat_platforms() -> list[str]:
 def _resolve_chat_platforms() -> tuple[list[str], Dict[str, bool]]:
     """Return `(resolved_platforms, explicit_config_choices)` across all sources.
 
-    Checks `chat_notify.routes(name)` first so `spec.mode: next` installs where
+    Checks `chat_notify.routes(name)` first so installs where
     the operator renders `platforms.<p>.enabled: false` into `/etc/hermes/config.yaml`
-    while routing notifications through the gateway (`A2A_NOTIFY_PLATFORM` or the
-    projected home-channel file) resolve that
+    while routing notifications through the gateway (`A2A_NOTIFY_PLATFORM`, the
+    projected home-channel file, or with neither, the `A2A_NOTIFY_CONVERSATIONS`
+    fallback) resolve that
     platform as enabled in both `enabled_chat_platforms` and `_chat_platforms_disabled`.
     """
     from_managed = _platforms_enabled_in(MANAGED_CONFIG_PATH)
@@ -2370,13 +3722,15 @@ def _resolve_chat_platforms() -> tuple[list[str], Dict[str, bool]]:
     resolved: list[str] = []
     explicit: Dict[str, bool] = {}
     for name in CHAT_PLATFORMS:
-        # Under next the managed scope says the Hermes platform is off, because
+        # The managed scope says the Hermes platform is off where
         # the A2A gateway holds the backend; posts to it go through the
         # gateway's chat.notify route instead (chat_notify.py), so it is
         # still a platform this install posts to.
         if chat_notify.routes(name):
             enabled = True
             explicit[name] = True
+        elif name in ROUTE_ONLY_PLATFORMS:
+            enabled = False
         elif name in from_managed:
             enabled = from_managed[name]
             explicit[name] = enabled
@@ -2390,7 +3744,9 @@ def _resolve_chat_platforms() -> tuple[list[str], Dict[str, bool]]:
             )
         if enabled:
             resolved.append(name)
-    return resolved, explicit
+    # The routed platforms in the routing rule's order, so every caller that
+    # takes one destination takes a configured home ahead of a learned one.
+    return chat_notify.in_routed_order(resolved), explicit
 
 
 def _chat_platforms_disabled() -> bool:
@@ -2415,15 +3771,21 @@ def _no_chat_route_error() -> str:
     It reaches `last_delivery_error` through the relay adapter and the 502, and
     from there the dashboard, `hermes cron list`, the cronjob tool's reply in
     chat and the `chat_delivery_watch` ledger issue. The gateway names its
-    backend whether or not a home channel is set, so with one named the cause is
-    the missing home channel; without one this cannot tell no chat from a
-    misconfigured one, so it guesses at neither.
+    backends whether or not a home channel is set, so with any named the cause
+    is the missing home channel, one sentence per platform; without one this
+    cannot tell no chat from a misconfigured one, so it guesses at neither.
+    :func:`relay_cron_report` never reaches the per-platform branch:
+    ``chat_notify.routed_platforms()`` is empty only when no route is armed, and
+    then ``gateway_platforms()`` is empty too. The branch stays because
+    ``chat_delivery_watch.platforms_from`` reads its wording from ledger rows
+    that older pods wrote.
     """
-    platform = chat_notify.gateway_platform()
-    setting = HOME_CHANNEL_SETTINGS.get(platform)
-    if setting:
-        return f"composed but not delivered to {platform} (no home channel: set {setting})"
-    return NO_CHAT_ROUTE_ERROR
+    refusals = [
+        f"composed but not delivered to {platform} (no home channel: set {HOME_CHANNEL_SETTINGS[platform]})"
+        for platform in chat_notify.gateway_platforms()
+        if platform in HOME_CHANNEL_SETTINGS
+    ]
+    return NO_CHAT_ROUTE_JOIN.join(refusals) or NO_CHAT_ROUTE_ERROR
 
 
 def get_active_platform(platforms: Optional[list[str]] = None) -> str:
@@ -2457,7 +3819,7 @@ def get_active_platform(platforms: Optional[list[str]] = None) -> str:
 
 
 #: Returned by :func:`_post_initial_alert` when the send (`hermes send`, or
-#: `a2a notify` under next) reported success but no message id could be read
+#: `a2a notify` for a platform the gateway holds) reported success but no message id could be read
 #: out of its JSON stdout, or when `a2a notify` reported that the gateway took
 #: the request and did not answer in time. Distinct from
 #: `None`, which means the send itself failed. The caller must not try the next
@@ -2465,9 +3827,50 @@ def get_active_platform(platforms: Optional[list[str]] = None) -> str:
 #: falling through would post it a second time somewhere else. Deliberately not
 #: a plausible thread id, so a caller that ignores it addresses nothing.
 ALERT_SENT_WITHOUT_THREAD = "\x00alert-sent-without-thread"
+# `_post_initial_alert`'s fourth outcome: the gateway refused the alert for want
+# of a home channel and kept it for the digest it posts once one is set
+# (chat_notify.kept). Nothing posted now; the caller must not re-send.
+ALERT_KEPT_FOR_DIGEST = "\x00alert-kept-for-digest"
+# `_post_initial_alert`'s fifth outcome, on a bounded send alone (the triage
+# gate's): the gateway's chat route was not there (chat_notify.route_unavailable,
+# a gateway rollout or its bind retry). Nothing was posted, and the bound left no
+# time to wait the route out, so the caller counts the platform as untried and
+# the gate's unbounded walk posts it, retrying the route as `/inject` does.
+ALERT_ROUTE_UNAVAILABLE = "\x00alert-route-unavailable"
+# What became of a row's alert, as `_post_alert_for_row` reports it and the
+# triage gate answers it (`alert.status`).
+ALERT_STATUS_POSTED = "posted"
+ALERT_STATUS_SENT_WITHOUT_THREAD = "sent_without_thread"
+ALERT_STATUS_KEPT_FOR_DIGEST = "kept_for_digest"
+ALERT_STATUS_FAILED = "failed"
+ALERT_STATUS_HEADLESS = "headless"
+# The gate's alone: the alert goes to a platform the gateway does not route,
+# whose send (`hermes send`) can take minutes, so it is posted in the
+# background, as the inject path posts every alert, and the gate answers first.
+ALERT_STATUS_QUEUED = "queued"
+# How long a chat send may run before it is killed, when its caller sets no
+# shorter deadline: the initial alert, and every _send_to_chat call that passes
+# no timeout. `hermes send` under gVisor spends over a minute on Python startup
+# alone and took minutes per alert on kube-agents-autopush (#2460), so this is
+# generous; what matters is that it is finite, so a hung send ends in a log line
+# instead of holding its thread forever.
+CHAT_SEND_TIMEOUT_SECONDS = 600
 
 
-def _run_alert_send(active_platform: str, alert_msg: str, session_id: str = "") -> subprocess.CompletedProcess:
+def _alert_send_bound_s(active_platform: str) -> float:
+    """The longest `_run_alert_send` can take for ``active_platform`` without a gate deadline.
+
+    Every attempt killed at its timeout, with the route retries' waits between
+    them; one attempt for a platform the gateway does not route.
+    """
+    delays = chat_notify.NOTIFY_ROUTE_RETRY_DELAYS_SECONDS if chat_notify.routes(active_platform) else ()
+    timeout = chat_notify.subprocess_timeout(active_platform, CHAT_SEND_TIMEOUT_SECONDS)
+    return (len(delays) + 1) * timeout + sum(delays)
+
+
+def _run_alert_send(
+    active_platform: str, alert_msg: str, session_id: str = "", wait_seconds: Optional[float] = None,
+) -> subprocess.CompletedProcess:
     """Run the alert's send, waiting out a gateway route that is briefly not there.
 
     The alert has one shot, so `a2a notify`'s "route unavailable" (a gateway
@@ -2476,17 +3879,32 @@ def _run_alert_send(active_platform: str, alert_msg: str, session_id: str = "") 
     next the post carries the update key of ``session_id``'s alert, so the
     gateway can edit it in place into the triage when the report lands
     (slack_ux_incident).
+
+    ``wait_seconds`` is the triage gate's deadline for a routed send
+    (`_gate_post_alert`): `a2a notify` waits that long for the gateway, the
+    child is killed at it, and the route is not retried, since the retries are
+    longer than the gate's whole budget: `_post_initial_alert` answers
+    `ALERT_ROUTE_UNAVAILABLE` and the gate's unbounded walk retries it. A kill
+    reads as sent, unconfirmed, as any timed-out send does
+    (`_post_initial_alert`).
     """
-    delays = chat_notify.NOTIFY_ROUTE_RETRY_DELAYS_SECONDS if chat_notify.routes(active_platform) else ()
+    bounded = wait_seconds is not None and chat_notify.routes(active_platform)
+    delays = chat_notify.NOTIFY_ROUTE_RETRY_DELAYS_SECONDS if chat_notify.routes(active_platform) and not bounded else ()
     for delay in (*delays, None):
         try:
             return subprocess.run(
-                chat_notify.command(active_platform, alert_msg, update=chat_notify.alert_update_key(session_id)),
+                chat_notify.command(
+                    active_platform, alert_msg, update=chat_notify.alert_update_key(session_id),
+                    # A second under the kill, so the CLI answers its own
+                    # no-answer exit before the child is killed.
+                    wait_seconds=max(1.0, wait_seconds - 1.0) if bounded else None,
+                ),
                 check=True,
                 capture_output=True,
                 text=True,
                 stdin=subprocess.DEVNULL,
-                env=_run_env()
+                env=_run_env(),
+                timeout=wait_seconds if bounded else chat_notify.subprocess_timeout(active_platform, CHAT_SEND_TIMEOUT_SECONDS),
             )
         except subprocess.CalledProcessError as exc:
             if delay is None or not chat_notify.route_unavailable(exc.returncode):
@@ -2496,21 +3914,52 @@ def _run_alert_send(active_platform: str, alert_msg: str, session_id: str = "") 
     raise AssertionError("unreachable: the last attempt returns or raises")
 
 
-def _post_initial_alert(active_platform: str, alert_msg: str, session_id: str = "") -> str | None:
+class _AlertThread(str):
+    """A thread id with the chat it is in, when the poster named one.
+
+    The gateway's answer names the chat a home post landed in (``chat_id``),
+    the chat its thread record keeps; `hermes send` names none. A plain
+    ``str`` thread reads as one with no chat (`_alert_chat`).
+    """
+
+    chat_id: str = ""
+
+    def __new__(cls, thread: str, chat_id: str = "") -> "_AlertThread":
+        made = super().__new__(cls, thread)
+        made.chat_id = chat_id
+        return made
+
+
+def _alert_chat(thread: Optional[str]) -> str:
+    """The chat a `_post_initial_alert` thread is in, or "" when unnamed."""
+    return getattr(thread, "chat_id", "") or ""
+
+
+def _post_initial_alert(
+    active_platform: str, alert_msg: str, session_id: str = "", wait_seconds: Optional[float] = None,
+) -> str | None:
     """Send the initial warning alert and return the thread/message ID.
 
     Posts with `hermes send`, or with `a2a notify` for the platform the A2A
-    gateway holds under next (chat_notify.py). Three outcomes, not two: a thread
-    id, `None` when the send failed, and :data:`ALERT_SENT_WITHOUT_THREAD` when
-    it succeeded (or may have) and the id could not be read. The route's own docstring names that third case as one that has
+    gateway holds (chat_notify.py). Five outcomes, not two: a thread
+    id, `None` when the send failed, :data:`ALERT_SENT_WITHOUT_THREAD` when
+    it succeeded (or may have) and the id could not be read, and
+    :data:`ALERT_KEPT_FOR_DIGEST` when the gateway kept it for want of a home
+    channel (the caller records it as kept and does not re-send). The route's own docstring names that third case as one that has
     happened here, and it is the one where a retry does damage rather than good.
+    On a bounded send (``wait_seconds``) alone, :data:`ALERT_ROUTE_UNAVAILABLE`
+    when the gateway's route was not there: nothing posted, and untried.
+    A thread id the gateway answered with carries the chat it named
+    (`_AlertThread`, read with `_alert_chat`).
     """
     try:
-        res = _run_alert_send(active_platform, alert_msg, session_id)
+        res = _run_alert_send(active_platform, alert_msg, session_id, wait_seconds=wait_seconds)
         resp = json.loads(res.stdout)
         msg_id = resp.get("message_id", "")
         if msg_id:
-            return chat_notify.thread_from_response(active_platform, resp)
+            thread = chat_notify.thread_from_response(active_platform, resp)
+            chat_id = resp.get("chat_id") or ""
+            return _AlertThread(thread, chat_id if isinstance(chat_id, str) else "") if thread else thread
         # Sent, but unaddressable. Say which, so the caller does not re-send.
         logger.error(
             f"Alert posted to '{active_platform}' but its response carried no message id; "
@@ -2523,7 +3972,24 @@ def _post_initial_alert(active_platform: str, alert_msg: str, session_id: str = 
             # alert may well be in the channel, so it must not be sent again.
             logger.error(f"Alert to '{active_platform}' got no answer in time; treating it as sent. Stderr: {exc.stderr}")
             return ALERT_SENT_WITHOUT_THREAD
+        if chat_notify.kept(exc.returncode):
+            logger.warning(f"Alert to '{active_platform}' was refused for want of a home channel and kept by the gateway for its digest")
+            return ALERT_KEPT_FOR_DIGEST
+        if wait_seconds is not None and chat_notify.route_unavailable(exc.returncode):
+            logger.warning(
+                f"Alert to '{active_platform}': the gateway's route is not there within the gate's bound; "
+                "leaving it to the unbounded send"
+            )
+            return ALERT_ROUTE_UNAVAILABLE
         logger.error(f"Failed to post warning alert. Stdout: {exc.stdout}. Stderr: {exc.stderr}. Exc: {exc}")
+    except subprocess.TimeoutExpired as exc:
+        # Killed mid-send: the post may have landed before the hang, so like
+        # the gateway's no-answer above it counts as sent and is not re-sent.
+        logger.error(
+            f"Alert to '{active_platform}' did not finish in {exc.timeout:g}s and was killed; "
+            "treating it as sent, unconfirmed"
+        )
+        return ALERT_SENT_WITHOUT_THREAD
     except Exception as exc:
         logger.error(f"Failed to post warning alert or parse message_id response: {exc}")
     return None
@@ -2586,80 +4052,65 @@ def _claim_alert_quota(severity: str) -> tuple[bool, int]:
         return True, 0
 
 
-def _data_volume_usage(path: str) -> Optional[tuple[int, int]]:
-    """The volume holding `path` as (total, free) bytes, free being what a
-    non-root writer can still use; None when it cannot be read."""
-    try:
-        st = os.statvfs(path)
-    except OSError as exc:
-        logger.debug(f"Cannot read the data volume at {path}: {exc}")
-        return None
-    total = st.f_blocks * st.f_frsize
-    if total <= 0:
-        return None
-    return total, st.f_bavail * st.f_frsize
-
-
-def _data_volume_warned() -> bool:
-    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
+def _data_volume_state() -> int:
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as conn:
         row = conn.execute("SELECT warned FROM data_volume_warning WHERE id = 1").fetchone()
-    return bool(row and row[0])
+    return row[0] if row else DATA_VOLUME_ARMED
 
 
-def _set_data_volume_warned(warned: bool) -> bool:
-    """Move the flag to `warned`. True only for the caller that changed it."""
-    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
+def _set_data_volume_state(state: int) -> None:
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)) as conn:
         with conn:
             conn.execute("INSERT OR IGNORE INTO data_volume_warning (id, warned) VALUES (1, 0)")
-            cur = conn.execute(
-                "UPDATE data_volume_warning SET warned = ? WHERE id = 1 AND warned != ?",
-                (int(warned), int(warned)),
-            )
-            return cur.rowcount == 1
+            conn.execute("UPDATE data_volume_warning SET warned = ? WHERE id = 1", (state,))
 
 
-def _post_data_volume_warning(message: str) -> bool:
-    """Post the warning to the home channel. True once it is delivered, or once
-    there is nowhere to deliver it, so the caller stops trying; False when every
-    enabled platform refused, so the next check tries again."""
+def _post_data_volume_warning(message: str, what: str = "warning") -> bool:
+    """Post the warning (or, as `what` says, the all-clear) to the home channel.
+    True once it is delivered, or once there is nowhere to deliver it, so the
+    caller stops trying; False when every enabled platform refused, so the next
+    check tries again."""
     platforms = enabled_chat_platforms()
     if platforms == [DEFAULT_CHAT_PLATFORM] and _chat_platforms_disabled():
-        logger.warning("No chat platform is enabled, so the data volume warning is in this log and nowhere else")
+        logger.warning(f"No chat platform is enabled, so the data volume {what} is in this log and nowhere else")
         return True
     for candidate in platforms:
         if _post_initial_alert(candidate, message):
             return True
     logger.warning(
-        "The data volume warning was not accepted by any enabled chat platform; "
+        f"The data volume {what} was not accepted by any enabled chat platform; "
         "check the home channel setting. It is tried again at the next check"
     )
     return False
 
 
 def check_data_volume() -> None:
-    """Post the data volume warning if the volume has crossed the line, and
-    re-arm it once usage is back below the lower one."""
-    usage = _data_volume_usage(DATA_VOLUME_PATH)
+    """Post the data volume warning if the volume has crossed the line, and the
+    all-clear once usage is back below the lower one, which re-arms it."""
+    usage = kanban_board_health.data_volume_usage(Path(DATA_VOLUME_PATH))
     if usage is None:
         return
     total, free = usage
-    percent = (total - free) * 100 // total
-    warned = _data_volume_warned()
-    if warned:
-        if percent < DATA_VOLUME_REARM_PERCENT:
-            _set_data_volume_warned(False)
-            logger.info(f"The data volume is back to {percent}% used; the full-volume warning is re-armed")
+    percent = kanban_board_health.data_volume_percent(total, free)
+    state = _data_volume_state()
+    if state != DATA_VOLUME_ARMED and percent < DATA_VOLUME_REARM_PERCENT:
+        message = kanban_board_health.data_volume_text(DATA_VOLUME_CLEARED, total, free)
+        logger.info(message)
+        # Re-armed only after the all-clear is delivered, for the reason the
+        # warning's state is set only after it is.
+        delivered = _post_data_volume_warning(message, "all-clear")
+        _set_data_volume_state(DATA_VOLUME_ARMED if delivered else DATA_VOLUME_CLEAR_PENDING)
         return
-    if percent < DATA_VOLUME_WARN_PERCENT:
+    if state == DATA_VOLUME_WARNED or percent < kanban_board_health.DATA_VOLUME_WARN_PERCENT:
         return
-    message = DATA_VOLUME_WARNING.format(
-        percent=percent, used=(total - free) / BYTES_PER_GIB, total=total / BYTES_PER_GIB
-    )
+    # Armed, or an undelivered all-clear that the refill has made untrue: a new
+    # crossing either way.
+    message = kanban_board_health.data_volume_text(kanban_board_health.DATA_VOLUME_WARNING, total, free)
     logger.warning(message)
     # Set only after the post is delivered. A process killed during the send
     # (a pod roll) then posts at the next check instead of never.
     if _post_data_volume_warning(message):
-        _set_data_volume_warned(True)
+        _set_data_volume_state(DATA_VOLUME_WARNED)
 
 
 def _data_volume_monitor() -> None:
@@ -2752,8 +4203,10 @@ def _register_session_routing(session_id: str, platform: str, thread_id: str) ->
         logger.error(f"Failed to update session metadata with thread_id: {exc}")
 
 
-def _record_alert_title(session_id: str, title: str) -> None:
-    """Add the Slack session title to the alert's routing row, for gateway/slack_ux_incident.py.
+def _record_alert_title(session_id: str, title: Optional[str], kind: str = "") -> None:
+    """Add the Slack session title, and any ``kind`` of alert, to the alert's routing row, for gateway/slack_ux_incident.py.
+
+    Either may be empty: a drift alert whose object has no name gets no title but keeps its kind.
 
     Cosmetic, so a failure is logged and the triage goes on without it.
     """
@@ -2766,7 +4219,10 @@ def _record_alert_title(session_id: str, title: str) -> None:
                 ).fetchone()
                 if row:
                     meta = json.loads(row[0])
-                    meta[ALERT_TITLE_KEY] = title
+                    if title:
+                        meta[ALERT_TITLE_KEY] = title
+                    if kind:
+                        meta[ALERT_KIND_KEY] = kind
                     conn.execute(
                         "UPDATE session_metadata SET metadata = ? WHERE session_id = ?",
                         (json.dumps(meta), session_id),
@@ -2826,7 +4282,7 @@ def _gateway_failure(exc: Exception, turn_sent: bool) -> _GatewayAttempt:
     if isinstance(reason, ConnectionRefusedError):
         return _GatewayAttempt(START_RETRY, "refused", answered=False)
     detail = "timeout" if isinstance(reason, TimeoutError) else type(reason).__name__
-    # urlopen wraps an error raised while connecting or sending the request in
+    # urllib wraps an error raised while connecting or sending the request in
     # URLError; an error while waiting for the response (a read timeout) comes
     # out unwrapped. Only the unwrapped one may hide a turn that is running.
     if turn_sent and not isinstance(exc, urllib.error.URLError):
@@ -2851,7 +4307,7 @@ def _create_gateway_session(api_url: str, session_id: str, headers: Dict[str, st
             headers=headers,
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=TRIAGE_CREATE_TIMEOUT_S):
+        with _GATEWAY_OPENER.open(req, timeout=TRIAGE_CREATE_TIMEOUT_S):
             return _GatewayAttempt(START_OK)
     except urllib.error.HTTPError as exc:
         # It already exists: a retry after a create that timed out and still committed.
@@ -2862,6 +4318,420 @@ def _create_gateway_session(api_url: str, session_id: str, headers: Dict[str, st
     except Exception as exc:
         logger.error(f"Failed to connect to gateway API server: {exc}")
         return _gateway_failure(exc, turn_sent=False)
+
+
+# The event triage prompts' defang (#10644). An event's object path, reason
+# and message are written by whoever wrote the Event, so each reaches the
+# prompts below as one line of data: invisible and control characters
+# stripped (untrusted_text.strip_unsafe), the text NFKC-normalised, the
+# default-ignorables below removed, the shared prompt tokens blunted
+# (untrusted_text.LLM_PROMPT_DELIMITER_TOKENS), and a backtick, tab or line
+# break replaced with DRIFT_DEFANG_PLACEHOLDER, as _defang_drift_field does,
+# a run of three or more line characters shortened to two and the words
+# "task body" blunted, which blunts the common spellings of the copy-verbatim
+# markers (--- BEGIN/END ... TASK BODY ---) that bound the card body;
+# then the prompt tokens, the control tokens and those words replaced once
+# more wherever the token view (_blunt_through_view) shows them; then cut.
+# The field cap is room for a Kubernetes name (253 characters).
+EVENT_FIELD_MAX_CHARS = 256
+EVENT_MESSAGE_MAX_CHARS = 2048
+_EVENT_PROMPT_TOKENS = tuple(
+    (re.compile(pattern, re.IGNORECASE), replacement)
+    for pattern, replacement in untrusted_text.LLM_PROMPT_DELIMITER_TOKENS
+)
+_EVENT_UNSAFE_CHARS_RE = re.compile(r"[`\r\n\t]")
+# The marker guard. A run of three or more line characters, spaces allowed
+# between, is shortened to "--": the Unicode dashes (_EVENT_PD_DASHES), the
+# minus signs, the hyphen bullet, the low line, macrons and overlines, the
+# katakana prolonged sound mark, every box-drawing and block character
+# (U+2500-U+259F, vertical and shaded ones included), the horizontal line
+# extension and scan lines, and the combining horizontal marks NFKC leaves
+# behind a spaced overline or macron. Only runs change, so an ordinary value
+# keeps its own dash or underscore; a run of three or more drawing characters,
+# such as a progress bar, is shortened too, unless a letter or digit sits on
+# both sides of it (part of an identifier such as a Kubernetes name). The
+# marker's words are blunted in any case, with at least one separator between
+# them, with some lookalike letters (for example Cyrillic,
+# Greek, small capitals, Cherokee, Lisu, full-width) matched as their Latin
+# letter. Both lists are hand-kept, so they blunt the common spellings rather
+# than every possible one.
+# Every Unicode Pd character as of Unicode 16; a test fails when this Python's
+# Unicode tables hold one that is missing here.
+_EVENT_PD_DASHES = (
+    "\\-\u058a\u05be\u1400\u1806\u2010-\u2015\u2e17\u2e1a\u2e3a\u2e3b\u2e40\u2e5d"
+    "\u301c\u3030\u30a0\ufe31\ufe32\ufe58\ufe63\uff0d\U00010d6e\U00010ead"
+)
+_EVENT_LINE_CHARS = (
+    _EVENT_PD_DASHES
+    + "\u2212\u2796\u2043\u005f\u00af\u02c9\u02cd\u02d7\u203e\uffe3\u30fc"
+    # Every box-drawing and block character, not only the horizontal ones,
+    # so a line drawn from any of them is caught.
+    + "\u2500-\u259f\u23af\u23ba-\u23bd\u23e4"
+    + "\u0304\u0305\u0331-\u0333\u0335\u0336\u033f"
+)
+_EVENT_LINE_RUN = f"[{_EVENT_LINE_CHARS}](?:\\s*[{_EVENT_LINE_CHARS}]){{2,}}"
+# A run with a letter or digit right before it and right after it is part of
+# an identifier (a Kubernetes name may hold "---"), not a marker's line, and
+# is kept; the words rule still blunts a marker's words around it.
+_EVENT_MARKER_LINES_RE = re.compile(_EVENT_LINE_RUN)
+
+
+def _shorten_line_runs(text: str) -> str:
+    """Each maximal run shortened to "--", unless a letter or digit sits right
+    before it and right after it."""
+
+    def shorten(match: "re.Match[str]") -> str:
+        start, end = match.span()
+        before = text[start - 1] if start else ""
+        after = text[end] if end < len(text) else ""
+        if before.isalnum() and after.isalnum():
+            return match.group(0)
+        return "--"
+
+    return _EVENT_MARKER_LINES_RE.sub(shorten, text)
+# Default-ignorable characters untrusted_text.strip_unsafe leaves in, which
+# render as nothing and so could sit between a marker's characters: the
+# variation selectors, the Mongolian free variation selectors, the Khmer
+# inherent vowels, the Hangul fillers (NFKC maps the compatibility fillers to
+# U+1160), the unassigned U+FFF0-U+FFF8, and the shorthand and musical format
+# controls. strip_unsafe already removes the supplementary variation selectors
+# (with the tag block) and U+180E. A subset of what the gateway refuses in a confirm (confirm.go).
+_EVENT_IGNORABLE_RE = re.compile(
+    "[\ufe00-\ufe0f\u180b-\u180f\u17b4\u17b5\u115f\u1160\u3164\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a]"
+)
+_EVENT_MARKER_LETTERS = {
+    "t": "t\u0442\u03c4\u1d1b\u13a2\ua4d4\uff34\uff54",
+    "a": "a\u0430\u03b1\u1d00\u13aa\u0251\ua4ee\uff21\uff41",
+    "s": "s\u0455\ua731\u13da\ua4e2\uff33\uff53",
+    "k": "k\u043a\u03ba\u1d0b\u13e6\u0138\ua4d7\uff2b\uff4b",
+    "b": "b\u0432\u03b2\u0299\u13f4\u044c\u0185\ua4d0\uff22\uff42",
+    "o": "o0\u043e\u03bf\u1d0f\u2c9f\u03c3\u0585\u13be\ua4f3\uff2f\uff4f\uff10",
+    "d": "d\u0501\u13a0\u1d05\ua4d3\uff24\uff44",
+    "y": "y\u0443\u03b3\u04af\u028f\u03c5\u13a9\ua4ec\uff39\uff59",
+}
+
+
+def _event_marker_word(word: str) -> str:
+    return "".join(f"[{_EVENT_MARKER_LETTERS[ch]}]" for ch in word)
+
+
+_EVENT_MARKER_WORDS_RE = re.compile(
+    _event_marker_word("task") + r"[\W_]+" + _event_marker_word("body"), re.IGNORECASE
+)
+
+
+def _blunt_markers(text: str) -> str:
+    """`text` with the default-ignorables removed, line runs shortened and the
+    marker's words blunted (the comments above say what each rule covers)."""
+    text = _EVENT_IGNORABLE_RE.sub("", text)
+    text = _shorten_line_runs(text)
+    return _EVENT_MARKER_WORDS_RE.sub("task-body", text)
+
+
+# The token view: what the token and marker-word checks read. Each character
+# is decomposed (NFKD), its combining marks (Mn, Me, Mc), format characters
+# (Cf), control characters (Cc), default-ignorable, private-use (Co) and
+# unassigned (Cn) code points and the braille blank, from the literal table
+# below, are dropped, and the rest is composed again (NFKC), one character at
+# a time. So a compatibility form, a mark, a format character, a control, an
+# ignorable or a code point with no visible form placed in or after a token's
+# characters does not hide the token from the check. Only those are dropped;
+# a lookalike letter from another script is not mapped (the marker words'
+# own list covers some). A match in the view is replaced in the original
+# text, over exactly the characters it came from, so the rest of a value
+# keeps its own form.
+# The dropped set: every code point in Mn, Me, Mc, Cf, Cc, Co or Cn, or with
+# the Default_Ignorable_Code_Point property, and U+2800, as of Unicode 17.0.0,
+# as inclusive hex ranges, held as ranges and searched (never expanded). It
+# is a literal so every runtime drops the same set whatever Unicode version
+# its own tables are at, and any other copy in the tree is pinned to the
+# same SHA-256. Tests pin its count (954981 code points) and the SHA-256 of
+# its "XXXX-YYYY\n" lines
+# (5844e737a0eab556fe6d82ba1b001769e970e0f7ad2922a852e9d129ef67fad6), and
+# fail ("Unicode added a member: regenerate the table") when this runtime's
+# category tables hold a member it lacks, Cn aside (an older runtime's Cn
+# holds code points 17.0 assigned). Python has no Default_Ignorable table, so
+# the members this runtime assigns to none of those categories are pinned by
+# their own count and SHA-256, at every Unicode version, and fail ("Unicode
+# assigned a table member: regenerate the table") when that set changes. To
+# regenerate, run this Go program with a newer toolchain and replace the ranges:
+#     cats := []*unicode.RangeTable{unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc, unicode.Co, unicode.Other_Default_Ignorable_Code_Point}
+#     assigned := []*unicode.RangeTable{unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Z, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs}
+#     for r := rune(0); r <= unicode.MaxRune; r++ {
+#         if unicode.In(r, cats...) || r == 0x2800 || !unicode.In(r, assigned...) { /* merge into ranges */ }
+#     }
+#     // print each range as "%04X-%04X\n"; the SHA-256 is over those lines.
+_TOKEN_VIEW_DROPPED_RANGES = (
+    "0000-001F 007F-009F 00AD-00AD 0300-036F 0378-0379 0380-0383 038B-038B 038D-038D 03A2-03A2 "
+    "0483-0489 0530-0530 0557-0558 058B-058C 0590-05BD 05BF-05BF 05C1-05C2 05C4-05C5 05C7-05CF "
+    "05EB-05EE 05F5-0605 0610-061A 061C-061C 064B-065F 0670-0670 06D6-06DD 06DF-06E4 06E7-06E8 "
+    "06EA-06ED 070E-070F 0711-0711 0730-074C 07A6-07B0 07B2-07BF 07EB-07F3 07FB-07FD 0816-0819 "
+    "081B-0823 0825-0827 0829-082F 083F-083F 0859-085D 085F-085F 086B-086F 0890-089F 08CA-0903 "
+    "093A-093C 093E-094F 0951-0957 0962-0963 0981-0984 098D-098E 0991-0992 09A9-09A9 09B1-09B1 "
+    "09B3-09B5 09BA-09BC 09BE-09CD 09CF-09DB 09DE-09DE 09E2-09E5 09FE-0A04 0A0B-0A0E 0A11-0A12 "
+    "0A29-0A29 0A31-0A31 0A34-0A34 0A37-0A37 0A3A-0A58 0A5D-0A5D 0A5F-0A65 0A70-0A71 0A75-0A75 "
+    "0A77-0A84 0A8E-0A8E 0A92-0A92 0AA9-0AA9 0AB1-0AB1 0AB4-0AB4 0ABA-0ABC 0ABE-0ACF 0AD1-0ADF "
+    "0AE2-0AE5 0AF2-0AF8 0AFA-0B04 0B0D-0B0E 0B11-0B12 0B29-0B29 0B31-0B31 0B34-0B34 0B3A-0B3C "
+    "0B3E-0B5B 0B5E-0B5E 0B62-0B65 0B78-0B82 0B84-0B84 0B8B-0B8D 0B91-0B91 0B96-0B98 0B9B-0B9B "
+    "0B9D-0B9D 0BA0-0BA2 0BA5-0BA7 0BAB-0BAD 0BBA-0BCF 0BD1-0BE5 0BFB-0C04 0C0D-0C0D 0C11-0C11 "
+    "0C29-0C29 0C3A-0C3C 0C3E-0C57 0C5B-0C5B 0C5E-0C5F 0C62-0C65 0C70-0C76 0C81-0C83 0C8D-0C8D "
+    "0C91-0C91 0CA9-0CA9 0CB4-0CB4 0CBA-0CBC 0CBE-0CDB 0CDF-0CDF 0CE2-0CE5 0CF0-0CF0 0CF3-0D03 "
+    "0D0D-0D0D 0D11-0D11 0D3B-0D3C 0D3E-0D4D 0D50-0D53 0D57-0D57 0D62-0D65 0D80-0D84 0D97-0D99 "
+    "0DB2-0DB2 0DBC-0DBC 0DBE-0DBF 0DC7-0DE5 0DF0-0DF3 0DF5-0E00 0E31-0E31 0E34-0E3E 0E47-0E4E "
+    "0E5C-0E80 0E83-0E83 0E85-0E85 0E8B-0E8B 0EA4-0EA4 0EA6-0EA6 0EB1-0EB1 0EB4-0EBC 0EBE-0EBF "
+    "0EC5-0EC5 0EC7-0ECF 0EDA-0EDB 0EE0-0EFF 0F18-0F19 0F35-0F35 0F37-0F37 0F39-0F39 0F3E-0F3F "
+    "0F48-0F48 0F6D-0F84 0F86-0F87 0F8D-0FBD 0FC6-0FC6 0FCD-0FCD 0FDB-0FFF 102B-103E 1056-1059 "
+    "105E-1060 1062-1064 1067-106D 1071-1074 1082-108D 108F-108F 109A-109D 10C6-10C6 10C8-10CC "
+    "10CE-10CF 115F-1160 1249-1249 124E-124F 1257-1257 1259-1259 125E-125F 1289-1289 128E-128F "
+    "12B1-12B1 12B6-12B7 12BF-12BF 12C1-12C1 12C6-12C7 12D7-12D7 1311-1311 1316-1317 135B-135F "
+    "137D-137F 139A-139F 13F6-13F7 13FE-13FF 169D-169F 16F9-16FF 1712-171E 1732-1734 1737-173F "
+    "1752-175F 176D-176D 1771-177F 17B4-17D3 17DD-17DF 17EA-17EF 17FA-17FF 180B-180F 181A-181F "
+    "1879-187F 1885-1886 18A9-18A9 18AB-18AF 18F6-18FF 191F-193F 1941-1943 196E-196F 1975-197F "
+    "19AC-19AF 19CA-19CF 19DB-19DD 1A17-1A1D 1A55-1A7F 1A8A-1A8F 1A9A-1A9F 1AAE-1B04 1B34-1B44 "
+    "1B4D-1B4D 1B6B-1B73 1B80-1B82 1BA1-1BAD 1BE6-1BFB 1C24-1C3A 1C4A-1C4C 1C8B-1C8F 1CBB-1CBC "
+    "1CC8-1CD2 1CD4-1CE8 1CED-1CED 1CF4-1CF4 1CF7-1CF9 1CFB-1CFF 1DC0-1DFF 1F16-1F17 1F1E-1F1F "
+    "1F46-1F47 1F4E-1F4F 1F58-1F58 1F5A-1F5A 1F5C-1F5C 1F5E-1F5E 1F7E-1F7F 1FB5-1FB5 1FC5-1FC5 "
+    "1FD4-1FD5 1FDC-1FDC 1FF0-1FF1 1FF5-1FF5 1FFF-1FFF 200B-200F 202A-202E 2060-206F 2072-2073 "
+    "208F-208F 209D-209F 20C2-20FF 218C-218F 242A-243F 244B-245F 2800-2800 2B74-2B75 2CEF-2CF1 "
+    "2CF4-2CF8 2D26-2D26 2D28-2D2C 2D2E-2D2F 2D68-2D6E 2D71-2D7F 2D97-2D9F 2DA7-2DA7 2DAF-2DAF "
+    "2DB7-2DB7 2DBF-2DBF 2DC7-2DC7 2DCF-2DCF 2DD7-2DD7 2DDF-2DFF 2E5E-2E7F 2E9A-2E9A 2EF4-2EFF "
+    "2FD6-2FEF 302A-302F 3040-3040 3097-309A 3100-3104 3130-3130 3164-3164 318F-318F 31E6-31EE "
+    "321F-321F A48D-A48F A4C7-A4CF A62C-A63F A66F-A672 A674-A67D A69E-A69F A6F0-A6F1 A6F8-A6FF "
+    "A7DD-A7F0 A802-A802 A806-A806 A80B-A80B A823-A827 A82C-A82F A83A-A83F A878-A881 A8B4-A8CD "
+    "A8DA-A8F1 A8FF-A8FF A926-A92D A947-A95E A97D-A983 A9B3-A9C0 A9CE-A9CE A9DA-A9DD A9E5-A9E5 "
+    "A9FF-A9FF AA29-AA3F AA43-AA43 AA4C-AA4F AA5A-AA5B AA7B-AA7D AAB0-AAB0 AAB2-AAB4 AAB7-AAB8 "
+    "AABE-AABF AAC1-AAC1 AAC3-AADA AAEB-AAEF AAF5-AB00 AB07-AB08 AB0F-AB10 AB17-AB1F AB27-AB27 "
+    "AB2F-AB2F AB6C-AB6F ABE3-ABEA ABEC-ABEF ABFA-ABFF D7A4-D7AF D7C7-D7CA D7FC-D7FF E000-F8FF "
+    "FA6E-FA6F FADA-FAFF FB07-FB12 FB18-FB1C FB1E-FB1E FB37-FB37 FB3D-FB3D FB3F-FB3F FB42-FB42 "
+    "FB45-FB45 FDD0-FDEF FE00-FE0F FE1A-FE2F FE53-FE53 FE67-FE67 FE6C-FE6F FE75-FE75 FEFD-FF00 "
+    "FFA0-FFA0 FFBF-FFC1 FFC8-FFC9 FFD0-FFD1 FFD8-FFD9 FFDD-FFDF FFE7-FFE7 FFEF-FFFB FFFE-FFFF "
+    "1000C-1000C 10027-10027 1003B-1003B 1003E-1003E 1004E-1004F 1005E-1007F 100FB-100FF 10103-10106 10134-10136 "
+    "1018F-1018F 1019D-1019F 101A1-101CF 101FD-1027F 1029D-1029F 102D1-102E0 102FC-102FF 10324-1032C 1034B-1034F "
+    "10376-1037F 1039E-1039E 103C4-103C7 103D6-103FF 1049E-1049F 104AA-104AF 104D4-104D7 104FC-104FF 10528-1052F "
+    "10564-1056E 1057B-1057B 1058B-1058B 10593-10593 10596-10596 105A2-105A2 105B2-105B2 105BA-105BA 105BD-105BF "
+    "105F4-105FF 10737-1073F 10756-1075F 10768-1077F 10786-10786 107B1-107B1 107BB-107FF 10806-10807 10809-10809 "
+    "10836-10836 10839-1083B 1083D-1083E 10856-10856 1089F-108A6 108B0-108DF 108F3-108F3 108F6-108FA 1091C-1091E "
+    "1093A-1093E 1095A-1097F 109B8-109BB 109D0-109D1 10A01-10A0F 10A14-10A14 10A18-10A18 10A36-10A3F 10A49-10A4F "
+    "10A59-10A5F 10AA0-10ABF 10AE5-10AEA 10AF7-10AFF 10B36-10B38 10B56-10B57 10B73-10B77 10B92-10B98 10B9D-10BA8 "
+    "10BB0-10BFF 10C49-10C7F 10CB3-10CBF 10CF3-10CF9 10D24-10D2F 10D3A-10D3F 10D66-10D6D 10D86-10D8D 10D90-10E5F "
+    "10E7F-10E7F 10EAA-10EAC 10EAE-10EAF 10EB2-10EC1 10EC8-10ECF 10ED9-10EFF 10F28-10F2F 10F46-10F50 10F5A-10F6F "
+    "10F82-10F85 10F8A-10FAF 10FCC-10FDF 10FF7-11002 11038-11046 1104E-11051 11070-11070 11073-11074 11076-11082 "
+    "110B0-110BA 110BD-110BD 110C2-110CF 110E9-110EF 110FA-11102 11127-11135 11145-11146 11148-1114F 11173-11173 "
+    "11177-11182 111B3-111C0 111C9-111CC 111CE-111CF 111E0-111E0 111F5-111FF 11212-11212 1122C-11237 1123E-1123E "
+    "11241-1127F 11287-11287 11289-11289 1128E-1128E 1129E-1129E 112AA-112AF 112DF-112EF 112FA-11304 1130D-1130E "
+    "11311-11312 11329-11329 11331-11331 11334-11334 1133A-1133C 1133E-1134F 11351-1135C 11362-1137F 1138A-1138A "
+    "1138C-1138D 1138F-1138F 113B6-113B6 113B8-113D0 113D2-113D2 113D6-113D6 113D9-113FF 11435-11446 1145C-1145C "
+    "1145E-1145E 11462-1147F 114B0-114C3 114C8-114CF 114DA-1157F 115AF-115C0 115DC-115FF 11630-11640 11645-1164F "
+    "1165A-1165F 1166D-1167F 116AB-116B7 116BA-116BF 116CA-116CF 116E4-116FF 1171B-1172F 11747-117FF 1182C-1183A "
+    "1183C-1189F 118F3-118FE 11907-11908 1190A-1190B 11914-11914 11917-11917 11930-1193E 11940-11940 11942-11943 "
+    "11947-1194F 1195A-1199F 119A8-119A9 119D1-119E0 119E4-119FF 11A01-11A0A 11A33-11A39 11A3B-11A3E 11A47-11A4F "
+    "11A51-11A5B 11A8A-11A99 11AA3-11AAF 11AF9-11AFF 11B0A-11BBF 11BE2-11BEF 11BFA-11BFF 11C09-11C09 11C2F-11C3F "
+    "11C46-11C4F 11C6D-11C6F 11C90-11CFF 11D07-11D07 11D0A-11D0A 11D31-11D45 11D47-11D4F 11D5A-11D5F 11D66-11D66 "
+    "11D69-11D69 11D8A-11D97 11D99-11D9F 11DAA-11DAF 11DDC-11DDF 11DEA-11EDF 11EF3-11EF6 11EF9-11F01 11F03-11F03 "
+    "11F11-11F11 11F34-11F42 11F5A-11FAF 11FB1-11FBF 11FF2-11FFE 1239A-123FF 1246F-1246F 12475-1247F 12544-12F8F "
+    "12FF3-12FFF 13430-13440 13447-1345F 143FB-143FF 14647-160FF 1611E-1612F 1613A-167FF 16A39-16A3F 16A5F-16A5F "
+    "16A6A-16A6D 16ABF-16ABF 16ACA-16ACF 16AEE-16AF4 16AF6-16AFF 16B30-16B36 16B46-16B4F 16B5A-16B5A 16B62-16B62 "
+    "16B78-16B7C 16B90-16D3F 16D7A-16E3F 16E9B-16E9F 16EB9-16EBA 16ED4-16EFF 16F4B-16F4F 16F51-16F92 16FA0-16FDF "
+    "16FE4-16FF1 16FF7-16FFF 18CD6-18CFE 18D1F-18D7F 18DF3-1AFEF 1AFF4-1AFF4 1AFFC-1AFFC 1AFFF-1AFFF 1B123-1B131 "
+    "1B133-1B14F 1B153-1B154 1B156-1B163 1B168-1B16F 1B2FC-1BBFF 1BC6B-1BC6F 1BC7D-1BC7F 1BC89-1BC8F 1BC9A-1BC9B "
+    "1BC9D-1BC9E 1BCA0-1CBFF 1CCFD-1CCFF 1CEB4-1CEB9 1CED1-1CEDF 1CEF1-1CF4F 1CFC4-1CFFF 1D0F6-1D0FF 1D127-1D128 "
+    "1D165-1D169 1D16D-1D182 1D185-1D18B 1D1AA-1D1AD 1D1EB-1D1FF 1D242-1D244 1D246-1D2BF 1D2D4-1D2DF 1D2F4-1D2FF "
+    "1D357-1D35F 1D379-1D3FF 1D455-1D455 1D49D-1D49D 1D4A0-1D4A1 1D4A3-1D4A4 1D4A7-1D4A8 1D4AD-1D4AD 1D4BA-1D4BA "
+    "1D4BC-1D4BC 1D4C4-1D4C4 1D506-1D506 1D50B-1D50C 1D515-1D515 1D51D-1D51D 1D53A-1D53A 1D53F-1D53F 1D545-1D545 "
+    "1D547-1D549 1D551-1D551 1D6A6-1D6A7 1D7CC-1D7CD 1DA00-1DA36 1DA3B-1DA6C 1DA75-1DA75 1DA84-1DA84 1DA8C-1DEFF "
+    "1DF1F-1DF24 1DF2B-1E02F 1E06E-1E0FF 1E12D-1E136 1E13E-1E13F 1E14A-1E14D 1E150-1E28F 1E2AE-1E2BF 1E2EC-1E2EF "
+    "1E2FA-1E2FE 1E300-1E4CF 1E4EC-1E4EF 1E4FA-1E5CF 1E5EE-1E5EF 1E5FB-1E5FE 1E600-1E6BF 1E6DF-1E6DF 1E6E3-1E6E3 "
+    "1E6E6-1E6E6 1E6EE-1E6EF 1E6F5-1E6FD 1E700-1E7DF 1E7E7-1E7E7 1E7EC-1E7EC 1E7EF-1E7EF 1E7FF-1E7FF 1E8C5-1E8C6 "
+    "1E8D0-1E8FF 1E944-1E94A 1E94C-1E94F 1E95A-1E95D 1E960-1EC70 1ECB5-1ED00 1ED3E-1EDFF 1EE04-1EE04 1EE20-1EE20 "
+    "1EE23-1EE23 1EE25-1EE26 1EE28-1EE28 1EE33-1EE33 1EE38-1EE38 1EE3A-1EE3A 1EE3C-1EE41 1EE43-1EE46 1EE48-1EE48 "
+    "1EE4A-1EE4A 1EE4C-1EE4C 1EE50-1EE50 1EE53-1EE53 1EE55-1EE56 1EE58-1EE58 1EE5A-1EE5A 1EE5C-1EE5C 1EE5E-1EE5E "
+    "1EE60-1EE60 1EE63-1EE63 1EE65-1EE66 1EE6B-1EE6B 1EE73-1EE73 1EE78-1EE78 1EE7D-1EE7D 1EE7F-1EE7F 1EE8A-1EE8A "
+    "1EE9C-1EEA0 1EEA4-1EEA4 1EEAA-1EEAA 1EEBC-1EEEF 1EEF2-1EFFF 1F02C-1F02F 1F094-1F09F 1F0AF-1F0B0 1F0C0-1F0C0 "
+    "1F0D0-1F0D0 1F0F6-1F0FF 1F1AE-1F1E5 1F203-1F20F 1F23C-1F23F 1F249-1F24F 1F252-1F25F 1F266-1F2FF 1F6D9-1F6DB "
+    "1F6ED-1F6EF 1F6FD-1F6FF 1F7DA-1F7DF 1F7EC-1F7EF 1F7F1-1F7FF 1F80C-1F80F 1F848-1F84F 1F85A-1F85F 1F888-1F88F "
+    "1F8AE-1F8AF 1F8BC-1F8BF 1F8C2-1F8CF 1F8D9-1F8FF 1FA58-1FA5F 1FA6E-1FA6F 1FA7D-1FA7F 1FA8B-1FA8D 1FAC7-1FAC7 "
+    "1FAC9-1FACC 1FADD-1FADE 1FAEB-1FAEE 1FAF9-1FAFF 1FB93-1FB93 1FBFB-1FFFF 2A6E0-2A6FF 2B81E-2B81F 2CEAE-2CEAF "
+    "2EBE1-2EBEF 2EE5E-2F7FF 2FA1E-2FFFF 3134B-3134F 3347A-10FFFF"
+)
+_TOKEN_VIEW_DROPPED_BOUNDS = tuple(
+    (int(lo, 16), int(hi, 16)) for lo, hi in (r.split("-") for r in _TOKEN_VIEW_DROPPED_RANGES.split())
+)
+_TOKEN_VIEW_DROPPED_STARTS = tuple(lo for lo, _ in _TOKEN_VIEW_DROPPED_BOUNDS)
+
+
+def _token_view_dropped(ch: str) -> bool:
+    """Whether the token view drops `ch` (one code point)."""
+    cp = ord(ch)
+    i = bisect.bisect_right(_TOKEN_VIEW_DROPPED_STARTS, cp) - 1
+    return i >= 0 and cp <= _TOKEN_VIEW_DROPPED_BOUNDS[i][1]
+
+
+@functools.lru_cache(maxsize=4096)
+def _token_view_piece(ch: str) -> str:
+    """One character's part of the token view."""
+    kept = "".join(c for c in unicodedata.normalize("NFKD", ch) if not _token_view_dropped(c))
+    return unicodedata.normalize("NFKC", kept)
+
+
+def _token_view_char(ch: str) -> str:
+    """One character's part of the token view; printable ASCII is itself."""
+    return ch if " " <= ch <= "~" else _token_view_piece(ch)
+
+
+def _token_view_map(text: str) -> "tuple[str, list[int]]":
+    """`text`'s token view, and for each character of the view the index of
+    the character of `text` it came from."""
+    pieces: list[str] = []
+    owners: list[int] = []
+    for i, ch in enumerate(text):
+        piece = _token_view_char(ch)
+        pieces.append(piece)
+        owners.extend([i] * len(piece))
+    return "".join(pieces), owners
+
+
+def _blunt_through_view(text: str, patterns: Any) -> str:
+    """`text` with every match of `patterns` ((regex, replacement) pairs) found
+    in its token view replaced, over the original characters the match came
+    from and the dropped characters right after them. Text outside a match is
+    returned as it was, byte for byte. Where two matches overlap, the one
+    starting first (then the earlier pattern) wins."""
+    if text.isascii() and text.isprintable():
+        view, owners = text, None
+    else:
+        view, owners = _token_view_map(text)
+    found = []
+    for order, (pattern, replacement) in enumerate(patterns):
+        for m in pattern.finditer(view):
+            if m.end() > m.start():
+                found.append((m.start(), order, m.end(), replacement))
+    if not found:
+        return text
+    found.sort()
+    out: list[str] = []
+    last = 0
+    view_last = 0
+    for vstart, _, vend, replacement in found:
+        if vstart < view_last:
+            continue
+        view_last = vend
+        if owners is None:
+            start, end = vstart, vend
+        else:
+            start, end = owners[vstart], owners[vend - 1] + 1
+            # The dropped characters right after a match go with it, so no
+            # mark or format character is left on the replacement.
+            while end < len(text) and not _token_view_char(text[end]):
+                end += 1
+        start = max(start, last)
+        out.append(text[last:start])
+        out.append(replacement)
+        last = max(end, start)
+    out.append(text[last:])
+    return "".join(out)
+
+
+def _event_view_patterns() -> "list[tuple[re.Pattern[str], str]]":
+    """The prompt tokens, the control tokens and the marker's words, as the
+    token view is checked for them."""
+    return [*_EVENT_PROMPT_TOKENS, (_CONTROL_TOKEN_RE, "[token]"), (_EVENT_MARKER_WORDS_RE, "task-body")]
+
+
+# The lines of a copy-verbatim query the guard leaves alone: the markers, and
+# a Markdown rule on a line of its own. A field cannot make a line of its own
+# (_defang_drift_field replaces its line breaks), so these come only from the
+# template.
+_COPY_TEMPLATE_LINES_RE = re.compile(
+    r"--- (?:BEGIN|END) (?:PULL REQUEST )?TASK BODY(?: \(copy verbatim\))? ---|---"
+)
+
+
+# The characters NFKC turns into a backtick (the full-width grave accent and
+# the Greek varia; a test checks there are no others). A field's own defang
+# replaces only the ASCII backtick, so these are replaced before the guard
+# normalises a line, or a guarded line could gain a backtick.
+_NFKC_BACKTICK_RE = re.compile("[\uff40\u1fef]")
+_COPY_LINE_CONTROLS_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _guard_copy_line(line: str) -> str:
+    """One non-template line of a drift or stall query, guarded. The guard reads
+    the line as _defang_event_field would leave it (invisible, control and
+    default-ignorable characters removed, NFKC-normalised); a line holding no
+    marker material that way is returned as it was, byte for byte. Otherwise
+    the guarded form is returned, with the token filters run again, since the
+    removals can rejoin a token the field's own filter saw split. A token or
+    the marker's words that the line's token view shows, a control or mark
+    between its characters included, is replaced over its own characters
+    first, and the rest of the line keeps its form."""
+    line = _blunt_through_view(line, _event_view_patterns())
+    # Control characters become the placeholder first, so strip_unsafe cannot
+    # remove a whole escape sequence, and the text inside it, from the view.
+    raw = _COPY_LINE_CONTROLS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, _NFKC_BACKTICK_RE.sub(DRIFT_DEFANG_PLACEHOLDER, line))
+    view = _EVENT_IGNORABLE_RE.sub("", unicodedata.normalize("NFKC", untrusted_text.strip_unsafe(raw)))
+    guarded = _blunt_through_view(_blunt_markers(view), _event_view_patterns())
+    if guarded == view:
+        return line
+    guarded = _CONTROL_TOKEN_RE.sub("[token]", guarded)
+    for pattern, replacement in _EVENT_PROMPT_TOKENS:
+        guarded = pattern.sub(replacement, guarded)
+    return guarded
+
+
+def _guard_copy_query(query: str) -> str:
+    """The drift and stall queries' marker guard. Their fields go through
+    _defang_drift_field, whose output is also stored and matched on (ledger
+    rows, the stall fold), so the guard runs here instead, on the composed
+    query, line by line, leaving the template lines above as they are. A line
+    with no marker material is unchanged, so an ordinary query is too."""
+    return "\n".join(
+        line if _COPY_TEMPLATE_LINES_RE.fullmatch(line) else _guard_copy_line(line) for line in query.split("\n")
+    )
+
+
+def _defang_event_field(value: Any, max_chars: int = EVENT_FIELD_MAX_CHARS) -> str:
+    """One Event-supplied value made safe to put on a prompt line of its own."""
+    text = "" if value is None else str(value)
+    text = unicodedata.normalize("NFKC", untrusted_text.strip_unsafe(text))
+    # Before the token list, so a character that renders as nothing cannot
+    # split a token past it and rejoin it when removed later.
+    text = _EVENT_IGNORABLE_RE.sub("", text)
+    for pattern, replacement in _EVENT_PROMPT_TOKENS:
+        text = pattern.sub(replacement, text)
+    text = _EVENT_UNSAFE_CHARS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, text)
+    text = _blunt_markers(text)
+    # Then through the token view, so a token or the marker's words hidden by
+    # a mark, a format or control character or a compatibility form is
+    # replaced too, and the rest of the value keeps its form.
+    text = _blunt_through_view(text, _event_view_patterns())
+    if len(text) > max_chars:
+        text = text[:max_chars] + "…"
+    return text
+
+
+class _EventPromptFields(NamedTuple):
+    """The Event's fields as the triage prompts quote them, each defanged."""
+
+    reason: str
+    namespace: str
+    kind: str
+    name: str
+    message: str
+
+    @property
+    def object_ref(self) -> str:
+        return f"{self.namespace}/{self.kind}/{self.name}"
+
+
+def _event_prompt_fields(payload: Dict[str, Any]) -> _EventPromptFields:
+    """The event payload's reason, object and message for a triage prompt."""
+    return _EventPromptFields(
+        reason=_defang_event_field(payload.get("reason") or TRIAGE_DEFAULT_REASON),
+        namespace=_defang_event_field(payload.get("namespace") or TRIAGE_DEFAULT_NAMESPACE),
+        kind=_defang_event_field(payload.get("kind_of_object") or payload.get("kindOfObject") or TRIAGE_DEFAULT_KIND),
+        name=_defang_event_field(payload.get("name") or ""),
+        message=_defang_event_field(payload.get("message") or "", EVENT_MESSAGE_MAX_CHARS),
+    )
 
 
 def _triage_task_body(payload: Dict[str, Any], open_pull_request: bool = False) -> str:
@@ -2970,11 +4840,10 @@ def _triage_task_body(payload: Dict[str, Any], open_pull_request: bool = False) 
     expression's literals as the template, and a conditional inside it would put
     both arms into one exemplar.
     """
-    event_reason = payload.get("reason") or "Unknown"
-    namespace = payload.get("namespace") or "default"
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or "Pod"
-    object_name = payload.get("name") or ""
-    message = payload.get("message") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, message = event.reason, event.message
+    # The cluster and project are stamped by the watcher from its own
+    # configuration, not read off the Event, so they are left as sent.
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "platform-agent-host")
     # The watcher stamps the cluster's own project on the event; with a scope declared
     # (docs/designs/multi-project-scope.md) that is not always the project this pod runs
@@ -2984,7 +4853,7 @@ def _triage_task_body(payload: Dict[str, Any], open_pull_request: bool = False) 
     workloads_project_query = f"?project={gcp_project}" if gcp_project else ""
     logs_project_query = f";project={gcp_project}" if gcp_project else ""
     last_seen = _hhmm_utc(payload.get("last_seen")) or "a few minutes ago"
-    object_ref = f"{namespace}/{object_kind}/{object_name}"
+    object_ref = event.object_ref
     single_authorize, single_authorize_note, lettered_authorize = _triage_authorize_clauses(open_pull_request)
     who_acts = _triage_who_acts(open_pull_request)
 
@@ -3111,19 +4980,293 @@ def _incident_triage_opens_pull_request() -> bool:
     return os.environ.get(INCIDENT_TRIAGE_OPEN_PR_ENV, "").strip().lower() == INCIDENT_TRIAGE_OPEN_PR_ON
 
 
-def _incident_branch_workload(kind: str, raw_name: str) -> str:
+def _incident_triage_pull_request_limit() -> int:
+    """INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS, or 0 for no limit."""
+    return _alert_daily_limit(INCIDENT_TRIAGE_MAX_OPEN_PR_ENV, 0)
+
+
+# Held from the read of the listing to the reservation, so triages that start
+# together (TRIAGE_START_WORKERS) count each other and act on the listing in
+# the order they read it.
+_TRIAGE_PR_CLAIM_LOCK = threading.Lock()
+
+
+class _TriageListing(NamedTuple):
+    """What the shared listing says of the open triage pull requests."""
+
+    # The source branches of the open triage pull requests.
+    branches: Set[str]
+    # When the oldest listing among the listed repositories was read, in epoch
+    # seconds, leaving out a listing kept through failed refreshes or from
+    # before its repository grew past what a refresh reads; None when no
+    # repository has a listing that counts here.
+    oldest_read_at: Optional[float]
+
+
+def _triage_listing_same_repository(source_repo: str, here: str) -> bool:
+    """Whether a proposal's ``sourceRepo`` names the repository whose path on its forge is ``here``.
+
+    ``here`` is the path the broker names beside the repository's key, the
+    forge's own name for it, casefolded: the two are equal whole, whatever
+    URL registered the repository. Empty is a fork the forge did not name.
+    """
+    return bool(source_repo) and source_repo.casefold() == here.casefold()
+
+
+def _open_triage_pull_request_branches(timeout: float) -> Optional[_TriageListing]:
+    """The open triage pull requests in the managed repositories, or None when unknown.
+
+    One read of the broker's shared listing, accepting no repository's listing
+    older than TRIAGE_PR_LISTING_MAX_AGE_S; no forge call.
+    Unknown is a broker that does not answer or refuses (the listing switched
+    off included; ``timeout`` bounds the wait on the sandbox hop only, and
+    with no sandbox the agent pod has no broker address, so the call fails at
+    once), an answer that is not the listing's
+    shape (a listed repository whose proposals are not a list of objects, or
+    whose source branch is not text, included), and any repository whose
+    listing is neither kept, and that new, nor counted at the rows the broker
+    last knew of it (a repository the broker cannot list; its rows count as a
+    listed repository's do, and it has no read time). A proposal the forge
+    named no source branch for is passed over. An incident branch that names
+    its source repository, in a repository the answer gives no path for (a
+    broker older than the path), also leaves the count unknown: nothing then
+    says whether the row is the install's own or a fork's.
+    """
+    try:
+        import forge
+
+        answer = forge.call_install(
+            TRIAGE_PR_LISTING_VERB, {TRIAGE_PR_LISTING_MAX_AGE_FIELD: TRIAGE_PR_LISTING_MAX_AGE_S}, timeout_s=timeout
+        )
+        repositories = answer.get(TRIAGE_PR_LISTING_REPOSITORIES_FIELD)
+        if not isinstance(repositories, list):
+            raise ValueError("the answer names no repositories")
+        branches: Set[str] = set()
+        read_ats = []
+        for entry in repositories:
+            if not isinstance(entry, dict):
+                raise ValueError("a repository's answer is not an object")
+            repo = str(entry.get(TRIAGE_PR_LISTING_REPOSITORY_FIELD) or "")
+            state = entry.get(TRIAGE_PR_LISTING_STATE_FIELD)
+            proposals = entry.get(TRIAGE_PR_LISTING_PROPOSALS_FIELD)
+            if state == TRIAGE_PR_LISTING_NONE:
+                # No listing: the rows are the last the broker knew, and a
+                # broker that names none holds none.
+                if proposals is None:
+                    continue
+            elif state != TRIAGE_PR_LISTING_LISTED:
+                raise ValueError(f"{repo} is {state} ({entry.get(TRIAGE_PR_LISTING_REASON_FIELD)})")
+            else:
+                read_at = datetime.strptime(
+                    str(entry.get(TRIAGE_PR_LISTING_READ_AT_FIELD)), TRIAGE_PR_LISTING_STAMP_FORMAT
+                ).replace(tzinfo=timezone.utc)
+                failures = entry.get(TRIAGE_PR_LISTING_FAILURES_FIELD)
+                failing = isinstance(failures, int) and not isinstance(failures, bool) and failures > 0
+                too_many = entry.get(TRIAGE_PR_LISTING_REASON_FIELD) == TRIAGE_PR_LISTING_TOO_MANY_OPEN
+                # A listing kept through failed refreshes, or from before its
+                # repository grew past what a refresh reads, is old for a
+                # reason of its own, and the broker still adds to it each pull
+                # request it opens there: its read time holds no other
+                # repository's reservation. Anything but a count of failures
+                # or that reason leaves the read time in.
+                if not (failing or too_many):
+                    read_ats.append(read_at.timestamp())
+            # A fork's proposal names its own repository in `sourceRepo`;
+            # only a branch on this repository is the install's.
+            here = entry.get(TRIAGE_PR_LISTING_PATH_FIELD)
+            if not isinstance(proposals, list):
+                raise ValueError(f"{repo} is {state} without a list of proposals")
+            for proposal in proposals:
+                if not isinstance(proposal, dict):
+                    raise ValueError(f"{repo} lists a proposal that is not an object")
+                source = proposal.get(TRIAGE_PR_LISTING_SOURCE_FIELD)
+                if source is None:
+                    # The forge named no branch for it: not a triage branch.
+                    continue
+                if not isinstance(source, str):
+                    # A row this reader cannot read may be a triage pull request.
+                    raise ValueError(f"{repo} lists a proposal whose source branch is not text")
+                source_repo = str(proposal.get(TRIAGE_PR_LISTING_SOURCE_REPO_FIELD) or "")
+                if not source.startswith(INCIDENT_PR_BRANCH_PREFIX) or not source_repo:
+                    continue
+                if not isinstance(here, str) or not here:
+                    raise ValueError(f"{repo} is answered without its path")
+                if _triage_listing_same_repository(source_repo, here):
+                    branches.add(source)
+    except Exception as exc:
+        logger.warning(f"Could not count the open triage pull requests: {exc!r}")
+        return None
+    return _TriageListing(branches, min(read_ats) if read_ats else None)
+
+
+def _settled_triage_pull_request_sessions(session_ids: Sequence[str], listed_at: float) -> Set[str]:
+    """Those of ``session_ids`` whose pull-request card is done or archived, and
+    opened no pull request after ``listed_at``, when the oldest listing was read.
+
+    A card that opened one after that read keeps its reservation: the read did
+    not see the pull request, so the reservation is what still counts it.
+    A listing kept through failed refreshes, or from before its repository
+    grew past what a refresh reads, is not among those listings
+    (_open_triage_pull_request_branches): the broker adds each pull request it
+    opens there to the kept rows, so the branch shows in them.
+    Best-effort: a board that cannot be read settles none, so their
+    reservations hold until the backstop.
+    """
+    if not session_ids:
+        return set()
+    marks = ",".join("?" * len(session_ids))
+    statuses = ",".join("?" * len(TRIAGE_PR_CARD_SETTLED_STATUSES))
+    try:
+        with closing(_read_only(_kanban_db_path())) as conn:
+            rows = conn.execute(
+                f"SELECT DISTINCT t.session_id FROM tasks t WHERE t.session_id IN ({marks}) "
+                f"AND t.assignee = ? AND t.title LIKE ? AND t.status IN ({statuses}) "
+                "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = t.id AND e.kind = ? AND e.created_at >= ?)",
+                (
+                    *session_ids,
+                    INCIDENT_PR_ASSIGNEE,
+                    f"{TRIAGE_PR_CARD_TITLE_PREFIX}%",
+                    *TRIAGE_PR_CARD_SETTLED_STATUSES,
+                    PR_OPENED_EVENT_KIND,
+                    listed_at,
+                ),
+            ).fetchall()
+    except Exception as exc:
+        logger.warning(f"Could not read the board for the triage pull-request cards: {exc!r}")
+        return set()
+    return {row[0] for row in rows}
+
+
+def _claim_triage_pull_request(session_id: str, payload: Dict[str, Any], limit: int) -> Optional[str]:
+    """Reserve the incident's branch against ``limit``; None when reserved, else the note for its thread.
+
+    The count is the branches with an open triage pull request in the shared
+    listing plus the branches reserved and not yet released
+    (TRIAGE_PR_RESERVATION_MAX_S says when a reservation ends). An incident
+    whose branch is already among them
+    adds nothing, because its card revises that pull request, so it is always
+    reserved.
+    """
+    branch = _incident_branch(session_id, payload)
+    # One claim at a time reads the listing and acts on it, so no claim
+    # releases a reservation or counts on an answer older than one another
+    # claim already acted on: a claim that read before a pull request opened
+    # and acted after another had released that pull request's reservation
+    # would count neither. A broker that does not answer holds each waiting
+    # start for up to TRIAGE_PR_COUNT_TIMEOUT_S for each claim ahead of it.
+    with _TRIAGE_PR_CLAIM_LOCK:
+        # A pull request that opened after the oldest listing was read is
+        # still counted, through the reservation that routed it
+        # (_settled_triage_pull_request_sessions).
+        asked_at = time.time()
+        listing = _open_triage_pull_request_branches(TRIAGE_PR_COUNT_TIMEOUT_S)
+        open_branches = None if listing is None else listing.branches
+        # With no listing to be older than, a reservation is judged as of this read.
+        listed_at = (
+            asked_at if listing is None or listing.oldest_read_at is None else min(asked_at, listing.oldest_read_at)
+        )
+        if open_branches is None and TRIAGE_PR_UNCOUNTED_AT_LIMIT:
+            logger.warning(
+                f"Triage {session_id} files no pull-request card: the open triage pull requests could not be counted"
+            )
+            return TRIAGE_PR_UNCOUNTED_NOTE.format(limit=limit)
+        try:
+            with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+                now = time.time()
+                rows = conn.execute("SELECT branch, session_id, reserved_at FROM triage_pr_reservations").fetchall()
+                # A settled card's reservation ends early because what the
+                # broker answers holds its pull request: a listing read since
+                # then, or, in a repository the broker cannot list, the row
+                # the broker kept when it opened the pull request.
+                settled = _settled_triage_pull_request_sessions([row[1] for row in rows], listed_at)
+                released = [
+                    (row[0], row[1])
+                    for row in rows
+                    if (open_branches is not None and row[0] in open_branches)
+                    or row[1] in settled
+                    or (now - float(row[2]) >= TRIAGE_PR_RESERVATION_MAX_S and float(row[2]) <= listed_at)
+                ]
+                conn.executemany("DELETE FROM triage_pr_reservations WHERE branch = ? AND session_id = ?", released)
+                counted = set(open_branches or ()) | {row[0] for row in rows if (row[0], row[1]) not in released}
+                if branch not in counted and len(counted) >= limit:
+                    conn.commit()
+                    logger.info(
+                        f"Triage {session_id} files no pull-request card: {len(counted)} triage pull requests "
+                        f"open or reserved, limit {limit}"
+                    )
+                    return TRIAGE_PR_CAP_NOTE.format(count=len(counted), limit=limit)
+                conn.execute(
+                    "INSERT INTO triage_pr_reservations (branch, session_id, reserved_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(branch, session_id) DO UPDATE SET reserved_at = excluded.reserved_at",
+                    (branch, session_id, now),
+                )
+                conn.commit()
+        except Exception as exc:
+            # The ledger is the daemon's own; a write it refuses is reported and
+            # read as the uncounted case.
+            logger.error(f"Could not reserve {branch} for triage {session_id}: {exc!r}")
+            if TRIAGE_PR_UNCOUNTED_AT_LIMIT:
+                return TRIAGE_PR_UNCOUNTED_NOTE.format(limit=limit)
+    return None
+
+
+def _release_triage_pull_request(session_id: str) -> None:
+    """Drop the session's reservations; for a triage that did not start. Best-effort."""
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+            conn.execute("DELETE FROM triage_pr_reservations WHERE session_id = ?", (session_id,))
+            conn.commit()
+    except Exception as exc:
+        logger.warning(f"Could not release triage {session_id}'s pull-request reservation: {exc!r}")
+
+
+def _triage_pull_request_decision(start: _TriageStart) -> tuple[Optional[bool], Optional[str]]:
+    """``open_pull_request`` for _build_agent_query, and the note to post once the turn starts.
+
+    (None, None) unless this is an event triage on an install that opens the
+    pull request with a limit set: _build_agent_query then decides as before.
+    """
+    if start.payload.get("kind") in (INJECT_KIND_DRIFT, INJECT_KIND_STALL) or not _incident_triage_opens_pull_request():
+        return None, None
+    limit = _incident_triage_pull_request_limit()
+    if limit <= 0:
+        return None, None
+    note = _claim_triage_pull_request(start.session_id, start.payload, limit)
+    return note is None, note
+
+
+def _post_triage_pull_request_note(start: _TriageStart, note: str) -> None:
+    """Post ``note`` where _triage_not_started posts its notice: in the alert's
+    thread, or with no thread under the alert's first line, quoted. With no
+    chat platform, log it."""
+    notice = start.notice
+    if notice is None:
+        logger.info(f"Triage {start.session_id} has no chat for its pull-request limit note: {note}")
+        return
+    if notice.thread_id:
+        chat_id = _thread_chat_id(notice.platform, notice.thread_id)
+        sent = _send_to_chat(notice.platform, note, chat_id, notice.thread_id)
+    else:
+        quoted = notice.alert.splitlines()[0] if notice.alert else ""
+        sent = _send_to_chat(notice.platform, f"{note}\n> {quoted}" if quoted else note)
+    if not sent:
+        logger.error(f"Pull-request limit note for {start.session_id} was not delivered to '{notice.platform}'")
+
+
+def _incident_branch_workload(kind: str, raw_name: str, controller_ref: str = "") -> str:
     """The workload name an incident's pull-request branch is keyed on.
 
-    The same identity the incident fold uses (`_fold_key`): a Deployment's pod
-    names its Deployment, so every replica's incident lands on one branch; any
-    other object keeps its own name. That leaves StatefulSet ordinals
-    (`web-0`, `web-1`), DaemonSet, Job and CronJob pods, and bare pods on a
-    branch per pod: their last name segment is not a replica suffix the name
-    can prove, and a wrong merge would put one object's fix on another's pull
-    request. The watcher sends no owner reference (`context.controller_ref` is
-    always empty), so the name is all there is to go on.
+    The same identity the incident fold uses (`_fold_key`): a Pod with a
+    controller_ref names its owning workload, so the incidents of one Job,
+    StatefulSet, DaemonSet or Deployment land on one branch; a Deployment's pod
+    without one still names its Deployment by the name pattern. Any other object
+    keeps its own name, which leaves StatefulSet ordinals (`web-0`, `web-1`),
+    DaemonSet, Job and CronJob pods and bare pods without a controller_ref on a
+    branch per pod: their last name segment is not a replica suffix the name can
+    prove, and a wrong merge would put one object's fix on another's pull
+    request.
     """
-    return _fold_key(kind or TRIAGE_DEFAULT_KIND, raw_name) or raw_name
+    return _fold_key(kind or TRIAGE_DEFAULT_KIND, raw_name, controller_ref) or raw_name
 
 
 def _incident_branch(session_id: str, payload: Dict[str, Any]) -> str:
@@ -3133,8 +5276,8 @@ def _incident_branch(session_id: str, payload: Dict[str, Any]) -> str:
     as ``_incident_branch_workload`` reads it, and reason) rather than the
     per-inject ``session_id``: the watcher mints a new ``k8s-evt-<hex>`` session
     whenever an incident's dedup window rolls over or its snapshot is lost, in
-    ``--mode=shared`` every incident shares one session, and a Deployment's
-    replicas share one branch the way they share one folded incident
+    ``--mode=shared`` every incident shares one session, and the pods of one
+    workload share one branch the way they share one folded incident
     (INCIDENT_WORKLOAD_DEDUP_SECONDS). ``session_id`` is used only when the
     payload carries no coordinates.
 
@@ -3148,7 +5291,7 @@ def _incident_branch(session_id: str, payload: Dict[str, Any]) -> str:
     raw_kind = str(payload.get("kind_of_object") or payload.get("kindOfObject") or "")
     raw_name = str(payload.get("name") or "")
     kind = raw_kind
-    workload = _incident_branch_workload(raw_kind, raw_name) if raw_name else ""
+    workload = _incident_branch_workload(raw_kind, raw_name, _payload_controller_ref(payload)) if raw_name else ""
     coords = (
         str(payload.get("cluster") or ""),
         str(payload.get("namespace") or ""),
@@ -3181,10 +5324,8 @@ def _triage_pr_task_body(payload: Dict[str, Any], session_id: str) -> str:
     whole of the deduplication: ``submit-suggestion prepare`` hands back the open
     pull request for a branch that already has one.
     """
-    event_reason = payload.get("reason") or TRIAGE_DEFAULT_REASON
-    namespace = payload.get("namespace") or TRIAGE_DEFAULT_NAMESPACE
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or TRIAGE_DEFAULT_KIND
-    object_name = payload.get("name") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, namespace, object_kind, object_name = event.reason, event.namespace, event.kind, event.name
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", TRIAGE_FALLBACK_CLUSTER)
     branch = _incident_branch(session_id, payload)
 
@@ -3222,7 +5363,7 @@ def _triage_pr_task_body(payload: Dict[str, Any], session_id: str) -> str:
     )
 
 
-def _build_agent_query(payload: Dict[str, Any], session_id: str = "") -> str:
+def _build_agent_query(payload: Dict[str, Any], session_id: str = "", open_pull_request: Optional[bool] = None) -> str:
     """The turn sent to the gateway, which is always the Planning Agent's.
 
     `_create_gateway_session` cannot choose a profile, so the reader is the
@@ -3259,19 +5400,21 @@ def _build_agent_query(payload: Dict[str, Any], session_id: str = "") -> str:
     An install that set INCIDENT_TRIAGE_OPEN_PULL_REQUEST=true takes
     `_build_agent_query_with_pull_request`, which files the same triage card
     and a second one that opens the pull request. The text below is the
-    default and stays as it was.
+    default and stays as it was. ``open_pull_request``, when given, replaces
+    that setting: False is how the open pull-request limit
+    (INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS) sends a triage the default.
     """
     if payload.get("kind") == INJECT_KIND_DRIFT:
         return _drift_agent_query(payload)
     if payload.get("kind") == INJECT_KIND_STALL:
         return _stall_agent_query(payload)
-    if _incident_triage_opens_pull_request():
+    if _incident_triage_opens_pull_request() if open_pull_request is None else open_pull_request:
         return _build_agent_query_with_pull_request(payload, session_id)
 
-    event_reason = payload.get("reason") or "Unknown"
-    namespace = payload.get("namespace") or "default"
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or "Pod"
-    object_name = payload.get("name") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, namespace, object_kind, object_name = event.reason, event.namespace, event.kind, event.name
+    # The cluster is the watcher's configured name, not Event data, so unlike
+    # the fields above it is left as sent.
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "platform-agent-host")
 
     return (
@@ -3315,10 +5458,8 @@ def _build_agent_query_with_pull_request(payload: Dict[str, Any], session_id: st
     alert's thread. The rules are the default's, with rules 2 and 3 rewritten
     for two cards: the second card is the only extra card this turn may file.
     """
-    event_reason = payload.get("reason") or TRIAGE_DEFAULT_REASON
-    namespace = payload.get("namespace") or TRIAGE_DEFAULT_NAMESPACE
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or TRIAGE_DEFAULT_KIND
-    object_name = payload.get("name") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, namespace, object_kind, object_name = event.reason, event.namespace, event.kind, event.name
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", TRIAGE_FALLBACK_CLUSTER)
     incident = f"{namespace}/{object_kind}/{object_name} ({event_reason}) on {cluster_name}"
 
@@ -3442,14 +5583,16 @@ def _defang_drift_field(value: Any) -> str:
 
     So this strips the characters that let a value escape its span or open a
     line of its own, removes the chat-template control tokens `_CONTROL_TOKEN_RE`
-    matches, and truncates. It is deliberately narrower than quoting or
+    matches, and truncates. The copy markers' own guard runs later, on the
+    composed query (_guard_copy_query), because this output is also stored and
+    matched on. It is deliberately narrower than quoting or
     escaping the whole body: the card is read by a human as evidence about an
     incident, and a mangled field manager name is a worse report.
 
     This is the drift path's own defence and touches nothing the event path
     executes -- `inject_message` dispatches on `kind` before either renderer
-    runs. The event path has the same exposure with a different threat model
-    and is not changed here.
+    runs. The event prompts have their own, wider helper,
+    `_defang_event_field`.
 
     The blast radius if it is bypassed is bounded by what the two agents can
     do: the front door's only tool is `kanban_create` and the Cluster Agent is
@@ -3459,7 +5602,17 @@ def _defang_drift_field(value: Any) -> str:
     if value is None:
         return ""
     text = value if isinstance(value, str) else str(value)
+    # Cut to a bounded window first: only the first DRIFT_MAX_FIELD_CHARS
+    # characters are kept, and the view below is a per-character pass, so a
+    # huge value is not read at full length. The window leaves room for the
+    # replacements and dropped characters before the final cut.
+    text = text[: DRIFT_MAX_FIELD_CHARS * 8]
     text = _CONTROL_TOKEN_RE.sub("[token]", text)
+    # Through the token view too (see _blunt_through_view): a control token
+    # hidden by a mark, a format or control character or a compatibility
+    # form is replaced over its own characters, and the rest of the value,
+    # which is also stored and matched on, keeps its form.
+    text = _blunt_through_view(text, ((_CONTROL_TOKEN_RE, "[token]"),))
     text = _DRIFT_UNSAFE_CHARS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, text)
     if len(text) > DRIFT_MAX_FIELD_CHARS:
         text = text[:DRIFT_MAX_FIELD_CHARS] + "…"
@@ -3476,8 +5629,13 @@ def _drift_ownership_block(payload: Dict[str, Any]) -> str:
     join happened and these managers own these fields. Only the second is a
     fact about the object. Presenting the first as the second is how an agent
     concludes nothing else manages a field that a GitOps controller owns.
+
+    A drift backlog row stored without its ownership list is a fourth: the
+    join happened and the list was not kept (DRIFT_JOIN_NOT_STORED).
     """
     join = _defang_drift_field(payload.get("join")) or DRIFT_UNKNOWN_FIELD
+    if join == DRIFT_JOIN_NOT_STORED:
+        return DRIFT_OWNERS_NOT_STORED_LINE
     if join != DRIFT_JOIN_ENRICHED:
         lookup_error = _defang_drift_field(payload.get("lookup_error"))
         detail = f" The lookup reported: {lookup_error}" if lookup_error else ""
@@ -3724,6 +5882,10 @@ def _drift_task_body(payload: Dict[str, Any]) -> str:
         f"declares, or change git to declare what is now live — and both are worth stating even when one is "
         f"obviously right, because the reader is deciding which state wins. For an object git does not declare "
         f"they are the ones above.\n\n"
+        f"**Title those two with these exact words,** because each title becomes the button a person presses in "
+        f"chat: the revert is `{DRIFT_REVERT_TITLE}`, and changing git to declare what is now live is "
+        f"`{DRIFT_KEEP_TITLE}`. The same words title a lone **Proposed fix** that does one of them. Any other "
+        f"option gets a short title of its own.\n\n"
         f"**With two or more options:** label them 'Option A', 'Option B', ... in order, name those same letters "
         f"in the call to action, and mark exactly one of them '✅ **Recommended: Option <letter>**'. "
         f"The template below shows that shape; repeat its Option line once for each further option.\n\n"
@@ -3742,8 +5904,14 @@ def _drift_task_body(payload: Dict[str, Any]) -> str:
         f"Format the report you pass to `kanban_complete`'s `result` exactly like this — "
         f"these three `##` sections are the only ones, and there is no fourth:\n\n"
         f"## What's wrong\n\n"
-        f"<1 sentence: who changed what, and whether it is still live>\n\n"
+        f"<object> on <cluster> was changed outside Git.\n\n"
+        f"<1-2 sentences: which field went from what to what, at what time and by whom, then whether the change "
+        f"still stands and what it means now>\n\n"
         f"## Why\n\n"
+        f"```diff\n"
+        f"- <field>: <its value before the change, or 'not shown by the cluster'>\n"
+        f"+ <field>: <its value now>\n"
+        f"```\n\n"
         f"- <What the live object shows now, and how it differs from what git declares (or that git declares "
         f"nothing for it), with the evidence>\n"
         f"- <What the change affects — availability, cost, security posture — in 1-2 sentences>\n\n"
@@ -3782,7 +5950,7 @@ def _drift_agent_query(payload: Dict[str, Any]) -> str:
     cluster_name = _defang_drift_field(payload.get("cluster")) or _drift_fallback_cluster()
     principal = _defang_drift_field(payload.get("principal")) or DRIFT_UNKNOWN_FIELD
 
-    return (
+    return _guard_copy_query(
         f"An out-of-band change to a live object needs triage on GKE cluster '{cluster_name}'. "
         f"The alert is already posted in the user's chat thread; your job is to route the diagnosis and nothing else.\n\n"
         f"Make exactly one `kanban_create` call:\n\n"
@@ -3999,7 +6167,7 @@ def _stall_agent_query(payload: Dict[str, Any]) -> str:
             f"`[SPECIALIST AGENTS AVAILABLE NOW]` block, and call `list_agents` once to refresh if none is listed for "
             f"that cluster.\n"
         )
-    return (
+    return _guard_copy_query(
         f"Controllers on GKE cluster '{cluster}' have stopped making progress and need triage. "
         f"The alert is already posted in the user's chat thread; your job is to route the diagnosis and nothing else.\n\n"
         f"Make exactly one `kanban_create` call:\n\n"
@@ -4027,15 +6195,19 @@ def _stall_agent_query(payload: Dict[str, Any]) -> str:
 
 
 def _start_agent_turn(api_url: str, session_id: str, query: str, headers: Dict[str, str]) -> _GatewayAttempt:
-    """Post the agent query request to execute the diagnostic reasoning loop."""
+    """Post the agent query request to execute the diagnostic reasoning loop.
+
+    The session id is quoted as one path segment; an id of the shape the store
+    issues has no character the quoting changes.
+    """
     try:
         req = urllib.request.Request(
-            f"{api_url}/api/sessions/{session_id}/chat",
+            f"{api_url}/api/sessions/{urllib.parse.quote(session_id, safe='')}/chat",
             data=json.dumps({"message": query}).encode("utf-8"),
             headers=headers,
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=TRIAGE_CHAT_TIMEOUT_S) as resp:
+        with _GATEWAY_OPENER.open(req, timeout=TRIAGE_CHAT_TIMEOUT_S) as resp:
             if resp.status != 200:
                 logger.error(f"Gateway API chat execution failed (status {resp.status})")
             return _GatewayAttempt(START_OK)
@@ -4058,6 +6230,8 @@ class _TriageStart(NamedTuple):
     event_row_id: Optional[int]
     notice: Optional[_TriageNotice]
     queued_at: float
+    unfiled_attempt: int = 0
+    open_pull_request: Optional[bool] = None
 
 
 class _TriageStartPool:
@@ -4150,7 +6324,12 @@ def _attempt_triage_start(start: _TriageStart) -> None:
     api_url = os.environ.get("PLATFORM_API_URL", PLATFORM_API_URL_DEFAULT)
     # The session lands on the default profile — the front door — which
     # delegates it to the failing cluster's own agent; see _build_agent_query.
-    agent_query = _build_agent_query(start.payload, session_id)
+    if start.unfiled_attempt == 0:
+        open_pull_request, limit_note = _triage_pull_request_decision(start)
+        start = start._replace(open_pull_request=open_pull_request)
+    else:
+        open_pull_request, limit_note = start.open_pull_request, None
+    agent_query = _build_agent_query(start.payload, session_id, open_pull_request=open_pull_request)
     need_session = True
     recreated = False
     answered = 0
@@ -4167,10 +6346,15 @@ def _attempt_triage_start(start: _TriageStart) -> None:
             need_session = False
             attempt = _start_agent_turn(api_url, session_id, agent_query, headers)
             if attempt.outcome in (START_OK, START_UNKNOWN):
-                # UNKNOWN: `/chat` was sent and not answered; the turn may be
-                # running, so it is neither retried nor reported as not started.
+                # UNKNOWN: `/chat` was sent and not answered; the turn may still
+                # be running, so it is not retried immediately in this loop nor
+                # reported as not started. `_schedule_unfiled_triage_check`
+                # re-queues it later if no kanban card is filed.
                 mark_triage_state(start.event_row_id, TRIAGE_STATE_STARTED)
                 logger.info(f"TRIAGE_STARTED session={session_id} answer={attempt.outcome} {attempt.detail}".rstrip())
+                if limit_note:
+                    _post_triage_pull_request_note(start, limit_note)
+                _schedule_unfiled_triage_check(start)
                 return
             if attempt.detail == GATEWAY_SESSION_LOST:
                 if recreated:
@@ -4213,6 +6397,7 @@ def _triage_not_started(start: _TriageStart, reason: str) -> None:
     mark_triage_state(start.event_row_id, TRIAGE_STATE_ABORTED)
     # Nobody is working on this alert now: let the next sibling start a triage.
     mark_triage_not_started(start.event_row_id)
+    _release_triage_pull_request(start.session_id)
     notice = start.notice
     if notice is None:
         return
@@ -4234,12 +6419,13 @@ def trigger_agent_troubleshooter(
     event_row_id: Optional[int] = None,
     slack_alert_msg: Optional[str] = None,
     alert_title: Optional[str] = None,
+    alert_kind: str = "",
 ) -> None:
     """Post warning alert to Chat, configure thread mapping, and trigger the agent loop in background.
 
     ``slack_alert_msg`` replaces ``alert_msg`` when the alert goes to Slack, and
     ``alert_title`` is recorded for a thread on a card platform: Slack, or Google
-    Chat under ``spec.mode: next``.
+    Chat or Microsoft Teams through the gateway, with ``alert_kind`` beside it.
 
     An exception releases the row's fold anchor before it propagates: the
     ledger row was written as admitted before this task was queued, and a task
@@ -4250,7 +6436,8 @@ def trigger_agent_troubleshooter(
     """
     try:
         _trigger_agent_troubleshooter(
-            session_id, alert_msg, payload, event_row_id, slack_alert_msg=slack_alert_msg, alert_title=alert_title
+            session_id, alert_msg, payload, event_row_id, slack_alert_msg=slack_alert_msg, alert_title=alert_title,
+            alert_kind=alert_kind,
         )
     except Exception:
         mark_triage_not_started(event_row_id)
@@ -4264,8 +6451,68 @@ def _trigger_agent_troubleshooter(
     event_row_id: Optional[int] = None,
     slack_alert_msg: Optional[str] = None,
     alert_title: Optional[str] = None,
+    alert_kind: str = "",
 ) -> None:
     """trigger_agent_troubleshooter's work, without the release on an exception."""
+    outcome = _post_alert_for_row(
+        session_id, alert_msg, event_row_id, slack_alert_msg=slack_alert_msg, alert_title=alert_title,
+        alert_kind=alert_kind,
+    )
+    _arm_card_watchdog(session_id, outcome)
+    _queue_triage_start(session_id, payload, event_row_id, outcome.notice)
+
+
+class _AlertArgs(NamedTuple):
+    """An admitted row's alert, as the inject paths hand it to the post (`_post_alert_for_row`)."""
+
+    alert_msg: str
+    slack_alert_msg: Optional[str]
+    alert_title: Optional[str]
+    alert_kind: str
+    event_row_id: Optional[int]
+
+
+class _AlertOutcome(NamedTuple):
+    """What became of a row's alert post (`_post_alert_for_row`).
+
+    ``status`` is one of the ``ALERT_STATUS_*`` values the triage gate answers.
+    ``thread_id`` is set on ``posted`` alone. ``gateway_held`` says the post went
+    through the gateway's chat.notify route, which records the thread, so the
+    gateway will deliver into it. ``chat_id`` is the chat the gateway named for
+    that thread, the one its record keeps; "" when it named none. ``notice`` is where a "triage did not start"
+    line goes, as `_queue_triage_start` takes it.
+    """
+
+    status: str
+    platform: str
+    thread_id: str
+    gateway_held: bool
+    notice: Optional["_TriageNotice"]
+    chat_id: str = ""
+
+
+def _post_alert_for_row(
+    session_id: str,
+    alert_msg: str,
+    event_row_id: Optional[int] = None,
+    slack_alert_msg: Optional[str] = None,
+    alert_title: Optional[str] = None,
+    alert_kind: str = "",
+    candidates: Optional[list[str]] = None,
+    deadline: Optional[float] = None,
+    record_failure: bool = True,
+    left_out: Optional[list[str]] = None,
+) -> _AlertOutcome:
+    """Post a ledger row's alert and register its thread: steps 1 and 2 of `_trigger_agent_troubleshooter`.
+
+    The triage gate (`_gate_post_alert`) narrows the walk: ``candidates`` is the
+    platforms to try, in order, after it has ruled out a headless install;
+    ``deadline`` (``time.monotonic()``) bounds each send and ends the walk once
+    it passes; ``record_failure=False`` leaves the row's delivery to a later
+    walk over the platforms it left out; and ``left_out``, when given, gets the
+    candidates left untried, by the deadline or by a route that was not there
+    (`ALERT_ROUTE_UNAVAILABLE`), whose walk records the delivery then.
+    """
     # 1. Post initial warning notification to Google Chat or Slack.
     #
     #    One destination, but the first one is not the only one tried. This path
@@ -4293,13 +6540,38 @@ def _trigger_agent_troubleshooter(
     # platform alone (with the alert quoted) when the alert has no thread. None
     # when no alert reached chat, since a notice about it would refer to nothing.
     notice: Optional[_TriageNotice] = None
-    if platforms == [DEFAULT_CHAT_PLATFORM] and _chat_platforms_disabled():
+    headless = candidates is None and platforms == [DEFAULT_CHAT_PLATFORM] and _chat_platforms_disabled()
+    if headless:
         mark_delivery_headless(event_row_id)
     else:
-        active_platform = get_active_platform(platforms)
+        if candidates is None:
+            active_platform = get_active_platform(platforms)
+            walk = [active_platform] + [p for p in platforms if p != active_platform]
+        else:
+            platforms, walk = candidates, candidates
+            active_platform = walk[0]
         thread_id = None
-        for candidate in [active_platform] + [p for p in platforms if p != active_platform]:
-            thread_id = _post_initial_alert(candidate, _alert_for(candidate, alert_msg, slack_alert_msg), session_id)
+        kept = False
+        untried: list[str] = []
+        for index, candidate in enumerate(walk):
+            wait_seconds = None
+            if deadline is not None:
+                wait_seconds = deadline - time.monotonic()
+                if wait_seconds < TRIAGE_GATE_MIN_SEND_S:
+                    untried.extend(walk[index:])
+                    break
+            message = _alert_for(candidate, alert_msg, slack_alert_msg)
+            thread_id = (
+                _post_initial_alert(candidate, message, session_id)
+                if wait_seconds is None
+                else _post_initial_alert(candidate, message, session_id, wait_seconds=wait_seconds)
+            )
+            if thread_id == ALERT_KEPT_FOR_DIGEST:
+                # Refused for want of a home channel and kept by the gateway for
+                # the digest it posts once one is set. Stop: the next platform
+                # is the same install, and the record below says kept, not lost.
+                active_platform, thread_id, kept = candidate, None, True
+                break
             if thread_id == ALERT_SENT_WITHOUT_THREAD:
                 # Delivered, and unthreadable. Stop: the reader has the alert, and
                 # trying the next platform would post it to a second channel to
@@ -4308,6 +6580,14 @@ def _trigger_agent_troubleshooter(
                 active_platform, thread_id = candidate, None
                 notice = _TriageNotice(candidate, "", _alert_for(candidate, alert_msg, slack_alert_msg))
                 break
+            if thread_id == ALERT_ROUTE_UNAVAILABLE:
+                # A bounded send found the gateway's route not there: nothing
+                # posted, and no time to wait it out. Untried, like a platform
+                # the budget never reached, so the gate's unbounded walk posts
+                # it; the next platform may still take it now.
+                untried.append(candidate)
+                thread_id = None
+                continue
             if thread_id:
                 active_platform = candidate
                 break
@@ -4324,16 +6604,10 @@ def _trigger_agent_troubleshooter(
         if thread_id:
             _register_session_routing(session_id, active_platform, thread_id)
             notice = _TriageNotice(active_platform, thread_id, "")
-            if alert_title and active_platform in CARD_PLATFORMS and (active_platform == SLACK_PLATFORM or chat_notify.routes(active_platform)):
+            if (alert_title or alert_kind) and active_platform in CARD_PLATFORMS and (active_platform == SLACK_PLATFORM or chat_notify.routes(active_platform)):
                 # The title heads the plan the cards draw: on Slack, and on the
-                # platform the gateway lays the plan out for under spec.mode: next.
-                _record_alert_title(session_id, alert_title)
-            # Armed here, before the gateway is contacted: an alert whose turn
-            # never starts (session creation refused, the turn's POST failing)
-            # is the case the watchdog exists for, and the steps below return
-            # early on exactly those failures.
-            routed_platform, routed_chat, routed_thread = _lookup_session_routing(session_id)
-            _schedule_triage_watchdog(session_id, routed_platform, routed_chat, routed_thread)
+                # platform the gateway lays the plan out for.
+                _record_alert_title(session_id, alert_title, alert_kind)
         else:
             # The ledger row already says this alert was announced; it was written
             # before the post was attempted. Correct it now, or the daily recap
@@ -4348,16 +6622,53 @@ def _trigger_agent_troubleshooter(
             # says the delivery is unconfirmed rather than certainly lost — the
             # honest reading, and the safe direction for a report whose failure
             # mode is false reassurance.
-            mark_delivery_failed(
-                event_row_id,
-                f"no message id from {' or '.join(repr(p) for p in platforms)}; "
-                "see the session server log",
-            )
-            logger.error(
-                f"Alert for session {session_id} was not delivered to any enabled platform "
-                f"({', '.join(platforms)}); the daily recap will report it as undelivered"
-            )
+            # A kept alert is final; a failure the gate will hand to a walk
+            # over the platforms it left out is that walk's to record.
+            # A send without a thread ends the walk, so no later walk records it.
+            if left_out is not None:
+                left_out.extend(untried)
+            if (record_failure and not untried) or kept or notice is not None:
+                mark_delivery_failed(
+                    event_row_id,
+                    f"kept by the gateway for its digest: no home channel on {active_platform!r}"
+                    if kept
+                    else f"no message id from {' or '.join(repr(p) for p in platforms)}; see the session server log",
+                )
+                logger.error(
+                    f"Alert for session {session_id} was not delivered to any enabled platform "
+                    f"({', '.join(platforms)}); the daily recap will report it as undelivered"
+                )
 
+    if headless:
+        return _AlertOutcome(ALERT_STATUS_HEADLESS, "", "", False, None)
+    if thread_id:
+        return _AlertOutcome(
+            ALERT_STATUS_POSTED, active_platform, thread_id, chat_notify.routes(active_platform), notice, _alert_chat(thread_id)
+        )
+    if kept:
+        return _AlertOutcome(ALERT_STATUS_KEPT_FOR_DIGEST, active_platform, "", False, None)
+    if notice is not None:
+        return _AlertOutcome(ALERT_STATUS_SENT_WITHOUT_THREAD, active_platform, "", False, notice)
+    return _AlertOutcome(ALERT_STATUS_FAILED, active_platform, "", False, None)
+
+
+def _arm_card_watchdog(session_id: str, outcome: _AlertOutcome) -> None:
+    """Arm the card watchdog for an alert that reached a thread.
+
+    Armed before the start is queued: an alert whose turn never starts (session
+    creation refused, the turn's POST failing) is the case the watchdog exists
+    for, and the start returns early on exactly those failures.
+    """
+    if not outcome.thread_id:
+        return
+    routed_platform, routed_chat, routed_thread = _lookup_session_routing(session_id)
+    _schedule_triage_watchdog(session_id, routed_platform, routed_chat, routed_thread)
+
+
+def _queue_triage_start(
+    session_id: str, payload: Dict[str, Any], event_row_id: Optional[int], notice: Optional["_TriageNotice"],
+) -> None:
+    """Queue a row's triage start: step 3 of `_trigger_agent_troubleshooter`."""
     # 3. Queue the start (session create, then the turn) on the triage pool and
     #    return; this task runs on Starlette's request pool and must not wait.
     #    The marker comes first, so a start a restart loses stays `pending`.
@@ -4455,12 +6766,13 @@ _PROFILE_SEGMENT_RE = re.compile(r"\A(?!\.{1,2}\Z)[\w.-]+\Z")
 # stricter scrub than the report body does: the body is posted to the user's
 # channel as written, but a label is never prose and has no such claim on being
 # preserved.
+_LABEL_TOKEN_REPLACEMENT = "[token]"
 _LABEL_NEWLINE_RE = re.compile(r"[\r\n\t]+")
 _LABEL_TOKEN_RE = re.compile(
     r"<\|(?:im_start|im_end|endoftext|system|user|assistant)\|>"
     r"|</?untrusted_report>"
     r"|\[/?INST\]"
-    r"|\[SECURITY NOTICE:"
+    r"|\[\s*SECURITY\s+NOTICE\s*:"
     r"|###\s*(?:System|Instruction):",
     re.IGNORECASE,
 )
@@ -4486,7 +6798,7 @@ def _sanitize_label(value: str) -> str:
     a line that is otherwise one sentence.
     """
     flattened = _LABEL_NEWLINE_RE.sub(" ", value or "").strip()
-    neutralised = _LABEL_TOKEN_RE.sub("[token]", flattened)
+    neutralised = _LABEL_TOKEN_RE.sub(_LABEL_TOKEN_REPLACEMENT, flattened)
     if len(neutralised) > CRON_REPORT_MAX_LABEL_CHARS:
         neutralised = neutralised[:CRON_REPORT_MAX_LABEL_CHARS].rstrip() + "…"
     return neutralised
@@ -4653,8 +6965,22 @@ def _ensure_session_row(session_id: str, profile: str, job_id: str, title: str =
         logger.error(f"Failed to create relay session row for {session_id}: {exc}")
 
 
+def _stored_incident_report(chat_id: str, thread_id: str) -> str:
+    """The text stored for a thread, or "" when it has none or the read fails."""
+    if not (chat_id and thread_id):
+        return ""
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_DB_TIMEOUT_SECONDS)) as conn:
+            row = conn.execute(INCIDENT_REPORT_QUERY, (chat_id, thread_id)).fetchone()
+    except Exception as exc:
+        logger.error(f"Failed to read the stored report for thread {thread_id}: {exc}")
+        return ""
+    return str(row[0] or "") if row else ""
+
+
 def _store_incident_report(chat_id: str, thread_id: str, report: str) -> None:
-    """Persist the delivered text so a reply in this thread carries it back.
+    """Persist the delivered text so a reply in this thread carries it back
+    (for the findings nudge, the text and the finding ids it does not print).
 
     This is the half of the mechanism that makes the Chat Agent context-aware
     about something it did not investigate. `incident_context`
@@ -4663,7 +6989,9 @@ def _store_incident_report(chat_id: str, thread_id: str, report: str) -> None:
     here, it prepends the stored text to the user's words before the agent sees
     them. Written in-process rather than over `POST /v1/incidents` because this
     is that endpoint's own server — a loopback HTTP call to ourselves inside a
-    background task would only add a way to fail.
+    background task would only add a way to fail. The row names
+    INCIDENT_RELAY_SOURCE, so the kanban notifier's write does not take it
+    over (store_incident).
     """
     if not (chat_id and thread_id):
         return
@@ -4671,8 +6999,8 @@ def _store_incident_report(chat_id: str, thread_id: str, report: str) -> None:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
             with conn:
                 conn.execute(
-                    "INSERT OR REPLACE INTO incidents (chat_id, thread_id, report) VALUES (?, ?, ?)",
-                    (chat_id, thread_id, report),
+                    "INSERT OR REPLACE INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?)",
+                    (chat_id, thread_id, report, INCIDENT_RELAY_SOURCE),
                 )
     except Exception as exc:
         logger.error(f"Failed to store relayed report for thread {thread_id}: {exc}")
@@ -4706,7 +7034,9 @@ def _send_to_chat(
             text=True,
             stdin=subprocess.DEVNULL,
             env=_run_env(),
-            timeout=timeout,
+            # Never unbounded. `timeout` alone sets the CLI's wait above, so a
+            # caller that gave none keeps `a2a notify`'s own default wait.
+            timeout=timeout if timeout is not None else chat_notify.subprocess_timeout(active_platform, CHAT_SEND_TIMEOUT_SECONDS),
         )
     except subprocess.CalledProcessError as exc:
         if chat_notify.outcome_unknown(exc.returncode):
@@ -4714,8 +7044,20 @@ def _send_to_chat(
             # as a success does; a fresh post has no thread to register.
             logger.warning(f"Relayed report to {target} got no answer in time; treating it as sent")
             return thread_id if threaded else ALERT_SENT_WITHOUT_THREAD
+        if chat_notify.kept(exc.returncode):
+            logger.warning(f"Relayed report to {target} was kept by the gateway for its digest (no home channel)")
+            return None
         logger.error(f"Failed to post relayed report to {target}. Stderr: {exc.stderr}")
         return None
+    except subprocess.TimeoutExpired as exc:
+        # Killed mid-send: the post may have landed before the hang, so like
+        # the gateway's no-answer above (and _run_alert_send's kill) it counts
+        # as sent, unconfirmed. Logged without the argv, which holds the message.
+        logger.warning(
+            f"Relayed report to {target} did not finish in {exc.timeout:g}s and was killed; "
+            "treating it as sent, unconfirmed"
+        )
+        return thread_id if threaded else ALERT_SENT_WITHOUT_THREAD
     except Exception as exc:
         logger.error(f"Failed to post relayed report to {target}: {exc}")
         return None
@@ -4751,6 +7093,13 @@ class AuditPost(NamedTuple):
     thread_id: str
 
 
+# `_post_audit_chat_via_gateway`'s answer when the gateway refused the card for
+# want of a home channel and kept it for its digest (chat_notify.kept): the leg
+# is undelivered, and the text fallback must not follow, or the one report is
+# kept twice.
+AUDIT_POST_KEPT = AuditPost("")
+
+
 class AuditHeadline(NamedTuple):
     """The text headline, and the ledger issue it was built from (None when unreadable)."""
 
@@ -4761,9 +7110,9 @@ class AuditHeadline(NamedTuple):
 
 def _card_platform(platform: str, chat_id: str) -> bool:
     """Whether a cron report's card goes to ``platform``: with ``KAGE_SLACK_UX`` on, Slack
-    (Block Kit through the relay, or a chat message through the gateway under
-    ``spec.mode: next``), or Google Chat when the gateway routes it, where the gateway
-    lays the chat message out; and a destination, the thread's chat or the home
+    (Block Kit through the relay, or a chat message through the gateway when
+    it holds Slack), or Google Chat or Microsoft Teams when the gateway routes it, where
+    the gateway lays the chat message out; and a destination, the thread's chat or the home
     channel, which the gateway holds itself for the platform it routes."""
     routed = chat_notify.routes(platform)
     if not slack_presenter.enabled() or platform not in CARD_PLATFORMS or not (platform == SLACK_PLATFORM or routed):
@@ -4775,7 +7124,7 @@ def _slack_audit_headline(
     platform: str, message: str, chat_id: str, profile: str, job_id: str, deadline: float
 ) -> AuditHeadline | None:
     """With ``KAGE_SLACK_UX`` on, the headline a fleet-audit report leads with on a
-    card platform: Slack, or Google Chat under ``spec.mode: next``.
+    card platform: Slack, or Google Chat or Microsoft Teams through the gateway.
 
     None, and the leg posts `message` as it always has, unless every condition
     holds: the flag is on, the leg is a card platform with a channel known
@@ -4936,7 +7285,7 @@ def _post_audit_blocks(
 ) -> AuditPost | None:
     """Post the audit report as Block Kit (headline, findings, choice and link
     buttons, or the clean card); where it landed, or None to post text instead.
-    Under ``spec.mode: next`` the same card goes to the gateway as a chat
+    Where the gateway holds Slack the same card goes to it as a chat
     message instead (:func:`_post_audit_chat_via_gateway`).
 
     None, before anything is posted, when there are no blocks to build (no
@@ -4969,8 +7318,8 @@ def _post_summary_card(
     """Post the card of a fleet-audit report with no ledger issue (:func:`slack_audit_report.summary_card`).
 
     The no-ledger half of :func:`_post_audit_blocks`, with its outcomes: Block
-    Kit through the Slack relay, or under ``spec.mode: next`` a chat message
-    through the gateway; None, and the caller posts text, when neither is
+    Kit through the Slack relay, or a chat message through the gateway where
+    it holds Slack; None, and the caller posts text, when neither is
     there, the card cannot be built, or the post did not land.
     """
     routed = chat_notify.routes(platform)
@@ -4993,7 +7342,7 @@ def _post_audit_card(
     thread_id: str,
     deadline: float,
 ) -> AuditPost | None:
-    """Post a built audit card, ``(blocks, text)`` or under next ``(chat, text)``; where it landed, or None.
+    """Post a built audit card, ``(blocks, text)`` or ``(chat, text)`` through the gateway; where it landed, or None.
 
     The posting half of :func:`_post_audit_blocks`, whose docstring gives the
     outcomes.
@@ -5040,14 +7389,15 @@ def _post_audit_chat_via_gateway(
 ) -> AuditPost | None:
     """Post the audit report's card through the gateway's chat.notify route for ``platform``.
 
-    The next-stack half of :func:`_post_audit_blocks`: under ``spec.mode: next``
-    the broker's Slack relay is gone and the gateway holds the chat platform,
+    The gateway half of :func:`_post_audit_blocks`: where the gateway holds
+    Slack the broker's Slack relay is gone and the gateway holds the chat platform,
     Slack or Google Chat, so the card goes as a ``kube-agents.chat/v1`` message
     (``a2a notify --chat-file``, chat_notify.py) into the home channel, and the
     gateway lays it out, its buttons included. ``text`` is the message's fallback, which the gateway
     posts itself when it does not lay the message out. Same outcomes as the
     relay path: None, to post text instead, after a refusal, a failure to
-    send, or a post that may have landed.
+    send, or a post that may have landed; and :data:`AUDIT_POST_KEPT` when the
+    gateway kept the card for want of a home channel, so no text follows.
     """
     path = ""
     try:
@@ -5074,6 +7424,9 @@ def _post_audit_chat_via_gateway(
             except OSError:
                 pass
     if res.returncode != 0:
+        if chat_notify.kept(res.returncode):
+            logger.warning(f"Relay for {profile}/{job_id}: report card kept by the gateway for its digest (no home channel); no text follows")
+            return AUDIT_POST_KEPT
         if chat_notify.outcome_unknown(res.returncode):
             logger.warning(f"Relay for {profile}/{job_id}: report card may have posted, posting text: {res.stderr.strip()}")
         else:
@@ -5091,10 +7444,10 @@ def _post_audit_chat_via_gateway(
 def _post_failed_audit_via_gateway(
     platform: str, profile: str, job_id: str, report: str, chat_id: str, thread_id: str, deadline: float
 ) -> AuditPost | None:
-    """Under ``spec.mode: next``, post a failed fleet-audit report as its one line with the report folded under it.
+    """Through the gateway, post a failed fleet-audit report as its one line with the report folded under it.
 
     A reply in the thread reaches the gateway there, which cannot replay the
-    report as ``incident_context`` does under today, so the report rides in
+    report as ``incident_context`` did on the Hermes Slack platform, so the report rides in
     the message's fold (:func:`slack_audit_report.failed_chat`). None, and the
     caller posts the line as text, when the message cannot be built, too
     little of `deadline` is left, or the gateway did not post it.
@@ -5129,11 +7482,11 @@ def _slack_summary_text(platform: str, report: str, chat_id: str, profile: str, 
 def _board_health_card(platform: str, report: str, chat_id: str, job_id: str) -> dict | None:
     """With ``KAGE_SLACK_UX`` on, the board-health card the report was said with (:mod:`board_health_card`).
 
-    None, and the leg posts the report as written, unless the leg is Slack, the
-    flag is on, a channel is known (the leg's chat id or the Slack home
-    channel), the job is ``kanban-board-health``, and its card file was written
-    for this very report. Never raises: a card that cannot be read posts as
-    text.
+    None, and the leg posts the report as written, unless the leg is a card
+    platform (:func:`_card_platform`), the flag is on, a channel is known (the
+    leg's chat id or the home channel), the job is ``kanban-board-health``, and
+    its card file was written for this very report. Never raises: a card that
+    cannot be read posts as text.
     """
     if job_id != kanban_board_health.JOB_ID or not _card_platform(platform, chat_id):
         return None
@@ -5144,19 +7497,51 @@ def _board_health_card(platform: str, report: str, chat_id: str, job_id: str) ->
         return None
 
 
+def _post_sidecar_card(
+    platform: str,
+    profile: str,
+    job_id: str,
+    card: dict,
+    card_module: Any,
+    chat_id: str,
+    thread_id: str,
+    deadline: float,
+) -> AuditPost | None:
+    """Post a sidecar cron card through the gateway or Slack relay; None to fall back to text."""
+    routed = chat_notify.routes(platform)
+    if not (routed or slack_blocks_post.configured()):
+        return None
+    built = card_module.chat_from_card(card) if routed else card_module.blocks_from_card(card)
+    return _post_audit_card(platform, profile, job_id, built, routed, chat_id, thread_id, deadline)
+
+
 def _post_board_health_card(
     platform: str, profile: str, job_id: str, card: dict, chat_id: str, thread_id: str, deadline: float
 ) -> AuditPost | None:
     """Post the board-health card; where it landed, or None to post the report as text.
 
-    Block Kit through the Slack relay, or under ``spec.mode: next`` a chat
-    message through the gateway, with the outcomes of :func:`_post_audit_card`.
+    Block Kit through the Slack relay, or a chat message through the gateway
+    where it holds Slack, with the outcomes of :func:`_post_audit_card`.
     """
-    routed = chat_notify.routes(platform)
-    if not (routed or slack_blocks_post.configured()):
+    return _post_sidecar_card(platform, profile, job_id, card, board_health_card, chat_id, thread_id, deadline)
+
+
+def _load_findings_nudge_card(report: str, job_id: str) -> dict | None:
+    """Load the findings-nudge sidecar matching ``report``, or None when absent or stale."""
+    if job_id != findings_nudge_card.JOB_ID:
         return None
-    built = board_health_card.chat_from_card(card) if routed else board_health_card.blocks_from_card(card)
-    return _post_audit_card(platform, profile, job_id, built, routed, chat_id, thread_id, deadline)
+    try:
+        return findings_nudge_card.load(gitops_workspace.agent_home(), report)
+    except Exception as exc:  # noqa: BLE001 - the report still posts, as text
+        logger.warning(f"Relay for {job_id}: findings-nudge card unreadable, posting text: {exc!r}")
+        return None
+
+
+def _post_findings_nudge_card(
+    platform: str, profile: str, job_id: str, card: dict, chat_id: str, thread_id: str, deadline: float
+) -> AuditPost | None:
+    """Post the findings-nudge card; where it landed, or None to post the report as text."""
+    return _post_sidecar_card(platform, profile, job_id, card, findings_nudge_card, chat_id, thread_id, deadline)
 
 
 def _failed_audit_line(platform: str, report: str, chat_id: str, profile: str, job_id: str) -> str | None:
@@ -5168,7 +7553,7 @@ def _failed_audit_line(platform: str, report: str, chat_id: str, profile: str, j
     section (:func:`slack_audit_report.failed_line`), and the job runs the
     fleet-audit skill. The line is that section's first sentence, the agent's
     own words for what failed; the incident row the caller stores keeps the
-    whole report for a reply in the thread, and under ``spec.mode: next`` the
+    whole report for a reply in the thread, and through the gateway the
     report folds under the line instead (:func:`_post_failed_audit_via_gateway`).
     """
     if not _card_platform(platform, chat_id):
@@ -5241,14 +7626,33 @@ def _last_posted_run(profile: str, job_id: str) -> str:
         return ""
 
 
-def _mark_run_posted(profile: str, job_id: str, run: str) -> None:
+def _mark_run_posted(profile: str, job_id: str, run: str, report: bool) -> None:
+    """Record that `run`'s record is posted: by its report when `report`, else by a failure notice.
+
+    A failure notice updates `run` and `posted_at`, keeping the last report post's columns; it writes
+    `report_run` '' (no report posted) on a row it creates or one from before the columns (NULL), whose
+    last post it has just replaced, so NULL is only ever a row whose last post may be a report.
+    """
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=AUDIT_RUNS_DB_TIMEOUT_S)) as conn:
             with conn:
-                conn.execute(
-                    "INSERT OR REPLACE INTO audit_report_runs (profile, job_id, run) VALUES (?, ?, ?)",
-                    (profile, job_id, run),
-                )
+                if report:
+                    conn.execute(
+                        "INSERT INTO audit_report_runs (profile, job_id, run, posted_at, report_run, report_posted_at) "
+                        "VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP) "
+                        "ON CONFLICT (profile, job_id) DO UPDATE SET run = excluded.run, "
+                        "posted_at = excluded.posted_at, report_run = excluded.report_run, "
+                        "report_posted_at = excluded.report_posted_at",
+                        (profile, job_id, run, run),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO audit_report_runs (profile, job_id, run, posted_at, report_run) "
+                        "VALUES (?, ?, ?, CURRENT_TIMESTAMP, '') "
+                        "ON CONFLICT (profile, job_id) DO UPDATE SET run = excluded.run, "
+                        "posted_at = excluded.posted_at, report_run = COALESCE(audit_report_runs.report_run, '')",
+                        (profile, job_id, run),
+                    )
     except Exception as exc:
         logger.error(f"Relay for {profile}/{job_id}: run {run} not marked posted: {exc!r}")
 
@@ -5562,11 +7966,11 @@ def relay_cron_report(
     they are skipped rather than missed.
 
     An install with no chat route gets no send at all, where the fallback to
-    DEFAULT_CHAT_PLATFORM would post to a platform it may not have (#3385): a
-    `next` install whose gateway holds Slack with no home channel. The error
-    names the platform and the setting that arms it, in the wording
-    `chat_delivery_watch` reads the platform from; see
-    :func:`_no_chat_route_error`.
+    DEFAULT_CHAT_PLATFORM would post to a platform it may not have (#3385): one
+    with no armed route. An armed route with no home channel is routed through
+    the fallback, sends, and the gateway refuses and keeps the post. The
+    platform-naming wording of :func:`_no_chat_route_error` is reached only
+    with no armed route, so this path never produces it; see that function.
 
     No agent turn runs over the report. One did, to have the Chat Agent present
     it, and the turn replaced reports with replies about them ("noted.", a line
@@ -5644,8 +8048,15 @@ def relay_cron_report(
     # Legs whose Block Kit post landed with no ts to thread under: delivered,
     # with nothing to register.
     unthreaded: list[str] = []
+    nudge = None if truncation_notice else _load_findings_nudge_card(report, job_id)
     for platform in platforms:
         leg_chat_id, leg_thread_id = known_threads.get(platform, ("", ""))
+        if leg_thread_id and not chat_notify.names_thread(platform, leg_thread_id):
+            # The day's earlier report landed in a home with no threads (a
+            # Teams personal or group chat). This one is a post of its own
+            # there, so it goes out as the first did and the gateway draws
+            # it as a report, rating controls included, not as a reply.
+            leg_chat_id, leg_thread_id = "", ""
         try:
             headline = _slack_audit_headline(
                 platform, report, leg_chat_id, profile, job_id, posts_deadline
@@ -5664,6 +8075,10 @@ def relay_cron_report(
             # where it does not post, the report goes out as written.
             posted = _post_board_health_card(
                 platform, profile, job_id, board, leg_chat_id, leg_thread_id, blocks_deadline
+            )
+        elif nudge is not None and _card_platform(platform, leg_chat_id):
+            posted = _post_findings_nudge_card(
+                platform, profile, job_id, nudge, leg_chat_id, leg_thread_id, blocks_deadline
             )
         elif headline and not truncation_notice:
             posted = _post_audit_blocks(
@@ -5687,7 +8102,12 @@ def relay_cron_report(
                     posted = _post_failed_audit_via_gateway(
                         platform, profile, job_id, report, leg_chat_id, leg_thread_id, blocks_deadline
                     )
-        if posted is not None:
+        if posted is AUDIT_POST_KEPT:
+            # Kept by the gateway for its digest: undelivered, and no text
+            # follows, or the report is kept twice.
+            new_thread_id = None
+            posted = None
+        elif posted is not None:
             new_thread_id = posted.thread_id or None
         else:
             # A failed audit whose folded card did not post goes out whole: under
@@ -5759,11 +8179,24 @@ def relay_cron_report(
     # `_store_incident_report` is INSERT OR REPLACE on `(chat_id, thread_id)`,
     # so writing those rows would overwrite each channel's stored context with a
     # report it never received and drop the one still on its screen.
+    #
+    # The findings nudge prints no id, and a day's nudges share the thread and
+    # its one row. So its newest context keeps the items of the nudges before
+    # it, read back from the row of each leg: replacing the row would leave a
+    # reply or a click under an earlier card with the newest card's items.
     registered = _lookup_platform_threads(session_id)
     for platform in threads:
         entry = registered.get(platform)
-        if entry:
-            _store_incident_report(entry[0], entry[1], message)
+        if not entry:
+            continue
+        stored_report = message
+        if job_id == findings_nudge_card.JOB_ID:
+            # Also with no card to hand (a truncated report, a card file missing or
+            # refused): its text alone must not erase the earlier cards' items.
+            stored_report = findings_nudge_card.thread_context_with_earlier(
+                nudge, message, _stored_incident_report(entry[0], entry[1])
+            )
+        _store_incident_report(entry[0], entry[1], stored_report)
 
     logger.info(
         f"Relayed {profile}/{job_id} report to {', '.join(threads)} "
@@ -5782,7 +8215,8 @@ def submit_cron_report(request_data: Dict[str, Any]) -> Dict[str, str]:
     """Relay a specialist's finished scheduled report to chat, and say whether it landed.
 
     Synchronous on purpose, unlike `/inject`. This route's caller is not an agent
-    turn waiting on a tool result — it is the cron scheduler's delivery step, and
+    turn waiting on a tool result — it is the cron scheduler's delivery step (or
+    onboarding's lost-summaries stage re-posting one of its deliveries), and
     its return value is what decides whether the run is recorded as delivered.
     Answering `accepted` before doing the work made every failure past this line
     invisible: `hermes send` exiting non-zero, unparseable `--json` stdout, or an
@@ -5853,7 +8287,7 @@ def submit_cron_report(request_data: Dict[str, Any]) -> Dict[str, str]:
         if _failure_already_posted(profile, job_id, failure.reason):
             # Posted once already, with no clean run since: the channel knows.
             if failure_run:
-                _mark_run_posted(profile, audit_job, failure_run)
+                _mark_run_posted(profile, audit_job, failure_run, report=False)
             logger.info(f"Relay for {profile}/{job_id}: the same failure was posted already; not posting it again")
             return {
                 "status": CRON_REPORT_SUPPRESSED,
@@ -5884,7 +8318,7 @@ def submit_cron_report(request_data: Dict[str, Any]) -> Dict[str, str]:
         raise HTTPException(status_code=502, detail=f"chat relay failed: {error}")
     if audit_run or failure_run:
         # Keyed by the same string `audit_chat_report` reads it back under.
-        _mark_run_posted(profile, audit_job, audit_run or failure_run)
+        _mark_run_posted(profile, audit_job, audit_run or failure_run, report=bool(audit_run))
     if failure is not None:
         _record_failure_posted(profile, job_id, failure.reason)
     # 200, because the report is in the channel and the run did its job. `relay`
@@ -5927,7 +8361,9 @@ def _inject_drift(
     session_id: str,
     payload: Dict[str, Any],
     background_tasks: BackgroundTasks,
-) -> Dict[str, str]:
+    on_admit: Optional[Callable[["_AlertArgs"], Dict[str, Any]]] = None,
+    gate: Optional["_GateAdmission"] = None,
+) -> Dict[str, Any]:
     """The `gitops-drift` half of `inject_message`.
 
     Same three steps as the event path below — claim the ceiling, write the
@@ -5965,6 +8401,7 @@ def _inject_drift(
     cluster = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "")
 
     allowed, suppressed_today = _claim_alert_quota(DRIFT_QUOTA_KEY)
+    alert_fields = (_drift_alert_message(summary), None, _drift_session_title(payload), _drift_alert_kind())
 
     event_row_id = record_intercepted_event(
         cluster=cluster,
@@ -5987,6 +8424,7 @@ def _inject_drift(
         occurrences=1,
         notified=allowed,
         session_id=session_id,
+        gate=gate.columns(alert_fields) if gate is not None and allowed else None,
     )
 
     if not allowed:
@@ -6004,9 +8442,42 @@ def _inject_drift(
             "suppressed_today": str(suppressed_today),
         }
 
-    background_tasks.add_task(trigger_agent_troubleshooter, session_id, _drift_alert_message(summary), payload, event_row_id)
+    alert = _AlertArgs(*alert_fields, event_row_id)
+    if on_admit is not None:
+        # The triage gate's; see _dispatch_inject.
+        return on_admit(alert)
+
+    background_tasks.add_task(
+        trigger_agent_troubleshooter,
+        session_id,
+        alert.alert_msg,
+        payload,
+        alert.event_row_id,
+        alert_title=alert.alert_title,
+        alert_kind=alert.alert_kind,
+    )
 
     return {"status": "injected"}
+
+
+def _drift_alert_kind() -> str:
+    """The mark a drift alert's routing row gets with KAGE_SLACK_UX on, else "": only the flag's layout reads it."""
+    return ALERT_KIND_DRIFT if slack_presenter.enabled() else ""
+
+
+def _drift_session_title(payload: Dict[str, Any]) -> str | None:
+    """The session title for a drift alert's thread with KAGE_SLACK_UX on, else None.
+
+    "checkout-gateway HPA drift in seeded-b": the object, its kind, and the cluster it changed on.
+    """
+    resource = _drift_resource(payload)
+    name = _defang_drift_field(resource.get("name"))
+    if not (slack_presenter.enabled() and name):
+        return None
+    recorded = _defang_drift_field(resource.get("resource")) or DRIFT_UNKNOWN_FIELD
+    title = DRIFT_ALERT_TITLE.format(name=name, kind=DRIFT_TITLE_KINDS.get(recorded.lower(), recorded))
+    cluster = _defang_drift_field(payload.get("cluster")) or _drift_fallback_cluster()
+    return title + DRIFT_ALERT_TITLE_CLUSTER.format(cluster=cluster)
 
 
 def _drift_alert_message(summary: str) -> str:
@@ -6022,7 +8493,8 @@ def post_drift_backlog(payload: Dict[str, Any]) -> Dict[str, str]:
     """Record one drift backlog record and owe it the next digest or a card.
 
     The detector posts here, with no session, a record it marked as having
-    reached it late (DRIFT_BACKLOG_FEATURE). Nothing here spends quota or starts
+    reached it late (DRIFT_BACKLOG_FEATURE), or a live write to kube-agents' own
+    objects (DRIFT_OWN_RELEASE_FEATURE). Nothing here spends quota or starts
     a turn: the burst this exists for is an install's or a pod roll's own
     writes, and one card each is what spent the drift budget on them.
 
@@ -6041,7 +8513,14 @@ def post_drift_backlog(payload: Dict[str, Any]) -> Dict[str, str]:
     cluster = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "")
     stored_payload = json.dumps(payload)
     if len(stored_payload) > DRIFT_BACKLOG_PAYLOAD_MAX_CHARS:
-        stored_payload = ""
+        # A card made from this row still has to say who changed what and when.
+        trimmed = {key: value for key, value in payload.items() if key != DRIFT_OWNERS_KEY}
+        if trimmed.get(DRIFT_JOIN_KEY) == DRIFT_JOIN_ENRICHED:
+            trimmed[DRIFT_JOIN_KEY] = DRIFT_JOIN_NOT_STORED
+        stored_payload = json.dumps(trimmed)
+    if len(stored_payload) > DRIFT_BACKLOG_PAYLOAD_MAX_CHARS:
+        marks = {key: payload[key] for key in DRIFT_BACKLOG_DECISION_KEYS if payload.get(key)}
+        stored_payload = json.dumps(marks) if marks else ""
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
             with conn:
@@ -6076,6 +8555,87 @@ def post_drift_backlog(payload: Dict[str, Any]) -> Dict[str, str]:
         raise HTTPException(status_code=503, detail="the drift backlog record could not be written") from exc
     _arm_drift_backlog_digest()
     return {"status": "backlog"}
+
+
+@app.post("/v1/excluded-events", dependencies=[Depends(verify_api_key)])
+def post_excluded_event(payload: Dict[str, Any]) -> Dict[str, str]:
+    """Count one event that an alert-exclude rule held back in the watcher.
+
+    The watcher posts here, with no session, the events its rules match
+    (ALERT_EXCLUDED_FEATURE), so the daily recap can say how much the rules
+    hold back. Nothing here spends quota, posts to chat or starts a turn. The
+    row is marked `excluded`, which keeps it out of every count of alerts and
+    out of the workload fold (it has no fold_key and `notified` is 0).
+
+    One row per object and reason per EXCLUDED_ROW_FOLD_SECONDS: a later record
+    adds its `occurrences` to that row. The watcher sends a record per key per
+    flush interval, carrying the sightings since its last one, so a chronic
+    failure stays one row an hour however often it repeats.
+    """
+    if payload.get("kind") != INJECT_KIND_EVENT:
+        raise HTTPException(status_code=400, detail=f"an excluded event needs kind {INJECT_KIND_EVENT!r}")
+    occurrences = payload.get("occurrences", 1)
+    if (
+        not isinstance(occurrences, int)
+        or isinstance(occurrences, bool)
+        or not 1 <= occurrences <= EXCLUDED_OCCURRENCES_MAX
+    ):
+        raise HTTPException(
+            status_code=400, detail=f"occurrences must be an integer from 1 to {EXCLUDED_OCCURRENCES_MAX}"
+        )
+    event_reason = payload.get("reason") or TRIAGE_DEFAULT_REASON
+    namespace = payload.get("namespace") or TRIAGE_DEFAULT_NAMESPACE
+    object_kind = payload.get("kind_of_object") or TRIAGE_DEFAULT_KIND
+    object_uid = payload.get("uid") or ""
+    event_cluster = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "")
+    _, severity_label = get_severity_details(payload.get("type") or EXCLUDED_DEFAULT_EVENT_TYPE, event_reason)
+    clean_name = clean_workload_name(object_kind, payload.get("name") or "")
+    clean_msg = clean_event_message(payload.get("message") or "")
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
+            with conn:
+                updated = conn.execute(
+                    "UPDATE intercepted_events SET occurrences = occurrences + ? "
+                    "WHERE id = (SELECT id FROM intercepted_events WHERE excluded = 1 AND cluster = ? "
+                    "AND object_uid = ? AND reason = ? AND created_at >= datetime('now', ?) "
+                    # A record with no UID folds only into a row of the same
+                    # workload, so nameless objects of different workloads
+                    # stay apart.
+                    "AND (object_uid != '' OR (namespace = ? AND workload = ?)) "
+                    "ORDER BY id DESC LIMIT 1)",
+                    (occurrences, event_cluster, object_uid, event_reason, f"-{EXCLUDED_ROW_FOLD_SECONDS} seconds",
+                     namespace, clean_name),
+                ).rowcount
+                if not updated:
+                    conn.execute(
+                        "INSERT INTO intercepted_events "
+                        "(cluster, namespace, workload, object_uid, object_kind, reason, message, severity, "
+                        "occurrences, notified, session_id, excluded) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', 1)",
+                        (
+                            event_cluster,
+                            namespace,
+                            clean_name,
+                            object_uid,
+                            object_kind,
+                            event_reason,
+                            clean_msg[:LEDGER_MESSAGE_MAX_CHARS],
+                            severity_label,
+                            occurrences,
+                        ),
+                    )
+                # This route writes at the cluster's rate and creates no
+                # session, so it prunes here too: otherwise a quiet install
+                # whose rules mute the noise would never reach the TTL and the
+                # row cap.
+                cleanup_old_records(conn)
+    except sqlite3.Error as exc:
+        # A 5xx, as the drift backlog route answers: the row is all this route
+        # does. The watcher keeps the sightings and sends them with its next
+        # record for the key.
+        logger.error(f"Failed to record excluded event {object_uid or '(no uid)'} {event_reason}: {exc}")
+        raise HTTPException(status_code=503, detail="the excluded event could not be written") from exc
+    return {"status": FEED_STATUS_EXCLUDED}
 
 
 # The digest worker. One daemon thread, started by the first pending row and
@@ -6213,6 +8773,268 @@ def _finish_drift_backlog(holder: str, max_id: Optional[int], outcome: Optional[
             )
 
 
+def _drift_row_payload(row: Dict[str, Any]) -> Dict[str, Any]:
+    """The payload a backlog row stores, or {} when it stores none that parses."""
+    try:
+        payload = json.loads(row.get("payload") or "{}")
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _drift_row_time(row: Dict[str, Any]) -> Optional[datetime]:
+    """When the row's change was made, or None when its payload does not say."""
+    stamp = _drift_row_payload(row).get(DRIFT_TIMESTAMP_KEY)
+    if not isinstance(stamp, str) or not stamp:
+        return None
+    # The window arithmetic adds to and subtracts from this time. A time at
+    # the edge of what a datetime holds would raise there, in the digest
+    # worker, and the row would stay pending and raise again on every retry.
+    reach = timedelta(seconds=DRIFT_UPGRADE_WINDOW_SECONDS + DRIFT_UPGRADE_SKEW_SECONDS)
+    try:
+        parsed = datetime.fromisoformat(stamp.replace(DRIFT_TIMESTAMP_UTC_DESIGNATOR, DRIFT_TIMESTAMP_UTC_OFFSET))
+        parsed = (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+        parsed - reach, parsed + reach
+    except (ValueError, OverflowError):
+        return None
+    return parsed
+
+
+class DriftUpgrade(NamedTuple):
+    """One Helm upgrade of the install's own release: who ran it, and from when until when."""
+
+    principal: str
+    namespace: str
+    release: str
+    revision: str
+    started: datetime
+    until: datetime
+
+
+def _drift_helm_release(record: Any, revision: str) -> str:
+    """The name of the release a Helm record Secret belongs to; the Secret's own name when it does not parse."""
+    name = str(record or "")
+    suffix = DRIFT_HELM_RECORD_REVISION_INFIX + revision
+    if name.startswith(DRIFT_HELM_RECORD_PREFIX) and name.endswith(suffix):
+        name = name[len(DRIFT_HELM_RECORD_PREFIX) : -len(suffix)]
+    return name
+
+
+def _drift_upgrades(rows: Sequence[Dict[str, Any]]) -> Dict[str, list[DriftUpgrade]]:
+    """Each principal's Helm upgrades, newest first.
+
+    Read from the claimed rows and from the ledger, since an upgrade's start
+    or end may have been digested earlier. A ledger that cannot be read
+    leaves only the claimed rows, so a row whose upgrade started earlier is
+    carded.
+
+    An upgrade ends at the first update of its record after the create. Helm
+    updates that record a second time when the next upgrade supersedes it,
+    and taking that one would stretch the window over whatever the principal
+    did between the two upgrades.
+    """
+    waiting = {
+        row["principal"]
+        for row in rows
+        if _drift_row_payload(row).get(DRIFT_OWN_RELEASE_KEY) in (DRIFT_OWN_RELEASE_OBJECT, DRIFT_OWN_RELEASE_CRD)
+    }
+    if not waiting:
+        return {}
+    marks: Dict[int, Dict[str, Any]] = {row["id"]: row for row in rows if row["principal"] in waiting}
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=DRIFT_UPGRADE_LEDGER_TIMEOUT_SECONDS)) as conn:
+            conn.row_factory = sqlite3.Row
+            recent = conn.execute(
+                "SELECT id, principal, namespace, workload, payload FROM intercepted_events "
+                "WHERE created_at >= datetime('now', ?) AND backlog != 0",
+                (f"-{DRIFT_UPGRADE_LOOKBACK_SECONDS} seconds",),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        logger.error(f"Drift backlog: could not read the ledger for a recent Helm upgrade: {exc}")
+        recent = []
+    for found in recent:
+        if found["principal"] in waiting:
+            marks.setdefault(found["id"], dict(found))
+
+    starts: list[tuple[Dict[str, Any], str, datetime]] = []
+    ends: Dict[tuple[str, str], list[datetime]] = {}
+    for row in marks.values():
+        payload = _drift_row_payload(row)
+        made = _drift_row_time(row)
+        if made is None:
+            continue
+        started = payload.get(DRIFT_OWN_RELEASE_REVISION_KEY)
+        ended = payload.get(DRIFT_OWN_RELEASE_REVISION_END_KEY)
+        if isinstance(started, str) and started:
+            starts.append((row, started, made))
+        if isinstance(ended, str) and ended:
+            ends.setdefault((row["principal"], ended), []).append(made)
+
+    upgrades: Dict[str, list[DriftUpgrade]] = {}
+    for row, revision, began in starts:
+        after = [made for made in ends.get((row["principal"], revision), []) if made >= began]
+        until = min(after) if after else began + timedelta(seconds=DRIFT_UPGRADE_WINDOW_SECONDS)
+        upgrades.setdefault(row["principal"], []).append(
+            DriftUpgrade(
+                principal=row["principal"],
+                namespace=row["namespace"],
+                release=_drift_helm_release(row["workload"], revision),
+                revision=revision,
+                started=began,
+                until=until,
+            )
+        )
+    for found in upgrades.values():
+        found.sort(key=lambda upgrade: upgrade.started, reverse=True)
+    return upgrades
+
+
+def _drift_upgrade_of(row: Dict[str, Any], upgrades: Dict[str, list[DriftUpgrade]]) -> Optional[DriftUpgrade]:
+    """The newest upgrade of the row's own principal that was under way when the row's change was made."""
+    made = _drift_row_time(row)
+    if made is None:
+        return None
+    skew = timedelta(seconds=DRIFT_UPGRADE_SKEW_SECONDS)
+    for upgrade in upgrades.get(row["principal"], []):
+        if upgrade.started - skew <= made <= upgrade.until + skew:
+            return upgrade
+    return None
+
+
+def _drift_crd_upgrade_of(row: Dict[str, Any], upgrades: Dict[str, list[DriftUpgrade]]) -> Optional[DriftUpgrade]:
+    """The newest upgrade of the row's own principal that started at most
+    DRIFT_UPGRADE_WINDOW_SECONDS after the row's CRD write and had not ended when it was made.
+
+    The installer applies the CRDs before Helm starts, so the upgrade may start after the row,
+    but not long after: a CRD written by hand well before its principal's upgrade is not the
+    upgrade's. Late rows are matched the same way, since the detector often restarts during an
+    upgrade and delivers the installer's CRD writes late.
+    """
+    made = _drift_row_time(row)
+    if made is None:
+        return None
+    skew = timedelta(seconds=DRIFT_UPGRADE_SKEW_SECONDS)
+    lead = timedelta(seconds=DRIFT_UPGRADE_WINDOW_SECONDS)
+    for upgrade in upgrades.get(row["principal"], []):
+        if upgrade.started - lead - skew <= made <= upgrade.until + skew:
+            return upgrade
+    return None
+
+
+def _mark_drift_backlog_causes(rows: Sequence[Dict[str, Any]]) -> None:
+    """Write on each claimed row why it is in the digest route (DRIFT_CAUSE_FIELD),
+    and the upgrade it rests on (DRIFT_UPGRADE_FIELD) when one is seen."""
+    upgrades = _drift_upgrades(rows)
+    for row in rows:
+        payload = _drift_row_payload(row)
+        kind = payload.get(DRIFT_OWN_RELEASE_KEY)
+        upgrade = _drift_upgrade_of(row, upgrades) if kind == DRIFT_OWN_RELEASE_OBJECT else None
+        if kind == DRIFT_OWN_RELEASE_CRD:
+            row[DRIFT_CAUSE_FIELD] = DRIFT_CAUSE_CRD
+            crd_upgrade = _drift_crd_upgrade_of(row, upgrades)
+            if crd_upgrade is not None:
+                row[DRIFT_UPGRADE_FIELD] = crd_upgrade
+        elif upgrade is not None:
+            row[DRIFT_CAUSE_FIELD] = DRIFT_CAUSE_UPGRADE
+            row[DRIFT_UPGRADE_FIELD] = upgrade
+        elif kind == DRIFT_OWN_RELEASE_OBJECT and payload.get(DRIFT_LATE_KEY) is not True:
+            row[DRIFT_CAUSE_FIELD] = DRIFT_CAUSE_NO_UPGRADE
+        else:
+            row[DRIFT_CAUSE_FIELD] = DRIFT_CAUSE_LATE
+
+
+def _drift_backlog_causes(rows: Sequence[Dict[str, Any]]) -> list[tuple[int, str]]:
+    """How many rows each cause has and what the digest says of them, in DRIFT_BACKLOG_CAUSE_ORDER."""
+    counts: Dict[str, int] = {}
+    for row in rows:
+        cause = row.get(DRIFT_CAUSE_FIELD, DRIFT_CAUSE_LATE)
+        counts[cause] = counts.get(cause, 0) + 1
+    return [
+        (counts[cause], DRIFT_BACKLOG_CAUSE_TEXT[cause][0 if counts[cause] == 1 else 1])
+        for cause in DRIFT_BACKLOG_CAUSE_ORDER
+        if cause in counts
+    ]
+
+
+def _drift_backlog_summary(rows: Sequence[Dict[str, Any]], with_outcome: bool, review: Sequence[str]) -> str:
+    """How many rows the digest lists and why none has its own card.
+
+    One cause is one sentence. Several put the count first, so that a reader
+    of the first line alone has the point, and one cause on each line below.
+    with_outcome adds that the rows are listed and not carded, which the chat
+    digest says and the board card's own text already does. review is
+    _drift_review_lines' answer, placed under the cause it names rows of.
+    """
+    causes = _drift_backlog_causes(rows)
+    noun = "change" if len(rows) == 1 else "changes"
+    outcome = DRIFT_BACKLOG_OUTCOME_TEXT[0 if len(rows) == 1 else 1]
+    if len(causes) == 1:
+        reason = causes[0][1]
+        sentence = f"{len(rows)} {noun} {reason}, so {outcome}." if with_outcome else f"{len(rows)} {noun} {reason}."
+        return "\n".join([sentence, *review])
+    unalerted = len(_drift_review_rows(rows))
+    needs = DRIFT_BACKLOG_REVIEW_TEXT[0 if unalerted == 1 else 1].format(count=unalerted) if unalerted else ""
+    if with_outcome:
+        first = f"{len(rows)} {noun}: {outcome}{'; ' + needs if needs else ''}."
+    else:
+        first = f"{len(rows)} {noun}{'; ' + needs if needs else ''}:"
+    cause_lines = [f"{count} {reason}." for count, reason in causes]
+    # The rows to review are of the cause listed first (DRIFT_BACKLOG_CAUSE_ORDER).
+    return "\n".join([first, cause_lines[0], *review, *cause_lines[1:]])
+
+
+def _drift_backlog_chat_rows(rows: Sequence[Dict[str, Any]]) -> list[Dict[str, Any]]:
+    """The rows a chat digest posts: all but those of DRIFT_BACKLOG_CHAT_QUIET_CAUSES that rest on an upgrade."""
+    return [
+        row
+        for row in rows
+        if row.get(DRIFT_CAUSE_FIELD, DRIFT_CAUSE_LATE) not in DRIFT_BACKLOG_CHAT_QUIET_CAUSES
+        or row.get(DRIFT_UPGRADE_FIELD) is None
+    ]
+
+
+def _drift_review_rows(rows: Sequence[Dict[str, Any]]) -> list[Dict[str, Any]]:
+    """The rows that should have had an alert and did not: the ones a person has to look at."""
+    return [row for row in rows if row.get(DRIFT_CAUSE_FIELD) == DRIFT_CAUSE_NO_UPGRADE]
+
+
+def _drift_review_lines(
+    rows: Sequence[Dict[str, Any]], name: Callable[[Dict[str, Any]], str], show: Callable[[Any], str]
+) -> list[str]:
+    """The line that says who changed what in the rows to review, capped as the digest's objects are; none when no row needs it."""
+    review = _drift_review_rows(rows)
+    if not review:
+        return []
+    objects = ", ".join(
+        DRIFT_BACKLOG_REVIEW_OBJECT.format(principal=show(row["principal"]), object=name(row))
+        for row in review[:DRIFT_BACKLOG_MAX_OBJECTS]
+    )
+    if len(review) > DRIFT_BACKLOG_MAX_OBJECTS:
+        objects += f", and {len(review) - DRIFT_BACKLOG_MAX_OBJECTS} more"
+    return [DRIFT_BACKLOG_REVIEW_LINE.format(objects=objects)]
+
+
+def _drift_upgrade_lines(rows: Sequence[Dict[str, Any]], show: Callable[[Any], str]) -> list[str]:
+    """One line for each upgrade the digest's rows rest on, capped as the principals are."""
+    upgrades: Dict[tuple[str, str], DriftUpgrade] = {}
+    for row in rows:
+        upgrade = row.get(DRIFT_UPGRADE_FIELD)
+        if upgrade:
+            upgrades[(upgrade.principal, upgrade.revision)] = upgrade
+    return [
+        DRIFT_UPGRADE_LINE.format(
+            principal=show(upgrade.principal),
+            revision=show(upgrade.revision),
+            namespace=show(upgrade.namespace),
+            release=show(upgrade.release),
+            started=upgrade.started.astimezone(timezone.utc).strftime(DRIFT_UPGRADE_TIME_FORMAT),
+        )
+        for upgrade in sorted(upgrades.values(), key=lambda found: (found.started, found.principal))[
+            :DRIFT_BACKLOG_MAX_PRINCIPALS
+        ]
+    ]
+
+
 def _drift_backlog_digest_text(rows: Sequence[Dict[str, Any]]) -> str:
     """The digest: how many, by whom, a few of what, and where the rest are."""
     by_principal: Dict[str, int] = {}
@@ -6223,20 +9045,27 @@ def _drift_backlog_digest_text(rows: Sequence[Dict[str, Any]]) -> str:
     principals = ", ".join(f"{_defang_drift_field(p)} ({n})" for p, n in ranked[:DRIFT_BACKLOG_MAX_PRINCIPALS])
     if len(ranked) > DRIFT_BACKLOG_MAX_PRINCIPALS:
         principals += f", and {len(ranked) - DRIFT_BACKLOG_MAX_PRINCIPALS} more"
-    objects = ", ".join(
-        f"{_defang_drift_field('/'.join(part for part in (row['namespace'], row['object_kind'], row['workload']) if part))}"
-        f" on {_defang_drift_field(row['cluster']) or DRIFT_UNKNOWN_FIELD}"
-        for row in rows[:DRIFT_BACKLOG_MAX_OBJECTS]
-    )
-    if len(rows) > DRIFT_BACKLOG_MAX_OBJECTS:
-        objects += f", and {len(rows) - DRIFT_BACKLOG_MAX_OBJECTS} more"
-    noun = "change" if len(rows) == 1 else "changes"
+
+    def named(row: Dict[str, Any]) -> str:
+        return (
+            f"{_defang_drift_field('/'.join(part for part in (row['namespace'], row['object_kind'], row['workload']) if part))}"
+            f" on {_defang_drift_field(row['cluster']) or DRIFT_UNKNOWN_FIELD}"
+        )
+
+    def shown(value: Any) -> str:
+        return _defang_drift_field(value) or DRIFT_UNKNOWN_FIELD
+
+    summary = _drift_backlog_summary(rows, with_outcome=True, review=_drift_review_lines(rows, named, shown))
+    others = [row for row in rows if row.get(DRIFT_CAUSE_FIELD) != DRIFT_CAUSE_NO_UPGRADE]
+    objects = ", ".join(named(row) for row in others[:DRIFT_BACKLOG_MAX_OBJECTS])
+    if len(others) > DRIFT_BACKLOG_MAX_OBJECTS:
+        objects += f", and {len(others) - DRIFT_BACKLOG_MAX_OBJECTS} more"
+    including = f"Including: {objects}\n" if others else ""
+    # No upgrade line: the rows it would explain are left out of chat (DRIFT_BACKLOG_CHAT_QUIET_CAUSES).
     return (
-        f"{DRIFT_BACKLOG_EMOJI} **Drift backlog:** {len(rows)} {noun} reached drift detection late "
-        f"(they queued before it started pulling, or waited over "
-        f"{DRIFT_BACKLOG_MAX_WAIT_TEXT}), so they are listed here instead of triaged one card each.\n"
+        f"{DRIFT_BACKLOG_EMOJI} **Drift backlog:** {summary}\n"
         f"By principal: {principals}\n"
-        f"Including: {objects}\n"
+        f"{including}"
         f"Recorded {rows[0]['created_at']} to {rows[-1]['created_at']} UTC. The full list is the "
         f"`{FEED_STATUS_BACKLOG}` rows of `GET /v1/intercepted-events` on the Session KV server."
     )
@@ -6266,20 +9095,32 @@ def _drift_backlog_card_body(rows: Sequence[Dict[str, Any]]) -> str:
     principals = ", ".join(f"{_drift_backlog_card_name(p)} ({n})" for p, n in ranked[:DRIFT_BACKLOG_MAX_PRINCIPALS])
     if len(ranked) > DRIFT_BACKLOG_MAX_PRINCIPALS:
         principals += f", and {len(ranked) - DRIFT_BACKLOG_MAX_PRINCIPALS} more"
+
+    def named(row: Dict[str, Any]) -> str:
+        obj = "/".join(_drift_backlog_card_name(part) for part in (row["namespace"], row["object_kind"], row["workload"]) if part)
+        return f"{obj} on {_drift_backlog_card_name(row['cluster'])}"
+
+    summary = _drift_backlog_summary(
+        rows, with_outcome=False, review=_drift_review_lines(rows, named, _drift_backlog_card_name)
+    )
+    explained = _drift_upgrade_lines(rows, _drift_backlog_card_name)
+    # One sentence and the note read as one paragraph. A summary of several
+    # lines (several causes, or one cause with its Review line) is a list, and
+    # the lines that explain it stay next to it, so the note follows them.
     lines = [
-        f"{len(rows)} {'change' if len(rows) == 1 else 'changes'} reached drift detection late (they queued "
-        f"before it started pulling, or waited over {DRIFT_BACKLOG_MAX_WAIT_TEXT}). This install has no chat "
-        "platform enabled, so this card is the digest. No agent acts on it: a person reads it and archives it.",
+        *(
+            [f"{summary} {DRIFT_BACKLOG_BOARD_REMARK}", *explained]
+            if "\n" not in summary
+            else [summary, *explained, DRIFT_BACKLOG_BOARD_REMARK]
+        ),
         "",
         "By principal: " + principals,
         "",
         "Changes:",
     ]
     for row in rows[:DRIFT_BACKLOG_CARD_MAX_ROWS]:
-        obj = "/".join(_drift_backlog_card_name(part) for part in (row["namespace"], row["object_kind"], row["workload"]) if part)
         lines.append(
-            f"- {_drift_backlog_card_name(row['principal'])} changed {obj} on "
-            f"{_drift_backlog_card_name(row['cluster'])} (recorded {row['created_at']} UTC)"
+            f"- {_drift_backlog_card_name(row['principal'])} changed {named(row)} (recorded {row['created_at']} UTC)"
         )
     if len(rows) > DRIFT_BACKLOG_CARD_MAX_ROWS:
         lines.append(f"- and {len(rows) - DRIFT_BACKLOG_CARD_MAX_ROWS} more")
@@ -6294,9 +9135,11 @@ def _file_drift_backlog_card(rows: Sequence[Dict[str, Any]]) -> str:
     card that exists back rather than a second one.
     """
     noun = "change" if len(rows) == 1 else "changes"
+    all_late = all(row.get(DRIFT_CAUSE_FIELD, DRIFT_CAUSE_LATE) == DRIFT_CAUSE_LATE for row in rows)
+    title = DRIFT_BACKLOG_CARD_TITLE if all_late else DRIFT_BACKLOG_MIXED_CARD_TITLE[0 if len(rows) == 1 else 1]
     cmd = [
         chat_notify.HERMES_CLI, "kanban", "create",
-        DRIFT_BACKLOG_CARD_TITLE.format(count=len(rows), noun=noun),
+        title.format(count=len(rows), noun=noun),
         "--body", _drift_backlog_card_body(rows),
         "--initial-status", DRIFT_BACKLOG_CARD_STATUS,
         "--idempotency-key", f"{DRIFT_BACKLOG_CARD_KEY_PREFIX}{rows[0]['id']}-{rows[-1]['id']}",
@@ -6336,6 +9179,11 @@ def _file_drift_backlog_card(rows: Sequence[Dict[str, Any]]) -> str:
             task_id = ""
     if not task_id:
         logger.error(f"Drift backlog card: no task id in the board's answer: {out.strip()[:LEDGER_MESSAGE_MAX_CHARS]}")
+        return task_id
+    try:
+        _stamp_board_task_origin(task_id, ORIGIN_DRIFT, "")
+    except Exception as exc:  # noqa: BLE001 - the card is filed; the stamp is telemetry
+        logger.warning(f"Drift backlog card: could not stamp {task_id} as {ORIGIN_DRIFT}: {exc}")
     return task_id
 
 
@@ -6359,8 +9207,18 @@ def _card_drift_backlog_minorities(rows: Sequence[Dict[str, Any]]) -> list[Dict[
     """Card the rows of every principal with fewer than DRIFT_BACKLOG_CARD_BELOW
     rows, and return the rest for the digest.
 
-    A carded row gets what a live drift record gets, less field ownership (its
-    join was skipped): a quota claim, a session, the alert and the triage turn.
+    The count decides for a late row and a CRD row. A row inside an upgrade
+    window is never carded, and a live own-release row with no window always
+    is (DRIFT_CAUSE_FIELD, written by _mark_drift_backlog_causes).
+
+    A carded row gets what a live drift record gets: a quota claim, a session,
+    the alert and the triage turn. A late row's card has no field ownership
+    (its join was skipped), and the card of an own-release row whose ownership
+    list was too large to store says that it was not kept.
+
+    A row that is carded as a person's (DRIFT_CAUSE_NO_UPGRADE) does not count
+    toward its principal's three: it has its own card, so it is no part of a
+    burst that the digest speaks for.
     A row the ceiling refuses stays in the digest, so the change is still named
     in the digest. The row is marked DRIFT_BACKLOG_CARDED before the turn starts, so a
     crash after it cannot card it twice; a turn that fails after that is lost as
@@ -6371,10 +9229,15 @@ def _card_drift_backlog_minorities(rows: Sequence[Dict[str, Any]]) -> list[Dict[
     """
     counts: Dict[str, int] = {}
     for row in rows:
-        counts[row["principal"]] = counts.get(row["principal"], 0) + 1
+        if row.get(DRIFT_CAUSE_FIELD, DRIFT_CAUSE_LATE) != DRIFT_CAUSE_NO_UPGRADE:
+            counts[row["principal"]] = counts.get(row["principal"], 0) + 1
     digest: list[Dict[str, Any]] = []
     for row in rows:
-        if counts[row["principal"]] >= DRIFT_BACKLOG_CARD_BELOW:
+        cause = row.get(DRIFT_CAUSE_FIELD, DRIFT_CAUSE_LATE)
+        counted = (
+            cause in (DRIFT_CAUSE_LATE, DRIFT_CAUSE_CRD) and counts.get(row["principal"], 0) >= DRIFT_BACKLOG_CARD_BELOW
+        )
+        if cause == DRIFT_CAUSE_UPGRADE or counted:
             digest.append(row)
             continue
         try:
@@ -6386,7 +9249,7 @@ def _card_drift_backlog_minorities(rows: Sequence[Dict[str, Any]]) -> list[Dict[
         allowed, suppressed_today = _claim_alert_quota(DRIFT_QUOTA_KEY)
         if not allowed:
             logger.warning(
-                f"Late record {row['id']} stays in the digest: daily limit of "
+                f"Backlog record {row['id']} stays in the digest: daily limit of "
                 f"{ALERT_DAILY_LIMITS[DRIFT_QUOTA_KEY]} drift alerts reached, {suppressed_today} suppressed today"
             )
             digest.append(row)
@@ -6401,14 +9264,15 @@ def _card_drift_backlog_minorities(rows: Sequence[Dict[str, Any]]) -> list[Dict[
                         (DRIFT_BACKLOG_CARDED, session_id, row["id"]),
                     )
         except sqlite3.Error as exc:
-            logger.error(f"Late record {row['id']} could not be carded and goes to the digest: {exc}")
+            logger.error(f"Backlog record {row['id']} could not be carded and goes to the digest: {exc}")
             _refund_alert_quota(DRIFT_QUOTA_KEY)
             digest.append(row)
             continue
-        logger.info(f"Drift backlog: carding late record {row['id']} (its principal has {counts[row['principal']]} late row(s))")
+        logger.info(f"Drift backlog: carding record {row['id']} (cause {cause}; its principal has {counts.get(row['principal'], 0)} counted row(s) in this digest)")
         threading.Thread(
             target=trigger_agent_troubleshooter,
             args=(session_id, _drift_alert_message(_drift_summary(payload)), payload, row["id"]),
+            kwargs={"alert_title": _drift_session_title(payload), "alert_kind": _drift_alert_kind()},
             name=f"drift-backlog-card-{row['id']}",
             daemon=True,
         ).start()
@@ -6437,6 +9301,12 @@ def _send_drift_backlog_digest(platform: str, message: str) -> bool:
         logger.warning(f"Drift backlog digest to '{platform}' timed out; treating it as sent")
         return True
     except subprocess.CalledProcessError as exc:
+        if chat_notify.kept(exc.returncode):
+            # Refused for want of a home channel and kept by the gateway for the
+            # digest it posts once one is set: handled for this run, so the rows
+            # are digested rather than re-sent every retry into the keep.
+            logger.warning(f"Drift backlog digest to '{platform}' was kept by the gateway for its digest (no home channel)")
+            return True
         if chat_notify.outcome_unknown(exc.returncode):
             logger.warning(f"Drift backlog digest to '{platform}' got no answer in time; treating it as sent")
             return True
@@ -6470,7 +9340,9 @@ def _post_drift_backlog_digest() -> bool:
 
     Returns False when the post failed or another holder has the lease, so the
     worker waits DRIFT_BACKLOG_RETRY_SECONDS. An install with no chat route
-    files the digest as one board card instead (_file_drift_backlog_card).
+    files the digest as one board card instead (_file_drift_backlog_card). A
+    chat digest leaves out the rows of DRIFT_BACKLOG_CHAT_QUIET_CAUSES, and
+    posts nothing when no other row is left; every claimed row is marked.
     """
     global _drift_backlog_unfinished
     if _drift_backlog_unfinished is not None:
@@ -6492,6 +9364,7 @@ def _post_drift_backlog_digest() -> bool:
     max_id = rows[-1]["id"] if rows else None
     outcome: Optional[int] = None
     try:
+        _mark_drift_backlog_causes(rows)
         rows = _card_drift_backlog_minorities(rows)
         if not rows:
             return True
@@ -6503,12 +9376,19 @@ def _post_drift_backlog_digest() -> bool:
             outcome = DRIFT_BACKLOG_HEADLESS
             logger.info(f"Drift backlog card {task_id} filed for {len(rows)} record(s) (no chat route)")
             return True
-        message = _drift_backlog_digest_text(rows)
+        posted = _drift_backlog_chat_rows(rows)
+        if not posted:
+            outcome = DRIFT_BACKLOG_DIGESTED
+            logger.info(f"Drift backlog: {len(rows)} upgrade or CRD record(s) marked digested with no chat post")
+            return True
+        message = _drift_backlog_digest_text(posted)
         active = get_active_platform(platforms)
         for candidate in [active] + [p for p in platforms if p != active]:
             if _send_drift_backlog_digest(candidate, message):
                 outcome = DRIFT_BACKLOG_DIGESTED
-                logger.info(f"Drift backlog digest for {len(rows)} record(s) posted to '{candidate}'")
+                logger.info(
+                    f"Drift backlog digest for {len(posted)} of {len(rows)} record(s) posted to '{candidate}'"
+                )
                 return True
         logger.error(
             f"Drift backlog digest for {len(rows)} record(s) was not delivered to any enabled platform "
@@ -6559,6 +9439,32 @@ def _inject_stall(
             status_code=400,
             detail="a controller-stall record needs `cluster`, `namespace` and at least one entry in `objects`",
         )
+    # A stalled workload whose event incident is open is that incident (#8868):
+    # the event watcher has announced it and its triage is running. The stall
+    # is said in that incident's thread, and the alert names only the objects
+    # no open incident covers; with none left, no alert and no turn.
+    folded = _stall_folds(cluster, namespace, names)
+    if folded:
+        for anchor_session, anchor_names in _stall_fold_threads(folded).items():
+            background_tasks.add_task(_post_stall_update, anchor_session, namespace, anchor_names)
+        names = [name for name in names if name not in folded]
+        if not names:
+            record_intercepted_event(
+                cluster=cluster,
+                namespace=namespace,
+                workload=_stall_names_text(sorted(folded)),
+                object_uid=session_id,
+                object_kind=STALL_LEDGER_OBJECT_KIND,
+                reason=STALL_LEDGER_REASON,
+                message=f"stopped making progress: {_stall_names_text(sorted(folded))}; folded into the open event incident",
+                severity=STALL_SEVERITY_LABEL,
+                occurrences=len(folded),
+                notified=False,
+                session_id=session_id,
+                duplicate_of=min(anchor for anchor, _ in folded.values()),
+            )
+            return {"status": STALL_FOLDED_STATUS}
+        payload = {**payload, "objects": [item for item in payload.get("objects") or [] if not (isinstance(item, dict) and _defang_drift_field(item.get("object")).strip() in folded)]}
     names_text = _stall_names_text(names)
 
     event_row_id = record_intercepted_event(
@@ -6587,6 +9493,1633 @@ def _inject_stall(
     return {"status": "injected"}
 
 
+def _stall_fold_key(obj: str) -> tuple[str, str, str] | None:
+    """(kind, a Pod's fold key, the object's own fold key) of a stall object
+    `<Kind>/<name>`, as the event side folds them (_fold_key): a Pod on its
+    controller, a Deployment by its bare name and any other controller as
+    `<Kind>/<name>`; an event on the object itself on its own name. None for a
+    name with no kind."""
+    kind, sep, name = obj.partition("/")
+    if not sep or not kind or not name:
+        return None
+    return kind, (name if kind == DEPLOYMENT_KIND else obj), name
+
+
+def _stall_folds(cluster: str, namespace: str, names: list[str]) -> dict[str, tuple[int, str]]:
+    """The stall objects whose workload has an open event incident (#8868), as
+    {object: (anchor id, anchor session)}.
+
+    An anchor is what `_workload_incident_anchor` takes for one, inside the
+    same window: a row the route admitted, with a `fold_key`: a Pod's that
+    folds on the object as its controller, or an event on the object itself. A stall is a Warning, so it folds into a Warning or a
+    Critical incident alike. Best-effort: a failed read folds nothing, and the
+    stall is alerted as before.
+    """
+    if INCIDENT_WORKLOAD_DEDUP_SECONDS <= 0:
+        return {}
+    folded: dict[str, tuple[int, str]] = {}
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
+            for name in names:
+                key = _stall_fold_key(name)
+                if key is None:
+                    continue
+                kind, pod_key, own_key = key
+                row = conn.execute(
+                    "SELECT id, session_id FROM intercepted_events "
+                    "WHERE cluster = ? AND namespace = ? "
+                    "AND ((object_kind = 'Pod' AND fold_key = ?) OR (object_kind = ? AND fold_key = ?)) "
+                    "AND fold_key != '' "
+                    "AND (notified != 0 OR delivery_error != '') "
+                    "AND created_at >= datetime('now', ?) "
+                    "ORDER BY id DESC LIMIT 1",
+                    (cluster, namespace, pod_key, kind, own_key, f"-{INCIDENT_WORKLOAD_DEDUP_SECONDS} seconds"),
+                ).fetchone()
+                if row:
+                    folded[name] = (int(row[0]), str(row[1] or ""))
+    except Exception as exc:
+        logger.error(f"Failed to look up open incidents for the stall in {namespace}: {exc}")
+        return {}
+    return folded
+
+
+def _stall_fold_threads(folded: dict[str, tuple[int, str]]) -> dict[str, list[str]]:
+    """The folded objects grouped by the session of the incident they folded into."""
+    threads: dict[str, list[str]] = {}
+    for name, (_, session) in sorted(folded.items()):
+        if session:
+            threads.setdefault(session, []).append(name)
+    return threads
+
+
+def _stall_update_text(namespace: str, names: list[str]) -> str:
+    return f"{STALL_UPDATE_EMOJI} Also stopped making progress in `{namespace}`: {_stall_names_text(sorted(names))}"
+
+
+def _post_stall_update(session_id: str, namespace: str, names: list[str], routing: tuple[str, str, str] | None = None) -> None:
+    """One line in the alert's chat thread, in the background; nothing else.
+
+    A reply, never an edit of the alert, for the reason `_inject_followup`
+    gives: the triage holds the alert's update key. Never a card comment: the
+    card is what a triage agent reads, and this line is for people (#8868).
+    `routing` is the session's when the caller has read it already.
+    """
+    text = _stall_update_text(namespace, names)
+    platform, chat_id, thread_id = routing if routing is not None else _lookup_session_routing(session_id)
+    if platform and thread_id and _send_to_chat(platform, text, chat_id, thread_id) is None:
+        logger.error(f"Stall update for session {session_id} did not reach {platform} thread {thread_id}")
+
+
+def _inject_stall_update(
+    session_id: str,
+    payload: Dict[str, Any],
+    background_tasks: BackgroundTasks,
+) -> Dict[str, str]:
+    """The `controller-stall-update` half of `inject_message` (#8868).
+
+    The stall watch sends one on an open episode's session when another object
+    in the namespace stops making progress: the namespace's alert is out, so
+    the object is a line in its thread, not a second alert. No quota, no agent
+    turn, and no text where a model reads it (never the card). With a thread
+    the line goes there in the background, as a follow-up's does; with none (an
+    install with no chat surface), the object is recorded as an unnotified
+    ledger row and nothing else, so the watch is answered and stops retrying.
+    """
+    typed = _stall_raw_name(payload.get("namespace")) and _stall_raw_name(payload.get("cluster"))
+    namespace = _stall_field(payload, "namespace")
+    names = _stall_object_names(_stall_rows(payload))
+    if not (typed and namespace and names):
+        raise HTTPException(
+            status_code=400,
+            detail="a controller-stall-update record needs `cluster`, `namespace` and at least one entry in `objects`",
+        )
+    routing = _lookup_session_routing(session_id)
+    if routing[0] and routing[2]:
+        background_tasks.add_task(_post_stall_update, session_id, namespace, names, routing)
+        return {"status": STALL_UPDATED_STATUS}
+    record_intercepted_event(
+        cluster=_stall_field(payload, "cluster"),
+        namespace=namespace,
+        workload=_stall_names_text(names),
+        object_uid=session_id,
+        object_kind=STALL_LEDGER_OBJECT_KIND,
+        reason=STALL_LEDGER_REASON,
+        message=f"also stopped making progress: {_stall_names_text(names)}; no chat thread to say it in",
+        severity=STALL_SEVERITY_LABEL,
+        occurrences=len(names),
+        notified=False,
+        session_id=session_id,
+    )
+    return {"status": STALL_UPDATED_STATUS}
+
+
+# --------------------------------------------------------------------------
+# The triage gate: the inject path's gates, answered, for a watcher that
+# submits the triage itself.
+#
+# `POST /v1/triage-gate` runs the same gates as `/inject` for `k8s-event` and
+# `gitops-drift`, plus a dedicated admit path for `ccc-stockout` (ComputeClass
+# stockout alerts, which have no legacy triage fallback), and on an admitted
+# event posts the alert before it answers. It starts no triage: the watcher
+# submits the task under its own bus principal and reports the task id to
+# `/v1/triage-gate/<row>/started`, hands `k8s-event` / `gitops-drift` back to
+# this store's own start with `/v1/triage-gate/<row>/legacy` (refused 409 for
+# `ccc-stockout`), or, when its run could not start and this store's start is
+# not the fallback either, closes the row with `/v1/triage-gate/<row>/closed`.
+# A row none of the three reaches within TRIAGE_GATE_EXPIRY_SECONDS is handled
+# by the store's one sweep, once: handed to legacy for `k8s-event` and
+# `gitops-drift`, or closed/aborted without starting legacy for `ccc-stockout`.
+#
+# The answer is the decision and where the alert went, and nothing the task is
+# built from: no prompt, profile, parameters or idempotency key. The bearer is
+# the inject route's, so the route gives a caller nothing `/inject` did not.
+# Nothing calls it until a watcher finds `triage-gate` in `/healthz` and is
+# switched on to submit; `/inject` is unchanged by it.
+# --------------------------------------------------------------------------
+
+# The `X-Watcher-Features` value a gate caller sends: it submits the triage
+# itself, so this store must not start one.
+WATCHER_FEATURE_SUBMIT_TRIAGE = "submit-triage"
+# The gate's answers. The three that admit nothing are the inject path's own
+# statuses, so a watcher reads them as it reads `/inject`'s.
+TRIAGE_DECISION_ALLOW = "allow"
+TRIAGE_GATE_DECISIONS = (TRIAGE_DECISION_ALLOW, FEED_STATUS_FOLDED, "filtered", "suppressed")
+# The whole gate, alert post included, answers inside this many seconds, under
+# the watcher's 10 s timeout on the call. A gate that cannot answers 503 and
+# releases the row's fold anchor, so the watcher's retry is gated again rather
+# than folded into a row whose triage nobody starts.
+TRIAGE_GATE_BUDGET_S = 8.0
+# The `detail.reason` of the gate's 503s: still deciding (a retry while the
+# call it repeats is posting the alert; ask again after Retry-After), or failed.
+TRIAGE_GATE_DECIDING = "deciding"
+TRIAGE_GATE_FAILED = "failed"
+TRIAGE_GATE_DECIDING_RETRY_AFTER_S = 30
+# A routed send is not started with less than this left of the budget.
+TRIAGE_GATE_MIN_SEND_S = 2.0
+# How long an allowed row waits for /started, /legacy or /closed before the store hands
+# it to its own triage start. Past the watcher's worst submit (three tries and
+# its breaker's longest cooldown, 300 s), and inside the card watchdog's hour.
+TRIAGE_GATE_EXPIRY_SECONDS = 15 * SECONDS_PER_MINUTE
+# How often the one expiry sweep (`_gate_expiry_loop`) looks, so a row is
+# handed on at most this long after its expiry.
+TRIAGE_GATE_SWEEP_SECONDS = 30
+# A task id is the gateway's run id; this bounds what is stored for it.
+TRIAGE_TASK_ID_MAX_CHARS = 200
+TRIAGE_GATE_SESSION_ID_MAX_CHARS = 200
+# The shape of a session id the gate and the inject route accept: what
+# `create_session` issues (`k8s-evt-<hex>`) and what the event watcher sends,
+# including an operator-set shared-mode id (its `sessionIDPattern`, which
+# matches this one): letters, digits, dot, underscore and hyphen, starting
+# with a letter or digit.
+INJECT_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _refuse_unshaped_session_id(session_id: str) -> None:
+    """Refuse, with a 400, a session id outside `INJECT_SESSION_ID_RE` or over the length bound."""
+    if len(session_id) > TRIAGE_GATE_SESSION_ID_MAX_CHARS or not INJECT_SESSION_ID_RE.fullmatch(session_id):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "session_id must be letters, digits, '.', '_' or '-', "
+                f"starting with a letter or digit, and at most {TRIAGE_GATE_SESSION_ID_MAX_CHARS} characters"
+            ),
+        )
+
+
+# The largest event payload the gate takes, in UTF-8 bytes of its JSON as the
+# row's gate record keeps it. The record also keeps the alert built from the
+# payload, which repeats its message, and an alert delivered without a thread
+# stores that text once more in its notice, so a record stays within about
+# three times this.
+# The store's chat-report bound, named here so the two can part later.
+GATE_MESSAGE_MAX_BYTES = CHAT_REPORT_MAX_BYTES
+# The deepest nesting of objects and lists the gate takes in an event's payload,
+# the payload itself counting as one. The watchers send at most four (a drift
+# record's owners, each owner's paths; an event's context labels are three), so
+# this leaves headroom, and stays far below the depth at which the record the
+# gate stores could not be read back when the row is handed on.
+GATE_PAYLOAD_MAX_DEPTH = 64
+
+
+def _gate_payload_depth(payload: Any) -> int:
+    """The deepest nesting of objects and lists in ``payload``, walked without recursion.
+
+    The payload itself counts as one; a scalar counts as none.
+    """
+    deepest = 0
+    stack = [(payload, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if isinstance(value, dict):
+            children = value.values()
+        elif isinstance(value, list):
+            children = value
+        else:
+            continue
+        deepest = max(deepest, depth)
+        stack.extend((child, depth + 1) for child in children)
+    return deepest
+
+
+def _gate_message_bytes(payload: Dict[str, Any]) -> int:
+    """UTF-8 bytes of the payload's JSON, as the gate's record keeps it."""
+    return len(json.dumps(payload).encode("utf-8"))
+
+
+def _parse_inject_body(request_data: Dict[str, Any]) -> Dict[str, Any]:
+    """The inner payload of an inject body (`{"message": "<json>"}`), as `inject_message` reads it."""
+    raw_message = request_data.get("message", "")
+    if not raw_message:
+        raise HTTPException(status_code=400, detail="message field is required")
+    try:
+        payload = json.loads(raw_message)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to parse inner payload JSON: {exc}")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="inner payload must be a JSON object")
+    return payload
+
+
+# The replay's lookup (`_gate_replay`), a literal for check_sqlite_query_plans.py,
+# with `triage_route != ''` for the gate's partial index.
+_GATE_REPLAY_SQL = (
+    "SELECT gate_record FROM intercepted_events WHERE triage_route != '' AND triage_route = ? "
+    "AND triage_state = ? AND gate_fingerprint = ? AND json_extract(gate_record, '$.handed_back') IS NULL "
+    "ORDER BY id DESC LIMIT 1"
+)
+
+
+class _GateInFlight(Exception):
+    """A retry reached the gate while the call it repeats is still posting the alert."""
+
+
+# The payload fields the gate's fingerprint and its ledger row read, by kind;
+# each must be text when present (_gate_field_refusal).
+TRIAGE_GATE_TEXT_FIELDS = {
+    INJECT_KIND_EVENT: ("cluster", "namespace", "name", "kind_of_object", "kindOfObject", "type", "reason", "uid"),
+    INJECT_KIND_DRIFT: ("cluster", "insert_id"),
+    INJECT_KIND_CCC_STOCKOUT: ("project", "location", "cluster", "entity_name", "compute_class", "idempotency_token", "context"),
+}
+# Kinds served by `POST /v1/triage-gate`.
+TRIAGE_GATE_KINDS = (INJECT_KIND_EVENT, INJECT_KIND_DRIFT, INJECT_KIND_CCC_STOCKOUT)
+# Kinds that must NEVER fall back to this store's legacy triage (`/legacy` or
+# the 15-minute expiry). Checked before claiming in `_hand_gate_row_to_legacy`
+# and branched on in `_expire_gate_row`.
+TRIAGE_GATE_NO_LEGACY_KINDS = frozenset({INJECT_KIND_CCC_STOCKOUT})
+# ComputeClass stockout gate constants: label bound matches Kubernetes DNS-1123
+# subdomain ceiling (253 chars); optional fields and ledger metadata.
+CCC_STOCKOUT_LABEL_MAX_CHARS = 253
+CCC_STOCKOUT_CONTEXT_MAX_CHARS = 200
+CCC_STOCKOUT_INT_MAX = SQLITE_INT64_MAX
+CCC_STOCKOUT_OBJECT_KIND = "ComputeClass"
+CCC_STOCKOUT_LEDGER_REASON = "CCCStockout"
+CCC_STOCKOUT_SEVERITY_LABEL = "Warning"
+CCC_STOCKOUT_ALERT_EMOJI = "⚠️"
+CCC_STOCKOUT_EXPIRED_REASON = f"Nothing picked it up within {TRIAGE_GATE_EXPIRY_SECONDS // SECONDS_PER_MINUTE} minutes."
+CCC_STOCKOUT_EXPIRED_BEFORE_POST_ERROR = "gate-expired-before-post"
+CCC_STOCKOUT_INT_FIELDS = ("pending_count", "streak_minutes", "failed_attempts")
+
+
+def _ccc_stockout_clean_label(raw: str) -> str:
+    """Scrub a ComputeClass identity field (project, location, cluster, entity_name) to one safe line.
+
+    Applies the same Unicode category C, prompt-token, Markdown delimiter, and
+    bare-broadcast scrubbing as `_gate_close_reason` (without the 200-char
+    close-reason cut; identity fields are enforced <= CCC_STOCKOUT_LABEL_MAX_CHARS
+    before scrubbing and checked again after).
+    """
+    return _scrub_chat_inline_text(raw)
+
+
+def _ccc_stockout_clean_token(raw: str) -> str:
+    """Scrub an `idempotency_token` stored only in `object_uid` (never rendered in chat).
+
+    Strips Unicode category C controls and collapses whitespace while preserving
+    identifier punctuation such as `_` so distinct tokens do not collide.
+    """
+    if not isinstance(raw, str):
+        return ""
+    kept = "".join(" " if unicodedata.category(ch).startswith(_UNICODE_CONTROL_CATEGORY_PREFIX) else ch for ch in raw)
+    return _GATE_CLOSE_REASON_SPACES_RE.sub(" ", kept).strip()
+
+
+def _ccc_stockout_entity_name(payload: Dict[str, Any]) -> str:
+    """The ComputeClass name from `entity_name` (canonical) or fallback `compute_class`."""
+    raw = payload.get("entity_name")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        raw = payload.get("compute_class")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def _gate_field_refusal(payload: Dict[str, Any]) -> Optional[str]:
+    """Why the gate does not serve this payload's fields, or None.
+
+    A field its fingerprint or ledger row reads that is not text, or an event's
+    `count` (or a `ccc-stockout` non-negative integer field) that is not a
+    whole number: refused before the quota is claimed, so a retry of the same
+    payload claims nothing.
+    """
+    kind = payload.get("kind")
+    for field in TRIAGE_GATE_TEXT_FIELDS.get(kind, ()):
+        value = payload.get(field)
+        if value is not None and not isinstance(value, str):
+            return f"{field} must be a string"
+    count = payload.get("count")
+    if kind == INJECT_KIND_EVENT and count is not None:
+        try:
+            int(count)
+        except (TypeError, ValueError):
+            return "count must be a whole number"
+        if isinstance(count, (bool, float)):
+            return "count must be a whole number"
+    if kind == INJECT_KIND_CCC_STOCKOUT:
+        for req_field, raw_val in (
+            ("project", payload.get("project")),
+            ("location", payload.get("location")),
+            ("cluster", payload.get("cluster")),
+            ("entity_name", _ccc_stockout_entity_name(payload)),
+        ):
+            if not raw_val or not raw_val.strip():
+                return f"{req_field} is required"
+            if len(raw_val.strip()) > CCC_STOCKOUT_LABEL_MAX_CHARS:
+                return f"{req_field} must be at most {CCC_STOCKOUT_LABEL_MAX_CHARS} characters"
+            if not _ccc_stockout_clean_label(raw_val):
+                return f"{req_field} is required"
+        raw_token = payload.get("idempotency_token")
+        if raw_token is not None and len(raw_token.strip()) > CCC_STOCKOUT_LABEL_MAX_CHARS:
+            return f"idempotency_token must be at most {CCC_STOCKOUT_LABEL_MAX_CHARS} characters"
+        for int_field in CCC_STOCKOUT_INT_FIELDS:
+            val = payload.get(int_field)
+            if val is None:
+                continue
+            if isinstance(val, (bool, float)):
+                return f"{int_field} must be a non-negative whole number"
+            try:
+                parsed = int(val)
+            except (TypeError, ValueError):
+                return f"{int_field} must be a non-negative whole number"
+            if parsed < 0 or parsed > CCC_STOCKOUT_INT_MAX:
+                return f"{int_field} must be a whole number between 0 and {CCC_STOCKOUT_INT_MAX}"
+    return None
+
+
+def _ccc_stockout_identity(payload: Dict[str, Any]) -> tuple[str, str, str, str]:
+    """Cleaned ``(project, location, cluster, entity_name)`` identity tuple for a `ccc-stockout` payload."""
+    return (
+        _ccc_stockout_clean_label(str(payload.get("project") or "")),
+        _ccc_stockout_clean_label(str(payload.get("location") or "")),
+        _ccc_stockout_clean_label(str(payload.get("cluster") or "")),
+        _ccc_stockout_clean_label(_ccc_stockout_entity_name(payload)),
+    )
+
+
+def _ccc_stockout_fold_key(project: str, location: str, cluster: str, entity_name: str) -> str:
+    """Per-class fold key including `(project, location, cluster, entity_name)` to avoid cross-project cluster collisions."""
+    return json.dumps([INJECT_KIND_CCC_STOCKOUT, project, location, cluster, entity_name])
+
+
+def _gate_fingerprint(payload: Dict[str, Any]) -> str:
+    """What a retry of the same event matches on, or "" when the payload has no identity to match.
+
+    An event's is its workload as the fold names it, or the object's own name
+    for one that does not fold, with its cluster, namespace, kind and severity:
+    the fold holds an event only under an anchor of its own severity, and so
+    does the replay. A drift record's is its audit entry's `insert_id`. A
+    `ccc-stockout` record's is `(project, location, cluster, entity_name)`, so
+    same-named clusters in different projects or locations stay distinct. The
+    values are the ones the inject paths write, defaults included.
+    """
+    kind = payload.get("kind")
+    if kind == INJECT_KIND_CCC_STOCKOUT:
+        project, location, cluster, entity_name = _ccc_stockout_identity(payload)
+        if not (project and location and cluster and entity_name):
+            return ""
+        return _ccc_stockout_fold_key(project, location, cluster, entity_name)
+    cluster = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "")
+    if kind == INJECT_KIND_DRIFT:
+        insert_id = payload.get("insert_id") or ""
+        return json.dumps(["drift", cluster, insert_id]) if insert_id else ""
+    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or "Pod"
+    object_name = payload.get("name") or ""
+    workload = _fold_key(object_kind, object_name, _payload_controller_ref(payload)) or object_name
+    if not workload:
+        return ""
+    _emoji, severity = get_severity_details(payload.get("type") or "Warning", payload.get("reason") or "Unknown")
+    return json.dumps(["event", cluster, payload.get("namespace") or "default", object_kind, workload, severity])
+
+
+def _ccc_stockout_format_wait(minutes: int) -> str:
+    """Format a stockout wait duration in minutes using compact m/h/d units."""
+    if minutes <= 0:
+        return ""
+    if minutes < MINUTES_PER_HOUR:
+        return f"{minutes}m"
+    if minutes < MINUTES_PER_DAY:
+        hours, rem = divmod(minutes, MINUTES_PER_HOUR)
+        return f"{hours}h" if rem == 0 else f"{hours}h {rem}m"
+    days, rem = divmod(minutes, MINUTES_PER_DAY)
+    hours, mins = divmod(rem, MINUTES_PER_HOUR)
+    if hours > 0:
+        return f"{days}d {hours}h"
+    if mins > 0:
+        return f"{days}d {mins}m"
+    return f"{days}d"
+
+
+def _ccc_stockout_alert_message(
+    entity_name: str,
+    cluster: str,
+    pending_count: Optional[int],
+    streak_minutes: int,
+    failed_attempts: int,
+    context: str,
+    *,
+    location: str = "",
+) -> str:
+    """Plain-language chat alert for a stuck ComputeClass, following `.agents/rules/chat_ux.md`.
+
+    Standard Markdown (`**...**` for bold, `_..._` for italic) matching
+    `_event_alert_fields` and `_drift_alert_message`: no raw JSON, no internal
+    ids or slugs, and every caller-supplied field already scrubbed.
+    """
+    wait_str = _ccc_stockout_format_wait(streak_minutes)
+    if pending_count is not None and pending_count > 0:
+        pod_word = "pod" if pending_count == 1 else "pods"
+        if wait_str:
+            verb = "has" if pending_count == 1 else "have"
+            lead = f"{pending_count} {pod_word} {verb} waited {wait_str} for a node"
+        else:
+            lead = f"{pending_count} {pod_word} waiting for a node"
+    elif pending_count == 0:
+        lead = f"No new nodes could be created in the last {wait_str}" if wait_str else "New nodes can't be created"
+    else:
+        lead = f"Pending pods have waited {wait_str} for a node" if wait_str else "Pending pods waiting for a node"
+    detail_parts = [lead]
+    if failed_attempts > 0:
+        detail_parts.append(f"{failed_attempts} failed scale-up {'attempt' if failed_attempts == 1 else 'attempts'}")
+    if context:
+        detail_parts.append(context)
+    summary = "; ".join(detail_parts)
+    summary = summary if summary.endswith(_SENTENCE_END) else f"{summary}."
+    target = _ccc_stockout_target(cluster, location)
+    return (
+        f"{CCC_STOCKOUT_ALERT_EMOJI} **ComputeClass {entity_name} is stuck on {target}.** {summary}\n"
+        "🌱 _Checking capacity and quota options..._"
+    )
+
+
+def _ccc_stockout_target(cluster: str, location: str = "") -> str:
+    """Cluster target string shared by the alert card and Slack thread title."""
+    return f"{cluster} ({location})" if location else cluster
+
+
+def _ccc_stockout_session_title(entity_name: str, cluster: str, *, location: str = "") -> str | None:
+    """Thread title for a stuck ComputeClass alert when KAGE_SLACK_UX is on, else None."""
+    if not (slack_presenter.enabled() and entity_name and cluster):
+        return None
+    return f"{entity_name} stuck on {_ccc_stockout_target(cluster, location)}"
+
+
+def _admit_ccc_stockout(
+    session_id: str,
+    payload: Dict[str, Any],
+    on_admit: Callable[["_AlertArgs"], Dict[str, Any]],
+    gate: "_GateAdmission",
+) -> Dict[str, Any]:
+    """Dedicated triage-gate admit path for `ccc-stockout` (ComputeClass stockout alerts).
+
+    Cluster-scoped: skips Pod/namespace severity grading, Info filtering, and
+    open-fix-PR lookups. Folds concurrent/repeat alerts for the same
+    `(project, location, cluster, entity_name)` within
+    `INCIDENT_WORKLOAD_DEDUP_SECONDS` under `_WORKLOAD_FOLD_LOCK`, then claims
+    from `CCC_STOCKOUT_QUOTA_KEY` (default 5/day), writes the ledger row, and
+    hands admitted alerts to `on_admit`.
+    """
+    project, location, cluster, entity_name = _ccc_stockout_identity(payload)
+    pending_count: Optional[int] = int(payload["pending_count"]) if payload.get("pending_count") is not None else None
+    streak_minutes = int(payload["streak_minutes"]) if payload.get("streak_minutes") is not None else 0
+    failed_attempts = int(payload["failed_attempts"]) if payload.get("failed_attempts") is not None else 0
+    raw_context = payload.get("context")
+    context = _scrub_chat_inline_text(raw_context, max_chars=CCC_STOCKOUT_CONTEXT_MAX_CHARS) if raw_context else ""
+    idempotency_token = _ccc_stockout_clean_token(str(payload.get("idempotency_token") or ""))
+    fold_key = _ccc_stockout_fold_key(project, location, cluster, entity_name)
+
+    ledger_parts = [f"ComputeClass {entity_name} stuck on {cluster} ({project}/{location})"]
+    if pending_count is not None and pending_count > 0:
+        ledger_parts.append(f"{pending_count} pending {'pod' if pending_count == 1 else 'pods'}")
+    if streak_minutes > 0:
+        ledger_parts.append(f"for {_ccc_stockout_format_wait(streak_minutes)}")
+    if failed_attempts > 0:
+        ledger_parts.append(f"{failed_attempts} failed scale-up {'attempt' if failed_attempts == 1 else 'attempts'}")
+    if context:
+        ledger_parts.append(context)
+    ledger_msg = "; ".join(ledger_parts)
+    alert_fields = (
+        _ccc_stockout_alert_message(
+            entity_name, cluster, pending_count, streak_minutes, failed_attempts, context, location=location,
+        ),
+        None,
+        _ccc_stockout_session_title(entity_name, cluster, location=location),
+        "",
+    )
+
+    anchor_id: Optional[int] = None
+    allowed = False
+    suppressed_today = 0
+    with _WORKLOAD_FOLD_LOCK:
+        if INCIDENT_WORKLOAD_DEDUP_SECONDS > 0:
+            anchor_id = _workload_incident_anchor(
+                cluster, "", CCC_STOCKOUT_OBJECT_KIND, fold_key, CCC_STOCKOUT_SEVERITY_LABEL,
+            )
+        if anchor_id is None:
+            allowed, suppressed_today = _claim_alert_quota(CCC_STOCKOUT_QUOTA_KEY)
+        event_row_id = record_intercepted_event(
+            cluster=cluster,
+            namespace="",
+            workload=entity_name,
+            object_uid=idempotency_token or fold_key,
+            object_kind=CCC_STOCKOUT_OBJECT_KIND,
+            reason=CCC_STOCKOUT_LEDGER_REASON,
+            message=ledger_msg,
+            severity=CCC_STOCKOUT_SEVERITY_LABEL,
+            occurrences=1,
+            notified=anchor_id is None and allowed,
+            session_id=session_id,
+            duplicate_of=anchor_id,
+            fold_key=fold_key if anchor_id is None and allowed else "",
+            gate=gate.columns(alert_fields) if anchor_id is None and allowed else None,
+        )
+
+    if anchor_id is not None:
+        logger.info(
+            f"Folded ComputeClass stockout alert for {entity_name} on {cluster} ({project}/{location}) "
+            f"into open incident row {anchor_id}"
+        )
+        return {"status": FEED_STATUS_FOLDED, "duplicate_of": str(anchor_id)}
+
+    if not allowed:
+        logger.warning(
+            f"Suppressed ComputeClass stockout alert for {entity_name} on {cluster} ({project}/{location}): "
+            f"daily limit of {ALERT_DAILY_LIMITS[CCC_STOCKOUT_QUOTA_KEY]} ComputeClass stockout alerts reached, "
+            f"{suppressed_today} suppressed today."
+        )
+        return {
+            "status": "suppressed",
+            "severity": CCC_STOCKOUT_SEVERITY_LABEL,
+            "suppressed_today": str(suppressed_today),
+        }
+
+    return on_admit(_AlertArgs(*alert_fields, event_row_id))
+
+
+def _gate_replay(fingerprint: str) -> Optional[Dict[str, Any]]:
+    """The stored answer of a row the gate allowed for this event and nobody has started, or None.
+
+    A watcher whose call timed out never saw the answer, so it retries with the
+    same payload; replaying the answer, rather than folding the retry into the
+    row, keeps the one alert and lets the triage start. Raises _GateInFlight
+    when that row's call has not finished posting, so the retry is told to come
+    back rather than folded.
+    """
+    if not fingerprint:
+        return None
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+        row = conn.execute(_GATE_REPLAY_SQL, (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, fingerprint)).fetchone()
+    if not row or not row[0]:
+        return None
+    answer = json.loads(row[0]).get("answer")
+    if answer is None:
+        raise _GateInFlight()
+    return answer
+
+
+# A gate row answered `queued` has its alert posted after the answer, and a
+# watcher that holds no thread hands it back with /legacy at once (#10634). Its
+# triage start then waits for the post, as /inject's start follows its post, so
+# the start has the post's notice and the card watchdog its thread.
+#
+# The waiting start is in the ledger: /legacy marks such a row handed back
+# (GATE_HANDED_BACK_KEY), and one conditional UPDATE out of the wait
+# (`_GATE_POST_WAIT_START_SQL`) decides who starts the row: the post's end, the
+# sweep's safety net, or the sweep after a restart. Whoever moves it starts it;
+# the others find nothing. What is kept in memory is only which posts are
+# still running, and since when: the store is one process (one uvicorn worker,
+# bound to loopback in the gateway pod's primary container, and the gateway one
+# replica), so the post and /legacy always meet in it, and a restart, which
+# ends every post, empties it.
+class _QueuedGatePost:
+    """A queued gate post not yet ended: when it began (None while it waits for a worker), and how long its walk may take."""
+
+    __slots__ = ("posted_at", "bound_s")
+
+    def __init__(self, walk: list[str]) -> None:
+        self.posted_at: Optional[float] = None
+        self.bound_s = _queued_gate_post_bound_s(walk)
+
+    def overdue(self) -> bool:
+        # A post still waiting for a worker is never overdue: its walk has not
+        # begun, and the worker runs it once one frees, each earlier send being
+        # bounded by its own kill timeout.
+        return self.posted_at is not None and time.monotonic() - self.posted_at >= self.bound_s
+
+
+_QUEUED_GATE_POSTS: Dict[int, _QueuedGatePost] = {}
+_QUEUED_GATE_POSTS_LOCK = threading.Lock()
+
+
+def _queued_gate_post_bound_s(walk: list[str]) -> float:
+    """How long a queued post may legitimately run before the sweep starts its row anyway.
+
+    The longest each platform of the walk can take (`_alert_send_bound_s`: every
+    attempt killed at its timeout, after the route retries), and one sweep. A
+    healthy post always ends inside this, so the safety net never starts a row
+    whose post is merely slow.
+    """
+    return sum(_alert_send_bound_s(platform) for platform in walk) + TRIAGE_GATE_SWEEP_SECONDS
+
+
+def _queue_gate_post(
+    background_tasks: BackgroundTasks, session_id: str, alert: "_AlertArgs", candidates: Optional[list[str]], walk: list[str],
+) -> None:
+    """Register a gate row's queued post of ``walk``, then schedule it: registered first, so /legacy, /closed and the close-note sweep find it."""
+    with _QUEUED_GATE_POSTS_LOCK:
+        _QUEUED_GATE_POSTS[int(alert.event_row_id)] = _QueuedGatePost(walk)
+    background_tasks.add_task(_post_alert_queued, session_id, alert, candidates)
+
+
+def _queued_gate_post_running(row_id: int) -> bool:
+    """Whether the row's queued post is still running inside its bound."""
+    with _QUEUED_GATE_POSTS_LOCK:
+        entry = _QUEUED_GATE_POSTS.get(int(row_id))
+        return entry is not None and not entry.overdue()
+
+
+def _queued_gate_post_present(row_id: int) -> bool:
+    """Whether the row's queued post is still registered, even if past its bound."""
+    with _QUEUED_GATE_POSTS_LOCK:
+        return int(row_id) in _QUEUED_GATE_POSTS
+
+
+def _end_queued_gate_post(row_id: Optional[int]) -> None:
+    if not row_id:
+        # The gate's failure path, for an event the ledger never took: no post was registered.
+        return
+    with _QUEUED_GATE_POSTS_LOCK:
+        _QUEUED_GATE_POSTS.pop(int(row_id), None)
+
+
+# The one way out of the wait, a literal for check_sqlite_query_plans.py.
+_GATE_POST_WAIT_START_SQL = (
+    "UPDATE intercepted_events SET triage_route = ?, triage_state = ? WHERE id = ? AND triage_route = ? "
+    "AND triage_state = ? AND json_extract(gate_record, '$.handed_back') = 1"
+)
+# The rows waiting on their post, for the sweep, with `triage_route != ''` for
+# the gate's partial index.
+_GATE_POST_WAIT_SQL = (
+    "SELECT id FROM intercepted_events WHERE triage_route != '' AND triage_route = ? AND triage_state = ? "
+    "AND json_extract(gate_record, '$.handed_back') = 1 ORDER BY id"
+)
+
+
+def _take_gate_post_wait(row_id: int) -> bool:
+    """Move a handed-back row to legacy, once: True for the one caller that starts it."""
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+            with conn:
+                cur = conn.execute(
+                    _GATE_POST_WAIT_START_SQL,
+                    (TRIAGE_ROUTE_LEGACY, TRIAGE_STATE_PENDING, int(row_id), TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED),
+                )
+                return cur.rowcount == 1
+    except Exception as exc:
+        # The row stays waiting, where the next sweep finds it.
+        logger.error(f"Could not take gate-allowed ledger row {row_id} out of its wait for the alert post: {exc}")
+        return False
+
+
+def _start_gate_row_now(row_id: int, outcome: Optional["_AlertOutcome"]) -> None:
+    """Arm the watchdog and queue the start for a claimed row, from its queued post's outcome or, with None, the routing."""
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+            session_id, raw = conn.execute(
+                "SELECT session_id, gate_record FROM intercepted_events WHERE id = ?", (int(row_id),)
+            ).fetchone()
+        payload = json.loads(raw)["payload"]
+        if outcome is None or outcome.notice is None:
+            notice = _routed_triage_notice(session_id)
+            outcome = _AlertOutcome("", "", notice.thread_id if notice else "", False, notice)
+        _arm_card_watchdog(session_id, outcome)
+        _queue_triage_start(session_id, payload, row_id, outcome.notice)
+    except Exception as exc:
+        logger.error(f"Could not start the triage of gate-allowed ledger row {row_id}: {exc}")
+        abandon_gate_row(row_id)
+
+
+def _start_gate_post_wait_rows() -> None:
+    """The sweep's part: start each row waiting on a post that is no longer running inside its bound.
+
+    A post past its bound is given up on; a row with no running post is one a
+    restart left, or one whose post ended just as /legacy claimed it. Also
+    drops the entries of posts past their bound that nobody claimed.
+    """
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+            rows = [int(r) for (r,) in conn.execute(
+                _GATE_POST_WAIT_SQL, (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED),
+            ).fetchall()]
+    except Exception as exc:
+        logger.error(f"Could not read the gate rows waiting on their alert post: {exc}")
+        rows = []
+    for row_id in rows:
+        if _queued_gate_post_running(row_id):
+            continue
+        if _take_gate_post_wait(row_id):
+            logger.warning(
+                f"Gate-allowed ledger row {row_id} waited on an alert post that is not running inside its bound; "
+                "started its triage without it"
+            )
+            _start_gate_row_now(row_id, None)
+    with _QUEUED_GATE_POSTS_LOCK:
+        overdue = [row_id for row_id, entry in _QUEUED_GATE_POSTS.items() if entry.overdue()]
+        for row_id in overdue:
+            del _QUEUED_GATE_POSTS[row_id]
+
+
+def _post_alert_queued(session_id: str, alert: "_AlertArgs", candidates: Optional[list[str]]) -> None:
+    """The background post of a gate-allowed row's alert (ALERT_STATUS_QUEUED).
+
+    A failure is this store's to log, as the inject path's is: the watcher has
+    its answer and cannot see this post. Whatever the post did, it ends by
+    recording its destination, starting the row's triage if /legacy claimed it
+    meanwhile (#10634), and leaving the close note if /closed closed it.
+    """
+    with _QUEUED_GATE_POSTS_LOCK:
+        entry = _QUEUED_GATE_POSTS.get(int(alert.event_row_id))
+        if entry is not None:
+            # The bound is the walk's own, so it starts with the walk (`overdue`).
+            entry.posted_at = time.monotonic()
+    outcome: Optional[_AlertOutcome] = None
+    try:
+        outcome = _post_alert_for_row(
+            session_id, alert.alert_msg, alert.event_row_id, slack_alert_msg=alert.slack_alert_msg,
+            alert_title=alert.alert_title, alert_kind=alert.alert_kind, candidates=candidates,
+        )
+    except Exception as exc:
+        logger.error(f"Queued alert for gate-allowed session {session_id} failed: {exc}")
+    finally:
+        # Record this row's own post destination before releasing the post so a
+        # /closed after this point reads it rather than stale shared-session routing.
+        _record_queued_gate_post_outcome(alert.event_row_id, outcome)
+        # Ended first, so a /legacy or /closed after this point acts on the row itself.
+        _end_queued_gate_post(alert.event_row_id)
+        if _take_gate_post_wait(alert.event_row_id):
+            _start_gate_row_now(alert.event_row_id, outcome)
+        # A /closed that came while the post ran left the note to it, which
+        # now knows the thread; on any other row this finds nothing to take.
+        _note_closed_gate_row(alert.event_row_id, outcome)
+
+
+def _gate_post_alert(
+    session_id: str, alert: "_AlertArgs", deadline: float, background_tasks: BackgroundTasks,
+) -> "_AlertOutcome":
+    """Post an allowed row's alert inside the gate's budget, or queue it.
+
+    A platform the gateway routes is posted to now, each send bounded by what is
+    left of the budget; a send with no answer reads as sent without a thread,
+    and the walk stops there, as the inject path's does. A walk that starts on
+    a platform the gateway does not route is queued whole, since its sends can
+    take minutes, and so is one the budget no longer has time for; so are the
+    platforms a failed routed walk left out, including one whose route was not
+    there (`ALERT_ROUTE_UNAVAILABLE`), which the queued walk waits out.
+    """
+    platforms = enabled_chat_platforms()
+    if platforms == [DEFAULT_CHAT_PLATFORM] and _chat_platforms_disabled():
+        mark_delivery_headless(alert.event_row_id)
+        return _AlertOutcome(ALERT_STATUS_HEADLESS, "", "", False, None)
+    active_platform = get_active_platform(platforms)
+    walk = [active_platform] + [p for p in platforms if p != active_platform]
+    routed = [p for p in walk if chat_notify.routes(p)]
+    unrouted = [p for p in walk if not chat_notify.routes(p)]
+    queued = _AlertOutcome(ALERT_STATUS_QUEUED, "", "", False, None)
+    if not chat_notify.routes(active_platform):
+        _queue_gate_post(background_tasks, session_id, alert, None, walk)
+        return queued
+    if deadline - time.monotonic() < TRIAGE_GATE_MIN_SEND_S:
+        # The gates before the post (the fix-pull-request lookup can take its
+        # own 8 s) left too little for a send: queue it, as for an unrouted
+        # platform, rather than answer 503 for a row already written and a
+        # quota already claimed.
+        _queue_gate_post(background_tasks, session_id, alert, None, walk)
+        return queued
+    left_out: list[str] = []
+    outcome = _post_alert_for_row(
+        session_id, alert.alert_msg, alert.event_row_id, slack_alert_msg=alert.slack_alert_msg,
+        alert_title=alert.alert_title, alert_kind=alert.alert_kind, candidates=routed, deadline=deadline,
+        record_failure=not unrouted, left_out=left_out,
+    )
+    if outcome.status == ALERT_STATUS_FAILED and (left_out or unrouted):
+        # The routed platforms the budget left untried, then the unrouted ones.
+        _queue_gate_post(background_tasks, session_id, alert, left_out + unrouted, left_out + unrouted)
+        return queued
+    return outcome
+
+
+class _GateColumns(NamedTuple):
+    """The triage gate's columns on a row it admits, written with the row (`record_intercepted_event`)."""
+
+    fingerprint: str
+    record: str
+
+
+class _GateAdmission(NamedTuple):
+    """What the triage gate hands the inject path, so the row it admits is written allowed."""
+
+    fingerprint: str
+    payload: Dict[str, Any]
+
+    def columns(self, alert: tuple) -> _GateColumns:
+        """The row's gate columns, with its alert (`_AlertArgs` fields, no row id) as the pending record.
+
+        From the row's first write a retry is told to come back (_GateInFlight)
+        rather than folded, and the expiry sweep hands the row on even if the
+        call dies before it answers. The alert is kept beside it, so a hand-off
+        of a row with no answer can post it: no answer means the call never
+        finished the post (`_hand_gate_row_to_legacy`).
+        """
+        record = {"answer": None, "payload": self.payload, "notice": None, "alert": list(alert[:4])}
+        return _GateColumns(self.fingerprint, json.dumps(record))
+
+
+def _record_gate_allow(
+    row_id: int, answer: Dict[str, Any], payload: Dict[str, Any], notice: Optional["_TriageNotice"], alert: "_AlertArgs",
+) -> None:
+    """Store the answer a replay returns and the notice /legacy starts with. Raises on failure."""
+    record = {
+        "answer": answer, "payload": payload, "notice": list(notice) if notice is not None else None,
+        "alert": list(alert[:4]),
+    }
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+        with conn:
+            conn.execute("UPDATE intercepted_events SET gate_record = ? WHERE id = ?", (json.dumps(record), int(row_id)))
+
+
+def _gate_row_kind(row_id: int) -> Optional[str]:
+    """The payload ``kind`` recorded on a gate row's `gate_record`, or None when absent/unknown."""
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+        row = conn.execute("SELECT gate_record FROM intercepted_events WHERE id = ?", (int(row_id),)).fetchone()
+    if not row or not row[0]:
+        return None
+    try:
+        payload = json.loads(row[0]).get("payload")
+    except Exception:
+        return None
+    kind = payload.get("kind") if isinstance(payload, dict) else None
+    return kind if isinstance(kind, str) else None
+
+
+# Expiry abort for gate kinds with no legacy fallback (`TRIAGE_GATE_NO_LEGACY_KINDS`),
+# a literal for check_sqlite_query_plans.py: unlike `_GATE_CLOSE_SQL`, does NOT
+# require `$.answer IS NOT NULL`, so an unanswered row whose gate call died
+# before answering also expires cleanly without starting legacy triage or
+# leaving a fold anchor behind.
+_GATE_EXPIRE_ABORT_SQL = (
+    "UPDATE intercepted_events SET triage_state = ?, fold_key = '', "
+    "gate_record = json_set(gate_record, '$.closed', ?) "
+    "WHERE id = ? AND triage_route = ? AND triage_state = ? AND json_extract(gate_record, '$.handed_back') IS NULL"
+)
+
+
+def _expire_no_legacy_gate_row(row_id: int) -> None:
+    """Abort an expired gate row whose kind has no legacy fallback, without starting legacy or refunding quota."""
+    # Check before reading `state_row`: if a queued post finishes between the
+    # read and the check, `state_row` would still lack GATE_POSTED_ALERT_KEY
+    # while `_queued_gate_post_present` is already False, falsely marking a
+    # delivered alert failed.
+    post_pending = _queued_gate_post_present(row_id)
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+        with conn:
+            cur = conn.execute(
+                _GATE_EXPIRE_ABORT_SQL,
+                (
+                    TRIAGE_STATE_ABORTED, CCC_STOCKOUT_EXPIRED_REASON, int(row_id),
+                    TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED,
+                ),
+            )
+            state_row = (
+                conn.execute(
+                    "SELECT notified, delivery_error, gate_record FROM intercepted_events WHERE id = ?",
+                    (int(row_id),),
+                ).fetchone()
+                if cur.rowcount == 1
+                else None
+            )
+    if cur.rowcount == 1:
+        logger.warning(
+            f"Gate-allowed ledger row {row_id} (no legacy fallback) saw no /started or /closed in "
+            f"{TRIAGE_GATE_EXPIRY_SECONDS}s; aborted it without starting legacy triage"
+        )
+        if state_row and state_row[0] == 1 and not state_row[1] and state_row[2]:
+            try:
+                rec = json.loads(state_row[2])
+            except Exception:
+                rec = None
+            if isinstance(rec, dict):
+                answer = rec.get("answer")
+                alert_status = (answer.get("alert") or {}).get("status") if isinstance(answer, dict) else None
+                if answer is None or (
+                    alert_status == ALERT_STATUS_QUEUED
+                    and rec.get(GATE_POSTED_ALERT_KEY) is None
+                    and not post_pending
+                ):
+                    mark_delivery_failed(row_id, CCC_STOCKOUT_EXPIRED_BEFORE_POST_ERROR)
+        if not _queued_gate_post_present(row_id):
+            _note_closed_gate_row(row_id)
+
+
+def _expire_gate_row(row_id: int) -> None:
+    """Handle an expired gate-allowed row: hand to legacy for legacy-capable kinds, or abort without legacy otherwise."""
+    try:
+        if _gate_row_kind(row_id) in TRIAGE_GATE_NO_LEGACY_KINDS:
+            _expire_no_legacy_gate_row(row_id)
+            return
+        if _hand_gate_row_to_legacy(row_id) == "ok":
+            logger.warning(
+                f"Gate-allowed ledger row {row_id} saw no /started, /legacy or /closed in "
+                f"{TRIAGE_GATE_EXPIRY_SECONDS}s; handed it to its triage start here"
+            )
+    except Exception as exc:
+        logger.error(f"Could not expire gate-allowed ledger row {row_id}: {exc}")
+
+
+# The sweep's lookup, a literal for check_sqlite_query_plans.py, with
+# `triage_route != ''` for the gate's partial index.
+_GATE_EXPIRED_SQL = (
+    "SELECT id FROM intercepted_events WHERE triage_route != '' AND triage_route = ? AND triage_state = ? "
+    "AND created_at <= datetime('now', ?) AND json_extract(gate_record, '$.handed_back') IS NULL ORDER BY id"
+)
+
+
+def _expire_waiting_gate_rows() -> None:
+    """Hand every allowed row that has waited past TRIAGE_GATE_EXPIRY_SECONDS to this store's start.
+
+    Read from the ledger rather than kept in memory, so the rows a restart left
+    are handed on like the rest.
+    """
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+            rows = conn.execute(
+                _GATE_EXPIRED_SQL,
+                (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, f"-{int(TRIAGE_GATE_EXPIRY_SECONDS)} seconds"),
+            ).fetchall()
+    except Exception as exc:
+        logger.error(f"Could not read the gate-allowed rows past their expiry: {exc}")
+        return
+    for (row_id,) in rows:
+        _expire_gate_row(int(row_id))
+
+
+def _gate_expiry_loop() -> None:
+    """The one thread that hands expired gate rows on, for the life of the server (`_lifespan`)."""
+    while True:
+        time.sleep(TRIAGE_GATE_SWEEP_SECONDS)
+        for step in (_expire_waiting_gate_rows, _start_gate_post_wait_rows, _note_pending_closed_gate_rows):
+            try:
+                step()
+            except Exception as exc:
+                # The thread is the gate's only sweep: a step that raises is logged, never fatal.
+                logger.error(f"The triage gate's sweep step {getattr(step, "__name__", step)} failed: {exc}")
+
+
+# The two ways an allowed row moves on (`_claim_gate_row`), as literals for
+# check_sqlite_query_plans.py: the watcher's task started, or the row handed
+# to this store's own start.
+_GATE_CLAIM_STARTED_SQL = (
+    "UPDATE intercepted_events SET triage_state = ?, triage_task_id = ? "
+    "WHERE id = ? AND triage_route = ? AND triage_state = ? AND json_extract(gate_record, '$.handed_back') IS NULL"
+)
+# Both SQL statements below bind a single `!= ?` parameter for the sole
+# no-legacy kind; fail at import time if a second kind is ever added to
+# TRIAGE_GATE_NO_LEGACY_KINDS without widening the SQL predicate.
+if TRIAGE_GATE_NO_LEGACY_KINDS != frozenset({INJECT_KIND_CCC_STOCKOUT}):
+    raise RuntimeError("update _GATE_CLAIM_LEGACY_SQL and _GATE_CLAIM_WAIT_SQL for multiple no-legacy kinds")
+_GATE_CLAIM_LEGACY_SQL = (
+    "UPDATE intercepted_events SET triage_route = ?, triage_state = ? WHERE id = ? AND triage_route = ? AND triage_state = ? "
+    "AND json_extract(gate_record, '$.handed_back') IS NULL "
+    "AND COALESCE(json_extract(gate_record, '$.payload.kind'), '') != ?"
+)
+# /legacy on a row whose queued post is still running: marked handed back, left
+# gate-allowed (GATE_HANDED_BACK_KEY).
+_GATE_CLAIM_WAIT_SQL = (
+    "UPDATE intercepted_events SET gate_record = json_set(gate_record, '$.handed_back', json('true')) "
+    "WHERE id = ? AND triage_route = ? AND triage_state = ? AND json_extract(gate_record, '$.handed_back') IS NULL "
+    "AND COALESCE(json_extract(gate_record, '$.payload.kind'), '') != ?"
+)
+
+
+def _claim_gate_row(row_id: int, task_id: Optional[str], *, wait: bool = False) -> str:
+    """Move an allowed row on, once: to started with ``task_id``, to legacy when it is None, or, with ``wait``, into the wait for its post.
+
+    "ok", "missing" (no such row), "no_legacy" (row's kind has no legacy
+    fallback) or "conflict" (not an allowed row waiting to start).
+    """
+    waiting = (int(row_id), TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED)
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+        with conn:
+            if wait:
+                cur = conn.execute(_GATE_CLAIM_WAIT_SQL, (*waiting, INJECT_KIND_CCC_STOCKOUT))
+            elif task_id is None:
+                cur = conn.execute(
+                    _GATE_CLAIM_LEGACY_SQL,
+                    (TRIAGE_ROUTE_LEGACY, TRIAGE_STATE_PENDING, *waiting, INJECT_KIND_CCC_STOCKOUT),
+                )
+            else:
+                cur = conn.execute(_GATE_CLAIM_STARTED_SQL, (TRIAGE_STATE_STARTED, task_id, *waiting))
+            if cur.rowcount == 1:
+                return "ok"
+            row = conn.execute(
+                "SELECT triage_route, triage_state, gate_record FROM intercepted_events WHERE id = ?",
+                (int(row_id),),
+            ).fetchone()
+    if row is None:
+        return "missing"
+    route, state, raw_record = row
+    if (wait or task_id is None) and route == TRIAGE_ROUTE_WATCHER and state == TRIAGE_STATE_GATE_ALLOWED and raw_record:
+        try:
+            payload = json.loads(raw_record).get("payload")
+        except Exception:
+            payload = None
+        if isinstance(payload, dict) and payload.get("kind") in TRIAGE_GATE_NO_LEGACY_KINDS:
+            return "no_legacy"
+    return "conflict"
+
+
+def _hand_gate_row_to_legacy(row_id: int) -> str:
+    """Start an allowed row's triage here, as the inject path would have: /legacy and the expiry.
+
+    The alert is not posted again when the gate answered: it was posted, or
+    queued, then. The card watchdog is armed as the inject path arms it.
+    """
+    if _queued_gate_post_running(row_id):
+        # Its queued post is still running (only an answer of `queued` has
+        # one; a call that fails after queueing drops it with its 503): mark the
+        # row handed back, and the post starts it when it ends, with its notice
+        # and thread, as /inject's start follows its post (#10634). A post that
+        # ended between the check and the claim found nothing to start, so the
+        # row is taken here.
+        claimed = _claim_gate_row(row_id, None, wait=True)
+        if claimed == "ok" and not _queued_gate_post_running(row_id) and _take_gate_post_wait(row_id):
+            _start_gate_row_now(row_id, None)
+        return claimed
+    claimed = _claim_gate_row(row_id, None)
+    if claimed != "ok":
+        return claimed
+    try:
+        return _start_claimed_gate_row(row_id)
+    except Exception:
+        # The claim moved the row out of the sweep's reach and a retry gets 409:
+        # release it, as trigger_agent_troubleshooter does, so the next sibling
+        # is admitted rather than folded into a triage that never started.
+        abandon_gate_row(row_id)
+        raise
+
+
+def _routed_triage_notice(session_id: str) -> Optional["_TriageNotice"]:
+    """The notice of the thread a queued post registered for ``session_id``, or None before it did."""
+    platform, _chat, thread = _lookup_session_routing(session_id)
+    return _TriageNotice(platform, thread, "") if thread else None
+
+
+def _start_claimed_gate_row(row_id: int) -> str:
+    """The hand-off's steps after its claim: post the alert if the gate never answered, arm the watchdog, queue the start."""
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+        session_id, raw = conn.execute(
+            "SELECT session_id, gate_record FROM intercepted_events WHERE id = ?", (int(row_id),)
+        ).fetchone()
+    record = json.loads(raw)
+    if record.get("answer") is None and record.get("alert"):
+        # The call that allowed the row died before it answered, so whether its
+        # alert went out is unknown: post it, as the inject path would have. A
+        # duplicate alert is preferred to an incident nobody was told about.
+        alert = _AlertArgs(*record["alert"], row_id)
+        outcome = _post_alert_for_row(
+            session_id, alert.alert_msg, row_id, slack_alert_msg=alert.slack_alert_msg,
+            alert_title=alert.alert_title, alert_kind=alert.alert_kind,
+        )
+        _arm_card_watchdog(session_id, outcome)
+        _queue_triage_start(session_id, record["payload"], row_id, outcome.notice)
+        return "ok"
+    notice = _TriageNotice(*record["notice"]) if record.get("notice") else None
+    if notice is None:
+        # A queued alert's thread is known only once its post registered it.
+        notice = _routed_triage_notice(session_id)
+    _arm_card_watchdog(session_id, _AlertOutcome("", "", notice.thread_id if notice else "", False, notice))
+    _queue_triage_start(session_id, record["payload"], row_id, notice)
+    return "ok"
+
+
+def _gate_reason(gated: Dict[str, Any]) -> str:
+    """Why the gate decided as it did, from the inject path's answer: a word, not a sentence."""
+    status = gated.get("status")
+    if status == FEED_STATUS_FOLDED:
+        return "open_fix_pull_request" if gated.get("pull_request") else "workload_fold"
+    if status == "filtered":
+        return "info"
+    if status == "suppressed":
+        return "daily_limit"
+    return ""
+
+
+def _row_route_answer(claimed: str, row_id: int) -> Dict[str, str]:
+    if claimed == "missing":
+        raise HTTPException(status_code=404, detail=f"no ledger row {row_id}")
+    if claimed == "no_legacy":
+        raise HTTPException(
+            status_code=409,
+            detail=f"ledger row {row_id} is a ComputeClass stockout alert and has no legacy triage fallback; use /closed",
+        )
+    if claimed == "conflict":
+        raise HTTPException(status_code=409, detail=f"ledger row {row_id} is not a gate-allowed row waiting to start")
+    return {"status": "ok"}
+
+
+# The platforms whose alert threads the gateway records and takes a thread
+# delivery into (a2a/gateway/notify_threads.go, notifyThreadPlatform). A
+# Teams thread is the channel id with ";messageid=" and the root post's id,
+# as the gateway answers it. A Teams group or personal chat home has no
+# threads: its alert answers the chat itself as thread_id, which the gateway
+# refuses as a thread, so _gate_alert_answer names no target for it.
+GATEWAY_THREAD_PLATFORMS = frozenset({"slack", "google_chat", "teams"})
+
+
+def _gate_alert_answer(outcome: _AlertOutcome) -> Dict[str, Any]:
+    """The triage gate's ``alert``: status, gateway_held and thread_id always;
+    platform and chat_id together, and only when the gateway holds the thread,
+    all three name something, the thread is not the chat itself (a Teams chat
+    home, which has no threads), and the platform is one whose threads the
+    gateway records (GATEWAY_THREAD_PLATFORMS), since a thread delivery needs
+    all three and the gateway refuses one on any other platform."""
+    alert: Dict[str, Any] = {"status": outcome.status, "gateway_held": outcome.gateway_held, "thread_id": outcome.thread_id}
+    if (
+        outcome.gateway_held
+        and outcome.thread_id
+        and outcome.platform in GATEWAY_THREAD_PLATFORMS
+        and outcome.chat_id
+        and outcome.thread_id != outcome.chat_id
+    ):
+        alert["platform"] = outcome.platform
+        alert["chat_id"] = outcome.chat_id
+    return alert
+
+
+@app.post("/v1/triage-gate", dependencies=[Depends(verify_api_key)])
+def triage_gate(
+    request_data: Dict[str, Any],
+    background_tasks: BackgroundTasks,
+    x_watcher_features: str = Header(default=""),
+) -> Dict[str, Any]:
+    """Run the inject path's gates for an event a watcher will submit itself, and post its alert.
+
+    The answer: ``decision`` (allow, folded, filtered or suppressed), ``reason``,
+    ``duplicate_of``, ``pull_request``, ``ledger_row_id`` and ``session_id``; on
+    allow, ``alert`` with its ``status``, ``gateway_held`` and ``thread_id``, and
+    its ``platform`` and ``chat_id`` too when the gateway holds the thread and
+    named its chat (`_gate_alert_answer`): what a thread delivery into it names.
+    A 200 is a decision. Anything else means the gate could not decide: 400 for
+    a request it does not serve, 413 for an event over the byte cap
+    (``GATE_MESSAGE_MAX_BYTES``), 503 for a gate that failed or ran out of time.
+    """
+    deadline = time.monotonic() + TRIAGE_GATE_BUDGET_S
+    features = _watcher_features(x_watcher_features)
+    if WATCHER_FEATURE_SUBMIT_TRIAGE not in features:
+        raise HTTPException(status_code=400, detail=f"X-Watcher-Features must list {WATCHER_FEATURE_SUBMIT_TRIAGE}")
+    session_id = request_data.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        raise HTTPException(status_code=400, detail="session_id is required")
+    _refuse_unshaped_session_id(session_id)
+    payload = _parse_inject_body(request_data)
+    if _gate_payload_depth(payload) > GATE_PAYLOAD_MAX_DEPTH:
+        raise HTTPException(status_code=400, detail=f"the event is nested deeper than {GATE_PAYLOAD_MAX_DEPTH}")
+    if _gate_message_bytes(payload) > GATE_MESSAGE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail=f"the event is over {GATE_MESSAGE_MAX_BYTES} bytes")
+    kind = payload.get("kind")
+    if kind not in TRIAGE_GATE_KINDS:
+        raise HTTPException(status_code=400, detail=f"kind {kind!r} is not one the gate serves")
+    refusal = _gate_field_refusal(payload)
+    if refusal is not None:
+        raise HTTPException(status_code=400, detail=refusal)
+
+    fingerprint = _gate_fingerprint(payload)
+    try:
+        replayed = _gate_replay(fingerprint)
+    except _GateInFlight:
+        # Not a failure: the watcher retries on its next sweep and does not
+        # count it against the store (its breaker counts every other 5xx).
+        raise HTTPException(
+            status_code=503, detail={"reason": TRIAGE_GATE_DECIDING},
+            headers={"Retry-After": str(TRIAGE_GATE_DECIDING_RETRY_AFTER_S)},
+        )
+    except Exception as exc:
+        logger.error(f"Triage gate could not check for a replay for session {session_id}: {exc}")
+        raise HTTPException(status_code=503, detail={"reason": TRIAGE_GATE_FAILED})
+    if replayed is not None:
+        logger.info(f"Triage gate replayed its answer for ledger row {replayed.get('ledger_row_id')}")
+        return replayed
+
+    admitted: list["_AlertArgs"] = []
+    admission = _GateAdmission(fingerprint, payload)
+
+    def on_admit(alert: "_AlertArgs") -> Dict[str, Any]:
+        admitted.append(alert)
+        return {"status": TRIAGE_DECISION_ALLOW}
+
+    try:
+        if kind == INJECT_KIND_DRIFT:
+            gated = _inject_drift(session_id, payload, background_tasks, on_admit=on_admit, gate=admission)
+        elif kind == INJECT_KIND_CCC_STOCKOUT:
+            gated = _admit_ccc_stockout(session_id, payload, on_admit=on_admit, gate=admission)
+        else:
+            # The gate's caller reads "filtered" (TRIAGE_GATE_DECISIONS), so the
+            # event path answers it as it would a watcher that claimed it.
+            gated = _dispatch_inject(
+                session_id, payload, background_tasks, x_watcher_features + ",policy-filtered", on_admit=on_admit,
+                gate=admission,
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error(f"Triage gate failed for session {session_id}: {exc}")
+        raise HTTPException(status_code=503, detail={"reason": TRIAGE_GATE_FAILED})
+
+    answer: Dict[str, Any] = {
+        "decision": gated.get("status"),
+        "reason": _gate_reason(gated),
+        "duplicate_of": gated.get("duplicate_of", ""),
+        "pull_request": gated.get("pull_request", ""),
+        "ledger_row_id": "",
+        "session_id": session_id,
+    }
+    if not admitted:
+        if answer["decision"] not in TRIAGE_GATE_DECISIONS:
+            logger.error(f"Triage gate got an answer it does not serve for session {session_id}: {gated}")
+            raise HTTPException(status_code=503, detail={"reason": TRIAGE_GATE_FAILED})
+        _stamp_watcher_session_origin(session_id, kind)
+        return answer
+
+    alert = admitted[0]
+    row_id = alert.event_row_id
+    try:
+        if not row_id:
+            raise RuntimeError("the admitted event has no ledger row")
+        outcome = _gate_post_alert(session_id, alert, deadline, background_tasks)
+        answer["ledger_row_id"] = str(row_id)
+        answer["alert"] = _gate_alert_answer(outcome)
+        _record_gate_allow(row_id, answer, payload, outcome.notice, alert)
+    except Exception as exc:
+        # Released before the 503, so the watcher's retry is gated again
+        # rather than folded into a row whose triage nobody will start.
+        abandon_gate_row(row_id)
+        # A 503 drops the queued post with the background tasks: so is its entry.
+        _end_queued_gate_post(row_id)
+        logger.error(f"Triage gate could not finish allowing ledger row {row_id} for session {session_id}: {exc}")
+        raise HTTPException(status_code=503, detail={"reason": TRIAGE_GATE_FAILED})
+    _stamp_watcher_session_origin(session_id, kind)
+    return answer
+
+
+@app.post("/v1/triage-gate/{row_id}/started", dependencies=[Depends(verify_api_key)])
+def triage_gate_started(row_id: int, request_data: Dict[str, Any]) -> Dict[str, str]:
+    """Record the task a watcher submitted for a row the gate allowed. 404 unknown row, 409 not waiting."""
+    task_id = request_data.get("task_id")
+    if not isinstance(task_id, str) or not task_id or len(task_id) > TRIAGE_TASK_ID_MAX_CHARS:
+        raise HTTPException(status_code=400, detail="task_id is required")
+    claimed = _claim_gate_row(row_id, task_id)
+    return _row_route_answer(claimed, row_id)
+
+
+@app.post("/v1/triage-gate/{row_id}/legacy", dependencies=[Depends(verify_api_key)])
+def triage_gate_legacy(row_id: int) -> Dict[str, str]:
+    """Start a gate-allowed row's triage here, for a watcher whose submit was refused, or after its queued alert post. Never re-posts the alert."""
+    return _row_route_answer(_hand_gate_row_to_legacy(row_id), row_id)
+
+
+# The close: the third way out of an allowed row, for a watcher whose run could
+# not start and for which this store's own start is not the right fallback. It
+# starts nothing, gives back none of the day's quota (the alert was posted),
+# and leaves one plain note in the alert's own thread. Where the alert has no
+# thread of its own (a headless install, a post that named none, a failed or
+# digest-kept alert, a Teams personal or group chat home, a Slack post with no
+# known channel id, or a queued post that failed or never recorded a thread),
+# the reason is kept in the row's gate_record and the log rather than posted
+# anywhere else, as a result with no thread is kept rather than sent to the
+# home chat.
+#
+# Constants stay here beside the rest of the triage-gate section (matching
+# TRIAGE_GATE_BUDGET_S and GATEWAY_THREAD_PLATFORMS above).
+#
+# The reason comes from the watcher: it is flattened to one line with every
+# Unicode category C character (controls, format, surrogate, private use,
+# unassigned) replaced with a space, has the tokens `_sanitize_label`
+# neutralises neutralised (repeated to a fixed point after character stripping
+# so split tokens cannot re-form), strips chat mention, link, fence and
+# emphasis delimiters plus bare broadcast `@` markers, and is cut to
+# TRIAGE_GATE_CLOSE_REASON_MAX_CHARS.
+TRIAGE_GATE_CLOSE_REASON_MAX_CHARS = 200
+# What a reason that is cut ends with, inside the bound.
+TRIAGE_GATE_CLOSE_REASON_CUT = "…"
+# Unicode general category prefix covering Cc, Cf, Cs, Co and Cn.
+_UNICODE_CONTROL_CATEGORY_PREFIX = "C"
+# `<` and `>` open a mention on Slack (`<!channel>`), Google Chat
+# (`<users/all>`) and Teams (`<at>`); a backtick opens code or a fence;
+# `[` and `]` open Markdown links; `*`, `_` and `~` open inline emphasis.
+# Angle brackets and backticks are stripped first so `<|im_start|>` and
+# `</untrusted_report>` match before stripping, while `*_~` (dropped alongside
+# `<>``) cannot break `[INST]` — `<|im_start|>` contains `_`, so the initial
+# regex pass removes `<|...|>` before `_` is stripped. `[` and `]` stay during
+# the first fixed-point loop so bracketed tokens (`[INST]`, `[SECURITY NOTICE:`)
+# remain matchable even when split (e.g. `[IN<ST]`, `[IN*ST]`, `###` System:`),
+# and are dropped in the second loop so `###[System:` cannot re-form either.
+_GATE_CLOSE_TOKEN_BREAKERS = str.maketrans("", "", "<>`*_~")
+_GATE_CLOSE_BRACKETS = str.maketrans("", "", "[]")
+_GATE_CLOSE_REASON_SPACES_RE = re.compile(r"\s+")
+# Bare broadcast words a mrkdwn text without verbatim may parse into a ping,
+# matching the ASCII-only `\w` word-boundary rule of Go RE2's
+# `notifyMentionPattern` in `a2a/gateway/notify.go` (so `@channel-ops` and
+# `oncall@here.example` pass, while non-ASCII neighbours such as `café@here`
+# or `@hereé` are stripped).
+_GATE_CLOSE_BROADCAST_RE = re.compile(
+    r"(^|[^\w@.-])@(here|channel|everyone)(?=$|[^\w@.-])",
+    re.IGNORECASE | re.ASCII,
+)
+# Token placeholder used after `[` and `]` are stripped, matching the wording of
+# `_LABEL_TOKEN_REPLACEMENT` without reintroducing Markdown link brackets.
+_GATE_CLOSE_TOKEN_REPLACEMENT = _LABEL_TOKEN_REPLACEMENT.strip("[]")
+# The note. Fixed words around the reason: what did not happen, why, and what
+# works now (a reply in the alert's thread reaches the Chat Agent with the
+# alert attached). It promises no retry, since nothing retries a closed row.
+TRIAGE_GATE_CLOSED_NOTE_HEAD = "⚠️ **Investigation did not start for this alert.**"
+TRIAGE_GATE_CLOSED_NOTE_TAIL = "Reply here to ask the agent to look into it now."
+TRIAGE_GATE_CLOSED_NOTE_TAIL_DRIFT = "Ask about it here to have it reviewed now."
+# The punctuation a reason may already end its sentence with.
+_SENTENCE_END = (".", "!", "?", TRIAGE_GATE_CLOSE_REASON_CUT)
+
+
+def _scrub_chat_inline_text(raw: Any, *, max_chars: Optional[int] = None) -> str:
+    """Scrub untrusted caller text to one plain chat-safe line, optionally bounded by `max_chars`."""
+    if not isinstance(raw, str):
+        return ""
+    # Category C is control (Cc: newlines, tabs, escapes), format (Cf:
+    # zero-width and bidirectional overrides), surrogate (Cs), private use (Co)
+    # and unassigned (Cn): none of them is something a reader should get.
+    kept = "".join(" " if unicodedata.category(ch).startswith(_UNICODE_CONTROL_CATEGORY_PREFIX) else ch for ch in raw)
+    # First stage strips `<>`*_~` while keeping `[]` so bracketed
+    # `_LABEL_TOKEN_RE` forms (`[INST]`, `[SECURITY NOTICE:`) stay matchable
+    # and split forms (`[IN<ST]`, `[IN*ST]`, `###` System:`) collapse and get
+    # replaced. Second stage drops `[]` and re-runs the token regex so
+    # `###[System:` cannot re-form `### System:`. Each stage runs a fixed-point
+    # loop with one substitution per iteration; because `len("token") == 5` is
+    # strictly shorter than every `_LABEL_TOKEN_RE` match, `(len, non_ascii_ws)`
+    # strictly decreases on every change.
+    for table in (_GATE_CLOSE_TOKEN_BREAKERS, _GATE_CLOSE_BRACKETS):
+        while True:
+            updated = _LABEL_TOKEN_RE.sub(_GATE_CLOSE_TOKEN_REPLACEMENT, kept)
+            updated = updated.translate(table)
+            updated = _GATE_CLOSE_REASON_SPACES_RE.sub(" ", updated).strip()
+            if updated == kept:
+                break
+            kept = updated
+    kept = _GATE_CLOSE_BROADCAST_RE.sub(r"\1\2", kept)
+    kept = _GATE_CLOSE_REASON_SPACES_RE.sub(" ", kept).strip()
+    if max_chars is not None and len(kept) > max_chars:
+        cut = max_chars - len(TRIAGE_GATE_CLOSE_REASON_CUT)
+        kept = kept[:cut].rstrip() + TRIAGE_GATE_CLOSE_REASON_CUT
+        # Re-strip after cutting so a compound identifier sliced right after
+        # `@here`/`@channel`/`@everyone` (e.g. `@here-ops` -> `@here…`)
+        # cannot leave a bare broadcast word before the ellipsis.
+        kept = _GATE_CLOSE_BROADCAST_RE.sub(r"\1\2", kept)
+    return kept
+
+
+def _gate_close_reason(raw: Any) -> str:
+    """A watcher's close reason made safe to store and post: one bounded line, or "" when nothing is left."""
+    return _scrub_chat_inline_text(raw, max_chars=TRIAGE_GATE_CLOSE_REASON_MAX_CHARS)
+
+
+def _gate_closed_note(reason: str, *, source: str = TRIAGE_SOURCE_EVENT) -> str:
+    """The one line a closed row leaves in its alert's thread."""
+    sentence = reason if reason.endswith(_SENTENCE_END) else f"{reason}."
+    tail = TRIAGE_GATE_CLOSED_NOTE_TAIL_DRIFT if source == TRIAGE_SOURCE_DRIFT else TRIAGE_GATE_CLOSED_NOTE_TAIL
+    return f"{TRIAGE_GATE_CLOSED_NOTE_HEAD} {sentence} {tail}"
+
+
+# The close, a literal for check_sqlite_query_plans.py. The same row the other
+# claims take (gate-allowed, not handed back), and one whose gate call
+# answered: a row with no answer is one whose call is still posting, or died
+# before it answered, so no watcher holds its id, and its expiry posts the
+# alert nobody may have seen. The fold anchor goes with it, as every row whose
+# triage never started releases it (`abandon_gate_row`), so the workload's next
+# event is gated again rather than folded into a run nobody is doing.
+_GATE_CLOSE_SQL = (
+    "UPDATE intercepted_events SET triage_state = ?, fold_key = '', "
+    "gate_record = json_set(gate_record, '$.closed', ?) "
+    "WHERE id = ? AND triage_route = ? AND triage_state = ? AND json_extract(gate_record, '$.handed_back') IS NULL "
+    "AND json_extract(gate_record, '$.answer') IS NOT NULL"
+)
+# Who sends a closed row's note: one caller, once (GATE_CLOSE_NOTED_KEY).
+_GATE_CLOSE_NOTE_TAKE_SQL = (
+    "UPDATE intercepted_events SET gate_record = json_set(gate_record, '$.close_noted', json('true')) "
+    "WHERE id = ? AND triage_route = ? AND json_extract(gate_record, '$.closed') IS NOT NULL "
+    "AND json_extract(gate_record, '$.close_noted') IS NULL"
+)
+# Record a queued post's own destination on the row's gate_record so a later
+# `/closed` never reads another alert's thread from shared-session routing and
+# works even without a prior `POST /sessions` row.
+_GATE_RECORD_POSTED_ALERT_SQL = (
+    "UPDATE intercepted_events SET gate_record = json_set(gate_record, '$.posted_alert', json(?)) "
+    "WHERE id = ? AND triage_route = ? AND gate_record != ''"
+)
+# Closed rows whose note was not yet taken (e.g. a restart after HTTP 200, or
+# after `_start_gate_post_wait_rows` evicted an overdue queued post), with
+# `triage_route != ''` for the gate's partial index.
+_GATE_UNNOTED_CLOSED_SQL = (
+    "SELECT id FROM intercepted_events WHERE triage_route != '' AND triage_route = ? AND triage_state = ? "
+    "AND json_extract(gate_record, '$.closed') IS NOT NULL AND json_extract(gate_record, '$.close_noted') IS NULL "
+    "ORDER BY id"
+)
+
+
+def _record_queued_gate_post_outcome(row_id: Optional[int], outcome: Optional["_AlertOutcome"]) -> None:
+    """Persist the destination of a finished queued gate post (`GATE_POSTED_ALERT_KEY`)."""
+    if not row_id:
+        return
+    posted: Dict[str, str] = {}
+    if outcome is not None and outcome.status == ALERT_STATUS_POSTED and outcome.platform and outcome.thread_id:
+        posted = {
+            "platform": outcome.platform,
+            "chat_id": outcome.chat_id,
+            "thread_id": outcome.thread_id,
+        }
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+            with conn:
+                conn.execute(_GATE_RECORD_POSTED_ALERT_SQL, (json.dumps(posted), int(row_id), TRIAGE_ROUTE_WATCHER))
+    except Exception as exc:
+        logger.error(f"Could not record queued alert destination for gate-allowed ledger row {row_id}: {exc}")
+
+
+def _close_gate_row(row_id: int, reason: str) -> str:
+    """Close an allowed row, once: "ok" for the close, "closed" for a row a close already ended,
+    "missing" (no such row) or "conflict" (started, handed on, or otherwise not an allowed row waiting).
+    """
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+        with conn:
+            cur = conn.execute(
+                _GATE_CLOSE_SQL,
+                (TRIAGE_STATE_ABORTED, reason, int(row_id), TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED),
+            )
+            if cur.rowcount == 1:
+                return "ok"
+            row = conn.execute(
+                "SELECT triage_route, gate_record FROM intercepted_events WHERE id = ?", (int(row_id),)
+            ).fetchone()
+    if row is None:
+        return "missing"
+    route, raw = row
+    # A closed row stays closed: its route and record are not written again.
+    if route == TRIAGE_ROUTE_WATCHER and raw and json.loads(raw).get(GATE_CLOSED_KEY) is not None:
+        return "closed"
+    return "conflict"
+
+
+def _take_gate_close_note(row_id: int) -> bool:
+    """Take a closed row's note, once: True for the one caller that sends it."""
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+        with conn:
+            return conn.execute(_GATE_CLOSE_NOTE_TAKE_SQL, (int(row_id), TRIAGE_ROUTE_WATCHER)).rowcount == 1
+
+
+def _resolve_closed_note_target(record: Dict[str, Any], outcome: Optional["_AlertOutcome"]) -> tuple[str, str, str]:
+    """Return ``(platform, chat_id, thread_id)`` for this alert's own thread, or ``("", "", "")``.
+
+    Never consults `session_metadata` routing, so a threadless alert (or a
+    failed queued post) can never post into an earlier alert's thread on a
+    shared session, and never pairs an old Slack thread ts with a moved home
+    channel when the alert's own `chat_id` was recorded.
+    """
+    platform = chat_id = thread_id = ""
+    if outcome is not None:
+        if outcome.status == ALERT_STATUS_POSTED and outcome.notice is not None:
+            platform = outcome.notice.platform
+            thread_id = outcome.notice.thread_id
+            chat_id = outcome.chat_id
+    else:
+        alert = (record.get("answer") or {}).get("alert") or {}
+        if alert.get("status") == ALERT_STATUS_QUEUED:
+            posted = record.get(GATE_POSTED_ALERT_KEY)
+            if isinstance(posted, dict):
+                platform = str(posted.get("platform") or "")
+                chat_id = str(posted.get("chat_id") or "")
+                thread_id = str(posted.get("thread_id") or "")
+        elif alert.get("status") == ALERT_STATUS_POSTED:
+            # `_post_alert_for_row` always stores `notice` alongside a posted thread.
+            raw_notice = record.get("notice")
+            if raw_notice:
+                notice = _TriageNotice(*raw_notice)
+                platform = notice.platform
+                thread_id = notice.thread_id
+            chat_id = str(alert.get("chat_id") or "")
+    if not platform or not chat_notify.names_thread(platform, thread_id):
+        return "", "", ""
+    if not chat_id:
+        # Non-Slack platforms carry the chat id inside thread_id; on Slack,
+        # `_thread_chat_id` returns `_slack_home_channel()` only when the
+        # poster (e.g. an older gateway or unrouted send) named no chat_id.
+        chat_id = _thread_chat_id(platform, thread_id)
+    if not chat_id:
+        return "", "", ""
+    return platform, chat_id, thread_id
+
+
+def _note_closed_gate_row(row_id: Optional[int], outcome: Optional["_AlertOutcome"] = None) -> None:
+    """Leave a closed row's note in its alert's thread, or keep it in the row where there is none.
+
+    The destination is taken strictly from this row's own alert post (the
+    queued post's `outcome` when called from `_post_alert_queued`, the stored
+    `posted_alert` once a queued post finished, or the synchronous post's
+    `notice` and `answer.alert.chat_id`). Best-effort: the reason is in the row
+    whatever the send does.
+    """
+    if not row_id:
+        return
+    try:
+        if not _take_gate_close_note(row_id):
+            return
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+            session_id, raw = conn.execute(
+                "SELECT session_id, gate_record FROM intercepted_events WHERE id = ?", (int(row_id),)
+            ).fetchone()
+        record = json.loads(raw)
+        platform, chat_id, thread_id = _resolve_closed_note_target(record, outcome)
+        if not thread_id:
+            logger.info(f"Closed gate-allowed ledger row {row_id} has no alert thread; its reason is kept in the row")
+            return
+        source = _triage_source(record.get("payload") or {})
+        if not _send_to_chat(platform, _gate_closed_note(record[GATE_CLOSED_KEY], source=source), chat_id, thread_id):
+            logger.error(f"Note that the investigation did not start for {session_id} was not delivered to '{platform}'")
+    except Exception as exc:
+        logger.error(f"Could not leave the close note of gate-allowed ledger row {row_id}: {exc}")
+
+
+def _note_pending_closed_gate_rows() -> None:
+    """The sweep's part: deliver any closed row's untaken note once its queued post is no longer registered.
+
+    Runs on `_gate_expiry_loop` after `_start_gate_post_wait_rows`, so an
+    overdue queued post is given up on once evicted on the 30 s sweep (matching
+    `/legacy`'s `bound_s` cutoff); `_send_to_chat` runs inline on this sweep
+    thread, matching `_expire_gate_row`'s unanswered-alert post.
+    """
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+            rows = [int(r) for (r,) in conn.execute(
+                _GATE_UNNOTED_CLOSED_SQL, (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_ABORTED),
+            ).fetchall()]
+    except Exception as exc:
+        logger.error(f"Could not read closed gate rows awaiting a thread note: {exc}")
+        return
+    for row_id in rows:
+        if _queued_gate_post_present(row_id):
+            continue
+        _note_closed_gate_row(row_id)
+
+
+@app.post("/v1/triage-gate/{row_id}/closed", dependencies=[Depends(verify_api_key)])
+def triage_gate_closed(row_id: int, request_data: Dict[str, Any], background_tasks: BackgroundTasks) -> Dict[str, str]:
+    """Close a gate-allowed row whose run could not start, with its ``reason``. Starts nothing.
+
+    200 for the close and for a row already closed (the first reason stands,
+    and its note is left once); 400 for a missing or empty reason; 404 unknown
+    row; 409 for a row started, handed to legacy (by /legacy or the expiry),
+    abandoned, or otherwise not waiting.
+    """
+    reason = _gate_close_reason(request_data.get("reason"))
+    if not reason:
+        raise HTTPException(status_code=400, detail="reason is required")
+    closed = _close_gate_row(row_id, reason)
+    if closed != "closed":
+        _row_route_answer(closed, row_id)
+        logger.info(f"Gate-allowed ledger row {row_id} closed by its watcher without a triage start: {reason!r}")
+    # Checked after the close, so a post that ends meanwhile either finds the
+    # row closed and leaves the note itself, or is seen ended here. Uses
+    # `_queued_gate_post_present` (not `_queued_gate_post_running`) so an
+    # overdue post still registered is not pre-empted before
+    # `_start_gate_post_wait_rows` evicts it on the next 30 s sweep (matching
+    # `/legacy`'s `bound_s` cutoff). A repeat close offers the note again,
+    # which the take answers once: a note a restart dropped before it was taken
+    # is sent on retry or by the next sweep (`_note_pending_closed_gate_rows`).
+    if not _queued_gate_post_present(row_id):
+        background_tasks.add_task(_note_closed_gate_row, row_id)
+    return {"status": "ok"}
+
+
 @app.post("/sessions/{session_id}/inject", dependencies=[Depends(verify_api_key)])
 def inject_message(
     session_id: str,
@@ -6602,7 +11135,8 @@ def inject_message(
     audit-log record of a change someone made; a stall producer
     (docs/designs/stall-watch-inject.md) sends `kind: controller-stall` and the
     objects it saw stop making progress. The
-    dispatch is an equality test against `INJECT_KIND_DRIFT`, `INJECT_KIND_STALL`
+    dispatch is an equality test against `INJECT_KIND_DRIFT`, `INJECT_KIND_STALL`,
+    `INJECT_KIND_STALL_UPDATE` (a stall episode's note, #8868)
     and `INJECT_KIND_FOLLOWUP` (the watcher's quiet follow-up, `_inject_followup`),
     so everything else — `k8s-event`, a kind a future producer invents, or no
     kind at all — takes the event path.
@@ -6612,6 +11146,7 @@ def inject_message(
     would render a drifted ConfigMap as a Pod alert that names an object nobody
     touched.
     """
+    _refuse_unshaped_session_id(session_id)
     raw_message = request_data.get("message", "")
     if not raw_message:
         raise HTTPException(status_code=400, detail="message field is required")
@@ -6624,10 +11159,39 @@ def inject_message(
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="inner payload must be a JSON object")
 
+    answer = _dispatch_inject(session_id, payload, background_tasks, x_watcher_features)
+    # After the handler accepted the inject: a payload it refused does not
+    # decide the session's origin.
+    _stamp_watcher_session_origin(session_id, payload.get("kind"))
+    return answer
+
+
+def _dispatch_inject(
+    session_id: str,
+    payload: Dict[str, Any],
+    background_tasks: BackgroundTasks,
+    x_watcher_features: str,
+    on_admit: Optional[Callable[["_AlertArgs"], Dict[str, Any]]] = None,
+    gate: Optional["_GateAdmission"] = None,
+) -> Dict[str, Any]:
+    """The kind dispatch and the event path of `inject_message`, on its parsed payload.
+
+    ``on_admit`` is the triage gate's (`triage_gate`): given, an admitted event's
+    alert is handed to it, and its answer returned, in place of the background
+    post and triage start. Every other answer is the same either way. ``gate``
+    is the gate's too: an admitted event's row is written allowed by it.
+    """
+    if payload.get("kind") == INJECT_KIND_CCC_STOCKOUT:
+        raise HTTPException(
+            status_code=400,
+            detail="ccc-stockout alerts are served only on POST /v1/triage-gate",
+        )
     if payload.get("kind") == INJECT_KIND_DRIFT:
         return _inject_drift(session_id, payload, background_tasks)
     if payload.get("kind") == INJECT_KIND_STALL:
         return _inject_stall(session_id, payload, background_tasks)
+    if payload.get("kind") == INJECT_KIND_STALL_UPDATE:
+        return _inject_stall_update(session_id, payload, background_tasks)
     if payload.get("kind") == INJECT_KIND_FOLLOWUP:
         return _inject_followup(session_id, payload, background_tasks)
 
@@ -6695,8 +11259,9 @@ def inject_message(
     suppressed_today = 0
     anchor_id = None
     held_for: Optional[FixPullRequest] = None
-    fold_key = _fold_key(object_kind, object_name)
-    workload_key = _incident_branch_workload(object_kind, object_name) if object_name else ""
+    controller_ref = _payload_controller_ref(payload)
+    fold_key = _fold_key(object_kind, object_name, controller_ref)
+    workload_key = _incident_branch_workload(object_kind, object_name, controller_ref) if object_name else ""
     fix: Optional[FixPullRequest] = None
     if (
         not suppressed
@@ -6718,6 +11283,7 @@ def inject_message(
         # recap report a suppressed event as a number rather than lose it. A
         # cap-dropped alert is written here too: it is the case the recap most
         # needs to show, since nothing about it reaches chat at all.
+        notified = not (suppressed or quota_denied or anchor_id is not None)
         event_row_id = record_intercepted_event(
             cluster=event_cluster,
             namespace=namespace,
@@ -6728,12 +11294,18 @@ def inject_message(
             message=clean_msg,
             severity=severity_label,
             occurrences=count,
-            notified=not (suppressed or quota_denied or anchor_id is not None),
+            notified=notified,
             session_id=session_id,
             duplicate_of=anchor_id,
             fold_key=fold_key,
             workload_key=workload_key,
             pull_request=held_for.url if held_for is not None else "",
+            # A notified row is the one admitted: every other answer below is
+            # for a row written with notified 0.
+            gate=gate.columns(
+                _event_alert_fields(severity_emoji, severity_label, clean_reason, namespace, clean_name, clean_msg,
+                                    event_cluster, event_reason, message)
+            ) if gate is not None and notified else None,
         )
 
     if held_for is not None:
@@ -6814,29 +11386,62 @@ def inject_message(
         )
         return {"status": "suppressed", "severity": severity_label, "suppressed_today": str(suppressed_today)}
 
-    # Construct a pretty notification alert. Standard markdown, not Slack
-    # mrkdwn: SlackAdapter.format_message runs over everything on its way out,
-    # and it reads a single `*...*` as ITALIC. A label written `*Critical:*`
-    # therefore arrives italic, which is the opposite of the emphasis intended.
-    # `**Critical:**` is what becomes bold. (`_..._` is italic in both, so the
-    # second line needs no change.)
-    alert_msg = (
-        f"{severity_emoji} **{severity_label}:** {clean_reason} `{namespace}/{clean_name}` — {clean_msg}\n"
-        f"🌱 _Digging down to the root cause..._"
+    # Construct a pretty notification alert (_event_alert_fields).
+    alert = _AlertArgs(
+        *_event_alert_fields(
+            severity_emoji, severity_label, clean_reason, namespace, clean_name, clean_msg,
+            event_cluster, event_reason, message,
+        ),
+        event_row_id,
     )
+    if on_admit is not None:
+        return on_admit(alert)
 
     # Hand the alert post and the triage start to a FastAPI background task, so the answer is immediate
     background_tasks.add_task(
         trigger_agent_troubleshooter,
         session_id,
-        alert_msg,
+        alert.alert_msg,
         payload,
-        event_row_id,
-        slack_alert_msg=_slack_alert_message(clean_name, event_cluster, event_reason, message),
-        alert_title=_alert_session_title(clean_name, event_cluster, event_reason, message),
+        alert.event_row_id,
+        slack_alert_msg=alert.slack_alert_msg,
+        alert_title=alert.alert_title,
     )
 
     return {"status": "injected", "features": INJECT_RESPONSE_FEATURES}
+
+
+def _event_alert_fields(
+    severity_emoji: str, severity_label: str, clean_reason: str, namespace: str, clean_name: str, clean_msg: str,
+    event_cluster: str, event_reason: str, message: str,
+) -> tuple[str, Optional[str], str, str]:
+    """An event's alert, the `_AlertArgs` fields but its row id.
+
+    Standard markdown, not Slack mrkdwn: SlackAdapter.format_message runs over
+    everything on its way out, and it reads a single `*...*` as ITALIC. A
+    label written `*Critical:*` therefore arrives italic, which is the opposite
+    of the emphasis intended. `**Critical:**` is what becomes bold. (`_..._` is
+    italic in both, so the second line needs no change.)
+
+    The Event's fields are defanged (`_defang_event_field`): the alert can reach
+    a model when a member quotes it in a reply. A line break in the message
+    becomes " / " first, so a multi-line kubelet message still reads as one line.
+    """
+    clean_reason = _defang_event_field(clean_reason)
+    namespace = _defang_event_field(namespace)
+    clean_name = _defang_event_field(clean_name)
+    clean_msg = _defang_event_field(
+        " / ".join(line.strip() for line in clean_msg.splitlines() if line.strip()), EVENT_MESSAGE_MAX_CHARS)
+    alert_msg = (
+        f"{severity_emoji} **{severity_label}:** {clean_reason} `{namespace}/{clean_name}` — {clean_msg}\n"
+        f"🌱 _Digging down to the root cause..._"
+    )
+    return (
+        alert_msg,
+        _slack_alert_message(clean_name, event_cluster, event_reason, message),
+        _alert_session_title(clean_name, event_cluster, event_reason, message),
+        "",
+    )
 
 
 def _hhmm_utc(stamp: Any) -> str:
@@ -6936,10 +11541,16 @@ def _followup_message(session_id: str, payload: Dict[str, Any], now: Optional[da
     silence is all the watcher knows. The object comes from the payload: the
     watcher binds it on the entry when the alert goes out, and sends a
     follow-up for no entry that lacks it."""
-    namespace = payload.get("namespace") or ""
-    name = payload.get("name") or ""
+    # The object and reason are the Event's own data, and the line can land as
+    # a comment on the alert's card, where the card's next worker reads it, so
+    # they are defanged as the triage prompts' are. The cluster is the
+    # watcher's configured name, not Event data, so it is left as sent.
+    namespace = _defang_event_field(payload.get("namespace") or "")
+    name = _defang_event_field(payload.get("name") or "")
     cluster = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "")
-    reason = payload.get("reason") or "warning"
+    # Labelled before the defang, as the alert's reason is: the label spaces out
+    # CamelCase, which could otherwise spell a prompt token the defang let by.
+    reason = _defang_event_field(clean_reason_label(str(payload.get("reason") or "warning")))
     subject = f"`{namespace}/{name}`" if namespace and name else (f"`{name}`" if name else "the object")
     where = f" on `{cluster}`" if cluster else ""
     since = _hhmm_utc(payload.get("last_seen"))
@@ -6957,7 +11568,7 @@ def _followup_message(session_id: str, payload: Dict[str, Any], now: Optional[da
     first_text = f" (first at {first}{seen})" if first else ""
     head = f"{FOLLOWUP_EMOJI} **Quiet since {since}:**" if since else f"{FOLLOWUP_EMOJI} **Quiet:**"
     return (
-        f"{head} no new `{clean_reason_label(reason)}` events from {subject}{where}{quiet_for}{first_text}. "
+        f"{head} no new `{reason}` events from {subject}{where}{quiet_for}{first_text}. "
         "Read off events alone: the object was not re-read, so a recovered pod and a deleted one look the same. "
         "The triage above says what was true when it was written."
     )
@@ -7063,6 +11674,83 @@ def _schedule_triage_watchdog(session_id: str, platform: str, chat_id: str, thre
     timer.start()
 
 
+def _check_unfiled_triage(start: _TriageStart) -> None:
+    """Re-queue an alert turn that started but filed no kanban card and posted no report.
+
+    Covers both dropped `/chat` turns (`START_UNKNOWN` on gateway restart/timeout)
+    and turn-1 malformed tool-call errors (`HTTP 200` with no `kanban_create`),
+    on headless/Web Console installs as well as chat-routed installs.
+    """
+    session_id = start.session_id
+    if _card_for_alert_session(session_id) is not None:
+        return
+    if start.notice and start.notice.thread_id:
+        chat_id = _thread_chat_id(start.notice.platform, start.notice.thread_id)
+        if _thread_has_report(chat_id, start.notice.thread_id):
+            return
+    if start.unfiled_attempt >= UNFILED_TRIAGE_MAX_RETRIES:
+        logger.error(
+            f"TRIAGE_UNFILED_EXHAUSTED session={session_id} attempts={start.unfiled_attempt}; "
+            "no kanban card was filed after bounded retries"
+        )
+        mark_triage_state(start.event_row_id, TRIAGE_STATE_ABORTED)
+        mark_triage_not_started(start.event_row_id)
+        _release_triage_pull_request(session_id)
+        return
+    next_attempt = start.unfiled_attempt + 1
+    logger.warning(
+        f"TRIAGE_UNFILED_RETRY session={session_id} attempt={next_attempt}/{UNFILED_TRIAGE_MAX_RETRIES} "
+        "no kanban card filed; re-queueing alert turn"
+    )
+    retry_start = start._replace(queued_at=time.monotonic(), unfiled_attempt=next_attempt)
+    _triage_start_pool().submit(_run_triage_start, retry_start)
+
+
+_unfiled_triage_lock = threading.Lock()
+_unfiled_triage_wake = threading.Event()
+_unfiled_triage_heap: list[tuple[float, int, _TriageStart]] = []
+_unfiled_triage_seq = 0
+_unfiled_triage_thread: Optional[threading.Thread] = None
+
+
+def _unfiled_triage_loop() -> None:
+    """Single bounded scheduler loop dispatching due `_check_unfiled_triage` checks."""
+    while True:
+        due: list[_TriageStart] = []
+        wait_s: Optional[float] = None
+        now = time.monotonic()
+        with _unfiled_triage_lock:
+            while _unfiled_triage_heap and _unfiled_triage_heap[0][0] <= now:
+                _, _, item = heapq.heappop(_unfiled_triage_heap)
+                due.append(item)
+            if _unfiled_triage_heap:
+                wait_s = max(_unfiled_triage_heap[0][0] - now, 0.0)
+            _unfiled_triage_wake.clear()
+        for item in due:
+            try:
+                _check_unfiled_triage(item)
+            except Exception:
+                logger.exception(f"Unfiled triage check raised for session {item.session_id}")
+        _unfiled_triage_wake.wait(timeout=wait_s)
+
+
+def _schedule_unfiled_triage_check(start: _TriageStart) -> None:
+    """Queue `start` on the single bounded unfiled-triage scheduler thread."""
+    global _unfiled_triage_seq, _unfiled_triage_thread
+    if UNFILED_TRIAGE_RETRY_SECONDS <= 0 or UNFILED_TRIAGE_MAX_RETRIES <= 0:
+        return
+    with _unfiled_triage_lock:
+        _unfiled_triage_seq += 1
+        heapq.heappush(_unfiled_triage_heap, (time.monotonic() + UNFILED_TRIAGE_RETRY_SECONDS, _unfiled_triage_seq, start))
+        _unfiled_triage_wake.set()
+        if _unfiled_triage_thread is not None and _unfiled_triage_thread.is_alive():
+            return
+        _unfiled_triage_thread = threading.Thread(
+            target=_unfiled_triage_loop, name=UNFILED_TRIAGE_THREAD_NAME, daemon=True
+        )
+        _unfiled_triage_thread.start()
+
+
 def _conversation_session_id(context_id: str) -> str:
     """The hermes-bridge's session id for a context id (apiSessionID in a2a/hermes-bridge/api.go)."""
     if len(context_id) <= CONVERSATION_CONTEXT_MAX_CHARS and CONVERSATION_SAFE_CONTEXT_RE.match(context_id):
@@ -7159,6 +11847,512 @@ def put_conversation_route(session_id: str, request_data: Dict[str, Any]) -> Dic
     return {"status": "recorded"}
 
 
+# --------------------------------------------------------------------------
+# The origin record, the per-job origin table and the proposals ledger:
+# docs/designs/proposal-origin.md §2.1-§2.2.
+# --------------------------------------------------------------------------
+
+
+def _origin_fields(request_data: Dict[str, Any]) -> tuple[str, str]:
+    """The `(origin, platform)` a request names, or a 400 for a value outside ORIGINS."""
+    origin = request_data.get("origin")
+    if not isinstance(origin, str) or origin not in ORIGINS:
+        raise HTTPException(status_code=400, detail=f"origin must be one of {list(ORIGINS)}")
+    platform = request_data.get("platform") or ""
+    if not isinstance(platform, str) or len(platform) > ORIGIN_PLATFORM_MAX_CHARS:
+        raise HTTPException(
+            status_code=400, detail=f"platform must be a string of at most {ORIGIN_PLATFORM_MAX_CHARS} characters"
+        )
+    return origin, platform.strip()
+
+
+def _set_session_origin(session_id: str, origin: str, platform: str = "") -> bool:
+    """Write the session's origin record if it has none; False when one exists.
+
+    Read and written in one `BEGIN IMMEDIATE` transaction, keeping every other
+    key on the row, so two first writers cannot both win. A session with no row
+    yet gets one carrying the record alone.
+    """
+    if origin not in ORIGINS:
+        raise ValueError(f"origin {origin!r} is not one of {ORIGINS}")
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS, isolation_level=None)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT metadata FROM session_metadata WHERE session_id = ?", (session_id,)).fetchone()
+            meta: Dict[str, Any] = {}
+            if row:
+                try:
+                    loaded = json.loads(row[0])
+                    meta = loaded if isinstance(loaded, dict) else {}
+                except ValueError:
+                    meta = {}
+            if meta.get(ORIGIN_KEY):
+                conn.execute("ROLLBACK")
+                return False
+            meta[ORIGIN_KEY] = origin
+            meta[ORIGIN_PLATFORM_KEY] = platform
+            conn.execute(
+                "INSERT INTO session_metadata (session_id, metadata) VALUES (?, ?) "
+                "ON CONFLICT(session_id) DO UPDATE SET metadata = excluded.metadata, updated_at = CURRENT_TIMESTAMP",
+                (session_id, json.dumps(meta)),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    return True
+
+
+def _origin_state_dbs() -> list[str]:
+    """The Hermes session stores the compression walk reads, in order.
+
+    `kanban_event_routing.state_db_path` resolves the store from inside the
+    gateway, whose `HERMES_HOME` is its profile's home. This server runs with
+    the root home, so it reads its own store (`_card_stop_state_db`) and then,
+    when `HERMES_GATEWAY_PROFILE` names a profile, that profile's store under
+    the data root, the way the feed readers find a profile's `state.db`
+    (`_profile_state_db`).
+    """
+    stores: list[str] = []
+    own = _card_stop_state_db()
+    if own and os.path.isfile(own):
+        stores.append(own)
+    profile = os.environ.get(GATEWAY_PROFILE_ENV, "").strip()
+    if profile and profile != DEFAULT_PROFILE:
+        try:
+            gateway = _profile_state_db(_feed_data_root(), profile)
+        except Exception as exc:  # noqa: BLE001 - no data root here: the walk fails open
+            logger.warning("origin: the gateway profile's session store is unresolvable: %s", exc)
+            gateway = None
+        if gateway is not None and str(gateway) not in stores:
+            stores.append(str(gateway))
+    return stores
+
+
+def _session_compression_ancestors(session_id: str) -> list[str]:
+    """The sessions `session_id` continues through compression, nearest first.
+
+    The walk `_compression_ancestors` in deploy/docker/patches/kanban_event_routing.py
+    takes over Hermes' `state.db`, replicated here because this server does not
+    load that patch. A session lives in one store, so the first store
+    (`_origin_state_dbs`) that knows a parent answers. Fails open to none.
+    """
+    for state_db in _origin_state_dbs():
+        found = _compression_ancestors_in(session_id, state_db)
+        if found:
+            return found
+    return []
+
+
+def _compression_ancestors_in(session_id: str, state_db: str) -> list[str]:
+    """`_session_compression_ancestors` over one session store."""
+    found: list[str] = []
+    try:
+        with closing(_read_only(state_db)) as conn:
+            current = session_id
+            for _ in range(ORIGIN_COMPRESSION_WALK_MAX):
+                row = conn.execute(
+                    "SELECT s.parent_session_id FROM sessions s JOIN sessions p ON p.id = s.parent_session_id "
+                    "WHERE s.id = ? AND p.end_reason = ?",
+                    (current, ORIGIN_COMPRESSION_END_REASON),
+                ).fetchone()
+                if not row or not row[0] or row[0] in found or row[0] == session_id:
+                    break
+                current = row[0]
+                found.append(current)
+    except sqlite3.Error as exc:
+        logger.warning("origin: the compression lineage of %s is unreadable: %s", session_id, exc)
+    return found
+
+
+def _session_origin(session_id: str) -> tuple[str, str]:
+    """The session's `(origin, platform)`, inherited through compression; `("other", "")` when none."""
+    for candidate in (session_id, *_session_compression_ancestors(session_id)):
+        meta = _session_metadata(candidate)
+        origin = meta.get(ORIGIN_KEY)
+        if isinstance(origin, str) and origin in ORIGINS:
+            platform = meta.get(ORIGIN_PLATFORM_KEY)
+            return origin, platform if isinstance(platform, str) else ""
+    return ORIGIN_OTHER, ""
+
+
+def _stamp_watcher_session_origin(session_id: str, kind: Any) -> None:
+    """Stamp a watcher session this server opened with its first inject's origin.
+
+    `drift` for INJECT_KIND_DRIFT, `event` for every other kind. The create call
+    carries no body, so the first inject is the first moment the producer is
+    known; the write-if-absent makes that one win. A session this server never
+    created (a watcher in shared mode) has no row and gets no record. A failed
+    write does not fail the inject.
+    """
+    if not session_id.startswith(WATCHER_SESSION_PREFIX):
+        return
+    meta = _session_metadata(session_id)
+    if not meta or meta.get(ORIGIN_KEY):
+        return
+    origin = ORIGIN_DRIFT if kind == INJECT_KIND_DRIFT else ORIGIN_EVENT
+    try:
+        _set_session_origin(session_id, origin)
+    except Exception as exc:  # noqa: BLE001 - telemetry, never the inject's failure
+        logger.warning("origin: could not record %s for %s: %s", origin, session_id, exc)
+
+
+@app.put("/v1/sessions/{session_id}/origin", dependencies=[Depends(verify_api_key)])
+def put_session_origin(session_id: str, request_data: Dict[str, Any]) -> Dict[str, str]:
+    """Record a session's origin once; 409 when it already has one."""
+    origin, platform = _origin_fields(request_data)
+    if not _set_session_origin(session_id, origin, platform):
+        raise HTTPException(status_code=409, detail="the session already has an origin record")
+    return {"origin": origin, "platform": platform}
+
+
+@app.get("/v1/sessions/{session_id}/origin", dependencies=[Depends(verify_api_key)])
+def get_session_origin(session_id: str) -> Dict[str, str]:
+    """The session's origin record, inherited through compression; 404 when none.
+
+    A mid-turn compression rotates the session id, and the child's row carries no
+    record, so a reader of the raw metadata row would resolve such a turn
+    `other`. `_session_origin` walks the compression parents. A walk that finds
+    no record answers 404, which the reader (deploy/docker/patches/kanban_origin.py)
+    takes as `other`, as it would a recorded `other`.
+    """
+    origin, platform = _session_origin(session_id)
+    if origin == ORIGIN_OTHER and not platform:
+        raise HTTPException(status_code=404, detail="the session has no origin record")
+    return {"origin": origin, "platform": platform}
+
+
+def _session_eval_run_row(session_id: str) -> str:
+    """The eval run tag recorded for exactly `session_id`, or ""."""
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:
+        try:
+            row = conn.execute("SELECT eval_run FROM session_eval_runs WHERE session_id = ?", (session_id,)).fetchone()
+        except sqlite3.OperationalError:  # no tag was ever recorded on this volume
+            return ""
+    return str(row[0]) if row and row[0] else ""
+
+
+@app.put("/v1/sessions/{session_id}/eval-run", dependencies=[Depends(verify_api_key)])
+def put_session_eval_run(session_id: str, request_data: Dict[str, Any]) -> Dict[str, str]:
+    """Record a session's eval run tag unless it has one; answers the tag the session keeps."""
+    tag = request_data.get(SESSION_EVAL_RUN_KEY)
+    if not isinstance(tag, str) or not SESSION_EVAL_RUN_RE.fullmatch(tag.strip()):
+        raise HTTPException(status_code=400, detail="eval_run must be <run>/<case>/<repetition>")
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:
+        conn.execute(SESSION_EVAL_RUNS_SCHEMA)
+        conn.execute(
+            "INSERT OR IGNORE INTO session_eval_runs (session_id, eval_run) VALUES (?, ?)", (session_id, tag.strip())
+        )
+        conn.commit()
+    return {SESSION_EVAL_RUN_KEY: _session_eval_run_row(session_id)}
+
+
+@app.get("/v1/sessions/{session_id}/eval-run", dependencies=[Depends(verify_api_key)])
+def get_session_eval_run(session_id: str) -> Dict[str, str]:
+    """The session's eval run tag, inherited through compression; 404 when none."""
+    for candidate in (session_id, *_session_compression_ancestors(session_id)):
+        tag = _session_eval_run_row(candidate)
+        if tag:
+            return {SESSION_EVAL_RUN_KEY: tag}
+    raise HTTPException(status_code=404, detail="the session has no eval run tag")
+
+
+def _cron_job_origin(job_id: str) -> Optional[tuple[str, str]]:
+    """The `(origin, platform)` recorded for a cron job id, or None."""
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:
+        row = conn.execute(
+            "SELECT origin, origin_platform FROM cron_job_origins WHERE job_id = ?", (job_id,)
+        ).fetchone()
+    if not row:
+        return None
+    return str(row[0] or ORIGIN_OTHER), str(row[1] or "")
+
+
+@app.put("/v1/cron/jobs/{job_id}/origin", dependencies=[Depends(verify_api_key)])
+def put_cron_job_origin(job_id: str, request_data: Dict[str, Any]) -> Dict[str, str]:
+    """Record the origin a cron job was created or last changed under (an upsert)."""
+    if not job_id or len(job_id) > ORIGIN_JOB_ID_MAX_CHARS:
+        raise HTTPException(status_code=400, detail=f"job_id must be 1 to {ORIGIN_JOB_ID_MAX_CHARS} characters")
+    origin, platform = _origin_fields(request_data)
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:
+        with conn:
+            conn.execute(
+                "INSERT INTO cron_job_origins (job_id, origin, origin_platform, recorded_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(job_id) DO UPDATE SET origin = excluded.origin, "
+                "origin_platform = excluded.origin_platform, recorded_at = excluded.recorded_at",
+                (job_id, origin, platform, datetime.now(timezone.utc).isoformat()),
+            )
+    return {"origin": origin, "platform": platform}
+
+
+@app.get("/v1/cron/jobs/{job_id}/origin", dependencies=[Depends(verify_api_key)])
+def get_cron_job_origin(job_id: str) -> Dict[str, str]:
+    """The origin recorded for a cron job id; 404 when it has none.
+
+    Read by a tick-started run of a job that no longer matches the image's
+    template (`deploy/docker/patches/cron_job_template.py`).
+    """
+    recorded = _cron_job_origin(job_id)
+    if recorded is None:
+        raise HTTPException(status_code=404, detail="no origin recorded for this cron job")
+    origin, platform = recorded
+    return {"origin": origin, "platform": platform}
+
+
+@app.post("/v1/proposals/opened", dependencies=[Depends(verify_api_key)])
+def post_proposal_opened(request_data: Dict[str, Any]) -> Dict[str, bool]:
+    """Record one verified proposal in the ledger; the first record of a url stands.
+
+    200 either way, so a hook that retries after a lost answer is not told it failed.
+    """
+    url = request_data.get("url")
+    if not isinstance(url, str) or not url.strip() or len(url) > PROPOSAL_URL_MAX_CHARS:
+        raise HTTPException(status_code=400, detail=f"url must be 1 to {PROPOSAL_URL_MAX_CHARS} characters")
+    origin, platform = _origin_fields(request_data)
+    opened_at = request_data.get("opened_at") or datetime.now(timezone.utc).isoformat()
+    if not isinstance(opened_at, str) or len(opened_at) > PROPOSAL_OPENED_AT_MAX_CHARS:
+        raise HTTPException(
+            status_code=400, detail=f"opened_at must be a string of at most {PROPOSAL_OPENED_AT_MAX_CHARS} characters"
+        )
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:
+        with conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO proposals_opened (url, origin, origin_platform, opened_at) VALUES (?, ?, ?, ?)",
+                (url.strip(), origin, platform, opened_at),
+            )
+    return {"recorded": cursor.rowcount > 0}
+
+
+def _bounded_text(request_data: Dict[str, Any], field: str) -> str:
+    """``field`` as a string of at most POST_MERGE_FIELD_MAX_CHARS, empty when absent, else a 400."""
+    value = request_data.get(field) or ""
+    if not isinstance(value, str) or len(value) > POST_MERGE_FIELD_MAX_CHARS:
+        raise HTTPException(
+            status_code=400, detail=f"{field} must be a string of at most {POST_MERGE_FIELD_MAX_CHARS} characters"
+        )
+    return value.strip()
+
+
+def _cluster_coordinates(cluster: str) -> tuple[str, str]:
+    """``(project, location)`` of the managed cluster named ``cluster``; empty when no profile names it or they disagree.
+
+    ``cluster`` is the bare GKE name or the fleet audit's qualified
+    ``<project>/<location>/<name>``; a qualified name matches only the profile
+    whose identity has all three. Read from the Cluster Agent profiles'
+    ``cluster_identity`` stamp, the fleet's own record of each cluster, rather
+    than from the caller.
+    """
+    import cluster_agent_profile
+
+    found = set()
+    profiles = board_snapshot.PROFILES_DIR
+    if not cluster or not profiles.is_dir():
+        return "", ""
+    parts = cluster.split("/")
+    if len(parts) == 3 and all(parts):
+        want = {"project": parts[0], "location": parts[1], "cluster": parts[2]}
+    elif len(parts) == 1:
+        want = {"cluster": cluster}
+    else:
+        return "", ""
+    for home in sorted(profiles.iterdir()):
+        try:
+            identity = cluster_agent_profile.read_cluster_identity(home)
+        except Exception:  # noqa: BLE001 — an unreadable profile names no cluster
+            continue
+        if identity and all(identity[key] == value for key, value in want.items()):
+            found.add((identity["project"], identity["location"]))
+    return found.pop() if len(found) == 1 else ("", "")
+
+
+@app.post("/v1/post-merge/records", dependencies=[Depends(verify_record_insert_key)])
+def post_post_merge_record(
+    request_data: Dict[str, Any], by_record_insert_key: bool = Depends(verify_record_insert_key)
+) -> Dict[str, bool]:
+    """Record one fix pull request for the post-merge check; the first record of a url stands.
+
+    The url must be a pull request url (PROPOSAL_URL_RE). The finding it fixes
+    (``finding_id``, ``cluster``, ``namespace``, ``object``) must be of a kind
+    the check knows: the kind is the finding id's first segment (POST_MERGE_KINDS),
+    and a ``kind`` the caller sends is ignored. The cluster's project and location
+    come from the Cluster Agent profiles (:func:`_cluster_coordinates`). 200 either
+    way, so a retry after a lost answer is not told it failed.
+
+    A request with no finding and ``track_risk`` gets a placeholder row
+    (POST_MERGE_RISK_PENDING_KIND) only when the session-KV key admitted it. One
+    that the record insert key admitted (``by_record_insert_key``) needs a
+    finding, as above.
+    """
+    url = request_data.get("url")
+    parts = proposal_url_parts(url.strip()) if isinstance(url, str) and len(url) <= PROPOSAL_URL_MAX_CHARS else None
+    if parts is None:
+        raise HTTPException(status_code=400, detail="url must be a pull request url")
+    repository, number = parts
+    sent_number = request_data.get("number")
+    if sent_number is not None and sent_number != number:
+        raise HTTPException(status_code=400, detail="number must match the pull request url")
+    finding_id = _bounded_text(request_data, "finding_id")
+    track_risk = not by_record_insert_key and not finding_id and request_data.get("track_risk") is True
+    if track_risk:
+        # Never trust opener-supplied kind, risk_level, reason_codes, cluster,
+        # object, or environment: post_merge_check populates them on merge from
+        # broker-verified `proposal-classify-risk`.
+        kind = POST_MERGE_RISK_PENDING_KIND
+        cluster = ""
+        workload = ""
+        project = ""
+        location = ""
+        namespace = ""
+        environment = None
+        budget = ""
+    else:
+        kind = finding_id.split(".", 1)[0]
+        if kind not in POST_MERGE_KINDS:
+            raise HTTPException(
+                status_code=400, detail=f"finding_id must name a finding of one of {list(POST_MERGE_KINDS)}"
+            )
+        cluster = _bounded_text(request_data, "cluster")
+        workload = _bounded_text(request_data, "object")
+        if not cluster or not workload:
+            raise HTTPException(status_code=400, detail="cluster and object must name the workload the fix is for")
+        project, location = _cluster_coordinates(cluster)
+        namespace = _bounded_text(request_data, "namespace")
+        # NULL when not sent, so post_merge_environment.py can tell "not read
+        # yet" from a cluster read and found unlabelled, which it stores as "".
+        environment = _bounded_text(request_data, "environment") or None
+        budget = _bounded_text(request_data, POST_MERGE_BUDGET_FIELD)
+    origin, platform = _origin_fields(request_data)
+    opened_at = request_data.get("opened_at") or datetime.now(timezone.utc).isoformat()
+    if not isinstance(opened_at, str) or len(opened_at) > PROPOSAL_OPENED_AT_MAX_CHARS:
+        raise HTTPException(
+            status_code=400, detail=f"opened_at must be a string of at most {PROPOSAL_OPENED_AT_MAX_CHARS} characters"
+        )
+    row = (
+        url.strip(),
+        repository,
+        number,
+        kind,
+        finding_id,
+        project,
+        location,
+        cluster,
+        namespace,
+        workload,
+        environment,
+        origin,
+        platform,
+        opened_at,
+        _bounded_text(request_data, "task_id"),
+        _bounded_text(request_data, "thread_platform"),
+        _bounded_text(request_data, "thread_chat_id"),
+        _bounded_text(request_data, "thread_id"),
+        budget,
+    )
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:
+        with conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO post_merge_records (url, repo, number, kind, finding_id, project, location, "
+                "cluster, namespace, object, environment, origin, origin_platform, opened_at, task_id, "
+                "thread_platform, thread_chat_id, thread_id, budget) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                row,
+            )
+    return {"recorded": cursor.rowcount > 0}
+
+
+@app.get("/v1/proposals/opened/counts", dependencies=[Depends(verify_api_key)])
+def get_proposals_opened_counts() -> Dict[str, Dict[str, int]]:
+    """`{origin: {platform: n}}` for every origin in ORIGINS, an origin with no row as `{"": 0}`."""
+    counts: Dict[str, Dict[str, int]] = {origin: {} for origin in ORIGINS}
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:
+        rows = conn.execute(
+            "SELECT origin, COALESCE(origin_platform, ''), COUNT(*) FROM proposals_opened GROUP BY 1, 2"
+        ).fetchall()
+    for origin, platform, n in rows:
+        bucket = counts[origin if origin in ORIGINS else ORIGIN_OTHER]
+        bucket[platform] = bucket.get(platform, 0) + n
+    for origin in ORIGINS:
+        if not counts[origin]:
+            counts[origin][""] = 0
+    return counts
+
+
+def _stamp_board_task_origin(task_id: str, origin: str, platform: str) -> bool:
+    """Stamp a card in the board's side table if it has no stamp; True when this call wrote it.
+
+    Raises FileNotFoundError without a board, ImportError without Hermes'
+    kanban module, and sqlite3.Error when the board cannot be written.
+    """
+    board = _kanban_db_path()
+    if not os.path.isfile(board):
+        raise FileNotFoundError(board)
+    _, connect_tracked = _hermes_kanban()
+    with closing(_card_stop_connect(connect_tracked, board)) as conn:
+        conn.execute(KANBAN_TASK_ORIGINS_SCHEMA)
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO kanban_task_origins (task_id, origin, origin_platform, stamped_at) VALUES (?, ?, ?, ?)",
+            (task_id, origin, platform, datetime.now(timezone.utc).isoformat()),
+        )
+        return cursor.rowcount > 0
+
+
+def _mint_stamp_ticket(origin: str, platform: str = "") -> str:
+    """Issue a one-time stamp ticket for `origin`; returns the ticket."""
+    if origin not in ORIGINS:
+        raise ValueError(f"origin {origin!r} is not one of {ORIGINS}")
+    ticket = os.urandom(STAMP_TICKET_BYTES).hex()
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:
+        with conn:
+            conn.execute(
+                "INSERT INTO kanban_stamp_tickets (ticket, origin, origin_platform, issued_at) VALUES (?, ?, ?, ?)",
+                (ticket, origin, platform, time.time()),
+            )
+    return ticket
+
+
+def _redeem_stamp_ticket(ticket: str) -> Optional[tuple[str, str]]:
+    """The `(origin, platform)` a live, unspent ticket carries, spending it; None otherwise."""
+    if not ticket or len(ticket) > STAMP_TICKET_MAX_CHARS:
+        return None
+    now = time.time()
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS, isolation_level=None)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = conn.execute(
+                "UPDATE kanban_stamp_tickets SET redeemed_at = ? "
+                "WHERE ticket = ? AND redeemed_at IS NULL AND issued_at >= ?",
+                (now, ticket, now - STAMP_TICKET_TTL_SECONDS),
+            )
+            row = None
+            if cursor.rowcount == 1:
+                row = conn.execute(
+                    "SELECT origin, origin_platform FROM kanban_stamp_tickets WHERE ticket = ?", (ticket,)
+                ).fetchone()
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    if not row:
+        return None
+    return str(row[0]), str(row[1] or "")
+
+
+@app.post("/v1/board/stamp-tickets", dependencies=[Depends(verify_api_key)])
+def post_stamp_ticket(request_data: Dict[str, Any]) -> Dict[str, str]:
+    """Mint a one-time ticket that stamps one new card with `origin` at insert."""
+    origin, platform = _origin_fields(request_data)
+    return {"ticket": _mint_stamp_ticket(origin, platform)}
+
+
+@app.post("/v1/board/stamp-tickets/{ticket}/redeem", dependencies=[Depends(verify_api_key)])
+def redeem_stamp_ticket(ticket: str) -> Dict[str, str]:
+    """Spend a ticket: its origin once; 404 when unknown, already spent, or past STAMP_TICKET_TTL_SECONDS."""
+    found = _redeem_stamp_ticket(ticket)
+    if not found:
+        raise HTTPException(status_code=404, detail="no live stamp ticket by that value")
+    return {"origin": found[0], "platform": found[1]}
+
+
 @app.get("/v1/sessions/{session_id}/metadata", dependencies=[Depends(verify_api_key)])
 def get_metadata(session_id: str) -> Dict[str, Any]:
     if not session_id:
@@ -7209,32 +12403,200 @@ def list_sessions(limit: int = 100) -> Dict[str, Any]:
     return {"sessions": sessions}
 
 
+# A writer's name on the incidents it stores (POST /v1/incidents `source`).
+_INCIDENT_SOURCE_RE = re.compile(r"[a-z0-9-]{1,32}")
+
+# The incident sources whose reports an `apply` acts on (POST
+# /v1/incidents/apply): the kanban notifier's rows (kanban_notifier.INCIDENT_SOURCE).
+# The A2A gateway's triage reports (INCIDENT_TRIAGE_SOURCE) are stored and
+# relayed but not on it: an apply under one is refused until the source is
+# added here with its eval case and a producer.
+# A source is added here, in incident_context.APPLY_SOURCES and in the A2A
+# gateway's incidentApplySources (a2a/lib/incidentoffers.go) together;
+# TestIncidentApplySourcesMatchThePythonCopies holds the three in step.
+INCIDENT_APPLY_SOURCES = frozenset({"kanban-triage"})
+
+# The source the cron relay's in-process write names its rows with
+# (_store_incident_report). Not on INCIDENT_APPLY_SOURCES.
+INCIDENT_RELAY_SOURCE = "cron-relay"
+
+# The A2A gateway's triage source. The hermes-bridge stores it only for a
+# report that offers options, first one kept, so the store holds a write
+# under it to the same: a report that offers options, and never replace. Not
+# on INCIDENT_APPLY_SOURCES yet, so an apply under such a row answers 409.
+INCIDENT_TRIAGE_SOURCE = "a2a-triage"
+
+# kanban_notifier.actionable_report's patterns, copied because the notifier is
+# a gateway patch this server cannot import. One shared test table holds both
+# to the same answers.
+_APPLY_WHAT_TO_DO_RE = re.compile(r"^ {0,3}#{1,6} +what to do\b", re.IGNORECASE | re.MULTILINE)
+_APPLY_OPTION_RE = re.compile(r"\bOption [A-Z]\b")
+_APPLY_AUTHORIZE_RE = re.compile(r"(?<![0-9A-Za-z])To authorize[*_]*:")
+
+
+def _report_offers_options(report: object) -> bool:
+    """Whether *report* offers options (kanban_notifier.actionable_report).
+
+    A ``What to do`` heading and, after it, a lettered option or the
+    ``To authorize:`` call to action.
+    """
+    body = str(report or "").strip()
+    heading = _APPLY_WHAT_TO_DO_RE.search(body)
+    if not heading:
+        return False
+    return bool(
+        _APPLY_OPTION_RE.search(body, heading.end()) or _APPLY_AUTHORIZE_RE.search(body, heading.end())
+    )
+
+
+def incident_offers_fix(source: str, report: object) -> bool:
+    """Whether an `apply` acts on *report*, stored under *source*.
+
+    The source is on INCIDENT_APPLY_SOURCES and the report offers options.
+    """
+    return source in INCIDENT_APPLY_SOURCES and _report_offers_options(report)
+
+
 @app.post("/v1/incidents", dependencies=[Depends(verify_api_key)])
 def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
+    """Stores a report against the thread it was posted in.
+
+    By default the FIRST report per thread is kept (the one carrying the
+    options): a later write for the same thread changes nothing. With
+    ``replace: true`` and a ``source`` the write replaces the thread's report,
+    and restarts its ``created_at`` so the cleanup TTL counts from the newest,
+    but only on a row the same source wrote: a row any other writer stored
+    (the cron relay's, under INCIDENT_RELAY_SOURCE; a triage card's; a
+    ``send_notification`` post or any row from before the column, whose
+    source is '') stays first-write-wins, and the answer says it was kept. That is the A2A gateway's posted reports, each under the source of
+    its kind (a2a/hermes-bridge/report_incident.go): a scheduled report under
+    ``a2a-schedule``, which posts into one thread per schedule per UTC day and
+    whose replies are answered with the newest; the report of an alert
+    route's run under ``a2a-alert``; a thread delivery's result under its own
+    source. Replace without a source is refused, so it can never reach the ''
+    rows.
+
+    One exception to first-write-wins: a write under the kanban notifier's
+    ``kanban-triage`` takes over a row whose source is '' (a row from before
+    the column or from before the notifier and the relay named their rows,
+    or a ``send_notification`` post that landed first), replacing its report
+    and source and restarting its ``created_at``, so an `apply` under the
+    notifier's report, which is on INCIDENT_APPLY_SOURCES, is acted on. A
+    row with any other source stays as it was, and the answer is ``stored``
+    either way, as for any write without ``replace``.
+
+    A write under the A2A gateway's ``a2a-triage`` (INCIDENT_TRIAGE_SOURCE)
+    is plain first-write-wins: it takes over no row, not even a '' one, so
+    it never displaces a card's report stored before the notifier named its
+    rows, and it keeps to that if the source is added to
+    INCIDENT_APPLY_SOURCES. It is refused with 400 when it sets ``replace``
+    or its report offers no options: the hermes-bridge sends it only for a
+    report that offers options, without replace. It is stored, but an
+    `apply` under it answers 409 while the source is off the apply list.
+    """
     chat_id, thread_id, report = body.get("chat_id"), body.get("thread_id"), body.get("report")
     if not (chat_id and thread_id and report):
         raise HTTPException(status_code=400, detail="chat_id, thread_id, report required")
+    replace = body.get("replace", False)
+    if not isinstance(replace, bool):
+        raise HTTPException(status_code=400, detail="replace must be a boolean")
+    source = body.get("source", "")
+    if not isinstance(source, str) or (source and not _INCIDENT_SOURCE_RE.fullmatch(source)):
+        raise HTTPException(status_code=400, detail="source must be 1-32 of a-z, 0-9 and -")
+    if replace and not source:
+        raise HTTPException(status_code=400, detail="replace needs a source")
+    if source == INCIDENT_RELAY_SOURCE:
+        # The cron relay writes its rows in-process (_store_incident_report).
+        raise HTTPException(status_code=400, detail=f"source {INCIDENT_RELAY_SOURCE} is the cron relay's own")
+    if source == INCIDENT_TRIAGE_SOURCE:
+        if replace:
+            raise HTTPException(status_code=400, detail=f"source {INCIDENT_TRIAGE_SOURCE} is kept first-wins; replace is refused")
+        if not _report_offers_options(report):
+            raise HTTPException(status_code=400, detail=f"source {INCIDENT_TRIAGE_SOURCE} needs a report that offers options")
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         with conn:
-            # keep the FIRST report per thread (the one carrying the options)
-            conn.execute(
-                "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report) VALUES (?, ?, ?)",
-                (chat_id, thread_id, report),
-            )
+            if replace:
+                cur = conn.execute(
+                    "INSERT INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(chat_id, thread_id) DO UPDATE SET report = excluded.report, "
+                    "created_at = CURRENT_TIMESTAMP WHERE incidents.source = excluded.source",
+                    (chat_id, thread_id, report, source),
+                )
+                stored = cur.rowcount > 0
+            elif source in INCIDENT_APPLY_SOURCES and source != INCIDENT_TRIAGE_SOURCE:
+                # The kanban notifier's write also takes over a row that
+                # names no source; a row any other writer named stays as it
+                # was. a2a-triage takes over nothing (the else below), even
+                # once it is on the apply list, so it can't displace an
+                # unnamed card's report.
+                conn.execute(
+                    "INSERT INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(chat_id, thread_id) DO UPDATE SET report = excluded.report, "
+                    "source = excluded.source, created_at = CURRENT_TIMESTAMP WHERE incidents.source = ''",
+                    (chat_id, thread_id, report, source),
+                )
+                stored = True
+            else:
+                # keep the FIRST report per thread (the one carrying the options)
+                conn.execute(
+                    "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?)",
+                    (chat_id, thread_id, report, source),
+                )
+                stored = True
             cleanup_old_records(conn)
+    if not stored:
+        # Another writer's row: kept as it was.
+        return {"status": "kept"}
     return {"status": "stored"}
+
+
+@app.post("/v1/incidents/apply", dependencies=[Depends(verify_api_key)])
+def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
+    """Records a human's `apply` in an incident's thread (INCIDENT_APPLY_CARD_WINDOW_S).
+
+    404 when the thread has no incident: an `apply` anywhere else asks for
+    nothing the recurrence hold could count. 409, and nothing recorded, when
+    the thread's report offers nothing to apply (incident_offers_fix): an
+    `apply` acts only on a report whose source is on INCIDENT_APPLY_SOURCES
+    and that offers options.
+    """
+    chat_id, thread_id = body.get("chat_id"), body.get("thread_id")
+    if not (chat_id and thread_id):
+        raise HTTPException(status_code=400, detail="chat_id, thread_id required")
+    # The fix card's own subscription, sent by the hermes-bridge for a turn on
+    # the A2A gateway; both or neither, so the hold never matches half an address.
+    card_chat_id, card_thread_id = body.get("card_chat_id") or None, body.get("card_thread_id") or None
+    if (card_chat_id is None) != (card_thread_id is None):
+        raise HTTPException(status_code=400, detail="card_chat_id and card_thread_id go together")
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
+        with conn:
+            row = conn.execute(INCIDENT_REPORT_SOURCE_QUERY, (chat_id, thread_id)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="no incident for thread")
+            if not incident_offers_fix(row[1], row[0]):
+                raise HTTPException(status_code=409, detail="report has nothing to apply")
+            conn.execute(
+                "INSERT INTO incident_applies (chat_id, thread_id, applied_at, card_chat_id, card_thread_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (chat_id, thread_id, time.time(), card_chat_id, card_thread_id),
+            )
+    return {"status": "recorded"}
 
 
 @app.get("/v1/incidents/by-thread", dependencies=[Depends(verify_api_key)])
 def get_incident(chat_id: str, thread_id: str) -> Dict[str, str]:
+    """The report stored for a thread, with the writer's name on its row.
+
+    ``source`` is the row's source, the name its writer gave:
+    INCIDENT_RELAY_SOURCE for the cron relay's in-process write, '' for a row
+    whose writer named none (``send_notification``'s) and for any row from
+    before the column.
+    """
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
-        row = conn.execute(
-            "SELECT report FROM incidents WHERE chat_id = ? AND thread_id = ?",
-            (chat_id, thread_id),
-        ).fetchone()
+        row = conn.execute(INCIDENT_REPORT_SOURCE_QUERY, (chat_id, thread_id)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="no incident for thread")
-    return {"chat_id": chat_id, "thread_id": thread_id, "report": row[0]}
+    return {"chat_id": chat_id, "thread_id": thread_id, "report": row[0], "source": row[1]}
 
 
 @app.get("/v1/incidents/recent", dependencies=[Depends(verify_api_key)])
@@ -7394,6 +12756,7 @@ def _feed_status(
     backlog: int = DRIFT_BACKLOG_NONE,
     duplicate_of: Optional[int] = None,
     triage_state: str = "",
+    excluded: int = 0,
 ) -> str:
     """What became of a ledger row, in the inject route's own words.
 
@@ -7409,8 +12772,11 @@ def _feed_status(
     triage never started is still `notified`, and `injected` would say the triage
     is under way. A row whose delivery failed or is unconfirmed stays
     `undelivered` whatever its triage did: that the alert may not have been seen
-    is the fact a reader needs first.
+    is the fact a reader needs first. A row an alert-exclude rule held back is
+    `excluded`: it was never offered to chat.
     """
+    if excluded:
+        return FEED_STATUS_EXCLUDED
     if backlog and backlog != DRIFT_BACKLOG_CARDED:
         return FEED_STATUS_BACKLOG
     if duplicate_of is not None:
@@ -7428,27 +12794,56 @@ def _feed_status(
 def list_intercepted_events(
     since_id: Optional[int] = None,
     limit: int = FEED_EVENTS_DEFAULT_LIMIT,
+    since: Optional[str] = None,
 ) -> Dict[str, Any]:
     """The event ledger, one row per event a producer forwarded.
 
     Without `since_id`, the newest `limit` rows, newest first — what a page
     shows on load. With `since_id` (including `since_id=0` after an empty
     initial poll), the rows after that id, oldest first, so a poller passes
-    back `next_since_id` and sees each row once, in order. `truncated` says
-    more rows matched than were returned.
+    back `next_since_id` and sees each row once, in order. `since`, a UTC
+    time in the ledger's own `created_at` form (`YYYY-MM-DD HH:MM:SS`),
+    keeps rows from that time on in either order; `truncated` says more rows
+    matched than were returned, counting the window's rows only.
     """
     if since_id is not None:
         since_id = _validate_non_negative_int64(since_id, "since_id")
+    if since is not None:
+        try:
+            # Re-rendered, so an unpadded field cannot reach the string compare.
+            since = datetime.strptime(since, FEED_EVENTS_SINCE_FORMAT).strftime(FEED_EVENTS_SINCE_FORMAT)
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail="since must be a UTC time of the form YYYY-MM-DD HH:MM:SS",
+            )
     limit = _clamp_limit(limit, FEED_EVENTS_MAX_LIMIT)
+    # `created_at` is the same text form, so the string compare is the time
+    # compare and the window is a range of idx_intercepted_events_created_at.
+    # Newest first within a window is read off that index backwards, with the
+    # id as the tie-break inside a second; without a window, by id as before.
+    # One literal statement per shape, so scripts/check_sqlite_query_plans.py
+    # reads each plan (a statement assembled from parts is one it cannot judge).
     columns = (
         "id, session_id, created_at, cluster, namespace, object_kind, workload, "
-        "reason, severity, notified, delivery_error, message, backlog, duplicate_of, triage_state, pull_request"
+        "reason, severity, notified, delivery_error, message, backlog, duplicate_of, triage_state, pull_request, "
+        "excluded"
     )
     with closing(_read_only(SESSION_KV_DB_PATH)) as conn:
-        if since_id is not None:
+        if since is not None and since_id is not None:
+            rows = conn.execute(
+                f"SELECT {columns} FROM intercepted_events WHERE created_at >= ? AND id > ? ORDER BY id ASC LIMIT ?",
+                (since, since_id, limit + 1),
+            ).fetchall()
+        elif since_id is not None:
             rows = conn.execute(
                 f"SELECT {columns} FROM intercepted_events WHERE id > ? ORDER BY id ASC LIMIT ?",
                 (since_id, limit + 1),
+            ).fetchall()
+        elif since is not None:
+            rows = conn.execute(
+                f"SELECT {columns} FROM intercepted_events WHERE created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?",
+                (since, limit + 1),
             ).fetchall()
         else:
             rows = conn.execute(
@@ -7468,7 +12863,7 @@ def list_intercepted_events(
             "severity": row["severity"],
             "status": _feed_status(
                 row["notified"], row["severity"], row["delivery_error"], row["backlog"],
-                row["duplicate_of"], row["triage_state"],
+                row["duplicate_of"], row["triage_state"], row["excluded"],
             ),
             "message": row["message"],
             "duplicate_of": row["duplicate_of"],
@@ -7484,11 +12879,108 @@ def list_intercepted_events(
     }
 
 
+# The window read of `GET /v1/events`. `SELECT *` so that a column an older
+# ledger lacks is a missing key of the row, read as the recap reads it
+# (EVENTS_READ_TOLERATED_COLUMNS), with one statement; the route returns the
+# columns it names and no other. The drift and stall rows are left out here,
+# as the recap leaves them out (eod_report_generator.load_intercepted_events):
+# it never reads them, and a drift row's message names the person whose
+# change it records. INDEXED BY: with `id > ?` beside the window,
+# the planner would otherwise walk the rowid from the cursor, which with
+# `since_id=0` is the whole ledger; the index bounds the read to the window's
+# rows, which the 72-hour floor on `since` bounds in turn.
+_EVENTS_READ_SQL = (
+    "SELECT * FROM intercepted_events INDEXED BY idx_intercepted_events_created_at "
+    "WHERE created_at >= ? AND id > ? AND reason NOT IN (?, ?) ORDER BY id ASC LIMIT ?"
+)
+
+
+def _events_read_since(since: Optional[str], now: datetime) -> str:
+    """`since` re-rendered in the ledger's form, or HTTPException(400).
+
+    Missing, malformed, more than the skew ahead of `now`, or older than
+    EVENTS_READ_MAX_AGE_HOURS (and the skew) before it: each is refused.
+    `now` is naive UTC, as `created_at` is.
+    """
+    if since is None:
+        raise HTTPException(status_code=400, detail="since is required")
+    try:
+        parsed = datetime.strptime(since, FEED_EVENTS_SINCE_FORMAT)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="since must be a UTC time of the form YYYY-MM-DD HH:MM:SS",
+        )
+    skew = timedelta(seconds=EVENTS_READ_CLOCK_SKEW_SECONDS)
+    if parsed > now + skew:
+        raise HTTPException(status_code=400, detail="since is in the future")
+    if parsed < now - timedelta(hours=EVENTS_READ_MAX_AGE_HOURS) - skew:
+        raise HTTPException(
+            status_code=400,
+            detail=f"since must be no more than {EVENTS_READ_MAX_AGE_HOURS} hours ago",
+        )
+    # Re-rendered, so an unpadded field cannot reach the string compare.
+    return parsed.strftime(FEED_EVENTS_SINCE_FORMAT)
+
+
+@app.get("/v1/events", dependencies=[Depends(verify_events_key)])
+def list_events(
+    since: Optional[str] = None,
+    since_id: int = 0,
+    limit: int = EVENTS_READ_MAX_LIMIT,
+) -> Dict[str, Any]:
+    """The event ledger from `since` on, oldest first, for the weekday recap.
+
+    Every row but the drift and stall rows, which the recap leaves out and
+    never reads. `since` (required, the ledger's `created_at` form, UTC, at most
+    EVENTS_READ_MAX_AGE_HOURS old) bounds the window; `since_id` pages it,
+    so a reader passes back `next_since_id` while `truncated` is true and sees
+    each row once. Read-only, like `GET /v1/intercepted-events`.
+    """
+    since = _events_read_since(since, datetime.now(timezone.utc).replace(tzinfo=None))
+    since_id = _validate_non_negative_int64(since_id, "since_id")
+    limit = _clamp_limit(limit, EVENTS_READ_MAX_LIMIT)
+    try:
+        with closing(_read_only(SESSION_KV_DB_PATH)) as conn:
+            cursor = conn.execute(
+                _EVENTS_READ_SQL, (since, since_id, DRIFT_LEDGER_REASON, STALL_LEDGER_REASON, limit + 1)
+            )
+            present = {column[0] for column in cursor.description}
+            rows = cursor.fetchall()
+    except sqlite3.OperationalError as exc:
+        logger.warning("GET /v1/events could not read the ledger: %s", exc)
+        raise HTTPException(status_code=503, detail=EVENTS_READ_UNREADABLE_DETAIL)
+    missing = [column for column in EVENTS_READ_REQUIRED_COLUMNS if column not in present]
+    if missing:
+        raise HTTPException(
+            status_code=503,
+            detail=f"intercepted_events is missing {', '.join(missing)}, so nothing can write to it",
+        )
+    events = [
+        {
+            **{column: row[column] for column in EVENTS_READ_REQUIRED_COLUMNS},
+            **{
+                column: row[column] if column in present else absent
+                for column, absent in EVENTS_READ_TOLERATED_COLUMNS
+            },
+        }
+        for row in rows[:limit]
+    ]
+    return {
+        "events": events,
+        "truncated": len(rows) > limit,
+        "next_since_id": max([since_id] + [event["id"] for event in events]),
+    }
+
+
 # The task columns every feed route returns. `updated_at` is the admin
 # console's definition: the most recent of the lifecycle timestamps the row has.
 # `summary` is the latest run's, which is where `kanban_complete(summary=...)`
-# lands; `result` is the task's full report. `{extra}` is where the detail
-# route adds `body`, which the listings leave out to keep a page of them small.
+# lands; `result` is the task's full report. `origin` is the board's stamp of
+# where the card's work came from (KANBAN_TASK_ORIGINS_TABLE), NULL for a card
+# with none. `{extra}` is where the detail route adds `body`, which the
+# listings leave out to keep a page of them small; `_task_feed_select` fills
+# `{origin}` and `{origin_join}`.
 _TASK_FEED_SELECT = """
     SELECT t.id, t.title, t.assignee, t.status, t.priority, t.session_id,{extra}
            t.created_at, t.started_at, t.completed_at,
@@ -7498,9 +12990,21 @@ _TASK_FEED_SELECT = """
            COALESCE(
                (SELECT r.error FROM task_runs r WHERE r.task_id = t.id ORDER BY r.id DESC LIMIT 1),
                t.last_failure_error
-           ) AS error
-    FROM tasks t
+           ) AS error,
+           {origin} AS origin
+    FROM tasks t{origin_join}
 """
+
+
+def _task_feed_select(conn: sqlite3.Connection, extra: str = "") -> str:
+    """`_TASK_FEED_SELECT` with the origin stamp joined, or a NULL origin on a board
+    that has no stamp table yet (it is created by the first stamp)."""
+    if _has_table(conn, KANBAN_TASK_ORIGINS_TABLE):
+        return _TASK_FEED_SELECT.format(
+            extra=extra, origin="o.origin",
+            origin_join=f" LEFT JOIN {KANBAN_TASK_ORIGINS_TABLE} o ON o.task_id = t.id",
+        )
+    return _TASK_FEED_SELECT.format(extra=extra, origin="NULL", origin_join="")
 
 
 def _read_kanban(read) -> Any:
@@ -7536,7 +13040,7 @@ def _scrub_row_fields(row: Dict[str, Any], fields: tuple[str, ...]) -> Dict[str,
 
 
 def _task_rows(conn: sqlite3.Connection, where: str, params: Sequence[Any], order: str, limit: int) -> Dict[str, Any]:
-    rows = [dict(row) for row in conn.execute(f"{_TASK_FEED_SELECT.format(extra='')} {where} ORDER BY {order} LIMIT ?", (*params, limit + 1))]
+    rows = [dict(row) for row in conn.execute(f"{_task_feed_select(conn)} {where} ORDER BY {order} LIMIT ?", (*params, limit + 1))]
     visible = [_scrub_row_fields(row, _TASK_TEXT_FIELDS) for row in rows[:limit]]
     return {"tasks": visible, "truncated": len(rows) > limit}
 
@@ -8383,7 +13887,7 @@ def get_task(task_id: str) -> Dict[str, Any]:
 
     def read(conn: sqlite3.Connection) -> Dict[str, Any]:
         task = conn.execute(
-            f"{_TASK_FEED_SELECT.format(extra=' t.body,')} WHERE t.id = ?", (task_id,)
+            f"{_task_feed_select(conn, extra=' t.body,')} WHERE t.id = ?", (task_id,)
         ).fetchone()
         if task is None:
             raise HTTPException(status_code=404, detail="no such task")
@@ -8538,6 +14042,13 @@ CARD_STOP_BUSY_TIMEOUT_S = 3.0
 # The bound on the answer: see the section comment. The bridge's request
 # timeout and the gateway's wait for the control task sit above it.
 CARD_STOP_WORST_CASE_S = CARD_STOP_DEADLINE_S + CARD_STOP_BUSY_TIMEOUT_S + 1.0
+# The bound on a call that joins a running stop (_card_stop_single_flight):
+# the call's one deadline covers both its wait and, when the joined answer
+# can't be reused, its own stop, which then runs on what is left of it; each
+# can overrun the deadline by a board busy timeout and a second. Under the
+# bridge's 35 s request timeout (DefaultCardStopTimeout in
+# a2a/hermes-bridge/cardstop.go), so a joined stop still answers the cancel.
+CARD_STOP_JOIN_WORST_CASE_S = CARD_STOP_WORST_CASE_S + CARD_STOP_BUSY_TIMEOUT_S + 1.0
 # Between SIGTERM and SIGKILL for what is left of a stopped card's worker group.
 CARD_STOP_KILL_GRACE_SECONDS = 3.0
 CARD_STOP_KILL_POLL_SECONDS = 0.1
@@ -8586,8 +14097,8 @@ def _card_stop_clock() -> float:
 class _Budget:
     """The call's deadline. `hit` records that something was not started for it."""
 
-    def __init__(self) -> None:
-        self.deadline = _card_stop_clock() + CARD_STOP_DEADLINE_S
+    def __init__(self, deadline: Optional[float] = None) -> None:
+        self.deadline = _card_stop_clock() + CARD_STOP_DEADLINE_S if deadline is None else deadline
         self.hit = False
 
     def left(self) -> float:
@@ -8749,10 +14260,11 @@ def _collect_card_tree(
 
     frontier = reach([r[0] for r in _ids_where_in(conn, "SELECT id FROM tasks WHERE session_id IN ({marks})", sessions)], "session")
     if conversation and _has_table(conn, "kanban_notify_subs"):
-        # A console card's thread carries its turn's task after the key
-        # (CONSOLE_THREAD_TASK_SEP), so it is matched by that prefix too.
+        # A console card's thread, and an inject card's on an eval install,
+        # carries its turn's task after the key (CONSOLE_THREAD_TASK_SEP), so
+        # it is matched by that prefix too.
         thread_match, thread_args = "s.thread_id = ?", [conversation]
-        if conversation.startswith(CONSOLE_CONVERSATION_PREFIX):
+        if conversation.startswith((CONSOLE_CONVERSATION_PREFIX, INJECT_CONVERSATION_PREFIX)):
             prefix = conversation + CONSOLE_THREAD_TASK_SEP
             thread_match = "(s.thread_id = ? OR substr(s.thread_id, 1, ?) = ?)"
             thread_args = [conversation, len(prefix), prefix]
@@ -9110,8 +14622,12 @@ def stop_session_cards(session_id: str, request_data: Dict[str, Any]) -> Dict[st
     pid never appeared (a worker may still spawn for it), `errors` for a board
     error after the first pass, how many re-scans ran, `truncated` when the set
     was larger than one pass, and `deadline` when the budget ran out. Answers
-    within CARD_STOP_WORST_CASE_S. Calling it again stops nothing new, since
-    an archived card is not open.
+    within CARD_STOP_WORST_CASE_S, or CARD_STOP_JOIN_WORST_CASE_S for a call that
+    joins a running stop. A call while another for the same session
+    and conversation runs, or within CARD_STOP_JOIN_WINDOW_S of one, with no
+    card open in the conversation's tree now, answers with that stop's result marked
+    `joined` (_card_stop_single_flight). Past that, calling it again stops
+    nothing new, since an archived card is not open.
     """
     context_id = str(request_data.get("context_id") or "").strip()
     conversation = str(request_data.get("conversation") or "").strip()
@@ -9123,8 +14639,166 @@ def stop_session_cards(session_id: str, request_data: Dict[str, Any]) -> Dict[st
         raise HTTPException(status_code=400, detail="conversation or context_id is too long")
     if session_id != _conversation_session_id(context_id):
         raise HTTPException(status_code=400, detail="context_id is not this session's")
+    return _card_stop_single_flight(
+        session_id, conversation, lambda deadline: _stop_session_cards_now(session_id, conversation, deadline)
+    )
 
-    budget = _Budget()
+
+# A conversation's card stop is single-flight (#5528). With the gateway's
+# card-stop control armed, a typed console or MCP stop runs two stops on one
+# session at once: the control's and the hermes-bridge's cancel archive. The
+# second to arrive would find the cards archived and answer "stopped 0", and
+# the caller would read the two answers as contradicting each other. So a stop
+# that arrives while one for the same session and conversation is running
+# waits for it, and one that arrives within CARD_STOP_JOIN_WINDOW_S of a
+# finished stop looks at it; either answers with that stop's result, marked
+# `joined`, only when the result is complete (nothing failed, pending,
+# unresolved, past the deadline or truncated) and no card in the
+# conversation's tree is open now. A complete stop left nothing open, so an
+# open card is one filed since: real new work, which gets a fresh stop, as
+# does anything a partial stop may have left running. Read by status, not by
+# created_at, whose whole-second stamps can't tell a card filed just before
+# the stop from one filed just after. Anything uncertain scans afresh.
+CARD_STOP_JOIN_WINDOW_S = 60.0
+
+
+class _CardStopFlight:
+    """One stop for a (session, conversation): its result or error, and when
+    it ended."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.finished_at: Optional[float] = None  # monotonic
+        self.result: Optional[Dict[str, Any]] = None
+        self.error: Optional[HTTPException] = None
+
+
+_card_stop_flights_lock = threading.Lock()
+_card_stop_flights: Dict[tuple, _CardStopFlight] = {}
+
+
+def _joined(flight: _CardStopFlight) -> Dict[str, Any]:
+    if flight.error is not None:
+        raise flight.error
+    out = dict(flight.result or {})
+    out["joined"] = True
+    return out
+
+
+def _card_stop_result_complete(result: Optional[Dict[str, Any]]) -> bool:
+    """Whether a stop's result can stand in for another stop: everything it
+    found stopped or settled, nothing failed, pending, unresolved or past the
+    deadline, and the set not truncated. A partial stop is never reused."""
+    if not result:
+        return False
+    return not (
+        result.get("failed")
+        or result.get("pending")
+        or result.get("unresolved")
+        or result.get("errors")
+        or result.get("deadline")
+        or result.get("truncated")
+    )
+
+
+def _card_stop_reusable(flight: _CardStopFlight, session_id: str, conversation: str) -> bool:
+    """A finished flight's result answers this call only when it is complete
+    and no card in the conversation's tree is open now (CARD_STOP_JOIN_WINDOW_S's
+    comment); anything else needs a fresh stop (fail closed)."""
+    return (
+        flight.error is None
+        and _card_stop_result_complete(flight.result)
+        and not _card_stop_tree_has_open_card(session_id, conversation)
+    )
+
+
+def _card_stop_single_flight(session_id: str, conversation: str, run) -> Dict[str, Any]:
+    # One deadline for the whole call, so a call that joins a running stop
+    # and then has to stop for itself still answers within
+    # CARD_STOP_JOIN_WORST_CASE_S: run(deadline) gets what is left of it.
+    deadline = _card_stop_clock() + CARD_STOP_DEADLINE_S
+    key = (session_id, conversation)
+    with _card_stop_flights_lock:
+        flight = _card_stop_flights.get(key)
+        recent = (
+            flight
+            if flight is not None
+            and flight.done.is_set()
+            and flight.finished_at is not None
+            and time.monotonic() - flight.finished_at < CARD_STOP_JOIN_WINDOW_S
+            else None
+        )
+    if recent is not None and _card_stop_reusable(recent, session_id, conversation):
+        return _joined(recent)
+    # Register this stop, unless one is running for the conversation: then
+    # wait for it and take its answer only if it is reusable, else register
+    # afresh. Checked and registered under one lock, so two callers that
+    # arrive together never both scan. Bounded: a racing stop is joined at
+    # most twice before this call scans for itself regardless.
+    for attempt in range(3):
+        own: Optional[_CardStopFlight] = _CardStopFlight()
+        with _card_stop_flights_lock:
+            racing = _card_stop_flights.get(key)
+            if attempt < 2 and racing is not None and not racing.done.is_set():
+                own = None
+            else:
+                _card_stop_flights[key] = own
+                # Bounded: drop finished flights past the window.
+                now = time.monotonic()
+                for k in [
+                    k
+                    for k, f in _card_stop_flights.items()
+                    if f.finished_at is not None and now - f.finished_at >= CARD_STOP_JOIN_WINDOW_S
+                ]:
+                    del _card_stop_flights[k]
+        if own is not None:
+            break
+        # Waited on until this call's own deadline, plus the slack a busy
+        # board connection adds; a stop still running past that (it can't
+        # be, but a wedged board connection is not ours to trust) gets this
+        # call a 503 rather than a longer wait.
+        wait = max(0.0, deadline - _card_stop_clock()) + CARD_STOP_BUSY_TIMEOUT_S + 1.0
+        if not racing.done.wait(wait):
+            raise HTTPException(status_code=503, detail="a card stop for this conversation is still running")
+        if _card_stop_reusable(racing, session_id, conversation):
+            return _joined(racing)
+    try:
+        own.result = run(deadline)
+        return own.result
+    except HTTPException as exc:
+        own.error = exc
+        raise
+    except Exception:
+        own.error = HTTPException(status_code=500, detail="the card stop failed")
+        raise
+    finally:
+        own.finished_at = time.monotonic()
+        own.done.set()
+
+
+def _card_stop_tree_has_open_card(session_id: str, conversation: str) -> bool:
+    """Whether the conversation's card tree holds a card that is not done or
+    archived (CARD_STOP_SETTLED_STATUSES). Any failure to read it, or a tree
+    too large to read whole, answers True, so the caller scans afresh."""
+    board = _kanban_db_path()
+    if not os.path.isfile(board):
+        return False
+    try:
+        _, connect_tracked = _hermes_kanban()
+        conn = _card_stop_connect(connect_tracked, board)
+        with closing(conn):
+            sessions = [session_id, *_compression_descendants(session_id)]
+            tree = _collect_card_tree(conn, sessions, session_id, conversation, _Budget())
+    except Exception:
+        return True
+    if tree.truncated:
+        return True  # a tree too large to read whole may hold an open card
+    return any(card.get("status") not in CARD_STOP_SETTLED_STATUSES for card in tree.cards.values())
+
+def _stop_session_cards_now(session_id: str, conversation: str, deadline: Optional[float] = None) -> Dict[str, Any]:
+    """One stop of the conversation's cards: the route's body, run through
+    _card_stop_single_flight, on the call's deadline (_Budget)."""
+    budget = _Budget(deadline)
     result: Dict[str, Any] = {
         "session_id": session_id,
         "board": False,
@@ -9329,8 +15003,9 @@ def stop_session_cards(session_id: str, request_data: Dict[str, Any]) -> Dict[st
 # Retry and Drop on the board-health card (kanban_board_health.py,
 # board_health_card.py). Each row of the stuck-task card carries the ids of
 # the cards it stands for, and a tap on either button reaches here: from the
-# Slack adapter's click handler under today (slack_ux_clicks.py), and from the
-# gateway through the hermes-bridge's board route under next
+# Hermes Slack UX's click handler (slack_ux_clicks.py), which the image still
+# carries, and from the
+# gateway through the hermes-bridge's board route
 # (a2a/hermes-bridge/board.go). Who may press is decided before this call, by
 # whichever of the two the click came through; this route checks the card.
 #
@@ -9388,6 +15063,10 @@ def _board_action_one(kanban_db, conn: sqlite3.Connection, action: str, task_id:
 def board_action(request_data: Dict[str, Any]) -> Dict[str, Any]:
     """Retry or Drop the stuck cards one row of the board-health card names; see the section comment.
 
+    An ``action`` of ``dial.level``, ``dial.request`` or ``dial.stop`` is the
+    autonomy dial's instead (``dial_state.handle``), answered ``{action, ok,
+    message}``.
+
     Body: ``action`` (``retry`` or ``drop``), ``tasks`` (the row's card ids)
     and ``by`` (who pressed, logged). Answers each card's ``outcome``:
     ``done``, ``moved`` (no longer blocked: someone or something got there
@@ -9396,6 +15075,10 @@ def board_action(request_data: Dict[str, Any]) -> Dict[str, Any]:
     card ``gone``.
     """
     action = str(request_data.get("action") or "").strip().lower()
+    if action in dial_state.ACTIONS:
+        # The autonomy dial's taps (dial_state.handle): the switch, the admin
+        # check, the record, the broker and the sandbox are all its own.
+        return dial_state.handle(action, request_data)
     tasks = request_data.get("tasks")
     by = str(request_data.get("by") or "").strip()[:BOARD_ACTION_BY_MAX_CHARS]
     if action not in BOARD_ACTIONS:
@@ -9473,6 +15156,13 @@ def _findings_write(operation, *args, **kwargs) -> Any:
     except findings_queue.FindingError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     except findings_queue.FindingNotFound as exc:
+        if isinstance(exc, findings_queue.FindingOfOtherSource):
+            # The caller gets the answer of a row that is not there. The two
+            # values of this line are the row's own, read from the queue.
+            logger.warning(
+                "findings: a verb on %s was refused: the row is of source %s, and the caller named another source",
+                *exc.args,
+            )
         raise HTTPException(status_code=404, detail=f"no finding {exc.args[0]!r}") from None
     except sqlite3.OperationalError as exc:
         # `database is locked`, once the 5s budget is spent. Retryable, and 503
@@ -9480,7 +15170,29 @@ def _findings_write(operation, *args, **kwargs) -> Any:
         raise HTTPException(status_code=503, detail=f"the findings queue is busy: {exc}") from None
 
 
-@app.post("/v1/findings", dependencies=[Depends(verify_api_key)])
+def _findings_held_source(source: list[str] = Query(default=[])) -> str | None:
+    """The one source a caller holds a verb with a finding id to, or None when it names none.
+
+    The state homes design (docs/designs/platform-as-profile-state-homes.md,
+    question 5) holds such a verb to the one source of its caller, with the
+    check in Session KV (`findings_queue._held_finding`). The caller names the
+    source as the query parameter `source`. The check holds a verb only when
+    its caller names a source. The write route of the broker is not built: it
+    has to name the source of the stream's row on each call, and the design's
+    findings listener, in front of these routes, has to pass the parameter.
+
+    Only the exact name `source` is read. A parameter of another name
+    (`Source`, `sources`) names no source, and the verb is then not held. A
+    `source` that is there two times is refused, so it does not matter which
+    of the two values a layer in front reads. An empty value goes to the
+    queue, which refuses it: an empty `source` does not turn the hold off.
+    """
+    if len(source) > 1:
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="source is named more than one time")
+    return source[0] if source else None
+
+
+@app.post("/v1/findings", dependencies=[Depends(verify_findings_key)])
 def register_findings(body: Dict[str, Any]) -> Dict[str, Any]:
     """Upsert a batch of findings under §5.2's per-state rules.
 
@@ -9517,13 +15229,41 @@ def get_board() -> Dict[str, Any]:
         raise HTTPException(status_code=503, detail=f"the board could not be read: {exc}") from None
 
 
-@app.get("/v1/findings/ranked", dependencies=[Depends(verify_api_key)])
+@app.post("/v1/kanban/session-cards", dependencies=[Depends(verify_api_key)])
+def post_kanban_session_cards(body: Dict[str, Any]) -> Dict[str, Any]:
+    """A session's cards for the Hermes bridge's card wait.
+
+    A POST so the tracked ids travel in the body. The whole answer, and what
+    each status means, is `kanban_session_cards.answer`.
+    """
+    status, payload = kanban_session_cards.answer(_kanban_db_path(), body)
+    if status != kanban_session_cards.STATUS_OK:
+        raise HTTPException(status_code=status, detail=payload["detail"])
+    return payload
+
+
+@app.get("/v1/post-merge/clean-merges", dependencies=[Depends(verify_api_key)])
+def get_clean_merges(repo: str = "") -> Dict[str, Any]:
+    """Clean merges per repository, kind of fix and environment (`clean_merges.py`), for the offer and the dial.
+
+    `repo` narrows the answer to one repository. A database that cannot be read,
+    or a records table without a column the count needs, is a 503, never zero
+    clean merges.
+    """
+    try:
+        with closing(_read_only(SESSION_KV_DB_PATH)) as conn:
+            return clean_merges.track_record(conn, datetime.now(timezone.utc), repo=repo.strip() or None)
+    except (sqlite3.Error, clean_merges.SchemaIncomplete) as exc:
+        raise HTTPException(status_code=503, detail=f"the post-merge records could not be read: {exc}") from None
+
+
+@app.get("/v1/findings/ranked", dependencies=[Depends(verify_findings_key)])
 def get_ranked_findings() -> Dict[str, Any]:
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         return {"findings": findings_queue.ranked_findings(conn)}
 
 
-@app.get("/v1/findings", dependencies=[Depends(verify_api_key)])
+@app.get("/v1/findings", dependencies=[Depends(verify_findings_key)])
 def get_findings(
     cluster: str = "", state: str = "", severity: str = "", limit: int = 200, project: str = "", check_prefix: str = ""
 ) -> Dict[str, Any]:
@@ -9535,12 +15275,15 @@ def get_findings(
     return {"findings": findings}
 
 
-@app.post("/v1/findings/{finding_id}/surfaced", dependencies=[Depends(verify_api_key)])
-def mark_finding_surfaced(finding_id: str, body: Dict[str, Any] | None = None) -> Dict[str, Any]:
+@app.post("/v1/findings/{finding_id}/surfaced", dependencies=[Depends(verify_findings_key)])
+def mark_finding_surfaced(
+    finding_id: str, body: Dict[str, Any] | None = None, source: str | None = Depends(_findings_held_source)
+) -> Dict[str, Any]:
     """After the send. `publisher`, `added_class` and `run` are sent by a paced publisher alone (§7.2).
 
     The MCP tool sends none of them, so a finding a model names in answer to a pull
-    is counted as named but never as shown.
+    is counted as named but never as shown. `?source=<source>` holds the verb to a row of
+    that source (`_findings_held_source`).
     """
     body = body or {}
     return _findings_write(
@@ -9551,12 +15294,13 @@ def mark_finding_surfaced(finding_id: str, body: Dict[str, Any] | None = None) -
         str(body.get("publisher") or ""),
         str(body.get("added_class") or ""),
         str(body.get("run") or ""),
+        source=source,
     )
 
 
-@app.get("/v1/findings/additions", dependencies=[Depends(verify_api_key)])
+@app.get("/v1/findings/additions", dependencies=[Depends(verify_findings_key)])
 def get_finding_additions(day: str = "") -> Dict[str, Any]:
-    """Items added on a UTC day (default today) by class, across every state (§7.2)."""
+    """Items added on a UTC day (default today) by class, and the line of each, across every state (§7.2)."""
     day = day or datetime.now(timezone.utc).date().isoformat()
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
@@ -9565,21 +15309,31 @@ def get_finding_additions(day: str = "") -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
-@app.patch("/v1/findings/{finding_id}", dependencies=[Depends(verify_api_key)])
-def patch_finding(finding_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    """The three human transitions (§3.2), the early end of a snooze, and PR reconciliation."""
-    return _findings_write(findings_queue.patch_finding, finding_id, body)
+@app.patch("/v1/findings/{finding_id}", dependencies=[Depends(verify_findings_key)])
+def patch_finding(
+    finding_id: str, body: Dict[str, Any], source: str | None = Depends(_findings_held_source)
+) -> Dict[str, Any]:
+    """The three human transitions (§3.2), the early end of a snooze, and PR reconciliation.
+
+    `?source=<source>` holds the verb to a row of that source (`_findings_held_source`).
+    """
+    return _findings_write(findings_queue.patch_finding, finding_id, body, source=source)
 
 
-@app.post("/v1/findings/expire-snoozes", dependencies=[Depends(verify_api_key)])
+@app.post("/v1/findings/expire-snoozes", dependencies=[Depends(verify_findings_key)])
 def expire_finding_snoozes() -> Dict[str, Any]:
     """Return every finding whose `snoozed_until` has lapsed to `surfaced` (§3.2)."""
     return {"expired": _findings_write(findings_queue.expire_snoozes)}
 
 
-@app.post("/v1/findings/{finding_id}/verified", dependencies=[Depends(verify_api_key)])
-def record_finding_verification(finding_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    """§7.4's three outcomes: still_failing, resolved, unverifiable."""
+@app.post("/v1/findings/{finding_id}/verified", dependencies=[Depends(verify_findings_key)])
+def record_finding_verification(
+    finding_id: str, body: Dict[str, Any], source: str | None = Depends(_findings_held_source)
+) -> Dict[str, Any]:
+    """§7.4's three outcomes: still_failing, resolved, unverifiable.
+
+    `?source=<source>` holds the verb to a row of that source (`_findings_held_source`).
+    """
     return _findings_write(
         findings_queue.record_verification,
         finding_id,
@@ -9587,10 +15341,11 @@ def record_finding_verification(finding_id: str, body: Dict[str, Any]) -> Dict[s
         str(body.get("observed") or ""),
         body.get("rubric"),
         bool(body.get("object_missing")),
+        source=source,
     )
 
 
-@app.get("/v1/findings/publication/{publisher}", dependencies=[Depends(verify_api_key)])
+@app.get("/v1/findings/publication/{publisher}", dependencies=[Depends(verify_findings_key)])
 def get_queue_publication(publisher: str) -> Dict[str, Any]:
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         row = findings_queue.get_publication(conn, publisher)
@@ -9599,7 +15354,7 @@ def get_queue_publication(publisher: str) -> Dict[str, Any]:
     return row
 
 
-@app.put("/v1/findings/publication/{publisher}", dependencies=[Depends(verify_api_key)])
+@app.put("/v1/findings/publication/{publisher}", dependencies=[Depends(verify_findings_key)])
 def put_queue_publication(publisher: str, body: Dict[str, Any]) -> Dict[str, Any]:
     return _findings_write(findings_queue.put_publication, publisher, body)
 

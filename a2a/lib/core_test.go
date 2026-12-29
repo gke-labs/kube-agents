@@ -16,6 +16,7 @@ import (
 // good and only the client's own record of it can bring it back. Without
 // resubscribeCore the request below is never answered.
 func TestSubscribeCoreSurvivesARebuild(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s1 := runJetStreamServer(t, -1, dir, nil)
 	port := serverPort(s1)
@@ -24,7 +25,7 @@ func TestSubscribeCoreSurvivesARebuild(t *testing.T) {
 	capture := &logCapture{}
 	ctx := testCtx(t)
 	c, err := Connect(ctx, url, WithName("core-rebuild"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -42,7 +43,10 @@ func TestSubscribeCoreSurvivesARebuild(t *testing.T) {
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port while the server is down, so no other server takes it (#8931).
+	release := holdPort(t, port)
 	waitFor(t, 10e9, "terminal close logged", func() bool { return capture.contains("nats connection closed") })
+	release()
 	s2 := runJetStreamServer(t, port, dir, nil)
 	t.Cleanup(s2.Shutdown)
 	waitFor(t, 15e9, "rebuild completes", func() bool { return c.rebuilds.Load() == 1 })
@@ -63,6 +67,7 @@ func TestSubscribeCoreSurvivesARebuild(t *testing.T) {
 // Stop takes the subscription out of the rebuild set, so a stopped listener
 // does not come back to life on the next rebuild.
 func TestSubscribeCoreStopLeavesTheRebuildSet(t *testing.T) {
+	t.Parallel()
 	s := runJetStreamServer(t, -1, t.TempDir(), nil)
 	ctx := testCtx(t)
 	c, err := Connect(ctx, clientURL(s), WithName("core-stop"))
@@ -87,6 +92,7 @@ func TestSubscribeCoreStopLeavesTheRebuildSet(t *testing.T) {
 // binding. Re-binding without releasing is how a rebuild that re-dials while
 // the old connection is still up would double every delivery.
 func TestARebindReleasesTheEarlierBinding(t *testing.T) {
+	t.Parallel()
 	s := runJetStreamServer(t, -1, t.TempDir(), nil)
 	ctx := testCtx(t)
 	c, err := Connect(ctx, clientURL(s), WithName("core-rebind"))
@@ -123,6 +129,7 @@ func TestARebindReleasesTheEarlierBinding(t *testing.T) {
 // JetStream, so a stream that has not recovered (here, a server with no
 // JetStream at all) must not hold them unbound on a live connection.
 func TestARebuildBindsCoreSubscriptionsBeforeDurables(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s1 := runJetStreamServer(t, -1, dir, nil)
 	port := serverPort(s1)
@@ -131,7 +138,7 @@ func TestARebuildBindsCoreSubscriptionsBeforeDurables(t *testing.T) {
 	capture := &logCapture{}
 	ctx := testCtx(t)
 	c, err := Connect(ctx, clientURL(s1), WithName("core-first"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -150,7 +157,10 @@ func TestARebuildBindsCoreSubscriptionsBeforeDurables(t *testing.T) {
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port while the server is down, so no other server takes it (#8931).
+	release := holdPort(t, port)
 	waitFor(t, 10e9, "terminal close logged", func() bool { return capture.contains("nats connection closed") })
+	release()
 	s2 := runJetStreamServer(t, port, dir, func(o *natsserver.Options) { o.JetStream = false })
 	t.Cleanup(s2.Shutdown)
 	waitFor(t, 15e9, "the durable's re-subscribe failing", func() bool {
@@ -170,6 +180,7 @@ func TestARebuildBindsCoreSubscriptionsBeforeDurables(t *testing.T) {
 // A stopped core subscription in a rebuild's snapshot is skipped, not logged
 // as re-subscribed: nothing is bound for it.
 func TestARebuildSkipsAStoppedCoreSubscription(t *testing.T) {
+	t.Parallel()
 	s := runJetStreamServer(t, -1, t.TempDir(), nil)
 	capture := &logCapture{}
 	ctx := testCtx(t)

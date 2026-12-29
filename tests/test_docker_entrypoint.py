@@ -722,6 +722,49 @@ class ConfigBackfillTest(unittest.TestCase):
         )
 
 
+class ChatTemplateToolLockdownTest(unittest.TestCase):
+    """The tool lockdown the front-door chat profile ships with, per platform key.
+
+    `platform_toolsets` in agents/chat/config.yaml is the list Hermes resolves for the
+    platform a session arrived on. A key absent from it falls back to that platform's
+    base bundle, which leaves `agent.disabled_toolsets` as the only thing between a
+    message on that platform and the tools the image carries. The entrypoint seeds and
+    back-fills the live config from this template (step 2d), so what the template pins
+    is what a fresh install's front door starts with.
+    """
+
+    # The delegation surface: route the ask, file the card, and the memory provider.
+    _DELEGATION_SURFACE = ["kanban", "mcp-router", "memory"]
+    # The keys the template must pin: the CLI, the API server the A2A bridge posts to,
+    # and the two chat platforms the default profile can run itself.
+    _REQUIRED_PLATFORMS = ("cli", "api_server", "google_chat", "teams")
+
+    def setUp(self):
+        self.template = yaml.safe_load(_CHAT_TEMPLATE.read_text(encoding="utf-8"))
+        self.pins = self.template["platform_toolsets"]
+
+    def test_teams_is_pinned_to_the_delegation_surface(self):
+        """Microsoft Teams ingress resolves under `teams`; without the pin it would take
+        the base bundle."""
+        self.assertEqual(sorted(self.pins.get("teams", [])), self._DELEGATION_SURFACE)
+
+    def test_every_pinned_platform_carries_the_same_surface(self):
+        """One surface whichever platform the message came from: a required key that is
+        dropped, or any key given a wider list, is the same hole on that platform. A new
+        key pinned to the same surface is fine."""
+        self.assertEqual(set(self._REQUIRED_PLATFORMS) - set(self.pins), set())
+        for platform, toolsets in self.pins.items():
+            with self.subTest(platform=platform):
+                # Sorted, not a set: the order is incidental, a duplicate is not.
+                self.assertEqual(sorted(toolsets), self._DELEGATION_SURFACE)
+
+    def test_no_pinned_toolset_is_also_disabled(self):
+        """`agent.disabled_toolsets` is subtracted last, so a toolset on both lists nets
+        to off; for `memory` that hides the provider's tools from the model."""
+        disabled = set(self.template["agent"]["disabled_toolsets"])
+        self.assertEqual(disabled & set(self._DELEGATION_SURFACE), set())
+
+
 class RemoteMcpUserAgentRepairTest(unittest.TestCase):
     """The in-place repair of the remote MCP User-Agent in a profile's live config.yaml.
 
@@ -1201,6 +1244,230 @@ class RemoteMcpUserAgentRepairTest(unittest.TestCase):
         # container, and must not choose where the audit plugin code comes from.
         self.assertEqual(shipped["CLUSTER_SHARED_PLUGINS"], f'CLUSTER_SHARED_PLUGINS="{default}"')
 
+    def _cluster_loop_fixture(self, root):
+        """A cluster template, the scripts the loop runs, one scaffolded profile, and the loop's script.
+
+        The scaffold scripts land where the loop's fallback looks for them, the boot
+        stamp script included, so the stamp runs as it does in the pod.
+        """
+        template_dir = root / "cluster-template"
+        template_dir.mkdir()
+        shutil.copy(self._CLUSTER_TEMPLATE, template_dir / "config.yaml")
+        (template_dir / "SOUL.md").write_text("persona\n", encoding="utf-8")
+        scripts_dir = root / "data" / "scripts"
+        scripts_dir.mkdir(parents=True)
+        for script_name in (
+            "cluster_agent_profile.py",
+            "sandbox_exec.py",
+            "gke_endpoint.py",
+            "profile_scaffold.py",
+            "cluster_boot_stamp.py",
+        ):
+            shutil.copy(_REPO / "agents" / "platform" / "scripts" / script_name, scripts_dir / script_name)
+        profile = root / "data" / "profiles" / "cluster-p-c-us-central1"
+        profile.mkdir(parents=True)
+        (profile / "config.yaml").write_text(
+            yaml.safe_dump(self._scaffolded_cluster_profile(self._OLD_HEADER), sort_keys=False),
+            encoding="utf-8",
+        )
+        venv = root / "install" / ".venv" / "bin"
+        venv.mkdir(parents=True)
+        wrapper = venv / "python3"
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+        script = "set -e\n" + _extract_readonly("OLD_SHIPPED_STALE_TIMEOUT_SECONDS") + "\n"
+        script += _extract_readonly("CLUSTER_BOOT_STAMP_FILE") + "\n"
+        for name in _CLUSTER_LOOP_FUNCTIONS:
+            script += _extract_shell_function(name) + "\n"
+        script += _extract_shell_block('if [ -d "$CLUSTER_TEMPLATE" ]; then')
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "CLUSTER_TEMPLATE": str(template_dir),
+            "TARGET_DIR": str(root / "data"),
+            "INSTALL_DIR": str(root / "install"),
+            "SCAFFOLD": str(scripts_dir / "profile_scaffold.py"),
+        }
+        return template_dir, profile, script, env
+
+    def test_the_cluster_loop_skips_a_home_it_stamped_until_the_image_changes(self):
+        """The boot stamp: one full pass per image per home, not one per start.
+
+        The first start runs the whole pass and leaves the stamp. The second start on
+        the same inputs skips the home, which a hand edit to SOUL.md proves: the loop
+        would have overwritten it. A change to any input the loop reads, here the
+        template, makes the home stale again, and the pass repairs the edit.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            template_dir, profile, script, env = self._cluster_loop_fixture(root)
+            stamp = profile / ".scaffold-stamp"
+
+            def start():
+                proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=120, env=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("WARN", proc.stderr)
+                return proc
+
+            first = start()
+            self.assertIn("1 refreshed from the image, 0 current", first.stdout)
+            self.assertTrue(stamp.is_file(), "a clean pass left no stamp")
+            digest = stamp.read_text(encoding="utf-8").strip()
+            self.assertTrue(digest, "the stamp is empty")
+            persona = (profile / "SOUL.md").read_text(encoding="utf-8")
+            self.assertIn("## Target Cluster Identity", persona)
+            self.assertEqual(sorted(p.name for p in profile.glob(".scaffold-stamp*")), [".scaffold-stamp"],
+                             "the stamp's temporary file was left behind")
+
+            (profile / "SOUL.md").write_text("hand edit\n", encoding="utf-8")
+            second = start()
+            self.assertIn("0 refreshed from the image, 1 current", second.stdout)
+            self.assertEqual((profile / "SOUL.md").read_text(encoding="utf-8"), "hand edit\n",
+                             "a current home was refreshed anyway")
+            self.assertEqual(stamp.read_text(encoding="utf-8").strip(), digest)
+
+            (template_dir / "SOUL.md").write_text("persona v2\n", encoding="utf-8")
+            third = start()
+            self.assertIn("1 refreshed from the image, 0 current", third.stdout)
+            self.assertIn("persona v2", (profile / "SOUL.md").read_text(encoding="utf-8"))
+            self.assertNotEqual(stamp.read_text(encoding="utf-8").strip(), digest,
+                                "the stamp did not follow the template")
+
+    def test_a_pass_that_warned_is_not_stamped(self):
+        """A home one step could not finish is refreshed again next start.
+
+        The cron back-fill is made to fail: the scaffold script the loop is pointed at
+        exits non-zero. The rest of the pass still runs, the WARN is still printed, and
+        no stamp is written, so the next start does not read the home as current.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _, profile, script, env = self._cluster_loop_fixture(root)
+            (profile / "cron").mkdir()
+            (profile / "cron" / "jobs.json").write_text("[]\n", encoding="utf-8")
+            failing = root / "failing_scaffold.py"
+            failing.write_text("raise SystemExit(1)\n", encoding="utf-8")
+            env["SCAFFOLD"] = str(failing)
+            proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("WARN: failed to backfill risk tier", proc.stderr)
+            self.assertIn("1 refreshed from the image, 0 current", proc.stdout)
+            self.assertFalse((profile / ".scaffold-stamp").exists(), "a pass that warned was stamped")
+            self.assertEqual([p.name for p in profile.glob(".scaffold-stamp*")], [])
+            self.assertIn("## Target Cluster Identity", (profile / "SOUL.md").read_text(encoding="utf-8"),
+                          "the failed step stopped the rest of the pass")
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores the read-only fixture")
+    def test_a_home_the_loop_cannot_write_into_warns_and_is_not_stamped(self):
+        """The persona copy used to fail silently; with the stamp, silence would mean current.
+
+        A read-only SOUL.md in a directory this user cannot write into (`cp -f` can
+        neither truncate it nor replace it) fails the first step of the pass and leaves
+        the identity stamp nothing to write into. Both have to be said and have to keep
+        the home off the stamp, or the home would not be revisited until the image changed.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _, profile, script, env = self._cluster_loop_fixture(root)
+            (profile / "SOUL.md").write_text("old persona\n", encoding="utf-8")
+            (profile / "SOUL.md").chmod(0o444)
+            profile.chmod(0o555)
+            try:
+                proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=120, env=env)
+            finally:
+                profile.chmod(0o755)
+                (profile / "SOUL.md").chmod(0o644)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("WARN: could not copy SOUL.md from the image", proc.stderr)
+            self.assertIn("SOUL.md is not writable; its cluster identity was not stamped", proc.stderr)
+            self.assertEqual((profile / "SOUL.md").read_text(encoding="utf-8"), "old persona\n")
+            self.assertFalse((profile / ".scaffold-stamp").exists(), "a home the pass could not refresh was stamped")
+
+    def test_a_cron_store_the_back_fill_cannot_read_is_not_stamped(self):
+        """The shipped back-fill, not a stand-in: a store it cannot parse fails the step.
+
+        `profile_scaffold.py --backfill-cron` used to exit zero whatever it could do;
+        with the stamp that read a malformed `jobs.json` as back-filled. The step now
+        exits non-zero for a store it could not read or rewrite, the loop's WARN names
+        it, and the home is refreshed again next start.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _, profile, script, env = self._cluster_loop_fixture(root)
+            (profile / "cron").mkdir()
+            (profile / "cron" / "jobs.json").write_text("{not json", encoding="utf-8")
+            proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("WARN: could not read cron store", proc.stderr)
+            self.assertIn("WARN: failed to backfill risk tier", proc.stderr)
+            self.assertIn("1 refreshed from the image, 0 current", proc.stdout)
+            self.assertFalse((profile / ".scaffold-stamp").exists(), "a store the back-fill could not read was stamped")
+            self.assertEqual((profile / "cron" / "jobs.json").read_text(encoding="utf-8"), "{not json")
+
+    def test_a_profile_whose_config_has_no_identity_is_not_stamped(self):
+        """The persona copy blanks SOUL.md; a profile the stamp cannot re-identify must not read as current.
+
+        `stamp-soul` used to return quietly when `config.yaml` carried no readable
+        `cluster_identity`, leaving the blank template in place. It exits non-zero now,
+        the loop says so, and the home stays off the stamp until the identity is back.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _, profile, script, env = self._cluster_loop_fixture(root)
+            config = yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8"))
+            del config["cluster_identity"]
+            (profile / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+            proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("no readable cluster_identity", proc.stderr)
+            self.assertIn("WARN: failed to stamp cluster identity", proc.stderr)
+            self.assertIn("1 refreshed from the image, 0 current", proc.stdout)
+            self.assertNotIn("## Target Cluster Identity", (profile / "SOUL.md").read_text(encoding="utf-8"))
+            self.assertFalse((profile / ".scaffold-stamp").exists(), "a profile with no identity was stamped")
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores the read-only fixture")
+    def test_read_only_config_and_cron_files_inside_a_writable_home_are_not_stamped(self):
+        """A repair stepped over is said, not stamped.
+
+        The config repairs and the cron back-fill are each gated on the file being
+        writable and used to skip it in silence; the persona copy beside them still
+        succeeds, so without a word the pass would look clean. Both files are named,
+        the rest of the pass runs, and no stamp is written.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _, profile, script, env = self._cluster_loop_fixture(root)
+            (profile / "cron").mkdir()
+            (profile / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{"id": "job1"}]}), encoding="utf-8")
+            before = (profile / "config.yaml").read_text(encoding="utf-8")
+            (profile / "config.yaml").chmod(0o444)
+            (profile / "cron" / "jobs.json").chmod(0o444)
+            try:
+                proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=120, env=env)
+            finally:
+                (profile / "config.yaml").chmod(0o644)
+                (profile / "cron" / "jobs.json").chmod(0o644)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("config.yaml is not writable; its config repairs were skipped", proc.stderr)
+            self.assertIn("cron/jobs.json is not writable; its risk tier back-fill was skipped", proc.stderr)
+            self.assertIn("1 refreshed from the image, 0 current", proc.stdout)
+            self.assertIn("## Target Cluster Identity", (profile / "SOUL.md").read_text(encoding="utf-8"),
+                          "the skipped repairs stopped the rest of the pass")
+            self.assertEqual((profile / "config.yaml").read_text(encoding="utf-8"), before)
+            self.assertFalse((profile / ".scaffold-stamp").exists(), "a home with a repair skipped was stamped")
+
+    def test_without_the_stamp_script_every_home_is_refreshed_and_none_is_stamped(self):
+        """The fallback is the loop as it always ran: no digest, no skip, no stamp."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _, profile, script, env = self._cluster_loop_fixture(root)
+            (root / "data" / "scripts" / "cluster_boot_stamp.py").unlink()
+            for _ in range(2):
+                proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=120, env=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("cluster boot stamp unavailable", proc.stdout)
+                self.assertIn("1 refreshed from the image, 0 current", proc.stdout)
+            self.assertFalse((profile / ".scaffold-stamp").exists())
+
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores the read-only fixture")
     def test_a_failed_plugin_refresh_leaves_the_old_file_whole(self):
         """A copy that cannot finish keeps the profile's old module intact, and says so.
@@ -1359,7 +1626,11 @@ class ImageOwnedForceSyncTest(unittest.TestCase):
         lines = _ENTRYPOINT.read_text(encoding="utf-8").splitlines()
         start = next(i for i, line in enumerate(lines) if line.startswith("# 2a. "))
         end = next(i for i in range(start, len(lines)) if lines[i] == "fi")
-        names = ("onboarding/scan_in_progress.md", "onboarding/scan_completed.md")
+        # Every prompt the image ships, so a new one the entrypoint's list does not name fails here.
+        names = sorted(
+            f"onboarding/{p.name}" for p in (_REPO / "agents" / "chat" / "defaults" / "onboarding").glob("*.md")
+        )
+        self.assertIn("onboarding/report_filed.md", names)
         with tempfile.TemporaryDirectory() as tmp:
             image = pathlib.Path(tmp) / "defaults"
             pvc = pathlib.Path(tmp) / "data"
@@ -1380,12 +1651,263 @@ class ImageOwnedForceSyncTest(unittest.TestCase):
             for name in names:
                 self.assertEqual((pvc / name).read_text(encoding="utf-8"), "image\n", name)
 
+    def test_every_plugin_the_image_ships_is_refreshed_from_a_newer_stale_pvc_copy(self):
+        # Step 2's cp -ru skips a destination that looks newer, so a rollback, or a roll to
+        # an image built earlier than the volume's files, kept the previous image's plugin
+        # code live beside the new image's scripts. Every plugin directory the image ships
+        # is force-synced; the pinned external plugin and the top-level files are not, and
+        # a plugin's own runtime state on the volume survives the copy.
+        shipped = sorted(
+            p.name
+            for p in (_REPO / "agents" / "chat" / "defaults" / "plugins").iterdir()
+            if p.is_dir() and not p.name.startswith((".", "_"))
+        )
+        self.assertIn("chat_metrics", shipped)
+        # The pinned list is the set of plugins the Dockerfile installs from outside this
+        # repository, read from its `hermes plugins install` lines rather than pinned here.
+        dockerfile = (_REPO / "deploy" / "docker" / "Dockerfile").read_text(encoding="utf-8")
+        installed = re.findall(r"hermes plugins install\s+(?:--\S+\s+\S+\s+)*(\S+)", dockerfile)
+        installed = sorted({name.rsplit("/", 1)[-1] for name in installed})
+        self.assertEqual(installed, ["hermes_otel"], "the Dockerfile's external plugins changed; update PINNED_EXTERNAL_PLUGINS")
+        pinned = re.fullmatch(r'readonly PINNED_EXTERNAL_PLUGINS="([^"]*)"', _extract_readonly("PINNED_EXTERNAL_PLUGINS")).group(1).split()
+        self.assertEqual(sorted(pinned), installed)
+        external = "hermes_otel"
+        with tempfile.TemporaryDirectory() as tmp:
+            image = pathlib.Path(tmp) / "defaults"
+            pvc = pathlib.Path(tmp) / "data"
+            future = time.time() + 3600
+            for name in shipped + [external]:
+                (image / "plugins" / name).mkdir(parents=True)
+                (image / "plugins" / name / "plugin.py").write_text("image\n", encoding="utf-8")
+                (pvc / "plugins" / name).mkdir(parents=True)
+                (pvc / "plugins" / name / "plugin.py").write_text("stale\n", encoding="utf-8")
+                (pvc / "plugins" / name / "live.db").write_text("state\n", encoding="utf-8")
+                os.utime(pvc / "plugins" / name / "plugin.py", (future, future))
+            (image / "plugins" / ".install-metadata.json").write_text("image\n", encoding="utf-8")
+            (pvc / "plugins" / ".install-metadata.json").write_text("volume\n", encoding="utf-8")
+            subprocess.run(
+                ["bash", "-c", _plugin_refresh_block(image)],
+                env={**os.environ, "TARGET_DIR": str(pvc)},
+                check=True,
+                timeout=30,
+            )
+            for name in shipped:
+                self.assertEqual((pvc / "plugins" / name / "plugin.py").read_text(encoding="utf-8"), "image\n", name)
+                self.assertEqual((pvc / "plugins" / name / "live.db").read_text(encoding="utf-8"), "state\n", name)
+            self.assertEqual((pvc / "plugins" / external / "plugin.py").read_text(encoding="utf-8"), "stale\n")
+            self.assertEqual((pvc / "plugins" / ".install-metadata.json").read_text(encoding="utf-8"), "volume\n")
+
+    def test_a_failed_plugin_refresh_in_step_2b_leaves_the_old_file_whole(self):
+        # Replicas share the volume, so a file is copied to a temporary name and renamed over
+        # its target: a plugin folder the copy cannot write into keeps its old module whole,
+        # no temporary file is left behind, and the next plugin is still refreshed.
+        with tempfile.TemporaryDirectory() as tmp:
+            image = pathlib.Path(tmp) / "defaults"
+            pvc = pathlib.Path(tmp) / "data"
+            for name in ("agent_roster", "chat_metrics"):
+                (image / "plugins" / name).mkdir(parents=True)
+                (image / "plugins" / name / "plugin.py").write_text("image\n", encoding="utf-8")
+                (pvc / "plugins" / name).mkdir(parents=True)
+                (pvc / "plugins" / name / "plugin.py").write_text("stale\n", encoding="utf-8")
+            if os.geteuid() == 0:
+                self.skipTest("root writes into a read-only directory")
+            (pvc / "plugins" / "agent_roster").chmod(0o555)
+            try:
+                proc = subprocess.run(
+                    ["bash", "-c", "set -e\n" + _plugin_refresh_block(image) + "\necho reached-the-next-step"],
+                    env={**os.environ, "TARGET_DIR": str(pvc)},
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                kept = (pvc / "plugins" / "agent_roster" / "plugin.py").read_text(encoding="utf-8")
+                leftovers = sorted(p.name for p in (pvc / "plugins" / "agent_roster").iterdir() if ".refresh." in p.name)
+                refreshed = (pvc / "plugins" / "chat_metrics" / "plugin.py").read_text(encoding="utf-8")
+            finally:
+                (pvc / "plugins" / "agent_roster").chmod(0o755)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("reached-the-next-step", proc.stdout)
+        self.assertIn("WARN: could not refresh", proc.stderr)
+        # The volume had a copy, so the warning says that it is kept, not that the plugin is missing.
+        self.assertIn("keeps the previous image's copy", proc.stderr)
+        self.assertNotIn("is missing", proc.stderr)
+        self.assertEqual(kept, "stale\n", "a failed copy did not leave the old module whole")
+        self.assertEqual(leftovers, [], "a failed copy left a temporary file behind")
+        self.assertEqual(refreshed, "image\n", "one failed plugin stopped the loop")
+
+    def test_a_failed_rename_in_step_2b_removes_its_temporary_file(self):
+        # The copy lands first and the rename fails: the temporary file is removed, the old
+        # module stays whole, and the start continues with a warning.
+        with tempfile.TemporaryDirectory() as tmp:
+            image = pathlib.Path(tmp) / "defaults"
+            pvc = pathlib.Path(tmp) / "data"
+            (image / "plugins" / "chat_metrics").mkdir(parents=True)
+            (image / "plugins" / "chat_metrics" / "plugin.py").write_text("image\n", encoding="utf-8")
+            (pvc / "plugins" / "chat_metrics").mkdir(parents=True)
+            (pvc / "plugins" / "chat_metrics" / "plugin.py").write_text("stale\n", encoding="utf-8")
+            shims = pathlib.Path(tmp) / "bin"
+            shims.mkdir()
+            (shims / "mv").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            (shims / "mv").chmod(0o755)
+            proc = subprocess.run(
+                ["bash", "-c", "set -e\n" + _plugin_refresh_block(image) + "\necho reached-the-next-step"],
+                env={**os.environ, "TARGET_DIR": str(pvc), "PATH": f"{shims}:{os.environ['PATH']}"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            kept = (pvc / "plugins" / "chat_metrics" / "plugin.py").read_text(encoding="utf-8")
+            leftovers = sorted(p.name for p in (pvc / "plugins" / "chat_metrics").iterdir() if ".refresh." in p.name)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("reached-the-next-step", proc.stdout)
+        self.assertIn("WARN: could not refresh", proc.stderr)
+        self.assertEqual(kept, "stale\n")
+        self.assertEqual(leftovers, [], "a failed rename left its temporary file behind")
+
+    def test_a_copy_that_fails_part_way_on_a_new_volume_names_the_plugin_as_missing_or_incomplete(self):
+        # No earlier copy, and the rename of the first file fails: the folder is made but
+        # holds no module. The warning must not say that a previous copy is kept.
+        with tempfile.TemporaryDirectory() as tmp:
+            image = pathlib.Path(tmp) / "defaults"
+            pvc = pathlib.Path(tmp) / "data"
+            (image / "plugins" / "chat_metrics").mkdir(parents=True)
+            (image / "plugins" / "chat_metrics" / "plugin.py").write_text("image\n", encoding="utf-8")
+            (pvc / "plugins").mkdir(parents=True)
+            shims = pathlib.Path(tmp) / "bin"
+            shims.mkdir()
+            (shims / "mv").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            (shims / "mv").chmod(0o755)
+            proc = subprocess.run(
+                ["bash", "-c", "set -e\n" + _plugin_refresh_block(image) + "\necho reached-the-next-step"],
+                env={**os.environ, "TARGET_DIR": str(pvc), "PATH": f"{shims}:{os.environ['PATH']}"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            left = sorted(p.name for p in (pvc / "plugins" / "chat_metrics").iterdir())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("reached-the-next-step", proc.stdout)
+        self.assertIn("the chat_metrics plugin is missing or incomplete", proc.stderr)
+        self.assertNotIn("keeps the previous image's copy", proc.stderr)
+        self.assertEqual(left, [], "the failed copy left a file behind")
+
+    def test_a_copy_that_fails_after_its_first_file_on_a_new_volume_is_not_called_an_earlier_copy(self):
+        # The first file lands and the second fails. The folder now holds a file, but it
+        # held none before the copy, so the plugin is incomplete, not kept.
+        with tempfile.TemporaryDirectory() as tmp:
+            image = pathlib.Path(tmp) / "defaults"
+            pvc = pathlib.Path(tmp) / "data"
+            (image / "plugins" / "chat_metrics").mkdir(parents=True)
+            for module in ("metrics.py", "plugin.py"):
+                (image / "plugins" / "chat_metrics" / module).write_text("image\n", encoding="utf-8")
+            (pvc / "plugins").mkdir(parents=True)
+            shims = pathlib.Path(tmp) / "bin"
+            shims.mkdir()
+            real_mv = shutil.which("mv")
+            count = pathlib.Path(tmp) / "mv-calls"
+            (shims / "mv").write_text(
+                f'#!/bin/sh\nn=$(cat "{count}" 2>/dev/null || echo 0)\nn=$((n + 1))\necho "$n" > "{count}"\n'
+                f'[ "$n" -le 1 ] && exec "{real_mv}" "$@"\nexit 1\n',
+                encoding="utf-8",
+            )
+            (shims / "mv").chmod(0o755)
+            proc = subprocess.run(
+                ["bash", "-c", "set -e\n" + _plugin_refresh_block(image) + "\necho reached-the-next-step"],
+                env={**os.environ, "TARGET_DIR": str(pvc), "PATH": f"{shims}:{os.environ['PATH']}"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            landed = sorted(p.name for p in (pvc / "plugins" / "chat_metrics").iterdir())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(landed), 1, f"one file should have landed before the failure: {landed}")
+        self.assertIn("the chat_metrics plugin is missing or incomplete", proc.stderr)
+        self.assertNotIn("keeps the previous image's copy", proc.stderr)
+
+    def test_each_failed_plugin_gets_the_warning_for_its_own_folder(self):
+        # Two plugins fail in one start. The first had a copy; the second has a folder with
+        # no module in it, and a temporary file that an earlier failed copy left. The second
+        # must not take the first one's warning.
+        if os.geteuid() == 0:
+            self.skipTest("root writes into a read-only directory")
+        with tempfile.TemporaryDirectory() as tmp:
+            image = pathlib.Path(tmp) / "defaults"
+            pvc = pathlib.Path(tmp) / "data"
+            for name in ("agent_roster", "chat_metrics"):
+                (image / "plugins" / name).mkdir(parents=True)
+                (image / "plugins" / name / "plugin.py").write_text("image\n", encoding="utf-8")
+                (pvc / "plugins" / name).mkdir(parents=True)
+            (pvc / "plugins" / "agent_roster" / "plugin.py").write_text("stale\n", encoding="utf-8")
+            (pvc / "plugins" / "chat_metrics" / "plugin.py.refresh.pod0").write_text("partial\n", encoding="utf-8")
+            for name in ("agent_roster", "chat_metrics"):
+                (pvc / "plugins" / name).chmod(0o555)
+            try:
+                proc = subprocess.run(
+                    ["bash", "-c", "set -e\n" + _plugin_refresh_block(image) + "\necho reached-the-next-step"],
+                    env={**os.environ, "TARGET_DIR": str(pvc)},
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            finally:
+                for name in ("agent_roster", "chat_metrics"):
+                    (pvc / "plugins" / name).chmod(0o755)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        warnings = {line.split("/plugins/")[1].split(" ")[0]: line for line in proc.stderr.splitlines() if "could not refresh" in line}
+        self.assertEqual(sorted(warnings), ["agent_roster", "chat_metrics"], proc.stderr)
+        self.assertIn("keeps the previous image's copy", warnings["agent_roster"])
+        self.assertIn("the chat_metrics plugin is missing or incomplete", warnings["chat_metrics"])
+        self.assertNotIn("keeps the previous image's copy", warnings["chat_metrics"])
+
+    def test_a_symlinked_plugin_destination_is_left_alone(self):
+        # A symlink at the destination is not the image's copy to refresh: the loop
+        # skips it, and the next plugin is still refreshed.
+        with tempfile.TemporaryDirectory() as tmp:
+            image = pathlib.Path(tmp) / "defaults"
+            pvc = pathlib.Path(tmp) / "data"
+            elsewhere = pathlib.Path(tmp) / "mounted"
+            for name in ("agent_roster", "chat_metrics"):
+                (image / "plugins" / name).mkdir(parents=True)
+                (image / "plugins" / name / "plugin.py").write_text("image\n", encoding="utf-8")
+            (pvc / "plugins").mkdir(parents=True)
+            elsewhere.mkdir()
+            (elsewhere / "plugin.py").write_text("mounted\n", encoding="utf-8")
+            (pvc / "plugins" / "agent_roster").symlink_to(elsewhere)
+            (pvc / "plugins" / "chat_metrics").mkdir()
+            (pvc / "plugins" / "chat_metrics" / "plugin.py").write_text("stale\n", encoding="utf-8")
+            subprocess.run(
+                ["bash", "-c", "set -e\n" + _plugin_refresh_block(image)],
+                env={**os.environ, "TARGET_DIR": str(pvc)},
+                check=True,
+                timeout=30,
+            )
+            self.assertEqual((elsewhere / "plugin.py").read_text(encoding="utf-8"), "mounted\n")
+            self.assertTrue((pvc / "plugins" / "agent_roster").is_symlink())
+            self.assertEqual((pvc / "plugins" / "chat_metrics" / "plugin.py").read_text(encoding="utf-8"), "image\n")
+
+    def test_a_refreshed_plugin_file_keeps_the_images_mtime(self):
+        # The copy preserves the image file's mtime (cp -p), as the cluster loop's does, so a
+        # later start reads the refreshed file as the image's, not as one written on the volume.
+        with tempfile.TemporaryDirectory() as tmp:
+            image = pathlib.Path(tmp) / "defaults"
+            pvc = pathlib.Path(tmp) / "data"
+            (image / "plugins" / "chat_metrics").mkdir(parents=True)
+            (image / "plugins" / "chat_metrics" / "plugin.py").write_text("image\n", encoding="utf-8")
+            image_time = time.time() - 86400
+            os.utime(image / "plugins" / "chat_metrics" / "plugin.py", (image_time, image_time))
+            (pvc / "plugins" / "chat_metrics").mkdir(parents=True)
+            (pvc / "plugins" / "chat_metrics" / "plugin.py").write_text("stale\n", encoding="utf-8")
+            subprocess.run(
+                ["bash", "-c", _plugin_refresh_block(image)],
+                env={**os.environ, "TARGET_DIR": str(pvc)},
+                check=True,
+                timeout=30,
+            )
+            self.assertEqual(int((pvc / "plugins" / "chat_metrics" / "plugin.py").stat().st_mtime), int(image_time))
+
     def test_a_newer_stale_pvc_copy_of_the_onboarding_plugin_is_replaced(self):
         # The plugin's hooks and bootstrap_delivery.py (step 2b) must come from one image:
         # an old plugin beside the new script writes no greeting hold.
-        lines = _ENTRYPOINT.read_text(encoding="utf-8").splitlines()
-        start = next(i for i, line in enumerate(lines) if line.startswith("# 2b, continued: the onboarding plugin is image-owned"))
-        end = next(i for i in range(start, len(lines)) if lines[i] == "fi")
         name = "plugins/bootstrap_onboarding/plugin.py"
         with tempfile.TemporaryDirectory() as tmp:
             image = pathlib.Path(tmp) / "defaults"
@@ -1396,7 +1918,7 @@ class ImageOwnedForceSyncTest(unittest.TestCase):
             (pvc / name).write_text("stale\n", encoding="utf-8")
             future = time.time() + 3600
             os.utime(pvc / name, (future, future))
-            block = "\n".join(lines[start : end + 1]).replace("/opt/defaults", str(image))
+            block = _plugin_refresh_block(image)
             subprocess.run(
                 ["bash", "-c", block],
                 env={**os.environ, "TARGET_DIR": str(pvc)},
@@ -1406,11 +1928,9 @@ class ImageOwnedForceSyncTest(unittest.TestCase):
             self.assertEqual((pvc / name).read_text(encoding="utf-8"), "image\n")
 
     def test_a_plugins_directory_the_entrypoint_cannot_write_does_not_end_the_start(self):
-        # On a fresh volume the kubelet creates $TARGET_DIR/plugins as root when a plugin
-        # is mounted beneath it; under `set -e` an unguarded mkdir there ends the container.
-        lines = _ENTRYPOINT.read_text(encoding="utf-8").splitlines()
-        start = next(i for i, line in enumerate(lines) if line.startswith("# 2b, continued: the onboarding plugin is image-owned"))
-        end = next(i for i in range(start, len(lines)) if lines[i] == "fi")
+        # On a fresh volume the container runtime creates $TARGET_DIR/plugins as root when a
+        # plugin is mounted beneath it and the operator did not make the folder first; under
+        # `set -e` an unguarded mkdir there ends the container.
         name = "plugins/bootstrap_onboarding/plugin.py"
         with tempfile.TemporaryDirectory() as tmp:
             image = pathlib.Path(tmp) / "defaults"
@@ -1425,7 +1945,7 @@ class ImageOwnedForceSyncTest(unittest.TestCase):
             else:
                 plugins.chmod(0o555)
             try:
-                block = "set -e\n" + "\n".join(lines[start : end + 1]).replace("/opt/defaults", str(image)) + "\necho reached-the-next-step"
+                block = "set -e\n" + _plugin_refresh_block(image) + "\necho reached-the-next-step"
                 proc = subprocess.run(
                     ["bash", "-c", block],
                     env={**os.environ, "TARGET_DIR": str(pvc)},
@@ -1439,6 +1959,37 @@ class ImageOwnedForceSyncTest(unittest.TestCase):
             self.assertIn("reached-the-next-step", proc.stdout)
             self.assertIn("WARN: could not refresh", proc.stderr)
             self.assertFalse((pvc / name).exists())
+            # A new volume has no earlier copy to keep: the warning names the plugin as
+            # missing and does not say that a previous copy is kept.
+            self.assertIn("the bootstrap_onboarding plugin is missing", proc.stderr)
+            self.assertNotIn("keeps the previous image's copy", proc.stderr)
+
+    def test_a_file_in_the_place_of_a_plugin_folder_is_no_earlier_copy(self):
+        # A file where the plugin's folder must be fails the copy for each user, root or
+        # not. It is no copy of the plugin: the warning names the plugin as missing, and
+        # the start goes on. Without the `[ -d "$_plugin_dst" ]` test of step 2b, `find`
+        # prints the file itself and the warning says that a previous copy is kept.
+        name = "plugins/bootstrap_onboarding/plugin.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            image = pathlib.Path(tmp) / "defaults"
+            pvc = pathlib.Path(tmp) / "data"
+            (image / name).parent.mkdir(parents=True)
+            (image / name).write_text("image\n", encoding="utf-8")
+            in_the_way = pvc / "plugins" / "bootstrap_onboarding"
+            in_the_way.parent.mkdir(parents=True)
+            in_the_way.write_text("not a folder\n", encoding="utf-8")
+            proc = subprocess.run(
+                ["bash", "-c", "set -e\n" + _plugin_refresh_block(image) + "\necho reached-the-next-step"],
+                env={**os.environ, "TARGET_DIR": str(pvc)},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(in_the_way.read_text(encoding="utf-8"), "not a folder\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("reached-the-next-step", proc.stdout)
+        self.assertIn("the bootstrap_onboarding plugin is missing", proc.stderr)
+        self.assertNotIn("keeps the previous image's copy", proc.stderr)
 
 
 class ManagedScopeAssertionTest(unittest.TestCase):
@@ -1514,6 +2065,21 @@ def _extract_readonly(name):
         if line.startswith(f"readonly {name}="):
             return line
     raise AssertionError(f"readonly {name} not found in {_ENTRYPOINT}")
+
+
+# Step 2b's plugin refresh: the comment line that opens it, and the two constants it reads.
+_PLUGIN_REFRESH_MARKER = "# 2b, continued: every plugin the image ships is image-owned too"
+
+
+def _plugin_refresh_block(image):
+    """Return step 2b's plugin refresh as a script that reads the image tree at `image`."""
+    lines = _ENTRYPOINT.read_text(encoding="utf-8").splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith(_PLUGIN_REFRESH_MARKER))
+    end = next(i for i in range(start, len(lines)) if lines[i] == "fi")
+    block = "\n".join(
+        [_extract_readonly("DEFAULTS_PLUGINS_DIR"), _extract_readonly("PINNED_EXTERNAL_PLUGINS")] + lines[start : end + 1]
+    )
+    return block.replace("/opt/defaults", str(image))
 
 
 # The helpers step 2.6's cluster loop calls. A test that runs the loop defines every one,
@@ -1711,7 +2277,7 @@ class SyncProfileSkillsTest(unittest.TestCase):
             self.assertFalse((tmp / "profile" / self.OLD).exists())
 
     def test_no_overlay_leaves_the_template_alone(self):
-        """A today install passes an empty $3 — the flip-back self-clean. The
+        """An image without /opt/a2a-template/skills passes an empty $3. The
         skill is gone because the swap rebuilt skills/ from the template only."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
@@ -2402,6 +2968,73 @@ class PlatformFrontDoorTest(unittest.TestCase):
             self.assertIn("developer_knowledge", updated)
 
 
+class BuiltinScheduleSuspendStepTest(unittest.TestCase):
+    """Step 2.6 hands the operator's suspend setting to the roster merge.
+
+    PlatformAgent spec.schedules reaches the pod as KUBE_AGENTS_BUILTIN_SCHEDULES. The
+    scaffold script's own tests cover what the setting does; this runs the shipped step
+    to prove the variable gets there, and that a start without it changes nothing.
+    """
+
+    _STEP = 'if [ -f "$TARGET_DIR/profiles/platform/profile.yaml" ] && [ -d "$PLATFORM_TEMPLATE" ] && [ -f "$SCAFFOLD" ]; then'
+
+    def _start(self, root, setting):
+        template = root / "platform-template"
+        (template / "cron").mkdir(parents=True, exist_ok=True)
+        roster = {"jobs": [{"id": "compliance-audit", "enabled": True}, {"id": "stall-watch", "enabled": True}]}
+        (template / "cron" / "jobs.json").write_text(json.dumps(roster), encoding="utf-8")
+        home = root / "data" / "profiles" / "platform"
+        (home / "cron").mkdir(parents=True, exist_ok=True)
+        (home / "profile.yaml").write_text("name: platform\n", encoding="utf-8")
+        if not (home / "cron" / "jobs.json").exists():
+            (home / "cron" / "jobs.json").write_text(json.dumps(roster), encoding="utf-8")
+        venv = root / "install" / ".venv" / "bin"
+        venv.mkdir(parents=True, exist_ok=True)
+        wrapper = venv / "python3"
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+        script = "set -e\n"
+        for name in ("platform_is_front_door", "platform_sync_items"):
+            script += _extract_shell_function(name) + "\n"
+        script += _extract_shell_block(self._STEP)
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "PLATFORM_TEMPLATE": str(template),
+            "TARGET_DIR": str(root / "data"),
+            "INSTALL_DIR": str(root / "install"),
+            "SCAFFOLD": str(_REPO / "agents" / "platform" / "scripts" / "profile_scaffold.py"),
+        }
+        if setting is not None:
+            env["KUBE_AGENTS_BUILTIN_SCHEDULES"] = setting
+        proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        jobs = json.loads((home / "cron" / "jobs.json").read_text(encoding="utf-8"))["jobs"]
+        return {j["id"]: j["enabled"] for j in jobs}, proc
+
+    def test_the_setting_reaches_the_merge_and_lifts_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            enabled, proc = self._start(root, '{"suspendAll":true,"overrides":{"stall-watch":false}}')
+            self.assertNotIn("WARN", proc.stderr)
+            self.assertEqual(enabled, {"compliance-audit": False, "stall-watch": True})
+            enabled, _ = self._start(root, '{"suspendAll":false,"overrides":{}}')
+            self.assertEqual(enabled, {"compliance-audit": True, "stall-watch": True})
+
+    def test_a_start_without_the_variable_follows_the_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            enabled, proc = self._start(pathlib.Path(tmp), None)
+            self.assertNotIn("WARN", proc.stderr)
+            self.assertEqual(enabled, {"compliance-audit": True, "stall-watch": True})
+
+    def test_an_unreadable_setting_warns_and_leaves_the_roster_as_it_was(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self._start(root, '{"suspendAll":true,"overrides":{}}')
+            enabled, proc = self._start(root, "{not json")
+            self.assertIn("WARN: platform profile force-sync failed", proc.stderr)
+            self.assertEqual(enabled, {"compliance-audit": False, "stall-watch": False})
+
+
 class ApiKeyPinCheckTest(unittest.TestCase):
     """The startup self-check for issue #786.
 
@@ -2699,9 +3332,7 @@ class TerminalEnvPinGateTest(unittest.TestCase):
         self.assertEqual(lines[opener - 1], _TERMINAL_PIN_ASSIGNMENT)
 
 
-_TIRITH_CLEANUP_OPENER = (
-    'if [ "$IS_BOOTSTRAP_PRIMARY" = "1" ] && [ "$(command -v tirith 2>/dev/null)" = "$IMAGE_TIRITH" ]; then'
-)
+_SCANNER_CLEANUP_OPENER = 'if [ "$IS_BOOTSTRAP_PRIMARY" = "1" ]; then'
 
 
 def _entrypoint_readonly(name):
@@ -2712,33 +3343,28 @@ def _entrypoint_readonly(name):
     return match.group(1)
 
 
-class TirithCleanupTest(unittest.TestCase):
-    """Step 4.4 removes the tirith copies Hermes downloaded into each home.
+class StaleScannerCleanupTest(unittest.TestCase):
+    """Step 4.4 removes the command scanner copies earlier images left in each home.
 
-    Gated on the image's copy being what PATH resolves, which no host has, so every other
-    entrypoint test skips it. The block runs extracted, with IMAGE_TIRITH pointed at a stub
-    first on PATH. It must never execute a candidate: the files sit on a volume the agent's
-    workers can write.
+    The block runs extracted. It must never execute a candidate: the files sit on a
+    volume the agent's workers can write.
     """
 
     ELF = b"\x7fELF\x02\x01\x01" + b"\x00" * 57
 
     @classmethod
     def setUpClass(cls):
-        cls._BLOCK = _extract_shell_block(_TIRITH_CLEANUP_OPENER)
+        cls._BLOCK = _extract_shell_block(_SCANNER_CLEANUP_OPENER)
         cls._ELF_MAGIC_HEX = _entrypoint_readonly("ELF_MAGIC_HEX")
+        cls._NAME = _entrypoint_readonly("STALE_SCANNER_BINARY")
+        cls._DATA_PARENTS = ".local/share .local/state"
 
-    def _run(self, seed, primary="1", image_on_path=True):
+    def _run(self, seed, primary="1"):
         """Seed $TARGET_DIR via `seed(target, tmp)`, run the block, return (proc, target, tmp)."""
         tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         target = tmp / "data"
-        image = tmp / "image" / "tirith"
-        image.parent.mkdir(parents=True)
-        image.write_text("#!/bin/sh\necho tirith 0.4.2\n", encoding="utf-8")
-        image.chmod(0o755)
         seed(target, tmp)
-        path = f"{image.parent}:{os.environ['PATH']}" if image_on_path else os.environ["PATH"]
         proc = subprocess.run(
             ["sh", "-c", f"set -e\n{self._BLOCK}\necho REACHED-EXEC\n"],
             capture_output=True,
@@ -2746,10 +3372,10 @@ class TirithCleanupTest(unittest.TestCase):
             timeout=60,
             env={
                 **os.environ,
-                "PATH": path,
                 "TARGET_DIR": str(target),
                 "IS_BOOTSTRAP_PRIMARY": primary,
-                "IMAGE_TIRITH": str(image),
+                "STALE_SCANNER_BINARY": self._NAME,
+                "STALE_SCANNER_DATA_PARENTS": self._DATA_PARENTS,
                 "ELF_MAGIC_HEX": self._ELF_MAGIC_HEX,
             },
         )
@@ -2764,47 +3390,196 @@ class TirithCleanupTest(unittest.TestCase):
         return path
 
     def _seed_copies(self, target, tmp):
-        self._plant(target / "bin" / "tirith", self.ELF)
-        self._plant(target / "profiles" / "cluster-a" / "bin" / "tirith", self.ELF)
+        self._plant(target / "bin" / self._NAME, self.ELF)
+        self._plant(target / "profiles" / "cluster-a" / "bin" / self._NAME, self.ELF)
 
     def test_the_downloaded_copies_are_removed_and_logged(self):
         proc, target, _ = self._run(self._seed_copies)
-        self.assertFalse((target / "bin" / "tirith").exists())
-        self.assertFalse((target / "profiles" / "cluster-a" / "bin" / "tirith").exists())
-        self.assertEqual(proc.stdout.count("Reclaimed a per-profile tirith copy:"), 2, proc.stdout)
+        self.assertFalse((target / "bin" / self._NAME).exists())
+        self.assertFalse((target / "profiles" / "cluster-a" / "bin" / self._NAME).exists())
+        self.assertEqual(proc.stdout.count("Removed a per-profile command scanner copy:"), 2, proc.stdout)
+
+    def test_the_entrypoint_names_the_data_parents_this_test_runs_with(self):
+        self.assertIn(
+            f'readonly STALE_SCANNER_DATA_PARENTS="{self._DATA_PARENTS}"',
+            _ENTRYPOINT.read_text(encoding="utf-8"),
+        )
+
+    def test_the_scanner_data_directories_are_removed_and_logged(self):
+        def seed(target, tmp):
+            self._plant(target / "home" / ".local" / "share" / self._NAME / "log.jsonl", b"{}\n", mode=0o600)
+            self._plant(target / "home" / ".local" / "state" / self._NAME / "sessions" / "a.id", b"x", mode=0o600)
+            self._plant(
+                target / "profiles" / "cluster-a" / "home" / ".local" / "share" / self._NAME / "db.dat", b"x"
+            )
+            self._plant(target / "home" / ".local" / "share" / "other" / "keep", b"x")
+
+        proc, target, _ = self._run(seed)
+        self.assertFalse((target / "home" / ".local" / "share" / self._NAME).exists())
+        self.assertFalse((target / "home" / ".local" / "state" / self._NAME).exists())
+        self.assertFalse((target / "profiles" / "cluster-a" / "home" / ".local" / "share" / self._NAME).exists())
+        self.assertTrue((target / "home" / ".local" / "share" / "other" / "keep").exists())
+        self.assertEqual(proc.stdout.count("Removed command scanner data:"), 3, proc.stdout)
+
+    def test_a_symlinked_data_directory_and_its_target_stay(self):
+        def seed(target, tmp):
+            self._plant(tmp / "elsewhere" / "data" / "keep", b"x")
+            link = target / "home" / ".local" / "share" / self._NAME
+            link.parent.mkdir(parents=True)
+            link.symlink_to(tmp / "elsewhere" / "data")
+
+        _, target, tmp = self._run(seed)
+        self.assertTrue((target / "home" / ".local" / "share" / self._NAME).is_symlink())
+        self.assertTrue((tmp / "elsewhere" / "data" / "keep").exists())
 
     def test_a_non_primary_replica_leaves_them(self):
         _, target, _ = self._run(self._seed_copies, primary="0")
-        self.assertTrue((target / "bin" / "tirith").exists())
-        self.assertTrue((target / "profiles" / "cluster-a" / "bin" / "tirith").exists())
-
-    def test_without_the_image_copy_on_path_they_stay(self):
-        """Hermes would still need them: with nothing on PATH it falls back to the home copy."""
-        _, target, _ = self._run(self._seed_copies, image_on_path=False)
-        self.assertTrue((target / "bin" / "tirith").exists())
+        self.assertTrue((target / "bin" / self._NAME).exists())
+        self.assertTrue((target / "profiles" / "cluster-a" / "bin" / self._NAME).exists())
 
     def test_a_file_that_is_not_an_elf_binary_stays_and_is_never_run(self):
         def seed(target, tmp):
             marker = tmp / "executed"
             self._plant(
-                target / "profiles" / "cluster-b" / "bin" / "tirith",
-                f'#!/bin/sh\ntouch "{marker}"\necho tirith 0.3.3\n'.encode(),
+                target / "profiles" / "cluster-b" / "bin" / self._NAME,
+                f'#!/bin/sh\ntouch "{marker}"\necho 0.3.3\n'.encode(),
             )
 
         _, target, tmp = self._run(seed)
-        self.assertTrue((target / "profiles" / "cluster-b" / "bin" / "tirith").exists())
+        self.assertTrue((target / "profiles" / "cluster-b" / "bin" / self._NAME).exists())
         self.assertFalse((tmp / "executed").exists(), "the cleanup executed a file from the volume")
 
     def test_a_symlink_and_its_target_stay(self):
         def seed(target, tmp):
-            real = self._plant(tmp / "elsewhere" / "tirith", self.ELF)
-            link = target / "profiles" / "cluster-c" / "bin" / "tirith"
+            real = self._plant(tmp / "elsewhere" / self._NAME, self.ELF)
+            link = target / "profiles" / "cluster-c" / "bin" / self._NAME
             link.parent.mkdir(parents=True)
             link.symlink_to(real)
 
         _, target, tmp = self._run(seed)
-        self.assertTrue((target / "profiles" / "cluster-c" / "bin" / "tirith").is_symlink())
-        self.assertTrue((tmp / "elsewhere" / "tirith").exists())
+        self.assertTrue((target / "profiles" / "cluster-c" / "bin" / self._NAME).is_symlink())
+        self.assertTrue((tmp / "elsewhere" / self._NAME).exists())
+
+
+_SHUTDOWN_DIAG_CLEANUP_OPENER = (
+    'for shutdown_diag in "$TARGET_DIR/logs/$SHUTDOWN_DIAG_LOG" '
+    '"$TARGET_DIR"/profiles/*/logs/"$SHUTDOWN_DIAG_LOG"; do'
+)
+_SHUTDOWN_DIAG_FORENSICS_APPLIER = _REPO / "deploy" / "docker" / "patches" / "apply_shutdown_diag_names.py"
+
+
+class ShutdownDiagCleanupTest(unittest.TestCase):
+    """Step 4.4c removes a shutdown diagnostic log an earlier image wrote command lines into.
+
+    The block runs extracted. The log sits on a volume the agent's workers can write, so
+    the block only reads it, and only a regular file of the exact name goes.
+    """
+
+    NAME = "gateway-shutdown-diag.log"
+    HEADER = "--- ps auxf (top 60 by cpu) ---"
+    OLD = (
+        "=== shutdown diagnostic @ SIGTERM ===\n"
+        "--- ps auxf (top 60 by cpu) ---\n"
+        "USER PID COMMAND\nhermes 1 ssh -o BatchMode=yes sandbox -- some-command --flag value\n"
+        "=== end ===\n"
+    )
+    NEW = (
+        "=== shutdown diagnostic @ SIGTERM ===\n"
+        "--- ps, names only (top 60 by cpu) ---\n"
+        "USER PID COMMAND\nhermes 1 ssh\n"
+        "=== end ===\n"
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls._BLOCK = _extract_shell_block(_SHUTDOWN_DIAG_CLEANUP_OPENER, closer="done")
+
+    def _run(self, seed, primary="1"):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        target = tmp / "data"
+        target.mkdir()
+        seed(target, tmp)
+        proc = subprocess.run(
+            ["sh", "-c", f"set -e\n{self._BLOCK}\necho REACHED-EXEC\n"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={
+                **os.environ,
+                "TARGET_DIR": str(target),
+                "IS_BOOTSTRAP_PRIMARY": primary,
+                "SHUTDOWN_DIAG_LOG": self.NAME,
+                "SHUTDOWN_DIAG_ARGV_HEADER": self.HEADER,
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("REACHED-EXEC", proc.stdout)
+        return proc, target, tmp
+
+    def _plant(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def _seed_old(self, target, tmp):
+        self._plant(target / "logs" / self.NAME, self.OLD)
+        self._plant(target / "profiles" / "cluster-a" / "logs" / self.NAME, self.NEW + self.OLD)
+
+    def test_the_entrypoint_names_the_log_and_header_this_test_runs_with(self):
+        text = _ENTRYPOINT.read_text(encoding="utf-8")
+        self.assertIn(f"readonly SHUTDOWN_DIAG_LOG={self.NAME}\n", text)
+        self.assertIn(f'readonly SHUTDOWN_DIAG_ARGV_HEADER="{self.HEADER}"\n', text)
+
+    def test_the_header_is_the_one_the_patch_replaces(self):
+        """The header is upstream's; the applier's anchor is the shipped record of it."""
+        applier = _SHUTDOWN_DIAG_FORENSICS_APPLIER.read_text(encoding="utf-8")
+        self.assertIn(f'PS_HEADER_ANCHOR = "echo \'{self.HEADER}\'; "', applier)
+
+    def test_a_log_with_the_old_listing_is_removed_and_logged(self):
+        proc, target, _ = self._run(self._seed_old)
+        self.assertFalse((target / "logs" / self.NAME).exists())
+        self.assertFalse((target / "profiles" / "cluster-a" / "logs" / self.NAME).exists())
+        self.assertEqual(
+            proc.stdout.count("Removed a shutdown diagnostic log that lists process command lines:"), 2, proc.stdout
+        )
+
+    def test_a_log_this_image_wrote_stays(self):
+        def seed(target, tmp):
+            self._plant(target / "logs" / self.NAME, self.NEW)
+
+        proc, target, _ = self._run(seed)
+        self.assertEqual((target / "logs" / self.NAME).read_text(), self.NEW)
+        self.assertNotIn("Removed", proc.stdout)
+
+    def test_other_logs_stay(self):
+        def seed(target, tmp):
+            self._plant(target / "logs" / "gateway.log", self.OLD)
+            self._plant(target / "logs" / (self.NAME + ".1"), self.OLD)
+
+        _, target, _ = self._run(seed)
+        self.assertTrue((target / "logs" / "gateway.log").exists())
+        self.assertTrue((target / "logs" / (self.NAME + ".1")).exists())
+
+    def test_a_non_primary_replica_leaves_it(self):
+        _, target, _ = self._run(self._seed_old, primary="0")
+        self.assertTrue((target / "logs" / self.NAME).exists())
+        self.assertTrue((target / "profiles" / "cluster-a" / "logs" / self.NAME).exists())
+
+    def test_a_symlink_and_its_target_stay(self):
+        def seed(target, tmp):
+            real = self._plant(tmp / "elsewhere" / "keep.log", self.OLD)
+            link = target / "logs" / self.NAME
+            link.parent.mkdir(parents=True)
+            link.symlink_to(real)
+
+        _, target, tmp = self._run(seed)
+        self.assertTrue((target / "logs" / self.NAME).is_symlink())
+        self.assertTrue((tmp / "elsewhere" / "keep.log").exists())
+
+    def test_no_logs_directory_is_not_an_error(self):
+        proc, _, _ = self._run(lambda target, tmp: None)
+        self.assertNotIn("Removed", proc.stdout)
 
 
 _NPM_CACHE_SHARE_OPENER = 'if [ "$IS_BOOTSTRAP_PRIMARY" = "1" ] && [ -f "$SCAFFOLD" ]; then'
@@ -2865,132 +3640,91 @@ class NpmCacheShareTest(unittest.TestCase):
         self.assertFalse((target / ".cache").exists())
 
 
-class A2AModeProbeTest(unittest.TestCase):
-    """Step 2.6a-bis gates the A2A skill overlay on runtime_mode.is_next().
+class A2ASkillOverlayStepTest(unittest.TestCase):
+    """Step 2.6a-bis overlays the A2A topics skill into the platform profile on every boot.
 
-    The probe hands the operator's managed .env to Python and lets runtime_mode —
-    the one agent-side reader the mode spec allows — answer. Exit meanings:
-    0 next (overlay), 1 today or no managed scope (skip silently), 2 no readable
-    managed env (skip with a warning; on an operator-managed install that is a
-    fault the skill's silent absence would otherwise hide).
+    Every install runs the A2A stack, so nothing gates the overlay: no managed
+    .env key, no container environment. The step passes the image's skill tree
+    to sync_profile_skills as $3 whenever the image ships it, and the template
+    alone when it does not.
 
-    The parse is the strict KEY=value renderManagedEnv writes, never `.`-sourced:
-    the entrypoint is pid 1, and sourcing would execute whatever a value that
-    grew a space turned into. That property is asserted here, not just claimed.
+    The shipped block is run as written, with one substitution: the image path
+    of the skill tree (`/opt/a2a-template/skills`) is pointed at a directory
+    under the test's temp root, since the host has no such tree.
     """
 
-    def _probe(self, managed_env, pwned_marker=None, extra_env=None, reader=True):
-        """Run the real probe. `managed_env` is the .env body, or None for no file,
-        or ... (Ellipsis) for HERMES_MANAGED_DIR unset entirely.
+    OPENER = 'if [ -d "$TARGET_DIR/profiles/platform" ] && [ -d "$PLATFORM_TEMPLATE" ]; then'
+    IMAGE_SKILLS = "/opt/a2a-template/skills"
+    OVERLAY_LINE = "Overlaying the A2A topics skill into the platform profile"
 
-        `extra_env` adds process environment the container would have inherited.
-        `reader=False` drops runtime_mode off the path, standing in for a broken
-        image.
+    def _tree(self, root, **files):
+        root = pathlib.Path(root)
+        root.mkdir(parents=True, exist_ok=True)
+        for name, body in files.items():
+            (root / name).write_text(body, encoding="utf-8")
+        return root
+
+    def _run(self, tmp, ship_skill=True, managed_env=None, extra_env=None):
+        """Run the shipped step against a template and a profile under `tmp`.
+
+        `ship_skill` plants the image's skill tree; `managed_env` writes an
+        operator-managed .env the old gate used to read; `extra_env` adds
+        container environment. Neither of the last two may change the answer.
         """
-        script = f"{_extract_shell_function('a2a_mode_probe')}\na2a_mode_probe\n"
+        tmp = pathlib.Path(tmp)
+        self._tree(tmp / "template" / "skills", **{"platform.md": "shipped"})
+        self._tree(tmp / "data" / "profiles" / "platform" / "skills", **{"stale.md": "x"})
+        a2a_skills = tmp / "a2a" / "skills"
+        if ship_skill:
+            self._tree(a2a_skills, **{"a2a-topics.md": "bus"})
+        block = _extract_shell_block(self.OPENER).replace(self.IMAGE_SKILLS, str(a2a_skills))
+        script = f"set -e\n{_extract_shell_function('sync_profile_skills')}\n{block}echo DONE\n"
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOSTNAME": "test-pod-0",
+            "TARGET_DIR": str(tmp / "data"),
+            "PLATFORM_TEMPLATE": str(tmp / "template"),
+        }
+        if managed_env is not None:
+            managed = tmp / "managed"
+            managed.mkdir()
+            (managed / ".env").write_text(managed_env, encoding="utf-8")
+            env["HERMES_MANAGED_DIR"] = str(managed)
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=60, env=env)
+        installed = sorted(p.name for p in (tmp / "data" / "profiles" / "platform" / "skills").iterdir())
+        return proc, installed
+
+    def test_the_skill_is_overlaid_with_no_mode_anywhere(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tmp = pathlib.Path(tmp)
-            # The image runs the probe on $INSTALL_DIR's venv Python and imports
-            # runtime_mode from /opt/defaults/scripts; neither exists on a host.
-            # The venv is faked with a symlink and the module comes in through
-            # PYTHONPATH — sys.path.insert of an absent directory is harmless, so
-            # the probe under test is byte-identical to the one the image runs.
-            (tmp / ".venv" / "bin").mkdir(parents=True)
-            (tmp / ".venv" / "bin" / "python3").symlink_to(sys.executable)
-            env = {
-                "PATH": "/usr/bin:/bin",
-                "INSTALL_DIR": str(tmp),
-            }
-            if reader:
-                env["PYTHONPATH"] = str(_REPO / "agents" / "platform" / "scripts")
-            if extra_env:
-                env.update(extra_env)
-            if managed_env is not Ellipsis:
-                managed = tmp / "managed"
-                managed.mkdir()
-                env["HERMES_MANAGED_DIR"] = str(managed)
-                if managed_env is not None:
-                    body = managed_env
-                    if pwned_marker:
-                        body = body.replace("{MARKER}", str(pwned_marker))
-                    (managed / ".env").write_text(body, encoding="utf-8")
-            return subprocess.run(
-                ["sh", "-c", script], capture_output=True, text=True, timeout=60, env=env
-            )
+            proc, installed = self._run(tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("DONE", proc.stdout)
+            self.assertIn(self.OVERLAY_LINE, proc.stdout)
+            self.assertEqual(installed, ["a2a-topics.md", "platform.md"])
 
-    def test_next_answers_overlay(self):
-        proc = self._probe("API_SERVER_KEY=x\nKUBEAGENTS_MODE=next\n")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-
-    def test_today_answers_skip(self):
-        proc = self._probe("API_SERVER_KEY=x\nKUBEAGENTS_MODE=today\n")
-        self.assertEqual(proc.returncode, 1, proc.stderr)
-
-    def test_an_unrecognized_mode_fails_closed(self):
-        """runtime_mode's own rule, exercised through the probe: the dark stack
-        stays dark from both sides of the boundary."""
-        proc = self._probe("KUBEAGENTS_MODE=quantum\n")
-        self.assertEqual(proc.returncode, 1, proc.stderr)
-
-    def test_a_pin_free_env_reads_as_today(self):
-        proc = self._probe("API_SERVER_KEY=x\n")
-        self.assertEqual(proc.returncode, 1, proc.stderr)
-
-    def test_a_missing_managed_env_is_reported_not_conflated(self):
-        proc = self._probe(None)
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-
-    def test_no_managed_scope_at_all_skips_silently(self):
-        """Unset HERMES_MANAGED_DIR is a non-operator start (compose, docker run),
-        not a fault — the same marker every other managed-scope step gates on."""
-        proc = self._probe(Ellipsis)
-        self.assertEqual(proc.returncode, 1, proc.stderr)
-
-    def test_the_inherited_container_env_cannot_decide_the_mode(self):
-        """The managed file is the ONLY delivery path, which is the spec's whole
-        point — one answer per agent, computed in one place.
-
-        This is not hypothetical: an AgentPlugin's spec.env is copied into the
-        agent container verbatim with no allowlist, so a plugin can put this key
-        in the process environment. Before os.environ.clear() the probe read it
-        whenever the file was silent, which made the plugin a second writer of a
-        decision the operator owns. Found by adversarial review before this
-        shipped.
-        """
-        # Key absent from the file entirely: the inherited value must not fill in.
-        proc = self._probe("API_SERVER_KEY=x\n", extra_env={"KUBEAGENTS_MODE": "next"})
-        self.assertEqual(proc.returncode, 1, proc.stderr)
-        # And the file still wins when the two disagree.
-        proc = self._probe(
-            "KUBEAGENTS_MODE=today\n", extra_env={"KUBEAGENTS_MODE": "next"}
-        )
-        self.assertEqual(proc.returncode, 1, proc.stderr)
-
-    def test_a_malformed_line_is_skipped_not_called_unreadable(self):
-        """An empty key is not a pin. os.environ refuses one, and letting that
-        raise reported a perfectly readable file as missing."""
-        proc = self._probe("=x\nKUBEAGENTS_MODE=next\n")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-
-    def test_a_missing_reader_is_a_fault_not_a_decision(self):
-        """A broken image must not read as 'today' behind a bare traceback: the
-        skill would be silently absent with nothing saying why."""
-        proc = self._probe("KUBEAGENTS_MODE=next\n", reader=False)
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-
-    def test_a_hostile_value_is_data_not_shell(self):
-        """The reason this is a parse and not a `.`: a value carrying a space and
-        a command must neither break the gate nor run."""
-        with tempfile.TemporaryDirectory() as outside:
-            marker = pathlib.Path(outside) / "pwned"
-            proc = self._probe(
-                "SLACK_HOME_CHANNEL_NAME=general chat; touch {MARKER}\n"
-                "KUBEAGENTS_MODE=next\n",
-                pwned_marker=marker,
+    def test_a_stored_today_pin_no_longer_holds_the_skill_back(self):
+        """The operator still pins the mode into the managed .env until no
+        supported agent image predates the removal; this image no longer reads
+        it, so a `today` pin, in the file or in the environment, overlays too."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, installed = self._run(
+                tmp,
+                managed_env="API_SERVER_KEY=x\nKUBEAGENTS_MODE=today\n",
+                extra_env={"KUBEAGENTS_MODE": "today"},
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertFalse(marker.exists(), "a managed .env value was executed")
+            self.assertIn(self.OVERLAY_LINE, proc.stdout)
+            self.assertEqual(installed, ["a2a-topics.md", "platform.md"])
 
+    def test_an_image_without_the_skill_tree_syncs_the_template_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, installed = self._run(tmp, ship_skill=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("DONE", proc.stdout)
+            self.assertNotIn(self.OVERLAY_LINE, proc.stdout)
+            self.assertEqual(installed, ["platform.md"])
 
 
 def _extract_nested_block(opener, indent, closer="fi"):
@@ -3068,7 +3802,7 @@ class _JournalModeCase(unittest.TestCase):
     def pin(self, text=_DELETE_PIN):
         (self.managed / "config.yaml").write_text(text, encoding="utf-8")
 
-    def env(self, managed=True, script=None):
+    def env(self, managed=True, script=None, session_kv=None):
         env = {
             **os.environ,
             "TARGET_DIR": str(self.target),
@@ -3076,8 +3810,11 @@ class _JournalModeCase(unittest.TestCase):
             "SQLITE_JOURNAL_MIGRATE_SCRIPT": str(script or _JOURNAL_SCRIPT),
         }
         env.pop("HERMES_MANAGED_DIR", None)
+        env.pop("SESSION_KV_DB_PATH", None)
         if managed:
             env["HERMES_MANAGED_DIR"] = str(self.managed)
+        if session_kv is not None:
+            env["SESSION_KV_DB_PATH"] = str(session_kv)
         return env
 
 
@@ -3106,6 +3843,25 @@ class JournalModeConversionStepTest(_JournalModeCase):
         self.assertEqual(_header_versions(db), (1, 1), proc.stderr)
         self.assertIn("converted to delete", proc.stderr, "the conversion has to reach the container log")
         self.assertIn("REACHED-EXEC", proc.stdout)
+
+    def test_the_owner_converts_the_session_kv_store_named_by_its_env(self):
+        """It lives on the system-metadata volume, outside the agent home the scan covers."""
+        session_kv = _wal_database(self.tmp / "session" / "session_kv.db")
+        unnamed = _wal_database(self.tmp / "elsewhere" / "session_kv.db")
+        self.pin()
+        proc = self._run(session_kv=session_kv)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(_header_versions(session_kv), (1, 1), proc.stderr)
+        self.assertEqual(_header_versions(unnamed), (2, 2), "only the env's path is named")
+        self.assertIn("REACHED-EXEC", proc.stdout)
+
+    def test_without_a_session_kv_path_the_step_still_converts_the_volume(self):
+        """Images with no Session KV store (no SESSION_KV_DB_PATH) keep the scan alone."""
+        db = _wal_database(self.target / "state.db")
+        self.pin()
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(_header_versions(db), (1, 1), proc.stderr)
 
     def test_no_pin_leaves_the_database_in_wal(self):
         db = _wal_database(self.target / "state.db")
@@ -3156,6 +3912,95 @@ class JournalModeConversionStepTest(_JournalModeCase):
         self.assertEqual(text.count('SQLITE_JOURNAL_MIGRATE_SCRIPT="/opt/defaults/scripts/sqlite_journal_migrate.py"'), 1)
         self.assertIn(_JOURNAL_WAIT_OPENER, text)
         self.assertLess(text.index(_JOURNAL_WAIT_OPENER), text.index(_JOURNAL_STEP_OPENER))
+
+
+_RETENTION_SCRIPT = _REPO / "agents" / "platform" / "scripts" / "session_retention.py"
+_PIN_STEP_OPENER = 'if [ -f "$SESSION_RETENTION_SCRIPT" ] && [ -x "$INSTALL_DIR/.venv/bin/python3" ]; then'
+
+
+def _session_store(path, rows):
+    """A state.db with the columns of Hermes' schema the pinning reads; rows are (id, parent)."""
+    import sqlite3
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, pinned INTEGER NOT NULL DEFAULT 0);"
+        "CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT);"
+    )
+    conn.executemany("INSERT INTO sessions (id, parent_session_id) VALUES (?, ?)", rows)
+    conn.commit()
+    conn.close()
+    return path
+
+
+def _pinned(path):
+    import sqlite3
+
+    conn = sqlite3.connect(path)
+    try:
+        return {row[0] for row in conn.execute("SELECT id FROM sessions WHERE pinned = 1")}
+    finally:
+        conn.close()
+
+
+class SessionParentPinStepTest(_JournalModeCase):
+    """Step 1.8: session parents are pinned before the gateway's first prune.
+
+    Same staging as the conversion: the shipped block drives the shipped script through
+    a wrapper at the venv path the entrypoint hard-codes.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._BLOCK = _extract_shell_block(_PIN_STEP_OPENER)
+
+    def _run(self, script=None):
+        env = {**self.env(), "SESSION_RETENTION_SCRIPT": str(script or _RETENTION_SCRIPT)}
+        return subprocess.run(
+            ["sh", "-c", f"set -e\n{self._BLOCK}\necho REACHED-EXEC\n"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+
+    def test_a_parent_with_a_child_is_pinned_in_every_store(self):
+        machine = _session_store(self.target / "state.db", [("root", None), ("tip", "root"), ("alone", None)])
+        profile = _session_store(
+            self.target / "profiles" / "platform" / "state.db", [("p-root", None), ("p-tip", "p-root")]
+        )
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.invoked.exists())
+        self.assertEqual(_pinned(machine), {"root"})
+        self.assertEqual(_pinned(profile), {"p-root"})
+        self.assertIn("REACHED-EXEC", proc.stdout)
+
+    def test_a_store_it_cannot_pin_warns_and_start_up_continues(self):
+        broken = self.target / "profiles" / "broken" / "state.db"
+        broken.parent.mkdir(parents=True)
+        broken.write_text("not a database", encoding="utf-8")
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("WARN: pinning session parents did not finish", proc.stderr)
+        self.assertIn("REACHED-EXEC", proc.stdout)
+
+    def test_a_missing_script_is_skipped_not_fatal(self):
+        proc = self._run(script=self.tmp / "absent.py")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(self.invoked.exists())
+        self.assertIn("REACHED-EXEC", proc.stdout)
+
+    def test_the_step_follows_the_conversion_and_precedes_the_default_sync(self):
+        """After the WAL conversion, which wants the stores unopened; before anything that opens them."""
+        text = _ENTRYPOINT.read_text(encoding="utf-8")
+        conversion = text.index(_JOURNAL_STEP_OPENER)
+        step = text.index(_PIN_STEP_OPENER)
+        sync = text.index("# 2. Sync default agent files")
+        self.assertLess(conversion, step)
+        self.assertLess(step, sync)
+        self.assertEqual(text.count(_PIN_STEP_OPENER), 1)
 
 
 class JournalModeWaitTest(_JournalModeCase):
@@ -3235,6 +4080,16 @@ class JournalModeWaitTest(_JournalModeCase):
         self.assertIn("REACHED-EXEC", proc.stdout)
         self.assertEqual(_header_versions(db), (2, 2), "the waiter converted the database itself")
 
+    def test_the_wait_covers_the_session_kv_store(self):
+        """A sidecar holds off while the Session KV store, named by its env, still reads WAL."""
+        session_kv = _wal_database(self.tmp / "session" / "session_kv.db")
+        self.pin()
+        proc, _ = self._run(wait_secs=2, session_kv=session_kv)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("still reads WAL after 2s", proc.stderr)
+        self.assertIn("REACHED-EXEC", proc.stdout)
+        self.assertEqual(_header_versions(session_kv), (2, 2), "the waiter converted the database itself")
+
     def test_no_pin_means_no_wait_however_many_databases_read_wal(self):
         _wal_database(self.target / "state.db")
         self.pin("model:\n  default: x\n")
@@ -3269,6 +4124,29 @@ class JournalModeWaitTest(_JournalModeCase):
         gate_end = text.index("# 1.55 Check the image's skill trees")
         self.assertLess(disowns, wait)
         self.assertLess(wait, gate_end)
+
+
+class SessionKvServerStepTest(unittest.TestCase):
+    """Step 5 starts the session store's server under masked_log.py, the
+    image's copy, and never redirects its output onto the log file itself."""
+
+    def _step(self) -> str:
+        text = _ENTRYPOINT.read_text()
+        start = text.index("# 5. Start background microservices")
+        return text[start : text.index("\nfi\n", start)]
+
+    def test_the_server_runs_under_the_masking_wrapper(self):
+        step = self._step()
+        self.assertIn(
+            '"$INSTALL_DIR/.venv/bin/python3" /opt/defaults/scripts/masked_log.py "$TARGET_DIR/logs/session_kv_server.log" -- \\\n',
+            step,
+        )
+        self.assertIn("-m uvicorn scripts.session_kv_server:app", step)
+
+    def test_no_redirect_writes_the_log_directly(self):
+        step = self._step()
+        self.assertNotRegex(step, r">>?\s*\"?\$TARGET_DIR/logs/session_kv_server\.log")
+        self.assertNotIn("--append", step)  # truncated per boot, as the old > was
 
 
 if __name__ == "__main__":

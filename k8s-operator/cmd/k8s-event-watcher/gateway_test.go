@@ -17,33 +17,29 @@ package main
 import (
 	"context"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	container "google.golang.org/api/container/v1"
+
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/clusterprofiles"
 )
 
 // realMainStopAfter bounds a test that runs realMain until a log line.
 const realMainStopAfter = 5 * time.Second
 
-// refusingURL returns a loopback URL nothing listens on, and the listener's
-// address so a test can bind it later.
-func refusingURL(t *testing.T) (string, string) {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	addr := ln.Addr().String()
-	ln.Close()
-	return "http://" + addr, addr
-}
+// refusingURL is a loopback URL nothing listens on. Port 1 is outside the
+// ephemeral range, so no listener in this or another test can be given it.
+const refusingURL = "http://127.0.0.1:1"
 
 // writeKubeconfig writes a kubeconfig that parses and points at server.
 func writeKubeconfig(t *testing.T, server string) string {
@@ -104,24 +100,27 @@ func TestWaitForGateway_AnyHTTPAnswerIsReady(t *testing.T) {
 }
 
 func TestWaitForGateway_WaitsUntilTheGatewayBinds(t *testing.T) {
-	url, addr := refusingURL(t)
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			return
+	var probes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if probes.Add(1) <= 3 {
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = conn.Close()
+			}
 		}
-		_ = http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	}()
+	}))
+	defer srv.Close()
 
-	if !waitForGateway(context.Background(), url, 5*time.Second, 10*time.Millisecond) {
-		t.Fatal("waitForGateway = false for a gateway that binds after 100ms; want true")
+	if !waitForGateway(context.Background(), srv.URL, 5*time.Second, 10*time.Millisecond) {
+		t.Fatal("waitForGateway = false for a gateway that starts answering after probe failures; want true")
+	}
+	if probes.Load() < 4 {
+		t.Fatalf("probes = %d; want at least 4", probes.Load())
 	}
 }
 
 func TestWaitForGateway_GivesUpAtTheLimit(t *testing.T) {
 	logs := captureLog(t)
-	url, _ := refusingURL(t)
+	url := refusingURL
 	start := time.Now()
 	if waitForGateway(context.Background(), url, 50*time.Millisecond, 10*time.Millisecond) {
 		t.Fatal("waitForGateway = true with nothing listening; want false")
@@ -137,7 +136,7 @@ func TestWaitForGateway_GivesUpAtTheLimit(t *testing.T) {
 }
 
 func TestWaitForGateway_StopsOnShutdown(t *testing.T) {
-	url, _ := refusingURL(t)
+	url := refusingURL
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(50*time.Millisecond, cancel)
 	start := time.Now()
@@ -207,8 +206,6 @@ func TestParseFlags_GatewayDefaults(t *testing.T) {
 func TestRealMain_HoldsTheInformersUntilTheGatewayWaitEnds(t *testing.T) {
 	logs := captureLog(t)
 	t.Setenv("WATCHER_TEST_TOKEN", "token")
-	url, _ := refusingURL(t)
-	_, metricsAddr := refusingURL(t)
 	const wait = time.Second
 
 	sigtermWhenLogged(t, logs, "starting: preflight")
@@ -216,10 +213,14 @@ func TestRealMain_HoldsTheInformersUntilTheGatewayWaitEnds(t *testing.T) {
 	go func() {
 		waitForLog(logs, "waiting up to")
 		body := ""
-		if resp, err := http.Get("http://" + metricsAddr + "/metrics"); err == nil {
-			b, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			body = string(b)
+		if _, after, ok := strings.Cut(logs.String(), "/metrics listening on "); ok {
+			if fields := strings.Fields(after); len(fields) > 0 {
+				if resp, err := http.Get("http://" + fields[0] + "/metrics"); err == nil {
+					b, _ := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					body = string(b)
+				}
+			}
 		}
 		scraped <- body
 	}()
@@ -227,15 +228,20 @@ func TestRealMain_HoldsTheInformersUntilTheGatewayWaitEnds(t *testing.T) {
 	err := realMain([]string{
 		"--daemon-url", "http://127.0.0.1:1", "--token-env", "WATCHER_TEST_TOKEN", "--owner", "watcher",
 		"--kubeconfig", writeKubeconfig(t, "http://127.0.0.1:1"), "--cluster-name", "x",
-		"--gateway-url", url, "--gateway-wait", wait.String(), "--metrics-addr", metricsAddr,
+		"--gateway-url", refusingURL, "--gateway-wait", wait.String(), "--metrics-addr", "127.0.0.1:0",
 	})
 	if err != nil {
 		t.Fatalf("realMain: %v", err)
 	}
 	// Registered at 0 during the wait: an absent series would read as no
-	// watcher at all to an absent() alert and to status.usage.
-	if body := <-scraped; !strings.Contains(body, `k8s_event_watcher_cluster_up{cluster="x",location="",project=""} 0`) {
+	// watcher at all to an absent() alert and to status.usage, and
+	// watch_set_ready is already 1 because buildWatchSet finished.
+	body := <-scraped
+	if !strings.Contains(body, `k8s_event_watcher_cluster_up{cluster="x",location="",project=""} 0`) {
 		t.Errorf("cluster_up is not published at 0 during the gateway wait; /metrics:\n%s", body)
+	}
+	if !strings.Contains(body, watchSetReadyMetric+" 1") {
+		t.Errorf("watch_set_ready is not 1 during the gateway wait; /metrics:\n%s", body)
 	}
 	got := logs.String()
 	alert := strings.Index(got, "did not answer within")
@@ -257,7 +263,7 @@ func TestRealMain_AnUnbuildableWatchSetDoesNotWaitForTheGateway(t *testing.T) {
 	if err := os.WriteFile(badKubeconfig, []byte("not: [a kubeconfig"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	url, _ := refusingURL(t)
+	url := refusingURL
 	const wait = 2 * time.Second
 
 	start := time.Now()
@@ -277,7 +283,7 @@ func TestRealMain_AnUnbuildableWatchSetDoesNotWaitForTheGateway(t *testing.T) {
 // --dry-run makes no daemon call, so there is no triage turn to wait for.
 func TestRealMain_DryRunDoesNotWaitForTheGateway(t *testing.T) {
 	logs := captureLog(t)
-	url, _ := refusingURL(t)
+	url := refusingURL
 	sigtermWhenLogged(t, logs, "starting: preflight")
 
 	start := time.Now()
@@ -292,5 +298,107 @@ func TestRealMain_DryRunDoesNotWaitForTheGateway(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 4*time.Second {
 		t.Errorf("--dry-run took %s to start its informer", elapsed)
+	}
+}
+
+// A /metrics scrape during buildWatchSet must see watch_set_ready=0 with no
+// cluster_up series so the poller holds existing fleet gauges; once
+// buildWatchSet finishes (even with no --gateway-url), cluster_up=0 is
+// published for every initial cluster before watch_set_ready becomes 1.
+func TestRealMain_WatchSetReadyTracksBuildWatchSet(t *testing.T) {
+	logs := captureLog(t)
+	stubGKE(t)
+	origDescribe := discovery.Describe
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	discovery.Describe = func(ctx context.Context, id clusterprofiles.Identity) (*container.Cluster, error) {
+		enterOnce.Do(func() { close(entered) })
+		<-release
+		return origDescribe(ctx, id)
+	}
+
+	dir := t.TempDir()
+	writeClusterProfile(t, dir, "cluster-projA-prod-us-central1", "projA", "prod", "us-central1")
+
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGTERM)
+	t.Cleanup(func() { signal.Stop(sigs) })
+
+	var releaseOnce, termOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	sendSIGTERM := func() { termOnce.Do(func() { _ = syscall.Kill(os.Getpid(), syscall.SIGTERM) }) }
+	var mainErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mainErr = realMain([]string{
+			"--dry-run", "--profiles-dir", dir, "--metrics-addr", "127.0.0.1:0",
+		})
+	}()
+	t.Cleanup(func() {
+		closeRelease()
+		select {
+		case <-done:
+			// Already exited; avoid sending an extra SIGTERM that can race with signal.Stop.
+		default:
+			sendSIGTERM()
+			<-done
+		}
+	})
+
+	<-entered
+	const metricsLogPrefix = "/metrics listening on "
+	waitForLog(logs, metricsLogPrefix)
+	logSnapshot := logs.String()
+	_, after, ok := strings.Cut(logSnapshot, metricsLogPrefix)
+	if !ok {
+		t.Fatalf("metrics listener did not log %q:\n%s", metricsLogPrefix, logSnapshot)
+	}
+	metricsAddr := strings.Fields(after)[0]
+	resp, err := http.Get("http://" + metricsAddr + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics during buildWatchSet: %v", err)
+	}
+	earlyBytes, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /metrics during buildWatchSet: %v", err)
+	}
+	early := string(earlyBytes)
+	if !strings.Contains(early, watchSetReadyMetric+" 0") {
+		t.Errorf("watch_set_ready is not 0 during buildWatchSet; /metrics:\n%s", early)
+	}
+	if strings.Contains(early, "k8s_event_watcher_cluster_up{") {
+		t.Errorf("cluster_up was already published during buildWatchSet; /metrics:\n%s", early)
+	}
+
+	closeRelease()
+	waitForLog(logs, "watching 1 cluster(s)")
+	resp, err = http.Get("http://" + metricsAddr + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics after buildWatchSet: %v", err)
+	}
+	readyBytes, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /metrics after buildWatchSet: %v", err)
+	}
+	ready := string(readyBytes)
+	if !strings.Contains(ready, watchSetReadyMetric+" 1") {
+		t.Errorf("watch_set_ready is not 1 after buildWatchSet; /metrics:\n%s", ready)
+	}
+	if !strings.Contains(ready, `k8s_event_watcher_cluster_up{cluster="prod",location="us-central1",project="projA"}`) {
+		t.Errorf("cluster_up was not published before watch_set_ready=1; /metrics:\n%s", ready)
+	}
+
+	sendSIGTERM()
+	select {
+	case <-done:
+		if mainErr != nil {
+			t.Fatalf("realMain: %v", mainErr)
+		}
+	case <-time.After(realMainStopAfter):
+		t.Fatal("realMain did not exit after SIGTERM")
 	}
 }

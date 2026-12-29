@@ -36,7 +36,7 @@ action, and every hop is somewhere "who asked" can be dropped. This specifies an
 capability**: minted at ingress from the human's verified identity, narrowed at each hop, never
 widened.
 
-**No token format. Nothing signed. No key on the capability path.** The capability
+**No token format. No key at any hop.** The capability
 lives in NATS KV and the message carries only a lookup id. Integrity comes from subject
 permissions the server evaluates on every operation, fixed when the connection authenticates. Three rules make it hold: a
 parent **names the one agent permitted to descend from it**, the verifier resolves an entry **only
@@ -78,7 +78,9 @@ Session pods deliberately hold no `$KV.cap.hop.<pod>.*` grant for the same reaso
 capability nothing uses is how a hole gets in ahead of the code that would have justified it.
 
 **Not built, and still open: everything §5 lists.** Nothing expires. Revocation still names no
-actor. The envelope still has no requester field. And the auth callout's signing seed is still the
+actor. The envelope still holds no requester a check bounds by: a person's profile root may name one
+(`Entry.Requester`, behind the gateway's default-off `A2A_MINT_RUN_CLAIMS`), which `profile.run`
+compares for equality and nothing else. And the auth callout's signing seed is still the
 largest concentration in the deployment - see the custody note at the end of §5, which is now
 measured against a live install rather than asserted.
 
@@ -131,7 +133,7 @@ four is necessary rather than sufficient. Against that:
   fully carry it -- so read this bullet as the target rather than as a claim of conformance. The
   root is minted from the requester's verified identity and every hop descends from it, so the
   chain ties the work to one origin without a correlation exercise across logs. Two gaps, both in
-  §5. The chain terminates at a request id and no entry holds a requester, so turning that origin
+  §5. The chain terminates at a request id, and an entry holds a requester (`Entry.Requester`, #4685 Track 7) only once the gateway mints one, so turning that origin
   into "which human" is still a lookup elsewhere, and `02` §2.3 asks for the human by name. And it
   is conditional on a request-scoped caller identity: where one identity serves several requests at
   once a resolution can attach to the wrong chain, and the walk then names the wrong origin
@@ -172,14 +174,16 @@ second hop is a design rather than a description.
 
 ## 2. The recommendation, first
 
-**No token format. Nothing signed. No key on the capability path.**
+**No token format. No key at any hop.**
 
 The capability lives in NATS KV. The message on the bus carries only a lookup id.
 
 **"Key" below means a KV lookup key** -- a string like `root.req-8f2a` -- and never a
-cryptographic key. No capability is signed, and nothing has to hold a key to mint or verify one.
+cryptographic key. No broker or hop holds a key to take part in a capability. The gateway signs
+the root entries it mints, and the verifier checks that signature when an entry carries one
+("Entry signatures", §4); that is a second check, not the integrity argument.
 
-**One cryptographic key does exist, and it is the most powerful thing in the design.** A NATS auth
+**One cryptographic key is the most powerful thing in the design.** A NATS auth
 callout answers each authorization request with a user JWT it signs with the issuer account's seed,
 and that JWT carries the publish and subscribe permissions the server then enforces. So the seed
 does not merely authenticate connections. It decides what every connection may do, including the
@@ -187,10 +191,10 @@ two permissions the whole integrity argument rests on: whoever holds it can issu
 with publish on `$KV.cap.root.>` and read on `$KV.cap.>`, and then mint a root capability at any
 tier and scope and read every capability in flight.
 
-What the design avoids is narrower than "no keys", and it is still worth having: **no key on the
-capability path**. Nothing mints, signs or verifies a capability, so no component needs a key in
-order to participate in one, and there is no verification key to distribute to every hop. That is
-the property §7's comparison turns on and it survives intact.
+What the design avoids is narrower than "no keys", and it is still worth having: **no key at any
+hop**. No broker needs a key in order to participate in a capability, and there is no verification
+key to distribute to every hop. The gateway's signing seed and the verifier's public half sit at
+the two ends, not on the hops. That is the property §7's comparison turns on and it survives intact.
 
 What it does not buy is immunity to key compromise, and an earlier version of this paragraph
 claimed it did. The seed is the root of authority for the bus, so it wants gateway-grade custody, a
@@ -243,21 +247,56 @@ caller's business, and what a capability permits is.
 a child's set is inside its parent's. Two tiers exist for profile tasks: `read` (`task.execute` and
 `profile.run`) and `unattended` (`profile.run` only). Neither nests with `platform` ⊃
 `cluster-admin` ⊃ `developer-team`. A profile task's root carries one more field, `profile`, the
-AgentProfile it is minted for, and only a profile tier carries one. The gateway's per-profile mint
-is not built yet; until it is, every root is the install-wide one described in §5. A profile tier
-narrows only to itself, and a hop (a child entry a broker writes) carries its parent's profile
-unchanged, so no hop can relabel a human's `read` grant as `unattended` or choose which profile its
-chain may run. A profile task's child task does not hop: the gateway mints it a fresh root, naming
-the child's profile at the parent's tier, with a target inside the parent's, which is how fan-out
-crosses profiles. The dispatcher asks the verb `profile.run` with two request fields of its own,
-`profile` and `tier`, and a target scope (`project/P/location/L/cluster/C`, or the install's
-`namespace/N` for a task with no target, never empty). The verifier allows it only when the verb is
-in the grant's tier set, the target is inside the grant's scope, `tier` is the grant's own tier and
-`profile` is the grant's profile. It still answers yes or no, and the dispatcher never reads a tier
-out of the grant. Any other verb carrying `profile` or `tier` is refused rather than having the
-fields ignored. These refusals are verb refusals, so they keep their reasons. That tells the asker
-which tier and profile the grant carries, which the split above allows: the asker is the leaf
-delegate, already holding the capability.
+AgentProfile it is minted for, and only a profile tier carries one. The gateway mints a profile
+task's root from its route (its tier and profile) rather than the install-wide grant described in
+§5. A profile tier narrows only to itself, and a hop (a child entry a broker writes) carries its
+parent's profile unchanged, so no hop can relabel a human's `read` grant as `unattended` or choose
+which profile its chain may run. A profile task's child task does not hop: the gateway mints it a
+fresh root, naming the child's profile at the parent's tier (at `read`, with no trigger, below an
+`unattended` parent, #6744), with a target inside the parent's, which is how fan-out crosses
+profiles. An `unattended` grant may also bind a `trigger` (`{name, origin, stream, script}`, added
+11/11, #4685): the unattended trigger whose submission the gateway minted it for. `script`, on a
+built-in schedule's run, names the profile script it executes: a label, only on a schedule's
+trigger. The readers accept it; resolving it against a profile allowlist, and writing it, are later
+changes. Only that tier carries one, and a hop carries it unchanged, as it does `profile`. A
+`read` profile grant may instead bind a `childScript` (#8282): the one entry of the child profile's
+`spec.scripts` a script child may run. It never sits beside a `trigger` or `interactive`, and a hop
+carries it unchanged. A delegation's child is a fresh root, so it never inherits one. The gateway
+mints it only on a script child that a scheduled script run asks for, naming a script the
+child profile's card lists, and writes the same script into the child's authority block. The
+dispatcher asks the verb `profile.run` with request fields of its own: `profile`, `tier`, an
+optional `trigger` (the one the submission claims) and the run claims the submission's
+`authority.runClaims` names (`requester`, `interactive`, `scheduledRun`, #4685 Track 7; the gateway
+mints `requester` and `interactive` into the root grant and the block together, behind its
+default-off `A2A_MINT_RUN_CLAIMS`, and never `interactive` on a profile task's child root), and a
+target scope (`project/P/location/L/cluster/C`, or `project/P` for a project-shaped profile's
+built-in schedule run, or the install's `namespace/N` for a task with no target, never empty). The verifier allows it only when the verb is in the grant's tier set, the
+target is inside the grant's scope (and is that scope exactly when the grant's is a project's,
+`project/<id>`, #6667), `tier` is the grant's own tier and `profile` is the grant's
+profile, and `trigger` and each run claim equal the grant's in both directions (a claimed trigger
+the grant lacks, or a grant trigger the request omits, is refused). A target with a
+`namespace/<n>` pair after its first pair, such as `project/P/location/L/cluster/C/namespace/N`,
+must also be the grant's scope exactly, so that a cluster's grant gives a task no namespace that
+the grant itself does not name. The verifier also reads an
+optional `childScript` request field, which the dispatcher sends only from a child submission's
+authority block. It must equal the grant's the same way, with no downgrade, so a grant binding a
+child script is refused unless the block names the same script. A permit that compared a named child script says so
+(`childScriptChecked`), and a caller puts the script on a credential only then, since a verifier
+from before the claim permits without comparing it. It answers
+yes or no, and on a
+yes says it compared the run claims (`runClaimsChecked`), so the dispatcher puts them on the task's
+credential only past a verifier that checked them; the dispatcher never reads a tier, a trigger or a
+claim out of the grant. One yes comes without `runClaimsChecked`: a request carrying no run claims
+at all, against a grant binding some, is allowed on everything else, and the task runs without the
+claims (#7733). A dispatcher from before the claims forwards none, and an install that skips or
+rolls back past the release that reads them can run one beside a gateway that mints them; refusing
+there would stop every claimed run, and running without the claims only lowers the task's
+authority. A request carrying some claims that differ from the grant's, or claims the grant lacks,
+is still refused, and so is a claimless request against a grant binding a scheduled run: that
+claim restricts the task rather than granting anything, so it can't be stripped. Any other verb carrying `profile`, `tier`, `trigger`, `childScript` or a run claim is
+refused rather than having the fields ignored. These refusals are verb refusals, so they keep their
+reasons. That tells the asker which tier and profile the grant carries, which the split above
+allows: the asker is the leaf delegate, already holding the capability.
 
 The caller identity in the first check **must be request-scoped**. An identity shared across
 concurrent requests cannot separate them, and the guarantee this design exists to make is void
@@ -304,7 +343,7 @@ A hop delegating to several agents writes one child per recipient, each naming a
 A list would also work; one child per recipient keeps the audit trail exact about who was handed
 what.
 
-## 4. Why this needs no crypto
+## 4. Why subject permissions carry the integrity
 
 NATS KV keys live on subjects, and a client's subject permissions are **fixed when it
 authenticates and evaluated by the server on every operation**. So, writing a bucket named `cap`:
@@ -323,7 +362,11 @@ authenticates and evaluated by the server on every operation**. So, writing a bu
   returns that stream's config unchanged, or fails outright if the config differs. Every subject
   that does return a capability stays refused for both as for everyone else, which is what makes
   it a carve-out and not a hole, and it is asserted as an allow in the conformance suite so that
-  taking the grant away fails there instead of in an install.
+  taking the grant away fails there instead of in an install. **Amended 12/14 (#8958):** a
+  third principal holds a grant on this path: the operator's one-shot age raise, `cap-raise-<run>`,
+  on its own per-run ServiceAccount, holds `$JS.API.STREAM.INFO.KV_cap` and
+  `$JS.API.STREAM.UPDATE.KV_cap` only inside its run's 15-minute window, and its identity expires
+  at the window's end (§8).
 
 > **The third bullet was false when it was first implemented, and it is worth knowing how** (9/9).
 > The verifier's own grants were correct. The hole was on the other side: the gateway, the worker
@@ -373,7 +416,8 @@ it attached when you authenticated and cannot be talked out of afterwards.
 that writes something wider than it received is caught when the next hop resolves the chain.
 
 The integrity comes from server-enforced permissions rather than from cryptography. Same guarantee,
-and no key on the capability path to distribute -- with the one exception §2 names: the permissions
+and no key at any hop to distribute. The entry signature (below) is a second check on the entries
+the gateway mints, read by the verifier alone. The exception §2 names stands: the permissions
 above are carried in the user JWT the auth callout signs, so the seed that signs it can grant
 itself any of them. The refusal is the server's rather than our code's, which is what this section
 claims; it is not independent of the seed.
@@ -402,9 +446,10 @@ One consequence for anyone reading the store afterwards. A pin protects the _ver
 for a specific revision and gets what the referrer intended or nothing. It does not protect a reader
 who asks for a key and takes the latest value, and that is how an audit tool would naturally be
 written. At the bucket's default of one revision per key the two agree, because an overwrite
-discards what it replaced and the pin then dangles. Raise history above one and they diverge: the
-pin still resolves to the intended content while the latest value at that key is whatever was
-written last. **So audit reads follow the pins, by revision, rather than reading keys** -- which is
+discards what it replaced and the pin then dangles. Raise history above one and they would diverge
+-- the pin resolving to the intended content while the latest value at that key is whatever was
+written last -- except that the verifier refuses every capability while the bucket keeps more than
+one value per key (see "Only a minter's write is an entry" below). **So audit reads follow the pins, by revision, rather than reading keys** -- which is
 also the only reading that reconstructs the chain as it was resolved.
 
 The cost is that a broker can still break its own descendants by deleting a link it wrote. That is
@@ -418,6 +463,123 @@ the connection stays open. The property §4 needs is intact -- the refusal comes
 not from application code we have to write -- but a denial test worded as "the connect is rejected"
 fails against a correctly configured server, and the natural repair is to weaken it to "the connect
 succeeds", which asserts nothing at all.
+
+### Only a minter's write is an entry
+
+Besides a minter's write, the bucket can receive messages the server writes from stream config: a
+source copies another stream's messages in, and can rename their subjects; a republish on any stream
+in the account publishes that stream's messages again on other subjects, and the bucket stores
+whatever lands on `$KV.cap.>`. A subject transform on the bucket itself rewrites subjects as they are stored; it leaves no header, so the config check below is what sees it.
+
+So the verifier accepts only a minter's write, and reports any such route:
+
+- **Per read.** It reads an entry by revision with its headers (`capability.NewStore`), and accepts
+  only one whose headers are those `Minter.Write` stores (`capability.MintedHeaders`). The server
+  stamps a sourced message with `Nats-Stream-Source`, and a republished one with `Nats-Stream`,
+  `Nats-Subject`, `Nats-Sequence` and `Nats-Last-Sequence`, so neither passes. A refused entry is a
+  refusal, as a missing one is. A stream that mirrors the bucket answers some of its direct gets
+  under its own name in `Nats-Stream`, and each of those is refused too.
+- **Per config.** Every 5 seconds it reads the bucket's config, and while a setting the
+  provisioning Job gives it is gone (deletes denied, new entries refused when full, its one subject,
+  one value per key, the byte floor, no subject transform, source, mirror or republish, not sealed) it refuses every
+  capability and reports unready. Both clear when the setting is back. Entries written from the last
+  clean check to the one that finds the settings back stay refused, since a subject transform
+  leaves no mark on them. That record is in memory, so a verifier that restarts loses it, and it
+  belongs to one bucket: a recreated bucket starts it again, and drift found in the new bucket covers
+  it from revision 1.
+- **Reported.** `A2ACapBucketHealthy` turns `False` with `UnprovisionedRoute` when the bus's stream
+  report shows the bucket sourcing, mirroring, rewriting subjects or republishing, or another stream republishing onto
+  its subjects or mirroring or sourcing from the bucket, and with `SettingDrift`, naming each setting, when the
+  report shows the bucket has lost one of the fixed settings the provisioning Job gives it.
+
+An entry such a route writes over a minted one at the same key (the bucket keeps one value per key)
+is refused, and so are references to the minted one: that fails closed.
+
+### Entry signatures
+
+The gateway signs each entry it mints (#9150), with a cluster nkey the operator keeps in the
+Secret `<agent>-a2a-cap-signing-key`. The gateway alone mounts the seed, read-only, with its path
+in `A2A_CAP_SIGNING_SEED_FILE`, and reads it afresh on every mint. The verifier gets the public half
+in `A2A_CAP_SIGNING_PUBLIC_KEYS`, a list, and does not start on one that does not parse.
+
+The signature is the entry's last member, `"sig"`: the base64url (unpadded) Ed25519 signature over
+a domain string, the entry's key and the entry's bytes as the gateway marshalled them, each
+length-prefixed. The verifier cuts that exact suffix to recover the signed bytes, with no
+re-marshal, and checks them against each listed key.
+
+- An entry with a valid signature from a listed key is accepted.
+- An entry with no signature is accepted, unless it was written above the signed-since gate
+  (below), so entries an earlier gateway wrote stay valid.
+- An entry whose signature does not verify under a listed key, or that carries a `"sig"` member in
+  any other place or spelling, is refused with "the entry's signature is not valid".
+
+A verifier from before signatures decodes the stored value with `json.Unmarshal`, which ignores the
+member, and resolves the same entry.
+
+**The signed-since gate.** Above a recorded sequence of the `cap` bucket, the verifier refuses an
+entry with no signature: "the entry is unsigned and was written after the bucket's signed-since
+sequence", with an `ALERT verifier_cap_unsigned_above_gate` log line. At or below it an unsigned
+entry is accepted, and ages out with the bucket. The verifier reads the gate from a file, the path
+in `A2A_CAP_GATE_FILE`, and re-reads it every 30 seconds, so a change reaches it without a restart.
+The file is either a gate, `{"bucketCreated": "<the bucket's created time>", "sequence": N, "gatewayTemplate": "..."}`,
+or a drop, `{"dropped": true, "reason": "..."}`.
+
+- With no file ever read, there is no gate, as before. A verifier started while the file is missing
+  starts with none.
+- Once it has read a valid file, it keeps what it read when the file goes missing, empty,
+  unreadable or not a valid record. While the kept record holds a gate it alerts on each re-read
+  (`ALERT verifier_cap_gate_unreadable`), and warns otherwise. Only a valid file
+  changes the gate. A drop is an explicit record, never a missing file.
+- A gate holds only while its `bucketCreated`, an RFC 3339 time, equals the created time the bucket's
+  config check last read, to the second. A recreated bucket voids it at once.
+- A file present but never valid holds no gate either, and the verifier logs that once per distinct
+  error.
+
+The verifier logs each change of the gate in force (set, moved, dropped with its reason, or voided)
+and serves it on `/metrics` of a listener of its own, which serves nothing else, on the port in
+`A2A_METRICS_PORT` (unset, no listener): `kubeagents_a2a_verifier_cap_gate_sequence` (0 when
+none holds), `kubeagents_a2a_verifier_cap_gate_changed_timestamp_seconds` and
+`kubeagents_a2a_verifier_cap_gate_file_missing`. The gateway serves
+`kubeagents_a2a_gateway_cap_entries_signed`: 1 when it has the signing seed, so every mint is signed
+or fails, and 0 when its mints are unsigned. No operator records a gate yet; the operator half comes
+in a later release, and records one only while every gateway replica reports 1.
+
+The gate rests on one claim: in production only the gateway writes capability entries. The module's
+own test, `TestOnlyTheGatewayBuildsAMinter`, holds that the gateway's `capMinter` is the one place a
+`Minter` is built. `Minter.Attenuate`, which a broker would use to write a hop entry, has no caller
+in production. One that wrote unsigned would have its hops refused above a gate, so it needs its own
+signing first.
+
+The verifier takes at most two keys, the current one and the one it replaces, so a rotation can
+overlap them. Setting the annotation `kubeagents.x-k8s.io/cap-signing-key-rotate` on the Secret to
+a value other than the last one it acted on (recorded in `kubeagents.x-k8s.io/cap-signing-key-rotate-handled`) starts one. A value set during a rotation starts the next one after it ends:
+
+1. The operator stages a new key in the Secret, and the verifier rolls out listing both keys. The
+   gateway still signs with the old one.
+2. Once every verifier replica runs the template listing both, the new key becomes the gateway's,
+   in one update to the Secret. The gateway's mounted file follows within the kubelet's sync window.
+3. Once every entry the old key signed has aged out of the bucket (its max age, or the operator's
+   bound if longer, counted from 90 s after the promotion, the kubelet's sync window), the verifier
+   lists the new key alone.
+
+Nothing in flight is refused, barring a verifier pod stuck shutting down on a cluster that doesn't
+report `terminatingReplicas` (see `A2AKeyRotating`). A bucket with no max age holds step 3, since an entry in it may never
+age out. The condition `A2AKeyRotating` and an Event at each step (`A2AKeyRotationStaged`,
+`A2AKeyRotationPromoted`, `A2AKeyRotationFinished`, and the Warning `A2AKeyRotationStopped`) report it, naming keys by a short
+fingerprint. The list holds at most two keys: the previous one and the current one, or the current
+one and the next. Repairing a Secret whose seed is corrupt replaces it whole and ends any rotation,
+so the new key is then the only one listed, as after deleting it.
+
+An operator rolled back mid-rotation to the release before rotation still lists both keys the Secret
+holds, so nothing is refused, but it doesn't advance the rotation: the old key stays listed until
+the rotating operator is back. One rolled back further renders one key, and refuses what the old key
+signed until that ages out. Don't roll the operator back past the release before rotation
+mid-rotation.
+
+Deleting the Secret is the immediate cut, for a key that may be compromised. The operator generates
+a new key on its next pass, the verifier rolls with the new public half, and the gateway's mounted
+file follows the Secret. Until both hold the new key, an entry signed with one key and checked
+against the other is refused, and so is every entry the old key signed once the verifier has rolled.
 
 ### The subject prefix does not prove entitlement
 
@@ -502,7 +664,12 @@ back to advisory bytes. And the reply subject has to be namespaced the same way:
 `a2a.cap.reply.<caller>.*` rather than `_INBOX`, because under `_INBOX` the verifier's publish
 grant would have to be `_INBOX.>`, which would let it forge JetStream API replies into any
 principal's inbox -- including the gateway's. The verifier also drops any request whose reply
-subject falls outside the caller's own reply namespace, since the reply-to is caller-chosen.
+subject falls outside the caller's own reply namespace, since the reply-to is caller-chosen. Each
+check also gets a fresh reply subject and carries a fresh random `requestId`, which the verifier
+echoes on every verdict, and the client acts only on a reply that echoes its own id. That's defence
+in depth for the dispatcher's admission, which mints a task's credentials on the answer: a reply
+carrying another id, or none, is dropped, and a check with no answer of its own fails closed at its
+timeout. A reply that doesn't parse is refused at once.
 
 **Where the weaker guarantee still applies.** With a shared agent identity the bound would be the
 widest capability concurrently delegated to that agent rather than the authority of the human whose
@@ -540,10 +707,16 @@ chain terminates at a root the gateway minted for that one request.
 > "narrowed less than intended", never "widened past the root minted for this request."
 
 That is the sentence to have ready when someone probes the design, and it is worth knowing both what
-carries it and what it does not say. It does not say "past the human who asked": the root is minted
-from the gateway's own install-wide tier and scope, the same pair for every requester, and nothing
-about who asked reaches the entry. §5's "the envelope has no requester field" below is the same fact
-stated from the other side. What carries what the bound does say: the two delegate rules above, a
+carries it and what it does not say. It does not say "past the human who asked": a plain root is minted
+with the gateway's own install-wide tier and scope, the same for every requester. A profile root
+takes its route's tier and scope. For a person's turn the tier is the one the turn's authors share,
+refused among other cases if they differ or if it doesn't fit under the install's `AuthorityTier`;
+a schedule's task takes the unattended tier, and a profile task's child its parent's (the read
+tier under an unattended parent). The scope is
+the install namespace or the task's target cluster. A person's profile root may also name its requester, which is compared for equality,
+never used as a bound. §5's "no requester a check bounds by" below is the envelope's side of
+this: who asked can choose a profile root's tier, but the envelope carries that tier and, at most,
+the run claims (a requester and the interactive mark), compared for equality and never a bound. What carries what the bound does say: the two delegate rules above, a
 per-request principal both of them can name, and nothing else. The write half stops a hop descending from an origin it was never handed. The read
 half stops it presenting that origin directly. The principal is what makes "it" mean this request
 rather than this agent. It holds under imperfect implementation, which is the only kind there is,
@@ -618,10 +791,9 @@ bus restart.
 
 **Arming this design made that seed strictly more powerful, and the PR that armed it did not fix
 the custody** (9/9). Before, forging a user JWT bought the bus. Now the same forgery buys the
-capability store, and there is no crypto on the capability path to fall back on -- §4's whole claim
-is that subject permissions _are_ the integrity control, and this key is what signs them. So the
-one cryptographic key in a design that advertises no crypto is now also the capability system's
-root of trust.
+capability store. §4's whole claim is that subject permissions _are_ the integrity control, and
+this key is what signs them. The entry signature (§4) does not change that while unsigned entries
+are accepted. So this key is also the capability system's root of trust.
 
 **What custody it actually has, measured rather than asserted.** Checked read-only against a live
 install on 9/9, because "check what it has" and "read what the design says it has" turned out to
@@ -668,7 +840,15 @@ principal that is usually not running, so usually nothing presents it. That is a
 topology rather than a property of the design, and it stops being true the moment a delegate
 outlives the request. Do not read it as expiry. **Amended 10/9:** that moment has come. A session
 pod serves every turn of its conversation (#2825), so an earlier turn's root names a principal that
-stays live for the rest of the conversation, up to `A2A_SESSION_MAX_LIFETIME`.
+stays live for the rest of the conversation, up to `A2A_SESSION_MAX_LIFETIME`. **Amended 12/9
+(#8910):** the bucket has a max age, so it no longer keeps every entry. A new bucket gets it at
+create, and the operator gives an existing one the same age with a one-shot Job (#8958), whose
+per-run principal holds the bucket's stream update only inside its run's 15-minute window; the bus
+migration's step principal holds the same update in its Pinning, Unpinning, Restoring and
+RollbackRestoring phases of a shrink or grow, and the verifier holds read only. The age is the
+longest an entry can still be used, at least 7 days. It bounds the bucket's size, not a
+capability's life: a root stays a valid parent for that whole window. Do not read it as expiry
+either.
 
 **And "nothing can present it" is the wrong strength** (10/2). The entry's `delegate` is the pod
 name alone. The API server attests the pod UID too, and `a2a/authcallout` requires it to be
@@ -703,8 +883,10 @@ the party being revoked from. **Shipped in that state**: no component deletes a 
 revocation -- the property this design prefers over TTLs, and the reason it can tolerate "nothing
 expires" -- is the one advertised feature with no implementation behind it.
 
-**The envelope has no requester field.** It carries a tier and a scope (and, for a profile task, the
-profile it was minted for). [03](03-security-model.md)
+**The envelope holds no requester a check bounds by.** It carries a tier and a scope (and, for a
+profile task, the profile it was minted for and, behind the gateway's default-off
+`A2A_MINT_RUN_CLAIMS`, run claims naming the person who started the chain, which `profile.run`
+compares for equality, or permits unchecked when the request carries none, and nothing else). [03](03-security-model.md)
 §4a stays canonical for the requirement and that requirement is authorization against the
 requester's own identity, which a hop cannot perform from a resolved capability because it does not
 know who the human is. The goal below is written as "agent ceiling ∩ requester" while the mechanism
@@ -777,9 +959,9 @@ layer down.
 
 - Make **effective authority = agent ceiling ∩ requester** hold across process boundaries, not only
   inside one process.
-- Carry it with **no key on the capability path** -- nothing mints, signs or verifies a capability,
-  so no component needs a key to participate in one and there is no verification key to hand every
-  hop. Not a claim of key-compromise immunity: the auth callout's account seed signs the JWTs that
+- Carry it with **no key at any hop** -- no broker needs a key to participate in a capability,
+  and there is no verification key to hand every hop. The gateway signs the entries it mints and
+  the verifier checks them; neither is a hop. Not a claim of key-compromise immunity: the auth callout's account seed signs the JWTs that
   carry the bus permissions, so its holder can mint a root (§2, §5).
 - **Revocation that takes effect now**, by deleting an entry, rather than waiting out a TTL.
 - Give audit "who asked" directly, without a correlation step across hops.
@@ -829,8 +1011,9 @@ server, and against the shipped render rather than a hand-written config.**
   well-formed capabilities has not been tested, and the tell is a suite where every capability was
   minted by the code under test.
 - **A profile grant cannot be relabelled or repointed:** a child that changes `read` to
-  `unattended`, or changes or drops `profile`, fails resolution; `profile.run` naming another tier or
-  profile is refused; `profile` or `tier` on any other verb is refused.
+  `unattended`, or changes or drops `profile`, `trigger` or `childScript`, fails resolution;
+  `profile.run` naming another tier, profile, trigger or child script is refused; `profile`, `tier`,
+  `trigger` or `childScript` on any other verb is refused.
 - **Widening is refused:** a child granting a tier or scope its parent does not hold fails
   resolution, whether it widens by one field or replaces the payload wholesale.
 - **A concurrent capability belonging to another request is refused:** one agent is handed two

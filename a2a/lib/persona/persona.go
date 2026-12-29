@@ -1,13 +1,15 @@
 // Package persona is the harness-neutral persona format of an AgentProfile
 // (#3656): what an agent is told, which skills it has and which tools and MCP
 // servers it may reach, written once and rendered for each harness by an
-// adapter (claudecode, and Antigravity to follow). A persona is a directory:
+// adapter (coreagent). A persona is a directory:
 //
 //	persona.yaml     the manifest (Manifest)
 //	instructions.md  the agent's instructions, AGENTS.md-compatible
 //	skills/<name>/   Agent Skills: SKILL.md plus its files
 //	mcp.yaml         optional: MCP servers on the broker's relay (MCP)
 //	README.md        optional, never rendered
+//	skills_manifest.sha256  optional: the build-time content manifest
+//	                 (IntegrityManifestFile), checked when present
 //
 // The persona image carries this directory as its /files payload, and the
 // profile pod mounts it at /persona (#3662, the profile pod contract).
@@ -55,6 +57,7 @@ type Harness string
 const (
 	ClaudeCode  Harness = "claude-code"
 	Antigravity Harness = "antigravity"
+	CoreAgent   Harness = "core-agent"
 )
 
 // Persona is a loaded, validated persona directory.
@@ -65,6 +68,15 @@ type Persona struct {
 	Skills []Skill
 	// MCP is empty when the persona has no mcp.yaml.
 	MCP MCP
+	// Integrity says whether the persona's files were checked against its
+	// IntegrityManifestFile, and IntegrityFiles how many were checked.
+	Integrity      Integrity
+	IntegrityFiles int
+	// IgnoredOptional are the keys of the manifest's optional block this
+	// worker doesn't act on, sorted: a key it doesn't know (a persona ahead
+	// of its worker) and an allowed key it doesn't honour yet. The worker
+	// logs them, so a rollback that drops one is visible.
+	IgnoredOptional []string
 }
 
 // Manifest is persona.yaml.
@@ -84,6 +96,79 @@ type Manifest struct {
 	// Harness holds per-harness hints keyed by Harness. An adapter reads its
 	// own key and ignores the others.
 	Harness map[string]map[string]any `json:"harness,omitempty"`
+	// Answer is the shape the persona's final answer takes, which the profile
+	// worker enforces whatever the harness (#8767). Nil means no contract.
+	Answer *Answer `json:"answer,omitempty"`
+	// Optional is the optional block (#9071): fields an older worker may
+	// ignore. Load decodes it apart from the rest of the manifest, so it
+	// isn't a JSON field here.
+	Optional Optional `json:"-"`
+}
+
+// Optional is persona.yaml's optional block: fields a worker that predates
+// them ignores and logs instead of refusing the persona, so a persona can set
+// one in the release that adds it. Only a field whose absence costs
+// reliability or quality, never safety, belongs here: a field that grants or
+// limits authority stays at the top level, where an older worker refuses the
+// persona.
+type Optional struct {
+	// MaxOutputTokens caps one model response (#9572). Not honoured yet.
+	MaxOutputTokens *int `json:"maxOutputTokens,omitempty"`
+}
+
+// OptionalKeys are the keys the optional block may hold. Validating a
+// persona (persona validate, and CI over the shipped personas) refuses any
+// other; a profile worker ignores and logs one it doesn't know, which is a
+// persona ahead of it. Adding a key is a deliberate change, pinned by a test.
+var OptionalKeys = []string{"maxOutputTokens"}
+
+// HonouredOptionalKeys are the OptionalKeys this worker acts on. A persona's
+// optional key outside it is reported in Persona.IgnoredOptional.
+var HonouredOptionalKeys = []string{}
+
+// Answer is a persona's answer contract: how its final answer opens.
+type Answer struct {
+	// OpensWith are the lines an answer may open with. The profile worker
+	// refuses a final answer whose first non-empty line, trimmed and with
+	// AnswerOpeningMarks dropped from its start, starts with none of them
+	// (case-sensitive). It never trims an answer down to a matching line: a
+	// model's working can quote the same lines.
+	OpensWith []string `json:"opensWith"`
+}
+
+// AnswerOpeningMarks are markdown emphasis and quote marks, which a model
+// adds around an opening because a persona's instructions often show the
+// openings bold and quoted (**"Yes: …"**). The worker drops them from the
+// start of an answer's first line, and drops emphasis ('*', '_') anywhere in
+// the part it compares, so "**Yes**: …" reads as "Yes: …". An opening can't
+// hold emphasis or start with a quote mark.
+const AnswerOpeningMarks = "*_\"\u201c"
+
+// answerInvisibles are characters with no width that can lead a line and
+// that strings.TrimSpace keeps: a byte-order mark and the zero-width space,
+// joiners and non-joiner.
+const answerInvisibles = "\ufeff\u200b\u200c\u200d\u2060"
+
+// OpensAsDeclared reports whether answer's first non-empty line starts with
+// one of opensWith, case-sensitive, once the line is trimmed of space and
+// answerInvisibles, AnswerOpeningMarks are dropped from its start, and
+// emphasis is dropped from the rest. Lines split on "\n" only.
+func OpensAsDeclared(answer string, opensWith []string) bool {
+	for _, line := range strings.Split(answer, "\n") {
+		line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), answerInvisibles))
+		if line == "" {
+			continue
+		}
+		line = strings.TrimLeft(line, AnswerOpeningMarks)
+		line = strings.NewReplacer("*", "", "_", "").Replace(line)
+		for _, o := range opensWith {
+			if strings.HasPrefix(line, o) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
 }
 
 // Parameter is one value a task supplies.
@@ -143,6 +228,24 @@ type Relay struct {
 	Env     map[string]string
 }
 
+// ReservedServer is the MCP server name the worker keeps for its own
+// per-turn delegate server; a persona's mcp.yaml can't declare it, so none of
+// its tools can pass for the worker's.
+const ReservedServer = "a2a"
+
+// MCPServer is one MCP server a harness starts for a turn, in harness-neutral
+// terms: a stdio command (the worker's relay to the credential broker, or the
+// worker's own delegate server) and the tools the harness may use from it,
+// by the names the server gives them. Every tool the harness registers from
+// the server is in Tools, and no other.
+type MCPServer struct {
+	Name    string
+	Command string
+	Args    []string
+	Env     map[string]string
+	Tools   []string
+}
+
 // Target is what an adapter needs from the pod it renders for.
 type Target struct {
 	Relay Relay
@@ -150,8 +253,8 @@ type Target struct {
 
 // Output is one harness's rendering of a persona.
 type Output struct {
-	// Files go under the harness's per-task config directory. Every path is
-	// relative and stays inside it.
+	// Files are the rendering's files, relative to its root (for core-agent,
+	// the sealed persona tree). Every path stays inside it.
 	Files []File
 	// Args are the flags the worker adds to the harness argv.
 	Args []string
@@ -162,6 +265,14 @@ type Output struct {
 	Disallowed []string
 	// Model is the manifest's model hint, for the worker to honour or not.
 	Model string
+	// AnswerOpensWith is the manifest's answer contract (Answer.OpensWith),
+	// for the worker to enforce, or nil. It is the same for every harness,
+	// so the worker sets it after rendering; an adapter leaves it alone.
+	AnswerOpensWith []string
+	// MCPServers are the MCP servers a harness that takes them in-process
+	// starts, for an adapter that renders them so rather than as Args or
+	// Files.
+	MCPServers []MCPServer
 	// Warnings name each part of the persona the harness cannot express.
 	// Dropping something is never an error.
 	Warnings []string

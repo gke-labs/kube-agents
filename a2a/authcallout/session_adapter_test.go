@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 	workeradapter "github.com/gke-labs/kube-agents/a2a/worker-adapter"
 )
 
@@ -42,6 +44,7 @@ import (
 // is here: the real rendered nats.conf, the real map, the real callout. A
 // second copy over there would be a second thing to keep in step.
 func TestASessionAdapterRunsAWholeTaskUnderItsOwnGrants(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -61,6 +64,7 @@ func TestASessionAdapterRunsAWholeTaskUnderItsOwnGrants(t *testing.T) {
 	submitAs(t, h, podA, taskID, "do the thing", &ref)
 
 	res, err := workeradapter.Run(ctx, workeradapter.Config{
+		Driver:       stubCoreAgentDriver(),
 		NATSURL:      h.url,
 		BusTokenFile: tokenFile(t, tokenPodA),
 		PodName:      podA,
@@ -70,8 +74,8 @@ func TestASessionAdapterRunsAWholeTaskUnderItsOwnGrants(t *testing.T) {
 		Scope:        adapterScope,
 		HarnessCommand: harnessStub(t, `
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"text","text":"working on it"}]}}'
-echo '{"type":"result","subtype":"success","result":"the thing is done"}'
+echo '{"type":"text","text":"working on it"}'
+echo '{"type":"result","text":"the thing is done"}'
 `),
 		HarnessEnv:   os.Environ(),
 		TaskDeadline: 30 * time.Second,
@@ -118,7 +122,7 @@ echo '{"type":"result","subtype":"success","result":"the thing is done"}'
 		}
 	}
 	for _, n := range names {
-		if !strings.HasPrefix(n, podA+"-") && n != relayDurable && n != "test-reader" {
+		if !strings.HasPrefix(n, podA+"-") && n != relayDurable && n != testReaderName {
 			t.Errorf("consumer %q is not this session's, the gateway's relay, or the provisioner's; a session created something outside its naming contract", n)
 		}
 	}
@@ -173,6 +177,7 @@ echo '{"type":"result","subtype":"success","result":"the thing is done"}'
 // stands for is real: past max_msgs_per_subject the head of the subject is a
 // steer, and a scanning worker executes it as the request.
 func TestASessionAdapterRunsAWholeTaskAtTheNamedOriginSequence(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -205,6 +210,7 @@ func TestASessionAdapterRunsAWholeTaskAtTheNamedOriginSequence(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	res, err := workeradapter.Run(ctx, workeradapter.Config{
+		Driver:       stubCoreAgentDriver(),
 		Logger:       logger,
 		NATSURL:      h.url,
 		BusTokenFile: tokenFile(t, tokenPodA),
@@ -218,8 +224,8 @@ func TestASessionAdapterRunsAWholeTaskAtTheNamedOriginSequence(t *testing.T) {
 		OriginSeqStated: true,
 		HarnessCommand: harnessStub(t, `
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"text","text":"working on it"}]}}'
-echo '{"type":"result","subtype":"success","result":"the thing is done"}'
+echo '{"type":"text","text":"working on it"}'
+echo '{"type":"result","text":"the thing is done"}'
 `),
 		HarnessEnv:   os.Environ(),
 		TaskDeadline: 30 * time.Second,
@@ -314,6 +320,7 @@ echo '{"type":"result","subtype":"success","result":"the thing is done"}'
 // request gets no reply at all, so the violation never appears in the returned
 // error and only ever reaches the async error handler.
 func TestASessionAdapterRefusesAnEvictedOriginRatherThanBeingRefusedByTheBus(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -336,6 +343,7 @@ func TestASessionAdapterRefusesAnEvictedOriginRatherThanBeingRefusedByTheBus(t *
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	_, err := workeradapter.Run(ctx, workeradapter.Config{
+		Driver:          stubCoreAgentDriver(),
 		Logger:          logger,
 		NATSURL:         h.url,
 		BusTokenFile:    tokenFile(t, tokenPodA),
@@ -345,7 +353,7 @@ func TestASessionAdapterRefusesAnEvictedOriginRatherThanBeingRefusedByTheBus(t *
 		Session:         podA,
 		OriginSeq:       originSeq,
 		OriginSeqStated: true,
-		HarnessCommand:  harnessStub(t, `echo '{"type":"result","subtype":"success","result":"ran the steer"}'`),
+		HarnessCommand:  harnessStub(t, `echo '{"type":"result","text":"ran the steer"}'`),
 		HarnessEnv:      os.Environ(),
 		TaskDeadline:    30 * time.Second,
 		KillGrace:       time.Second,
@@ -395,6 +403,7 @@ func TestASessionAdapterRefusesAnEvictedOriginRatherThanBeingRefusedByTheBus(t *
 // lifted out of one session pod — by /proc/1/environ or by reading the token
 // file, both of which the harness can do — buys nothing in another session.
 func TestASessionAdapterCannotRunAnotherSessionsTask(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -423,6 +432,7 @@ func TestASessionAdapterCannotRunAnotherSessionsTask(t *testing.T) {
 	// podA — Session, TaskID and addressee all say so — and only the token
 	// disagrees, because the token is the only thing it cannot choose.
 	_, err := workeradapter.Run(ctx, workeradapter.Config{
+		Driver:         stubCoreAgentDriver(),
 		Logger:         logger,
 		NATSURL:        h.url,
 		BusTokenFile:   tokenFile(t, tokenPodB),
@@ -431,7 +441,7 @@ func TestASessionAdapterCannotRunAnotherSessionsTask(t *testing.T) {
 		Profile:        "chat",
 		Session:        podA,
 		Scope:          adapterScope,
-		HarnessCommand: harnessStub(t, `echo '{"type":"result","subtype":"success","result":"stolen"}'`),
+		HarnessCommand: harnessStub(t, `echo '{"type":"result","text":"stolen"}'`),
 		HarnessEnv:     os.Environ(),
 		TaskDeadline:   15 * time.Second,
 		KillGrace:      time.Second,
@@ -467,18 +477,20 @@ func TestASessionAdapterCannotRunAnotherSessionsTask(t *testing.T) {
 // wrong name and then hang on the first JetStream call, which reads like a bus
 // outage.
 func TestAnAdapterRefusesAPodNameAndSessionThatDisagree(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	_, err := workeradapter.Run(ctx, workeradapter.Config{
+		Driver:         stubCoreAgentDriver(),
 		NATSURL:        h.url,
 		BusTokenFile:   tokenFile(t, tokenPodA),
 		PodName:        podA,
 		TaskID:         "task-e2e-3",
 		Profile:        "chat",
 		Session:        podB,
-		HarnessCommand: harnessStub(t, `echo '{"type":"result","subtype":"success","result":"x"}'`),
+		HarnessCommand: harnessStub(t, `echo '{"type":"result","text":"x"}'`),
 		HarnessEnv:     os.Environ(),
 		TaskDeadline:   10 * time.Second,
 	})
@@ -496,17 +508,19 @@ func TestAnAdapterRefusesAPodNameAndSessionThatDisagree(t *testing.T) {
 // refused and no reply ever arrives, which is the failure mode this check
 // exists to convert into a startup error.
 func TestAnAdapterRefusesAPodNameWithNoSessionAtAll(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	_, err := workeradapter.Run(ctx, workeradapter.Config{
+		Driver:         stubCoreAgentDriver(),
 		NATSURL:        h.url,
 		BusTokenFile:   tokenFile(t, tokenPodA),
 		PodName:        podA,
 		TaskID:         "task-e2e-4",
 		Profile:        "chat",
-		HarnessCommand: harnessStub(t, `echo '{"type":"result","subtype":"success","result":"x"}'`),
+		HarnessCommand: harnessStub(t, `echo '{"type":"result","text":"x"}'`),
 		HarnessEnv:     os.Environ(),
 		TaskDeadline:   10 * time.Second,
 	})
@@ -553,8 +567,23 @@ func tokenFile(t *testing.T, token string) string {
 	return p
 }
 
+// stubDriver is the core-agent driver with its turn gate off: the gate
+// wants the adapter as the container's init (pid 1), which a test process
+// isn't, and what's under test here is the bus grants around the turn.
+type stubDriver struct{ workeradapter.Driver }
+
+func (stubDriver) PrepareTurn(context.Context, workeradapter.TurnDirs) error { return nil }
+
+func stubCoreAgentDriver() workeradapter.Driver {
+	return stubDriver{workeradapter.NewCoreAgentDriver(coreagentwire.Policy{}, nil)}
+}
+
 func harnessStub(t *testing.T, body string) []string {
 	t.Helper()
+	// core-agent's decoder reads nothing before the turn's init line.
+	if !strings.Contains(body, `"type":"init"`) {
+		body = `echo '{"type":"init","session":"s-stub","model":"m"}'` + "\n" + body
+	}
 	p := filepath.Join(t.TempDir(), "stub.sh")
 	if err := os.WriteFile(p, []byte("#!/bin/bash\n"+body+"\n"), 0o755); err != nil {
 		t.Fatalf("writing the harness stub: %v", err)
@@ -665,21 +694,39 @@ func provisionCapBucket(t *testing.T, h *harness) {
 // would skip the subject the whole design rests on.
 func mintAs(t *testing.T, h *harness, taskID, delegate string, scope capability.Scope) capability.Ref {
 	t.Helper()
-	js, err := jetstream.New(gatewayConn(t, h))
+	return mintAsWith(t, gatewayConn(t, h), taskID, delegate, scope, 1, 15*time.Second)
+}
+
+func mintAsWith(t *testing.T, gateway *nats.Conn, taskID, delegate string, scope capability.Scope, attempts int, timeout time.Duration) capability.Ref {
+	t.Helper()
+	js, err := jetstream.New(gateway)
 	if err != nil {
 		t.Fatalf("jetstream: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	ref, err := capability.NewMinter(js).Mint(ctx, taskID, capability.Entry{
-		Tier:     capability.TierDeveloperTeam,
-		Scope:    scope,
-		Delegate: delegate,
-	})
-	if err != nil {
-		t.Fatalf("minting the task capability as the gateway: %v", err)
+	minter := capability.NewMinter(js)
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		reqID := taskID
+		if attempt > 1 {
+			reqID = fmt.Sprintf("%s-%d", taskID, attempt)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		ref, err := minter.Mint(ctx, reqID, capability.Entry{
+			Tier:     capability.TierDeveloperTeam,
+			Scope:    scope,
+			Delegate: delegate,
+		})
+		cancel()
+		if err == nil {
+			return ref
+		}
+		lastErr = err
+		if attempt < attempts {
+			time.Sleep(200 * time.Millisecond)
+		}
 	}
-	return ref
+	t.Fatalf("minting the task capability as the gateway: %v", lastErr)
+	return capability.Ref{}
 }
 
 // submitAs publishes a task's submission as the gateway and hands back the
@@ -718,6 +765,11 @@ func submitAs(t *testing.T, h *harness, addressee, taskID, text string, ref *cap
 // the same reason.
 func publishInboundAs(t *testing.T, h *harness, addressee, taskID, correlationID, text string, ref *capability.Ref) uint64 {
 	t.Helper()
+	return publishInboundAsWith(t, gatewayConn(t, h), addressee, taskID, correlationID, text, ref, 1, 15*time.Second)
+}
+
+func publishInboundAsWith(t *testing.T, gateway *nats.Conn, addressee, taskID, correlationID, text string, ref *capability.Ref, attempts int, timeout time.Duration) uint64 {
+	t.Helper()
 	payload, err := json.Marshal(lib.Message{
 		Role: "user", Parts: []lib.Part{{Kind: "text", Text: text}},
 		MessageID: "msg-" + correlationID, TaskID: taskID, ContextID: "ctx-" + taskID,
@@ -745,46 +797,76 @@ func publishInboundAs(t *testing.T, h *harness, addressee, taskID, correlationID
 	if err != nil {
 		t.Fatalf("marshal envelope: %v", err)
 	}
-	js, err := jetstream.New(gatewayConn(t, h))
+	js, err := jetstream.New(gateway)
 	if err != nil {
 		t.Fatalf("jetstream: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	ack, err := js.Publish(ctx, lib.TaskInSubject(addressee, taskID), raw)
-	if err != nil {
-		t.Fatalf("publishing %s on %s: %v", correlationID, lib.TaskInSubject(addressee, taskID), err)
+	subject := lib.TaskInSubject(addressee, taskID)
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		ack, err := js.Publish(ctx, subject, raw, jetstream.WithMsgID(env.EnvelopeID))
+		cancel()
+		if err == nil {
+			if ack.Sequence == 0 {
+				t.Fatalf("the server acked %s on %s with sequence 0", correlationID, subject)
+			}
+			return ack.Sequence
+		}
+		lastErr = err
+		if attempt < attempts {
+			time.Sleep(200 * time.Millisecond)
+		}
 	}
-	if ack.Sequence == 0 {
-		t.Fatalf("the server acked %s on %s with sequence 0", correlationID, lib.TaskInSubject(addressee, taskID))
-	}
-	return ack.Sequence
+	t.Fatalf("publishing %s on %s: %v", correlationID, subject, lastErr)
+	return 0
 }
+
+// testReaderName is the consumer readEventsOn reads through.
+const testReaderName = "test-reader"
 
 // readEvents drains a task's events subject as the gateway, which may read
 // what the session may only write.
 func readEvents(t *testing.T, h *harness, addressee, taskID string) []*lib.Envelope {
 	t.Helper()
-	js, err := jetstream.New(gatewayConn(t, h))
+	out, err := readEventsOn(t, gatewayConn(t, h), addressee, taskID, 15*time.Second)
 	if err != nil {
-		t.Fatalf("jetstream: %v", err)
+		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	return out
+}
+
+// readEventsOn is readEvents over a gateway connection the caller holds. A
+// read that fails is returned rather than ending the test, for a caller that
+// reads again, and within bounds its requests. Each read starts from the
+// subject's first event: the reader consumer is dropped first, because a named
+// consumer keeps its position while it is in use, and a read whose reply was
+// lost would otherwise have taken those events for good.
+func readEventsOn(t *testing.T, nc *nats.Conn, addressee, taskID string, within time.Duration) ([]*lib.Envelope, error) {
+	t.Helper()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return nil, fmt.Errorf("jetstream: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), within)
 	defer cancel()
+	if err := js.DeleteConsumer(ctx, lib.TasksStream, testReaderName); err != nil && !errors.Is(err, jetstream.ErrConsumerNotFound) {
+		return nil, fmt.Errorf("drop the reader consumer: %w", err)
+	}
 	cons, err := js.CreateOrUpdateConsumer(ctx, lib.TasksStream, jetstream.ConsumerConfig{
 		// Named, so the consumer-naming assertion above can tell the test's
 		// own reader from something the session created.
-		Name:          "test-reader",
+		Name:          testReaderName,
 		FilterSubject: lib.TaskEventsSubject(addressee, taskID),
 		DeliverPolicy: jetstream.DeliverAllPolicy,
 		AckPolicy:     jetstream.AckNonePolicy,
 	})
 	if err != nil {
-		t.Fatalf("reader consumer: %v", err)
+		return nil, fmt.Errorf("reader consumer: %w", err)
 	}
 	batch, err := cons.FetchNoWait(256)
 	if err != nil {
-		t.Fatalf("fetch: %v", err)
+		return nil, fmt.Errorf("fetch: %w", err)
 	}
 	var out []*lib.Envelope
 	for msg := range batch.Messages() {
@@ -795,7 +877,10 @@ func readEvents(t *testing.T, h *harness, addressee, taskID string) []*lib.Envel
 		}
 		out = append(out, env)
 	}
-	return out
+	if err := batch.Error(); err != nil {
+		return out, fmt.Errorf("fetch: %w", err)
+	}
+	return out, nil
 }
 
 func consumerNames(t *testing.T, h *harness) []string {

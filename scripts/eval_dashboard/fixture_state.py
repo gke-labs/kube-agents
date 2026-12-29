@@ -101,10 +101,21 @@ ROLE_NOT_CHECKED = "not_checked"
 # finishes, told apart from a read that failed, which says nothing about the
 # fixture.
 ROLE_ABSENT = "absent"
-ROLE_STATES = (ROLE_HEALTHY, ROLE_DRIFTED, ROLE_ABSENT, ROLE_NOT_CHECKED)
+# The fixture is planted and in shape, and either its audit's age gate has
+# not passed (the orphaned-snapshot roles, which the GCE compute audit
+# ignores for 91 days, and the finished-Job family, which the waste audit
+# ignores for 7), whose detail line names the time the clock passes, or
+# seeded-b's master is on its channel's roster (version-offered-off-channel),
+# whose line names no time: the provider dropping the patch clears it. The
+# state script's `not_ready` verdict. Read, not drifted, and no re-apply
+# moves it, so neither the drift condition nor the reconcile's --drifted
+# reads it.
+ROLE_NOT_READY = "not_ready"
+ROLE_STATES = (ROLE_HEALTHY, ROLE_DRIFTED, ROLE_ABSENT, ROLE_NOT_READY, ROLE_NOT_CHECKED)
 REPORT_VERDICT_TO_STATE = {
     "converged": ROLE_HEALTHY,
     "drifted": ROLE_DRIFTED,
+    "not_ready": ROLE_NOT_READY,
     "unchecked": ROLE_NOT_CHECKED,
     "unpublished": ROLE_NOT_CHECKED,
     "no_state": ROLE_NOT_CHECKED,
@@ -126,6 +137,13 @@ KEY_PREVIOUS = "previous"
 KEY_DRIFTED = "drifted"
 KEY_READER = "reader"
 KEY_ERROR = "error"
+# Seconds each step of a project's scan took, the ones that ran: the per-project
+# ceiling covers the runner and the state check together, so a timeout's
+# reason alone does not say which of them used it.
+KEY_STEPS = "steps_s"
+STEP_MINT = "mint"
+STEP_RUNNER = "kubeconfigs"
+STEP_STATE = "state"
 # What the document covers: the whole mapping (the hourly job), or the ids a
 # hand run named with --projects. The health rule reads a project absent from
 # a pool-scoped document as retired from the mapping; from a selected one, as
@@ -144,6 +162,16 @@ SCOPE_SELECTED = "selected"
 # hack/fleet_reconcile.py --drifted read these.
 OP_AGE_GATE = "age_hours_ge"
 OP_AHEAD_OF_CHANNEL = "not_ahead_of_channel"
+# A seeded file in the pool's GitOps repository (the scan's `repository/<path>`
+# subject) is out of shape until an operator replaces it; the fleet stack
+# never writes that repository. The hourly scan holds no credential to read
+# it, so such a line reaches a published document only from a hand run.
+OP_AS_SEEDED = "as_seeded"
+# The offered-off-channel role's one drift shape is a master no route offers,
+# which the next reconcile's pin step clears when a patch to step to exists,
+# so it keeps the re-apply advice. A master on its channel's roster is the
+# state script's `not_ready`, never a drift line.
+OP_OFFERED_OFF_CHANNEL = "offered_off_channel"
 # An age-gate line that read one timestamp; the age is negative when the
 # scanning host's clock lags the cluster's createTime. An unparseable one ends
 # "not one RFC 3339 timestamp" instead, and no clock clears that.
@@ -151,6 +179,14 @@ AGE_GATE_LINE_RE = re.compile(rf'^\S+ \S+ {OP_AGE_GATE} (?P<hours>\d+(?:\.\d+)?)
 # A master-ahead line, the one shape of that op meaning the channel offers
 # nothing as new; an unset channel or an unreadable version is other drift.
 AHEAD_OF_CHANNEL_LINE_RE = re.compile(rf'^\S+ \S+ {OP_AHEAD_OF_CHANNEL}: observed "[^"]+", newer than every ')
+# A seeded-file line: `repository/<path> as_seeded: observed blob <sha>, seeded
+# blob <sha>; <repair>` or `...: observed nothing; <repair>`.
+AS_SEEDED_LINE_RE = re.compile(rf"^\S+ {OP_AS_SEEDED}: observed ")
+# A master no route offers. The reconcile's pin step clears it only when
+# validMasterVersions lists a newer patch of the same minor that is not newer than
+# the channel's newest of it. The state script appends ` (why: ...)` to every
+# drift line whose assertion carries a reason, so the line may go on.
+NO_ROUTE_LINE_RE = re.compile(rf'^\S+ \S+ {OP_OFFERED_OFF_CHANNEL}: observed "[^"]+", offered by no route at the location(?: \(why: |$)')
 
 # Reasons written when a whole project could not be checked.
 REASON_NO_BINARY = "{binary} is not on PATH, so nothing was checked"
@@ -168,6 +204,10 @@ NO_OUTPUT = "no output"
 # reason fits on one line of a Chat message or an issue.
 ERROR_LINE_PREFIX = "ERROR"
 REASON_MAX_CHARS = 300
+# The status of a tool that is there and cannot be started (not executable, the
+# wrong binary format, a spawn that fails), as a shell has it. The text beside
+# it is the error with its class.
+STATUS_CANNOT_EXECUTE = 126
 
 # The runner's warnings that explain an unpublished role, most specific
 # first: a role named, its slot named, then the project-wide ones.
@@ -179,6 +219,10 @@ RUNNER_SLOT_WARNING = "slot '{slot}'"
 # role's objects missing, no cluster for its slot, or no seeded cluster at
 # all. Any other explanation (no credentials, could not list) is a failed read.
 RUNNER_ABSENT_PHRASES = ("was never planted", "has no labelled seeded cluster for slot", "carries no clusters labelled")
+# hack/fleet-kubeconfigs.sh's words for a role the fleet stack plants only on
+# the projects its `projects_var` list names: not checked, and not a failed
+# read either, so no counter of unread roles counts it.
+RUNNER_BY_DESIGN_PHRASE = "by design: the project is not in"
 
 DEFAULT_WORKERS = 6
 DEFAULT_PROJECT_TIMEOUT_S = 600
@@ -266,11 +310,14 @@ def _error_summary(text: str) -> str:
 
 
 def _run(cmd: list[str], env: dict, timeout: float, runner=subprocess.run) -> tuple[int, str, str]:
-    """(rc, stdout, stderr); rc 124 on a timeout, 127 when the binary is missing."""
+    """(rc, stdout, stderr); rc 124 on a timeout, 127 when the binary is missing,
+    126 when it is there and cannot be started."""
     try:
         proc = runner(cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
     except FileNotFoundError as exc:
         return 127, "", str(exc)
+    except OSError as exc:
+        return STATUS_CANNOT_EXECUTE, "", f"{type(exc).__name__}: {exc}"
     except subprocess.TimeoutExpired as exc:
         err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         return 124, "", err
@@ -281,9 +328,18 @@ def runner_warnings(stderr: str) -> list[str]:
     return [line[len(RUNNER_WARNING_PREFIX):].strip() for line in (stderr or "").splitlines() if line.startswith(RUNNER_WARNING_PREFIX)]
 
 
+def _needles(role: str, slot: str) -> tuple[str, ...]:
+    """The warning texts that can explain `role`, most specific last. A
+    project-scoped role (slot "") is probed in the project with gcloud, not on
+    a cluster, so no cluster or slot warning explains it: only its own."""
+    if not slot:
+        return (RUNNER_ROLE_WARNING.format(role=role),)
+    return (RUNNER_LIST_WARNING, RUNNER_ROLE_WARNING.format(role=role), RUNNER_SLOT_WARNING.format(slot=slot))
+
+
 def unpublished_reason(role: str, slot: str, warnings: list[str]) -> str:
-    """Why the runner wrote no kubeconfig for `role`, from its own warnings."""
-    for needle in (RUNNER_LIST_WARNING, RUNNER_ROLE_WARNING.format(role=role), RUNNER_SLOT_WARNING.format(slot=slot)):
+    """Why the runner published nothing for `role`, from its own warnings."""
+    for needle in _needles(role, slot):
         for warning in warnings:
             if needle in warning:
                 return warning
@@ -298,6 +354,11 @@ def unpublished_state(role: str, slot: str, warnings: list[str]) -> tuple[str, s
     reason = unpublished_reason(role, slot, warnings)
     role_needle, slot_needle = RUNNER_ROLE_WARNING.format(role=role), RUNNER_SLOT_WARNING.format(slot=slot)
     for warning in warnings:
+        if not slot:
+            # A project-scoped role: only a warning that names it decides.
+            if role_needle in warning and RUNNER_ABSENT_PHRASES[0] in warning:
+                return ROLE_ABSENT, warning
+            continue
         if RUNNER_LIST_WARNING in warning:
             break
         names_this = role_needle in warning or slot_needle in warning or RUNNER_ABSENT_PHRASES[2] in warning
@@ -310,12 +371,13 @@ def _all_roles(roles: dict[str, str], state: str, detail: list[str]) -> dict[str
     return {role: {KEY_STATE: state, KEY_DETAIL: list(detail)} for role in roles}
 
 
-def _project_entry(roles_out: dict[str, dict], reader: str | None, started: float, error: str | None = None) -> dict:
+def _project_entry(roles_out: dict[str, dict], reader: str | None, started: float, error: str | None = None, steps: dict[str, int] | None = None) -> dict:
     counts = collections.Counter(entry[KEY_STATE] for entry in roles_out.values())
     entry = {
         KEY_ROLES: roles_out,
         KEY_SUMMARY: {state: counts.get(state, 0) for state in ROLE_STATES},
         KEY_DURATION: int(time.monotonic() - started),
+        KEY_STEPS: dict(steps or {}),
         KEY_READER: reader,
     }
     if error:
@@ -347,45 +409,50 @@ def scan_project(
     fleet_dir.parent.mkdir(parents=True, exist_ok=True)
     env = dict(environ)
     env.update({RUNNER_PROJECT_ENV: project, RUNNER_DIR_ENV: str(fleet_dir), RUNNER_CATALOG_ENV: str(catalog)})
+    steps: dict[str, int] = {}
+
+    def timed(step: str, cmd: list[str], limit: float) -> tuple[int, str, str]:
+        began = time.monotonic()
+        try:
+            return _run(cmd, env, limit, runner)
+        finally:
+            steps[step] = int(time.monotonic() - began)
+
+    def not_checked(reason: str) -> dict:
+        return _project_entry(_all_roles(roles, ROLE_NOT_CHECKED, [reason]), reader, started, reason, steps)
+
     if reader:
         env[IMPERSONATE_ENV] = reader
         env[RUNNER_READER_ENV] = reader
-        rc, _, err = _run(["gcloud", "auth", "print-access-token", f"--impersonate-service-account={reader}"], env, IMPERSONATE_TIMEOUT_S, runner)
+        rc, _, err = timed(STEP_MINT, ["gcloud", "auth", "print-access-token", f"--impersonate-service-account={reader}"], IMPERSONATE_TIMEOUT_S)
         if rc != 0:
-            reason = REASON_CANNOT_IMPERSONATE.format(reader=reader, error=_error_summary(err))
-            return _project_entry(_all_roles(roles, ROLE_NOT_CHECKED, [reason]), reader, started, reason)
+            return not_checked(REASON_CANNOT_IMPERSONATE.format(reader=reader, error=_error_summary(err)))
     else:
         env[RUNNER_ALLOW_OWN_CREDENTIAL_ENV] = "1"
 
     deadline = time.monotonic() + timeout
-    rc, _, runner_err = _run(["bash", str(runner_script)], env, timeout, runner)
+    rc, _, runner_err = timed(STEP_RUNNER, ["bash", str(runner_script)], timeout)
     if rc == 124:
-        reason = REASON_RUNNER_TIMEOUT.format(seconds=int(timeout))
-        return _project_entry(_all_roles(roles, ROLE_NOT_CHECKED, [reason]), reader, started, reason)
+        return not_checked(REASON_RUNNER_TIMEOUT.format(seconds=int(timeout)))
     if rc != 0:
-        reason = REASON_RUNNER_FAILED.format(rc=rc, error=_error_summary(runner_err))
-        return _project_entry(_all_roles(roles, ROLE_NOT_CHECKED, [reason]), reader, started, reason)
+        return not_checked(REASON_RUNNER_FAILED.format(rc=rc, error=_error_summary(runner_err)))
     warnings = runner_warnings(runner_err)
 
     report = workdir / project / REPORT_FILE
     remaining = max(deadline - time.monotonic(), 1.0)
-    rc, _, state_err = _run(
+    rc, _, state_err = timed(
+        STEP_STATE,
         ["python3", str(state_script), "--dir", str(fleet_dir), "--catalog", str(catalog), "--project", project, "--wait", "0", "--report", str(report)],
-        env,
         remaining,
-        runner,
     )
     if rc == 124:
-        reason = REASON_STATE_TIMEOUT.format(seconds=int(remaining))
-        return _project_entry(_all_roles(roles, ROLE_NOT_CHECKED, [reason]), reader, started, reason)
+        return not_checked(REASON_STATE_TIMEOUT.format(seconds=int(remaining)))
     if rc != 0:
-        reason = REASON_STATE_FAILED.format(rc=rc, error=_error_summary(state_err))
-        return _project_entry(_all_roles(roles, ROLE_NOT_CHECKED, [reason]), reader, started, reason)
+        return not_checked(REASON_STATE_FAILED.format(rc=rc, error=_error_summary(state_err)))
     try:
         verdicts = json.loads(report.read_text(encoding="utf-8")).get(KEY_ROLES) or {}
     except (OSError, ValueError, AttributeError):
-        reason = REASON_NO_REPORT
-        return _project_entry(_all_roles(roles, ROLE_NOT_CHECKED, [reason]), reader, started, reason)
+        return not_checked(REASON_NO_REPORT)
 
     roles_out = {}
     for role, slot in roles.items():
@@ -399,7 +466,7 @@ def scan_project(
         elif kind == REPORT_VERDICT_NO_STATE:
             detail = [REASON_NO_STATE]
         roles_out[role] = {KEY_STATE: state, KEY_DETAIL: detail}
-    return _project_entry(roles_out, reader, started)
+    return _project_entry(roles_out, reader, started, steps=steps)
 
 
 # --------------------------------------------------------------------------- #
@@ -420,12 +487,14 @@ def drift_map(document: dict | None) -> dict[str, list[str]]:
 
 
 def no_reapply_op(line: str) -> str | None:
-    """OP_AGE_GATE or OP_AHEAD_OF_CHANNEL for a drift line no re-apply
-    clears; None for every other line."""
+    """OP_AGE_GATE, OP_AHEAD_OF_CHANNEL or OP_AS_SEEDED for a drift line no
+    re-apply clears; None for every other line."""
     if AGE_GATE_LINE_RE.match(line):
         return OP_AGE_GATE
     if AHEAD_OF_CHANNEL_LINE_RE.match(line):
         return OP_AHEAD_OF_CHANNEL
+    if AS_SEEDED_LINE_RE.match(line):
+        return OP_AS_SEEDED
     return None
 
 
@@ -444,14 +513,32 @@ def age_gate_clears_at(line: str) -> datetime | None:
         return None
 
 
+def offered_by_no_route(line: str) -> bool:
+    """True for an offered-off-channel line reading a master no route offers."""
+    return bool(NO_ROUTE_LINE_RE.match(line))
+
+
 def reapply_clears_nothing(lines) -> bool:
     """True when there are drift lines and no re-apply clears any of them."""
     lines = list(lines)
     return bool(lines) and all(no_reapply_op(line) for line in lines)
 
 
+def not_planted_by_design(verdict: object) -> bool:
+    """A not-checked role the project does not plant by design (`projects_var`):
+    no read was attempted, so none failed."""
+    detail = verdict.get(KEY_DETAIL) if isinstance(verdict, dict) else None
+    return (
+        isinstance(verdict, dict)
+        and verdict.get(KEY_STATE) == ROLE_NOT_CHECKED
+        and bool(detail)
+        and RUNNER_BY_DESIGN_PHRASE in str(detail[0])
+    )
+
+
 def unread_units(document: dict | None) -> int:
-    """How many roles went unread on projects the scan did check."""
+    """How many roles went unread on projects the scan did check; a role the
+    project does not plant by design was not a read, and is not counted."""
     count = 0
     projects = (document or {}).get(KEY_PROJECTS) if isinstance(document, dict) else None
     for entry in (projects or {}).values() if isinstance(projects, dict) else []:
@@ -461,8 +548,8 @@ def unread_units(document: dict | None) -> int:
         states = [v.get(KEY_STATE) for v in roles.values() if isinstance(v, dict)]
         # The same "reached" test as checked_projects: a project seen only
         # through absent roles still reports the reads that failed there.
-        if any(s in (ROLE_HEALTHY, ROLE_DRIFTED, ROLE_ABSENT) for s in states):
-            count += sum(1 for s in states if s == ROLE_NOT_CHECKED)
+        if any(s in (ROLE_HEALTHY, ROLE_DRIFTED, ROLE_NOT_READY, ROLE_ABSENT) for s in states):
+            count += sum(1 for v in roles.values() if isinstance(v, dict) and v.get(KEY_STATE) == ROLE_NOT_CHECKED and not not_planted_by_design(v))
     return count
 
 
@@ -489,12 +576,12 @@ def absent_map(document: dict | None) -> dict[str, list[str]]:
 
 
 def read_map(document: dict | None) -> dict[str, list[str]]:
-    """{project: [roles the scan read there, healthy or drifted]}, sorted."""
+    """{project: [roles the scan read there, healthy, drifted or not yet ready]}, sorted."""
     out: dict[str, list[str]] = {}
     projects = (document or {}).get(KEY_PROJECTS) if isinstance(document, dict) else None
     for project, entry in sorted((projects or {}).items()) if isinstance(projects, dict) else []:
         roles = (entry or {}).get(KEY_ROLES) if isinstance(entry, dict) else None
-        read = sorted(role for role, verdict in (roles or {}).items() if isinstance(verdict, dict) and verdict.get(KEY_STATE) in (ROLE_HEALTHY, ROLE_DRIFTED))
+        read = sorted(role for role, verdict in (roles or {}).items() if isinstance(verdict, dict) and verdict.get(KEY_STATE) in (ROLE_HEALTHY, ROLE_DRIFTED, ROLE_NOT_READY))
         if read:
             out[project] = read
     return out
@@ -522,7 +609,7 @@ def checked_projects(document: dict | None) -> int:
     count = 0
     for entry in (projects or {}).values() if isinstance(projects, dict) else []:
         roles = (entry or {}).get(KEY_ROLES) if isinstance(entry, dict) else None
-        if any(isinstance(v, dict) and v.get(KEY_STATE) in (ROLE_HEALTHY, ROLE_DRIFTED, ROLE_ABSENT) for v in (roles or {}).values()):
+        if any(isinstance(v, dict) and v.get(KEY_STATE) in (ROLE_HEALTHY, ROLE_DRIFTED, ROLE_NOT_READY, ROLE_ABSENT) for v in (roles or {}).values()):
             count += 1
     return count
 
@@ -537,7 +624,7 @@ def not_checked_reason(document: dict | None) -> str | None:
             continue
         roles = (entry or {}).get(KEY_ROLES) if isinstance(entry, dict) else None
         for verdict in (roles or {}).values():
-            if isinstance(verdict, dict) and verdict.get(KEY_STATE) == ROLE_NOT_CHECKED and verdict.get(KEY_DETAIL):
+            if isinstance(verdict, dict) and verdict.get(KEY_STATE) == ROLE_NOT_CHECKED and verdict.get(KEY_DETAIL) and not not_planted_by_design(verdict):
                 reasons[str(verdict[KEY_DETAIL][0])] += 1
     return reasons.most_common(1)[0][0] if reasons else None
 
@@ -555,6 +642,7 @@ def summarize(projects: dict[str, dict]) -> dict:
         ROLE_HEALTHY: counts.get(ROLE_HEALTHY, 0),
         ROLE_DRIFTED: counts.get(ROLE_DRIFTED, 0),
         ROLE_ABSENT: counts.get(ROLE_ABSENT, 0),
+        ROLE_NOT_READY: counts.get(ROLE_NOT_READY, 0),
         ROLE_NOT_CHECKED: counts.get(ROLE_NOT_CHECKED, 0),
     }
 
@@ -589,10 +677,13 @@ def scan(
             entries = {project: future.result() for project, future in futures.items()}
     for project, entry in entries.items():
         drifted = [role for role, verdict in entry[KEY_ROLES].items() if verdict[KEY_STATE] == ROLE_DRIFTED]
+        not_ready = [role for role, verdict in entry[KEY_ROLES].items() if verdict[KEY_STATE] == ROLE_NOT_READY]
         if entry.get(KEY_ERROR):
             log(f"{project}: not checked: {entry[KEY_ERROR]}")
         elif drifted:
             log(f"{project}: drifted: {', '.join(drifted)}")
+        if not_ready:
+            log(f"{project}: not yet ready: {', '.join(not_ready)}")
     document = {
         "schema_version": SCHEMA_VERSION,
         KEY_SCANNED_AT: iso(now),
@@ -673,7 +764,7 @@ def main(argv=None) -> int:
     log(
         f"fixture-state: {summary['checked']} of {summary[KEY_PROJECTS]} pool projects checked, "
         f"{summary['drifted_projects']} with drift ({summary[ROLE_HEALTHY]} roles healthy, "
-        f"{summary[ROLE_DRIFTED]} drifted, {summary[ROLE_ABSENT]} absent, {summary[ROLE_NOT_CHECKED]} not checked) in {document[KEY_DURATION]}s; wrote {args.out}"
+        f"{summary[ROLE_DRIFTED]} drifted, {summary[ROLE_ABSENT]} absent, {summary[ROLE_NOT_READY]} not yet ready, {summary[ROLE_NOT_CHECKED]} not checked) in {document[KEY_DURATION]}s; wrote {args.out}"
     )
     return EXIT_OK
 

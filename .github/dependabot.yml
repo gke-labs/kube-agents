@@ -32,11 +32,27 @@ updates:
 
   # Every go.mod in the tree is listed here by path. A new one is added to this
   # list by hand rather than picked up by a glob (see #763 above).
+  #
+  # Up to 2026-12-16 this entry has not moved the `toolchain` line of a go.mod:
+  # no Go pull request of Dependabot changed that line. From 2026-11-10 to
+  # 2026-12-05 the lines named Go 1.27.3 while Go 1.27.4 was out, and the
+  # Dependabot pull requests of those 25 days left the lines unchanged.
+  # dependabot/dependabot-core#13520, open on 2026-12-16, asks Dependabot to
+  # move the line. A person moves the `toolchain` lines on each Go patch
+  # release: docs/pull-request-workflow.md (Tool pins).
   - package-ecosystem: "gomod"
     directories:
       - "/k8s-operator"
       - "/a2a"
+      - "/hack/gosec"
+      - "/hack/licenses"
       - "/k8s-api-proxy"
+      - "/kube-proxy"
+      - "/hack/ghes-proxy"
+      - "/hack/chart-release-size"
+      - "/deploy/github-token-minter"
+      - "/mocks/fleet"
+      - "/examples/inference-replay/replay-proxy"
     schedule:
       interval: "weekly"
     cooldown:
@@ -51,16 +67,53 @@ updates:
       gomod:
         patterns:
           - "*"
+    # Each entry is a hold that a comment beside the pin in
+    # deploy/github-token-minter/go.mod explains, with what ends it. Remove the
+    # entry in the change that ends the hold.
+    ignore:
+      # deploy/github-token-minter/go.mod: the source it builds is upstream's
+      # at one tag, which moves by hand with the ARG lines of the Dockerfile.
+      - dependency-name: "github.com/abcxyz/github-token-minter"
+      - dependency-name: "github.com/google/cel-go"
+        versions: [">= 0.32.0"]
+      - dependency-name: "github.com/sethvargo/go-retry"
+        versions: [">= 0.7.0"]
 
   # "/" covers requirements-test.txt and, through its `-r` include,
   # admin_console/requirements.txt -- naming /admin_console as well is what
   # opened #763 and #764 for the same httpx bump. /bench is left out on
   # purpose: bench/pyproject.toml pins devops-bench to a git SHA that its own
-  # comment says to bump deliberately.
+  # comment says to bump deliberately. bench/uv.lock is refreshed by hand, in a
+  # change of its own (bench/README.md, "Dependencies").
+  # /deploy/docker also holds python-security-overrides.txt, so this entry
+  # proposes its lines too, after the cooldown below. That cooldown is the only
+  # age gate on those lines: the image build takes them out of uv's own
+  # release-age filter. A line is dropped when a Hermes bump reaches it.
+  # python-excluded-packages.txt in the same directory holds names with no
+  # version. The image build refuses a line there that carries one, so a
+  # proposal that adds a version does not build.
   - package-ecosystem: "pip"
     directories:
       - "/"
       - "/tests/e2e"
+      # The credential-proxy image's Python lock: credential-proxy-requirements.in
+      # and the hashed .txt compiled from it. Dependabot pairs the two by name
+      # and recompiles the .txt with hashes. No other entry reaches them:
+      # neither file is named by an `-r` include anywhere. A bad recompile is
+      # caught by tests/test_credential_proxy_requirements.py and by the image
+      # build, which installs with --require-hashes.
+      - "/deploy/docker"
+      # The conformance suite's hashed package: tests/conformance/requirements.in
+      # and the .txt compiled from it, which the conformance workflow installs
+      # with --require-hashes.
+      - "/tests/conformance"
+      # The sandbox image's six Python packages, each at one exact version:
+      # deploy/sandbox/python/requirements.txt. The image build installs those
+      # lines with --no-deps and then runs `pip check`, so a proposal that
+      # needs a package the file does not carry does not build. No other entry
+      # reaches the file: no `-r` include names it, and its directory holds
+      # nothing else.
+      - "/deploy/sandbox/python"
     schedule:
       interval: "weekly"
     cooldown:
@@ -82,30 +135,65 @@ updates:
     # agents/platform/scripts/test_mcp_package_contract.py, which fails by name
     # rather than falling back to a stub.
     #
-    # admin_console/requirements.txt caps websockets below 17. The cap was
-    # Streamlit's: 1.62.0 required websockets<17,>=12.0.0, and raising the
-    # floor past it did not go merely untested -- it made the file
-    # unresolvable. #830 hit it and restored the cap; #1002 proposed
-    # `websockets>=17.0.1,<18` anyway and pip answered ResolutionImpossible,
-    # taking the Python unit tests with it. Streamlit 1.65.0, the console's
-    # floor, allows websockets<18, so the cap is now ours and its lift is a
-    # change of its own, with a run of the console's proxy on the 17 line;
-    # until then the rule stays. `versions` and not `update-types`: a
-    # semver-major comparison needs a resolved current version, and the cap is
-    # a bare range rather than an `==` pin, so there is none. Remove this rule
-    # and lift the pin in one change.
+    # admin_console/requirements.txt caps websockets below 18. The cap is
+    # Streamlit's: 1.67.0 and 1.68.0 require websockets<18, so a higher floor
+    # makes the file unresolvable and takes the Python unit tests with it.
+    # `versions` and not `update-types`: a semver-major comparison needs a
+    # resolved current version, and the cap is a bare range, so there is none.
+    # Remove this rule and lift the cap in one change, once the console's
+    # Streamlit floor allows websockets 18, with a run of the console's proxy
+    # (api/streamlit_proxy.py) on the 18 line: its unit tests replace
+    # websockets.connect and do not see an API change.
+    #
+    # admin_console/requirements.txt also bounds opentelemetry-api below 1.46:
+    # 1.46.0 changed get_logger, and fastapi 0.165's built-in telemetry still
+    # calls the old form, so every FastAPI app raised TypeError on its first
+    # request and the Python unit tests went red. Remove this rule and the
+    # bound together, once a fastapi release handles 1.46.
+    #
+    # deploy/docker/python-security-overrides.txt holds the OpenTelemetry
+    # packages of the agent image below 1.46 too (0.67b0 for the three on that
+    # scheme); its header says what 1.46.0 breaks there and what lifts the hold.
+    # Each package pins the others exactly, so the rules below move together.
+    # The opentelemetry-api rule stays until both holds lift. The seven rules
+    # after it go with the hold of the agent image; until then they also hold
+    # the credential proxy's lock in the same directory, which pins the same set.
     ignore:
       - dependency-name: "websockets"
         versions:
-          - ">=17"
+          - ">=18"
+      - dependency-name: "opentelemetry-api"
+        versions:
+          - ">=1.46"
+      - dependency-name: "opentelemetry-exporter-otlp-proto-common"
+        versions:
+          - ">=1.46"
+      - dependency-name: "opentelemetry-exporter-otlp-proto-http"
+        versions:
+          - ">=1.46"
+      - dependency-name: "opentelemetry-proto"
+        versions:
+          - ">=1.46"
+      - dependency-name: "opentelemetry-sdk"
+        versions:
+          - ">=1.46"
+      - dependency-name: "opentelemetry-exporter-http-transport"
+        versions:
+          - ">=0.67b0"
+      - dependency-name: "opentelemetry-exporter-otlp-common"
+        versions:
+          - ">=0.67b0"
+      - dependency-name: "opentelemetry-semantic-conventions"
+        versions:
+          - ">=0.67b0"
     groups:
       python:
         patterns:
           - "*"
 
-  # The docs site holds the only package.json with dependencies to update. The
-  # gke-app-onboarding scaffold's declares none, so the old glob covered it
-  # without ever having anything to propose.
+  # The docs site's dependencies. The gke-app-onboarding scaffold's package.json
+  # declares none, so the old glob covered it without ever having anything to
+  # propose.
   - package-ecosystem: "npm"
     directory: "/docs/site"
     schedule:
@@ -133,10 +221,11 @@ updates:
   # images this repository builds interpolate two ARGs each
   # (`FROM ${GOLANG_IMAGE}:${GOLANG_VERSION}`), which the Docker updater cannot
   # resolve; images.json and `make mirror-images` own those pins. The
-  # agentplugins Dockerfiles are `FROM busybox:musl@sha256:…`, a literal digest
-  # the updater could move, and are left out because images.json owns that pin
-  # (its `busybox` entry) and `make images-check` holds the three copies in
-  # step; a bump lands in all of them at once, by hand. Naming the
+  # agentplugins and `a2a/Dockerfile.persona-*` Dockerfiles are
+  # `FROM debian:trixie-slim@sha256:…`, a literal digest the updater could move, and
+  # are left out because images.json owns that pin (its `debian` entry) and
+  # `make images-check` holds every copy in step; a bump lands in all of them
+  # at once, by hand. Naming the
   # directory, rather than globbing, is what keeps this from recreating #763.
   - package-ecosystem: "docker"
     directories:

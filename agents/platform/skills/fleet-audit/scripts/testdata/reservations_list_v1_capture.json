@@ -1,0 +1,94 @@
+[
+  {
+    "creationTimestamp": "2026-12-02T06:47:03.224-08:00",
+    "description": "Captured with `gcloud compute reservations list --format=json` (v1) on 2026-12-02 from an unshared one-VM e2-micro reservation; sanitised: the project ID is owner-project, the numeric id is replaced, and the name and description are this fixture's. Every field is as captured, the explicit shareSettings.shareType LOCAL included.",
+    "id": "1000000000000000001",
+    "kind": "compute#reservation",
+    "name": "prod-local-res",
+    "reservationSharingPolicy": {
+      "serviceShareType": "DISALLOW_ALL"
+    },
+    "resourceMetadata": {
+      "apiVersion": "v1",
+      "resourceType": "compute.googleapis.com/Reservation"
+    },
+    "selfLink": "https://www.googleapis.com/compute/v1/projects/owner-project/zones/us-east4-b/reservations/prod-local-res",
+    "shareSettings": {
+      "shareType": "LOCAL"
+    },
+    "specificReservation": {
+      "assuredCount": "1",
+      "count": "1",
+      "inUseCount": "0",
+      "instanceProperties": {
+        "machineType": "e2-micro"
+      }
+    },
+    "specificReservationRequired": true,
+    "status": "READY",
+    "zone": "https://www.googleapis.com/compute/v1/projects/owner-project/zones/us-east4-b"
+  },
+  {
+    "creationTimestamp": "2026-12-02T08:51:55.260-08:00",
+    "description": "Captured with `gcloud compute reservations list --format=json` (v1) on 2026-12-02 from a reservation shared, by project ID, with one project outside the install's scope; shareSettings is captured too: the API keyed projectMap by the consumer's project number. Sanitised: the project ID is owner-project, the consumer's number and the numeric id are replaced, and the name and description are this fixture's.",
+    "id": "1000000000000000002",
+    "kind": "compute#reservation",
+    "name": "prod-shared-res",
+    "reservationSharingPolicy": {
+      "serviceShareType": "DISALLOW_ALL"
+    },
+    "resourceMetadata": {
+      "apiVersion": "v1",
+      "resourceType": "compute.googleapis.com/Reservation"
+    },
+    "selfLink": "https://www.googleapis.com/compute/v1/projects/owner-project/zones/us-east4-b/reservations/prod-shared-res",
+    "shareSettings": {
+      "projectMap": {
+        "100000000042": {
+          "projectId": "100000000042"
+        }
+      },
+      "shareType": "SPECIFIC_PROJECTS"
+    },
+    "specificReservation": {
+      "assuredCount": "4",
+      "count": "4",
+      "inUseCount": "0",
+      "instanceProperties": {
+        "machineType": "e2-micro"
+      }
+    },
+    "specificReservationRequired": true,
+    "status": "READY",
+    "zone": "https://www.googleapis.com/compute/v1/projects/owner-project/zones/us-east4-b"
+  },
+  {
+    "creationTimestamp": "2026-12-02T06:47:03.224-08:00",
+    "description": "Captured with `gcloud compute reservations list --format=json` (v1) on 2026-12-02 from an unshared one-VM e2-micro reservation; sanitised: the project ID is owner-project, the numeric id is replaced, and the name and description are this fixture's. Only shareSettings is layered on, from the v1 ShareSettings reference (discovery revision 20261106): shareType ORGANIZATION; not captured.",
+    "id": "1000000000000000003",
+    "kind": "compute#reservation",
+    "name": "prod-org-res",
+    "reservationSharingPolicy": {
+      "serviceShareType": "DISALLOW_ALL"
+    },
+    "resourceMetadata": {
+      "apiVersion": "v1",
+      "resourceType": "compute.googleapis.com/Reservation"
+    },
+    "selfLink": "https://www.googleapis.com/compute/v1/projects/owner-project/zones/us-east4-b/reservations/prod-org-res",
+    "shareSettings": {
+      "shareType": "ORGANIZATION"
+    },
+    "specificReservation": {
+      "assuredCount": "1",
+      "count": "1",
+      "inUseCount": "0",
+      "instanceProperties": {
+        "machineType": "e2-micro"
+      }
+    },
+    "specificReservationRequired": true,
+    "status": "READY",
+    "zone": "https://www.googleapis.com/compute/v1/projects/owner-project/zones/us-east4-b"
+  }
+]

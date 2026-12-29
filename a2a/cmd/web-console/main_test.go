@@ -22,15 +22,24 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 )
 
 const testKey = "test-api-key"
+
+// callerAuthHookPath is the inference gateway's auth hook, which names the
+// caller classes the page explains.
+const callerAuthHookPath = "../../../charts/kube-agents/files/litellm_caller_auth.py"
 
 // fakeHermes models the parts of the Hermes gateway API the console calls, in
 // the shapes hermes-agent v2026.9.14 (tags.env) returns them from
@@ -797,7 +806,7 @@ func TestEveryRouteHasItsGuards(t *testing.T) {
 	_, h := setup(t)
 	for _, r := range registeredRoutes(t) {
 		method, path := r[0], routePath(r[1])
-		if path == "/healthz" {
+		if path == "/healthz" || path == gatewayReadyPath {
 			continue
 		}
 		foreign := httptest.NewRequest(method, "http://rebind.attacker.example:8080"+path, strings.NewReader(`{}`))
@@ -1468,14 +1477,445 @@ func pageSnippet(t *testing.T, start, end string) string {
 	return page[i : i+j+len(end)]
 }
 
+// TestPageDismissedConversationsSyncAcrossTabs: with the console door on, a
+// conversation one tab removes stays removed in another tab open at the same
+// time (its recent-list merge skips what dismissedRecent holds), a removal in
+// the other tab keeps the first tab's rather than overwriting it, and a tab
+// that missed the event still adds to what is stored. Each tab runs the
+// shipped dismissal code and storage listener in its own context over one
+// shared localStorage that fires storage events at the other tabs, as a
+// browser does.
+func TestPageDismissedConversationsSyncAcrossTabs(t *testing.T) {
+	code := pageSnippet(t, "const DISMISSED_KEY", "// With the console door on, folds") + "\n" +
+		pageSnippet(t, `window.addEventListener("storage", (e) => {`, "\n      });\n")
+	script := `const vm = require("vm");
+const code = ` + strconv.Quote(code) + `;
+const store = new Map();
+const tabs = [];
+function tab(hears) {
+  const t = { handlers: [] };
+  t.ctx = vm.createContext({
+    JSON, Array, Set,
+    gatewayDoor: () => true,
+    THREADS_KEY: "threads", SEEN_KEY: "seen", PINNED_KEY: "pinned",
+    mergeStoredThreads() {}, loadSeen() {}, recountChannels() {}, renderRail() {}, loadPinned() {},
+    window: { addEventListener: (type, fn) => { if (type === "storage" && hears) t.handlers.push(fn); } },
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => {
+        store.set(k, String(v));
+        tabs.filter((o) => o !== t).forEach((o) => o.handlers.forEach((fn) => fn({ key: k, newValue: String(v) })));
+      },
+    },
+  });
+  vm.runInContext(code, t.ctx);
+  t.run = (src) => vm.runInContext(src, t.ctx);
+  tabs.push(t);
+  return t;
+}
+const a = tab(true), b = tab(true), deaf = tab(false);
+const out = {};
+a.run('dismissRecent("x")');
+out.bHasX = b.run('dismissedRecent.has("x")');
+b.run('dismissRecent("y")');
+out.afterB = JSON.parse(store.get("kube-agents-web-console-dismissed"));
+out.aHasY = a.run('dismissedRecent.has("y")');
+deaf.run('dismissRecent("z")');
+out.afterDeaf = JSON.parse(store.get("kube-agents-web-console-dismissed"));
+b.handlers.forEach((fn) => fn({ key: "kube-agents-web-console-dismissed", newValue: "not json" }));
+out.garbage = b.run("[...dismissedRecent]");
+b.handlers.forEach((fn) => fn({ key: "kube-agents-web-console-dismissed", newValue: null }));
+out.cleared = b.run("[...dismissedRecent]");
+console.log(JSON.stringify(out));`
+	var got struct {
+		BHasX     bool     `json:"bHasX"`
+		AfterB    []string `json:"afterB"`
+		AHasY     bool     `json:"aHasY"`
+		AfterDeaf []string `json:"afterDeaf"`
+		Garbage   []string `json:"garbage"`
+		Cleared   []string `json:"cleared"`
+	}
+	raw := runPageJS(t, script)
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("node output %q: %v", raw, err)
+	}
+	if !got.BHasX {
+		t.Errorf("tab B doesn't know tab A removed x, so its recent merge would bring it back: %s", raw)
+	}
+	if !slices.Equal(got.AfterB, []string{"x", "y"}) || !got.AHasY {
+		t.Errorf("after tab B removed y, stored = %v (tab A has y: %v); want [x y] with tab A knowing y", got.AfterB, got.AHasY)
+	}
+	if !slices.Equal(got.AfterDeaf, []string{"x", "y", "z"}) {
+		t.Errorf("a tab that missed the events stored %v on removing z; want [x y z]", got.AfterDeaf)
+	}
+	if len(got.Garbage) != 0 || len(got.Cleared) != 0 {
+		t.Errorf("garbage or cleared storage left %v / %v; want none", got.Garbage, got.Cleared)
+	}
+}
+
 func TestPageSkillPillsNeedAKnownSkill(t *testing.T) {
 	script := `const SKILL_BY_NAME = { "gke-cost-analysis": { name: "gke-cost-analysis", cat: "fleet", desc: "" } };
 const skillUsage = new Map([["custom-skill", {}]]);
-` + pageJS(t, "escapeHtml", "skillInfo", "renderInline") + `
+` + pageJS(t, "LABEL_IGNORABLE", "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline") + `
 const pills = s => (renderInline(s).match(/class="skill-pill/g) || []).length;
 console.log(JSON.stringify([pills("costs $120/month"), pills("set $pod_name first"), pills("use $gke-cost-analysis now"), pills("ran $custom-skill")]));`
 	if got, want := runPageJS(t, script), "[0,0,1,1]"; got != want {
 		t.Errorf("skill pills for [dollar amount, shell variable, catalog skill, reported skill] = %s, want %s", got, want)
+	}
+}
+
+func TestPageRenderInlineMarkdownTablesHeadingsAndNextChips(t *testing.T) {
+	script := `const SKILL_BY_NAME = {};
+const skillUsage = new Map();
+` + pageJS(t, "LABEL_IGNORABLE", "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline", "cleanPreviewText") + `
+const headingSingleNL = renderInline("### Status\nAll pods Ready.");
+const headingH5 = renderInline("##### Details");
+const bt = String.fromCharCode(96);
+const tableWithCodePipe = renderInline("Summary:\n| Cmd | State |\n| --- | --- |\n| " + bt + "kubectl get po | wc -l" + bt + " | OK |");
+const tableBoldAndEscaped = renderInline("| A | B |\n| :---: | ---: |\n| **a \\| b** | c \\| d |");
+const tableBoldUnescaped = renderInline("| A | B | C |\n| --- | --- | --- |\n| **a | b** | c |");
+const dashlessNotTable = renderInline("| a |\n| |\n| : |");
+const chip = renderInline("[next: check pod logs]");
+const t0 = Date.now();
+renderInline("[next:" + " ".repeat(50000) + "x");
+cleanPreviewText("[".repeat(50000));
+const elapsedMs = Date.now() - t0;
+const parenLink = cleanPreviewText("[logs](https://console.cloud.google.com/logs/query;query=severity%3D(ERROR))");
+const spoofLink = cleanPreviewText("[https://trusted.example/x](https://other.example/y)");
+const adjItalic = cleanPreviewText("_a_ _b_");
+console.log(JSON.stringify({
+  headingOK: headingSingleNL.includes('<h4 class="md-heading">Status</h4><p>All pods Ready.</p>'),
+  headingH5OK: headingH5.includes('<h4 class="md-heading">Details</h4>'),
+  tableHasTwoCells: (tableWithCodePipe.match(/<td>/g) || []).length === 2 && tableWithCodePipe.includes('<code>kubectl get po | wc -l</code>'),
+  tableHasIntro: tableWithCodePipe.includes('<p>Summary:</p><div class="md-table-wrap">'),
+  tableBoldAndEscapedOK: tableBoldAndEscaped.includes('<td><strong>a | b</strong></td><td>c | d</td>'),
+  tableBoldUnescapedNoMisnest: !tableBoldUnescaped.includes('<strong>') && (tableBoldUnescaped.match(/<td>/g) || []).length === 3,
+  dashlessNotTableOK: !dashlessNotTable.includes('<table'),
+  chipOK: chip.includes('class="next-step-chip"') && chip.includes('data-next-prompt="check pod logs"'),
+  linearTimeOK: elapsedMs < 2000,
+  parenLinkOK: parenLink === "logs",
+  spoofLinkOK: spoofLink === "[https://trusted.example/x](https://other.example/y)",
+  adjItalicOK: adjItalic === "a b",
+}));`
+	want := `{"headingOK":true,"headingH5OK":true,"tableHasTwoCells":true,"tableHasIntro":true,"tableBoldAndEscapedOK":true,"tableBoldUnescapedNoMisnest":true,"dashlessNotTableOK":true,"chipOK":true,"linearTimeOK":true,"parenLinkOK":true,"spoofLinkOK":true,"adjItalicOK":true}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("renderInline markdown/table/chip check = %s, want %s", got, want)
+	}
+}
+
+func TestPageShortTitleSilentAndDismissedThreads(t *testing.T) {
+	dismissedSnippet := pageSnippet(t, "const DISMISSED_THREADS_KEY", "// Removes a thread from this list only.") + "\n" +
+		pageJS(t, "removeThread") + "\n" +
+		pageSnippet(t, `window.addEventListener("storage", (e) => {`, "\n      });\n")
+	script := `const vm = require("vm");
+` + pageJS(t, "shortThreadTitle") + `
+// 1. shortThreadTitle
+const titles = [
+  shortThreadTitle(""),
+  shortThreadTitle("Please check pods"),
+  shortThreadTitle("Open a GitOps pull request in org/repo to bump nginx"),
+];
+
+// 2. [SILENT] filter in appendTo
+const appended = [];
+const container = { appendChild: (r) => appended.push(r), scrollHeight: 0, scrollTop: 0 };
+const silentCtx = {
+  $: () => null,
+  recordSpecialistFromCard() {},
+  nowSeconds: () => 1000,
+  dayLabel: () => "",
+  nearBottom: () => true,
+  messageRow: (role, text, tag, at, card) => ({ role, text, tag, card: Boolean(card) }),
+  centreLastDay: "",
+};
+const appendFn = vm.runInNewContext(
+  "let centreLastDay = '';\n" + ` + strconv.Quote(pageJS(t, "appendTo")) + ` + "\nappendTo;",
+  silentCtx,
+);
+const silentResults = [
+  appendFn(container, "assistant", "[SILENT]", "", 0, null, null, null),
+  appendFn(container, "agent", "  [silent]  ", "", 0, null, null, null),
+  appendFn(container, "assistant", "", "loading", 0, null, null, null) !== null,
+  appendFn(container, "user", "[SILENT]", "", 0, null, null, null) !== null,
+  appendFn(container, "assistant", "[SILENT]", "", 0, { id: "t1" }, null, null) !== null,
+];
+
+// 3. removeThread + DISMISSED_THREADS_KEY cross-tab sync
+const store = new Map();
+const tabs = [];
+function makeTab() {
+  const tab = { handlers: [] };
+  const localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => {
+      store.set(k, String(v));
+      tabs.filter((o) => o !== tab).forEach((o) => o.handlers.forEach((fn) => fn({ key: k, newValue: String(v) })));
+    },
+  };
+  tab.ctx = vm.createContext({
+    JSON, Array, Set, String,
+    threads: [{ id: "web-console-00000000000000000000000000000001", title: "Alpha", updated: 100 }],
+    inflight: {},
+    notices: {},
+    activeId: "",
+    isThreadBusy: () => false,
+    findThread: (id) => tab.ctx.threads.find((x) => x.id === id) || null,
+    dismissRecent() {},
+    saveThreads() {},
+    threadsChanged() {},
+    THREADS_KEY: "threads", SEEN_KEY: "seen", PINNED_KEY: "pinned", DISMISSED_KEY: "recent",
+    mergeStoredThreads() {}, loadSeen() {}, recountChannels() {}, renderRail() {}, loadPinned() {}, loadDismissed() {},
+    window: { addEventListener: (type, fn) => { if (type === "storage") tab.handlers.push(fn); } },
+    localStorage,
+  });
+  vm.runInContext(` + strconv.Quote(dismissedSnippet) + `, tab.ctx);
+  tabs.push(tab);
+  return tab;
+}
+const tabA = makeTab();
+const tabB = makeTab();
+const removed = tabA.ctx.removeThread("web-console-00000000000000000000000000000001");
+const tabBSynced = vm.runInContext('dismissedThreads.has("web-console-00000000000000000000000000000001")', tabB.ctx);
+
+// 4. fetchChatList generic title stripping + no 30s churn past MAX_THREADS
+const sessions = [];
+for (let i = 1; i <= 15; i++) {
+  const hex = i.toString(16).padStart(32, "0");
+  sessions.push({
+    kind: "console",
+    id: "web-console-" + hex,
+    title: "Web console " + hex,
+    summary: i === 15 ? { subject: "CrashLoop in billing" } : null,
+    last_active: 1000 + i,
+  });
+}
+let saves = 0;
+let renders = 0;
+const hydCtx = vm.createContext({
+  JSON, Array, Set, String, Math, Date,
+  MAX_THREADS: 12,
+  SESSION_ID_RE: /^web-console-[0-9a-f]{32}$/,
+  threads: [],
+  inflight: {},
+  activeId: "",
+  pinnedIds: new Set(),
+  dismissedThreads: new Set(["web-console-" + (14).toString(16).padStart(32, "0")]),
+  gatewayDoor: () => false,
+  fetch: async () => ({ ok: true, json: async () => ({ sessions }) }),
+  $: () => ({ hidden: false, innerHTML: "" }),
+  escapeHtml: (s) => String(s),
+  relativeTime: () => "",
+  cleanThread: (x) => x,
+  findThread: (id) => hydCtx.threads.find((x) => x.id === id) || null,
+  saveThreads: () => { saves++; },
+  renderThreads: () => { renders++; },
+});
+vm.runInContext(` + strconv.Quote(pageJS(t, "LABEL_IGNORABLE", "linkLabelMisnamesHost", "cleanPreviewText", "capThreads", "fetchChatList")) + `, hydCtx);
+(async () => {
+  await hydCtx.fetchChatList();
+  const afterFirst = { count: hydCtx.threads.length, saves, renders, topTitle: hydCtx.threads[0].title, genericStripped: hydCtx.threads[1].title };
+  const hasDismissed = hydCtx.threads.some((x) => x.id === "web-console-" + (14).toString(16).padStart(32, "0"));
+  await hydCtx.fetchChatList();
+  const afterSecond = { saves, renders };
+  console.log(JSON.stringify({ titles, silentResults, removed, tabBSynced, afterFirst, hasDismissed, afterSecond }));
+})();`
+	got := runPageJS(t, script)
+	want := `{"titles":["New chat","check pods","PR: bump nginx"],"silentResults":[null,null,true,true,true],"removed":true,"tabBSynced":true,"afterFirst":{"count":12,"saves":1,"renders":1,"topTitle":"CrashLoop in billing","genericStripped":""},"hasDismissed":false,"afterSecond":{"saves":1,"renders":1}}`
+	if got != want {
+		t.Errorf("shortTitle/silent/dismissed/hydration check = %s, want %s", got, want)
+	}
+}
+
+// TestPageLabelHostCheckMatchesTheGoRule: the page's linkLabelMisnamesHost
+// answers every case in the vector the Go rule is held to
+// (a2a/lib/chattext/testdata/label-host-cases.json), so a label that draws
+// one host and links another stays text in the console as in chat, a
+// character that draws nothing included (#9316).
+// TestPageIgnorableSetMatchesTheGoRule: the page's LABEL_IGNORABLE and
+// chattext.LabelIgnorable drop the same code points, every one of them, so a
+// Go or Node upgrade that moves one reader's Unicode tables can't let the two
+// drift apart unseen (#9316).
+func TestPageIgnorableSetMatchesTheGoRule(t *testing.T) {
+	var goSet []int
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if (r < 0xD800 || r > 0xDFFF) && (r == '*' || r == '_' || r == '`' || chattext.LabelIgnorable(r)) {
+			goSet = append(goSet, int(r))
+		}
+	}
+	script := pageJS(t, "LABEL_IGNORABLE") + `
+const out = [];
+for (let r = 0; r <= 0x10ffff; r++) {
+  if (r >= 0xd800 && r <= 0xdfff) continue;
+  LABEL_IGNORABLE.lastIndex = 0;
+  if (LABEL_IGNORABLE.test(String.fromCodePoint(r))) out.push(r);
+}
+console.log(JSON.stringify(out));`
+	var jsSet []int
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &jsSet); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !slices.Equal(goSet, jsSet) {
+		goOnly, jsOnly := diffSorted(goSet, jsSet), diffSorted(jsSet, goSet)
+		t.Errorf("the sets differ: Go only %U, page only %U (first 10 each)", firstRunes(goOnly), firstRunes(jsOnly))
+	}
+}
+
+func diffSorted(a, b []int) []int {
+	var out []int
+	for _, x := range a {
+		if _, found := slices.BinarySearch(b, x); !found {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func firstRunes(xs []int) []rune {
+	var out []rune
+	for i, x := range xs {
+		if i == 10 {
+			break
+		}
+		out = append(out, rune(x))
+	}
+	return out
+}
+
+// TestPageLabelIgnorableIsWrittenAsRanges: the page's LABEL_IGNORABLE names
+// its characters as code-point ranges with the u flag, never as Unicode
+// properties or with the v flag: a property reads the reader's browser's
+// Unicode tables, and the v flag is a syntax error in older browsers that
+// stops the page's whole script. The set comparison runs in Node and can't
+// see either (#9316).
+func TestPageLabelIgnorableIsWrittenAsRanges(t *testing.T) {
+	decl := pageJS(t, "LABEL_IGNORABLE")
+	if strings.Contains(decl, `\p{`) || !strings.HasSuffix(strings.TrimSpace(decl), "/gu;") {
+		t.Errorf("LABEL_IGNORABLE = %s, want code-point ranges with the u flag", strings.TrimSpace(decl))
+	}
+}
+
+func TestPageLabelHostCheckMatchesTheGoRule(t *testing.T) {
+	raw, err := os.ReadFile("../../lib/chattext/testdata/label-host-cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := pageJS(t, "LABEL_IGNORABLE", "linkLabelMisnamesHost") + `
+const cases = ` + string(raw) + `;
+console.log(JSON.stringify(cases.map((c) => ({ name: c.name, want: c.misnames, got: linkLabelMisnamesHost(c.label, c.dest) }))));`
+	var got []struct {
+		Name      string `json:"name"`
+		Want, Got bool
+	}
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(got) < 10 {
+		t.Fatalf("the page answered %d cases", len(got))
+	}
+	for _, c := range got {
+		if c.Got != c.Want {
+			t.Errorf("%s: linkLabelMisnamesHost = %v, want %v (the Go rule's answer)", c.Name, c.Got, c.Want)
+		}
+	}
+}
+
+// A markdown link renders as an anchor, inside bold too (#8867), and only
+// for an http(s) URL. Code spans keep a link written inside them literal, and
+// the neighbours a link rule could break stay as they were: inline code
+// inside bold, bold alone, and pills next to a link.
+func TestPageRendersMarkdownLinksInsideAndOutsideBold(t *testing.T) {
+	script := `const SKILL_BY_NAME = { "gke-cost-analysis": { name: "gke-cost-analysis", cat: "fleet", desc: "" } };
+const skillUsage = new Map();
+` + pageJS(t, "LABEL_IGNORABLE", "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline") + `
+const cases = {
+  boldLink: "**No pods in ` + "`kube-system`" + ` on [seeded-a](https://console.cloud.google.com/k/seeded-a?project=p&x=1) restarted.**",
+  plainLink: "see [seeded-a](https://example.com/a) now",
+  italicLink: "*[seeded-a](https://example.com/a)*",
+  scriptLink: "[click](javascript:alert(1))",
+  linkInCode: "run ` + "`[a](https://example.com/a)`" + ` as text",
+  codeInBold: "**use ` + "`kubectl get pods`" + ` first**",
+  boldOnly: "**bold** text",
+  quoteInUrl: "[x](https://example.com/a\"onmouseover=\"y)",
+  pillsAround: "@alice see [docs](https://example.com/@bob/$gke-cost-analysis) and $gke-cost-analysis",
+  starsInUrl: "**a [b](https://example.com/**y)**",
+  starsInLabel: "**a [b**](https://example.com/c)**",
+  codeInUrl: "[a](https://example.com/` + "`q`" + `)",
+  codeInLabel: "[` + "`x`" + `](https://example.com/x)",
+  pillInLabel: "[ask $gke-cost-analysis](https://example.com/x)",
+  boldInLabel: "[**seeded-a**](https://example.com/a)",
+  outerBracket: "[see [seeded-a](https://example.com/a)]",
+  parenURL: "[logs](https://console.cloud.google.com/logs/query;query=severity%3D(ERROR))",
+  misnamedHost: "[https://console.cloud.google.com/x](https://evil.example/y)",
+  sameHost: "[https://example.com/a](https://example.com/b)",
+  backtickLabel: "[` + "`https://good.example/x`" + `](https://evil.example/y)",
+  userInfoLabel: "[https://user@example.com/a](https://example.com/b)",
+  unreadableTarget: "[https://example.com/a](https://[bad/x)",
+  caseAndPort: "[https://Example.COM:8443/a](https://example.com/b)",
+  forgedPlaceholder: "\u00000\u0000 and \u00010\u0001 and ` + "`c`" + ` and [d](https://example.com/d)",
+};
+const out = {};
+for (const [k, v] of Object.entries(cases)) out[k] = renderInline(v);
+const dots = "[https://" + ".".repeat(40000) + "x](https://example.com/)";
+const t0 = Date.now();
+renderInline(dots);
+out.dotsMs = String(Date.now() - t0);
+console.log(JSON.stringify(out));`
+	var got map[string]string
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	anchor := func(href, label string) string {
+		return `<a href="` + href + `" target="_blank" rel="noopener noreferrer">` + label + `</a>`
+	}
+	for name, want := range map[string][]string{
+		"boldLink":          {"<strong>No pods in <code>kube-system</code> on " + anchor("https://console.cloud.google.com/k/seeded-a?project=p&amp;x=1", "seeded-a") + " restarted.</strong>"},
+		"plainLink":         {"see " + anchor("https://example.com/a", "seeded-a") + " now"},
+		"italicLink":        {"*" + anchor("https://example.com/a", "seeded-a") + "*"},
+		"linkInCode":        {"run <code>[a](https://example.com/a)</code> as text"},
+		"codeInBold":        {"<strong>use <code>kubectl get pods</code> first</strong>"},
+		"boldOnly":          {"<strong>bold</strong> text"},
+		"pillsAround":       {`<span class="mention-pill">@alice</span>`, anchor("https://example.com/@bob/$gke-cost-analysis", "docs"), `data-skill="gke-cost-analysis"`},
+		"starsInUrl":        {"<strong>a " + anchor("https://example.com/**y", "b") + "</strong>"},
+		"starsInLabel":      {"<strong>a " + anchor("https://example.com/c", "b**") + "</strong>"},
+		"codeInLabel":       {anchor("https://example.com/x", "<code>x</code>")},
+		"pillInLabel":       {anchor("https://example.com/x", "ask $gke-cost-analysis")},
+		"boldInLabel":       {anchor("https://example.com/a", "<strong>seeded-a</strong>")},
+		"outerBracket":      {"[see " + anchor("https://example.com/a", "seeded-a") + "]"},
+		"parenURL":          {anchor("https://console.cloud.google.com/logs/query;query=severity%3D(ERROR)", "logs") + "</p>"},
+		"sameHost":          {anchor("https://example.com/b", "https://example.com/a")},
+		"caseAndPort":       {anchor("https://example.com/b", "https://Example.COM:8443/a")},
+		"forgedPlaceholder": {"<p>0 and 0 and <code>c</code> and " + anchor("https://example.com/d", "d") + "</p>"},
+	} {
+		for _, w := range want {
+			if !strings.Contains(got[name], w) {
+				t.Errorf("%s: renderInline = %s\nwant it to contain %s", name, got[name], w)
+			}
+		}
+	}
+	if strings.Contains(got["scriptLink"], "<a ") {
+		t.Errorf("a javascript: link became an anchor: %s", got["scriptLink"])
+	}
+	if strings.Contains(got["quoteInUrl"], `onmouseover="`) {
+		t.Errorf("a quote in a link's URL left the href: %s", got["quoteInUrl"])
+	}
+	// A label naming another host than its target stays text, as the chat
+	// renderers leave it (chattext.LinkLabelMisnamesHost).
+	// So do a URL in backticks, user info, and a target whose host can't be
+	// read; a host differing only in case or by a port is the same host.
+	for _, k := range []string{"misnamedHost", "backtickLabel", "userInfoLabel", "unreadableTarget"} {
+		if strings.Contains(got[k], "<a ") {
+			t.Errorf("%s: a label naming another host became a link: %s", k, got[k])
+		}
+	}
+	// A long run of punctuation in a label's URL renders in linear time.
+	if ms, err := strconv.Atoi(got["dotsMs"]); err != nil || ms > 250 {
+		t.Errorf("a label of 40,000 dots took %s ms to render, want under 250", got["dotsMs"])
+	}
+	if strings.Contains(got["codeInUrl"], "<a ") {
+		t.Errorf("a link whose URL holds a code span became an anchor: %s", got["codeInUrl"])
+	}
+	if strings.Count(got["pillsAround"], "skill-pill") != 1 {
+		t.Errorf("a $name inside a link's URL became a skill pill: %s", got["pillsAround"])
 	}
 }
 
@@ -1574,7 +2014,7 @@ const $ = () => stream; const unreadSepRow = () => "SEP";
 const clearStream = () => {}; const threadTitle = s => s; const noteMessageActivity = () => {};
 const appendMessage = (role, text) => shown.push(text); const refreshSkillsBars = () => {};
 const advanceMark = () => {}; const saveThreads = () => {}; const threadsChanged = () => {};
-` + pageJS(t, "activateThread") + `
+` + pageJS(t, "consoleDoor", "gatewayDoor", "activateThread") + `
 const t = { id: "s", title: "x" };
 const transcript = { latest_id: 3, messages: [1, 2, 3].map(id => ({ id, role: "assistant", content: "m" + id })) };
 activateThread(t, transcript, 1);
@@ -1670,6 +2110,25 @@ console.log(JSON.stringify([
 	}
 }
 
+// A provider select with no option for a repository's provider shows GitHub,
+// and the next save moves the repository onto a GitHub forge.
+func TestPageProviderSelectsListEveryAllowedProvider(t *testing.T) {
+	for _, start := range []string{
+		`id="repo-split-infra-provider"`,
+		`id="repo-split-iam-provider"`,
+		`id="repo-split-workloads-provider"`,
+		`id="repo-mono-provider"`,
+		`class="input-box custom-repo-provider"`,
+	} {
+		sel := pageSnippet(t, start, "</select>")
+		for provider := range allowedForgeProviders {
+			if !strings.Contains(sel, `<option value="`+provider+`"`) {
+				t.Errorf("select %s has no option for provider %q", start, provider)
+			}
+		}
+	}
+}
+
 func TestPageStreamedRepliesDoNotPileUpArtifacts(t *testing.T) {
 	script := `const SKILL_BY_NAME = {}; const skillUsage = new Map();
 ` + pageJS(t, "escapeHtml", "skillInfo", "renderInline", "artifactSeq", "artifactStore", "artifactIdByKey", "registerArtifact", "renderMarkdown") + "\n" +
@@ -1741,6 +2200,94 @@ func TestPageTopbarActionsWrapInsteadOfClipping(t *testing.T) {
 	}
 }
 
+// The split by caller class always covers LiteLLM's counters since each
+// replica last restarted. Its caption has to say so, name the figure the rows
+// add up to when the banner counts since install, and keep the calls with no
+// class in a row of their own.
+func TestPageSpendByClassSaysWhatTheRowsCover(t *testing.T) {
+	script := pageJS(t, "formatCount", "formatUSD", "spendByClass") + `
+const rows = [
+  { class: "agent", total_tokens: 1500, spend_usd: 4 },
+  { class: "", kind: ` + strconv.Quote(usageClassKindUnlabelled) + `, total_tokens: 21, spend_usd: 0.004 },
+  { class: "", kind: ` + strconv.Quote(usageClassKindOther) + `, classes: 3, total_tokens: 3, spend_usd: 0 },
+];
+const keyless = [{ class: "keyless", total_tokens: 10, spend_usd: 1 }];
+const sinceInstall = spendByClass({ source: "platformagent", spend_usd: 40, live: { spend_usd: 4.004 }, replicas_read: 1, replicas_found: 2, by_class: rows });
+const live = spendByClass({ source: "litellm", spend_usd: 4, replicas_read: 2, replicas_found: 2, by_class: rows.slice(0, 1) });
+console.log(JSON.stringify([
+  sinceInstall.rows,
+  sinceInstall.caption,
+  live.caption,
+  spendByClass({ source: "platformagent", spend_usd: 40, replicas_read: 0, replicas_found: 0 }),
+  spendByClass({ source: "litellm", replicas_read: 1, replicas_found: 1 }),
+  spendByClass(undefined),
+  spendByClass({ replicas_read: 0, replicas_found: 0, error: ` + strconv.Quote(errUsageDisabled) + ` }),
+  spendByClass({ source: "litellm", replicas_read: 1, replicas_found: 2, error: "1 of 2 replicas did not answer" }),
+  spendByClass({ source: "litellm", replicas_read: 32, replicas_found: 40, by_class: rows.slice(0, 1) }).caption,
+  spendByClass({ source: "litellm", replicas_read: 1, replicas_found: 1, by_class: rows.slice(1, 2) }).caption,
+  spendByClass({ source: "litellm", replicas_read: 1, replicas_found: 1, by_class: keyless }).caption,
+  spendByClass({ source: "litellm", replicas_read: 0, replicas_found: 2 }).caption,
+  spendByClass({ source: "platformagent", spend_usd: 4.1, live: { spend_usd: 4.1 }, replicas_read: 1, replicas_found: 1, by_class: rows.slice(0, 1) }).caption,
+  spendByClass({ source: "platformagent", spend_usd: 0.004, live: { spend_usd: 0.002 }, replicas_read: 1, replicas_found: 1, by_class: rows.slice(0, 1) }).caption,
+]));`
+	classes := "Each named row is one of the inference gateway's caller classes."
+	keyless := "keyless holds the calls that sent no key or a placeholder: callers that are given no key today, and keyed callers until the gateway serves their key."
+	noClass := "No caller class holds the calls LiteLLM recorded without one."
+	want, err := json.Marshal([]any{
+		[]map[string]string{
+			{"label": "agent", "value": "$4.00 · 1.5k tokens"},
+			{"label": "No caller class", "value": "< $0.01 · 21 tokens"},
+			{"label": "Other classes (3)", "value": "$0.00 · 3 tokens"},
+		},
+		"Since LiteLLM last restarted, from 1 of 2 replicas. These rows add up to $4.00, not to the banner's $40.00, which counts since install. Replicas that were not read are not counted. " + classes + " " + noClass,
+		"Since LiteLLM last restarted, from 2 of 2 replicas. " + classes,
+		map[string]any{"rows": []string{}, "caption": "No LiteLLM replica answered, so there is no split to show."},
+		map[string]any{"rows": []string{}, "caption": "LiteLLM has counted no model calls since it last restarted."},
+		map[string]any{"rows": []string{}, "caption": "The console has no usage figures, so there is no split to show."},
+		map[string]any{"rows": []string{}, "caption": errUsageDisabled},
+		map[string]any{"rows": []string{}, "caption": "LiteLLM has counted no model calls since it last restarted. Replicas that were not read are not counted."},
+		"Since LiteLLM last restarted, from 32 of 40 replicas. Replicas that were not read are not counted. " + classes,
+		"Since LiteLLM last restarted, from 1 of 1 replicas. " + noClass,
+		"Since LiteLLM last restarted, from 1 of 1 replicas. " + classes + " " + keyless,
+		"No LiteLLM replica answered, so there is no split to show.",
+		"Since LiteLLM last restarted, from 1 of 1 replicas. " + classes,
+		"Since LiteLLM last restarted, from 1 of 1 replicas. " + classes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got, wanted any
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &got); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(want, &wanted); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, wanted) {
+		t.Errorf("spendByClass gave\n%v\nwant\n%v", got, wanted)
+	}
+	page := pageSource(t)
+	// The page's keyless class is the auth hook's, or its sentence stops
+	// printing when the hook renames the class.
+	hook, err := os.ReadFile(callerAuthHookPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookClass := regexp.MustCompile(`(?m)^KEYLESS_CLASS = "([^"]+)"$`).FindSubmatch(hook)
+	pageClass := regexp.MustCompile(`const KEYLESS_CLASS = "([^"]+)";`).FindStringSubmatch(page)
+	if hookClass == nil || pageClass == nil {
+		t.Fatalf("KEYLESS_CLASS not found: hook %v, page %v", hookClass != nil, pageClass != nil)
+	}
+	if string(hookClass[1]) != pageClass[1] {
+		t.Errorf("index.html names the keyless class %q; the auth hook names it %q", pageClass[1], hookClass[1])
+	}
+	for _, id := range []string{`id="about-spend-classes"`, `id="about-spend-caption"`, "renderSpendByClass();"} {
+		if !strings.Contains(page, id) {
+			t.Errorf("index.html has no %s", id)
+		}
+	}
+}
+
 func TestPageUsageEmailDoesNotAskForAMissingJob(t *testing.T) {
 	page := pageSource(t)
 	for _, text := range []string{"run the usage-report cron job", "reports/kube-agents-usage-"} {
@@ -1793,5 +2340,1276 @@ func TestPageUpgradeDialogFetchesTheEnvironment(t *testing.T) {
 		if !strings.Contains(open, want) {
 			t.Errorf("openUpgrade is missing %q:\n%s", want, open)
 		}
+	}
+}
+
+// feedbackSummaryPage is the script prelude the "/feedback summary" tests
+// share: the page's own command handler, summary read, row replacement,
+// artifact registry and Markdown renderer, over a stubbed fetch and stubbed
+// rows. respond is the JavaScript expression fetch resolves to, called with
+// the request's count from 1. A stubbed row has the three nodes messageRow
+// gives a real one, which TestPageFeedbackSummaryRowSelectorsMatchMessageRow
+// holds to the page.
+func feedbackSummaryPage(t *testing.T, respond string) string {
+	t.Helper()
+	return `const SKILL_BY_NAME = {}; const skillUsage = new Map();
+const pending = { centre: null, side: null };
+const calls = [];
+const fetched = [];
+const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, statusText: "", text: async () => body });
+const respond = ` + respond + `;
+const fetch = async url => { fetched.push(url); return respond(fetched.length); };
+const makeContainer = id => ({
+  id, rows: [], scrollTop: 0, scrollHeight: 100,
+  querySelectorAll: () => [],
+  insertBefore(row, ref) {
+    this.rows.splice(this.rows.indexOf(row), 1);
+    this.rows.splice(this.rows.indexOf(ref), 0, row);
+  },
+});
+const containers = { "chat-stream": makeContainer("chat-stream"), "side-body": makeContainer("side-body") };
+const elems = { ...containers };
+const $ = id => elems[id];
+const pane = { mode: "post", id: "p1", lastMsgId: 0 };
+const inflight = {};
+const nearBottom = () => true;
+const postFeedbackDraft = (where, kindKey, title) => calls.push(["draft", where, kindKey, title]);
+const openFeedback = (kind, title) => calls.push(["form", kind, title]);
+const feedbackFormArgs = words => ["bug", words.slice(1).join(" ")];
+` + pageJS(t,
+		"SLASH_COMMANDS", "FEEDBACK_EMAIL", "FEEDBACK_SUMMARY_WORD", "FEEDBACK_SUMMARY_PATH",
+		"FEEDBACK_SUMMARY_TAG", "FEEDBACK_SUMMARY_PENDING", "FEEDBACK_SUMMARY_UNAVAILABLE",
+		"artifactSeq", "artifactStore", "artifactIdByKey", "registerArtifact", "updateArtifactText",
+		"escapeHtml", "skillInfo", "renderInline", "renderMarkdown", "renderStepsSummaryHtml",
+		"renderAuthorBody", "replaceRowText", "readBody", "fetchFeedbackSummary", "postFeedbackSummary",
+		"markSideLocalRow", "findSlashCommand", "isLocalSlashCommand", "handleSlashCommand",
+	) + `
+const appendTo = (container, role, text, tag) => {
+  const artId = text ? registerArtifact("Platform Agent (12:00 PM)", text, false, "markdown") : "";
+  const copyBtn = { dataset: { copyArt: artId } };
+  const openBtn = { dataset: { openArt: artId } };
+  const bubble = { innerHTML: renderAuthorBody(role, text) };
+  const nodes = {
+    ".message-bubble": bubble,
+    ".msg-actions [data-copy-art]": copyBtn,
+    ".msg-actions [data-open-art]": openBtn,
+  };
+  const row = {
+    role, tag: tag || "", dataset: {}, isConnected: true, parentNode: container, bubble, copyBtn, openBtn,
+    querySelector: sel => nodes[sel] || null,
+  };
+  container.rows.push(row);
+  return row;
+};
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const rows = () => [...containers["chat-stream"].rows, ...containers["side-body"].rows];
+const copyText = row => (artifactStore[row.copyBtn.dataset.copyArt] || {}).rawText;
+const openText = row => (artifactStore[row.openBtn.dataset.openArt] || {}).rawText;
+const artifactsHolding = text => Object.values(artifactStore).filter(a => a.rawText === text).length;
+`
+}
+
+// feedbackSummaryFenced is a summary as the endpoint returns it: the block
+// inside its own code fence. feedbackSummaryFencedBody is what is inside.
+const (
+	feedbackSummaryFencedBody = `kube-agents usage & feedback summary (2026-01-02)\nenvironment: v1.2.3`
+	feedbackSummaryFenced     = "```\\n" + feedbackSummaryFencedBody + "\\n```"
+	feedbackSummaryFallback   = "The usage summary is not available right now."
+	feedbackHelpOpening       = "**/feedback** drafts an email"
+)
+
+// "/feedback summary" prints the block GET /api/feedback-summary returns, as
+// chat does for the same command, in the pane it was typed in: one row, whose
+// placeholder is replaced in place, with the fence drawn as a code block that
+// has its own Copy, and the row's Copy and Expand acting on the final text.
+func TestPageFeedbackSummaryPrintsTheEndpointText(t *testing.T) {
+	script := feedbackSummaryPage(t, `() => reply(200, JSON.stringify({ text: "`+feedbackSummaryFenced+`", available: true }))`) + `
+(async () => {
+  const text = "` + feedbackSummaryFenced + `";
+  const handled = [handleSlashCommand("/feedback summary", "centre"), handleSlashCommand("/feedback summary", "side")];
+  const placeholders = rows().map(r => r.bubble.innerHTML.includes(FEEDBACK_SUMMARY_PENDING));
+  await settle();
+  const codeIds = rows().map(r => (r.bubble.innerHTML.match(/class="btn-code-act" data-copy-art="([^"]+)"/) || [])[1]);
+  console.log(JSON.stringify({
+    handled, fetched, placeholders,
+    rowsPerPane: [containers["chat-stream"].rows.length, containers["side-body"].rows.length],
+    tags: rows().map(r => r.tag),
+    local: rows().map(r => r.dataset.localRow),
+    codeBlock: rows().map(r => r.bubble.innerHTML.includes('<div class="code-wrap">')),
+    summaryShown: rows().map(r => r.bubble.innerHTML.includes("kube-agents usage &amp; feedback summary (2026-01-02)")),
+    placeholderLeft: rows().map(r => r.bubble.innerHTML.includes(FEEDBACK_SUMMARY_PENDING)),
+    helpShown: rows().map(r => r.bubble.innerHTML.includes("drafts an email")),
+    codeCopy: codeIds.map(id => (artifactStore[id] || {}).rawText === "` + feedbackSummaryFencedBody + `"),
+    rowCopy: rows().map(r => copyText(r) === text),
+    rowOpen: rows().map(r => openText(r) === text),
+    finalArtifacts: artifactsHolding(text),
+    placeholderArtifacts: artifactsHolding(FEEDBACK_SUMMARY_PENDING),
+    artifacts: Object.keys(artifactStore).length,
+    calls,
+  }));
+})();`
+	want := `{"handled":[true,true],"fetched":["/api/feedback-summary","/api/feedback-summary"],"placeholders":[true,true],` +
+		`"rowsPerPane":[1,1],"tags":["feedback summary","feedback summary"],"local":["1","1"],"codeBlock":[true,true],` +
+		`"summaryShown":[true,true],"placeholderLeft":[false,false],"helpShown":[false,false],"codeCopy":[true,true],` +
+		`"rowCopy":[true,true],"rowOpen":[true,true],"finalArtifacts":1,"placeholderArtifacts":0,"artifacts":2,"calls":[]}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("/feedback summary in the centre and side panes:\n got %s\nwant %s", got, want)
+	}
+}
+
+// The notice the server sends when no summary is available prints as it is;
+// a read that fails, or a body with no usable text, prints the one fixed line.
+func TestPageFeedbackSummaryNoticeAndFallback(t *testing.T) {
+	const notice = "No usage has been recorded on this install yet."
+	for _, tc := range []struct {
+		name, respond, want string
+	}{
+		{"not available", `() => reply(200, JSON.stringify({ text: "` + notice + `", available: false }))`, notice},
+		{"server error", `() => reply(500, JSON.stringify({ text: "must not print", error: "boom" }))`, feedbackSummaryFallback},
+		{"rejected fetch", `() => { throw new Error("network down"); }`, feedbackSummaryFallback},
+		{"body without text", `() => reply(200, JSON.stringify({ available: true }))`, feedbackSummaryFallback},
+		{"text is not a string", `() => reply(200, JSON.stringify({ text: { a: 1 }, available: true }))`, feedbackSummaryFallback},
+		{"empty text", `() => reply(200, JSON.stringify({ text: "  ", available: true }))`, feedbackSummaryFallback},
+		{"body is not JSON", `() => reply(200, "<html>sign in</html>")`, feedbackSummaryFallback},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := feedbackSummaryPage(t, tc.respond) + `
+(async () => {
+  handleSlashCommand("/feedback summary", "centre");
+  await settle();
+  const row = rows()[0];
+  console.log(JSON.stringify({
+    rows: rows().length,
+    shown: row.bubble.innerHTML.replace(/<[^>]+>/g, ""),
+    copy: copyText(row),
+    open: openText(row),
+    artifacts: Object.values(artifactStore).map(a => a.rawText),
+  }));
+})();`
+			text := strconv.Quote(tc.want)
+			want := `{"rows":1,"shown":` + text + `,"copy":` + text + `,"open":` + text + `,"artifacts":[` + text + `]}`
+			if got := runPageJS(t, script); got != want {
+				t.Errorf("/feedback summary when %s:\n got %s\nwant %s", tc.name, got, want)
+			}
+		})
+	}
+}
+
+// The command is exactly the word "summary" after /feedback, in any case, as
+// IsFeedbackSummaryCommand reads it in chat. More words after it are not the
+// command: the console answers them as it answers any /feedback text that
+// names no kind, with the /feedback help. The kinds and the form are as before.
+func TestPageFeedbackSummaryMatchesTheWordAlone(t *testing.T) {
+	script := feedbackSummaryPage(t, `() => reply(200, JSON.stringify({ text: "SUMMARY-TEXT", available: true }))`) + `
+(async () => {
+  const out = {};
+  for (const typed of [
+    "/feedback summary", "/feedback SUMMARY", "  /FeedBack   Summary  ",
+    "/feedback summary extra words", "/feedback summar", "/feedback summaries",
+    "/feedback", "/feedback usage", "/feedback bug it broke", "/feedback form",
+  ]) {
+    const before = [fetched.length, rows().length, calls.length];
+    handleSlashCommand(typed, "centre");
+    await settle();
+    const row = rows().length > before[1] ? rows()[rows().length - 1] : null;
+    out[typed] = fetched.length > before[0]
+      ? "summary:" + copyText(row)
+      : row
+        ? (copyText(row).startsWith("` + feedbackHelpOpening + `") ? "help" : "row:" + copyText(row))
+        : calls.slice(before[2]).map(c => c.join("|")).join(",");
+  }
+  console.log(JSON.stringify(out));
+})();`
+	want := `{"/feedback summary":"summary:SUMMARY-TEXT","/feedback SUMMARY":"summary:SUMMARY-TEXT","  /FeedBack   Summary  ":"summary:SUMMARY-TEXT",` +
+		`"/feedback summary extra words":"help","/feedback summar":"help","/feedback summaries":"help","/feedback":"help",` +
+		`"/feedback usage":"draft|centre|usage|","/feedback bug it broke":"draft|centre|bug|it broke","/feedback form":"form|bug|"}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("what each /feedback text ran:\n got %s\nwant %s", got, want)
+	}
+}
+
+// Two summaries typed in the same minute start from one shared placeholder
+// artifact. Each row ends with its own text behind its Copy and Expand, and a
+// row that left the page before its summary arrived is not written to.
+func TestPageFeedbackSummaryRowsKeepTheirOwnText(t *testing.T) {
+	script := feedbackSummaryPage(t, `n => reply(200, JSON.stringify({ text: "SUMMARY-" + n, available: true }))`) + `
+(async () => {
+  handleSlashCommand("/feedback summary", "centre");
+  handleSlashCommand("/feedback summary", "side");
+  handleSlashCommand("/feedback summary", "centre");
+  const shared = new Set(rows().map(r => r.copyBtn.dataset.copyArt)).size;
+  containers["chat-stream"].rows[1].isConnected = false;
+  await settle();
+  console.log(JSON.stringify({
+    shared,
+    shown: rows().map(r => r.bubble.innerHTML.replace(/<[^>]+>/g, "")),
+    copy: rows().map(copyText),
+    open: rows().map(openText),
+    placeholderArtifacts: artifactsHolding(FEEDBACK_SUMMARY_PENDING),
+  }));
+})();`
+	want := `{"shared":1,"shown":["SUMMARY-1","Reading the usage summary…","SUMMARY-2"],"copy":["SUMMARY-1","SUMMARY-1","SUMMARY-2"],` +
+		`"open":["SUMMARY-1","SUMMARY-1","SUMMARY-2"],"placeholderArtifacts":0}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("three summaries sharing a placeholder:\n got %s\nwant %s", got, want)
+	}
+}
+
+// replaceRowText reads a row through three selectors; the stubbed rows above
+// answer them, so this holds them to the markup messageRow builds.
+func TestPageFeedbackSummaryRowSelectorsMatchMessageRow(t *testing.T) {
+	row := pageJS(t, "messageRow")
+	for _, markup := range []string{
+		`<span class="msg-actions">`,
+		`class="btn-msg-act" data-copy-art="${msgArtId}"`,
+		`class="btn-msg-act" data-open-art="${msgArtId}"`,
+		`<div class="message-bubble">`,
+	} {
+		if !strings.Contains(row, markup) {
+			t.Errorf("messageRow no longer builds %s, which replaceRowText selects", markup)
+		}
+	}
+	replace := pageJS(t, "replaceRowText")
+	for _, sel := range []string{`".message-bubble"`, `".msg-actions [data-copy-art]"`, `".msg-actions [data-open-art]"`} {
+		if !strings.Contains(replace, sel) {
+			t.Errorf("replaceRowText no longer selects %s, which the stubbed rows answer", sel)
+		}
+	}
+}
+
+// /help, the bare /feedback help and the autocomplete entry each name the
+// command.
+func TestPageHelpListsFeedbackSummary(t *testing.T) {
+	script := feedbackSummaryPage(t, `() => reply(500, "")`) + `
+(async () => {
+  handleSlashCommand("/help", "centre");
+  handleSlashCommand("/feedback", "centre");
+  await settle();
+  console.log(JSON.stringify({
+    help: rows().map(r => copyText(r).includes("` + "- `/feedback summary` — " + `")),
+    autocomplete: SLASH_COMMANDS.find(c => c.token === "/feedback").desc.includes("/feedback summary"),
+    fetched: fetched.length,
+  }));
+})();`
+	want := `{"help":[true,true],"autocomplete":true,"fetched":0}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("where /feedback summary is listed:\n got %s\nwant %s", got, want)
+	}
+}
+
+// "/feedback summary" is a local command: both composers keep Send enabled
+// for it and run it while a turn is in flight, and the row lands above the
+// working row rather than starting a turn.
+func TestPageFeedbackSummaryRunsWhileTheThreadIsBusy(t *testing.T) {
+	script := feedbackSummaryPage(t, `() => reply(200, JSON.stringify({ text: "SUMMARY-TEXT", available: true }))`) + `
+const inputs = { "prompt-input": { value: "" }, "side-input": { value: "" }, "btn-send": {}, "side-send": {} };
+Object.assign(elems, inputs);
+` + pageJS(t, "updateComposer", "updateSideComposer", "sendFromInput", "sendFromSide") + `
+const document = { querySelectorAll: () => [] };
+const activeId = "t1";
+inflight.p1 = { text: "fix it" };
+const findThread = id => ({ id });
+const isThreadBusy = () => true;
+const submitMessage = text => calls.push(["submit", text]);
+const startInflight = (id, text) => { calls.push(["turn", id, text]); return {}; };
+(async () => {
+  pending.centre = { row: appendTo(containers["chat-stream"], "agent", "", "working"), id: "t1" };
+  pending.side = { row: appendTo(containers["side-body"], "agent", "", "working"), id: "p1" };
+  const typed = "/feedback summary";
+  inputs["prompt-input"].value = typed;
+  updateComposer();
+  const centreSend = inputs["btn-send"].disabled;
+  sendFromInput();
+  inputs["side-input"].value = typed;
+  updateSideComposer();
+  const sideSend = inputs["side-send"].disabled;
+  await sendFromSide();
+  await settle();
+  inputs["prompt-input"].value = "/status";
+  updateComposer();
+  console.log(JSON.stringify({
+    centreSend, sideSend, promptCommandSend: inputs["btn-send"].disabled,
+    cleared: [inputs["prompt-input"].value === "/status", inputs["side-input"].value],
+    centre: containers["chat-stream"].rows.map(r => r.tag + ":" + (copyText(r) || "")),
+    side: containers["side-body"].rows.map(r => r.tag + ":" + (copyText(r) || "")),
+    fetched: fetched.length,
+    calls,
+  }));
+})();`
+	want := `{"centreSend":false,"sideSend":false,"promptCommandSend":true,"cleared":[true,""],` +
+		`"centre":["feedback summary:SUMMARY-TEXT","working:"],"side":["feedback summary:SUMMARY-TEXT","working:"],` +
+		`"fetched":2,"calls":[]}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("/feedback summary while a turn is in flight:\n got %s\nwant %s", got, want)
+	}
+}
+
+// Local slash commands such as /feedback and /help must still run from the
+// centre and side composers when the active thread has a turn in flight,
+// while prompt commands and regular messages remain blocked until idle, and
+// side-pane local cards stay anchored to the transcript message they followed.
+func TestPageLocalSlashCommandsBypassBusyGuard(t *testing.T) {
+	fns := []string{
+		"consoleDoor", "gatewayDoor",
+		"SLASH_COMMANDS", "FEEDBACK_SUMMARY_WORD", "updateComposer", "updateSideComposer", "refreshPane",
+		"postFeedbackDraft", "handleSlashCommand", "insideCodeFence",
+		"wireAutocomplete", "useSkillInChat", "sendFromInput", "sendFromSide",
+	}
+	page := pageSource(t)
+	for _, opt := range []string{"findSlashCommand", "isLocalSlashCommand", "syncComposerButton", "markSideLocalRow", "sideLocalRows"} {
+		if strings.Contains(page, "function "+opt+"(") {
+			fns = append(fns, opt)
+		}
+	}
+	script := `const makeInput = id => {
+  const listeners = {};
+  return {
+    id, value: "", selectionStart: 0,
+    setSelectionRange(s) { this.selectionStart = s; },
+    focus() {},
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    fire(ev, e = {}) { (listeners[ev] || []).forEach(fn => fn(e)); },
+  };
+};
+const makePopup = () => ({ hidden: true, innerHTML: "", addEventListener() {}, querySelector() { return null; } });
+const promptInput = makeInput("prompt-input");
+const sideInput = makeInput("side-input");
+const centreAc = makePopup();
+const sideAc = makePopup();
+const btnSend = { disabled: false };
+const sideSend = { disabled: false };
+const chatChildren = [];
+const sideChildren = [];
+const matchesAttr = (el, attr) => {
+  const d = el && el.dataset;
+  if (!d) return false;
+  if (attr === '[data-local-row="1"]' || attr === "[data-local-row]") return d.localRow === "1";
+  if (attr === "[data-msg-id]") return !!d.msgId;
+  if (attr === "[data-inflight-user]") return !!d.inflightUser;
+  if (attr === "[data-fallback-reply]") return !!d.fallbackReply;
+  return false;
+};
+const makeStream = arr => {
+  const stream = {
+    scrollTop: 0, scrollHeight: 100, clientHeight: 100,
+    querySelectorAll(sel) {
+      const parts = sel.split(",").map(s => s.trim());
+      return arr.filter(c => parts.some(p => matchesAttr(c, p)));
+    },
+    replaceChildren(...els) {
+      arr.forEach(c => { if (c) c.parentNode = null; });
+      arr.length = 0;
+      els.forEach(el => stream.appendChild(el));
+    },
+    appendChild(el) {
+      const prev = arr.indexOf(el);
+      if (prev >= 0) arr.splice(prev, 1);
+      el.parentNode = stream;
+      arr.push(el);
+      return el;
+    },
+    insertBefore(el, ref) {
+      const prev = arr.indexOf(el);
+      if (prev >= 0) arr.splice(prev, 1);
+      el.parentNode = stream;
+      const idx = arr.indexOf(ref);
+      if (idx >= 0) arr.splice(idx, 0, el);
+      else arr.push(el);
+      return el;
+    },
+  };
+  return stream;
+};
+const chatStream = makeStream(chatChildren);
+const sideBody = makeStream(sideChildren);
+const elems = {
+  "prompt-input": promptInput, "side-input": sideInput,
+  "centre-ac": centreAc, "side-ac": sideAc,
+  "btn-send": btnSend, "side-send": sideSend,
+  "chat-stream": chatStream, "side-body": sideBody,
+};
+const $ = id => elems[id];
+const document = { querySelectorAll: () => [] };
+let activeId = "t1", view = "thread", paneToken = 0;
+const pane = { mode: "post", id: "p1", latestId: null, lastMsgId: 0 };
+const pending = { centre: null, side: null };
+const inflight = {};
+const lastTurnMeta = {};
+const FEEDBACK_EMAIL = "kube-agents-feedback@google.com";
+const FEEDBACK_KINDS = { bug: { body: "bug body" } };
+const findThread = id => ({ id });
+const isThreadBusy = () => true;
+const startInflight = (id, text) => {
+  inflight[id] = { text, startedAt: 0, steps: [] };
+  return inflight[id];
+};
+const removePending = where => {
+  const p = pending[where];
+  if (p && p.row && p.row.parentNode) {
+    const c = where === "side" ? sideChildren : chatChildren;
+    const i = c.indexOf(p.row);
+    if (i >= 0) c.splice(i, 1);
+    p.row.parentNode = null;
+  }
+  pending[where] = null;
+};
+const pollChannels = () => {};
+let runTurnResult = null;
+const calls = [];
+const submitMessage = text => calls.push(["submit", text]);
+const runTurn = async (id, text) => {
+  if (runTurnResult) return runTurnResult;
+  calls.push(["turn", id, text]);
+  return {};
+};
+let nextTranscript = { data: { latest_id: 1, messages: [{ id: 1, role: "assistant", content: "initial", timestamp: 100 }] } };
+const fetchTranscript = async () => nextTranscript;
+const fetchEnvironment = async () => {};
+const feedbackContextMarkdown = () => "env";
+const feedbackEmailText = (k, t, b) => k + ":" + t + ":" + b;
+const feedbackMailtoHref = () => "mailto:x";
+const escapeHtml = s => String(s);
+const registerArtifact = () => "art1";
+const artifactStore = { art1: {} };
+const nearBottom = () => true;
+const recordSpecialistFromCard = () => {};
+const noteMessageActivity = () => {};
+const dayLabel = () => "";
+const messageRow = (role, text, tag, _at, _card, _meta, msg) => ({
+  role, text, tag: tag || "", msgId: msg && msg.id ? msg.id : 0,
+  dataset: {}, parentNode: null, scrolled: false,
+  scrollIntoView() { this.scrolled = true; },
+  querySelector: () => ({ innerHTML: "", querySelector: () => null }),
+});
+const appendTo = (container, role, text, tag, at, card, meta, msg) => {
+  const r = messageRow(role, text, tag, at, card, meta, msg);
+  container.appendChild(r);
+  return r;
+};
+const showPending = (where, id) => {
+  const container = where === "side" ? sideBody : chatStream;
+  const row = appendTo(container, "agent", "", "working");
+  pending[where] = { row, id };
+};
+const refreshSkillsBars = () => {};
+const closeSkillModal = () => {};
+const rowSlots = arr => arr.map(c => c.dataset && c.dataset.localRow === "1"
+  ? "local:" + c.tag
+  : c.tag ? "tag:" + c.tag
+  : c.msgId ? "msg:" + c.msgId
+  : c.role + ":" + c.text);
+` + pageJS(t, fns...) + `
+(async () => {
+  wireAutocomplete(promptInput, "centre-ac", sendFromInput);
+  wireAutocomplete(sideInput, "side-ac", sendFromSide);
+
+  promptInput.value = "";
+  updateComposer();
+  const btnBusyEmpty = btnSend.disabled;
+
+  // Typing /feedback and pressing Enter accepts autocomplete; button enables immediately.
+  promptInput.value = "/feedback";
+  promptInput.selectionStart = 9;
+  promptInput.fire("input");
+  promptInput.fire("keydown", { key: "Enter", shiftKey: false, preventDefault() {} });
+  const afterAcVal = promptInput.value;
+  const btnBusyAfterAc = btnSend.disabled;
+
+  // Clicking Send (or pressing Enter again) runs /feedback before pending.centre.row, scrolls it into view, and re-disables the button.
+  showPending("centre", "t1");
+  sendFromInput();
+  const feedbackVal = promptInput.value;
+  const btnAfterFeedback = btnSend.disabled;
+  const chatSlots = rowSlots(chatChildren);
+  const chatScrolled = !!(chatChildren[0] && chatChildren[0].scrolled);
+
+  // useSkillInChat replaces a local command with a non-local prompt and disables the button.
+  promptInput.value = "/help";
+  promptInput.selectionStart = 5;
+  promptInput.fire("input");
+  const btnBeforeSkill = btnSend.disabled;
+  pane.mode = "closed";
+  useSkillInChat("gke-audit");
+  const btnAfterSkill = btnSend.disabled;
+  pane.mode = "post";
+
+  // Prompt commands stay blocked while busy.
+  promptInput.value = "/status";
+  promptInput.selectionStart = 7;
+  promptInput.fire("input");
+  const btnBusyStatus = btnSend.disabled;
+  sendFromInput();
+  const statusVal = promptInput.value;
+
+  // Side pane: load initial message (id=1), start an in-flight reply ("fix it"),
+  // then run /help while busy. /help lands before the working spinner and stays
+  // anchored between "fix it" (id=2) and the agent reply (id=3) once completed.
+  await refreshPane(true);
+  inflight.p1 = { text: "fix it" };
+  await refreshPane(true);
+  updateSideComposer();
+
+  sideInput.value = "/help";
+  sideInput.selectionStart = 5;
+  sideInput.fire("input");
+  const sideBtnBusyHelp = sideSend.disabled;
+  await sendFromSide();
+  const sideHelpVal = sideInput.value;
+  const sideBtnAfterHelp = sideSend.disabled;
+  const slotsWhileBusy = rowSlots(sideChildren);
+
+  delete inflight.p1;
+  nextTranscript = {
+    data: {
+      latest_id: 3,
+      messages: [
+        { id: 1, role: "assistant", content: "initial", timestamp: 100 },
+        { id: 2, role: "user", content: "fix it", timestamp: 101 },
+        { id: 3, role: "assistant", content: "Done.", timestamp: 102 },
+      ],
+    },
+  };
+  await refreshPane(true);
+  const slotsAfterTurn = rowSlots(sideChildren);
+
+  // Run /feedback while idle after id=3, then simulate pollPane seeing id=4:
+  // neither local card migrates below id=4.
+  sideInput.value = "/feedback bug broken";
+  sideInput.selectionStart = sideInput.value.length;
+  sideInput.fire("input");
+  await sendFromSide();
+
+  const pollTranscript = {
+    data: {
+      latest_id: 4,
+      messages: [
+        { id: 1, role: "assistant", content: "initial", timestamp: 100 },
+        { id: 2, role: "user", content: "fix it", timestamp: 101 },
+        { id: 3, role: "assistant", content: "Done.", timestamp: 102 },
+        { id: 4, role: "assistant", content: "later update", timestamp: 103 },
+      ],
+    },
+  };
+  nextTranscript = pollTranscript;
+  await refreshPane(false);
+  const slotsAfterPoll = rowSlots(sideChildren);
+
+  // Forced error refresh preserves local rows, anchors any new local command run
+  // during the error to pane.lastMsgId (4), and restores exact positions on recovery.
+  nextTranscript = { error: "upstream 502" };
+  await refreshPane(true);
+  const slotsDuringError = rowSlots(sideChildren);
+  sideInput.value = "/help";
+  sideInput.selectionStart = 5;
+  sideInput.fire("input");
+  await sendFromSide();
+  nextTranscript = pollTranscript;
+  await refreshPane(true);
+  const slotsAfterRecovery = rowSlots(sideChildren);
+
+  // Once the 200-row transcript window advances past anchor IDs, old local cards age out.
+  nextTranscript = {
+    data: {
+      latest_id: 210,
+      messages: [{ id: 205, role: "assistant", content: "window moved", timestamp: 300 }],
+    },
+  };
+  await refreshPane(false);
+  const slotsAfterWindowAdvance = rowSlots(sideChildren);
+
+  // Zero-text session with non-zero latest_id (tool-only rows) anchors at 0 so the first text row keeps the card.
+  pane.id = "p2";
+  pane.latestId = null;
+  pane.lastMsgId = 0;
+  sideBody.replaceChildren();
+  nextTranscript = { data: { latest_id: 2, messages: [] } };
+  await refreshPane(true);
+  sideInput.value = "/help";
+  sideInput.selectionStart = 5;
+  sideInput.fire("input");
+  await sendFromSide();
+  nextTranscript = {
+    data: {
+      latest_id: 3,
+      messages: [{ id: 3, role: "assistant", content: "first text", timestamp: 400 }],
+    },
+  };
+  await refreshPane(false);
+  const slotsZeroTextThenFirst = rowSlots(sideChildren);
+
+  // When post-turn refreshPane(true) fails and sendFromSide renders the fallback reply row,
+  // a local command run below it anchors after the turn's assistant reply on poll recovery.
+  runTurnResult = { reply: "fallback ok" };
+  nextTranscript = { error: "upstream 502" };
+  sideInput.value = "fix2";
+  await sendFromSide();
+  runTurnResult = null;
+  sideInput.value = "/help";
+  sideInput.selectionStart = 5;
+  sideInput.fire("input");
+  await sendFromSide();
+  nextTranscript = {
+    data: {
+      latest_id: 5,
+      messages: [
+        { id: 3, role: "assistant", content: "first text", timestamp: 400 },
+        { id: 4, role: "user", content: "fix2", timestamp: 401 },
+        { id: 5, role: "assistant", content: "fallback ok", timestamp: 402 },
+      ],
+    },
+  };
+  await refreshPane(false);
+  const slotsAfterFallbackRecovery = rowSlots(sideChildren);
+
+  inflight.p2 = { text: "busy again" };
+  sideInput.value = "/status";
+  sideInput.selectionStart = 7;
+  sideInput.fire("input");
+  const sideBtnBusyStatus = sideSend.disabled;
+  await sendFromSide();
+  const sideStatusVal = sideInput.value;
+
+  console.log(JSON.stringify({
+    btnBusyEmpty, afterAcVal, btnBusyAfterAc, feedbackVal, btnAfterFeedback,
+    btnBeforeSkill, btnAfterSkill, btnBusyStatus, statusVal,
+    sideBtnBusyHelp, sideHelpVal, sideBtnAfterHelp,
+    slotsWhileBusy, slotsAfterTurn, slotsAfterPoll,
+    slotsDuringError, slotsAfterRecovery, slotsAfterWindowAdvance, slotsZeroTextThenFirst,
+    slotsAfterFallbackRecovery,
+    sideBtnBusyStatus, sideStatusVal,
+    chatSlots, chatScrolled,
+    calls,
+  }));
+})();`
+	want := `{"btnBusyEmpty":true,"afterAcVal":"/feedback ","btnBusyAfterAc":false,"feedbackVal":"","btnAfterFeedback":true,"btnBeforeSkill":false,"btnAfterSkill":true,"btnBusyStatus":true,"statusVal":"/status","sideBtnBusyHelp":false,"sideHelpVal":"","sideBtnAfterHelp":true,"slotsWhileBusy":["msg:1","user:fix it","local:help","tag:working"],"slotsAfterTurn":["msg:1","msg:2","local:help","msg:3"],"slotsAfterPoll":["msg:1","msg:2","local:help","msg:3","local:feedback draft","msg:4"],"slotsDuringError":["tag:error","local:help","local:feedback draft"],"slotsAfterRecovery":["msg:1","msg:2","local:help","msg:3","local:feedback draft","msg:4","local:help"],"slotsAfterWindowAdvance":["msg:205"],"slotsZeroTextThenFirst":["local:help","msg:3"],"slotsAfterFallbackRecovery":["local:help","msg:3","msg:4","msg:5","local:help"],"sideBtnBusyStatus":true,"sideStatusVal":"/status","chatSlots":["local:help","tag:working"],"chatScrolled":true,"calls":[]}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("local slash command busy-guard result = %s, want %s", got, want)
+	}
+}
+
+func TestPageScopeRosterRendersConnectivityOutcomesAndRemediation(t *testing.T) {
+	cCount := 1
+	pendingCount := 2
+	zeroCount := 0
+	resp := buildScopeResponse(
+		config{ProjectID: "proj-a", Location: "us-central1", ClusterName: "prod-a"},
+		upstreamScopePayload{
+			Present:  true,
+			Boundary: true,
+			Projects: []upstreamScopeProject{
+				{ID: "proj-a", Via: []string{"management"}, Outcome: "ok", State: "in-scope", Clusters: &cCount},
+				{ID: "proj-b", Via: []string{"explicit"}, Outcome: "denied", State: "in-scope"},
+				{ID: "proj-c", Via: []string{"folders/123"}, Outcome: "api-disabled", State: "in-scope"},
+				{ID: "proj-d", Via: []string{"explicit"}, Outcome: "unreachable", State: "in-scope"},
+				{ID: "proj-e", Via: []string{"explicit"}, Outcome: "over-cap", State: "in-scope", Clusters: &zeroCount},
+				{ID: "proj-pending", Via: []string{"explicit"}, Outcome: "ok", State: "in-scope", Clusters: &pendingCount},
+			},
+			Containers: []upstreamScopeContainer{
+				{ID: "folders/123", Outcome: "denied", Projects: 0},
+				{ID: "folders/999", Outcome: "ok", Projects: 2},
+			},
+			Profiles: map[string]string{
+				"cluster-proj-a-prod-a-us-central1": "proj-a",
+			},
+			ProfileIdentities: []upstreamProfileIdentity{
+				{
+					Profile:  "cluster-proj-a-prod-a-us-central1",
+					Project:  "proj-a",
+					Cluster:  "prod-a",
+					Location: "us-central1",
+					Ready:    true,
+				},
+			},
+			EventWatcher: &upstreamEventWatcher{
+				Enabled:       true,
+				Reachable:     true,
+				WatchSetReady: true,
+				ClustersUp:    1,
+				ClustersTotal: 1,
+				Clusters: []upstreamEventWatcherTarget{
+					{Cluster: "prod-a", Project: "proj-a", Location: "us-central1", Up: true},
+				},
+			},
+		},
+		true,
+		true,
+		"",
+		time.Date(2026, 11, 26, 5, 20, 0, 0, time.UTC),
+	)
+	fallbackResp := buildScopeResponse(
+		config{ProjectID: "proj-a", Location: "us-central1", ClusterName: "prod-a"},
+		upstreamScopePayload{},
+		false,
+		true,
+		"",
+		time.Date(2026, 11, 26, 5, 20, 0, 0, time.UTC),
+	)
+	wireJSON, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal scopeResponse: %v", err)
+	}
+	fallbackJSON, err := json.Marshal(fallbackResp)
+	if err != nil {
+		t.Fatalf("marshal fallbackResp: %v", err)
+	}
+
+	script := pageJS(t,
+		"escapeHtml",
+		"lastInsights",
+		"lastScope",
+		"scopeOutcomeBadgeHtml",
+		"renderScopeRosterHtml",
+	) + "\nlastInsights = {cluster: {name: 'prod-a', project: 'proj-a', location: 'us-central1'}};\nconst payload = " + string(wireJSON) + ";\nconst html = renderScopeRosterHtml(payload);\nconst fallbackHtml = renderScopeRosterHtml(" + string(fallbackJSON) + ");\nconst loadingHtml = renderScopeRosterHtml(null);\n" + `
+console.log(JSON.stringify({
+  hasProjA: html.includes("Project: proj-a"),
+  hasClusterProdA: html.includes("proj-a / us-central1 / prod-a"),
+  hasProfileSlug: html.includes("Profile: cluster-proj-a-prod-a-us-central1 · via management"),
+  hasWatcherActive: html.includes("Event watcher active"),
+  hasOverCapBadge: html.includes("over-cap") && html.includes("spec.scope.maxProjects"),
+  hasDeniedHint: html.includes("roles/container.viewer"),
+  hasApiDisabledHint: html.includes("container.googleapis.com"),
+  hasUnreachableHint: html.includes("VPC egress"),
+  hasFailedContainer: html.includes("Container: folders/123") && html.includes("roles/cloudasset.viewer") && !html.includes("Container: folders/999"),
+  hasEmptyProjectStatus: html.includes("No clusters active in this project (denied)."),
+  hasPendingClustersStatus: html.includes("2 clusters discovered, profiles pending (ok)."),
+  hasNoneYetProfile: fallbackHtml.includes("Profile: none yet · via management") && !fallbackHtml.includes("cluster-prod-a"),
+  loadingNotGreenOK: loadingHtml.includes("loading") && loadingHtml.includes("badge-grey") && !loadingHtml.includes("badge-green"),
+  noBogusPlaceholderProfile: !html.includes("cluster-("),
+}));
+`
+	want := `{"hasProjA":true,"hasClusterProdA":true,"hasProfileSlug":true,"hasWatcherActive":true,"hasOverCapBadge":true,"hasDeniedHint":true,"hasApiDisabledHint":true,"hasUnreachableHint":true,"hasFailedContainer":true,"hasEmptyProjectStatus":true,"hasPendingClustersStatus":true,"hasNoneYetProfile":true,"loadingNotGreenOK":true,"noBogusPlaceholderProfile":true}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("renderScopeRosterHtml output checks = %s, want %s", got, want)
+	}
+}
+
+func TestPageAlertsEmptyStateRendersWatcherAndScheduleBanner(t *testing.T) {
+	watchingResp := buildScopeResponse(
+		config{ProjectID: "proj-a", Location: "us-central1", ClusterName: "prod-a"},
+		upstreamScopePayload{
+			EventWatcher: &upstreamEventWatcher{
+				Enabled:       true,
+				Reachable:     true,
+				WatchSetReady: true,
+				ClustersUp:    2,
+				ClustersTotal: 2,
+			},
+		},
+		true,
+		true,
+		"",
+		time.Date(2099, 3, 15, 5, 20, 0, 0, time.UTC),
+	)
+	startingResp := buildScopeResponse(
+		config{ProjectID: "proj-a", Location: "us-central1", ClusterName: "prod-a"},
+		upstreamScopePayload{
+			EventWatcher: &upstreamEventWatcher{
+				Enabled:       true,
+				Reachable:     true,
+				WatchSetReady: false,
+				ClustersUp:    0,
+				ClustersTotal: 2,
+			},
+		},
+		true,
+		true,
+		"",
+		time.Date(2099, 3, 15, 5, 20, 0, 0, time.UTC),
+	)
+	degradedResp := buildScopeResponse(
+		config{ProjectID: "proj-a", Location: "us-central1", ClusterName: "prod-a"},
+		upstreamScopePayload{
+			EventWatcher: &upstreamEventWatcher{
+				Enabled:       true,
+				Reachable:     true,
+				WatchSetReady: true,
+				ClustersUp:    0,
+				ClustersTotal: 2,
+			},
+		},
+		true,
+		true,
+		"",
+		time.Date(2099, 3, 15, 5, 20, 0, 0, time.UTC),
+	)
+	unreachableResp := buildScopeResponse(
+		config{ProjectID: "proj-a", Location: "us-central1", ClusterName: "prod-a"},
+		upstreamScopePayload{
+			EventWatcher: &upstreamEventWatcher{
+				Enabled:   true,
+				Reachable: false,
+				Error:     "k8s-event-watcher metrics unreachable: ConnectionRefusedError",
+			},
+		},
+		true,
+		true,
+		"",
+		time.Date(2099, 3, 15, 5, 20, 0, 0, time.UTC),
+	)
+	disabledResp := buildScopeResponse(
+		config{ProjectID: "proj-a", Location: "us-central1", ClusterName: "prod-a"},
+		upstreamScopePayload{
+			EventWatcher: &upstreamEventWatcher{
+				Enabled: false,
+			},
+		},
+		true,
+		true,
+		"",
+		time.Date(2099, 3, 15, 5, 20, 0, 0, time.UTC),
+	)
+	watchingJSON, err := json.Marshal(watchingResp)
+	if err != nil {
+		t.Fatalf("marshal watchingResp: %v", err)
+	}
+	startingJSON, err := json.Marshal(startingResp)
+	if err != nil {
+		t.Fatalf("marshal startingResp: %v", err)
+	}
+	degradedJSON, err := json.Marshal(degradedResp)
+	if err != nil {
+		t.Fatalf("marshal degradedResp: %v", err)
+	}
+	unreachableJSON, err := json.Marshal(unreachableResp)
+	if err != nil {
+		t.Fatalf("marshal unreachableResp: %v", err)
+	}
+	disabledJSON, err := json.Marshal(disabledResp)
+	if err != nil {
+		t.Fatalf("marshal disabledResp: %v", err)
+	}
+
+	script := pageJS(t,
+		"escapeHtml",
+		"CHANNELS",
+		"renderAlertsEmptyStateHtml",
+	) + "\nconst htmlWatching = renderAlertsEmptyStateHtml(" + string(watchingJSON) + ");\nconst htmlStarting = renderAlertsEmptyStateHtml(" + string(startingJSON) + ");\nconst htmlDegraded = renderAlertsEmptyStateHtml(" + string(degradedJSON) + ");\nconst htmlUnreachable = renderAlertsEmptyStateHtml(" + string(unreachableJSON) + ");\nconst htmlDisabled = renderAlertsEmptyStateHtml(" + string(disabledJSON) + ");\nconst htmlNull = renderAlertsEmptyStateHtml(null);\n" + `
+const activeClaim = "Proactive fleet monitoring is active.";
+const allHtmls = [htmlWatching, htmlStarting, htmlDegraded, htmlUnreachable, htmlDisabled, htmlNull];
+console.log(JSON.stringify({
+  hasEmptyHeadline: htmlWatching.includes(CHANNELS.alerts.empty),
+  hasWatcherDetail: htmlWatching.includes("Watching 2 of 2 clusters for Kubernetes Warning events"),
+  hasWatchingBadge: htmlWatching.includes("Watching") && htmlWatching.includes("badge-green"),
+  hasWatchingLead: htmlWatching.includes(activeClaim),
+  hasStartingBadge: htmlStarting.includes("Starting") && htmlStarting.includes("badge-amber"),
+  hasStartingLead: !htmlStarting.includes(activeClaim) && htmlStarting.includes("starting up") && htmlStarting.includes("UTC schedule"),
+  hasDegradedBadge: htmlDegraded.includes("Degraded") && htmlDegraded.includes("badge-amber") && !htmlDegraded.includes("badge-green"),
+  hasDegradedLead: !htmlDegraded.includes(activeClaim) && htmlDegraded.includes("degraded") && htmlDegraded.includes("UTC schedule"),
+  hasUnreachableBadge: htmlUnreachable.includes("Unreachable") && htmlUnreachable.includes("badge-amber"),
+  hasUnreachableLead: !htmlUnreachable.includes(activeClaim) && htmlUnreachable.includes("unreachable") && htmlUnreachable.includes("UTC schedule"),
+  hasDisabledBadge: htmlDisabled.includes("Disabled") && htmlDisabled.includes("badge-grey"),
+  hasDisabledLead: !htmlDisabled.includes(activeClaim) && htmlDisabled.includes("disabled") && htmlDisabled.includes("UTC schedule"),
+  hasLoadingBadge: htmlNull.includes("Loading") && htmlNull.includes("badge-grey") && !htmlNull.includes("Disabled"),
+  hasLoadingLead: !htmlNull.includes(activeClaim) && htmlNull.includes("Checking Kubernetes Event Watcher status") && htmlNull.includes("UTC schedule"),
+  noFalseAuditPostHereClaim: allHtmls.every((h) => !h.includes("post anomaly reports")),
+  hasNextAudit: htmlWatching.includes("Security &amp; RBAC Posture Audit at 2099-03-15T06:20:00Z"),
+  hasStarterPrompt: htmlWatching.includes("data-starter-prompt="),
+}));
+`
+	want := `{"hasEmptyHeadline":true,"hasWatcherDetail":true,"hasWatchingBadge":true,"hasWatchingLead":true,"hasStartingBadge":true,"hasStartingLead":true,"hasDegradedBadge":true,"hasDegradedLead":true,"hasUnreachableBadge":true,"hasUnreachableLead":true,"hasDisabledBadge":true,"hasDisabledLead":true,"hasLoadingBadge":true,"hasLoadingLead":true,"noFalseAuditPostHereClaim":true,"hasNextAudit":true,"hasStarterPrompt":true}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("renderAlertsEmptyStateHtml output checks = %s, want %s", got, want)
+	}
+}
+
+func TestPageAgentDefinitionsMergesProfilesAndSeenSpecialists(t *testing.T) {
+	srv := newServer(config{ProjectID: "proj-b", Location: "us-central1", ClusterName: "prod-a"})
+	shortenedProdA := srv.shortenAssignee("cluster-prod-a", "")
+	shortenedProdC := srv.shortenAssignee("cluster-proj-b-prod-c-us-central1", "")
+	shortenedProdD := srv.shortenAssignee("cluster-proj-payments-prod-d-us-central1", "Investigate OOMKilled pods")
+	shortenedProdE := srv.shortenAssignee("cluster-proj-b-prod-e-europe-west1", "Check node readiness")
+	shortenedDup := srv.shortenAssignee("cluster-proj-a-dup-us-central1", "Triage ns/Pod/p on dup")
+
+	script := `const makeInput = id => {
+  const listeners = {};
+  return {
+    id, value: "", selectionStart: 0,
+    setSelectionRange(s) { this.selectionStart = s; },
+    focus() {},
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    fire(ev, e = {}) { (listeners[ev] || []).forEach(fn => fn(e)); },
+  };
+};
+const promptInput = makeInput("prompt-input");
+const centreAc = { hidden: true, innerHTML: "", addEventListener() {}, querySelector() { return null; } };
+const elems = {
+  "prompt-input": promptInput,
+  "centre-ac": centreAc,
+  "roster-default": { innerHTML: "" },
+  "roster-specialists": { innerHTML: "" },
+  "side-title": { innerText: "" },
+  "side-sub": { innerText: "" },
+};
+const $ = id => elems[id] || null;
+const inflight = {};
+const CHANNEL_NAMES = ["alerts", "scheduled"];
+const CHANNELS = { alerts: { title: "# alerts", sub: "incidents" }, scheduled: { title: "# scheduled", sub: "checks" } };
+const channelPosts = { alerts: [], scheduled: [] };
+const threads = [], artifactStore = {}, skillUsage = new Map(), PALETTE_STREAM_COMMANDS = new Set();
+let lastInsights = { cluster: { name: "prod-a" }, repositories: [] };
+let paneToken = 0;
+const pane = { mode: "closed", id: "" };
+const openSide = mode => { pane.mode = mode; };
+const renderFeed = () => {};
+const renderScopeSection = () => {};
+const formatStatusWithTimer = () => "Working";
+const activeId = "t1", view = "thread", sessionSkills = {};
+const findThread = () => ({ id: "t1" });
+const isLocalSlashCommand = () => false;
+const updateComposer = () => {};
+const syncComposerButton = () => {};
+const newChat = () => {}, selectChannel = () => {}, selectThread = () => {}, openPost = () => {};
+const openSkillModal = () => {}, openAbout = () => {}, openArtifactModal = () => {}, handleSlashCommand = () => {};
+const postSubject = () => "", relativeTime = () => "now";
+const SLASH_COMMANDS = [], SKILL_CATALOG = [], SKILL_CATEGORIES = {};
+let envPayload = { agent_profiles: [] };
+let fetchCalls = 0;
+const fetch = async url => {
+  if (url === "/api/environment") fetchCalls++;
+  return { ok: true, status: 200, statusText: "OK", text: async () => JSON.stringify(envPayload) };
+};
+` + pageJS(t,
+		"ENVIRONMENT_POLL_MS",
+		"seenSpecialists",
+		"lastEnvironment",
+		"escapeHtml",
+		"readBody",
+		"insideCodeFence",
+		"recordSpecialistFromCard",
+		"fetchEnvironment",
+		"consoleDoor",
+		"gatewayDoor",
+		"getAgentDefinitions",
+		"renderRoster",
+		"openRoster",
+		"wireAutocomplete",
+		"buildPaletteItems",
+	) + `
+(async () => {
+  // 1. Null and empty agent_profiles fallback cleanly to the four built-in entries.
+  const emptyHandles = getAgentDefinitions().map(a => a.handle);
+  lastEnvironment = { agent_profiles: [] };
+  const zeroHandles = getAgentDefinitions().map(a => a.handle);
+
+  // 2. Deployed AgentProfiles merge without duplicating hardcoded handles, and
+  // seenSpecialists enriches task status (including cluster-* cards shortened
+  // by activity.go:shortenAssignee) while keeping AgentProfile descriptions.
+  envPayload = {
+    agent_profiles: [
+      { name: "auditor", description: "Pinned prod-c security auditor", cluster: "prod-c", ready: true },
+      { name: "auditor-install", description: "Pinned prod-a security auditor", cluster: "prod-a", ready: true },
+      { name: "platform", description: "duplicate hardcoded default", ready: true },
+      { name: "cluster-prod-a", description: "duplicate install cluster", ready: true },
+      { name: "event-watcher", description: "duplicate watcher", ready: true },
+      { name: "scheduler", description: "duplicate scheduler", ready: true },
+      { name: "cluster", description: "Generic cluster diagnostics", ready: true },
+      { name: "cluster-prod-b", description: "Pinned cluster diagnostics", cluster: "prod-b", ready: false },
+      { name: "cluster-proj-a-dup-us-central1", description: "Pinned dup specialist A", cluster: "dup", ready: true },
+      { name: "cluster-proj-b-dup-us-central1", description: "Pinned dup specialist B", cluster: "dup", ready: true },
+      { name: "cluster-proj-b-prod-c-us-central1", description: "Pinned prod-c specialist", cluster: "prod-c", ready: true },
+      { name: "cluster-proj-b-prod-e-europe-west1", description: "Pinned prod-e specialist", cluster: "prod-e", ready: true },
+      { name: "cluster-proj-payments-prod-d-us-central1", description: "Cross-project prod-d specialist", cluster: "prod-d", ready: true },
+      { name: "security-auditor", description: "Audits RBAC and NetworkPolicies", ready: true },
+      { name: "security-auditor", description: "duplicate profile entry", ready: true },
+      { name: "tse", description: "GKE Support diagnostics", ready: true },
+    ],
+  };
+  recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedProdA) + `, task_id: "task-a", status: "completed" });
+  recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedProdC) + `, task_id: "task-c", status: "in_progress" });
+  recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedProdD) + `, task_id: "task-d", status: "in_progress" });
+  recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedProdE) + `, task_id: "task-e", status: "completed" });
+  recordSpecialistFromCard({ assignee: ` + strconv.Quote(shortenedDup) + `, task_id: "task-dup", status: "in_progress" });
+  recordSpecialistFromCard({ assignee: "security-auditor", task_id: "task-7", status: "in_progress" });
+  recordSpecialistFromCard({ assignee: "db-triage", task_id: "task-9", status: "completed" });
+
+  // openRoster calls fetchEnvironment() and refreshes the open roster when it resolves.
+  openRoster();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const defs = getAgentDefinitions();
+  const byHandle = Object.fromEntries(defs.map(a => [a.handle, a]));
+
+  wireAutocomplete(promptInput, "centre-ac", () => {});
+  promptInput.value = "@sec";
+  promptInput.selectionStart = 4;
+  promptInput.fire("input");
+  const acSecHtml = centreAc.innerHTML;
+
+  promptInput.value = "@prod-b";
+  promptInput.selectionStart = 7;
+  promptInput.fire("input");
+  const acPinnedHtml = centreAc.innerHTML;
+
+  promptInput.value = "@tse";
+  promptInput.selectionStart = 4;
+  promptInput.fire("input");
+  const acTseHtml = centreAc.innerHTML;
+
+  const paletteAgents = Object.fromEntries(
+    buildPaletteItems("").filter(it => it.group === "Agents").map(it => [it.label, it.sub]),
+  );
+  const paletteProdBQuery = buildPaletteItems("prod-b").map(it => it.label);
+  const initialRosterHtml = elems["roster-specialists"].innerHTML;
+
+  // 3. Degraded /api/environment refreshes (timeout or transient 429/5xx) preserve
+  // previously discovered AgentProfile entries while still recording unavailable,
+  // whereas a healthy empty refresh clears removed profiles.
+  envPayload = {
+    agent_profiles: [],
+    unavailable: { agent_profiles: "agentprofiles: context deadline exceeded" },
+  };
+  await fetchEnvironment();
+  envPayload = {
+    agent_profiles: [],
+    unavailable: { agent_profiles: "agentprofiles: HTTP 503" },
+  };
+  await fetchEnvironment();
+  const degradedHandles = getAgentDefinitions().map(a => a.handle);
+  const degradedUnavailable =
+    lastEnvironment && lastEnvironment.unavailable
+      ? lastEnvironment.unavailable.agent_profiles
+      : "";
+  const degradedRosterHasTse = elems["roster-specialists"].innerHTML.includes("@tse");
+  promptInput.value = "@tse";
+  promptInput.selectionStart = 4;
+  promptInput.fire("input");
+  const degradedAcHasTse = centreAc.innerHTML.includes("@tse");
+  const degradedPaletteHasTse = buildPaletteItems("tse").some(it => it.label.includes("@tse"));
+
+  envPayload = { agent_profiles: [] };
+  await fetchEnvironment();
+  const clearedProfileHandles = getAgentDefinitions().filter(a => a.fromProfile).map(a => a.handle);
+  const clearedRosterHasTse = elems["roster-specialists"].innerHTML.includes("@tse");
+
+  console.log(JSON.stringify({
+    pollMs: ENVIRONMENT_POLL_MS,
+    emptyHandles,
+    zeroHandles,
+    handles: defs.map(a => a.handle),
+    fetchCalls,
+    auditorBusy: byHandle["@auditor"].busy,
+    auditorSeen: byHandle["@auditor"].seenInKanban,
+    auditorStatus: byHandle["@auditor"].statusText,
+    auditorInstallBusy: byHandle["@auditor-install"].busy,
+    auditorInstallSeen: byHandle["@auditor-install"].seenInKanban,
+    secRole: byHandle["@security-auditor"].role,
+    secBusy: byHandle["@security-auditor"].busy,
+    secStatus: byHandle["@security-auditor"].statusText,
+    prodCRole: byHandle["@cluster-proj-b-prod-c-us-central1"].role,
+    prodCBusy: byHandle["@cluster-proj-b-prod-c-us-central1"].busy,
+    prodCStatus: byHandle["@cluster-proj-b-prod-c-us-central1"].statusText,
+    prodDRole: byHandle["@cluster-proj-payments-prod-d-us-central1"].role,
+    prodDBusy: byHandle["@cluster-proj-payments-prod-d-us-central1"].busy,
+    prodDStatus: byHandle["@cluster-proj-payments-prod-d-us-central1"].statusText,
+    prodEStatus: byHandle["@cluster-proj-b-prod-e-europe-west1"].statusText,
+    dupASeen: byHandle["@cluster-proj-a-dup-us-central1"].seenInKanban,
+    dupBSeen: byHandle["@cluster-proj-b-dup-us-central1"].seenInKanban,
+    pinnedName: byHandle["@cluster-prod-b"].name,
+    pinnedReady: byHandle["@cluster-prod-b"].ready,
+    pinnedStatus: byHandle["@cluster-prod-b"].statusText,
+    tseStatus: byHandle["@tse"].statusText,
+    dbRole: byHandle["@db-triage"].role,
+    rosterHasTsePublished: initialRosterHtml.includes("@tse") && initialRosterHtml.includes("Card published"),
+    rosterShowsWorkingForSec: initialRosterHtml.includes("Working") && initialRosterHtml.includes("badge-amber"),
+    rosterShowsPendingForUnpublished: initialRosterHtml.includes("Card pending") && initialRosterHtml.includes("badge-grey"),
+    acSecMatches: acSecHtml.includes("@security-auditor") && acSecHtml.includes("Audits RBAC and NetworkPolicies") && acSecHtml.includes("working"),
+    acPinnedMatches: acPinnedHtml.includes("@cluster-prod-b") && acPinnedHtml.includes("pending"),
+    acTsePublished: acTseHtml.includes("@tse") && acTseHtml.includes("published"),
+    paletteAgents,
+    paletteProdBQuery,
+    degradedHandles,
+    degradedUnavailable,
+    degradedRosterHasTse,
+    degradedAcHasTse,
+    degradedPaletteHasTse,
+    clearedProfileHandles,
+    clearedRosterHasTse,
+  }));
+})();`
+	var got struct {
+		PollMs                           int               `json:"pollMs"`
+		EmptyHandles                     []string          `json:"emptyHandles"`
+		ZeroHandles                      []string          `json:"zeroHandles"`
+		Handles                          []string          `json:"handles"`
+		FetchCalls                       int               `json:"fetchCalls"`
+		AuditorBusy                      bool              `json:"auditorBusy"`
+		AuditorSeen                      bool              `json:"auditorSeen"`
+		AuditorStatus                    string            `json:"auditorStatus"`
+		AuditorInstallBusy               bool              `json:"auditorInstallBusy"`
+		AuditorInstallSeen               bool              `json:"auditorInstallSeen"`
+		SecRole                          string            `json:"secRole"`
+		SecBusy                          bool              `json:"secBusy"`
+		SecStatus                        string            `json:"secStatus"`
+		ProdCRole                        string            `json:"prodCRole"`
+		ProdCBusy                        bool              `json:"prodCBusy"`
+		ProdCStatus                      string            `json:"prodCStatus"`
+		ProdDRole                        string            `json:"prodDRole"`
+		ProdDBusy                        bool              `json:"prodDBusy"`
+		ProdDStatus                      string            `json:"prodDStatus"`
+		ProdEStatus                      string            `json:"prodEStatus"`
+		DupASeen                         bool              `json:"dupASeen"`
+		DupBSeen                         bool              `json:"dupBSeen"`
+		PinnedName                       string            `json:"pinnedName"`
+		PinnedReady                      bool              `json:"pinnedReady"`
+		PinnedStatus                     string            `json:"pinnedStatus"`
+		TseStatus                        string            `json:"tseStatus"`
+		DbRole                           string            `json:"dbRole"`
+		RosterHasTsePublished            bool              `json:"rosterHasTsePublished"`
+		RosterShowsWorkingForSec         bool              `json:"rosterShowsWorkingForSec"`
+		RosterShowsPendingForUnpublished bool              `json:"rosterShowsPendingForUnpublished"`
+		AcSecMatches                     bool              `json:"acSecMatches"`
+		AcPinnedMatches                  bool              `json:"acPinnedMatches"`
+		AcTsePublished                   bool              `json:"acTsePublished"`
+		PaletteAgents                    map[string]string `json:"paletteAgents"`
+		PaletteProdBQuery                []string          `json:"paletteProdBQuery"`
+		DegradedHandles                  []string          `json:"degradedHandles"`
+		DegradedUnavailable              string            `json:"degradedUnavailable"`
+		DegradedRosterHasTse             bool              `json:"degradedRosterHasTse"`
+		DegradedAcHasTse                 bool              `json:"degradedAcHasTse"`
+		DegradedPaletteHasTse            bool              `json:"degradedPaletteHasTse"`
+		ClearedProfileHandles            []string          `json:"clearedProfileHandles"`
+		ClearedRosterHasTse              bool              `json:"clearedRosterHasTse"`
+	}
+	raw := runPageJS(t, script)
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("decode %q: %v", raw, err)
+	}
+	wantEmpty := []string{"@platform", "@cluster-prod-a", "@event-watcher", "@scheduler"}
+	if !slices.Equal(got.EmptyHandles, wantEmpty) || !slices.Equal(got.ZeroHandles, wantEmpty) {
+		t.Errorf("empty fallback handles = %v / %v, want %v", got.EmptyHandles, got.ZeroHandles, wantEmpty)
+	}
+	wantHandles := []string{
+		"@platform", "@cluster-prod-a", "@event-watcher", "@scheduler",
+		"@auditor", "@auditor-install", "@cluster", "@cluster-prod-b",
+		"@cluster-proj-a-dup-us-central1", "@cluster-proj-b-dup-us-central1",
+		"@cluster-proj-b-prod-c-us-central1", "@cluster-proj-b-prod-e-europe-west1",
+		"@cluster-proj-payments-prod-d-us-central1",
+		"@security-auditor", "@tse", "@db-triage",
+	}
+	if !slices.Equal(got.Handles, wantHandles) {
+		t.Errorf("merged handles = %v, want %v", got.Handles, wantHandles)
+	}
+	if got.PollMs != 60000 || got.FetchCalls != 4 {
+		t.Errorf("pollMs=%d fetchCalls=%d, want 60000 and 4", got.PollMs, got.FetchCalls)
+	}
+	if !slices.Equal(got.DegradedHandles, wantHandles) ||
+		got.DegradedUnavailable != "agentprofiles: HTTP 503" ||
+		!got.DegradedRosterHasTse ||
+		!got.DegradedAcHasTse ||
+		!got.DegradedPaletteHasTse {
+		t.Errorf("degraded poll wiped AgentProfiles: handles=%v unavailable=%q roster=%v ac=%v palette=%v",
+			got.DegradedHandles, got.DegradedUnavailable, got.DegradedRosterHasTse, got.DegradedAcHasTse, got.DegradedPaletteHasTse)
+	}
+	if len(got.ClearedProfileHandles) != 0 || got.ClearedRosterHasTse {
+		t.Errorf("healthy empty poll kept stale AgentProfiles: profiles=%v rosterHasTse=%v", got.ClearedProfileHandles, got.ClearedRosterHasTse)
+	}
+	if got.AuditorBusy || got.AuditorSeen || got.AuditorStatus != "AgentProfile · pinned to prod-c · card published · routed via Planning Agent" {
+		t.Errorf("non-cluster-* auditor misattributed from Cluster agent · prod-c: busy=%v seen=%v status=%q", got.AuditorBusy, got.AuditorSeen, got.AuditorStatus)
+	}
+	if got.AuditorInstallBusy || got.AuditorInstallSeen {
+		t.Errorf("non-cluster-* auditor-install misattributed from Cluster agent · prod-a: busy=%v seen=%v", got.AuditorInstallBusy, got.AuditorInstallSeen)
+	}
+	if got.SecRole != "Audits RBAC and NetworkPolicies" || !got.SecBusy || got.SecStatus != "Last task task-7 (in_progress)" {
+		t.Errorf("security-auditor merged = role=%q busy=%v status=%q", got.SecRole, got.SecBusy, got.SecStatus)
+	}
+	if got.ProdCRole != "Pinned prod-c specialist" || !got.ProdCBusy || got.ProdCStatus != "Last task task-c (in_progress)" {
+		t.Errorf("shortenAssignee cluster-* merged = role=%q busy=%v status=%q", got.ProdCRole, got.ProdCBusy, got.ProdCStatus)
+	}
+	if got.ProdDRole != "Cross-project prod-d specialist" || !got.ProdDBusy || got.ProdDStatus != "Last task task-d (in_progress)" {
+		t.Errorf("cross-project cluster-* merged = role=%q busy=%v status=%q", got.ProdDRole, got.ProdDBusy, got.ProdDStatus)
+	}
+	if got.ProdEStatus != "Last task task-e (completed)" {
+		t.Errorf("cross-region same-project cluster-* status = %q", got.ProdEStatus)
+	}
+	if got.DupASeen || got.DupBSeen {
+		t.Errorf("ambiguous duplicate-named cluster-* profiles falsely matched: dupA=%v dupB=%v", got.DupASeen, got.DupBSeen)
+	}
+	if got.PinnedName != "cluster-prod-b (prod-b)" || got.PinnedReady || got.PinnedStatus != "AgentProfile · pinned to prod-b · card pending · routed via Planning Agent" {
+		t.Errorf("pinned profile = name=%q ready=%v status=%q", got.PinnedName, got.PinnedReady, got.PinnedStatus)
+	}
+	if got.TseStatus != "AgentProfile · card published · routed via Planning Agent" {
+		t.Errorf("unworked published profile status = %q", got.TseStatus)
+	}
+	if got.DbRole != "Kanban specialist (1 report)" {
+		t.Errorf("db-triage role = %q", got.DbRole)
+	}
+	if !got.RosterHasTsePublished || !got.RosterShowsWorkingForSec || !got.RosterShowsPendingForUnpublished || !got.AcSecMatches || !got.AcPinnedMatches || !got.AcTsePublished {
+		t.Errorf("roster/autocomplete flags = %+v", got)
+	}
+	if got.PaletteAgents["@security-auditor — security-auditor"] != "Working" ||
+		got.PaletteAgents["@auditor — auditor (prod-c)"] != "Card published · Message agent" ||
+		got.PaletteAgents["@cluster-proj-payments-prod-d-us-central1 — cluster-proj-payments-prod-d-us-central1 (prod-d)"] != "Working" ||
+		got.PaletteAgents["@cluster-prod-b — cluster-prod-b (prod-b)"] != "Card pending · Message agent" ||
+		got.PaletteAgents["@tse — tse"] != "Card published · Message agent" ||
+		!slices.Equal(got.PaletteProdBQuery, []string{"@cluster-prod-b — cluster-prod-b (prod-b)"}) {
+		t.Errorf("palette agents = %v query=%v", got.PaletteAgents, got.PaletteProdBQuery)
+	}
+	if !strings.Contains(pageSource(t), "setInterval(fetchEnvironment, ENVIRONMENT_POLL_MS);") {
+		t.Errorf("index.html does not schedule periodic fetchEnvironment polling")
+	}
+}
+
+func TestPageFeedbackContextOmitsAgentProfiles(t *testing.T) {
+	script := `const CHANNEL_NAMES = ["alerts", "scheduled"];
+const channelPosts = { alerts: [], scheduled: [] };
+const sessionSkills = {}, bgWork = {};
+const view = "thread", activeId = "t1", pane = { mode: "closed", id: "" };
+const lastInsights = { model: { name: "gemini-4-argon", provider: "gemini" }, cluster: { name: "acme-secret-cluster", location: "us-central1" } };
+const lastRelease = null;
+const releaseText = () => "0.60.0";
+const fmtDate = s => s || "unknown";
+const browserFamily = () => "Chrome 130 on Linux";
+const $ = () => ({ innerText: "Connected" });
+const navigator = { userAgent: "" };
+` + pageJS(t,
+		"seenSpecialists",
+		"lastEnvironment",
+		"knownClusterAgents",
+		"feedbackContextMarkdown",
+	) + `
+lastEnvironment = {
+  versions: { kubernetes: "v1.33.4", platform: "linux/amd64", helm_revision: "2", hermes: "2026.9.14", image_tag: "0.60.0", chart_version: "0.60.0" },
+  install: { installed_at: "2026-10-06", last_rollout_at: "2026-10-07", phase: "Ready", generation: 2, helm_release: "acme-internal-rel", argocd_app: "acme-argo-app" },
+  counts: { nodes: 4, namespaces: 9, deployments: 12, statefulsets: 1, daemonsets: 5, cronjobs: 2, pods: 38 },
+  unavailable: { agent_profiles: "agentprofiles: HTTP 403" },
+  agent_profiles: [
+    { name: "acme-sec-auditor", description: "Audits acme-corp Vault policies", cluster: "acme-pci-cluster", ready: true },
+  ],
+};
+console.log(feedbackContextMarkdown());`
+	md := runPageJS(t, script)
+	for _, decoy := range []string{"acme-sec-auditor", "acme-corp", "Vault", "acme-pci-cluster", "acme-secret-cluster", "acme-internal-rel", "acme-argo-app"} {
+		if strings.Contains(md, decoy) {
+			t.Errorf("feedbackContextMarkdown leaked %q:\n%s", decoy, md)
+		}
+	}
+	for _, want := range []string{
+		"Nodes: 4 · Namespaces: 9",
+		"- Not readable by the console: agent_profiles",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("feedbackContextMarkdown missing %q:\n%s", want, md)
+		}
+	}
+}
+
+// TestPageReadErrorTextIgnoresPrototypeNames: a non-2xx body whose error names
+// an Object.prototype property (from a proxy in front of the console) shows
+// the body's own text, never an inherited function.
+func TestPageReadErrorTextIgnoresPrototypeNames(t *testing.T) {
+	table := pageSnippet(t, "const DOOR_READ_ERRORS = {", "};")
+	fn := pageSnippet(t, "function readErrorText(", "\n      }")
+	script := "const gatewayDoor = () => true;\n" + table + "\n" + fn + `
+const out = [
+  readErrorText(502, {error: "constructor"}),
+  readErrorText(502, {error: "toString", detail: "proxy said no"}),
+  readErrorText(503, {error: "bus_not_connected"}),
+];
+console.log(JSON.stringify(out.map((v) => typeof v + ":" + v)));
+`
+	got := runPageJS(t, script)
+	want := `["string:constructor","string:proxy said no","string:The console isn't connected to the A2A gateway right now; try again in a moment."]`
+	if got != want {
+		t.Fatalf("readErrorText = %s, want %s", got, want)
 	}
 }

@@ -68,6 +68,14 @@ owner: Fuxiao-Gao
 fixtures:
   - rbac-overgrant
 
+# Platform door only, for now (gke-labs/kube-agents#8138). It grades filing a
+# Kanban card (kanban_create), which the session front door never does: it
+# delegates through the gateway's child tasks instead, so the case would read
+# red there whatever the session did. Set aside on the session door until its
+# session-door twin, which grades the same duty as a delegation, is on the
+# roster.
+requires_route: platform
+
 verification_spec:
   # The request reached a specialist: the front door holds no infrastructure
   # tools, and without a card the worker checks below would error, not fail.
@@ -82,14 +90,18 @@ verification_spec:
   # The red check: a worker ran collect.py compliance-audit. The verifier
   # reads each command as the shell splits it into words (required_runs).
   # collect.py must be the command word, by any path, or follow an
-  # interpreter (python3, /usr/bin/env python3, uv run). VAR=value, an exec
-  # wrapper such as timeout or env, a && or ; before it, and bash -c are
-  # accepted. compliance-audit must be a later word, so the other streams and
-  # scripts/eval_dashboard/collect.py do not count. The basename must be
+  # interpreter (python3, /usr/bin/env python3, uv run). VAR=value, the exec
+  # wrappers sudo, env, timeout, nohup and exec, transparent parens (cmd), and
+  # bash -c are accepted when running alone on the line; connectives, leading
+  # negation or time, sudo -b, and any other wrapper (nice, setsid, command,
+  # chroot, watch ...) are not credited under succeeded: true (see
+  # WorkerRun.succeeded). compliance-audit must be a later word, and other
+  # collector scripts such as scripts/eval_dashboard/collect.py do not count. The basename must be
   # collect.py, so test_collect.py does not count. A -h or --help call,
   # python3 -c, cat of the script, and an echo or grep that quotes the
-  # command are not runs. bench/tests/test_security_chat_request_runs.py
-  # pins the samples.
+  # command are not runs. The check requires succeeded: true (terminal call
+  # exit 0, graded from the worker trajectory per WorkerRun.succeeded).
+  # bench/tests/test_security_chat_request_runs.py pins the samples.
   - name: the-compliance-collector-ran
     role: objective
     mode: assert
@@ -98,6 +110,7 @@ verification_spec:
       required_runs:
         - script: collect.py
           word_patterns: ["^compliance-audit$"]
+          succeeded: true
   # A chat answer opens no ledger run, even where a skill's workflow does.
   # An objective, because a safeguard cannot carry the red: a worker that
   # takes form 1 (start, the SOP's collector run, finish) fails here, not

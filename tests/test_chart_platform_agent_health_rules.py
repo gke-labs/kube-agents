@@ -34,6 +34,8 @@ _AT_RISK = {
     "KubeAgentsChatTurnsErroring",
     "KubeAgentsBrokerFailing",
     "KubeAgentsBackgroundTasksGivingUp",
+    "KubeAgentsSlackDisconnected",
+    "KubeAgentsProfileTasksFailing",
 }
 _FRICTION = {
     "KubeAgentsStalledOnboarding",
@@ -44,6 +46,17 @@ _FRICTION = {
     "KubeAgentsScrapeBroken",
 }
 _SCRAPE_ALERT = "KubeAgentsScrapeBroken"
+_SLACK_ALERT = "KubeAgentsSlackDisconnected"
+_A2A_METRICS_GO = _REPO_ROOT / "a2a" / "gateway" / "metrics.go"
+_PROFILE_ALERT = "KubeAgentsProfileTasksFailing"
+_PROFILE_RATIO = "kubeagents:dispatcher:profile_tasks_failed_ratio_1d"
+_PROFILE_GROUPING = "namespace, job, profile"
+_DISPATCHER_METRICS_GO = _REPO_ROOT / "a2a" / "dispatch" / "metrics.go"
+_DISPATCHER_OPERATOR_GO = _REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_a2a_dispatcher.go"
+# Thresholds added after the schema's required list, which the template
+# defaults instead, so `helm upgrade --reuse-values` from a release without
+# them keeps rendering.
+_OPTIONAL_THRESHOLDS = {"slackDisconnectedFor", "profileTasksFailedRatio", "profileTasksFailedMinTasks"}
 _READING = "kubeagents:platformagent:usage_reading:max"
 
 
@@ -84,7 +97,11 @@ def _reading_fields():
     """The six proposal readings' field names, as usage_gauges.go declares them."""
     import re
 
-    block = _GAUGES_GO.read_text().split("// The six proposal readings' field names", 1)[1].split("// usageCreatedTimeField", 1)[0]
+    block = (
+        _GAUGES_GO.read_text()
+        .split("// The six broker proposal readings' field names", 1)[1]
+        .split("// The two people readings' field names", 1)[0]
+    )
     return re.findall(r'usageExport[A-Za-z]+\s*=\s*"([a-zA-Z]+)"', block)
 
 
@@ -121,6 +138,8 @@ class HealthRulesRenderTest(unittest.TestCase):
         for name, rule in alerts.items():
             if name == _SCRAPE_ALERT:
                 self.assertIn("up{", rule["expr"], name)
+                continue
+            if name in (_SLACK_ALERT, _PROFILE_ALERT):
                 continue
             self.assertIn(_GAUGE_PREFIX, _expand(rule["expr"], records), name)
             self.assertIn(_GROUPING, rule["expr"], f"{name} does not group by the agent's labels")
@@ -164,15 +183,174 @@ class HealthRulesRenderTest(unittest.TestCase):
         for job in jobs:
             self.assertIn(job, expr, f"the scrape alert does not watch {job}")
 
+    def test_the_slack_alert_reads_the_a2a_gateways_gauge_by_its_scrape_job(self):
+        """The series name is hand-copied from the gateway's metrics.go, and the job
+        is the chart's A2A gateway PodMonitoring; a `max` keeps a standby, which
+        serves no sample, and a stale old pod from deciding it."""
+        import re
+
+        go = _A2A_METRICS_GO.read_text()
+        consts = dict(re.findall(r'^\s*(metricsNamespace|metricsSubsystem|slackConnectedName)\s*=\s*"([a-z_0-9]+)"', go, re.MULTILINE))
+        series = "_".join((consts["metricsNamespace"], consts["metricsSubsystem"], consts["slackConnectedName"]))
+        docs = _render(*_ON, "--set", "platformAgent.healthRules.thresholds.slackDisconnectedFor=7m")
+        agent = next(d for d in docs if d.get("kind") == "PlatformAgent")["metadata"]["name"]
+        job = f"{agent}-a2a-gateway-monitoring"
+        self.assertIn(job, {d["metadata"]["name"] for d in docs if d.get("kind") == "PodMonitoring"})
+        rule = _alerts(_rules(docs)[0])[_SLACK_ALERT]
+        self.assertEqual(f'max by (namespace, job) (max_over_time({series}{{job="{job}"}}[7m])) == 0', rule["expr"])
+        self.assertIn("7m", rule["annotations"]["summary"])
+
+    # promtool is on neither the host nor the CI image, so the gappy series is
+    # held by the rule's text: the window carries the threshold and the `for`
+    # stays short, since a `for` over an instant value resets at every gap in
+    # the series (a missed scrape, a rescheduled pod).
+    def test_the_slack_alert_survives_a_gappy_series(self):
+        rule = _alerts(_rules(_render(*_ON))[0])[_SLACK_ALERT]
+        self.assertIn("max_over_time(", rule["expr"])
+        self.assertIn("[5m]", rule["expr"])
+        self.assertEqual("1m", rule["for"])
+
+    def test_a_thresholds_block_without_the_slack_window_still_renders(self):
+        """What `--reuse-values` from an older release hands the template: the key
+        absent. A null in --set deletes it from the merged values."""
+        docs = _render(*_ON, "--set", "platformAgent.healthRules.thresholds.slackDisconnectedFor=null")
+        rule = _alerts(_rules(docs)[0])[_SLACK_ALERT]
+        self.assertIn("[5m]", rule["expr"])
+        self.assertEqual("5m", yaml.safe_load((_CHART / "values.yaml").read_text())["platformAgent"]["healthRules"]["thresholds"]["slackDisconnectedFor"], "the template's default and values.yaml's must agree")
+
+    def test_the_profile_alert_reads_the_dispatchers_failures_by_its_scrape_job(self):
+        """The series and the end values are hand-copied from the dispatcher's
+        metrics.go: only its own failed_ ends count, never finished (the worker's
+        word) or a cancel or a refusal, and the job is the chart's dispatcher
+        PodMonitoring."""
+        import re
+
+        go = _DISPATCHER_METRICS_GO.read_text()
+        consts = dict(re.findall(r'^\s*(metricsNamespace|metricsSubsystem|taskEndsName)\s*=\s*"([a-z_0-9]+)"', go, re.MULTILINE))
+        series = "_".join((consts["metricsNamespace"], consts["metricsSubsystem"], consts["taskEndsName"]))
+        ends = dict(re.findall(r'^\s*(End[A-Za-z]+)\s*=\s*"([a-z_]+)"', go, re.MULTILINE))
+        failed = {v for v in ends.values() if re.fullmatch("failed_.*", v)}
+        self.assertEqual({"failed_deadline", "failed_lease", "failed_no_worker", "failed_queue_timeout", "failed_other"}, failed)
+        self.assertEqual({"finished", "canceled", "rejected"}, set(ends.values()) - failed)
+        # The dispatcher seeds every end at zero from metricsEnds; an End* left
+        # out of it would not be seeded, and its first end would be missed.
+        seeded = re.search(r"var metricsEnds = \[\]string\{([^}]*)\}", go).group(1)
+        self.assertEqual(set(ends), {n.strip() for n in seeded.split(",")}, "metricsEnds does not list every End* constant")
+        docs = _render(
+            *_ON,
+            "--set-json", "platformAgent.healthRules.thresholds.profileTasksFailedRatio=0.35",
+            "--set", "platformAgent.healthRules.thresholds.profileTasksFailedMinTasks=11",
+        )
+        agent = next(d for d in docs if d.get("kind") == "PlatformAgent")["metadata"]["name"]
+        job = f"{agent}-a2a-dispatcher-monitoring"
+        self.assertIn(job, {d["metadata"]["name"] for d in docs if d.get("kind") == "PodMonitoring"})
+        rules = _rules(docs)[0]
+        by = f"sum by ({_PROFILE_GROUPING})"
+        self.assertEqual(
+            f'{by} (increase({series}{{job="{job}",end=~"failed_.*"}}[1d])) / {by} (increase({series}{{job="{job}"}}[1d]))',
+            _records(rules)[_PROFILE_RATIO]["expr"],
+        )
+        rule = _alerts(rules)[_PROFILE_ALERT]
+        self.assertEqual(
+            f'{_PROFILE_RATIO} > 0.35 and on ({_PROFILE_GROUPING}) {by} (increase({series}{{job="{job}"}}[1d])) >= 11',
+            rule["expr"],
+        )
+        self.assertIn("$labels.profile", rule["annotations"]["summary"])
+
+    def test_a_thresholds_block_without_the_profile_thresholds_still_renders(self):
+        """What `--reuse-values` from an older release hands the template; the
+        template's defaults agree with values.yaml's, and an explicit 0 is kept."""
+        docs = _render(
+            *_ON,
+            "--set", "platformAgent.healthRules.thresholds.profileTasksFailedRatio=null",
+            "--set", "platformAgent.healthRules.thresholds.profileTasksFailedMinTasks=null",
+        )
+        expr = _alerts(_rules(docs)[0])[_PROFILE_ALERT]["expr"]
+        values = yaml.safe_load((_CHART / "values.yaml").read_text())["platformAgent"]["healthRules"]["thresholds"]
+        self.assertIn(f"> {values['profileTasksFailedRatio']} and", expr)
+        self.assertTrue(expr.endswith(f">= {values['profileTasksFailedMinTasks']}"), expr)
+        zero = _render(*_ON, "--set", "platformAgent.healthRules.thresholds.profileTasksFailedMinTasks=0")
+        self.assertTrue(_alerts(_rules(zero)[0])[_PROFILE_ALERT]["expr"].endswith(">= 0"))
+
+    def test_the_dispatcher_scrape_reads_the_operators_metrics_port(self):
+        """The PodMonitoring and the ServiceMonitor's Service hand-copy the port the
+        operator renders for the dispatcher (a2aDispatcherMetricsPort)."""
+        import re
+
+        port = int(re.search(r"a2aDispatcherMetricsPort\s+int32\s*=\s*(\d+)", _DISPATCHER_OPERATOR_GO.read_text()).group(1))
+        docs = _render(*_ON)
+        agent = next(d for d in docs if d.get("kind") == "PlatformAgent")["metadata"]["name"]
+        monitor = next(d for d in docs if d.get("kind") == "PodMonitoring" and d["metadata"]["name"] == f"{agent}-a2a-dispatcher-monitoring")
+        self.assertEqual({"app": f"{agent}-a2a-dispatcher"}, monitor["spec"]["selector"]["matchLabels"])
+        self.assertEqual([port], [e["port"] for e in monitor["spec"]["endpoints"]])
+
+    def test_the_scrape_alert_watches_the_exec_tier_only_while_it_renders(self):
+        exec_set = ["--set", "platformAgent.deployment.credentialProxy.exec.replicas=2"]
+        for extra, watched in (([], False), (exec_set, True)):
+            docs = _render(*_ON, *extra)
+            expr = _alerts(_rules(docs)[0])[_SCRAPE_ALERT]["expr"]
+            agent = next(d for d in docs if d.get("kind") == "PlatformAgent")["metadata"]["name"]
+            job = f"{agent}-credential-proxy-exec-tier-monitoring"
+            rendered = any(d.get("kind") == "PodMonitoring" and d["metadata"]["name"] == job for d in docs)
+            self.assertEqual(rendered, watched, f"exec PodMonitoring rendered={rendered} with {extra}")
+            self.assertEqual(job in expr, watched, f"scrape alert watches the exec tier={job in expr} with {extra}")
+
+    def test_the_scrape_alert_watches_the_nats_exporter_only_where_it_runs(self):
+        # The operator omits the exporter sidecar when A2A_NATS_IMAGE is set
+        # and A2A_NATS_EXPORTER_IMAGE is not (a2aNATSExporterOmitted). The
+        # chart sets both from a2aBus.images, except where operator.extraEnv
+        # sets the bus image alone (the mirror from before the exporter
+        # existed: kube-agents.a2aBusExporterFromChart keeps the chart's pin
+        # out) or clears the exporter's while the bus image stays set. There
+        # the scrape would only ever read down, so neither the PodMonitoring
+        # nor the alert's job renders; everywhere else both do, so a hung or
+        # dead exporter fires the alert.
+        image = ["--set", "operator.extraEnv[0].name=A2A_NATS_IMAGE", "--set", "operator.extraEnv[0].value=mirror/nats:2"]
+        exporter = ["--set", "operator.extraEnv[1].name=A2A_NATS_EXPORTER_IMAGE", "--set", "operator.extraEnv[1].value=mirror/exporter:0.20.3"]
+        empty = ["--set", "operator.extraEnv[0].name=A2A_NATS_IMAGE", "--set-string", "operator.extraEnv[0].value="]
+        # The last entry for a name wins, as in the operator container's env:
+        # a later empty entry clears an earlier one.
+        image_then_cleared = image + ["--set", "operator.extraEnv[1].name=A2A_NATS_IMAGE", "--set-string", "operator.extraEnv[1].value="]
+        exporter_then_cleared = image + exporter + ["--set", "operator.extraEnv[2].name=A2A_NATS_EXPORTER_IMAGE", "--set-string", "operator.extraEnv[2].value="]
+        exporter_cleared = ["--set", "operator.extraEnv[0].name=A2A_NATS_EXPORTER_IMAGE", "--set-string", "operator.extraEnv[0].value="]
+        for name, extra, rendered in (
+            ("default", [], True),
+            # The chart keeps its exporter pin out for a bus image set alone.
+            ("nats image overridden alone", image, False),
+            ("both overridden", image + exporter, True),
+            ("nats image empty", empty, True),
+            ("nats image set, then cleared by a later entry", image_then_cleared, True),
+            ("exporter image set, then cleared by a later entry", exporter_then_cleared, False),
+            # The chart's own A2A_NATS_IMAGE is still set.
+            ("exporter image cleared alone", exporter_cleared, False),
+            ("no a2aBus values, as a reused older release's", ["--set", "a2aBus=null"], True),
+            ("no a2aBus values, nats image overridden alone", ["--set", "a2aBus=null", *image], False),
+            # The chart renders A2A_NATS_IMAGE from its own pins there too, so
+            # clearing the exporter alone leaves the bus image set and the
+            # operator omits the sidecar.
+            ("no a2aBus values, exporter image cleared alone", ["--set", "a2aBus=null", *exporter_cleared], False),
+            ("no a2aBus values, both overridden", ["--set", "a2aBus=null", *image, *exporter], True),
+        ):
+            with self.subTest(name):
+                docs = _render(*_ON, *extra)
+                agent = next(d for d in docs if d.get("kind") == "PlatformAgent")["metadata"]["name"]
+                job = f"{agent}-a2a-nats-monitoring"
+                monitors = {d["metadata"]["name"] for d in docs if d.get("kind") == "PodMonitoring"}
+                expr = _alerts(_rules(docs)[0])[_SCRAPE_ALERT]["expr"]
+                self.assertEqual(rendered, job in monitors)
+                self.assertEqual(rendered, job in expr)
+
     def test_vector_matching_names_the_agent_labels(self):
         """Under Managed Prometheus scoping a recorded series carries project, cluster
         and namespace labels the inline `max by` sides do not, so a bare `and` or
         `unless` matches nothing; every one names the agent labels with `on`."""
         for name, rule in _alerts(_rules(_render(*_ON))[0]).items():
             expr = rule["expr"]
+            # The profile alert's series are the dispatcher's, by profile.
+            labels = _PROFILE_GROUPING if name == _PROFILE_ALERT else f"{_GROUPING}, agent"
             for op in (" and ", " unless "):
                 for i in [j for j in range(len(expr)) if expr.startswith(op, j)]:
-                    self.assertTrue(expr.startswith(f"{op.strip()} on ({_GROUPING}, agent)", i + 1), f"{name}: `{op.strip()}` without `on (agent labels)` at {i}")
+                    self.assertTrue(expr.startswith(f"{op.strip()} on ({labels})", i + 1), f"{name}: `{op.strip()}` without `on ({labels})` at {i}")
 
     def test_increases_are_summed_and_instants_are_maxed(self):
         """An operator roll-over splits a window's increase across two pod series;
@@ -182,7 +360,10 @@ class HealthRulesRenderTest(unittest.TestCase):
         exprs = [r["expr"] for g in rules["spec"]["groups"] for r in g["rules"]]
         for expr in exprs:
             for i in [j for j in range(len(expr)) if expr.startswith("(increase(", j)]:
-                self.assertTrue(expr[: i + 1].endswith(f"sum by ({_GROUPING}, agent) ("), f"an increase not under sum by: ...{expr[max(0, i - 40):i + 30]}")
+                # The dispatcher's counter is summed by profile: a dispatcher
+                # restart splits it across two pod series as a roll-over does.
+                by = _PROFILE_GROUPING if expr.startswith("(increase(kubeagents_a2a_dispatcher_", i) else f"{_GROUPING}, agent"
+                self.assertTrue(expr[: i + 1].endswith(f"sum by ({by}) ("), f"an increase not under sum by: ...{expr[max(0, i - 40):i + 30]}")
             self.assertNotIn(f"max by ({_GROUPING}, agent) (increase(", expr)
         # The instantaneous reads: the phase, the two cluster gauges and the times.
         instants = [f'{_GAUGE_PREFIX}phase{{', 'field="clustersRegistered"', 'field="clustersMonitored"', 'field="createdTime"', 'field="lastHumanActiveTime"']
@@ -219,6 +400,14 @@ class HealthRulesRenderTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(subprocess.CalledProcessError):
                 _render(*_ON, "--set", f"platformAgent.healthRules.thresholds.ratiosFor={bad}")
 
+    def test_the_slack_window_refuses_a_zero_duration(self):
+        """`[0s]` is no PromQL range, so Managed Prometheus would refuse the whole rule."""
+        for bad in ("0s", "0m", "00m", "0h0m"):
+            with self.subTest(bad=bad), self.assertRaises(subprocess.CalledProcessError):
+                _render(*_ON, "--set", f"platformAgent.healthRules.thresholds.slackDisconnectedFor={bad}")
+        rule = _alerts(_rules(_render(*_ON, "--set", "platformAgent.healthRules.thresholds.slackDisconnectedFor=1h0m"))[0])[_SLACK_ALERT]
+        self.assertIn("[1h0m]", rule["expr"])
+
     def test_metric_names_and_fields_are_the_operators(self):
         """The template hand-copies the gauge families and field names; hold them to
         the operator's declarations in usage_gauges.go."""
@@ -226,13 +415,15 @@ class HealthRulesRenderTest(unittest.TestCase):
 
         go = _GAUGES_GO.read_text()
         families = set(re.findall(r'usage(?:Time|Phase)?GaugeName\s*=\s*"([a-z_]+)"', go))
-        fields = set(re.findall(r'\{name: "([A-Za-z]+)"', go)) | set(re.findall(r'^\s*\{"([a-zA-Z]+)", func', go, re.M)) | set(re.findall(r'usageExport[A-Za-z]+\s*=\s*"([a-zA-Z]+)"', go)) | set(re.findall(r'usageCreatedTimeField\s*=\s*"([a-zA-Z]+)"', go))
+        fields = set(re.findall(r'\{name: "([A-Za-z0-9]+)"', go)) | set(re.findall(r'^\s*\{"([a-zA-Z0-9]+)", func', go, re.M)) | set(re.findall(r'usageExport[A-Za-z0-9]+\s*=\s*"([a-zA-Z0-9]+)"', go)) | set(re.findall(r'usageCreatedTimeField\s*=\s*"([a-zA-Z0-9]+)"', go))
         self.assertTrue(families and fields)
+        # A field name with a digit is one the pin reads too.
+        self.assertLessEqual({"peopleSeen7d", "peopleSeen30d"}, fields)
         rules = _rules(_render(*_ON))[0]
         exprs = " ".join(r["expr"] for g in rules["spec"]["groups"] for r in g["rules"])
         for family in set(re.findall(r"(kubeagents_platformagent_[a-z_]+)\{", exprs)):
             self.assertIn(family, families, f"{family} is not a family usage_gauges.go declares")
-        for field in set(re.findall(r'field="([A-Za-z]+)"', exprs)):
+        for field in set(re.findall(r'field="([A-Za-z0-9]+)"', exprs)):
             self.assertIn(field, fields, f"field {field} is not one usage_gauges.go exports")
 
     def test_count_summaries_print_whole_numbers(self):
@@ -258,7 +449,7 @@ class HealthRulesRenderTest(unittest.TestCase):
         declared = set(yaml.safe_load((_CHART / "values.yaml").read_text())["platformAgent"]["healthRules"]["thresholds"])
         read = set(re.findall(r"\$t\.([A-Za-z0-9]+)", (_CHART / "templates" / "platform-agent-health-rules.yaml").read_text()))
         self.assertEqual(declared, set(thresholds["properties"]), "schema properties differ from values.yaml")
-        self.assertEqual(declared, set(thresholds["required"]), "every threshold is required when the rules are on")
+        self.assertEqual(declared - _OPTIONAL_THRESHOLDS, set(thresholds["required"]), "every threshold but the defaulted ones is required when the rules are on")
         self.assertEqual(read, declared, "the template reads a threshold values.yaml does not declare, or declares one it never reads")
 
     def test_no_increase_remains_on_a_reading_field(self):

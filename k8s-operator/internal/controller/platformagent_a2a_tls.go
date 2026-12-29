@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -83,8 +84,8 @@ const (
 	a2aNATSCABundleSuffix = "-ca-bundle"
 	// a2aNATSCABundleMountDir is where every client mounts the bundle, and
 	// a2aNATSCAFileEnv names the file for it.
-	a2aNATSCABundleMountDir   = "/etc/a2a-nats-ca"
-	a2aNATSCABundleVolumeName = "a2a-nats-ca"
+	a2aNATSCABundleMountDir   = agentv1alpha1.A2ANATSCAMountPath
+	a2aNATSCABundleVolumeName = agentv1alpha1.A2ANATSCAVolumeName
 	a2aNATSCAFileEnv          = "NATS_CA_FILE"
 	// a2aNATSCAConfigMapEnv names the bundle ConfigMap to the gateway, which
 	// mounts the same one into every session pod it spawns.
@@ -116,6 +117,16 @@ const (
 	// a2aNATSClusterDomain is the cluster DNS suffix of the last SAN. The
 	// shorter names are what every client actually dials.
 	a2aNATSClusterDomain = "cluster.local"
+
+	// reasonA2ATLSSecretHeld parks the CR Degraded on an a2aTLSSecretHeldError.
+	reasonA2ATLSSecretHeld = "A2ATLSSecretHeld"
+	// a2aTLSSecretHeldRequeue is how soon a pass parked on it looks again.
+	a2aTLSSecretHeldRequeue = 30 * time.Second
+	// a2aTLSSecretHeldMessageFormat is that condition's text: namespace, name,
+	// the finalizers.
+	a2aTLSSecretHeldMessageFormat = "the operator deleted the A2A bus TLS Secret %s/%s to issue its own (it was not controlled by this PlatformAgent, or had the wrong type), " +
+		"but finalizers keep it from going: %s. The bus is not reconciled until it is gone; " +
+		"remove those finalizers, or the Secret, and the operator creates a fresh one"
 )
 
 // a2aNATSTLSNow is the clock certificates are issued and judged against.
@@ -159,14 +170,29 @@ func a2aNATSCAFileEnvVar() corev1.EnvVar {
 	return corev1.EnvVar{Name: a2aNATSCAFileEnv, Value: a2aNATSCAFile()}
 }
 
-// a2aNATSDNSNames are the serving certificate's SANs: the NATS Service's
-// in-cluster names and nothing else. No localhost and no external host,
-// because nothing reaches the bus from outside the cluster; a port-forwarded
-// check sets the TLS server name to one of these instead.
+// a2aNATSServingExtKeyUsage is the serving certificate's extended key usage.
+// ServerAuth for the client, websocket and route listeners; ClientAuth because
+// on a multi-server bus each server also dials its peers' route listeners and
+// presents this certificate as the client (verify: true in the cluster block).
+var a2aNATSServingExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}
+
+// a2aNATSDNSNames are the serving certificate's SANs: the client Service's
+// in-cluster names, then the routes Service's, and nothing else. No localhost
+// and no external host, because nothing reaches the bus from outside the
+// cluster; a port-forwarded check sets the TLS server name to one of these
+// instead.
+//
+// The routes names are what a server checks its peer against on a cluster
+// route (renderA2ANATSCluster), including the peers it reaches by IP. They
+// are on every certificate, single server or not, so changing busReplicas
+// does not reissue the certificate and roll the bus a second time.
 func a2aNATSDNSNames(agent *agentv1alpha1.PlatformAgent) []string {
-	svc := a2aNATSName(agent)
 	ns := agent.Namespace
-	return []string{svc, svc + "." + ns, svc + "." + ns + ".svc", svc + "." + ns + ".svc." + a2aNATSClusterDomain}
+	var names []string
+	for _, svc := range []string{a2aNATSName(agent), a2aNATSRoutesName(agent)} {
+		names = append(names, svc, svc+"."+ns, svc+"."+ns+".svc", svc+"."+ns+".svc."+a2aNATSClusterDomain)
+	}
+	return names
 }
 
 // ensureA2ANATSTLS keeps the CA, the serving certificate and the bundle
@@ -247,6 +273,20 @@ func (r *PlatformAgentReconciler) ensureA2ANATSCA(ctx context.Context, agent *ag
 	return cert, key, certPEM, nil
 }
 
+// a2aTLSSecretHeldError is a bus TLS Secret this PlatformAgent does not control
+// that it deleted to replace, still present because finalizers hold it. Until
+// they are removed the replacement cannot be created, so the pass stops here
+// and Reconcile parks Degraded with reasonA2ATLSSecretHeld and this message.
+// It names the Secret and the finalizers and nothing from the Secret's data.
+type a2aTLSSecretHeldError struct {
+	name       types.NamespacedName
+	finalizers []string
+}
+
+func (e *a2aTLSSecretHeldError) Error() string {
+	return fmt.Sprintf(a2aTLSSecretHeldMessageFormat, e.name.Namespace, e.name.Name, strings.Join(e.finalizers, ", "))
+}
+
 // writeA2ATLSSecret stores freshly issued key material under name. Into a
 // Secret this PlatformAgent controls it writes the data and resets the
 // metadata to the operator's own. A Secret under that name that it does not
@@ -269,6 +309,17 @@ func (r *PlatformAgentReconciler) writeA2ATLSSecret(ctx context.Context, agent *
 		uid := existing.UID
 		if err := r.Delete(ctx, existing, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("deleting the Secret %s that this PlatformAgent does not control: %w", name.Name, err)
+		}
+		// A Delete that succeeds only marks an object with finalizers, and the
+		// Create below would then fail AlreadyExists on this pass and every
+		// one after it. Read it back, uncached, and name what holds it.
+		held := &corev1.Secret{}
+		err := r.a2aReader().Get(ctx, name, held)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("reading back the Secret %s after deleting it: %w", name.Name, err)
+		}
+		if err == nil && held.DeletionTimestamp != nil && len(held.Finalizers) > 0 {
+			return &a2aTLSSecretHeldError{name: name, finalizers: slices.Clone(held.Finalizers)}
 		}
 	}
 	secret := &corev1.Secret{
@@ -345,6 +396,12 @@ func readA2ANATSServing(secret *corev1.Secret, caCert *x509.Certificate, caPEM [
 	if !slices.Equal(slices.Sorted(slices.Values(cert.DNSNames)), slices.Sorted(slices.Values(dnsNames))) {
 		return nil, false
 	}
+	// A certificate issued before cluster routes has ServerAuth alone; a
+	// server presenting it on a route is refused by its peer, so it is
+	// reissued rather than kept.
+	if !slices.Equal(cert.ExtKeyUsage, a2aNATSServingExtKeyUsage) {
+		return nil, false
+	}
 	key, err := parseA2AKey(secret.Data[a2aNATSTLSKeyKey])
 	if err != nil || !key.PublicKey.Equal(cert.PublicKey) {
 		return nil, false
@@ -406,7 +463,7 @@ func generateA2ANATSServing(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, d
 		NotBefore:    now.Add(-a2aNATSTLSBackdate),
 		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		ExtKeyUsage:  a2aNATSServingExtKeyUsage,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
 	if err != nil {

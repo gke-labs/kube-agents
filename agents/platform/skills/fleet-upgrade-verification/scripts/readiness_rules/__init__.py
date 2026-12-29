@@ -3,7 +3,8 @@ readiness_rules — the per-entry rules `upgrade_readiness.EXTRA_RULES` runs aft
 maintenance and skew rules of `fleet_upgrade_report.py --readiness`.
 
 One or more modules per entry of docs/designs/upgrade-failure-catalogue.md (entry 10 has two,
-the version side and the add-on matrix), and after them the plan-level rules, which grade the
+the version side and the add-on matrix; entry 12 has two, removed-node-label and
+compute-class-pool-taint), and after them the plan-level rules, which grade the
 upgrade plan rather than a catalogue scenario (the rollout-sequence precheck). Each module exposes:
 
 - `RULE_ID`, the slug the report keys the rule's counts under and stamps on its findings;
@@ -53,9 +54,9 @@ whole listing of the projects even when `--cluster` narrows which members are gr
 narrowing selects whom to grade, not whom a rule may see),
 `pools` (the member's pools: `name`, `version`, `parsed`, the record's `config` and
 `autoscaling`), `target_text`, `master` (the parsed control-plane version), `autopilot` and
-`project_reads`, the gcloud reads the report makes once per project or location for the
+`project_reads`, the gcloud reads the report makes once per project, location or region for the
 rules (PROJECT_READS: the project's backend services, compute instances and GKE operations,
-and the location's server config), each `{"data": <parsed JSON>, "error": None}` or
+the location's server config, and the region's Compute Engine quotas for Standard clusters), each `{"data": <parsed JSON>, "error": None}` or
 `{"data": None, "error": <why>}`, with `read_at`, the instant the report made the read, on
 the project reads (each list is made once per project, at its first graded member, after that
 member's own kubectl reads and before the later members'); a rule
@@ -95,7 +96,7 @@ unknown).
 
 import math
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import upgrade_shape_tables as tables
 
@@ -121,8 +122,9 @@ WHITESPACE_JOIN = " "
 # table, no `--output` and no rollout record.
 NOT_A_RULE_DEFECT = (KeyboardInterrupt, GeneratorExit)
 # What the credential proxy prints on stderr when it cut a brokered command's stdout at its
-# output cap, with the command's own exit code; every read through the shims (the report's
-# kubectl reads, the audit-log reader's gcloud reads) checks it before parsing.
+# output cap; the shim then exits 74 (an older shim returned the command's own exit code), so
+# every read through the shims (the report's kubectl reads, the audit-log reader's gcloud
+# reads) checks it before the exit code and before parsing.
 PROXY_TRUNCATION_MARKER = "credential proxy output truncated"
 GRADE_BLOCKING = "blocking"
 GRADE_RISK = "risk"
@@ -134,7 +136,6 @@ LIST_SEPARATOR = ", "
 # by the kinds below. Pods are a read of their own: the pod list is the one most likely to
 # exceed the credential proxy's output cap, and a cut read must cost only the rules that
 # need pods, never the five smaller kinds.
-PDB_READ_KINDS = ("pdb", "deploy", "statefulset")
 NAMESPACED_READ_KINDS = ("daemonset", "cronjob", "pvc", "networkpolicy", "namespace")
 POD_READ_KIND = "pods"
 NODE_READ_KIND = "node"
@@ -193,14 +194,22 @@ CONTEXT_KEYS = (
 )
 # The reads under `project_reads`, named once for the report that makes them and the rules
 # that ask for them: three per project (`gcloud compute backend-services list`, `gcloud
-# compute instances list`, `gcloud container operations list`) and one per location (`gcloud
-# container get-server-config`, the read the version table already makes). Each entry is a
-# dict with `data` (the parsed JSON, None when the read failed) and `error` (None, or why).
+# compute instances list`, `gcloud container operations list`), one per location (`gcloud
+# container get-server-config`, the read the version table already makes), and one per region
+# for Standard clusters (`gcloud compute regions describe --format="json(quotas)"`). Each entry
+# is a dict with `data` (the parsed JSON, None when the read failed) and `error` (None, or why).
 PROJECT_READ_BACKEND_SERVICES = "backend_services"
 PROJECT_READ_INSTANCES = "instances"
 PROJECT_READ_OPERATIONS = "operations"
 LOCATION_READ_SERVER_CONFIG = "server_config"
-PROJECT_READS = (PROJECT_READ_BACKEND_SERVICES, PROJECT_READ_INSTANCES, PROJECT_READ_OPERATIONS, LOCATION_READ_SERVER_CONFIG)
+LOCATION_READ_REGION_QUOTAS = "region_quotas"
+PROJECT_READS = (
+    PROJECT_READ_BACKEND_SERVICES,
+    PROJECT_READ_INSTANCES,
+    PROJECT_READ_OPERATIONS,
+    LOCATION_READ_SERVER_CONFIG,
+    LOCATION_READ_REGION_QUOTAS,
+)
 PROJECT_READ_DATA_KEY = "data"
 PROJECT_READ_ERROR_KEY = "error"
 PROJECT_READ_AT_KEY = "read_at"  # the instant the report made the read, as it formats timestamps; absent on a context built by hand
@@ -238,7 +247,6 @@ KIND_PERSISTENT_VOLUME_CLAIM = "PersistentVolumeClaim"
 KIND_STORAGE_CLASS = "StorageClass"
 KIND_NETWORK_POLICY = "NetworkPolicy"
 KIND_NAMESPACE = "Namespace"
-KIND_POD_DISRUPTION_BUDGET = "PodDisruptionBudget"
 # Where a workload's pod template sits, per kind that carries one. Bare Pods and Jobs are
 # not templates; a CronJob's sits under its jobTemplate.
 TEMPLATE_PATHS = {
@@ -1493,3 +1501,8 @@ def _shell_heredoc_body(body: str, state: _ShellScan) -> int | None:
         if j is None:
             return None
     return None if inner.pending else n
+
+
+from readiness_rules.compute_class_pool_taint import (  # noqa: E402
+    check_compute_class_pool_taint as check_compute_class_pool_taint,
+)

@@ -136,6 +136,19 @@ func TestIsFeedbackCommand(t *testing.T) {
 		}
 	}
 	no := []string{"/feedbacks", "/feedbackform", "feedback", "/ feedback", "please /feedback", "/session feedback", "/", ""}
+	for text, want := range map[string]bool{
+		"/sethome": true, "  /sethome  ": true, "/sethome #ops": true, "/SetHome": true,
+		"/hermes sethome": true, "/HERMES SetHome": true, "/hermes sethome now": true, "/hermes\tsethome": true,
+		"/sethomes": false, "sethome": false, "please /sethome": false, "/session sethome": false,
+		"/hermes": false, "/hermes status": false, "/hermes sethomes": false, "/ sethome": false, "": false,
+	} {
+		if got := IsSetHomeCommand(text); got != want {
+			t.Errorf("IsSetHomeCommand(%q) = %v, want %v", text, got, want)
+		}
+		if want && IsCommand(text) {
+			t.Errorf("IsCommand(%q) is true: a typed /sethome is the gateway's on Slack alone, a turn elsewhere", text)
+		}
+	}
 	for _, in := range no {
 		if got, ok := IsFeedbackCommand(in); ok {
 			t.Errorf("IsFeedbackCommand(%q) = (%q, true), want false", in, got)
@@ -156,7 +169,7 @@ func TestFeedbackLinksAreTheOnesThePersonasHandOut(t *testing.T) {
 	if FeedbackTrackerURL != "https://github.com/gke-labs/kube-agents/issues" {
 		t.Errorf("tracker = %q", FeedbackTrackerURL)
 	}
-	if FeedbackFormURL != "https://gke-labs.github.io/kube-agents/feedback" {
+	if FeedbackFormURL != "https://kubeagents.dev/feedback" {
 		t.Errorf("form short link = %q", FeedbackFormURL)
 	}
 }
@@ -177,5 +190,21 @@ func TestIsFeedbackSummaryCommand(t *testing.T) {
 	}
 	if IsCommand("/feedback summary please") {
 		t.Error("IsCommand(\"/feedback summary please\") = true; with more text it is the agent's turn")
+	}
+}
+
+func TestIsNewCommand(t *testing.T) {
+	for _, s := range []string{"/new", "  /NEW  ", "/reset", "/Reset", "/hermes new", "/hermes  RESET"} {
+		if !IsNewCommand(s) {
+			t.Errorf("IsNewCommand(%q) = false, want true", s)
+		}
+		if !IsCommand(s) {
+			t.Errorf("IsCommand(%q) = false: a choice must never send it", s)
+		}
+	}
+	for _, s := range []string{"/new please", "/newer", "new", "reset", "/reset all", "/hermes", "/hermes newx", "/hermes new now", "please /new"} {
+		if IsNewCommand(s) {
+			t.Errorf("IsNewCommand(%q) = true, want false", s)
+		}
 	}
 }

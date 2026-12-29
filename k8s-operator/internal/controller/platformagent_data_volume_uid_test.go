@@ -78,7 +78,7 @@ type renderedPodTemplate struct {
 //
 // The builders are called directly rather than through the reconciler's gates,
 // so a workload an install would not create today — the shell sandbox is
-// experimental, the A2A pods are dark outside mode next — is still walked. What
+// experimental — is still walked. What
 // is being asserted is what the builder would render if the gate opened. Both
 // gateway shapes are rendered for the same reason: useStatefulSet picks one of
 // them per CR, and the one it did not pick is still a pod this operator build
@@ -90,36 +90,73 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 	// The plugin-aware render the reconciler calls; the wrapper above is
 	// the same Deployment with no plugins. Both are pod-bearing builders,
 	// so both pods reach the assertion.
-	credentialProxyWithPlugins := buildCredentialProxyDeploymentForPlugins(agent, "p", nil, allBrokerCallersOwned, credentialProxyProfileConfig{})
+	credentialProxyWithPlugins := buildCredentialProxyDeploymentForPlugins(agent, "p", nil, allBrokerCallersOwned, credentialProxyProfileConfig{}, false)
+	credentialProxyExecTier := buildCredentialProxyExecTierDeployment(agent, credentialProxy)
+	kubeProxy := buildKubeProxyDeployment(agent, "", true, "t")
+	// With the task credential gate an install with AgentProfiles renders,
+	// through the wrapper that takes a profile configuration and the render
+	// the reconciler calls with the gate's environment. All three are
+	// pod-bearing builders, so all three pods reach the assertion.
+	kubeProxyGated := buildKubeProxyDeploymentForProfiles(agent, "", true, "t", profileBrokerConfig())
+	kubeProxyWithGateEnv := buildKubeProxyDeploymentWithGateEnv(agent, "", true, "t", kubeProxyProfileEnv(profileBrokerConfig()))
 	a2aGateway := buildA2AGatewayDeployment(agent)
-	a2aCallout := buildA2ACalloutDeployment(agent, "")
+	a2aCallout := buildA2ACalloutDeployment(agent, "", 1)
 	a2aVerifier := buildA2AVerifierDeployment(agent)
 	a2aDispatcher := buildA2ADispatcherDeployment(agent)
-	a2aConsole := buildA2AConsoleDeployment(agent)
+	poolProfile := testAgentProfile(agent.Namespace, "auditor")
+	profilePool := buildProfilePool(agent, &poolProfile, agentv1alpha1.AgentProfileTierRead, "agentprofile-auditor-read", false)
 	a2aMCP := buildA2AMCPDeployment(agent)
+	a2aCurator := buildA2ACuratorDeployment(agent)
+	// The Teams inbound receiver renders only with Teams, its inbound switch
+	// and a tenant on the CR; the walk hands it a copy of agent with those set.
+	teamsInbound := buildA2ATeamsInboundDeployment(withTeamsInboundOn(agent))
 	gatewayStatefulSet := buildStatefulSet(agent, "c", "f", "s", "p", nil, opts)
 	sandbox := buildShellSandboxStatefulSet(agent, agent.Name+"-sandbox-keys", "http://credential-proxy:8080", "s")
+	sandboxAutopilot := buildShellSandboxStatefulSetFor(agent, agent.Name+"-sandbox-keys", "http://credential-proxy:8080", "s", true)
 	nats := buildA2ANATSStatefulSet(agent, "c")
 	provision := buildA2AProvisionJob(agent)
+	provisionThird := a2aProvisionJobForm(agent, true, a2aCapBucketMinAge)
+	kvCompact := buildA2ASessionStateCompactJob(agent, time.Time{})
+	capRaise := buildCapRaiseJob(agent, capRaiseAttempt{RunID: "20261210-120000", TargetSeconds: 604800})
+	// The bus migration's pin and unpin Jobs share one builder, its
+	// snapshot, restore and rollback pods another, and its hashing pod a
+	// third; none mounts the agent's claim.
+	busRun := &agentv1alpha1.BusMigrationStatus{RunID: "1-1", Deadline: metav1.NewTime(time.Now().Add(time.Hour))}
+	busPin := buildBusMigrationJob(agent, busRun, "pin", time.Now())
+	busRestore := buildBusStreamPod(agent, busRun, "restore", time.Now())
+	busHash := buildBusHashPod(agent, busRun)
 	scopePublisher := buildScopePublisherJob(agent, time.Time{}, scopeMemberHash(agent))
 
 	pods := []renderedPodTemplate{
 		{"buildDeployment", gatewayDeployment.Name, gatewayDeployment.Spec.Template.Spec},
 		{"buildCredentialProxyDeployment", credentialProxy.Name, credentialProxy.Spec.Template.Spec},
 		{"buildCredentialProxyDeploymentForPlugins", credentialProxyWithPlugins.Name, credentialProxyWithPlugins.Spec.Template.Spec},
+		{"buildCredentialProxyExecTierDeployment", credentialProxyExecTier.Name, credentialProxyExecTier.Spec.Template.Spec},
+		{"buildKubeProxyDeployment", kubeProxy.Name, kubeProxy.Spec.Template.Spec},
+		{"buildKubeProxyDeploymentForProfiles", kubeProxyGated.Name, kubeProxyGated.Spec.Template.Spec},
+		{"buildKubeProxyDeploymentWithGateEnv", kubeProxyWithGateEnv.Name, kubeProxyWithGateEnv.Spec.Template.Spec},
 		{"buildA2AGatewayDeployment", a2aGateway.Name, a2aGateway.Spec.Template.Spec},
 		{"buildA2ACalloutDeployment", a2aCallout.Name, a2aCallout.Spec.Template.Spec},
 		{"buildA2AVerifierDeployment", a2aVerifier.Name, a2aVerifier.Spec.Template.Spec},
 		{"buildA2ADispatcherDeployment", a2aDispatcher.Name, a2aDispatcher.Spec.Template.Spec},
-		{"buildA2AConsoleDeployment", a2aConsole.Name, a2aConsole.Spec.Template.Spec},
+		{"buildProfilePool", profilePool.Name, profilePool.Spec.Template.Spec},
 		{"buildA2AMCPDeployment", a2aMCP.Name, a2aMCP.Spec.Template.Spec},
+		{"buildA2ACuratorDeployment", a2aCurator.Name, a2aCurator.Spec.Template.Spec},
+		{"buildA2ATeamsInboundDeployment", teamsInbound.Name, teamsInbound.Spec.Template.Spec},
 		{"buildA2AProvisionJob", provision.Name, provision.Spec.Template.Spec},
+		{"a2aProvisionJobForm", provisionThird.Name, provisionThird.Spec.Template.Spec},
+		{"buildA2ASessionStateCompactJob", kvCompact.Name, kvCompact.Spec.Template.Spec},
+		{"buildCapRaiseJob", capRaise.Name, capRaise.Spec.Template.Spec},
+		{"buildBusMigrationJob", busPin.Name, busPin.Spec.Template.Spec},
+		{"buildBusStreamPod", busRestore.Name, busRestore.Spec},
+		{"buildBusHashPod", busHash.Name, busHash.Spec},
 		{"buildScopePublisherJob", scopePublisher.Name, scopePublisher.Spec.Template.Spec},
 	}
 	for builder, statefulSet := range map[string]*appsv1.StatefulSet{
-		"buildStatefulSet":             gatewayStatefulSet,
-		"buildShellSandboxStatefulSet": sandbox,
-		"buildA2ANATSStatefulSet":      nats,
+		"buildStatefulSet":                gatewayStatefulSet,
+		"buildShellSandboxStatefulSet":    sandbox,
+		"buildShellSandboxStatefulSetFor": sandboxAutopilot,
+		"buildA2ANATSStatefulSet":         nats,
 	} {
 		pods = append(pods, renderedPodTemplate{builder, statefulSet.Name, statefulSet.Spec.Template.Spec})
 	}
@@ -178,7 +215,6 @@ func dataVolumeTestAgent() *agentv1alpha1.PlatformAgent {
 // is what actually puts a second claim name in front of the filter.
 func dataVolumeEveryComponentAgent() *agentv1alpha1.PlatformAgent {
 	agent := dataVolumeTestAgent()
-	agent.Spec.Mode = ptr.To(string(ModeNext))
 	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{
 		Experimental: &agentv1alpha1.ExperimentalSpec{
 			ShellSandbox: &agentv1alpha1.ShellSandboxSpec{Enabled: ptr.To(true)},

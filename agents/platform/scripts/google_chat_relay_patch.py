@@ -20,6 +20,10 @@ from slack_relay_patch import is_silent_text
 
 
 LOGGER = logging.getLogger("google-chat-relay-patch")
+# The relay is the credential broker, an in-cluster Service: a proxy from the
+# environment must not get this request and its bearer token, and urllib does
+# not leave out a cluster host by itself.
+_RELAY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 # Below: what ``hermes send`` needs to reach Chat from a process with no
 # credential of its own.
@@ -30,7 +34,8 @@ LOGGER = logging.getLogger("google-chat-relay-patch")
 # with no service-account JSON it falls back to Application Default
 # Credentials, the metadata server is unreachable from the agent container by
 # design, and every send ends at "token refresh timed out" after ten seconds.
-# On ``spec.mode: today`` that is every incident alert session_kv_server posts.
+# Where Hermes's own Google Chat platform is the consumer, that is every
+# incident alert session_kv_server posts.
 
 #: The registry name the plugin registers the platform under.
 PLATFORM_NAME = "google_chat"
@@ -51,8 +56,8 @@ SEND_ERROR_MODULE = "gateway.platforms._shared"
 #: ``messages.create``'s option for a post into an existing thread. Without it
 #: the API ignores ``thread.name`` and starts a new thread; FALLBACK rather than
 #: OR_FAIL still delivers when the thread is gone. Upstream's ``_create_kwargs``
-#: passes it on the SDK path, and the image's build-time edit to
-#: ``_standalone_send`` adds it to the REST one (deploy/docker/Dockerfile).
+#: passes it on the SDK path; upstream's REST ``_standalone_send`` does not set
+#: it, so only the relayed stand-in here does.
 THREAD_REPLY_OPTION = "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"
 
 # Below: what makes a deliverable inlineable when it cannot be attached.
@@ -72,9 +77,7 @@ THREAD_REPLY_OPTION = "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"
 
 #: Extensions whose bytes are worth putting in a chat message. A deliverable
 #: outside this set -- a PDF, a PNG, an archive -- has no text form, and the
-#: notice upstream posts (patched to English and to this deployment's reality
-#: by deploy/docker/patches/apply_google_chat_attachment_notice.py) is still the
-#: right answer for it.
+#: notice upstream posts is still the right answer for it.
 INLINE_SUFFIXES = frozenset(
     {".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".log"}
 )
@@ -302,7 +305,7 @@ def install() -> None:
             headers=headers,
             method="GET" if body is None else "POST",
         )
-        with urllib.request.urlopen(req, timeout=35) as response:
+        with _RELAY_OPENER.open(req, timeout=35) as response:
             return json.load(response)
 
     class RelayMessage:
@@ -459,8 +462,8 @@ def install() -> None:
             the report; calling that a failed delivery would be a worse lie
             than calling a pasted report an attachment.
 
-            Falls back to ``original_fallback`` -- the English, relay-aware
-            notice the image's build-time patch leaves here -- for anything
+            Falls back to ``original_fallback`` -- upstream's own notice,
+            which is not relay-aware -- for anything
             with no text form, anything too large to read in a thread, any
             failure to read the bytes at all, and any refusal or error partway
             through posting. That last one matters most: the notice names the

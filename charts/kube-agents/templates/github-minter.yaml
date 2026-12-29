@@ -29,18 +29,31 @@ the module README, which links the upstream guide for doing it by hand).
 {{- fail (printf "githubMinter.enabled is set but platformAgent.integration declares no github forge (providers: %s); the GitHub token minter issues GitHub App tokens only" $providers) }}
 {{- end }}
 {{- $m := .Values.githubMinter }}
+{{- /* An image this project builds, in an object the chart renders: its tag is the operator image's first, as for the cleanup hook, because a staged upgrade moves that tag with the chart and the agent's tag later, and a release older than this image has no minter at the agent's tag. Then the agent image's tag, so an install pinned to an agent image of one commit gets the minter of that commit. A values file gives an integer tag as a float64, which toString would write with an exponent. A digest in a tag from another image is the digest of that image, so only the tag part comes across, as for the cleanup hook; a digest in githubMinter.image.tag stays. */ -}}
+{{- $minterTagValue := $m.image.tag | default .Values.operator.image.tag | default .Values.platformAgent.deployment.image.tag | default .Chart.AppVersion }}
+{{- $minterTag := ternary ($minterTagValue | int64 | toString) (toString $minterTagValue) (kindIs "float64" $minterTagValue) }}
+{{- if not $m.image.tag }}
+{{- $minterTag = $minterTag | splitList "@" | first }}
+{{- end }}
+{{- $minterRepo := include "kube-agents.imageRepository" (dict "repository" $m.image.repository "registry" (include "kube-agents.imageRegistry" .)) }}
 {{- $org := required "githubMinter.org is required when githubMinter.enabled" $m.org }}
 {{- $rawRepo := required "githubMinter.repo is required when githubMinter.enabled" $m.repo }}
 {{- $repo := regexReplaceAll "^.*/" (regexReplaceAll "\\.git$" $rawRepo "") "" }}
 {{- $projectId := required "platformAgent.harness.projectId is required when githubMinter.enabled" .Values.platformAgent.harness.projectId }}
 {{- $location := required "platformAgent.harness.location is required when githubMinter.enabled" .Values.platformAgent.harness.location }}
 {{- $clusterName := required "platformAgent.harness.clusterName is required when githubMinter.enabled" .Values.platformAgent.harness.clusterName }}
+{{- $universeDomain := .Values.platformAgent.harness.universeDomain | default "googleapis.com" }}
 {{- /* KMS rings are regional; a zonal cluster location maps to its region —
        the same derivation as derive_kms_location in
        scripts/installer/installer_common.sh, so chart and installer name
        the same ring. */}}
 {{- $kmsLocation := $m.kms.location | default (regexReplaceAll "-[a-z]$" $location "") }}
-{{- $allowedSa := $m.allowedServiceAccount | default (printf "kubeagents-platform-gsa@%s.iam.gserviceaccount.com" $projectId) }}
+{{- $projParts := splitList ":" $projectId }}
+{{- $gsaDomain := $projectId }}
+{{- if eq (len $projParts) 2 }}
+{{- $gsaDomain = printf "%s.%s" (index $projParts 1) (index $projParts 0) }}
+{{- end }}
+{{- $allowedSa := $m.allowedServiceAccount | default (printf "kubeagents-platform-gsa@%s.iam.gserviceaccount.com" $gsaDomain) }}
 {{- /*
   A GitHub forge at a GitHub Enterprise Server host moves the minter there:
   minty calls the REST API at SOURCE_SYSTEM_API_BASE_URL instead of
@@ -60,6 +73,26 @@ the module README, which links the upstream guide for doing it by hand).
 {{- $gheCA = dict "name" .caBundleRef.name "key" (.caBundleRef.key | default "ca.crt") }}
 {{- end }}
 {{- end }}
+{{- end }}
+{{- /*
+  The install's outbound proxy (platformAgent.proxy) reaches the minter too:
+  it calls the GitHub API, Cloud KMS and Google's sign-in endpoints. It gets the same variables as the
+  other pods, its policy gains the proxy's egress rules, and it trusts the
+  proxy's CA bundle through SSL_CERT_DIR, beside a GitHub Enterprise Server CA
+  when the install has one: Go reads every directory the variable lists.
+*/}}
+{{- $proxy := .Values.platformAgent.proxy | default dict }}
+{{- $proxySet := or $proxy.httpProxy $proxy.httpsProxy }}
+{{- $outboundCA := dict }}
+{{- with include "kube-agents.outboundCABundle" . }}
+{{- $outboundCA = fromJson . }}
+{{- end }}
+{{- $caDirs := list }}
+{{- if and $gheHost $gheCA.name }}
+{{- $caDirs = append $caDirs "/etc/kube-agents/minter-ca" }}
+{{- end }}
+{{- if $outboundCA.name }}
+{{- $caDirs = append $caDirs "/etc/kube-agents/outbound-ca" }}
 {{- end }}
 {{- if $m.appId }}
 ---
@@ -87,13 +120,14 @@ metadata:
   labels:
     {{- include "kube-agents.labels" . | nindent 4 }}
   annotations:
-    iam.gke.io/gcp-service-account: {{ $m.gsaName }}@{{ $projectId }}.iam.gserviceaccount.com
+    iam.gke.io/gcp-service-account: {{ $m.gsaName }}@{{ $gsaDomain }}.iam.gserviceaccount.com
 automountServiceAccountToken: false
 ---
 # Three scopes per policy. `platform-agent-scope` is the write token the agent's
 # managed repositories ride; `platform-agent-read-scope` grants `contents: read`
-# alone and is what the operator renders for each `context_repos` entry, so
-# the broker can clone a private context repository without holding a write
+# alone and is what the operator renders for each `context_repos` and
+# `project_repos` entry, so the broker can clone a private context or project
+# repository without holding a write
 # token for it. The operator reads the read scope out of default.yaml; a
 # ConfigMap without it renders no context policies. `platform-agent-sweep-scope`
 # reads contents, pull requests and issues, and writes nothing: the broker mints
@@ -167,6 +201,23 @@ data:
           contents: 'read'
           pull_requests: 'read'
           issues: 'read'
+# Hashed policy shards 1 to 8. The operator writes each active repository's
+# policy here as well as to shard 0 while shard 0 has room, and only here once
+# it does not (k8s-operator/internal/controller/platformagent_minter_shards.go).
+# The chart renders them with no data, so an upgrade keeps what the operator
+# wrote, and a rollback to a release without them deletes them: no copy
+# outlives the operator that keeps it in step.
+{{- range $n := until 8 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: github-token-minter-config-{{ add1 $n }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "kube-agents.labels" $ | nindent 4 }}
+    kubeagents.x-k8s.io/minter-policy-shard: {{ add1 $n | quote }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -195,6 +246,9 @@ spec:
       {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" ($m.topologySpread | default dict).enabled "replicas" $m.replicaCount "selectorLabels" "app: github-token-minter")) }}
       {{- . | nindent 6 }}
       {{- end }}
+      {{- with (include "kube-agents.podScheduling" $m) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       serviceAccountName: {{ $m.ksaName }}
       {{- with (include "kube-agents.imagePullSecrets" .) }}
       {{- . | nindent 6 }}
@@ -207,7 +261,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: token-minter
-          image: {{ include "kube-agents.thirdPartyImage" (dict "repository" $m.image.repository "tag" $m.image.tag "root" .) }}
+          image: {{ printf "%s:%s" $minterRepo $minterTag | quote }}
           imagePullPolicy: {{ $m.image.pullPolicy }}
           command: ["/minty"]
           args: ["server", "run"]
@@ -225,8 +279,31 @@ spec:
               value: "8080"
             - name: CONFIGS_DIR
               value: "/etc/minty"
+            # The policies are the mounted ConfigMap's alone. minty also reads a
+            # repository's own policy file and its organization's at this ref;
+            # a name git refuses as a ref has no such file, so a repository the
+            # ConfigMap has no policy for is refused.
+            - name: REF
+              value: "no-repository-policy.."
+            # minty keeps each policy it has read for this many seconds, 900 by
+            # default, and reads the file again only after that. The operator
+            # rewrites a repository's policy when its role changes and deletes
+            # it when the repository is unregistered, so at the default a
+            # granted scope was refused, and a revoked one honoured, for up to
+            # 15 minutes. minty v2.7.1 reads the seconds from
+            # CONFIG_CACHE_MINUTES (pkg/server/config.go, pkg/server/runner.go);
+            # upstream's main names the variable CONFIG_CACHE_SECONDS, so both
+            # are set, and a move to a later minty keeps the value.
+            - name: CONFIG_CACHE_MINUTES
+              value: "30"
+            - name: CONFIG_CACHE_SECONDS
+              value: "30"
             - name: ISSUER_ALLOWLIST
-              value: "https://container.googleapis.com/v1/projects/{{ $projectId }}/locations/{{ $location }}/clusters/{{ $clusterName }},https://accounts.google.com"
+              value: "https://container.{{ $universeDomain }}/v1/projects/{{ $projectId }}/locations/{{ $location }}/clusters/{{ $clusterName }},https://accounts.google.com"
+            {{- if ne $universeDomain "googleapis.com" }}
+            - name: GOOGLE_CLOUD_UNIVERSE_DOMAIN
+              value: {{ $universeDomain | quote }}
+            {{- end }}
             - name: GITHUB_APP_ID
               valueFrom:
                 secretKeyRef:
@@ -246,14 +323,18 @@ spec:
             - name: SOURCE_SYSTEM_API_BASE_URL
               value: "https://{{ $gheHost }}/api/v3"
             {{- end }}
-            {{- if and $gheHost $gheCA.name }}
+            {{- if $caDirs }}
             # minty's HTTP client is Go's default transport, which reads the
             # system roots: the bundle file in the image, and every certificate
             # file in the directories SSL_CERT_DIR lists. So the instance's CA
-            # is trusted beside the image's bundle, for all of minty's outbound
-            # calls. The customer installs a CA that they trust.
+            # and the outbound proxy's are trusted beside the image's bundle,
+            # for all of minty's outbound calls. The customer installs a CA
+            # that they trust.
             - name: SSL_CERT_DIR
-              value: /etc/kube-agents/minter-ca
+              value: {{ join ":" $caDirs | quote }}
+            {{- end }}
+            {{- with include "kube-agents.proxyVariables" (dict "root" $ "extraNoProxy" (list)) }}
+            {{- . | nindent 12 }}
             {{- end }}
           livenessProbe:
             httpGet:
@@ -279,10 +360,29 @@ spec:
               mountPath: /etc/kube-agents/minter-ca
               readOnly: true
             {{- end }}
+            {{- if $outboundCA.name }}
+            - name: outbound-ca
+              mountPath: /etc/kube-agents/outbound-ca
+              readOnly: true
+            {{- end }}
       volumes:
+        # The operator writes the policies across these ConfigMaps, each one
+        # under the API server's object size limit: shard 0 first, then
+        # hashed shards 1 to 8, each optional, so a shard deleted by hand,
+        # or not applied yet, doesn't stop the minter starting. A policy on two of them has the
+        # same bytes on both, so the order a path is written in can't change
+        # what the minter reads (k8s-operator/internal/controller/
+        # platformagent_minter_shards.go).
         - name: config-volume
-          configMap:
-            name: github-token-minter-config
+          projected:
+            sources:
+              - configMap:
+                  name: github-token-minter-config
+              {{- range $n := until 8 }}
+              - configMap:
+                  name: github-token-minter-config-{{ add1 $n }}
+                  optional: true
+              {{- end }}
         {{- if and $gheHost $gheCA.name }}
         # The one key, as ca.crt, from the Secret the GitHub forge's
         # caBundleRef names: the same Secret the operator mounts into the
@@ -294,6 +394,18 @@ spec:
             secretName: {{ $gheCA.name }}
             items:
               - key: {{ $gheCA.key }}
+                path: ca.crt
+            defaultMode: 0444
+            optional: true
+        {{- end }}
+        {{- if $outboundCA.name }}
+        # The outbound proxy's CA bundle: the one named key, as ca.crt.
+        # Optional, as above.
+        - name: outbound-ca
+          secret:
+            secretName: {{ $outboundCA.name | quote }}
+            items:
+              - key: {{ $outboundCA.key | quote }}
                 path: ca.crt
             defaultMode: 0444
             optional: true
@@ -407,5 +519,11 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+    {{- if and $proxySet $proxy.egress }}
+    {{- /* Where the proxy listens (platformAgent.proxy.egress), in the form
+           the PlatformAgent takes; values.schema.json holds the list to the
+           CRD's rules. */}}
+    {{- include "kube-agents.proxyEgressRules" $proxy.egress | nindent 4 }}
+    {{- end }}
 {{- end }}
 {{- end }}

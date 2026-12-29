@@ -231,6 +231,95 @@ class StanzaTest(unittest.TestCase):
         self.assertIn("=== Title ===", REPORT_FORMAT_STANZA)
         self.assertIn("pipe table", REPORT_FORMAT_STANZA)
 
+    def test_a_yes_or_no_answer_carries_no_claims_unless_the_card_asks(self):
+        # The same condition as verified_claims' tool description; a why-question keeps its claims.
+        flat = " ".join(REPORT_FORMAT_STANZA.split())
+        self.assertIn("On a yes-or-no question or a status check, leave `verified_claims` empty", flat)
+        self.assertIn("unless the card asks for verified claims", flat)
+
+    def test_whether_or_why_decides_not_how_the_card_ends(self):
+        # A status card ending "Report the findings." drew claims and a Sources list; no closing earns them.
+        flat = " ".join(REPORT_FORMAT_STANZA.split())
+        self.assertIn(
+            "Decide by what the card asks: whether something is true (a yes-or-no or status question) gets the "
+            "answer, with no claims, sections or Sources list unless the card asks for them; why something broke "
+            "gets the report. A closing "
+            "request to report or summarize never turns a question into a report.",
+            flat,
+        )
+        self.assertNotIn("even when it ends", flat)
+        # A root-cause card ending "Report the findings." keeps its sections.
+        self.assertIn("on a yes-or-no or status card, a closing request to report or summarize is not that ask", flat)
+
+    def test_a_propose_only_line_does_not_turn_a_question_into_a_report(self):
+        # The Platform ends every no-change card with this line; on a status card it drew a Sources list.
+        flat = " ".join(REPORT_FORMAT_STANZA.split())
+        self.assertIn(
+            'Neither does a closing line that starts "Propose only", however it is worded: it '
+            "only rules out opening a pull request or making the change, and never turns a question into a "
+            "request for a fix, a report, "
+            "claims or a Sources list, so a yes-or-no or status card that carries it still gets the short answer.",
+            flat,
+        )
+        self.assertIn('summarize is not that ask, and neither is a line that starts "Propose only".', flat)
+        # The Platform rewords the line ("put the findings in the result"); quoting one wording would miss it.
+        self.assertNotIn("put the fix in result", flat)
+
+    def test_the_question_budget_is_the_cases(self):
+        """The stanza's question rule and ``chat-voice-answer-first`` name one budget.
+
+        The case grades the shape of a delivered answer with ``max_chars`` and
+        ``max_sentences``; the stanza tells the worker the same numbers, in the
+        bullet that outranks the link, backtick and table rules. Read from the
+        case file so neither can move alone.
+        """
+        import pathlib
+        import re
+
+        case = pathlib.Path(__file__).resolve().parents[3] / "bench" / "tasks" / "chat-voice-answer-first" / "task.yaml"
+        text = case.read_text()
+        max_chars = int(re.search(r"^\s*max_chars:\s*(\d+)", text, re.MULTILINE).group(1))
+        max_sentences = int(re.search(r"^\s*max_sentences:\s*(\d+)", text, re.MULTILINE).group(1))
+        words = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}
+        self.assertIn(max_sentences, words, f"the case's max_sentences {max_sentences} has no word here")
+        bullet = " ".join(REPORT_FORMAT_STANZA.split())
+        self.assertIn(
+            f"A question gets that paragraph and nothing more: at most {words[max_sentences]} sentences and "
+            f"{max_chars} characters in all",
+            bullet,
+        )
+        self.assertIn("Keep a report under 2,000 characters where the findings allow", " ".join(REPORT_FORMAT_STANZA.split()))
+
+    def test_a_question_names_what_it_found_not_the_commands(self):
+        """#5200: the over-length answers spent their budget naming the commands, context and read time."""
+        flat = " ".join(REPORT_FORMAT_STANZA.split())
+        self.assertIn("600 characters in all, aiming for under 400,", flat)
+        self.assertIn(
+            "Its evidence says what you found, not how: name no command, script, kube context or the time you ran them.",
+            flat,
+        )
+
+    def test_a_question_counts_healthy_things_and_names_the_rest(self):
+        """#6155: an answer named every finished Job pod on its cluster and went past the 600-character
+        ceiling. Healthy things are counted; nothing unhealthy and nothing the card asked to list is."""
+        flat = " ".join(REPORT_FORMAT_STANZA.split())
+        self.assertIn("A pod a finished Job left in `Succeeded` is healthy, unless the card asks about that pod or Job.", flat)
+        self.assertIn("past two healthy things of one kind, give the count and where they are", flat)
+        self.assertIn("That count never covers what is unhealthy or what the card asked you to list: name every one of those.", flat)
+
+    def test_a_question_about_pods_not_running_counts_finished_job_pods(self):
+        """A card that asks which pods are not Running reads, word for word, as asking about a pod
+        a finished Job left in `Succeeded`, which is not Running either. It is not: past two, those
+        are counted, and one is named only when the card asks about that pod or its Job or asks for
+        a list. A failed Job's pods are unhealthy and stay named (the count never covers them)."""
+        flat = " ".join(REPORT_FORMAT_STANZA.split())
+        self.assertIn(
+            "A card that asks which pods are not Running or not healthy does not ask about the pods a "
+            "finished Job left in `Succeeded`: past two, count them and say where, and name one only when the "
+            "card asks about that pod or its Job or asks you to list them.",
+            flat,
+        )
+
     def test_the_stanza_itself_is_clean(self):
         """Self-consistency: the instructions must not violate their own rules."""
         self.assertEqual(serious_defects(REPORT_FORMAT_STANZA), ())

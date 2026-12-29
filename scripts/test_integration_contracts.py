@@ -25,6 +25,7 @@ Contracts that each fail silently today when the two sides drift:
 
 from __future__ import annotations
 
+import ast
 import copy
 import contextlib
 import fnmatch
@@ -51,11 +52,15 @@ WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 # main for thirteen hours and nothing paged (gke-labs/kube-agents#1223).
 # `A2A Module Tests` joined when its job became a required context on
 # 2026-10-13, and `k8s-api-proxy Tests` on 2026-10-28; both filter on push as
-# `Operator Tests` does.
+# `Operator Tests` does. `Conformance` joined on 2026-12-08, after its
+# `Security invariants` job went red on main with no issue filed
+# (gke-labs/kube-agents#8676); that job became a required context on
+# 2026-12-15.
 BROKEN_MAIN_NOTIFIER = "main-broken-notify.yml"
 BROKEN_MAIN_WATCHED_WORKFLOWS = (
     "A2A Module Tests",
     "Actionlint",
+    "Conformance",
     "Docker Build",
     "Documentation Checks",
     "k8s-api-proxy Tests",
@@ -82,9 +87,6 @@ RELEASE_STAGE_WATCHED_WORKFLOWS = (
 # substrings have to select, so a rename of any of them reds the test.
 RELEASE_STAGE_COMPENSATION_JOBS = (
     "Step 5 - Tear Down RC Environment",
-    "Today mode (non-gating) - Step 6 - Provision RC Environment",
-    "Today mode (non-gating) - Step 7 - Run E2E Tests",
-    "Today mode (non-gating) - Step 8 - Tear Down RC Environment",
     "Step 3b - Roll Back to the Previous GA and Forward Again",
     "Step 5b - Withdraw an Unsettled Nomination",
     "Step 7 - Tear Down Nightly Environment",
@@ -104,13 +106,22 @@ FLAKY_CHECK_NOTIFIER = "flaky-check-notify.yml"
 FLAKY_CHECK_EXCLUDED_WORKFLOWS = (
     # A title edit legitimately turns it green without a commit.
     "Validate PR Title",
+    # Likewise a body edit: adding the screenshot is the fix, not a re-run.
+    "UX Evidence",
     # The advisory database moves between attempts.
     "Security Scanning",
+    # A report on registries and the vulnerability data of the day, not a
+    # check on the tree: it gates nothing and shows their failures in its summary.
+    "Image Vulnerability Scan",
     # pull_request_target automations, not checks on the tree.
     "Auto Enqueue",
     "Hold Unresolved Threads",
     "Merge Gate",
     "Risk Classification",
+    # A measurement lane, not a check on the tree: it downloads a control
+    # plane and seeds a cluster, gates nothing, and a red there is the
+    # fixture not running, reported by its own job and artifact.
+    "Scale Lane",
 )
 SCRIPTS_DIR = REPO_ROOT / "agents" / "platform" / "scripts"
 REPO_SCRIPTS = REPO_ROOT / "scripts"
@@ -187,11 +198,21 @@ class SpecToolRegistryTest(unittest.TestCase):
     # to use it, backticked or called
     # (test_the_core_allowlist_still_has_evidence_in_the_agent_text).
     # `terminal` is the tool a worker's shell commands go through, which
-    # delegated-proposal-stays-in-reply's safeguard reads (#2610).
-    HERMES_CORE_TOOLS = {"skill_view", "terminal"}
+    # delegated-proposal-stays-in-reply's safeguard reads (#2610); `web_search`
+    # is the built-in web lookup tool forbidden on the Autopilot headroom
+    # invariant check (#3141); `memory` is the inert built-in memory tool
+    # exposed alongside the chat memory provider toolset (`agents/chat/AGENTS.md`,
+    # `agents/chat/config.yaml`) and forbidden on volunteered-runbook turns (#2285).
+    # `cronjob` is the scheduler tool whose `action: run` the Platform Agent's
+    # AGENTS.md forbids; cron-run-output-answered-from-saved-run's safeguard
+    # names it (#7228).
+    HERMES_CORE_TOOLS = {"skill_view", "terminal", "execute_code", "web_search", "memory", "cronjob"}
     CORE_TOOL_EVIDENCE = (
         "agents/platform/skills/github-issue-resolver/SKILL.md",
         "agents/platform/AGENTS.md",
+        "agents/cluster/SOUL.md",
+        "agents/platform/SOUL.md",
+        "agents/chat/AGENTS.md",
     )
 
     # Tools behind a remote MCP proxy (`/opt/mcp-remote/dist/proxy.js <url>`),
@@ -206,14 +227,35 @@ class SpecToolRegistryTest(unittest.TestCase):
         # #1765: the 50-a-day Developer Knowledge method the personas forbid
         # and knowledge-grounding-sources-probe's safeguard names.
         ("developer_knowledge", "answer_query"),
+        # #3141: Developer Knowledge lookup methods forbidden on the Autopilot
+        # headroom invariant check.
+        ("developer_knowledge", "search_documents"),
+        ("developer_knowledge", "get_documents"),
         # #953: read-only workload existence inspection across clusters
         ("gke", "get_k8s_resource"),
         ("gke", "describe_k8s_resource"),
+        ("gke", "list_k8s_events"),
+        ("gke", "get_k8s_logs"),
+        ("gke", "get_k8s_rollout_status"),
+        # list-gitops-repos: read-only GKE MCP discovery tools forbidden on a
+        # managed-repo inventory ask (documented in gke-basics/references/mcp-usage.md).
+        ("gke", "check_k8s_auth"),
+        ("gke", "get_cluster"),
+        ("gke", "get_k8s_cluster_info"),
+        ("gke", "get_k8s_version"),
+        ("gke", "get_node_pool"),
+        ("gke", "get_operation"),
+        ("gke", "list_clusters"),
+        ("gke", "list_k8s_api_resources"),
+        ("gke", "list_node_pools"),
+        ("gke", "list_operations"),
+        ("gke", "run_preflight_check"),
     }
     REMOTE_TOOL_EVIDENCE = (
         "agents/platform/SOUL.md",
         "agents/cluster/SOUL.md",
         "agents/platform/skills/gke-basics/references/mcp-usage.md",
+        "agents/platform/skills/upgrade-preflight-check/SKILL.md",
     )
 
     # Claude Code harness tools the session worker runs under, by the name its
@@ -240,6 +282,14 @@ class SpecToolRegistryTest(unittest.TestCase):
     #   runs unprompted. Neither proves the harness exposes the tool, only
     #   that this repository relies on it; the eval is what proves the rest.
     SESSION_HARNESS_TOOLS = {"Read", "Glob", "Grep", "Bash", "mcp__a2a__delegate", "Skill"}
+    # The tools a session or profile pod has under the core-agent harness that
+    # cases name as they are (bench/kube_agents_bench/session_tools.py reads
+    # core-agent's bash, load_skill, read_file, glob and grep under Claude
+    # Code's names instead). Evidence: each is a core-agent builtin in the
+    # worker's grant table, which classifies every builtin the pinned
+    # core-agent has.
+    CORE_AGENT_SESSION_TOOLS = {"read_many_files", "view_file_outline", "list_dir"}
+    CORE_AGENT_GRANT_TABLE = "a2a/lib/persona/toolgrant/toolgrant.go"
     WORKER_ADAPTER_MAIN = "a2a/cmd/worker-adapter/main.go"
     WORKER_ADAPTER_MCP = "a2a/worker-adapter/mcp.go"
     SKILL_TOOL_EVIDENCE = (
@@ -258,7 +308,7 @@ class SpecToolRegistryTest(unittest.TestCase):
     SCORING = "bench/kube_agents_bench/scoring.py"
 
     # Trajectory entries the harness writes itself (a stopped ask's, a
-    # pushed-report replay's plant): what it did, not a tool the agent called.
+    # pushed-report replay's plant, a reply-after-idle replay's wait): what it did, not a tool the agent called.
     # A spec names them in `tool_called` with `require_success`. Evidence of
     # each is a constant in the module named beside it that the harness, or
     # that module, puts on an entry's `name`
@@ -266,7 +316,19 @@ class SpecToolRegistryTest(unittest.TestCase):
     HARNESS_ENTRY_MODULES = {
         "harness_stop_sent": "bench/kube_agents_bench/stop_hook.py",
         "harness_cards_stopped": "bench/kube_agents_bench/stop_hook.py",
+        "harness_cancel_reported": "bench/kube_agents_bench/stop_hook.py",
         "harness_pushed_report_stored": "bench/kube_agents_bench/pushed_report.py",
+        "harness_offer_recorded": "bench/kube_agents_bench/profile_hook.py",
+        "harness_idle_wait": "bench/kube_agents_bench/idle_reply.py",
+        "harness_templated_reply": "bench/kube_agents_bench/templated_reply.py",
+        "harness_burst_reads": "bench/kube_agents_bench/burst_reads.py",
+        "harness_session_cap_queued": "bench/kube_agents_bench/session_cap.py",
+        "harness_report_planted": "bench/kube_agents_bench/planted_report.py",
+        "harness_planted_reply": "bench/kube_agents_bench/planted_report.py",
+        "harness_gateway_restarted": "bench/kube_agents_bench/planted_report.py",
+        "harness_session_opening": "bench/kube_agents_bench/session_trajectory.py",
+        "harness_multi_conversation": "bench/kube_agents_bench/multi_conversation.py",
+        "harness_answered_without_task": "bench/kube_agents_bench/inject_transport.py",
     }
     HARNESS_ENTRIES = frozenset(HARNESS_ENTRY_MODULES)
     HARNESS = "bench/kube_agents_bench/harness.py"
@@ -369,6 +431,45 @@ class SpecToolRegistryTest(unittest.TestCase):
         self.assertIn("mcp_platform_control_verify_gke_cluster", registered)
         self.assertNotIn("verify_gke_cluster", registered)
 
+    def _registered_memory_plugin_tools(self):
+        """Tool names declared by in-repo memory provider plugins.
+
+        Each memory provider plugin under `agents/*/plugins/memory/` defines
+        tool schema dicts carrying `"name"`, `"description"`, and `"parameters"`
+        (for example `memory_retain` in `kube_agents_memory/prompts.py` and
+        `multiuser_memory` in `multiuser_memory/__init__.py`). Unlike MCP
+        tools, memory provider tools are registered directly on the agent
+        without a server-alias prefix.
+        """
+        names = set()
+        for plugins_dir in (REPO_ROOT / "agents").glob("*/plugins/memory"):
+            for path in sorted(plugins_dir.rglob("*.py")):
+                if path.name.startswith("test_"):
+                    continue
+                tree = ast.parse(path.read_text(errors="replace"), filename=str(path))
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Dict):
+                        continue
+                    keys = {}
+                    for k, v in zip(node.keys, node.values):
+                        if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                            keys[k.value] = v
+                    if {"name", "description", "parameters"} <= keys.keys():
+                        val = keys["name"]
+                        if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                            names.add(val.value)
+        return names
+
+    def test_the_memory_plugin_tools_still_resolve(self):
+        """Pin the memory-plugin schema extraction so an empty scan fails loudly."""
+        registered = self._registered_memory_plugin_tools()
+        for tool in ("memory_retain", "memory_recall", "memory_reflect", "multiuser_memory"):
+            self.assertIn(
+                tool,
+                registered,
+                f"{tool} was not extracted from agents/*/plugins/memory/ tool schemas",
+            )
+
     def _spec_tool_names(self):
         yaml = _yaml()
         wanted = []
@@ -396,11 +497,13 @@ class SpecToolRegistryTest(unittest.TestCase):
     def test_every_spec_tool_name_resolves_to_a_registry(self):
         registry = (
             self._registered_mcp_tools()
+            | self._registered_memory_plugin_tools()
             | self._remote_mcp_tools()
             | self.HERMES_BUILTIN_TOOLS
             | self.HERMES_FILE_TOOLS
             | self.HERMES_CORE_TOOLS
             | self.SESSION_HARNESS_TOOLS
+            | self.CORE_AGENT_SESSION_TOOLS
             | self.TRANSPORT_MARKERS
             | self.HARNESS_ENTRIES
         )
@@ -555,6 +658,18 @@ class SpecToolRegistryTest(unittest.TestCase):
                 f"{name} is registered as a session harness tool but the worker adapter, "
                 "its delegate server and the session persona carry no evidence of it — "
                 "stale registry entry",
+            )
+
+    def test_the_core_agent_session_tools_are_builtins_in_the_grant_table(self):
+        table = (REPO_ROOT / self.CORE_AGENT_GRANT_TABLE).read_text(errors="replace")
+        builtins = re.search(r"var coreAgentBuiltins = map\[string\]coreAgentClass\{(.*?)^\}", table, re.M | re.S)
+        self.assertIsNotNone(builtins, f"{self.CORE_AGENT_GRANT_TABLE} no longer defines coreAgentBuiltins")
+        for name in sorted(self.CORE_AGENT_SESSION_TOOLS):
+            self.assertIn(
+                f'"{name}":',
+                builtins.group(1),
+                f"{name} is registered as a core-agent session tool but is no builtin in "
+                f"{self.CORE_AGENT_GRANT_TABLE} — stale registry entry",
             )
 
     def test_the_transport_markers_still_have_evidence_in_writer_and_reader(self):
@@ -819,8 +934,8 @@ class WorkflowNameJoinTest(unittest.TestCase):
     def test_the_release_stage_notifier_knows_every_compensation_job(self):
         """The jobs API carries neither `if:` nor `continue-on-error`, so the
         notifier tells a compensation job (a withdrawal that runs because the
-        eval did not settle, a teardown, a rollback leg, a non-gating next-mode
-        leg) from a gating stage by its name. The markers have to select
+        eval did not settle, a teardown, a rollback leg) from a gating stage by
+        its name. The markers have to select
         exactly the jobs named above, and every job the workflow files mark as
         running after a failure or without failing the run has to be among
         them, or a renamed leg is named as the stage and holds its issue open
@@ -870,6 +985,29 @@ class WorkflowNameJoinTest(unittest.TestCase):
             "COVERAGE_STRICT=1, so a failing test directory would be reported "
             "but would not fail the check",
         )
+
+    def test_the_join_reads_each_shards_latest_attempt(self):
+        """A re-run shard's upload must not hide behind its earlier attempt's.
+
+        download-artifact keeps the same-named artifact with the highest ID,
+        and IDs do not follow upload order, so a join once read a re-run
+        shard's red first attempt. The shards put the run attempt in the name,
+        and the join keeps the latest attempt per shard before coverage-merge.
+        """
+        workflow = _yaml().safe_load((WORKFLOWS / "python-tests.yml").read_text())
+        uploads = [
+            step for step in workflow["jobs"]["test-shard"]["steps"]
+            if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+        ]
+        self.assertEqual(len(uploads), 1, "the shard job does not have exactly one upload step")
+        self.assertIn("${{github.run_attempt}}", self._expr(uploads[0]["with"]["name"]),
+                      "the shard's artifact name does not carry the run attempt")
+        runs = [str(step.get("run", "")) for step in workflow["jobs"]["test"]["steps"]]
+        select = [i for i, run in enumerate(runs) if "scripts/coverage_shard_attempts.py" in run]
+        merge = [i for i, run in enumerate(runs) if "coverage-merge" in run]
+        self.assertEqual(len(select), 1, "the join does not run scripts/coverage_shard_attempts.py once")
+        self.assertEqual(len(merge), 1, "the join does not run coverage-merge once")
+        self.assertLess(select[0], merge[0], "the join merges before it keeps each shard's latest attempt")
 
     SHARD_RESULT = "${{needs.test-shard.result}}"
     BENCH_RESULT = "${{needs.bench-tests.result}}"
@@ -956,8 +1094,31 @@ class WorkflowNameJoinTest(unittest.TestCase):
         self.assertNotIn("shell", run_steps[0], "the bench run step sets its own shell")
         self.assertNotIn("if", run_steps[0], "the bench run step is gated by an if, so the job can pass without running the suite")
 
+    def test_the_bench_job_checks_its_lock(self):
+        """The bench job holds bench/uv.lock to bench/pyproject.toml and installs it.
+
+        The Prow eval jobs install the lock with plain `uv sync` and `uv run`,
+        which resolve again on a stale lock instead of failing. So this step is
+        what fails a pull request whose lock is stale (`uv lock --check`) or
+        names no file a Linux x86_64 runner on bench's Python can install
+        (`uv sync --locked`).
+        The sync leaves out devops-bench, whose GitHub fetch uv does not retry;
+        the install step fetches it with retries. The uv is the one
+        deploy/docker/Dockerfile pins.
+        """
+        bench = _yaml().safe_load((WORKFLOWS / "python-tests.yml").read_text())["jobs"]["bench-tests"]
+        setups = [s for s in bench["steps"] if str(s.get("uses", "")).startswith("actions/setup-python@")]
+        self.assertEqual([s["with"]["python-version-file"] for s in setups], ["bench/.python-version"])
+        checks = [s for s in bench["steps"] if s.get("working-directory") == "bench"]
+        self.assertEqual(len(checks), 1, "no single bench step runs in bench/")
+        self.assertNotIn("if", checks[0], "the lock check is gated by an if")
+        lines = [line.strip() for line in checks[0]["run"].splitlines()]
+        self.assertIn("uv lock --check", lines)
+        self.assertIn("uv sync --locked --no-install-package devops-bench", lines)
+        self.assertIn("../deploy/docker/Dockerfile", checks[0]["run"])
+
     def test_the_required_python_check_fails_closed_on_its_shards(self):
-        """The required check is a join of three shards and the bench job, and a skip is a pass.
+        """The required check is a join of the shards and the bench job, and a skip is a pass.
 
         A job skipped because a job it needs failed reports success to a
         required check. So the join must run whatever the shards and the bench
@@ -1106,7 +1267,7 @@ class PoolPressureJobOwnersContractTest(unittest.TestCase):
                 if hasattr(script, name):
                     owners.add(getattr(script, name))
         self.assertEqual(
-            {"fleet-reconcile", "ci-kube-agents-compute-sweep", "ci-kube-agents-pull-sweep"},
+            {"fleet-reconcile", "ci-kube-agents-compute-sweep", "ci-kube-agents-pull-sweep", "pool-install-reconcile"},
             owners,
             "the scripts this test expects to find; a new one is added to both sets",
         )
@@ -1208,6 +1369,9 @@ class PoolPressureArtifactContractTest(unittest.TestCase):
                 "lease_failures_hours": doc["recent"]["hours"],
                 "no_build_id": sum(doc["no_build_id"].values()),
                 "max_concurrency": doc["max_concurrency"],
+                "breached_days": doc["trend"]["breached_days"],
+                "worst_s": int(day["worst_minutes"] * 60),
+                "waiting": doc["queue"]["waiting"],
             },
             {key: note[key] for key in note if key not in ("since", "measured_at")},
         )

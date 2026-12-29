@@ -2,6 +2,9 @@
 
 ## This directory contains an example of deploying a Inference Replay proxy. It intercepts traffic destined for your primary LLM gateway (`inference-gateway`), serves instant repeated responses from a local Persistent Disk (PVC), and forwards cache misses to the real LLM gateway automatically.
 
+Using replay to cut inference in eval runs, with normalization, measurements and a CI rollout, is
+designed in [`eval-design.md`](eval-design.md).
+
 ## Architecture Overview
 
 ```mermaid
@@ -10,7 +13,7 @@ graph TD
     ProxySvc -->|Port 8080| ProxyPod[Replay Pod]
 
     subgraph Persistent Cache
-        ProxyPod <-->|Read / Write KV Store| PVC[(1Gi ReadWriteOnce Disk)]
+        ProxyPod <-->|Read / Write KV Store| PVC[(4Gi ReadWriteOnce Disk)]
     end
 
     ProxyPod -->|Cache Miss| RealSvc[Service: inference-gateway-upstream]
@@ -38,6 +41,8 @@ The cache file on the PVC is untouched when you flip modes — switching `on →
 ---
 
 ## Deployment Instructions
+
+`replay-proxy` is a development-only example image built locally from `examples/inference-replay/replay-proxy/`; it is not published as a GA release image. If you deploy via `make -C k8s-operator deploy-inference-replay`, build and push the image first and export `REPLAY_IMAGE=<YOUR-REGISTRY>/replay-proxy:latest`.
 
 Follow these steps to build, deploy, and verify the standalone replay proxy in your cluster.
 
@@ -76,7 +81,7 @@ Deploy the persistent volume, gateway routing, and standalone proxy in the `kube
 
 ```bash
 cd examples/inference-replay
-# 1. Provision the 1Gi Persistent Disk (PVC)
+# 1. Provision the 4Gi Persistent Disk (PVC)
 kubectl apply -f pvc.yaml
 # 2. Create the mode ConfigMap (defaults to 'off' — pure pass-through)
 kubectl apply -f configmap.yaml
@@ -124,11 +129,11 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 
 ### 3. Verify the Cache Contents
 
-Inspect the formatted JSON Key/Value store saved directly on your persistent disk:
+Check that the proxy recorded the entry via `/admin/mode` (the distroless image carries no shell or `cat` binary):
 
 ```bash
-POD_NAME=$(kubectl get pods -n kubeagents-system -l app=standalone-replay -o jsonpath='{.items[0].metadata.name}')
-kubectl exec -n kubeagents-system $POD_NAME -- cat /data/replay_cache.json | jq .
+curl http://localhost:8080/admin/mode
+# → {"mode":"on","cache_size":1,"valid_modes":["off","on"]}
 ```
 
 ### 4. Observe the Instant Replay Hit

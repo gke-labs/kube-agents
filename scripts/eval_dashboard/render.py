@@ -5,9 +5,9 @@ Usage::
 
     python3 scripts/eval_dashboard/render.py --data data.json --out-dir out/ \\
         [--health health.json] [--health-history health-history.jsonl] \\
-        [--store store.json] [--public-url [BASE]]
+        [--store store.json] [--scorecard scorecard.json] [--public-url [BASE]]
 
-writes six pages and two data files into ``out/``:
+writes seven pages and two data files into ``out/``:
 
 * ``index.html`` -- **the Brief**: what state the smoke gate is in, why the
   bot thinks so, what the agent saw, what changed right before, what is
@@ -35,6 +35,11 @@ writes six pages and two data files into ``out/``:
   current version key (Proven, Proving, In development), the first-reply
   and task-finished medians over that window's nightly reps, the roster
   status and the newest passing transcript.
+  ``cases.html#view=domains`` is its third, **the domain view**: one row
+  per domain with its presubmit seat, days uncovered, open ``nightly-red``
+  issues, whether an understudy is ready and the best two, from the
+  scorecard ``understudies.py`` writes (``--scorecard``). Without one the
+  view says the scorecard was not computed.
 * ``nightly.html[#build=<prow build id>&cases=a,b]`` (either key may be left out) -- **the Nightly
   report**: last night's run of the nightly tier (or the night ``build``
   names), its cases by domain with pass / partial / fail and the grader's
@@ -49,7 +54,11 @@ writes six pages and two data files into ``out/``:
   can support, and the nights where the version key changed marked; under
   each, the latency row from the nightly runs in ``data.json``
   (``trend.py``). Without ``--store`` the page says the store was not read.
-* ``brief.json`` -- what the six pages render from: the per-run
+* ``validated.html`` -- **the Validated page**: the newest release (GA or release candidate) the
+  validated-capabilities lane graded, its validated cases and each suite
+  case's tallies on it, from data.json's ``validated_capabilities``
+  (``validated_capabilities.py``); without it, "no graded release yet".
+* ``brief.json`` -- what the seven pages render from: the per-run
   classification, the per-case record, the current health verdict, the
   incident history, the recent merges, the release-candidate runs and the
   nights on record. The trend block is ``trend.json`` beside it, polled by
@@ -116,16 +125,20 @@ import urllib.parse
 import yaml
 
 try:
-    from . import classify, forge_lane, nightly, post_health, tiers, trend
+    from . import classify, forge_lane, ghcli, links, nightly, post_health, tiers, trend
+    from . import validated_capabilities as validated_record
     from .health import POOL_BREACH, POOL_STALE, POOL_UNMEASURED
 except ImportError:  # run as a script: python3 scripts/eval_dashboard/render.py
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     import classify
     import forge_lane
+    import ghcli
+    import links
     import nightly
     import post_health
     import tiers
     import trend
+    import validated_capabilities as validated_record
     from health import POOL_BREACH, POOL_STALE, POOL_UNMEASURED
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -139,7 +152,7 @@ LOGO = HERE / "template" / "logo.jpeg"
 DEFAULT_NOTES = HERE / "case-notes.yaml"
 DEFAULT_EVENTS = HERE / "events.yaml"
 
-# --- the six pages and their data -----------------------------------------
+# --- the seven pages and their data -----------------------------------------
 BRIEF_PAGE = "index.html"
 # The file post_health.run_link points at; one name for it.
 RUN_PAGE = post_health.DASHBOARD_RUN_PAGE
@@ -147,6 +160,12 @@ GRID_PAGE = "grid.html"
 CASES_PAGE = "cases.html"
 NIGHTLY_PAGE = nightly.NIGHTLY_PAGE
 TREND_PAGE = trend.TREND_PAGE
+VALIDATED_PAGE = "validated.html"
+# data.json's validated-capabilities record (collect.py --validated-capabilities), and the key
+# the page does not read: the lane listing a tick compares to decide whether to re-read.
+VALIDATED_FIELD = validated_record.DATA_FIELD
+VALIDATED_INTERNAL_KEYS = (validated_record.FIELD_NEWEST_BUILDS,)
+VALIDATED_LANE_SCHEDULE = validated_record.periodics.VALIDATED_CAPABILITIES_SCHEDULE
 BRIEF_JSON = "brief.json"
 #: The Trend page's block, published on its own: every page polls
 #: brief.json every minute and only trend.html reads the block, which grows
@@ -164,6 +183,7 @@ PAGES = {
     "cases": {"file": CASES_PAGE, "title": "kube-agents · how reliable is each test"},
     "nightly": {"file": NIGHTLY_PAGE, "title": "kube-agents · last night's run"},
     "trend": {"file": TREND_PAGE, "title": "kube-agents · scores over time on main"},
+    "validated": {"file": VALIDATED_PAGE, "title": "kube-agents · validated capabilities"},
 }
 # The object names the pages poll beside their own; the adjudicator job
 # writes both (health-history.jsonl is appended one line per tick).
@@ -247,7 +267,7 @@ STATUS_BLOCKING = "blocking"  # active and in hack/eval/blocking-roster.txt
 STATUS_HELD_OUT = "held_out"  # active, never admitted (or no date on record): pdb-remediation-pr while seated, 2026-09-28 to 10-14, #2016
 # Off the roster with a demotion date on the roster page -- nightly-only
 # since 2026-09-22 (#1023: the presubmit runs the roster only), or active as
-# a held-out presubmit seat (the compliance canary since 2026-09-29, #2013).
+# a held-out presubmit seat (the compliance canary 2026-09-29 to 11-02, #2013).
 STATUS_DEMOTED = "demoted"
 STATUS_NIGHTLY_ONLY = "nightly_only"  # in hack/eval/nightly-cases.txt only, no demotion date
 STATUS_RETIRED = "retired"  # in neither matrix on this checkout
@@ -680,6 +700,18 @@ def load_store(path: pathlib.Path | None) -> dict | None:
     return doc if isinstance(doc, dict) and isinstance(doc.get("records"), list) else None
 
 
+def load_scorecard(path: pathlib.Path | None) -> dict | None:
+    """scorecard.json as ``understudies.py`` wrote it, or None when absent
+    or unreadable: the domain view then says it was not computed."""
+    if path is None or not path.exists():
+        return None
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) and isinstance(doc.get("domains"), list) else None
+
+
 def load_health_history(path: pathlib.Path | None) -> list[dict] | None:
     """health-history.jsonl: one JSON object per line, each the health.json
     published at that tick plus ``"tick": "<ISO UTC>"``. Returns the
@@ -752,7 +784,8 @@ def history_incidents(ticks: list[dict]) -> list[dict]:
             if case not in open_incident["failing_cases"]:
                 open_incident["failing_cases"].append(case)
         for issue in tick["tracking_issues"]:
-            if issue not in open_incident["tracking_issues"]:
+            # One issue once, whether a tick wrote it "#N" or as its URL.
+            if not ghcli.has_issue(open_incident["tracking_issues"], issue) and issue not in open_incident["tracking_issues"]:
                 open_incident["tracking_issues"].append(issue)
     return incidents
 
@@ -1075,6 +1108,9 @@ def compact_run(run: dict, verdict: dict, at: dict | None) -> dict:
     out = {
         "build": verdict["build"],
         "pr": run.get("pr"),
+        # Where the build lives (SCHEMA.md, runs[].gcs_base); the pages link
+        # it there, Spyglass for a record without it.
+        "gcs_base": run.get("gcs_base") if isinstance(run.get("gcs_base"), str) else None,
         "head_sha": run.get("head_sha") if isinstance(run.get("head_sha"), str) else None,
         "project": run.get("project") if isinstance(run.get("project"), str) else None,
         "started": run.get("started") if iso_ms(run.get("started")) is not None else None,
@@ -1276,6 +1312,15 @@ def compact_release(release: dict) -> dict:
     tasks = run_tasks(release)
     infra = sum(1 for t in tasks if t.get("result") == "infra")
     url = release.get("artifacts_url")
+    # A build in a bucket Deck cannot read links the Console (SCHEMA.md,
+    # releases[].gcs_base), as a run's does; a record from before the field
+    # whose Spyglass link points into one is converted the same way, since
+    # that link is dead. A release in the old bucket keeps its Spyglass link.
+    base = release.get("gcs_base")
+    if isinstance(base, str) and links.is_private(base):
+        url = links.console_url(base)
+    elif links.private_gcs_base(url):
+        url = links.console_url(links.private_gcs_base(url))
     return {
         "build": text("build_id"),
         "rc_tag": text("rc_tag"),
@@ -1322,10 +1367,18 @@ def pending_builds(data: dict) -> list[dict]:
     return out
 
 
+def validated_document(data: dict) -> dict | None:
+    """The Validated page's record: data.json's field without the lane listing, or None without one."""
+    field = data.get(VALIDATED_FIELD)
+    if not isinstance(field, dict):
+        return None
+    return {key: value for key, value in field.items() if key not in VALIDATED_INTERNAL_KEYS}
+
+
 def brief_document(data: dict, health: dict | None, history: list[dict] | None, merges: list[dict] | None,
                    notes: dict | None = None, events: dict | None = None,
                    admitted: frozenset | None = None, demoted: dict[str, str] | None = None,
-                   store: dict | None = None, repo_root: pathlib.Path | None = None) -> dict:
+                   store: dict | None = None, repo_root: pathlib.Path | None = None, scorecard: dict | None = None) -> dict:
     """The document every page reads. Runs are the presubmit's last
     RUN_VIEW_DAYS of data.json, oldest first, each classified against every
     run on record with the verdict in force when it finished. The nightly's
@@ -1338,7 +1391,8 @@ def brief_document(data: dict, health: dict | None, history: list[dict] | None, 
     Trend page (``load_store``), None when there was none; the scenarios
     view reads its confidence from it too. ``repo_root`` is the checkout
     whose bench/tasks and domains.yaml the scenarios view summarises (the
-    one the roster is read from when None)."""
+    one the roster is read from when None). ``scorecard`` is the domain
+    view's (``load_scorecard``), None when there was none."""
     if repo_root is None:
         repo_root = classify.REPO_ROOT
     anchor = reference_ms(data)
@@ -1383,14 +1437,17 @@ def brief_document(data: dict, health: dict | None, history: list[dict] | None, 
         "merges": merges,
         "catches": (events or {}).get("catches"),
         "domains": domain_rows(repo_root),
+        "scorecard": scorecard,
         "confidence_bar": {"rate": trend.ADMISSION_RATE, "min_runs": CONFIDENCE_MIN_RUNS, "window_days": CONFIDENCE_WINDOW_DAYS, "proving_min_rate": PROVING_MIN_RATE},
         "cases": case_documents(data, notes or {}, admitted, demoted, classified, store, repo_root),
         "runs": out_runs,
         "pending": pending_builds(data),
         "releases": [compact_release(r) for r in sorted_releases(data)],
         "nightly": nightly.nightly_document(data),
-        "gitlab": forge_lane.gitlab_document(data, now),
+        "lanes": forge_lane.lanes_document(data, now),
         "trend": trend.trend_document(store, data),
+        "validated": validated_document(data),
+        "validated_schedule": VALIDATED_LANE_SCHEDULE,
     }
 
 
@@ -1399,7 +1456,7 @@ def brief_document(data: dict, health: dict | None, history: list[dict] | None, 
 
 
 def render_page(page: str, brief: dict, data: dict, public_url: str | None = None) -> str:
-    """One of the six pages from the shared template, with brief.json (and
+    """One of the seven pages from the shared template, with brief.json (and
     the health verdict, when there is one) inlined as JSON data elements and
     pages.js after them. ``page`` is a PAGES key. The trend block is the
     Trend page's alone: it grows a night's records every night (a quarter
@@ -1415,6 +1472,7 @@ def render_page(page: str, brief: dict, data: dict, public_url: str | None = Non
         "__NAV_CASES__": 'class="on"' if page == "cases" else "",
         "__NAV_NIGHTLY__": 'class="on"' if page == "nightly" else "",
         "__NAV_TREND__": 'class="on"' if page == "trend" else "",
+        "__NAV_VALIDATED__": 'class="on"' if page == "validated" else "",
         # The PR view is a tab only while it is the page being read.
         "__NAV_RUN__": f'<a href="{RUN_PAGE}" class="on">PR view</a>' if page == "run" else "",
         "__BASE__": base_html(public_url),
@@ -1529,6 +1587,11 @@ def main(argv: list[str] | None = None) -> int:
         help=f"{STORE_JSON} from store.py, the evidence-store read the Trend page draws (optional; absent or malformed renders the page as 'store not read' and copies nothing)",
     )
     parser.add_argument(
+        "--scorecard",
+        default=None,
+        help="scorecard.json from understudies.py, the Cases page's domain view (optional; absent or malformed renders the view as 'not computed')",
+    )
+    parser.add_argument(
         "--repo-root",
         default=str(classify.REPO_ROOT),
         help="checkout whose git log lists the merges to main (a shallow checkout omits the block) and whose bench/tasks and docs/designs/domains.yaml the Cases page's scenarios view summarises",
@@ -1550,7 +1613,8 @@ def main(argv: list[str] | None = None) -> int:
     history = load_health_history(pathlib.Path(args.health_history)) if args.health_history else None
     merges = recent_merges(pathlib.Path(args.repo_root), reference_ms(data))
     store = load_store(pathlib.Path(args.store)) if args.store else None
-    brief = brief_document(data, health, history, merges, notes=notes, events=events, store=store, repo_root=pathlib.Path(args.repo_root))
+    scorecard = load_scorecard(pathlib.Path(args.scorecard)) if args.scorecard else None
+    brief = brief_document(data, health, history, merges, notes=notes, events=events, store=store, repo_root=pathlib.Path(args.repo_root), scorecard=scorecard)
 
     out_dir = pathlib.Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

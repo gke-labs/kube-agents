@@ -65,6 +65,14 @@
 # fixture that was never planted leaves the role unresolvable, which is an
 # error about the environment, not a failure blamed on the agent.
 #
+# A project-scoped role (`cluster_slot: null` in the catalog) is a Compute
+# Engine object that no cluster carries: a VM, a firewall rule, a VPC network,
+# a Persistent Disk snapshot, a forwarding rule. Its probes are
+# `<kind>/<name-prefix>*` (`instance`, `firewall`, `network`, `snapshot` or
+# `forwarding-rule`), read with `gcloud compute ... list` in the project.
+# It has no kubeconfig, so the role is published as "<role>.confirmed" alone,
+# with the same warnings and the same counts as a cluster role.
+#
 # Usage:
 #   source hack/fleet-kubeconfigs.sh && write_fleet_kubeconfigs
 #   hack/fleet-kubeconfigs.sh            # same thing; prints the directory
@@ -72,6 +80,9 @@
 # Inputs (all optional except a project):
 #   FLEET_PROJECT_ID          project holding the fleet; defaults to PROJECT_ID
 #   FLEET_CATALOG             path to fixtures.json
+#   FLEET_VARIABLES           path to the fleet stack's variables.tf, which a
+#                             role's `projects_var` names a list in (default:
+#                             variables.tf beside the catalog)
 #   BENCH_FLEET_KUBECONFIG_DIR  where to write; defaults under TMPDIR
 #   FLEET_READONLY_SA         service account to mint a read-only token for
 #   FLEET_ALLOW_RUNNER_CREDENTIAL  1 to run without FLEET_READONLY_SA on a
@@ -114,6 +125,11 @@ _FLEET_MINT_ATTEMPTS=3
 _FLEET_PROBE_REQUEST_TIMEOUT="${FLEET_PROBE_REQUEST_TIMEOUT:-30s}"
 _FLEET_MINT_RETRY_SECONDS="${FLEET_MINT_RETRY_SECONDS:-5}"
 _FLEET_MINT_DENIED_PATTERN="PERMISSION_DENIED"
+# The project probe kind read from the BigQuery API and not from `gcloud
+# compute`, the API's root, and one read's ceiling in seconds.
+_FLEET_BIGQUERY_TABLE_KIND="bigquery-table"
+_FLEET_BIGQUERY_API="${FLEET_BIGQUERY_API:-https://bigquery.googleapis.com/bigquery/v2}"
+_FLEET_BIGQUERY_READ_TIMEOUT="${FLEET_BIGQUERY_READ_TIMEOUT:-30}"
 
 # The exec-credential plugin each rewritten kubeconfig points at, and the
 # schema its reply speaks. Absolute, because kubectl resolves `command`
@@ -132,19 +148,51 @@ _FLEET_CRED_API_VERSION="client.authentication.k8s.io/v1"
 # whitespace (they are `<kind>/<name>` or `<kind>?<selector>`), which is what
 # lets the caller read the tail with plain word splitting.
 #
+# A project-scoped role (`cluster_slot: null`: a Compute Engine object that no
+# cluster carries) is emitted with `-` as its slot and no namespace. Its probes
+# are `<kind>/<name-prefix>*`, and the `*` is a glob character, so the caller
+# reads them into an array with `read -a`, never with word splitting.
+#
+# A role with `projects_var` is planted only on the projects that list of the
+# fleet stack names (its default in variables.tf, the switch a pull request
+# flips). On any other project, given as the second argument, its row is
+# `<role> ! - <projects_var>`: the caller probes nothing and says the role is
+# not planted there by design. With no project, every role is emitted as usual.
+#
 # Parsed with the standard library rather than jq: the Prow image is not
 # guaranteed to carry jq, and it already runs python3 for every task-file read
 # in ci-eval-pr.sh.
 _fleet_catalog_rows() {
   python3 -c "
-import json, re, sys
+import json, os, re, sys
 NAME = re.compile(r'[a-z0-9]+(-[a-z0-9]+)*')
 # A probe reaches kubectl as a kind plus either a name or a label selector.
 # Anchored so nothing in the catalog can smuggle a flag, a space or a shell
 # metacharacter into that command line.
 PROBE = re.compile(r'[a-z][a-z0-9.]*(/[a-z0-9][a-z0-9.-]*|\?[A-Za-z0-9][A-Za-z0-9._/=,-]*)')
+# A project-scoped role's probe: a Compute Engine kind and a name prefix.
+# Or a BigQuery table or view by its whole name, <dataset>.<table>: a dataset
+# id takes underscores and no hyphen, and the name carries no cluster prefix.
+PROJECT_PROBE = re.compile(r'(instance|firewall|network|snapshot|forwarding-rule)/[a-z0-9][a-z0-9-]*\*|bigquery-table/[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*')
+VAR = re.compile(r'[a-z][a-z0-9_]*')
 with open(sys.argv[1]) as fh:
     catalog = json.load(fh)
+project = sys.argv[2] if len(sys.argv) > 2 else ''
+variables_path = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else os.path.join(os.path.dirname(sys.argv[1]), 'variables.tf')
+_lists = {}
+def listed(name):
+    # The list variable's default in variables.tf: the projects the fleet plants on.
+    if name not in _lists:
+        try:
+            text = open(variables_path).read()
+        except OSError as exc:
+            sys.exit(f'fleet catalog gates a role on {name!r} but {variables_path} cannot be read: {exc}')
+        block = re.search(r'variable \"' + name + r'\" \{(.*?)\n\}', text, re.S)
+        default = re.search(r'default\s*=\s*\[(.*?)\]', block.group(1), re.S) if block else None
+        if default is None:
+            sys.exit(f'fleet catalog gates a role on {name!r}, which {variables_path} declares with no list default')
+        _lists[name] = set(re.findall(r'\"([^\"]+)\"', default.group(1)))
+    return _lists[name]
 roles = catalog.get('roles') or {}
 slots = catalog.get('cluster_slots') or {}
 if not roles:
@@ -159,21 +207,35 @@ for role, spec in sorted(roles.items()):
     if not NAME.fullmatch(role):
         sys.exit(f'fleet catalog role {role!r} is not a lowercase-hyphen name')
     slot = spec.get('cluster_slot')
-    if slot not in slots:
+    project_scoped = slot is None
+    if not project_scoped and slot not in slots:
         sys.exit(f'fleet catalog role {role!r} names unknown cluster slot {slot!r}')
     namespace = spec.get('namespace')
     if namespace is not None and not NAME.fullmatch(str(namespace)):
         sys.exit(f'fleet catalog role {role!r} names a malformed namespace {namespace!r}')
+    if project_scoped and namespace is not None:
+        sys.exit(f'fleet catalog role {role!r} is project-scoped and names a namespace {namespace!r}')
     probes = spec.get('probes')
     if not isinstance(probes, list):
         sys.exit(f'fleet catalog role {role!r} declares no probes list')
+    if project_scoped and not probes:
+        sys.exit(f'fleet catalog role {role!r} is project-scoped and declares no probe')
+    shape = PROJECT_PROBE if project_scoped else PROBE
     for probe in probes:
-        if not isinstance(probe, str) or not PROBE.fullmatch(probe):
+        if not isinstance(probe, str) or not shape.fullmatch(probe):
             sys.exit(f'fleet catalog role {role!r} declares a malformed probe {probe!r}')
+    gate = spec.get('projects_var')
+    if gate is not None and not (isinstance(gate, str) and VAR.fullmatch(gate)):
+        sys.exit(f'fleet catalog role {role!r} names a malformed projects_var {gate!r}')
+    if gate and project and project not in listed(gate):
+        print(role, '!', '-', gate)
+        continue
+    if project_scoped:
+        slot = '-'
     if namespace:
         probes = [f'namespace/{namespace}'] + probes
     print(role, slot, namespace if namespace else '-', *probes)
-" "$1"
+" "$@"
 }
 
 # Is the object a probe names present on $1 right now? The role's namespace is
@@ -232,6 +294,74 @@ _fleet_probe_present() {
       return 1
       ;;
   esac
+}
+
+# Whether the BigQuery table or view $2 (<dataset>.<table>) exists in project
+# $1, read from the BigQuery API with gcloud's token, so the read is by
+# whichever identity gcloud runs as, an impersonated reader included. 0
+# present, 1 absent (the API's 404), 2 the read itself failed. The name comes
+# from the catalog, whose parser accepts only lowercase letters, digits and
+# underscores around one dot.
+_fleet_bigquery_table_present() {
+  local project="$1" name="$2" dataset table token status
+  dataset="${name%%.*}"
+  table="${name#*.}"
+  if ! token="$(gcloud auth print-access-token 2>/dev/null)" || [ -z "$token" ]; then
+    _FLEET_PROBE_ERR="could not mint an access token to read BigQuery"
+    return 2
+  fi
+  # The token reaches curl on its standard input, never on its command line.
+  status="$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
+    curl -sS -o /dev/null -w '%{http_code}' --max-time "$_FLEET_BIGQUERY_READ_TIMEOUT" -K - \
+      "${_FLEET_BIGQUERY_API}/projects/${project}/datasets/${dataset}/tables/${table}?fields=id" 2>/dev/null)" || status=""
+  case "$status" in
+    200) return 0 ;;
+    404) return 1 ;;
+    *)
+      _FLEET_PROBE_ERR="BigQuery tables.get ${dataset}.${table} answered HTTP ${status:-nothing}"
+      return 2
+      ;;
+  esac
+}
+
+# Is the Compute Engine object a project-scoped probe names present in project
+# $1 right now? The probe is `<kind>/<name-prefix>*`; it is present when the
+# project holds at least one object of that kind whose name starts with the
+# prefix. 0 present, 1 absent, 2 the list itself failed (a 403 says nothing
+# about the fixture). The kind and the prefix come from the catalog, whose
+# parser above accepts only lowercase names and hyphens, so neither can carry
+# a flag or a regular-expression metacharacter into the filter.
+_fleet_project_probe_present() {
+  local project="$1" probe="$2" kind prefix collection errors probe_rc
+  kind="${probe%%/*}"
+  if [ "$kind" = "$_FLEET_BIGQUERY_TABLE_KIND" ]; then
+    _fleet_bigquery_table_present "$project" "${probe#*/}"
+    return
+  fi
+  prefix="${probe#*/}"
+  prefix="${prefix%\*}"
+  case "$kind" in
+    instance) collection="instances" ;;
+    firewall) collection="firewall-rules" ;;
+    network) collection="networks" ;;
+    snapshot) collection="snapshots" ;;
+    forwarding-rule) collection="forwarding-rules" ;;
+    *)
+      _FLEET_PROBE_ERR="unknown project probe kind ${kind}"
+      return 2
+      ;;
+  esac
+  errors="$(mktemp)" || { _FLEET_PROBE_ERR="mktemp failed"; return 2; }
+  probe_rc=0
+  _FLEET_PROBE_OUT="$(gcloud compute "$collection" list --project "$project" \
+    --filter="name ~ ^${prefix}" --format='value(name)' 2>"$errors")" || probe_rc=$?
+  if [ "$probe_rc" -ne 0 ]; then
+    _FLEET_PROBE_ERR="$(cat "$errors")"
+    rm -f "$errors"
+    return 2
+  fi
+  rm -f "$errors"
+  [ -n "$_FLEET_PROBE_OUT" ]
 }
 
 # The leased project's seeded clusters, as "<slot>\t<name>\t<location>" lines, for
@@ -420,7 +550,7 @@ _fleet_refuse_opt_in_under_prow() {
 # An OAuth2 bearer token is a run of unreserved characters; anything else is
 # gcloud's stderr leaked into stdout.
 _fleet_bare_token() {
-  [ -n "$1" ] && ! printf '%s' "$1" | LC_ALL=C grep -q '[^A-Za-z0-9._~+/=-]'
+  [ -n "$1" ] && ! LC_ALL=C grep -q '[^A-Za-z0-9._~+/=-]' <<<"$1"
 }
 
 # Refuse to write kubeconfigs that would carry the caller's own credential.
@@ -496,8 +626,10 @@ write_fleet_kubeconfigs() {
   # A malformed catalog is a repository bug and fails the caller. An
   # unreachable cluster below is weather and does not.
   local rows slots
-  rows="$(_fleet_catalog_rows "$catalog")" || return 1
-  slots="$(printf '%s\n' "$rows" | awk '{print $2}' | sort -u)"
+  rows="$(_fleet_catalog_rows "$catalog" "$project" "${FLEET_VARIABLES:-}")" || return 1
+  # `-` is the slot of a project-scoped role and `!` a role this project does
+  # not plant by design; neither is a cluster slot.
+  slots="$(printf '%s\n' "$rows" | awk '$2 != "-" && $2 != "!" {print $2}' | sort -u)"
 
   # Rebuilt from scratch: a file left by a previous run is a credential for a
   # previous project, and pointing a check at the wrong project's fixture is
@@ -524,12 +656,12 @@ write_fleet_kubeconfigs() {
   # appended below as each slot resolves, never a missing slot record a
   # reader would take for an older runner or an uncatalogued role.
   printf 'project=%s\n' "$project" >"${dir}/.fleet-context"
-  printf '%s\n' "$rows" | awk 'NF >= 2 { printf "slot.%s=%s\n", $1, $2 }' >>"${dir}/.fleet-context"
+  printf '%s\n' "$rows" | awk 'NF >= 2 && $2 != "-" && $2 != "!" { printf "slot.%s=%s\n", $1, $2 }' >>"${dir}/.fleet-context"
   chmod 600 "${dir}/${_FLEET_MARKER}" "${dir}/.fleet-context"
 
   local slot cluster location slot_config listing discovered errors named
   local role namespace probe probes confirmed missing unreadable unreadable_why probe_rc
-  local written=0 unresolved=0 unplanted=0 found=0 labelled=0
+  local written=0 unresolved=0 unplanted=0 gated=0 found=0 labelled=0
   if ! listing="$(_fleet_list_seeded_clusters "$project")"; then
     echo "WARNING: could not list clusters in ${project}; every fleet check will report status=error" >&2
     listing=""
@@ -607,8 +739,58 @@ write_fleet_kubeconfigs() {
     done
   fi
 
+  local project_probes
   while read -r role slot namespace probes; do
     [ -n "$role" ] || continue
+    if [ "$slot" = "!" ]; then
+      # Not planted on this project by design: the fleet stack plants it only
+      # on the projects its `${probes}` list names. Nothing is probed, so its
+      # checks report status=error here, and the fixture-state scan reads it
+      # as not checked rather than absent.
+      echo "WARNING: fixture role '${role}' is not planted on project ${project} by design: the project is not in ${probes} (bench/tf/fleet/variables.tf), so it was not checked." >&2
+      gated=$((gated + 1))
+      continue
+    fi
+    if [ "$slot" = "-" ]; then
+      # A project-scoped role: Compute Engine objects no cluster carries, read
+      # with gcloud in the project, as the caller (on the CI health bot's scan,
+      # the reader account, which holds roles/compute.viewer for this). No
+      # kubeconfig: the role is published as `<role>.confirmed` alone, which
+      # hack/fleet-fixture-state.py reads as published for such a role. The
+      # probes go into an array with `read -a`, because `*` is a glob
+      # character and word splitting would expand it.
+      read -r -a project_probes <<<"$probes"
+      confirmed=""
+      missing=""
+      unreadable=""
+      unreadable_why=""
+      for probe in "${project_probes[@]}"; do
+        probe_rc=0
+        _fleet_project_probe_present "$project" "$probe" || probe_rc=$?
+        case $probe_rc in
+          0) confirmed+="${probe}"$'\n' ;;
+          1) missing+="${probe} " ;;
+          *)
+            unreadable+="${probe} "
+            unreadable_why="$(printf '%s' "$_FLEET_PROBE_ERR" | tail -n 1 | tr -d '\r')"
+            ;;
+        esac
+      done
+      if [ -n "$unreadable" ]; then
+        echo "WARNING: ${unreadable% } could not be read from project ${project} (${unreadable_why:-no error text}), so fixture role '${role}' could not be checked. Its checks will report status=error rather than blaming the run." >&2
+        unresolved=$((unresolved + 1))
+        continue
+      fi
+      if [ -n "$missing" ]; then
+        echo "WARNING: ${missing% } absent from project ${project}, so fixture role '${role}' was never planted (or has already been destroyed). Its checks will report status=error rather than blaming the run." >&2
+        unplanted=$((unplanted + 1))
+        continue
+      fi
+      printf '%s' "$confirmed" >"${dir}/${role}.confirmed"
+      chmod 600 "${dir}/${role}.confirmed"
+      written=$((written + 1))
+      continue
+    fi
     slot_config="${dir}/clusters/${slot}.kubeconfig"
     if [ ! -f "$slot_config" ]; then
       unresolved=$((unresolved + 1))
@@ -673,7 +855,7 @@ write_fleet_kubeconfigs() {
   done <<<"$rows"
 
   export BENCH_FLEET_KUBECONFIG_DIR="$dir"
-  echo "Seeded-fleet kubeconfigs: ${written} role(s) written to ${dir}, ${unresolved} on clusters that could not be resolved or reached, ${unplanted} whose fixtures were not present (project ${project})" >&2
+  echo "Seeded-fleet kubeconfigs: ${written} role(s) written to ${dir}, ${unresolved} on clusters that could not be resolved or reached, ${unplanted} whose fixtures were not present, ${gated} not planted on this project by design (project ${project})" >&2
   if [ -z "$sa" ]; then
     echo "WARNING: FLEET_READONLY_SA is unset, so these kubeconfigs carry the runner's own credential, which can WRITE to the shared fleet. See bench/tf/fleet/README.md, 'A read-only credential for evaluations'." >&2
   fi

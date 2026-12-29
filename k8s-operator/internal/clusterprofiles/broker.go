@@ -23,10 +23,13 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 
 	container "google.golang.org/api/container/v1"
 	"google.golang.org/api/option"
 	"k8s.io/client-go/rest"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
 const (
@@ -50,15 +53,28 @@ const (
 	// path on Host as a prefix).
 	brokerK8sPathFormat = "%s/v1/k8s/%s/%s/%s"
 
-	// ContainerAPIHost and PubsubAPIHost are the Google APIs the proxy's
-	// watcher route forwards to, named as the proxy's path names them.
-	ContainerAPIHost = "container.googleapis.com"
-	PubsubAPIHost    = "pubsub.googleapis.com"
+	// ContainerAPIHost, PubsubAPIHost and MonitoringAPIHost are the default
+	// commercial Google APIs the proxy's watcher route forwards to, named as
+	// the proxy's path names them.
+	ContainerAPIHost  = "container.googleapis.com"
+	PubsubAPIHost     = "pubsub.googleapis.com"
+	MonitoringAPIHost = "monitoring.googleapis.com"
+
+	// UniverseDomainEnv is the standard Google Cloud environment variable naming
+	// a custom universe domain (defaulting to DefaultUniverseDomain when unset).
+	UniverseDomainEnv     = agentv1alpha1.GoogleCloudUniverseDomainEnv
+	DefaultUniverseDomain = agentv1alpha1.DefaultUniverseDomain
+	commercialAPISuffix   = "." + DefaultUniverseDomain
 
 	// authorizationHeader and bearerScheme carry the projected ServiceAccount
 	// token the proxy authenticates this pod with.
 	authorizationHeader = "Authorization"
 	bearerScheme        = "Bearer "
+
+	// maxBrokerCacheEntries bounds the process-wide GKE container.Service cache
+	// so distinct broker endpoints, token files, or test http.DefaultTransport
+	// swaps cannot grow the map without bound.
+	maxBrokerCacheEntries = 64
 )
 
 // brokerSegment is what one project, location or cluster name must look like
@@ -82,6 +98,9 @@ type Broker struct {
 	// TokenFile is the projected ServiceAccount token. The kubelet rotates it
 	// in place, so it is read per request rather than once.
 	TokenFile string
+	// UniverseDomain is the Google Cloud API universe domain; empty or
+	// DefaultUniverseDomain ("googleapis.com") leaves commercial API hosts as-is.
+	UniverseDomain string
 }
 
 // BrokerFromEnv returns the proxy BrokerURLEnv and BrokerTokenFileEnv name, or
@@ -105,8 +124,50 @@ func BrokerFromEnv() (*Broker, error) {
 	if err != nil || !brokerSchemes[u.Scheme] || u.Host == "" {
 		return nil, fmt.Errorf("%s=%q is not an http(s) URL", BrokerURLEnv, base)
 	}
-	return &Broker{URL: base, TokenFile: tokenFile}, nil
+	rawUniverse := strings.TrimSpace(os.Getenv(UniverseDomainEnv))
+	universe := ""
+	if rawUniverse != "" {
+		normalized, ok := agentv1alpha1.NormalizeUniverseDomain(rawUniverse)
+		if !ok {
+			return nil, fmt.Errorf("%s=%q is not a valid universe domain: a DNS domain that is not under %s",
+				UniverseDomainEnv, rawUniverse, agentv1alpha1.DefaultUniverseDomain)
+		}
+		universe = normalized
+	}
+	return &Broker{URL: base, TokenFile: tokenFile, UniverseDomain: universe}, nil
 }
+
+// ResolveAPIHost maps a commercial <service>.googleapis.com host onto the
+// broker's configured UniverseDomain when set to a custom domain.
+func (b *Broker) ResolveAPIHost(apiHost string) string {
+	domain := strings.ToLower(strings.TrimSpace(b.UniverseDomain))
+	if domain == "" || domain == DefaultUniverseDomain {
+		return apiHost
+	}
+	if service, ok := strings.CutSuffix(apiHost, commercialAPISuffix); ok && service != "" {
+		return service + "." + domain
+	}
+	return apiHost
+}
+
+// WatcherGCPBaseURL returns the credential proxy's watcher GCP relay base URL
+// (ending with a trailing slash) for apiHost, resolved against the broker's
+// configured UniverseDomain.
+func (b *Broker) WatcherGCPBaseURL(apiHost string) string {
+	return fmt.Sprintf(brokerGCPPathFormat, b.URL, b.ResolveAPIHost(apiHost))
+}
+
+type brokerServiceKey struct {
+	url          string
+	tokenFile    string
+	resolvedHost string
+	base         *http.Transport
+}
+
+var (
+	brokerServicesMu sync.RWMutex
+	brokerServices   = make(map[brokerServiceKey]*container.Service)
+)
 
 // HTTPClient returns a client that sends the current projected token on every
 // request.
@@ -114,16 +175,61 @@ func (b *Broker) HTTPClient() *http.Client {
 	return &http.Client{Transport: &bearerFileTransport{path: b.TokenFile, base: http.DefaultTransport}}
 }
 
-// GoogleAPIOptions points a google.golang.org/api client at the proxy's route
-// for apiHost. WithHTTPClient alone already bypasses Application Default
-// Credentials (transport/http.NewClient returns the supplied client as is);
-// WithoutAuthentication states it, so a later option cannot bring ADC back.
-func (b *Broker) GoogleAPIOptions(apiHost string) []option.ClientOption {
+func (b *Broker) googleAPIOptionsFor(resolvedHost string, hc *http.Client) []option.ClientOption {
 	return []option.ClientOption{
-		option.WithEndpoint(fmt.Sprintf(brokerGCPPathFormat, b.URL, apiHost)),
-		option.WithHTTPClient(b.HTTPClient()),
+		option.WithEndpoint(fmt.Sprintf(brokerGCPPathFormat, b.URL, resolvedHost)),
+		option.WithHTTPClient(hc),
 		option.WithoutAuthentication(),
 	}
+}
+
+func sharedBrokerContainerService(ctx context.Context, b *Broker) (*container.Service, error) {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return container.NewService(ctx, b.GoogleAPIOptions(ContainerAPIHost)...)
+	}
+	resolvedHost := b.ResolveAPIHost(ContainerAPIHost)
+	key := brokerServiceKey{
+		url:          b.URL,
+		tokenFile:    b.TokenFile,
+		resolvedHost: resolvedHost,
+		base:         base,
+	}
+	brokerServicesMu.RLock()
+	svc := brokerServices[key]
+	brokerServicesMu.RUnlock()
+	if svc != nil {
+		return svc, nil
+	}
+
+	// Build the service against the captured base transport so a concurrent
+	// swap of http.DefaultTransport cannot populate key with a service bound to
+	// a different transport.
+	hc := &http.Client{Transport: &bearerFileTransport{path: b.TokenFile, base: base}}
+	svc, err := container.NewService(ctx, b.googleAPIOptionsFor(resolvedHost, hc)...)
+	if err != nil {
+		return nil, err
+	}
+	brokerServicesMu.Lock()
+	if existing := brokerServices[key]; existing != nil {
+		brokerServicesMu.Unlock()
+		return existing, nil
+	}
+	if len(brokerServices) >= maxBrokerCacheEntries {
+		clear(brokerServices)
+	}
+	brokerServices[key] = svc
+	brokerServicesMu.Unlock()
+	return svc, nil
+}
+
+// GoogleAPIOptions points a google.golang.org/api client at the proxy's route
+// for apiHost (resolved against b.UniverseDomain). WithHTTPClient alone already
+// bypasses Application Default Credentials (transport/http.NewClient returns
+// the supplied client as is); WithoutAuthentication states it, so a later
+// option cannot bring ADC back.
+func (b *Broker) GoogleAPIOptions(apiHost string) []option.ClientOption {
+	return b.googleAPIOptionsFor(b.ResolveAPIHost(apiHost), b.HTTPClient())
 }
 
 // ClientConfig addresses one fleet cluster's Kubernetes API through the
@@ -148,7 +254,7 @@ func (b *Broker) describeCluster(ctx context.Context, id Identity) (*container.C
 	if err := id.brokerSafe(); err != nil {
 		return nil, err
 	}
-	svc, err := container.NewService(ctx, b.GoogleAPIOptions(ContainerAPIHost)...)
+	svc, err := sharedBrokerContainerService(ctx, b)
 	if err != nil {
 		return nil, fmt.Errorf("GKE API client: %w", err)
 	}

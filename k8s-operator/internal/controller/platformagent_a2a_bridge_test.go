@@ -17,24 +17,31 @@ limitations under the License.
 package controller
 
 import (
+	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/memlimit"
 )
 
 func bridgeTestPod(agent *agentv1alpha1.PlatformAgent) corev1.PodTemplateSpec {
 	return buildPodTemplateSpec(agent, "h", "h", "h", "h", nil, renderOptions{})
 }
 
-// provisionedAgent is a next agent whose bus has been provisioned once, which
-// is when the rendered bridge enters the pod.
+// provisionedAgent is a next agent whose bus has been provisioned once. The
+// rendered bridge is in the pod before that too (#5962); tests use this for
+// the settled state.
 func provisionedAgent() *agentv1alpha1.PlatformAgent {
 	agent := a2aTestAgent()
 	setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
@@ -140,7 +147,7 @@ func TestANextInstallWithNoDeclaredBridgeGetsOne(t *testing.T) {
 // shipped default and what the next eval lane measures (hack/ci-deploy.sh sets
 // no A2A_BRIDGE_EXECUTOR): it carries no BRIDGE_EXECUTOR, and it keeps the
 // agent container's non-blank API_SERVER_KEY, which is what the bridge's
-// bridgeExecutor reads to pick api over its keyless cli fallback. The pod's
+// bridgeExecutor requires before it starts. The pod's
 // actual container is checked, not a2aRenderedBridgeSettings, so a copy that
 // dropped the key would show here even if the settings still listed it.
 func TestARenderedBridgeWithNoExecutorSettingRunsTheAPIExecutor(t *testing.T) {
@@ -151,37 +158,10 @@ func TestARenderedBridgeWithNoExecutorSettingRunsTheAPIExecutor(t *testing.T) {
 		t.Errorf("the rendered bridge sets %s=%q with no operator setting", a2aBridgeExecutorEnvVar, e.Value)
 	}
 	if key := env[a2aBridgeAPIServerKeyEnvVar]; strings.TrimSpace(key.Value) == "" && key.ValueFrom == nil {
-		t.Errorf("the rendered bridge has no %s, so the bridge would fall back to the cli executor", a2aBridgeAPIServerKeyEnvVar)
+		t.Errorf("the rendered bridge has no %s, so the bridge would refuse to start", a2aBridgeAPIServerKeyEnvVar)
 	}
 	if !a2aBridgeRunsAPIExecutor(b) {
-		t.Error("the operator reads the rendered bridge as a cli bridge, so it would render no activity hook for it")
-	}
-}
-
-// Under today nothing is rendered, which is also what ends the rollback
-// crash-loop: there is no bridge left behind to dial a torn-down bus.
-func TestATodayInstallGetsNoBridge(t *testing.T) {
-	// Provisioned first: on the pass that flips to today the CR still carries
-	// BusProvisioned (the end-of-pass status write removes it), so the mode
-	// check is the only thing keeping the bridge out.
-	agent := provisionedAgent()
-	agent.Spec.Mode = ptr.To("today")
-	if got := containersNamed(bridgeTestPod(agent), a2aBridgeContainerName); len(got) != 0 {
-		t.Errorf("a today install renders %d bridge containers", len(got))
-	}
-	agent.Spec.Mode = nil
-	if got := containersNamed(bridgeTestPod(agent), a2aBridgeContainerName); len(got) != 0 {
-		t.Errorf("an install with no mode renders %d bridge containers", len(got))
-	}
-}
-
-// Version skew freezes a running bus rather than tearing it down, so its
-// executor stays, like the agent container's own bus wiring.
-func TestVersionSkewKeepsTheRenderedBridge(t *testing.T) {
-	agent := provisionedAgent()
-	agent.Spec.Mode = ptr.To("later")
-	if got := containersNamed(bridgeTestPod(agent), a2aBridgeContainerName); len(got) != 1 {
-		t.Errorf("version skew renders %d bridge containers, want 1", len(got))
+		t.Error("the operator does not read the rendered bridge as an api bridge, so it would render no activity hook for it")
 	}
 }
 
@@ -207,15 +187,15 @@ func TestADeclaredBridgeWins(t *testing.T) {
 func TestTheOperatorSettingsReachTheRenderedBridge(t *testing.T) {
 	t.Setenv(a2aBridgeImageEnvVar, "registry.example/hermes-bridge:pinned")
 	t.Setenv(a2aBridgeConcurrencyOperatorEnvVar, "6")
-	t.Setenv(a2aBridgeExecutorOperatorEnvVar, "cli")
+	t.Setenv(a2aBridgeExecutorOperatorEnvVar, a2aBridgeExecutorAPI)
 	agent := provisionedAgent()
 	b := containersNamed(bridgeTestPod(agent), a2aBridgeContainerName)[0]
 	env := envIndex(b)
 	if b.Image != "registry.example/hermes-bridge:pinned" {
 		t.Errorf("image = %q, want the override", b.Image)
 	}
-	if env[a2aBridgeConcurrencyEnvVar].Value != "6" || env[a2aBridgeExecutorEnvVar].Value != "cli" {
-		t.Errorf("concurrency/executor = %q/%q, want 6/cli", env[a2aBridgeConcurrencyEnvVar].Value, env[a2aBridgeExecutorEnvVar].Value)
+	if env[a2aBridgeConcurrencyEnvVar].Value != "6" || env[a2aBridgeExecutorEnvVar].Value != a2aBridgeExecutorAPI {
+		t.Errorf("concurrency/executor = %q/%q, want 6/api", env[a2aBridgeConcurrencyEnvVar].Value, env[a2aBridgeExecutorEnvVar].Value)
 	}
 	if n := a2aBridgeConcurrency(agent); n != 6 {
 		t.Errorf("the TASKS budget reads %d workers, the bridge runs 6", n)
@@ -233,15 +213,16 @@ func TestARenderedBridgeAtItsDefaultIsBudgetedAtTheRenderedDefault(t *testing.T)
 	}
 }
 
-// Before the bus is provisioned the bridge has nothing to connect to and would
-// crash-loop the agent pod through bring-up, so it is withheld from the pod.
-// The TASKS budget counts it anyway, so the first provisioning Job is sized for
-// the bridge that will arrive and does not re-render when it does.
-func TestTheRenderedBridgeWaitsForTheBusButIsBudgetedFromTheStart(t *testing.T) {
+// The bridge is in the pod from the first render, before the bus is
+// provisioned: it waits for the bus instead of exiting, so the pod template
+// does not change when provisioning completes and a fresh install rolls the
+// agent once (#5962). The TASKS budget counts it from the start too, so the
+// first provisioning Job is sized for it and nothing re-renders.
+func TestTheRenderedBridgeIsInThePodAndBudgetedFromTheStart(t *testing.T) {
 	t.Setenv(a2aBridgeConcurrencyOperatorEnvVar, "6")
 	agent := a2aTestAgent()
-	if got := containersNamed(bridgeTestPod(agent), a2aBridgeContainerName); len(got) != 0 {
-		t.Errorf("the bridge is in the pod before the bus is provisioned (%d containers)", len(got))
+	if got := containersNamed(bridgeTestPod(agent), a2aBridgeContainerName); len(got) != 1 {
+		t.Errorf("before provisioning the pod has %d bridge containers, want 1", len(got))
 	}
 	if n := a2aBridgeConcurrency(agent); n != 6 {
 		t.Errorf("before provisioning the budget reads %d workers, want the 6 the bridge will run", n)
@@ -252,7 +233,37 @@ func TestTheRenderedBridgeWaitsForTheBusButIsBudgetedFromTheStart(t *testing.T) 
 		t.Errorf("after provisioning the pod has %d bridge containers, want 1", len(got))
 	}
 	if a2aProvisionScript(agent) != before {
-		t.Error("the provision script changed when the bridge arrived; the Job would re-render")
+		t.Error("the provision script changed when the bus was provisioned; the Job would re-render")
+	}
+}
+
+// A migration that changes the server count drops BusProvisioned so Ready
+// waits for the provision Job after it. The bridge stays in the pod through
+// the run, both legs and after Done until that Job completes: dropping it
+// rolled the agent pod out and back in on ka-next-4 (#4488 live run).
+func TestTheBridgeStaysInThePodThroughABusMigration(t *testing.T) {
+	for _, phase := range []busMigrationPhase{busMigrationShrinking, busMigrationConverting, busMigrationRestoring, busMigrationDone} {
+		agent := provisionedAgent()
+		want := containersNamed(bridgeTestPod(agent), a2aBridgeContainerName)
+		if len(want) != 1 {
+			t.Fatalf("a provisioned agent has %d bridge containers, want 1", len(want))
+		}
+		agent.Status.BusMigration = &agentv1alpha1.BusMigrationStatus{Leg: string(busMigrationGrow), RunID: "1-1", Phase: string(phase)}
+		meta.RemoveStatusCondition(&agent.Status.Conditions, busProvisionedConditionType)
+		pod := bridgeTestPod(agent)
+		if got := containersNamed(pod, a2aBridgeContainerName); len(got) != 1 {
+			t.Errorf("%s: the pod has %d bridge containers with BusProvisioned dropped by the run, want 1", phase, len(got))
+		}
+		if _, ok := envIndex(containersNamed(pod, a2aAgentContainerName)[0])[a2aActivitySecretEnvVar]; !ok {
+			t.Errorf("%s: the agent container lost %s with the bridge kept", phase, a2aActivitySecretEnvVar)
+		}
+	}
+	// A run given up waits, like a first bring-up, for the provision Job
+	// that recreates what it did not put back.
+	agent := a2aTestAgent()
+	agent.Status.BusMigration = &agentv1alpha1.BusMigrationStatus{Leg: string(busMigrationGrow), RunID: "1-1", Phase: string(busMigrationFailed), GivenUp: true}
+	if got := containersNamed(bridgeTestPod(agent), a2aBridgeContainerName); len(got) != 0 {
+		t.Errorf("a given-up run on an unprovisioned bus has %d bridge containers, want 0", len(got))
 	}
 }
 
@@ -398,10 +409,11 @@ func TestABridgeImageUnderAnotherNameWithNoConcurrencyStillWins(t *testing.T) {
 }
 
 // An executor value the bridge refuses would crash-loop the whole agent pod, so
-// the operator passes through only api or cli; anything else leaves the
-// shipped default to decide.
+// the operator passes through only api; anything else leaves the shipped
+// default to decide. That includes cli, which the bridge refuses at start now
+// that its image carries no Hermes.
 func TestAnUnknownExecutorSettingIsNotRendered(t *testing.T) {
-	for value, want := range map[string]string{"api": "api", "cli": "cli", "CLI": "", "subprocess": "", " cli": ""} {
+	for value, want := range map[string]string{"api": "api", "cli": "", "CLI": "", "subprocess": "", " cli": ""} {
 		t.Run(value, func(t *testing.T) {
 			t.Setenv(a2aBridgeExecutorOperatorEnvVar, value)
 			b := containersNamed(bridgeTestPod(provisionedAgent()), a2aBridgeContainerName)[0]
@@ -416,6 +428,51 @@ func TestAnUnknownExecutorSettingIsNotRendered(t *testing.T) {
 	}
 }
 
+// An operator still setting the retired cli executor says so where the
+// install's owner looks: a Warning Event on the PlatformAgent, with a fixed
+// message that names the setting and what runs instead. Unset, api, another
+// refused value, and a CR that declares its own bridge get none.
+func TestTheRetiredCliSettingIsAWarningEventOnThePlatformAgent(t *testing.T) {
+	declared := a2aTestAgent()
+	declared.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Sidecars: []corev1.Container{{Name: a2aBridgeContainerName, Image: "registry.example/declared-bridge:1"}}}
+	for _, tc := range []struct {
+		name, setting string
+		agent         *agentv1alpha1.PlatformAgent
+		want          bool
+	}{
+		{"cli", a2aBridgeExecutorRetiredCLI, a2aTestAgent(), true},
+		{"unset", "", a2aTestAgent(), false},
+		{"api", a2aBridgeExecutorAPI, a2aTestAgent(), false},
+		{"another refused value", "subprocess", a2aTestAgent(), false},
+		{"cli with a declared bridge", a2aBridgeExecutorRetiredCLI, declared, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(a2aBridgeExecutorOperatorEnvVar, tc.setting)
+			rec := record.NewFakeRecorder(4)
+			r := &PlatformAgentReconciler{Recorder: rec}
+			r.recordRetiredBridgeExecutor(tc.agent)
+			select {
+			case e := <-rec.Events:
+				if !tc.want {
+					t.Fatalf("an Event was written: %s", e)
+				}
+				for _, want := range []string{corev1.EventTypeWarning, reasonBridgeExecutorRetired, a2aBridgeExecutorOperatorEnvVar + "=cli", "runs the api executor"} {
+					if !strings.Contains(e, want) {
+						t.Errorf("Event %q does not carry %q", e, want)
+					}
+				}
+			default:
+				if tc.want {
+					t.Fatal("no Event was written")
+				}
+			}
+		})
+	}
+	// No recorder (the golden harness, most tests): nothing to write to, no panic.
+	t.Setenv(a2aBridgeExecutorOperatorEnvVar, a2aBridgeExecutorRetiredCLI)
+	(&PlatformAgentReconciler{}).recordRetiredBridgeExecutor(a2aTestAgent())
+}
+
 // An unreadable operator concurrency is reported in the provision script's
 // note against the operator setting, not against a CR sidecar.
 func TestTheProvisionNoteForAnUnreadableSettingNamesIt(t *testing.T) {
@@ -428,14 +485,21 @@ func TestTheProvisionNoteForAnUnreadableSettingNamesIt(t *testing.T) {
 
 // A refused executor value is recorded as logged, once per value, so the
 // typo shows up in the operator log instead of only as the bridge's start line.
-// Unset and the two accepted values are not refusals.
+// Unset and the accepted value are not refusals; the retired cli is one.
 func TestARefusedExecutorSettingIsLoggedOnce(t *testing.T) {
-	for _, v := range []string{"", a2aBridgeExecutorAPI, a2aBridgeExecutorCLI} {
+	for _, v := range []string{"", a2aBridgeExecutorAPI} {
 		t.Setenv(a2aBridgeExecutorOperatorEnvVar, v)
 		a2aRenderedBridgeExecutor()
 		if _, logged := a2aRefusedBridgeExecutors.Load(v); logged {
 			t.Errorf("%q was logged as refused", v)
 		}
+	}
+	t.Setenv(a2aBridgeExecutorOperatorEnvVar, a2aBridgeExecutorRetiredCLI)
+	if got := a2aRenderedBridgeExecutor(); got != "" {
+		t.Fatalf("the retired cli executor rendered %q", got)
+	}
+	if _, logged := a2aRefusedBridgeExecutors.Load(a2aBridgeExecutorRetiredCLI); !logged {
+		t.Error("the retired cli executor was not logged as refused")
 	}
 	t.Setenv(a2aBridgeExecutorOperatorEnvVar, "Cli-refused-once")
 	if got := a2aRenderedBridgeExecutor(); got != "" {
@@ -448,8 +512,9 @@ func TestARefusedExecutorSettingIsLoggedOnce(t *testing.T) {
 
 // The rendered bridge no longer copies the agent container's resources: that
 // doubled a next pod's requests and left it unschedulable on a cluster sized
-// for today (gke-labs#2748). With the defaults its requests are an eighth of
-// the agent container's or less.
+// for today (gke-labs#2748). With the defaults its requests are a quarter of
+// the agent container's or less (an eighth before the request was raised to
+// be livable under an Autopilot clamp).
 func TestTheRenderedBridgeDoesNotDoubleThePodsRequests(t *testing.T) {
 	pod := bridgeTestPod(provisionedAgent())
 	b := containersNamed(pod, a2aBridgeContainerName)[0]
@@ -459,8 +524,8 @@ func TestTheRenderedBridgeDoesNotDoubleThePodsRequests(t *testing.T) {
 		if agent.IsZero() {
 			t.Fatalf("the agent container requests no %s; the comparison is vacuous", name)
 		}
-		if bridge.MilliValue()*8 > agent.MilliValue() {
-			t.Errorf("the bridge requests %s %s, more than an eighth of the agent container's %s", bridge.String(), name, agent.String())
+		if bridge.MilliValue()*4 > agent.MilliValue() {
+			t.Errorf("the bridge requests %s %s, more than a quarter of the agent container's %s", bridge.String(), name, agent.String())
 		}
 	}
 	if err := a2aBridgeResourcesRefusal(a2aRenderedBridgeDefaultResources()); err != nil {
@@ -503,27 +568,32 @@ func TestTheBridgeResourcesSettingOverridesTheDefaults(t *testing.T) {
 	}
 }
 
-// A cli bridge runs a hermes chat per task, which the api defaults can't hold.
-// An install that pinned cli before A2A_BRIDGE_RESOURCES existed keeps the copy
-// of the agent container's resources it had, so the upgrade changes nothing;
-// so does one whose override can't be used. A usable override still wins.
-func TestACLIBridgeWithoutAnOverrideKeepsTheAgentsResources(t *testing.T) {
-	t.Setenv(a2aBridgeExecutorOperatorEnvVar, a2aBridgeExecutorCLI)
+// An operator that still sets the retired cli executor renders the api bridge
+// at the api size. It used to copy the agent container's resources for a
+// bridge that ran a hermes chat per task; the rendered bridge runs none, so
+// the copy would only double the pod's requests again (gke-labs#2748). An
+// override the operator can't use changes nothing, and a usable one still wins.
+func TestAnOperatorStillSettingCliRendersTheAPIBridgeAtItsOwnSize(t *testing.T) {
+	t.Setenv(a2aBridgeExecutorOperatorEnvVar, a2aBridgeExecutorRetiredCLI)
 	for name, value := range map[string]string{"unset": "", "unusable": `{"limits":{"foo":"1"}}`} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(a2aBridgeResourcesOperatorEnvVar, value)
-			pod := bridgeTestPod(provisionedAgent())
-			b := containersNamed(pod, a2aBridgeContainerName)[0]
-			agentC := containersNamed(pod, "platform-agent")[0]
-			if !reflect.DeepEqual(b.Resources, agentC.Resources) {
-				t.Errorf("a cli bridge with the override %s got %+v, want the agent container's %+v", name, b.Resources, agentC.Resources)
+			b := containersNamed(bridgeTestPod(provisionedAgent()), a2aBridgeContainerName)[0]
+			if !reflect.DeepEqual(b.Resources, a2aRenderedBridgeDefaultResources()) {
+				t.Errorf("with the cli setting and the override %s the bridge got %+v, want the api defaults", name, b.Resources)
+			}
+			if e, ok := envIndex(b)[a2aBridgeExecutorEnvVar]; ok {
+				t.Errorf("the rendered bridge sets %s=%q, which the bridge refuses at start", a2aBridgeExecutorEnvVar, e.Value)
+			}
+			if !a2aBridgeRunsAPIExecutor(b) {
+				t.Error("the operator does not read the rendered bridge as an api bridge")
 			}
 		})
 	}
 	t.Setenv(a2aBridgeResourcesOperatorEnvVar, `{"requests":{"memory":"2Gi"},"limits":{"memory":"5Gi"}}`)
 	b := containersNamed(bridgeTestPod(provisionedAgent()), a2aBridgeContainerName)[0]
 	if q := b.Resources.Limits[corev1.ResourceMemory]; q.String() != "5Gi" {
-		t.Errorf("a cli bridge with a usable override has a memory limit of %s, want the override's 5Gi", q.String())
+		t.Errorf("with a usable override the bridge has a memory limit of %s, want the override's 5Gi", q.String())
 	}
 }
 
@@ -568,6 +638,25 @@ func TestAPluginsAPIServerKeyDoesNotReachTheBridge(t *testing.T) {
 				t.Errorf("the bridge got %+v, want the api defaults", b.Resources)
 			}
 		})
+	}
+}
+
+// The bridge's debugging switch for error text on TASKS is never on by
+// configuration: an AgentPlugin's env that sets it reaches the agent container
+// but not the bridge, and the bridge's own "false" also beats an envFrom key.
+func TestAPluginCannotTurnOnTheBridgesErrorText(t *testing.T) {
+	c := containersNamed(bridgeTestPod(provisionedAgent()), "platform-agent")[0].DeepCopy()
+	c.Env = append(c.Env, corev1.EnvVar{Name: a2aBridgeDebugErrorTextEnvVar, Value: "true"})
+	c.EnvFrom = append(c.EnvFrom, corev1.EnvFromSource{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "plugin-env"}}})
+	b := buildA2ABridgeContainer(provisionedAgent(), *c)
+	var got []corev1.EnvVar
+	for _, e := range b.Env {
+		if e.Name == a2aBridgeDebugErrorTextEnvVar {
+			got = append(got, e)
+		}
+	}
+	if len(got) != 1 || got[0].Value != "false" || got[0].ValueFrom != nil {
+		t.Errorf("the bridge's %s = %+v, want its own \"false\" once", a2aBridgeDebugErrorTextEnvVar, got)
 	}
 }
 
@@ -617,4 +706,172 @@ func TestTheBusyNoticeThresholdIsTheBridgeWorkerCount(t *testing.T) {
 			t.Errorf("threshold with override %q = %q, want the worker count 3", bad, got)
 		}
 	}
+}
+
+// The rendered bridge is sized for GKE Autopilot without Pod bursting, which
+// sets each limit to its request: the pinned pair, the requests inside the 1
+// to 6.5 GiB per vCPU band Autopilot admits unchanged, and the memory limit
+// handed to the binary through the Downward API from the container's own
+// limits.memory, so the bridge's Go soft limit follows whichever figure the
+// cluster admitted. The reference names no container, so it reads the
+// bridge's limit and not the agent container's.
+func TestTheRenderedBridgeIsSizedForAnAutopilotClamp(t *testing.T) {
+	b := containersNamed(bridgeTestPod(provisionedAgent()), a2aBridgeContainerName)[0]
+	want := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("250m"),
+			corev1.ResourceMemory: resource.MustParse("512Mi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("1"),
+			corev1.ResourceMemory: resource.MustParse("1Gi"),
+		},
+	}
+	if !reflect.DeepEqual(b.Resources, want) {
+		t.Errorf("resources = %+v, want %+v", b.Resources, want)
+	}
+	if err := autopilotRequestsBandCheck(b.Resources); err != nil {
+		t.Error(err)
+	}
+
+	var refs []*corev1.ResourceFieldSelector
+	for _, e := range b.Env {
+		if e.Name == a2aBridgeMemoryLimitEnvVar {
+			if e.ValueFrom == nil {
+				t.Fatalf("%s = %q, want a resourceFieldRef", e.Name, e.Value)
+			}
+			refs = append(refs, e.ValueFrom.ResourceFieldRef)
+		}
+	}
+	if len(refs) != 1 || refs[0] == nil || refs[0].Resource != "limits.memory" || refs[0].ContainerName != "" {
+		t.Errorf("%s = %+v, want exactly one resourceFieldRef to this container's limits.memory", a2aBridgeMemoryLimitEnvVar, refs)
+	}
+}
+
+// An agent container that carries BRIDGE_MEMORY_LIMIT_BYTES of its own (a
+// plugin's env, a hand-set value) does not reach the bridge: the bridge's
+// own Downward API reference is the one entry, so the soft limit is read from
+// the bridge's container and not from a number someone wrote.
+func TestAnAgentsMemoryLimitVariableDoesNotReachTheBridge(t *testing.T) {
+	agentC := containersNamed(bridgeTestPod(provisionedAgent()), a2aAgentContainerName)[0]
+	agentC.Env = append(agentC.Env, corev1.EnvVar{Name: a2aBridgeMemoryLimitEnvVar, Value: "1"})
+	b := buildA2ABridgeContainer(provisionedAgent(), agentC)
+	var got []corev1.EnvVar
+	for _, e := range b.Env {
+		if e.Name == a2aBridgeMemoryLimitEnvVar {
+			got = append(got, e)
+		}
+	}
+	if len(got) != 1 || got[0].ValueFrom == nil || got[0].ValueFrom.ResourceFieldRef == nil {
+		t.Errorf("the bridge's %s = %+v, want the bridge's own resourceFieldRef once", a2aBridgeMemoryLimitEnvVar, got)
+	}
+	if slices.ContainsFunc(b.Env, func(e corev1.EnvVar) bool { return e.Name == a2aBridgeMemoryLimitEnvVar && e.Value == "1" }) {
+		t.Error("the agent's hand-set value reached the bridge")
+	}
+}
+
+// GOMEMLIMIT is applied by the Go runtime before main, ahead of the limit the
+// bridge derives from its own container, and the agent container's env is
+// assembled from the plugins' spec.Env: a plugin's GOMEMLIMIT on the Python
+// agent must not become the bridge's soft limit. Only the env channel is
+// filtered by name; EnvFrom is copied as the agent's.
+func TestAnAgentsGoMemLimitDoesNotReachTheBridge(t *testing.T) {
+	agentC := containersNamed(bridgeTestPod(provisionedAgent()), a2aAgentContainerName)[0]
+	agentC.Env = append(agentC.Env, corev1.EnvVar{Name: memlimit.GoMemLimitEnv, Value: "1"})
+	b := buildA2ABridgeContainer(provisionedAgent(), agentC)
+	if slices.ContainsFunc(b.Env, func(e corev1.EnvVar) bool { return e.Name == memlimit.GoMemLimitEnv }) {
+		t.Errorf("the agent's %s reached the bridge, where the runtime would apply it over the derived limit", memlimit.GoMemLimitEnv)
+	}
+	if !slices.ContainsFunc(b.Env, func(e corev1.EnvVar) bool {
+		return e.Name == a2aBridgeMemoryLimitEnvVar && e.ValueFrom != nil && e.ValueFrom.ResourceFieldRef != nil
+	}) {
+		t.Errorf("the bridge's %s resourceFieldRef is missing; the derived limit has nothing to read", a2aBridgeMemoryLimitEnvVar)
+	}
+}
+
+// A bridge declared on the CR binds its pre-created intake durable as the
+// rendered one does (#4173): the bridge principal is refused creating it, so
+// without the flag it would wait out its bind window and exit. Another
+// sidecar gets nothing.
+func TestADeclaredBridgeBindsThePreCreatedIntake(t *testing.T) {
+	got := a2aExecutorSidecarEnv([]corev1.Container{
+		{Name: a2aBridgeContainerName, Image: "example.com/hermes-bridge:v1",
+			Env: []corev1.EnvVar{{Name: a2aBridgeDurablePrecreatedEnvVar, Value: "false"}}},
+		{Name: "log-shipper", Image: "example.com/fluent-bit:v1"},
+	})
+	value := func(c corev1.Container) (string, bool) {
+		for _, e := range c.Env {
+			if e.Name == a2aBridgeDurablePrecreatedEnvVar {
+				return e.Value, true
+			}
+		}
+		return "", false
+	}
+	if v, ok := value(got[0]); !ok || v != "true" {
+		t.Errorf("the declared bridge's %s = %q (set %v), want \"true\"", a2aBridgeDurablePrecreatedEnvVar, v, ok)
+	}
+	if v, ok := value(got[1]); ok {
+		t.Errorf("a sidecar that isn't the bridge got %s=%q", a2aBridgeDurablePrecreatedEnvVar, v)
+	}
+}
+
+// TestTheBridgeIsToldTheChannelsAnIncidentMayName: the rendered bridge names
+// the CR's Slack and Google Chat home channels and the projected learned
+// Slack and Google Chat homes' files, which an incident write must name before the bridge
+// stores it (a2a/hermes-bridge/report_incident.go); with no chat armed it
+// names none, and an inherited copy of any of them is dropped.
+func TestTheBridgeIsToldTheChannelsAnIncidentMayName(t *testing.T) {
+	envOf := func(env []corev1.EnvVar) map[string]string {
+		out := map[string]string{}
+		for _, e := range env {
+			out[e.Name] = e.Value
+		}
+		return out
+	}
+	got := envOf(a2aBridgeIncidentEnv(chatAgent()))
+	want := map[string]string{
+		a2aBridgeIncidentSlackHomeEnvVar: "C0SEEDED",
+		a2aBridgeIncidentSlackFileEnvVar: agentChatHomeDir + "/" + homeChannelProjectionKey,
+		a2aBridgeIncidentGchatHomeEnvVar: "spaces/SEEDED",
+		a2aBridgeIncidentGchatFileEnvVar: agentChatHomeDir + "/" + homeChannelProjectionGchatKey,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("incident env = %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	if env := a2aBridgeIncidentEnv(a2aTestAgent()); len(env) != 0 {
+		t.Errorf("an install with no chat names %v", env)
+	}
+	for _, name := range []string{a2aBridgeIncidentSlackHomeEnvVar, a2aBridgeIncidentGchatHomeEnvVar, a2aBridgeIncidentSlackFileEnvVar, a2aBridgeIncidentGchatFileEnvVar} {
+		if !a2aBridgeDroppedAgentEnv[name] {
+			t.Errorf("%s inherited from the agent container would reach the bridge", name)
+		}
+	}
+}
+
+// autopilotRequestsBandCheck says whether the requests pair sits in the band
+// GKE Autopilot admits unchanged (autopilotMinMemoryBytesPerVCPU to
+// autopilotMaxMemoryBytesPerVCPU per vCPU), and whether each request is at
+// or under its limit, so a no-burst clamp of the limits onto the requests
+// leaves a pod the manifest describes.
+func autopilotRequestsBandCheck(r corev1.ResourceRequirements) error {
+	cpu, mem := r.Requests.Cpu(), r.Requests.Memory()
+	if cpu.IsZero() || mem.IsZero() {
+		return fmt.Errorf("requests = %+v, want both cpu and memory set", r.Requests)
+	}
+	perVCPU := mem.Value() * 1000 / cpu.MilliValue()
+	if perVCPU < autopilotMinMemoryBytesPerVCPU || perVCPU > autopilotMaxMemoryBytesPerVCPU {
+		return fmt.Errorf("requests %s CPU and %s memory are %.2f GiB per vCPU, outside the %d to %.1f GiB per vCPU GKE Autopilot admits unchanged",
+			cpu, mem, float64(perVCPU)/float64(bytesPerGiB), autopilotMinMemoryBytesPerVCPU/bytesPerGiB, float64(autopilotMaxMemoryBytesPerVCPU)/float64(bytesPerGiB))
+	}
+	for name, req := range r.Requests {
+		if lim, ok := r.Limits[name]; ok && req.Cmp(lim) > 0 {
+			return fmt.Errorf("the %s request %s is above its limit %s", name, req.String(), lim.String())
+		}
+	}
+	return nil
 }

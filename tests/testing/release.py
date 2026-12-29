@@ -2,6 +2,8 @@
 
 import pathlib
 import re
+import shutil
+import tempfile
 
 from tests.testing.common import (
     INVALID_GA_RELEASE_TAGS,
@@ -16,15 +18,26 @@ MOCK_REQUIRED_RELEASE_IMAGES = [
     "k8s-operator",
     "platform-agent",
     "credential-proxy",
+    "kube-proxy",
+    "k8s-api-proxy",
+    "github-token-minter",
     "agent-sandbox",
-    "replay-proxy",
     "pubsub-platform",
     "gke-stockout-investigator",
     "a2a-gateway",
     "a2a-worker",
+    "persona-cluster",
+    "persona-tse",
+    "persona-fleet-audit",
+    "persona-helpers",
+    "persona-helpers-cluster",
+    "persona-project-planner",
+    "persona-triage",
     "a2a-authcallout",
     "a2a-verifier",
-    "a2a-console",
+    "a2a-dispatcher",
+    "a2a-tools",
+    "a2a-teams-inbound",
     "hermes-bridge",
     "web-console",
 ]
@@ -45,6 +58,7 @@ MOCK_GROWN_RELEASE_IMAGES = MOCK_REQUIRED_RELEASE_IMAGES + ["backported-image"]
 # `required_release_images_in_text` in common.sh mirrors: one copy here, so
 # the wiring test and the pin test in test_release_common.py cannot drift.
 REQUIRED_RELEASE_IMAGES_BLOCK_RE = re.compile(r"REQUIRED_RELEASE_IMAGES=\((.*?)\)", re.S)
+RETIRED_RELEASE_IMAGES_BLOCK_RE = re.compile(r"RETIRED_RELEASE_IMAGES=\((.*?)\)", re.S)
 REQUIRED_RELEASE_IMAGES_ENTRY_RE = re.compile(r"^\s*\"([^\"\s]+)\"\s*$", re.M)
 REQUIRED_RELEASE_IMAGES_PATH = "scripts/release/common.sh"
 # The Linux default pipe capacity. The real common.sh is larger than this and
@@ -72,6 +86,18 @@ def parse_required_release_images(common_sh_text):
     if not required:
         raise ValueError("REQUIRED_RELEASE_IMAGES is empty")
     return required
+
+
+def parse_retired_release_images(common_sh_text):
+    """The names RETIRED_RELEASE_IMAGES lists in a common.sh text, in order (empty if absent)."""
+    block = RETIRED_RELEASE_IMAGES_BLOCK_RE.search(common_sh_text)
+    if block is None:
+        return []
+    entries = [line for line in block.group(1).splitlines() if line.strip()]
+    retired = REQUIRED_RELEASE_IMAGES_ENTRY_RE.findall(block.group(1))
+    if len(set(retired)) != len(entries):
+        raise ValueError("an entry of RETIRED_RELEASE_IMAGES was not read (unquoted, two on one line, or a duplicate)")
+    return retired
 
 
 def write_required_release_images(repo_dir, images, larger_than=0):
@@ -263,12 +289,12 @@ def create_mock_ghcr_curl_binary(
     list would leave that header untested — deleting it from common.sh is a
     change that breaks every real probe and no fake one.
 
-    `manifest_status` is the exit code of the boolean probe's `curl -f` call
-    (1 for a missing image). `ghcr_image_status` asks with `-w '%{http_code}'`
-    instead; that call prints `manifest_http_status` (defaulting to 200 when
-    `manifest_status` is 0 and 404 otherwise) and exits 0, and `token_exit`
-    makes the token call fail, which is how a registry that cannot be asked is
-    staged.
+    Both `ghcr_image_status` and `registry_image_exists` (which delegates to
+    it) probe manifests with `-w '%{http_code}'`, so a manifest call must
+    carry that format flag and prints `manifest_http_status` (defaulting to
+    200 when `manifest_status` is 0 and 404 otherwise) while exiting 0.
+    `token_exit` makes the token call fail, which is how a registry that
+    cannot be asked is staged.
     """
     if manifest_http_status is None:
         manifest_http_status = 200 if manifest_status == 0 else 404
@@ -286,6 +312,85 @@ case "$*" in
     printf '%s' '{token_response}'; exit 0 ;;
 esac
 for required in '/v2/' '/manifests/' 'Authorization: Bearer ' \\
+  'Accept: application/vnd.oci.image.index.v1+json' '%{{http_code}}'; do
+  case "$*" in
+    *"$required"*) ;;
+    *)
+      echo "mock curl: manifest probe missing '$required': $*" >&2
+      exit {MOCK_GHCR_CURL_UNEXPECTED_EXIT}
+      ;;
+  esac
+done
+printf '%s' '{manifest_http_status}'
+exit 0
+"""
+    )
+    curl_path.chmod(0o755)
+    return curl_path, log_path
+
+
+MOCK_AR_REGISTRY_PREFIX = "us-docker.pkg.dev/mock-project/mock-candidates"
+# A second registry a release is published to, beside the default one.
+MOCK_ADDITIONAL_RELEASE_REGISTRY_PREFIX = "us-docker.pkg.dev/mock-release-project/mock-release"
+MOCK_AR_ACCESS_TOKEN = "mock-google-access-token"
+MOCK_AR_CURL_LOG = "ar_curl.log"
+MOCK_AR_CURL_STDIN_LOG = "ar_curl_stdin.log"
+
+
+def create_mock_gcloud_token_binary(bin_dir, token=MOCK_AR_ACCESS_TOKEN, exit_code=0):
+    """Creates a mock gcloud answering `gcloud auth print-access-token` and nothing else.
+
+    `token=""` is an identity with no credential and `exit_code` a gcloud that
+    fails outright: the two ways common.sh's Artifact Registry probe ends up
+    with no token to ask with.
+    """
+    bin_path = pathlib.Path(bin_dir)
+    bin_path.mkdir(parents=True, exist_ok=True)
+    gcloud_path = bin_path / "gcloud"
+    gcloud_path.write_text(
+        f"""#!/bin/sh
+if [ "$*" != "auth print-access-token" ]; then
+  echo "mock gcloud: unexpected arguments: $*" >&2
+  exit {MOCK_GHCR_CURL_UNEXPECTED_EXIT}
+fi
+printf '%s' '{token}'
+exit {exit_code}
+"""
+    )
+    gcloud_path.chmod(0o755)
+    return gcloud_path
+
+
+def create_mock_ar_curl_binary(bin_dir, manifest_http_status=200, curl_exit=0):
+    """Creates a mock curl answering common.sh's Artifact Registry probe.
+
+    Like the GHCR mock it asserts the request rather than answering anything:
+    the call has to carry `/v2/<repo>/manifests/<ref>`, the OCI `Accept`
+    header, and `-H @-`, and its argv must hold no bearer token, because the
+    token is a live Google credential there and argv is readable by any
+    process on the machine. What arrived on stdin is written to its own log
+    for the test to read. `manifest_http_status` is what `-w '%{http_code}'`
+    prints; `curl_exit` is a registry that could not be reached.
+
+    Returns (curl path, argv log path, stdin log path).
+    """
+    bin_path = pathlib.Path(bin_dir)
+    bin_path.mkdir(parents=True, exist_ok=True)
+    curl_path = bin_path / "curl"
+    log_path = bin_path / MOCK_AR_CURL_LOG
+    stdin_log_path = bin_path / MOCK_AR_CURL_STDIN_LOG
+
+    curl_path.write_text(
+        f"""#!/bin/sh
+echo "mock curl: $*" >> "{log_path}"
+cat >> "{stdin_log_path}"
+case "$*" in
+  *'Bearer '*)
+    echo "mock curl: the access token is in argv: $*" >&2
+    exit {MOCK_GHCR_CURL_UNEXPECTED_EXIT}
+    ;;
+esac
+for required in '/v2/' '/manifests/' '-H @-' \\
   'Accept: application/vnd.oci.image.index.v1+json'; do
   case "$*" in
     *"$required"*) ;;
@@ -295,18 +400,21 @@ for required in '/v2/' '/manifests/' 'Authorization: Bearer ' \\
       ;;
   esac
 done
-case "$*" in
-  *'%{{http_code}}'*) printf '%s' '{manifest_http_status}'; exit 0 ;;
-esac
-exit {manifest_status}
+if [ {curl_exit} -ne 0 ]; then exit {curl_exit}; fi
+printf '%s' '{manifest_http_status}'
+exit 0
 """
     )
     curl_path.chmod(0o755)
-    return curl_path, log_path
+    return curl_path, log_path, stdin_log_path
 
 
-def create_mock_cosign_binary(bin_dir, log_file=None, fail_sign=False):
-    """Creates a mock cosign CLI supporting sign commands."""
+def create_mock_cosign_binary(bin_dir, log_file=None, fail_sign=False, fail_sign_matching=""):
+    """Creates a mock cosign CLI supporting sign commands.
+
+    `fail_sign_matching` fails only a call whose last argument (the file or
+    image signed) contains it; every other call signs.
+    """
     bin_path = pathlib.Path(bin_dir)
     bin_path.mkdir(parents=True, exist_ok=True)
     cosign_path = bin_path / "cosign"
@@ -314,6 +422,10 @@ def create_mock_cosign_binary(bin_dir, log_file=None, fail_sign=False):
     exit_code = 1 if fail_sign else 0
     content = f"""#!/bin/sh
 echo "mock cosign: $@" >> "{log_path}"
+for last in "$@"; do :; done
+if [ -n "{fail_sign_matching}" ]; then
+  case "$last" in *"{fail_sign_matching}"*) exit 1 ;; esac
+fi
 if [ {exit_code} -eq 0 ]; then
   bundle_flag=0
   for arg in "$@"; do
@@ -332,8 +444,35 @@ exit {exit_code}
     return cosign_path, log_path
 
 
-def create_mock_gh_binary(bin_dir, log_file=None, existing_releases=()):
-    """Creates a mock gh CLI supporting release view and create commands."""
+def empty_vex_statements_file(test):
+    """A statements source with no entry, removed when `test` ends.
+
+    The release scripts read scripts/release/openvex_statements.json unless
+    VEX_STATEMENTS_FILE names another file. A test of anything else names this
+    one, so an assessment a maintainer adds to the real file does not send
+    that test to a registry for a digest.
+    """
+    temp_dir = tempfile.TemporaryDirectory()
+    test.addCleanup(temp_dir.cleanup)
+    path = pathlib.Path(temp_dir.name) / "openvex_statements.json"
+    path.write_text('{"statements": []}\n')
+    return str(path)
+
+
+def link_python3(bin_dir):
+    """Adds python3 to a minimal tools directory: the OpenVEX steps of the release scripts run it."""
+    link = pathlib.Path(bin_dir) / "python3"
+    if not link.exists():
+        link.symlink_to(shutil.which("python3"))
+    return bin_dir
+
+
+def create_mock_gh_binary(bin_dir, log_file=None, existing_releases=(), notes_copy=None):
+    """Creates a mock gh CLI supporting release view and create commands.
+
+    `notes_copy` is a path `release create` copies its --notes-file to: the
+    file is the caller's temporary one and is gone when the script returns.
+    """
     bin_path = pathlib.Path(bin_dir)
     bin_path.mkdir(parents=True, exist_ok=True)
     gh_path = bin_path / "gh"
@@ -349,6 +488,13 @@ if [ "$1" = "release" ] && [ "$2" = "view" ]; then
   exit 1
 fi
 if [ "$1" = "release" ] && [ "$2" = "create" ]; then
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--notes-file" ] && [ -n "{notes_copy or ''}" ]; then
+      cp "$arg" "{notes_copy or ''}"
+    fi
+    prev="$arg"
+  done
   exit 0
 fi
 if [ "$1" = "release" ] && [ "$2" = "upload" ]; then
@@ -478,6 +624,205 @@ exit 0
     return git_path, log_path
 
 
+# What the mock go and the mock go-licenses it builds write, for the tests of
+# the license notices (create_mock_go_binary).
+GO_LICENSES_PACKAGE = "github.com/google/go-licenses/v2"
+MOCK_GO_LICENSES_LOG = "go-licenses.log"
+MOCK_GO_LICENSE_TEXT = "mock Go LICENSE\n"
+MOCK_GO_PATENTS_TEXT = "mock Go PATENTS\n"
+MOCK_DEPENDENCY_MODULE = "example.com/dependency"
+# The source of that module, in the directory of the mock go: `go list` names
+# it. Beside the LICENSE that the mock go-licenses saves, it holds a second
+# license file, notice files, and files that are not license files.
+MOCK_DEPENDENCY_SOURCE = "mock-module"
+MOCK_DEPENDENCY_LICENSE_FILES = {
+    "LICENSE.libyaml": "mock license of the code from another project\n",
+    "NOTICE": "mock NOTICE\n",
+    "PATENTS": "mock PATENTS\n",
+    "AUTHORS": "mock AUTHORS\n",
+    "COPYING.LESSER": "mock COPYING.LESSER\n",
+    "UNLICENSE": "mock UNLICENSE\n",
+    "LICENCE": "mock LICENCE\n",
+    "COPYRIGHT": "mock COPYRIGHT\n",
+    # A name with an extension that only starts like one of code or data.
+    "LICENSE.special": "mock LICENSE.special\n",
+}
+# The extensions of code or data, as hack/licenses/notices.sh lists them.
+MOCK_NOT_TEXT_EXTENSIONS = ("go", "s", "c", "h", "js", "cjs", "mjs", "ts", "json", "html", "htm", "css", "xml", "yml", "yaml")
+MOCK_DEPENDENCY_OTHER_FILES = (
+    "README.md",
+    "CONTRIBUTORS",
+    "MIT-LICENSE",
+    "copyright_test.go",
+    "license.YML",
+    "NOTICE.html",
+    *(f"license.{extension}" for extension in MOCK_NOT_TEXT_EXTENSIONS),
+)
+# A module nested in MOCK_DEPENDENCY_MODULE, with its own source directory,
+# LICENSE text and PATENTS. The mock module still has a package below the
+# nested module's path, as a module does that had the directory before it
+# became a module.
+MOCK_NESTED_MODULE = f"{MOCK_DEPENDENCY_MODULE}/nested"
+MOCK_NESTED_SOURCE = "mock-nested-module"
+MOCK_NESTED_LICENSE_TEXT = "license of the nested module\n"
+MOCK_NESTED_PATENTS_TEXT = "PATENTS of the nested module\n"
+# The packages `go list` names: of the mock module (the last has the name of
+# one of its license files in its path), then of the nested module.
+MOCK_DEPENDENCY_PACKAGES = ("internal/pkg", "nested/old", "AUTHORS/pkg")
+MOCK_NESTED_PACKAGES = ("pkg",)
+# Read by the mock go-licenses: the directories under --save_path, separated
+# by spaces, that `save` writes the LICENSE to (default: MOCK_DEPENDENCY_MODULE),
+# as go-licenses names a library for the packages it has, not for its module.
+MOCK_LIBRARY_ENV = "MOCK_GO_LICENSES_LIBRARY"
+# Read by the mock go: the text of the LICENSE in the module's source
+# (default: the text the mock go-licenses saves).
+MOCK_SOURCE_LICENSE_ENV = "MOCK_GO_MODULE_LICENSE"
+# Read by the mock go: the lines `go list` prints in place of its own.
+MOCK_GO_LIST_ENV = "MOCK_GO_LIST"
+
+
+def create_mock_go_binary(bin_dir, log_file=None, fail_build=False, fail_build_matching=None, fail_license_matching=None):
+    """Creates a mock go CLI whose `build -o <path>` writes a placeholder binary.
+
+    Each call logs its GOOS/GOARCH/CGO_ENABLED and arguments, so a test can read
+    which platforms were built and with which flags. fail_build fails every
+    build; fail_build_matching, a shell case pattern matched against
+    "<GOOS>/<GOARCH> <arguments>", fails only the builds it matches.
+
+    A build of go-licenses writes a mock of it instead, which
+    hack/licenses/notices.sh can run: it logs each call to go-licenses.log
+    beside the go log, `save` writes one dependency's LICENSE naming the
+    platform under --save_path (and, like the real one, refuses a path that
+    exists), and fail_license_matching, a pattern matched like
+    fail_build_matching, makes the calls it matches report a license that is
+    not allowed. `go env GOROOT` prints a directory holding a LICENSE and a
+    PATENTS file. `go list` prints, as notices.sh asks for them, the import
+    path, the directory and the module directory of MOCK_DEPENDENCY_PACKAGES
+    and MOCK_NESTED_PACKAGES, and a blank line as a package of the standard
+    library gives; the mock module's source holds the LICENSE that `save`
+    writes for the platform, MOCK_DEPENDENCY_LICENSE_FILES and
+    MOCK_DEPENDENCY_OTHER_FILES, and `save` writes the nested module's LICENSE
+    for the library MOCK_NESTED_MODULE.
+    """
+    bin_path = pathlib.Path(bin_dir)
+    bin_path.mkdir(parents=True, exist_ok=True)
+    go_path = bin_path / "go"
+    log_path = log_file if log_file else (bin_path / "go.log")
+    licenses_log_path = pathlib.Path(log_path).with_name(MOCK_GO_LICENSES_LOG)
+    goroot = bin_path / "mock-goroot"
+    goroot.mkdir(exist_ok=True)
+    (goroot / "LICENSE").write_text(MOCK_GO_LICENSE_TEXT)
+    (goroot / "PATENTS").write_text(MOCK_GO_PATENTS_TEXT)
+    module_source = bin_path / MOCK_DEPENDENCY_SOURCE
+    module_source.mkdir(exist_ok=True)
+    for name, text in MOCK_DEPENDENCY_LICENSE_FILES.items():
+        (module_source / name).write_text(text)
+    for name in MOCK_DEPENDENCY_OTHER_FILES:
+        (module_source / name).write_text("not a license file\n")
+    nested_source = bin_path / MOCK_NESTED_SOURCE
+    nested_source.mkdir(exist_ok=True)
+    (nested_source / "LICENSE").write_text(MOCK_NESTED_LICENSE_TEXT)
+    (nested_source / "PATENTS").write_text(MOCK_NESTED_PATENTS_TEXT)
+    listed = [(f"{MOCK_DEPENDENCY_MODULE}/{package}", module_source / package, module_source) for package in MOCK_DEPENDENCY_PACKAGES]
+    listed += [(f"{MOCK_NESTED_MODULE}/{package}", nested_source / package, nested_source) for package in MOCK_NESTED_PACKAGES]
+    list_lines = "\n".join(f"  printf '%s\\t%s\\t%s\\n' \"{path}\" \"{directory}\" \"{module}\"" for path, directory, module in listed)
+    build_exit = "exit 1" if fail_build else ""
+    matching_exit = f'case "$GOOS/$GOARCH $*" in {fail_build_matching}) exit 1 ;; esac' if fail_build_matching else ""
+    license_exit = (
+        f'case "$GOOS/$GOARCH $*" in {fail_license_matching}) echo "Not allowed license MOCK found for library {MOCK_DEPENDENCY_MODULE}." >&2; exit 1 ;; esac'
+        if fail_license_matching
+        else ""
+    )
+    go_licenses_path = bin_path / "mock-go-licenses"
+    go_licenses_path.write_text(
+        f"""#!/bin/sh
+echo "GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=$CGO_ENABLED GOFLAGS=$GOFLAGS GOTOOLCHAIN=$GOTOOLCHAIN go-licenses $@ cwd=$PWD" >> "{licenses_log_path}"
+{license_exit}
+[ "$1" = "save" ] || exit 0
+save_path=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--save_path" ]; then save_path="$2"; fi
+  shift
+done
+[ -n "$save_path" ] || exit 1
+if [ -e "$save_path" ]; then echo "mock go-licenses: $save_path already exists" >&2; exit 1; fi
+for library in ${{{MOCK_LIBRARY_ENV}:-{MOCK_DEPENDENCY_MODULE}}}; do
+  mkdir -p "$save_path/$library"
+  if [ "$library" = "{MOCK_NESTED_MODULE}" ]; then
+    cp "{nested_source}/LICENSE" "$save_path/$library/LICENSE"
+  else
+    printf 'license of a %s/%s dependency\\n' "$GOOS" "$GOARCH" > "$save_path/$library/LICENSE"
+  fi
+done
+"""
+    )
+    go_licenses_path.chmod(0o755)
+    content = f"""#!/bin/sh
+echo "GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=$CGO_ENABLED GOFLAGS=$GOFLAGS GOTOOLCHAIN=$GOTOOLCHAIN go $@" >> "{log_path}"
+if [ "$1" = "env" ] && [ "$2" = "GOROOT" ]; then
+  echo "{goroot}"
+  exit 0
+fi
+if [ "$1" = "list" ]; then
+  if [ -n "${{{MOCK_SOURCE_LICENSE_ENV}:-}}" ]; then
+    printf '%s\\n' "${MOCK_SOURCE_LICENSE_ENV}" > "{module_source}/LICENSE"
+  else
+    printf 'license of a %s/%s dependency\\n' "$GOOS" "$GOARCH" > "{module_source}/LICENSE"
+  fi
+  echo
+  if [ -n "${{{MOCK_GO_LIST_ENV}:-}}" ]; then
+    printf '%s\\n' "${MOCK_GO_LIST_ENV}"
+    exit 0
+  fi
+{list_lines}
+  exit 0
+fi
+# `go -C <dir> build`, as go-licenses is built from its own module.
+if [ "$1" = "-C" ]; then shift 2; fi
+if [ "$1" = "build" ]; then
+  {build_exit}
+  {matching_exit}
+  out=""
+  package=""
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ]; then out="$2"; fi
+    package="$1"
+    shift
+  done
+  if [ -n "$out" ] && [ "$package" = "{GO_LICENSES_PACKAGE}" ]; then
+    cp "{go_licenses_path}" "$out"
+  elif [ -n "$out" ]; then
+    printf 'binary %s/%s\\n' "$GOOS" "$GOARCH" > "$out"
+  fi
+fi
+exit 0
+"""
+    go_path.write_text(content)
+    go_path.chmod(0o755)
+    return go_path
+
+
+def create_mock_tar_binary(bin_dir, fail_matching):
+    """Replaces tar in bin_dir with a wrapper that fails when its arguments match.
+
+    fail_matching is a shell case pattern matched against the arguments; any
+    other call runs the real tar.
+    """
+    real_tar = shutil.which("tar")
+    if real_tar is None:
+        raise RuntimeError("tar is not on PATH")
+    tar_path = pathlib.Path(bin_dir) / "tar"
+    tar_path.unlink(missing_ok=True)
+    tar_path.write_text(
+        f"""#!/bin/sh
+case "$*" in {fail_matching}) echo "mock tar: failing $*" >&2; exit 1 ;; esac
+exec "{real_tar}" "$@"
+"""
+    )
+    tar_path.chmod(0o755)
+    return tar_path
+
+
 def create_mock_syft_binary(bin_dir, log_file=None, fail_on_images=None):
     """Creates a mock syft CLI that writes mock SPDX or CycloneDX JSON."""
     bin_path = pathlib.Path(bin_dir)
@@ -570,23 +915,21 @@ def populate_mock_release_files(repo_dir):
 
 
 
-# ─── spec.mode on the release path (scripts/release/platform_agent_mode.sh) ──
-MOCK_MODE_CONTEXT = f"gke_{MOCK_GCP_PROJECT_ID}_{MOCK_GCP_REGION}_{MOCK_GKE_CLUSTER_NAME}"
+# ─── The A2A readiness gate on the release path (scripts/release/a2a_readiness.sh) ──
+MOCK_GKE_CONTEXT = f"gke_{MOCK_GCP_PROJECT_ID}_{MOCK_GCP_REGION}_{MOCK_GKE_CLUSTER_NAME}"
 MOCK_CR_READY_AT_GENERATION_2 = "2 True 2"
 MOCK_CR_STALE_READY = "2 True 1"
 MOCK_CR_NOT_READY = "2 False 2"
 
 
-def write_mode_kubectl_stub(bin_dir, calls_log, ready_reads=(MOCK_CR_READY_AT_GENERATION_2,),
-                            containers="", rollout_exit=0, condition_status="True",
-                            installed_mode=""):
-    """A `kubectl` on PATH that records every call and answers the mode gate's reads.
+def write_a2a_readiness_kubectl_stub(bin_dir, calls_log, ready_reads=(MOCK_CR_READY_AT_GENERATION_2,),
+                                     containers="", rollout_exit=0, condition_status="True"):
+    """A `kubectl` on PATH that records every call and answers the A2A readiness gate's reads.
 
     `ready_reads` is what successive reads of the CR's generation and Ready
     condition return, the last one repeating; `condition_status` what a read
     of any other condition's status returns; `containers` the pod template's
-    container names. `installed_mode` is
-    the CR's spec.mode, empty for a CR that carries none. Every other call succeeds silently, `rollout status` with
+    container names. Every other call succeeds silently, `rollout status` with
     `rollout_exit`. Each call is one line of `calls_log`, prefixed `kubectl `.
     """
     bin_dir = pathlib.Path(bin_dir)
@@ -599,8 +942,7 @@ def write_mode_kubectl_stub(bin_dir, calls_log, ready_reads=(MOCK_CR_READY_AT_GE
     stub.write_text(f"""#!/usr/bin/env bash
 echo "kubectl $*" >> "{calls_log}"
 case "$*" in
-  *"config current-context"*) echo "{MOCK_MODE_CONTEXT}"; exit 0 ;;
-  *"{{.spec.mode}}"*) printf '%s' "{installed_mode}"; exit 0 ;;
+  *"config current-context"*) echo "{MOCK_GKE_CONTEXT}"; exit 0 ;;
   *".metadata.generation"*)
     n="$(cat "{counter}")"
     echo $((n + 1)) > "{counter}"

@@ -15,6 +15,8 @@ from devops_bench.agents import AgentResult
 from kube_agents_bench import cases, harness, pushed_report, scoring
 from kube_agents_bench.worker_trajectory import HERMES_PYTHON
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 DIRECTIVE = pushed_report.DIRECTIVE
 PROMPT = f"""{DIRECTIVE}
 opening: Say OK and nothing else.
@@ -35,6 +37,21 @@ def test_the_three_fields_parse():
         "Capacity watch: node pool np-quartz-7 in seeded-a is at 92% allocatable CPU.",
         "Which pool did that report say was close to full?",
     )
+
+
+def test_a_report_of_several_lines_writes_its_line_breaks_as_backslash_n():
+    replay = pushed_report.parse(f"{DIRECTIVE}\nopening: a\nreport: first line\\n\\n- a row\\n[a block]\nreply: c \\n d")
+    assert replay.report == "first line\n\n- a row\n[a block]"
+    # Only the report: a reply is what a person typed, on one line.
+    assert replay.reply == "c \\n d"
+
+
+@pytest.mark.parametrize("report", ["\\n", "\\n\\n", " \\n \\n "])
+def test_a_report_of_only_line_breaks_is_a_missing_report(report):
+    """The empty check runs on the report as it will be stored: written as
+    escapes, a report of nothing but line breaks got past it and was planted."""
+    with pytest.raises(ValueError, match="missing report"):
+        pushed_report.parse(f"{DIRECTIVE}\nopening: a\nreport: {report}\nreply: c")
 
 
 @pytest.mark.parametrize(
@@ -106,7 +123,7 @@ class _Incidents(BaseHTTPRequestHandler):
 def incidents_server():
     _Incidents.rows, _Incidents.auths, _Incidents.status = [], [], 200
     server = HTTPServer(("127.0.0.1", 0), _Incidents)
-    thread = Thread(target=server.serve_forever, daemon=True)
+    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{server.server_port}"
     server.shutdown()
@@ -183,6 +200,71 @@ def test_merge_grades_the_reply_turn_and_keeps_both_trajectories():
     assert type(merged) is AgentResult
     assert merged.errors == ["first", "second"]
     assert merged.tokens == {"total": 1}
+
+
+@pytest.mark.parametrize("opening_marked, reply_marked", [(True, False), (False, True), (True, True)])
+def test_merge_keeps_a_no_worker_calls_entry_only_when_both_turns_carry_one(opening_marked, reply_marked):
+    """#5371: the entry speaks for the cards of the turn that wrote it, so a
+    merge beside a turn without one drops it rather than grading that turn's
+    cards as zero worker calls."""
+    from kube_agents_bench import worker_trajectory
+
+    def turn(marked: bool, card: str) -> AgentResult:
+        trajectory = [{"name": "kanban_create"}]
+        if marked:
+            trajectory.append(worker_trajectory.no_worker_calls_entry([card]))
+        return AgentResult(output="x", trajectory=trajectory, tokens={}, errors=[], metadata={"final_message": "x"})
+
+    entry = pushed_report.plant_entry("a2a-ctx-1", "inject:c", {"stored": True, "status": 200})
+    merged = pushed_report.merge(turn(opening_marked, "t_1"), turn(reply_marked, "t_2"), entry)
+    kept = [e for e in merged.trajectory if e["name"] == worker_trajectory.NO_WORKER_CALLS_ENTRY]
+    assert len(kept) == (2 if opening_marked and reply_marked else 0)
+
+
+def test_merge_leads_with_a_reply_the_card_wait_marked_as_infrastructure():
+    """The card wait runs on the reply before the merge and can mark it in place (a
+    worker's card that died on a rate limit). Behind the opening turn's warning the
+    marker would not be the first error."""
+    entry = pushed_report.plant_entry("a2a-ctx-1", "inject:c", {"stored": True, "status": 200})
+
+    def turns():
+        opening = AgentResult(output="OK", trajectory=[], tokens={}, errors=["skipped an item"], metadata={})
+        reply = AgentResult(output="x", trajectory=[], tokens={}, errors=["a reply warning"], metadata={"final_message": "x"})
+        return opening, reply
+
+    opening, reply = turns()
+    harness._mark_result_infra_failure(reply, "a worker's card ended on a rate limit")
+    marked = pushed_report.merge(opening, reply, entry, reply_wait_covered_session=True)
+    assert marked.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert marked.errors[1:] == ["a reply warning", "skipped an item"]
+    assert reply.metadata[pushed_report.INFRA_FAILURE_KEY] == "a worker's card ended on a rate limit"
+    # A reply with no such mark keeps the opening's errors first.
+    opening, reply = turns()
+    assert pushed_report.merge(opening, reply, entry).errors == ["skipped an item", "a reply warning"]
+
+
+def test_merge_keeps_the_replys_no_worker_calls_entry_when_its_wait_covered_the_session():
+    """The reply turn's card wait reads the whole session's cards, the opening
+    turn's with them, and the opening turn never waits. So the reply's entry
+    speaks for both turns when that wait ran, and a `workers` check grades
+    zero worker calls rather than setting the record aside."""
+    from kube_agents_bench import worker_trajectory
+
+    opening = AgentResult(output="OK", trajectory=[{"name": "a2a.status-update"}], tokens={}, errors=[], metadata={})
+    reply = AgentResult(
+        output="x",
+        trajectory=[{"name": "kanban_create"}, worker_trajectory.no_worker_calls_entry(["t_1"])],
+        tokens={},
+        errors=[],
+        metadata={"final_message": "x"},
+    )
+    entry = pushed_report.plant_entry("a2a-ctx-1", "inject:c", {"stored": True, "status": 200})
+
+    covered = pushed_report.merge(opening, reply, entry, reply_wait_covered_session=True)
+    assert [e["name"] for e in covered.trajectory].count(worker_trajectory.NO_WORKER_CALLS_ENTRY) == 1
+    # Without that wait the entry speaks for the reply's cards only, and is dropped as before.
+    uncovered = pushed_report.merge(opening, reply, entry)
+    assert worker_trajectory.NO_WORKER_CALLS_ENTRY not in [e["name"] for e in uncovered.trajectory]
 
 
 def test_merge_sums_both_turns_tokens_bucket_by_bucket():
@@ -344,6 +426,7 @@ def test_a_follow_up_reuses_the_conversation_and_suffixes_the_message_id(monkeyp
             self.unanswered_post = False
             self.inject_only = False
             self.backend = ""
+            self.refusal = ""
 
         def preflight(self):
             raise inject.InjectUnavailable("stop here", retryable=False)
@@ -453,6 +536,101 @@ def test_an_infra_failed_reply_is_the_runs_infra_failure_not_a_merge(monkeypatch
     assert got.errors and got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
 
 
+DELEGATION_BUDGET = 600.0
+DELEGATION_POLL = 5.0
+CARD_RESULT_ENTRY = {"name": "kanban_show", "args": {"task_id": "t_1"}, "result": "dismissed three rows"}
+CARD_RESULT_TEXT = "\n\nResult of delegated task t_1: dismissed three rows"
+
+
+def _delegating_reply() -> AgentResult:
+    return AgentResult(
+        output="dismissing it.", trajectory=[{"name": "a2a.status-update", "args": {"state": "completed"}}],
+        tokens={}, errors=[], metadata={"final_message": "dismissing it.", "task_id": "task-2"},
+    )
+
+
+def test_a_reply_that_files_cards_is_waited_out_before_the_merge(monkeypatch):
+    """A follow-up turn returns before the card wait, so the replay runs the wait for its
+    reply: a case that grades what the cards did must not read it while they still run."""
+    conversation = "inject:devops-bench-abc/chat-reply-under-pushed-report/2"
+    reply = _delegating_reply()
+    waits: list = []
+
+    def fake_wait(self, result, session_id, *, delegation_timeout, poll_interval):
+        waits.append((result, session_id, delegation_timeout, poll_interval))
+        result.trajectory.append(CARD_RESULT_ENTRY)
+        result.output += CARD_RESULT_TEXT
+        return True
+
+    merges: list = []
+    real_merge = pushed_report.merge
+
+    def recording_merge(opening, reply, entry, *, reply_wait_covered_session=False):
+        merges.append(reply_wait_covered_session)
+        return real_merge(opening, reply, entry, reply_wait_covered_session=reply_wait_covered_session)
+
+    monkeypatch.setattr(harness, "_agent_shell", _stored)
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", lambda self, prompt, **kw: reply)
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_await_delegated_cards", fake_wait)
+    monkeypatch.setattr(harness.pushed_report, "merge", recording_merge)
+    got = harness.KubeAgentsHarness()._reply_under_pushed_report(
+        _opening(conversation), _completed_exchange(conversation, "ctx-77"), pushed_report.parse(PROMPT),
+        delegation_timeout=DELEGATION_BUDGET, poll_interval=DELEGATION_POLL,
+    )
+
+    # The session the report was stored under is the one whose cards are awaited.
+    assert waits == [(reply, "a2a-ctx-77", DELEGATION_BUDGET, DELEGATION_POLL)]
+    assert got.output == "dismissing it." + CARD_RESULT_TEXT
+    assert got.trajectory[-1] == CARD_RESULT_ENTRY
+    assert got.trajectory[1]["name"] == pushed_report.PLANT_ENTRY
+
+    # The wait ran and covered the session, so the merge is told so.
+    assert merges == [True]
+
+    # A replay driven with no delegation budget waits for nothing.
+    unbudgeted = harness.KubeAgentsHarness()._reply_under_pushed_report(
+        _opening(conversation), _completed_exchange(conversation, "ctx-77"), pushed_report.parse(PROMPT)
+    )
+    assert len(waits) == 1
+    assert merges == [True, False]
+    assert unbudgeted.metadata["pushed_report"]["opening_final_message"] == "OK"
+
+
+def test_an_infra_failed_reply_waits_for_no_card(monkeypatch):
+    conversation = "inject:devops-bench-abc/chat-reply-under-pushed-report/2"
+    infra = harness._infra_failure("the inject exchange failed: tunnel died")
+    monkeypatch.setattr(harness, "_agent_shell", _stored)
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", lambda self, prompt, **kw: infra)
+    monkeypatch.setattr(
+        harness.KubeAgentsHarness, "_await_delegated_cards", lambda self, *a, **kw: pytest.fail("the reply waited")
+    )
+    got = harness.KubeAgentsHarness()._reply_under_pushed_report(
+        _opening(conversation), _completed_exchange(conversation, "ctx-77"), pushed_report.parse(PROMPT),
+        delegation_timeout=DELEGATION_BUDGET, poll_interval=DELEGATION_POLL,
+    )
+    assert got is infra
+
+
+def test_a_board_lost_during_the_replys_card_wait_is_infrastructure(monkeypatch):
+    """The board went away after the wait began: nothing the cards did can be graded, so the
+    run is infrastructure, as a first turn's wait makes it, and not a merged record."""
+    conversation = "inject:devops-bench-abc/chat-reply-under-pushed-report/2"
+
+    def lost(self, result, session_id, *, delegation_timeout, poll_interval):
+        raise harness._DelegationTransportExhausted("the kanban board could not be read 3 times running")
+
+    monkeypatch.setattr(harness, "_agent_shell", _stored)
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", lambda self, prompt, **kw: _delegating_reply())
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_await_delegated_cards", lost)
+    got = harness.KubeAgentsHarness()._reply_under_pushed_report(
+        _opening(conversation), _completed_exchange(conversation, "ctx-77"), pushed_report.parse(PROMPT),
+        delegation_timeout=DELEGATION_BUDGET, poll_interval=DELEGATION_POLL,
+    )
+    assert got.errors and got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "the kanban board could not be read" in got.errors[0]
+    assert "pushed_report" not in got.metadata
+
+
 def test_every_activity_marker_must_vouch_on_a_two_turn_record():
     clean = {"name": scoring.INJECT_ACTIVITY_EVENT, "args": {"dropped": 0}}
     lossy = {"name": scoring.INJECT_ACTIVITY_EVENT, "args": {"dropped": 2}}
@@ -496,6 +674,12 @@ def test_a_follow_up_the_door_absorbed_records_the_refusal(monkeypatch):
             self.refusal = ""
             self.note = ""
             self.cancel_sent = False
+            self.answer_entries: list = []
+
+        @property
+        def refusal_text(self):
+            # InjectTask.refusal_text with no queued line to quote.
+            return inject.refusal_detail(self.refusal)
 
         def preflight(self):
             return inject.Probe(grace_seconds=1.0)
@@ -539,3 +723,442 @@ def test_the_plant_speaks_the_kv_servers_contract():
     assert '{"chat_id": SESSION, "thread_id": CONVERSATION, "report": REPORT}' in pushed_report._PLANT_SCRIPT
     assert f'SESSION_KV_URL = "{pushed_report.SESSION_KV_DEFAULT_URL}"' in notifier
     assert f'f"{{SESSION_KV_URL}}{pushed_report.INCIDENTS_PATH}"' in notifier
+    # The optional key of the plant is one that the handler reads.
+    assert re.search(r'body\.get\("source"', handler), "the handler no longer reads source"
+    assert 'row["source"] = SOURCE' in pushed_report._PLANT_SCRIPT
+    # The harness holds no rule for the word of a source: the handler's refusal is the rule.
+    assert 'status_code=400, detail="source must be 1-32 of a-z, 0-9 and -"' in handler
+
+
+# --- the two optional fields: confirm and source ---------------------------
+
+CONFIRM = "yes"
+SOURCE = "a2a-bench-row"
+PROMPT_WITH_CONFIRM = PROMPT + f"confirm: {CONFIRM}\n"
+
+
+def test_the_two_optional_fields_parse_and_are_empty_by_default():
+    plain = pushed_report.parse(PROMPT)
+    assert (plain.confirm, plain.source) == ("", "")
+    both = pushed_report.parse(PROMPT + f"confirm: {CONFIRM}\nsource: {SOURCE}\n")
+    assert (both.confirm, both.source) == (CONFIRM, SOURCE)
+    assert (both.opening, both.report, both.reply) == (plain.opening, plain.report, plain.reply)
+
+
+@pytest.mark.parametrize(
+    ("extra", "why"),
+    [
+        ("confirm:", "gives confirm with no value"),
+        ("confirm:   ", "gives confirm with no value"),
+        ("source:", "gives source with no value"),
+        ("confirm: yes\nconfirm: yes", "repeats confirm"),
+        ("source: a\nsource: b", "repeats source"),
+    ],
+)
+def test_an_optional_field_with_no_value_or_given_twice_is_refused(extra, why):
+    """A line that is there says something: an empty one is an authoring error,
+    not a replay with no confirm. Without this refusal the case would run as
+    today's and its checks would grade a turn that the author did not mean."""
+    with pytest.raises(ValueError, match=why):
+        pushed_report.parse(PROMPT + extra + "\n")
+
+
+def test_the_plant_sends_the_source_only_when_the_case_gives_one(incidents_server):
+    """With a source the body has the key, with the case's word as it is.
+    Without one the body is the notifier's three keys: the row of today."""
+    command = pushed_report.plant_command("a2a-ctx-1", "inject:c", "the report", SOURCE)
+    command = command.replace(shlex.quote(pushed_report.SESSION_KV_DEFAULT_URL), shlex.quote(incidents_server))
+    command = command.replace(shlex.quote(HERMES_PYTHON), shlex.quote(sys.executable))
+    env = {"PATH": "/usr/bin:/bin", "SESSION_KV_API_KEY": "kv-key"}
+    proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, env=env, timeout=30, check=False)
+    assert pushed_report.plant(lambda cmd, timeout: proc.stdout, "a2a-ctx-1", "inject:c", "the report", 1.0)["stored"]
+    _run_plant(incidents_server, "a2a-ctx-1", "inject:c", "the report")
+    assert _Incidents.rows == [
+        {"chat_id": "a2a-ctx-1", "thread_id": "inject:c", "report": "the report", "source": SOURCE},
+        {"chat_id": "a2a-ctx-1", "thread_id": "inject:c", "report": "the report"},
+    ]
+
+
+def test_the_plant_entry_names_the_source_only_when_there_is_one():
+    assert pushed_report.plant_entry("s", "c", {"stored": True}, SOURCE)["args"] == {
+        "session": "s", "conversation": "c", "source": SOURCE,
+    }
+    assert pushed_report.plant_entry("s", "c", {"stored": True})["args"] == {"session": "s", "conversation": "c"}
+
+
+def _turn(output: str, task_id: str, **metadata) -> AgentResult:
+    """A completed turn as the inject path returns it, with the keys that the confirm gates read."""
+    return AgentResult(
+        output=output,
+        trajectory=[{"name": "a2a.status-update", "args": {"state": "completed", "task": task_id}}],
+        tokens={"total": 1},
+        errors=[],
+        metadata={
+            "final_message": output,
+            "task_id": task_id,
+            "terminal_state": inject.STATE_COMPLETED,
+            "outcome": inject.OUTCOME_TERMINAL,
+            **metadata,
+        },
+    )
+
+
+def test_merge_with_a_confirm_turn_grades_that_turn_and_keeps_three_trajectories():
+    opening = _turn("OK", "task-1")
+    opening.errors.append("first")
+    reply = _turn("Option B does this. Shall I open that pull request?", "task-2")
+    reply.errors.append("second")
+    confirm = _turn("Opened the pull request.", "task-3")
+    confirm.errors.append("third")
+    entry = pushed_report.plant_entry("a2a-ctx-1", "inject:c", {"stored": True})
+    step = pushed_report.confirm_entry("inject:c", "task-2")
+    merged = pushed_report.merge(opening, reply, entry, confirm=confirm, confirm_step=step)
+    assert merged.output == "Opened the pull request."
+    assert merged.metadata["final_message"] == "Opened the pull request."
+    assert merged.metadata["task_id"] == "task-3"
+    # The entry of the confirm stands between the turn that it answers and its own turn.
+    assert [(e["name"], e["args"].get("task")) for e in merged.trajectory] == [
+        ("a2a.status-update", "task-1"),
+        (pushed_report.PLANT_ENTRY, None),
+        ("a2a.status-update", "task-2"),
+        (pushed_report.CONFIRM_ENTRY, None),
+        ("a2a.status-update", "task-3"),
+    ]
+    assert step == {
+        "name": pushed_report.CONFIRM_ENTRY,
+        "args": {"conversation": "inject:c", "after_task": "task-2"},
+        "status": "completed",
+        "result": pushed_report.CONFIRM_SENT,
+    }
+    assert merged.metadata["pushed_report"] == {
+        "opening_final_message": "OK",
+        "opening_task_id": "task-1",
+        "plant": {"session": "a2a-ctx-1", "conversation": "inject:c"},
+        "reply_final_message": "Option B does this. Shall I open that pull request?",
+        "reply_task_id": "task-2",
+    }
+    assert merged.errors == ["first", "second", "third"]
+    assert merged.tokens == {"total": 3}
+    # Without the confirm turn the record has no reply keys: the record of today.
+    assert set(pushed_report.merge(opening, reply, entry).metadata["pushed_report"]) == {
+        "opening_final_message", "opening_task_id", "plant",
+    }
+
+
+def test_merge_with_a_confirm_turn_keeps_a_no_worker_calls_entry_only_when_the_last_wait_covered_the_session():
+    from kube_agents_bench import worker_trajectory
+
+    marker = {"name": worker_trajectory.NO_WORKER_CALLS_ENTRY, "args": {}}
+    entry = pushed_report.plant_entry("a2a-ctx-1", "inject:c", {"stored": True})
+
+    def names(covered: bool) -> list[str]:
+        confirm = _turn("done", "task-3")
+        confirm.trajectory.append(marker)
+        merged = pushed_report.merge(
+            _turn("OK", "task-1"), _turn("ask", "task-2"), entry, reply_wait_covered_session=covered, confirm=confirm
+        )
+        return [e["name"] for e in merged.trajectory]
+
+    # The wait after the last turn read the session's cards: its entry speaks for each turn.
+    assert names(True).count(worker_trajectory.NO_WORKER_CALLS_ENTRY) == 1
+    # No such wait: the entry would vouch for two turns that it did not read, so it goes.
+    assert worker_trajectory.NO_WORKER_CALLS_ENTRY not in names(False)
+
+
+#: The context ids whose session cards the harness cleaned in the last :func:`_run_with_confirm`.
+CLEANED: list[str] = []
+
+
+def _run_with_confirm(monkeypatch, turns: list[AgentResult], **kwargs):
+    """Drive the replay with ``confirm:``; ``turns`` are what the door gives for each message, in order."""
+    conversation = "inject:devops-bench-abc/chat-reply-under-pushed-report/2"
+    sent: list = []
+    answers = iter(turns)
+    CLEANED.clear()
+
+    def fake_inject(self, prompt, *, follow_up=None):
+        sent.append((prompt, follow_up.suffix, follow_up.conversation, follow_up.run_id, follow_up.case_id, follow_up.repetition))
+        return next(answers)
+
+    monkeypatch.setattr(harness, "_agent_shell", _stored)
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", fake_inject)
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_clean_session_cards", lambda self, context_id: CLEANED.append(context_id))
+    monkeypatch.setattr(harness.time, "sleep", lambda seconds: None)
+    replay = pushed_report.parse(PROMPT_WITH_CONFIRM)
+    got = harness.KubeAgentsHarness()._reply_under_pushed_report(
+        _opening(conversation), _completed_exchange(conversation, "ctx-77"), replay, **kwargs
+    )
+    return got, sent, conversation, replay
+
+
+def test_the_confirm_is_one_more_message_after_the_answer_to_the_reply(monkeypatch):
+    """Exactly one more message, after the reply turn ended, on the same
+    conversation and with the run's identity. A harness that sends it before
+    the reply, twice, or on another conversation fails here."""
+    reply = _turn("Option B does this. Shall I open that pull request?", "task-2")
+    confirm = _turn("Opened the pull request.", "task-3")
+    got, sent, conversation, replay = _run_with_confirm(monkeypatch, [reply, confirm])
+    identity = (conversation, "devops-bench-abc", "chat-reply-under-pushed-report", "2")
+    assert sent == [
+        (replay.reply, pushed_report.REPLY_SUFFIX, *identity),
+        (CONFIRM, pushed_report.CONFIRM_SUFFIX, *identity),
+    ]
+    assert got.output == "Opened the pull request."
+    assert [e["args"].get("task") for e in got.trajectory if e["name"] == "a2a.status-update"] == [
+        None, "task-2", "task-3",
+    ]
+    # The record says that the confirm went, after the reply turn and before its own turn.
+    names = [e["name"] for e in got.trajectory]
+    assert names.count(pushed_report.CONFIRM_ENTRY) == 1
+    step = got.trajectory[names.index(pushed_report.CONFIRM_ENTRY)]
+    assert (step["status"], step["args"]) == ("completed", {"conversation": conversation, "after_task": "task-2"})
+    assert got.trajectory[names.index(pushed_report.CONFIRM_ENTRY) + 1]["args"]["task"] == "task-3"
+    assert got.metadata["pushed_report"]["reply_task_id"] == "task-2"
+    assert not got.errors
+    assert CLEANED == []
+
+
+def test_the_confirm_entry_is_harness_written():
+    assert pushed_report.CONFIRM_ENTRY in cases.HARNESS_WRITTEN_ENTRIES
+
+
+def test_a_replay_with_no_confirm_line_sends_the_reply_alone(monkeypatch):
+    """The control of the test above, with a reply turn that completed: no
+    ``confirm:`` line, no later message, no error and no reply keys."""
+    conversation = "inject:devops-bench-abc/chat-reply-under-pushed-report/2"
+    sent: list = []
+
+    def fake_inject(self, prompt, *, follow_up=None):
+        sent.append((prompt, follow_up.suffix))
+        return _turn("np-quartz-7, at 92%.", "task-2")
+
+    monkeypatch.setattr(harness, "_agent_shell", _stored)
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", fake_inject)
+    replay = pushed_report.parse(PROMPT)
+    got = harness.KubeAgentsHarness()._reply_under_pushed_report(
+        _opening(conversation), _completed_exchange(conversation, "ctx-77"), replay
+    )
+    assert sent == [(replay.reply, pushed_report.REPLY_SUFFIX)]
+    assert not got.errors
+    assert got.output == "np-quartz-7, at 92%."
+    assert "reply_task_id" not in got.metadata["pushed_report"]
+
+
+@pytest.mark.parametrize("terminal", [inject.STATE_FAILED, inject.STATE_CANCELED, None])
+def test_a_reply_turn_that_did_not_complete_gets_no_confirm(monkeypatch, terminal):
+    """The confirm answers the reply turn's answer. With no such answer the
+    run is the two turns of today, and an error says that no confirm went."""
+    reply = _turn("", "task-2", terminal_state=terminal)
+    waits: list = []
+
+    def fake_wait(self, result, session_id, *, delegation_timeout, poll_interval):
+        waits.append(result)
+        return True
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_await_delegated_cards", fake_wait)
+    got, sent, _, replay = _run_with_confirm(
+        monkeypatch, [reply], delegation_timeout=DELEGATION_BUDGET, poll_interval=DELEGATION_POLL
+    )
+    assert [message for message, *_ in sent] == [replay.reply]
+    assert any(pushed_report.DIRECTIVE in e and "no confirm was sent" in e for e in got.errors)
+    assert "reply_task_id" not in got.metadata["pushed_report"]
+    assert got.metadata["task_id"] == "task-2"
+    # The entry is the last one and in error, so a case that requires the confirm fails.
+    assert (got.trajectory[-1]["name"], got.trajectory[-1]["status"]) == (pushed_report.CONFIRM_ENTRY, "error")
+    assert "no confirm was sent" in got.trajectory[-1]["result"]
+    # The run is the two turns of today: the reply turn still gets the card wait.
+    assert waits == [reply]
+
+
+@pytest.mark.parametrize("outcome", [inject.OUTCOME_STREAM_TERMINAL, inject.OUTCOME_DEADLINE])
+def test_a_completed_reply_not_read_to_its_terminal_is_infrastructure_and_gets_no_confirm(monkeypatch, outcome):
+    """Read off the stream, or at its budget: the relay can still hold the record."""
+    reply = _turn("ask", "task-2", outcome=outcome)
+    got, sent, _, replay = _run_with_confirm(monkeypatch, [reply])
+    assert [message for message, *_ in sent] == [replay.reply]
+    assert got.errors and got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "the confirm could not be sent" in got.errors[0]
+    # The reply turn got no card wait, so its session's cards are cleaned before the run ends.
+    assert CLEANED == ["ctx-77"]
+
+
+def test_an_infra_failed_confirm_is_the_runs_infra_failure_not_a_merge(monkeypatch):
+    infra = harness._infra_failure("the inject exchange failed: tunnel died")
+    got, sent, _, _ = _run_with_confirm(monkeypatch, [_turn("ask", "task-2"), infra])
+    assert len(sent) == 2
+    assert got is infra
+    assert CLEANED == ["ctx-77"]
+
+
+def test_a_confirm_absorbed_three_times_is_infrastructure_and_its_text_names_the_confirm(monkeypatch):
+    """The failure text names the message that the door absorbed and the turn
+    whose record the relay held. A reply's text keeps its words of before."""
+    got, sent, conversation, _ = _run_with_confirm(
+        monkeypatch, [_turn("ask", "task-2"), _absorbed("c"), _absorbed("c"), _absorbed("c")]
+    )
+    assert len(sent) == 4
+    assert got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert f"the confirm on {conversation} was absorbed as a steer 3 times" in got.errors[0]
+    assert "the relay never released the reply task's record" in got.errors[0]
+    assert CLEANED == ["ctx-77"]
+    # The reply itself, absorbed three times: the text of before this change.
+    got, sent, conversation, _ = _run_with_confirm(monkeypatch, [_absorbed("c"), _absorbed("c"), _absorbed("c")])
+    assert f"the reply on {conversation} was absorbed as a steer 3 times" in got.errors[0]
+    assert "the relay never released the opening task's record" in got.errors[0]
+    assert CLEANED == []
+
+
+def test_merge_leads_with_a_confirm_turn_the_card_wait_marked_as_infrastructure():
+    opening, reply, confirm = _turn("OK", "task-1"), _turn("ask", "task-2"), _turn("", "task-3")
+    opening.errors.append("an opening warning")
+    confirm.metadata[pushed_report.INFRA_FAILURE_KEY] = "the board was lost"
+    confirm.errors.append("infra: the board was lost")
+    entry = pushed_report.plant_entry("a2a-ctx-1", "inject:c", {"stored": True})
+    merged = pushed_report.merge(opening, reply, entry, confirm=confirm)
+    assert merged.errors == ["infra: the board was lost", "an opening warning"]
+
+
+def test_a_source_that_the_server_refuses_is_a_broken_plant_with_the_servers_reason():
+    """The harness holds no rule for the word: the server's refusal is the
+    answer, and the error gives its reason."""
+
+    class _Refusing(_Incidents):
+        def do_POST(self):  # noqa: N802 - http.server's name
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"detail":"source must be 1-32 of a-z, 0-9 and -"}')
+
+    server = HTTPServer(("127.0.0.1", 0), _Refusing)
+    Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
+    try:
+        command = pushed_report.plant_command("a2a-ctx-1", "inject:c", "r", "Not A Word")
+        command = command.replace(
+            shlex.quote(pushed_report.SESSION_KV_DEFAULT_URL), shlex.quote(f"http://127.0.0.1:{server.server_port}")
+        )
+        command = command.replace(shlex.quote(HERMES_PYTHON), shlex.quote(sys.executable))
+        proc = subprocess.run(
+            ["sh", "-c", command], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"}, timeout=30, check=False
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+    with pytest.raises(pushed_report.PlantBroken, match="source must be 1-32"):
+        pushed_report.plant(lambda cmd, timeout: proc.stdout, "a2a-ctx-1", "inject:c", "r", 1.0, "Not A Word")
+
+
+def test_a_confirm_absorbed_as_a_steer_is_sent_again_under_a_fresh_id(monkeypatch):
+    got, sent, conversation, _ = _run_with_confirm(
+        monkeypatch, [_turn("ask", "task-2"), _absorbed("c"), _turn("Opened the pull request.", "task-3")]
+    )
+    assert [(message, suffix) for message, suffix, *_ in sent] == [
+        (pushed_report.parse(PROMPT).reply, pushed_report.REPLY_SUFFIX),
+        (CONFIRM, pushed_report.CONFIRM_SUFFIX),
+        (CONFIRM, pushed_report.CONFIRM_SUFFIX + "-2"),
+    ]
+    assert got.output == "Opened the pull request."
+
+
+def test_with_a_confirm_the_card_wait_runs_once_and_after_the_last_turn(monkeypatch):
+    """The yes is what starts the work, so the cards are waited on after the
+    confirm turn and on its result. A wait on the reply turn would return
+    before the confirm filed a card."""
+    reply = _turn("ask", "task-2")
+    confirm = _turn("Opened the pull request.", "task-3")
+    waits: list = []
+
+    def fake_wait(self, result, session_id, *, delegation_timeout, poll_interval):
+        waits.append((result, session_id))
+        return True
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_await_delegated_cards", fake_wait)
+    got, sent, _, _ = _run_with_confirm(
+        monkeypatch, [reply, confirm], delegation_timeout=DELEGATION_BUDGET, poll_interval=DELEGATION_POLL
+    )
+    assert len(sent) == 2
+    assert waits == [(confirm, "a2a-ctx-77")]
+    assert got.output == "Opened the pull request."
+
+
+@pytest.mark.parametrize("covered", [True, False])
+def test_with_a_confirm_the_merge_learns_whether_the_last_wait_covered_the_session(monkeypatch, covered):
+    """The wait after the confirm turn says whether it read the cards of the
+    session, and the merge of the three turns gets that word. The record keeps
+    a no-worker-calls entry of the confirm turn only when the wait covered the
+    session. A replay that drops the word, or passes a fixed one, fails in one
+    of the two cases."""
+    from kube_agents_bench import worker_trajectory
+
+    marker = {"name": worker_trajectory.NO_WORKER_CALLS_ENTRY, "args": {}}
+
+    def fake_wait(self, result, session_id, *, delegation_timeout, poll_interval):
+        result.trajectory.append(marker)
+        return covered
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_await_delegated_cards", fake_wait)
+    got, sent, _, _ = _run_with_confirm(
+        monkeypatch,
+        [_turn("ask", "task-2"), _turn("Opened the pull request.", "task-3")],
+        delegation_timeout=DELEGATION_BUDGET,
+        poll_interval=DELEGATION_POLL,
+    )
+    assert len(sent) == 2
+    assert not got.errors, got.errors
+    assert got.metadata["task_id"] == "task-3"
+    names = [e["name"] for e in got.trajectory]
+    assert names.count(worker_trajectory.NO_WORKER_CALLS_ENTRY) == (1 if covered else 0)
+
+
+def _refused(*reasons: str) -> AgentResult:
+    """A message that the door did not accept, for another cause than a steer."""
+    return AgentResult(
+        output="", trajectory=[], tokens={}, errors=list(reasons),
+        metadata={"outcome": inject.OUTCOME_NOT_ACCEPTED, "refusal": inject.REFUSAL_PUBLISH_FAILED},
+    )
+
+
+def test_a_refused_message_with_no_reason_is_infrastructure_and_its_text_names_the_message(monkeypatch):
+    """A refusal that is no steer is the door's, so the run is infrastructure
+    and the message is not sent again. With no reason from the door, the text
+    names the message that was refused: the reply, or the confirm."""
+    got, sent, _, _ = _run_with_confirm(monkeypatch, [_refused()])
+    assert len(sent) == 1
+    assert got.errors == [f"{harness.INFRA_FAILURE_MARKER}: {DIRECTIVE}: the reply was refused"]
+    assert CLEANED == []
+    got, sent, _, _ = _run_with_confirm(monkeypatch, [_turn("ask", "task-2"), _refused()])
+    assert len(sent) == 2
+    assert got.errors == [f"{harness.INFRA_FAILURE_MARKER}: {DIRECTIVE}: the confirm was refused"]
+    # The reply turn got no card wait, so the cards of its session are cleaned.
+    assert CLEANED == ["ctx-77"]
+
+
+def test_a_refused_message_with_reasons_gives_the_reasons_of_the_door(monkeypatch):
+    """The control of the test above: the reasons of the door are the text,
+    joined, and the words for a refusal with no reason are not added."""
+    got, sent, _, _ = _run_with_confirm(monkeypatch, [_turn("ask", "task-2"), _refused("the publish failed", "no lease")])
+    assert len(sent) == 2
+    assert got.errors == [f"{harness.INFRA_FAILURE_MARKER}: {DIRECTIVE}: the publish failed; no lease"]
+
+
+def test_the_replay_passes_the_source_of_the_case_to_the_plant(monkeypatch):
+    conversation = "inject:devops-bench-abc/chat-reply-under-pushed-report/2"
+    shells: list[str] = []
+
+    def shell(cmd: str, timeout: float) -> str:
+        shells.append(cmd)
+        return _stored(cmd, timeout)
+
+    monkeypatch.setattr(harness, "_agent_shell", shell)
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", lambda self, prompt, **kw: _turn("np-quartz-7", "task-2"))
+    got = harness.KubeAgentsHarness()._reply_under_pushed_report(
+        _opening(conversation), _completed_exchange(conversation, "ctx-77"), pushed_report.parse(PROMPT + f"source: {SOURCE}\n")
+    )
+    assert shells == [pushed_report.plant_command("a2a-ctx-77", conversation, pushed_report.parse(PROMPT).report, SOURCE)]
+    assert got.trajectory[1]["args"]["source"] == SOURCE
+    # With no source line, the command is the one for a plant with no source.
+    shells.clear()
+    harness.KubeAgentsHarness()._reply_under_pushed_report(
+        _opening(conversation), _completed_exchange(conversation, "ctx-77"), pushed_report.parse(PROMPT)
+    )
+    assert shells == [pushed_report.plant_command("a2a-ctx-77", conversation, pushed_report.parse(PROMPT).report)]

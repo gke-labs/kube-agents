@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	rbacv1 "k8s.io/api/rbac/v1"
-	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -33,12 +32,17 @@ type renderedRole struct {
 // a new builder cannot quietly escape the sweeps below.
 func everyRenderedRole(agent *agentv1alpha1.PlatformAgent) []renderedRole {
 	return []renderedRole{
-		{"buildA2ACalloutRole", buildA2ACalloutRole(agent).Rules},
+		{"buildA2ACalloutRole", buildA2ACalloutRole(agent, 1).Rules},
 		{"buildA2AGatewayRole", buildA2AGatewayRole(agent).Rules},
 		{"buildA2ADispatcherConfigRole", buildA2ADispatcherConfigRole(agent).Rules},
 		{"buildA2ADispatcherPodsRole", buildA2ADispatcherPodsRole(agent).Rules},
+		{"buildA2ADispatcherJobsRole", buildA2ADispatcherJobsRole(agent).Rules},
 		{"buildCredentialBrokerTokenReviewRole", buildCredentialBrokerTokenReviewRole(agent).Rules},
+		{"buildCredentialBrokerPodReadRole", buildCredentialBrokerPodReadRole(agent, agent.Namespace).Rules},
+		{"buildKubeProxyPodReadRole", buildKubeProxyPodReadRole(agent).Rules},
+		{"buildKubeProxyProfilePodReadRole", buildKubeProxyProfilePodReadRole(agent).Rules},
 		{"buildMinimalPlatformRole", buildMinimalPlatformRole(agent).Rules},
+		{"buildMinimalPlatformRoleWithSecrets", buildMinimalPlatformRoleWithSecrets(agent, true).Rules},
 		{"buildPlatformLocalRole", buildPlatformLocalRole(agent).Rules},
 		{"buildPlatformLeaderRole", buildPlatformLeaderRole(agent).Rules},
 		{"buildScopePublisherRole", buildScopePublisherRole(agent).Rules},
@@ -68,23 +72,18 @@ func ruleReaches(rule rbacv1.PolicyRule, group, resource, verb string) bool {
 	return false
 }
 
-// operatorClusterRole is the operator's own ClusterRole as it ships, parsed
-// rather than grepped so a wildcard rule is seen for what it is.
+// operatorClusterRole is the operator's own RBAC as it ships -- the ClusterRole
+// and the namespaced Role role.yaml carries beside it -- parsed rather than
+// grepped so a wildcard rule is seen for what it is. Both documents are
+// swept: a grant that arrives through the Role installs as readily.
 func operatorClusterRole(t *testing.T) renderedRole {
 	t.Helper()
-	const path = "../../config/rbac/role.yaml"
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("reading %s: %v", path, err)
+	roles := loadGeneratedRoles(t)
+	rules := append([]rbacv1.PolicyRule(nil), roles.clusterRole.Rules...)
+	for _, role := range roles.roles {
+		rules = append(rules, role.Rules...)
 	}
-	var cr rbacv1.ClusterRole
-	if err := yaml.UnmarshalStrict(raw, &cr); err != nil {
-		t.Fatalf("parsing %s: %v", path, err)
-	}
-	if len(cr.Rules) == 0 {
-		t.Fatalf("%s parsed to no rules; the sweep would pass vacuously", path)
-	}
-	return renderedRole{path, cr.Rules}
+	return renderedRole{generatedRolePath, rules}
 }
 
 // Nothing this deployment renders may mint a ServiceAccount token.
@@ -162,6 +161,36 @@ func TestPodsCreateIsTheGatewayAndTheOperatorOnly(t *testing.T) {
 	}
 }
 
+// The agent's cluster-wide audit ClusterRole only reads. Its write grants are
+// namespaced Roles in the install's own namespace. This checks the role, not
+// every binding the agent's ServiceAccount holds, nor GKE IAM.
+//
+// Evals lean on this: bench/tf/prebuilt/triage-start-burst records the pods it
+// plants in a ConfigMap beside them, and the triage_starts check grades from
+// that record, so an agent able to write there could rewrite what it is graded
+// against; this role is the grant that reaches that namespace.
+func TestTheAgentsClusterRoleOnlyReads(t *testing.T) {
+	read := []string{"get", "list", "watch"}
+	agent := a2aTestAgent()
+	roles := []renderedRole{
+		{"buildMinimalPlatformRoleWithSecrets(true)", buildMinimalPlatformRoleWithSecrets(agent, true).Rules},
+		{"buildMinimalPlatformRoleWithSecrets(false)", buildMinimalPlatformRoleWithSecrets(agent, false).Rules},
+	}
+	for _, r := range roles {
+		if len(r.rules) == 0 {
+			t.Fatalf("%s renders no rules; this sweep would check nothing", r.from)
+		}
+		for i, rule := range r.rules {
+			for _, verb := range rule.Verbs {
+				if !slices.Contains(read, verb) {
+					t.Errorf("%s rule %d grants %q on %v in %v; the agent's cluster-wide role must only read",
+						r.from, i, verb, rule.Resources, rule.APIGroups)
+				}
+			}
+		}
+	}
+}
+
 // The sweeps above are only as good as their list. This is the tripwire: it
 // reads the package's own source for role builders and fails when one exists
 // that everyRenderedRole does not name.
@@ -231,5 +260,50 @@ func TestTheGatewayReadsItsOwnPlatformAgentAndNothingElseOfTheKind(t *testing.T)
 	}
 	if reads != 1 {
 		t.Fatalf("the gateway Role should carry exactly one PlatformAgent read, found %d", reads)
+	}
+}
+
+// The dispatcher Job admission policy's params are DispatchJobTemplates in
+// the profile namespace, so whoever can write one there can widen what the
+// dispatcher's Jobs may be. The operator is the sole writer (approved on that
+// condition, #3655 PR 6): its ClusterRole holds the verbs, and no Role or
+// ClusterRole it renders for anyone else reaches a write on the kind, nor
+// does the one built-in ClusterRole it binds (the callout's
+// system:auth-delegator, which is tokenreviews and subjectaccessreviews).
+// The operator's podtemplates grant is create alone, for the dry run that
+// defaults a template; nothing it renders reaches a podtemplate write.
+// everyRenderedRole is held complete by TestEveryRenderedRoleIsOnThisList, so
+// a new builder can't escape this.
+func TestOnlyTheOperatorWritesPodTemplates(t *testing.T) {
+	writes := []string{"create", "update", "patch", "delete", "deletecollection"}
+	op := operatorClusterRole(t)
+	reaches := func(rules []rbacv1.PolicyRule, group, resource, verb string) bool {
+		return slices.ContainsFunc(rules, func(r rbacv1.PolicyRule) bool { return ruleReaches(r, group, resource, verb) })
+	}
+	for _, verb := range []string{"get", "list", "create", "update", "patch", "delete"} {
+		if !reaches(op.rules, "kubeagents.x-k8s.io", "dispatchjobtemplates", verb) {
+			t.Errorf("the operator's ClusterRole can't %s dispatchjobtemplates; it writes the Job policy's params", verb)
+		}
+	}
+	if !reaches(op.rules, "", "podtemplates", "create") {
+		t.Error("the operator's ClusterRole can't create podtemplates; it dry-runs one to default a Job template")
+	}
+	for _, verb := range []string{"get", "list", "watch", "update", "patch", "delete"} {
+		if reaches(op.rules, "", "podtemplates", verb) {
+			t.Errorf("the operator's ClusterRole can %s podtemplates; it needs create alone, for the dry run", verb)
+		}
+	}
+	for _, role := range everyRenderedRole(a2aTestAgent()) {
+		for _, verb := range writes {
+			if reaches(role.rules, "kubeagents.x-k8s.io", "dispatchjobtemplates", verb) {
+				t.Errorf("%s grants %s on dispatchjobtemplates: only the operator may write the Job policy's params", role.from, verb)
+			}
+			if reaches(role.rules, "", "podtemplates", verb) {
+				t.Errorf("%s grants %s on podtemplates", role.from, verb)
+			}
+		}
+	}
+	if a2aAuthDelegatorRole != "system:auth-delegator" {
+		t.Errorf("the callout is bound to the built-in ClusterRole %q; check it grants no write on these kinds, then update this test", a2aAuthDelegatorRole)
 	}
 }

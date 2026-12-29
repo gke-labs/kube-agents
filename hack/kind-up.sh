@@ -41,9 +41,7 @@ log() { echo "==> $*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
 
 KEY_DIR=""
-PF_PID=""
 cleanup() {
-  [ -n "${PF_PID}" ] && { kill "${PF_PID}" && wait "${PF_PID}"; } 2>/dev/null || true
   [ -n "${KEY_DIR}" ] && rm -rf "${KEY_DIR}"
   return 0
 }
@@ -54,7 +52,7 @@ if [ "${DELETE}" = 1 ]; then
   exit 0
 fi
 
-for tool in docker kind helm kubectl ssh-keygen openssl curl; do
+for tool in docker kind helm kubectl ssh-keygen openssl; do
   command -v "${tool}" >/dev/null 2>&1 || die "${tool} is not on PATH"
 done
 docker info >/dev/null 2>&1 || die "the Docker daemon is not reachable"
@@ -86,7 +84,7 @@ docker tag "${SANDBOX_IMAGE}" "kind.local/agent-sandbox:${SANDBOX_TAG}"
 docker tag "${OPERATOR_IMAGE}" "kind.local/k8s-operator:${OPERATOR_TAG}"
 
 # ─── Cluster ─────────────────────────────────────────────────────────────────
-if ! kind get clusters 2>/dev/null | grep -qx "${CLUSTER_NAME}"; then
+if ! grep -qx "${CLUSTER_NAME}" <<<"$(kind get clusters 2>/dev/null)"; then
   log "creating kind cluster ${CLUSTER_NAME}"
   kind create cluster --name "${CLUSTER_NAME}" --wait 120s
 fi
@@ -109,8 +107,8 @@ fi
 # ─── Chart ───────────────────────────────────────────────────────────────────
 # harness.location=kind tells the operator there is no GKE cluster: the
 # credential proxy uses the cluster it runs in. No gVisor; no PodMonitoring
-# (LiteLLM's is switched off, the gateway's follows the cluster and kind serves
-# no such API); one small LiteLLM replica.
+# (every PodMonitoring knob follows the cluster and kind serves no such API);
+# one small LiteLLM replica.
 log "installing the chart"
 helm --kube-context "${CONTEXT}" upgrade --install kube-agents "${REPO_ROOT}/charts/kube-agents" \
   --namespace "${NAMESPACE}" --create-namespace \
@@ -118,9 +116,10 @@ helm --kube-context "${CONTEXT}" upgrade --install kube-agents "${REPO_ROOT}/cha
   --set-string "platformAgent.deployment.image.repository=kind.local/platform-agent" --set-string "platformAgent.deployment.image.tag=${AGENT_TAG}" \
   --set-string "platformAgent.deployment.image.pullPolicy=IfNotPresent" \
   --set-string "agentSandbox.image.repository=kind.local/agent-sandbox" --set-string "agentSandbox.image.tag=${SANDBOX_TAG}" \
-  --set-string "platformAgent.harness.projectId=kind" --set-string "platformAgent.harness.location=kind" --set-string "platformAgent.harness.clusterName=kind" \
-  --set "platformAgent.deployment.availability.runtimeClassName=" \
+  --set-string "platformAgent.harness.projectId=kind" --set-string "platformAgent.harness.location=kind" --set-string "platformAgent.harness.clusterName=${CLUSTER_NAME}" \
+  --set "platformAgent.harness.experimental.shellSandbox.runtimeClassName=" \
   --set "platformAgent.harness.hermes.dashboardEnabled=false" \
+  --set "platformAgent.harness.tuning.busReplicas=1" \
   --set "platformAgent.credentials.create=true" \
   --set-string "platformAgent.credentials.data.API_SERVER_KEY=${API_SERVER_KEY}" \
   --set-string "platformAgent.credentials.data.GEMINI_API_KEY=${GEMINI_API_KEY}" \
@@ -128,7 +127,7 @@ helm --kube-context "${CONTEXT}" upgrade --install kube-agents "${REPO_ROOT}/cha
   --set-file "platformAgent.credentials.data.SANDBOX_SSH_PUBLIC_KEY=${KEY_DIR}/id_sandbox.pub" \
   --set-string "litellm.modelProvider=gemini" --set-string "litellm.modelDefaultName=gemini-3.7-flash" --set "litellm.replicaCount=1" \
   --set-string "litellm.resources.requests.memory=256Mi" --set-string "litellm.resources.limits.memory=1Gi" \
-  --set "litellm.podMonitoring=false" --set "litellm.podDisruptionBudget.enabled=false" --set "litellm.topologySpread.enabled=false" \
+  --set "litellm.podDisruptionBudget.enabled=false" --set "litellm.topologySpread.enabled=false" \
   --set "operator.podDisruptionBudget.enabled=false" --set "operator.topologySpread.enabled=false" \
   --wait --timeout 15m
 
@@ -154,21 +153,18 @@ wait_for deployment platform-agent-credential-proxy "kind.local/credential-proxy
 wait_for deployment platform-agent-gateway "kind.local/platform-agent:${AGENT_TAG}"
 wait_for statefulset platform-agent-shell "kind.local/agent-sandbox:${SANDBOX_TAG}"
 
-log "probing the agent API"
-kubectl --context "${CONTEXT}" -n "${NAMESPACE}" port-forward svc/platform-agent 28641:8642 >/dev/null 2>&1 &
-PF_PID=$!
-for _ in $(seq 1 12); do
-  curl -fsS -H "Authorization: Bearer ${API_SERVER_KEY}" http://127.0.0.1:28641/v1/models >/dev/null 2>&1 && break
-  sleep 5
-done
-curl -fsS -H "Authorization: Bearer ${API_SERVER_KEY}" http://127.0.0.1:28641/v1/models >/dev/null 2>&1 || die "the agent API did not answer"
+# The rollouts above wait for each pod's readiness probe, which is the
+# liveness this script needs. It no longer probes the agent API door
+# (/v1/models on 8642), which #9209 retires (#10236).
 
+# The hint names the agent API door: this install does not arm the inject
+# door (A2A_INJECT_BACKEND), which is the harness's default transport (#10235).
 cat <<EOF
 
 kube-agents is up in kind cluster '${CLUSTER_NAME}' (context ${CONTEXT}). To run a bench case:
 
-  export AGENT_CLUSTER_CONTEXT=${CONTEXT} PLATFORM_AGENT_TOKEN=${API_SERVER_KEY}
+  export AGENT_TRANSPORT=api AGENT_CLUSTER_CONTEXT=${CONTEXT} PLATFORM_AGENT_TOKEN=${API_SERVER_KEY}
   export JUDGE_PROVIDER=gemini JUDGE_MODEL=gemini-3.7-flash AGENT_API_KEY="\${GEMINI_API_KEY}"
-  export BENCH_TF_ROOT=./tf PROJECT_ID=kind CLUSTER_NAME=kind
+  export BENCH_TF_ROOT=./tf PROJECT_ID=kind CLUSTER_NAME=${CLUSTER_NAME}
   cd bench && uv sync && uv run devops-bench ./tasks/chat-routing-own-cluster-namespaces --agent-type kubeagents
 EOF

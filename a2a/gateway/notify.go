@@ -46,14 +46,19 @@ const (
 	// posts arrive a few at a time; a full queue is a sender in a loop, and
 	// is refused at once rather than left to time out.
 	notifyQueueDepth = 32
-	// notifyStopGrace bounds how long Stop waits for the worker to finish the
-	// post in flight and refuse the rest, inside the pod's 30s termination
-	// grace period.
+	// notifyStopGrace bounds how long Stop waits, in all, for the worker to
+	// finish the post in flight and refuse the rest and for a refused-post
+	// keep in flight to land, inside the pod's 30s termination grace period.
 	notifyStopGrace = 20 * time.Second
 	// notifyStoppingRefusal is the answer to a request the gateway will not
-	// post because it is stopping. A refusal (exit 1 at the CLI), never
-	// silence: silence reads as "may have posted" and is not retried.
+	// post because it is stopping. A refusal marked Retry (route-unavailable,
+	// exit 4 at the CLI, which a sender waits out), never silence: silence
+	// reads as "may have posted" and is not retried.
 	notifyStoppingRefusal = "the gateway is stopping; not posted"
+	// notifyRecordUnreadable answers a conversation request whose session
+	// record couldn't be read in time. Transient, like the stopping refusal,
+	// and says nothing about whether the conversation exists.
+	notifyRecordUnreadable = "the conversation's record couldn't be read in time; not posted"
 	// notifyEmptyText answers an empty request: nothing to post.
 	notifyEmptyText = "text is empty"
 	// The backoff between attempts to bind the route when the first fails
@@ -72,6 +77,12 @@ const (
 	// notifyNoHome refuses a home-channel post on an install that names no
 	// home channel: the route then serves conversation requests only.
 	notifyNoHome = "no home channel is configured; only a request naming a conversation is posted"
+	// notifyNoHomeKept is the same refusal on a route that keeps refused
+	// home posts (notify_refused.go), answered by the keeper once the store
+	// has the post; the reply also carries Kept, which the a2a CLI turns
+	// into its own exit status so a sender that re-sends on failure (the
+	// drift digest, the data-volume warning) treats the post as handled.
+	notifyNoHomeKept = "no home channel is configured; the gateway keeps the post for one digest once a home channel is set; only a request naming a conversation is posted now"
 	// notifyHomeRefused answers a home post whose channel Slack refuses now
 	// (homeVerify): the word is one the operator matches.
 	notifyHomeRefused = "home channel refused: %s"
@@ -83,7 +94,8 @@ const (
 	notifyNoConversations = "this route does not post into conversations"
 	// notifyConversationRefused is the one refusal for a conversation the
 	// request may not post into, whatever the reason: no session record, a
-	// context id that does not match, or a record that cannot be read.
+	// context id that does not match, or a record that doesn't decode. A
+	// record that couldn't be read in time gets notifyRecordUnreadable.
 	notifyConversationRefused = "not a live conversation with that context"
 	// notifyUpdateKeysMax is the spec's cap on a conversation's, or a home
 	// thread's, live update keys (spec-a2a-payloads.md, "Card work after
@@ -134,25 +146,58 @@ type notifyFeedbackTarget interface {
 	AnswerFeedbackTarget(conversation, answerTo string) string
 }
 
+// notifyReportKeeper is the optional extension NotifyConversations
+// implements to keep the text of a report the route posted into a
+// conversation (Gateway.reports): under the root of the task it reported
+// on for a console post, under the key alone (root "") for a post into a
+// chat thread, so a reply under it can carry the report to the executor.
+// message is the id of the post the report landed as, which a click on one
+// of that post's buttons names. incidentSource is the incident source of
+// the run that posted the report (lib.PushedReport.IncidentSource), or the
+// card relay's source of a kanban card's report (lib.CardReportSource,
+// lib.PushedReport.CardSource); "" for each other report.
+type notifyReportKeeper interface {
+	KeepReport(conversation, root, message, text, incidentSource string)
+}
+
+// notifyMemoryReportKeeper is the optional extension a notifyReportKeeper
+// implements when keeping a report has a durable bucket write that can run
+// after the notify reply is sent: KeepReportMemory records the report in
+// memory at once and returns the bucket write to run after job.answer along
+// with a rollback closure that undoes the memory write if emitting the post
+// fails. incidentSource is notifyReportKeeper's.
+type notifyMemoryReportKeeper interface {
+	KeepReportMemory(conversation, root, message, text, incidentSource string) (store, rollback func())
+}
+
+// notifyPostFeedback is the optional extension NotifyConversations
+// implements to rate the home posts the agent makes on its own: the id a post
+// of kind with update key (empty for none) is rated under, or "" when answer
+// feedback is off (Gateway.postFeedbackTarget).
+type notifyPostFeedback interface {
+	PostFeedbackTarget(kind, key string) string
+}
+
 // notifyPoster is the backend half: post text into a space, new thread or
-// reply, and say where it landed. GoogleChatAdapter and SlackAdapter
-// implement it; the Notifier, not the poster, holds the home-only bound.
+// reply, and say where it landed. GoogleChatAdapter, SlackAdapter and
+// TeamsAdapter implement it; the Notifier, not the poster, holds the home-only bound.
 type notifyPoster interface {
 	PostNotify(space, thread, text string) (message, landed string, err error)
 }
 
 // notifyBlocksPoster is the optional half a backend that renders Block Kit
-// adds: one message, blocks with text as the fallback. SlackAdapter is the
-// one implementation; a request with blocks to any other backend is refused.
+// adds: one message, blocks with text as the fallback, and the rating
+// controls for feedback when it is set. SlackAdapter is the one
+// implementation; a request with blocks to any other backend is refused.
 type notifyBlocksPoster interface {
-	PostNotifyBlocks(home, thread, text string, blocks json.RawMessage) (message, landed string, err error)
+	PostNotifyBlocks(home, thread, text string, blocks json.RawMessage, feedback string) (message, landed string, err error)
 }
 
 // notifyChatPoster is the optional half a backend that lays out a chat
 // message in the home channel adds: one message, the chat message laid out
-// with its text as the fallback. SlackAdapter and GoogleChatAdapter
-// implement it; a home request with a chat message to any other backend
-// posts its text.
+// with its text as the fallback. SlackAdapter, GoogleChatAdapter and
+// TeamsAdapter implement it; a home request with a chat message to any
+// other backend posts its text.
 type notifyChatPoster interface {
 	PostNotifyMessage(home, thread string, m OutMessage) (message, landed string, err error)
 }
@@ -162,6 +207,16 @@ type notifyChatPoster interface {
 // says where the value came from (homePostHint).
 var homePostChannelErrors = []string{"channel_not_found", "is_archived", "not_in_channel"}
 
+// homePostCredentialErrors are Slack's answers to a post whose token it
+// refuses, whatever the channel: the token is missing, invalid, revoked or
+// expired, its user or workspace is deactivated, its type may not call the
+// method, or it lacks the scope to post. A scheduled report that fails with
+// one is classed credential_refused (scheduledPostReason).
+var homePostCredentialErrors = []string{
+	"invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired",
+	"not_allowed_token_type", "missing_scope",
+}
+
 // errNotifyNoTextEdit is editKeyedWith's answer when the layout did not
 // land and no text edit was allowed (the text does not fit one message):
 // the message is left as it was and the caller posts the text in chunks.
@@ -169,8 +224,8 @@ var errNotifyNoTextEdit = errors.New("the layout did not land and the text does 
 
 // notifyChatEditor is the optional half a backend that edits a home-channel
 // message in place adds: the message a keyed home request last posted on a
-// thread, laid out or as text. SlackAdapter and GoogleChatAdapter implement
-// it; a keyed home request to any other backend posts anew.
+// thread, laid out or as text. SlackAdapter, GoogleChatAdapter and
+// TeamsAdapter implement it; a keyed home request to any other backend posts anew.
 type notifyChatEditor interface {
 	EditNotifyMessage(home, thread, message string, m OutMessage) error
 }
@@ -180,8 +235,8 @@ type Notifier struct {
 	subject string
 	// home is the channel home requests post into, "" for none, fixed at
 	// construction from the CR. homeSource, when set, answers instead while
-	// home is empty: the Slack gateway's read of the home channel the
-	// operator projects into the pod as a file (slack_home_channel.go), so a
+	// home is empty: the backend's read of the home channel the
+	// operator projects into the pod as a file (home_channel.go), so a
 	// learned channel is read where it is mounted and never copied here.
 	// Each job takes one snapshot of it in validate and posts with that.
 	home       string
@@ -192,7 +247,16 @@ type Notifier struct {
 	// word, so a home shared or archived after it was learned receives no
 	// post; a check that cannot be made posts as before.
 	homeVerify func(ctx context.Context, home string) (refused string, err error)
-	poster     notifyPoster
+	// destinationVerify, when set, checks a schedule's destination before
+	// each post to it (schedule_destinations.go, checkDestination), and
+	// destinationUnchecked marks a backend with no such check (Teams). A
+	// route with neither posts to no destination.
+	destinationVerify    func(ctx context.Context, channel string) (refused string, err error)
+	destinationUnchecked bool
+	poster               notifyPoster
+	// backend names the route's backend on the posts it keeps
+	// (notify_refused.go): lib's NotifyPlatform name.
+	backend string
 	// threadOK is the backend's test that a requested thread may be
 	// replied on. The home channel is the bound either way: Chat's thread
 	// names its space, so it is checked against the home space (inHome);
@@ -203,12 +267,17 @@ type Notifier struct {
 	// threadTS turns an admitted thread into the one the poster takes (Slack's
 	// channel-qualified thread to its bare ts); nil leaves it as it is.
 	threadTS func(string) string
+	// threadRecorder, when set, is told the thread every keyed home post
+	// that named no thread opened: the gateway's record of the threads it
+	// opened, which a thread delivery must name (notify_threads.go). Set
+	// before Start.
+	threadRecorder func(platform, chatID, thread string)
 	// convPrefix is the conversation-key prefix of this backend, and conv
 	// the gateway's conversations; nil leaves conversation requests refused.
 	convPrefix string
 	conv       NotifyConversations
-	// frames, set on the console notifier only, posts each conversation
-	// request as one notify frame (postConsole).
+	// frames, set on the console and inject notifiers only, posts each
+	// conversation request as one notify frame (postConsole).
 	frames consoleFramePoster
 	log    *slog.Logger
 	jobs   chan notifyJob
@@ -234,6 +303,29 @@ type Notifier struct {
 	// conversation's marks draw in the order their posts landed.
 	marks     chan notifyMarkJob
 	marksOnce sync.Once
+
+	// kept keeps the home posts refused for want of a home channel
+	// (notify_refused.go). storeMu orders the store's read-modify-writes
+	// (a keep against the digest's clear) and is held across store I/O, so
+	// only the keeper and the digest goroutines take it; keptMu guards the
+	// flags alone and is never held across I/O, so the delivery goroutine
+	// reads them without waiting on the store (lock order storeMu, then
+	// keptMu). keptWG counts the goroutines for Stop. keptPrimed says the
+	// count left by an earlier process has been read, keptPriming that the
+	// read is in flight; keptPending that a digest is owed to the next home
+	// channel this route sees, keptDigesting that one is on its way.
+	kept          refusedStore
+	storeMu       sync.Mutex
+	keptMu        sync.Mutex
+	keptWG        sync.WaitGroup
+	keptPrimed    bool
+	keptPriming   bool
+	keptPending   bool
+	keptDigesting bool
+	// keeps queues the refused home posts for the one keeper goroutine
+	// (keepWork), bounded like jobs; keepDone closes when it has drained.
+	keeps    chan keepJob
+	keepDone chan struct{}
 }
 
 // notifyMarkJob is one conversation mark waiting to be drawn.
@@ -256,8 +348,30 @@ func NewGchatNotifier(poster notifyPoster, home string, log *slog.Logger) (*Noti
 		log = slog.Default()
 	}
 	n := &Notifier{subject: lib.NotifySubjectGchat, home: home, poster: poster, log: log,
-		convPrefix: gchatKeyPrefix}
+		convPrefix: gchatKeyPrefix, backend: lib.NotifyPlatformGchat}
 	n.threadOK = inHome
+	return n, nil
+}
+
+// NewTeamsNotifier builds the Teams route. home is a Teams conversation id
+// (a channel's "19:…@thread.tacv2" or a chat's) or "", for conversation
+// requests only; a thread under the home is the home with its
+// ";messageid=" suffix, which is how Teams names a channel thread.
+// pieceSize is the most runes one post or edit carries on this backend
+// (PieceSizer, discordChunk otherwise): the split and the truncations below
+// follow it, so a Teams report's table is not cut at Discord's cap.
+func (n *Notifier) pieceSize(conversation string) int { return pieceSizeOf(n.poster, conversation) }
+
+func NewTeamsNotifier(poster notifyPoster, home string, log *slog.Logger) (*Notifier, error) {
+	if home != "" && !teamsIsHomeConversationID(home) {
+		return nil, fmt.Errorf("notify: home channel %q is not a Teams channel, group or personal chat id", home)
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	n := &Notifier{subject: lib.NotifySubjectTeams, home: home, poster: poster, log: log,
+		convPrefix: teamsKeyPrefix, backend: lib.NotifyPlatformTeams, destinationUnchecked: true}
+	n.threadOK = teamsThreadInHome
 	return n, nil
 }
 
@@ -276,7 +390,7 @@ func NewSlackNotifier(poster notifyPoster, home string, log *slog.Logger) (*Noti
 		log = slog.Default()
 	}
 	n := &Notifier{subject: lib.NotifySubjectSlack, home: home, poster: poster, log: log,
-		convPrefix: slackKeyPrefix}
+		convPrefix: slackKeyPrefix, backend: lib.NotifyPlatformSlack}
 	n.threadOK, n.threadTS = slackThreadOK, slackThreadTS
 	return n, nil
 }
@@ -290,9 +404,10 @@ type replyToRooter interface {
 
 // consoleFramePoster is what the console notifier posts through: one frame
 // per request, a keyed request's later post editing it, with the task the
-// report answers. The console adapter implements it (PostNotifyFrame).
+// post reports on and whether the post is a card's report. The console
+// adapter implements it (PostNotifyFrame).
 type consoleFramePoster interface {
-	PostNotifyFrame(conversation, messageID, text, replyTo string, edit bool) (string, error)
+	PostNotifyFrame(conversation, messageID, text, replyTo string, report, edit bool) (string, error)
 }
 
 // NewConsoleNotifier builds the console door's notifier. The console has no
@@ -305,6 +420,21 @@ func NewConsoleNotifier(frames consoleFramePoster, log *slog.Logger) *Notifier {
 		log = slog.Default()
 	}
 	return &Notifier{subject: lib.NotifySubjectConsole, frames: frames, log: log, convPrefix: consoleKeyPrefix}
+}
+
+// NewInjectNotifier builds the inject door's notifier: the console route's
+// code path (postConsole) on the inject door's own subject and conversation
+// prefix. A card filed from an eval turn reports back into its inject
+// conversation as one transcript entry (InjectAdapter.PostNotifyFrame), and
+// a report is kept by the root of the task its reply_to names, exactly as on
+// the console, so the eval harness reads it back through the door's read
+// route. The caller builds it only when the inject door is armed: on any
+// other gateway nothing subscribes to chat.notify.inject.
+func NewInjectNotifier(frames consoleFramePoster, log *slog.Logger) *Notifier {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Notifier{subject: lib.NotifySubjectInject, frames: frames, log: log, convPrefix: injectKeyPrefix}
 }
 
 // SetConversations arms requests aimed at a conversation the gateway holds.
@@ -322,7 +452,7 @@ func (n *Notifier) ServesConversations() bool {
 }
 
 // SetHomeSource points home requests at the home channel the operator
-// projects into the pod (the Slack gateway's file, slack_home_channel.go),
+// projects into the pod (the backend's file, home_channel.go),
 // read on every request while the CR names no home channel. Called before
 // Start, read-only after.
 func (n *Notifier) SetHomeSource(source func() (home string, present bool)) {
@@ -356,6 +486,7 @@ func (n *Notifier) homeState() (home, source string) {
 func (n *Notifier) Start(client *lib.Client) (lib.Subscription, error) {
 	n.jobs = make(chan notifyJob, notifyQueueDepth)
 	n.done = make(chan struct{})
+	n.startKeeper()
 	sub, err := client.SubscribeCore(n.subject, n.handle)
 	if err != nil {
 		return nil, fmt.Errorf("notify: %w", err)
@@ -363,6 +494,10 @@ func (n *Notifier) Start(client *lib.Client) (lib.Subscription, error) {
 	go n.work()
 	home, source := n.homeState()
 	n.log.Info("chat.notify route armed", "subject", n.subject, "home", home, "homeSource", source, "conversations", n.ServesConversations())
+	// What an earlier process refused is read now, and digested at once
+	// when this start already has a home channel (the CR's, or a projected
+	// one), else at the first home request that finds one.
+	n.primeKept()
 	return &notifierSub{sub: sub, n: n}, nil
 }
 
@@ -381,6 +516,61 @@ type notifyJob struct {
 	// when it carried none; reply draws it once the request is answered
 	// with a post, and never for a request that posted nothing.
 	mark *MarkState
+	// dropLate drops the job unposted once its deadline has passed, rather
+	// than posting it for a requester that stopped waiting: a scheduled
+	// report's (postHomeReport), whose caller records a late post as one
+	// whose outcome is unknown. A chat.notify request posts late, as before.
+	dropLate bool
+	// rootTask is the root of the task the request's reply_to named, as
+	// postConsole resolved it for the frame; "" when it named none. reply
+	// keeps the post under it.
+	rootTask string
+	// destination marks a scheduled report's post to its schedule's
+	// destination (postDestinationReport): home is then that channel, which
+	// passes checkDestination and not the home channel's check.
+	destination bool
+	// reportKept says the job's report was already kept in memory before
+	// postConsole emitted the notify frame; storeReport, when non-nil, is
+	// the durable bucket write to run after job.answer.
+	reportKept  bool
+	storeReport func()
+	// failed, when set, is handed the error behind a refusal just before the
+	// job is answered, so a requester in this process (postHomeReport) can
+	// read the error's type; the answer itself carries only its text.
+	failed func(error)
+}
+
+// fail hands err to the job's failed hook, when it has one.
+func (j notifyJob) fail(err error) {
+	if j.failed != nil {
+		j.failed(err)
+	}
+}
+
+// keepReport records a report in memory at once, with source (the
+// request's card source, notifyCardSource), and returns the durable bucket
+// write to run after job.answer (nil when there is none).
+func (n *Notifier) keepReport(conversation, root, message, text, source string) func() {
+	if keeper, ok := n.conv.(notifyMemoryReportKeeper); ok {
+		store, _ := keeper.KeepReportMemory(conversation, root, message, text, source)
+		return store
+	}
+	if keeper, ok := n.conv.(notifyReportKeeper); ok {
+		keeper.KeepReport(conversation, root, message, text, source)
+	}
+	return nil
+}
+
+// notifyCardSource is the source a request's report is kept with: its
+// Source when the request is a card's report (Report) and the source is on
+// lib.CardReportSources, else "". Any other value is kept as no source,
+// and the post goes out as it would with none. A sender from before the
+// field sends none, so its card's report is kept with no source.
+func notifyCardSource(req lib.NotifyRequest) string {
+	if !req.Report {
+		return ""
+	}
+	return lib.CardReportSource(req.Source)
 }
 
 // reply answers the job. When the answer says nothing was posted and the
@@ -393,7 +583,28 @@ func (n *Notifier) reply(job notifyJob, r lib.NotifyReply) {
 			"reason", r.Error, "thread", job.req.Thread, "conversation", job.req.Conversation,
 			"text", firstLine(job.req.Text, notifyLostLineMax))
 	}
+	// A report that landed is kept for the reply under it: a post the
+	// kanban notifier marked as a card's report (report, set on the settled
+	// card's report post alone). Into a console conversation it is kept
+	// under the task it reports on (reply_to, which the notifier puts on
+	// every post into a console thread, progress notes included, so
+	// reply_to alone cannot tell them apart); into a chat thread
+	// (lib.ThreadKeyedConversation), under the key alone, for the next
+	// human turn there to take once, since a thread reply names no task.
+	// It is kept with the id of the post it landed as, for a click on one
+	// of that post's buttons, which is under that report alone.
+	// Kept in memory before answering so a caller acting as soon as the
+	// reply arrives finds the report already recorded, while the durable
+	// bucket write runs after job.answer so the requester never waits on KV.
+	if r.Error == "" && r.MessageID != "" && job.req.Report && (job.rootTask != "" || lib.ThreadKeyedConversation(job.req.Conversation)) {
+		if !job.reportKept {
+			job.storeReport = n.keepReport(job.req.Conversation, job.rootTask, r.MessageID, job.req.Text, job.req.Source)
+		}
+	}
 	job.answer(r)
+	if r.Error == "" && job.storeReport != nil {
+		job.storeReport()
+	}
 	// After the answer, so the requester does not wait on the session lock,
 	// and only for a post that landed, so the ask's reaction comes off when
 	// the answer is in the thread and not when it failed to be.
@@ -455,11 +666,37 @@ func (s *notifierSub) Stop() {
 		s.n.drainRefusing()
 		s.n.mu.Lock()
 		close(s.n.jobs)
+		// The keeper drains what is queued and exits; a later Start arms a
+		// new one, so the closed queue is let go of here.
+		keepDone := s.n.keepDone
+		if s.n.keeps != nil {
+			close(s.n.keeps)
+			s.n.keeps = nil
+		}
 		s.n.mu.Unlock()
+		// One grace for both waits, inside the pod's termination grace: an
+		// instant, not a one-shot channel, so the second wait keeps whatever
+		// the first left.
+		end := time.Now().Add(notifyStopGrace)
 		select {
 		case <-s.n.done:
-		case <-time.After(notifyStopGrace):
+		case <-time.After(time.Until(end)):
 			s.n.log.Warn("chat.notify worker did not finish before shutdown", "grace", notifyStopGrace)
+		}
+		// A keep or a digest in flight finishes inside its own store
+		// timeout; wait for it so a refused post is not lost to the exit.
+		kept := make(chan struct{})
+		go func() {
+			s.n.keptWG.Wait()
+			if keepDone != nil {
+				<-keepDone
+			}
+			close(kept)
+		}()
+		select {
+		case <-kept:
+		case <-time.After(time.Until(end)):
+			s.n.log.Warn("a refused-post keep did not finish before shutdown", "grace", notifyStopGrace)
 		}
 	})
 }
@@ -486,13 +723,17 @@ func (n *Notifier) handle(m *nats.Msg) {
 	}
 	req, home, refusal := n.validate(m.Data)
 	if refusal != nil {
+		if refusal.Kept {
+			n.keepRefused(req, answer)
+			return
+		}
 		answer(*refusal)
 		return
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.stopping {
-		answer(n.refuse(notifyStoppingRefusal))
+		answer(n.refuseRetry(notifyStoppingRefusal))
 		return
 	}
 	job := notifyJob{req: req, answer: answer, home: home}
@@ -510,7 +751,11 @@ func (n *Notifier) work() {
 	defer close(n.done)
 	for job := range n.jobs {
 		if n.isStopping() {
-			n.reply(job, n.refuse(notifyStoppingRefusal))
+			n.reply(job, n.refuseRetry(notifyStoppingRefusal))
+			continue
+		}
+		if job.dropLate && !job.deadline.IsZero() && time.Now().After(job.deadline) {
+			job.answer(lib.NotifyReply{Error: "dropped unposted: its requester stopped waiting"})
 			continue
 		}
 		n.post(job)
@@ -523,7 +768,7 @@ func (n *Notifier) drainRefusing() {
 	for {
 		select {
 		case job := <-n.jobs:
-			n.reply(job, n.refuse(notifyStoppingRefusal))
+			n.reply(job, n.refuseRetry(notifyStoppingRefusal))
 		default:
 			return
 		}
@@ -574,6 +819,13 @@ func (n *Notifier) validate(data []byte) (lib.NotifyRequest, string, *lib.Notify
 	if err := json.Unmarshal(data, &req); err != nil {
 		return refuse("request is not JSON: " + err.Error())
 	}
+	if source := notifyCardSource(req); source != req.Source {
+		// Kept as no source, never refused: the post goes out as it would
+		// with none.
+		n.log.Debug("notify: source kept as none: not a card report's listed source",
+			"conversation", req.Conversation, "report", req.Report, "bytes", len(req.Source))
+		req.Source = source
+	}
 	if strings.TrimSpace(req.Text) == "" {
 		// An empty request is how the kanban notifier's stand-in probes
 		// whether the route is armed (any answer means it is), every few
@@ -590,8 +842,21 @@ func (n *Notifier) validate(data []byte) (lib.NotifyRequest, string, *lib.Notify
 	home, source := n.homeState()
 	if home == "" {
 		n.log.Debug("notify refused: no home channel", "homeSource", source)
+		if n.kept != nil && req.Thread == "" {
+			// Answered by handle from the keep itself (keepRefused): Kept is
+			// a promise the store has to have made good on first. Only a
+			// top-level post is kept: a reply into a thread of the channel
+			// (a follow-up, a card's note) is not a proactive post the digest
+			// should count, and its thread is gone with the channel.
+			r := lib.NotifyReply{Error: notifyNoHomeKept, Kept: true}
+			return req, "", &r
+		}
 		return refuse(notifyNoHome)
 	}
+	// A home channel this route has: the digest owed to it posts beside
+	// this request (the projected file arriving is seen here, not by an
+	// event).
+	n.digestKept(home)
 	if req.Thread != "" && !n.threadOK(req.Thread, home) {
 		return refuse(fmt.Sprintf("thread %q is not a thread of the home channel", req.Thread))
 	}
@@ -678,7 +943,13 @@ func (n *Notifier) post(job notifyJob) {
 		have, err := n.conv.ConversationContext(ctx, job.req.Conversation)
 		if err != nil {
 			n.log.Warn("notify: session record unreadable", "conversation", job.req.Conversation, "err", err)
-			n.reply(job, n.refuse(notifyConversationRefused))
+			if errors.Is(err, errRecordUndecodable) {
+				// One key's fault, which waiting won't fix and which the
+				// sender learns nothing from: the one refusal.
+				n.reply(job, n.refuse(notifyConversationRefused))
+				return
+			}
+			n.reply(job, n.refuseRetry(notifyRecordUnreadable))
 			return
 		}
 		if have == "" || have != job.req.ContextID {
@@ -687,11 +958,14 @@ func (n *Notifier) post(job notifyJob) {
 			return
 		}
 		if n.isStopping() {
-			n.reply(job, n.refuse(notifyStoppingRefusal))
+			n.reply(job, n.refuseRetry(notifyStoppingRefusal))
 			return
 		}
 	}
-	if job.req.Conversation == "" && n.home == "" && job.home != "" && n.homeVerify != nil {
+	if job.destination && !n.checkDestination(job) {
+		return
+	}
+	if !job.destination && job.req.Conversation == "" && n.home == "" && job.home != "" && n.homeVerify != nil {
 		// One check per job, on the worker, for a home the file named: the
 		// CR's value is the install's word and is not checked.
 		ctx, cancel := context.WithTimeout(context.Background(), notifyHomeCheckTimeout)
@@ -702,6 +976,7 @@ func (n *Notifier) post(job notifyJob) {
 			n.log.Warn("notify: the home channel could not be checked; posting as it stands", "home", job.home, "err", err)
 		case refused != "":
 			n.log.Warn("notify refused", "home", job.home, "reason", refused)
+			job.fail(errHomeChannelRefused)
 			n.reply(job, n.refuse(fmt.Sprintf(notifyHomeRefused, refused)))
 			return
 		}
@@ -730,26 +1005,43 @@ func (n *Notifier) post(job notifyJob) {
 		return
 	}
 	thread := job.req.Thread
+	// chat is the channel a home post landed in, named in the answer
+	// (lib.NotifyReply.ChatID); a conversation's answer names none.
+	chat := job.home
 	if job.req.Conversation != "" {
 		thread = job.req.Conversation
+		chat = ""
 	}
 	var first string
 	answered := false
-	for i, chunk := range chatChunks(job.req.Text, discordChunk) {
+	// A home post the agent made on its own carries the rating controls on
+	// its last chunk (postHomeText), as a rated answer's text does.
+	feedback := ""
+	// Only a post that opens a thread: a keyed edit that fell through to
+	// chunks here is a reply under its alert, which keeps the controls.
+	if job.req.Conversation == "" && job.req.Thread == "" {
+		feedback = n.homeFeedback(job.req.Update, "")
+	}
+	chunks := chatChunks(job.req.Text, n.pieceSize(job.req.Thread))
+	for i, chunk := range chunks {
 		var message, landed string
 		var err error
-		if job.req.Conversation != "" {
+		switch {
+		case job.req.Conversation != "":
 			message, err = n.conv.Post(job.req.Conversation, chunk)
-		} else {
+		case i == len(chunks)-1:
+			message, landed, err = n.postHomeText(job.home, thread, OutMessage{Text: chunk, Feedback: feedback})
+		default:
 			message, landed, err = n.poster.PostNotify(job.home, thread, chunk)
 		}
 		if err != nil {
 			hint := ""
-			if job.req.Conversation == "" {
+			if job.req.Conversation == "" && !job.destination {
 				hint = n.homePostHint(err)
 			}
 			n.log.Error("notify post failed", "home", job.home, "thread", thread, "chunk", i+1, "err", err, "hint", hint)
 			if !answered {
+				job.fail(&homePosterError{err: err})
 				n.reply(job, lib.NotifyReply{Error: "post failed: " + err.Error()})
 			}
 			return
@@ -760,7 +1052,15 @@ func (n *Notifier) post(job notifyJob) {
 		if !answered {
 			answered = true
 			first = message
-			n.reply(job, lib.NotifyReply{MessageID: first, ThreadID: thread})
+			if job.req.Conversation == "" && job.req.Update != "" && job.req.Thread == "" && thread != "" && n.threadRecorder != nil {
+				// A keyed home post too long for postHome opened its
+				// thread with this first chunk: its record write starts
+				// before the reply, as postHome's does, so a later chunk's
+				// failure can't leave a thread the caller was told of
+				// unrecorded. The write itself lands in the background.
+				n.threadRecorder(n.backend, job.home, thread)
+			}
+			n.reply(job, lib.NotifyReply{MessageID: first, ThreadID: thread, ChatID: chat})
 		}
 	}
 	n.log.Info("notify posted", "home", job.home, "thread", thread, "message", first)
@@ -769,7 +1069,11 @@ func (n *Notifier) post(job notifyJob) {
 // postConsole answers a console conversation's request with one notify
 // frame: the text whole (the chat message's text is its fallback, and the
 // console renders text), an Update key editing the frame its key last posted
-// here, and ReplyTo passed on when it is a task id's shape.
+// here, ReplyTo passed on when it is a task id's shape, and the report mark
+// passed on as the frame's Report. The notifier puts reply_to on every post
+// into a console thread, progress notes included, so a client gathers a
+// turn's posts by it; the mark is what tells the one post the gateway keeps
+// a report under, and the console page offers a reply under that frame alone.
 func (n *Notifier) postConsole(job notifyJob) {
 	conversation, key := job.req.Conversation, job.req.Update
 	messageID, edit := "", false
@@ -790,8 +1094,23 @@ func (n *Notifier) postConsole(job notifyJob) {
 		replyTo = rooter.ReplyToRoot(ctx, conversation, replyTo)
 		cancel()
 	}
-	message, err := n.frames.PostNotifyFrame(conversation, messageID, job.req.Text, replyTo, edit)
+	job.rootTask = replyTo
+	var rollbackReport func()
+	if job.req.Report && job.rootTask != "" {
+		// Kept in memory before the frame goes out, as handlePlantReport
+		// does, so a reader woken by the frame finds the report at once;
+		// the durable bucket write runs in reply after job.answer, and a
+		// failed frame rolls the memory entry back.
+		if keeper, ok := n.conv.(notifyMemoryReportKeeper); ok {
+			job.storeReport, rollbackReport = keeper.KeepReportMemory(conversation, job.rootTask, messageID, job.req.Text, job.req.Source)
+			job.reportKept = true
+		}
+	}
+	message, err := n.frames.PostNotifyFrame(conversation, messageID, job.req.Text, replyTo, job.req.Report, edit)
 	if err != nil {
+		if rollbackReport != nil {
+			rollbackReport()
+		}
 		n.log.Error("notify post failed", "conversation", conversation, "update", key, "err", err)
 		n.reply(job, lib.NotifyReply{Error: "post failed: " + err.Error()})
 		return
@@ -851,10 +1170,10 @@ func (n *Notifier) postConversation(job notifyJob) bool {
 			return false
 		}
 		n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: conversation})
-		n.log.Info("notify posted", "conversation", conversation, "message", message, "chat", true)
+		n.log.Info("notify posted", "conversation", conversation, "message", message, ratedAttr(m.Feedback), "chat", true)
 		return true
 	}
-	text := OutMessage{Text: truncateRunes(m.Text, discordChunk)}
+	text := OutMessage{Text: truncateRunes(m.Text, n.pieceSize(conversation))}
 	if message, ok := n.updates.get(conversation, key); ok {
 		edited, err := n.editKeyed(conversation, message, m, text)
 		if err != nil {
@@ -896,7 +1215,7 @@ func (n *Notifier) postConversation(job notifyJob) bool {
 // chunk the backend will not draw the controls on posts as plain text.
 func (n *Notifier) postRatedText(job notifyJob, m OutMessage) bool {
 	conversation := job.req.Conversation
-	chunks := chatChunks(m.Text, discordChunk)
+	chunks := chatChunks(m.Text, n.pieceSize(conversation))
 	if len(chunks) == 0 {
 		return false
 	}
@@ -911,14 +1230,14 @@ func (n *Notifier) postRatedText(job notifyJob, m OutMessage) bool {
 			if err == nil {
 				rated = true
 			} else {
-				n.log.Warn("notify: the rated post failed; posting it without rating controls", "conversation", conversation, "err", err)
+				n.log.Warn("notify: the rated post failed; posting it without rating controls", "conversation", conversation, ratedAttr(m.Feedback), "err", err)
 				message, err = n.conv.Post(conversation, chunk)
 			}
 		} else {
 			message, err = n.conv.Post(conversation, chunk)
 		}
 		if err != nil {
-			n.log.Error("notify post failed", "conversation", conversation, "err", err)
+			n.log.Error("notify post failed", "conversation", conversation, ratedAttr(m.Feedback), "err", err)
 			if i == 0 {
 				n.reply(job, lib.NotifyReply{Error: "post failed: " + err.Error()})
 			}
@@ -929,7 +1248,7 @@ func (n *Notifier) postRatedText(job notifyJob, m OutMessage) bool {
 			n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: conversation})
 		}
 	}
-	n.log.Info("notify posted", "conversation", conversation, "message", first, "rated", rated)
+	n.log.Info("notify posted", "conversation", conversation, "message", first, ratedAttr(m.Feedback), "rated", rated)
 	return true
 }
 
@@ -957,7 +1276,7 @@ func (n *Notifier) postRatedText(job notifyJob, m OutMessage) bool {
 // none of.
 func (n *Notifier) postHome(job notifyJob) bool {
 	home, thread, key := job.home, job.req.Thread, job.req.Update
-	m := OutMessage{Text: job.req.Text}
+	m := OutMessage{Text: job.req.Text, Feedback: n.homeFeedback(key, thread)}
 	if len(job.req.Chat) > 0 {
 		reading := chatmsg.ReadNotify(job.req.Text, job.req.Chat)
 		if len(reading.Problems) > 0 {
@@ -982,12 +1301,12 @@ func (n *Notifier) postHome(job notifyJob) bool {
 		if !n.chatOutcome(home, err) {
 			return false
 		}
-		n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed})
+		n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed, ChatID: home})
 		n.log.Info("notify posted", "home", home, "thread", landed, "message", message, "chat", true)
 		return true
 	}
-	text := OutMessage{Text: m.Text}
-	fits := utf8.RuneCountInString(m.Text) <= discordChunk
+	text := OutMessage{Text: m.Text, Feedback: m.Feedback}
+	fits := utf8.RuneCountInString(m.Text) <= n.pieceSize(thread)
 	if m.Chat == nil && !fits {
 		return false
 	}
@@ -1007,7 +1326,7 @@ func (n *Notifier) postHome(job notifyJob) bool {
 				return true
 			}
 			if edited {
-				n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: thread})
+				n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: thread, ChatID: home})
 				n.log.Info("notify edited", "home", home, "thread", thread, "message", message, "update", key)
 				return true
 			}
@@ -1021,10 +1340,10 @@ func (n *Notifier) postHome(job notifyJob) bool {
 			if !fits {
 				return false
 			}
-			message, landed, err = n.poster.PostNotify(home, thread, text.Text)
+			message, landed, err = n.postHomeText(home, thread, text)
 		}
 	} else {
-		message, landed, err = n.poster.PostNotify(home, thread, text.Text)
+		message, landed, err = n.postHomeText(home, thread, text)
 	}
 	if err != nil {
 		n.log.Error("notify post failed", "home", home, "thread", thread, "update", key, "err", err, "hint", n.homePostHint(err))
@@ -1035,11 +1354,38 @@ func (n *Notifier) postHome(job notifyJob) bool {
 		landed = thread
 	}
 	if landed != "" {
+		if n.threadRecorder != nil && thread == "" {
+			// Only a thread this post opened: a reply into a thread the
+			// request named puts nothing on the record, so no notify
+			// caller can add an existing thread to it.
+			n.threadRecorder(n.backend, home, landed)
+		}
 		n.updates.put(notifyHomeKeyPrefix+landed, key, message)
+		if m.Feedback != "" {
+			// The thread's opening post was rated: its key's later edit
+			// keeps the controls (homeFeedback).
+			n.updates.markRated(notifyHomeKeyPrefix+landed, key)
+		}
 	}
-	n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed})
+	n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed, ChatID: home})
 	n.log.Info("notify posted", "home", home, "thread", landed, "message", message, "update", key, "chat", m.Chat != nil)
 	return true
+}
+
+// postHomeText posts m's text as one home message: with its rating controls
+// when it is marked for rating and the backend draws them on a home post
+// (notifyChatPoster), and as plain text otherwise or when the backend
+// refuses the controls. Any other failure is returned as it is: the post
+// may have landed, and a second one would post it twice.
+func (n *Notifier) postHomeText(home, thread string, m OutMessage) (message, landed string, err error) {
+	if poster, lays := n.poster.(notifyChatPoster); lays && m.Feedback != "" {
+		message, landed, err = poster.PostNotifyMessage(home, thread, OutMessage{Text: m.Text, Feedback: m.Feedback})
+		if !errors.Is(err, ErrLayoutRefused) {
+			return message, landed, err
+		}
+		n.log.Warn("notify: the rated home post was refused; posting it without rating controls", "home", home, "thread", thread, "err", err)
+	}
+	return n.poster.PostNotify(home, thread, m.Text)
 }
 
 // editKeyed edits a keyed message to m, laid out when the adapter lays it
@@ -1147,6 +1493,33 @@ type notifyUpdates struct {
 type notifyKeys struct {
 	messages map[string]string
 	order    []string
+	// ratedKeys are the keys whose message was posted with rating controls
+	// (markRated), forgotten with the key.
+	ratedKeys map[string]bool
+}
+
+// markRated records that key's message on conversation carries rating
+// controls, so the edit that rewrites it keeps them. A key not in the
+// table records nothing.
+func (u *notifyUpdates) markRated(conversation, key string) {
+	keys := u.byConversation[conversation]
+	if keys == nil {
+		return
+	}
+	if _, ok := keys.messages[key]; !ok {
+		return
+	}
+	if keys.ratedKeys == nil {
+		keys.ratedKeys = map[string]bool{}
+	}
+	keys.ratedKeys[key] = true
+}
+
+// rated reports whether key's message on conversation carries rating
+// controls.
+func (u *notifyUpdates) rated(conversation, key string) bool {
+	keys := u.byConversation[conversation]
+	return keys != nil && keys.ratedKeys[key]
 }
 
 func (u *notifyUpdates) get(conversation, key string) (string, bool) {
@@ -1193,6 +1566,7 @@ func (u *notifyUpdates) put(conversation, key, message string) {
 		keys.order = append(keys.order, key)
 		if len(keys.order) > notifyUpdateKeysMax {
 			delete(keys.messages, keys.order[0])
+			delete(keys.ratedKeys, keys.order[0])
 			keys.order = keys.order[1:]
 		}
 	}
@@ -1295,14 +1669,38 @@ func slackThreadTS(thread string) string {
 // chunk. validate has already refused blocks to a backend without them.
 func (n *Notifier) postBlocks(job notifyJob) {
 	poster := n.poster.(notifyBlocksPoster)
-	message, landed, err := poster.PostNotifyBlocks(job.home, job.req.Thread, truncateRunes(job.req.Text, discordChunk), job.req.Blocks)
+	message, landed, err := poster.PostNotifyBlocks(job.home, job.req.Thread, truncateRunes(job.req.Text, n.pieceSize(job.req.Thread)), job.req.Blocks,
+		n.homeFeedback("", job.req.Thread))
 	if err != nil {
 		n.log.Error("notify blocks post failed", "home", job.home, "thread", job.req.Thread, "err", err, "hint", n.homePostHint(err))
 		n.reply(job, lib.NotifyReply{Error: "post failed: " + err.Error()})
 		return
 	}
-	n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed})
+	n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed, ChatID: job.home})
 	n.log.Info("notify posted", "home", job.home, "thread", landed, "message", message, "blocks", true)
+}
+
+// homeFeedback is the id a home post with update key (empty for none) on
+// thread (empty: it opens one) is rated under, or "" when it is not rated:
+// answer feedback is off, the route has no conversations to ask, or the post
+// is a reply in a thread. A thread's opening post is what the agent posted
+// on its own: a keyed one is an alert, whose thread its triage edits under
+// the same key, and any other a report. A reply (a triage card's plan or
+// progress under the alert) is not rated, except the edit of an opening post
+// that was, which keeps its controls.
+func (n *Notifier) homeFeedback(key, thread string) string {
+	pf, ok := n.conv.(notifyPostFeedback)
+	if !ok {
+		return ""
+	}
+	if thread != "" && (key == "" || !n.updates.rated(notifyHomeKeyPrefix+thread, key)) {
+		return ""
+	}
+	kind := postKindReport
+	if key != "" {
+		kind = postKindAlert
+	}
+	return pf.PostFeedbackTarget(kind, key)
 }
 
 // inHome reports whether thread is a thread resource of the home space
@@ -1332,6 +1730,14 @@ func (n *Notifier) homePostHint(err error) string {
 func (n *Notifier) refuse(reason string) lib.NotifyReply {
 	n.log.Warn("notify refused", "reason", reason)
 	return lib.NotifyReply{Error: reason}
+}
+
+// refuseRetry is a refusal the sender should wait out rather than count
+// against the destination (lib.NotifyReply.Retry).
+func (n *Notifier) refuseRetry(reason string) lib.NotifyReply {
+	r := n.refuse(reason)
+	r.Retry = true
+	return r
 }
 
 // gatewayConversations is the gateway's NotifyConversations: session records
@@ -1403,6 +1809,53 @@ func (c gatewayConversations) ReplyToRoot(ctx context.Context, conversation, tas
 	return root
 }
 
+// KeepReport keeps a report the route posted into a conversation as
+// message, under the root of the task it reported on, or under the
+// conversation alone when root is "" (notifyReportKeeper), with the incident
+// source of the run that posted it.
+func (c gatewayConversations) KeepReport(conversation, root, message, text, incidentSource string) {
+	c.g.reports.putAs(conversation, root, message, text, incidentSource)
+}
+
+// KeepReportMemory records a report in memory at once, with incidentSource,
+// and returns the durable bucket write to run after job.answer along with a
+// rollback closure if emitting the post fails (notifyMemoryReportKeeper).
+func (c gatewayConversations) KeepReportMemory(conversation, root, message, text, incidentSource string) (func(), func()) {
+	return c.g.reports.keepMemoryAs(conversation, root, message, text, incidentSource)
+}
+
+// KeepPlantedReport keeps a report the inject door's plant route planted,
+// under the root it minted, in the plant route's own cache (ReportKeeper).
+// A plant that the door marked as the post of an alert route's run
+// (alertRun) is kept with the alert runs' incident source, and each other
+// plant with none. That cache has no stored rows (a durable plant's row is
+// written apart from it, KeepDurablePlantedReport), so the source of a plant
+// stays in memory with its text.
+func (c gatewayConversations) KeepPlantedReport(conversation, root, text string, alertRun bool) {
+	incidentSource := ""
+	if alertRun {
+		incidentSource = lib.IncidentSourceAlert
+	}
+	// A planted report is kept with no message id. A click through the inject
+	// door names the clicked message in its request, and the door sets the
+	// root of that report as the turn's replyTo (InjectAdapter.clickedRoot):
+	// the gateway reads the report by the root.
+	c.g.planted.putAs(conversation, root, "", text, incidentSource)
+}
+
+// KeepDurablePlantedReport is a durable plant of the inject door's plant
+// route (DurableReportKeeper): the report is stored at conversation's
+// inject thread address (pushedReports.storePlanted), then kept in the plant
+// route's cache with source, as KeepPlantedReport keeps one. A refused or
+// failed store keeps nothing.
+func (c gatewayConversations) KeepDurablePlantedReport(conversation, root, text, source string) error {
+	if err := c.g.reports.storePlanted(conversation, root, text, source); err != nil {
+		return err
+	}
+	c.g.planted.putAs(conversation, root, "", text, source)
+	return nil
+}
+
 func (c gatewayConversations) Post(conversation, text string) (string, error) {
 	return c.poster.Post(conversation, text)
 }
@@ -1443,9 +1896,15 @@ func (c gatewayConversations) MarkConversation(conversation, update string, mark
 	if !g.applyNotifyMark(rec, update, mark) {
 		return
 	}
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("notify: session record write failed after a mark", "conversation", conversation, "err", err)
 	}
+}
+
+// PostFeedbackTarget is the id a home post the agent made on its own is
+// rated under (notifyPostFeedback).
+func (c gatewayConversations) PostFeedbackTarget(kind, key string) string {
+	return c.g.postFeedbackTarget(kind, key)
 }
 
 // Conversations is what Notifier.SetConversations takes: the gateway's

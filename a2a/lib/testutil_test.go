@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/internal/bustest"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -14,7 +15,12 @@ import (
 
 // runJetStreamServer starts a real nats-server with JetStream on a random port.
 // storeDir persists across restarts of the same test so the restart assertion
-// can bring the stream back.
+// can bring the stream back. The server is shut down at cleanup, and the
+// cleanup waits for it: registered after the caller's t.TempDir(), it runs
+// before that directory is removed, so JetStream is no longer writing to it.
+// A server still running there failed TempDir's RemoveAll with "directory not
+// empty". Shutting down again after a test stopped the server itself is a
+// no-op.
 func runJetStreamServer(t *testing.T, port int, storeDir string, mutate func(*natsserver.Options)) *natsserver.Server {
 	t.Helper()
 	opts := &natsserver.Options{
@@ -33,6 +39,10 @@ func runJetStreamServer(t *testing.T, port int, storeDir string, mutate func(*na
 		t.Fatalf("NewServer: %v", err)
 	}
 	go s.Start()
+	t.Cleanup(func() {
+		s.Shutdown()
+		s.WaitForShutdown()
+	})
 	if !s.ReadyForConnections(10 * time.Second) {
 		t.Fatal("nats-server not ready")
 	}
@@ -43,9 +53,7 @@ func runJetStreamServer(t *testing.T, port int, storeDir string, mutate func(*na
 // cleanup.
 func startServer(t *testing.T) *natsserver.Server {
 	t.Helper()
-	s := runJetStreamServer(t, -1, t.TempDir(), nil)
-	t.Cleanup(s.Shutdown)
-	return s
+	return runJetStreamServer(t, -1, t.TempDir(), nil)
 }
 
 // provisionTasksStream creates the TASKS stream the way W2's deployment will:
@@ -139,6 +147,28 @@ func testCtx(t *testing.T) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	return ctx
+}
+
+// holdPort binds a stopped server's port and holds it until release, closing
+// every connection it accepts. A client's dial then connects and its NATS
+// handshake fails, which costs a reconnect attempt as a refused dial does, so
+// the client fails as it would against a dead bus. Left unbound for the outage,
+// the port is free for another server to take: go test ./... runs other
+// packages' test servers in parallel processes, and the kernel can hand a
+// freed port to the next bind to port 0. A client reconnecting then reaches that server instead of failing
+// (#8931). The same hold as the worker adapter's restartableBus.stop.
+//
+// Call release right before starting the replacement server on the port; it
+// closes the listener, waits until the port is bindable again (tolerating any
+// concurrent child fork/exec still finishing deferred O_CLOEXEC teardown), and
+// waits for the accept goroutine to exit. It is also registered as a cleanup
+// and is safe to call twice. Call
+// holdPort right after the server's WaitForShutdown: the port is free for the
+// microseconds between them, and a server that takes it in that gap fails this
+// bind with a clear message rather than leaving the test to time out.
+func holdPort(t *testing.T, port int) (release func()) {
+	t.Helper()
+	return bustest.HoldPort(t, port)
 }
 
 func serverPort(s *natsserver.Server) int {

@@ -6,8 +6,11 @@ sidebar:
 ---
 
 A single `kube-agents` installation in one host project can manage GKE clusters,
-workloads, and GCP infrastructure across any number of separate GCP projects —
+workloads, and GCP infrastructure across multiple separate GCP projects —
 whether or not those projects belong to a shared GKE Hub fleet.
+
+Single-install project and list caps, including `spec.scope.maxProjects`, live
+under [Single-install limits](/deploy/fleet-sizing/#single-install-limits).
 
 What the agent needs in another project is **read-only IAM roles for its Google
 Service Account** there, and the project's GCP APIs enabled. On an install made
@@ -47,7 +50,8 @@ differently:
   snapshot resolved it to and could read, which the agent reads through its
   platform tools and hands to each collector, so `spec.scope`
   is what sets their scope too, and a project the identity can list but the
-  scope never named is not swept. Every install the installer or the Terraform
+  scope never named is not swept. The networking audit also reads declared
+  Shared VPC hosts' firewall rules, subnets and other Compute objects. Every install the installer or the Terraform
   composition makes declares a scope: the chart renders `spec.scope` on each,
   empty lists included, so with no `SCOPE_*` key set the audits sweep the
   host project alone, and a project reached by an IAM grant alone is not swept
@@ -64,10 +68,10 @@ differently:
   Cluster Agent reconciler (`cluster_agent_reconcile.py`) does **not** enumerate
   every project from `gcloud projects list` — by default it lists only the host
   project, and its snapshot is what bounds the audits above. For clusters in another project to get dedicated
-  [Cluster Agent](/kube-agents/concepts/cluster-agents/) profiles (`cluster-*`),
+  [Cluster Agent](/concepts/cluster-agents/) profiles (`cluster-*`),
   appear on the Planning Agent's specialist roster, and have their Kubernetes
   warning events watched by `k8s-event-watcher`, you either declare the project
-  in [`spec.scope.projects`](/kube-agents/operator/platformagent-crd/#specscope)
+  in [`spec.scope.projects`](/operator/platformagent-crd/#specscope)
   or ask the agent in chat to onboard specific clusters (`manage-cluster`).
 
 ## Installer-managed installs
@@ -95,14 +99,15 @@ them before they followed the scope, and on an installer-made install, which
 always carries a `spec.scope` block, it no longer does. `SCOPE_EXCLUDE_PROJECTS` and
 `SCOPE_EXCLUDE_CLUSTERS` (`project/location/cluster`) declare exclusions the
 same way, and an excluded cluster is left out of fleet answers and the per-cluster audits as well as getting no
-Cluster Agent; a project a `SCOPE_EXCLUDE_PROJECTS` entry names, or a glob there
+Cluster Agent (the credential broker and `kube-proxy` refuse every route to its Kubernetes API;
+see [`spec.scope`](/operator/platformagent-crd/#specscope)); a project a `SCOPE_EXCLUDE_PROJECTS` entry names, or a glob there
 matches, gets no drift sink. To keep a project in the scope and out of the
 export, add
 `TF_VAR_drift_pubsub_source_exclude_projects=<project id>` to `install.env`: the
 lever for a project where the applying identity cannot mint the Logging service
 agent or create the sink, which otherwise stops the apply at that project's
 resources. The field and every key that sets it are described under
-[`spec.scope`](/kube-agents/operator/platformagent-crd/#specscope).
+[`spec.scope`](/operator/platformagent-crd/#specscope).
 
 ## Setup
 
@@ -129,13 +134,14 @@ gcloud iam service-accounts list \
 ### 2. Grant read-only IAM roles (choose one approach)
 
 The agent needs the read roles listed under
-[`spec.scope` in the `PlatformAgent` CRD reference](/kube-agents/operator/platformagent-crd/#specscope),
+[`spec.scope` in the `PlatformAgent` CRD reference](/operator/platformagent-crd/#specscope),
 which is the canonical list. Set them once:
 
 ```bash
 AGENT_SA="kubeagents-platform-gsa@<INSTALL_PROJECT_ID>.iam.gserviceaccount.com"
 ROLES="roles/container.clusterViewer roles/container.viewer roles/compute.viewer
-  roles/monitoring.viewer roles/logging.viewer roles/iam.securityReviewer roles/gkehub.viewer"
+  roles/monitoring.viewer roles/logging.viewer roles/iam.securityReviewer
+  roles/gkehub.viewer roles/recommender.viewer"
 ```
 
 Then bind them with **either** per-project bindings or a single folder-level
@@ -182,18 +188,20 @@ gcloud services enable \
   --project="<OTHER_PROJECT_ID>"
 ```
 
+Enable `recommender.googleapis.com` as well if you want the cost and upgrade-readiness audits to attach Cloud Recommender corroboration for that project; otherwise the audits note the disabled API and continue.
+
 ### 4. Onboard clusters for Cluster Agent profiles and event watching (choose one approach)
 
 Granting IAM access in Step 2 is sufficient for Platform Agent CLI queries;
 scheduled governance audits follow `spec.scope` when one is declared (see above),
 and reach the project once it is declared, which Option A also does. To also create per-cluster
-[Cluster Agent](/kube-agents/concepts/cluster-agents/) profiles and enable
+[Cluster Agent](/concepts/cluster-agents/) profiles and enable
 real-time Kubernetes event watching on clusters in another project, choose one
 of the following approaches:
 
 #### Option A: Automatically discover all clusters in the project (`spec.scope.projects`)
 
-Declare the target project in [`spec.scope.projects`](/kube-agents/operator/platformagent-crd/#specscope)
+Declare the target project in [`spec.scope.projects`](/operator/platformagent-crd/#specscope)
 so the hourly reconciler automatically creates and maintains a
 `cluster-<project>-<cluster>-<location>` profile for every GKE cluster in it.
 On an install made with `install.sh`, do this through `SCOPE_PROJECTS`
@@ -221,7 +229,10 @@ the Terraform composition creates one, so on such an install changes made by han
 on the project's clusters are not reported.
 
 You can also exclude specific project globs or individual clusters under
-`spec.scope.exclude`; see [`spec.scope` in the `PlatformAgent` CRD reference](/kube-agents/operator/platformagent-crd/#specscope).
+`spec.scope.exclude`; see [`spec.scope` in the `PlatformAgent` CRD reference](/operator/platformagent-crd/#specscope).
+An install that declares no project, folder or selector still adopts every cluster in its
+own project; the `PlatformAgent`'s `ScopeUndeclared` condition names the ones beyond the
+host cluster, and clears once you name the project in `spec.scope.projects` or exclude them.
 
 #### Option B: Onboard individual clusters on demand in chat
 
@@ -267,7 +278,9 @@ kubectl exec -i deployment/platform-agent-gateway -n kubeagents-system \
 did not write. Exit 4 means the hourly reconcile or the bootstrap gate holds the
 lock: retry in a minute. Exit 3 means the run could not list the host project's
 clusters, every create failed, or the run aborted; the log line above it names
-which.
+which. Exit 5 means the run created its cap's worth of profiles (100 by default)
+and left the rest for the next run: run it again. The snapshot was written on
+that exit; the chain just did not print it.
 
 ## Removing a project
 
@@ -297,11 +310,11 @@ On an install you manage with Helm or `kubectl` directly:
    `helm upgrade`, because the chart renders the field and a hand edit of the
    CR is overwritten at the next upgrade; on a hand-applied `PlatformAgent`,
    add it to
-   [`spec.scope.exclude.clusters`](/kube-agents/operator/platformagent-crd/#specscope)
+   [`spec.scope.exclude.clusters`](/operator/platformagent-crd/#specscope)
    (`projectId`, `location`, `clusterName`). A profile the scope never
    produced is kept (listed under `unmanaged` in `fleet_scope.json`), so
    dropping the project alone leaves it in place; an excluded cluster loses its
-   profile on the next run.
+   profile on the next run. From then on the credential broker and `kube-proxy` refuse the agents its Kubernetes API.
 3. Revoke the IAM bindings on the target project so the Platform Agent stops
    querying it. The scheduled audits stopped when the project left `spec.scope`;
    on a `PlatformAgent` with no `scope` block they stop here. A folder-level

@@ -26,7 +26,9 @@ entry per request, so the count is however many requests the verb makes:
 `proposal-view` fetches the pull request, its issue comments, its review
 comments and its reviews and has four. The harness raises on any call the file
 does not cover, so an implementation that grew one more request fails rather
-than quietly reading `None`.
+than quietly reading `None`. One file differs: `branch-proposals.json` has no
+entry for the read of the repository that github.com alone makes (see its
+entry below).
 
 ## Provenance
 
@@ -45,7 +47,9 @@ ways and never regenerated wholesale:
   states the contract asserts (open, merged, closed-and-draft) and
   `issue-list.json` carries an issue-shaped pull request — GitHub returns both
   from `/issues` — so the filtering has something to filter. Those are
-  arrangements of real responses, not invented ones.
+  arrangements of real responses, not invented ones. The open pull request
+  carries a `merge_commit_sha`, as GitHub sends for its test merge, so the
+  translation has to leave it out until a merge.
 
 - **Refusals are recorded too.** A response of the form
   `{"__status__": 404, "__detail__": "..."}` is what the transport would have
@@ -57,10 +61,36 @@ ways and never regenerated wholesale:
   forge drops; `proposal-closer.json` closes, reopens and closes again, so the
   last close decides. `proposal-commits.json` carries one commit linked to an
   App and one the install made under an address GitHub links to nobody.
+- **The batch listing.** `batch-list.json` is keyed by shape, each with the
+  `query` the forge is handed and the one response it reads. Not recorded
+  anew: the rows are the ones in `issue-list.json`, `proposal-list.json` and
+  `proposal-commits.json`, in the order the forge asks for them.
 - **Three endpoints for one conversation.** `proposal-view.json` carries the
   conversation, the inline review comments and the review summaries as three
   responses, in the order the translation asks for them, with one empty-bodied
   approval among the reviews so the filter has something to drop.
+- **The proposals of a branch.** `branch-proposals.json` carries the list that
+  `branch_proposals` asks for one branch. The list is composed: a closed pull
+  request of the branch that is not merged, and a merged pull request of
+  another branch whose head is edited to this branch, so the read has a merged
+  row to leave out. On github.com the read asks for the repository before the
+  list. The file holds the list alone, and each test that replays it on
+  github.com puts that answer in front.
+- **The states of a proposal.** `proposal-armed-states/` carries what
+  `proposal_armed_states` asks, one file for each call, each a bare answer with
+  no `payload` and no `responses`: `pull.json` is a pull request with labels
+  and no auto-merge request, `reviews-page-1.json` is its reviews, one
+  approval, and `merge-queue.json` is the answer of the GraphQL endpoint to
+  the merge-queue query, for a pull request that is not in the queue. They are
+  in a subfolder because the tests replay each file at the top of this folder
+  through the method of its name, on github.com and on a GitHub Enterprise
+  Server host, and expect the same answer. On a GitHub Enterprise Server host
+  this read raises: the read of the merge queue is not built there.
+  `test_providers_github_forge_answers.py` loads the files of the subfolder by
+  path.
+- **Invented values in `branch-proposals.json` and in the subfolder.** Beside
+  the redaction above, the numbers, titles, branch names, commit ids and times
+  of these files are replaced with invented values.
 
 ## Changing them
 

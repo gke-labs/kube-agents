@@ -87,8 +87,21 @@ func TestNotifyFailsWhenTheGatewayPostedNothing(t *testing.T) {
 	notifyEnv(t, s.ClientURL())
 	answerNotify(t, s.ClientURL(), lib.NotifyReply{Error: "thread is not a thread of the home channel"})
 	err := run([]string{"notify", "--platform", "google_chat", "x"})
-	if err == nil || !strings.Contains(err.Error(), "posted nothing") {
+	if err == nil || !strings.Contains(err.Error(), "posted nothing") || errors.Is(err, errNotifyRouteUnavailable) {
 		t.Errorf("err = %v, want the gateway's refusal", err)
+	}
+}
+
+// A refusal the gateway marks Retry (stopping, a record it couldn't read) is
+// route-unavailable, which a sender waits out instead of counting against
+// the destination; a plain refusal is not.
+func TestNotifyARetryRefusalIsRouteUnavailable(t *testing.T) {
+	s := startNotifyServer(t)
+	notifyEnv(t, s.ClientURL())
+	answerNotify(t, s.ClientURL(), lib.NotifyReply{Error: "the gateway is stopping; not posted", Retry: true})
+	err := run([]string{"notify", "--platform", "google_chat", "x"})
+	if !errors.Is(err, errNotifyRouteUnavailable) {
+		t.Errorf("err = %v, want route-unavailable", err)
 	}
 }
 
@@ -139,6 +152,28 @@ func TestNotifyWithNoAnswerIsOutcomeUnknown(t *testing.T) {
 	err = run([]string{"notify", "--platform", "google_chat", "--timeout", "200ms", "x"})
 	if !errors.Is(err, errNotifyOutcomeUnknown) {
 		t.Errorf("err = %v, want outcome-unknown", err)
+	}
+}
+
+// A home post the gateway refused and kept answers with kept set, and main
+// exits notifyExitKept so a sender that re-sends on failure stops.
+func TestNotifyAKeptRefusalExitsKept(t *testing.T) {
+	s := startNotifyServer(t)
+	notifyEnv(t, s.ClientURL())
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	if _, err := nc.Subscribe(lib.NotifySubjectGchat, func(m *nats.Msg) {
+		_ = m.Respond([]byte(`{"error":"no home channel is configured","kept":true}`))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = nc.Flush()
+	err = run([]string{"notify", "--platform", "google_chat", "x"})
+	if !errors.Is(err, errNotifyKept) {
+		t.Errorf("err = %v, want kept", err)
 	}
 }
 
@@ -405,11 +440,11 @@ func TestNotifyCarriesReplyToOnAConsoleConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := run([]string{"notify", "--platform", "console", "--conversation", "console:tab-1", "--context", "ctx-1",
-		"--reply-to", "task-7", "the report"}); err != nil {
+		"--reply-to", "task-7", "--report", "the report"}); err != nil {
 		t.Fatalf("notify: %v", err)
 	}
-	if req := <-got; req.ReplyTo != "task-7" || req.Conversation != "console:tab-1" {
-		t.Errorf("request = %+v, want reply_to task-7 into console:tab-1", req)
+	if req := <-got; req.ReplyTo != "task-7" || req.Conversation != "console:tab-1" || !req.Report {
+		t.Errorf("request = %+v, want reply_to task-7 and report into console:tab-1", req)
 	}
 	for _, args := range [][]string{
 		{"notify", "--platform", "console", "--reply-to", "task-7", "x"},
@@ -418,5 +453,138 @@ func TestNotifyCarriesReplyToOnAConsoleConversation(t *testing.T) {
 		if err := run(args); err == nil || !strings.Contains(err.Error(), "--reply-to") {
 			t.Errorf("%v: err = %v, want a --reply-to refusal", args, err)
 		}
+	}
+	if err := run([]string{"notify", "--platform", "console", "--report", "x"}); err == nil || !strings.Contains(err.Error(), "--report") {
+		t.Errorf("--report without --conversation: err = %v, want a refusal", err)
+	}
+}
+
+// --source rides a card's report as the request's source, and is absent from
+// a report sent without it; it is refused without --report, before anything
+// is sent.
+func TestNotifyCarriesSourceOnACardsReportAlone(t *testing.T) {
+	s := startNotifyServer(t)
+	notifyEnv(t, s.ClientURL())
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	got := make(chan []byte, 4)
+	if _, err := nc.Subscribe(lib.NotifySubjectConsole, func(m *nats.Msg) {
+		got <- m.Data
+		body, _ := json.Marshal(lib.NotifyReply{MessageID: "n-1", ThreadID: "console:tab-1"})
+		_ = m.Respond(body)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"notify", "--platform", "console", "--conversation", "console:tab-1", "--context", "ctx-1",
+		"--reply-to", "task-7", "--report", "--source", lib.IncidentSourceKanbanTriage, "the report"}); err != nil {
+		t.Fatalf("notify: %v", err)
+	}
+	var req lib.NotifyRequest
+	if err := json.Unmarshal(<-got, &req); err != nil || !req.Report || req.Source != lib.IncidentSourceKanbanTriage {
+		t.Fatalf("request = %+v (%v), want a report with source %q", req, err, lib.IncidentSourceKanbanTriage)
+	}
+	if err := run([]string{"notify", "--platform", "console", "--conversation", "console:tab-1", "--context", "ctx-1",
+		"--reply-to", "task-7", "--report", "the report"}); err != nil {
+		t.Fatalf("notify: %v", err)
+	}
+	if raw := <-got; strings.Contains(string(raw), `"source"`) {
+		t.Fatalf("a report sent without --source carries a source: %s", raw)
+	}
+	for _, args := range [][]string{
+		{"notify", "--platform", "console", "--conversation", "console:tab-1", "--context", "ctx-1", "--source", lib.IncidentSourceKanbanTriage, "x"},
+		{"notify", "--platform", "slack", "--source", lib.IncidentSourceKanbanTriage, "x"},
+	} {
+		if err := run(args); err == nil || !strings.Contains(err.Error(), "--source goes with --report") {
+			t.Errorf("%v: err = %v, want a --source refusal", args, err)
+		}
+	}
+	select {
+	case raw := <-got:
+		t.Fatalf("a refused --source sent a request: %s", raw)
+	default:
+	}
+}
+
+// An inject conversation's card goes out on chat.notify.inject. Where the
+// agent holds no grant on it, which is every install the operator rendered
+// without its eval flag, the bus refuses the publish and the CLI says so as
+// a refusal: not outcome-unknown (which a sender records as sent) and not
+// route-unavailable (which a sender waits out), the same answer as any other
+// refused notify.
+func TestNotifyOnAnInjectConversationIsRefusedWithoutTheGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		allowed []string
+	}{
+		{"no grant", []string{lib.NotifySubjectGchat, lib.NotifySubjectSlack, lib.NotifySubjectTeams, lib.NotifySubjectConsole, "_INBOX.>"}},
+		{"the eval grant", []string{lib.NotifySubjectGchat, lib.NotifySubjectSlack, lib.NotifySubjectTeams, lib.NotifySubjectConsole, lib.NotifySubjectInject, "_INBOX.>"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := server.NewServer(&server.Options{
+				Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true,
+				Users: []*server.User{
+					{Username: "agent", Password: "pw", Permissions: &server.Permissions{
+						Publish:   &server.SubjectPermission{Allow: tc.allowed},
+						Subscribe: &server.SubjectPermission{Allow: []string{lib.NotifyReplyPrefix + ">", "_INBOX.>"}},
+					}},
+					{Username: "gateway", Password: "gw"},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			go s.Start()
+			if !s.ReadyForConnections(10 * time.Second) {
+				t.Fatal("nats-server not ready")
+			}
+			t.Cleanup(s.Shutdown)
+			gw, err := nats.Connect(s.ClientURL(), nats.UserInfo("gateway", "gw"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(gw.Close)
+			got := make(chan lib.NotifyRequest, 1)
+			if _, err := gw.Subscribe(lib.NotifySubjectInject, func(m *nats.Msg) {
+				var req lib.NotifyRequest
+				_ = json.Unmarshal(m.Data, &req)
+				got <- req
+				body, _ := json.Marshal(lib.NotifyReply{MessageID: "inject-1", ThreadID: req.Conversation})
+				_ = m.Respond(body)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := gw.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			notifyEnv(t, s.ClientURL())
+			t.Setenv("NATS_PASSWORD", "pw")
+
+			err = run([]string{"notify", "--platform", lib.NotifyPlatformInject, "--timeout", "10s",
+				"--conversation", "inject:eval-1", "--context", "ctx-1", "--reply-to", "task-7", "--report", "the report"})
+			if tc.name == "no grant" {
+				if err == nil || errors.Is(err, errNotifyOutcomeUnknown) || errors.Is(err, errNotifyRouteUnavailable) ||
+					!strings.Contains(err.Error(), "refused") {
+					t.Fatalf("err = %v, want a bus refusal: not outcome-unknown, not route-unavailable", err)
+				}
+				select {
+				case req := <-got:
+					t.Fatalf("the refused notify reached the gateway: %+v", req)
+				default:
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("notify: %v", err)
+			}
+			if req := <-got; req.Conversation != "inject:eval-1" || req.ReplyTo != "task-7" || !req.Report {
+				t.Errorf("request = %+v, want a report into inject:eval-1 naming task-7", req)
+			}
+		})
 	}
 }

@@ -35,8 +35,8 @@ verify-on-stop is on; a ``kubectl`` or ``gcloud`` read is never in it.
 
 What a claim is
 ---------------
-Only an entry in ``verified_claims`` is a verified claim. Prose in ``result``
-is not parsed. Each entry gives ``claim``, ``command`` and ``excerpt``:
+Only an entry in ``verified_claims`` is a verified claim; ``verified_claims_rule``
+does not parse prose in ``result``. Each entry gives ``claim``, ``command`` and ``excerpt``:
 
 - ``command`` must equal, after whitespace is collapsed, a terminal command
   this card ran;
@@ -60,16 +60,19 @@ the gate checked, on the card that ran the command. No other card's claims
 count.
 
 The gate copies ``exit_code`` and ``ran_at`` from the recorded call, or from
-the child card's accepted claim; the model does not supply them. Accepted
+the child card's accepted claim, and ``card`` for a relayed one; the model
+does not supply them. Of the three only ``ran_at`` is rendered; ``exit_code``
+and ``card`` are kept for parsers (:data:`CLAIM_TAG`). Accepted
 claims are stored in ``metadata.verified_claims``, which the gate always
 rewrites, so a ``kanban_complete`` call cannot put unchecked claims there.
 Other writers of a completed run's metadata (``hermes kanban edit`` or
 ``complete --metadata``, the dashboard) bypass the gate, and a parent reads
 what they wrote as accepted. They are also
-rendered as an evidence section at the end of ``result``, the text the notifier
+rendered as an evidence section below the text of ``result``, above any step
+line that ends it, the text the notifier
 posts to chat. The notifier keeps the head of ``result`` and clips it at
-``kanban_notifier.RESULT_LIMIT``: a body near that limit pushes the section out
-of the chat message, though the card still holds it.
+``kanban_notifier.RESULT_LIMIT``: a body near that limit pushes the step line,
+then the section, out of the chat message, though the card still holds them.
 
 Never wedging the card
 ----------------------
@@ -98,12 +101,16 @@ Limits
   deception. It proves that a command string ran and printed the excerpt, not
   where its output came from: a worker can change ``PATH`` or ``KUBECONFIG``
   in the sandbox between calls.
-- Prose in ``result`` is not checked. A card can skip ``verified_claims`` and
+- Prose in ``result`` is not checked by ``verified_claims_rule`` (a separate
+  rule, :func:`gitops_preflight_consistency_rule`, checks ``result`` only for
+  contradictions against a ``gitops_preflight.py --list`` output recorded on
+  the same card). A card can skip ``verified_claims`` and
   write the evidence heading by hand; the platform and cluster ``SOUL.md``
   rules, not this gate, cover that. A card that quotes a child card's result
   carries that child's real heading, so the heading alone proves nothing.
 - A claim backed by a command that failed is accepted, since "not found" is
-  evidence, and renders as ``exit N, the command failed``.
+  evidence, and renders like any other, with the time it ran
+  (:data:`CLAIM_TAG`); its exit code is in the metadata, not the text.
 """
 
 from __future__ import annotations
@@ -172,6 +179,33 @@ QUOTE_CHARS = 80
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 EVIDENCE_HEADING = "**Evidence for verified claims**"
+#: The line above each claim's two fences: the claim, then the time the
+#: command ran, and :data:`RELAY_NOTE` for a claim relayed from a child. The
+#: tag carries no exit code: ``.agents/rules/chat_ux.md`` ("No plumbing in user
+#: text") names exit codes as plumbing, ``agents/platform/SOUL.md`` §2 item 5
+#: and ``agents/cluster/SOUL.md`` §2 tell the agents never to output them, and
+#: the site (concepts/platform-agent.md, "Behavioral shape") says CLI exit
+#: codes are omitted from every user-facing message, which this tag made
+#: untrue. The number also told the reader nothing they could use: a by-name
+#: read of something that is not there (``kubectl get namespace
+#: ledger-archive``) and a forbidden one both exit 1, and the excerpt fence is
+#: what tells ``NotFound`` from a 403. An earlier form added "the command
+#: failed" to a non-zero exit, which called a correct "does not exist"
+#: finding a failure. What backs the claim is the excerpt, which the gate
+#: matched against the output; the exit code stays in
+#: ``metadata.verified_claims`` for parsers.
+CLAIM_TAG = "{claim} (checked {ran_at}{where})"
+#: What a claim relayed from a card this card created carries after its time.
+#: The card id stays in the stored claim's ``card``; in the text it would be
+#: plumbing under the same rule, which admits an id only in a board read.
+RELAY_NOTE = ", from a specialist's card"
+#: ``slack_moments.NEXT_STEP_LINE``: a line of its own reading ``[next: <label>]``,
+#: the one next step an answer declares, which Slack draws as a button only
+#: when it is the answer's last and only step line. Its label may hold
+#: bracketed runs one level deep (a scrubbed ``[redacted]``), as the presenter's
+#: does; test_the_step_line_grammar_is_the_presenters pins the two equal.
+NEXT_STEP_LABEL = r"(?:[^\[\]\n]|\[[^\[\]\n]*\])*"
+NEXT_STEP_LINE = re.compile(r"\[next:" + NEXT_STEP_LABEL + r"\]", re.IGNORECASE)
 FENCE = "```"
 #: The other fence opener Markdown and the Slack renderers read.
 TILDE_FENCE = "~~~"
@@ -179,7 +213,12 @@ WHITESPACE = re.compile(r"\s+")
 
 PARAM_DESCRIPTION = (
     "Optional. Every claim you present as verified, checked or confirmed, with "
-    f"the command that proves it: at most {MAX_CLAIMS} claims. Each item is "
+    f"the command that proves it: at most {MAX_CLAIMS} claims. On a yes-or-no question or "
+    "a status check, even one that closes by asking for a report or summary or ends with a "
+    "line that starts \"Propose only\", leave it out and "
+    "call nothing verified, unless the card asks for verified claims: "
+    "the evidence it adds is a report's shape, not an answer's. "
+    "Each item is "
     f"{{claim, command, excerpt}}: ``claim`` is one sentence (at most "
     f"{MAX_CLAIM_CHARS} characters); ``command`` is a terminal command you ran "
     f"in this card (at most {MAX_COMMAND_CHARS} characters), copied exactly; "
@@ -190,9 +229,9 @@ PARAM_DESCRIPTION = (
     f"failed. "
     "You may also repeat a verified claim from a card you created, with its "
     "command and excerpt as that card gave them. The tool checks each claim, "
-    "adds the exit code and the time the command ran, and appends the evidence "
-    "to ``result``. A claim that fails the check is refused, and is dropped on "
-    "the retry. Do not call anything verified in ``result`` unless it is listed "
+    "adds the time the command ran, and adds the evidence to "
+    "``result`` below your text (a closing ``[next: ...]`` line stays last). A "
+    "claim that fails the check is refused, and is dropped on the retry. Do not call anything verified in ``result`` unless it is listed "
     "here."
 )
 
@@ -369,6 +408,14 @@ def _check_claim(calls: list, item: object, child_claims) -> tuple[dict | None, 
         return None, f"excerpt is longer than {MAX_EXCERPT_CHARS} characters; keep the lines that prove the claim"
     if any(fence in part for part in (claim, command, excerpt) for fence in (FENCE, TILDE_FENCE)):
         return None, f"holds a {FENCE} or {TILDE_FENCE} fence; cite lines without one"
+    # A step-shaped line inside the section would be a second step line in the
+    # answer, which the presenter reads as no step at all.
+    if any(
+        NEXT_STEP_LINE.fullmatch(line.strip())
+        for part in (claim, command, excerpt)
+        for line in part.split("\n")
+    ):
+        return None, "holds a `[next: ...]` line; cite the lines above it"
     wanted, needle = _collapse(command), _collapse(excerpt)
     accepted = {"claim": claim, "command": command, "excerpt": excerpt}
     runs = [call for call in calls if call["command"] == wanted]
@@ -397,7 +444,7 @@ def _check_claim(calls: list, item: object, child_claims) -> tuple[dict | None, 
 
 
 def render_evidence(claims: list) -> str:
-    """The section appended to ``result``: each claim, its command in one fence, its excerpt in the next.
+    """The section ``append_section`` adds to ``result``: each claim, its command in one fence, its excerpt in the next.
 
     Two fences keep a multi-line command apart from its output. No field can
     hold a fence of its own (:func:`_check_claim` refuses one), and the claim
@@ -405,10 +452,28 @@ def render_evidence(claims: list) -> str:
     """
     parts = [EVIDENCE_HEADING]
     for claim in claims:
-        where = f", on card {claim['card']}" if claim.get("card") else ""
-        failed = ", the command failed" if claim["exit_code"] not in (0, None) else ""
-        parts.append(f"{claim['claim']} (exit {claim['exit_code']}{failed}, {claim['ran_at']}{where})")
+        where = RELAY_NOTE if claim.get("card") else ""
+        parts.append(CLAIM_TAG.format(claim=claim["claim"], ran_at=claim["ran_at"], where=where))
         parts.append(f"{FENCE}\n$ {claim['command']}\n{FENCE}\n{FENCE}\n{claim['excerpt']}\n{FENCE}")
+    return "\n\n".join(parts)
+
+
+def append_section(result: object, section: str) -> str:
+    """``result`` with ``section`` below its text and above any step lines that end it.
+
+    The report-format stanza has a worker end its answer on ``[next: <label>]``,
+    and ``slack_moments.next_step`` and the bridge read that line only as the
+    last one, so a section added after it costs the user the button. The lines
+    taken off the end are the ones ``slack_moments.visible_text`` takes off: every
+    trailing step-shaped line, blank lines between them included.
+    """
+    lines = (str(result).rstrip() if result else "").split("\n")
+    end = len(lines)
+    while end and (not lines[end - 1].strip() or NEXT_STEP_LINE.fullmatch(lines[end - 1].strip())):
+        end -= 1
+    steps = [line for line in lines[end:] if line.strip()]
+    body = "\n".join(lines[:end]).rstrip()
+    parts = [part for part in (body, section, "\n".join(steps)) if part]
     return "\n\n".join(parts)
 
 
@@ -465,9 +530,163 @@ def verified_claims_rule(
         for claim in accepted
     ]
     metadata = {**(metadata or {}), METADATA_KEY: stored}
-    section = render_evidence(stored)
-    body = str(result).rstrip() if result else ""
-    result = f"{body}\n\n{section}" if body else section
+    return reasons, append_section(result, render_evidence(stored)), metadata
+
+
+#: Exit codes of ``agents/platform/scripts/gitops_preflight.py --list``.
+PREFLIGHT_EXIT_REGISTERED = 0
+PREFLIGHT_EXIT_NO_REPO = 3
+PREFLIGHT_NO_REGISTERED_TOKEN = "NO_REGISTERED_REPO:"
+#: Identifies a real ``gitops_preflight.py --list`` invocation (not grep/cat).
+PREFLIGHT_LIST_CMD_RE = re.compile(
+    r"\bpython3?\b[^;&|\n]*\bgitops_preflight\.py(?:\s|$)[^;&|\n]*--list\b"
+)
+#: Matches exact ``MANAGED: none`` in whitespace-collapsed preflight output
+#: (never ``MANAGED: none usable (...)``).
+PREFLIGHT_MANAGED_NONE_RE = re.compile(r"(?:^|\s)MANAGED:\s+none\s+CONTEXT:(?:\s|$)")
+#: Matches a concrete ``MANAGED: <repo...>`` list in whitespace-collapsed output.
+PREFLIGHT_MANAGED_REPOS_RE = re.compile(r"(?:^|\s)MANAGED:\s+(.+?)\s+CONTEXT:(?:\s|$)")
+PREFLIGHT_NONE_WORD = "none"
+#: A ``[next: ...]`` button proposing a pull/merge request.
+#: The line is a whole step line (NEXT_STEP_LINE's label, so a bracketed run in
+#: it doesn't hide the button); the lookahead finds the words in its label.
+PREFLIGHT_PR_NEXT_STEP_RE = re.compile(
+    r"(?im)^[^\S\n]*\[next:(?=[^\n]*\b(?:pr|mr|pull\s+request|merge\s+request)\b)"
+    + NEXT_STEP_LABEL
+    + r"\][^\S\n]*$"
+)
+#: Phrases that contradict an observed ``MANAGED: none`` preflight result.
+PREFLIGHT_CONTRADICTS_NO_REPO_RE = re.compile(
+    r"(?i)\bregistered\s+repo\s*:\s*none\b"
+    r"|\basked\s+for\s+diagnosis\s+only\b"
+    r"|\bin\s+your\s+gitops\s+repo(?:sitory)?\b"
+)
+PREFLIGHT_WHAT_TO_DO_RE = re.compile(r"(?im)^[^\S\n]*##\s+What\s+to\s+do\b")
+PREFLIGHT_FENCE_RE = re.compile(r"(?im)^[^\S\n]*(?:```|~~~)")
+PREFLIGHT_REGISTRATION_HINT_RE = re.compile(
+    r"spec\.integration\.repositories|--gitops-repo|\bintegration:\s*\n[ \t]+repositories:",
+    re.IGNORECASE,
+)
+PREFLIGHT_STATES_NO_REPO_RE = re.compile(
+    r"(?i)\bno\s+(?:(?:usable|managed|registered|configured)\s+)*(?:gitops\s+)?repo(?:sitor(?:y|ies))?\b"
+    r"|\bno\s+(?:[\w-]+\s+){0,2}forge\b"
+)
+PREFLIGHT_STATES_NO_PR_RE = re.compile(
+    r"(?i)\bno\s+(?:pull\s+request|merge\s+request|pr|mr)\s+(?:was\s+|has\s+been\s+|will\s+be\s+|can\s+be\s+)?"
+    r"(?:opened|created|submitted)"
+    r"|(?:not|did\s+not|didn't|cannot|can't)\s+open\s+(?:a\s+)?(?:pull\s+request|merge\s+request|pr|mr)\b"
+)
+PREFLIGHT_FALSE_NO_REPO_RE = re.compile(
+    r"(?i)\bno\s+(?:(?:usable|managed|registered|configured)\s+)*(?:gitops|managed)\s+repo(?:sitor(?:y|ies))?"
+    r"\s+(?:is|are)\s+(?:configured|registered)\b"
+)
+PREFLIGHT_NO_REPO_SENTENCE = "No GitOps repository is configured, so no pull request was opened."
+
+
+def _latest_gitops_preflight_state(calls: list) -> tuple[str | None, str]:
+    """Return ``("none", "")`` or ``("registered", "<repos>")`` from the last
+    ``gitops_preflight.py --list`` call recorded on this card, else ``(None, "")``."""
+    state: tuple[str | None, str] = (None, "")
+    for call in calls:
+        cmd = str(call.get("command") or "")
+        if not PREFLIGHT_LIST_CMD_RE.search(cmd):
+            continue
+        state = (None, "")
+        exit_code = call.get("exit_code")
+        output = str(call.get("output") or "")
+        if PREFLIGHT_MANAGED_NONE_RE.search(output) and (
+            exit_code == PREFLIGHT_EXIT_NO_REPO or PREFLIGHT_NO_REGISTERED_TOKEN in output
+        ):
+            state = ("none", "")
+        elif exit_code == PREFLIGHT_EXIT_REGISTERED:
+            match = PREFLIGHT_MANAGED_REPOS_RE.search(output)
+            if match:
+                repos_text = match.group(1).strip()
+                if repos_text and repos_text.split()[0].lower() != PREFLIGHT_NONE_WORD:
+                    state = ("registered", repos_text)
+    return state
+
+
+def _strip_pr_next_steps(text: str) -> str:
+    """Drop dead ``[next: ... PR ...]`` button lines when no repository is registered."""
+    kept = [line for line in text.splitlines() if not PREFLIGHT_PR_NEXT_STEP_RE.match(line)]
+    return "\n".join(kept).rstrip()
+
+
+def _is_remediation_report(result: str, *, has_pr_button: bool, has_contradiction: bool) -> bool:
+    """True when ``result`` is a remediation/proposal report rather than a repo listing
+    or a no-op false-signal stand-down."""
+    if has_pr_button or has_contradiction or PREFLIGHT_WHAT_TO_DO_RE.search(result):
+        return True
+    if PREFLIGHT_STATES_NO_PR_RE.search(result):
+        return True
+    if PREFLIGHT_FENCE_RE.search(result):
+        # A plain "which repos do you manage?" reply showing how to register a repo
+        # carries a registration snippet (YAML or --gitops-repo) and no remediation heading.
+        if PREFLIGHT_STATES_NO_REPO_RE.search(result) and PREFLIGHT_REGISTRATION_HINT_RE.search(result):
+            return False
+        return True
+    return False
+
+
+def gitops_preflight_consistency_rule(
+    *, result: object, metadata: object, calls: list, retry: bool, **_
+) -> tuple[list, object, object]:
+    """Keep ``kanban_complete.result`` consistent with the card's own
+    ``gitops_preflight.py --list`` output (see :data:`RULES`).
+
+    Runs before :func:`verified_claims_rule` so it inspects only the worker's
+    own ``result`` (never appended evidence fences) and strips any dead PR
+    ``[next: ...]`` line on retry before evidence is appended.
+
+    When ``gitops_preflight.py --list`` printed exact ``MANAGED: none``, refuses
+    once if ``result`` offers a dead PR/MR ``[next: ...]`` button, claims the
+    ask was diagnosis-only / ``(registered repo: none)``, tells the user to edit
+    a GitOps repository, or omits why no PR was opened on a remediation report.
+    When ``gitops_preflight.py --list`` exited 0 with a concrete ``MANAGED:``
+    repository, refuses once if ``result`` falsely claims no GitOps or managed
+    repository is configured.
+    """
+    if not isinstance(result, str) or not result.strip():
+        return [], result, metadata
+    state, repos_text = _latest_gitops_preflight_state(calls)
+    if state is None:
+        return [], result, metadata
+
+    reasons: list[str] = []
+    if state == "none":
+        has_pr_button = bool(PREFLIGHT_PR_NEXT_STEP_RE.search(result))
+        has_contradiction = bool(PREFLIGHT_CONTRADICTS_NO_REPO_RE.search(result))
+        is_remediation = _is_remediation_report(
+            result, has_pr_button=has_pr_button, has_contradiction=has_contradiction
+        )
+        if has_pr_button:
+            reasons.append(
+                "gitops_preflight.py --list returned MANAGED: none (no GitOps repository is "
+                "configured), so remove the [next: ...] pull-request button."
+            )
+        if has_contradiction:
+            reasons.append(
+                "gitops_preflight.py --list returned MANAGED: none (no GitOps repository is "
+                "configured). Do not say the request asked for diagnosis only, do not write "
+                "'(registered repo: none)', and do not tell the user to edit a GitOps repository."
+            )
+        if is_remediation and not (
+            PREFLIGHT_STATES_NO_REPO_RE.search(result) and PREFLIGHT_STATES_NO_PR_RE.search(result)
+        ):
+            reasons.append(
+                "gitops_preflight.py --list returned MANAGED: none. State verbatim in result: "
+                f'"{PREFLIGHT_NO_REPO_SENTENCE}"'
+            )
+        if retry and has_pr_button:
+            result = _strip_pr_next_steps(result)
+        return reasons, result, metadata
+
+    if PREFLIGHT_FALSE_NO_REPO_RE.search(result):
+        reasons.append(
+            f"gitops_preflight.py --list exited 0 with MANAGED: {repos_text}. Do not claim no "
+            f"GitOps repository is configured; name {repos_text} instead."
+        )
     return reasons, result, metadata
 
 
@@ -481,7 +700,7 @@ def verified_claims_rule(
 #: is then accepted whatever the reasons, so a rule must return a ``result``
 #: and ``metadata`` that are safe to store as they are. A rule should accept
 #: ``**kwargs`` so that a new argument does not break it.
-RULES: list = [verified_claims_rule]
+RULES: list = [gitops_preflight_consistency_rule, verified_claims_rule]
 
 
 def apply_completion_rules(
