@@ -53,9 +53,11 @@ repositories itself.
 
 A sweep reads SWEEP_REPOS repositories at most, and one with an unchanged
 head keeps its place in the sweep's order. So the plant also refuses an
-install whose two lists name more than OTHER_REPOS_MAX other repositories:
-there, a run of the plant or of the teardown can pass the context repository
-by each time.
+install whose two lists hold more than OTHER_REPOS_MAX other entries: there,
+a run of the plant or of the teardown can pass the context repository by
+each time. The plant counts entries. The sweep folds some of them (a
+repository on both lists, a repeated entry), so the count is an upper limit
+of the repositories that a run reads.
 
 plant: refuses, before the first write, such an install, a `context_repos`
 entry for the repository that is not the stack's, a record file that is not
@@ -201,8 +203,8 @@ BROKER_CACHE_S = 30
 # One sweep reads three repositories at most
 # (github_scan_gate.MAX_REPO_SCANS_PER_TICK): the ones with no indexed
 # revision first, then the ones whose index is oldest, and a repository with
-# an unchanged head keeps its place. With OTHER_REPOS_MAX other repositories
-# on the two lists, each run reads the context repository.
+# an unchanged head keeps its place. With OTHER_REPOS_MAX other entries on
+# the two lists, each run reads the context repository.
 SWEEP_REPOS = 3
 OTHER_REPOS_MAX = SWEEP_REPOS - 1
 # A run whose read of the repository fails indexes nothing, so the plant asks
@@ -582,9 +584,9 @@ class Stack:
         repository that the install manages is refused: the sweep would
         index it with the role managed, and the planner reads it. An entry
         for the repository that is not the stack's is neither adopted nor
-        removed. An install with more than OTHER_REPOS_MAX other
-        repositories on the two lists is refused: a watcher run there can
-        pass the context repository by.
+        removed. An install with more than OTHER_REPOS_MAX other entries
+        on the two lists is refused: a watcher run there can pass the
+        context repository by.
         """
         managed = self.state_list(MANAGED_REPOS_KEY) or []
         if any(self.names_context_repository(entry) for entry in managed):
@@ -595,7 +597,7 @@ class Stack:
             raise RuntimeError(f"{CONTEXT_REPOS_KEY} in {self.settings.state_configmap} already names {self.settings.context_url} with other fields ({json.dumps(foreign[0])}); this stack did not register it, so it does not write over it")
         others = len(managed) + sum(1 for entry in entries if not self.is_registration(entry))
         if others > OTHER_REPOS_MAX:
-            raise RuntimeError(f"{MANAGED_REPOS_KEY} and {CONTEXT_REPOS_KEY} in {self.settings.state_configmap} name {others} other repositories; a watcher run reads {SWEEP_REPOS} repositories at most, so with more than {OTHER_REPOS_MAX} others it can pass {self.settings.context_url} by")
+            raise RuntimeError(f"{MANAGED_REPOS_KEY} and {CONTEXT_REPOS_KEY} in {self.settings.state_configmap} hold {others} other entries; a watcher run reads {SWEEP_REPOS} repositories at most, so with more than {OTHER_REPOS_MAX} other entries it can pass {self.settings.context_url} by")
         return entries
 
     def register(self) -> None:

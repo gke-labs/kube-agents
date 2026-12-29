@@ -48,8 +48,9 @@
 # watcher's cron job (github-repo-watcher) running on the install, a GitHub
 # repository that the install does not manage, that the credential broker can
 # read, and that the run holds a write token for, and at most two other
-# repositories on the install's managed and context lists. A watcher run reads
-# three repositories at most, and the stack refuses an install with more.
+# entries on the install's managed and context lists. A watcher run reads
+# three repositories at most, and the stack refuses an install with more
+# entries.
 #
 # RED on main: the planner's task carries no decision record. The planner reads
 # the managed repositories, which do not hold the record, and it reads no

@@ -406,7 +406,7 @@ def test_a_repository_the_install_manages_is_refused_before_the_first_write():
 
 
 @pytest.mark.parametrize("leftover", [False, True])
-def test_an_install_with_more_other_repositories_than_a_run_reads_is_refused_before_the_first_write(leftover):
+def test_an_install_with_more_other_entries_than_a_run_reads_is_refused_before_the_first_write(leftover):
     # A watcher run reads three repositories, and one with an unchanged head
     # keeps its place: with three others, a run can pass the stack's
     # repository by, in the plant and in the teardown. The stack's own entry
@@ -416,7 +416,7 @@ def test_an_install_with_more_other_repositories_than_a_run_reads_is_refused_bef
     context = [OTHER_ENTRY, third] + ([ENTRY] if leftover else [])
     host = FakeHost(github, configmap={"context_repos": json.dumps(context), "managed_repos": json.dumps([MANAGED_ENTRY])})
     stack = _stack(github, host)
-    with pytest.raises(RuntimeError, match="3 other repositories"):
+    with pytest.raises(RuntimeError, match="3 other entries"):
         stack.plant()
     assert _untouched(github, host)
     # One other less: the plant goes on.
