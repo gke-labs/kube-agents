@@ -1815,6 +1815,25 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
         self.assertEqual(self.published("overlays/patches/pdb.yaml"), ATTRIBUTION_PDB)
 
+    def test_a_file_gets_no_key_when_the_kustomization_files_cannot_be_listed(self):
+        """A listing that fails may hide a kustomization file that lists this file as a patch."""
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"])
+        (workspace / "overlay").mkdir()
+        (workspace / "overlay" / "pdb.yaml").write_text(ATTRIBUTION_PDB)
+        self.stage("overlay")
+        local_git = submit_suggestion.vcs_client.local_git
+        listing = ("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+
+        def listing_fails(cwd, *args, **kwargs):
+            if args == listing:
+                return subprocess.CompletedProcess(["git", *args], 128, stdout="", stderr="fatal: listing failed")
+            return local_git(cwd, *args, **kwargs)
+
+        with mock.patch.object(submit_suggestion.vcs_client, "local_git", side_effect=listing_fails):
+            self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        self.assertEqual(self.published("overlay/pdb.yaml"), ATTRIBUTION_PDB)
+
     def test_a_kustomization_that_ends_in_a_document_marker_is_read(self):
         """Kustomize reads a file that ends in `---`, so it turns nothing off."""
         prepared = self.prepare()
