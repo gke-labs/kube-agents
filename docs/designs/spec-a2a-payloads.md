@@ -914,8 +914,9 @@ The list holds 1 to `lib.BatchTargetsMax` full clusters. Each of `project`, `loc
 `cluster` is held to the parameter-value token rule above. `startNamespace` is optional and, when
 set, a DNS-1123 label. No cluster appears twice. Member 1 equals the cluster the parameters name,
 so the task's own target stays its first member. A reader refuses a present but empty list;
-absent or `null` means no batch. The dispatcher takes a batch only on a script child that sets no
-`changeRequested`, on a profile that isn't pinned, and refuses any other as `parameters-invalid`.
+absent or `null` means no batch. The dispatcher takes a batch only on a task that names a child
+script, sets no `changeRequested` and is on a profile that isn't pinned. It refuses a batch on any
+other task as `parameters-invalid`. The child script's own checks still apply.
 Nothing sends a batch yet.
 
 **Child results.** When a child task ends, the gateway publishes a `message` on its parent's `…in`

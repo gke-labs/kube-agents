@@ -746,7 +746,7 @@ leave open:
   `tier-not-allowed`, `tier-withdrawn` (queued at a tier its profile now drains, #3659),
   `no-worker` (an unattended task with no runner, under Job mode below),
   `change-needs-job` (a confirmed change whose tier has no Job runner), `verifier-refused`, `parameters-invalid`
-  (including a batch's targets on a task that is not a script child, on a batch that asks for a
+  (including a batch's targets on a task with no child script, on a batch that asks for a
   change, on a pinned profile, past `lib.BatchTargetsMax`, with a cluster twice or a member that is
   not a full cluster, or whose first member is not the parameters' cluster),
   `queue-timeout`, `script-not-allowed` (the trigger or the child script names a script its profile's `spec.scripts`
