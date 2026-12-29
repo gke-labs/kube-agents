@@ -794,10 +794,16 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 		// worker refuse more, and an authority block that can't be read is
 		// refused too.
 		from, script, err := scriptMarker(h)
+		targets, _ := taskTargets(h.origin)
 		switch {
 		case len(h.proxyTokens) > 0:
 			plan.scriptRefusal = "the confirm carries a batch's per-member cluster credentials but no script, and only a script reads a batch"
 			cfg.Logger.Warn("refusing a model turn for a confirm carrying per-member cluster credentials")
+		case len(targets) > 0:
+			// A batch's members are a script child's to read; a model turn
+			// would read only the one cluster its credential names.
+			plan.scriptRefusal = "the task names a batch's members, and only a script reads a batch"
+			cfg.Logger.Warn("refusing a model turn for a task naming a batch's members")
 		case err != nil:
 			plan.scriptRefusal = "the submission's authority block can't be read (" + err.Error() + "), so the task may be a script's, and a script task never runs as a model turn"
 			cfg.Logger.Warn("refusing a model turn for a task whose authority block can't be read", "err", err)
@@ -1197,7 +1203,11 @@ func (w *profileWorker) prepareScript(h *held, taskDeadline time.Duration) (*scr
 		// A task naming a batch's members that arrives with one credential
 		// (a dispatcher that predates batches mints member 1's alone) is
 		// refused, not run on its first member.
-		if targets, err := taskTargets(h.origin); err != nil || len(targets) > 0 {
+		targets, err := taskTargets(h.origin)
+		if err != nil {
+			return nil, "the task's parameters can't be read: " + err.Error()
+		}
+		if len(targets) > 0 {
 			return nil, "the task names a batch's members but the confirm carries no per-member credentials"
 		}
 		if err := verifyScriptCredential(h.proxyToken, keys, time.Now(), h.offer.TaskID, w.cfg.PodName, sc.Name); err != nil {

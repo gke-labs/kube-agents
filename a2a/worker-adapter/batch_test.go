@@ -544,7 +544,68 @@ func TestABatchMemberCredentialNamingAProjectAloneIsRefused(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "doesn't name its cluster") {
 			t.Errorf("a project-target member credential: %v; want refused", err)
 		}
+		// The member list's own bounds rule out a member with no location
+		// or cluster; held to one anyway, the credential's project target
+		// is still not a cluster.
+		bare := lib.TaskTarget{Project: claims.Target.Project}
+		tokens = []lib.DispatchProxyToken{{Project: bare.Project, Token: c.Token}}
+		err = verifyBatchTokens(tokens, []lib.TaskTarget{bare}, file.Trusted, now, "task-1", "auditor-read-x7k2p", "compliance-audit")
+		if err == nil || !strings.Contains(err.Error(), "doesn't name its cluster") {
+			t.Errorf("a project-target member credential for a member with no cluster: %v; want refused", err)
+		}
 		return
 	}
 	t.Fatal("the shared fixtures have no project-target case")
+}
+
+// A script task whose parameters can't be read is refused with the reason
+// they can't, not as a batch.
+func TestAScriptTaskWithUnreadableParametersIsRefusedWithTheirReason(t *testing.T) {
+	r := newBatchRig(t)
+	p1, err := lib.TaskParametersPart(lib.TaskParameters{Parameters: map[string]string{"cluster": "prod-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &held{offer: lib.DispatchMessage{TaskID: "t1"}, origin: profileSubmissionWithParts(t, "t1", "x", p1, p1),
+		proxyToken: mintMember(t, r.kp, batchMembers(1)[0], "stall-watch"),
+		script:     &lib.DispatchScript{Name: "stall-watch", Path: lib.ScriptRoot + "watch.sh", TimeoutSeconds: 60}}
+	sr, why := r.w.prepareScript(h, time.Minute)
+	if sr != nil || !strings.Contains(why, "parameters can't be read") || strings.Contains(why, "batch") {
+		t.Errorf("run %v, refusal %q; want refused naming the unreadable parameters", sr != nil, why)
+	}
+}
+
+// End to end: a task naming a batch's members never runs as a model turn,
+// even when its confirm carries one credential and no script, as a
+// dispatcher from before batches would send it.
+func TestABatchTaskNeverRunsAsAModelTurn(t *testing.T) {
+	kp, pub := signingKey(t)
+	_, check := scriptRoot(t)
+	ran := filepath.Join(t.TempDir(), "ran")
+	harness := stub(t, "touch "+ran+"\nexit 7\n")
+	url := startServer(t)
+	d := newFakeDispatcher(t, url)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startScriptWorker(t, ctx, profileWorkerConfig(t, url, harness), ProfileWorkerConfig{OneShot: true, TaskSigningKeys: pub, scriptCheck: check})
+	members := batchMembers(2)
+	origin := batchSubmission(t, members)
+	origin.Authority = []byte(`{"grants":{"capability":{"key":"cap-a","revision":1}}}`)
+	d.offer("t1", origin, 5)
+	if a := d.nextAccept(5 * time.Second); !a.Accepted {
+		t.Fatalf("answer %+v, want an accept", a)
+	}
+	d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: "t1", ProxyToken: mintMember(t, kp, members[0], "stall-watch")})
+	if _, final := drainLeases(d, "t1", 20*time.Second); !final {
+		t.Fatal("no final renewal")
+	}
+	if got := foldTask(t, testClient(t, url), pwProfile, "t1"); got.State != lib.StateRejected {
+		t.Errorf("state %q, want rejected", got.State)
+	}
+	if msg := terminalText(t, url, pwProfile, "t1"); !strings.Contains(msg, "script-refused") || !strings.Contains(msg, "batch's members") {
+		t.Errorf("terminal %q, want script-refused naming the batch's members", msg)
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Error("the harness ran a model turn for a batch task")
+	}
 }

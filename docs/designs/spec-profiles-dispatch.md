@@ -605,10 +605,11 @@ leave open:
   names them in `KA_BATCH_TARGETS_FILE`, in member order:
   `{"v":1,"targets":[{project, location, cluster, token_file, start_namespace?}]}`. The files are
   cleared when each task starts and again when it ends. A confirm whose `proxyTokens` break their
-  shape (beside `proxyToken`, past `lib.BatchTargetsMax`, or a cluster twice) fails the dispatch
+  shape (beside `proxyToken`, past `lib.BatchTargetsMax`, a cluster twice, or a field missing) fails the dispatch
   message's validation and is dropped. One with no `script`, or whose tokens don't match the
   members, or on a worker with no task-token directory, is refused as `script-refused`, and nothing
-  runs. So is a task whose parameters name `targets` but whose confirm carries no `proxyTokens`. A
+  runs. So is a task whose parameters name `targets` but whose confirm carries no `proxyTokens`,
+  with a `script` or without one: it never runs as a model turn. A
   batch takes no kube-proxy loopback task: a script reads through the broker's shims, and its reads carry
   no session key, since its environment carries neither `KUBE_PROXY_URL` nor a `HERMES_*` id.
 
