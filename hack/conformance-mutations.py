@@ -3484,6 +3484,22 @@ MUTATIONS: list[Mutation] = [
         "differing only in case reads the planner's records",
     ),
     Mutation(
+        "A3-project-recall-with-a-change-request",
+        "a2a/gateway/project_recall.go",
+        ("\tcase changeRequested:\n\t\treturn projectRecallChangeRequested\n", ""),
+        "test_A3_only_the_gateway_asks_the_project_query_for_the_named_planner",
+        "drop the rule's case for a task whose change a person requested -- "
+        "that task carries the project records",
+    ),
+    Mutation(
+        "A3-project-recall-turn-ignores-the-change-request",
+        "a2a/gateway/gateway.go",
+        ("ts.Text, capRef != nil, ts.scheduledChild(), ts.ChangeRequested)...)",
+         "ts.Text, capRef != nil, ts.scheduledChild(), false)...)"),
+        "test_A3_only_the_gateway_asks_the_project_query_for_the_named_planner",
+        "pass no requested change for a turn's task -- the rule's case never matches",
+    ),
+    Mutation(
         "A3-project-record-no-source-passes",
         "a2a/gateway/project_recall.go",
         ("if sources == nil || len(*sources) == 0 {\n\t\treturn memory.SourceRefusalNone",

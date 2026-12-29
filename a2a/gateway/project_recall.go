@@ -54,6 +54,9 @@ const (
 	projectRecallNotPlanner    = "not-the-planner"
 	projectRecallNoCredential  = "no-task-credential" // #nosec G101 -- a refusal reason's name, not a credential
 	projectRecallBelowSchedule = "child-below-a-schedule"
+	// projectRecallChangeRequested is the refusal of a task whose change a
+	// person requested.
+	projectRecallChangeRequested = "change-requested"
 )
 
 // The source check's refusals beyond the ones a source's own grammar names
@@ -74,9 +77,10 @@ const (
 // the gateway minted for it, and never for a child delegated below a
 // schedule (scheduledChild, taskStart.scheduledChild): a scheduled parent
 // gets no records through a planner child. The planner's own scheduled run
-// is the root of its chain, not a child, and recalls. Every other case
-// refuses, the default included.
-func projectRecallRefusal(planner, profile string, credential, scheduledChild bool) string {
+// is the root of its chain, not a child, and recalls. A task whose change a
+// person requested (changeRequested, taskStart.ChangeRequested) gets no
+// records. Every other case refuses, the default included.
+func projectRecallRefusal(planner, profile string, credential, scheduledChild, changeRequested bool) string {
 	planner = strings.TrimSpace(planner)
 	switch {
 	case planner == "":
@@ -87,6 +91,8 @@ func projectRecallRefusal(planner, profile string, credential, scheduledChild bo
 		return projectRecallNotPlanner
 	case !credential:
 		return projectRecallNoCredential
+	case changeRequested:
+		return projectRecallChangeRequested
 	case scheduledChild:
 		return projectRecallBelowSchedule
 	}
@@ -305,10 +311,11 @@ func (g *Gateway) projectRecallQuery(ctx context.Context, req memory.ProjectQuer
 
 // projectRecallParts is the project memory part for a task submitted to
 // profile at taskScope and tier with the question text, or nothing. credential says
-// the gateway minted the task's grant. It never fails the task: every refusal, error
+// the gateway minted the task's grant, and changeRequested that a person requested
+// the task's change. It never fails the task: every refusal, error
 // and empty answer returns no part, logged by name and count alone.
-func (g *Gateway) projectRecallParts(ctx context.Context, taskID, correlationID, profile string, taskScope capability.Scope, tier capability.Tier, text string, credential, scheduledChild bool) []lib.Part {
-	if why := projectRecallRefusal(g.cfg.ProjectPlannerProfile, profile, credential, scheduledChild); why != "" {
+func (g *Gateway) projectRecallParts(ctx context.Context, taskID, correlationID, profile string, taskScope capability.Scope, tier capability.Tier, text string, credential, scheduledChild, changeRequested bool) []lib.Part {
+	if why := projectRecallRefusal(g.cfg.ProjectPlannerProfile, profile, credential, scheduledChild, changeRequested); why != "" {
 		// The common case, every task to any other profile, logs nothing;
 		// only a planner task refused for another reason is worth a line.
 		if why != projectRecallNoPlanner && why != projectRecallNotPlanner {

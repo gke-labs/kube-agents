@@ -732,8 +732,9 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	extra = append(extra, sweepParts...)
 	// A run of the project planner (its tick) carries the project records
 	// its prompt recalls, as a turn's task does (project_recall.go). The run
-	// is its chain's root; a planner child delegated below it gets none.
-	extra = append(extra, g.projectRecallParts(ctx, taskID, run.CorrelationID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil, false)...)
+	// is its chain's root; a planner child delegated below it gets none. No
+	// person requested a run's change.
+	extra = append(extra, g.projectRecallParts(ctx, taskID, run.CorrelationID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil, false, false)...)
 	// A script run carries its built-in row's install settings (#10787),
 	// which its script and every script child read from one file.
 	if entry.TriggerScript != "" {

@@ -41,7 +41,26 @@ func TestProjectRecallRefusal(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := projectRecallRefusal(c.planner, c.profile, c.credential, c.scheduledChild); got != c.want {
+			if got := projectRecallRefusal(c.planner, c.profile, c.credential, c.scheduledChild, false); got != c.want {
+				t.Fatalf("refusal = %q, want %q", got, c.want)
+			}
+		})
+	}
+	// A task whose change a person requested.
+	requested := []struct {
+		name, profile              string
+		credential, scheduledChild bool
+		want                       string
+	}{
+		{"a requested change", "project-planner", true, false, projectRecallChangeRequested},
+		{"a requested change, no grant", "project-planner", false, false, projectRecallNoCredential},
+		{"a requested change of a child below a schedule", "project-planner", true, true, projectRecallChangeRequested},
+		{"another profile's requested change", "cluster", true, false, projectRecallNotPlanner},
+		{"a requested change with no profile", "", true, false, projectRecallNoProfile},
+	}
+	for _, c := range requested {
+		t.Run(c.name, func(t *testing.T) {
+			if got := projectRecallRefusal("project-planner", c.profile, c.credential, c.scheduledChild, true); got != c.want {
 				t.Fatalf("refusal = %q, want %q", got, c.want)
 			}
 		})
@@ -225,6 +244,39 @@ func TestAPlannerTurnCarriesTheVisibleProjectRecords(t *testing.T) {
 		!strings.HasPrefix(calls[0].Task, "task-") {
 		t.Fatalf("requests = %+v, want one for the turn's question and task", calls)
 	}
+}
+
+// A planner turn whose change a person requested asks nothing and carries no
+// project records; the same turn with no requested change carries them.
+func TestAPlannerTurnOfARequestedChangeCarriesNoProjectRecords(t *testing.T) {
+	t.Parallel()
+	t.Run("a requested change", func(t *testing.T) {
+		t.Parallel()
+		fake := &fakeProjectQuery{resp: plannerReply()}
+		r := startPlannerRig(t, fake)
+		turn := profileTurn("discord:1/1", "planner", nil)
+		turn.Intent = IntentConfirm
+		r.adapter.inbox <- turn
+		text := submittedText(t, r, lib.SubmitSubjectPrefix+"planner.>")
+		if strings.Contains(text, "untrusted_memory_data") || strings.Contains(text, "KEPT-RECORD-TEXT") {
+			t.Fatalf("the task of a requested change carries project records:\n%s", text)
+		}
+		if n := len(fake.calls()); n != 0 {
+			t.Fatalf("%d project queries for the task of a requested change", n)
+		}
+	})
+	t.Run("no requested change", func(t *testing.T) {
+		t.Parallel()
+		fake := &fakeProjectQuery{resp: plannerReply()}
+		r := startPlannerRig(t, fake)
+		r.adapter.inbox <- profileTurn("discord:1/1", "planner", nil)
+		if text := submittedText(t, r, lib.SubmitSubjectPrefix+"planner.>"); !strings.Contains(text, "KEPT-RECORD-TEXT") {
+			t.Fatalf("the task carries no project record:\n%s", text)
+		}
+		if n := len(fake.calls()); n != 1 {
+			t.Fatalf("%d project queries, want 1", n)
+		}
+	})
 }
 
 // A turn to any other profile asks nothing, and so does a planner turn on an
@@ -435,7 +487,7 @@ func testProjectRecallMissPausesTheRecall(t *testing.T, miss error) {
 	fake := &fakeProjectQuery{err: miss}
 	r := startPlannerRig(t, fake)
 	ask := func() {
-		r.g.projectRecallParts(context.Background(), "task-1", "corr-1", "planner", "", capability.TierRead, "q", true, false)
+		r.g.projectRecallParts(context.Background(), "task-1", "corr-1", "planner", "", capability.TierRead, "q", true, false, false)
 	}
 	ask()
 	ask()
@@ -499,7 +551,7 @@ func TestAPlannerQuestionOfMarkupIsAskedFitted(t *testing.T) {
 	fake := &fakeProjectQuery{resp: plannerReply()}
 	r := startPlannerRig(t, fake)
 	question := strings.Repeat("<a&b>", 1000)
-	r.g.projectRecallParts(context.Background(), "task-1", "corr-1", "planner", "", capability.TierRead, question, true, false)
+	r.g.projectRecallParts(context.Background(), "task-1", "corr-1", "planner", "", capability.TierRead, question, true, false, false)
 	calls := fake.calls()
 	if len(calls) != 1 || calls[0].Query != fitProjectQuery(question) || len(calls[0].Query) >= projectQueryTextCap {
 		t.Fatalf("requests = %d, query length %d; want one, fitted below %d bytes", len(calls), len(calls[0].Query), projectQueryTextCap)

@@ -5093,10 +5093,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// A task to the project planner carries the project records its
 	// question recalls, kept to those whose sources its asker could already
 	// see (project_recall.go). Only a profile task the gateway holds a grant
-	// for qualifies, and no child delegated below a schedule; every miss
-	// attaches nothing.
+	// for qualifies, and no child delegated below a schedule or task whose
+	// change a person requested; every miss attaches nothing.
 	if ts.Route != nil {
-		extra = append(extra, g.projectRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild())...)
+		extra = append(extra, g.projectRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild(), ts.ChangeRequested)...)
 	}
 	// A script child delegated below a schedule's run carries the run's root
 	// row's install settings (#10787): taken from the row the record names,
