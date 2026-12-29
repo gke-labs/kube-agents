@@ -1251,6 +1251,10 @@ class TheRunsLinesAreTheFormatsWithTheRepository(unittest.TestCase):
             if line and not line.startswith(ps.DIGEST_LINE_STARTS):
                 with self.subTest(line=line), self.assertRaisesRegex(ps.Refused, "plan lines itself"):
                     ps.check_digest(digest(line), plans_read=True)
+        # save passes plans_read when it read the plans (--repo), and only then.
+        with self.assertRaisesRegex(ps.Refused, "plan lines itself"):
+            ps.next_state({}, given(), digest("Some notes on the week."), NOW, found())
+        ps.next_state({}, given(), digest("Some notes on the week."), NOW, None)
         # Without --repo they aren't plan lines, and pass as on main.
         for line in self.ORDINARY:
             with self.subTest(line=line):
