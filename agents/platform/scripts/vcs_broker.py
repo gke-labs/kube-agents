@@ -198,6 +198,52 @@ DM_SCRATCH_KIND_PRACTICE = "practicedm"
 DM_STATUS_HELD_PREFIX = "held: "
 DECISION_OVERRIDE_PREFIX = "decision-override:"
 FORBIDDEN_LABEL = "FORBIDDEN_LABEL"
+KUBE_AGENTS_VERSION_BUMP_REASON = "KUBE_AGENTS_VERSION_BUMP"
+_KUBE_AGENTS_BUMP_MESSAGE_RE = re.compile(
+    r"bump official kube-agents chart version (\d+\.\d+\.\d+) -> (\d+\.\d+\.\d+)\b"
+)
+_SELF_UPDATE_PRE_MERGE_START = "<!-- kube-agents:pre-merge-tasks-start -->"
+_SELF_UPDATE_PRE_MERGE_END = "<!-- kube-agents:pre-merge-tasks-end -->"
+_SELF_UPDATE_MARKER_PREFIX = "<!-- kube-agents:self-update:"
+_SELF_UPDATE_BRANCH_PREFIX = "platform-agent/kube-agents-update-"
+_SELF_UPDATE_UNCHECKED_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\[\s*\](?:\s|$)", re.MULTILINE)
+_BUMP_GATE_NOT_BUMP = "not_bump"
+_BUMP_GATE_VERIFIED = "verified"
+_BUMP_GATE_AWAITING_TASKS = "awaiting_tasks"
+_BUMP_GATE_ESCALATED = "escalated"
+_BUMP_GATE_REFUSED = "refused"
+
+
+def _mentions_self_update_markers(text: str | None) -> bool:
+    if not isinstance(text, str) or not text:
+        return False
+    return (
+        _SELF_UPDATE_PRE_MERGE_START in text
+        or _SELF_UPDATE_PRE_MERGE_END in text
+        or _SELF_UPDATE_MARKER_PREFIX in text
+    )
+
+
+def _check_self_update_pre_merge_body(proposal_body: str | None, *, require_markers: bool) -> str | None:
+    """Return a refusal reason if self-update pre-merge markers are missing, malformed, or unchecked."""
+    if proposal_body is None:
+        return "missing pull request description for self-update pre-merge verification" if require_markers else None
+    starts = proposal_body.count(_SELF_UPDATE_PRE_MERGE_START)
+    ends = proposal_body.count(_SELF_UPDATE_PRE_MERGE_END)
+    if starts != ends or starts > 1:
+        return "malformed or duplicate pre-merge self-update task markers in the pull request description"
+    if starts == 0:
+        if require_markers or _SELF_UPDATE_MARKER_PREFIX in proposal_body:
+            return "missing pre-merge self-update task block in the pull request description"
+        return None
+    s_idx = proposal_body.index(_SELF_UPDATE_PRE_MERGE_START)
+    e_idx = proposal_body.index(_SELF_UPDATE_PRE_MERGE_END)
+    if e_idx < s_idx:
+        return "malformed pre-merge self-update task marker order in the pull request description"
+    block = proposal_body[s_idx + len(_SELF_UPDATE_PRE_MERGE_START) : e_idx]
+    if _SELF_UPDATE_UNCHECKED_RE.search(block):
+        return "unchecked pre-merge self-update task(s) remain in the pull request description"
+    return None
 DM_MAX_GUARD_FILE_BYTES = 4 << 20  # 4 MiB ceiling per inspected text/YAML file
 TRACK_RECORD_ERROR_MAX_CHARS = 300
 
@@ -1612,6 +1658,7 @@ class VcsBroker:
         allowed_commit_emails: Callable[[str, str], frozenset[str]] | None = None,
         track_record_reader: Callable[[str, str], tuple[int, int] | tuple[int, int, int] | None] | None = None,
         budget: forge_budget.ForgeBudget | None = None,
+        release_verifier: Callable[[str, str], tuple[bool, str]] | None = None,
     ) -> None:
         self.scratch_root = Path(scratch_root)
         # The one count of forge API calls (`forge_budget`). Every transport
@@ -1628,6 +1675,7 @@ class VcsBroker:
         self._allowed_commit_emails = allowed_commit_emails
         self._auto_label_risk = bool(auto_label_risk)
         self._track_record_reader = track_record_reader
+        self._release_verifier = release_verifier
         # Draft mode, per configured forge (`_draft_support_key`): the monotonic
         # time to ask again, whether it makes drafts, and whether "it does not"
         # was learned from a proposal it opened ready for review.
@@ -4469,7 +4517,18 @@ class VcsBroker:
             "proposal-update", send_payload,
             pinned_target=send_payload.get("target") is not None,
         )
-        if send_payload.get("target") is not None and isinstance(updated, dict):
+        updated_body = send_payload.get("body")
+        re_evaluate_self_update = (
+            isinstance(updated_body, str)
+            and isinstance(updated, dict)
+            and isinstance(updated.get("proposal"), dict)
+            and (
+                _mentions_self_update_markers(updated_body)
+                or _mentions_self_update_markers(str(updated["proposal"].get("body") or ""))
+                or str(updated["proposal"].get("source") or "").startswith(_SELF_UPDATE_BRANCH_PREFIX)
+            )
+        )
+        if (send_payload.get("target") is not None or re_evaluate_self_update) and isinstance(updated, dict):
             prop = updated.get("proposal")
             num = prop.get("number") if isinstance(prop, dict) else None
             if type(num) is int and num > 0:
@@ -4854,10 +4913,20 @@ class VcsBroker:
         carried_green = on_label_carried and not never_green
         after: dict[str, Any] | None = None
         added = False
+        has_bump_practice = (
+            (risk_verdict is not None and any(r.code == KUBE_AGENTS_VERSION_BUMP_REASON for r in risk_verdict.reasons))
+            or str(proposal.get("source") or "").startswith(_SELF_UPDATE_BRANCH_PREFIX)
+            or _mentions_self_update_markers(str(proposal.get("body") or ""))
+        )
         if want is not None and want not in carried:
             # The judgement took time: label only the head it judged, still open.
             fresh = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number}) or {}).get("proposal") or {}
-            if fresh.get("state") != OPEN_PROPOSAL_STATE or fresh.get("sourceRevision") != proposal.get("sourceRevision"):
+            body_changed = has_bump_practice and str(fresh.get("body") or "") != str(proposal.get("body") or "")
+            if (
+                fresh.get("state") != OPEN_PROPOSAL_STATE
+                or fresh.get("sourceRevision") != proposal.get("sourceRevision")
+                or body_changed
+            ):
                 reason, want = "the proposal moved, merged or closed while it was judged", None
         if want is not None:
             if want not in carried:
@@ -4876,7 +4945,9 @@ class VcsBroker:
             # The judgement was of the head read above. A push since then is
             # a diff nobody judged, so the label comes off again.
             after = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number}) or {}).get("proposal") or {}
-            if after.get("sourceRevision") != proposal.get("sourceRevision"):
+            if after.get("sourceRevision") != proposal.get("sourceRevision") or (
+                has_bump_practice and str(after.get("body") or "") != str(proposal.get("body") or "")
+            ):
                 reason, want = "the proposal's branch moved while it was judged", None
         stale = [label for label in carried if label != want]
         if stale and after is None:
@@ -6160,6 +6231,52 @@ class VcsBroker:
             urls.append(raw_repo)
         return tuple(urls)
 
+    def _check_kube_agents_bump_gate(
+        self,
+        verdict: risk_classifier.ClassificationResult,
+        changed_paths: list[str],
+        *,
+        proposal_body: str | None = None,
+        proposal_source: str = "",
+    ) -> tuple[str, str]:
+        """Verify a single-resource ``KUBE_AGENTS_VERSION_BUMP`` against upstream releases and PR tasks.
+
+        Static classification keeps accurate attributes (``medium`` risk,
+        ``disruptive``, ``moderate`` revertability). Only this broker gate can
+        mark a non-escalated single-resource bump ``verified`` after checking
+        ``release_verifier`` and pre-merge task markers, or ``refused`` so
+        ``proposal_risk_label`` elevates its label to ``risk:high``.
+        """
+        bump_reasons = [r for r in verdict.reasons if r.code == KUBE_AGENTS_VERSION_BUMP_REASON]
+        if not bump_reasons:
+            return _BUMP_GATE_NOT_BUMP, ""
+        stats = getattr(verdict, "stats", None)
+        multi_resource = stats is not None and (
+            stats.resources_added != 0 or stats.resources_deleted != 0 or stats.resources_modified != 1
+        )
+        if len(changed_paths) != 1 or len(bump_reasons) != 1 or multi_resource:
+            return _BUMP_GATE_REFUSED, "kube-agents version bump must change exactly one chart manifest resource to auto-merge"
+        if verdict.risk_level != risk_classifier.RISK_MEDIUM:
+            return _BUMP_GATE_ESCALATED, f"kube-agents bump escalated to {verdict.risk_level}; broker will not lower grade"
+        if len(verdict.reasons) != 1:
+            return _BUMP_GATE_REFUSED, "kube-agents version bump must carry no additional risk reasons to auto-merge"
+        bump_match = _KUBE_AGENTS_BUMP_MESSAGE_RE.match(str(bump_reasons[0].message or ""))
+        if bump_match is None:
+            return _BUMP_GATE_REFUSED, "could not parse kube-agents version bump range for release verification"
+        if self._release_verifier is None:
+            return _BUMP_GATE_REFUSED, "broker cannot verify upstream kube-agents release; human review required"
+        try:
+            verified, verify_reason = self._release_verifier(bump_match.group(1), bump_match.group(2))
+        except Exception as exc:  # noqa: BLE001 -- fail closed on upstream verification faults
+            return _BUMP_GATE_REFUSED, f"upstream kube-agents release verification failed ({type(exc).__name__})"
+        if not verified:
+            return _BUMP_GATE_REFUSED, verify_reason
+        require_markers = bool(proposal_source and proposal_source.startswith(_SELF_UPDATE_BRANCH_PREFIX))
+        body_refusal = _check_self_update_pre_merge_body(proposal_body, require_markers=require_markers)
+        if body_refusal is not None:
+            return _BUMP_GATE_AWAITING_TASKS, body_refusal
+        return _BUMP_GATE_VERIFIED, verify_reason
+
     def _evaluate_risk_automerge(
         self,
         payload: dict[str, Any],
@@ -6174,6 +6291,9 @@ class VcsBroker:
         external_ref_paths: tuple[str, ...] | None = None,
         decision_memory: Mapping[str, Any] | None = None,
         decision_memory_error: str = "",
+        proposal_body: str | None = None,
+        proposal_source: str = "",
+        bump_gate_result: tuple[str, str] | None = None,
     ) -> tuple[str | None, str]:
         """Evaluate switch, autonomy dial, stale-base guard, cluster env, rules, reconciler safety guard, and OKF."""
         if switch not in automerge_eligibility.LABELLING_SWITCH_VALUES:
@@ -6201,19 +6321,38 @@ class VcsBroker:
             return None, target.error
         env = target.environment
         ceiling = automation_rules.install_max_risk_ceiling()
+        eval_risk = verdict.risk_level
+        eval_disrupt = verdict.disruptiveness
+        eval_revert = verdict.revertability
+        bump_outcome, bump_reason = (
+            bump_gate_result
+            if bump_gate_result is not None
+            else self._check_kube_agents_bump_gate(
+                verdict,
+                changed_paths,
+                proposal_body=proposal_body,
+                proposal_source=proposal_source,
+            )
+        )
+        if bump_outcome in (_BUMP_GATE_REFUSED, _BUMP_GATE_AWAITING_TASKS):
+            return None, bump_reason
+        if bump_outcome == _BUMP_GATE_VERIFIED:
+            eval_risk = risk_classifier.RISK_LOW
+            eval_disrupt = risk_classifier.DISRUPT_NONE
+            eval_revert = risk_classifier.REVERT_EASY
         decision = automation_rules.decide_risk(
             rules,
-            verdict.risk_level,
+            eval_risk,
             env,
-            disruptiveness=verdict.disruptiveness,
-            revertability=verdict.revertability,
+            disruptiveness=eval_disrupt,
+            revertability=eval_revert,
             effective_changes=verdict.effective_changes,
             supported=verdict.supported,
             install_max_risk=ceiling,
             reason_codes=[r.code for r in verdict.reasons if r.code],
         )
         if not decision.allowed:
-            LOGGER.info("risk automerge refused env=%s level=%s: %s", env, verdict.risk_level, decision.reason)
+            LOGGER.info("risk automerge refused env=%s level=%s: %s", env, eval_risk, decision.reason)
             if decision.reason.startswith(("denied by automerge.deny[", "no allow rule permits risk")):
                 return None, f"{automation_rules.RULES_FILE} does not allow this change in this cluster's environment"
             return None, decision.reason
@@ -6283,6 +6422,8 @@ class VcsBroker:
                 external_ref_paths=git_ctx.get("external_ref_paths"),
                 decision_memory=dm_out,
                 decision_memory_error=dm_err,
+                proposal_body=(str(proposal["body"]) if proposal.get("body") is not None else None) if isinstance(proposal, Mapping) else None,
+                proposal_source=str(proposal.get("source") or "") if isinstance(proposal, Mapping) else "",
             )
             head_rev = str(proposal.get("sourceRevision") or "")
             if want == automerge_eligibility.AUTOMERGE_LABEL:
@@ -6568,6 +6709,8 @@ class VcsBroker:
                     external_ref_paths=git_ctx.get("external_ref_paths"),
                     decision_memory=git_ctx.get("decision_memory"),
                     decision_memory_error=str(git_ctx.get("decision_memory_error") or ""),
+                    proposal_body=(str(proposal["body"]) if proposal.get("body") is not None else None) if isinstance(proposal, Mapping) else None,
+                    proposal_source=str(proposal.get("source") or "") if isinstance(proposal, Mapping) else "",
                 )
                 if want_eval is not None:
                     diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
@@ -6643,6 +6786,16 @@ class VcsBroker:
         # `success` auto-merge status: its eligibility is not evaluated, and a
         # reserved label it carries is not kept (the on label comes off under a
         # `pending` status, below). Off, no auto-merge label is granted and the schedule check is not asked.
+        prop_body = (str(proposal["body"]) if proposal.get("body") is not None else None) if isinstance(proposal, Mapping) else None
+        prop_source = str(proposal.get("source") or "") if isinstance(proposal, Mapping) else ""
+        bump_gate_result: tuple[str, str] | None = None
+        if prov_ok and not transient_mismatch and any(r.code == KUBE_AGENTS_VERSION_BUMP_REASON for r in verdict.reasons):
+            bump_gate_result = self._check_kube_agents_bump_gate(
+                verdict,
+                changed_paths,
+                proposal_body=prop_body,
+                proposal_source=prop_source,
+            )
         held = schedule_label_refusal(proposal) if wants_rules else None
         if prov_ok and held is not None:
             eval_reason = held
@@ -6659,6 +6812,9 @@ class VcsBroker:
                 external_ref_paths=git_ctx.get("external_ref_paths"),
                 decision_memory=dm_out,
                 decision_memory_error=dm_err,
+                proposal_body=prop_body,
+                proposal_source=prop_source,
+                bump_gate_result=bump_gate_result,
             )
             if want_auto_eval is not None:
                 diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
@@ -6669,6 +6825,15 @@ class VcsBroker:
                 elif recognized is None:
                     want_auto_eval = None
                     eval_reason = RECIPE_CHECK_NOT_READ_REASON
+        if want_risk_label is not None and bump_gate_result is not None:
+            bump_outcome, _ = bump_gate_result
+            if bump_outcome == _BUMP_GATE_REFUSED and verdict.risk_level in (
+                risk_classifier.RISK_LOW,
+                risk_classifier.RISK_MEDIUM,
+            ):
+                want_risk_label = f"{risk_classifier.RISK_LABEL_PREFIX}{risk_classifier.RISK_HIGH}"
+            elif bump_outcome == _BUMP_GATE_VERIFIED and want_auto_eval is not None:
+                want_risk_label = f"{risk_classifier.RISK_LABEL_PREFIX}{risk_classifier.RISK_LOW}"
 
         carried_risk = _risk_labels_on(proposal)
         carried_auto = _reserved_labels_on(proposal)
@@ -6719,6 +6884,17 @@ class VcsBroker:
                         "risk commit status failed repo=%s number=%s rev=%s: %s",
                         bound.repo, number, head_rev[:12], str(exc)[:300],
                     )
+            has_bump_reason = any(r.code == KUBE_AGENTS_VERSION_BUMP_REASON for r in verdict.reasons)
+            if want_auto_eval == automerge_eligibility.AUTOMERGE_LABEL:
+                if has_bump_reason:
+                    pre_fresh = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number}) or {}).get("proposal") or {}
+                    if (
+                        pre_fresh.get("state") != OPEN_PROPOSAL_STATE
+                        or pre_fresh.get("sourceRevision") != proposal.get("sourceRevision")
+                        or str(pre_fresh.get("body") or "") != str(proposal.get("body") or "")
+                    ):
+                        want_auto_eval = None
+                        eval_reason = "the proposal moved, merged, closed, or changed description while it was judged"
             if want_auto_eval == automerge_eligibility.AUTOMERGE_LABEL:
                 if not getattr(bound.forge, "commit_statuses", False):
                     want_auto_eval = None
@@ -6816,12 +6992,24 @@ class VcsBroker:
         added: list[str] = []
         after: dict[str, Any] | None = None
 
+        has_bump_for_body = verdict is not None and any(
+            r.code == KUBE_AGENTS_VERSION_BUMP_REASON for r in verdict.reasons
+        )
         if to_add:
             fresh = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number}) or {}).get("proposal") or {}
-            if fresh.get("state") != OPEN_PROPOSAL_STATE or fresh.get("sourceRevision") != proposal.get("sourceRevision"):
+            body_changed = has_bump_for_body and str(fresh.get("body") or "") != str(proposal.get("body") or "")
+            if (
+                fresh.get("state") != OPEN_PROPOSAL_STATE
+                or fresh.get("sourceRevision") != proposal.get("sourceRevision")
+                or body_changed
+            ):
                 reason = "the proposal moved, merged or closed while it was judged"
+                if auto_status_posted and body_changed:
+                    self._post_automerge_pending(bound, number, head_rev, reason)
                 want_risk_apply = None
                 want_auto = None
+                if body_changed:
+                    keep_auto.clear()
                 to_add = []
 
         if to_add:
@@ -6859,8 +7047,11 @@ class VcsBroker:
         if want_risk_apply is not None or want_auto is not None or carried_risk or carried_auto:
             if gate_ok:
                 after = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number}) or {}).get("proposal") or {}
-                if after.get("sourceRevision") != proposal.get("sourceRevision"):
+                after_body_changed = has_bump_for_body and str(after.get("body") or "") != str(proposal.get("body") or "")
+                if after.get("sourceRevision") != proposal.get("sourceRevision") or after_body_changed:
                     reason = "the proposal's branch moved while it was judged"
+                    if auto_status_posted and after_body_changed:
+                        self._post_automerge_pending(bound, number, head_rev, reason)
                     want_risk_apply = None
                     want_auto = None
                     keep_auto.clear()

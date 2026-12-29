@@ -192,6 +192,8 @@ the broker also runs deterministic git risk classification (`proposal-risk-label
    `kube-agents/auto-merge` commit status naming the finding ID so a human verifies it before merge.
    A guard-check error posts the fixed hold text (`Decision Memory guard check failed; auto-merge held for human review`) without a finding ID.
 
+   Single-resource, version-only bumps of the official `kube-agents` OCI Helm chart (`KUBE_AGENTS_VERSION_BUMP`) stay `risk:medium`, `disruptive`, and `moderate` revertability statically because upgrading restarts the gateway, broker, and sandbox. Pre-`1.0.0` minor bumps, major bumps, downgrades, and `0.54.0` NATS step-up crossings keep standard reconciler risk. The broker lowers a bump to `risk:low` for `.kube-agents/automation.yaml` only when `verify_bump` finds a complete, clean release range (no breaking changes, affected OpenVEX entries, or target known issues), the path is not escalated, and every pre-merge checklist item is checked. Refused or unverified bumps are labeled `risk:high`.
+
 A pull request that carries a label and no longer qualifies loses it when re-evaluated, which
 includes after the switch is turned back to `off` or if a pull request is retargeted. A change of
 switch value swaps one label for the other. While the autonomy dial is below Auto-merge, or

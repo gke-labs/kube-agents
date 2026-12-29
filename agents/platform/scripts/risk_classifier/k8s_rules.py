@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import math
 import posixpath
 import re
@@ -337,6 +338,32 @@ GITOPS_RECONCILER_KINDS: frozenset[tuple[str, str]] = frozenset(
         ("configmanagement.gke.io", "ConfigManagement"),
     }
 )
+
+# Narrow, fail-closed self-update bump matching for the official `kube-agents`
+# OCI Helm chart (`docs/site/src/content/docs/deploy/release-versioning.md`).
+# Keep in sync with `release_broker.py`; `risk_classifier` stays self-contained
+# with zero network or sibling-module imports.
+KUBE_AGENTS_VERSION_BUMP_REASON = "KUBE_AGENTS_VERSION_BUMP"
+KUBE_AGENTS_CHART_NAME = "kube-agents"
+KUBE_AGENTS_OFFICIAL_CHART_REPOS: frozenset[str] = frozenset(
+    {
+        "ghcr.io/gke-labs/kube-agents/charts",
+        "us-docker.pkg.dev/kube-agents-release/kube-agents/charts",
+    }
+)
+KUBE_AGENTS_OFFICIAL_OCI_CHART_URLS: frozenset[str] = frozenset(
+    f"oci://{repo}/{KUBE_AGENTS_CHART_NAME}" for repo in KUBE_AGENTS_OFFICIAL_CHART_REPOS
+)
+_KUBE_AGENTS_CHART_SCHEME_PREFIXES = ("oci://",)
+_KUBE_AGENTS_STRICT_SEMVER_RE = re.compile(r"\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
+_KUBE_AGENTS_MAX_SEMVER_CHARS = 64
+_KUBE_AGENTS_PLACEHOLDER_VERSION = "0.1.0"
+_KUBE_AGENTS_PLACEHOLDER_PREFIX = "0.0.0"
+_KUBE_AGENTS_NATS_HOP_MIN_VERSION = (0, 54, 0)
+_KUBE_AGENTS_IN_CLUSTER_SERVERS: frozenset[str] = frozenset(
+    {"", "https://kubernetes.default.svc", "https://kubernetes.default.svc.cluster.local", "in-cluster"}
+)
+_KUBE_AGENTS_IN_CLUSTER_NAMES: frozenset[str] = frozenset({"", "in-cluster"})
 
 CLOUD_IAC_GROUP_SUFFIXES = (
     ".cnrm.cloud.google.com",
@@ -5141,8 +5168,194 @@ def _check_istio_security(ev: ResourceEval, action: str, before_obj: dict[str, A
     )
 
 
+def _parse_kube_agents_semver(value: Any) -> tuple[int, int, int] | None:
+    if not isinstance(value, str) or len(value) > _KUBE_AGENTS_MAX_SEMVER_CHARS:
+        return None
+    match = _KUBE_AGENTS_STRICT_SEMVER_RE.fullmatch(value)
+    if match is None:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def _normalize_chart_repo(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    lower = cleaned.lower()
+    for prefix in _KUBE_AGENTS_CHART_SCHEME_PREFIXES:
+        if lower.startswith(prefix):
+            cleaned = cleaned[len(prefix) :]
+            break
+    return cleaned.rstrip("/").lower()
+
+
+def _is_official_kube_agents_argo_source(source: Any) -> bool:
+    if not isinstance(source, dict):
+        return False
+    return (
+        source.get("chart") == KUBE_AGENTS_CHART_NAME
+        and not source.get("path")
+        and not source.get("ref")
+        and _normalize_chart_repo(source.get("repoURL")) in KUBE_AGENTS_OFFICIAL_CHART_REPOS
+        and isinstance(source.get("targetRevision"), str)
+    )
+
+
+def _is_in_cluster_argo_destination(spec: dict[str, Any]) -> bool:
+    dest = spec.get("destination")
+    if not isinstance(dest, dict):
+        return False
+    server = dest.get("server")
+    name = dest.get("name")
+    server_s = server.strip().lower() if isinstance(server, str) else ("" if server is None else None)
+    name_s = name.strip().lower() if isinstance(name, str) else ("" if name is None else None)
+    if server_s is None or name_s is None:
+        return False
+    return server_s in _KUBE_AGENTS_IN_CLUSTER_SERVERS and name_s in _KUBE_AGENTS_IN_CLUSTER_NAMES
+
+
+def _match_kube_agents_version_bump(
+    action: str,
+    ref: ResourceRef,
+    before_obj: dict[str, Any] | None,
+    after_obj: dict[str, Any],
+) -> tuple[str, str, str] | None:
+    """Return ``(old_version, new_version, field_path)`` if this edit strictly bumps
+    an official ``kube-agents`` OCI chart to a newer SemVer tag and leaves every
+    other field in the manifest identical; otherwise None.
+
+    Before 1.0.0, only patch bumps (``0.y.z -> 0.y.(z+k)``) match because minor
+    releases can carry non-``!`` upgrade-table rows for existing installs. One-way
+    crossings of ``_KUBE_AGENTS_NATS_HOP_MIN_VERSION`` (``0.54.0``) and major
+    bumps also return None so they keep standard reconciler risk.
+    """
+    if action != ACTION_MODIFY or not isinstance(before_obj, dict) or not isinstance(after_obj, dict):
+        return None
+    b_spec = before_obj.get("spec")
+    a_spec = after_obj.get("spec")
+    if not isinstance(b_spec, dict) or not isinstance(a_spec, dict):
+        return None
+
+    candidate: tuple[str, str, str, list[str | int]] | None = None
+    gk = (ref.group, ref.kind)
+
+    if gk == ("argoproj.io", "Application") and _is_in_cluster_argo_destination(b_spec):
+        b_src = b_spec.get("source")
+        a_src = a_spec.get("source")
+        if b_src != a_src and _is_official_kube_agents_argo_source(b_src) and _is_official_kube_agents_argo_source(a_src):
+            assert isinstance(b_src, dict) and isinstance(a_src, dict)
+            old_v, new_v = b_src["targetRevision"], a_src["targetRevision"]
+            candidate = (old_v, new_v, "spec.source.targetRevision", ["spec", "source", "targetRevision"])
+        else:
+            b_srcs = b_spec.get("sources")
+            a_srcs = a_spec.get("sources")
+            if isinstance(b_srcs, list) and isinstance(a_srcs, list) and len(b_srcs) == len(a_srcs):
+                changed_indices = [i for i, (bs, as_) in enumerate(zip(b_srcs, a_srcs)) if bs != as_]
+                if len(changed_indices) == 1:
+                    idx = changed_indices[0]
+                    bs, as_ = b_srcs[idx], a_srcs[idx]
+                    if _is_official_kube_agents_argo_source(bs) and _is_official_kube_agents_argo_source(as_):
+                        old_v, new_v = bs["targetRevision"], as_["targetRevision"]
+                        candidate = (
+                            old_v,
+                            new_v,
+                            f"spec.sources[{idx}].targetRevision",
+                            ["spec", "sources", idx, "targetRevision"],
+                        )
+    elif gk == ("source.toolkit.fluxcd.io", "OCIRepository"):
+        b_url = b_spec.get("url")
+        b_ref = b_spec.get("ref")
+        a_ref = a_spec.get("ref")
+        if (
+            isinstance(b_url, str)
+            and b_url.strip().rstrip("/").lower() in KUBE_AGENTS_OFFICIAL_OCI_CHART_URLS
+            and isinstance(b_ref, dict)
+            and isinstance(a_ref, dict)
+            and isinstance(b_ref.get("tag"), str)
+            and isinstance(a_ref.get("tag"), str)
+            and not b_ref.get("digest")
+            and not b_ref.get("semver")
+            and not b_ref.get("semverFilter")
+        ):
+            candidate = (b_ref["tag"], a_ref["tag"], "spec.ref.tag", ["spec", "ref", "tag"])
+    elif gk in (("configsync.gke.io", "RootSync"), ("configsync.gke.io", "RepoSync")):
+        b_helm = b_spec.get("helm")
+        a_helm = a_spec.get("helm")
+        if (
+            b_spec.get("sourceType") == "helm"
+            and isinstance(b_helm, dict)
+            and isinstance(a_helm, dict)
+            and b_helm.get("chart") == KUBE_AGENTS_CHART_NAME
+            and _normalize_chart_repo(b_helm.get("repo")) in KUBE_AGENTS_OFFICIAL_CHART_REPOS
+            and isinstance(b_helm.get("version"), str)
+            and isinstance(a_helm.get("version"), str)
+        ):
+            candidate = (b_helm["version"], a_helm["version"], "spec.helm.version", ["spec", "helm", "version"])
+
+    if candidate is None:
+        return None
+    old_ver, new_ver, field_path, key_path = candidate
+    old_t = _parse_kube_agents_semver(old_ver)
+    new_t = _parse_kube_agents_semver(new_ver)
+    if (
+        old_t is None
+        or new_t is None
+        or old_ver == _KUBE_AGENTS_PLACEHOLDER_VERSION
+        or old_ver.startswith(_KUBE_AGENTS_PLACEHOLDER_PREFIX)
+        or new_t <= old_t
+        or new_t[0] != old_t[0]
+        or (old_t[0] == 0 and new_t[1] != old_t[1])
+        or old_t < _KUBE_AGENTS_NATS_HOP_MIN_VERSION <= new_t
+    ):
+        return None
+
+    # Prove zero other keys or value types changed anywhere in the object
+    # (metadata, repoURL, chart, valuesObject, destination, syncPolicy, etc.).
+    patched = copy.deepcopy(before_obj)
+    cursor: Any = patched
+    for seg in key_path[:-1]:
+        cursor = cursor[seg]
+    cursor[key_path[-1]] = new_ver
+    if not _strict_yaml_equal(patched, after_obj):
+        return None
+    return old_ver, new_ver, field_path
+
+
+def _strict_yaml_equal(left: Any, right: Any) -> bool:
+    """Compare decoded YAML values without equating bool with int (or int with float)."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if left.keys() != right.keys():
+            return False
+        return all(_strict_yaml_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_strict_yaml_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
 def _check_gitops_reconciler(ev: ResourceEval, action: str, before_obj: dict[str, Any] | None, after_obj: dict[str, Any]) -> None:
     """Evaluate ArgoCD, Flux, and Config Sync reconcilers."""
+    bump = _match_kube_agents_version_bump(action, ev.ref, before_obj, after_obj)
+    if bump is not None:
+        old_ver, new_ver, field_path = bump
+        # Keep static classifier attributes accurate: upgrading kube-agents
+        # restarts the gateway, broker, and sandbox and requires a chart rollback
+        # to revert. Only the broker gate lowers the grade after verify_bump and
+        # pre-merge task checks pass.
+        ev.add(
+            KUBE_AGENTS_VERSION_BUMP_REASON,
+            DIM_BLAST_RADIUS,
+            RISK_MEDIUM,
+            f"bump official kube-agents chart version {old_ver} -> {new_ver} on {ev.ref.gvk_label()} {ev.ref.name!r}",
+            blast=BLAST_MEDIUM,
+            revert=REVERT_MODERATE,
+            disrupt=DISRUPT_DISRUPTIVE,
+            field_path=field_path,
+            security=False,
+        )
+        return
+
     kind = ev.ref.kind
     spec = _as_dict(ev, after_obj.get("spec"), "spec")
     b_spec = before_obj.get("spec") if isinstance(before_obj, dict) and isinstance(before_obj.get("spec"), dict) else {}
@@ -5862,8 +6075,17 @@ def evaluate_resource(
     elif action == ACTION_ADD:
         _check_metadata_add(ev, primary.obj)
 
-    # 5. System namespace create/modify
-    if in_system_ns:
+    # 5. System namespace create/modify (skip for strictly matched single-field
+    #    official kube-agents chart version bumps on GitOps reconciler CRs,
+    #    which legitimately live in argocd / flux-system / config-management-system;
+    #    metadata.namespace and every other field are verified unchanged).
+    is_kube_agents_bump = (
+        gk in GITOPS_RECONCILER_KINDS
+        and action == ACTION_MODIFY
+        and before is not None
+        and _match_kube_agents_version_bump(action, ref, before.obj, primary.obj) is not None
+    )
+    if in_system_ns and not is_kube_agents_bump:
         ev.add(
             "SYSTEM_NAMESPACE_TARGET",
             DIM_SECURITY,

@@ -408,6 +408,22 @@
       "deliver": "local"
     },
     {
+      "id": "self-update-watch",
+      "name": "Kube-Agents Self-Update Watch",
+      "schedule": {
+        "kind": "cron",
+        "expr": "15 8 * * *",
+        "display": "15 8 * * *"
+      },
+      "prompt": "",
+      "skills": [],
+      "no_agent": true,
+      "script": "self_update_watch.py",
+      "risk": "high",
+      "enabled": true,
+      "deliver": "chat"
+    },
+    {
       "id": "upgrade-preflight-check",
       "name": "GKE Upgrade Preflight Check",
       "schedule": {
