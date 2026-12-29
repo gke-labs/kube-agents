@@ -586,9 +586,14 @@ func TestABatchTaskNeverRunsAsAModelTurn(t *testing.T) {
 	// that predates batches would not have read it.
 	twice := profileSubmissionWithParts(t, "t1", "x", lib.Part{Kind: "data",
 		Data: json.RawMessage(`{"taskParameters":{"parameters":{"project":"proj-1","location":"us-central1","cluster":"prod-1"},"targets":[{"project":"proj-1","location":"us-central1","cluster":"prod-1"},{"project":"proj-1","location":"us-central1","cluster":"prod-1"}]}}`)})
+	// The field's name read without regard to case, as the dispatcher and
+	// the script path read it.
+	capitalised := profileSubmissionWithParts(t, "t1", "x", lib.Part{Kind: "data",
+		Data: json.RawMessage(`{"taskParameters":{"parameters":{"project":"proj-1","location":"us-central1","cluster":"prod-1"},"Targets":[{"project":"proj-1","location":"us-central1","cluster":"prod-1"},{"project":"proj-1","location":"us-central1","cluster":"prod-2"}]}}`)})
 	for name, origin := range map[string]*lib.Envelope{
 		"its members":                   batchSubmission(t, members),
 		"members that break the bounds": twice,
+		"a capitalised field name":      capitalised,
 	} {
 		t.Run(name, func(t *testing.T) {
 			ran := filepath.Join(t.TempDir(), "ran")
@@ -619,5 +624,28 @@ func TestABatchTaskNeverRunsAsAModelTurn(t *testing.T) {
 				t.Error("the harness ran a model turn for a batch task")
 			}
 		})
+	}
+}
+
+// A targets field that is null is no batch, as lib.TaskParametersOf reads
+// it; one that is present, under any case of its name, is.
+func TestNamesBatchTargetsReadsTheFieldAsTheLibraryDoes(t *testing.T) {
+	part := func(body string) *lib.Envelope {
+		return profileSubmissionWithParts(t, "t1", "x", lib.Part{Kind: "data", Data: json.RawMessage(`{"taskParameters":{"parameters":{"cluster":"prod-1"}` + body + `}}`)})
+	}
+	for name, tc := range map[string]struct {
+		origin *lib.Envelope
+		want   bool
+	}{
+		"no field":           {part(""), false},
+		"null":               {part(`,"targets":null`), false},
+		"a list":             {part(`,"targets":[{"project":"p","location":"l","cluster":"c"}]`), true},
+		"a capitalised name": {part(`,"TARGETS":[{"project":"p","location":"l","cluster":"c"}]`), true},
+		"an empty list":      {part(`,"targets":[]`), true},
+		"no parameters part": {profileSubmission(t, "t1", "x", nil), false},
+	} {
+		if got := namesBatchTargets(tc.origin); got != tc.want {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
 	}
 }

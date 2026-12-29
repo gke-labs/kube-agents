@@ -118,8 +118,9 @@ func taskTargets(origin *lib.Envelope) ([]lib.TaskTarget, error) {
 }
 
 // namesBatchTargets reports whether any taskParameters part in the task's
-// submission carries a targets key, read or not: a batch's members, which
-// only a script child reads, even when the part breaks its bounds.
+// submission carries a non-null targets field, read or not: a batch's
+// members, which only a script child reads, even when the part breaks its
+// bounds.
 func namesBatchTargets(origin *lib.Envelope) bool {
 	if origin == nil {
 		return false
@@ -140,11 +141,15 @@ func namesBatchTargets(origin *lib.Envelope) bool {
 		if !ok {
 			continue
 		}
-		var tp map[string]json.RawMessage
+		// Read as lib.TaskParametersOf reads it: encoding/json matches the
+		// field's name without regard to case, and null is no batch.
+		var tp struct {
+			Targets json.RawMessage `json:"targets"`
+		}
 		if json.Unmarshal(raw, &tp) != nil {
 			continue
 		}
-		if _, ok := tp["targets"]; ok {
+		if len(tp.Targets) > 0 && string(tp.Targets) != "null" {
 			return true
 		}
 	}
