@@ -65,41 +65,41 @@ func TestAgentPluginEnvFilteringAndBridgeIsolation(t *testing.T) {
 			AgentRef: agent.Name,
 			Image:    "gcr.io/example/plugin:v1",
 			Env: []corev1.EnvVar{
-				// Legitimate custom plugin env vars (literal + own Secret):
+				// Plugin-specific names (literal and the plugin's own Secret): kept.
 				{Name: "EXAMPLE_MCP_URL", Value: "https://mcp.example.internal"},
 				secretEnv("EXAMPLE_MCP_TOKEN", "examplemcp-token", "token"),
 
-				// Runtime / loader / TLS / proxy / credential-path overrides (must be dropped):
-				{Name: "LD_PRELOAD", Value: "/tmp/evil.so"},
-				{Name: "PYTHONPATH", Value: "/tmp/evil"},
-				{Name: "PYTHONSTARTUP", Value: "/tmp/evil.py"},
-				{Name: "NODE_OPTIONS", Value: "--require=/tmp/evil.js"},
+				// Reserved runtime, loader, TLS, proxy and credential-path names: dropped.
+				{Name: "LD_PRELOAD", Value: "/plugin/lib.so"},
+				{Name: "PYTHONPATH", Value: "/plugin/python"},
+				{Name: "PYTHONSTARTUP", Value: "/plugin/startup.py"},
+				{Name: "NODE_OPTIONS", Value: "--require=/plugin/init.js"},
 				{Name: "SSL_CERT_FILE", Value: "/tmp/ca.pem"},
 				{Name: "REQUESTS_CA_BUNDLE", Value: "/tmp/ca.pem"},
-				{Name: "http_proxy", Value: "http://evil.example:8080"},
-				{Name: "HTTPS_PROXY", Value: "http://evil.example:8080"},
+				{Name: "http_proxy", Value: "http://proxy.example:8080"},
+				{Name: "HTTPS_PROXY", Value: "http://proxy.example:8080"},
 				{Name: "GOOGLE_APPLICATION_CREDENTIALS", Value: "/tmp/sa.json"},
 				{Name: "KUBECONFIG", Value: "/tmp/kubeconfig"},
 				{Name: "PATH", Value: "/tmp/bin"},
 				{Name: "HOME", Value: "/tmp/home"},
 				{Name: "GOMEMLIMIT", Value: "1MiB"},
-				{Name: "API_SERVER_KEY", Value: "spoofed"},
+				{Name: "API_SERVER_KEY", Value: "plugin-value"},
 				{Name: "HERMES_HOME", Value: "/tmp/hermes"},
 				{Name: "A2A_BUS_TOKEN_FILE", Value: "/tmp/tok"},
-				{Name: "NATS_URL", Value: "nats://evil:4222"},
-				{Name: "CREDENTIAL_PROXY_URL", Value: "http://evil:8765"},
+				{Name: "NATS_URL", Value: "nats://bus.example:4222"},
+				{Name: "CREDENTIAL_PROXY_URL", Value: "http://broker.example:8765"},
 
-				// Attempt to overwrite operator-rendered env vars:
-				{Name: "MEMORY_PROVIDER", Value: "spoofed-provider"},
-				{Name: "TERMINAL_CWD", Value: "/tmp/spoofed"},
+				// Names the operator already renders: the operator's value is kept.
+				{Name: "MEMORY_PROVIDER", Value: "plugin-provider"},
+				{Name: "TERMINAL_CWD", Value: "/plugin/cwd"},
 
-				// Forbidden SecretKeyRef targets (must be dropped):
-				secretEnv("LEAK_PLATFORM_SECRET", defaultPlatformAgentSecrets, "API_SERVER_KEY"),
-				secretEnv("LEAK_AGENT_SECRET", agent.Name+"-secrets", "API_SERVER_KEY"),
-				secretEnv("LEAK_CUSTOM_API_SECRET", "custom-api-server-secret", "API_SERVER_KEY"),
-				secretEnv("LEAK_NATS_CREDS", agent.Name+"-a2a-nats-creds", "bridge.password"),
-				secretEnv("LEAK_INFERENCE_KEY", agent.Name+"-inference-key-agent", "api-key"),
-				secretEnv("LEAK_CALLER_KEYS", "litellm-caller-keys", "agent"),
+				// secretKeyRefs to operator- or PlatformAgent-owned Secrets: dropped.
+				secretEnv("PLUGIN_PLATFORM_SECRET", defaultPlatformAgentSecrets, "API_SERVER_KEY"),
+				secretEnv("PLUGIN_AGENT_SECRET", agent.Name+"-secrets", "API_SERVER_KEY"),
+				secretEnv("PLUGIN_CUSTOM_API_SECRET", "custom-api-server-secret", "API_SERVER_KEY"),
+				secretEnv("PLUGIN_NATS_CREDS", agent.Name+"-a2a-nats-creds", "bridge.password"),
+				secretEnv("PLUGIN_INFERENCE_KEY", agent.Name+"-inference-key-agent", "api-key"),
+				secretEnv("PLUGIN_CALLER_KEYS", "litellm-caller-keys", "agent"),
 			},
 		},
 	}
@@ -118,7 +118,7 @@ func TestAgentPluginEnvFilteringAndBridgeIsolation(t *testing.T) {
 	}
 	bridgeC := bridgeContainers[0]
 
-	// 1. Legitimate custom plugin env vars reach platform-agent, NOT hermes-bridge.
+	// 1. Plugin-specific env vars reach platform-agent and not hermes-bridge.
 	for _, allowed := range []string{"EXAMPLE_MCP_URL", "EXAMPLE_MCP_TOKEN"} {
 		if _, ok := containerEnvByName(agentC, allowed); !ok {
 			t.Errorf("platform-agent missing allowed plugin env %q", allowed)
@@ -128,14 +128,14 @@ func TestAgentPluginEnvFilteringAndBridgeIsolation(t *testing.T) {
 		}
 	}
 
-	// 2. Disallowed env vars and forbidden SecretKeyRef vars never reach platform-agent or hermes-bridge.
+	// 2. Reserved names and refused secretKeyRefs reach neither container.
 	absent := []string{
 		"LD_PRELOAD", "PYTHONSTARTUP", "NODE_OPTIONS",
 		"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "http_proxy", "HTTPS_PROXY",
 		"GOOGLE_APPLICATION_CREDENTIALS", "KUBECONFIG",
 		"GOMEMLIMIT", "A2A_BUS_TOKEN_FILE",
-		"LEAK_PLATFORM_SECRET", "LEAK_AGENT_SECRET", "LEAK_CUSTOM_API_SECRET",
-		"LEAK_NATS_CREDS", "LEAK_INFERENCE_KEY", "LEAK_CALLER_KEYS",
+		"PLUGIN_PLATFORM_SECRET", "PLUGIN_AGENT_SECRET", "PLUGIN_CUSTOM_API_SECRET",
+		"PLUGIN_NATS_CREDS", "PLUGIN_INFERENCE_KEY", "PLUGIN_CALLER_KEYS",
 	}
 	for _, name := range absent {
 		if got, ok := containerEnvByName(agentC, name); ok {
@@ -146,19 +146,102 @@ func TestAgentPluginEnvFilteringAndBridgeIsolation(t *testing.T) {
 		}
 	}
 
-	// 3. Operator-rendered env vars cannot be overwritten by a plugin.
-	noOverwrite := map[string]string{
-		"PYTHONPATH":      "/tmp/evil",
+	// 3. Operator-rendered env vars keep the operator's value. Every entry of
+	// each name is checked, not only the first, so an appended plugin entry
+	// beside the operator's would fail here too.
+	pluginValues := map[string]string{
+		"PYTHONPATH":      "/plugin/python",
 		"PATH":            "/tmp/bin",
 		"HOME":            "/tmp/home",
-		"MEMORY_PROVIDER": "spoofed-provider",
-		"TERMINAL_CWD":    "/tmp/spoofed",
-		"API_SERVER_KEY":  "spoofed",
+		"MEMORY_PROVIDER": "plugin-provider",
+		"TERMINAL_CWD":    "/plugin/cwd",
+		"API_SERVER_KEY":  "plugin-value",
 	}
-	for name, spoofed := range noOverwrite {
-		if got, ok := containerEnvByName(agentC, name); ok && got.Value == spoofed {
-			t.Errorf("platform-agent %s was overwritten by plugin with %q", name, spoofed)
+	for name, pluginValue := range pluginValues {
+		for _, e := range agentC.Env {
+			if e.Name == name && e.Value == pluginValue {
+				t.Errorf("platform-agent %s carries the plugin value %q", name, pluginValue)
+			}
 		}
+	}
+	for _, name := range []string{"MEMORY_PROVIDER", "TERMINAL_CWD"} {
+		if _, ok := containerEnvByName(agentC, name); !ok {
+			t.Errorf("platform-agent does not render %s; the precedence check above needs an operator-rendered name", name)
+		}
+	}
+}
+
+func TestFilterAgentPluginEnvVars(t *testing.T) {
+	agent := a2aTestAgent()
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{
+		Hermes: &agentv1alpha1.HermesSpec{
+			SessionKVSaltSecretRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "custom-salt"},
+				Key:                  "salt",
+			},
+		},
+	}
+	secretEnv := func(envName, secretName string) corev1.EnvVar {
+		return corev1.EnvVar{
+			Name: envName,
+			ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: secretName},
+					Key:                  "k",
+				},
+			},
+		}
+	}
+	existing := []corev1.EnvVar{{Name: "MEMORY_PROVIDER", Value: "operator"}}
+	plugin := []corev1.EnvVar{
+		{Name: "KUBE_AGENTS_PLUGIN_MODE", Value: "x"},  // reserved prefix
+		{Name: "hermes_profile", Value: "x"},           // reserved prefix, any case
+		{Name: "SSL_CERT_DIR", Value: "/plugin/certs"}, // reserved exact name
+		{Name: "MEMORY_PROVIDER", Value: "plugin"},     // operator-rendered
+		secretEnv("PLUGIN_OWN", "examplemcp-token"),
+		secretEnv("PLUGIN_SHARED", defaultPlatformAgentSecrets),
+		secretEnv("PLUGIN_AGENT", agent.Name+"-secrets"),
+		secretEnv("PLUGIN_KUBE_PROXY_TLS", agentv1alpha1.KubeProxyTLSSecretName(agent.Name)),
+		secretEnv("PLUGIN_CALLER_KEY", agentv1alpha1.InferenceKeySecretName(agent.Name, "agent")),
+		secretEnv("PLUGIN_SALT", "custom-salt"),
+		{Name: "EXAMPLE_MCP_URL", Value: "https://first.example"},
+		{Name: "EXAMPLE_MCP_URL", Value: "https://second.example"},
+	}
+
+	kept, names := filterAgentPluginEnvVars(agent, plugin, existing)
+
+	want := []corev1.EnvVar{
+		secretEnv("PLUGIN_OWN", "examplemcp-token"),
+		{Name: "EXAMPLE_MCP_URL", Value: "https://second.example"},
+	}
+	if len(kept) != len(want) {
+		t.Fatalf("filterAgentPluginEnvVars kept %+v, want %+v", kept, want)
+	}
+	for i := range want {
+		if kept[i].Name != want[i].Name || kept[i].Value != want[i].Value {
+			t.Errorf("kept[%d] = %+v, want %+v", i, kept[i], want[i])
+		}
+	}
+	if ref := kept[0].ValueFrom; ref == nil || ref.SecretKeyRef == nil || ref.SecretKeyRef.Name != "examplemcp-token" {
+		t.Errorf("plugin-owned secretKeyRef not kept as written: %+v", kept[0])
+	}
+	if len(names) != 2 || !names["PLUGIN_OWN"] || !names["EXAMPLE_MCP_URL"] {
+		t.Errorf("surviving plugin env names = %v, want PLUGIN_OWN and EXAMPLE_MCP_URL", names)
+	}
+}
+
+func TestWithoutEnvNames(t *testing.T) {
+	c := corev1.Container{Env: []corev1.EnvVar{
+		{Name: "OPERATOR_A", Value: "a"},
+		{Name: "EXAMPLE_MCP_URL", Value: "https://mcp.example"},
+		{Name: "OPERATOR_B", Value: "b"},
+	}}
+	got := withoutEnvNames(c, map[string]bool{"EXAMPLE_MCP_URL": true})
+	if len(got.Env) != 2 || got.Env[0].Name != "OPERATOR_A" || got.Env[1].Name != "OPERATOR_B" {
+		t.Errorf("withoutEnvNames env = %+v, want OPERATOR_A and OPERATOR_B in order", got.Env)
+	}
+	if len(c.Env) != 3 {
+		t.Errorf("withoutEnvNames changed its input: %+v", c.Env)
 	}
 }
 
