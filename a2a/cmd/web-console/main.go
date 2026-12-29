@@ -304,6 +304,10 @@ type config struct {
 	// (webConsole.gateway.hosts); empty leaves the console port-forward
 	// only. See gateway.go.
 	GatewayHosts map[string]bool
+	// GatewayAdminSubjects are the verified token subjects allowed to invoke
+	// mutating configuration routes over a listed gateway host
+	// (webConsole.gateway.adminSubjects). See gateway.go.
+	GatewayAdminSubjects map[string]bool
 	// SignOutURL is where the page's "Sign out" link goes
 	// (webConsole.gateway.signOutUrl); empty shows no link. See gateway.go.
 	SignOutURL string
@@ -668,15 +672,15 @@ func (s *server) routes() http.Handler {
 	mux.Handle("GET /api/insights", s.requireLocalHost(http.HandlerFunc(s.handleInsights)))
 	mux.Handle("GET /api/scope", s.requireLocalHost(http.HandlerFunc(s.handleScope)))
 	mux.Handle("GET /api/repositories", s.requireLocalHost(http.HandlerFunc(s.handleRepositoriesGet)))
-	mux.Handle("POST /api/repositories", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleRepositoriesSet))))
-	mux.Handle("POST /api/repositories/connect", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleRepositoriesConnect))))
-	mux.Handle("POST /api/repositories/disconnect", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleRepositoriesDisconnect))))
-	mux.Handle("POST /api/repositories/propose-pr", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleRepositoriesProposePR))))
+	mux.Handle("POST /api/repositories", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleRepositoriesSet)))))
+	mux.Handle("POST /api/repositories/connect", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleRepositoriesConnect)))))
+	mux.Handle("POST /api/repositories/disconnect", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleRepositoriesDisconnect)))))
+	mux.Handle("POST /api/repositories/propose-pr", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleRepositoriesProposePR)))))
 	mux.Handle("GET /api/patches", s.requireLocalHost(http.HandlerFunc(s.handlePatchesGet)))
-	mux.Handle("POST /api/patches", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handlePatchesPost))))
+	mux.Handle("POST /api/patches", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handlePatchesPost)))))
 	mux.Handle("GET /api/models", s.requireLocalHost(http.HandlerFunc(s.handleModelsGet)))
-	mux.Handle("POST /api/models", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsPost))))
-	mux.Handle("POST /api/models/test", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsTest))))
+	mux.Handle("POST /api/models", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleModelsPost)))))
+	mux.Handle("POST /api/models/test", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleModelsTest)))))
 	mux.Handle("GET /api/environment", s.requireLocalHost(http.HandlerFunc(s.handleEnvironment)))
 	mux.Handle("GET /api/feedback-summary", s.requireLocalHost(http.HandlerFunc(s.handleFeedbackSummary)))
 	mux.Handle("GET /api/release", s.requireLocalHost(http.HandlerFunc(s.handleRelease)))
@@ -1134,7 +1138,11 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 	defer s.invalidateRecentCache()
 	defer s.invalidateChannelCache()
 	defer s.release(sid)
-	if s.door != nil && !agentSession {
+	if s.door != nil {
+		if agentSession {
+			writeError(w, http.StatusForbidden, "gateway_turns_only", "Direct agent session turns are disabled when gateway turns are enabled.")
+			return
+		}
 		s.doorTurn(w, r, sid, msg)
 		return
 	}
@@ -1268,6 +1276,10 @@ func (s *server) beginTurn(w http.ResponseWriter, r *http.Request) (sid, msg str
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "Session ID was not issued by this console.")
 		return "", "", false, false
 	case transcriptIDPattern.MatchString(sid):
+		if s.door != nil {
+			writeError(w, http.StatusForbidden, "gateway_turns_only", "Direct agent session turns are disabled when gateway turns are enabled.")
+			return "", "", false, false
+		}
 		if !s.allowAgentSessionReply(w, r.Context(), sid) {
 			return "", "", false, false
 		}
@@ -1737,14 +1749,12 @@ func main() {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
 	cfg.GatewayHosts = gatewayHosts
+	cfg.GatewayAdminSubjects = parseGatewayAdminSubjects(os.Getenv(envGatewayAdminSubjects))
 	signOutURL, err := parseGatewaySignOutURL(os.Getenv(envGatewaySignOutURL))
 	if err != nil {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
 	cfg.SignOutURL = signOutURL
-	if cfg.APIServerKey == "" {
-		log.Printf(logPrefix + "API_SERVER_KEY is empty; the agent gateway will refuse every turn")
-	}
 	s := newServer(cfg)
 	identityCfg, err := parseIdentityToken(os.Getenv(envGatewayIdentityToken))
 	if err != nil {
@@ -1768,6 +1778,9 @@ func main() {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
 	defer s.door.close()
+	if s.door == nil && cfg.APIServerKey == "" {
+		log.Printf(logPrefix + "API_SERVER_KEY is empty; the agent gateway will refuse every turn")
+	}
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.ListenPort,

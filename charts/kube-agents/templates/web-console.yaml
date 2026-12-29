@@ -87,9 +87,8 @@ the text is parsed here and anything else is refused with the reason.
 {{- if $gateway }}
 {{- with $gateway.identityToken }}
 {{- $identityToken = deepCopy . }}
-{{- /* The gateway's own keys (#9208), which the console doesn't read. */}}
+{{- /* The gateway's own key (#9208), which the console doesn't read. */}}
 {{- $_ := unset $identityToken "gatewayAudiences" }}
-{{- $_ := unset $identityToken "maxLifetimeSeconds" }}
 {{- if hasKey . "jwks" }}
 {{- if not (kindIs "string" .jwks) }}
 {{- fail "webConsole.gateway.identityToken.jwks must be text: the issuer's key set document as one JSON string, for example jwks: '{\"keys\":[...]}'. Written as YAML, a key's members n and y are read as booleans and the key is lost" }}
@@ -192,14 +191,20 @@ spec:
             - name: GATEWAY_IDENTITY_TOKEN
               value: {{ toJson $identityToken | quote }}
             {{- end }}
+            {{- with $gateway.adminSubjects }}
+            - name: GATEWAY_ADMIN_SUBJECTS
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- end }}
             {{- /* Where the page's "Sign out" link goes; unset shows no link. */}}
             {{- with ($gateway | default dict).signOutUrl }}
             - name: GATEWAY_SIGN_OUT_URL
               value: {{ . | quote }}
             {{- end }}
+            {{- if not .Values.webConsole.gatewayTurns }}
             - name: HERMES_URL
               value: {{ printf "http://%s.%s.svc.cluster.local:8642" $agentName .Release.Namespace | quote }}
+            {{- end }}
             - name: CLUSTER_NAME
               value: {{ .Values.platformAgent.harness.clusterName | default "" | quote }}
             - name: PROJECT_ID
@@ -306,11 +311,13 @@ spec:
                   fieldPath: metadata.namespace
             - name: PLATFORM_AGENT_NAME
               value: {{ $agentName | quote }}
+            {{- if not .Values.webConsole.gatewayTurns }}
             - name: API_SERVER_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ $secretName | quote }}
                   key: API_SERVER_KEY
+            {{- end }}
             {{- /*
             This container's memory limit in bytes, which the console turns
             into the Go runtime's soft memory limit (nine tenths of it; an

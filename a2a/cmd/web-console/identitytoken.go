@@ -26,11 +26,12 @@ const (
 	// identityTokenSetting is the setting's name in a refusal and a log line.
 	identityTokenSetting = "webConsole.gateway.identityToken" // #nosec G101 -- a setting's name, not a credential
 
-	identityKeysTTL        = identitytoken.KeysTTL
-	identityKeysMinRefresh = identitytoken.KeysMinRefresh
-	identityKeysMaxBytes   = identitytoken.KeysMaxBytes
-	identityTokenMaxBytes  = identitytoken.TokenMaxBytes
-	identityFetchTimeout   = identitytoken.FetchTimeout
+	identityKeysTTL          = identitytoken.KeysTTL
+	identityKeysMinRefresh   = identitytoken.KeysMinRefresh
+	identityKeysMaxBytes     = identitytoken.KeysMaxBytes
+	identityTokenMaxBytes    = identitytoken.TokenMaxBytes
+	identityFetchTimeout     = identitytoken.FetchTimeout
+	identityTokenMaxLifetime = time.Hour
 )
 
 // identityHeaderPattern is an HTTP header name.
@@ -45,12 +46,13 @@ var (
 
 // identityTokenConfig is the identityToken block.
 type identityTokenConfig struct {
-	Header         string              `json:"header"`
-	Issuer         string              `json:"issuer"`
-	Audiences      []string            `json:"audiences"`
-	JWKSURI        string              `json:"jwksUri,omitempty"`
-	JWKS           json.RawMessage     `json:"jwks,omitempty"`
-	RequiredClaims map[string][]string `json:"requiredClaims,omitempty"`
+	Header             string              `json:"header"`
+	Issuer             string              `json:"issuer"`
+	Audiences          []string            `json:"audiences"`
+	JWKSURI            string              `json:"jwksUri,omitempty"`
+	JWKS               json.RawMessage     `json:"jwks,omitempty"`
+	RequiredClaims     map[string][]string `json:"requiredClaims,omitempty"`
+	MaxLifetimeSeconds int                 `json:"maxLifetimeSeconds,omitempty"`
 }
 
 func (c *identityTokenConfig) shared() *identitytoken.Config {
@@ -74,6 +76,9 @@ func parseIdentityToken(raw string) (*identityTokenConfig, error) {
 	if !identityHeaderPattern.MatchString(cfg.Header) {
 		return nil, fmt.Errorf("%s: header %q is not a header name", envGatewayIdentityToken, cfg.Header)
 	}
+	if cfg.MaxLifetimeSeconds < 0 {
+		return nil, fmt.Errorf("%s: maxLifetimeSeconds is negative", envGatewayIdentityToken)
+	}
 	shared := cfg.shared()
 	if err := shared.Validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", envGatewayIdentityToken, err)
@@ -95,16 +100,20 @@ type tokenVerifier struct {
 // set that holds no usable key fails the start.
 func newTokenVerifier(cfg *identityTokenConfig) (*tokenVerifier, error) {
 	v := &tokenVerifier{cfg: cfg, client: identitytoken.DefaultClient(), now: time.Now}
+	maxLifetime := identityTokenMaxLifetime
+	if cfg.MaxLifetimeSeconds > 0 {
+		maxLifetime = time.Duration(cfg.MaxLifetimeSeconds) * time.Second
+	}
 	inner, err := identitytoken.New(cfg.shared(), identitytoken.Options{
 		Where:   "the " + cfg.Header + " header",
 		Setting: identityTokenSetting,
 		Logf: func(format string, args ...any) {
 			log.Printf(logPrefix+format, args...)
 		},
-		Now:    func() time.Time { return v.now() },
-		Client: func() *http.Client { return v.client },
-		// A set that cannot be refetched stays in use, as before #9208.
-		KeepStaleKeys: true,
+		Now:           func() time.Time { return v.now() },
+		Client:        func() *http.Client { return v.client },
+		KeepStaleKeys: false,
+		MaxLifetime:   maxLifetime,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", envGatewayIdentityToken, err)

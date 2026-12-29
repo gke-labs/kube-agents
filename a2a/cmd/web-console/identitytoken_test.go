@@ -341,12 +341,12 @@ func TestAKeySetThatCannotBeFetchedRefusesAndTheLastSetStaysInUse(t *testing.T) 
 	if _, err := v.verify(context.Background(), good); err != nil {
 		t.Fatalf("refused once the key address answers: %v", err)
 	}
-	// Past the set's lifetime with the address down: the last set is used.
+	// Past the set's lifetime with the address down: fails closed (KeepStaleKeys is false).
 	down.Store(true)
 	*now = now.Add(identityKeysTTL + time.Minute)
 	fresh := keys.es256(t, testECKid, with(validClaims(), "exp", now.Add(time.Minute).Unix()))
-	if _, err := v.verify(context.Background(), fresh); err != nil {
-		t.Fatalf("refused under the last set: %v", err)
+	if _, err := v.verify(context.Background(), fresh); !errors.Is(err, errTokenUnchecked) {
+		t.Fatalf("err = %v, want unchecked once the cached key set expires and refetch fails", err)
 	}
 }
 
@@ -385,7 +385,7 @@ func TestATokenThatListsACriticalExtensionIsRefused(t *testing.T) {
 	}
 }
 
-func TestAStaleSetAnswersUnderACachedKeyWhileTheRefetchRuns(t *testing.T) {
+func TestAStaleSetDoesNotAnswerWithoutARefetch(t *testing.T) {
 	keys := newIdentityKeys(t)
 	hold := make(chan struct{})
 	var fetches atomic.Int32
@@ -401,22 +401,10 @@ func TestAStaleSetAnswersUnderACachedKeyWhileTheRefetchRuns(t *testing.T) {
 	}
 	*now = now.Add(identityKeysTTL + time.Minute)
 	fresh := keys.rs256(t, testRSAKid, with(validClaims(), "exp", now.Add(time.Minute).Unix()))
-	answered := make(chan error, 2)
-	for range 2 {
-		go func() {
-			_, err := v.verify(context.Background(), fresh)
-			answered <- err
-		}()
-	}
-	for range 2 {
-		select {
-		case err := <-answered:
-			if err != nil {
-				t.Fatalf("refused under the cached key: %v", err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("a token under a cached key waited for the refetch")
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := v.verify(ctx, fresh); !errors.Is(err, errTokenUnchecked) {
+		t.Fatalf("err = %v, want unchecked when stale key set cannot be refetched", err)
 	}
 }
 

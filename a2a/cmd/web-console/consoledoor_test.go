@@ -459,9 +459,9 @@ func TestADoorClosedForGoodRunsItsClosedHandler(t *testing.T) {
 	}
 }
 
-// A reply into an agent-owned session (event triage, a scheduled check)
-// stays on the agent API door with the console door on, streamed or not.
-func TestAnAgentSessionReplyStaysOnTheAgentAPIDoor(t *testing.T) {
+// With the console door on, replies into legacy agent-owned sessions (event
+// triage, scheduled checks) do not fall through to the agent API door.
+func TestAnAgentSessionReplyIsRefusedWhenGatewayTurnsIsOn(t *testing.T) {
 	s := startDoorServer(t)
 	got := fakeDoorGateway(t, s.ClientURL(), func(in consoleInFrame) []consoleOutFrame {
 		return []consoleOutFrame{{MessageID: "r", Kind: "result", InReplyTo: in.MessageID, Text: "from the gateway"}}
@@ -472,12 +472,11 @@ func TestAnAgentSessionReplyStaysOnTheAgentAPIDoor(t *testing.T) {
 	fake.mu.Lock()
 	fake.stream = hermesTurnStream
 	fake.mu.Unlock()
-	if rec := serve(srv.routes(), chatReq(`{"message":"is it fixed?","session_id":"k8s-evt-0000000a"}`)); rec.Code != 200 {
+	if rec := serve(srv.routes(), chatReq(`{"message":"is it fixed?","session_id":"k8s-evt-0000000a"}`)); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "gateway_turns_only") {
 		t.Fatalf("plain: status %d: %s", rec.Code, rec.Body.String())
 	}
-	events := readRelay(t, serve(srv.routes(), streamReq(`{"message":"is it fixed?","session_id":"k8s-evt-0000000a"}`)).Body.String())
-	if last := events[len(events)-1]; last.name != eventReply || last.data["session_id"] != "k8s-evt-0000000a" {
-		t.Fatalf("stream: final event = %+v", last)
+	if rec := serve(srv.routes(), streamReq(`{"message":"is it fixed?","session_id":"k8s-evt-0000000a"}`)); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "gateway_turns_only") {
+		t.Fatalf("stream: status %d: %s", rec.Code, rec.Body.String())
 	}
 	if len(*got) != 0 {
 		t.Fatalf("an agent-session reply went to the console door: %+v", *got)
