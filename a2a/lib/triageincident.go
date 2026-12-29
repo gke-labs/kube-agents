@@ -28,9 +28,10 @@ type triageIncidentTrigger struct {
 // IncidentSourceTriage for: the event watcher's, the drift detector's, and
 // the stall watch's. The stall watch's entry is held for the gateway's
 // stall-watch submitter (source triage), which is not in the tree yet; the
-// operator renders only event-watcher and drift-detector into
-// A2A_TRIGGER_THREAD_SOURCES and A2A_TRIGGER_EVENT_KINDS today, so the pair
-// passes only once triage is on A2A_TRIGGER_THREAD_SOURCES. Keyed on the
+// operator admits triage/stall-watch in A2A_TRIGGER_EVENT_KINDS but renders
+// only event-watcher and drift-detector into A2A_TRIGGER_THREAD_SOURCES
+// today, so the pair passes only once triage is on
+// A2A_TRIGGER_THREAD_SOURCES. Keyed on the
 // whole <source>/<kind> pair, so another kind on one of these sources, or
 // one of these kinds on another source, is not on it. The one place an
 // entry is added.

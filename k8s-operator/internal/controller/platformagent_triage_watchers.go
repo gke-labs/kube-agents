@@ -36,10 +36,11 @@ const (
 	triageEventWatcherKind            = "k8s-event"
 	triageEventWatcherCCCStockoutKind = "ccc-stockout"
 	triageDriftDetectorKind           = "gitops-drift"
-	// triageGatewaySource and triageStallWatchKind are the gateway's own
-	// triage submission for a scheduled stall-watch run's requests (#10779):
-	// the gateway submits it on its own source, which the callout grants it
-	// alone, and the triage profile takes it beside the watchers' kinds.
+	// triageGatewaySource and triageStallWatchKind are the trigger a
+	// scheduled stall-watch run's triage requests will arrive as, on the
+	// gateway's own triage source. Admitted ahead of the submitter: no
+	// principal holds the triage source's submit subject yet, and the
+	// triage-watchers principal never does.
 	triageGatewaySource  = "triage"
 	triageStallWatchKind = "stall-watch"
 

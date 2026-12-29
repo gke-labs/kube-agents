@@ -90,8 +90,8 @@ const (
 )
 
 // triageProfileTriggers are the only triggers a run on triageProfileName is
-// taken from: each watcher's source with its own kinds, and the gateway's own
-// triage source with the stall watch's kind (#10779), as the operator admits
+// taken from: each watcher's source with its own kinds, and the triage
+// source with the stall watch's kind, as the operator admits
 // them (A2A_TRIGGER_EVENT_KINDS, platformagent_triage_watchers.go). A
 // trigger's name is bound to the source it arrived on (validateEventSubmit),
 // so each entry is taken only from its own source.
@@ -301,7 +301,8 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	case !event && (g.cfg.Namespace == "" || s.Schedule.Namespace != g.cfg.Namespace):
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "schedule "+s.Schedule.Namespace+"/"+s.Schedule.Name+" is not in the install's namespace")
 	}
-	// The triage profile takes its two watchers' runs and nothing else,
+	// The triage profile takes the triggers on triageProfileTriggers and
+	// nothing else,
 	// whoever applied a profile of that name. Checked before the key's
 	// record is read: a retry of a run admitted before this rule (on a
 	// hand-made profile named triage) is refused too, not answered.

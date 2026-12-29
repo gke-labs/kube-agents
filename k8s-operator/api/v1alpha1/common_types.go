@@ -1480,7 +1480,8 @@ type TriageTuning struct {
 	// trigger submit subjects, subscribe on their reply subjects, nothing
 	// else), has the callout accept that audience, admits the event kinds
 	// event-watcher/k8s-event, event-watcher/ccc-stockout and
-	// drift-detector/gitops-drift, and the gateway's own triage/stall-watch,
+	// drift-detector/gitops-drift, and triage/stall-watch (not the
+	// principal's: the gateway's own triage source),
 	// and thread delivery from both watchers' sources on the gateway, and
 	// sets TRIAGE_SUBMIT on agent-api-auth. A change rolls the gateway pod,
 	// the A2A gateway, the
@@ -1491,8 +1492,9 @@ type TriageTuning struct {
 	// runs the cluster profile's persona at the unattended tier alone, and
 	// the gateway takes a run on it only from the event-watcher/k8s-event,
 	// event-watcher/ccc-stockout, drift-detector/gitops-drift and
-	// triage/stall-watch triggers (the last is the gateway's own submission
-	// for a scheduled stall-watch run's requests). The operator renders no
+	// triage/stall-watch triggers (the last is the trigger a scheduled
+	// stall-watch run's triage requests will arrive as; nothing submits it
+	// yet). The operator renders no
 	// AgentProfile, so the field set on the PlatformAgent outside the chart
 	// provisions the principal and no profile.
 	//
