@@ -4787,11 +4787,19 @@ def _mark_finished(audit_id: str, run_id: str | None, stored: dict | None) -> No
     """`finish` published: mark its run done where `start` recorded it.
 
     Where: the repository `start` recorded in the run record, then the one the
-    stored envelope names. The outcome is the envelope's `status`, or
+    stored envelope names. A report-only run's run record names no forge, and
+    its `start` wrote the run-start record under the install's store key
+    (`shadow_store_repo`), so when the store kept no envelope, which would
+    name that key, the key is tried itself. The outcome is the envelope's `status`, or
     `unstored` when the store did not keep it.
     """
     record = read_run_record(audit_id) or {}
     repos = [record.get("repo"), (stored or {}).get("repo")]
+    if not stored and run_report_only(audit_id):
+        try:
+            repos.append(shadow_store_repo(audit_id))
+        except Exception as exc:  # noqa: BLE001 -- the run has published; the mark is for readers
+            _log_run_start_once(f"WARNING: the run-start record of {audit_id} was not marked done ({exc}).")
     outcome = str((stored or {}).get("status") or "unstored")
     mark_run_done(audit_id, run_id, repos, outcome, datetime.now(timezone.utc))
 

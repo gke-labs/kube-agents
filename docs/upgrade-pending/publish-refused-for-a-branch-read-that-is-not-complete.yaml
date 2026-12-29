@@ -1,0 +1,2 @@
+change: "the credential broker refuses a publish when its read of the branch on the remote is not complete"
+meets: "An install whose remote answers the broker's read of one branch with more output than the broker keeps from one git call. The broker refuses that publish with `FORGE_CALL_FAILED` and the sentence `could not read <branch> from the remote: the list of refs is not complete`. A publish whose branch read is complete does not meet this refusal."
