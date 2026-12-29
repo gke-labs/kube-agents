@@ -14,6 +14,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,12 +27,28 @@ const (
 	// identityTokenSetting is the setting's name in a refusal and a log line.
 	identityTokenSetting = "webConsole.gateway.identityToken" // #nosec G101 -- a setting's name, not a credential
 
-	identityKeysTTL          = identitytoken.KeysTTL
-	identityKeysMinRefresh   = identitytoken.KeysMinRefresh
-	identityKeysMaxBytes     = identitytoken.KeysMaxBytes
-	identityTokenMaxBytes    = identitytoken.TokenMaxBytes
-	identityFetchTimeout     = identitytoken.FetchTimeout
+	identityKeysTTL        = identitytoken.KeysTTL
+	identityKeysMinRefresh = identitytoken.KeysMinRefresh
+	identityKeysMaxBytes   = identitytoken.KeysMaxBytes
+	identityTokenMaxBytes  = identitytoken.TokenMaxBytes
+	identityFetchTimeout   = identitytoken.FetchTimeout
+	// identityTokenMaxLifetime is the longest token life the console accepts
+	// with webConsole.gateway.enforceTokenMaxLifetime on and no
+	// maxLifetimeSeconds written: the A2A gateway's default.
 	identityTokenMaxLifetime = time.Hour
+	// identityTokenMaxLifetimeSecondsMax is the chart schema's maximum for
+	// identityToken.maxLifetimeSeconds (a day).
+	identityTokenMaxLifetimeSecondsMax = 86400
+
+	// envGatewayEnforceTokenMaxLifetime carries
+	// webConsole.gateway.enforceTokenMaxLifetime: "true" makes the console
+	// refuse a token living longer than maxLifetimeSeconds (default
+	// identityTokenMaxLifetime). Unset, the console sets no bound.
+	envGatewayEnforceTokenMaxLifetime = "GATEWAY_ENFORCE_TOKEN_MAX_LIFETIME"
+	// envGatewayRefuseStaleKeys carries webConsole.gateway.refuseStaleKeys:
+	// "true" makes a fetched key set past its lifetime that cannot be
+	// refetched check nothing. Unset, the console keeps using it.
+	envGatewayRefuseStaleKeys = "GATEWAY_REFUSE_STALE_KEYS"
 )
 
 // identityHeaderPattern is an HTTP header name.
@@ -53,6 +70,45 @@ type identityTokenConfig struct {
 	JWKS               json.RawMessage     `json:"jwks,omitempty"`
 	RequiredClaims     map[string][]string `json:"requiredClaims,omitempty"`
 	MaxLifetimeSeconds int                 `json:"maxLifetimeSeconds,omitempty"`
+
+	// EnforceMaxLifetime and RefuseStaleKeys come from their own environment
+	// variables (envGatewayEnforceTokenMaxLifetime, envGatewayRefuseStaleKeys),
+	// not from the block.
+	EnforceMaxLifetime bool `json:"-"`
+	RefuseStaleKeys    bool `json:"-"`
+}
+
+// parseIdentitySwitch reads one of the two on/off variables: unset is off,
+// and a value strconv.ParseBool cannot read is an error, so the console
+// refuses to start rather than guess.
+func parseIdentitySwitch(name, raw string) (bool, error) {
+	if strings.TrimSpace(raw) == "" {
+		return false, nil
+	}
+	on, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return false, fmt.Errorf("%s=%q is not true or false", name, raw)
+	}
+	return on, nil
+}
+
+// applyIdentitySwitches reads envGatewayEnforceTokenMaxLifetime and
+// envGatewayRefuseStaleKeys through getenv into cfg. Each is read even when
+// cfg is nil, so an unreadable value fails the start either way.
+func applyIdentitySwitches(cfg *identityTokenConfig, getenv func(string) string) error {
+	enforce, err := parseIdentitySwitch(envGatewayEnforceTokenMaxLifetime, getenv(envGatewayEnforceTokenMaxLifetime))
+	if err != nil {
+		return err
+	}
+	refuse, err := parseIdentitySwitch(envGatewayRefuseStaleKeys, getenv(envGatewayRefuseStaleKeys))
+	if err != nil {
+		return err
+	}
+	if cfg != nil {
+		cfg.EnforceMaxLifetime = enforce
+		cfg.RefuseStaleKeys = refuse
+	}
+	return nil
 }
 
 func (c *identityTokenConfig) shared() *identitytoken.Config {
@@ -79,6 +135,9 @@ func parseIdentityToken(raw string) (*identityTokenConfig, error) {
 	if cfg.MaxLifetimeSeconds < 0 {
 		return nil, fmt.Errorf("%s: maxLifetimeSeconds is negative", envGatewayIdentityToken)
 	}
+	if cfg.MaxLifetimeSeconds > identityTokenMaxLifetimeSecondsMax {
+		return nil, fmt.Errorf("%s: maxLifetimeSeconds is above %d", envGatewayIdentityToken, identityTokenMaxLifetimeSecondsMax)
+	}
 	shared := cfg.shared()
 	if err := shared.Validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", envGatewayIdentityToken, err)
@@ -97,12 +156,18 @@ type tokenVerifier struct {
 }
 
 // newTokenVerifier builds the verifier. Written-in keys are read here, and a
-// set that holds no usable key fails the start.
+// set that holds no usable key fails the start. By default a fetched set past
+// its lifetime that cannot be refetched stays in use, as before #9208, and no
+// bound is set on a token's life; RefuseStaleKeys and EnforceMaxLifetime turn
+// each on.
 func newTokenVerifier(cfg *identityTokenConfig) (*tokenVerifier, error) {
 	v := &tokenVerifier{cfg: cfg, client: identitytoken.DefaultClient(), now: time.Now}
-	maxLifetime := identityTokenMaxLifetime
-	if cfg.MaxLifetimeSeconds > 0 {
-		maxLifetime = time.Duration(cfg.MaxLifetimeSeconds) * time.Second
+	var maxLifetime time.Duration
+	if cfg.EnforceMaxLifetime {
+		maxLifetime = identityTokenMaxLifetime
+		if cfg.MaxLifetimeSeconds > 0 {
+			maxLifetime = time.Duration(cfg.MaxLifetimeSeconds) * time.Second
+		}
 	}
 	inner, err := identitytoken.New(cfg.shared(), identitytoken.Options{
 		Where:   "the " + cfg.Header + " header",
@@ -112,7 +177,7 @@ func newTokenVerifier(cfg *identityTokenConfig) (*tokenVerifier, error) {
 		},
 		Now:           func() time.Time { return v.now() },
 		Client:        func() *http.Client { return v.client },
-		KeepStaleKeys: false,
+		KeepStaleKeys: !cfg.RefuseStaleKeys,
 		MaxLifetime:   maxLifetime,
 	})
 	if err != nil {

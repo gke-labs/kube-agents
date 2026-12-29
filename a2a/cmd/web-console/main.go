@@ -1764,6 +1764,9 @@ func main() {
 	if err != nil {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
+	if err := applyIdentitySwitches(identityCfg, os.Getenv); err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
 	if identityCfg != nil {
 		if len(cfg.GatewayHosts) == 0 {
 			log.Fatalf(logPrefix+"refusing to start: %s is set and %s lists no host", envGatewayIdentityToken, envGatewayHosts)

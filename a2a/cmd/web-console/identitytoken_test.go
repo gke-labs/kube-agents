@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -264,14 +265,23 @@ func TestARequiredClaimThatIsABooleanIsComparedAsWritten(t *testing.T) {
 // test server's, and the clock is the test's.
 func fetchingVerifier(t *testing.T, handler http.HandlerFunc) (*tokenVerifier, *time.Time) {
 	t.Helper()
+	return fetchingVerifierWith(t, handler, func(*identityTokenConfig) {})
+}
+
+// fetchingVerifierWith is fetchingVerifier with the config changed by edit
+// before the verifier is built.
+func fetchingVerifierWith(t *testing.T, handler http.HandlerFunc, edit func(*identityTokenConfig)) (*tokenVerifier, *time.Time) {
+	t.Helper()
 	srv := httptest.NewTLSServer(handler)
 	t.Cleanup(srv.Close)
-	v, err := newTokenVerifier(&identityTokenConfig{
+	cfg := &identityTokenConfig{
 		Header:    "X-Login-Token",
 		Issuer:    testIssuer,
 		Audiences: []string{testAudience},
 		JWKSURI:   srv.URL,
-	})
+	}
+	edit(cfg)
+	v, err := newTokenVerifier(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,12 +351,12 @@ func TestAKeySetThatCannotBeFetchedRefusesAndTheLastSetStaysInUse(t *testing.T) 
 	if _, err := v.verify(context.Background(), good); err != nil {
 		t.Fatalf("refused once the key address answers: %v", err)
 	}
-	// Past the set's lifetime with the address down: fails closed (KeepStaleKeys is false).
+	// Past the set's lifetime with the address down: the last set is used.
 	down.Store(true)
 	*now = now.Add(identityKeysTTL + time.Minute)
 	fresh := keys.es256(t, testECKid, with(validClaims(), "exp", now.Add(time.Minute).Unix()))
-	if _, err := v.verify(context.Background(), fresh); !errors.Is(err, errTokenUnchecked) {
-		t.Fatalf("err = %v, want unchecked once the cached key set expires and refetch fails", err)
+	if _, err := v.verify(context.Background(), fresh); err != nil {
+		t.Fatalf("refused under the last set: %v", err)
 	}
 }
 
@@ -385,7 +395,7 @@ func TestATokenThatListsACriticalExtensionIsRefused(t *testing.T) {
 	}
 }
 
-func TestAStaleSetDoesNotAnswerWithoutARefetch(t *testing.T) {
+func TestAStaleSetAnswersUnderACachedKeyWhileTheRefetchRuns(t *testing.T) {
 	keys := newIdentityKeys(t)
 	hold := make(chan struct{})
 	var fetches atomic.Int32
@@ -401,10 +411,22 @@ func TestAStaleSetDoesNotAnswerWithoutARefetch(t *testing.T) {
 	}
 	*now = now.Add(identityKeysTTL + time.Minute)
 	fresh := keys.rs256(t, testRSAKid, with(validClaims(), "exp", now.Add(time.Minute).Unix()))
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	if _, err := v.verify(ctx, fresh); !errors.Is(err, errTokenUnchecked) {
-		t.Fatalf("err = %v, want unchecked when stale key set cannot be refetched", err)
+	answered := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := v.verify(context.Background(), fresh)
+			answered <- err
+		}()
+	}
+	for range 2 {
+		select {
+		case err := <-answered:
+			if err != nil {
+				t.Fatalf("refused under the cached key: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a token under a cached key waited for the refetch")
+		}
 	}
 }
 
@@ -581,6 +603,101 @@ func TestEveryRouteOnAListedHostNeedsTheToken(t *testing.T) {
 		rec := serve(h, req)
 		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "identity_token_refused") {
 			t.Errorf("%s %s without a token: %d %s", method, path, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestWithRefuseStaleKeysAnUnfetchableSetPastItsLifetimeChecksNothing(t *testing.T) {
+	keys := newIdentityKeys(t)
+	var down atomic.Bool
+	v, now := fetchingVerifierWith(t, func(w http.ResponseWriter, _ *http.Request) {
+		if down.Load() {
+			http.Error(w, "down", http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write(keys.jwks)
+	}, func(cfg *identityTokenConfig) { cfg.RefuseStaleKeys = true })
+	if _, err := v.verify(context.Background(), keys.es256(t, testECKid, validClaims())); err != nil {
+		t.Fatalf("refused while the key address answers: %v", err)
+	}
+	down.Store(true)
+	*now = now.Add(identityKeysTTL + time.Minute)
+	fresh := keys.es256(t, testECKid, with(validClaims(), "exp", now.Add(time.Minute).Unix()))
+	if _, err := v.verify(context.Background(), fresh); !errors.Is(err, errTokenUnchecked) {
+		t.Fatalf("err = %v, want unchecked once the set is past its lifetime and cannot be refetched", err)
+	}
+}
+
+func TestTheTokenLifetimeBoundAppliesOnlyWhenEnforced(t *testing.T) {
+	keys := newIdentityKeys(t)
+	twoHours := keys.rs256(t, testRSAKid, with(with(validClaims(), "iat", testNow.Unix()), "exp", testNow.Add(2*time.Hour).Unix()))
+	tenMinutes := keys.rs256(t, testRSAKid, with(validClaims(), "iat", testNow.Unix()))
+	verifier := func(enforce bool, maxLifetimeSeconds int) *tokenVerifier {
+		t.Helper()
+		v, err := newTokenVerifier(&identityTokenConfig{
+			Header:             "Authorization",
+			Issuer:             testIssuer,
+			Audiences:          []string{testAudience},
+			JWKS:               keys.jwks,
+			MaxLifetimeSeconds: maxLifetimeSeconds,
+			EnforceMaxLifetime: enforce,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.now = func() time.Time { return testNow }
+		return v
+	}
+
+	if _, err := verifier(false, 0).verify(context.Background(), twoHours); err != nil {
+		t.Fatalf("not enforced: refused a two-hour token: %v", err)
+	}
+	if _, err := verifier(false, 300).verify(context.Background(), twoHours); err != nil {
+		t.Fatalf("not enforced with maxLifetimeSeconds: refused a two-hour token: %v", err)
+	}
+	if _, err := verifier(true, 0).verify(context.Background(), twoHours); !errors.Is(err, errTokenRefused) {
+		t.Fatalf("enforced with the default bound: err = %v, want a refusal of a two-hour token", err)
+	}
+	if _, err := verifier(true, 0).verify(context.Background(), tenMinutes); err != nil {
+		t.Fatalf("enforced with the default bound: refused a ten-minute token: %v", err)
+	}
+	if _, err := verifier(true, 300).verify(context.Background(), tenMinutes); !errors.Is(err, errTokenRefused) {
+		t.Fatalf("enforced with maxLifetimeSeconds 300: err = %v, want a refusal of a ten-minute token", err)
+	}
+	if _, err := verifier(true, 3*60*60).verify(context.Background(), twoHours); err != nil {
+		t.Fatalf("enforced with maxLifetimeSeconds three hours: refused a two-hour token: %v", err)
+	}
+}
+
+func TestMaxLifetimeSecondsAboveADayIsRefused(t *testing.T) {
+	block := func(seconds int) string {
+		return fmt.Sprintf(`{"header":"Authorization","issuer":%q,"audiences":[%q],"jwksUri":"https://login.example.com/jwks.json","maxLifetimeSeconds":%d}`, testIssuer, testAudience, seconds)
+	}
+	if _, err := parseIdentityToken(block(86400)); err != nil {
+		t.Fatalf("a day: %v", err)
+	}
+	if _, err := parseIdentityToken(block(86401)); err == nil || !strings.Contains(err.Error(), "maxLifetimeSeconds") {
+		t.Fatalf("a day and a second: err = %v, want a refusal naming maxLifetimeSeconds", err)
+	}
+}
+
+func TestTheIdentitySwitchesAreReadFromTheEnvironment(t *testing.T) {
+	env := func(values map[string]string) func(string) string {
+		return func(name string) string { return values[name] }
+	}
+	cfg := &identityTokenConfig{}
+	if err := applyIdentitySwitches(cfg, env(nil)); err != nil || cfg.EnforceMaxLifetime || cfg.RefuseStaleKeys {
+		t.Fatalf("unset: cfg = %+v, err = %v; want both off", cfg, err)
+	}
+	if err := applyIdentitySwitches(cfg, env(map[string]string{envGatewayEnforceTokenMaxLifetime: "true", envGatewayRefuseStaleKeys: "true"})); err != nil || !cfg.EnforceMaxLifetime || !cfg.RefuseStaleKeys {
+		t.Fatalf("true: cfg = %+v, err = %v; want both on", cfg, err)
+	}
+	for _, name := range []string{envGatewayEnforceTokenMaxLifetime, envGatewayRefuseStaleKeys} {
+		if err := applyIdentitySwitches(&identityTokenConfig{}, env(map[string]string{name: "yes please"})); err == nil || !strings.Contains(err.Error(), name) {
+			t.Fatalf("%s unreadable: err = %v, want a refusal naming it", name, err)
+		}
+		if err := applyIdentitySwitches(nil, env(map[string]string{name: "maybe"})); err == nil {
+			t.Fatalf("%s unreadable without the block: want a refusal", name)
 		}
 	}
 }
