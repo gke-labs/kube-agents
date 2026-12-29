@@ -405,6 +405,26 @@ def test_a_repository_the_install_manages_is_refused_before_the_first_write():
     assert stack.teardown() and _untouched(github, host)
 
 
+@pytest.mark.parametrize("leftover", [False, True])
+def test_an_install_with_more_other_repositories_than_a_run_reads_is_refused_before_the_first_write(leftover):
+    # A watcher run reads three repositories, and one with an unchanged head
+    # keeps its place: with three others, a run can pass the stack's
+    # repository by, in the plant and in the teardown. The stack's own entry
+    # (a leftover of a stopped run) is not one of the others.
+    github = FakeGitHub()
+    third = {"type": "github", "url": "https://github.com/example-org/handbook", "ref": "main"}
+    context = [OTHER_ENTRY, third] + ([ENTRY] if leftover else [])
+    host = FakeHost(github, configmap={"context_repos": json.dumps(context), "managed_repos": json.dumps([MANAGED_ENTRY])})
+    stack = _stack(github, host)
+    with pytest.raises(RuntimeError, match="3 other repositories"):
+        stack.plant()
+    assert _untouched(github, host)
+    # One other less: the plant goes on.
+    host.configmap["context_repos"] = json.dumps(context[1:])
+    _stack(github, host).plant()
+    assert RECORD in github.files
+
+
 def test_a_registration_that_is_not_the_stacks_is_refused_before_the_first_write_and_stays():
     github = FakeGitHub()
     foreign = {**ENTRY, "ref": "release"}
@@ -813,6 +833,7 @@ def test_the_install_names_the_stack_reads_are_the_products():
     sweep = _sweep()
     assert f'REPO_SCAN_STATE_REL = Path("{sweep.SCAN_STATE[0]}") / "{sweep.SCAN_STATE[1]}"' in gate
     assert f'ROLE_CONTEXT = "{plant.CONTEXT_ROLE}"' in gate
+    assert re.search(rf"^MAX_REPO_SCANS_PER_TICK = {plant.SWEEP_REPOS}$", gate, re.M)
     assert '"repo_memory": sweep_repo_memory' in gate
     for field in (plant.STATE_ROLE, plant.STATE_REF, plant.STATE_REVISION):
         assert f'repo_entry["{field}"] = ' in gate, field

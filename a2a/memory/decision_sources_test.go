@@ -169,3 +169,47 @@ func TestADecisionRecordsSourcesSurviveTheWire(t *testing.T) {
 		t.Errorf("the record the index does not hold: %+v, want no field", *src)
 	}
 }
+
+// A decision record of a context repository is in the index only behind an
+// index request with the role context, which the repository watcher's sweep
+// sends. The reply then carries its sources ([] here, the record names none)
+// and marks it as untrusted context. Before that request the index does not
+// hold the record, and the reply carries no source field.
+func TestADecisionRecordOfAContextRepositoryCarriesItsSourcesBehindTheIndexRequest(t *testing.T) {
+	t.Setenv(ProjectQueryDecisionsEnvVar, "true")
+	const primary, handbook, id = "acme/gitops", "acme/handbook", "DEC-2026-421"
+	hs := &recallHindsight{hits: []map[string]any{
+		{"id": id, "document_id": DocPrefix + handbook + ":" + id, "text": "recalled " + id, "tags": []string{SharedTag, "kind:decision"}},
+	}}
+	srv := httptest.NewServer(http.HandlerFunc(hs.serve))
+	defer srv.Close()
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: primary, Hindsight: NewHindsightClient(srv.URL, DefaultBankID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := func() HindsightRecallResult {
+		t.Helper()
+		resp := cur.HandleProjectQuery(context.Background(), projectQuery(t, map[string]any{"records": "decisions"}))
+		if resp.Error != "" || len(resp.Results) != 1 || resp.Results[0].ID != id {
+			t.Fatalf("%+v, want the one hit", resp)
+		}
+		return resp.Results[0]
+	}
+	if got := ask(); got.Source != nil {
+		t.Fatalf("before the index request: source = %+v, want no field", *got.Source)
+	}
+	record := Record{
+		Meta: RecordMeta{ID: id, Type: RecordTypeDecision, Status: StatusActive, Title: "A decision", Date: "2026-12-01"},
+		Body: "The decision's text.\n",
+	}
+	if resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Repo: handbook, Role: RoleContext, Records: []Record{record}}); resp.Error != "" {
+		t.Fatal(resp.Error)
+	}
+	got := ask()
+	if got.Source == nil || len(*got.Source) != 0 {
+		t.Fatalf("behind the index request: source = %+v, want an empty list", got.Source)
+	}
+	if !got.Untrusted || got.UntrustedSource != UntrustedSourceContext {
+		t.Fatalf("untrusted = %v (%q), want true (%q)", got.Untrusted, got.UntrustedSource, UntrustedSourceContext)
+	}
+}

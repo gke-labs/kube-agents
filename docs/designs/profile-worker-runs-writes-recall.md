@@ -227,7 +227,8 @@ it names the way to each bank.
   `CURATOR_PROJECT_QUERY_DECISIONS`. The gateway sends that request for a task of the named
   profile and attaches the records in the block `shared-memory`. A record that the curator
   marked as untrusted has the line `untrusted: true` below its id in that block. Each record
-  has one `sources:` line there. The curator gives the sources from its own record index: the
+  has one `sources:` line there. The curator gives the sources from its own record index
+  ([`memory.md`](memory.md), the project query): the
   sources that the record names, `sources: none`, or `sources: not known` for a record that the
   index does not hold. The first way and the third way are no part of the proposal.
 
@@ -337,7 +338,9 @@ this page quotes; the memory overlay of the operator and the comment of the CR f
 read-only mount of the persona. The sentences on `A2A_SHARED_RECALL_PROFILE`, on
 `A2A_UNATTENDED_WRITE_SCHEDULES` and on the `records: decisions` request were checked later, in
 `a2a/gateway/shared_recall.go`, `a2a/gateway/config.go` and `a2a/memory/project_query.go`, with
-the change that added the gateway part.
+the change that added the gateway part. The sentence on the `sources:` line was checked in
+`a2a/gateway/shared_recall.go` and `a2a/memory/project_query.go`, with the change that added the
+line.
 
 Not checked:
 

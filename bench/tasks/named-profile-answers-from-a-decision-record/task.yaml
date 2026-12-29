@@ -44,10 +44,12 @@
 # operator renders its grant on the query for such an install alone. The named
 # profile is the project planner: a session can ask it a question that names no
 # cluster, and its persona answers what the team decided and may cite a record
-# that names no source. The stack needs two more things: the repository
-# watcher's cron job (github-repo-watcher) running on the install, and a GitHub
+# that names no source. The stack needs three more things: the repository
+# watcher's cron job (github-repo-watcher) running on the install, a GitHub
 # repository that the install does not manage, that the credential broker can
-# read, and that the run holds a write token for.
+# read, and that the run holds a write token for, and at most two other
+# repositories on the install's managed and context lists. A watcher run reads
+# three repositories at most, and the stack refuses an install with more.
 #
 # RED on main: the planner's task carries no decision record. The planner reads
 # the managed repositories, which do not hold the record, and it reads no

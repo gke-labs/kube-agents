@@ -48,8 +48,9 @@ variable "agent_name" {
 # The context repository: a GitHub repository that the install does not
 # manage (plant.py refuses one that managed_repos names) and that the
 # credential broker can read at context_repository_ref. The stack commits one
-# record file to that ref and deletes it at destroy. No default: no lane
-# provides the repository or its token today, so a run names both.
+# record file to that ref and deletes it at destroy. The default of each is
+# empty, and plant.py refuses an empty value: no lane provides the repository
+# or its token today, so a run names both.
 variable "context_repository" {
   type        = string
   description = "owner/name of the context repository the record file is planted in; never a repository the install manages"

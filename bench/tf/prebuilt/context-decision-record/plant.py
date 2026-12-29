@@ -42,21 +42,27 @@ request for that repository. So this script makes that happen, for one run:
    an audit, so a run does not wait for the job's ten-minute slot. The plant
    then reads the watcher's scan state. The event that it waits for is the
    state entry of the context repository holding the revision of the record
-   commit: the sweep writes that entry only behind an index request that the
-   curator answered. A sweep indexes three repositories at most, so the
-   plant asks for up to SWEEP_RUNS runs.
+   commit: the sweep writes that entry only behind a `curator index` call
+   that succeeded. A run whose read of the repository fails indexes nothing,
+   so the plant asks for up to SWEEP_RUNS runs.
 
 The context repository is never a repository that the install manages: the
 plant refuses one that `managed_repos` names, because the sweep indexes a
 managed repository with the role managed, and the planner reads the managed
 repositories itself.
 
-plant: refuses, before the first write, a `context_repos` entry for the
-repository that is not the stack's, a record file that is not the stack's,
-and a watcher job that the install does not run. Then it commits, registers
-and waits. A failure after the first write runs teardown before the script
-exits: Terraform skips the destroy provisioner of a resource whose create
-failed.
+A sweep reads SWEEP_REPOS repositories at most, and one with an unchanged
+head keeps its place in the sweep's order. So the plant also refuses an
+install whose two lists name more than OTHER_REPOS_MAX other repositories:
+there, a run of the plant or of the teardown can pass the context repository
+by each time.
+
+plant: refuses, before the first write, such an install, a `context_repos`
+entry for the repository that is not the stack's, a record file that is not
+the stack's, and a watcher job that the install does not run. Then it
+commits, registers and waits. A failure after the first write runs teardown
+before the script exits: Terraform skips the destroy provisioner of a
+resource whose create failed.
 
 teardown, each step independent of the others:
 
@@ -192,10 +198,16 @@ STATE_REVISION = "indexed_revision"
 MOUNT_WAIT_S = 240
 MOUNT_POLL_S = 5
 BROKER_CACHE_S = 30
-# One sweep indexes three repositories at most
-# (github_scan_gate.MAX_REPO_SCANS_PER_TICK), the ones with no indexed
-# revision first, so a few runs reach a new repository. Each run waits out a
-# run that is going, then its own. These are limits that end a hang.
+# One sweep reads three repositories at most
+# (github_scan_gate.MAX_REPO_SCANS_PER_TICK): the ones with no indexed
+# revision first, then the ones whose index is oldest, and a repository with
+# an unchanged head keeps its place. With OTHER_REPOS_MAX other repositories
+# on the two lists, each run reads the context repository.
+SWEEP_REPOS = 3
+OTHER_REPOS_MAX = SWEEP_REPOS - 1
+# A run whose read of the repository fails indexes nothing, so the plant asks
+# for a few runs. Each run waits out a run that is going, then its own. These
+# are limits that end a hang.
 SWEEP_RUNS = 3
 SWEEP_IDLE_WAIT_S = 600
 SWEEP_RUN_WAIT_S = 900
@@ -564,20 +576,26 @@ class Stack:
             raise RuntimeError(f"cannot write {CONTEXT_REPOS_KEY} in {self.settings.state_configmap}: {err.strip()}")
 
     def check_registration(self) -> list:
-        """The `context_repos` list as it is, after two refusals.
+        """The `context_repos` list as it is, after three refusals.
 
         Read before the first write, so a refusal costs no commit. A
         repository that the install manages is refused: the sweep would
         index it with the role managed, and the planner reads it. An entry
         for the repository that is not the stack's is neither adopted nor
-        removed.
+        removed. An install with more than OTHER_REPOS_MAX other
+        repositories on the two lists is refused: a watcher run there can
+        pass the context repository by.
         """
-        if any(self.names_context_repository(entry) for entry in self.state_list(MANAGED_REPOS_KEY) or []):
+        managed = self.state_list(MANAGED_REPOS_KEY) or []
+        if any(self.names_context_repository(entry) for entry in managed):
             raise RuntimeError(f"{MANAGED_REPOS_KEY} in {self.settings.state_configmap} names {self.settings.context_url}; the record goes in a repository that this install does not manage")
         entries = self.state_list(CONTEXT_REPOS_KEY) or []
         foreign = [entry for entry in entries if self.names_context_repository(entry) and not self.is_registration(entry)]
         if foreign:
             raise RuntimeError(f"{CONTEXT_REPOS_KEY} in {self.settings.state_configmap} already names {self.settings.context_url} with other fields ({json.dumps(foreign[0])}); this stack did not register it, so it does not write over it")
+        others = len(managed) + sum(1 for entry in entries if not self.is_registration(entry))
+        if others > OTHER_REPOS_MAX:
+            raise RuntimeError(f"{MANAGED_REPOS_KEY} and {CONTEXT_REPOS_KEY} in {self.settings.state_configmap} name {others} other repositories; a watcher run reads {SWEEP_REPOS} repositories at most, so with more than {OTHER_REPOS_MAX} others it can pass {self.settings.context_url} by")
         return entries
 
     def register(self) -> None:
