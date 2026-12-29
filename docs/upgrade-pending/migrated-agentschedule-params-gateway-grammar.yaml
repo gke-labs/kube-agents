@@ -1,0 +1,2 @@
+change: "a migrated AgentSchedule whose parameters the gateway would refuse stays on Hermes cron"
+meets: "Only installs with AgentSchedules the Hermes cron import made, which none has yet. Such a schedule reads ProfileTierDisallowed and stays on Hermes cron if its parameters break the gateway's grammar. The grammar allows at most 16, each with a lower-case name and a value of one token of at most 128 characters. It holds once a pinned profile fills in its project, location and cluster too."
