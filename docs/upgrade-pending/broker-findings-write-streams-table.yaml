@@ -1,2 +1,0 @@
-change: "the credential broker carries an empty table of streams for findings writes, `CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS`"
-meets: "Every install's credential broker rolls once for the new variable; the exec tier doesn't roll. The table ships with no row, so nothing writes the findings queue. A `platformAgent.deployment.env` or `operator.extraEnv` entry naming `CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS` now fails the render, and the operator drops one in `spec.deployment.env`: remove it."

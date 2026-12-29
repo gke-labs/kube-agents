@@ -69,6 +69,7 @@ var (
 		tmpScratchVolumeName,
 		credentialProxyTmpVolumeName,
 		eventWatcherAlertExcludeVolume,
+		eventWatcherHoldVolumeName,
 	}
 	gatewaySingleContainerVolumeNames = []string{
 		// The stager's copier (#9327). It holds no credential, but it is
