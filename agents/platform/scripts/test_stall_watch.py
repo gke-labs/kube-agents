@@ -4694,6 +4694,8 @@ class RunRecord(ResolvedScope):
 
     def test_the_gate_stops_the_rounds_and_the_next_tick_resumes_after_the_last_read(self):
         cids = self.fleet_of(5)
+        # No worker deadline (as when this suite runs inside a script task that exports one).
+        os.environ.pop(stall_watch.SCRIPT_DEADLINE_ENV, None)
         out, asked, store = self.rounds_run(self.rounds_client(cids, width=1, rounds_max=5, gate_more=1))
         self.assertEqual([len(r) for r in asked], [1, 1], "the first round and one the gate let start")
         [gate] = RunRecord.Gate.made

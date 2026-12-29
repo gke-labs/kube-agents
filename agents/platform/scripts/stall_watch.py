@@ -3777,7 +3777,9 @@ def script_seconds_left(at: float) -> float | None:
 
 def round_gate_deadline() -> float:
     """The bound the round gate plans within: the worker's deadline less the
-    script's start (script_seconds_left at the spawn), never more than
+    script's start (script_seconds_left at _PROCESS_STARTED, this module's
+    load; the gate's elapsed counts from the same reading, so the end is the
+    worker's deadline either way), never more than
     RECORD_SCRIPT_TIMEOUT_SECONDS and never below 0. With no deadline (an
     older worker), it is RECORD_SCRIPT_TIMEOUT_SECONDS, the entry's timeout,
     as before. A bound already spent lets no later round start; the first
