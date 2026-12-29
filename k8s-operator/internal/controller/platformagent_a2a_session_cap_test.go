@@ -1622,6 +1622,28 @@ func TestAnInstallOnTheSessionRouteFromBeforeTheCapKeepsIt(t *testing.T) {
 		fitted(t, noTasks, 10, "", agentv1alpha1.DefaultRouteSession)
 	})
 
+	t.Run("unreadable on a bus never provisioned: maxSessions, no wait", func(t *testing.T) {
+		// Its TASKS will be created at maxSessions' width by the provision
+		// Job, which a wait would hold.
+		r, cl, agent := fromBeforeTheCapRig(t, agentv1alpha1.DefaultRouteSession, false, unreadableBus)
+		agent.Status.Conditions = nil
+		if err := cl.Status().Update(ctx, agent); err != nil {
+			t.Fatal(err)
+		}
+		pass := storedCapAgent(t, cl, agent)
+		if a2aBusExisted(pass) {
+			t.Fatal("precondition: the bus reads as provisioned")
+		}
+		if err := r.resolveA2ASessionCap(ctx, pass, nil); err != nil {
+			t.Fatal(err)
+		}
+		got := storedCapAgent(t, cl, agent)
+		if got.Status.EffectiveSessionCap == nil || *got.Status.EffectiveSessionCap != 10 || a2aSessionCapWaiting(pass) ||
+			resolveA2ADefaultRoute(pass) != agentv1alpha1.DefaultRouteSession {
+			t.Errorf("cap %v, waiting %v, route %q; want 10, no wait, session", got.Status.EffectiveSessionCap, a2aSessionCapWaiting(pass), resolveA2ADefaultRoute(pass))
+		}
+	})
+
 	t.Run("unreadable: session while it waits, then fitted", func(t *testing.T) {
 		r, cl, agent := fromBeforeTheCapRig(t, agentv1alpha1.DefaultRouteSession, false, unreadableBus)
 		r.resolveA2ASessionCap(ctx, agent, nil)
