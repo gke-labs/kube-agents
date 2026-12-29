@@ -422,6 +422,7 @@ leave open:
   each tagged with its cluster. It is never set beside `proxyToken` and holds at most
   `lib.BatchTargetsMax` tokens. If any member's mint fails, the confirm fails as a single mint
   failure does. A worker that reads only `proxyToken` runs no batch script, so it fails closed.
+  The worker's side is under "Script-run tasks" below.
   When an unattended trigger submitted the
   task, `proxyToken` also carries that `trigger` (`{name, origin, stream, script}`), which the verifier
   found equal to the grant's at admission (added 11/11, #4685). The submission's run claims
@@ -570,7 +571,9 @@ leave open:
   connection may do is the callout's grant to the helpers profile's unattended-tier pods. A script run on
   a scriptsOnly profile with delegates on also gets `A2A_DELEGATE_SOCKET` and `KA_DELEGATE_TARGETS_FILE`
   when it isn't a delegated child: the socket it asks for script children through, and the targets
-  file it reads them from ([the script's delegate socket](profile-worker-hooks.md)). Any script run,
+  file it reads them from ([the script's delegate socket](profile-worker-hooks.md)). A batch script
+  child (#9950) gets neither, and no `CREDENTIAL_PROXY_TASK_TOKEN_FILE`; it gets
+  `KA_BATCH_TARGETS_FILE` (below). Any script run,
   a delegated child included, whose task carries a `scheduleSettings` part also gets
   `KA_SCHEDULE_SETTINGS_FILE`: its built-in row's install settings, which the gateway copies from the
   run's root row (#10787) ([the script's settings file](profile-worker-hooks.md)). (A model
@@ -595,6 +598,16 @@ leave open:
   children's `childResult` and `delegationRefused` messages there go to its open wait. A child's end
   with no open wait for it is dropped and logged, and other messages there are refused. An abandon kills it and publishes nothing, since the dispatcher writes that terminal. A
   SIGTERM ends it as `worker-evicted`.
+
+  A batch script child's worker verifies each `proxyTokens` entry as it verifies a single script
+  credential, and holds each to its own member's cluster, in the order the task's `targets` name
+  them. It writes each member's token to a file of its own beside the task token, mode 0400, and
+  names them in `KA_BATCH_TARGETS_FILE`, in member order:
+  `{"v":1,"targets":[{project, location, cluster, token_file, start_namespace?}]}`. The files are
+  cleared when each task starts and again when it ends. A confirm with `proxyTokens` beside `proxyToken`, or with no `script`, or
+  whose tokens don't match the members, is refused as `script-refused`, and nothing runs. A batch
+  takes no kube-proxy loopback task: a script reads through the broker's shims, and its reads carry
+  no session key, since its environment carries neither `KUBE_PROXY_URL` nor a `HERMES_*` id.
 
 - **Write refusals.** A model-turn task's worker stops at the first write refusal the broker
   marked definitive, and reads no tool output to find it. The broker marks its 403 body

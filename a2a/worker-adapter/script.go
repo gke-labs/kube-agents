@@ -19,7 +19,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
-	"github.com/gke-labs/kube-agents/a2a/taskcred"
 )
 
 // A script-run task (#5622) runs one of its profile's allowlisted helper
@@ -131,6 +130,9 @@ type scriptRun struct {
 	path    string
 	env     []string
 	timeout time.Duration
+	// batch is set for a batch script child (batch.go), which never gets a
+	// delegate socket.
+	batch bool
 	// end is when the task's deadline, less the worker's margin, runs out,
 	// as prepareScript measured it; zero for no such end. The script may
 	// start some time after it was prepared, so its bound is measured from
@@ -286,32 +288,8 @@ func (c scriptFileCheck) ownedAndUnwritable(path string, dir bool) error {
 // dispatcher's for this task on this pod, and names script: the
 // confirm's script and the credential's must agree.
 func verifyScriptCredential(token string, keys []string, now time.Time, task, pod, script string) error {
-	if len(keys) == 0 {
-		return errors.New("no task-signing key is configured on this worker, so its credential can't be verified")
-	}
-	if token == "" {
-		return errors.New("the confirm carries no task credential to verify")
-	}
-	c, err := taskcred.Verify(token, keys, taskcred.AudienceCredentialProxy, now, taskcred.DefaultMaxLifetime, taskcred.Skew)
-	if err != nil {
-		return fmt.Errorf("the task credential doesn't verify: %w", err)
-	}
-	// The credential names its script one way: a built-in schedule's run
-	// through its trigger, a script child through its child-script claim
-	// (#8282). taskcred refuses a credential carrying both.
-	named := c.ChildScript
-	if c.Trigger != nil {
-		named = c.Trigger.Script
-	}
-	switch {
-	case c.Task != task || c.Pod != pod:
-		return fmt.Errorf("the task credential is for task %s on pod %s, not %s on %s", c.Task, c.Pod, task, pod)
-	case named == "":
-		return errors.New("the task credential names no script")
-	case named != script:
-		return fmt.Errorf("the confirm names script %q, the task credential %q", script, named)
-	}
-	return nil
+	_, err := verifiedScriptClaims(token, keys, now, task, pod, script)
+	return err
 }
 
 // scriptEnv is the environment a script runs with: the hand-off variables
@@ -656,7 +634,7 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 	cancelCh := make(chan struct{}, 1)
 	// A script that may delegate takes its children's ends from its .in, so
 	// the queue is there before the reader opens (scriptdelegate.go).
-	delegates := a.scriptDelegateOn(origin)
+	delegates := !sr.batch && a.scriptDelegateOn(origin)
 	if delegates {
 		a.childCh = make(chan childEnd, childQueueDepth)
 	}

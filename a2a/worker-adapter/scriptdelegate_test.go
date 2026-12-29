@@ -372,12 +372,14 @@ func TestAScriptRunGetsItsDelegateSocketOnlyWhenEveryGateHolds(t *testing.T) {
 		name  string
 		tweak func(*Config)
 		child bool
+		batch bool
 		want  bool
 	}{
 		{name: "every gate holds", want: true},
 		{name: "the pod was started with delegates off", tweak: func(c *Config) { c.DelegateSocket = "" }},
 		{name: "the profile is not scriptsOnly", tweak: func(c *Config) { c.ProfileScriptsOnly = false }},
 		{name: "the task is a gateway-minted child", child: true},
+		{name: "the task is a batch child", batch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newScriptDelegateRig(t, fmt.Sprintf("gate%d", len(tc.name)))
@@ -402,6 +404,7 @@ if [ -n "$A2A_DELEGATE_SOCKET" ]; then
 fi
 echo swept
 `, 0o755, 30*time.Second)
+			sr.batch = tc.batch
 			out := waitOutcome(t, r.run(context.Background(), sr, nil), 45*time.Second)
 			if out.err != nil || out.res.State != lib.StateCompleted {
 				t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
