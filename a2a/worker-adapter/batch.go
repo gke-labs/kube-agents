@@ -42,9 +42,6 @@ const (
 	batchFileMode = 0o400
 	// batchTargetsVersion is the batch file's shape version.
 	batchTargetsVersion = 1
-	// scriptTaskTokenEnv is the single task token's variable, which a batch
-	// script never gets.
-	scriptTaskTokenEnv = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
 )
 
 // batchTargetsDoc is the batch file: the members in the order sent.
@@ -120,7 +117,10 @@ func taskTargets(origin *lib.Envelope) ([]lib.TaskTarget, error) {
 // verifyBatchTokens checks each member token as a single script child's
 // credential is checked (verifyScriptCredential), and that it names
 // exactly its member's cluster. The tokens must be the task parameters'
-// members, in their order.
+// members, in their order. The bound and the repeat check also hold at the
+// confirm's validation (lib.DispatchMessage.Validate), which drops a
+// confirm that breaks them before it reaches here; they are kept so this
+// check stands alone.
 func verifyBatchTokens(tokens []lib.DispatchProxyToken, targets []lib.TaskTarget, keys []string, now time.Time, task, pod, script string) error {
 	if len(tokens) > lib.BatchTargetsMax {
 		return fmt.Errorf("the confirm carries %d member credentials, more than %d", len(tokens), lib.BatchTargetsMax)
@@ -198,7 +198,7 @@ func writeBatchFile(path string, body []byte) error {
 // task token's variable, and with the batch file.
 func batchScriptEnv(env []string, batchFile string) []string {
 	out := slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
-		return strings.HasPrefix(kv, scriptTaskTokenEnv+"=")
+		return strings.HasPrefix(kv, EnvCredentialProxyTaskToken+"=")
 	})
 	return append(out, EnvBatchTargetsFile+"="+batchFile)
 }
@@ -208,6 +208,8 @@ func batchScriptEnv(env []string, batchFile string) []string {
 // path, or why the task is refused.
 func (w *profileWorker) prepareBatch(h *held, keys []string, now time.Time) (string, string) {
 	if h.proxyToken != "" {
+		// The confirm's validation drops such a confirm first; kept so
+		// this check stands alone.
 		return "", "the confirm carries both a single cluster credential and per-member ones"
 	}
 	dir := w.batchDir()

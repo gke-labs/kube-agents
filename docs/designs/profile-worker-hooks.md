@@ -86,7 +86,7 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   `true` for a profile with `spec.scriptsOnly` and empty for any other. A script-run task gets a
   unix socket of its own (`A2A_DELEGATE_SOCKET`) and a targets file (`KA_DELEGATE_TARGETS_FILE`)
   only when the worker has delegates on, reads `A2A_PROFILE_SCRIPTS_ONLY=true`, and the task is
-  not a delegated child. Through the socket the script asks for script children and waits for
+  neither a delegated child nor a batch script child. Through the socket the script asks for script children and waits for
   their ends; the worker refuses an entry that isn't a script the targets file advertises
   (`a2a/worker-adapter/scriptdelegate.go`, with the client
   `agents/platform/scripts/delegate_client.py`). The env check is the gate. A script runs only

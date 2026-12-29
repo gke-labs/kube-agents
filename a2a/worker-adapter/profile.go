@@ -1193,8 +1193,16 @@ func (w *profileWorker) prepareScript(h *held, taskDeadline time.Duration) (*scr
 		if batchFile, refusal = w.prepareBatch(h, keys, time.Now()); refusal != "" {
 			return nil, refusal
 		}
-	} else if err := verifyScriptCredential(h.proxyToken, keys, time.Now(), h.offer.TaskID, w.cfg.PodName, sc.Name); err != nil {
-		return nil, err.Error()
+	} else {
+		// A task naming a batch's members that arrives with one credential
+		// (a dispatcher that predates batches mints member 1's alone) is
+		// refused, not run on its first member.
+		if targets, err := taskTargets(h.origin); err != nil || len(targets) > 0 {
+			return nil, "the task names a batch's members but the confirm carries no per-member credentials"
+		}
+		if err := verifyScriptCredential(h.proxyToken, keys, time.Now(), h.offer.TaskID, w.cfg.PodName, sc.Name); err != nil {
+			return nil, err.Error()
+		}
 	}
 	path, err := w.pw.scriptCheck.resolve(sc.Path)
 	if err != nil {

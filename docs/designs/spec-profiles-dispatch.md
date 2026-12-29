@@ -604,9 +604,12 @@ leave open:
   them. It writes each member's token to a file of its own beside the task token, mode 0400, and
   names them in `KA_BATCH_TARGETS_FILE`, in member order:
   `{"v":1,"targets":[{project, location, cluster, token_file, start_namespace?}]}`. The files are
-  cleared when each task starts and again when it ends. A confirm with `proxyTokens` beside `proxyToken`, or with no `script`, or
-  whose tokens don't match the members, is refused as `script-refused`, and nothing runs. A batch
-  takes no kube-proxy loopback task: a script reads through the broker's shims, and its reads carry
+  cleared when each task starts and again when it ends. A confirm whose `proxyTokens` break their
+  shape (beside `proxyToken`, past `lib.BatchTargetsMax`, or a cluster twice) fails the dispatch
+  message's validation and is dropped. One with no `script`, or whose tokens don't match the
+  members, or on a worker with no task-token directory, is refused as `script-refused`, and nothing
+  runs. So is a task whose parameters name `targets` but whose confirm carries no `proxyTokens`. A
+  batch takes no kube-proxy loopback task: a script reads through the broker's shims, and its reads carry
   no session key, since its environment carries neither `KUBE_PROXY_URL` nor a `HERMES_*` id.
 
 - **Write refusals.** A model-turn task's worker stops at the first write refusal the broker

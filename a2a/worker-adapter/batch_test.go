@@ -40,6 +40,19 @@ func mintMember(t *testing.T, kp nkeys.KeyPair, m lib.TaskTarget, script string)
 	return tok
 }
 
+// mintMemberTarget is a script-child credential for task t1 on the test
+// pod naming stall-watch, with target as its target.
+func mintMemberTarget(t *testing.T, kp nkeys.KeyPair, target *taskcred.Target) string {
+	t.Helper()
+	tok, err := taskcred.Mint(kp, taskcred.Claims{Task: "t1", Profile: pwProfile, Tier: "read", Pod: pwPod,
+		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: taskcred.AudienceCredentialProxy,
+		Expires: time.Now().Add(10 * time.Minute), ChildScript: "stall-watch", Target: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
 // memberTokens is one credential per member, in the members' order.
 func memberTokens(t *testing.T, kp nkeys.KeyPair, members []lib.TaskTarget) []lib.DispatchProxyToken {
 	t.Helper()
@@ -114,7 +127,7 @@ func batchFilesIn(t *testing.T, dir string) []string {
 // read that names no member carries no credential.
 func TestABatchScriptGetsEachMembersOwnTokenFileAndNoSharedOne(t *testing.T) {
 	r := newBatchRig(t)
-	t.Setenv(scriptTaskTokenEnv, r.w.pw.TaskTokenFile)
+	t.Setenv(EnvCredentialProxyTaskToken, r.w.pw.TaskTokenFile)
 	members := batchMembers(3)
 	members[1].StartNamespace = "team-b"
 	tokens := memberTokens(t, r.kp, members)
@@ -125,8 +138,8 @@ func TestABatchScriptGetsEachMembersOwnTokenFileAndNoSharedOne(t *testing.T) {
 	if !sr.batch {
 		t.Error("the run isn't marked a batch")
 	}
-	if v, ok := envValue(sr.env, scriptTaskTokenEnv); ok {
-		t.Errorf("the batch script was given %s=%q; want none", scriptTaskTokenEnv, v)
+	if v, ok := envValue(sr.env, EnvCredentialProxyTaskToken); ok {
+		t.Errorf("the batch script was given %s=%q; want none", EnvCredentialProxyTaskToken, v)
 	}
 	path, ok := envValue(sr.env, EnvBatchTargetsFile)
 	if !ok || filepath.Dir(path) != r.tokenDir {
@@ -184,7 +197,7 @@ func TestAScriptsEnvironmentNeverCarriesTheLoopbackOrASessionKey(t *testing.T) {
 	worker := map[string]string{
 		"PATH": "/usr/bin", "HOME": "/home/worker",
 		"CREDENTIAL_PROXY_URL": "http://broker", "CREDENTIAL_PROXY_TOKEN_FILE": "/var/run/broker/token",
-		scriptTaskTokenEnv: r.w.pw.TaskTokenFile,
+		EnvCredentialProxyTaskToken: r.w.pw.TaskTokenFile,
 	}
 	barred := map[string]string{
 		EnvKubeProxyURL: "https://kube-proxy", EnvKubeProxyCAFile: "/var/run/ca.crt", envKubeProxyHostContext: "gke_p_l_c", "KUBE_PROXY_MODE": "gate",
@@ -206,7 +219,7 @@ func TestAScriptsEnvironmentNeverCarriesTheLoopbackOrASessionKey(t *testing.T) {
 		want []string
 	}{
 		"a single script": {single, []string{"PATH=/usr/bin", "HOME=/home/worker", "CREDENTIAL_PROXY_URL=http://broker",
-			"CREDENTIAL_PROXY_TOKEN_FILE=/var/run/broker/token", scriptTaskTokenEnv + "=" + r.w.pw.TaskTokenFile, "KA_PARAM_CLUSTER=prod-1"}},
+			"CREDENTIAL_PROXY_TOKEN_FILE=/var/run/broker/token", EnvCredentialProxyTaskToken + "=" + r.w.pw.TaskTokenFile, "KA_PARAM_CLUSTER=prod-1"}},
 		"a batch script": {r.held(t, members, memberTokens(t, r.kp, members)), append([]string{"PATH=/usr/bin", "HOME=/home/worker",
 			"CREDENTIAL_PROXY_URL=http://broker", "CREDENTIAL_PROXY_TOKEN_FILE=/var/run/broker/token"}, append(params,
 			EnvBatchTargetsFile+"="+filepath.Join(r.tokenDir, batchTargetsFileName))...)},
@@ -287,10 +300,23 @@ func TestABatchConfirmOutsideItsShapeIsRefusedAndLeavesNoFile(t *testing.T) {
 			h.proxyTokens[0], h.proxyTokens[1] = h.proxyTokens[1], h.proxyTokens[0]
 		}, "member 1's credential is for"},
 		"a member missing": {func(h *held) { h.proxyTokens = h.proxyTokens[:2] }, "2 member credentials for a task of 3"},
-		"a member repeated": {func(h *held) {
+		"an extra member credential": {func(h *held) {
 			h.proxyTokens = append(h.proxyTokens, h.proxyTokens[2])
 		}, "4 member credentials for a task of 3"},
-		"no task-token directory": {func(h *held) {}, "no task-token directory"},
+		"a member's credential naming no cluster": {func(h *held) {
+			// A schedule's report credential: it names the script through
+			// its trigger, and no target.
+			h.proxyTokens[0].Token = mintProxy(t, r.kp, "t1", pwPod, "stall-watch", taskcred.AudienceCredentialProxy)
+		}, "member 1's task credential doesn't name its cluster"},
+		"a member's credential in another project": {func(h *held) {
+			h.proxyTokens[0].Token = mintMemberTarget(t, r.kp, &taskcred.Target{Project: "proj-2", Location: "us-central1", Cluster: "prod-1"})
+		}, "member 1's task credential doesn't name its cluster"},
+		"a member's credential in another location": {func(h *held) {
+			h.proxyTokens[0].Token = mintMemberTarget(t, r.kp, &taskcred.Target{Project: "proj-1", Location: "europe-west1", Cluster: "prod-1"})
+		}, "member 1's task credential doesn't name its cluster"},
+		"a member tagged with another project":  {func(h *held) { h.proxyTokens[0].Project = "proj-2" }, "member 1's credential is for proj-2/"},
+		"a member tagged with another location": {func(h *held) { h.proxyTokens[0].Location = "europe-west1" }, "member 1's credential is for proj-1/europe-west1/"},
+		"no task-token directory":               {func(h *held) {}, "no task-token directory"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := &profileWorker{cfg: r.w.cfg, pw: r.w.pw}
@@ -467,4 +493,58 @@ for f in "$(dirname "$KA_BATCH_TARGETS_FILE")"/`+batchTokenFilePrefix+`*; do cp 
 	if left := batchFilesIn(t, tokenDir); len(left) != 0 {
 		t.Errorf("the batch's %v outlived the task", left)
 	}
+}
+
+// A task naming a batch's members whose confirm carries one credential, as
+// a dispatcher from before batches would send, is refused rather than run
+// on its first member alone.
+func TestABatchTaskWithOneCredentialIsRefused(t *testing.T) {
+	r := newBatchRig(t)
+	members := batchMembers(3)
+	h := r.held(t, members, nil)
+	h.proxyToken = mintMember(t, r.kp, members[0], "stall-watch")
+	sr, why := r.w.prepareScript(h, time.Minute)
+	if sr != nil || !strings.Contains(why, "no per-member credentials") {
+		t.Errorf("run %v, refusal %q; want refused for its missing member credentials", sr != nil, why)
+	}
+}
+
+// A member credential that names a project alone, with no cluster (#6667),
+// is refused: a member reads exactly one cluster. Nothing mints such a
+// credential for a child script yet, so the case is the shared fixtures'
+// hand-signed one.
+func TestABatchMemberCredentialNamingAProjectAloneIsRefused(t *testing.T) {
+	raw, err := os.ReadFile("../taskcred/testdata/credential_proxy_fixtures.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Trusted []string `json:"trusted"`
+		Cases   []struct {
+			Name  string `json:"name"`
+			Token string `json:"token"`
+			Now   int64  `json:"now"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range file.Cases {
+		if c.Name != "a project target, a builtin schedule trigger naming a script" {
+			continue
+		}
+		now := time.Unix(c.Now, 0)
+		claims, err := taskcred.Verify(c.Token, file.Trusted, taskcred.AudienceCredentialProxy, now, taskcred.DefaultMaxLifetime, taskcred.Skew)
+		if err != nil || claims.Target == nil || claims.Target.IsCluster() {
+			t.Fatalf("the fixture is not a project-target credential: %+v, %v", claims.Target, err)
+		}
+		member := lib.TaskTarget{Project: claims.Target.Project, Location: "us-central1", Cluster: "prod-1"}
+		tokens := []lib.DispatchProxyToken{{Project: member.Project, Location: member.Location, Cluster: member.Cluster, Token: c.Token}}
+		err = verifyBatchTokens(tokens, []lib.TaskTarget{member}, file.Trusted, now, "task-1", "auditor-read-x7k2p", "compliance-audit")
+		if err == nil || !strings.Contains(err.Error(), "doesn't name its cluster") {
+			t.Errorf("a project-target member credential: %v; want refused", err)
+		}
+		return
+	}
+	t.Fatal("the shared fixtures have no project-target case")
 }
