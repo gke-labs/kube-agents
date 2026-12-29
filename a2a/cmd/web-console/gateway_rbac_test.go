@@ -124,3 +124,30 @@ func TestGatewayTurnsDoesNotFallThroughToHermes(t *testing.T) {
 		}
 	})
 }
+
+func TestParseGatewayAdminSubjectsKeepsEachSubjectWhole(t *testing.T) {
+	const dn = "CN=alice,OU=platform,O=example"
+	admins, err := parseGatewayAdminSubjects(`["` + dn + `","bob@example.com"]`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if !admins[dn] || !admins["bob@example.com"] || len(admins) != 2 {
+		t.Fatalf("admins = %v, want the two subjects as written", admins)
+	}
+	for _, fragment := range []string{"CN=alice", "OU=platform", "O=example"} {
+		if admins[fragment] {
+			t.Fatalf("fragment %q of a comma-holding subject was admitted", fragment)
+		}
+	}
+}
+
+func TestParseGatewayAdminSubjectsRefusesWhatItCannotRead(t *testing.T) {
+	if admins, err := parseGatewayAdminSubjects(""); err != nil || admins != nil {
+		t.Fatalf("unset: admins = %v, err = %v; want none and no error", admins, err)
+	}
+	for _, raw := range []string{"alice,bob", `["alice",""]`, `{"alice":true}`} {
+		if _, err := parseGatewayAdminSubjects(raw); err == nil {
+			t.Fatalf("parse(%q) succeeded; want a refusal", raw)
+		}
+	}
+}

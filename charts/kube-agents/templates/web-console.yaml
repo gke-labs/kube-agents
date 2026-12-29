@@ -77,6 +77,11 @@ here, because the console cannot do it: Kubernetes rewrites the value first. */}
 {{- if contains "$" $signOutUrl }}
 {{- fail (printf "webConsole.gateway.signOutUrl: %q holds a \"$\"; Kubernetes expands $(NAME) in a container's environment, so the console could get another address than the one written. Write the dollar sign as %%24" $signOutUrl) }}
 {{- end }}
+{{- range ($gateway.adminSubjects | default list) }}
+{{- if contains "$" (toString .) }}
+{{- fail (printf "webConsole.gateway.adminSubjects: %q holds a \"$\"; Kubernetes expands $(NAME) in a container's environment, so the console could get another subject than the one written" (toString .)) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- /*
 identityToken.jwks is the issuer's key set document as JSON text. Helm reads
@@ -192,10 +197,11 @@ spec:
               value: {{ toJson $identityToken | quote }}
             {{- end }}
             {{- end }}
-            {{- /* Who may use the configuration routes through the gateway; unset, nobody can there. */}}
+            {{- /* Who may use the configuration routes through the gateway; unset, nobody can there.
+                   JSON, so a subject holding a comma stays one subject. */}}
             {{- with ($gateway | default dict).adminSubjects }}
             - name: GATEWAY_ADMIN_SUBJECTS
-              value: {{ join "," . | quote }}
+              value: {{ toJson . | quote }}
             {{- end }}
             {{- /* Where the page's "Sign out" link goes; unset shows no link. */}}
             {{- with ($gateway | default dict).signOutUrl }}

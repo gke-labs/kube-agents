@@ -877,6 +877,15 @@ class WebConsoleGatewayTest(unittest.TestCase):
         self.assertNotIn(SIGN_OUT_ENV, {e["name"] for e in container["env"]})
         self.assertEqual(TEMPLATE.read_text().count("- name: " + SIGN_OUT_ENV), 1)
 
+    def test_admin_subjects_reach_the_console_as_one_json_list(self) -> None:
+        self.assertNotIn("GATEWAY_ADMIN_SUBJECTS", self._env(self._block()))
+        subjects = ["CN=alice,OU=platform,O=example", "bob@example.com"]
+        self.assertEqual(json.loads(self._env(self._block(adminSubjects=subjects))["GATEWAY_ADMIN_SUBJECTS"]), subjects)
+
+    def test_an_admin_subject_kubernetes_would_expand_is_refused(self) -> None:
+        for subject in ["$(PORT)", "a$$b"]:
+            self.assertIn("adminSubjects", self._refused(self._block(adminSubjects=[subject]), f"adminSubjects {subject!r}"))
+
     def test_a_sign_out_url_the_page_would_not_link_to_is_refused(self) -> None:
         for url in SIGN_OUT_URLS_REFUSED:
             self.assertIn("signOutUrl", self._refused(self._block(signOutUrl=url), f"signOutUrl {url!r}"))

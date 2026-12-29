@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -55,9 +56,10 @@ const (
 	// gatewaySignOutURLMax is the chart schema's limit.
 	gatewaySignOutURLMax = 2048
 
-	// envGatewayAdminSubjects carries webConsole.gateway.adminSubjects,
-	// comma-separated verified token subjects permitted to call mutating
-	// configuration routes over the ingress gateway.
+	// envGatewayAdminSubjects carries webConsole.gateway.adminSubjects as a
+	// JSON list of verified token subjects permitted to call mutating
+	// configuration routes over the ingress gateway. JSON rather than a
+	// separated list: a subject may hold a comma (an X.509 or LDAP name).
 	envGatewayAdminSubjects = "GATEWAY_ADMIN_SUBJECTS"
 )
 
@@ -74,16 +76,25 @@ func requestSubject(ctx context.Context) string {
 	return s
 }
 
-func parseGatewayAdminSubjects(raw string) map[string]bool {
-	entries := splitList(raw, gatewayHostsSeparator)
-	if len(entries) == 0 {
-		return nil
+func parseGatewayAdminSubjects(raw string) (map[string]bool, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var entries []string
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		return nil, fmt.Errorf("%s is not a JSON list of subjects: %w", envGatewayAdminSubjects, err)
 	}
 	admins := make(map[string]bool, len(entries))
 	for _, entry := range entries {
+		if entry == "" {
+			return nil, fmt.Errorf("%s holds an empty subject", envGatewayAdminSubjects)
+		}
 		admins[entry] = true
 	}
-	return admins
+	if len(admins) == 0 {
+		return nil, nil
+	}
+	return admins, nil
 }
 
 // gatewayHostPattern is one exact host name: lowercase DNS labels, no scheme,

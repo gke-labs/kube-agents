@@ -1749,7 +1749,11 @@ func main() {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
 	cfg.GatewayHosts = gatewayHosts
-	cfg.GatewayAdminSubjects = parseGatewayAdminSubjects(os.Getenv(envGatewayAdminSubjects))
+	gatewayAdmins, err := parseGatewayAdminSubjects(os.Getenv(envGatewayAdminSubjects))
+	if err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	cfg.GatewayAdminSubjects = gatewayAdmins
 	signOutURL, err := parseGatewaySignOutURL(os.Getenv(envGatewaySignOutURL))
 	if err != nil {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
