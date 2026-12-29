@@ -1595,6 +1595,22 @@ func TestAnInstallOnTheSessionRouteFromBeforeTheCapKeepsIt(t *testing.T) {
 		}
 	})
 
+	t.Run("an install main left waiting on its width, on the session route: keeps it", func(t *testing.T) {
+		// main renders an explicit session route while it waits, so the
+		// upgrade finds the gateway on it and main's reason on the condition.
+		r, cl, agent := fromBeforeTheCapRig(t, agentv1alpha1.DefaultRouteSession, false, unreadableBus)
+		meta.SetStatusCondition(&agent.Status.Conditions, *sessionCapCondition(agent, metav1.ConditionUnknown, sessionCapWaitingReason, sessionCapWaitingMessage))
+		if err := cl.Status().Update(ctx, agent); err != nil {
+			t.Fatal(err)
+		}
+		pass := storedCapAgent(t, cl, agent)
+		r.resolveA2ASessionCap(ctx, pass, nil)
+		if c := meta.FindStatusCondition(pass.Status.Conditions, sessionCapFittedConditionType); c == nil || c.Reason != sessionCapWaitingOnRouteReason ||
+			resolveA2ADefaultRoute(pass) != agentv1alpha1.DefaultRouteSession || !a2aSessionCapWaiting(pass) {
+			t.Errorf("condition %+v, route %q; want waiting on the session route with the Job held", c, resolveA2ADefaultRoute(pass))
+		}
+	})
+
 	// The switch from platform: a gateway on platform, none, or one that
 	// can't be read, is held to the check.
 	for name, rig := range map[string]struct {
