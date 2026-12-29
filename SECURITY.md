@@ -35,7 +35,7 @@ On the private track:
 
 1. Open a draft advisory from the [report form](https://github.com/gke-labs/kube-agents/security/advisories/new) and start a temporary private fork from it.
 2. Do the fix and its review in the fork. CI does not run there, so the author runs the test suites and, where the change needs it, a live check, and records the results in the pull request.
-3. Merge from the advisory once the branch is up to date with `main`.
+3. A repository admin merges from the advisory once the branch is up to date with `main` and the checks in step 2 pass; this is the one merge that does not go through the merge queue.
 4. Publish the advisory after a release contains the fix. Use an emergency release if the flaw is under active exploitation.
 
 Nothing about the flaw goes in a public issue, pull request, commit message or discussion until the advisory is published.
@@ -44,14 +44,14 @@ Nothing about the flaw goes in a public issue, pull request, commit message or d
 
 Use a normal pull request when all of these are true:
 
-- Exploiting it needs access that Security & IAM already treats as equivalent, such as permission to create an `AgentPlugin`, cluster admin, or write access to the `PlatformAgent`, or the change is hardening with no known way to exploit it on its own.
+- Exploiting it needs access that Security & IAM already treats as equivalent to what the flaw would grant, such as permission to create an `AgentPlugin`, cluster admin, or write access to the `PlatformAgent`, or the change is hardening with no known way to exploit it on its own.
 - The impact is Medium or lower.
 
-The title, description and commit messages say what the change does, not what was possible before it.
+The title, description and commit messages say what the change does, not what was possible before it. A public-track fix gets no g.co/vulnz filing or advisory; its pull request is the record.
 
 ### Choosing
 
-When it is not clear which track applies, use the private track. A [security approver](https://github.com/gke-labs/kube-agents/blob/main/OWNERS_ALIASES) can move a fix from public to private, or the reverse, and says so on the advisory or the pull request.
+When every item of the public-track list holds, the public track applies even if a private-track item also does. When it is not clear which track applies, use the private track. A [security approver](https://github.com/gke-labs/kube-agents/blob/main/OWNERS_ALIASES) can move a fix from public to private, or the reverse, and says so on the advisory or the pull request.
 
 ## Which releases get security fixes
 
