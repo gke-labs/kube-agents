@@ -116,10 +116,18 @@ func isAgentPluginDisallowedEnvName(name string) bool {
 	return false
 }
 
+// The chart's LiteLLM master key Secret (charts/kube-agents/templates/litellm.yaml)
+// and the suffix of the operator's webhook certificate Secret
+// (kube-agents.webhookCertSecretName, k8s-operator/config/certmanager).
+const (
+	litellmMasterKeySecretName = "litellm-master-key"
+	webhookCertsSecretSuffix   = "-webhook-certs"
+)
+
 // isAgentPluginReservedSecretName reports whether secretName names an
-// operator-owned or PlatformAgent-owned Secret (excluding broker forge/MCP
-// secrets, which are reported separately) that an AgentPlugin may not read via
-// secretKeyRef.
+// operator-owned or PlatformAgent-owned Secret, or one the chart creates in the
+// release namespace (excluding broker forge/MCP secrets, which are reported
+// separately), that an AgentPlugin may not read via secretKeyRef.
 func isAgentPluginReservedSecretName(agent *agentv1alpha1.PlatformAgent, secretName string) bool {
 	if secretName == "" {
 		return false
@@ -133,6 +141,13 @@ func isAgentPluginReservedSecretName(agent *agentv1alpha1.PlatformAgent, secretN
 	// discord-bot is the fixed Secret the A2A gateway reads its Discord token
 	// from, whether or not this PlatformAgent arms a chat backend.
 	if secretName == defaultPlatformAgentSecrets || secretName == a2aDiscordBotSecretName {
+		return true
+	}
+	// Chart-created Secrets in the release namespace that no PlatformAgent
+	// field names: the LiteLLM gateway's master key, and the operator's
+	// webhook TLS key, <release>-webhook-certs in the chart (any release
+	// name) and kubeagents-webhook-certs in the kustomize install.
+	if secretName == litellmMasterKeySecretName || strings.HasSuffix(secretName, webhookCertsSecretSuffix) {
 		return true
 	}
 	if agent != nil {
