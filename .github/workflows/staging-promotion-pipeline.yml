@@ -144,7 +144,7 @@ jobs:
       # they are skipped too.
       - name: Authenticate to Google Cloud for the image check
         if: steps.resolve.outputs.skip_pipeline != 'true' && contains(vars.REGISTRY_PREFIX, '-docker.pkg.dev/')
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
@@ -293,7 +293,7 @@ jobs:
           persist-credentials: false
 
       - name: Authenticate to GCP via Workload Identity Federation (WIF)
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
@@ -392,7 +392,7 @@ jobs:
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
       - name: Authenticate to the Prow archive project
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ env.PROW_ARCHIVE_WIF_PROVIDER }}
           service_account: ${{ env.PROW_ARCHIVE_READER_SA }}
@@ -440,7 +440,7 @@ jobs:
       - name: Generate Release Bot Token
         if: needs.step-1-resolve-candidate.outputs.skip_promotion != 'true'
         id: release-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
@@ -524,7 +524,7 @@ jobs:
       # identity that reads both. ci-health.yml reaches the same buckets the
       # same way.
       - name: Authenticate to the Prow archive project
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ env.PROW_ARCHIVE_WIF_PROVIDER }}
           service_account: ${{ env.PROW_ARCHIVE_READER_SA }}
@@ -616,7 +616,7 @@ jobs:
       # rulesets, the same half of the rule the nomination needs it for.
       - name: Generate Release Bot Token
         id: release-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
@@ -670,7 +670,7 @@ jobs:
       # job: a single job cannot refresh the credential it started with.
       - name: Generate Release Bot Token
         id: release-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
