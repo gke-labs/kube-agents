@@ -39,6 +39,10 @@ REPO = Path(__file__).resolve().parents[2]
 TASK = REPO / "bench" / "tasks" / "triage-watcher-submit" / "task.yaml"
 NAMESPACE = "eval-triage-watcher"
 PODS = {"uid-1": "eval-watcher-workload-abc"}
+# The namespace's creation, in the store's form, and a row written during and before this run.
+SINCE = "2026-01-02 03:00:00"
+RUN_ROW = "2026-01-02 03:04:05"
+EARLIER_RUN_ROW = "2026-01-02 02:10:00"
 STORE_SCRIPT = REPO / "agents" / "platform" / "scripts" / "session_kv_server.py"
 
 
@@ -76,12 +80,14 @@ def _row(
     task: str = "",
     notified: int = 1,
     namespace: str = NAMESPACE,
+    created_at: str = RUN_ROW,
 ) -> None:
     with sqlite3.connect(path) as conn:
         conn.execute(
             "INSERT INTO intercepted_events (namespace, workload, object_uid, reason, severity, notified, "
-            "session_id, triage_route, triage_task_id) VALUES (?, 'w', ?, 'BackOff', 'warning', ?, 'k8s-evt-1', ?, ?)",
-            (namespace, uid, notified, route, task),
+            "session_id, triage_route, triage_task_id, created_at) "
+            "VALUES (?, 'w', ?, 'BackOff', 'warning', ?, 'k8s-evt-1', ?, ?, ?)",
+            (namespace, uid, notified, route, task, created_at),
         )
 
 
@@ -93,7 +99,7 @@ def kv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _grade(kv: Path) -> tuple[str, str, dict[str, Any]]:
-    read = read_routes(_local_shell, NAMESPACE, sorted(PODS), 30)
+    read = read_routes(_local_shell, NAMESPACE, SINCE, sorted(PODS), 30)
     assert read is not None and read["error"] is None, read
     return verdict(PODS, read, NAMESPACE, 1)
 
@@ -152,7 +158,7 @@ def test_a_row_handed_back_while_its_post_runs_fails_as_handed_back(
     assert "handed back" in reason
     assert raw["other_routes"][0]["handed_back"] is True
     # Only the flag leaves the pod, never the rest of the record.
-    read = read_routes(_local_shell, NAMESPACE, sorted(PODS), 30)
+    read = read_routes(_local_shell, NAMESPACE, SINCE, sorted(PODS), 30)
     assert read is not None and "SECRET-TEXT" not in str(read)
 
 
@@ -191,11 +197,49 @@ def test_one_old_route_beside_a_watcher_start_fails(kv: Path) -> None:
     assert _grade(kv)[0] == "fail"
 
 
-def test_rows_of_other_pods_and_namespaces_are_not_graded(kv: Path) -> None:
+def test_an_earlier_runs_rows_and_other_namespaces_are_not_graded(kv: Path) -> None:
     _row(kv, "uid-1", "watcher", "task-7")
-    _row(kv, "uid-old")
+    _row(kv, "uid-old", created_at=EARLIER_RUN_ROW)
     _row(kv, "uid-1", namespace="elsewhere")
     assert _grade(kv)[0] == "pass"
+
+
+def test_a_replaced_pods_old_way_row_still_fails_the_run(kv: Path) -> None:
+    # The planted pod's first alert went the old way; the pod was then replaced, and its
+    # replacement's alert was started by the watcher. Only the replacement is live.
+    _row(kv, "uid-replaced")
+    _row(kv, "uid-1", "watcher", "task-7")
+    status, reason, raw = _grade(kv)
+    assert status == "fail", reason
+    assert raw["other_routes"] and raw["other_routes"][0]["route"] == ""
+
+
+def test_a_live_pods_row_is_graded_whenever_it_was_written(kv: Path) -> None:
+    _row(kv, "uid-1", created_at=EARLIER_RUN_ROW)
+    _row(kv, "uid-1", "watcher", "task-7")
+    assert _grade(kv)[0] == "fail"
+
+
+@pytest.mark.parametrize(
+    ("stamp", "want"),
+    [
+        ("2026-01-02T03:00:00Z", SINCE),
+        ("2026-01-02T03:00:00+00:00", None),
+        ("", None),
+    ],
+)
+def test_store_time_reads_the_api_servers_timestamp(
+    stamp: str, want: str | None
+) -> None:
+    assert triage_route.store_time(stamp) == want
+
+
+def test_the_store_writes_created_at_in_the_form_since_is_compared_in(
+    tmp_path: Path,
+) -> None:
+    with sqlite3.connect(tmp_path / "t.db") as conn:
+        (now,) = conn.execute("SELECT CURRENT_TIMESTAMP").fetchone()
+    assert triage_route.store_time(now.replace(" ", "T") + "Z") == now
 
 
 def test_no_admitted_alert_is_an_error(kv: Path) -> None:
@@ -214,7 +258,7 @@ def test_a_store_without_the_route_columns_is_reported_not_graded(
 ) -> None:
     path = _store(tmp_path / "old.db", routes=False)
     monkeypatch.setattr(triage_route, "SESSION_KV_DB", str(path))
-    read = read_routes(_local_shell, NAMESPACE, sorted(PODS), 30)
+    read = read_routes(_local_shell, NAMESPACE, SINCE, sorted(PODS), 30)
     assert read is not None and "triage_route" in (read["error"] or "")
 
 
@@ -222,7 +266,7 @@ def test_a_missing_store_is_reported_not_raised(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(triage_route, "SESSION_KV_DB", str(tmp_path / "absent.db"))
-    read = read_routes(_local_shell, NAMESPACE, sorted(PODS), 30)
+    read = read_routes(_local_shell, NAMESPACE, SINCE, sorted(PODS), 30)
     assert read is not None and "no such store" in (read["error"] or "")
 
 
@@ -278,13 +322,28 @@ def test_the_check_reads_the_pods_and_the_store(
     _row(kv, "uid-1", "watcher", "task-7")
     monkeypatch.setattr(triage_route, "read_switch", lambda t: "true")
     monkeypatch.setattr(triage_route, "read_planted_pods", lambda ns, t: PODS)
+    monkeypatch.setattr(triage_route, "read_namespace_created", lambda ns, t: SINCE)
     monkeypatch.setattr(triage_route, "agent_shell", _local_shell)
     assert _verifier()._check(30)[0] == "pass"
+
+
+def test_an_unreadable_namespace_creation_is_an_error(
+    kv: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _row(kv, "uid-1", "watcher", "task-7")
+    monkeypatch.setattr(triage_route, "read_switch", lambda t: "true")
+    monkeypatch.setattr(triage_route, "read_planted_pods", lambda ns, t: PODS)
+    monkeypatch.setattr(triage_route, "read_namespace_created", lambda ns, t: None)
+    monkeypatch.setattr(triage_route, "agent_shell", _local_shell)
+    status, reason, _ = _verifier()._check(5)
+    assert status == "error"
+    assert "created" in reason
 
 
 def test_an_unreadable_pod_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(triage_route, "read_switch", lambda t: "true")
     monkeypatch.setattr(triage_route, "read_planted_pods", lambda ns, t: PODS)
+    monkeypatch.setattr(triage_route, "read_namespace_created", lambda ns, t: SINCE)
     monkeypatch.setattr(triage_route, "agent_shell", lambda c, t: "")
     assert _verifier()._check(5)[0] == "error"
 
@@ -331,7 +390,9 @@ def test_the_verifier_is_published_as_an_entry_point() -> None:
 
 # The case lands after its verifier: the eval presubmit grades with the base branch's bench, so the
 # verifier merges first and this test skips until the case is in the tree.
-@pytest.mark.skipif(not TASK.exists(), reason="the triage-watcher-submit case is not in this tree")
+@pytest.mark.skipif(
+    not TASK.exists(), reason="the triage-watcher-submit case is not in this tree"
+)
 def test_parse_node_builds_the_case_check() -> None:
     spec = yaml.safe_load(TASK.read_text())["verification_spec"]
     check = next(n["check"] for n in spec if n["check"]["type"] == "triage_route")
