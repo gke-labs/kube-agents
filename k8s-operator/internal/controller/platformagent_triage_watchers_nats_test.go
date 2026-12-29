@@ -149,15 +149,18 @@ func TestEveryTriggerGrantReachesTheGateway(t *testing.T) {
 			}
 		}
 	}
-	if !checked[a2aTriageWatchersUser] {
-		t.Errorf("%s holds no trigger grant", a2aTriageWatchersUser)
+	for _, user := range []string{a2aTriageWatchersUser, a2aAlertWebhookUser} {
+		if !checked[user] {
+			t.Errorf("%s holds no trigger grant", user)
+		}
 	}
 }
 
-// The switch adds to the rendered nats.conf exactly the principal's six
-// crossings, each an export and its import: the submit subjects of its three
-// sources (the two watchers' and alert-webhook) from APP to TRUSTED and their
-// three answer namespaces back. Nothing wider, and no other trigger subject.
+// The switch adds to the rendered nats.conf exactly the six crossings of its
+// two principals, each an export and its import: the submit subjects of the
+// two watchers' sources (triage-watchers) and of alert-webhook (the
+// alert-webhook principal) from APP to TRUSTED and their three answer
+// namespaces back. Nothing wider, and no other trigger subject.
 // Off, nothing crosses under a2a.trigger, and the render is the one an agent
 // without the field gets.
 func TestTheSwitchAddsExactlyTheWatchersCrossings(t *testing.T) {
@@ -224,10 +227,16 @@ func TestTheSwitchAddsExactlyTheWatchersCrossings(t *testing.T) {
 }
 
 // On the nats-server the bus ships (or A2A_BUS_NATS_SERVER_BIN), with the
-// switch on: a client in APP holding the principal's rendered grants submits
-// on each of its sources (the two watchers' and alert-webhook), the rendered
-// gateway user in TRUSTED receives the submission with its reply subject
-// intact and answers it, and the answer comes back.
+// switch on: a client in APP holding triage-watchers' rendered grants submits
+// on each of the two watchers' sources, and a client in APP holding
+// alert-webhook's rendered grants submits on the alert-webhook source. The
+// rendered gateway user in TRUSTED receives each submission with its reply
+// subject intact and answers it, and the answer comes back.
+// Neither principal can use the other's source: the server refuses
+// triage-watchers' grants a publish on the alert-webhook submit subject and
+// alert-webhook's grants a publish on each watcher submit subject, and each a
+// subscription in the other's reply namespace, and the gateway receives
+// nothing of it.
 // A prober in APP that may publish and read all of a2a.trigger reaches no
 // other trigger subject in TRUSTED and hears no other source's answer, so it
 // is the render's exports, not the grants, that hold the line. A client with
@@ -239,20 +248,34 @@ func TestTheWatchersSubmitAcrossAccountsOnTheShippedServer(t *testing.T) {
 	quoted := func(subjects []string) string {
 		return `["` + strings.Join(subjects, `", "`) + `"]`
 	}
-	var watcher, web a2aIdentity
+	var watcher, alert, web a2aIdentity
 	for _, id := range a2aIdentities(agent) {
 		switch id.user {
 		case a2aTriageWatchersUser:
 			watcher = id
+		case a2aAlertWebhookUser:
+			alert = id
 		case "web":
 			web = id
 		}
 	}
-	if watcher.account != a2aAccountApp {
-		t.Fatalf("%s is in %s; this test stands it up in APP", a2aTriageWatchersUser, watcher.account)
+	// Each principal's rendered grants, on a password user of its account,
+	// and the sources each may use.
+	standIns := []struct {
+		user    string
+		id      a2aIdentity
+		sources []string
+	}{
+		{"watcher-stand-in", watcher, []string{"event-watcher", "drift-detector"}},
+		{"alert-stand-in", alert, []string{"alert-webhook"}},
 	}
-	conf = a2aWithAccountTestUser(t, conf, watcher.account,
-		`{ user: "watcher-stand-in", password: "t", permissions: { publish: { allow: `+quoted(watcher.publish)+` }, subscribe: { allow: `+quoted(watcher.subscribe)+` } } }`)
+	for _, s := range standIns {
+		if s.id.account != a2aAccountApp {
+			t.Fatalf("the principal behind %s is in %q; this test stands it up in APP", s.user, s.id.account)
+		}
+		conf = a2aWithAccountTestUser(t, conf, s.id.account,
+			`{ user: "`+s.user+`", password: "t", permissions: { publish: { allow: `+quoted(s.id.publish)+` }, subscribe: { allow: `+quoted(s.id.subscribe)+` } } }`)
+	}
 	conf = a2aWithAccountTestUser(t, conf, a2aAccountApp,
 		`{ user: "trigger-prober", password: "t", permissions: { publish: { allow: ["a2a.trigger.>"] }, subscribe: { allow: ["a2a.trigger.>"] } } }`)
 	conf = a2aWithAccountTestUser(t, conf, web.account,
@@ -260,7 +283,7 @@ func TestTheWatchersSubmitAcrossAccountsOnTheShippedServer(t *testing.T) {
 	if n := strings.Count(conf, "\n    auth_users: [ "); n != 1 {
 		t.Fatalf("the rendered nats.conf has %d auth_users lines, want one", n)
 	}
-	conf = strings.Replace(conf, "\n    auth_users: [ ", "\n    auth_users: [ watcher-stand-in, trigger-prober, trigger-browser, ", 1)
+	conf = strings.Replace(conf, "\n    auth_users: [ ", "\n    auth_users: [ watcher-stand-in, alert-stand-in, trigger-prober, trigger-browser, ", 1)
 	routeHost := a2aNATSRoutesName(agent) + "." + agent.Namespace + ".svc:" + strconv.Itoa(a2aNATSRoutePort)
 	srv := a2aStartRenderedClusterOn(t, conf, routeHost, a2aFreePort)(0, "")
 
@@ -322,18 +345,21 @@ func TestTheWatchersSubmitAcrossAccountsOnTheShippedServer(t *testing.T) {
 	}
 	flush(prober)
 
-	// The principal's submissions cross and are answered, on each source.
-	w := connect("watcher-stand-in", "t")
-	for i, src := range triageWatchersPrincipalSources {
-		reply := "a2a.trigger.reply." + src + ".id" + strconv.Itoa(i)
-		answers, err := w.SubscribeSync(reply)
+	// submit publishes one submission on src as nc, on the reply subject
+	// ending in id, until the gateway answers it, and checks that the
+	// gateway received it with that reply subject. answered counts them.
+	answered := 0
+	submit := func(nc *nats.Conn, src, id string) {
+		t.Helper()
+		reply := "a2a.trigger.reply." + src + "." + id
+		answers, err := nc.SubscribeSync(reply)
 		if err != nil {
 			t.Fatal(err)
 		}
-		flush(w)
+		flush(nc)
 		deadline := time.Now().Add(10 * time.Second)
 		for {
-			if err := w.PublishMsg(&nats.Msg{Subject: "a2a.trigger." + src + ".submit", Reply: reply, Data: []byte("{}")}); err != nil {
+			if err := nc.PublishMsg(&nats.Msg{Subject: "a2a.trigger." + src + ".submit", Reply: reply, Data: []byte("{}")}); err != nil {
 				t.Fatal(err)
 			}
 			msg, err := answers.NextMsg(time.Second)
@@ -352,6 +378,7 @@ func TestTheWatchersSubmitAcrossAccountsOnTheShippedServer(t *testing.T) {
 				t.Fatalf("the %s submission from APP got no answer from TRUSTED: %v", src, err)
 			}
 		}
+		answered++
 		mu.Lock()
 		got := strings.Join(atGateway, "\n")
 		mu.Unlock()
@@ -359,8 +386,70 @@ func TestTheWatchersSubmitAcrossAccountsOnTheShippedServer(t *testing.T) {
 			t.Fatalf("the gateway received %q, want %q among it", got, want)
 		}
 	}
-	// The prober heard the answer on each source, which cross by design.
-	for range triageWatchersPrincipalSources {
+	// refused waits for the server's permissions violation on subject, which
+	// the server sends the client for a publish or a subscription its grants
+	// do not allow. kind is "publish" or "subscription".
+	refused := func(user string, violations <-chan error, kind, subject string) {
+		t.Helper()
+		want := "permissions violation for " + kind + ` to "` + subject + `"`
+		select {
+		case err := <-violations:
+			if !strings.Contains(strings.ToLower(err.Error()), want) {
+				t.Fatalf("%s: the server answered %v, want %s", user, err, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the server refused no %s on %s", user, kind, subject)
+		}
+	}
+
+	// Each principal's submissions cross and are answered, on each source of
+	// its own. Then, with the gateway's interest known to be in APP, it tries
+	// each source of the other principal, and the server refuses the publish
+	// and the subscription. One more submission of its own follows the
+	// refused publishes on the same connection and is answered, so the
+	// gateway has by then handled everything the connection sent before it.
+	const crossedReplyMark = ".crossed"
+	for i, s := range standIns {
+		violations := make(chan error, 16)
+		nc := connect(s.user, "t")
+		nc.SetErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			select {
+			case violations <- err:
+			default:
+			}
+		})
+		for j, src := range s.sources {
+			submit(nc, src, "id"+strconv.Itoa(i)+strconv.Itoa(j))
+		}
+		for k, other := range standIns {
+			if k == i {
+				continue
+			}
+			for _, src := range other.sources {
+				subject := "a2a.trigger." + src + ".submit"
+				if err := nc.PublishMsg(&nats.Msg{Subject: subject, Reply: "a2a.trigger.reply." + src + crossedReplyMark, Data: []byte("{}")}); err != nil {
+					t.Fatal(err)
+				}
+				flush(nc)
+				refused(s.user, violations, "publish", subject)
+				answers := "a2a.trigger.reply." + src + crossedReplyMark
+				if _, err := nc.Subscribe(answers, func(*nats.Msg) {}); err != nil {
+					t.Fatal(err)
+				}
+				flush(nc)
+				refused(s.user, violations, "subscription", answers)
+			}
+		}
+		submit(nc, s.sources[0], "after"+strconv.Itoa(i))
+		mu.Lock()
+		got := strings.Join(atGateway, "\n")
+		mu.Unlock()
+		if strings.Contains(got, crossedReplyMark) {
+			t.Fatalf("the gateway received a submission %s published on a source of the other principal: %q", s.user, got)
+		}
+	}
+	// The prober heard the answer to each submission, which cross by design.
+	for range answered {
 		select {
 		case <-proberSeen:
 		case <-time.After(5 * time.Second):

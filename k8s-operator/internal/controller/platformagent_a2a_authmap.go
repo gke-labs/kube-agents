@@ -174,7 +174,8 @@ type a2aAuthMapIdentity struct {
 	ServiceAccount string `json:"serviceAccount"`
 
 	// Audience is set only on an entry for an extra token audience (the
-	// agent-api-auth container's, triageWatchersIdentity): the callout keys
+	// agent-api-auth container's, triageWatchersIdentity, and the alert
+	// path's, alertWebhookIdentity): the callout keys
 	// its map on (serviceAccount, audience), and an entry without one
 	// matches the bus audience. Omitted elsewhere, so adding it changed no
 	// other entry's bytes.

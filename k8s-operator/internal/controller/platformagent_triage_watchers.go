@@ -24,36 +24,24 @@ import (
 // namespace: the separation is what is mounted where, which the tests beside
 // this file hold.
 //
-// The principal holds a third trigger source, alert-webhook, the alert path's
-// (docs/designs/inbound-alert-webhook.md): its submit subject and its reply
-// namespace, carried between APP and TRUSTED and denied to web as the
-// watchers' are. The A2A gateway's two trigger lists stay the watchers'
-// (triageWatchersGatewayEnv), so the gateway admits no event kind of that
-// source and takes no thread delivery from it.
+// The same switch renders the alert path's principal, alert-webhook, which is
+// apart from this one (platformagent_alert_webhook_principal.go). What the
+// two share is here: the subjects nats.conf carries between APP and TRUSTED
+// and denies to web (triageSwitchSubmitSubjects, triageSwitchReplySubjects),
+// and the callout's list of extra audiences (triageWatchersCalloutEnv).
 //
 // Off, nothing here renders, and the install renders as before.
 const (
 	// a2aTriageWatchersUser is the principal's NATS user.
 	a2aTriageWatchersUser = "triage-watchers"
-	// triageWatchersIdentityComment is the principal's comment text.
-	triageWatchersIdentityComment = "the gateway pod's agent-api-auth container (the event watcher and the\n" +
-		"drift detector), by the token for its own audience. Submits on its three\n" +
-		"trigger sources (the two watchers' and alert-webhook) and reads the\n" +
-		"answers. Nothing else."
 
-	// The two watchers' trigger sources, one per watcher, and the event
-	// kinds each submits (docs/designs/scheduling-on-profiles.md).
+	// The two trigger sources the principal holds, one per watcher, and the
+	// event kinds each submits (docs/designs/scheduling-on-profiles.md).
 	triageEventWatcherSource          = "event-watcher"
 	triageDriftDetectorSource         = "drift-detector"
 	triageEventWatcherKind            = "k8s-event"
 	triageEventWatcherCCCStockoutKind = "ccc-stockout"
 	triageDriftDetectorKind           = "gitops-drift"
-
-	// triageAlertWebhookSource is the alert path's trigger source
-	// (docs/designs/inbound-alert-webhook.md). The principal holds its submit
-	// subject and its reply namespace, and nothing else of it: no event kind
-	// and no thread source on the gateway.
-	triageAlertWebhookSource = "alert-webhook"
 
 	// triageWatchersBusTokenAudience is the audience the principal's token
 	// is minted for: reserved in the API package, so a CR volume projecting
@@ -76,6 +64,10 @@ const (
 	// beside A2A_TOKEN_AUDIENCE that key identity map entries of their own
 	// (a2a/cmd/authcallout, envExtraAudiences).
 	a2aCalloutExtraAudiencesEnvVar = "A2A_TOKEN_EXTRA_AUDIENCES"
+	// a2aCalloutExtraAudiencesSeparator joins that list. The callout splits
+	// it on a bare comma and trims nothing (parseExtraAudiences), and it
+	// refuses a padded item, so no space goes beside the comma.
+	a2aCalloutExtraAudiencesSeparator = ","
 
 	// a2aTriggerEventKindsEnvVar and a2aTriggerThreadSourcesEnvVar are the
 	// gateway's trigger ingress lists (a2a/gateway/config.go), comma
@@ -96,35 +88,40 @@ func triageWatcherSubmitEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 		h.Tuning.Triage.WatcherSubmit != nil && *h.Tuning.Triage.WatcherSubmit
 }
 
-// triageWatcherSources are the two watchers' trigger sources, in render
-// order: the sources the gateway's trigger lists name
-// (triageWatchersGatewayEnv).
+// triageWatcherSources are the principal's trigger sources, in render order.
 var triageWatcherSources = []string{triageEventWatcherSource, triageDriftDetectorSource}
-
-// triageWatchersPrincipalSources are the principal's trigger sources, in
-// render order: the two watchers', then the alert path's. The gateway's
-// trigger lists are not spelled from this list.
-var triageWatchersPrincipalSources = []string{triageEventWatcherSource, triageDriftDetectorSource, triageAlertWebhookSource}
 
 // triageWatchersSubmitSubjects are the principal's submit subjects, one per
 // source, and triageWatchersReplySubjects the reply namespaces it reads, in
-// the same order. The identity's grants, the nats.conf exports and imports
-// that carry them between APP and TRUSTED, and the web user's deny are all
-// spelled from these two lists.
+// the same order. The identity's grants are spelled from these two lists.
 func triageWatchersSubmitSubjects() []string {
-	out := make([]string, 0, len(triageWatchersPrincipalSources))
-	for _, src := range triageWatchersPrincipalSources {
+	out := make([]string, 0, len(triageWatcherSources))
+	for _, src := range triageWatcherSources {
 		out = append(out, "a2a.trigger."+src+".submit")
 	}
 	return out
 }
 
 func triageWatchersReplySubjects() []string {
-	out := make([]string, 0, len(triageWatchersPrincipalSources))
-	for _, src := range triageWatchersPrincipalSources {
+	out := make([]string, 0, len(triageWatcherSources))
+	for _, src := range triageWatcherSources {
 		out = append(out, "a2a.trigger.reply."+src+".>")
 	}
 	return out
+}
+
+// triageSwitchSubmitSubjects are the submit subjects the switch's two
+// principals publish in APP, triage-watchers' and then alert-webhook's, and
+// triageSwitchReplySubjects the reply namespaces they read, in the same
+// order. The nats.conf exports and imports that carry them between APP and
+// TRUSTED and the web user's deny are spelled from these two lists; each
+// principal's grants are spelled from its own subjects alone.
+func triageSwitchSubmitSubjects() []string {
+	return append(triageWatchersSubmitSubjects(), alertWebhookSubmitSubject)
+}
+
+func triageSwitchReplySubjects() []string {
+	return append(triageWatchersReplySubjects(), alertWebhookReplySubject)
 }
 
 // triageWatchersIdentity is the principal: submit on each source, and read
@@ -137,42 +134,43 @@ func triageWatchersIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aId
 	return a2aIdentity{
 		user: a2aTriageWatchersUser,
 		// APP, the runtime account: the gateway serves the trigger ingress
-		// in TRUSTED, and nats.conf carries exactly these submit subjects
-		// from APP to TRUSTED and exactly these reply namespaces back, with
+		// in TRUSTED, and nats.conf carries these submit subjects from APP
+		// to TRUSTED and these reply namespaces back, each by name, with
 		// the switch on (triageWatchersAppExportLines and the three beside it
-		// in platformagent_a2a_manifests.go). The grants below, not the
-		// account, are what bound it.
+		// in platformagent_a2a_manifests.go, which carry alert-webhook's
+		// too). The grants below, not the account, are what bound it.
 		account: a2aAccountApp,
 		auth:    a2aAuthCallout,
 		// The gateway pod's ServiceAccount, as agentIdentity's, under the
 		// audience only agent-api-auth mounts.
 		serviceAccount: a2aServiceAccountName(ns, gatewayServiceAccountName(agent)),
 		audience:       triageWatchersBusTokenAudience,
-		comment:        triageWatchersIdentityComment,
-		publish:        triageWatchersSubmitSubjects(),
-		subscribe:      triageWatchersReplySubjects(),
+		comment: "the gateway pod's agent-api-auth container (the event watcher and the\n" +
+			"drift detector), by the token for its own audience. Submits triage runs on\n" +
+			"its two trigger sources and reads the answers. Nothing else.",
+		publish:   triageWatchersSubmitSubjects(),
+		subscribe: triageWatchersReplySubjects(),
 	}
 }
 
 // withTriageWatchersBrowserDeny keeps the web user, the one other APP
 // principal whose grants reach a2a.trigger (its subscribe is a2a.>), off the
-// principal's submissions and answers, on each of its sources, once they are
+// submissions and answers of the switch's two principals once they are
 // published in APP: with the switch off they are not, and web renders as
 // before. Its password is handed to a browser (webIdentity).
 func withTriageWatchersBrowserDeny(agent *agentv1alpha1.PlatformAgent, id a2aIdentity) a2aIdentity {
 	if !triageWatcherSubmitEnabled(agent) {
 		return id
 	}
-	id.denySubscribe = append(slices.Clone(id.denySubscribe), triageWatchersSubmitSubjects()...)
-	id.denySubscribe = append(id.denySubscribe, triageWatchersReplySubjects()...)
+	id.denySubscribe = append(slices.Clone(id.denySubscribe), triageSwitchSubmitSubjects()...)
+	id.denySubscribe = append(id.denySubscribe, triageSwitchReplySubjects()...)
 	return id
 }
 
 // triageWatchersGatewayEnv is the A2A gateway's trigger ingress lists with the
 // switch on, and nothing with it off. The operator renders neither list
 // otherwise, so there is nothing to merge with. Both lists are the two
-// watchers': neither names the alert-webhook source, which the principal
-// holds (triageWatchersPrincipalSources).
+// watchers': neither names the alert-webhook source.
 func triageWatchersGatewayEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	if !triageWatcherSubmitEnabled(agent) {
 		return nil
@@ -189,12 +187,17 @@ func triageWatchersGatewayEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVa
 }
 
 // triageWatchersCalloutEnv has the callout accept the agent-api-auth audience
-// with the switch on, and is nothing with it off.
+// and the alert-webhook audience with the switch on, and is nothing with it
+// off. Both values are constants of the API package that name the bus: the
+// callout cannot tell an audience of the API server's own from another
+// (authcallout.NewTokenValidator), so no value of this list comes from the
+// CR.
 func triageWatchersCalloutEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	if !triageWatcherSubmitEnabled(agent) {
 		return nil
 	}
-	return []corev1.EnvVar{{Name: a2aCalloutExtraAudiencesEnvVar, Value: triageWatchersBusTokenAudience}}
+	audiences := []string{triageWatchersBusTokenAudience, alertWebhookBusTokenAudience}
+	return []corev1.EnvVar{{Name: a2aCalloutExtraAudiencesEnvVar, Value: strings.Join(audiences, a2aCalloutExtraAudiencesSeparator)}}
 }
 
 // buildTriageWatchersBusTokenVolume projects the principal's token. Mounted

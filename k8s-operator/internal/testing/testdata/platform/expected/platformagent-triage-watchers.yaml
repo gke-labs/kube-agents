@@ -3421,7 +3421,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "92258049eada0445",
+      "version": "8db22e9e643c72ff",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3573,12 +3573,24 @@ data:
           "grants": {
             "publish": [
               "a2a.trigger.event-watcher.submit",
-              "a2a.trigger.drift-detector.submit",
-              "a2a.trigger.alert-webhook.submit"
+              "a2a.trigger.drift-detector.submit"
             ],
             "subscribe": [
               "a2a.trigger.reply.event-watcher.>",
-              "a2a.trigger.reply.drift-detector.>",
+              "a2a.trigger.reply.drift-detector.>"
+            ]
+          }
+        },
+        {
+          "serviceAccount": "system:serviceaccount:kubeagents-system:platformagent-gateway-agent",
+          "audience": "a2a-bus-alert-webhook",
+          "user": "alert-webhook",
+          "account": "APP",
+          "grants": {
+            "publish": [
+              "a2a.trigger.alert-webhook.submit"
+            ],
+            "subscribe": [
               "a2a.trigger.reply.alert-webhook.>"
             ]
           }
@@ -3766,7 +3778,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 92258049eada0445
+    kubeagents.x-k8s.io/a2a-authmap-version: 8db22e9e643c72ff
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4001,7 +4013,7 @@ spec:
                   key: xkey-seed
                   name: platformagent-a2a-callout-keys
             - name: A2A_TOKEN_EXTRA_AUDIENCES
-              value: a2a-bus-agent-api-auth
+              value: a2a-bus-agent-api-auth,a2a-bus-alert-webhook
             - name: A2A_TIERS_FILE
               value: /etc/a2a-tiers/tiers.json
           image: ghcr.io/gke-labs/kube-agents/a2a-authcallout:latest

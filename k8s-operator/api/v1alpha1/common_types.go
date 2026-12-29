@@ -53,6 +53,17 @@ const (
 	// principal.
 	A2AAgentAPIAuthBusTokenAudience = "a2a-bus-agent-api-auth" // #nosec G101 -- Token audience name, not a credential
 
+	// A2AAlertWebhookBusTokenAudience is the bus audience reserved for the
+	// alert-webhook principal, the trigger source of the alert path
+	// (docs/designs/inbound-alert-webhook.md). The callout maps a token for
+	// it, on the gateway pod's ServiceAccount, to an entry of its own, apart
+	// from the agent's and from triage-watchers'. The operator maps it and
+	// has the callout accept it only with
+	// spec.harness.tuning.triage.watcherSubmit on, and projects it into no
+	// container. Reserved like A2ABusTokenAudience (BusCredentialRoutes
+	// below) so no CR volume projects it either.
+	A2AAlertWebhookBusTokenAudience = "a2a-bus-alert-webhook" // #nosec G101 -- Token audience name, not a credential
+
 	// WatcherTokenAudience is the audience the gateway's watchers present to
 	// the credential proxy for the watcher role.
 	WatcherTokenAudience = "kubeagents-credential-proxy-watcher" // #nosec G101 -- Token audience name, not a credential
@@ -499,6 +510,11 @@ const (
 	// A2AAgentAPIAuthBusTokenAudience: a bus token for the principal the
 	// callout maps to the agent-api-auth container alone.
 	BusCredentialRouteAgentAPIAuthAudience BusCredentialRouteKind = "agent-api-auth-audience" // #nosec G101 -- route kind name, not a credential
+	// BusCredentialRouteAlertWebhookAudience is a projected
+	// serviceAccountToken source whose audience is
+	// A2AAlertWebhookBusTokenAudience: a bus token for the alert-webhook
+	// principal, which the operator projects into no container.
+	BusCredentialRouteAlertWebhookAudience BusCredentialRouteKind = "alert-webhook-audience" // #nosec G101 -- route kind name, not a credential
 	// BusCredentialRouteSecret is a volume that mounts a Secret with the name of
 	// one that the operator writes for its own workloads
 	// (IsOperatorCredentialSecretName: the bus credentials and the inference
@@ -531,7 +547,8 @@ const BusCredentialRouteVolumeSource = -1
 // controller).
 //
 // Two routes. A projected serviceAccountToken for A2ABusTokenAudience (or
-// A2AAgentAPIAuthBusTokenAudience, the agent-api-auth container's own) is the
+// A2AAgentAPIAuthBusTokenAudience, the agent-api-auth container's own, or
+// A2AAlertWebhookBusTokenAudience, the alert-webhook principal's) is the
 // token the platform-agent container presents, minted for the pod's
 // ServiceAccount, so the name on the volume changes nothing about what the
 // callout sees. The Secrets in A2ACredentialSecretNames need no token minting
@@ -587,6 +604,8 @@ func BusCredentialRoutes(v corev1.Volume) []BusCredentialRoute {
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteWatcherAudience, Source: i})
 				case A2AAgentAPIAuthBusTokenAudience:
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteAgentAPIAuthAudience, Source: i})
+				case A2AAlertWebhookBusTokenAudience:
+					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteAlertWebhookAudience, Source: i})
 				}
 			}
 			if src.Secret != nil && IsOperatorCredentialSecretName(src.Secret.Name) {
@@ -1455,28 +1474,35 @@ type TriageTuning struct {
 	// principal of their own, triage-watchers. The watchers in this release do
 	// not submit yet, so turning it on changes no triage behaviour. Set
 	// through the chart, the same value also renders the triage AgentProfile
-	// those runs go to. The principal also holds the trigger source
-	// alert-webhook, and the gateway admits no event kind of that source. Off
-	// when unset or false, which renders the install as before.
+	// those runs go to. The same switch provisions a second bus principal,
+	// alert-webhook, for the trigger source alert-webhook: its token is
+	// mounted in no container, nothing submits on the source, and the gateway
+	// admits no event kind of it. Off when unset or false, which renders the
+	// install as before.
 	//
 	// On, the operator projects a ServiceAccount token for the bus audience
-	// a2a-bus-agent-api-auth into agent-api-auth and no other container, maps
-	// it in the auth callout to triage-watchers (publish on the trigger submit
-	// subjects of three sources, the two watchers' and alert-webhook,
-	// subscribe on their reply subjects, nothing else), has the callout accept
-	// that audience, admits the event kinds event-watcher/k8s-event,
+	// a2a-bus-agent-api-auth into agent-api-auth and no other container, and
+	// maps it in the auth callout to triage-watchers (publish on the two
+	// watchers' trigger submit subjects, subscribe on their reply subjects,
+	// nothing else). It maps the bus audience a2a-bus-alert-webhook, on the
+	// same ServiceAccount, to alert-webhook (publish on
+	// a2a.trigger.alert-webhook.submit, subscribe on
+	// a2a.trigger.reply.alert-webhook.>, nothing else), and projects a token
+	// for it into no container. It has the callout accept both audiences,
+	// admits the event kinds event-watcher/k8s-event,
 	// event-watcher/ccc-stockout and drift-detector/gitops-drift and thread
 	// delivery from the two watchers' sources on the gateway, and sets
 	// TRIAGE_SUBMIT on agent-api-auth. A change rolls the gateway pod, the A2A
 	// gateway, the auth callout and the A2A bus (its nats.conf gains or loses
-	// the principal's stream crossings).
+	// the two principals' stream crossings).
 	//
 	// The chart's triage profile (platformAgent.harness.tuning.triage.watcherSubmit)
 	// runs the cluster profile's persona at the unattended tier alone, and
 	// the gateway takes a run on it only from the event-watcher/k8s-event,
 	// event-watcher/ccc-stockout and drift-detector/gitops-drift triggers.
 	// The operator renders no AgentProfile, so the field set on the
-	// PlatformAgent outside the chart provisions the principal and no profile.
+	// PlatformAgent outside the chart provisions the two principals and no
+	// profile.
 	//
 	// The auth callout must be at the release that keys its identity map on
 	// audience before this is turned on: an older one refuses the map. Turn
@@ -1877,8 +1903,8 @@ type DeploymentSpec struct {
 
 	// SidecarVolumes specifies custom volumes to mount for the sidecar containers.
 	// An entry is refused at admission if it takes a reserved volume name, or if
-	// its source is a ServiceAccount token projection for the "a2a-bus" or
-	// "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
+	// its source is a ServiceAccount token projection for the "a2a-bus",
+	// "a2a-bus-agent-api-auth" or "a2a-bus-alert-webhook" audience, or a reference to a Secret with the name of one that the
 	// operator writes for its own workloads (the A2A bus credentials, the
 	// inference gateway's caller keys), as either a secret volume or a
 	// projected secret source. The
@@ -1901,8 +1927,8 @@ type DeploymentSpec struct {
 
 	// ExtraVolumes specifies custom volumes to mount for the main container.
 	// The same reserved names and reserved sources as SidecarVolumes are refused
-	// at admission -- a ServiceAccount token projection for the "a2a-bus" or
-	// "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
+	// at admission -- a ServiceAccount token projection for the "a2a-bus",
+	// "a2a-bus-agent-api-auth" or "a2a-bus-alert-webhook" audience, or a reference to a Secret with the name of one that the
 	// operator writes for its own workloads (the A2A bus credentials, the
 	// inference gateway's caller keys) -- and dropped from the render on an
 	// install running the A2A surface.

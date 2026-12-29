@@ -1841,8 +1841,9 @@ func a2aMemoryProjectImportLines() string {
 	return fmt.Sprintf("      { service: { account: APP, subject: %q } }\n", a2aMemoryProjectSubject)
 }
 
-// The triage-watchers principal's cross-account plumbing
-// (platformagent_triage_watchers.go), with
+// The cross-account plumbing of the triage-watchers principal and of the
+// alert-webhook principal (triageSwitchSubmitSubjects and
+// triageSwitchReplySubjects in platformagent_triage_watchers.go), with
 // spec.harness.tuning.triage.watcherSubmit on, and "" with it off, so an
 // install without it renders nats.conf byte for byte as before. The cap verifier's pair is the precedent, and these follow it
 // exactly: a request APP publishes is APP's stream export to TRUSTED,
@@ -1863,7 +1864,7 @@ func triageWatchersAppExportLines(agent *agentv1alpha1.PlatformAgent) string {
 		return ""
 	}
 	var b strings.Builder
-	for _, subject := range triageWatchersSubmitSubjects() {
+	for _, subject := range triageSwitchSubmitSubjects() {
 		fmt.Fprintf(&b, "      { stream: %q, accounts: [ TRUSTED ] }\n", subject)
 	}
 	return b.String()
@@ -1874,7 +1875,7 @@ func triageWatchersTrustedImportLines(agent *agentv1alpha1.PlatformAgent) string
 		return ""
 	}
 	var b strings.Builder
-	for _, subject := range triageWatchersSubmitSubjects() {
+	for _, subject := range triageSwitchSubmitSubjects() {
 		fmt.Fprintf(&b, "      { stream: { account: APP, subject: %q } }\n", subject)
 	}
 	return b.String()
@@ -1887,7 +1888,7 @@ func triageWatchersTrustedExportLines(agent *agentv1alpha1.PlatformAgent) string
 		return ""
 	}
 	var b strings.Builder
-	for _, subject := range triageWatchersReplySubjects() {
+	for _, subject := range triageSwitchReplySubjects() {
 		fmt.Fprintf(&b, "      { stream: %q, accounts: [ APP ] }\n", subject)
 	}
 	return b.String()
@@ -1898,7 +1899,7 @@ func triageWatchersAppImportLines(agent *agentv1alpha1.PlatformAgent) string {
 		return ""
 	}
 	var b strings.Builder
-	for _, subject := range triageWatchersReplySubjects() {
+	for _, subject := range triageSwitchReplySubjects() {
 		fmt.Fprintf(&b, "      { stream: { account: TRUSTED, subject: %q } }\n", subject)
 	}
 	return b.String()

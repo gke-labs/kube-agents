@@ -283,10 +283,11 @@ func TestAgentsGolden(t *testing.T) {
 			// spec.harness.tuning.triage.watcherSubmit on. Diff this against
 			// platformagent-tagged.yaml and the whole of what the field renders
 			// is the agent-api-auth container's bus token, CA and env on the
-			// gateway pod, the triage-watchers identity map entry, the
-			// callout's extra audience, nats.conf's six stream crossings
-			// between APP and TRUSTED for the principal's submit and reply
-			// subjects (the two watchers' sources and alert-webhook), and
+			// gateway pod, the triage-watchers and alert-webhook identity map
+			// entries, the callout's two extra audiences, nats.conf's six
+			// stream crossings between APP and TRUSTED for the two principals'
+			// submit and reply subjects (the two watchers' sources and
+			// alert-webhook), and
 			// those subjects on the web user's deny list (the
 			// A2A gateway's two trigger lists
 			// are not in a first-pass render). Off, every other golden stays

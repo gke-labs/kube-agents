@@ -122,8 +122,8 @@ const a2aIdentityMapSchemaAnnotation = "a2a.kubeagents.x-k8s.io/identity-map-sch
 //	     even where its image reference doesn't change
 //	11 -> adds audience (an entry for an extra token audience, keyed on
 //	     (serviceAccount, audience): the agent-api-auth container's
-//	     triage-watchers, rendered only with
-//	     spec.harness.tuning.triage.watcherSubmit on); a callout from
+//	     triage-watchers and the alert path's alert-webhook, rendered only
+//	     with spec.harness.tuning.triage.watcherSubmit on); a callout from
 //	     before it refuses an entry that carries it
 const a2aIdentityMapSchema = "11"
 
@@ -395,7 +395,8 @@ func a2aStripCABundleMountPath(mounts []corev1.VolumeMount) []corev1.VolumeMount
 func a2aHasBusCredentialRoute(v corev1.Volume) bool {
 	for _, route := range agentv1alpha1.BusCredentialRoutes(v) {
 		switch route.Kind {
-		case agentv1alpha1.BusCredentialRouteAudience, agentv1alpha1.BusCredentialRouteAgentAPIAuthAudience, agentv1alpha1.BusCredentialRouteSecret:
+		case agentv1alpha1.BusCredentialRouteAudience, agentv1alpha1.BusCredentialRouteAgentAPIAuthAudience,
+			agentv1alpha1.BusCredentialRouteAlertWebhookAudience, agentv1alpha1.BusCredentialRouteSecret:
 			return true
 		}
 	}
@@ -819,7 +820,8 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 						// callout writes nothing - it needs to enter its cwd,
 						// not write to it.
 						WorkingDir: "/",
-						// The agent-api-auth audience is last, and only with
+						// The extra audiences (agent-api-auth's and
+						// alert-webhook's, one variable) are last, and only with
 						// spec.harness.tuning.triage.watcherSubmit on
 						// (triageWatchersCalloutEnv), so an install that
 						// leaves it off renders the callout it had.

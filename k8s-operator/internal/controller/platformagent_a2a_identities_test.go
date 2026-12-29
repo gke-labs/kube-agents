@@ -86,6 +86,11 @@ func TestEveryPrincipalMaySubscribeToItsOwnInbox(t *testing.T) {
 			// TestTheTriageWatchersEntryHoldsTheSubmitGrantsAlone.
 			continue
 		}
+		if id.user == a2aAlertWebhookUser {
+			// The same: its submissions are answered in the trigger reply
+			// namespace, pinned in the same test.
+			continue
+		}
 		if !slices.Contains(id.subscribe, want) {
 			t.Errorf("%s: subscribe list lacks %q; every reply it waits on would time out", id.user, want)
 		}
