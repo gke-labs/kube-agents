@@ -11,7 +11,7 @@ request or discussion for it, and do not use the feedback form, which files a pu
 A report is easier to act on when it names the release or commit, the component, the steps that
 reproduce the problem, and the impact you expect. A vulnerability in kube-agents' own code is
 handled through Google's vulnerability process (g.co/vulnz) and published as a GitHub Security
-Advisory; one in a third-party component of an image follows
+Advisory, unless a maintainer's fix meets the [public track](#public-track); one in a third-party component of an image follows
 [Remediation targets](#remediation-targets).
 [Security & IAM](https://kubeagents.dev/reference/security-and-iam/) sets out what
 the agent is and is not permitted to do; a way around one of those limits is a vulnerability.
@@ -44,8 +44,7 @@ Nothing about the flaw goes in a public issue, pull request, commit message or d
 
 Use a normal pull request when all of these are true:
 
-- Exploiting it needs access that Security & IAM already treats as equivalent, such as permission to create an `AgentPlugin`, cluster admin, or write access to the `PlatformAgent`.
-- Or the change is hardening with no known way to exploit it on its own.
+- Exploiting it needs access that Security & IAM already treats as equivalent, such as permission to create an `AgentPlugin`, cluster admin, or write access to the `PlatformAgent`, or the change is hardening with no known way to exploit it on its own.
 - The impact is Medium or lower.
 
 The title, description and commit messages say what the change does, not what was possible before it.
