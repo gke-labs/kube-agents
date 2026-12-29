@@ -32,6 +32,11 @@ import (
 const (
 	envGatewayTurns = "WEB_CONSOLE_GATEWAY_TURNS"
 	envNATSURL      = "NATS_URL"
+	// agentAPIGatewayTurnsDetail is what the console's agent API reads
+	// (status, scope, Hermes version) report while the console door is on:
+	// the chart then gives the console no agent API address, so they are
+	// not made.
+	agentAPIGatewayTurnsDetail = "agent API not available with gateway turns: the console does not use it"
 	// consoleDoorBusUser is the web console's bus principal, the inbox it
 	// owns (_INBOX.web-console.>).
 	consoleDoorBusUser = "web-console"

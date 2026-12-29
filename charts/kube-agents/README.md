@@ -781,7 +781,14 @@ gateway, four at most), `ingressFrom` (the namespaces the ingress gateway's
 pods run in, four at most) and `gatewayAuthenticates: true`, all required, an
 optional `identityToken`, and an optional `signOutUrl` (a path or `https://`
 URL with no `$`, which the page's "Sign out" link opens, carried as
-`GATEWAY_SIGN_OUT_URL`). With the block the NetworkPolicy admits pods in the named
+`GATEWAY_SIGN_OUT_URL`). `adminSubjects`, carried as `GATEWAY_ADMIN_SUBJECTS`
+(a JSON list), names the verified token subjects that may use the
+configuration routes through the ingress gateway; the render refuses it
+without `identityToken`. `enforceTokenMaxLifetime`
+and `refuseStaleKeys`, both `false` by default, render
+`GATEWAY_ENFORCE_TOKEN_MAX_LIFETIME` and `GATEWAY_REFUSE_STALE_KEYS` only when
+`true`; with `enforceTokenMaxLifetime` the console's `identityToken` also keeps
+`maxLifetimeSeconds`. With the block the NetworkPolicy admits pods in the named
 namespaces that carry the label `kubeagents.x-k8s.io/console-ingress: "true"`
 on port 8080, the Deployment carries the hosts as `GATEWAY_HOSTS` and the
 `identityToken` block as `GATEWAY_IDENTITY_TOKEN`, its strategy is `Recreate`,
