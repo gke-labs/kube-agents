@@ -25,6 +25,10 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
+// agentPluginAgentSecretSuffix ends the name of a PlatformAgent's own Secret,
+// <agent name>-secrets, which an AgentPlugin secretKeyRef may not name.
+const agentPluginAgentSecretSuffix = "-secrets" // #nosec G101 -- Secret name suffix, not a credential
+
 // agentPluginDisallowedEnvPrefixes names prefixes reserved for the runtime,
 // dynamic linker, Python interpreter, or operator-managed control surfaces.
 // Custom plugins pass their own credentials and settings under plugin-specific
@@ -111,16 +115,17 @@ func isAgentPluginReservedSecretName(agent *agentv1alpha1.PlatformAgent, secretN
 	if secretName == "" {
 		return false
 	}
-	if agentv1alpha1.IsOperatorSecretName(secretName) ||
-		agentv1alpha1.IsOperatorCredentialSecretName(secretName) ||
-		agentv1alpha1.IsInferenceKeySecretName(secretName) {
+	// IsOperatorSecretName reads every form of OperatorSecretNameForms, so it
+	// covers IsOperatorCredentialSecretName and IsInferenceKeySecretName, which
+	// read subsets of the same list.
+	if agentv1alpha1.IsOperatorSecretName(secretName) {
 		return true
 	}
 	if secretName == defaultPlatformAgentSecrets {
 		return true
 	}
 	if agent != nil {
-		if agent.Name != "" && secretName == agent.Name+"-secrets" {
+		if agent.Name != "" && secretName == agent.Name+agentPluginAgentSecretSuffix {
 			return true
 		}
 		if h := agent.Spec.Harness; h != nil && h.Hermes != nil {
