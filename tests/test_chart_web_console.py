@@ -594,6 +594,31 @@ class WebConsoleGatewayIdentityTest(unittest.TestCase):
         )
         self.assertEqual(sorted(console), ["audiences", "header", "issuer", "jwksUri", "requiredClaims"])
 
+    def test_max_lifetime_reaches_the_console_only_with_enforce_token_max_lifetime(self) -> None:
+        lifetime = ("--set", "webConsole.gateway.identityToken.maxLifetimeSeconds=600")
+        _, console = self._cr_and_env(*lifetime)
+        self.assertNotIn("maxLifetimeSeconds", console)
+        _, console = self._cr_and_env(*lifetime, "--set", "webConsole.gateway.enforceTokenMaxLifetime=false")
+        self.assertNotIn("maxLifetimeSeconds", console)
+        _, console = self._cr_and_env(*lifetime, "--set", "webConsole.gateway.enforceTokenMaxLifetime=true")
+        self.assertEqual(console["maxLifetimeSeconds"], 600)
+
+    def test_the_two_identity_switches_render_only_when_true(self) -> None:
+        switches = {
+            "enforceTokenMaxLifetime": "GATEWAY_ENFORCE_TOKEN_MAX_LIFETIME",
+            "refuseStaleKeys": "GATEWAY_REFUSE_STALE_KEYS",
+        }
+        env = WebConsoleRenderTest()._console_env(WebConsoleRenderTest()._render(*self._BASE))
+        for name in switches.values():
+            self.assertNotIn(name, env)
+        for value, key in switches.items():
+            off = WebConsoleRenderTest()._console_env(WebConsoleRenderTest()._render(*self._BASE, "--set", f"webConsole.gateway.{value}=false"))
+            self.assertNotIn(key, off)
+            on = WebConsoleRenderTest()._console_env(WebConsoleRenderTest()._render(*self._BASE, "--set", f"webConsole.gateway.{value}=true"))
+            self.assertEqual(on[key], "true")
+            for other in set(switches.values()) - {key}:
+                self.assertNotIn(other, on)
+
     def test_without_a_gateway_audience_the_consoles_audiences_are_used(self) -> None:
         cr, _ = self._cr_and_env()
         self.assertEqual(cr["spec"]["integration"]["console"]["identityToken"]["audiences"], ["kube-agents-console"])

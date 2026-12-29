@@ -92,8 +92,13 @@ the text is parsed here and anything else is refused with the reason.
 {{- if $gateway }}
 {{- with $gateway.identityToken }}
 {{- $identityToken = deepCopy . }}
-{{- /* The gateway's own key (#9208), which the console doesn't read. */}}
+{{- /* The gateway's own keys (#9208), which the console doesn't read.
+       maxLifetimeSeconds reaches the console only with
+       enforceTokenMaxLifetime on, which makes the console apply it. */}}
 {{- $_ := unset $identityToken "gatewayAudiences" }}
+{{- if not $gateway.enforceTokenMaxLifetime }}
+{{- $_ := unset $identityToken "maxLifetimeSeconds" }}
+{{- end }}
 {{- if hasKey . "jwks" }}
 {{- if not (kindIs "string" .jwks) }}
 {{- fail "webConsole.gateway.identityToken.jwks must be text: the issuer's key set document as one JSON string, for example jwks: '{\"keys\":[...]}'. Written as YAML, a key's members n and y are read as booleans and the key is lost" }}
@@ -202,6 +207,16 @@ spec:
             {{- with ($gateway | default dict).adminSubjects }}
             - name: GATEWAY_ADMIN_SUBJECTS
               value: {{ toJson . | quote }}
+            {{- end }}
+            {{- /* Set only when on; unset, the console sets no bound on a
+                   token's life and keeps using a key set it cannot refetch. */}}
+            {{- if ($gateway | default dict).enforceTokenMaxLifetime }}
+            - name: GATEWAY_ENFORCE_TOKEN_MAX_LIFETIME
+              value: "true"
+            {{- end }}
+            {{- if ($gateway | default dict).refuseStaleKeys }}
+            - name: GATEWAY_REFUSE_STALE_KEYS
+              value: "true"
             {{- end }}
             {{- /* Where the page's "Sign out" link goes; unset shows no link. */}}
             {{- with ($gateway | default dict).signOutUrl }}
