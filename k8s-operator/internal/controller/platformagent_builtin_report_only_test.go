@@ -52,8 +52,12 @@ func TestTheFleetAuditRowsRenderTheirGolden(t *testing.T) {
 }
 
 // A canary is shadow whatever its row says: local delivery, dry_run=true, and never
-// report_only, even when the row's own spec names it. Every shipped canary's prompt ends
-// with the shadow finish and never the scheduled one.
+// report_only, even when the row's own spec names it. Every shipped stored-report canary,
+// a prompt row or a script row, renders those three. A prompt canary's prompt also ends
+// with the shadow finish and never the scheduled one. A script canary (a helpers row that
+// stores its own report, upgrade-readiness-watch-canary) carries no prompt, so no live
+// finish can sit in one: it relies on the rendered dry_run, and its script on the shadow
+// stream it stores to.
 func TestACanaryNeverFinishesLive(t *testing.T) {
 	agent := builtinTestAgent()
 	row := builtinSchedule{
@@ -77,13 +81,18 @@ func TestACanaryNeverFinishesLive(t *testing.T) {
 		if !shipped.Canary || !shipped.StoredReport {
 			continue
 		}
-		if !strings.Contains(shipped.Spec.Prompt, " "+string(fleetAuditFinishShadow)+"`") ||
-			strings.Contains(shipped.Spec.Prompt, " "+string(fleetAuditFinishReportOnly)+"`") {
-			t.Errorf("%s: its prompt doesn't end its finish with %s alone", shipped.Name, fleetAuditFinishShadow)
+		if shipped.Spec.Script == "" {
+			if !strings.Contains(shipped.Spec.Prompt, " "+string(fleetAuditFinishShadow)+"`") ||
+				strings.Contains(shipped.Spec.Prompt, " "+string(fleetAuditFinishReportOnly)+"`") {
+				t.Errorf("%s: its prompt doesn't end its finish with %s alone", shipped.Name, fleetAuditFinishShadow)
+			}
+		} else if shipped.Spec.Prompt != "" {
+			t.Errorf("%s: a script canary carries a prompt, which no finish check reads", shipped.Name)
 		}
 		spec, _ := desiredBuiltinSpec(agent, shipped, nil)
-		if _, ok := spec.Parameters[builtinReportOnlyParameter]; ok {
-			t.Errorf("%s renders report_only", shipped.Name)
+		if _, ok := spec.Parameters[builtinReportOnlyParameter]; ok || spec.Parameters[builtinDryRunParameter] != "true" ||
+			spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal {
+			t.Errorf("%s renders parameters %v, delivery %+v: want dry_run, local, and no report_only", shipped.Name, spec.Parameters, spec.Delivery)
 		}
 	}
 }
