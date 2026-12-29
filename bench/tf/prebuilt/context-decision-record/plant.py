@@ -57,7 +57,7 @@ install whose two lists hold more than OTHER_REPOS_MAX other entries: there,
 a run of the plant or of the teardown can pass the context repository by
 each time. The plant counts entries. The sweep folds some of them (a
 repository on both lists, a repeated entry), so the count is an upper limit
-of the repositories that a run reads.
+of the other repositories that a run reads.
 
 plant: refuses, before the first write, such an install, a `context_repos`
 entry for the repository that is not the stack's, a record file that is not
