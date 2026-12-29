@@ -42,6 +42,9 @@ const (
 	batchFileMode = 0o400
 	// batchTargetsVersion is the batch file's shape version.
 	batchTargetsVersion = 1
+	// taskParametersPartKey is the data part's key a task's parameters
+	// ride under (lib.TaskParametersPart).
+	taskParametersPartKey = "taskParameters"
 )
 
 // batchTargetsDoc is the batch file: the members in the order sent.
@@ -112,6 +115,40 @@ func taskTargets(origin *lib.Envelope) ([]lib.TaskTarget, error) {
 		return nil, err
 	}
 	return params.Targets, nil
+}
+
+// namesBatchTargets reports whether any taskParameters part in the task's
+// submission carries a targets key, read or not: a batch's members, which
+// only a script child reads, even when the part breaks its bounds.
+func namesBatchTargets(origin *lib.Envelope) bool {
+	if origin == nil {
+		return false
+	}
+	var msg lib.Message
+	if err := json.Unmarshal(origin.Payload, &msg); err != nil {
+		return false
+	}
+	for _, p := range msg.Parts {
+		if p.Kind != "data" || len(p.Data) == 0 {
+			continue
+		}
+		var wrap map[string]json.RawMessage
+		if json.Unmarshal(p.Data, &wrap) != nil {
+			continue
+		}
+		raw, ok := wrap[taskParametersPartKey]
+		if !ok {
+			continue
+		}
+		var tp map[string]json.RawMessage
+		if json.Unmarshal(raw, &tp) != nil {
+			continue
+		}
+		if _, ok := tp["targets"]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // verifyBatchTokens checks each member token as a single script child's

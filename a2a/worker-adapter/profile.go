@@ -794,12 +794,11 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 		// worker refuse more, and an authority block that can't be read is
 		// refused too.
 		from, script, err := scriptMarker(h)
-		targets, _ := taskTargets(h.origin)
 		switch {
 		case len(h.proxyTokens) > 0:
 			plan.scriptRefusal = "the confirm carries a batch's per-member cluster credentials but no script, and only a script reads a batch"
 			cfg.Logger.Warn("refusing a model turn for a confirm carrying per-member cluster credentials")
-		case len(targets) > 0:
+		case namesBatchTargets(h.origin):
 			// A batch's members are a script child's to read; a model turn
 			// would read only the one cluster its credential names.
 			plan.scriptRefusal = "the task names a batch's members, and only a script reads a batch"
