@@ -326,7 +326,7 @@ MUTATIONS: list[Mutation] = [
         'agents/platform/scripts/task_confinement.py',
         ('        name == GCLOUD_SINGLE_ZONE_FLAG\n',
          '        name in GCLOUD_PLURAL_LOCATION_FLAGS\n'),
-        'test_A3_a_cluster_task_names_one_location_at_a_time',
+        'test_A3_a_zones_flag_may_name_the_one_zone_a_zone_flag_would',
         'admit a --regions naming the zonal target\'s own location as if it were --zones, so the plural refusal no longer holds for --regions',
     ),
     Mutation(
