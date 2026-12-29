@@ -846,6 +846,9 @@ DELEGATE_BATCH_MAX = 16
 # a2a/lib/payload.go), else one, which is what an absent field means. The
 # cursor carries whatever the rounds don't reach to the next tick.
 DEFAULT_ROUNDS = 1
+# The end of the script's own bound, unix seconds, which the worker passes to
+# every script (a2a/worker-adapter, #11251) and kills it at.
+SCRIPT_DEADLINE_ENV = "KA_SCRIPT_DEADLINE"
 DELEGATE_ROUNDS_CEILING = 16
 # The child end the delegate client reports for a child that finished, and the
 # one this parent gives a child that finished without a readable part.
@@ -3022,6 +3025,20 @@ def round_count(targets: object) -> int:
     return DEFAULT_ROUNDS
 
 
+def script_bound_seconds(started_at: float) -> float:
+    """The round gate's bound for a tick that started at `started_at` (unix
+    seconds): the tick's own budget, held to the worker's kill. The worker
+    passes that as KA_SCRIPT_DEADLINE, unix seconds floored (#11251), and
+    without it the gate could plan a round past the kill. A missing or
+    malformed value leaves the budget; one already past gives no time."""
+    raw = os.environ.get(SCRIPT_DEADLINE_ENV, "")
+    try:
+        end = int(raw)
+    except ValueError:
+        return float(TICK_BUDGET_SECONDS)
+    return float(max(0.0, min(TICK_BUDGET_SECONDS, end - started_at)))
+
+
 def delegated_listing(targets: object) -> DelegatedListing:
     """The sweep window's clusters and the page's unlisted projects. The
     gateway applied the scope's exclusions before cutting the window. No sweep
@@ -3435,7 +3452,8 @@ def delegated_sweep(
         raise DelegateUnavailable(f"the gateway does not advertise {CHILD_SCRIPT} children on {CHILD_PROFILE}")
 
     store = LedgerCursorStore(ledger)
-    gate = delegate_client.RoundGate(TICK_BUDGET_SECONDS, started=deadline - TICK_BUDGET_SECONDS)
+    started = deadline - TICK_BUDGET_SECONDS
+    gate = delegate_client.RoundGate(script_bound_seconds(time.time() - (time.monotonic() - started)), started=started)
     # A window that rotates (fewer clusters than the count) passes the count
     # as sweep_plan's total, so a cluster's stamp outlives its days outside
     # the window.

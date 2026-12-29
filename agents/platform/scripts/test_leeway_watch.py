@@ -4717,6 +4717,17 @@ class DelegatedSweepTests(unittest.TestCase):
         self.assertEqual([2, 2, 1], [len(r) for r in everyone.rounds])
         self.assertEqual(set(clusters), set(everyone.asked()))
 
+    def test_a_kill_too_close_for_a_round_starts_none(self) -> None:
+        # The worker kills the script in a minute: less than one wave, so the
+        # gate starts no round, and nothing is read or failed.
+        clusters = [C1, C2]
+        fake = FakeDelegate(delegate_targets(clusters), {c: ("completed", child_ok(c)) for c in clusters})
+        with mock.patch.dict(os.environ, {watch.SCRIPT_DEADLINE_ENV: str(int(time.time()) + 60)}):
+            out = self.run_tick(fake)
+        self.assertEqual([], fake.asked())
+        self.assertEqual("0 of 2 clusters read — 2 not reached (left for a later run)", self.ledger()[watch.SCAN_ERRORS_KEY]["p1"])
+        self.assertNotIn("couldn't read", out)
+
     def test_rounds_the_gate_holds_back_are_not_reached_not_failed(self) -> None:
         # The gateway grants rounds by count; a slow round uses up the run's
         # time, and the gate starts no round whose estimate passes the reserve.
@@ -5022,6 +5033,25 @@ class ChildPartTests(unittest.TestCase):
                 found = re.search(rf"^const {name} = (\d+)$", (repo / path).read_text(), re.M)
                 self.assertIsNotNone(found, f"{name} not found in {path}")
                 self.assertEqual(int(found.group(1)), ours)
+
+    def test_the_gates_bound_is_the_budget_held_to_the_workers_kill(self) -> None:
+        start = 1_800_000_000.0
+        cases = (
+            (None, watch.TICK_BUDGET_SECONDS),
+            ("", watch.TICK_BUDGET_SECONDS),
+            ("soon", watch.TICK_BUDGET_SECONDS),
+            ("1.5e9", watch.TICK_BUDGET_SECONDS),
+            (str(int(start) + 600), 600.0),
+            (str(int(start) + 10 * watch.TICK_BUDGET_SECONDS), watch.TICK_BUDGET_SECONDS),
+            (str(int(start) - 5), 0.0),
+        )
+        for raw, want in cases:
+            with self.subTest(raw=raw):
+                env = {} if raw is None else {watch.SCRIPT_DEADLINE_ENV: raw}
+                with mock.patch.dict(os.environ, env, clear=False):
+                    if raw is None:
+                        os.environ.pop(watch.SCRIPT_DEADLINE_ENV, None)
+                    self.assertEqual(float(want), watch.script_bound_seconds(start))
 
     def test_round_count_is_the_advertised_rounds_within_the_ceiling(self) -> None:
         for rounds, want in ((None, 1), (1, 1), (4, 4), (16, 16), (17, 16), (64, 16), (0, 1), (-2, 1), (True, 1), ("3", 1), (2.0, 1)):
