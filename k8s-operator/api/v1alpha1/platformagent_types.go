@@ -115,6 +115,23 @@ type PlatformAgentSpec struct {
 	// repositories (role project).
 	// +optional
 	ProjectPlanner *ProjectPlannerSpec `json:"projectPlanner,omitempty"`
+
+	// PlatformPersona puts the interim platform persona profile on the reader
+	// list of the audit-report store.
+	// +optional
+	PlatformPersona *PlatformPersonaSpec `json:"platformPersona,omitempty"`
+}
+
+// PlatformPersonaSpec names the install's interim platform persona profile.
+// The operator adds the name to the credential broker's reader list of the
+// audit-report store. With no name, the list is the one every install renders.
+type PlatformPersonaSpec struct {
+	// Profile is the AgentProfile's name. The only name it takes is
+	// platform-persona. Empty means no entry.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^$|^platform-persona$`
+	// +optional
+	Profile string `json:"profile,omitempty"`
 }
 
 // ProjectPlannerSpec names the install's project planner profile. The operator

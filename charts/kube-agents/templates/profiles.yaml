@@ -713,7 +713,7 @@ resources:
 {{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.custom }}
 {{- $root := . -}}
-{{- $reserved := list "tse" "cluster" "fleet-audit" "fleet-audit-project" "helpers" "helpers-cluster" "project-planner" "triage" "platform" "session" -}}
+{{- $reserved := list "tse" "cluster" "fleet-audit" "fleet-audit-project" "helpers" "helpers-cluster" "project-planner" "triage" "platform-persona" "platform" "session" -}}
 {{- $defaultTag := (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion) | toString -}}
 {{- $seen := dict -}}
 {{- range $entry := .Values.profiles.custom }}
