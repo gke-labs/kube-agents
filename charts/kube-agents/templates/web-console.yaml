@@ -191,10 +191,11 @@ spec:
             - name: GATEWAY_IDENTITY_TOKEN
               value: {{ toJson $identityToken | quote }}
             {{- end }}
-            {{- with $gateway.adminSubjects }}
+            {{- end }}
+            {{- /* Who may use the configuration routes through the gateway; unset, nobody can there. */}}
+            {{- with ($gateway | default dict).adminSubjects }}
             - name: GATEWAY_ADMIN_SUBJECTS
               value: {{ join "," . | quote }}
-            {{- end }}
             {{- end }}
             {{- /* Where the page's "Sign out" link goes; unset shows no link. */}}
             {{- with ($gateway | default dict).signOutUrl }}
