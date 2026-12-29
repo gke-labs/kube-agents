@@ -4832,13 +4832,26 @@ class TestFrontDoorDelegation(unittest.TestCase):
 
 def _token_view_ignorable_sample(count):
     """`count` assigned code points the view drops for the
-    Default_Ignorable_Code_Point property alone (in none of the five
-    categories), spread over the table, taken from it rather than listed."""
+    Default_Ignorable_Code_Point property or as the braille blank (in none
+    of the seven categories), spread over the table, taken from it rather than listed."""
     members = [
         chr(cp)
         for lo, hi in session_kv_server._TOKEN_VIEW_DROPPED_BOUNDS
         for cp in range(lo, hi + 1)
-        if unicodedata.category(chr(cp)) not in ("Mn", "Me", "Mc", "Cf", "Cc", "Cn")
+        if unicodedata.category(chr(cp)) not in ("Mn", "Me", "Mc", "Cf", "Cc", "Co", "Cn")
+    ]
+    step = max(1, len(members) // count)
+    return members[::step][:count]
+
+
+def _token_view_unassigned_sample(count):
+    """`count` code points the view drops as unassigned that this Python's
+    tables also call unassigned, spread over the table."""
+    members = [
+        chr(cp)
+        for lo, hi in session_kv_server._TOKEN_VIEW_DROPPED_BOUNDS
+        for cp in range(lo, hi + 1, max(1, (hi - lo) // 4))
+        if unicodedata.category(chr(cp)) == "Cn"
     ]
     step = max(1, len(members) // count)
     return members[::step][:count]
@@ -4861,13 +4874,14 @@ def _token_view_sample(categories, count):
 
 
 class TestTheTokenViewTable(unittest.TestCase):
-    """The token view's dropped set is a literal Unicode 17.0 table (five
-    categories and the Default_Ignorable_Code_Point property), the same
+    """The token view's dropped set is a literal Unicode 17.0 table (seven
+    categories, the Default_Ignorable_Code_Point property and the braille
+    blank), the same
     ranges any other copy in the tree is pinned to. These tests ran under Python's Unicode
     15.1.0 and 16.0.0 tables."""
 
-    COUNT = 6551
-    SHA256 = "0e561a822fa31c49e97b3e05ac2e94dee4fe02f5724b11cf433ccb24556ef734"
+    COUNT = 954981
+    SHA256 = "5844e737a0eab556fe6d82ba1b001769e970e0f7ad2922a852e9d129ef67fad6"
 
     def test_the_table_is_the_shared_one(self):
         lines = "".join(f"{lo:04X}-{hi:04X}\n" for lo, hi in session_kv_server._TOKEN_VIEW_DROPPED_BOUNDS)
@@ -4878,10 +4892,29 @@ class TestTheTokenViewTable(unittest.TestCase):
         missing = [
             f"U+{cp:04X}"
             for cp in range(0x110000)
-            if unicodedata.category(chr(cp)) in ("Mn", "Me", "Mc", "Cf", "Cc")
+            if unicodedata.category(chr(cp)) in ("Mn", "Me", "Mc", "Cf", "Cc", "Co")
             and not session_kv_server._token_view_dropped(chr(cp))
         ]
         self.assertEqual(missing, [], "Unicode added a member: regenerate the table")
+
+    # The table's members this runtime assigns to none of the seven
+    # categories (the Default_Ignorable_Code_Point letters and the braille
+    # blank), as "%04X\n" lines, pinned the way the table is.
+    ASSIGNED_OUTSIDE_COUNT = 5
+    ASSIGNED_OUTSIDE_SHA256 = "4f47db608f47e07abb49788dfe2d4aaad115e3deec5a27536600ba2e3c709ce3"
+
+    def test_the_table_holds_no_code_point_this_runtime_assigns_outside_it(self):
+        # At every Unicode version, not just the table's: the table holds
+        # unassigned code points, so an update that assigns one shows here.
+        outside = [
+            cp
+            for lo, hi in session_kv_server._TOKEN_VIEW_DROPPED_BOUNDS
+            for cp in range(lo, hi + 1)
+            if unicodedata.category(chr(cp)) not in ("Mn", "Me", "Mc", "Cf", "Cc", "Co", "Cn")
+        ]
+        lines = "".join(f"{cp:04X}\n" for cp in outside)
+        self.assertEqual(len(outside), self.ASSIGNED_OUTSIDE_COUNT, "Unicode assigned a table member: regenerate the table")
+        self.assertEqual(hashlib.sha256(lines.encode()).hexdigest(), self.ASSIGNED_OUTSIDE_SHA256, "Unicode assigned a table member: regenerate the table")
 
 
 class TestTheDriftFieldReadsABoundedWindow(unittest.TestCase):
@@ -4930,7 +4963,12 @@ class TestTheFieldDefangsHoldTheirVerdictUnderEquivalentForms(unittest.TestCase)
 
     TOKENS = ("<|zq|>", "<<QZ>>")
     WORDS = ("zqa", "zqb")
-    MARKS = ("", *_token_view_sample(("Mn", "Me", "Mc", "Cf", "Cc"), 6), *_token_view_ignorable_sample(6))
+    MARKS = (
+        "",
+        *_token_view_sample(("Mn", "Me", "Mc", "Cf", "Cc", "Co"), 6),
+        *_token_view_ignorable_sample(6),
+        *_token_view_unassigned_sample(6),
+    )
 
     def setUp(self):
         token_res = tuple(
@@ -4950,16 +4988,24 @@ class TestTheFieldDefangsHoldTheirVerdictUnderEquivalentForms(unittest.TestCase)
         self.control_re = control_re
         self.words_re = words_re
 
-    @staticmethod
-    def view(text):
+    # The table's members in none of the seven categories (the
+    # Default_Ignorable_Code_Point letters and the braille blank): unicodedata
+    # has no property for them, and TestTheTokenViewTable pins this set.
+    ASSIGNED_OUTSIDE = frozenset(_token_view_ignorable_sample(1 << 20))
+
+    @classmethod
+    def view(cls, text):
         # Written again here, from unicodedata's own categories, so a bug in
-        # the module's view or table can't hide itself.
+        # the module's view or table can't hide itself. It drops every class
+        # MARKS draws from, so a defang that leaves one of them in a token
+        # fails here.
         out = []
         for ch in text:
             kept = "".join(
                 c
                 for c in unicodedata.normalize("NFKD", ch)
-                if unicodedata.category(c) not in ("Mn", "Me", "Mc", "Cf", "Cc")
+                if unicodedata.category(c) not in ("Mn", "Me", "Mc", "Cf", "Cc", "Co", "Cn")
+                and c not in cls.ASSIGNED_OUTSIDE
             )
             out.append(unicodedata.normalize("NFKC", kept))
         return "".join(out)

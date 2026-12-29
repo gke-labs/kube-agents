@@ -260,3 +260,21 @@ func TestTheOriginalsSecretIsAnOperatorSecretName(t *testing.T) {
 		t.Fatalf("%s isn't an operator Secret name form", name)
 	}
 }
+
+// The originals Secret's owner is the PlatformAgent the operator passes in,
+// the object it is reconciling: nothing else supplies a uid (#9880 PR 2).
+func TestTheSecretsOwnerIsTheCallersPlatformAgent(t *testing.T) {
+	ctx := context.Background()
+	c := secretsClient(t)
+	live := metav1.OwnerReference{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent", Name: "pa", UID: "uid-live"}
+	if kept, err := NewClientCreator(c, live).KeepOriginal(ctx, "ns", "originals", "a", []byte("A")); !kept || err != nil {
+		t.Fatalf("keep: %v %v", kept, err)
+	}
+	var sec corev1.Secret
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "ns", Name: "originals"}, &sec); err != nil {
+		t.Fatal(err)
+	}
+	if len(sec.OwnerReferences) != 1 || sec.OwnerReferences[0] != live {
+		t.Errorf("owners %+v, want exactly %+v", sec.OwnerReferences, live)
+	}
+}

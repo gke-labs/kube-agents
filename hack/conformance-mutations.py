@@ -2227,6 +2227,17 @@ MUTATIONS: list[Mutation] = [
         "reaches the broker's listing",
     ),
     Mutation(
+        "A3-listing-none-watch-profile-entry-off-its-pin",
+        "charts/kube-agents/templates/profiles.yaml",
+        ('      path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "listing-none-watch" }}\n',
+         "      path: /opt/kube-agents/scripts/helpers/listing_none_watch_row.py\n"),
+        "test_A3_the_helpers_profile_lists_each_granted_script_at_its_pinned_path",
+        "name the profile's entry by the _row.py convention the other helper "
+        "ports use, since the profile is the chart's own -- until the entry "
+        "the broker's listing grant trusts runs a file the image never vetted, "
+        "or the admission policy refuses the chart's own helpers profile",
+    ),
+    Mutation(
         "A3-listing-none-watch-switch-ignored",
         "agents/platform/scripts/credential_proxy.py",
         ("    if not listing_none_watch_routes_on():\n        return False\n",
@@ -2875,6 +2886,15 @@ MUTATIONS: list[Mutation] = [
         "grant the gateway create on AgentSchedules with no creator policy in "
         "place -- a create whose stamp counts for nothing, or one admission "
         "would refuse",
+    ),
+    Mutation(
+        "A3-schedule-tool-served-with-agentschedules-off",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\treturn AgentSchedulesEnabled() && runClaimsDecide(agent).on\n",
+         "\treturn runClaimsDecide(agent).on\n"),
+        "test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer",
+        "offer the schedule tool and hand the gateway its key with "
+        "AgentSchedules off -- a tool the gateway can only refuse",
     ),
     Mutation(
         "A3-schedule-writer-ignores-revocation",
@@ -4139,6 +4159,16 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_nudges_builtin_run_marks_a_finding_surfaced",
         "build the mark from its publisher alone, since that is the field the "
         "rule reads -- an addition's class and run then never reach the row",
+    ),
+    Mutation(
+        "A3-findings-write-mark-forwards-the-callers-bytes",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    return json.dumps(mark, separators=(\",\", \":\"), ensure_ascii=False).encode(\"utf-8\"), None\n",
+         "    return raw, None\n"),
+        "test_A3_the_nudges_builtin_run_marks_a_finding_surfaced",
+        "pass a mark that passed every check on as the caller sent it, since "
+        "its fields are the allowed ones -- the listener then parses the "
+        "caller's bytes rather than a body the broker built",
     ),
     Mutation(
         "A3-findings-write-expiry-forwards-the-callers-body",
@@ -10482,6 +10512,24 @@ Mutation(
         "for 90 days and served to every reader of the run",
     ),
     Mutation(
+        "A3-console-run-kept-steps-unscrubbed",
+        "a2a/gateway/console_run.go",
+        ("\t\tstep.Text, step.Truncated = consoleStepText(s.Text)\n", "\t\tstep.Text = s.Text\n"),
+        "test_A3_a_kept_run_is_scrubbed_again_and_read_after_the_reports_rule",
+        "serve a kept run's steps as stored, since the writer scrubbed them "
+        "-- a credential shape a later scrub rule knows, or a record written "
+        "by something else, then reaches the console for 90 days",
+    ),
+    Mutation(
+        "A3-console-run-kept-result-unscrubbed",
+        "a2a/gateway/console_run.go",
+        ("\t\trun.Result = keptRunResult(scrubRunResult(r.Result).text)\n", "\t\trun.Result = keptRunResult(r.Result)\n"),
+        "test_A3_a_kept_run_is_scrubbed_again_and_read_after_the_reports_rule",
+        "serve a kept run's result as stored, since the writer scrubbed it "
+        "-- a credential shape a later scrub rule knows then reaches the "
+        "console for 90 days",
+    ),
+    Mutation(
         "A3-console-run-shows-thinking",
         "a2a/gateway/console_steps.go",
         ("\tcase lib.ArtifactProgress:\n", "\tcase lib.ArtifactThinking, lib.ArtifactProgress:\n"),
@@ -10493,7 +10541,7 @@ Mutation(
     Mutation(
         "A3-console-run-names-the-tier",
         "a2a/lib/console_read.go",
-        ("\tExpired bool          `json:\"expired,omitempty\"`\n}", "\tExpired bool          `json:\"expired,omitempty\"`\n\tTier    string        `json:\"tier,omitempty\"`\n}"),
+        ("\tRestarted bool `json:\"restarted,omitempty\"`\n}", "\tRestarted bool `json:\"restarted,omitempty\"`\n\tTier string `json:\"tier,omitempty\"`\n}"),
         "test_A3_a_run_answer_never_names_a_creator_or_a_tier",
         "say what tier a run ran at, since it helps the reader -- the run's "
         "tier then leaves the gateway",
@@ -10913,6 +10961,73 @@ Mutation(
         "test_C_every_profile_parents_child_meets_the_parent_scope_rule",
         "delegateEntryCheck stops running profileChildRefusal: no profile "
         "parent's child is held to its parent's scope",
+    ),
+    Mutation(
+        "C-triage-terms-policy-rule-dropped",
+        "k8s-operator/config/admission/agentschedule-builtin-policy.yaml",
+        (
+            '    - expression: "variables.newTriageTerms == variables.oldTriageTerms"',
+            '    - expression: "true"',
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the builtin admission policy stops refusing a writer's triage-terms "
+        "annotation, so anyone who may update a schedule sets a built-in's "
+        "triage terms until the operator's next pass (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-not-reasserted",
+        "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
+        (
+            "\t\treturn has && terms == row.TriageTerms.annotation()",
+            "\t\treturn true",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the operator stops comparing a row's triage-terms annotation, so an "
+        "edited one is never put back (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-absent-reads-as-empty",
+        "k8s-operator/config/admission/agentschedule-builtin-policy.yaml",
+        (
+            "        object.metadata.annotations[variables.triageTermsKey] : null\n"
+            "    - name: oldTriageTerms\n"
+            "      expression: >-\n"
+            "        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&\n"
+            "        variables.triageTermsKey in oldObject.metadata.annotations ?\n"
+            "        oldObject.metadata.annotations[variables.triageTermsKey] : null",
+            "        object.metadata.annotations[variables.triageTermsKey] : ''\n"
+            "    - name: oldTriageTerms\n"
+            "      expression: >-\n"
+            "        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&\n"
+            "        variables.triageTermsKey in oldObject.metadata.annotations ?\n"
+            "        oldObject.metadata.annotations[variables.triageTermsKey] : ''",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the policy reads an absent triage-terms annotation as an empty one, "
+        "on both sides, so a writer may add an empty annotation (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-edit-queues-no-pass",
+        "k8s-operator/internal/controller/platformagent_controller.go",
+        (
+            "onboardingScheduleStatusChanged(), builtinAnnotationsChanged())))",
+            "onboardingScheduleStatusChanged())))",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the PlatformAgent's schedule watch drops the triage-terms predicate, "
+        "so an edited annotation, which bumps no generation, waits for an "
+        "unrelated pass to be put back (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-not-an-owned-annotation",
+        "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
+        (
+            "\tbuiltinStoredReportAnnotation,\n\tbuiltinTriageTermsAnnotation,\n}",
+            "\tbuiltinStoredReportAnnotation,\n}",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the owned-annotations predicate stops watching the triage terms, so "
+        "an edit to them waits for an unrelated pass to be put back (#10779)",
     ),
     Mutation(
         "C-canary-report-no-schedule-check",
@@ -12748,8 +12863,8 @@ Mutation(
     Mutation(
         "A3-triage-triggers-take-an-alert-route",
         "a2a/gateway/trigger_ingress.go",
-        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift"}',
-         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift", "alert-webhook/pager"}'),
+        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift"}',
+         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift", "alert-webhook/pager"}'),
         "test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers",
         "let an alert route's triage run on the triage profile as well",
     ),
