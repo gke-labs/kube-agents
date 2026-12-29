@@ -1628,15 +1628,30 @@ func TestAnInstallOnTheSessionRouteFromBeforeTheCapKeepsIt(t *testing.T) {
 		}
 	})
 
-	// The switch from platform: a gateway on platform, none, or one that
-	// can't be read, is held to the check.
+	t.Run("a gateway that can't be read decides nothing: the pass fails and writes nothing", func(t *testing.T) {
+		for _, streams := range []func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error){tasksAt(110), unreadableBus} {
+			r, cl, agent := fromBeforeTheCapRig(t, agentv1alpha1.DefaultRouteSession, true, streams)
+			before := agent.ResourceVersion
+			if err := r.resolveA2ASessionCap(ctx, agent, nil); err == nil {
+				t.Fatal("the pass succeeded with the gateway unreadable, want an error so it is requeued")
+			}
+			got := storedCapAgent(t, cl, agent)
+			if got.ResourceVersion != before || got.Status.EffectiveSessionCap != nil ||
+				meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType) != nil {
+				t.Errorf("an unreadable gateway wrote status: cap %v, condition %+v", got.Status.EffectiveSessionCap,
+					meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType))
+			}
+		}
+	})
+
+	// The switch from platform: a gateway on platform, or none, is held to
+	// the check.
 	for name, rig := range map[string]struct {
 		route    string
 		getFails bool
 	}{
-		"a gateway on platform":        {agentv1alpha1.DefaultRoutePlatform, false},
-		"no gateway":                   {"", false},
-		"a gateway that can't be read": {agentv1alpha1.DefaultRouteSession, true},
+		"a gateway on platform": {agentv1alpha1.DefaultRoutePlatform, false},
+		"no gateway":            {"", false},
 	} {
 		t.Run("the switch, "+name+", narrow: refused", func(t *testing.T) {
 			r, cl, agent := fromBeforeTheCapRig(t, rig.route, rig.getFails, tasksAt(110))
@@ -1705,5 +1720,81 @@ func TestTheProvisionJobWaitsForTheWidthOfAnInstallOnTheRoute(t *testing.T) {
 	}
 	if gwRoute, gwCap, _ := routesRendered(t, cl, agent); gwRoute != agentv1alpha1.DefaultRouteSession || gwCap != "4" {
 		t.Errorf("once fitted the gateway routes to %q at %q, want session at 4", gwRoute, gwCap)
+	}
+}
+
+// An install on the session route from before the cap whose upgrade meets a
+// CRD that prunes the cap is held on platform, as on main, and once the CRD
+// is updated the reprobe fits it as on the route, as main does, rather than
+// refusing it as a switch: the hold remembers it was on the route, though
+// the hold's own render put the gateway on platform.
+func TestAPrunedHoldRemembersAnInstallOnTheSessionRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		streams func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error)
+		wantCap int
+	}{{"narrow", tasksAt(110), 4}, {"a bus answering without TASKS", noTasks, 10}} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := sessionRouteTestAgent()
+			setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
+			gw := gatewayRenderingRoute(agent, agentv1alpha1.DefaultRouteSession)
+			pruning := true
+			cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, gw).
+				WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+				WithInterceptorFuncs(interceptor.Funcs{SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if pa, ok := obj.(*agentv1alpha1.PlatformAgent); ok && pruning {
+						pa.Status.EffectiveSessionCap = nil // the older CRD's schema
+					}
+					return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+				}}).Build()
+			r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), Recorder: record.NewFakeRecorder(16), busStreamState: tc.streams}
+			ctx := context.Background()
+			key := client.ObjectKeyFromObject(agent)
+			heldOnRoute := func(step string, a *agentv1alpha1.PlatformAgent) {
+				t.Helper()
+				c := meta.FindStatusCondition(a.Status.Conditions, sessionCapFittedConditionType)
+				if resolveA2ADefaultRoute(a) != agentv1alpha1.DefaultRoutePlatform || c == nil || c.Reason != sessionCapPrunedOnRouteReason {
+					t.Fatalf("%s: route %q, condition %+v; want held on platform by %s", step, resolveA2ADefaultRoute(a), c, sessionCapPrunedOnRouteReason)
+				}
+			}
+			resolve := func() *agentv1alpha1.PlatformAgent {
+				t.Helper()
+				pass := storedCapAgent(t, cl, agent)
+				if err := r.resolveA2ASessionCap(ctx, pass, nil); err != nil {
+					t.Fatal(err)
+				}
+				return pass
+			}
+			reprobe := func() {
+				r.sessionCapPruned.Store(key, time.Now().Add(-sessionCapPrunedReprobe-time.Second))
+				r.sessionCapReadings.Clear()
+			}
+			pass := resolve()
+			heldOnRoute("the pass that sees the prune", pass)
+			// That pass's render puts the gateway on platform.
+			live := &appsv1.Deployment{}
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(gw), live); err != nil {
+				t.Fatal(err)
+			}
+			live.Spec.Template.Spec.Containers[0].Env[0].Value = resolveA2ADefaultRoute(pass)
+			if err := cl.Update(ctx, live); err != nil {
+				t.Fatal(err)
+			}
+			// A pass inside the reprobe interval, and a reprobe the CRD still
+			// prunes, keep the hold's memory.
+			heldOnRoute("a pass inside the reprobe interval", resolve())
+			reprobe()
+			heldOnRoute("a reprobe the CRD still prunes", resolve())
+			// The CRD is updated: the reprobe fits it on the session route.
+			pruning = false
+			reprobe()
+			pass = resolve()
+			got := storedCapAgent(t, cl, agent)
+			if got.Status.EffectiveSessionCap == nil || *got.Status.EffectiveSessionCap != tc.wantCap ||
+				resolveA2ADefaultRoute(pass) != agentv1alpha1.DefaultRouteSession {
+				t.Errorf("after the CRD update: cap %v, route %q, condition %+v; want %d on the session route", got.Status.EffectiveSessionCap,
+					resolveA2ADefaultRoute(pass), meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType), tc.wantCap)
+			}
+		})
 	}
 }

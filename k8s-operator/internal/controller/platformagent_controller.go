@@ -1782,7 +1782,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// render below in 10b and 11. All of them render from this one reading,
 	// so a pass can't render the view on the broker and off on the gateway
 	// (#6987).
-	r.resolveA2ASessionCap(ctx, renderAgent, instance)
+	if err := r.resolveA2ASessionCap(ctx, renderAgent, instance); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	// 10b. Grant the broker and kube-proxy the one verb they need to authenticate
 	// their callers, and reconcile kube-proxy before the shell sandbox so the TLS
