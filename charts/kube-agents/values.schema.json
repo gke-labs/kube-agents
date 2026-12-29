@@ -1641,6 +1641,9 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
+                "capacityMetricsEnabled": {
+                  "type": ["boolean", "null"]
+                },
                 "alertExclude": {
                   "type": ["array", "null"],
                   "maxItems": 64,

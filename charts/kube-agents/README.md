@@ -1369,9 +1369,21 @@ API server would refuse fails the render. A change is in force within about two 
 pod restart (at the next pod restart if the agent image is older than the operator). On an existing
 install, apply the chart's `crds/` first: against a CRD that predates the field, the chart fails the
 upgrade instead of letting the API server prune the rules. A `helm upgrade` that removes the last
-rule also removes an `enabled: false` set on the CR by hand. The
+rule also removes an `enabled: false` set on the CR by hand when neither
+`capacityMetricsEnabled: true` nor `plugins.stockoutInvestigator.enabled: true` keeps the
+`eventWatcher` block rendered. The
 [`spec.harness.eventWatcher` section of the CRD reference](https://kubeagents.dev/operator/platformagent-crd/#specharnesseventwatcher)
 gives the rule parts, how they match, and an example.
+
+`platformAgent.harness.eventWatcher.capacityMetricsEnabled` defaults to `false` and is omitted from
+the CR while off. Setting it to `true` opts into polling Cloud Monitoring for sustained GKE
+ComputeClass `unable_to_provision` pending-pod metrics through the credential proxy (metrics-only on
+`:9095`; alert submission is wired separately). On an existing install, apply `crds/` first so the
+upgrade guard sees the field. Whenever `plugins.stockoutInvestigator.enabled` is `true`, the chart
+renders `capacityMetricsEnabled: false` unconditionally so the built-in check never competes with
+the legacy plugin. Turning `capacityMetricsEnabled` or `plugins.stockoutInvestigator.enabled` back
+off through Helm when no `alertExclude` rules are set removes the `eventWatcher` block from the CR,
+lifting any hand-set `enabled: false` emergency stop with it.
 
 `platformAgent.deployment.incidentWorkloadDedupSeconds` is the window in which a broken workload's
 later events fold into its open incident, rendered as the `INCIDENT_WORKLOAD_DEDUP_SECONDS` entry
@@ -1651,7 +1663,9 @@ Another, `kube-agents-agentschedule-builtin`, is generated from
 `k8s-operator/config/admission/agentschedule-builtin-policy.yaml`. It keeps
 everyone but the operator's ServiceAccount from making or unmaking a built-in
 `AgentSchedule`. Nobody else may set, change or remove its
-`kubeagents.x-k8s.io/origin: builtin` label or its controller reference, on create or update, or change a built-in schedule's spec (except `spec.suspend`). The garbage collector may still orphan a schedule. Annotating a built-in schedule (`run-now`) or suspending it (`spec.suspend`) still
+`kubeagents.x-k8s.io/origin: builtin` label or its controller reference, on create or update, or change a built-in schedule's spec (except `spec.suspend`). Nobody else may set, change or remove the
+`kubeagents.x-k8s.io/triage-terms` annotation on any `AgentSchedule` either: triage terms are
+operator-owned on built-ins. The garbage collector may still orphan a schedule. Annotating a built-in schedule with anything else (`run-now`) or suspending it (`spec.suspend`) still
 works for anyone the RBAC lets write it.
 
 Another, `kube-agents-agentschedule-creator`, is generated from
@@ -1900,8 +1914,8 @@ second release's operator, which then uses no entry of
 `kube-agents-helpers-script-paths`, so its broker does not serve the
 sa-role-watch, upgrade-readiness watch, listing-none watch or weekday recap
 routes, and its operator's `KUBE_AGENTS_PROFILE_PINS` marks the helpers
-profile's `admissionPolicy` false, so it renders neither `sa-role-watch-canary`
-nor `eod-event-watcher-daily-report-canary`.
+profile's `admissionPolicy` false, so it renders none of `sa-role-watch-canary`,
+`listing-none-watch-canary` and `eod-event-watcher-daily-report-canary`.
 Nor does it ship `kube-agents-fleet-audit-project-shape`, so the same document marks
 the `fleet-audit-project` entry's `admissionPolicy` false and it renders no row on
 the `fleet-audit-project` profile.
@@ -2204,7 +2218,12 @@ managed repository a live run would dream for, and runs no curator command.
 `sa-role-watch` is at the path the worker image puts that script (the
 `kube-agents-helpers-script-paths` admission policy pins it), run by the
 `sa-role-watch-canary` built-in at 25 minutes past each hour, a shadow run that
-posts nothing. The operator renders that built-in only in the release
+posts nothing. `listing-none-watch` is at its pinned path too, run by the
+`listing-none-watch-canary` built-in at 40 minutes past each hour, a shadow run of the
+repo watcher's notice about repositories the broker can't list, which posts
+nothing; it renders only where the incident count reads the proposal listing
+(`INCIDENT_TRIAGE_OPEN_PULL_REQUEST` true and
+`INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS` above 0). The operator renders those built-ins only in the release
 namespace, and only while the live profile passes the policy's pins, checked on
 every pass against the pins the chart passes it in `KUBE_AGENTS_PROFILE_PINS`
 (one JSON document keyed by profile name, rendered from the same values as the

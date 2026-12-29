@@ -1770,6 +1770,8 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 		// A migrated schedule runs at its profile's unattended tier, as a
 		// built-in does, so its profile must allow it.
 		return agentScheduleReasonProfileDisallowed, fmt.Sprintf("a migrated schedule runs at its profile's %s tier, and AgentProfile %q doesn't allow it", agentv1alpha1.AgentProfileTierUnattended, profile.Name), nil
+	case migrated && migratedParamsProblem(&profile, sched.Spec.Parameters) != "":
+		return agentScheduleReasonProfileDisallowed, fmt.Sprintf("the gateway would refuse a migrated run's parameters: %s, so its job keeps running on Hermes cron", migratedParamsProblem(&profile, sched.Spec.Parameters)), nil
 	case migrated && migratedClusterProblem(&profile, sched.Spec.Parameters) != "":
 		// A migrated run gets no report credential, so the gateway refuses
 		// one whose route names no cluster. Admitted, it would stand its

@@ -46,15 +46,6 @@
       "description": "The Kubebuilder controller manager reconciling PlatformAgent resources, and stage, the static copier that stages plugin, persona and tools images into their pods."
     },
     {
-      "name": "replay-proxy",
-      "origin": "first-party",
-      "repository": "ghcr.io/gke-labs/kube-agents/replay-proxy",
-      "tagPolicy": "release",
-      "override": "REPLAY_IMAGE",
-      "pulledBy": "The optional inference-replay integration.",
-      "description": "Record/replay proxy for model traffic."
-    },
-    {
       "name": "pubsub-platform",
       "origin": "first-party",
       "repository": "ghcr.io/gke-labs/kube-agents/pubsub-platform",
@@ -428,7 +419,7 @@
       "tag": "resolute@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd",
       "buildArg": "UBUNTU_IMAGE",
       "pulledBy": "Ubuntu-based worker, sandbox, and proxy images.",
-      "description": "Ubuntu 26.04 LTS runtime base (restricted to main and universe apt components) for the session worker, credential proxy, agent sandbox and inference replay proxy images."
+      "description": "Ubuntu 26.04 LTS runtime base (restricted to main and universe apt components) for the session worker, credential proxy and agent sandbox images."
     }
   ]
 }

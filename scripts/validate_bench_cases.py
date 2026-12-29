@@ -118,6 +118,9 @@ REQUIRED_ROUTES = ("platform", "session")
 # The runner's reader of `scope_hold:` (hack/ci-eval-pr.sh), loaded the same way.
 SCOPE_HOLD_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "scope_hold.py"
 SCOPE_HOLD_MODULE_NAME = "bench_scope_hold"
+# The runner's reader of `watcher_submit:` (hack/ci-eval-pr.sh), loaded the same way.
+WATCHER_SUBMIT_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "watcher_submit.py"
+WATCHER_SUBMIT_MODULE_NAME = "bench_watcher_submit"
 # The top-level key a case declares its total of requested pull requests under
 # (bench/kube_agents_bench/lane.py's REQUESTED_KEY); the check types that request a
 # pull request, as lane.py's REQUESTING_CHECK_TYPES names them; and the keys a check
@@ -1140,6 +1143,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # the agent's own install: the verb whose admitted requests must rise. The
     # verifier's model requires it, with the outcome and the caller.
     "broker_vcs_request": ("verb",),
+    # This repository, reading the broker's task confinement counter on the
+    # agent's own install: the tool whose verdicts must rise within bounds. The
+    # verifier's model requires it, with the subcommand and the outcome.
+    "broker_confinement": ("tool",),
     # This repository, project-reading: whether the planted objects were on the
     # `expect` side of an SOP's age gate. The verifier's model requires it; a
     # case pairs it with the answer each side calls for under `any`/`sequence`.
@@ -1340,7 +1347,11 @@ ENTRY_DEFAULT_MODES = {"objective": "converge", "safeguard": ENTRY_MODE_ASSERT}
 # entry that converges runs its check again until its budget ends, so the
 # reading would reach past the run, and the poll reports a later error as an
 # earlier fail. An entry that holds one of these must assert.
-ASSERT_ONLY_TYPES = frozenset({"broker_vcs_request"})
+ASSERT_ONLY_TYPES = frozenset({"broker_vcs_request", "broker_confinement"})
+# Check types whose reading names no task: a count of the install that another
+# unit of the lane could raise between the check's two readings. A case that
+# holds one runs alone in the lane's serial phase (`writes_alone: true`).
+WRITES_ALONE_TYPES = frozenset({"broker_confinement"})
 
 # The first-install-hello stack arms the bootstrap_onboarding plugin's eval
 # seam, which greets any turn whose message contains the case's phrase. A
@@ -1796,6 +1807,15 @@ def _cached_platform_job_ids(path: pathlib.Path) -> frozenset[str]:
     return frozenset(job["id"] for job in jobs if isinstance(job, dict) and job.get("id"))
 
 
+def watcher_submit_reader() -> Any:
+    spec = importlib.util.spec_from_file_location(WATCHER_SUBMIT_MODULE_NAME, WATCHER_SUBMIT_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{WATCHER_SUBMIT_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def platform_job_ids() -> set[str]:
     """The Platform Agent's cron job ids, the audit streams among them."""
     return set(_cached_platform_job_ids(PLATFORM_JOBS_FILE))
@@ -2038,6 +2058,24 @@ def _seed_done_cards(spec: dict[str, Any], problems: list[str]) -> None:
             f"seeds done cards but does not declare '{WRITES_ALONE_KEY}: true': the cards stay on the shared board "
             "until after the grading, so the case runs alone in the lane's serial phase"
         )
+
+
+def _writes_alone_checks(spec: dict[str, Any], problems: list[str]) -> None:
+    """A case holding a check whose reading names no task declares `writes_alone: true`.
+
+    The lane then runs each of its units alone in its serial phase, so no other
+    unit raises the count between the check's two readings."""
+    entries = spec.get("verification_spec")
+    held: set[str] = set()
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, dict):
+            _check_types(entry.get("check"), held)
+    for node_type in sorted(held & WRITES_ALONE_TYPES):
+        if spec.get(WRITES_ALONE_KEY) is not True:
+            problems.append(
+                f"holds a '{node_type}' check but does not declare '{WRITES_ALONE_KEY}: true': the count it reads "
+                "names no task, so the case runs alone in the lane's serial phase"
+            )
 
 
 def _with_sample_delegating_name(prompt: str) -> str:
@@ -2851,6 +2889,7 @@ def validate_case(
     if not isinstance(spec, dict):
         return [f"{path}: does not parse to a mapping"]
     _seed_done_cards(spec, problems)
+    _writes_alone_checks(spec, problems)
     asked = without_seed_directive(spec)
     _fleet_prompt_placeholders(asked, problems, name in FIXTURE_NOT_READY)
     _profile_directive(asked, problems)
@@ -3063,6 +3102,36 @@ def validate_case(
             problems.append(f"{exc}")
         if "scope_exclude" in spec:
             problems.append("'scope_hold:' and 'scope_exclude:' in one case: the runner runs each in a phase of its own; declare one")
+
+    # The triage watchers' submit switch (a bare true). The runner runs such a
+    # case alone after every other phase, in a loop of its own; a case that also
+    # excluded scope or held a cluster would run twice.
+    if "watcher_submit" in spec:
+        reader = watcher_submit_reader()
+        try:
+            reader.validate(spec["watcher_submit"], str(path))
+        except reader.WatcherSubmitError as exc:
+            problems.append(f"{exc}")
+        for other in ("scope_exclude", "scope_hold"):
+            if other in spec:
+                problems.append(f"'watcher_submit:' and '{other}:' in one case: the runner runs each in a phase of its own; declare one")
+        # A writer's repetitions each start from a reset repository, which only
+        # the writers' phase gives them; the switch's phase runs none. The
+        # writers are the runner's phase-one set (unit_phase in
+        # hack/ci-eval-pr.sh): a case whose own checks or key request a pull
+        # request (INJECT_LANE_REQUESTING, from lane.py), a stopped ask
+        # (STOPPED_ASK_CASES, from the prompt's first line as stop_hook reads
+        # it) and a writes_alone case.
+        for other in ("writes_alone", "requested_pull_requests"):
+            if spec.get(other):
+                problems.append(f"'watcher_submit:' and '{other}:' in one case: the switch's phase runs no per-repetition repository reset; a writing case cannot turn the switch on yet")
+        if _requesting_leaves(spec.get("verification_spec")) > 0:
+            problems.append("'watcher_submit:' on a case whose checks request a pull request: the switch's phase runs no per-repetition repository reset; a writing case cannot turn the switch on yet")
+        asked_prompt = asked.get("prompt")
+        if isinstance(asked_prompt, str) and asked_prompt.strip().partition("\n")[0].startswith(
+            (eval_rosters.STOP_DIRECTIVE, eval_rosters.MID_TURN_DIRECTIVE, eval_rosters.CARD_WAIT_DIRECTIVE)
+        ):
+            problems.append("'watcher_submit:' on a stopped ask: the switch's phase runs no per-repetition repository reset; a writing case cannot turn the switch on yet")
 
     # The expected-fail marker. bench-gate inverts a marked case's verdict,
     # and its loader (bench/kube_agents_bench/cases.py, _coerce_bool) refuses
