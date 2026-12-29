@@ -45,38 +45,38 @@ var agentPluginDisallowedEnvPrefixes = []string{
 // alter process execution, TLS trust roots, outbound proxy routing, cloud/kube
 // credential lookup, Go runtime limits, or operator-managed API keys.
 var agentPluginDisallowedEnvExact = map[string]struct{}{
-	"PATH":                                 {},
-	"HOME":                                 {},
-	"USER":                                 {},
-	"SHELL":                                {},
-	"TMPDIR":                               {},
-	"ENV":                                  {},
-	"BASH_ENV":                             {},
-	"CDPATH":                               {},
-	"IFS":                                  {},
-	"NODE_OPTIONS":                         {},
-	"NODE_EXTRA_CA_CERTS":                  {},
-	"NODE_TLS_REJECT_UNAUTHORIZED":         {},
-	"SSL_CERT_FILE":                        {},
-	"SSL_CERT_DIR":                         {},
-	"REQUESTS_CA_BUNDLE":                   {},
-	"CURL_CA_BUNDLE":                       {},
-	"AWS_CA_BUNDLE":                        {},
-	"GRPC_DEFAULT_SSL_ROOTS_FILE_PATH":     {},
-	"HTTP_PROXY":                           {},
-	"HTTPS_PROXY":                          {},
-	"NO_PROXY":                             {},
-	"ALL_PROXY":                            {},
-	"GOOGLE_APPLICATION_CREDENTIALS":       {},
+	"PATH":                                   {},
+	"HOME":                                   {},
+	"USER":                                   {},
+	"SHELL":                                  {},
+	"TMPDIR":                                 {},
+	"ENV":                                    {},
+	"BASH_ENV":                               {},
+	"CDPATH":                                 {},
+	"IFS":                                    {},
+	"NODE_OPTIONS":                           {},
+	"NODE_EXTRA_CA_CERTS":                    {},
+	"NODE_TLS_REJECT_UNAUTHORIZED":           {},
+	"SSL_CERT_FILE":                          {},
+	"SSL_CERT_DIR":                           {},
+	"REQUESTS_CA_BUNDLE":                     {},
+	"CURL_CA_BUNDLE":                         {},
+	"AWS_CA_BUNDLE":                          {},
+	"GRPC_DEFAULT_SSL_ROOTS_FILE_PATH":       {},
+	"HTTP_PROXY":                             {},
+	"HTTPS_PROXY":                            {},
+	"NO_PROXY":                               {},
+	"ALL_PROXY":                              {},
+	"GOOGLE_APPLICATION_CREDENTIALS":         {},
 	"CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE": {},
-	"KUBECONFIG":                           {},
-	"GOMEMLIMIT":                           {},
-	"GOGC":                                 {},
-	"GODEBUG":                              {},
-	"GOTRACEBACK":                          {},
-	"API_SERVER_EXTERNAL_KEY":              {},
-	"SESSION_KV_API_KEY":                   {},
-	"SESSION_KV_SALT":                      {},
+	"KUBECONFIG":                             {},
+	"GOMEMLIMIT":                             {},
+	"GOGC":                                   {},
+	"GODEBUG":                                {},
+	"GOTRACEBACK":                            {},
+	"API_SERVER_EXTERNAL_KEY":                {},
+	"SESSION_KV_API_KEY":                     {},
+	"SESSION_KV_SALT":                        {},
 }
 
 // isAgentPluginDisallowedEnvName reports whether name is reserved by the
@@ -148,18 +148,18 @@ func isAgentPluginForbiddenSecretName(agent *agentv1alpha1.PlatformAgent, secret
 	return slices.Contains(brokerSecrets, secretName) || isAgentPluginReservedSecretName(agent, secretName)
 }
 
-// filterAgentPluginEnvVars returns the deduplicated subset of AgentPlugin
-// spec.env entries allowed onto the platform-agent container, together with
-// the set of surviving plugin env var names (so buildA2ABridgeContainerExcluding
-// can omit them from hermes-bridge).
+// filterAgentPluginEnvVars returns the deduplicated subset of the AgentPlugin
+// spec.env entries in extEnvs (extractAgentPluginEnvVars' output) allowed onto
+// the platform-agent container, together with the set of surviving plugin env
+// var names (so withoutEnvNames can omit them from hermes-bridge).
 //
 // Entries are dropped when:
 //   - the name is disallowed by isAgentPluginDisallowedEnvName,
 //   - the name is already present in existingEnv (plugins never overwrite
 //     operator-rendered env vars), or
 //   - the entry uses secretKeyRef pointing at a broker or operator/agent Secret.
-func filterAgentPluginEnvVars(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv1alpha1.AgentPlugin, existingEnv []corev1.EnvVar) ([]corev1.EnvVar, map[string]bool) {
-	if len(agentPlugins) == 0 {
+func filterAgentPluginEnvVars(agent *agentv1alpha1.PlatformAgent, extEnvs []corev1.EnvVar, existingEnv []corev1.EnvVar) ([]corev1.EnvVar, map[string]bool) {
+	if len(extEnvs) == 0 {
 		return nil, nil
 	}
 	var brokerSecrets []string
@@ -171,7 +171,6 @@ func filterAgentPluginEnvVars(agent *agentv1alpha1.PlatformAgent, agentPlugins [
 		reserved[e.Name] = true
 	}
 
-	extEnvs := extractAgentPluginEnvVars(agentPlugins)
 	var kept []corev1.EnvVar
 	indexByName := make(map[string]int, len(extEnvs))
 	pluginNames := make(map[string]bool, len(extEnvs))
@@ -195,4 +194,21 @@ func filterAgentPluginEnvVars(agent *agentv1alpha1.PlatformAgent, agentPlugins [
 		return nil, nil
 	}
 	return kept, pluginNames
+}
+
+// withoutEnvNames returns a copy of c whose env omits every name in names.
+// The hermes-bridge render copies the finished platform-agent container, and
+// AgentPlugin env belongs on that container alone.
+func withoutEnvNames(c corev1.Container, names map[string]bool) corev1.Container {
+	if len(names) == 0 {
+		return c
+	}
+	env := make([]corev1.EnvVar, 0, len(c.Env))
+	for _, e := range c.Env {
+		if !names[e.Name] {
+			env = append(env, e)
+		}
+	}
+	c.Env = env
+	return c
 }

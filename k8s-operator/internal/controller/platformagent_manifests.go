@@ -3589,7 +3589,6 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		)
 	}
 
-
 	// APPENDED AFTER THE PLUGIN MERGE, for the same reason as CREDENTIAL_PROXY_URL below
 	// and AGENT_SHARED_STATE_SETUP in buildBaseContainers: extractAgentPluginEnvVars copies
 	// an AgentPlugin's spec.env verbatim with no allowlist, and mergeEnvVars replaces a
@@ -3907,8 +3906,27 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// plugin can neither overwrite nor duplicate any operator-managed variable.
 	var pluginEnvNames map[string]bool
 	if len(agentPlugins) > 0 {
+		extEnvs := extractAgentPluginEnvVars(agentPlugins)
+		// The bus names are dropped here by their constants, ahead of the
+		// general filter. filterAgentPluginEnvVars refuses them too (the A2A_
+		// and NATS_ prefixes, SensitiveEnvVars), but the conformance suite pins
+		// a2aBusTokenFileEnv at this site: it is the name compared against
+		// a2a/lib, and a refusal that only matches a hand-spelled literal or a
+		// prefix would survive a rename of the constant unnoticed.
+		// A2A_BUS_TOKEN_FILE matters most: the client prefers it over the
+		// projected path with no fallback, so a plugin that set it would choose
+		// which file this container presents as its bearer token.
+		kept := extEnvs[:0]
+		for _, e := range extEnvs {
+			if e.Name == "NATS_URL" || e.Name == a2aNATSCAFileEnv || e.Name == a2aNATSTLSServerNameEnv || e.Name == a2aBusUserEnv ||
+				e.Name == a2aBusTokenFileEnv || e.Name == a2aCuratorAgentEnvVar ||
+				e.Name == "NATS_USER" || e.Name == "NATS_PASSWORD" {
+				continue
+			}
+			kept = append(kept, e)
+		}
 		var pluginEnvs []corev1.EnvVar
-		pluginEnvs, pluginEnvNames = filterAgentPluginEnvVars(agent, agentPlugins, envVars)
+		pluginEnvs, pluginEnvNames = filterAgentPluginEnvVars(agent, kept, envVars)
 		if len(pluginEnvs) > 0 {
 			envVars = append(envVars, pluginEnvs...)
 		}
@@ -3992,7 +4010,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	if a2aBridgeInPod(agent) {
 		for _, c := range containers {
 			if c.Name == a2aAgentContainerName {
-				sidecars = append(sidecars, a2aExecutorSidecarEnv([]corev1.Container{buildA2ABridgeContainerExcluding(agent, c, pluginEnvNames)})...)
+				sidecars = append(sidecars, a2aExecutorSidecarEnv([]corev1.Container{buildA2ABridgeContainer(agent, withoutEnvNames(c, pluginEnvNames))})...)
 				break
 			}
 		}
