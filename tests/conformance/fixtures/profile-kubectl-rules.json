@@ -611,6 +611,7 @@
     "call:str": "logging and answer plumbing, which holds no rule",
     "rule:credential_proxy.RULE_GIT_ARGUMENT_REFUSED": "git, which the profile role cannot hand to /v1/exec",
     "rule:credential_proxy.RULE_GIT_WORKSPACE_LEASE": "git, which the profile role cannot hand to /v1/exec",
+    "rule:credential_proxy.RULE_TASK_CREDENTIAL_ENDED": "the ended-task check of a credential carrying a version-control write permit: the permit governs version-control writes, which stay on the broker, and it widens nothing a routed worker's kubectl reaches through kube-proxy",
     "table:credential_proxy.LISTING_FILTERED_ROLES": "gcloud's project-wide cluster listings, which stay on the broker",
     "table:credential_proxy.ROUTE_ROLES": "which routes the role reaches; a routed worker's kubectl reaches none of them",
     "refusal:task_confinement._check_embedded: {} names another cluster; a profile task reaches": "a gcloud argument's embedded cluster, not kubectl",
