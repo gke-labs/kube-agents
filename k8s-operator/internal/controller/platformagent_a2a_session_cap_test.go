@@ -1812,11 +1812,17 @@ func TestAnUnreadableGatewayFailsThePassBeforeAnyRender(t *testing.T) {
 	agent := sessionRouteTestAgent()
 	setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
 	gw := gatewayRenderingRoute(agent, agentv1alpha1.DefaultRouteSession)
-	failing := true
+	// A read that fails transiently: the pass's first read of the gateway
+	// (the schedule runners' check, a2aGatewayRendered) answers, and the
+	// session cap's, after it, fails. A read that keeps failing fails the
+	// pass at the first one, before the session cap is reached.
+	failing, reads := true, 0
 	funcs := assigningUIDsOnCreate(fakeServerSideApplyInterceptors())
 	funcs.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 		if _, ok := obj.(*appsv1.Deployment); ok && failing && key.Name == a2aGatewayName(agent) {
-			return goerrors.New("the cache is not synced")
+			if reads++; reads > 1 {
+				return goerrors.New("the cache is not synced")
+			}
 		}
 		return c.Get(ctx, key, obj, opts...)
 	}
@@ -1831,6 +1837,7 @@ func TestAnUnreadableGatewayFailsThePassBeforeAnyRender(t *testing.T) {
 	// one that reaches the session cap.
 	var last error
 	for i := 0; i < 4; i++ {
+		reads = 0
 		if _, last = r.Reconcile(context.Background(), req); last != nil {
 			break
 		}
