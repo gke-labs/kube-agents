@@ -214,6 +214,18 @@ def test_a_replaced_pods_old_way_row_still_fails_the_run(kv: Path) -> None:
     assert raw["other_routes"] and raw["other_routes"][0]["route"] == ""
 
 
+def test_a_gone_pods_or_another_objects_start_does_not_count_for_a_live_pod(
+    kv: Path,
+) -> None:
+    # The live pod never alerted; a replaced pod's and a Deployment's rows were started by the
+    # watcher. Nothing stands in for the live pod's alert.
+    _row(kv, "uid-replaced", "watcher", "task-7")
+    _row(kv, "uid-deployment", "watcher", "task-8")
+    status, reason, _ = _grade(kv)
+    assert status == "error", reason
+    assert "admitted" in reason
+
+
 def test_a_live_pods_row_is_graded_whenever_it_was_written(kv: Path) -> None:
     _row(kv, "uid-1", created_at=EARLIER_RUN_ROW)
     _row(kv, "uid-1", "watcher", "task-7")

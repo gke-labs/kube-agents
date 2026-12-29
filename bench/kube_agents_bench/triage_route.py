@@ -33,7 +33,8 @@ switch off does not have, and that is the install's configuration rather than a 
 
 The rows graded are every row in the namespace written since the namespace was created, plus
 the rows of the pods in it now (joined by ``object_uid``). The stack creates the namespace on
-apply and deletes it on destroy, so an earlier repetition's rows predate it and stay out. A pod
+apply, deletes it on destroy, and deletes a leftover one before it starts, so an earlier
+repetition's rows predate it and stay out. A pod
 replaced mid-run keeps its rows in: grading only the live pods would let a replacement's start
 hide the first alert's old-way triage, a pass that should be a fail.
 """
@@ -231,7 +232,9 @@ def verdict(
     """Grade one read. Pure, so the tests drive it without a pod."""
     rows = read.get("rows") or []
     taken = [r for r in rows if admitted(r)]
-    alerted = {r.get("object_uid") for r in taken}
+    # min_alerts counts the live pods that alerted. A gone pod's or another object's row is
+    # graded below but never stands in for a live pod's alert.
+    alerted = {r.get("object_uid") for r in taken if r.get("object_uid") in pods}
     started = [r for r in taken if started_by_watcher(r)]
     other = [r for r in taken if not started_by_watcher(r)]
     raw: dict[str, Any] = {
@@ -323,8 +326,9 @@ def describe_route(row: dict[str, Any]) -> str:
 
 @VERIFIERS.register("triage_route")
 class TriageRouteVerifier(_OnboardingPollVerifier):
-    """Passes when at least ``min_alerts`` pods in ``namespace`` have an admitted alert and every
-    admitted alert row for them records the watcher's own start: route ``watcher`` and a task id.
+    """Passes when at least ``min_alerts`` live pods in ``namespace`` have an admitted alert and
+    every admitted row graded (the namespace's since it was created, and the live pods') records
+    the watcher's own start: route ``watcher`` and a task id.
 
     Converges: the watcher reports the start after its submit, up to about 46 seconds after the
     alert. An admitted row with any other route is a fail naming it. The switch off or set
