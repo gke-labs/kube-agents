@@ -166,3 +166,15 @@ func TestThePageShowsTheGatewayTurnsStatesAsNotAvailable(t *testing.T) {
 		}
 	}
 }
+
+func TestTheStartLogNamesWhereTurnsGo(t *testing.T) {
+	s := newServer(config{HermesURL: "http://127.0.0.1:8642"})
+	if got := s.listeningLogLine(":8080"); !strings.Contains(got, "agent gateway http://127.0.0.1:8642") {
+		t.Fatalf("door off: %q, want the agent API address", got)
+	}
+	s.door = &consoleDoor{}
+	got := s.listeningLogLine(":8080")
+	if strings.Contains(got, "127.0.0.1") || !strings.Contains(got, "A2A gateway") {
+		t.Fatalf("door on: %q, want the A2A gateway and no agent API address", got)
+	}
+}

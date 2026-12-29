@@ -811,6 +811,16 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// listeningLogLine is the start log line: where turns go, which is the A2A
+// gateway on the bus while the console door is on and the agent API
+// otherwise.
+func (s *server) listeningLogLine(addr string) string {
+	if s.door != nil {
+		return fmt.Sprintf(logPrefix+"listening on %s, turns go through the A2A gateway on the bus", addr)
+	}
+	return fmt.Sprintf(logPrefix+"listening on %s, agent gateway %s", addr, s.cfg.HermesURL)
+}
+
 // doorName is the status's door: the gateway's when the console door is on.
 func (s *server) doorName() string {
 	if s.door != nil {
@@ -1809,7 +1819,7 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
-		log.Printf(logPrefix+"listening on %s, agent gateway %s", srv.Addr, cfg.HermesURL)
+		log.Print(s.listeningLogLine(srv.Addr))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf(logPrefix+"server error: %v", err)
 		}
