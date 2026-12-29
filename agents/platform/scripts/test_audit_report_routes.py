@@ -2555,5 +2555,154 @@ class ReportRecordRouteTest(RunRecordRouteTest):
     PREFIX = credential_proxy.REPORT_REPORT_PREFIX
     ROUTE = credential_proxy.REPORT_ROUTE_REPORT
 
+
+AUDIT_REPORT_READ = CASES["an audit-report-read credential: audit_report_read, no target"]
+# Every route AUDIT_REPORT_READ_CREDENTIAL_ROUTES admits, one request each.
+AUDIT_REPORT_READ_ROUTES = (
+    ("GET", "/v1/audit-reports"),
+    ("GET", f"{STREAM}/latest"),
+    ("GET", f"{STREAM}/runs"),
+    ("GET", f"{STREAM}/runs/{RUN}"),
+    ("GET", f"{STREAM}/runs/state-task-2"),
+    ("GET", f"{STREAM}/runs/report-task-2"),
+)
+# Every other route of the store that a report credential reaches
+# (REPORT_CREDENTIAL_ROUTES): each write, and the two records that a run
+# reads back about itself.
+AUDIT_REPORT_READ_REFUSED_STORE_ROUTES = (
+    ("GET", f"{STREAM}/runs/started-task-1"),
+    ("GET", f"{STREAM}/runs/declared-task-1"),
+    ("PUT", f"{STREAM}/runs/{RUN}"),
+    ("PUT", f"{STREAM}/runs/started-task-1"),
+    ("PUT", f"{STREAM}/runs/declared-task-1"),
+    ("PUT", f"{STREAM}/runs/state-task-1"),
+    ("PUT", f"{STREAM}/runs/report-task-1"),
+    ("PUT", f"{STREAM}/latest"),
+    ("DELETE", f"{STREAM}/latest"),
+)
+
+
+class AuditReportReadCredentialTest(RoutesTestCase):
+    """An audit-report-read credential: the read routes of the store alone, for a profile on the reader list.
+
+    The credential is the golden fixture, verified by the real ProfileTaskGate.
+    Its profile is `auditor`, which is on the reader list of this test case.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.set_gate("read")
+
+    def test_it_reads_each_listed_route_of_each_stream(self):
+        other_stream = f"/v1/audit-reports/{OTHER_AUDIT}/other%2Frepo"
+        for method, path in AUDIT_REPORT_READ_ROUTES + (("GET", f"{other_stream}/latest"), ("GET", f"{other_stream}/runs/report-task-9")):
+            with self.subTest(path=path):
+                self.assert_relayed(method, path, self.request(method, path, token=AUDIT_REPORT_READ["token"]))
+
+    def test_the_six_requests_are_the_whole_list(self):
+        # One request for each entry of the list, and each entry is a GET: a
+        # route added to the list fails here until this test names it.
+        self.assertEqual(len(AUDIT_REPORT_READ_ROUTES), len(credential_proxy.AUDIT_REPORT_READ_CREDENTIAL_ROUTES))
+        for method, pattern in credential_proxy.AUDIT_REPORT_READ_CREDENTIAL_ROUTES:
+            with self.subTest(pattern=pattern.pattern):
+                self.assertEqual("GET", method)
+                self.assertEqual(1, sum(1 for _, path in AUDIT_REPORT_READ_ROUTES if pattern.fullmatch(path)))
+                # And it is a route of the report credential's list too.
+                self.assertIn((method, pattern.pattern), [(m, p.pattern) for m, p in credential_proxy.REPORT_CREDENTIAL_ROUTES])
+
+    def test_it_writes_nothing_and_reads_no_record_that_a_run_keeps_for_itself(self):
+        for method, path in AUDIT_REPORT_READ_REFUSED_STORE_ROUTES:
+            with self.subTest(method=method, path=path):
+                self.assertTrue(credential_proxy.report_credential_permits(method, path), "the control: a store route")
+                self.assertFalse(credential_proxy.audit_report_read_credential_permits(method, path))
+                self.assert_refused(
+                    self.request(method, path, token=AUDIT_REPORT_READ["token"]),
+                    credential_proxy.RULE_AUDIT_REPORT_READ_CREDENTIAL_ROUTE,
+                )
+
+    def test_a_path_that_is_no_listed_route_whole_is_refused(self):
+        for method, path in (
+            ("GET", "/v1/audit-reports/"),
+            ("GET", "/v1/audit-reports?x=1"),
+            ("GET", f"{STREAM}/latest/"),
+            ("GET", f"{STREAM}/latest?x=1"),
+            ("GET", f"{STREAM}/runs/{RUN}/more"),
+            ("GET", f"{STREAM}"),
+            ("GET", f"/v1/audit-reports/{AUDIT}/..%2Fgitops/latest"),
+            ("POST", "/v1/audit-reports"),
+            ("POST", f"{STREAM}/latest"),
+            ("HEAD", f"{STREAM}/latest"),
+        ):
+            with self.subTest(method=method, path=path):
+                self.assertFalse(credential_proxy.audit_report_read_credential_permits(method, path))
+        for method, path in (("GET", "/v1/audit-reports/"), ("GET", f"{STREAM}/latest?x=1"), ("POST", f"{STREAM}/latest")):
+            with self.subTest(method=method, path=path, over="http"):
+                self.assert_refused(
+                    self.request(method, path, token=AUDIT_REPORT_READ["token"], body=b"{}" if method == "POST" else None),
+                    credential_proxy.RULE_AUDIT_REPORT_READ_CREDENTIAL_ROUTE,
+                )
+
+    def test_a_profile_that_is_not_on_the_reader_list_reads_nothing(self):
+        # The credential has no trigger, so the own-stream rule gives it no
+        # stream either.
+        for reader_list in (frozenset({"fleet-audit", "platform"}), frozenset()):
+            CredentialProxyHandler.report_profiles = reader_list
+            for method, path in AUDIT_REPORT_READ_ROUTES:
+                with self.subTest(reader_list=sorted(reader_list), path=path):
+                    self.assert_refused(
+                        self.request(method, path, token=AUDIT_REPORT_READ["token"]), credential_proxy.RULE_REPORT_PROFILE
+                    )
+
+    def test_it_is_bound_to_its_pod_its_profile_and_its_tier(self):
+        self.set_gate("unattended")
+        self.assert_refused(
+            self.request("GET", f"{STREAM}/latest", token=AUDIT_REPORT_READ["token"]), credential_proxy.RULE_TASK_CREDENTIAL
+        )
+        self.set_gate("read")
+        self.authenticator.principal = dataclasses.replace(self.profile, pod="auditor-read-zzzzz")
+        self.assert_refused(
+            self.request("GET", f"{STREAM}/latest", token=AUDIT_REPORT_READ["token"]), credential_proxy.RULE_TASK_CREDENTIAL
+        )
+
+    def test_each_refused_shape_of_the_claim_is_refused_whole(self):
+        # A wrong form of the credential is no credential: the request is
+        # refused before a route runs, on a read route too.
+        for name in (
+            "an audit-report-read credential with a write permit",
+            "an audit-report-read credential with a trigger",
+            "an audit-report-read credential with a scheduled run",
+            "an audit-report-read credential with a child script",
+            "an audit-report-read credential with interactive",
+            "an audit-report-read credential with a target",
+            "an audit-report-read credential at a custom tier",
+            "audit_report_read false",
+        ):
+            with self.subTest(case=name):
+                self.assert_refused(
+                    self.request("GET", f"{STREAM}/latest", token=CASES[name]["token"]), credential_proxy.RULE_TASK_CREDENTIAL
+                )
+
+    def test_the_other_credentials_read_and_write_as_before(self):
+        # The old paths: a report credential, a claims-only one and no
+        # credential get the answers that they got before the new shape.
+        self.set_gate("unattended")
+        for method, path in READS:
+            self.assert_relayed(method, path, self.request(method, path, token=REPORT["token"]))
+        for method, path in WRITES:
+            self.assert_relayed(method, path, self.request(method, path, token=REPORT["token"]), BODY)
+        self.store.seen.clear()
+        self.set_gate("read")
+        for token in (CLAIMS_ONLY["token"], None):
+            with self.subTest(credential="claims-only" if token else "none"):
+                self.assert_refused(
+                    self.request("GET", f"{STREAM}/latest", token=token), credential_proxy.RULE_REPORT_NO_TASK
+                )
+
+    def test_the_token_is_never_logged(self):
+        self.request("GET", f"{STREAM}/latest", token=AUDIT_REPORT_READ["token"])
+        self.request("PUT", f"{STREAM}/latest", token=AUDIT_REPORT_READ["token"])
+        self.assertNotIn(AUDIT_REPORT_READ["token"], "\n".join(self.records))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -62,8 +62,18 @@ type sessionTool struct {
 }
 
 // sessionToolProvider returns the tools authorized for one session turn.
+// Tools is called while holding the conversation's lockSession mutex (both at
+// turn projection and RPC-time authorization), so it must not perform network
+// or blocking I/O; tool Call closures execute after the lock is released.
 type sessionToolProvider interface {
 	Tools(rec *SessionRecord, ref TaskRef) []sessionTool
+}
+
+// sessionToolMemoryProjection carries the per-turn eval memory attribution
+// fields needed to project session tools before TaskRef is appended to rec.
+type sessionToolMemoryProjection struct {
+	injectEvalAttributed  bool
+	injectMemoryPrincipal string
 }
 
 // registerSessionToolProvider appends p for turn projection and RPC authz.
@@ -101,7 +111,7 @@ func (g *Gateway) collectSessionTools(rec *SessionRecord, ref TaskRef) ([]sessio
 
 // sessionToolsPartForTurn builds the sessionTools data part for a direct
 // session turn without mutating rec before submission publish.
-func (g *Gateway) sessionToolsPartForTurn(rec *SessionRecord, ts taskStart, taskID, addressee, correlationID string, ownSession bool, capRef *capability.Ref, credentialed bool, sessionCredential *SessionCredentialRef, credentialDue bool) (lib.Part, bool, error) {
+func (g *Gateway) sessionToolsPartForTurn(rec *SessionRecord, ts taskStart, taskID, addressee, correlationID string, ownSession bool, capRef *capability.Ref, interactive bool, sessionCredential *SessionCredentialRef, credentialDue bool, mem sessionToolMemoryProjection) (lib.Part, bool, error) {
 	if !ownSession || len(g.sessionTools) == 0 {
 		return lib.Part{}, false, nil
 	}
@@ -118,11 +128,13 @@ func (g *Gateway) sessionToolsPartForTurn(rec *SessionRecord, ts taskStart, task
 		ID: taskID, Addressee: addressee, CorrelationID: correlationID, Capability: capRef,
 		Requester: &requester, Attribution: ts.Authority.Attribution(),
 		Role: ts.Role, RootTaskID: rootTaskID, Request: reqText,
-		ChangeRequested:      ts.ChangeRequested,
-		Interactive:          credentialed,
-		SessionCredential:    sessionCredential,
-		SessionCredentialDue: credentialDue,
-		Scheduled:            ts.Scheduled, ScheduledRun: ts.ScheduledRun,
+		ChangeRequested:       ts.ChangeRequested,
+		Interactive:           interactive,
+		SessionCredential:     sessionCredential,
+		SessionCredentialDue:  credentialDue,
+		InjectEvalAttributed:  mem.injectEvalAttributed,
+		InjectMemoryPrincipal: mem.injectMemoryPrincipal,
+		Scheduled:             ts.Scheduled, ScheduledRun: ts.ScheduledRun,
 	}
 	ref.carrySteerAuthors(TaskRef{SteerAuthors: ts.SteerAuthors, SteerAuthorsOverflow: ts.SteerAuthorsOverflow})
 	if ts.Route != nil {
@@ -342,7 +354,7 @@ func (g *Gateway) authorizeSessionTool(ctx context.Context, pod string, req lib.
 	defer l.Unlock()
 
 	var rec *SessionRecord
-	if err := withRetry(kvRetryAttempts, func() error {
+	if err := withRetry(ctx, kvRetryAttempts, func() error {
 		var e error
 		rec, e = g.reg.Get(ctx, key)
 		return e

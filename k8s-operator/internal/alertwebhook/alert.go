@@ -17,6 +17,8 @@ limitations under the License.
 // Package alertwebhook holds the normalized alert of
 // docs/designs/inbound-alert-webhook.md ("4. The normalized alert"): the
 // record (Alert) and the rules that hold a record to its limits (Normalize).
+// It also has the key rules of an incident ("5. The incident key"): what one
+// record of one sender does (IncidentRules).
 //
 // It has no adapter for the notice of a sender: its caller reads a notice
 // into a record and gives the record to Normalize. It is a library: it reads

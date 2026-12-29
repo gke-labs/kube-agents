@@ -29,6 +29,9 @@ type threadedReporter struct {
 	unknown func(call int) bool
 	hold    chan struct{}
 	started chan struct{}
+	// relayed is the incident source each post was kept for the relay
+	// with, in the order of posts.
+	relayed []string
 }
 
 func (f *threadedReporter) homeChannel() string { return "C0HOME" }
@@ -43,6 +46,7 @@ func (f *threadedReporter) postHomeReport(_ context.Context, home, thread, text 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.posts = append(f.posts, threadPost{thread, text})
+	f.relayed = append(f.relayed, incidentSource)
 	if f.fail != nil && f.fail(len(f.posts)) {
 		return homePost{}, errors.New("slack answered 503")
 	}
@@ -54,6 +58,12 @@ func (f *threadedReporter) postHomeReport(_ context.Context, home, thread, text 
 		thread = fmt.Sprintf("t%d", f.opened)
 	}
 	return homePost{Platform: lib.NotifyPlatformSlack, ChatID: home, ThreadID: thread, MessageID: "m" + thread}, nil
+}
+
+func (f *threadedReporter) relayedSources() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.relayed...)
 }
 
 func (f *threadedReporter) all() []threadPost {

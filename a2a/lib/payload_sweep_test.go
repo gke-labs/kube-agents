@@ -22,6 +22,7 @@ func sweepOf(n, count int) ScopeClustersSweep {
 }
 
 func TestScopeClustersSweepRoundTrip(t *testing.T) {
+	t.Parallel()
 	in := sweepOf(12, 40)
 	in.Offset = 24
 	p, err := ScopeClustersSweepPart(in)
@@ -38,6 +39,7 @@ func TestScopeClustersSweepRoundTrip(t *testing.T) {
 }
 
 func TestScopeClustersSweepBounds(t *testing.T) {
+	t.Parallel()
 	long := strings.Repeat("a", 64)
 	cases := []struct {
 		name string
@@ -87,6 +89,7 @@ func TestScopeClustersSweepBounds(t *testing.T) {
 // 236,544, under ScopeClustersSweepMaxBytes. A change to the target's fields
 // or to the label limit fails this test.
 func TestAFullWindowOfTheLongestTargetsFitsTheByteCap(t *testing.T) {
+	t.Parallel()
 	label := strings.Repeat("a", 63)
 	if !validDNS1123Label(label) || validDNS1123Label(label+"a") {
 		t.Fatalf("the DNS-1123 label limit isn't 63")
@@ -115,6 +118,7 @@ func TestAFullWindowOfTheLongestTargetsFitsTheByteCap(t *testing.T) {
 // A reader that only knows scopeClusters and delegateTargets passes over a
 // sweep part, as a worker from before it does.
 func TestTheOlderPartReadersSkipASweepPart(t *testing.T) {
+	t.Parallel()
 	sp, err := ScopeClustersSweepPart(sweepOf(5, 5))
 	if err != nil {
 		t.Fatal(err)
@@ -128,6 +132,7 @@ func TestTheOlderPartReadersSkipASweepPart(t *testing.T) {
 }
 
 func TestASecondSweepPartIsRefused(t *testing.T) {
+	t.Parallel()
 	sp, err := ScopeClustersSweepPart(sweepOf(5, 5))
 	if err != nil {
 		t.Fatal(err)
@@ -138,6 +143,7 @@ func TestASecondSweepPartIsRefused(t *testing.T) {
 }
 
 func TestDelegateTargetsCarryTheLeftOutClusters(t *testing.T) {
+	t.Parallel()
 	in := DelegateTargets{Targets: []DelegateTarget{}, LeftOut: &DelegateLeftOut{Count: 50, Clusters: []ScopeCluster{sweepCluster(1), sweepCluster(2)}}}
 	if err := validateDelegateTargets(in); err != nil {
 		t.Fatalf("left out: %v", err)
@@ -158,6 +164,7 @@ func TestDelegateTargetsCarryTheLeftOutClusters(t *testing.T) {
 // A nil clusters list is written as an empty one, and a part read back
 // without a clusters list is refused.
 func TestASweepsClustersListIsAlwaysPresent(t *testing.T) {
+	t.Parallel()
 	p, err := ScopeClustersSweepPart(ScopeClustersSweep{})
 	if err != nil {
 		t.Fatal(err)
@@ -173,6 +180,7 @@ func TestASweepsClustersListIsAlwaysPresent(t *testing.T) {
 
 // A part read back over the byte cap is refused before it is decoded.
 func TestASweepReadOverTheByteCapIsRefused(t *testing.T) {
+	t.Parallel()
 	big := Part{Kind: "data", Data: json.RawMessage(`{"scopeClustersSweep":{"clusters":[],"pad":"` + strings.Repeat("x", ScopeClustersSweepMaxBytes) + `"}}`)}
 	if _, _, err := ScopeClustersSweepOf([]Part{big}); err == nil {
 		t.Fatal("a sweep over the byte cap was accepted")
@@ -182,6 +190,7 @@ func TestASweepReadOverTheByteCapIsRefused(t *testing.T) {
 // leftOut survives a round trip through the delegateTargets part, and a
 // cluster named twice is refused.
 func TestLeftOutRoundTripsAndRefusesADuplicate(t *testing.T) {
+	t.Parallel()
 	in := DelegateTargets{Targets: []DelegateTarget{}, LeftOut: &DelegateLeftOut{Count: 9, Clusters: []ScopeCluster{sweepCluster(1)}}}
 	p, err := DelegateTargetsPart(in)
 	if err != nil {
@@ -200,8 +209,24 @@ func TestLeftOutRoundTripsAndRefusesADuplicate(t *testing.T) {
 // A window holds at least every cluster one run can delegate to at the
 // widest fan-out the wire allows, whatever that width is.
 func TestTheSweepWindowCoversAFullRunAtTheWidestFanOut(t *testing.T) {
+	t.Parallel()
 	if run := DelegateBatchMax * DelegateRoundsCeiling; ScopeClustersSweepMaxNames < run {
 		t.Fatalf("a sweep window holds %d clusters, under the %d one run delegates to (%d rounds of %d)",
 			ScopeClustersSweepMaxNames, run, DelegateRoundsCeiling, DelegateBatchMax)
+	}
+}
+
+// A leftOut of count 0 is a valid part: under an unknown sweep count the
+// gateway sends the lower bound, which can be 0, rather than no leftOut.
+func TestALeftOutOfCountZeroRoundTrips(t *testing.T) {
+	t.Parallel()
+	in := DelegateTargets{Targets: []DelegateTarget{}, LeftOut: &DelegateLeftOut{Count: 0}}
+	p, err := DelegateTargetsPart(in)
+	if err != nil {
+		t.Fatalf("left out of count 0: %v", err)
+	}
+	got, ok, err := DelegateTargetsOf([]Part{p})
+	if err != nil || !ok || got.LeftOut == nil || got.LeftOut.Count != 0 {
+		t.Fatalf("read back = %+v (%t, %v), want a leftOut of count 0", got.LeftOut, ok, err)
 	}
 }

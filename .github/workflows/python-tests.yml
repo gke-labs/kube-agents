@@ -282,18 +282,25 @@ jobs:
       # not in tension with the toolchain installed above, which is what a
       # Python seam test shells out to.
       #
-      # COVERAGE_STRICT=1: fail the job when a test directory fails. Without
-      # it `make coverage` reports the number and exits 0 whatever the tests
-      # did, which for the required check would mean reporting success on a
-      # red suite.
+      # COVERAGE_STRICT=1: fail the job when a test file fails. Without it
+      # `make coverage` exits 0 whatever the tests did, which for the required
+      # check would mean reporting success on a red suite.
       #
       # PYTHON_TEST_SHARD: this job's fifth of the sweep. Its coverage and its
-      # list of failing files go to the join in `test` below. Set in the
-      # environment, not on make's command line: a command-line value also
-      # travels in MAKEFLAGS into every make the tests start.
+      # list of failing files go to the join in `test` below.
+      #
+      # COVERAGE_SKIP_REPORT: skip per-shard `coverage xml` and `coverage report`.
+      # This job uploads only `.coverage-data/.coverage` and `failed-files.txt`;
+      # `make coverage-merge` in the `test` job below produces the merged
+      # `coverage.xml` and `TOTAL` line.
+      #
+      # Both are set in the environment rather than on make's command line: a
+      # command-line value also travels in MAKEFLAGS into every make the tests
+      # start, whereas the Makefile unexports them from the environment.
       - name: Run Python unit tests under coverage
         env:
           PYTHON_TEST_SHARD: ${{ matrix.shard }}/5
+          COVERAGE_SKIP_REPORT: "1"
         run: make coverage COVERAGE_SKIP_GO=1 COVERAGE_STRICT=1
 
       # !cancelled() rather than success(): a shard with a red file still

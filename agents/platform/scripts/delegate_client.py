@@ -3,8 +3,8 @@
 
 A script run on a scriptsOnly profile whose worker has delegates on gets a unix
 socket for its one task (``A2A_DELEGATE_SOCKET``) and a file naming what it may
-ask for (``KA_DELEGATE_TARGETS_FILE``): the run's delegateTargets and
-scopeClusters parts, as the gateway sent them. The worker serves the socket
+ask for (``KA_DELEGATE_TARGETS_FILE``): the run's delegateTargets,
+scopeClusters and scopeClustersSweep parts, as the gateway sent them. The worker serves the socket
 (a2a/worker-adapter/scriptdelegate.go); the wire is spelled once in
 a2a/lib/scriptdelegate.go, and the conformance suite holds this file to it.
 
@@ -28,9 +28,10 @@ them in several rounds, least recently checked first:
 
 - ``sweep_plan(clusters, rounds, width, store)`` orders the clusters to check
   this run and splits them into at most ``rounds`` rounds of at most
-  ``width``. The list is the caller's: today the targets file's
-  ``scopeClusters`` page, which is the fixed first min(width, 16) names, or a
-  subset of it. Nothing on main rotates a window yet.
+  ``width``. It doesn't read the targets file: the caller passes the
+  clusters, such as the ``scopeClusters`` page (the fixed first
+  min(width, 16) names) or the ``scopeClustersSweep`` window, which the
+  gateway moves on by one window a UTC day.
 - ``record_checks(results, store)`` stamps each cluster whose child came back
   ``completed`` or ``failed``; any other end keeps its old stamp, so it goes
   first next run.
@@ -312,9 +313,9 @@ def sweep_plan(clusters: Sequence[Cluster], rounds: int, width: int, store: Curs
     cluster unseen for longer than prune_after_s is dropped from the record.
 
     Pass ``total``, the sweep's count of every accepted cluster, only when
-    ``clusters`` is a genuinely rotating window. Today's list is the targets
-    page, the fixed first min(width, 16) names: leave ``total`` unset, and
-    never pass the page's Count (see prune_after_s).
+    ``clusters`` is a genuinely rotating window. The targets page is the fixed
+    first min(width, 16) names: for it, leave ``total`` unset, and never pass
+    the page's Count (see prune_after_s).
 
     The plan comes back whatever the store does: a save that fails or raises
     is a lost update, and a record that can't be read or has another version
@@ -411,10 +412,11 @@ class RoundGate:
     short, so the gate keeps the difference back too. tail_s is the parent's
     own ledger, report and post.
 
-    deadline_s should be min(the script's timeoutSeconds, any task deadline the
-    caller knows), which the worker's reserve counts from. The script can't
-    learn the task deadline itself (the worker passes it none), so without it
-    the gate can be optimistic. ``started`` should be the script's own start,
+    deadline_s should be the script's own bound, which the worker's reserve
+    counts from: min(its timeoutSeconds, what was left of the task's deadline
+    when it started). The worker passes the bound's end as KA_SCRIPT_DEADLINE
+    (unix seconds), so the bound is that less the script's start; a
+    timeoutSeconds alone can be optimistic. ``started`` should be the script's own start,
     on time.monotonic(); it defaults to when the gate is built. Elapsed is
     measured on the monotonic clock, and a clock before ``started`` reads as
     elapsed 0.
