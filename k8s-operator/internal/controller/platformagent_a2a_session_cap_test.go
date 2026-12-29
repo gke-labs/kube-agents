@@ -1611,6 +1611,23 @@ func TestAnInstallOnTheSessionRouteFromBeforeTheCapKeepsIt(t *testing.T) {
 		}
 	})
 
+	t.Run("a refused switch whose gateway still renders the session route stays refused", func(t *testing.T) {
+		// The refusal pass failed before the gateway was rendered again, so
+		// the Deployment still reads session from before the opt-in check.
+		r, cl, agent := fromBeforeTheCapRig(t, agentv1alpha1.DefaultRouteSession, false, tasksAt(110))
+		meta.SetStatusCondition(&agent.Status.Conditions, *sessionCapCondition(agent, metav1.ConditionTrue, sessionCapRefusedReason, sessionCapRefusedMessage))
+		if err := cl.Status().Update(ctx, agent); err != nil {
+			t.Fatal(err)
+		}
+		pass := storedCapAgent(t, cl, agent)
+		r.resolveA2ASessionCap(ctx, pass, nil)
+		got := storedCapAgent(t, cl, agent)
+		if c := meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType); got.Status.EffectiveSessionCap != nil ||
+			c == nil || c.Reason != sessionCapRefusedReason || resolveA2ADefaultRoute(pass) != agentv1alpha1.DefaultRoutePlatform {
+			t.Errorf("cap %v, condition %+v, route %q; want still refused on platform", got.Status.EffectiveSessionCap, c, resolveA2ADefaultRoute(pass))
+		}
+	})
+
 	// The switch from platform: a gateway on platform, none, or one that
 	// can't be read, is held to the check.
 	for name, rig := range map[string]struct {
