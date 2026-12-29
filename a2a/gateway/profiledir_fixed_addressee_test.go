@@ -15,9 +15,10 @@ import (
 )
 
 // The directory feed takes no card named targetPlatform, the gateway's fixed
-// addressee. These tests hold that at the feed and at each door that reads a
-// card by name, and they hold that the fixed route is the same with such a
-// card on its subject.
+// addressee. These tests hold that at the feed and at these doors that read
+// a card by name: a chat turn that names a profile, the inject door, the
+// trigger door and a pinned target. They also hold that the fixed route is
+// the same with such a card on its subject.
 
 // feedCard puts card on its subject through a feed of the gateway's
 // directory, as a message of the live subscription, and reports whether the
