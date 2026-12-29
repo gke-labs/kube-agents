@@ -1635,12 +1635,12 @@ and it holds only while every one of them does. The operator reserves `a2a-bus-a
 container, in the same two layers as `a2a-bus`. The operator projects it into
 `agent-api-auth`, sets it as an extra audience of the callout and maps it to `triage-watchers`
 (the event watcher's and the drift detector's triage submissions, and nothing else) only
-with `spec.harness.tuning.triage.watcherSubmit` on. The same switch has a second extra
-audience, `a2a-bus-alert-webhook`, reserved in the same two layers: the callout accepts
-it, and the operator maps it, on the gateway pod's ServiceAccount, to `alert-webhook`
-(submissions on the trigger source `alert-webhook`, and nothing else). The operator
-projects that audience into no container, and the conformance suite checks on every
-golden render that no object projects it. Both principals are in APP and the
+with `spec.harness.tuning.triage.watcherSubmit` on. A second extra audience,
+`a2a-bus-alert-webhook`, is reserved in the same two layers. With the same switch on, the
+callout accepts it, and the operator maps it, on the gateway pod's ServiceAccount, to
+`alert-webhook` (submissions on the trigger source `alert-webhook`, and nothing else). The
+operator projects that audience into no container, and the conformance suite checks on the
+golden renders it walks that no object projects it. Both principals are in APP and the
 gateway serves the trigger ingress in TRUSTED, so the switch also adds a stream export and
 import for each of their three submit subjects from APP to TRUSTED and each of their three reply
 namespaces back, the verifier's `a2a.cap.verify.*` / `a2a.cap.reply.>` pattern, and denies

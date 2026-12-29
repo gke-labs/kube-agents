@@ -275,8 +275,8 @@ class C1IsolationIsStructural(unittest.TestCase):
         sources alone. So a watcher submits as alert-webhook only with a token
         for that audience, and no container holds one: no rendered object,
         whatever its kind, projects the audience under any volume name, so
-        nothing mounts it. Checked on every golden and on the settled one,
-        which carries the A2A gateway Deployment. The operator maps the
+        nothing mounts it. Checked on the six conformance goldens and on the
+        settled one, which carries the A2A gateway Deployment. The operator maps the
         audience only with spec.harness.tuning.triage.watcherSubmit on
         (golden_triage_watchers, whose registered anchors are that map entry);
         there the same walk finds the agent-api-auth audience's one

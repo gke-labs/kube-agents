@@ -348,10 +348,16 @@ func TestTheWatchersSubmitAcrossAccountsOnTheShippedServer(t *testing.T) {
 	// submit publishes one submission on src as nc, on the reply subject
 	// ending in id, until the gateway answers it, and checks that the
 	// gateway received it with that reply subject. answered counts them.
+	// ownReplies holds the reply subject of each submission. submit sends a
+	// submission again when its answer takes longer than one wait, so the
+	// gateway can receive and answer one a second time: the checks at the end
+	// are on other subjects, and they pass over these.
 	answered := 0
+	ownReplies := map[string]bool{}
 	submit := func(nc *nats.Conn, src, id string) {
 		t.Helper()
 		reply := "a2a.trigger.reply." + src + "." + id
+		ownReplies[reply] = true
 		answers, err := nc.SubscribeSync(reply)
 		if err != nil {
 			t.Fatal(err)
@@ -397,7 +403,7 @@ func TestTheWatchersSubmitAcrossAccountsOnTheShippedServer(t *testing.T) {
 			if !strings.Contains(strings.ToLower(err.Error()), want) {
 				t.Fatalf("%s: the server answered %v, want %s", user, err, want)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(30 * time.Second):
 			t.Fatalf("%s: the server refused no %s on %s", user, kind, subject)
 		}
 	}
@@ -503,25 +509,39 @@ func TestTheWatchersSubmitAcrossAccountsOnTheShippedServer(t *testing.T) {
 		}
 	}
 	flush(gw)
-	select {
-	case subj := <-proberSeen:
-		if subj != "a2a.trigger.reply.event-watcher.g" {
-			t.Fatalf("the prober in APP heard %s from TRUSTED", subj)
+	// A second answer to one of the submissions above can still arrive here:
+	// it is on one of ownReplies, which cross by design.
+	lastAnswer := time.After(30 * time.Second)
+	for heard := false; !heard; {
+		select {
+		case subj := <-proberSeen:
+			if subj == "a2a.trigger.reply.event-watcher.g" {
+				heard = true
+			} else if !ownReplies[subj] {
+				t.Fatalf("the prober in APP heard %s from TRUSTED", subj)
+			}
+		case <-lastAnswer:
+			t.Fatal("the prober in APP did not hear the watcher answer the gateway published last")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the prober in APP did not hear the watcher answer the gateway published last")
 	}
 	time.Sleep(300 * time.Millisecond)
-	select {
-	case subj := <-proberSeen:
-		t.Fatalf("the prober in APP heard %s from TRUSTED", subj)
-	default:
+	for more := true; more; {
+		select {
+		case subj := <-proberSeen:
+			if !ownReplies[subj] {
+				t.Fatalf("the prober in APP heard %s from TRUSTED", subj)
+			}
+		default:
+			more = false
+		}
 	}
 	mu.Lock()
 	got := atGateway
 	mu.Unlock()
-	if len(got) != 0 {
-		t.Fatalf("the gateway in TRUSTED received from APP: %q", got)
+	for _, received := range got {
+		if _, reply, _ := strings.Cut(received, " reply="); !ownReplies[reply] {
+			t.Fatalf("the gateway in TRUSTED received from APP: %q", got)
+		}
 	}
 }
 

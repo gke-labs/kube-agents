@@ -25,7 +25,7 @@ const (
 	a2aAlertWebhookUser = "alert-webhook"
 	// alertWebhookIdentityComment is the principal's comment text.
 	alertWebhookIdentityComment = "the alert path's trigger source, by the token for its own audience on the\n" +
-		"gateway pod's ServiceAccount. The token is mounted in no container yet.\n" +
+		"gateway pod's ServiceAccount. The token is mounted in no container.\n" +
 		"Submits on its one trigger source and reads the answers. Nothing else."
 
 	// alertWebhookTriggerSource is the alert path's trigger source, and
