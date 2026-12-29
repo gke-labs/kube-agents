@@ -305,6 +305,10 @@ func (g *unattendedRecordRig) startWithACheckedEntry(t *testing.T) {
 func (g *unattendedRecordRig) policyGoesAndComesBack(t *testing.T, entries ...agentv1alpha1.AgentScheduleUnattendedWrite) {
 	t.Helper()
 	policy, _ := storedUnattendedWritesPolicy(g.ctx, t, g.admin)
+	// Wait for the existing policy to be enforced before deleting it so
+	// awaitEnforced(t, false) cannot pass while the initial create is still
+	// compiling and later activate ahead of the queued delete.
+	g.awaitEnforced(t, true)
 	if err := g.admin.Delete(g.ctx, policy); err != nil {
 		t.Fatal(err)
 	}

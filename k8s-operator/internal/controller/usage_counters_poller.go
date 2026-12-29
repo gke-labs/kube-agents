@@ -78,6 +78,16 @@ const (
 	// spendMicrosUSDTotal): they arrived in one release and a CRD serves all
 	// three or none.
 	usageNewerFieldInference = "the three inference totals"
+	// usageNewerFieldStockoutReports names the two stockout report totals'
+	// shared pruning record (stockoutReportsPostedTotal and
+	// stockoutReportsStoredNoHomeTotal): they arrived in one release and a CRD
+	// serves both or neither.
+	usageNewerFieldStockoutReports = "the two stockout report totals"
+	// usageNewerFieldEnvScale names the spec- and sizing-derived environment
+	// scale fields' shared pruning record (repositoriesCount, sizingTier and
+	// sizingCappedByQuota): they arrived in one release and a CRD serves all
+	// three or none.
+	usageNewerFieldEnvScale = "repositoriesCount, sizingTier and sizingCappedByQuota"
 	// gatewayLeaderLabel is the label leader_elect.py stamps on the gateway pod
 	// that holds the lease and runs Hermes, the one the gateway Service selects
 	// (platformagent_manifests.go); the chat listener lives in that process.
@@ -152,7 +162,8 @@ const (
 // brokerFailuresTotal, chatTurnsErroredTotal, backgroundTasksGaveUpTotal,
 // negativeFeedbackTotal, positiveFeedbackTotal,
 // autonomousNegativeFeedbackTotal, autonomousPositiveFeedbackTotal,
-// inputTokensTotal, outputTokensTotal, spendMicrosUSDTotal, lastActiveTime and
+// inputTokensTotal, outputTokensTotal, spendMicrosUSDTotal,
+// stockoutReportsPostedTotal, stockoutReportsStoredNoHomeTotal, lastActiveTime and
 // lastHumanActiveTime on every PlatformAgent, the two cluster gauges, the six
 // proposal readings, the two people readings (peopleSeen7d, peopleSeen30d),
 // the broker's top tools (topTools), the nine origin readings
@@ -1444,6 +1455,7 @@ func usageStatusSeed(agent *agentv1alpha1.PlatformAgent, now time.Time) usageSee
 		usageCounterRemediationsProposed:  usageStatusFloor(agent.Status.Usage.RemediationsProposedTotal),
 		usageCounterChatMessagesInbound:   usageStatusFloor(agent.Status.Usage.ChatMessagesInboundTotal),
 		usageCounterBrokerFailures:        usageStatusFloor(agent.Status.Usage.BrokerFailuresTotal),
+		usageCounterPRsScannedForMemory:   usageStatusFloor(agent.Status.Usage.PRsScannedForMemoryTotal),
 		usageCounterChatTurnsErrored:      usageStatusFloor(agent.Status.Usage.ChatTurnsErroredTotal),
 		usageCounterBackgroundTasksGaveUp: usageStatusFloor(agent.Status.Usage.BackgroundTasksGaveUpTotal),
 		usageCounterNegativeFeedback:      usageStatusFloor(agent.Status.Usage.NegativeFeedbackTotal),
@@ -1454,6 +1466,9 @@ func usageStatusSeed(agent *agentv1alpha1.PlatformAgent, now time.Time) usageSee
 		// The ratings of the posts the agent made on its own.
 		usageCounterAutonomousNegativeFeedback: usageStatusFloor(agent.Status.Usage.AutonomousNegativeFeedbackTotal),
 		usageCounterAutonomousPositiveFeedback: usageStatusFloor(agent.Status.Usage.AutonomousPositiveFeedbackTotal),
+		// The ComputeClass stockout report totals.
+		usageCounterStockoutReportsPosted:       usageStatusFloor(agent.Status.Usage.StockoutReportsPostedTotal),
+		usageCounterStockoutReportsStoredNoHome: usageStatusFloor(agent.Status.Usage.StockoutReportsStoredNoHomeTotal),
 		// sessionsTotal split between the halves (usageStatusSessionsSeed);
 		// the read-back bound holds the pair's sum to it (usageDocumentInvalid).
 		usageCounterSessionsTriage:        triageSessions,
@@ -1632,6 +1647,7 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	proposed := doc.Totals[usageCounterRemediationsProposed]
 	chat := doc.Totals[usageCounterChatMessagesInbound]
 	failures := doc.Totals[usageCounterBrokerFailures]
+	prsScanned := doc.Totals[usageCounterPRsScannedForMemory]
 	errored := doc.Totals[usageCounterChatTurnsErrored]
 	background := doc.Totals[usageCounterBackgroundTasksGaveUp]
 	negative := doc.Totals[usageCounterNegativeFeedback]
@@ -1641,6 +1657,8 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	tokensIn := doc.Totals[usageCounterInputTokens]
 	tokensOut := doc.Totals[usageCounterOutputTokens]
 	spend := doc.Totals[usageCounterSpendMicros]
+	stockoutPosted := doc.Totals[usageCounterStockoutReportsPosted]
+	stockoutStored := doc.Totals[usageCounterStockoutReportsStoredNoHome]
 	sessions := usageSessionsTotal(doc.Totals)
 	chatSessions := doc.Totals[usageCounterSessionsChat]
 	blocked := doc.Totals[usageCounterToolExecutionsBlocked]
@@ -1666,6 +1684,7 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	chatPruned := p.newerFieldPruned(agent, usageCounterChatMessagesInbound)
 	blockedPruned := p.newerFieldPruned(agent, usageCounterToolExecutionsBlocked)
 	failuresPruned := p.newerFieldPruned(agent, usageCounterBrokerFailures)
+	prsScannedPruned := p.newerFieldPruned(agent, usageCounterPRsScannedForMemory)
 	erroredPruned := p.newerFieldPruned(agent, usageCounterChatTurnsErrored)
 	backgroundPruned := p.newerFieldPruned(agent, usageCounterBackgroundTasksGaveUp)
 	feedbackPruned := p.newerFieldPruned(agent, usageCounterNegativeFeedback)
@@ -1674,6 +1693,7 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	postPositivePruned := p.newerFieldPruned(agent, usageCounterAutonomousPositiveFeedback)
 	chatSessionsPruned := p.newerFieldPruned(agent, usageStatusFieldChatSessions)
 	inferencePruned := p.newerFieldPruned(agent, usageNewerFieldInference)
+	stockoutReportsPruned := p.newerFieldPruned(agent, usageNewerFieldStockoutReports)
 	humanPruned := p.newerFieldPruned(agent, usageNewerFieldLastHumanActive)
 	topToolsPruned := p.newerFieldPruned(agent, usageNewerFieldTopTools)
 	topToolsMoved := topToolsKnown && !topToolsPruned && !usageTopToolsEqual(usage.TopTools, topTools)
@@ -1694,11 +1714,13 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	}
 	newerBehind := (!chatPruned && usage.ChatMessagesInboundTotal < chat) ||
 		(!blockedPruned && usage.ToolExecutionsBlockedTotal < blocked) || (!failuresPruned && usage.BrokerFailuresTotal < failures) ||
+		(!prsScannedPruned && usage.PRsScannedForMemoryTotal < prsScanned) ||
 		(!erroredPruned && usage.ChatTurnsErroredTotal < errored) || (!backgroundPruned && usage.BackgroundTasksGaveUpTotal < background) ||
 		(!feedbackPruned && usage.NegativeFeedbackTotal < negative) || (!positivePruned && usage.PositiveFeedbackTotal < positive) ||
 		(!postNegativePruned && usage.AutonomousNegativeFeedbackTotal < postNegative) || (!postPositivePruned && usage.AutonomousPositiveFeedbackTotal < postPositive) ||
 		(!chatSessionsPruned && usage.ChatSessionsTotal < chatSessions) ||
-		(!inferencePruned && (usage.InputTokensTotal < tokensIn || usage.OutputTokensTotal < tokensOut || usage.SpendMicrosUSDTotal < spend)) || readingsMoved || topToolsMoved
+		(!inferencePruned && (usage.InputTokensTotal < tokensIn || usage.OutputTokensTotal < tokensOut || usage.SpendMicrosUSDTotal < spend)) ||
+		(!stockoutReportsPruned && (usage.StockoutReportsPostedTotal < stockoutPosted || usage.StockoutReportsStoredNoHomeTotal < stockoutStored)) || readingsMoved || topToolsMoved
 	// sessionsTotal is in the first schema beside the first three counters
 	// (every CRD with status.usage has carried it), so it has no record of
 	// its own: a served CRD prunes it only with status.usage whole.
@@ -1713,6 +1735,9 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	usage.RemediationsProposedTotal = proposed
 	usage.ChatMessagesInboundTotal = chat
 	usage.BrokerFailuresTotal = failures
+	if !prsScannedPruned {
+		usage.PRsScannedForMemoryTotal = prsScanned
+	}
 	usage.ChatTurnsErroredTotal = errored
 	usage.BackgroundTasksGaveUpTotal = background
 	usage.NegativeFeedbackTotal = negative
@@ -1731,6 +1756,13 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 		usage.InputTokensTotal = tokensIn
 		usage.OutputTokensTotal = tokensOut
 		usage.SpendMicrosUSDTotal = spend
+	}
+	// The two stockout report totals share one record and are written only
+	// while unpruned, so a patch for another field does not refresh a fresh
+	// pruning record.
+	if !stockoutReportsPruned {
+		usage.StockoutReportsPostedTotal = stockoutPosted
+		usage.StockoutReportsStoredNoHomeTotal = stockoutStored
 	}
 	usage.ToolExecutionsBlockedTotal = blocked
 	if doc.LastMoved != nil {
@@ -1819,6 +1851,9 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	if failures > 0 {
 		p.noteNewerFieldEcho(ctx, agent, usageCounterBrokerFailures, agent.Status.Usage.BrokerFailuresTotal == failures)
 	}
+	if prsScanned > 0 && !prsScannedPruned {
+		p.noteNewerFieldEcho(ctx, agent, usageCounterPRsScannedForMemory, agent.Status.Usage.PRsScannedForMemoryTotal == prsScanned)
+	}
 	if doc.LastHumanMoved != nil {
 		p.noteNewerFieldEcho(ctx, agent, usageNewerFieldLastHumanActive, agent.Status.Usage.LastHumanActiveTime != nil && agent.Status.Usage.LastHumanActiveTime.Equal(doc.LastHumanMoved))
 	}
@@ -1856,6 +1891,12 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	if !inferencePruned && (tokensIn > 0 || tokensOut > 0 || spend > 0) {
 		p.noteNewerFieldEcho(ctx, agent, usageNewerFieldInference,
 			agent.Status.Usage.InputTokensTotal == tokensIn && agent.Status.Usage.OutputTokensTotal == tokensOut && agent.Status.Usage.SpendMicrosUSDTotal == spend)
+	}
+	// One echo for the two stockout report totals: a CRD serves both or
+	// neither, so the record is theirs together.
+	if !stockoutReportsPruned && (stockoutPosted > 0 || stockoutStored > 0) {
+		p.noteNewerFieldEcho(ctx, agent, usageNewerFieldStockoutReports,
+			agent.Status.Usage.StockoutReportsPostedTotal == stockoutPosted && agent.Status.Usage.StockoutReportsStoredNoHomeTotal == stockoutStored)
 	}
 	return nil
 }

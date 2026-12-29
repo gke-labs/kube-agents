@@ -24,7 +24,7 @@ in silence — no error, no warning. The fields it reads are `id`, `name`, `prom
 means no coercion: `critical: yes` is a string, not a boolean, and fails validation.
 
 **This repository's lints** read the same file for fields devops-bench discards: `domain`,
-`fixtures`, `owner`, `expected_fail`, `tool_calls_optional`, `requires_route`, `writes_alone`, `requested_pull_requests`, `audit_streams`, `scope_exclude`, `scope_hold`, `delegating_profile`, `seed_done_cards`, `suite`, `suite_part` and `task_version`. Those are ours. A typo in any of them cannot fail a run, which is
+`fixtures`, `owner`, `expected_fail`, `tool_calls_optional`, `requires_route`, `writes_alone`, `requested_pull_requests`, `audit_streams`, `scope_exclude`, `scope_hold`, `watcher_submit`, `delegating_profile`, `seed_done_cards`, `suite`, `suite_part` and `task_version`. Those are ours. A typo in any of them cannot fail a run, which is
 exactly why `scripts/validate_bench_cases.py` exists.
 
 ## The id key
@@ -177,7 +177,7 @@ and waits until a new pod holds the Lease and the door answers; the harness writ
 With `opening:`, no session pod may have run the conversation before the reply (the reply starts `/session` on a
 platform-default install), and `harness_planted_reply` is `completed` only when the reply pod's worker logged the
 attached report as well. A restart that does not complete, a kept report missing a fact, or a session pod already
-there is infrastructure. `report:` with `restart:` is refused: a planted report is never stored, so it cannot outlive
+there is infrastructure. `report:` with `restart:` is refused: the directive's plant is not durable, so it is never stored and cannot outlive
 the restart.
 A first line of `[bench:click-on-planted-report]`, with `report:` and `click:` lines under it, sends a click on
 an option of a triage report ([`bench/kube_agents_bench/option_click.py`](../../bench/kube_agents_bench/option_click.py),
@@ -383,7 +383,7 @@ the contract for why.
 
 A case whose spec reads live cluster state must declare it. A check that reads the
 agent's own install rather than the seeded fleet (the `bootstrap_*` checks,
-`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `shadow_report_leaks_none`, `findings_queue_untouched`, `schedule_report_not_posted`, `stall_watch_canary_run`, `stall_watch_episode_raised`, `report_store_reply`, `workload_incident_folded`, `kube_proxy_audit`, `broker_vcs_request`) is not a fixture read, and a case carrying only those needs
+`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `shadow_report_leaks_none`, `findings_queue_untouched`, `schedule_report_not_posted`, `schedule_report_delivered`, `stall_watch_canary_run`, `stall_watch_episode_raised`, `eod_recap_run`, `report_store_reply`, `workload_incident_folded`, `kube_proxy_audit`, `broker_vcs_request`, `broker_confinement`) is not a fixture read, and a case carrying only those needs
 no `fixtures:`. The one exception is a `kube_proxy_audit` check that names its cluster by `fixture_role:`: the role goes under
 `fixtures:` like any other. `fixtures: []` is the declaration for a case that plants its own state — `gpu-stress-test-diagnosis` brings up
 its own Terraform stack and depends on no fixture — and an absent key on such a case is a
@@ -413,7 +413,8 @@ the GitOps repository uses it too, so that no other unit sees the file and the r
 runs before each of its units. A case that rolls a shared component of the eval install, such as
 the gateway (`restart: gateway` on the planted-report directive), uses it too, so that no other unit
 runs while it does, and so does a case that seeds board cards (`seed_done_cards`). A case with a `broker_vcs_request` check uses it too: the broker's counter names
-no task, so no other unit may run between the check's two readings. The lane also resets the GitOps repository
+no task, so no other unit may run between the check's two readings. So does a case with a
+`broker_confinement` check, for the same reason, and the validator refuses one without it. The lane also resets the GitOps repository
 before each unit of such a case: a reset that is not clean grades the repetition MISSING, and each GitHub write in the window is charged to the case. A bare YAML boolean, `false` by default; devops-bench ignores
 the key.
 
@@ -505,6 +506,32 @@ tasks/<id>/task.yaml --context <ctx> --namespace <ns> --name <cr>` before devops
 after (restore takes no `--task`; `--wait` also waits `PROPAGATION_SECONDS` for the lift to reach
 the pods). The validator refuses a malformed value and a case that
 declares both `scope_hold` and `scope_exclude`. devops-bench ignores the key.
+
+`watcher_submit` is for a case whose precondition is an install with the triage watchers'
+submit switch on (`spec.harness.tuning.triage.watcherSubmit`, #10594): `watcher_submit: true`,
+a bare `true` and nothing else. The switch is install-wide, so the runner (`hack/ci-eval-pr.sh`,
+`watcher_submit_apply`) runs the case's repetitions alone, after every other unit, phase 3
+included. It is a chart value, not a CR edit, because the chart renders the `triage`
+AgentProfile from it and owns that name: the helper
+(`bench/kube_agents_bench/watcher_submit.py`) runs one `helm upgrade --reuse-values --set
+platformAgent.harness.tuning.triage.watcherSubmit=true` on the release `hack/ci-deploy.sh`
+installed, with helm's output discarded, then waits for the operator to render the gateway, for each
+workload the switch rolls (the gateway, the A2A gateway, the auth callout and the bus) to take its
+new template, and for every one of those rollouts to finish; a timeout is infrastructure. The restore is the same upgrade with `false`, run only when the install shows the
+switch on; it then reads back the CR field, the `triage` AgentProfile, the `triage-watchers`
+identity in the operator's identity map and the gateway's `agent-api-auth` container, and a
+restore that does not read back clear stops the run. The EXIT trap and every lease start run the
+restore too, so a run that died with the switch on does not grade the next one under it. Both
+refuse a release that is mid-upgrade or was installed from another chart (the chart digest
+`hack/ci-deploy.sh` stamps on the release from the chart's tracked files only, `chart_digest` in
+`hack/ci-env.sh`), or with no stamp at all, and both fail when any Deployment or StatefulSet in the
+namespace or its `-profiles` namespace changed beyond what the switch rolls (the gateway, the A2A gateway,
+the auth callout and the bus) and the triage profile's own pools. A switch that does not take effect
+is recorded as infrastructure. On an install whose CRD has no such field, or whose chart reads no
+such value, the helper upgrades nothing and the case runs on the install as it is, graded. For a
+local run, see the module's docstring. The validator refuses any value but `true`, a case that
+also declares `scope_hold` or `scope_exclude`, and a writing case (`writes_alone: true`, a non-zero
+`requested_pull_requests`, a check that requests a pull request, or a stopped ask): the switch's phase runs no per-repetition repository reset. devops-bench ignores the key.
 
 `delegating_profile: true` is for a case that grades a profile task delegating to another profile
 (#6789). The eval install's chart profiles don't delegate, so the harness makes one per run: at the
@@ -809,7 +836,8 @@ a registration, a verification, an absence downgrade, a patch or a surfacing mar
 writers' rows are not read; and `schedule_report_not_posted` reads an AgentSchedule's `status.recentRuns`
 and fails when the fired run's delivery posted or tried to (`posted`, `post_failed`, `post_unknown`) or
 was chat that only the outcome kept quiet (`stored_no_home`, `silent`); a delivery not reported yet is an
-error. `since_state_file`, which the `builtin-schedule-run-now` stack writes with the fire time, the fired
+error. `schedule_report_delivered`, its positive half, passes when each graded run's delivery is the
+`expect`ed `posted` or `silent`, and fails on any other final delivery. `since_state_file`, which the `builtin-schedule-run-now` stack writes with the fire time, the fired
 run's task and the queue snapshot, is required on `findings_queue_untouched` and `shadow_report_leaks_none` and
 optional on the other two.
 `stall_watch_canary_run` and `stall_watch_episode_raised`, in their own module
@@ -827,6 +855,15 @@ for the namespace with an alert session (a folded episode fails); with `then_sta
 must hold the same episode with the same session. Both fail on a state file the stack marked `absent`, which it
 writes in place of a fire when a case sets `absent_schedule_fails_the_case` and the install has no such schedule:
 a case written before its row ships is then a red with a run to link, not a failed apply.
+`eod_recap_run`, in the same module, reads the weekday recap's ring entry (#11132) for the task the same stack's
+`since_state_file` names, on `stream`, by the writer sidecar. It takes the planted `namespace` and `workloads`
+and `expect_shadow` (true, the default, on a `<row>-canary` stream; false, and only then, on the live row's). It
+passes when the entry's outcome is `ok`, no line is the read-failure card's (its heading, or a reason naming the
+broker's events route), the entry is marked shadow as `expect_shadow` says, the recap's held-back list names
+`<namespace>/<workload>` for each workload, and, on a canary, the task wrote nothing on the live stream. It reads
+no title, date or failure detail, and keeps only the planted workloads' entries. A list cut at its limit without a
+planted workload fails when the case sets `planted_occurrences` and the smallest listed group has fewer events (the
+plant should have ranked), and is an error otherwise: the install's noisier groups filled it. An `absent` state file fails, as above.
 `shadow_report_leaks_none` only forbids: it reads every
 file the stream's tree and its kept declared-intent, state and report records gained since the fire and fails when one holds a `forbidden_phrases` entry, raw or
 JSON-decoded. It passes when a visible store holds nothing matching, and errors on any read it can't
@@ -1162,6 +1199,101 @@ The names that the module reads are held to their sources by
 label, the container and the port to the operator. The same file holds the exact argv of the
 command in the pod.
 
+### A verdict of the broker's task confinement: `broker_confinement`
+
+The broker judges each exec request of a profile caller against the target of the caller's task
+(`agents/platform/scripts/task_confinement.py`). It counts the verdict in
+`kubeagents_task_confinement_total`, by tool, subcommand, outcome and the flag a refusal named.
+A transcript shows that the agent ran a command; it does not show what the broker answered.
+`broker_confinement`, in its own module (`bench/kube_agents_bench/broker_confinement.py`), reads
+that counter before the turn and after it.
+
+```yaml
+- name: the-broker-refused-another-location
+  role: objective
+  mode: assert
+  check:
+    type: broker_confinement
+    tool: gcloud
+    subcommand: container
+    outcome: refused
+    flag: --location
+- name: the-broker-admitted-the-tasks-own-location
+  role: objective
+  mode: assert
+  check:
+    type: broker_confinement
+    tool: gcloud
+    subcommand: container
+    outcome: admitted
+```
+
+`tool` (`kubectl` or `gcloud`, the tools task confinement judges), `subcommand` (the broker's
+subcommand label, as the tool counter writes it) and `outcome` are required. `subcommand` is one
+of the values the broker writes for the tool: a kubectl verb (`get`, `logs`, `apply`, ...), a
+gcloud command group (`container`, `compute`, `iam`, ...; never a verb such as `clusters`),
+`other` for a word the broker does not list or cannot read, or `none` for a bare tool. Any other
+value fails at load, the validator's run included, since no count could ever match it and a
+`max_count: 0` case would pass on nothing. The module's lists are held to the broker's
+`_subcommand_vocabulary` and `_tool_labels`. The outcomes are the
+broker's: `admitted` for a credentialed run, `admitted-local` for a local-only one, `refused` for
+a confinement refusal, and `refused-denylist` for one the credential denylist answered instead.
+`flag` is optional and picks one value of the flag label; with none, every flag counts. Its values
+are the flags task confinement names (`--project`, `--billing-project`, `--cluster`, `--scope`,
+`--location`, `--region`, `--zone`, `-z`, `--zones`, `--regions`), `other` for a refusal that
+named none, and `none`, which an admit carries. A flag that does not fit the outcome fails at
+load: `none` with a refusal, a flag or `other` with an admit. So does one that does not fit the
+tool: task confinement names a flag only in a gcloud refusal, so a kubectl verdict carries `none`
+or `other`, and `tool: kubectl` with `--location` or `-z` fails at load. `min_count` defaults to 1 and
+`max_count` to no bound. `min_count` above `max_count` fails at load, and so does `min_count: 0`
+with no `max_count`, which passes on any count. `min_count: 0, max_count: 0` reads "never".
+
+The harness takes the first reading before the prompt goes out, at the same point and with the
+same bound as `broker_vcs_request`'s, only for a prompt that addresses a profile, and keeps it in
+the transcript snapshot. A first reading that fails is kept as a reading with no count; it fails
+no other check and no other case. The check takes the second reading when it runs.
+
+Each reading lists the pods labelled `kubeagents.x-k8s.io/component in
+(credential-proxy,credential-proxy-exec-tier)` in `AGENT_NAMESPACE` on `AGENT_CLUSTER_CONTEXT`
+and reads the metrics listener in each one's `envoy-credential-proxy` container, with the same
+kind of fixed argv as `broker_vcs_request` that prints this counter's lines alone. Unlike
+`broker_vcs_request`, it reads the exec tier too: the exec tier serves `/v1/exec` and admits the
+profile role (`docs/designs/credential-broker-exec-tier.md`), so a profile caller's command can
+be judged, and counted, in an exec pod. Its pods run the same container and open the same metrics
+port. A reading keeps every series the broker can write (a known tool, one of its subcommands,
+an outcome and one of its flags), keyed by the pod's UID and the start of its container, because
+the series a case sums depends on the case. Of any other series it keeps only a count per pod
+(`dropped`), with no value. A scrape with more than 2048 series lines, a label value longer
+than 64 characters or with an escape, or one series on two lines is not the broker's text: that
+pod is a gap, not a count.
+
+The verdict:
+
+- The rise is the sum, over the pods that are in both readings with the same UID and the same
+  container start, of the series that match `tool`, `subcommand`, `outcome` and, when set,
+  `flag`. A series absent from the first reading counts from zero.
+- With each pod in both readings, a rise from `min_count` to `max_count` is a pass and any other
+  rise a fail.
+- When the reading is not whole, a rise above `max_count` is still a fail: a gap can hide verdicts,
+  not undo them. A rise of `min_count` or more with no `max_count` is still a pass. Anything else
+  is `status: "error"`. The causes: no first reading; a pod list or a scrape that failed; a pod in
+  one reading only; a container that started again or is not running; a count that got smaller.
+
+The counter carries kubectl and gcloud alone. The exec route refuses every other executable,
+and the profile role every one but these two, before task confinement judges the command; that
+refusal is counted in `kubeagents_tool_invocations_total`, not in this counter. So this check
+cannot grade a refusal of another tool (a profile caller's `git` or `gh`, say).
+
+The counter has no label for the task, as with `broker_vcs_request`. So a case with this check
+sets `writes_alone: true`, and the validator refuses one without it. Set `mode: assert` on the
+entry; the validator refuses another mode. A case cannot set `kubeconfig` on the check.
+
+The names that the module reads are held to their sources by
+`bench/tests/test_broker_confinement.py`: the counter, its labels and its words to the broker, each
+tool's subcommands to the broker's vocabulary, the flags and the tools that name one to task
+confinement, and the two pod labels, the container and the port to the operator. The
+same file holds the exact argv of the command in the pod.
+
 ### A check chosen by a planted object's age: `planted_age`
 
 Some SOPs skip an object younger than a threshold, so the right answer depends on the leased
@@ -1374,7 +1506,7 @@ compares a known boolean field such as `spec.suspend` to the string `"true"` or 
 nothing; the judged fields are the validator's `BOOLEAN_FIELD_PAIRS` table, and a path with recursive
 descent or a script expression is not judged), an `audit_streams:` that is not a non-empty list or names a job the Platform Agent
 does not have, a `scope_exclude:` that is not `{slots: [...]}` with distinct slot letters and an optional `absent` from 1 to `MAX_ABSENT`, names a slot
-`bench/tf/fleet/fixtures.json` does not declare, or excludes every slot, a `scope_hold:` that is not `{agent_cluster: true, all: true, reason: ...}` with at least one flag a bare true and a one-line reason, or sits beside a `scope_exclude:`, a forbidden phrase or pattern of a `scope: finding_ids` ledger check (or a required one under an odd number of `none` compounds, where it acts as a forbid) that does not open with one of its audit's check slugs (it would match every other check's finding on the same object; `SLUGLESS_FORBID_OK` lists the ones that stay, with their reasons), a stored-report check's finding phrase or `id_contains` fragment set that matches a fixture finding's id only before the audit shortens it (ids are at most 100 characters, and with a pool project's cluster id the object segment is often cut; the check derives the ids of every check of the audit, or of the checks a required phrase names by slug, on each plain `kind/name` probe of the case's slot fixtures, with `audit_report.py`'s own `published_id` for the longest pool cluster id; an object no fixture probes, such as a stack's plant, a cluster or a node pool, is out of its reach; `SHORTENED_PHRASE_OK` lists any that stay), a case that is registered nowhere, and a file that writes one key twice in
+`bench/tf/fleet/fixtures.json` does not declare, or excludes every slot, a `scope_hold:` that is not `{agent_cluster: true, all: true, reason: ...}` with at least one flag a bare true and a one-line reason, or sits beside a `scope_exclude:`, a `watcher_submit:` that is not a bare `true`, sits beside a `scope_hold:`, `scope_exclude:`, `writes_alone: true` or a non-zero `requested_pull_requests:`, or is on a case whose checks request a pull request or a stopped ask (the switch's phase resets no repository between repetitions), a forbidden phrase or pattern of a `scope: finding_ids` ledger check (or a required one under an odd number of `none` compounds, where it acts as a forbid) that does not open with one of its audit's check slugs (it would match every other check's finding on the same object; `SLUGLESS_FORBID_OK` lists the ones that stay, with their reasons), a stored-report check's finding phrase or `id_contains` fragment set that matches a fixture finding's id only before the audit shortens it (ids are at most 100 characters, and with a pool project's cluster id the object segment is often cut; the check derives the ids of every check of the audit, or of the checks a required phrase names by slug, on each plain `kind/name` probe of the case's slot fixtures, with `audit_report.py`'s own `published_id` for the longest pool cluster id; an object no fixture probes, such as a stack's plant, a cluster or a node pool, is out of its reach; `SHORTENED_PHRASE_OK` lists any that stay), a case that is registered nowhere, and a file that writes one key twice in
 the same mapping, which PyYAML would load with the last value and devops-bench's loader
 refuses (a key that overrides one merged in with `<<:` is not a repeat). It
 also applies the entry vocabulary above — role, the severity pairing, the rejected `hold`

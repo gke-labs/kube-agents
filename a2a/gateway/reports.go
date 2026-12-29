@@ -421,6 +421,43 @@ func (p *pushedReports) keepMemoryAs(conversation, root, message, text, incident
 	return store, rollback
 }
 
+// storePlanted writes a report the inject door's plant route planted on
+// conversation, under root, to the bucket at the conversation's thread
+// address (lib.ReportThreadAddress), as written by
+// lib.ReportSourceInjectPlant and with source split as a kept report's is
+// (reportSources). Only putInjectReport writes it, so an address outside
+// the door is refused there. Memory is left alone: the next turn that opens
+// in the thread reads the row from the bucket, as a turn after a restart
+// does. The cached miss and hit of the row are dropped around the write, as
+// a relayed report's store drops them.
+func (p *pushedReports) storePlanted(conversation, root, text, source string) error {
+	conversation = strings.TrimSpace(conversation)
+	// A key with no thread address leaves addr empty, which putInjectReport
+	// refuses with every other address outside the door.
+	addr, _ := lib.ReportThreadAddress(conversation)
+	if p.durable == nil {
+		return errReportNoStore
+	}
+	incident, card := reportSources(source)
+	rec := &lib.ReportRecord{
+		Text: text, Source: lib.ReportSourceInjectPlant, PostedAt: p.clock(),
+		Conversation: conversation, Root: root, ChatID: addr.ChatID, ThreadID: addr.ThreadID,
+		IncidentSource: incident, CardSource: card,
+	}
+	drop := func() {
+		p.mu.Lock()
+		p.bumpRowWriteLocked(addr.Key())
+		p.dropMissLocked(addr.Key())
+		p.dropHitLocked(addr.Key())
+		p.mu.Unlock()
+	}
+	drop()
+	defer drop()
+	ctx, cancel := context.WithTimeout(context.Background(), reportRowTimeout)
+	defer cancel()
+	return putInjectReport(ctx, p.durable, rec)
+}
+
 // threadRowKey is the key of the stored row of conversation's thread
 // (lib.ReportThreadAddress), which every conversation key of that thread
 // shares; false for a conversation with no thread address (a whole
@@ -1160,7 +1197,10 @@ func (p *pushedReports) keptByRootOrStored(conversation, root string) (keptRepor
 // root. A plant has none,
 // unless the plant route marked it as the post of an alert route's run
 // (plantReportRequest.AlertRun): it then goes out with the alert runs'
-// source.
+// source. A durable plant (plantReportRequest.Durable) goes out with the
+// source it was planted with (plantReportRequest.Source), from memory to a
+// turn naming its root and from its stored row to a turn that opens in its
+// inject thread.
 //
 // A thread on the session-pod route (rec.SessionRouted) is under its newest
 // report within reportRetention on every typed turn (current), and the
@@ -1188,12 +1228,13 @@ func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string, click bool, 
 	root, _ := rec.observedAs(replyTo)
 	// A planted root is read from the plant route's own cache alone, so a
 	// report the notify route kept under a planted-shaped root is never
-	// attached as one. That cache stays in memory: a planted report is an
-	// eval's test plant and must not outlive the run, so it is never written
-	// to, or read from, the durable store.
+	// attached as one. That cache stays in memory. A plant the route was
+	// asked to make durable is also stored, but at its inject thread's
+	// address alone (storePlanted), which a turn naming no root reads; a
+	// turn naming its root reads it here, never from the store.
 	if strings.HasPrefix(root, plantRootPrefix) {
 		report, ok := g.planted.keptByRoot(rec.Key, root)
-		return lib.PushedReport{TaskID: root, Text: report.text, IncidentSource: report.incidentSource}, 0, ok
+		return report.pushed(root), 0, ok
 	}
 	report, ok := g.reports.keptByRootOrStored(rec.Key, root)
 	return report.pushed(root), 0, ok

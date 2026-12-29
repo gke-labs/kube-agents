@@ -27,9 +27,23 @@ func startConfirmScheduleRig(t *testing.T, key, pod string, items ...*unstructur
 	r := startScheduleRig(t, key, pod, items...)
 	r.g.cfg.CreatorPolicyUID = testCreatorPolicyUID
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	r.g.registerScheduleProposals(ctx)
+	done := r.g.registerScheduleProposals(ctx)
+	t.Cleanup(func() {
+		cancel()
+		waitScheduleUnregister(t, done)
+	})
 	return r
+}
+
+func waitScheduleUnregister(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	timer := time.NewTimer(pollUntilTimeoutFor())
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		t.Fatal("schedule-proposal unregister goroutine did not finish")
+	}
 }
 
 func (r *scheduleRig) callWith(t *testing.T, action string, args map[string]any) lib.ScheduleAnswer {
@@ -243,7 +257,8 @@ func TestScheduleCreate_StaysRefusedWithoutThePolicyUID(t *testing.T) {
 	r := startScheduleRig(t, "discord:g1/t-confirm-nouid", "chat-otter-0307")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	r.g.registerScheduleProposals(ctx)
+	done := r.g.registerScheduleProposals(ctx)
+	waitScheduleUnregister(t, done)
 	ans := r.callWith(t, "create", newScheduleArgs("x"))
 	if ans.Code != lib.ScheduleCodeConfirmNotAvailable {
 		t.Fatalf("create with no policy uid = %+v, want the confirm refusal", ans)
@@ -260,17 +275,14 @@ func TestScheduleProposals_UnregisterWhenTheLeaseEnds(t *testing.T) {
 	r := startScheduleRig(t, "discord:g1/t-confirm-lease", "chat-otter-0308")
 	r.g.cfg.CreatorPolicyUID = testCreatorPolicyUID
 	ctx, cancel := context.WithCancel(context.Background())
-	r.g.registerScheduleProposals(ctx)
+	done := r.g.registerScheduleProposals(ctx)
 	if !r.g.scheduleConfirmReady() {
 		t.Fatal("the kind isn't registered while the lease is held")
 	}
 	cancel()
-	deadline := time.Now().Add(5 * time.Second)
-	for r.g.scheduleConfirmReady() {
-		if time.Now().After(deadline) {
-			t.Fatal("the kind outlived the lease")
-		}
-		time.Sleep(10 * time.Millisecond)
+	waitScheduleUnregister(t, done)
+	if r.g.scheduleConfirmReady() {
+		t.Fatal("the kind outlived the lease")
 	}
 }
 
@@ -511,12 +523,15 @@ func TestScheduleProposals_AQuickReelectionKeepsTheKind(t *testing.T) {
 	r := startScheduleRig(t, "discord:g1/t-confirm-reelect", "chat-otter-0314")
 	r.g.cfg.CreatorPolicyUID = testCreatorPolicyUID
 	first, cancelFirst := context.WithCancel(context.Background())
-	r.g.registerScheduleProposals(first)
+	firstDone := r.g.registerScheduleProposals(first)
 	second, cancelSecond := context.WithCancel(context.Background())
-	defer cancelSecond()
-	r.g.registerScheduleProposals(second)
+	secondDone := r.g.registerScheduleProposals(second)
+	t.Cleanup(func() {
+		cancelSecond()
+		waitScheduleUnregister(t, secondDone)
+	})
 	cancelFirst()
-	time.Sleep(100 * time.Millisecond)
+	waitScheduleUnregister(t, firstDone)
 	if !r.g.scheduleConfirmReady() {
 		t.Fatal("the earlier lease's end removed the current registration")
 	}
