@@ -1882,7 +1882,7 @@ func (c gatewayConversations) MarkConversation(conversation, update string, mark
 	if !g.applyNotifyMark(rec, update, mark) {
 		return
 	}
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("notify: session record write failed after a mark", "conversation", conversation, "err", err)
 	}
 }

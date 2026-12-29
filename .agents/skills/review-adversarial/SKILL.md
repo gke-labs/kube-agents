@@ -240,7 +240,11 @@ Self-Review is the previous round's dispositions, and `review-preflight` §7 say
 not handed those — read it on a reviewer's or a bot's pass, withhold it on a re-run of your own.
 
 A section that hands a required artifact to another pull request has not answered, and no rule
-opens the route for either artifact it is usually tried on. "The PR that installs it carries the
+opens the route for either artifact it is usually tried on, save one: the eval case of Hermes
+removal work that ships only behind a canary row not yet replacing its Hermes job, with nothing
+it changes live on merge, may go to a named follow-up issue, which the pull request flipping that
+row closes
+(`.agents/rules/eval_driven_development.md`, the Hermes-removal deferral). "The PR that installs it carries the
 eval case" — `.agents/rules/eval_driven_development.md`, "What does not count", says the answer to
 a stack is merge order, so the sibling lands first and this pull request runs the loop against the
 `main` that includes it; where neither change is observable without the other, they are one change
@@ -303,7 +307,7 @@ merge order then decides whether the fix survives. Where one change is a superse
 say so — reviewing the subset in isolation spends effort on a diff that may never merge. And where
 this body hands a required artifact to a sibling, open that sibling and see what it actually
 carries rather than reading the hand-off as a disposition. Neither artifact has a route, as Angle I
-says: for the eval case quote `.agents/rules/eval_driven_development.md`, "What does not count" —
+says, the Hermes-removal deferral aside: for the eval case quote `.agents/rules/eval_driven_development.md`, "What does not count" —
 and where the sibling has already merged, its case is on `main`, so this pull request owed a red
 against it; for live validation quote `.agents/rules/pre_pr_review.md`, whose only alternative to
 exercising the change is "Not live-tested" and the reason, which no sibling's body supplies. Two

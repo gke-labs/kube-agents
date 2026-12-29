@@ -810,3 +810,22 @@ func TestKVStoreFromOpener(t *testing.T) {
 		}
 	})
 }
+
+func TestLibUserMemoryConstantParity(t *testing.T) {
+	t.Parallel()
+	if lib.UserMemoryMaxEntryBytes != DefaultMaxNoteBytes {
+		t.Errorf("lib.UserMemoryMaxEntryBytes = %d, want DefaultMaxNoteBytes (%d)", lib.UserMemoryMaxEntryBytes, DefaultMaxNoteBytes)
+	}
+	for _, tc := range []struct{ got, want, name string }{
+		{lib.UserMemoryStateAttributed, string(StateAttributed), "StateAttributed"},
+		{lib.UserMemoryStateSharedSpace, string(StateSharedSpace), "StateSharedSpace"},
+		{lib.UserMemoryStateUnattributable, string(StateUnattributable), "StateUnattributable"},
+		{lib.UserMemoryStateUnattended, string(StateUnattended), "StateUnattended"},
+		{lib.UserMemoryScopePersonal, string(NoteScopePersonal), "NoteScopePersonal"},
+		{lib.UserMemoryScopeShared, string(NoteScopeShared), "NoteScopeShared"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: lib=%q, want %q", tc.name, tc.got, tc.want)
+		}
+	}
+}

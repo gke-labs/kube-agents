@@ -36,10 +36,11 @@ CRD_DOC_BLOCK_PREFIX := crd-
 
 # The kinds whose CRDs `manifests` trims after controller-gen: cmd/crd-trim drops
 # the descriptions copied in from Kubernetes' own types (corev1.Volume and the
-# like) and keeps every description on kube-agents' fields, to hold the CRDs and
-# the Helm release record under their size limits. The list is the kinds the
-# docs site's field pages cover (CRD_KINDS in scripts/generate_docs.py), whose
-# shared intro tells the reader `kubectl explain` shows no text inside those types.
+# like) and compacts kube-agents' own field descriptions to one-sentence summaries
+# (plus any Deprecated: notice), to hold the CRDs and the Helm release record
+# under their size limits. The list is the kinds the docs site's field pages cover
+# (CRD_KINDS in scripts/generate_docs.py), whose shared intro tells the reader what
+# `kubectl explain` carries.
 CRD_TRIM_KINDS := PlatformAgent,AgentProfile,AgentPlugin,Tier,AgentSchedule,TeamBinding,ScheduleRunners
 
 # Setting SHELL to bash allows bash commands to be executed by recipes.
@@ -234,8 +235,8 @@ undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.
 # server rejects with a message that says nothing about the missing variable.
 # Check first, and name where the value comes from.
 # $(2) says where the value lives, because the integrations do not agree: the
-# third-party pins are in images.json, while the replay proxy is built here
-# and follows REGISTRY_PREFIX.
+# third-party pins are in images.json, while the replay proxy is an example
+# image built locally from examples/inference-replay/replay-proxy.
 require-var = @test -n "$${$(1)}" || { echo "$(1) is not set. Export it; the reference lives in $(2)." >&2; exit 1; }
 
 # The third-party images default to their upstream pin straight from the
@@ -302,7 +303,7 @@ undeploy-hindsight: kustomize ## Undeploy the Hindsight memory store (keeps its 
 
 .PHONY: deploy-inference-replay
 deploy-inference-replay: kustomize ## Deploy Inference Replay proxy integration.
-	$(call require-var,REPLAY_IMAGE,REGISTRY_PREFIX)
+	$(call require-var,REPLAY_IMAGE,examples/inference-replay/README.md)
 	$(KUSTOMIZE) build config/integrations/inference-replay/base | envsubst '$$NAMESPACE $$REPLAY_IMAGE' | kubectl apply -n $${NAMESPACE:-kubeagents-system} -f -
 
 .PHONY: undeploy-inference-replay

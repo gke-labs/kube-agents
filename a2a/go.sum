@@ -100,8 +100,8 @@ github.com/go-openapi/testify/v2 v2.9.0 h1:X2gpUXz8bLQdeaXm+SHwbdl5T/YoecPEM3YQY
 github.com/go-openapi/testify/v2 v2.9.0/go.mod h1:4gUN8jC+RqOE2qjW/vDmfyTvl5BCht4qL7oca0odrak=
 github.com/go-quicktest/qt v1.102.0 h1:HSQxCeh5YZH3EL3W39ixjtyaEhcWSXQHtHnMBzSs474=
 github.com/go-quicktest/qt v1.102.0/go.mod h1:p4lGIVX+8Wa6ZPNDvqcxq36XpUDLh42FLetFU7odllI=
-github.com/go-steer/core-agent/v3 v3.3.1 h1:d4DrDSGeOxsXNJlbdWrUK8Hw6+PwMFPv1bSVheQFQjo=
-github.com/go-steer/core-agent/v3 v3.3.1/go.mod h1:IRnLEFvQmEXcIP5eFIXnkQJfBT/TDwE5pYh0gfERLDk=
+github.com/go-steer/core-agent/v3 v3.3.2 h1:Hcvn4PLCD8+wPwX79Jo78Pi+DetL1Y8PvbNjda4CVWc=
+github.com/go-steer/core-agent/v3 v3.3.2/go.mod h1:IRnLEFvQmEXcIP5eFIXnkQJfBT/TDwE5pYh0gfERLDk=
 github.com/go-steer/core-models v0.17.3 h1:p6l2heqvFF5yKqgocRiW3Czt5vMwSjDXK+xzHIMki18=
 github.com/go-steer/core-models v0.17.3/go.mod h1:X2gWKaJIXaiiqq+zAvip/L3adTXoZCdNrrfpn1rvs3w=
 github.com/go-steer/core-models/adkv2 v0.17.3 h1:3d10YQ5uUaUSKoGaP49eCCs5KjS7rLoyYF07qM5IuCk=

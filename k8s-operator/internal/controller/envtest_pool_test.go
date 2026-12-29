@@ -21,26 +21,33 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/envtestguard"
 )
 
-// The envtest pool starts API servers ahead of the tests that will use them and
-// stops them behind those tests, so neither the ~5 s an etcd and kube-apiserver
-// take to come up nor the ~1 s they take to go down sits in the package's
-// serial test time. Every test still gets a server no other test has touched:
-// the pool changes when a server is started, not who shares it.
+// The envtest pool (envtestPool) starts API servers ahead of the tests that
+// will use them and stops them behind those tests, so neither the ~5 s an etcd
+// and kube-apiserver take to come up nor the ~1 s they take to go down sits in
+// the package's serial test time. Every test drawing from envtestPool still
+// gets a server no other test has touched: the pool changes when a server is
+// started, not who shares it. Namespace-isolated tests may instead opt into
+// sharedEnvtest below to reuse one lazily started server across tests.
 //
-// It only serves the operator's own CRD directory (envtestCRDDir), which is
+// Both only serve the operator's own CRD directory (envtestCRDDir), which is
 // what all but a handful of the envtest tests ask for. A test that serves
 // another schema starts its own server, as before.
 //
 // The servers are reaped by TestMain, after the last test. A run that never
 // gets there (a -timeout panic, a test panic, an interrupt) leaves the warm
-// ones running as well as the one a test held, where each test stopping its
-// own left that one alone.
+// pooled ones and the shared server running as well as the one a test held,
+// where each test stopping its own left that one alone.
 const (
 	// envtestPoolStarters is how many servers are being started at once. A
 	// start is about one core for about five seconds, and the test using the
@@ -51,9 +58,9 @@ const (
 	// the one each starter holds while the queue is full. Each idle server is
 	// an etcd and a kube-apiserver, a few hundred MB together.
 	envtestPoolReady = 2
-	// envtestPoolOffEnvVar, set to anything, turns the pool off, so every test
-	// starts and stops its own server inline: for telling a pool fault from a
-	// test's.
+	// envtestPoolOffEnvVar, set to anything, turns off both the pool and the
+	// shared server, so every test starts and stops its own server inline: for
+	// telling a pool or shared-server fault from a test's.
 	envtestPoolOffEnvVar = "ENVTEST_POOL_OFF"
 )
 
@@ -72,9 +79,12 @@ type envtestPoolState struct {
 	// two servers and not the whole pool's worth.
 	first sync.Once
 	rest  sync.Once
-	// ready carries started servers to the tests; quit ends the starters.
-	ready chan warmEnvtest
-	quit  chan struct{}
+	// ready carries started servers to the tests; readyCh publishes ready for
+	// non-blocking peeks (tryTakeReady) without racing against first.Do; quit
+	// ends the starters.
+	ready   chan warmEnvtest
+	readyCh atomic.Pointer[chan warmEnvtest]
+	quit    chan struct{}
 	// starters and stops are the goroutines TestMain waits for.
 	starters sync.WaitGroup
 	stops    sync.WaitGroup
@@ -86,10 +96,12 @@ type envtestPoolState struct {
 var envtestPool = &envtestPoolState{quit: make(chan struct{})}
 
 func newDefaultEnvtest() *envtest.Environment {
-	return &envtest.Environment{
+	env := &envtest.Environment{
 		CRDDirectoryPaths:     []string{envtestCRDDir},
 		ErrorIfCRDPathMissing: true,
 	}
+	envtestguard.Wrap(env)
+	return env
 }
 
 // start launches one starter on the first call and the others on the second.
@@ -105,7 +117,9 @@ func (p *envtestPoolState) start() {
 	first := false
 	p.first.Do(func() {
 		first = true
-		p.ready = make(chan warmEnvtest, envtestPoolReady)
+		ch := make(chan warmEnvtest, envtestPoolReady)
+		p.ready = ch
+		p.readyCh.Store(&ch)
 		launch(1)
 	})
 	if !first {
@@ -179,6 +193,26 @@ func (p *envtestPoolState) acquire(t *testing.T) *rest.Config {
 	return warm.cfg
 }
 
+// tryTakeReady pops an already-started server from the pool without starting
+// the pool or blocking. In a full-package run where envtestPool is already
+// warming servers, sharedEnvtest takes one immediately instead of launching a
+// third concurrent control-plane startup alongside envtestPoolStarters.
+func (p *envtestPoolState) tryTakeReady() (warmEnvtest, bool) {
+	chp := p.readyCh.Load()
+	if chp == nil {
+		return warmEnvtest{}, false
+	}
+	select {
+	case warm, ok := <-*chp:
+		if !ok {
+			return warmEnvtest{}, false
+		}
+		return warm, true
+	default:
+		return warmEnvtest{}, false
+	}
+}
+
 // shutdown ends the starters, stops every server no test drew, waits for the
 // servers still going down, and returns what any of those stops reported.
 // TestMain calls it after the last test.
@@ -195,4 +229,102 @@ func (p *envtestPoolState) shutdown() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return errors.Join(p.stopErrs...)
+}
+
+// sharedEnvtestState holds one lazily started API server shared by tests that
+// isolate themselves into distinct namespaces (uniqueEnvtestNamespace) and
+// clean up any cluster-visible objects (PlatformAgents, ClusterRoleBindings)
+// in t.Cleanup. It is started only when a test calls startSharedEnvtest or
+// startSharedEnvtestConfig, so runs that select unrelated tests pay no startup
+// cost, and TestMain stops it after the last test.
+type sharedEnvtestState struct {
+	once sync.Once
+	env  *envtest.Environment
+	cfg  *rest.Config
+	err  error
+}
+
+var (
+	sharedEnvtest             = &sharedEnvtestState{}
+	sharedEnvtestNamespaceSeq atomic.Uint64
+)
+
+func (s *sharedEnvtestState) acquire(t *testing.T) *rest.Config {
+	t.Helper()
+	if os.Getenv(envtestPoolOffEnvVar) != "" {
+		return envtestPool.acquire(t)
+	}
+	s.once.Do(func() {
+		if warm, ok := envtestPool.tryTakeReady(); ok {
+			s.env, s.cfg, s.err = warm.env, warm.cfg, warm.err
+			return
+		}
+		s.env = newDefaultEnvtest()
+		s.cfg, s.err = s.env.Start()
+	})
+	if s.err != nil {
+		t.Fatalf("envtest start: %v", s.err)
+	}
+	return rest.CopyConfig(s.cfg)
+}
+
+func (s *sharedEnvtestState) shutdown() error {
+	if s.env == nil {
+		return nil
+	}
+	if err := s.env.Stop(); err != nil {
+		return fmt.Errorf("shared envtest: %w", err)
+	}
+	return nil
+}
+
+// requireEnvtestAssets skips t — loudly, naming envtestAssetsEnvVar — when the
+// binaries are not configured, because envtest cannot start without them and a
+// silent skip would leave envtest files looking like coverage they are not.
+func requireEnvtestAssets(t *testing.T) {
+	t.Helper()
+	if os.Getenv(envtestAssetsEnvVar) == "" {
+		t.Skipf("%s is unset: run through `make -C k8s-operator test`, or export it from `bin/setup-envtest use -p path`", envtestAssetsEnvVar)
+	}
+}
+
+// newEnvtestClient builds a direct, uncached controller-runtime client to an
+// envtest API server.
+func newEnvtestClient(t *testing.T, cfg *rest.Config, scheme *runtime.Scheme) client.Client {
+	t.Helper()
+	cl, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("envtest client: %v", err)
+	}
+	return cl
+}
+
+// startSharedEnvtestConfig returns a copy of the connection config for the
+// package's lazily started shared envtest API server carrying the operator's
+// CRDs. Callers must isolate themselves into distinct namespaces
+// (uniqueEnvtestNamespace), avoid mutating cluster-scoped CRDs or admission
+// policies, and clean up any PlatformAgents (boundAgentProfiles lists them
+// cluster-wide) or cluster-scoped RBAC objects in t.Cleanup. Tests that create
+// a PlatformAgent must stay serial (no t.Parallel()), because
+// boundAgentProfiles selects the cluster's single oldest active agent.
+func startSharedEnvtestConfig(t *testing.T) (*rest.Config, *runtime.Scheme) {
+	t.Helper()
+	requireEnvtestAssets(t)
+	return sharedEnvtest.acquire(t), setupScheme()
+}
+
+// startSharedEnvtest is startSharedEnvtestConfig plus a direct, uncached client
+// to the shared server.
+func startSharedEnvtest(t *testing.T) (client.Client, *runtime.Scheme) {
+	t.Helper()
+	cfg, scheme := startSharedEnvtestConfig(t)
+	return newEnvtestClient(t, cfg, scheme), scheme
+}
+
+// uniqueEnvtestNamespace returns a DNS-1123 namespace name unique within the
+// test process, so shared-envtest tests do not collide across tests,
+// -shuffle=on orderings, or -count=N repetitions (envtest runs no namespace
+// controller to reclaim deleted Namespaces).
+func uniqueEnvtestNamespace(prefix string) string {
+	return fmt.Sprintf("%s-%d", prefix, sharedEnvtestNamespaceSeq.Add(1))
 }

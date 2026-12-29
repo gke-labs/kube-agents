@@ -10884,18 +10884,6 @@ func (r *PlatformAgentReconciler) deleteA2AAuthMapObjects(ctx context.Context, a
 	return nil
 }
 
-// deleteA2ANATSStatefulSet reaps the NATS StatefulSet.
-//
-// LAST, deliberately: its absence reads as "an earlier pass reached the end",
-// which is only true while nothing is deleted after it. It is placed after
-// the callout ClusterRoleBinding, provision Jobs, and NATS bus resources so
-// that a pass dying anywhere earlier leaves the StatefulSet standing to resume
-// the deletion (#2216).
-func (r *PlatformAgentReconciler) deleteA2ANATSStatefulSet(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: a2aNATSName(agent), Namespace: agent.Namespace}}
-	return r.deleteA2AObjectIfOwned(ctx, agent, sts, r.Client, nil)
-}
-
 // deleteA2AProvisionJobs deletes this agent's provision Jobs, found by label
 // because their names carry a content hash, except the one named keep:
 // reconcileA2A passes the current render's name so superseded generations go
@@ -11163,9 +11151,19 @@ func (r *PlatformAgentReconciler) syncSessionHarness(ctx context.Context, agent 
 // session pods' cluster view (credentialProxySessionRevocationsEnabled; the
 // session-signing key is ensured and rendered whenever that view is on). The
 // gateway's AgentSchedule writes and its task-signing key follow this, so
-// neither is granted where no broker can relay a call.
+// neither is granted where no broker can relay a call. With AgentSchedules
+// off (AgentSchedulesEnabled) the gateway answers every call not_available,
+// so nothing is rendered for it either (#10950).
 func scheduleWriterRendered(agent *agentv1alpha1.PlatformAgent) bool {
-	return runClaimsDecide(agent).on && a2aSessionClusterViewEnabled(agent)
+	return scheduleToolServed(agent) && a2aSessionClusterViewEnabled(agent)
+}
+
+// scheduleToolServed is whether the gateway serves the schedule tool's calls:
+// AgentSchedules on and run claims minted. The broker offers the tool under
+// it (credentialProxySessionRevocationsEnv), so the model isn't offered a
+// tool that can only refuse.
+func scheduleToolServed(agent *agentv1alpha1.PlatformAgent) bool {
+	return AgentSchedulesEnabled() && runClaimsDecide(agent).on
 }
 
 // a2aGatewayCreatorPolicyUIDEnvVar is the gateway's copy of the AgentSchedule
@@ -11254,8 +11252,9 @@ func withA2AGatewayCreatorPolicyUID(agent *agentv1alpha1.PlatformAgent, dep *app
 }
 
 // withA2AGatewayTaskSigningKeys hands the gateway the task-signing public key
-// (A2A_TASK_SIGNING_PUBLIC_KEYS, the callout's variable) while it mints run
-// claims (runClaimsDecide): the schedule tool's writer verifies a dispatcher's
+// (A2A_TASK_SIGNING_PUBLIC_KEYS, the callout's variable) while the schedule
+// writer is rendered (scheduleWriterRendered: AgentSchedules on, run claims
+// minted and the session cluster view on): the schedule tool's writer verifies a dispatcher's
 // claims-only credential with it (a2a/gateway/schedule_writer.go). The public
 // half only, as the callout and the broker get it. Off, or with no key, the
 // gateway gets nothing, renders the Deployment it had, and verifies session

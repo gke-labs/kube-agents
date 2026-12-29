@@ -266,16 +266,6 @@ func runGoldenTest(
 	})
 }
 
-// RunOperatorReconcile simulates a single reconciler execution run against a fake API server for the PlatformAgent.
-func RunOperatorReconcile(
-	ctx context.Context,
-	scheme *runtime.Scheme,
-	agent client.Object,
-	newReconciler func(c client.Client, s *runtime.Scheme) reconcile.Reconciler,
-) ([]client.Object, error) {
-	return runOperatorReconcile(ctx, scheme, agent, newReconciler, false)
-}
-
 func runOperatorReconcile(
 	ctx context.Context,
 	scheme *runtime.Scheme,

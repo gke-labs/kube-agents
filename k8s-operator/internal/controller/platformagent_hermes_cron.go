@@ -149,7 +149,7 @@ var hermesCronGates = map[string]hermesCronGate{
 		"memory_proposals": "#9951",
 		"repo_memory":      "#9951",
 		"memory_dream":     "#9951",
-		"listing_none":     "#10647 (no home named yet)",
+		"listing_none":     "#10647 (listing-none-watch, a helpers script row)",
 	}},
 	"feedback-prompt":                 {replaced: true},
 	"eod-event-watcher-daily-report":  {replaced: true},
@@ -822,7 +822,8 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		if v.inEffect && migrated.overBound > 0 && v.status == metav1.ConditionTrue {
 			// The list is written within the reader's bounds (a list past them
 			// would read as unreadable, so nothing at all would yield);
-			// the jobs left off run on Hermes cron beside their schedules.
+			// the jobs left off run on Hermes cron alone, held by their schedules
+			// (migratedYielded).
 			v.status, v.reason = metav1.ConditionFalse, reasonHermesCronOverBound
 		}
 		v.message += hermesCronMigratedClause(migrated, profilesWritable, v.reason != reasonHermesCronYieldUnreadable)
