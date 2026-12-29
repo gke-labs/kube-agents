@@ -39,15 +39,15 @@ func startTriageRig(t *testing.T) *triggerRig {
 }
 
 // The triage profile takes a run from the event watcher's k8s-event and
-// ccc-stockout triggers, the drift detector's gitops-drift trigger and the
-// gateway's own triage/stall-watch trigger, each at unattended.
+// ccc-stockout triggers and the drift detector's gitops-drift trigger, each
+// at unattended. The gateway's own triage/stall-watch trigger is taken only
+// for the scheduled script run it names (trigger_triage_ingress_test.go).
 func TestTheTriageProfileTakesTheWatchersOwnTriggers(t *testing.T) {
 	tr := startTriageRig(t)
 	for i, s := range []lib.TriggerSubmit{
 		triageSubmit("event-watcher", "k8s-event", "e1", triageProfileName),
 		triageSubmit("event-watcher", "ccc-stockout", "c1", triageProfileName),
 		triageSubmit("drift-detector", "gitops-drift", "d1", triageProfileName),
-		triageSubmit("triage", "stall-watch", "s1", triageProfileName),
 	} {
 		source, _, _ := strings.Cut(s.Trigger.Name, "/")
 		reply := tr.submit(t, source, s)
