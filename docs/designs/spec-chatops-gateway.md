@@ -935,7 +935,11 @@ leaves the record as it was:
 
 1. **Resolve.** The gateway knows the profiles from their cards on `DIRECTORY`: it subscribes
    to `a2a.agents.*`, then reads each subject's newest card with a direct get, and a card the
-   subscription saw first is never overwritten by the read. A profile whose card declares
+   subscription saw first is never overwritten by the read. It takes no card named `platform`,
+   the fixed addressee of the gateway: a plain turn to `platform` and a delegation to it take
+   the fixed route, which reads no card, and a turn or a trigger submission that names
+   `platform` as a profile is refused as an unknown profile. A tombstone under that name is
+   applied. A profile whose card declares
    `project`, `location` and `cluster` parameters takes a cluster target. A profile pinned to a
    cluster (`clusterRef`) takes only that cluster, and gets its own cluster's parameters when it
    is addressed with none; a profile that takes a target and whose card sets `yieldToPinned`
