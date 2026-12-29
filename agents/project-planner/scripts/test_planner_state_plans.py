@@ -1251,9 +1251,10 @@ class TheRunsLinesAreTheFormatsWithTheRepository(unittest.TestCase):
             if line and not line.startswith(ps.DIGEST_LINE_STARTS):
                 with self.subTest(line=line), self.assertRaisesRegex(ps.Refused, "plan lines itself"):
                     ps.check_digest(digest(line), plans_read=True)
-        # save passes plans_read when it read the plans (--repo), and only then.
-        with self.assertRaisesRegex(ps.Refused, "plan lines itself"):
-            ps.next_state({}, given(), digest("Some notes on the week."), NOW, found())
+        # save passes plans_read when it read the plans (--repo), and only then: with no active plan too.
+        for plans in (found(), {}):
+            with self.subTest(plans=plans), self.assertRaisesRegex(ps.Refused, "plan lines itself"):
+                ps.next_state({}, given(), digest("Some notes on the week."), NOW, plans)
         ps.next_state({}, given(), digest("Some notes on the week."), NOW, None)
         # Without --repo they aren't plan lines, and pass as on main.
         for line in self.ORDINARY:
@@ -1278,6 +1279,16 @@ class TheRunsLinesAreTheFormatsWithTheRepository(unittest.TestCase):
 
     def test_the_formats_own_lines_pass(self):
         ps.check_digest(digest(*self.FORMAT), plans_read=True)
+        # A blank or whitespace-only line is no line of its own.
+        ps.check_digest(digest(*self.FORMAT[:2], "   ", "\t"), plans_read=True)
+
+    def test_a_start_is_matched_byte_for_byte(self):
+        # Each start whole, with its space or parenthesis, at the line's first byte.
+        for line in ("- stalled—plan: PLN-2026-014 met", "- stalled:plan met", "- repeated:x", "- drift:x", "- candidate: x",
+                     "- candidatex (y): z", "What I didn't checkx", "What I didn't check:x", "  - stalled: x", " What I didn't check: x",
+                     "\t- drift: x"):
+            with self.subTest(line=line), self.assertRaisesRegex(ps.Refused, "plan lines itself"):
+                ps.check_digest(digest(line), plans_read=True)
 
     def test_a_line_break_other_than_lf_cant_hide_a_claim(self):
         for sep in ("\r", "\u2028", "\u2029", "\x85", "\x0b", "\x0c"):

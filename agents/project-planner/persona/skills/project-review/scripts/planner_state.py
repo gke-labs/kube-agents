@@ -60,8 +60,9 @@ The rules `save` holds, so a run can't break them by wording:
   silent run has no plan whose phase or gate result changed from the last
   saved state's `plans`. Without --repo, `save` reads no plans.
 - The digest's plan lines are `save`'s: with --repo, the digest a run passes
-  carries none, and each of its lines after the header is an item or the
-  closing line, as written (DIGEST_LINE_STARTS). `save` puts the changed
+  carries none: each of its lines after the header is blank, an item or the
+  closing line, as written (DIGEST_LINE_STARTS), and no line carries raw HTML
+  or a character reference. `save` puts the changed
   plans' lines right after the header. Without --repo, `save` adds no plan
   line, and a run's line that reads as one in a spelling plan_claim knows is
   refused. plan_claim doesn't know every spelling: it reads the line as it
