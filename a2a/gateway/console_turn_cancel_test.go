@@ -121,7 +121,8 @@ func TestAConsoleCancelFrameIsHeldToTheOwner(t *testing.T) {
 		defer r.adapter.mu.Unlock()
 		return slices.Contains(r.adapter.refusalReplyTos, "m-bob-cancel")
 	})
-	time.Sleep(100 * time.Millisecond)
+	// The refusal is the frame's last step (routeTurn returns at the owner
+	// check), so no cancel of its can follow it.
 	if c := cancelsOn(t, r, "platform"); len(c) != 0 {
 		t.Fatalf("cancels = %v, want none from a non-owner", c)
 	}
@@ -188,6 +189,9 @@ func TestAConsoleTurnPastItsClientDeadlineIsCancelled(t *testing.T) {
 	r.adapter.roster = []string{consoleAuthor}
 	conv := "console:" + crTokenA
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Backend: consoleBackend, Kind: "dm", AuthorID: consoleAuthor,
+		// The result does not hang on when this passes: the timer is armed
+		// under the conversation's lock once the task is on the bus, so one
+		// that fires at once still reads the record the turn wrote.
 		MessageID: "m-ask", Text: "check the pods on x", ConsoleDeadline: time.Now().Add(300 * time.Millisecond)}
 	origin := awaitSubmission(t, r, "platform", 0)
 	rec := waitForRecord(t, r, conv, "the deadline on the chain's root", func(rec *SessionRecord) bool {
@@ -307,9 +311,14 @@ func TestAConsoleCancelThroughRouteTurnTouchesOnlyTheTurnItNames(t *testing.T) {
 // deadline, or inside the grace after it, steers into the running task as
 // before and cancels nothing.
 func TestAMessageBeforeTheDeadlineAndGraceStillSteers(t *testing.T) {
+	// A grace far longer than the test, so "inside the grace" can't run out
+	// on a slow runner.
+	saved := consoleDeadlineGrace
+	consoleDeadlineGrace = time.Hour
+	t.Cleanup(func() { consoleDeadlineGrace = saved })
 	for name, deadline := range map[string]time.Duration{
-		"deadline ahead":   time.Minute,
-		"inside the grace": -time.Second,
+		"deadline ahead":   time.Hour,
+		"inside the grace": -time.Minute,
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := startRig(t)
@@ -332,8 +341,9 @@ func TestAMessageBeforeTheDeadlineAndGraceStillSteers(t *testing.T) {
 				t.Fatal(err)
 			}
 			consoleSay(r, conv, "m-next", "and the nodes?")
+			// The next turn's cancel (expireConsoleDeadline) runs before it
+			// is routed, so once the steer is on the bus it has run.
 			waitFor(t, "the steer is delivered", func() bool { return messagesOn(t, r, "platform") == 2 })
-			time.Sleep(100 * time.Millisecond)
 			if c := cancelsOn(t, r, "platform"); len(c) != 0 {
 				t.Fatalf("cancels = %v, want none before the deadline and its grace", c)
 			}
