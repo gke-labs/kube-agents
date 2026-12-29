@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
@@ -44,9 +43,9 @@ const progressCap = 300
 // parentheses are outside that set. No prefix logs an empty reason, the
 // harness's "no token".
 const (
-	reasonPrefix         = "reason: "
-	reasonTokenCap       = 64 // the longest executor token today is 34 bytes
-	reasonTokenMalformed = "(malformed)"
+	reasonPrefix         = lib.ReasonPrefix
+	reasonTokenCap       = lib.ReasonTokenCap
+	reasonTokenMalformed = lib.ReasonTokenMalformed
 	// reasonDetailSeparator is what the executors put between the token
 	// and the detail.
 	reasonDetailSeparator = " - "
@@ -1991,35 +1990,10 @@ func runReasonTokens() []string {
 }
 
 // reasonToken is the token of an executor's `reason: <token>[ - detail]`
-// terminal message, safe to log: bounded, one line, no detail. See
-// reasonPrefix for the rule and why the detail stays out.
+// terminal message, safe to log: bounded, one line, no detail. Delegates to
+// lib.ReasonToken so gateway logs and audit export share one parser.
 func reasonToken(reason string) string {
-	rest, ok := strings.CutPrefix(reason, reasonPrefix)
-	if !ok {
-		return ""
-	}
-	if end := strings.IndexFunc(rest, unicode.IsSpace); end >= 0 {
-		rest = rest[:end]
-	}
-	if rest == "" || len(rest) > reasonTokenCap {
-		return reasonTokenMalformed
-	}
-	for i := 0; i < len(rest); i++ {
-		if !isReasonTokenByte(rest[i]) {
-			return reasonTokenMalformed
-		}
-	}
-	return rest
-}
-
-func isReasonTokenByte(c byte) bool {
-	switch {
-	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
-		return true
-	case c == '-', c == '_', c == '.':
-		return true
-	}
-	return false
+	return lib.ReasonToken(reason)
 }
 
 // updateRollingLine edits the task's single status message in place. Under

@@ -131,8 +131,8 @@ func TestTheFindingsListenerStubSaysFalse(t *testing.T) {
 }
 
 // The canary runs the helpers profile's weekday recap script at the Hermes job's time, in
-// shadow: as a canary it runs dry and delivers locally, so it keeps its recap and posts
-// nothing; it passes the cluster the Hermes job titles the recap with. It is pin-gated, on
+// shadow: as a canary it runs dry and delivers locally, so it posts nothing and records its
+// recap only on its own report-store stream, marked shadow; it passes the cluster the Hermes job titles the recap with. It is pin-gated, on
 // the retired list, and has no requirement of its own.
 func TestEodReportCanaryRow(t *testing.T) {
 	agent := eodReportTestAgent()

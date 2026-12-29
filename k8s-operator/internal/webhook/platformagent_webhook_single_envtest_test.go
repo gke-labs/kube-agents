@@ -49,6 +49,7 @@ import (
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/controller"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/envtestguard"
 )
 
 const (
@@ -120,6 +121,7 @@ func tryStartAdmissionEnvtest(t *testing.T, attempt int, beforeManager func(atte
 		ErrorIfCRDPathMissing: true,
 		WebhookInstallOptions: envtest.WebhookInstallOptions{Paths: []string{"../../config/webhook/manifests.yaml"}},
 	}
+	envtestguard.Wrap(env)
 	cfg, err := env.Start()
 	if err != nil {
 		t.Fatalf("envtest start: %v", err)

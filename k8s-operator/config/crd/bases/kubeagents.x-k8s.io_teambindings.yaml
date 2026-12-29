@@ -21,42 +21,36 @@ spec:
       name: v1alpha1
       schema:
         openAPIV3Schema:
-          description: |-
-            TeamBinding lists the people of one team, and the team's namespaces on its
-            clusters. It lives in the install's namespace. It has no status: the
-            operator writes nothing to a TeamBinding.
+          description:
+            TeamBinding lists the people of one team, and the team's namespaces
+            on its clusters.
           properties:
             apiVersion:
-              description: |-
-                APIVersion defines the versioned schema of this representation of an object.
-                Servers should convert recognized schemas to the latest internal value, and
-                may reject unrecognized values.
-                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              description:
+                APIVersion defines the versioned schema of this representation
+                of an object.
               type: string
             kind:
-              description: |-
-                Kind is a string value representing the REST resource this object represents.
-                Servers may infer this from the endpoint the client submits requests to.
-                Cannot be updated.
-                In CamelCase.
-                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              description:
+                Kind is a string value representing the REST resource this
+                object represents.
               type: string
             metadata:
               type: object
             spec:
-              description: |-
-                TeamBindingSpec is the people of one team, and the team's namespaces on its
-                clusters (docs/designs/profile-namespace-bound.md, "The profile and the
-                binding"). Both fields are required.
+              description:
+                TeamBindingSpec is the people of one team, and the team's
+                namespaces on its clusters (docs/designs/profile-namespace-bound.md,
+                "The profile and the binding").
               properties:
                 clusters:
-                  description: |-
-                    Clusters lists the clusters of the team, each with the namespaces of
-                    the team on it.
+                  description:
+                    Clusters lists the clusters of the team, each with the
+                    namespaces of the team on it.
                   items:
-                    description: |-
-                      TeamBindingCluster is one cluster of a team and the team's namespaces on
-                      it.
+                    description:
+                      TeamBindingCluster is one cluster of a team and the
+                      team's namespaces on it.
                     properties:
                       cluster:
                         description: Cluster identifies the GKE cluster.
@@ -96,10 +90,9 @@ spec:
                           Namespaces lists the namespaces of the team on
                           this cluster.
                         items:
-                          description: |-
-                            TeamBindingNamespace is the name of one namespace of a team: a DNS label.
-                            The default namespace and the three kube- system namespaces are refused, as
-                            a guard against an error.
+                          description:
+                            "TeamBindingNamespace is the name of one namespace
+                            of a team: a DNS label."
                           maxLength: 63
                           minLength: 1
                           pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
@@ -125,19 +118,18 @@ spec:
                   type: array
                   x-kubernetes-list-type: atomic
                 members:
-                  description: |-
-                    Members lists the people of the team, in the form of
+                  description:
+                    "Members lists the people of the team, in the form of
                     spec.tiers.membership of a PlatformAgent without the tier: a backend
-                    and the person's id on it. A person can be in more than one binding.
+                    and the person's id on it."
                   items:
                     description: TeamBindingMember is one person on one chat backend.
                     properties:
                       backend:
-                        description: |-
-                          Backend is the surface the person writes from: one whose requester is
-                          one verified person, as for a tier member. The a2a door's eval class
-                          isn't one: its callers name themselves under a shared token; its Google
-                          and Entra sign-in classes are.
+                        description:
+                          "Backend is the surface the person writes from:
+                          one whose requester is one verified person, as for a tier
+                          member."
                         enum:
                           - gchat
                           - slack
@@ -147,10 +139,11 @@ spec:
                           - a2a-entra
                         type: string
                       user:
-                        description: |-
-                          User is the person's id on that backend, as for a tier member: their
-                          email on Google Chat and on a2a-google, their Entra object id on
-                          a2a-entra and on Microsoft Teams, their user id on Slack or Discord.
+                        description:
+                          "User is the person's id on that backend, as for
+                          a tier member: their email on Google Chat and on a2a-google,
+                          their Entra object id on a2a-entra and on Microsoft Teams,
+                          their user id on Slack or Discord."
                         maxLength: 128
                         minLength: 1
                         pattern: ^[^,=\s\v\x85\p{Z}]+$
