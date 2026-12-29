@@ -1190,7 +1190,7 @@ them.
 
 ## Before switching to the session route
 
-`spec.harness.tuning.defaultRoute: session` sends a plain conversation to a session pod of its own. Each session needs more consumers on the bus's `TASKS` stream than the platform route does, and a stream created for the platform route can be too narrow for `maxSessions`. The operator doesn't switch such an install: it stays on `platform` until `TASKS` is wide enough. An install already on the session route keeps running at the cap its stream fits.
+`spec.harness.tuning.defaultRoute: session` sends a plain conversation to a session pod of its own. Each session needs more consumers on the bus's `TASKS` stream than the platform route does, and a stream created for the platform route can be too narrow for `maxSessions`. The operator doesn't switch such an install: it stays on `platform` until `TASKS` is wide enough. An install already on the session route keeps running at the cap its stream fits, once the chart's `crds/` is applied.
 
 1. Set `defaultRoute: session` and read the condition:
 
@@ -1199,7 +1199,7 @@ them.
      -o jsonpath='{.status.conditions[?(@.type=="SessionCapFitted")].reason}'
    ```
 
-   Nothing printed and `status.effectiveSessionCap` equal to `maxSessions`: the switch is done. `WaitingOnBusWidth`: the operator hasn't read the stream yet, and the install stays on `platform` until it has. `WaitingOnBusWidthOnSessionRoute`: the install was already on the session route, and stays there while the operator reads the stream. `StatusFieldPruned`: the PlatformAgent CRD is older than the operator; apply the chart's `crds/` first. `SessionRouteRefused`: `TASKS` is too narrow. The PlatformAgent's Warning event `SessionCapFitted` gives the stream's `max_consumers`, what `maxSessions` needs and the sessions it would fit (`kubectl get events -n <namespace> --field-selector reason=SessionCapFitted`).
+   Nothing printed and `status.effectiveSessionCap` equal to `maxSessions`: the switch is done. `WaitingOnBusWidth`: the operator hasn't read the stream yet, and the install stays on `platform` until it has. `WaitingOnBusWidthOnSessionRoute`: the install was already on the session route, and stays there while the operator reads the stream. `StatusFieldPruned`: the PlatformAgent CRD is older than the operator; apply the chart's `crds/` first. An install that was already on the session route goes back to it then. `SessionRouteRefused`: `TASKS` is too narrow. The PlatformAgent's Warning event `SessionCapFitted` gives the stream's `max_consumers`, what `maxSessions` needs and the sessions it would fit (`kubectl get events -n <namespace> --field-selector reason=SessionCapFitted`).
 
 2. Widen `TASKS` one of two ways:
    - On a one-server bus, set `spec.harness.tuning.busReplicas: 3`. The move to three servers recreates `TASKS` at the wider width and keeps its history ([Changing the bus's server count](/operator/platformagent-crd/#changing-the-buss-server-count)).

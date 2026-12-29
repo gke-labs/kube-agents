@@ -6164,7 +6164,7 @@ func a2aSpecDefaultRoute(agent *agentv1alpha1.PlatformAgent) string {
 // wide enough for maxSessions (gke-labs/kube-agents#8095), so the route is
 // platform while it waits: a cap still waiting on its first reading
 // (a2aSessionCapWaiting: a pass on a provisioned bus that could not read its
-// width and has no earlier reading), while resolveA2ASessionCap holds the
+// width and has no earlier reading, unless the install is on the route, below), while resolveA2ASessionCap holds the
 // provision Job, and a switch refused because TASKS is narrower than
 // maxSessions needs (a2aSessionRouteRefused), and any other pass on a
 // provisioned bus with no cap stored (a2aBusExisted), such as one whose bus

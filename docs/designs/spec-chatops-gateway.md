@@ -838,7 +838,8 @@ with no room for one session sends plain conversations to `platform`. The switch
 `TASKS` wide enough for `maxSessions` (#8095): an install not on the session route yet stays on
 `platform` while the stream is narrower or its width can't be read, and an install already on it keeps
 it, fitted, including one with no cap stored whose live gateway renders it (one from 0.35 to 0.38,
-before the cap, which waits on the session route while its width can't be read). On an existing install, until the width has been read once, the provision Job waits. The operator's `A2A_SESSION_CLUSTER_VIEW`
+before the cap, which waits on the session route while its width can't be read). Under a CRD older
+than the operator every install is held on `platform` until `crds/` is applied. On an existing install, until the width has been read once, the provision Job waits. The operator's `A2A_SESSION_CLUSTER_VIEW`
 doesn't change the route: with the session pods' cluster view on, plain turns still go to session
 pods (#6538, 2026-11-20). On `platform` none of this runs. On the session route the `cluster`
 AgentProfile is where a session's `delegate` tool sends a task for one cluster, so a fleet fan-out
