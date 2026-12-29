@@ -61,6 +61,15 @@ const (
 	// configuration routes over the ingress gateway. JSON rather than a
 	// separated list: a subject may hold a comma (an X.509 or LDAP name).
 	envGatewayAdminSubjects = "GATEWAY_ADMIN_SUBJECTS"
+	// gatewayAdminSubjectsSetting is the setting's name in a refusal and a
+	// log line.
+	gatewayAdminSubjectsSetting = "webConsole.gateway.adminSubjects"
+	// gatewayAdminRefusalDetail answers a configuration route on a listed
+	// host that requireAdminOnGateway refuses, naming both settings.
+	gatewayAdminRefusalDetail = "Configuration changes through the ingress gateway need " + identityTokenSetting +
+		" and the signed-in subject listed in " + gatewayAdminSubjectsSetting + "."
+	// gatewayAdminRefusalCode is the refusal's error code.
+	gatewayAdminRefusalCode = "admin_required"
 )
 
 type subjectContextKeyType struct{}
@@ -277,9 +286,15 @@ func (s *server) requireAdminOnGateway(next http.Handler) http.Handler {
 			return
 		}
 		subject := requestSubject(r.Context())
-		if s.identity == nil || subject == "" || !s.cfg.GatewayAdminSubjects[subject] {
-			s.refuseGateway(w, r, "admin_required", "subject", subject,
-				"Administrator privileges are required for this action.")
+		switch {
+		case s.identity == nil:
+			s.refuseGateway(w, r, gatewayAdminRefusalCode, "missing", identityTokenSetting, gatewayAdminRefusalDetail)
+			return
+		case len(s.cfg.GatewayAdminSubjects) == 0:
+			s.refuseGateway(w, r, gatewayAdminRefusalCode, "missing", gatewayAdminSubjectsSetting, gatewayAdminRefusalDetail)
+			return
+		case subject == "" || !s.cfg.GatewayAdminSubjects[subject]:
+			s.refuseGateway(w, r, gatewayAdminRefusalCode, "subject", subject, gatewayAdminRefusalDetail)
 			return
 		}
 		log.Printf(logPrefix+"gateway mutation method=%s path=%q host=%q peer=%s subject=%q", // #nosec G706 -- method is a token net/http parsed, peer is parsed remote address, and all other values are %q-quoted

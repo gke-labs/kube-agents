@@ -207,3 +207,45 @@ func TestConfigurationRoutesOnAListedHostNeedAListedSubject(t *testing.T) {
 		})
 	}
 }
+
+func TestTheAdminRefusalNamesTheSettingsAndLogsWhatIsMissing(t *testing.T) {
+	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	for _, tc := range []struct {
+		name         string
+		admins       map[string]bool
+		withIdentity bool
+		subject      string
+		wantLog      string
+	}{
+		{"identityToken unset", map[string]bool{"admin@example.com": true}, false, "", `missing="webConsole.gateway.identityToken"`},
+		{"adminSubjects unset", nil, true, "person@example.com", `missing="webConsole.gateway.adminSubjects"`},
+		{"subject not listed", map[string]bool{"admin@example.com": true}, true, "person@example.com", `subject="person@example.com"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newServer(config{GatewayHosts: map[string]bool{"console.example.com": true}, GatewayAdminSubjects: tc.admins})
+			if tc.withIdentity {
+				s.identity = &tokenVerifier{}
+			}
+			logged := captureLog(t)
+			req := httptest.NewRequest(http.MethodPost, "https://console.example.com/api/models", strings.NewReader("{}"))
+			req.Host = "console.example.com"
+			req = req.WithContext(withRequestSubject(req.Context(), tc.subject))
+			rec := httptest.NewRecorder()
+			s.requireAdminOnGateway(ok).ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403", rec.Code)
+			}
+			for _, setting := range []string{gatewayAdminSubjectsSetting, identityTokenSetting} {
+				if !strings.Contains(rec.Body.String(), setting) {
+					t.Errorf("the refusal does not name %s: %s", setting, rec.Body.String())
+				}
+			}
+			if !strings.Contains(logged.String(), "reason=admin_required") || !strings.Contains(logged.String(), tc.wantLog) {
+				t.Errorf("log = %q, want reason=admin_required and %s", logged.String(), tc.wantLog)
+			}
+			if strings.Contains(logged.String(), `subject=""`) {
+				t.Errorf("log = %q names an empty subject", logged.String())
+			}
+		})
+	}
+}
