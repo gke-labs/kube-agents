@@ -543,12 +543,12 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
-    # The watcher route of triage (#6572) runs only with
-    # spec.harness.tuning.triage.watcherSubmit on, and no eval install has it:
-    # on the shared installs it would stop the kanban cards the autoops cases
-    # read.
+    # The watcher route of triage (#6572). The case turns the switch on for
+    # itself (watcher_submit: true), but its triage_route verifier is new, and
+    # the eval grades with the base branch's bench, so nothing can grade it
+    # until that verifier is on main.
     "triage-watcher-submit": (
-        "#10594: needs an eval install that runs with watcherSubmit on and the triage profile installed"
+        "#11333: its triage_route verifier must be on main before the eval can grade it"
     ),
     # Waiting on public GKE MCP server rollout (#9868): `run_preflight_check`
     # is not yet published on the public GKE MCP endpoint used by pool projects.

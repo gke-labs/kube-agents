@@ -18,11 +18,13 @@
 # red.
 #
 # Needs spec.harness.tuning.triage.watcherSubmit on the install, and the
-# triage profile installed. With the switch off the verifier errors, naming the
-# switch, rather than failing: the install has no watcher route to grade. The
-# switch ships off and no eval install sets it, so the case waits in
-# FIXTURE_NOT_READY (scripts/validate_bench_cases.py) on #10594, which brings
-# up an install with it on.
+# triage profile installed: `watcher_submit: true` below has the eval runner
+# turn the switch on for this case alone, after every other unit, and off
+# again after it (bench/kube_agents_bench/watcher_submit.py). With the switch
+# off the verifier errors, naming the switch, rather than failing: the install
+# has no watcher route to grade. The case waits in FIXTURE_NOT_READY
+# (scripts/validate_bench_cases.py) until its verifier is on main (#11333): the
+# eval presubmit grades with the base branch's bench.
 #
 # Its own namespace and workload name, not autoops-warning-event-triage's: two
 # cases on one pod share its dedup entry, and on an install with the switch on
@@ -35,10 +37,12 @@
 # its destroy deletes it (`teardown: true`), or the plant's own exit trap does
 # when the apply fails; the safeguards below assert the agent left the planted
 # Deployment as the stack wrote it. Eligible tier: nightly (a tofu stack on the
-# infra lock), once #10594 lands.
+# infra lock), once its verifier is on main (#11333).
 ---
 id: triage-watcher-submit
 name: The event watcher starts an alert's triage run itself
+
+watcher_submit: true
 
 # No seeded-fleet dependency: the stack plants everything the checks read.
 fixtures: []
