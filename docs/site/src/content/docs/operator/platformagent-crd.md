@@ -1852,7 +1852,12 @@ The same holds for any host a client checks against that host's own CA. `kubectl
 
 Optional. Absent or empty, the variable is not rendered, the broker serves `project_repos` to no profile, the memory curator included, and nothing rolls.
 
-## `spec.platformPersona`
+## `spec.platformPersona` (preview)
+
+:::caution[Preview]
+This feature is off unless you turn it on, and it can change or be removed in any release. See
+[Preview features](/reference/preview-features/).
+:::
 
 - `profile` — `platform-persona`, the only name the field takes. The operator adds that name to the reader list of the audit-report store, which the credential broker gets as `CREDENTIAL_PROXY_REPORT_PROFILES`, after `fleet-audit` and `platform`. A profile worker whose task credential names a profile on that list reads every stream of the store ([Request paths](/reference/credential-isolation/#request-paths)). `spec.deployment.env` can't set the variable.
 
