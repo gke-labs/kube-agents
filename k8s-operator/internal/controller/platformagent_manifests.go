@@ -3589,85 +3589,6 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		)
 	}
 
-	if len(agentPlugins) > 0 {
-		extEnvs := extractAgentPluginEnvVars(agentPlugins)
-		// The bus names are reserved while the A2A surface is up, because the
-		// operator appends them AFTER this merge (below) and an appended name
-		// does not shadow a same-named plugin entry — it sits beside it, and
-		// server-side apply refuses a duplicate key in `env`, which would wedge
-		// every reconcile of this CR (the EVENT_WATCHER_ENABLED comment in
-		// buildCredentialProxyContainer records the same rule).
-		//
-		// NATS_USER and NATS_PASSWORD are not appended any more — A5 moved this
-		// container onto a projected token — so the duplicate-key argument does
-		// not reach them and a different one does: the `a2a` CLI falls back to
-		// user/password when no bus token is readable, so a plugin that set
-		// them would be choosing the identity this container connects as. The
-		// CR's own spec.deployment.env never reaches this container to begin
-		// with — safeSandboxEnvOverrides copies a fixed allowlist and no bus
-		// name is on it — and their SensitiveEnvVars entries are what turn an
-		// attempt into a webhook rejection rather than a silent no-op. This
-		// drop is the same refusal one layer further out, at the env source
-		// with no allowlist in front of it and no webhook looking at it.
-		//
-		// A2A_BUS_TOKEN_FILE is dropped for the stronger version of that: the
-		// operator never renders it, the client prefers it over the projected
-		// path with no fallback, and a plugin that set it would choose which
-		// file this container presents as its bearer token.
-		//
-		// A2A_CURATOR_ENABLED (a2aCuratorAgentEnvVar) is the operator's signal
-		// that the curator is rendered, and the agent's curator grants with it.
-		// A plugin that set it would turn the scan gate's curator calls on where
-		// the bus refuses them (#9190). It is not in SensitiveEnvVars: it grants
-		// nothing, and a CR entry never reaches this container.
-		kept := extEnvs[:0]
-		for _, e := range extEnvs {
-			if e.Name == "NATS_URL" || e.Name == a2aNATSCAFileEnv || e.Name == a2aNATSTLSServerNameEnv || e.Name == a2aBusUserEnv ||
-				e.Name == a2aBusTokenFileEnv || e.Name == a2aCuratorAgentEnvVar ||
-				e.Name == "NATS_USER" || e.Name == "NATS_PASSWORD" {
-				continue
-			}
-			kept = append(kept, e)
-		}
-		extEnvs = kept
-		// A2A_NOTIFY_PLATFORM, A2A_NOTIFY_CONVERSATIONS, and
-		// KUBE_AGENTS_ENABLED_PROFILES are dropped too: a plugin's notify
-		// value would reroute Google Chat posts, and a plugin's
-		// KUBE_AGENTS_ENABLED_PROFILES would scaffold or archive optional
-		// specialist profiles outside the operator's AgentProfile
-		// reconciliation. The operator renders them after this merge.
-		// The incident count's two settings are dropped as well
-		// (isIncidentCountEnv): the broker reads them too and gets no plugin
-		// env, so a plugin's value would have the session server and the
-		// broker disagree on whether the count runs. Only spec.deployment.env
-		// sets them, merged above.
-		// Drop any plugin env entry that references a forge credentialsRef
-		// Secret, matching the reconcile-time refusal in
-		// validateExtraVolumeMounts so buildPodTemplateSpec never renders a
-		// forge Secret into the platform-agent container even when called
-		// directly in unit tests.
-		var brokerSecrets []string
-		if agent.Spec.Integration != nil {
-			brokerSecrets = agent.Spec.Integration.BrokerCredentialSecretNames()
-		}
-		kept = extEnvs[:0]
-		for _, e := range extEnvs {
-			if e.Name == a2aNotifyPlatformEnvVar || e.Name == a2aNotifyConversationsEnvVar || e.Name == enabledProfilesEnvVar ||
-				e.Name == agentv1alpha1.GoogleCloudUniverseDomainEnv || e.Name == agentv1alpha1.CloudSDKUniverseDomainEnv ||
-				e.Name == agentv1alpha1.KubeProxyUniverseDomainEnv || strings.HasPrefix(e.Name, agentv1alpha1.CloudSDKEndpointOverridesEnvPrefix) ||
-				isIncidentCountEnv(e.Name) {
-				continue
-			}
-			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(brokerSecrets, e.ValueFrom.SecretKeyRef.Name) {
-				continue
-			}
-			kept = append(kept, e)
-		}
-		extEnvs = kept
-		if len(extEnvs) > 0 {
-			envVars = mergeEnvVars(envVars, extEnvs)
-		}
-	}
 
 	// APPENDED AFTER THE PLUGIN MERGE, for the same reason as CREDENTIAL_PROXY_URL below
 	// and AGENT_SHARED_STATE_SETUP in buildBaseContainers: extractAgentPluginEnvVars copies
@@ -3981,6 +3902,18 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		envVars = append(envVars, env)
 	}
 
+	// Append allowed AgentPlugin env vars last, after every operator-rendered
+	// variable is present in envVars, so filterAgentPluginEnvVars guarantees a
+	// plugin can neither overwrite nor duplicate any operator-managed variable.
+	var pluginEnvNames map[string]bool
+	if len(agentPlugins) > 0 {
+		var pluginEnvs []corev1.EnvVar
+		pluginEnvs, pluginEnvNames = filterAgentPluginEnvVars(agent, agentPlugins, envVars)
+		if len(pluginEnvs) > 0 {
+			envVars = append(envVars, pluginEnvs...)
+		}
+	}
+
 	var runtimeClassName *string
 	if agent.Spec.Deployment != nil && agent.Spec.Deployment.Availability != nil {
 		runtimeClassName = agent.Spec.Deployment.Availability.RuntimeClassName
@@ -4059,7 +3992,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	if a2aBridgeInPod(agent) {
 		for _, c := range containers {
 			if c.Name == a2aAgentContainerName {
-				sidecars = append(sidecars, a2aExecutorSidecarEnv([]corev1.Container{buildA2ABridgeContainer(agent, c)})...)
+				sidecars = append(sidecars, a2aExecutorSidecarEnv([]corev1.Container{buildA2ABridgeContainerExcluding(agent, c, pluginEnvNames)})...)
 				break
 			}
 		}

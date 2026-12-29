@@ -492,9 +492,17 @@ var a2aBridgeDroppedAgentEnv = map[string]bool{
 // of what the agent actually runs with; the bus token is then removed, since
 // the bridge never holds it, and the schedule destinations table is added.
 func buildA2ABridgeContainer(agent *agentv1alpha1.PlatformAgent, agentContainer corev1.Container) corev1.Container {
+	return buildA2ABridgeContainerExcluding(agent, agentContainer, nil)
+}
+
+// buildA2ABridgeContainerExcluding renders the bridge from the finished agent
+// container while omitting any environment variable listed in excludedEnv
+// (such as variables contributed by AgentPlugin specs, which belong only on
+// the agent container and not on hermes-bridge).
+func buildA2ABridgeContainerExcluding(agent *agentv1alpha1.PlatformAgent, agentContainer corev1.Container, excludedEnv map[string]bool) corev1.Container {
 	env := make([]corev1.EnvVar, 0, len(agentContainer.Env))
 	for _, e := range agentContainer.Env {
-		if !a2aBridgeDroppedAgentEnv[e.Name] {
+		if !a2aBridgeDroppedAgentEnv[e.Name] && !excludedEnv[e.Name] {
 			env = append(env, e)
 		}
 	}

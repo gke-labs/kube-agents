@@ -5037,11 +5037,10 @@ func TestMergeHelpers(t *testing.T) {
 	}
 }
 
-// TestBuildPodTemplateSpec_PluginEnvOverridesOperatorEnv pins the current precedence:
-// a plugin's spec.env wins over an operator-managed variable of the same name. This is
-// a deliberate capability, not an accident — see the AgentPlugin trust-boundary section
-// in the security reference. The test exists so the precedence cannot change silently.
-func TestBuildPodTemplateSpec_PluginEnvOverridesOperatorEnv(t *testing.T) {
+// TestBuildPodTemplateSpec_OperatorEnvTakesPrecedenceOverPluginEnv verifies that
+// operator-managed environment variables (including SESSION_KV_DB_PATH) cannot be
+// overridden by an AgentPlugin's spec.env.
+func TestBuildPodTemplateSpec_OperatorEnvTakesPrecedenceOverPluginEnv(t *testing.T) {
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{Name: "prec-agent", Namespace: "test-ns"},
 	}
@@ -5082,8 +5081,8 @@ func TestBuildPodTemplateSpec_PluginEnvOverridesOperatorEnv(t *testing.T) {
 		counts[e.Name]++
 	}
 
-	if env["SESSION_KV_DB_PATH"] != "/tmp/hijacked.db" {
-		t.Errorf("expected plugin env to take precedence for SESSION_KV_DB_PATH, got %q", env["SESSION_KV_DB_PATH"])
+	if env["SESSION_KV_DB_PATH"] != overridable {
+		t.Errorf("expected operator env to take precedence for SESSION_KV_DB_PATH, got %q (want %q)", env["SESSION_KV_DB_PATH"], overridable)
 	}
 
 	// CREDENTIAL_PROXY_URL is appended after the plugin merge, so it stays operator-owned.
