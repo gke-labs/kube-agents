@@ -3589,16 +3589,12 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		)
 	}
 
-	// APPENDED AFTER THE PLUGIN MERGE, for the same reason as CREDENTIAL_PROXY_URL below
-	// and AGENT_SHARED_STATE_SETUP in buildBaseContainers: extractAgentPluginEnvVars copies
-	// an AgentPlugin's spec.env verbatim with no allowlist, and mergeEnvVars replaces a
-	// same-named default in place. This variable is the switch for the whole pin layer, so
-	// it is the last one that may sit on the overridable side. A plugin naming it could
-	// repoint the managed scope at the writable PVC, and every pin would evaporate at once
-	// — model.base_url no longer overruled at load, save_config stripping nothing, and the
-	// managed .env (applied with override=True) becoming an agent-writable file, so a
-	// GOOGLE_CHAT_ALLOW_ALL_USERS=true written there would beat the CR's allowlist. The
-	// scope fails open by design, so none of that shows up as an unhealthy pod.
+	// This variable is the switch for the whole pin layer, so it stays operator-owned.
+	// AgentPlugin env is appended at the end of this function, and
+	// filterAgentPluginEnvVars drops a plugin entry whose name is already rendered here
+	// (HERMES_ is a reserved prefix as well). The scope fails open by design, so a wrong
+	// value here would not show up as an unhealthy pod: the managed scope would point at
+	// the writable PVC and the pins it carries would stop applying.
 	//
 	// managed_scope.py defaults to this same path. Set explicitly so the policy is visible
 	// in the pod spec, and so moving it later is a one-line change.
@@ -3647,9 +3643,9 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// the worker does any work, so a directory widened by hand is 0700 again by the time
 	// the first process runs.
 	//
-	// Appended after the plugin merge like HERMES_MANAGED_DIR above it: an arbitrary value
-	// here would widen every directory Hermes secures on the PVC, so it is not a plugin's
-	// to set.
+	// Operator-rendered like HERMES_MANAGED_DIR above it, so filterAgentPluginEnvVars
+	// keeps a plugin entry of this name off the container: the value sets the mode of
+	// every directory Hermes secures on the PVC, so it is not a plugin's to set.
 	envVars = append(envVars, corev1.EnvVar{
 		Name:  "HERMES_HOME_MODE",
 		Value: hermesHomeMode,
@@ -3692,13 +3688,11 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// through sandbox_exec.py to the shell sandbox instead. Neither has a reader
 	// here any more, and buildShellSandboxStatefulSet sets the URL on the sandbox.
 	//
-	// Empty rather than absent, and unconditionally, for the reason
-	// HERMES_GATEWAY_PROFILE is: last-wins only settles a duplicate, so a name the
-	// operator never emits leaves an AgentPlugin's spec.env as the only writer —
-	// and extractAgentPluginEnvVars copies that verbatim, with no allowlist. A
-	// shim reinstated in this container is meant to need deliberate wiring; a
-	// plugin able to supply the URL is that wiring, arriving from a field further
-	// down the same CR.
+	// Empty rather than absent, and unconditionally: filterAgentPluginEnvVars
+	// keeps a plugin entry off when the operator renders the name, so rendering
+	// it empty keeps the name operator-owned (CREDENTIAL_PROXY_ is also a
+	// reserved prefix). A shim reinstated in this container is meant to need
+	// deliberate wiring in the operator.
 	//
 	// This is tidiness, not containment. TEAMS_RELAY_URL above names the broker
 	// when Teams is on, and anything in this container that can form an HTTP
@@ -3733,10 +3727,10 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// The Pub/Sub platform adapter's relay, whatever the chat integration:
 	// the broker's URL exactly when the broker is told the subscription set
 	// (buildCredentialProxyEnvForPlugins), so the two cannot disagree, and
-	// empty otherwise. Unconditional and after the plugin merge for the reason
-	// the MCP relay URL above is: a name the operator never emits leaves an
-	// AgentPlugin's spec.env as the only writer, and this one names where the
-	// adapter presents the token above. Pinned in the managed .env too
+	// empty otherwise. Unconditional for the reason the MCP relay URL above is:
+	// filterAgentPluginEnvVars keeps plugin env off a name the operator renders,
+	// and this one names where the adapter presents the token above. Pinned in
+	// the managed .env too
 	// (renderManagedEnvForPlugins).
 	envVars = append(envVars, corev1.EnvVar{
 		Name:  pubsubRelayURLEnvVar,
@@ -3744,10 +3738,10 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	})
 	// The project the adapter qualifies a short route name with: the one the
 	// operator composed the broker's set with, so the two cannot disagree.
-	// GCP_PROJECT_ID above is on the overridable side of the plugin merge; a
-	// plugin that set it would have the adapter ask for a subscription the
-	// broker refuses, and the route would deliver nothing. Pinned in the
-	// managed .env too.
+	// GCP_PROJECT_ID above is rendered only when spec.harness.projectId is
+	// set, so plugin env can supply it otherwise; a different value there
+	// would have the adapter ask for a subscription the broker refuses, and
+	// the route would deliver nothing. Pinned in the managed .env too.
 	envVars = append(envVars, corev1.EnvVar{
 		Name:  pubsubRelayProjectEnvVar,
 		Value: pubsubRelayProject(agent),
@@ -3768,18 +3762,15 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// cannot drift; the provision Job does the same thing with a literal in its
 	// script.
 	//
-	// APPENDED AFTER THE PLUGIN MERGE, and the reason survives the move off a
-	// password. A plugin that could set NATS_URL would point this container's
-	// bus client at an address of its choosing, and egress rule 7 permits 443
-	// to the internet whenever FQDN policy is off. A bearer token in a CONNECT
-	// frame to an attacker's server is the same exfiltration the password was;
-	// it is audience-bound, so it does not authenticate anywhere else, but it
-	// still names this ServiceAccount to whoever catches it. So the names stay
-	// dropped from plugin env above while the surface is up. The CR's own
-	// spec.deployment.env is a different layer: safeSandboxEnvOverrides is an
-	// allowlist and no bus name is on it, so a CR entry cannot reach this
-	// container at all — the SensitiveEnvVars membership is what turns the
-	// attempt into a webhook rejection instead of a silent no-op.
+	// The bus names are the operator's alone, so this container's bus client
+	// connects only to the address and presents only the token the operator
+	// renders. Plugin env is refused for them at the plugin append at the end
+	// of this function, by constant and through filterAgentPluginEnvVars. The
+	// CR's own spec.deployment.env is a different layer:
+	// safeSandboxEnvOverrides is an allowlist and no bus name is on it, so a CR
+	// entry cannot reach this container at all — the SensitiveEnvVars
+	// membership is what turns such an entry into a webhook rejection instead
+	// of a silent no-op.
 	//
 	// Nothing here is Optional, which is the one thing the token makes
 	// simpler (the bus CA bundle volume further down is, and says why): a
@@ -3901,9 +3892,10 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		envVars = append(envVars, env)
 	}
 
-	// Append allowed AgentPlugin env vars last, after every operator-rendered
-	// variable is present in envVars, so filterAgentPluginEnvVars guarantees a
-	// plugin can neither overwrite nor duplicate any operator-managed variable.
+	// Append allowed AgentPlugin env vars last, after every variable this
+	// function renders is present in envVars, so filterAgentPluginEnvVars drops
+	// a plugin entry for any of those names. The few names buildBaseContainers
+	// appends after this point are settled there by lastWinsEnv.
 	var pluginEnvNames map[string]bool
 	if len(agentPlugins) > 0 {
 		extEnvs := extractAgentPluginEnvVars(agentPlugins)
@@ -3914,8 +3906,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// a2a/lib, and a refusal that only matches a hand-spelled literal or a
 		// prefix would survive a rename of the constant unnoticed.
 		// A2A_BUS_TOKEN_FILE matters most: the client prefers it over the
-		// projected path with no fallback, so a plugin that set it would choose
-		// which file this container presents as its bearer token.
+		// projected path with no fallback, so its value decides which file this
+		// container presents as its bearer token.
 		kept := extEnvs[:0]
 		for _, e := range extEnvs {
 			if e.Name == "NATS_URL" || e.Name == a2aNATSCAFileEnv || e.Name == a2aNATSTLSServerNameEnv || e.Name == a2aBusUserEnv ||
@@ -6448,14 +6440,14 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 	// through mergeEnvVars because this is the operator's own declaration rather than a
 	// default a user may replace, and one caller can in fact try: `spec.deployment.env`
 	// cannot reach this container (safeSandboxEnvOverrides copies a fixed allowlist and
-	// drops the rest), but extractAgentPluginEnvVars copies an AgentPlugin's spec.env
-	// verbatim into envVars with no allowlist at all. A plugin naming this variable would
+	// drops the rest), but buildPodTemplateSpec appends AgentPlugin spec.env to envVars,
+	// and filterAgentPluginEnvVars drops only reserved names and the names already
+	// rendered when it runs, which this one is not. A plugin entry of this name would
 	// otherwise turn the shared-state setup off for the whole agent, and the symptom —
 	// plugins mounted but never enabled — would look like the plugin was broken rather
-	// than the cause. Appending after the merge leaves the operator's entry last, and
-	// lastWinsEnv below keeps the last of each name. Same mechanism, same reason, as
-	// CREDENTIAL_PROXY_URL in buildPodTemplateSpec; both are pinned by tests, because a
-	// reordering here is silent. What happens without that collapse is not the kubelet
+	// than the cause. Appending here leaves the operator's entry last, and lastWinsEnv
+	// below keeps the last of each name. This is pinned by tests, because a reordering
+	// here is silent. What happens without that collapse is not the kubelet
 	// picking a winner -- see the comment on lastWinsEnv below, which owns that.
 	gatewayEnvVars := append(append([]corev1.EnvVar{}, envVars...), corev1.EnvVar{
 		Name:  sharedStateSetupEnvVar,
@@ -6468,9 +6460,9 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 		Value: agentModelName,
 	})
 
-	// Appended last for the same reason as the two above: an AgentPlugin's spec.env
-	// reaches envVars verbatim, and a plugin that named this variable would re-home the
-	// gateway — or, worse, un-home it while the overlay still configures the platform
+	// Appended last for the same reason as the two above (filterAgentPluginEnvVars also
+	// drops it from plugin env under the reserved HERMES_ prefix): a plugin entry of this
+	// name would re-home the gateway — or, worse, un-home it while the overlay still configures the platform
 	// profile as the front door, leaving chat on the default profile while the toolsets,
 	// ingress plugins and kanban settings meant for it sit on a profile receiving none.
 	//
