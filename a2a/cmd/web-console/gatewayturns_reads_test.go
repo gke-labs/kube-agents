@@ -158,7 +158,7 @@ func TestThePageShowsTheGatewayTurnsStatesAsNotAvailable(t *testing.T) {
 	page := string(raw)
 	for _, want := range []string{
 		`} else if (data.door === "gateway") {`,
-		`label.innerText = "Agent API not used (gateway turns)";`,
+		`label.innerText = "Gateway turns";`,
 		`const isUnavailable = hasWatcher && ew.status === "` + watcherStatusUnavailable + `";`,
 	} {
 		if !strings.Contains(page, want) {

@@ -8121,9 +8121,10 @@
             badge.className = "badge badge-green";
             label.innerText = "Agent reachable";
           } else if (data.door === "gateway") {
-            // Gateway turns: the console does not use the agent API.
+            // Gateway turns: the console does not use the agent API; the
+            // badge title carries the detail.
             badge.className = "badge badge-grey";
-            label.innerText = "Agent API not used (gateway turns)";
+            label.innerText = "Gateway turns";
           } else {
             badge.className = "badge badge-amber";
             label.innerText = "Agent unreachable";
