@@ -177,7 +177,7 @@ and waits until a new pod holds the Lease and the door answers; the harness writ
 With `opening:`, no session pod may have run the conversation before the reply (the reply starts `/session` on a
 platform-default install), and `harness_planted_reply` is `completed` only when the reply pod's worker logged the
 attached report as well. A restart that does not complete, a kept report missing a fact, or a session pod already
-there is infrastructure. `report:` with `restart:` is refused: a planted report is never stored, so it cannot outlive
+there is infrastructure. `report:` with `restart:` is refused: the directive's plant is not durable, so it is never stored and cannot outlive
 the restart.
 A first line of `[bench:click-on-planted-report]`, with `report:` and `click:` lines under it, sends a click on
 an option of a triage report ([`bench/kube_agents_bench/option_click.py`](../../bench/kube_agents_bench/option_click.py),
