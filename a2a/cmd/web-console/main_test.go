@@ -1835,9 +1835,9 @@ console.log(JSON.stringify([kept, busyKept, activeId, calls]));`
 }
 
 func TestPageCapThreadsKeepsPinnedThreads(t *testing.T) {
-	script := `const MAX_THREADS = 2; const inflight = {}; let activeId = ""; let pinnedIds = new Set(["old"]);
+	script := `const MAX_THREADS = 2; const inflight = {}; let serverActiveTurns = {}; let activeId = ""; let pinnedIds = new Set(["old"]); const nowSeconds = () => 100;
 let threads = [{ id: "a", updated: 3 }, { id: "b", updated: 2 }, { id: "old", updated: 1 }];
-` + pageJS(t, "capThreads") + `
+` + pageJS(t, "isThreadBusy", "capThreads") + `
 capThreads();
 console.log(threads.map(t => t.id).join(","));`
 	if got, want := runPageJS(t, script), "a,old"; got != want {

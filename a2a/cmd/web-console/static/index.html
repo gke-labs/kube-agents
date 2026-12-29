@@ -4605,7 +4605,8 @@
       function capThreads() {
         while (threads.length > MAX_THREADS) {
           const idle = threads.filter(
-            (t) => !inflight[t.id] && t.id !== activeId && !pinnedIds.has(t.id),
+            (t) =>
+              !isThreadBusy(t) && t.id !== activeId && !pinnedIds.has(t.id),
           );
           if (idle.length === 0) break;
           const oldest = idle.reduce((a, b) =>
@@ -4723,7 +4724,7 @@
               threads
                 .filter(
                   (x) =>
-                    !inflight[x.id] &&
+                    !isThreadBusy(x) &&
                     x.id !== activeId &&
                     !pinnedIds.has(x.id),
                 )
@@ -6676,6 +6677,13 @@
             : null;
         if (meta && outcome.error === undefined) lastTurnMeta[id] = meta;
         delete inflight[id];
+        if (
+          outcome.reply !== undefined &&
+          typeof serverActiveTurns !== "undefined" &&
+          serverActiveTurns[id]
+        ) {
+          delete serverActiveTurns[id];
+        }
         if (pending.side && pending.side.id === id) removePending("side");
         if (pane.mode === "post" && pane.id === id) {
           if (outcome.error !== undefined) {
@@ -6694,6 +6702,7 @@
             replyRow.dataset.fallbackUserText = text;
           }
         }
+        if (typeof renderActiveTurnsUI === "function") renderActiveTurnsUI();
         updateSideComposer();
         pollChannels();
       }
@@ -7634,6 +7643,13 @@
               }
             : null;
         delete inflight[t.id];
+        if (
+          outcome.reply !== undefined &&
+          typeof serverActiveTurns !== "undefined" &&
+          serverActiveTurns[t.id]
+        ) {
+          delete serverActiveTurns[t.id];
+        }
         t.busyUntil = 0;
         saveThreads();
         if (pending.centre && pending.centre.id === t.id)
@@ -7661,6 +7677,7 @@
             await reconcileTurnErrorMark(t, text);
           }
         }
+        if (typeof renderActiveTurnsUI === "function") renderActiveTurnsUI();
         threadsChanged();
       }
 
@@ -7904,7 +7921,16 @@
         try {
           const resp = await fetch("/api/status");
           const data = await readBody(resp);
-          if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+          if (!resp.ok) {
+            if (resp.status === 401 || resp.status === 403) {
+              serverActiveTurns = {};
+              renderActiveTurnsUI();
+              updateComposer();
+              updateSideComposer();
+              renderRail();
+            }
+            throw new Error(data.detail || `HTTP ${resp.status}`);
+          }
           setConsoleDoor(data.door);
           showSignOut(data.sign_out_url);
           badge.title = data.agent ? data.agent.detail : "";
@@ -7927,6 +7953,8 @@
           updateSideComposer();
           renderRail();
         } catch (e) {
+          // Keep serverActiveTurns across transient network blips to avoid UI
+          // flicker; explicit 401/403 responses clear it above.
           badge.className = "badge badge-red";
           badge.title = e.message;
           label.innerText = "Console unreachable";

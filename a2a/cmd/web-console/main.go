@@ -744,6 +744,9 @@ type activeTurn struct {
 	Status    string `json:"status,omitempty"`
 	StartedAt int64  `json:"started_at"`
 	UpdatedAt int64  `json:"updated_at"`
+	// owner holds the verified caller subject on console-door installs
+	// (s.door != nil) so active turns and 409 details stay per user.
+	owner string
 }
 
 type statusResponse struct {
@@ -785,7 +788,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		ChatPlatform: s.cfg.ChatPlatform,
 		SignOutURL:   s.cfg.SignOutURL,
 		Agent:        agent,
-		ActiveTurns:  s.activeTurnsSnapshot(),
+		ActiveTurns:  s.activeTurnsSnapshot(callerSubject(r)),
 		Door:         s.doorName(),
 	})
 }
@@ -1217,9 +1220,10 @@ func (s *server) beginTurn(w http.ResponseWriter, r *http.Request) (sid, msg str
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "Session ID was not issued by this console.")
 		return "", "", false, false
 	}
-	if existing, ok := s.claimWithPrompt(sid, msg); !ok {
+	caller := callerSubject(r)
+	if existing, ok := s.claimWithOwner(sid, msg, caller); !ok {
 		detail := "This session already has a turn running. Wait for its reply."
-		if existing != nil && existing.Status != "" {
+		if s.canSeeActiveTurn(existing, caller) && existing.Status != "" {
 			elapsed := int64(0)
 			if now := time.Now().Unix(); now > existing.StartedAt {
 				elapsed = now - existing.StartedAt
@@ -1314,6 +1318,10 @@ func (s *server) claim(sid string) bool {
 }
 
 func (s *server) claimWithPrompt(sid, prompt string) (*activeTurn, bool) {
+	return s.claimWithOwner(sid, prompt, "")
+}
+
+func (s *server) claimWithOwner(sid, prompt, owner string) (*activeTurn, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cur, exists := s.inflight[sid]; exists {
@@ -1327,8 +1335,19 @@ func (s *server) claimWithPrompt(sid, prompt string) (*activeTurn, bool) {
 		Status:    statusSending,
 		StartedAt: now,
 		UpdatedAt: now,
+		owner:     owner,
 	}
 	return nil, true
+}
+
+func (s *server) canSeeActiveTurn(t *activeTurn, caller string) bool {
+	if t == nil {
+		return false
+	}
+	if s.door == nil {
+		return true
+	}
+	return caller != "" && t.owner != "" && t.owner == caller
 }
 
 func (s *server) updateTurnStatus(sid, status string) {
@@ -1344,15 +1363,21 @@ func (s *server) updateTurnStatus(sid, status string) {
 	}
 }
 
-func (s *server) activeTurnsSnapshot() []activeTurn {
+func (s *server) activeTurnsSnapshot(caller string) []activeTurn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.inflight) == 0 {
 		return nil
 	}
-	out := make([]activeTurn, 0, len(s.inflight))
+	var out []activeTurn
 	for _, t := range s.inflight {
+		if !s.canSeeActiveTurn(t, caller) {
+			continue
+		}
 		out = append(out, *t)
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].StartedAt != out[j].StartedAt {

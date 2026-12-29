@@ -10,6 +10,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -207,6 +208,7 @@ func (s *server) serveGateway(w http.ResponseWriter, r *http.Request, next http.
 				s.refuseIdentity(w, r, err)
 				return
 			}
+			r = r.WithContext(withCallerSubject(r.Context(), subject))
 		}
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
@@ -282,3 +284,14 @@ func (r *statusRecorder) WriteHeader(status int) {
 }
 
 func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+type identitySubjectKey struct{}
+
+func withCallerSubject(ctx context.Context, subject string) context.Context {
+	return context.WithValue(ctx, identitySubjectKey{}, subject)
+}
+
+func callerSubject(r *http.Request) string {
+	subject, _ := r.Context().Value(identitySubjectKey{}).(string)
+	return subject
+}
