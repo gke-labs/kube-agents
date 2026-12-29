@@ -785,8 +785,14 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
 	defer cancel()
 	agent := upstreamStatus{}
-	resp, err := s.hermes(ctx, http.MethodGet, "/health", nil)
+	var resp *http.Response
+	var err error
+	if s.door == nil {
+		resp, err = s.hermes(ctx, http.MethodGet, "/health", nil)
+	}
 	switch {
+	case s.door != nil:
+		agent.Detail = agentAPIGatewayTurnsDetail
 	case err != nil:
 		agent.Detail = "agent gateway unreachable: " + err.Error()
 	default:

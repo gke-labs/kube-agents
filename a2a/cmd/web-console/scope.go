@@ -88,6 +88,11 @@ const (
 	watcherStatusDegraded    = "degraded"
 	watcherStatusDisabled    = "disabled"
 	watcherStatusUnreachable = "unreachable"
+	// watcherStatusUnavailable is the watcher's status while the console
+	// door is on: the console reads no agent API, so it has no watcher
+	// status to show.
+	watcherStatusUnavailable  = "unavailable"
+	watcherGatewayTurnsDetail = "Kubernetes Event Watcher status is not available with gateway turns: the console does not read the agent API"
 
 	watcherDisabledDetail            = "k8s-event-watcher is disabled by configuration (EVENT_WATCHER_ENABLED=false)."
 	watcherWatchingFmt               = "Watching %d of %d %s for Kubernetes Warning events"
@@ -441,6 +446,15 @@ func (s *server) handleScope(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) readScope(ctx context.Context, now time.Time) scopeResponse {
+	if s.door != nil {
+		out := buildScopeResponse(s.cfg, upstreamScopePayload{}, false, false, "", now)
+		out.EventWatcher = scopeWatcherStatus{
+			Enabled: true,
+			Status:  watcherStatusUnavailable,
+			Detail:  watcherGatewayTurnsDetail,
+		}
+		return out
+	}
 	var raw upstreamScopePayload
 	scopeFetched := false
 
