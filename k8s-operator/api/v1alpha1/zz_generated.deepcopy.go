@@ -1200,6 +1200,16 @@ func (in *AgentUsageStatus) DeepCopyInto(out *AgentUsageStatus) {
 		*out = new(int64)
 		**out = **in
 	}
+	if in.RepositoriesCount != nil {
+		in, out := &in.RepositoriesCount, &out.RepositoriesCount
+		*out = new(int64)
+		**out = **in
+	}
+	if in.SizingCappedByQuota != nil {
+		in, out := &in.SizingCappedByQuota, &out.SizingCappedByQuota
+		*out = new(bool)
+		**out = **in
+	}
 	if in.ActiveInterfaces != nil {
 		in, out := &in.ActiveInterfaces, &out.ActiveInterfaces
 		*out = make([]string, len(*in))
@@ -1881,6 +1891,11 @@ func (in *EventWatcherSpec) DeepCopyInto(out *EventWatcherSpec) {
 		for i := range *in {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
+	}
+	if in.CapacityMetricsEnabled != nil {
+		in, out := &in.CapacityMetricsEnabled, &out.CapacityMetricsEnabled
+		*out = new(bool)
+		**out = **in
 	}
 }
 

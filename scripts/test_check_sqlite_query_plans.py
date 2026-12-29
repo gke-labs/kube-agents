@@ -994,8 +994,16 @@ class FixtureTests(unittest.TestCase):
         code, _, err = _run(self.root, baseline)
         self.assertEqual(code, EXIT_FAIL)
         self.assertIn("twice scans events 2 time(s), the entry at baseline.txt:5 allows 1; index the new one", err)
-        self.assertIn("Store.method scans notes 1 time(s), the entry at baseline.txt:6 allows 2; lower the entry to 1", err)
-        self.assertIn("baseline.txt:8: fixture_server.py indexed scans events no more; remove the entry", err)
+        self.assertIn(
+            f"note: fixture_server.py: Store.method scans notes 1 time(s) on SQLite {sqlite3.sqlite_version}, "
+            "the entry at baseline.txt:6 allows 2; lower the entry to 1 if CI's SQLite agrees",
+            err,
+        )
+        self.assertIn(
+            f"note: baseline.txt:8: fixture_server.py indexed scans events no more on SQLite {sqlite3.sqlite_version}; "
+            "remove the entry if CI's SQLite agrees",
+            err,
+        )
         self.assertIn("baseline.txt:9: other.py is not a file this check reads; remove the entry", err)
         self.assertIn("baseline.txt:10: expected `<file> <function> <table> <count>`", err)
         self.assertIn("baseline.txt:11: expected `<file> <function> <table> <count>`", err)
@@ -1009,7 +1017,35 @@ class FixtureTests(unittest.TestCase):
         self.assertIn("index_walk scans events: `SCAN events USING COVERING INDEX idx_events_created_at`", err)
         self.assertIn("lambda_closure.<lambda> scans events: `SCAN events`", err)
         self.assertIn("through_format_helper scans events: `SCAN events` for `SELECT id FROM events WHERE cluster IN (?)`", err)
-        self.assertIn("19 finding(s) not pinned and 7 problem(s)", err)
+        # Scan drop and stale entries are notes, not problems; the 5 problems are rise, unscanned, 2 malformed, duplicate.
+        self.assertIn("19 finding(s) not pinned and 5 problem(s)", err)
+
+    def test_scan_drop_and_stale_are_notes_not_failures(self) -> None:
+        # Query plans vary across SQLite versions: a pinned scan entry that drops or stops scanning on a newer local
+        # SQLite is reported as a note on stderr and still exits 0, without polluting `--list` stdout.
+        relaxed = (
+            FIXTURE_SCAN_BASELINE.replace("fixture_server.py Store.method notes 1", "fixture_server.py Store.method notes 2")
+            + "fixture_server.py indexed events 1\n"
+            + FIXTURE_DYNAMIC_BASELINE
+        )
+        baseline = _write_fixture(self.root, baseline=relaxed)
+        code, out, err = _run(self.root, baseline, list_statements=True)
+        self.assertEqual(code, EXIT_OK, err)
+        stale_line = relaxed.splitlines().index("fixture_server.py indexed events 1") + 1
+        self.assertIn(
+            f"note: fixture_server.py: Store.method scans notes 1 time(s) on SQLite {sqlite3.sqlite_version}, "
+            "the entry at baseline.txt:",
+            err,
+        )
+        self.assertIn(
+            f"note: baseline.txt:{stale_line}: fixture_server.py indexed scans events no more "
+            f"on SQLite {sqlite3.sqlite_version}; remove the entry if CI's SQLite agrees",
+            err,
+        )
+        self.assertNotIn("note:", out)
+        self.assertIn("no full scan or unreadable statement beyond the", out)
+        kinds = _kinds(out)
+        self.assertEqual(kinds["fixture_server.py:indexed"], [KIND_OK])
 
     def test_bounded_index_the_schema_does_not_build_is_a_problem(self) -> None:
         baseline = _write_fixture(self.root)

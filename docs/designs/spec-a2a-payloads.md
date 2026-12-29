@@ -1082,8 +1082,9 @@ Every task removes any file already there before it starts, and the worker remov
 when the task ends, however it ends. A warm or restarted worker removes a file left there before
 it waits. A task with neither the part nor a fetched credential runs with no file, and its harness
 isn't told the variable, so it runs exactly as before. Today's broker client sends a credential with no target only on the
-audit-report routes, or on the version-control read verbs when it claims `repo_read` or is a
-report credential (a `builtin` trigger and no `repo_read`; the broker checks that its tier is in unattended mode), or on the verbs of an unattended write or the four read routes of the findings queue when it is a report credential. So it sends none of these yet; the route that reads one will make it.
+audit-report routes, or on the version-control read verbs when it claims `repo_read`, or, when it is a
+report credential (a `builtin` trigger and no `repo_read`; the broker checks that its tier is in unattended mode),
+on the routes of the client's report-credential list ([`unattended-write-permit.md`](unattended-write-permit.md), row 9). So it sends none of these yet; the route that reads one will make it.
 
 - The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
   ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that
@@ -1283,13 +1284,15 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
   `complete` or a non-empty `clusters` needs an `at`. A reader refuses a value past 256 KiB before
   decoding it, and refuses a part that breaks these bounds, or a second part (`lib.ScopeClusterSetOf`).
   Older readers select their parts by key, so they skip it.
-- **The worker writes it to a file, `KA_SCOPE_CLUSTER_SET_FILE`.** The security-patch merge
-  (`patch_readiness.py --merge-records`) reads it through `--cluster-set "$KA_SCOPE_CLUSTER_SET_FILE"`
-  (`cluster_set.py`). It judges `fleet-spread` and names the fleet's notification topic only when the
-  set names no project the run doesn't (other than one listed complete with no clusters) and lists
-  every project of the run complete and fresh, with a good record (collected, or out of scope) from
-  each listed cluster; otherwise it leaves `fleet-spread` unevaluated with the reason. The other split
-  merges take it in a later step. See "Declared-part files" below.
+- **The worker writes it to a file, `KA_SCOPE_CLUSTER_SET_FILE`.** Two merges read it through
+  `--cluster-set "$KA_SCOPE_CLUSTER_SET_FILE"` (`cluster_set.py`). The security-patch merge
+  (`patch_readiness.py --merge-records`) judges `fleet-spread` and names the fleet's notification topic
+  only when the set names no project the run doesn't (other than one listed complete with no clusters)
+  and lists every project of the run complete and fresh, with a good record (collected, or out of
+  scope) from each listed cluster; otherwise it leaves `fleet-spread` unevaluated with the reason. The
+  waste merge (`fleet_waste.py --merge-records`) judges a project as the sweep does when the set covers
+  it and the run states the install's cluster exclusions. The other split merges take it in a later
+  step. See "Declared-part files" below.
 
 **Declared-part files.** Some parts are for a command the task runs, not for the model to read. The
 worker adapter keeps an allowlist of them (`declaredFiles`, `a2a/worker-adapter/declaredfiles.go`).

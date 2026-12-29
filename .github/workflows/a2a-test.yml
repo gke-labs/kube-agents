@@ -114,7 +114,10 @@ on:
       # hermes-bridge's incident_test.go reads the incident_context hook to
       # keep the bridge's copy of its frame and token list in step; an edit
       # to the hook alone has to run that test.
+      # lib's triagereports_test.go reads the triage report corpus the
+      # Python and bench gates share, so an edit to it alone runs it.
       - "agents/platform/plugins/incident_context/**"
+      - "agents/triage/testdata/**"
       # hermes-bridge's kanban tests read fixture boards through the card
       # query session-kv serves the bridge (kanban_board_test.go), so an edit
       # to the query alone has to run them.
@@ -132,6 +135,7 @@ on:
       # lib/answerscrub's TestScrubAnswerCredentialShapes reads this fixture
       # across the module line, so a fixture-only change has to run it.
       - "tests/conformance/fixtures/credential-shapes.json"
+      - "tests/conformance/fixtures/triage-terms-v1.json"
       # memory's served-forge and broker-key tests read these shared tables
       # across the module line, as the broker's tests do.
       - "tests/data/served_forge_keys.json"
@@ -235,6 +239,7 @@ jobs:
               - "agents/platform/governance/onboarding_audit_sop.md"
               - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
               - "agents/platform/plugins/incident_context/**"
+              - "agents/triage/testdata/**"
               - "agents/platform/scripts/kanban_session_cards.py"
               - "agents/platform/scripts/chat_message.py"
               - "agents/platform/scripts/slack_presenter.py"
@@ -242,6 +247,7 @@ jobs:
               - "tests/conformance/chat/**"
               - "tests/conformance/chat-ux/**"
               - "tests/conformance/fixtures/credential-shapes.json"
+              - "tests/conformance/fixtures/triage-terms-v1.json"
               - "tests/data/served_forge_keys.json"
               - "tests/data/managed_repo_keys.json"
               - "tests/data/github_registration_slugs.json"

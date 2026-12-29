@@ -41,7 +41,7 @@ from typing import Any
 import yaml
 from devops_bench.tasks.schema import Task as DevopsBenchTask
 
-from kube_agents_bench import board_seed, burst_reads, delegating_profile, idle_reply, inject_transport, multi_conversation, option_click, planted_report, profile_hook, pushed_report, scope_exclude, scope_hold, session_cap, session_tools, session_trajectory, stop_hook, templated_reply, worker_trajectory
+from kube_agents_bench import board_seed, burst_reads, delegating_profile, idle_reply, inject_transport, multi_conversation, option_click, planted_report, profile_hook, pushed_report, scope_exclude, scope_hold, session_cap, session_tools, session_trajectory, stop_hook, templated_reply, watcher_submit, worker_trajectory
 from kube_agents_bench.lane import REQUESTED_KEY as _REQUESTED_KEY
 from kube_agents_bench.lane import LaneSafeguardsError as _LaneSafeguardsError
 from kube_agents_bench.lane import declared_pull_requests as _lane_declared_pull_requests
@@ -74,6 +74,7 @@ __all__ = [
 #   ``domain``, ``fixtures``, ``owner``, ``expected_fail``,
 #   ``tool_calls_optional``, ``audit_streams``, ``scope_exclude`` (read by
 #   ``scope_exclude.py``), ``scope_hold`` (read by ``scope_hold.py``),
+#   ``watcher_submit`` (read by ``watcher_submit.py``),
 #   ``delegating_profile`` (the throwaway delegating profile the harness makes
 #   for the run, ``delegating_profile.py``), ``seed_done_cards`` (the done cards
 #   the harness seeds on the board for the run, ``board_seed.py``), ``writes_alone``
@@ -95,7 +96,7 @@ DEVOPS_BENCH_CASE_KEYS = (
 REPOSITORY_CASE_KEYS = frozenset(
     {
         "domain", "fixtures", "owner", "expected_fail", "tool_calls_optional",
-        "audit_streams", scope_exclude.KEY, scope_hold.KEY, "task_version", "writes_alone", "suite",
+        "audit_streams", scope_exclude.KEY, scope_hold.KEY, watcher_submit.KEY, "task_version", "writes_alone", "suite",
         "suite_part", delegating_profile.KEY, board_seed.KEY,
         _REQUESTED_KEY, "requires_route",
     }
