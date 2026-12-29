@@ -1480,18 +1480,23 @@ type TriageTuning struct {
 	// trigger submit subjects, subscribe on their reply subjects, nothing
 	// else), has the callout accept that audience, admits the event kinds
 	// event-watcher/k8s-event, event-watcher/ccc-stockout and
-	// drift-detector/gitops-drift and thread
-	// delivery from both sources on the gateway, and sets TRIAGE_SUBMIT on
-	// agent-api-auth. A change rolls the gateway pod, the A2A gateway, the
+	// drift-detector/gitops-drift, and triage/stall-watch (not the
+	// principal's: the triage source the gateway serves),
+	// and thread delivery from both watchers' sources on the gateway, and
+	// sets TRIAGE_SUBMIT on agent-api-auth. A change rolls the gateway pod,
+	// the A2A gateway, the
 	// auth callout and the A2A bus (its nats.conf gains or loses the
 	// watchers' stream crossings).
 	//
 	// The chart's triage profile (platformAgent.harness.tuning.triage.watcherSubmit)
 	// runs the cluster profile's persona at the unattended tier alone, and
 	// the gateway takes a run on it only from the event-watcher/k8s-event,
-	// event-watcher/ccc-stockout and drift-detector/gitops-drift triggers.
-	// The operator renders no AgentProfile, so the field set on the
-	// PlatformAgent outside the chart provisions the principal and no profile.
+	// event-watcher/ccc-stockout, drift-detector/gitops-drift and
+	// triage/stall-watch triggers (the last is the trigger a scheduled
+	// stall-watch run's triage requests will arrive as; nothing submits it
+	// yet). The operator renders no
+	// AgentProfile, so the field set on the PlatformAgent outside the chart
+	// provisions the principal and no profile.
 	//
 	// The auth callout must be at the release that keys its identity map on
 	// audience before this is turned on: an older one refuses the map. Turn

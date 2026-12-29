@@ -186,7 +186,7 @@ func TestTheTriageWatcherSubmitSwitchConfiguresTheCalloutAndTheGateway(t *testin
 	}
 	gw := containerByName(t, buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers, "gateway")
 	for env, want := range map[string]string{
-		"A2A_TRIGGER_EVENT_KINDS":    "event-watcher/k8s-event,event-watcher/ccc-stockout,drift-detector/gitops-drift",
+		"A2A_TRIGGER_EVENT_KINDS":    "event-watcher/k8s-event,event-watcher/ccc-stockout,drift-detector/gitops-drift,triage/stall-watch",
 		"A2A_TRIGGER_THREAD_SOURCES": "event-watcher,drift-detector",
 	} {
 		if v, n := triageEnv(gw.Env, env); n != 1 || v != want {

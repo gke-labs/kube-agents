@@ -90,12 +90,15 @@ const (
 )
 
 // triageProfileTriggers are the only triggers a run on triageProfileName is
-// taken from: each watcher's source with its own kinds, as the operator
-// admits them (A2A_TRIGGER_EVENT_KINDS, platformagent_triage_watchers.go).
+// taken from: each watcher's source with its own kinds, and the triage
+// source with the stall watch's kind, as the operator admits
+// them (A2A_TRIGGER_EVENT_KINDS, platformagent_triage_watchers.go). A
+// trigger's name is bound to the source it arrived on (validateEventSubmit),
+// so each entry is taken only from its own source.
 // An AgentProfile has no field that says which triggers it takes, so this is
 // the one profile the ingress holds to a list: a schedule, an alert route or
 // any other event source naming it is refused, whatever its card's tiers say.
-var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift"}
+var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift", "triage/stall-watch"}
 
 // startTriggerIngress subscribes the elected gateway to every source's
 // submission subject, retrying a failed subscribe as the directory does, for
@@ -298,7 +301,8 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	case !event && (g.cfg.Namespace == "" || s.Schedule.Namespace != g.cfg.Namespace):
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "schedule "+s.Schedule.Namespace+"/"+s.Schedule.Name+" is not in the install's namespace")
 	}
-	// The triage profile takes its two watchers' runs and nothing else,
+	// The triage profile takes the triggers on triageProfileTriggers and
+	// nothing else,
 	// whoever applied a profile of that name. Checked before the key's
 	// record is read: a retry of a run admitted before this rule (on a
 	// hand-made profile named triage) is refused too, not answered.
