@@ -49,7 +49,7 @@ jobs:
       # The decision asks the candidate repository whether a release-branch
       # commit already has images, as the identity that writes them there.
       - name: Authenticate to Google Cloud for the image check
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           token_format: access_token
           workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
@@ -100,7 +100,7 @@ jobs:
       # context below; .dockerignore keeps it out of every image.
       - name: Authenticate to Google Cloud for the candidate registry
         id: candidate-registry-auth
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           token_format: access_token
           workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
@@ -173,7 +173,7 @@ jobs:
       # context below; .dockerignore keeps it out of every image.
       - name: Authenticate to Google Cloud for the candidate registry
         id: candidate-registry-auth
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           token_format: access_token
           workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
@@ -519,7 +519,7 @@ jobs:
       # sequential build-push-action steps here still share the initial token.
       - name: Authenticate to Google Cloud for signing
         id: candidate-registry-auth-sign
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           token_format: access_token
           workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
