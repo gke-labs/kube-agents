@@ -28,6 +28,12 @@
 #               The soak window runs the eval cases hack/eval/sized-fleet-cases.txt
 #               lists, once each; SCALE_EVAL_CASES=false skips them
 #
+# The eval cases take the gateway's inject door, which `install` arms
+# (A2A_INJECT_BACKEND=true). SCALE_AGENT_TRANSPORT=api sends them through the legacy
+# agent API door instead, for the one night that measures the old transport against
+# the new (#10235); set it on the periodic for that night only. Any other value is a
+# setup failure. The verdict records which door the night took.
+#
 # Runs main only, as its own identity, sized-fleet-runner: never a presubmit. The
 # identity's roles on the scale project are in the design, "How the fleet is built,
 # and who may build it". A run by hand works too, from a main checkout:
@@ -48,6 +54,10 @@ HOST_CLUSTER="${SCALE_HOST_CLUSTER:-scale-host}"
 HOST_LOCATION="${SCALE_HOST_LOCATION:-us-central1-c}"
 RESULTS_BUCKET="${SCALE_RESULTS_BUCKET:-}"
 EVAL_CASES="${SCALE_EVAL_CASES:-true}"
+# The door the prompts take; hack/sized_fleet.py reads it (operations.agent_transport).
+AGENT_TRANSPORT_DEFAULT="inject"
+AGENT_TRANSPORT_LEGACY="api"
+export SCALE_AGENT_TRANSPORT="${SCALE_AGENT_TRANSPORT:-$AGENT_TRANSPORT_DEFAULT}"
 # Prow sets BUILD_ID; a run by hand gets the time. Both are valid GCP label values.
 RUN_ID="nightly-${BUILD_ID:-manual-$(date -u +%Y%m%d%H%M%S)}"
 OUT="${ARTIFACTS:-$(mktemp -d)}/scale"
@@ -115,9 +125,16 @@ on_signal() {
 }
 
 main() {
+  case "$SCALE_AGENT_TRANSPORT" in
+    "$AGENT_TRANSPORT_DEFAULT" | "$AGENT_TRANSPORT_LEGACY") ;;
+    *)
+      log "SCALE_AGENT_TRANSPORT=$SCALE_AGENT_TRANSPORT: expected $AGENT_TRANSPORT_DEFAULT or $AGENT_TRANSPORT_LEGACY"
+      exit "$EXIT_SETUP"
+      ;;
+  esac
   ensure_tools
   mkdir -p "$OUT"
-  log "run $RUN_ID: size $SIZE in $PROJECT, host $HOST_CLUSTER"
+  log "run $RUN_ID: size $SIZE in $PROJECT, host $HOST_CLUSTER, prompts on the $SCALE_AGENT_TRANSPORT door"
   trap cleanup EXIT
   trap on_signal TERM INT
   fleet sweep || exit "$EXIT_SETUP"

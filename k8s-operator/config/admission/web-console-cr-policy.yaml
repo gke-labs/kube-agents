@@ -131,7 +131,8 @@ spec:
       expression: >-
         {'github': ['github.com', 'www.github.com', 'ssh.github.com'],
          'gitlab': ['gitlab.com', 'www.gitlab.com'],
-         'bitbucket': ['bitbucket.org', 'www.bitbucket.org']}
+         'bitbucket': ['bitbucket.org', 'www.bitbucket.org'],
+         'azure-devops': ['dev.azure.com']}
     # Each forge as the operator reads where it points: its provider (an absent one is github), its
     # canonical host (trimmed and lowercased, a spelling of the provider's own host read as its
     # default host), its namespace, and whether its provider is named where the host needs one.

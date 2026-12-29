@@ -20,12 +20,14 @@ import ast
 import datetime
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 
 import yaml
 from pathlib import Path
@@ -771,6 +773,289 @@ class C1IsolationIsStructural(unittest.TestCase):
                 replies, upstream_steps = answer(route, role, method, f"{target}?{allowed}%3Bx=y")
                 self.assertEqual([], replies)
                 self.assertEqual(1, len(upstream_steps))
+
+    def test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics(self) -> None:
+        """The watcher Cloud Monitoring rule confines queries, scope/holds, and relayed answers.
+
+        Only the watcher role reaches `/v1/watcher/gcp/monitoring.<universe>/...`,
+        never `/v1/pubsub/gcp/`. Project numbers, sibling paths, non-GET verbs,
+        raw or percent-encoded semicolons, duplicate query keys, Stage 1
+        aggregations, Stage 2 reducers, and unanchored filters are refused;
+        `WATCHER_GCP_QUERY_KEYS` stays unchanged for GKE and Pub/Sub; the broker
+        forwards the rebuilt query alone, fails closed on unreadable scope/hold
+        files and `spec.hold.all`, refuses coded or malformed 2xx bodies and
+        non-empty or malformed `executionErrors` with 502, omits empty
+        `executionErrors`, and drops foreign-project series and excluded or
+        held clusters from `timeSeries[]`.
+        """
+        proxy = h.credential_proxy
+        policy = h.watcher_policy
+        project = "kagents-dev"
+        path = f"v3/projects/{project}/timeSeries"
+        s1_filter = (
+            f'metric.type="{policy.MONITORING_METRIC_PENDING_PODS}"'
+            f' AND metric.labels.type="user_pod"'
+            f' AND metric.labels.reason="unable_to_provision"'
+            f' AND resource.type="k8s_entity"'
+            f' AND resource.labels.entity_type="ComputeClass"'
+            f' AND resource.labels.project_id="{project}"'
+            f' AND resource.labels.cluster_name=one_of("fleet-a", "fleet-b")'
+        )
+        s1_query = urllib.parse.urlencode(
+            [
+                ("view", "FULL"),
+                ("interval.endTime", "2026-12-22T18:15:00Z"),
+                ("filter", s1_filter),
+                ("interval.startTime", "2026-12-22T18:00:00Z"),
+            ]
+        )
+        # Non-Monitoring watcher GCP keys stay narrowed to alt and prettyPrint.
+        self.assertEqual(proxy.WATCHER_GCP_QUERY_KEYS, frozenset({"alt", "prettyPrint"}))
+        # /v1/pubsub/gcp/ never reaches Monitoring.
+        self.assertFalse(policy.evaluate_pubsub("GET", policy.MONITORING_HOST, path, b"", frozenset()).allowed)
+        # Project numbers, sibling paths, non-GET, encoded semicolons, duplicate keys,
+        # Stage 1 aggregations, Stage 2 reducers, and unanchored filters refused.
+        num_query = urllib.parse.urlencode(
+            [
+                ("view", "FULL"),
+                ("interval.endTime", "2026-12-22T18:15:00Z"),
+                ("filter", s1_filter.replace(f'project_id="{project}"', 'project_id="123456789012"')),
+                ("interval.startTime", "2026-12-22T18:00:00Z"),
+            ]
+        )
+        num_decision = policy.evaluate_gcp(
+            "GET", policy.MONITORING_HOST, "v3/projects/123456789012/timeSeries", b"", "", query=num_query
+        )
+        self.assertFalse(num_decision.allowed)
+        self.assertEqual(num_decision.rule_id, policy.RULE_GCP_ROUTE)
+        self.assertFalse(policy.evaluate_gcp("GET", policy.MONITORING_HOST, f"v3/projects/{project}/alertPolicies", b"", "", query=s1_query).allowed)
+        self.assertFalse(policy.evaluate_gcp("POST", policy.MONITORING_HOST, path, b"{}", "", query=s1_query).allowed)
+        self.assertFalse(policy.evaluate_gcp("GET", policy.MONITORING_HOST, path, b"", "", query=s1_query + "&pageToken=a%3Bb").allowed)
+        self.assertFalse(policy.evaluate_gcp("GET", policy.MONITORING_HOST, path, b"", "", query=s1_query + "&view=FULL").allowed)
+        self.assertFalse(
+            policy.evaluate_gcp(
+                "GET", policy.MONITORING_HOST, path, b"", "", query=s1_query + "&aggregation.perSeriesAligner=ALIGN_SUM"
+            ).allowed
+        )
+        # Unanchored Stage 1 filter (OR / != / foreign project_id) refused.
+        for bad_s1 in (
+            s1_filter.replace(f'project_id="{project}"', 'project_id="other-proj"'),
+            s1_filter + ' OR resource.labels.cluster_name="fleet-c"',
+            s1_filter.replace('cluster_name=', 'cluster_name!='),
+        ):
+            bad_q = urllib.parse.urlencode(
+                [("filter", bad_s1), ("interval.startTime", "2026-12-22T18:00:00Z"), ("interval.endTime", "2026-12-22T18:15:00Z"), ("view", "FULL")]
+            )
+            self.assertEqual(policy.evaluate_gcp("GET", policy.MONITORING_HOST, path, b"", "", query=bad_q).rule_id, policy.RULE_GCP_QUERY)
+        # Stage 2 valid passes; Stage 2 reducer / groupByFields refused.
+        s2_filter = (
+            f'metric.type="{policy.MONITORING_METRIC_FAILED_PROVISIONING}"'
+            f' AND resource.type="k8s_entity"'
+            f' AND resource.labels.entity_type="ComputeClass"'
+            f' AND resource.labels.project_id="{project}"'
+            f' AND resource.labels.location="us-central1"'
+            f' AND resource.labels.cluster_name="fleet-a"'
+            f' AND resource.labels.entity_name="Balanced"'
+        )
+        s2_query = urllib.parse.urlencode(
+            [
+                ("filter", s2_filter),
+                ("interval.startTime", "2026-12-22T18:00:00Z"),
+                ("interval.endTime", "2026-12-22T18:15:00Z"),
+                ("view", "FULL"),
+                ("aggregation.alignmentPeriod", "86400s"),
+                ("aggregation.perSeriesAligner", "ALIGN_SUM"),
+            ]
+        )
+        self.assertEqual(
+            policy.evaluate_gcp("GET", policy.MONITORING_HOST, path, b"", "", query=s2_query).rule_id,
+            policy.RULE_GCP_MONITORING_TIMESERIES,
+        )
+        self.assertEqual(
+            policy.evaluate_gcp(
+                "GET", policy.MONITORING_HOST, path, b"", "", query=s2_query + "&aggregation.crossSeriesReducer=REDUCE_SUM"
+            ).rule_id,
+            policy.RULE_GCP_QUERY,
+        )
+        # Drive the handler directly to pin raw `;`, rebuilt query forwarding, scope/hold
+        # fail-closed (pre-fetch and post-fetch), coded/malformed 2xx 502 refusal, and
+        # series-level exclusion/hold/project filtering across all 2xx statuses.
+        def run_handler(
+            query_str: str,
+            upstream_resp: object | None,
+            exclusions: object,
+            on_fetch: object | None = None,
+        ) -> tuple[list[tuple[int, dict]], list[str], list[tuple[int, bytes]]]:
+            handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+            handler.command = "GET"
+            handler.path = f"{policy.WATCHER_GCP_PREFIX}{policy.MONITORING_HOST}/{path}?{query_str}"
+            handler.headers = {}
+            handler.principal = proxy.Principal(workload="system:serviceaccount:ns:watcher", role=proxy.CALLER_ROLE_WATCHER)
+            handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+            handler.watcher_subscription = ""
+            handler.exclusions = exclusions
+            handler.api_relay = object()
+            json_replies: list[tuple[int, dict]] = []
+            forwarded_targets: list[str] = []
+            raw_replies: list[tuple[int, bytes]] = []
+            sent_status: list[int] = []
+            handler._json = lambda status, payload, headers=None: json_replies.append((int(status), payload))
+            handler._relay_authorization = lambda *args: "Bearer broker-token"
+
+            def fake_fetch(_label, _req_id, _host, target, _auth, **_kwargs):
+                forwarded_targets.append(target)
+                if on_fetch is not None:
+                    on_fetch()
+                return upstream_resp
+
+            handler._relay_fetch = fake_fetch
+            handler.send_response = lambda status: sent_status.append(int(status))
+            handler.send_header = lambda *_args: None
+            handler._end_headers = lambda: None
+            buf = io.BytesIO()
+            handler.wfile = buf
+            handler._handle_watcher_gcp()
+            if sent_status:
+                raw_replies.append((sent_status[0], buf.getvalue()))
+            return json_replies, forwarded_targets, raw_replies
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scope_path = os.path.join(tmp, "scope.json")
+            hold_path = os.path.join(tmp, "hold.json")
+            with open(scope_path, "w", encoding="utf-8") as stream:
+                json.dump(
+                    {"exclude": {"projects": [], "clusters": [{"projectId": project, "location": "us-central1", "clusterName": "fleet-b"}]}},
+                    stream,
+                )
+            with open(hold_path, "w", encoding="utf-8") as stream:
+                json.dump(
+                    {"all": False, "clusters": [{"projectId": project, "location": "us-central1", "clusterName": "fleet-held"}]},
+                    stream,
+                )
+            excl = proxy.scope_exclude.Exclusions(
+                path=lambda: scope_path,
+                holds=proxy.scope_exclude.Holds(path=lambda: hold_path),
+            )
+            # Raw `;` on Monitoring is refused with 400 API_RELAY_BAD_QUERY before fetch.
+            json_replies, targets, _ = run_handler(s1_query + ";alt=json", None, excl)
+            self.assertEqual(targets, [])
+            self.assertEqual(json_replies[0][0], 400)
+            self.assertEqual(json_replies[0][1]["code"], proxy.API_RELAY_BAD_QUERY)
+
+            keep_series = {"resource": {"labels": {"project_id": project, "location": "us-central1", "cluster_name": "fleet-a"}}}
+            drop_excl = {"resource": {"labels": {"project_id": project, "location": "us-central1", "cluster_name": "fleet-b"}}}
+            drop_held = {"resource": {"labels": {"project_id": project, "location": "us-central1", "cluster_name": "fleet-held"}}}
+            drop_foreign = {"resource": {"labels": {"project_id": "other-proj", "location": "us-central1", "cluster_name": "fleet-a"}}}
+            body_bytes = json.dumps(
+                {
+                    "timeSeries": [keep_series, drop_excl, drop_held, drop_foreign],
+                    "nextPageToken": "tok-1",
+                    "executionErrors": [],
+                }
+            ).encode("utf-8")
+            # Both 200 and non-200 2xx (206) drop excluded, held, foreign series, and omit empty executionErrors.
+            for status_2xx in (200, 206):
+                resp = proxy.ApiRelayResponse(status_2xx, "application/json", body_bytes)
+                json_replies, targets, raw_replies = run_handler(s1_query, resp, excl)
+                self.assertEqual(json_replies, [])
+                self.assertEqual(len(targets), 1)
+                self.assertTrue(targets[0].startswith(f"/{path}?filter=metric.type%3D"), targets[0])
+                self.assertIn("one_of%28%22fleet-a%22%2C%22fleet-b%22%29", targets[0])
+                self.assertEqual(len(raw_replies), 1)
+                self.assertEqual(raw_replies[0][0], status_2xx)
+                relayed_doc = json.loads(raw_replies[0][1])
+                self.assertEqual(relayed_doc, {"timeSeries": [keep_series], "nextPageToken": "tok-1"})
+                self.assertNotIn("executionErrors", relayed_doc)
+
+            # Non-empty or malformed executionErrors fails closed with 502 MONITORING_EXECUTION_ERRORS
+            # on both 200 (even with empty timeSeries) and 206, leaking no upstream error text.
+            for partial_resp in (
+                proxy.ApiRelayResponse(
+                    200,
+                    "application/json",
+                    json.dumps({"timeSeries": [], "executionErrors": [{"code": 13, "message": "other-proj"}]}).encode("utf-8"),
+                ),
+                proxy.ApiRelayResponse(
+                    206,
+                    "application/json",
+                    json.dumps({"timeSeries": [keep_series], "executionErrors": [{"code": 7, "message": "other-proj"}]}).encode("utf-8"),
+                ),
+                proxy.ApiRelayResponse(
+                    200,
+                    "application/json",
+                    json.dumps({"timeSeries": [], "executionErrors": {"code": 13, "message": "other-proj"}}).encode("utf-8"),
+                ),
+            ):
+                json_replies, _, raw_replies = run_handler(s1_query, partial_resp, excl)
+                self.assertEqual(raw_replies, [])
+                self.assertEqual(json_replies[0][0], 502)
+                self.assertEqual(json_replies[0][1]["code"], proxy.WATCHER_GCP_MONITORING_PARTIAL_CODE)
+                self.assertNotIn("other-proj", json.dumps(json_replies[0][1]))
+
+            # Malformed 200 JSON and coded upstream body -> 502 UPSTREAM_UNRELAYABLE.
+            for bad_resp in (
+                proxy.ApiRelayResponse(200, "application/json", b"not json"),
+                proxy.ApiRelayResponse(200, "application/json", b'{"timeSeries":"bad"}'),
+                proxy.ApiRelayResponse(200, "application/json", b'{"timeSeries":[]}', content_coding="gzip"),
+            ):
+                json_replies, _, raw_replies = run_handler(s1_query, bad_resp, excl)
+                self.assertEqual(raw_replies, [])
+                self.assertEqual(json_replies[0][0], 502)
+                self.assertEqual(json_replies[0][1]["code"], proxy.WATCHER_K8S_UNRELAYABLE_CODE)
+
+            # Unreadable scope.json / hold.json and spec.hold.all fail closed before fetch.
+            unreadable_scope = proxy.scope_exclude.Exclusions(
+                path=lambda: os.path.join(tmp, "missing-scope.json"),
+                holds=proxy.scope_exclude.Holds(path=lambda: hold_path),
+            )
+            json_replies, targets, _ = run_handler(s1_query, resp, unreadable_scope)
+            self.assertEqual(targets, [])
+            self.assertEqual(json_replies[0][0], 403)
+            self.assertEqual(json_replies[0][1]["rule"], proxy.scope_exclude.RULE_EXCLUDE_UNREADABLE)
+
+            unreadable_hold = proxy.scope_exclude.Exclusions(
+                path=lambda: scope_path,
+                holds=proxy.scope_exclude.Holds(path=lambda: os.path.join(tmp, "missing-hold.json")),
+            )
+            json_replies, targets, _ = run_handler(s1_query, resp, unreadable_hold)
+            self.assertEqual(targets, [])
+            self.assertEqual(json_replies[0][0], 403)
+            self.assertEqual(json_replies[0][1]["rule"], proxy.scope_exclude.RULE_HOLD_UNREADABLE)
+
+            # Direct helper propagation for RULE_HOLD_UNREADABLE fail-closed.
+            probe_handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+            probe_handler.exclusions = unreadable_hold
+            with self.assertRaises(proxy.scope_exclude.ExcludedCluster) as held_ctx:
+                probe_handler._is_excluded_or_held_cluster(project, "us-central1", "fleet-a")
+            self.assertEqual(held_ctx.exception.rule, proxy.scope_exclude.RULE_HOLD_UNREADABLE)
+
+            # Mid-request hold.json corruption on empty `{}` 200 body still fails closed (post-fetch check).
+            def _corrupt_hold() -> None:
+                with open(hold_path, "w", encoding="utf-8") as stream:
+                    stream.write("not json")
+
+            empty_resp = proxy.ApiRelayResponse(200, "application/json", b"{}")
+            json_replies, targets, raw_replies = run_handler(
+                s1_query,
+                empty_resp,
+                excl,
+                on_fetch=_corrupt_hold,
+            )
+            self.assertEqual(len(targets), 1)
+            self.assertEqual(raw_replies, [])
+            self.assertEqual(json_replies[0][0], 403)
+            self.assertEqual(json_replies[0][1]["rule"], proxy.scope_exclude.RULE_HOLD_UNREADABLE)
+
+            with open(hold_path, "w", encoding="utf-8") as stream:
+                json.dump({"all": True, "clusters": []}, stream)
+            held_all_excl = proxy.scope_exclude.Exclusions(
+                path=lambda: scope_path,
+                holds=proxy.scope_exclude.Holds(path=lambda: hold_path),
+            )
+            json_replies, targets, _ = run_handler(s1_query, resp, held_all_excl)
+            self.assertEqual(targets, [])
+            self.assertEqual(json_replies[0][0], 403)
+            self.assertEqual(json_replies[0][1]["rule"], proxy.scope_exclude.RULE_HELD_CLUSTER)
 
     def test_C1_the_watcher_reads_by_name_only_the_reconciler_kinds_the_agent_can_read(self) -> None:
         """The drift join's custom-resource kinds are the agent's own grant.
@@ -1694,7 +1979,8 @@ class C1IsolationIsStructural(unittest.TestCase):
     def test_C1_the_findings_listener_is_off_and_its_names_are_reserved(self) -> None:
         """The operator leaves the findings listener off and reserves its names.
 
-        The listener forwards to the findings routes of Session KV for a
+        The listener forwards to the findings routes, the events read and the
+        record insert of Session KV, each with the key of its family, for a
         caller whose subject and pod-name prefix come from its environment.
         The row has three parts. The start function tests the switch first:
         it starts nothing unless FINDINGS_LISTENER_ENABLED is exactly 1, and
@@ -1907,7 +2193,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         The form is the store listener's row above. The names the listener
         reads, each spelled through a module constant, are all in the
         operator's findingsListenerEnvNames, and its subject, its pod-name
-        prefix and its two keys are among them. A name that is not reserved is
+        prefix and its three keys are among them. A name that is not reserved is
         one that spec.deployment.env can set.
 
         The listener's source does not name the Session KV key's variable.
@@ -1947,7 +2233,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertLessEqual(read, reserved, "the listener reads a name a CR can set through spec.deployment.env")
         for name in (
             "FINDINGS_LISTENER_ALLOWED_SUBJECT", "FINDINGS_LISTENER_ALLOWED_POD_PREFIX", "FINDINGS_LISTENER_API_KEY",
-            "FINDINGS_LISTENER_EVENTS_API_KEY",
+            "FINDINGS_LISTENER_EVENTS_API_KEY", "FINDINGS_LISTENER_RECORD_INSERT_API_KEY",
         ):
             self.assertIn(name, read, f"the listener does not read {name}")
 
@@ -1966,13 +2252,13 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertEqual(opened, ["SESSION_KV_URL + target"], "the forward opens an address other than Session KV's")
 
     def test_C1_the_findings_listener_starts_without_the_session_kv_key(self) -> None:
-        """The findings listener's process gets the findings key and the events key, and not the Session KV key.
+        """The findings listener's process gets the findings key, the events key and the record insert key, and not the Session KV key.
 
         Three parts. The start script has one line that names the listener's
         script, and that line runs it through the key program. The key
         program, run with a Session KV key, replaces itself with the command
         in the environment that `listener_environment` gives. That
-        environment has no `SESSION_KV_API_KEY`, and neither derived key in
+        environment has no `SESSION_KV_API_KEY`, and no derived key in
         it is the Session KV key; for an empty Session KV key there is no
         environment, so nothing is started.
         """
@@ -1999,6 +2285,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             "SESSION_KV_API_KEY": key,
             "FINDINGS_LISTENER_API_KEY": "from-the-container",
             "FINDINGS_LISTENER_EVENTS_API_KEY": "from-the-container",
+            "FINDINGS_LISTENER_RECORD_INSERT_API_KEY": "from-the-container",
             "PATH": "/usr/bin",
         }
         child = module.listener_environment(environ)
@@ -2007,6 +2294,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             {
                 "FINDINGS_LISTENER_API_KEY": module.derive(key),
                 "FINDINGS_LISTENER_EVENTS_API_KEY": module.derive_events(key),
+                "FINDINGS_LISTENER_RECORD_INSERT_API_KEY": module.derive_record_insert(key),
                 "PATH": "/usr/bin",
             },
         )
@@ -3516,6 +3804,84 @@ class C1IsolationIsStructural(unittest.TestCase):
             self.assertIsNotNone(theirs, f"the operator's {operator_const} moved")
             self.assertEqual(ours.group(1), theirs.group(1), f"the gateway's {gateway_const} no longer matches the operator's {operator_const}")
 
+    def test_C_triage_terms_are_the_operators(self) -> None:
+        """A built-in row's triage terms come from the install, never from a writer.
+
+        The `kubeagents.x-k8s.io/triage-terms` annotation names the profile,
+        tier and caps of the triage a built-in's script runs may ask for
+        (#10779). The operator renders it from its own table and puts it back
+        when it differs (`builtinAnnotationsCurrent`, `setBuiltinAnnotations`),
+        on a pass its schedule watch queues for that edit alone
+        (`builtinAnnotationsChanged`, over `builtinOwnedAnnotations`), since an
+        annotation bumps no generation.
+        The builtin admission policy refuses anyone else's create carrying it
+        and update adding, changing or removing it, on every AgentSchedule,
+        and the chart ships that policy verbatim. The annotation is the format
+        the gateway's `parseTriageTerms` reads, and both sides hold to one
+        fixture.
+        """
+        builtin = h.REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_schedules.go"
+        src = builtin.read_text(encoding="utf-8")
+        self.assertIn('builtinTriageTermsAnnotation = "kubeagents.x-k8s.io/triage-terms"', src)
+        current = _go_code(src, "builtinAnnotationsCurrent")
+        self.assertIn(
+            "return has && terms == row.TriageTerms.annotation()",
+            current,
+            "the operator no longer compares a row's triage-terms annotation byte for byte",
+        )
+        self.assertIn("return !has", current, "the operator no longer takes triage terms off a row without them")
+        setter = _go_code(src, "setBuiltinAnnotations")
+        self.assertIn("sched.Annotations[builtinTriageTermsAnnotation] = row.TriageTerms.annotation()", setter)
+        self.assertIn("delete(sched.Annotations, builtinTriageTermsAnnotation)", setter)
+        controller = (h.REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_controller.go").read_text(encoding="utf-8")
+        self.assertRegex(
+            controller,
+            r"bld\.Owns\(&agentv1alpha1\.AgentSchedule\{\}, builder\.WithPredicates\(predicate\.Or\([^\n]*builtinAnnotationsChanged\(\)",
+            "the PlatformAgent's schedule watch no longer queues a pass for a triage-terms edit",
+        )
+        changed = _go_code(src, "builtinAnnotationsChanged")
+        self.assertIn("for _, key := range builtinOwnedAnnotations", changed, "builtinAnnotationsChanged no longer reads the owned annotations")
+        self.assertIn("if was != is || wasSet != isSet", changed, "builtinAnnotationsChanged no longer passes every change to an owned annotation")
+        owned = re.search(r"var builtinOwnedAnnotations = \[\]string\{([^}]*)\}", src)
+        self.assertIsNotNone(owned, "builtinOwnedAnnotations is gone")
+        self.assertIn("builtinTriageTermsAnnotation", owned.group(1), "a triage-terms edit no longer queues the operator's pass")
+
+        source = h.REPO_ROOT / "k8s-operator" / "config" / "admission" / "agentschedule-builtin-policy.yaml"
+        chart = h.REPO_ROOT / "charts" / "kube-agents" / "templates" / "agentschedule-builtin-admission-policy.yaml"
+        # The chart's copy is a Helm template (`make chart-sync` writes it, `make chart-check`
+        # holds it to the source), so it is checked as text; the source is parsed.
+        chart_text = chart.read_text(encoding="utf-8")
+        for line in ('expression: "variables.newTriageTerms == variables.oldTriageTerms"', "expression: \"'kubeagents.x-k8s.io/triage-terms'\""):
+            self.assertIn(line, chart_text, f"the chart's builtin policy lacks: {line}")
+        for path in (source,):
+            docs = [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d]
+            policy = next(d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy")
+            spec = policy["spec"]
+            self.assertEqual(
+                sorted(spec["matchConstraints"]["resourceRules"][0]["operations"]),
+                ["CREATE", "UPDATE"],
+                f"{path.name}: the builtin policy no longer matches both create and update",
+            )
+            variables = {v["name"]: v["expression"] for v in spec["variables"]}
+            self.assertEqual(variables.get("triageTermsKey"), "'kubeagents.x-k8s.io/triage-terms'", f"{path.name}: the triage-terms key moved")
+            for name in ("newTriageTerms", "oldTriageTerms"):
+                self.assertTrue(variables.get(name, "").rstrip().endswith(": null"), f"{path.name}: {name} no longer tells an absent annotation from an empty one")
+            self.assertIn(
+                "variables.newTriageTerms == variables.oldTriageTerms",
+                [v["expression"] for v in spec["validations"]],
+                f"{path.name}: the builtin policy no longer refuses a writer's triage-terms annotation",
+            )
+
+        gateway = h.REPO_ROOT / "a2a" / "gateway" / "triage_requests.go"
+        self.assertIn("dec.DisallowUnknownFields()", _go_code(gateway.read_text(encoding="utf-8"), "parseTriageTerms"))
+        fixture = json.loads((h.REPO_ROOT / "tests" / "conformance" / "fixtures" / "triage-terms-v1.json").read_text(encoding="utf-8"))
+        self.assertTrue(fixture["valid"] and fixture["invalid"], "the shared triage-terms fixture is empty")
+        for reader in (
+            h.REPO_ROOT / "a2a" / "gateway" / "triage_terms_fixture_test.go",
+            h.REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_triage_terms_test.go",
+        ):
+            self.assertIn("triage-terms-v1.json", reader.read_text(encoding="utf-8"), f"{reader.name} no longer reads the shared fixture")
+
     def test_C1_the_delegate_text_cap_is_spelled_once(self) -> None:
         """Both halves of the length check reference the one constant.
 
@@ -4799,6 +5165,45 @@ class C2FailClosed(unittest.TestCase):
                 "v1/projects/sample-project/locations/us-central1/clusters/host-cluster",
                 b"",
                 sub,
+                universe_domain=custom,
+            ).allowed
+        )
+        mon_query = urllib.parse.urlencode(
+            [
+                (
+                    "filter",
+                    f'metric.type="{h.watcher_policy.MONITORING_METRIC_PENDING_PODS}"'
+                    ' AND metric.labels.type="user_pod"'
+                    ' AND metric.labels.reason="unable_to_provision"'
+                    ' AND resource.type="k8s_entity"'
+                    ' AND resource.labels.entity_type="ComputeClass"'
+                    ' AND resource.labels.project_id="sample-project"'
+                    ' AND resource.labels.cluster_name="host-cluster"',
+                ),
+                ("interval.startTime", "2026-12-22T18:00:00Z"),
+                ("interval.endTime", "2026-12-22T18:15:00Z"),
+                ("view", "FULL"),
+            ]
+        )
+        mon_commercial = h.watcher_policy.evaluate_gcp(
+            "GET",
+            "monitoring.googleapis.com",
+            "v3/projects/sample-project/timeSeries",
+            b"",
+            sub,
+            query=mon_query,
+            universe_domain=custom,
+        )
+        self.assertFalse(mon_commercial.allowed)
+        self.assertEqual(mon_commercial.rule_id, h.watcher_policy.RULE_GCP_ROUTE)
+        self.assertTrue(
+            h.watcher_policy.evaluate_gcp(
+                "GET",
+                h.watcher_policy.monitoring_host(custom),
+                "v3/projects/sample-project/timeSeries",
+                b"",
+                sub,
+                query=mon_query,
                 universe_domain=custom,
             ).allowed
         )

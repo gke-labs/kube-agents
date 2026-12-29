@@ -125,9 +125,8 @@ it reads):
     AGENT_CONSOLE_REPORT_WAIT: (console) How long after the turn's reply to
         keep reading the agent's later messages on the session (default 120 s).
     AGENT_TRANSPORT: ``inject`` (the default, below), ``api`` (everything above;
-        an explicit, legacy choice, kept for the card-wake replay, the scale
-        and sized-fleet tooling and the gitops pilot until they move to
-        inject (#10235), and removed with the API door (#9209)), ``slack`` (advisory, for
+        an explicit, legacy choice, kept for the card-wake replay and the scale
+        and sized-fleet tooling until they move to inject (#10235), and removed with the API door (#9209)), ``slack`` (advisory, for
         the Slack lane: a test user's post in a CI channel, read back from the
         thread, :mod:`kube_agents_bench.slack_transport`; its whole-turn budget is
         ``AGENT_SLACK_TIMEOUT``, 600 s unset; a prompt opening with
@@ -310,9 +309,8 @@ SKIP_REPORT_ONLY_JUDGES_ENV = "KUBE_AGENTS_SKIP_REPORT_ONLY_JUDGES"
 # A2A gateway, the path every CI lane and every user takes, and is the default
 # (:func:`_agent_transport`). ``api`` is the agent's own HTTP endpoint, which
 # is identical under both modes and therefore says nothing about the next
-# stack: an explicit, legacy choice, kept for the card-wake replay, the scale
-# and sized-fleet tooling and the gitops pilot until they move to inject
-# (#10235), and removed with the API door (#9209).
+# stack: an explicit, legacy choice, kept for the card-wake replay and the scale
+# and sized-fleet tooling until they move to inject (#10235), and removed with the API door (#9209).
 TRANSPORT_API = "api"
 TRANSPORT_INJECT = "inject"
 # ``slack`` goes the way a person does: a test user's post in a CI channel, the
@@ -3906,6 +3904,8 @@ def _plant_on_inject_door(
     respawn: Callable[..., None] | None = None,
     *,
     alert_run: bool = False,
+    durable: bool = False,
+    source: str = "",
 ) -> str:
     """Plant ``text`` as a kept report on ``conversation`` through the inject
     door's eval-only route (``inject.PLANT_REPORT_SUFFIX``) and return the root
@@ -3916,6 +3916,15 @@ def _plant_on_inject_door(
     must have the same mark. A door from before the mark plants the report
     without it; a run on that plant would grade a turn under a report with no
     mark, so the plant is unavailable.
+
+    With ``durable``, the body asks the door to also store the report at the
+    conversation's thread address (``inject.PLANT_DURABLE_FIELD``), with
+    ``source`` as the stored row's source (``inject.PLANT_SOURCE_FIELD``) when
+    it is set; ``conversation`` must be an inject thread
+    (``inject.INJECT_THREAD_KEY_PREFIX``), or the door refuses it. The answer
+    must say the plant was stored, with the same source: a door from before
+    the option stores nothing, so the plant is unavailable. ``source`` without
+    ``durable`` is an authoring error.
 
     With ``respawn``, a plant a gateway standby refused (a 503 naming a
     Retry-After, with two replicas) is sent again through a respawned tunnel,
@@ -3930,12 +3939,20 @@ def _plant_on_inject_door(
             gateway, or an install without the eval route), could not be
             reached, stayed standby past the transport ceiling, answered
             with no root, or answered a plant that asked for the alert-run
-            mark without that mark.
+            mark without that mark, or a durable plant without saying that it
+            was stored with its source.
+        ValueError: ``source`` without ``durable``.
     """
+    if source and not durable:
+        raise ValueError("a plant's source goes with a durable plant alone")
     url = base_url + inject.CONVERSATIONS_PATH + urllib.parse.quote(conversation, safe="") + inject.PLANT_REPORT_SUFFIX
     payload: dict[str, Any] = {"text": text}
     if alert_run:
         payload[inject.PLANT_ALERT_RUN_FIELD] = True
+    if durable:
+        payload[inject.PLANT_DURABLE_FIELD] = True
+    if source:
+        payload[inject.PLANT_SOURCE_FIELD] = source
 
     def _post() -> Any:
         return inject._request(url, inject.SUBMIT_TIMEOUT_SECONDS, token, payload)
@@ -3959,6 +3976,11 @@ def _plant_on_inject_door(
         raise planted_report.PlantUnavailable(
             f"the inject door planted the report under {root} without the alert-run mark "
             f"({inject.PLANT_ALERT_RUN_FIELD}): its gateway is from before the mark"
+        )
+    if durable and (body.get(inject.PLANT_DURABLE_FIELD) is not True or (source and body.get(inject.PLANT_SOURCE_FIELD) != source)):
+        raise planted_report.PlantUnavailable(
+            f"the inject door planted the report under {root} without storing it with source {source!r} "
+            f"({inject.PLANT_DURABLE_FIELD}): its gateway is from before the durable plant"
         )
     return root
 
@@ -4167,7 +4189,9 @@ class _InjectPlantTransport:
         # The reply's own line: the worker logs the task it framed the report for.
         return any(_REPORT_ATTACHED_LOG in line and turn.task_id in line for line in logs.splitlines())
 
-    def plant_report(self, conversation: str, text: str, alert_run: bool = False) -> str:
+    def plant_report(
+        self, conversation: str, text: str, alert_run: bool = False, durable: bool = False, source: str = ""
+    ) -> str:
         base_url, token, respawn = _inject_door_access()
         # The plant is the run's first request to the door, ahead of the
         # reply that would open the tunnel in _execute_inject, so it opens the
@@ -4176,7 +4200,9 @@ class _InjectPlantTransport:
             respawn(reset=False)
         except RuntimeError as exc:
             raise planted_report.PlantUnavailable(f"the inject door's tunnel did not open: {exc}") from exc
-        return _plant_on_inject_door(base_url, token, conversation, text, respawn, alert_run=alert_run)
+        return _plant_on_inject_door(
+            base_url, token, conversation, text, respawn, alert_run=alert_run, durable=durable, source=source
+        )
 
     def reply(self, conversation: str, text: str, reply_to: str) -> planted_report.PlantedTurn:
         result = self._harness._execute_inject(text, follow_up=self._follow_up(conversation, reply_to))
@@ -4235,6 +4261,25 @@ def _infra_failure(detail: str) -> AgentResult:
         errors=[f"{INFRA_FAILURE_MARKER}: {detail}"],
         metadata={"infra_failure": detail},
     )
+
+
+def _await_gitops_fix_cycle(result: AgentResult, *, since: float | None) -> None:
+    """Hold a finished turn open for its GitOps fix cycle (:func:`gitops.await_fix_cycle`).
+
+    GitOps cases (``GITOPS_RUN_BRANCH`` set): the agent's answer is a pull
+    request, and the cluster the verifiers grade only changes once that PR
+    has merged and Argo has synced it. Hold the run open for that, or for the
+    evidence it will not happen; the outcome is recorded in
+    ``metadata["gitops"]`` and, in the pilot, not scored. Nothing here reads
+    the transport: both the api and the inject paths call it once their turn
+    and its delegation wait are done. Never fatal: a poll failure must not
+    turn a finished agent run into a crashed one.
+    """
+    try:
+        gitops.await_fix_cycle(result, since=since)
+    except Exception as exc:  # noqa: BLE001 - recorded, never raised past here
+        _log.error("gitops wait failed: %s", exc)
+        result.metadata.setdefault("gitops", {})["error"] = str(exc)
 
 
 def _agent_transport() -> str:
@@ -5498,15 +5543,19 @@ class KubeAgentsHarness(AgentHarness):
         self._pod_floor_asked = time.monotonic()
         self._pod_floor, pending = _pod_start()
         owed = _retry_pending_purges(_EXEC_TIMEOUT) if pending else None
-        # Before the prompt goes out: the broker's version-control counts, which
-        # the `broker_vcs_request` check compares with its own reading. Only a
-        # profile ask pays for the read. A read that fails is kept as a reading
-        # with a gap and fails nothing here.
+        # Before the prompt goes out: the broker's version-control counts and
+        # its task confinement verdict counts, which the `broker_vcs_request`
+        # and `broker_confinement` checks compare with their own readings. Only
+        # a profile ask pays for the reads. A read that fails is kept as a
+        # reading with a gap and fails nothing here.
         broker_vcs_first = None
+        broker_confinement_first = None
         if profile_hook.is_profile_ask(prompt):
-            from kube_agents_bench import broker_vcs_request  # lazy: it imports verifiers, which is heavy
+            # lazy: they import verifiers, which is heavy
+            from kube_agents_bench import broker_confinement, broker_vcs_request
 
             broker_vcs_first = broker_vcs_request.first_reading(prompt)
+            broker_confinement_first = broker_confinement.first_reading(prompt)
         result = super().run(prompt, workspace_path)
         if owed:
             _mark_not_independent(result, owed, earlier=True)
@@ -5524,6 +5573,7 @@ class KubeAgentsHarness(AgentHarness):
             child_count=result.metadata.get("child_count"),
             answer_chat=result.metadata.get("answer_chat"),
             broker_vcs_first=broker_vcs_first,
+            broker_confinement_first=broker_confinement_first,
             **_console_transcript_fields(result.metadata),
         )
         # After the stash, and guarded: the model time is reported, never
@@ -5632,6 +5682,11 @@ class KubeAgentsHarness(AgentHarness):
             return self._execute_burst_reads(prompt)
         if transport == TRANSPORT_INJECT:
             result = self._execute_inject(prompt)
+            # After the turn and its delegation wait, as on the api path. A
+            # run classed as infrastructure never reached the agent, or lost
+            # it, so there is no pull request of its to wait for.
+            if not (result.errors and str(result.errors[0]).startswith(INFRA_FAILURE_MARKER)):
+                _await_gitops_fix_cycle(result, since=getattr(self, "_run_started_at", None))
             _fold_worker_total(result.tokens)
             return result
         if stop_hook.is_stopped_ask(prompt):
@@ -7043,17 +7098,7 @@ class KubeAgentsHarness(AgentHarness):
                 # transport, so this is the run class, not an answer.
                 return _infra_failure(str(exc))
 
-        # GitOps cases (GITOPS_RUN_BRANCH set): the agent's answer is a pull
-        # request, and the cluster the verifiers grade only changes once that
-        # PR has merged and Argo has synced it. Hold the run open for that, or
-        # for the evidence it will not happen; the outcome is recorded in
-        # metadata["gitops"] and, in the pilot, not scored. Never fatal: a poll
-        # failure must not turn a finished agent run into a crashed one.
-        try:
-            gitops.await_fix_cycle(result, since=getattr(self, "_run_started_at", None))
-        except Exception as exc:  # noqa: BLE001 - recorded, never raised past here
-            _log.error("gitops wait failed: %s", exc)
-            result.metadata.setdefault("gitops", {})["error"] = str(exc)
+        _await_gitops_fix_cycle(result, since=getattr(self, "_run_started_at", None))
 
         # One lookup, after the last turn: the session row is cumulative over
         # the conversation, so it supersedes the summed envelopes outright.

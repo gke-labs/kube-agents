@@ -12,10 +12,10 @@
 #                         and reports the ones a person made outside git
 #   audit_report_store.py the broker-only audit-report store listener, in the
 #                         api-proxy role only (start_audit_report_store)
-#   findings_listener.py  the broker-only door to the findings routes and
-#                         the events read of Session KV, in the api-proxy
-#                         role only, and only with its switch set
-#                         (start_findings_listener)
+#   findings_listener.py  the broker-only door to the findings routes, the
+#                         events read and the record insert of Session KV,
+#                         in the api-proxy role only, and only with its
+#                         switch set (start_findings_listener)
 #
 # CREDENTIAL_PROXY_ROLE selects which of them start, because they no longer all
 # run in the same pod. It is the same variable and the same four values
@@ -124,9 +124,10 @@ readonly FINDINGS_LISTENER_RETRY_MAX_SECONDS=300
 readonly FINDINGS_LISTENER_HEALTHY_RUN_SECONDS=60
 # The listener, run as a script, which binds port 8701
 # (findings_listener.LISTEN_PORT), and
-# its start: findings_key.py derives the findings key and the events key from
-# SESSION_KV_API_KEY and runs the listener in its own place, in an environment
-# that has those two keys and does not have SESSION_KV_API_KEY.
+# its start: findings_key.py derives the findings key, the events key and the
+# record insert key from SESSION_KV_API_KEY and runs the listener in its own
+# place, in an environment that has those three keys and does not have
+# SESSION_KV_API_KEY.
 readonly FINDINGS_LISTENER_SCRIPT=/opt/defaults/scripts/findings_listener.py
 readonly FINDINGS_KEY_SCRIPT=/opt/defaults/scripts/findings_key.py
 # What findings_key.py exits with when SESSION_KV_API_KEY is empty
@@ -668,6 +669,11 @@ WATCHER_ALERT_EXCLUDE="${WATCHER_ALERT_EXCLUDE:-}"
 # every minute, so a change to the rules applies without a restart. When it is
 # set, the list above is not passed: the watcher refuses both.
 WATCHER_ALERT_EXCLUDE_FILE="${WATCHER_ALERT_EXCLUDE_FILE:-}"
+# ComputeClass capacity-metrics poll config (ccc-watch.json, default off when
+# absent or malformed) and operator hold file (hold.json). Both are hot-reloaded
+# by the watcher from ConfigMaps mounted without subPath.
+WATCHER_CCC_WATCH_CONFIG_FILE="${WATCHER_CCC_WATCH_CONFIG_FILE:-}"
+WATCHER_HOLD_FILE="${WATCHER_HOLD_FILE:-}"
 
 # The credential-proxy image's interpreter: the python base image's own
 # Python, with the packages deploy/docker/credential-proxy-requirements.txt
@@ -1034,6 +1040,26 @@ start_event_watcher() {
     alert_exclude_arg=(--alert-exclude-file="${WATCHER_ALERT_EXCLUDE_FILE}")
   fi
 
+  # Opt-in scope ConfigMap discovery: inert until all three files are named
+  # in the container's environment. Management project and cluster location
+  # travel beside them when set.
+  scope_args=()
+  if [[ -n "${KUBEAGENTS_SCOPE_FILE:-}" && -n "${KUBEAGENTS_RESOLVED_SCOPE_FILE:-}" && -n "${KUBEAGENTS_SCOPE_CLUSTERS_FILE:-}" ]]; then
+    scope_args+=(
+      --scope-file="${KUBEAGENTS_SCOPE_FILE}"
+      --resolved-scope-file="${KUBEAGENTS_RESOLVED_SCOPE_FILE}"
+      --scope-clusters-file="${KUBEAGENTS_SCOPE_CLUSTERS_FILE}"
+    )
+  elif [[ -n "${KUBEAGENTS_SCOPE_FILE:-}" || -n "${KUBEAGENTS_RESOLVED_SCOPE_FILE:-}" || -n "${KUBEAGENTS_SCOPE_CLUSTERS_FILE:-}" ]]; then
+    echo "start-services: partial scope ConfigMap env (need KUBEAGENTS_SCOPE_FILE, KUBEAGENTS_RESOLVED_SCOPE_FILE, and KUBEAGENTS_SCOPE_CLUSTERS_FILE); leaving scope discovery off" >&2
+  fi
+  if [[ -n "${KUBEAGENTS_MANAGEMENT_PROJECT:-}" ]]; then
+    scope_args+=(--management-project="${KUBEAGENTS_MANAGEMENT_PROJECT}")
+    if [[ -n "${EVENT_WATCHER_CLUSTER_LOCATION:-}" && -n "${EVENT_WATCHER_CLUSTER_NAME:-}" ]]; then
+      scope_args+=(--cluster-location="${EVENT_WATCHER_CLUSTER_LOCATION}")
+    fi
+  fi
+
   (
     # Leave the loop on SIGTERM instead of going round it again. bash runs a trap
     # between commands, so this one is deferred until the foreground watcher below
@@ -1067,6 +1093,9 @@ start_event_watcher() {
         --settle="${WATCHER_SETTLE}" \
         --quiet-after="${WATCHER_QUIET_AFTER}" \
         --autopilot-scale-to-zero-hold="${WATCHER_AUTOPILOT_SCALE_TO_ZERO_HOLD}" \
+        --ccc-watch-config-file="${WATCHER_CCC_WATCH_CONFIG_FILE:-}" \
+        --hold-file="${WATCHER_HOLD_FILE:-}" \
+        ${scope_args[@]+"${scope_args[@]}"} \
         "${alert_exclude_arg[@]}" || true
       ran=$(( SECONDS - started ))
 
@@ -1366,7 +1395,8 @@ start_audit_report_store() {
 
 # The findings listener (agents/platform/scripts/findings_listener.py), in the
 # api-proxy role only, for the reasons of the audit-report store above: the
-# broker's door to the findings routes and the events read (GET /v1/events) of
+# broker's door to the findings routes, the events read (GET /v1/events) and
+# the record insert (POST /v1/post-merge/records) of
 # Session KV, which runs in the agent container of this pod. On only with FINDINGS_LISTENER_ENABLED exactly `1`.
 # The operator does not set it and reserves the name. Supervised and
 # restarted in place like the store, and not on the credential path.
@@ -1374,9 +1404,10 @@ start_audit_report_store() {
 # It is the one process of this script that does not get the whole
 # environment: FINDINGS_KEY_SCRIPT starts it without SESSION_KV_API_KEY and
 # with the findings key, which opens the findings routes of Session KV and no
-# other route, and the events key, which opens GET /v1/events and no other
-# route. With SESSION_KV_API_KEY empty there is neither key: one ALERT, and no
-# listener.
+# other route, the events key, which opens GET /v1/events and no other
+# route, and the record insert key, which opens POST /v1/post-merge/records
+# and no other route. With SESSION_KV_API_KEY empty there is none of the three
+# keys: one ALERT, and no listener.
 start_findings_listener() {
   [[ "${FINDINGS_LISTENER_ENABLED:-}" == "1" ]] || return 0
 

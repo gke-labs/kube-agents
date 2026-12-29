@@ -1,2 +1,0 @@
-change: "`spec.integration.repositories` takes 2,000 entries"
-meets: "Apply `charts/kube-agents/crds/` first: `helm upgrade` does not update CRDs. `upgrade.sh` replaces a CRD patched by hand; a hand-run apply stops on a conflict with the patch unless run as `kubectl apply --server-side --force-conflicts -f charts/kube-agents/crds/`. Patched above 2,000: the stored object keeps reconciling (Kubernetes 1.30 or later), and its list saves again only at 2,000 or fewer."

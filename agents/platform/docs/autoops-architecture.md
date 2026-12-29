@@ -190,13 +190,15 @@ This is what makes follow-up work: an engineer replies _"apply Option B"_ hours 
 knows what Option B was. Four paths write it: the cron report relay, in-process; `send_notification`, when
 the session row names a thread, whether or not the report was posted into it; the kanban notifier, when it delivers a card whose result carries
 a fix a reply could authorise into one; and the hermes-bridge, for each report the A2A gateway posts
-into a home-channel thread (a scheduled report, the report of an alert route's run, a thread delivery's result), asked over the bus (`chat.incident`). Only the kanban notifier is on the event-triage path, and it is the only one
-that gates on the report's shape rather than on where the write came from — the notifier cannot tell an
-event-triage card from an ordinary one by the time it runs, so the artifact is the test.
+into a home-channel thread (a scheduled report, the report of an alert route's run, a thread delivery's result), asked over the bus (`chat.incident`). Two of them gate on the report's shape rather than on where the write came from. The kanban notifier is on
+the event-triage path and cannot tell an event-triage card from an ordinary one by the time it runs, so the
+artifact is the test. The gateway and the hermes-bridge hold an `a2a-triage` write (a triage trigger's report
+posted into the alert's thread) to the same: the gateway keeps it only for a completed run whose report offers
+options, and the bridge and `POST /v1/incidents` refuse one that offers none.
 
 The remote writers go through `POST /v1/incidents`, which keeps the first report per thread by default: later chatter in the
-thread cannot overwrite the decision record. The one exception is the kanban notifier's write (source `kanban-triage`, the only source an `apply` acts on), which takes over a row whose source is '' (a `send_notification` post, or a row from before the sources); its own rows and every other named row stay first-write-wins. The hermes-bridge sends `replace: true` with the source of the report's kind: `a2a-schedule` for a scheduled report, because a schedule posts
-every report of its UTC day into one thread and a reply there is answered with the newest; `a2a-alert` for the report of an alert route's run; and a thread delivery's own source (`a2a-trigger` when it names none). A replaced row's age
+thread cannot overwrite the decision record. The one exception is the kanban notifier's write (source `kanban-triage`, the only source an `apply` acts on), which takes over a row whose source is '' (a `send_notification` post, or a row from before the sources); its own rows and every other named row stay first-write-wins. The A2A gateway's `a2a-triage` is stored and relayed but takes over no row, not even a '' one, and an `apply` under it is refused until the source is added to the apply list. The hermes-bridge sends `replace: true` with the source of the report's kind: `a2a-schedule` for a scheduled report, because a schedule posts
+every report of its UTC day into one thread and a reply there is answered with the newest; `a2a-alert` for the report of an alert route's run; and a thread delivery's own source (`a2a-trigger` when it names none). The exception is `a2a-triage`, a triage run's report in an alert's thread, which the bridge writes without `replace` (first one kept) and only for a report that offers options. A replaced row's age
 restarts. A replace updates only a row the same source wrote, so a report another writer stored in that thread
 (the relay, the notifier, a triage card, every row from before the `source` column) stays first-write-wins, and
 replace without a source is refused. The relay writes in-process (`_store_incident_report`), names its rows `cron-relay`, and

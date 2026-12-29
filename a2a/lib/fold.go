@@ -315,13 +315,30 @@ func onlyDispatcherHoldNotices(events []*Envelope, meta []replayTerminal) bool {
 	return true
 }
 
+// TasksGetEvents is TasksGet plus the events the fold was made from, in
+// stream order and screened as the fold's were: what a reader needs to show
+// a task's steps in the order they were published, which the fold, merging
+// each artifact's parts, does not keep. A task with no events in the
+// retention window is TaskNotFound, as for TasksGet.
+func (c *Client) TasksGetEvents(ctx context.Context, addressee, taskID string) (*Task, []*Envelope, error) {
+	task, _, _, events, err := c.tasksGetWithEvents(ctx, addressee, taskID)
+	return task, events, err
+}
+
 // tasksGet's third result is replay's found: true from the moment the
 // ordered consumer was created, which is also when a later error leaves a
 // consumer live for the inactive threshold.
 func (c *Client) tasksGet(ctx context.Context, addressee, taskID string) (*Task, replayTerminal, bool, error) {
+	task, terminal, found, _, err := c.tasksGetWithEvents(ctx, addressee, taskID)
+	return task, terminal, found, err
+}
+
+// tasksGetWithEvents is tasksGet plus the screened events the fold was made
+// from, for TasksGetEvents.
+func (c *Client) tasksGetWithEvents(ctx context.Context, addressee, taskID string) (*Task, replayTerminal, bool, []*Envelope, error) {
 	events, eventMeta, found, err := c.replay(ctx, TaskReplaySubjects(addressee, taskID), taskID)
 	if err != nil {
-		return nil, replayTerminal{}, found, err
+		return nil, replayTerminal{}, found, nil, err
 	}
 	// The cutoff, before the fold: a refused message is not the task's,
 	// so it neither ends the fold nor counts as its post-final drop, and a
@@ -340,11 +357,11 @@ func (c *Client) tasksGet(ctx context.Context, addressee, taskID string) (*Task,
 		// No events in the retention window: the A2A answer is
 		// TaskNotFound, not an empty Task indistinguishable from a broken
 		// one. found still says whether the replay opened its consumer.
-		return nil, replayTerminal{}, found, &A2AError{Code: CodeTaskNotFound, Message: fmt.Sprintf("task %q has no events in the retention window", taskID)}
+		return nil, replayTerminal{}, found, nil, &A2AError{Code: CodeTaskNotFound, Message: fmt.Sprintf("task %q has no events in the retention window", taskID)}
 	}
 	task, err := FoldTask(taskID, events)
 	if err != nil {
-		return nil, replayTerminal{}, true, err
+		return nil, replayTerminal{}, true, nil, err
 	}
 	var terminal replayTerminal
 	if task.Final {
@@ -367,7 +384,7 @@ func (c *Client) tasksGet(ctx context.Context, addressee, taskID string) (*Task,
 		c.log.Warn("a2a task replayed without its submitted event",
 			c.taskAttr(taskID), "events", len(events), "opensAt", opensAt)
 	}
-	return task, terminal, true, nil
+	return task, terminal, true, events, nil
 }
 
 // screenSupervisorEvents drops from a replay what AcceptSupervisorEvent

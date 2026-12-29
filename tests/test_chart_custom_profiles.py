@@ -25,7 +25,7 @@ _TEMPLATE = "templates/profiles.yaml"
 _CRD = _CHART / "crds" / "kubeagents.x-k8s.io_agentprofiles.yaml"
 _P = "profiles.custom"
 _WORKER_REPOSITORY = "ghcr.io/gke-labs/kube-agents/a2a-worker"
-_RESERVED = ("tse", "cluster", "fleet-audit", "platform", "session")
+_RESERVED = ("tse", "cluster", "fleet-audit", "triage", "platform", "session")
 # The CRD bounds name plus tier at 54 characters; "unattended" is the longest.
 _LONGEST_NAME = 44
 

@@ -281,7 +281,7 @@ channel, or the Slack or Google Chat home a gateway learned, read from its proje
 `A2A_BRIDGE_SLACK_HOME_CHANNEL`, `A2A_BRIDGE_GCHAT_HOME_CHANNEL`, `A2A_BRIDGE_SLACK_HOME_FILE`,
 `A2A_BRIDGE_GCHAT_HOME_FILE`; or a channel the operator's schedule destinations table names for
 the request's platform), stores it with session-kv's `POST /v1/incidents` under the address its own lookup reads, and
-answers under `chat.incident.reply.gateway.`. A request naming any other channel is refused.
+answers under `chat.incident.reply.gateway.`. A request naming any other channel is refused. So is a keep under `a2a-triage` whose report offers no options (`lib.ActionableReport`); one under it is written without `replace`, so the thread keeps its first.
 The bridge reads the table at `/etc/kube-agents/schedule-destinations/destinations.json`, a fixed
 path that no environment variable changes, on each request for a channel that is not the home
 channel. A table that is missing or does not parse names no channel, and neither does a value
@@ -532,7 +532,7 @@ message steered into the thread's running task empties them once the steer is on
 turn after falls back to the lookup below, and an alert's triage report is hidden for that one turn
 and no longer; a click on a choice button is not such a turn: it carries the report the gateway kept
 as the message the click was made on, or none, whatever the newest is, so a click on an alert's option
-falls back to the lookup below and reads the alert's own triage report); the bridge frames that text and looks nothing up. The part can name the incident source of the run that posted the report (`incidentSource`: `a2a-alert` on the post of an alert route's run): the bridge frames the report the same way, and it writes the source on the log line of the attach under the key `source`, the key that the attach of a stored row uses. The part can also name the source the kanban notifier's card relay named for a card's report (`cardSource`: `kanban-triage` on a completed card's report that offers options, sent as `a2a notify --report --source kanban-triage`; `lib.PushedReport.Source` reads either field). The gateway keeps any other value as no source. A gateway or a notifier from before the field sends none, and the report is relayed with no source. The relay outranks the store by design: the gateway posted the report, so what it kept is what
+falls back to the lookup below and reads the alert's own triage report); the bridge frames that text and looks nothing up. The part can name the incident source of the run that posted the report (`incidentSource`: `a2a-alert` on the post of an alert route's run, `a2a-triage` on a triage trigger's thread delivery that passed the gateway's gate): the bridge frames the report the same way, and it writes the source on the log line of the attach under the key `source`, the key that the attach of a stored row uses. The part can also name the source the kanban notifier's card relay named for a card's report (`cardSource`: `kanban-triage` on a completed card's report that offers options, sent as `a2a notify --report --source kanban-triage`; `lib.PushedReport.Source` reads either field). The gateway keeps any other value as no source. A gateway or a notifier from before the field sends none, and the report is relayed with no source. The relay outranks the store by design: the gateway posted the report, so what it kept is what
 the person read; it holds reports only, and when two reports share one root (two cards from one
 turn) or one thread a typed reply carries the newest. This is how a card filed in a delegated
 child's turn is answered: its row is in the child's pod's session-kv, which the pod answering the
@@ -550,7 +550,9 @@ a click on an incident option whose button carries the mark of a card held to it
 the thread, or when the gateway can tie the click to no report (`docs/designs/spec-chatops-gateway.md`, "Proactive posts"). A click through the inject door names the clicked message in its request, and the door
 sets the root of that planted report as the turn's `replyTo`: the turn carries the report kept on that root, or none when the plant
 route no longer keeps it; on a session pod's route the gateway opens no turn for that click with none kept, as for the click on an incident option above. A report the inject door's eval-only plant route
-planted is kept in memory alone and never stored. Then, with no relayed part (the post was one
+planted is kept in memory alone and never stored, unless the plant asked to be durable: that one is also stored at the thread address of its
+inject thread conversation (`inject:thread/<id>`, stored at `(key, key)`, so its chat id keeps the `inject:` prefix), and only there
+(`docs/designs/spec-chatops-gateway.md`, the plant route). Then, with no relayed part (the post was one
 the gateway does not keep, the thread's turn already carried it, a click was made on a message whose report the
 gateway's memory no longer holds, or the gateway could not read its bucket), the bridge asks session-kv for the row the poster stored
 (`GET /v1/incidents/by-thread`, same URL and key; this read alone, not the hook's recent-reports
@@ -596,7 +598,7 @@ report's source, is on the apply list (`lib.IncidentApplySources`, today only th
 report, the gateway's own posted reports included, the `apply` is not recorded and the report is not attached: the
 turn gets the user's words under the line `lib.IncidentReportNothingToApply`. Any other reply gets the report as
 before. session-kv holds `POST /v1/incidents/apply` to the same rule, answering 409. A relayed report is
-acted on only under its own source, and the store is not read for an `apply` under one that is not on the list. The
+acted on only under its own source, and the store is not read for an `apply` under one that is not on the list. `a2a-triage`, the gateway's triage report in an alert's thread, is not on it: the gateway keeps and relays a report under that source only for a completed triage run whose report offers options, and this bridge stores it without `replace`, first one kept, after checking `lib.ActionableReport` itself, but an `apply` under it is refused until the source is added to the apply list. The
 relayed report's source is the one the gateway kept with the post (`lib.PushedReport.Source`): a kanban card's
 report carries the card relay's `kanban-triage`, so an `apply` under a triage card's relayed report on the A2A path
 is acted on. Under a
@@ -1225,7 +1227,7 @@ In a run of `key=value` pairs with no blank between them (joined by a mark such 
 
 Where the value behind a prose credential noun and verb is the key of a pair (`the token is API_TOKEN='…'`, or `The password is:` with `password: …` on the next line), the scrub redacts that key as the prose value, and more with it: under a credential key, the pair's value as the `key=value` rule redacts it there; under any other key, the first word of the pair's value when that word is token-shaped and starts no pair of a credential key. Where the pair's value is a second pair or holds one (`the token is API_TOKEN: token: …`), the value of the second pair is redacted under its own key as well.
 
-Where the scrub's marker has a `]` straight after it and a token-shaped run of letters and digits glued onto that `]`, a step after the last scrub of a text takes the `]` and the run with the marker (`answerscrub.ScrubMarkerBracketRuns`): the bridge runs it on the answer, a step title and a command text, and the worker adapter in its scrub of a task's text. In front of that step, at the same places, a second step after the last scrub reads a credential key's value behind two more forms of the separator, straight after the key: an arrow with no blank in front of it, and a run of backticks before the colon that no run pairs with (`answerscrub.ScrubKeySeparatorForms`). It only adds markers to the scrub's output.
+Where the scrub's marker has a `]` straight after it and a token-shaped run of letters and digits glued onto that `]`, a step after the last scrub of a text takes the `]` and the run with the marker (`answerscrub.ScrubMarkerBracketRuns`): the bridge runs it on the answer, a step title and a command text, and the worker adapter in its scrub of a task's text. In front of that step, at the same places, a second step after the last scrub reads a credential key's value behind two more forms of the separator, straight after the key: an arrow with no blank in front of it, and a run of backticks before the colon that no run pairs with (`answerscrub.ScrubKeySeparatorForms`). It only adds markers to the scrub's output. The bracket step takes a chain of runs glued on one after another in one round, then settles the text: with a run gone, a value the run had hidden can be read, so it runs the scrub with no seen set, the separator step and itself again until nothing changes, at most eight rounds. When it settles within those rounds, what an executor publishes is a fixed point of that chain, so running the chain over it again changes nothing; the gateway's pass over a child's result (`a2a/gateway/child_scrub.go`, #9860) runs the same chain, so it leaves such a text unchanged. A text that needs more stops at the bound, having masked no less, and a caller that needs a settled text runs the chain once more and refuses a text it changes.
 
 In both modes, values under keys with `token`, `secret`, `password`,
 `passwd`, `authorization`, `passphrase`, `api_key`/`api-key`, `private_key`, `ssh_key`,
@@ -1250,8 +1252,10 @@ deadline), and trace/step parts share the remaining 2880, so the heartbeat keeps
 trace's share, and an interval short enough to spend the heartbeat's share silences the
 heartbeat and never the trace. Past the trace's share, calls are counted and one entry, `tool` `activity-budget` with `status`
 `truncated` and `dropped` saying how many, goes out at the terminal ahead of the result. The stream keeps every activity
-part; the relay drops the artifact on purpose (debug and audit views never render to
-chat), and the inject door's probe is where a reader sees it.
+part, and the relay renders none of it to chat (debug and audit views never do). For a console
+turn's own task it sends each entry's tool and scrubbed title, and nothing else, as a step frame
+([spec-chatops-gateway.md](../../docs/designs/spec-chatops-gateway.md), the console transport). The
+inject door's probe is where a reader sees the whole entry.
 
 The turn's steps go on a `steps` artifact as `kube-agents.step/v1` records
 ([`a2a/lib/stepmsg`](../lib/stepmsg/stepmsg.go)):
@@ -1265,7 +1269,7 @@ The turn's steps go on a `steps` artifact as `kube-agents.step/v1` records
 
 A step the record refuses to encode is skipped, with one log line per task. One task publishes at most
 256 steps, counted against the trace's share as well, and past either they are dropped uncounted
-(the `activity-budget` marker counts calls). The relay ignores `steps`, as it ignores `activity`.
+(the `activity-budget` marker counts calls). The relay ignores `steps`. Of `activity` it relays only a console turn's own tool steps, as step frames.
 
 Each of these also carries a `kube-agents.chat/v1` chat message where the payload spec's
 "Chat messages" section puts one (`chat.go`, the answer laid out by `a2a/lib/chatanswer`): a completed `result`'s last chunk holds the

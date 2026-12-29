@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -33,10 +34,10 @@ func TestMain(m *testing.M) {
 	// a test about the compact's own clock sets it.
 	a2aKVCompactClock = func() time.Time { return time.Date(2026, 12, 1, 14, 0, 30, 0, time.UTC) }
 	code := m.Run()
-	// The envtest pool's servers outlive the tests that used them; wait for
-	// them here. One that failed to stop fails the run, as it did when each
-	// test stopped its own; the error names the test, which has passed by now.
-	if err := envtestPool.shutdown(); err != nil {
+	// The envtest pool's servers and the shared envtest server outlive the
+	// tests that used them; stop and wait for them here. One that failed to
+	// stop fails the run, as it did when each test stopped its own.
+	if err := errors.Join(envtestPool.shutdown(), sharedEnvtest.shutdown()); err != nil {
 		fmt.Fprintf(os.Stderr, "envtest stop: %v\n", err)
 		if code == 0 {
 			code = 1

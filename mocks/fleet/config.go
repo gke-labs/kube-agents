@@ -106,6 +106,12 @@ type FleetConfig struct {
 	DescribeDelayMS           int     `json:"describe_delay_ms"`
 	NodePoolExtraAnnotations  int     `json:"node_pool_extra_annotations"`
 	RequireAuthHeader         bool    `json:"require_auth_header"`
+	// HostClusters maps a cluster name to the Container API describe of a
+	// real cluster, which the mock answers verbatim on a get and leaves out
+	// of the list. The install under test reads its own host cluster by name
+	// when the credential broker starts; with every Container API call sent
+	// to the mock, that read needs an answer that leads to the real cluster.
+	HostClusters map[string]map[string]any `json:"host_clusters,omitempty"`
 }
 
 func defaultFleetConfig() FleetConfig {
@@ -207,6 +213,12 @@ func validateFleetConfig(cfg FleetConfig) error {
 	// The proxy lowercases a host before it compares it with the domain.
 	if cfg.ClusterDomain == "" || cfg.ClusterDomain != strings.ToLower(cfg.ClusterDomain) {
 		return fmt.Errorf("invalid cluster_domain %q: must be a non-empty lowercase name", cfg.ClusterDomain)
+	}
+	// A get of a host cluster answers its value as the cluster object.
+	for name, describe := range cfg.HostClusters {
+		if name == "" || describe == nil {
+			return fmt.Errorf("invalid host_clusters entry %q: the name must not be empty and the value must be an object", name)
+		}
 	}
 	return nil
 }

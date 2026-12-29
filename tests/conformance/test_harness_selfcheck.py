@@ -623,26 +623,69 @@ def _names_a_test(cited: str, functions: set[str], classes: set[str]) -> bool:
     return any(c.startswith(cited) and c[len(cited)].isupper() for c in classes if len(c) > len(cited))
 
 
+_TEST_CELL_GRAMMAR = re.compile(r"`[A-Za-z_]\w*`(, `[A-Za-z_]\w*`)*( \(docstring\))?")
+
+
 def _test_cell_problem(cell: str) -> str:
-    """Why a Test cell can't be checked, or "" when it can. Every backticked
-    span must be a bare name the checks below can look up, and a cell that
-    cites nothing must say so with a leading dash: a qualified span, a call,
-    or a bare test name with no backticks would otherwise pass unchecked."""
-    spans = re.findall(r"`([^`]*)`", cell)
-    for span in spans:
-        if not re.fullmatch(r"[A-Za-z_]\w*", span):
-            return f"`{span}` is not a bare test name"
+    """Why a Test cell doesn't match its grammar, or "" when it does.
+
+    A cell is one or more backticked bare names separated by ", ", with an
+    optional " (docstring)" after them. A cell that cites no test starts with
+    a dash and may hold backticked bare names in its prose. Matching the whole
+    cell, rather than looking for bad shapes inside it, means nothing in a
+    citing cell goes unchecked: an unclosed backtick, a qualified name, a call
+    or an unquoted name all fail it. A dash cell's prose is not a citation, so
+    an unquoted name there (a test that no longer exists, say) passes.
+    """
+    if cell.count("`") % 2:
+        return "has an unclosed backtick"
     if cell.startswith("—"):
+        for span in re.findall(r"`([^`]*)`", cell):
+            if not re.fullmatch(r"[A-Za-z_]\w*", span):
+                return f"`{span}` is not a bare name"
         return ""
-    if not spans:
-        return "cites no test in backticks, and doesn't start with a dash"
-    if re.search(r"\btest_\w+", re.sub(r"`[^`]*`", "", cell)):
-        return "names a test outside backticks"
+    if not _TEST_CELL_GRAMMAR.fullmatch(cell):
+        return "is not backticked test names separated by \", \" (optionally then \" (docstring)\")"
     return ""
 
 
 class TheInvariantTableMergesCleanly(unittest.TestCase):
     """invariants.md stays one well-formed, sorted row per case, each naming a test that exists."""
+
+    def test_the_test_cell_grammar_refuses_each_bad_shape(self) -> None:
+        """Each shape a cell can take that the checks can't look up fails the
+        grammar, including the ones a search for bad spans let through."""
+        good = [
+            "`test_A3_x`",
+            "`test_A3_x`, `test_A3_y`",
+            "`Scenario1`, `Scenario2`",
+            "`test_A3_x` (docstring)",
+            "— (keeps the bound above honest)",
+            "— covered by `Scenario4` in bucket two",
+            "— (its test, test_C1_x, no longer exists)",
+        ]
+        bad = {
+            "`test_A3_x": "unclosed backtick",
+            "`test_A3_x` and `test_A3_y`": "a separator other than a comma",
+            "`test_A3_x`,`test_A3_y`": "a comma with no space",
+            "`test_A3_x` plus prose": "prose after the names",
+            "see `test_A3_x`": "prose before the names",
+            "`C.test_A3_x`": "a qualified name",
+            "`test_A3_x()`": "a call",
+            "test_A3_x": "a bare name with no backticks",
+            "`test_A3_x` (docstring) again": "text after the docstring note",
+            "— see `C.test_A3_x`": "a qualified name in a dash cell",
+            "— see `test_A3_x": "an unclosed backtick in a dash cell",
+            "— see ``": "an empty span in a dash cell",
+            "`1abc`": "a name that starts with a digit",
+            "- `test_A3_x`": "a hyphen where the dash belongs",
+        }
+        for cell in good:
+            with self.subTest(cell=cell):
+                self.assertEqual(_test_cell_problem(cell), "")
+        for cell, shape in bad.items():
+            with self.subTest(cell=cell, shape=shape):
+                self.assertNotEqual(_test_cell_problem(cell), "", shape)
 
     def test_every_row_is_one_well_formed_line(self) -> None:
         lines = _INVARIANTS_FILE.read_text().splitlines()

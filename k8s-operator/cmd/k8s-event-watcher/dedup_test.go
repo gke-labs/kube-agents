@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -739,4 +740,155 @@ func TestDedupEvictionReadsTheListFront(t *testing.T) {
 		t.Errorf("the eviction removed more than the list front")
 	}
 	assertDedupLRUInvariants(t, c)
+}
+
+func TestDedupRestoreWithPeerLogging(t *testing.T) {
+	now := time.Now()
+	seedValid := func(t *testing.T, path string, key EventKey, mtime time.Time) {
+		t.Helper()
+		c, err := newDedupCache(5*time.Minute, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Observe(key, "msg", now)
+		if err := c.Snapshot(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("newer corrupt peer falls back to primary without logging starting fresh", func(t *testing.T) {
+		logs := captureLog(t)
+		dir := t.TempDir()
+		primaryPath := filepath.Join(dir, "primary.json")
+		peerPath := filepath.Join(dir, "peer.json")
+		kPrimary := EventKey{UID: "uid-primary", Reason: "BackOff"}
+		seedValid(t, primaryPath, kPrimary, now.Add(-2*time.Minute))
+		if err := os.WriteFile(peerPath, []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		newer := now.Add(-time.Minute)
+		if err := os.Chtimes(peerPath, newer, newer); err != nil {
+			t.Fatal(err)
+		}
+
+		c, err := newDedupCacheWithPeer(5*time.Minute, primaryPath, peerPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := c.Observe(kPrimary, "msg", now.Add(time.Second)); res.Kind != dedupDuplicate {
+			t.Fatalf("primary entry was not restored on corrupt newer peer fallback: %+v", res)
+		}
+		out := logs.String()
+		if !strings.Contains(out, "dedup: unmarshal snapshot "+peerPath) {
+			t.Errorf("log missing failing peer path %q:\n%s", peerPath, out)
+		}
+		if !strings.Contains(out, "fell back to primary snapshot "+primaryPath) {
+			t.Errorf("log missing primary fallback message:\n%s", out)
+		}
+		if strings.Contains(out, "starting fresh") {
+			t.Errorf("log falsely claimed 'starting fresh' despite falling back to primary:\n%s", out)
+		}
+	})
+
+	t.Run("newer unreadable peer falls back to primary without logging starting fresh", func(t *testing.T) {
+		logs := captureLog(t)
+		dir := t.TempDir()
+		primaryPath := filepath.Join(dir, "primary.json")
+		peerPath := filepath.Join(dir, "peer.json")
+		kPrimary := EventKey{UID: "uid-primary-2", Reason: "OOMKilled"}
+		seedValid(t, primaryPath, kPrimary, now.Add(-2*time.Minute))
+		// A directory at peerPath makes os.ReadFile fail with EISDIR while os.Stat succeeds.
+		if err := os.Mkdir(peerPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		newer := now.Add(-time.Minute)
+		if err := os.Chtimes(peerPath, newer, newer); err != nil {
+			t.Fatal(err)
+		}
+
+		c, err := newDedupCacheWithPeer(5*time.Minute, primaryPath, peerPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := c.Observe(kPrimary, "msg", now.Add(time.Second)); res.Kind != dedupDuplicate {
+			t.Fatalf("primary entry was not restored on unreadable newer peer fallback: %+v", res)
+		}
+		out := logs.String()
+		if !strings.Contains(out, "dedup: read "+peerPath) {
+			t.Errorf("log missing failing peer read path %q:\n%s", peerPath, out)
+		}
+		if !strings.Contains(out, "fell back to primary snapshot "+primaryPath) {
+			t.Errorf("log missing primary fallback message:\n%s", out)
+		}
+		if strings.Contains(out, "starting fresh") {
+			t.Errorf("log falsely claimed 'starting fresh' despite falling back to primary:\n%s", out)
+		}
+	})
+
+	t.Run("both newer peer and primary corrupt logs starting fresh with both paths", func(t *testing.T) {
+		logs := captureLog(t)
+		dir := t.TempDir()
+		primaryPath := filepath.Join(dir, "primary.json")
+		peerPath := filepath.Join(dir, "peer.json")
+		if err := os.WriteFile(primaryPath, []byte("{bad-primary"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		older := now.Add(-2 * time.Minute)
+		if err := os.Chtimes(primaryPath, older, older); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(peerPath, []byte("{bad-peer"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		newer := now.Add(-time.Minute)
+		if err := os.Chtimes(peerPath, newer, newer); err != nil {
+			t.Fatal(err)
+		}
+
+		c, err := newDedupCacheWithPeer(5*time.Minute, primaryPath, peerPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Len() != 0 {
+			t.Fatalf("Len = %d, want 0", c.Len())
+		}
+		out := logs.String()
+		if !strings.Contains(out, "dedup: unmarshal snapshot "+peerPath) || !strings.Contains(out, "dedup: unmarshal snapshot "+primaryPath) {
+			t.Errorf("log missing both corrupt paths:\n%s", out)
+		}
+		if !strings.Contains(out, "starting fresh") {
+			t.Errorf("log missing 'starting fresh' when both snapshots failed:\n%s", out)
+		}
+	})
+
+	t.Run("single corrupt primary and missing primary with corrupt peer both log starting fresh", func(t *testing.T) {
+		dir := t.TempDir()
+		primaryPath := filepath.Join(dir, "solo.json")
+		if err := os.WriteFile(primaryPath, []byte("{bad"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		logs1 := captureLog(t)
+		if _, err := newDedupCache(5*time.Minute, primaryPath); err != nil {
+			t.Fatal(err)
+		}
+		if out := logs1.String(); !strings.Contains(out, "dedup: unmarshal snapshot "+primaryPath) || !strings.Contains(out, "starting fresh") {
+			t.Errorf("solo corrupt primary log missing path or 'starting fresh':\n%s", out)
+		}
+
+		missingPrimary := filepath.Join(dir, "missing.json")
+		corruptPeer := filepath.Join(dir, "corrupt-peer.json")
+		if err := os.WriteFile(corruptPeer, []byte("{bad"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		logs2 := captureLog(t)
+		if _, err := newDedupCacheWithPeer(5*time.Minute, missingPrimary, corruptPeer); err != nil {
+			t.Fatal(err)
+		}
+		if out := logs2.String(); !strings.Contains(out, "dedup: unmarshal snapshot "+corruptPeer) || !strings.Contains(out, "starting fresh") {
+			t.Errorf("missing primary + corrupt peer log missing path or 'starting fresh':\n%s", out)
+		}
+	})
 }

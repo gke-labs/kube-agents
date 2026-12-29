@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,9 +15,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -53,6 +58,14 @@ const builtinCanarySuffix = "-canary"
 // profile declares it on its card, so the gateway's declared-parameter check carries it.
 const builtinDryRunParameter = "dry_run"
 
+// builtinReportOnlyParameter is the task parameter a live fleet-audit row carries, set to
+// "true" (#11071): the fleet-audit skill then finishes live on the schedule's own stream but
+// writes only the report (no forge ledger, labels or pull requests), and a scheduled run that
+// found nothing new is silent. The operator sets it from the row, never the prompt: a canary
+// never carries it (dry_run wins, and the operator removes it), and a live fleet-audit row
+// always does. The chart's fleet-audit profile declares it, and its admission policy admits it.
+const builtinReportOnlyParameter = "report_only"
+
 // builtinSchedule is one row of the built-in table.
 type builtinSchedule struct {
 	// Name is the schedule's exact, reserved name. A canary's ends in builtinCanarySuffix.
@@ -82,17 +95,31 @@ type builtinSchedule struct {
 	// builtinStoredReportAnnotation on it, and the gateway records a completed run that stored
 	// none as failed (#7966).
 	StoredReport bool
+	// TriageTerms is the triage the row's script runs may ask for (#10779): the source the
+	// triage runs are submitted under, the profile and tier they run at, and their caps. The
+	// operator stamps them as builtinTriageTermsAnnotation and puts the annotation back if it is
+	// edited, removed or added (builtinAnnotationsChanged queues that pass), and the builtin
+	// admission policy lets no one else write it. It is the format the gateway's
+	// parseTriageTerms reads. Nil, as on every row shipped so far, gives none.
+	TriageTerms *builtinTriageTerms
 	// WriteCeiling is the write families an entry of
 	// spec.schedules.unattendedWrites can give the row: the operator cuts an
 	// entry to it (platformagent_unattended_writes.go). Empty, as on every row
 	// shipped so far, gives none.
 	WriteCeiling []agentv1alpha1.AgentScheduleWriteFamily
-	// SARoleWatchGate marks the sa-role-watch row, whose script the credential broker grants
-	// reads to: it renders only where saRoleWatchVerdict says so (the release namespace, a
-	// helpers profile that still passes the chart's admission policy pins, checked on every
-	// pass), and is deleted otherwise. Only that row may set it: the verdict withholds any
-	// other row that does, rather than check it against sa-role-watch's pins.
-	SARoleWatchGate bool
+	// PinGate marks a row that renders only while the live AgentProfile it names passes that
+	// profile's pins, from the chart's pin document, checked on every pass (pinGateVerdict:
+	// the release namespace, an installed profile, every pin, and the row's own
+	// requirements). It is deleted otherwise. A profile the document doesn't cover withholds
+	// the row, loudly.
+	PinGate bool
+	// FindingsQueue is the row's queue verbs: the writes to the findings queue
+	// its runs may make, and the publisher they act as. The operator renders
+	// one row of the broker's table of streams for it when the row is live
+	// (no canary) and names a verb (findingsWriteStreamsTable). Nil, as on
+	// every row shipped so far, gives none, and the broker writes nothing for
+	// the stream.
+	FindingsQueue *builtinFindingsQueueRow
 	// Spec is what the schedule runs. Its Suspend is the default for a row no override names.
 	Spec agentv1alpha1.AgentScheduleSpec
 }
@@ -118,20 +145,46 @@ const (
 // complianceAuditCanaryPrompt is the task's request; the fleet-audit persona delegates one
 // cluster task per cluster the delegate tool lists in scope (scopeClusters, #6789).
 var complianceAuditCanaryPrompt = "Run the compliance-audit fleet audit (audit id compliance-audit) on every cluster the delegate tool lists as in scope.\n\n" +
-	collectorChildRecordSteps("compliance-audit")
+	collectorChildRecordSteps("compliance-audit", complianceAuditCanaryClones)
+
+// complianceAuditCanaryClones turns on the parent's checkout for the compliance canary (#10462).
+// Off: the broker's scheduled reads table (credential_proxy.REPORT_VCS_READ_SCHEDULES) lists the
+// compliance-audit schedule and not this canary, so each canary run's clone would be refused and
+// logged as a blocked request. The flip that moves the audit to its profile schedule turns it on,
+// with a live run that shows the clone and the location notes reaching `assemble`.
+const complianceAuditCanaryClones = false
 
 // fleetAuditScripts is where the worker image carries the fleet-audit scripts (a2a/Dockerfile.worker).
 const fleetAuditScripts = "/opt/kube-agents/scripts/fleet-audit/"
 
+// fleetAuditFinish is how a row's parent ends `finish`: the flag that says which run it is.
+type fleetAuditFinish string
+
+const (
+	// fleetAuditFinishShadow is a canary's: the report goes to its own shadow stream and
+	// nothing else is written (dry_run=true; the skill refuses any other finish).
+	fleetAuditFinishShadow fleetAuditFinish = "--store-only"
+	// fleetAuditFinishReportOnly is a live fleet-audit row's (#11071): the scheduled finish on
+	// the row's own stream, which the skill keeps report-only under report_only=true, and
+	// which is silent when the run found nothing new.
+	fleetAuditFinishReportOnly fleetAuditFinish = "--scheduled"
+)
+
+// fleetAuditLiveRow is a row whose runs finish live on the fleet-audit profile: not a canary,
+// storing its report, on that profile. desiredBuiltinSpec gives it report_only=true.
+func fleetAuditLiveRow(row builtinSchedule) bool {
+	return !row.Canary && row.StoredReport && row.Spec.ProfileRef.Name == fleetAuditProfileName
+}
+
 // fleetAuditFinishSteps is the parent's route from a document source to `finish` (#9572): one
 // `assemble`, a `fill` per finding it lists, and `finish --assembled`, all on one findings path.
 // source is assemble's flag for what it builds from; finishFlag is finish's collector
-// manifest flag, or its waiver.
-func fleetAuditFinishSteps(audit, source, finishFlag string) string {
+// manifest flag, or its waiver; finish is the row's kind of finish.
+func fleetAuditFinishSteps(audit, source, finishFlag string, finish fleetAuditFinish) string {
 	return "Then build the findings document with the skill's `audit_report.py`, on one findings path, `/tmp/findings-" + audit + ".json`: " +
 		"run `assemble --audit " + audit + " --out <that path> " + source + "` once, adding `--listing-unavailable <project id>` for each project the delegate tool names among the projects whose clusters are listed elsewhere; " +
 		"run `fill --audit " + audit + " --findings-file <that path> --finding <id> --action ... --rationale ... --risk ...` once for each finding it lists; " +
-		"and finish with `finish --audit " + audit + " --findings-file <that path> --assembled " + finishFlag + " --store-only`. " +
+		"and finish with `finish --audit " + audit + " --findings-file <that path> --assembled " + finishFlag + " " + string(finish) + "`. " +
 		"Never write the document by hand or copy a child's text into it."
 }
 
@@ -166,16 +219,29 @@ func collectorChildSealCommand(audit string) string {
 // and the model never retypes it. The parent merges the records by the saved paths, each bound
 // to the cluster it delegated. It has no collector manifest of its own, so it finishes with the
 // waiver, as a parent without one always has.
-func collectorChildRecordSteps(audit string) string {
+//
+// With workspace, the parent first clones the GitOps repository (`workspace`, #10462) and hands
+// the checkout to `assemble --workspace`, which writes where each manual fix belongs, as the
+// Hermes job's collector does from its own workspace. Only an audit whose schedule the broker's
+// scheduled reads table lists (credential_proxy.REPORT_VCS_READ_SCHEDULES) can clone; on any
+// other run `workspace` prints one gap line, and `assemble` runs without the flag.
+func collectorChildRecordSteps(audit string, workspace bool) string {
+	source := "--record-file <project>/<location>/<cluster>=<that child's saved path> ..."
+	before := ""
+	if workspace {
+		source += " --workspace <the checkout path>"
+		before = "Before `assemble`, run the skill's `audit_report.py workspace --audit " + audit + "` once, as its own command. " +
+			"If it prints a path, that is the checkout path; if it prints a `no candidate will carry a declaration` line, or anything else, leave `--workspace` out of `assemble`. " +
+			"A `no candidate will carry a declaration` line from `assemble` itself only means some findings get no location note: never run `assemble` again for it. "
+	}
 	return "Each cluster task's text: run `python3 " + fleetAuditScripts + "collect.py " + audit +
 		" --project <project> --cluster <location>/<cluster> --scope-projects <project> --out " + collectorChildManifestFile + "`, " +
 		"then, as its own command, exactly `" + collectorChildSealCommand(audit) + "`, " +
 		"and end with a one-line reply; the worker returns the record that command prints, so never copy it into your reply.\n\n" +
 		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
 		"Give `assemble` one `--record-file` pair for each cluster you delegated; a cluster whose report has no `Saved verbatim to` line, or no report, gets its pair with nothing after the `=`. " +
-		fleetAuditFinishSteps(audit,
-			"--record-file <project>/<location>/<cluster>=<that child's saved path> ...",
-			collectorRecordWaiver) +
+		before +
+		fleetAuditFinishSteps(audit, source, collectorRecordWaiver, fleetAuditFinishShadow) +
 		" If `assemble` refuses a record, that cluster is not inspected: never edit a saved file or run `assemble` again."
 }
 
@@ -200,7 +266,7 @@ var fleetDriftCanaryPrompt = "Run the fleet-consistency-drift fleet audit (audit
 	"A cluster whose report has no `Saved verbatim to` line, or no report, is not compared: name an empty file for it. " +
 	"Run that vote once. If it refuses a record, that cluster is not compared: never edit a record file or run the vote again. " +
 	"Save the vote's output as the collector manifest, `/tmp/manifest-fleet-consistency-drift.json`. " +
-	fleetAuditFinishSteps("fleet-consistency-drift", "--manifest-file <that manifest>", "--manifest-file <that manifest>") +
+	fleetAuditFinishSteps("fleet-consistency-drift", "--manifest-file <that manifest>", "--manifest-file <that manifest>", fleetAuditFinishShadow) +
 	" `assemble` lists each candidate the vote named as a finding and each gate-failed row as a cluster not compared."
 
 // The obtainability-audit canary (#5620): the obtainability audit in shadow on the fleet-audit
@@ -218,7 +284,7 @@ const (
 // obtainabilityAuditCanaryPrompt is the task's request: each child records its cluster on the
 // collector's record route, as the compliance canary's do (collectorChildRecordSteps).
 var obtainabilityAuditCanaryPrompt = "Run the obtainability-audit fleet audit (audit id obtainability-audit) on every cluster the delegate tool lists as in scope.\n\n" +
-	collectorChildRecordSteps("obtainability-audit")
+	collectorChildRecordSteps("obtainability-audit", false)
 
 // The ai-security-audit canary (#5620): the AI workload security audit in shadow on the
 // fleet-audit profile, on the compliance canary's terms above. Each child runs the stream's
@@ -232,7 +298,7 @@ const (
 
 // aiSecurityAuditCanaryPrompt: the compliance canary's record route, on its own collector stream.
 var aiSecurityAuditCanaryPrompt = "Run the ai-security-audit fleet audit (audit id ai-security-audit) on every cluster the delegate tool lists as in scope.\n\n" +
-	collectorChildRecordSteps("ai-security-audit")
+	collectorChildRecordSteps("ai-security-audit", false)
 
 // The upgrade-retrospective canary (#5620): the weekly upgrade retrospective in shadow on the
 // fleet-audit profile, beside the Hermes job. The collector keeps state (a ledger and guards) in the
@@ -264,13 +330,128 @@ var upgradeRetroCanaryPrompt = "Run the upgrade-retrospective fleet audit (audit
 	"Run `python3 " + upgradeRetroCollector + " --full --scope-projects <the same projects> --merge-reviews <project>/<location>/<cluster>=<that child's saved path> ... --manifest-file <path>`, one pair for each cluster you delegated. " +
 	"A cluster whose report has no `Saved verbatim to` line, or no report, is not reviewed: name an empty file for it. " +
 	"Run that merge once. If it refuses a review, that cluster is not reviewed: never edit a review file or run the merge again. " +
-	fleetAuditFinishSteps("upgrade-retrospective", "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>") +
+	fleetAuditFinishSteps("upgrade-retrospective", "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>", fleetAuditFinishShadow) +
 	" `assemble` lists each cluster the manifest holds, or names under reads that failed, as a cluster not reviewed. " +
 	"Finish once, after the merge: run no other collector pass and no finish before it, since the run's state is saved once."
 
+// The security-patch-orchestrator canary (#10244): the weekly upgrade and patch readiness audit
+// in shadow on the fleet-audit profile, beside the Hermes job, on the compliance canary's terms.
+// Its collector (patch_readiness.py, in the worker image) keeps the served order, which clusters
+// it reached least recently, in the scratch's last-run.json files, which `start` restores from
+// the stream's carry and only the parent holds. A canary is a shadow run, which neither restores
+// nor saves the carry (audit_report.py's _carry_target), so on this row the order is by name
+// and the rotation is the live row's to exercise. The parent orders the clusters
+// (`--delegation-order`) and delegates in that order; each child reads its one cluster and prints
+// a sealed record (`--cluster-record`); and the parent, which reaches no cluster, merges the
+// records, each paired with the cluster its child was delegated, into the manifest
+// (`--merge-records`) and writes the served order back to the scratch, which a canary's finish doesn't carry. A record that is missing, changed or
+// misnamed leaves its cluster a gate-failed row. At the Hermes job's time
+// (agents/platform/cron/jobs.json: security-patch-orchestrator, "20 7 * * 1") so the two runs see
+// the same fleet.
+const (
+	securityPatchAudit          = "security-patch-orchestrator"
+	securityPatchCanaryName     = "security-patch-orchestrator" + builtinCanarySuffix
+	securityPatchCanarySchedule = "20 7 * * 1"
+	patchReadinessCollector     = fleetAuditScripts + "patch_readiness.py"
+	// patchReadinessManifestFile is where the parent saves the merge's manifest, the one
+	// `assemble` and `finish` read.
+	patchReadinessManifestFile = "/tmp/manifest-" + securityPatchAudit + ".json"
+	// patchReadinessChildCommand is the one command a cluster child runs, alone, so the worker
+	// returns its stdout record verbatim. Every token is plain once the placeholders are filled:
+	// a quote, a variable or a second command would take it off the allowlist
+	// (verbatim-results.json, whose entry matches this form and no other).
+	patchReadinessChildCommand = "python3 " + patchReadinessCollector +
+		" --cluster-record --project <project> --location <location> --cluster <cluster> --scope-projects <project> --config-connector"
+)
+
+// patchReadinessChildSteps is the security-patch canary's route: start, the served order, one
+// child per cluster printing its record, one merge into the manifest, and the finish steps on
+// it. The merge takes the declared projects, since a profile worker refuses a collector run that
+// names none, and an empty file for a cluster with no saved result, since it refuses an empty
+// pair; and the cluster set file the worker writes, which the merge reads to judge 3.3 and name
+// the fleet's notification topic only when its records are every cluster of the run. The child's
+// command takes --config-connector, as the Hermes job's collector run does.
+func patchReadinessChildSteps() string {
+	return "Run the skill's `start` first. " +
+		"Then run `python3 " + patchReadinessCollector + " --delegation-order <project>/<location>/<cluster> ...`, naming every in-scope cluster, " +
+		"and delegate one cluster task per cluster in the order it prints, one cluster a line.\n\n" +
+		"Each cluster task's text: run, as its own command, exactly `" + patchReadinessChildCommand + "`, " +
+		"and end with a one-line reply; the worker returns the record that command prints, starting FLEET_PATCH_RECORD, so never copy it into your reply.\n\n" +
+		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
+		"Run `python3 " + patchReadinessCollector + " --scope-projects <every in-scope cluster's project, comma-separated> --merge-records <project>/<location>/<cluster>=<that child's saved path> ... --cluster-set \"$KA_SCOPE_CLUSTER_SET_FILE\" > " + patchReadinessManifestFile + "`, " +
+		"one pair for each cluster you delegated; that file is the merge's manifest path. " +
+		"A cluster whose report has no `Saved verbatim to` line, or no report, is not inspected: name an empty file, `/dev/null`, for it. " +
+		"Run that merge once. A record it can't read leaves that cluster not inspected: never edit a saved file or run the merge again. " +
+		fleetAuditFinishSteps(securityPatchAudit, "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>", fleetAuditFinishShadow)
+}
+
+var securityPatchCanaryPrompt = "Run the security-patch-orchestrator fleet audit (audit id security-patch-orchestrator) on every cluster the delegate tool lists as in scope.\n\n" +
+	patchReadinessChildSteps()
+
+// The stockout-prevention canary (#10245): the daily stockout prevention and capacity audit in
+// shadow on the fleet-audit profile, beside the Hermes job, on the compliance canary's terms. Its
+// collector (fleet_stockout.py, in the worker image since #10995) splits as drift's does: each
+// child reads its one cluster and prints a sealed record (`--cluster-record`), and the parent,
+// which reaches no cluster, merges the records, each paired with the cluster its child was
+// delegated, into the manifest (`--merge-records`). A project's own reservations are read once,
+// by the one child that carries `--project-reads`: the first cluster the parent delegates in that
+// project. A record that is missing, changed or misnamed leaves its cluster a gate-failed row,
+// and a missing project-reads record leaves only that project's reservation check unevaluated.
+// The merge is not handed the project's whole cluster list (`--cluster-set`, #10284), so it
+// leaves the reservation comparison unevaluated with its own reason. At the Hermes job's time
+// (agents/platform/cron/jobs.json: stockout-prevention, "20 9 * * *") so the two runs see the
+// same fleet.
+const (
+	stockoutAudit          = "stockout-prevention"
+	stockoutCanaryName     = stockoutAudit + builtinCanarySuffix
+	stockoutCanarySchedule = "20 9 * * *"
+	stockoutCollector      = fleetAuditScripts + "fleet_stockout.py"
+	// stockoutManifestFile is where the parent saves the merge's manifest, the one `assemble`
+	// and `finish` read.
+	stockoutManifestFile = "/tmp/manifest-" + stockoutAudit + ".json"
+)
+
+// stockoutChildCommand is the one command a cluster child runs, alone, so the worker returns its
+// stdout record verbatim. Every token is plain once the placeholders are filled: a quote, a
+// variable or a second command would take it off the allowlist (verbatim-results.json, whose
+// entry matches both forms). projectReads adds `--project-reads`, which exactly one child per
+// project carries.
+func stockoutChildCommand(projectReads bool) string {
+	cmd := "python3 " + stockoutCollector + " --cluster-record --project <project> --location <location> --cluster <cluster>"
+	if projectReads {
+		cmd += " --project-reads"
+	}
+	return cmd + " --scope-projects <project> --config-connector"
+}
+
+// stockoutChildSteps is the stockout canary's route: one child per cluster printing its record,
+// the first of each project also reading the project's reservations, one merge into the
+// manifest, and the finish steps on it. The merge takes the declared projects, since a profile
+// worker refuses a collector run that names none, and `/dev/null` for a cluster with no saved
+// result, since it refuses an empty pair; the child's command takes --config-connector, as the
+// Hermes job's collector run does.
+func stockoutChildSteps() string {
+	return "Delegate one cluster task per in-scope cluster. In each project, the first cluster you delegate reads the project's reservations, and no other cluster of that project does.\n\n" +
+		"Each cluster task's text: run, as its own command, exactly `" + stockoutChildCommand(true) + "` for the first cluster you delegate in its project, " +
+		"and exactly `" + stockoutChildCommand(false) + "` for every other cluster, " +
+		"and end with a one-line reply; the worker returns the record that command prints, starting FLEET_STOCKOUT_RECORD, so never copy it into your reply.\n\n" +
+		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
+		"Run `python3 " + stockoutCollector + " --scope-projects <every in-scope cluster's project, comma-separated> --merge-records <project>/<location>/<cluster>=<that child's saved path> ... > " + stockoutManifestFile + "`, " +
+		"one pair for each cluster you delegated; that file is the merge's manifest path. " +
+		"A cluster whose report has no `Saved verbatim to` line, or no report, is not inspected: name an empty file, `/dev/null`, for it. " +
+		"Run that merge once. A record it can't read leaves that cluster not inspected: never edit a saved file or run the merge again. " +
+		fleetAuditFinishSteps(stockoutAudit, "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>", fleetAuditFinishShadow)
+}
+
+var stockoutCanaryPrompt = "Run the stockout-prevention fleet audit (audit id stockout-prevention) on every cluster the delegate tool lists as in scope.\n\n" +
+	stockoutChildSteps()
+
 // builtinSchedules is the install's built-in table.
+// The weekday recap's row is in it only where its findings listener renders (eodReportRows).
+// listing-none-watch-canary is in it only where the incident count reads the proposal listing
+// (listingNoneWatchRows).
 func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
-	return []builtinSchedule{{
+	return append(append([]builtinSchedule{{
 		Name:         complianceAuditCanaryName,
 		Canary:       true,
 		StoredReport: true,
@@ -320,7 +501,27 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Prompt:                obtainabilityAuditCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
-	}, feedbackPromptRow(agent), memoryDreamRow(agent), saRoleWatchRow(agent), onboardingRow()}
+	}, {
+		Name:         securityPatchCanaryName,
+		Canary:       true,
+		StoredReport: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              securityPatchCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                securityPatchCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}, {
+		Name:         stockoutCanaryName,
+		Canary:       true,
+		StoredReport: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              stockoutCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                stockoutCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}, feedbackPromptRow(agent), memoryDreamRow(agent), saRoleWatchRow(agent), onboardingRow()}, eodReportRows(agent)...), listingNoneWatchRows(agent)...)
 }
 
 func ptrInt64(v int64) *int64 { return &v }
@@ -344,9 +545,9 @@ const (
 	// one of its platforms, is left out of the destinations table
 	// (platformagent_schedule_destinations.go).
 	builtinSchedulesReasonDestinationNotHonoured = "DestinationNotHonoured"
-	// builtinSchedulesReasonWithheld: the sa-role-watch row's profile is installed but the
-	// row isn't rendered (withheldSARoleWatchRows), or a withheld row couldn't be removed
-	// (withdrawSARoleWatchRow): the profile couldn't be read or fails a pin, or the
+	// builtinSchedulesReasonWithheld: a pin-gated row's profile is installed but the
+	// row isn't rendered (withheldPinGateRows), or a withheld row couldn't be removed
+	// (withdrawPinGateRows): the profile couldn't be read or fails a pin, or the
 	// PlatformAgent or the operator lacks what the row needs. The message says which.
 	builtinSchedulesReasonWithheld = "BuiltinWithheld"
 )
@@ -446,17 +647,118 @@ const (
 	builtinStoredReportRequired   = "required"
 )
 
+// builtinTriageTermsAnnotation carries a built-in row's triage terms, as
+// builtinTriageTerms.annotation renders them. It is the operator's alone: the builtin admission
+// policy refuses anyone else's create carrying it or update adding, changing or removing it,
+// on any AgentSchedule. a2a/gateway/triage_requests.go reads it (parseTriageTerms), and
+// tests/conformance/fixtures/triage-terms-v1.json holds both sides to one format.
+const builtinTriageTermsAnnotation = "kubeagents.x-k8s.io/triage-terms"
+
+// The bounds on a row's triage terms, the gateway's own (parseTriageTerms): a row outside them
+// would be refused there, so the table may not ship one.
+const (
+	builtinTriageTermsVersion   = 1
+	builtinTriageRunCapMax      = 10
+	builtinTriageEpisodeObjsMax = 50 // a2a/lib TriageRequestsMax
+)
+
+var builtinTriageSourceRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
+
+// builtinTriageTerms are a row's triage terms (builtinSchedule.TriageTerms).
+type builtinTriageTerms struct {
+	Source            string
+	Profile           string
+	Tier              string
+	RunCap            int
+	EpisodeObjectsCap int
+}
+
+// annotation is the terms as builtinTriageTermsAnnotation carries them: one JSON object in a
+// fixed key order, so the same terms always render the same bytes and the operator's
+// byte-for-byte check sees any edit.
+func (t builtinTriageTerms) annotation() string {
+	b, err := json.Marshal(struct {
+		V                 int    `json:"v"`
+		Source            string `json:"source"`
+		Profile           string `json:"profile"`
+		Tier              string `json:"tier"`
+		RunCap            int    `json:"runCap"`
+		EpisodeObjectsCap int    `json:"episodeObjectsCap"`
+	}{builtinTriageTermsVersion, t.Source, t.Profile, t.Tier, t.RunCap, t.EpisodeObjectsCap})
+	if err != nil {
+		panic(err) // strings and ints only: Marshal can't fail
+	}
+	return string(b)
+}
+
+// problem is why the terms fall outside the gateway's bounds, or "" when they are within them.
+func (t builtinTriageTerms) problem() string {
+	switch {
+	case !builtinTriageSourceRE.MatchString(t.Source):
+		return "source is not a source token"
+	case len(validation.IsDNS1123Label(t.Profile)) > 0:
+		return "profile is not a profile name"
+	case t.Tier != agentv1alpha1.AgentProfileTierRead && t.Tier != agentv1alpha1.AgentProfileTierUnattended:
+		return "tier is neither read nor unattended"
+	case t.RunCap < 1 || t.RunCap > builtinTriageRunCapMax:
+		return fmt.Sprintf("runCap %d, want 1 to %d", t.RunCap, builtinTriageRunCapMax)
+	case t.EpisodeObjectsCap < 1 || t.EpisodeObjectsCap > builtinTriageEpisodeObjsMax:
+		return fmt.Sprintf("episodeObjectsCap %d, want 1 to %d", t.EpisodeObjectsCap, builtinTriageEpisodeObjsMax)
+	}
+	return ""
+}
+
+// builtinOwnedAnnotations lists the annotations setBuiltinAnnotations writes (the applied
+// suspend, the stored-report mark and the triage terms), for builtinAnnotationsChanged.
+// Add an annotation there and it goes here too: TestTheOwnedAnnotationsAreWhatTheOperatorWrites
+// fails otherwise. The onboarding note is put back by updateBuiltinSchedule, outside this list.
+var builtinOwnedAnnotations = []string{
+	builtinAppliedSuspendAnnotation,
+	builtinStoredReportAnnotation,
+	builtinTriageTermsAnnotation,
+}
+
+// builtinAnnotationsChanged passes an update that changes one of builtinOwnedAnnotations, in
+// value or presence. An annotation edit doesn't bump metadata.generation, so without it the
+// operator would put the annotation back only on its next unrelated pass; with it, at once,
+// also where no admission policy refuses the edit.
+func builtinAnnotationsChanged() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			for _, key := range builtinOwnedAnnotations {
+				was, wasSet := e.ObjectOld.GetAnnotations()[key]
+				is, isSet := e.ObjectNew.GetAnnotations()[key]
+				if was != is || wasSet != isSet {
+					return true
+				}
+			}
+			return false
+		},
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
 // builtinAnnotationsCurrent reports whether sched carries the operator's annotations for row:
-// the applied suspend value (nil when it kept a directly set one) and the stored-report mark.
+// the applied suspend value (nil when it kept a directly set one), the stored-report mark and
+// the triage terms.
 func builtinAnnotationsCurrent(row builtinSchedule, sched *agentv1alpha1.AgentSchedule, applied *bool) bool {
 	if applied != nil && sched.Annotations[builtinAppliedSuspendAnnotation] != strconv.FormatBool(*applied) {
 		return false
 	}
 	v, ok := sched.Annotations[builtinStoredReportAnnotation]
-	if row.StoredReport {
-		return v == builtinStoredReportRequired
+	if row.StoredReport && v != builtinStoredReportRequired || !row.StoredReport && ok {
+		return false
 	}
-	return !ok
+	terms, has := sched.Annotations[builtinTriageTermsAnnotation]
+	if row.TriageTerms != nil {
+		return has && terms == row.TriageTerms.annotation()
+	}
+	return !has
 }
 
 // setBuiltinAnnotations writes the operator's annotations for row onto sched, leaving every
@@ -472,6 +774,11 @@ func setBuiltinAnnotations(row builtinSchedule, sched *agentv1alpha1.AgentSchedu
 		sched.Annotations[builtinStoredReportAnnotation] = builtinStoredReportRequired
 	} else {
 		delete(sched.Annotations, builtinStoredReportAnnotation)
+	}
+	if row.TriageTerms != nil {
+		sched.Annotations[builtinTriageTermsAnnotation] = row.TriageTerms.annotation()
+	} else {
+		delete(sched.Annotations, builtinTriageTermsAnnotation)
 	}
 	if len(sched.Annotations) == 0 {
 		sched.Annotations = nil
@@ -490,6 +797,16 @@ func desiredBuiltinSpec(agent *agentv1alpha1.PlatformAgent, row builtinSchedule,
 			spec.Parameters = map[string]string{}
 		}
 		spec.Parameters[builtinDryRunParameter] = "true"
+		// A shadow run is never a live finish, whatever its row says.
+		delete(spec.Parameters, builtinReportOnlyParameter)
+	} else if fleetAuditLiveRow(row) {
+		// A live fleet-audit row finishes report-only, and a run that found nothing new posts
+		// nothing, as the Hermes job's scheduled finish answers [SILENT] (#11071).
+		if spec.Parameters == nil {
+			spec.Parameters = map[string]string{}
+		}
+		spec.Parameters[builtinReportOnlyParameter] = "true"
+		spec.Delivery.SilentWhenClean = true
 	}
 	o, overridden := overrideFor(agent, row.Name)
 	switch {
@@ -613,11 +930,11 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 			requeue = d
 		}
 	}
-	gated, withheld := r.withheldSARoleWatchRows(ctx, agent, r.builtinScheduleRows(agent))
-	// A withheld sa-role-watch row is deleted first, before any schedule read or write here
-	// can fail the pass and leave it in place (withdrawSARoleWatchRow, at the top of
+	gated, withheld := r.withheldPinGateRows(ctx, agent, r.builtinScheduleRows(agent))
+	// A withheld pin-gated row is deleted first, before any schedule read or write here
+	// can fail the pass and leave it in place (withdrawPinGateRows, at the top of
 	// Reconcile, has already tried).
-	withdrawn, conflicted, err := r.deleteWithheldSARoleWatchRows(ctx, agent, gated, refused)
+	withdrawn, conflicted, err := r.deleteWithheldPinGateRows(ctx, agent, gated, refused)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -679,7 +996,7 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 			}
 		case owned && sched.DeletionTimestamp == nil && !withdrawn[sched.Name]:
 			// Rendered by the operator, and no longer in the table. A withheld row is
-			// deleteWithheldSARoleWatchRows' alone: it already tried, with a UID precondition,
+			// deleteWithheldPinGateRows' alone: it already tried, with a UID precondition,
 			// and a second delete here would send one without it and repeat a refusal.
 			if err := r.Delete(ctx, sched); err != nil && !apierrors.IsNotFound(err) {
 				if refused("delete", sched.Name, err) {
@@ -707,16 +1024,16 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 	return unattended.onto(agent, builtinSchedulesConditionWithheld(agent, rows, replaced, forbidden, shipped, destinations, withheld)), requeue, nil
 }
 
-// deleteWithheldSARoleWatchRows deletes the operator's own schedule for each SARoleWatchGate
+// deleteWithheldPinGateRows deletes the operator's own schedule for each PinGate
 // row of the table that kept doesn't hold, ahead of every other read and write the renderer
 // makes. A delete refused with a 403 goes to refused and the pass goes on; one that fails its
 // UID precondition (the schedule was replaced since the read) is reported as conflicted, for
 // a requeue soon; any other failure is returned. withdrawn names every such row, whatever
 // became of its delete, so the renderer's own retired-row delete leaves it alone.
-func (r *PlatformAgentReconciler) deleteWithheldSARoleWatchRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, kept []builtinSchedule, refused func(verb, name string, err error) bool) (withdrawn map[string]bool, conflicted bool, err error) {
+func (r *PlatformAgentReconciler) deleteWithheldPinGateRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, kept []builtinSchedule, refused func(verb, name string, err error) bool) (withdrawn map[string]bool, conflicted bool, err error) {
 	withdrawn = map[string]bool{}
 	for _, row := range r.builtinScheduleRows(agent) {
-		if !row.SARoleWatchGate || slices.ContainsFunc(kept, func(k builtinSchedule) bool { return k.Name == row.Name }) {
+		if !row.PinGate || slices.ContainsFunc(kept, func(k builtinSchedule) bool { return k.Name == row.Name }) {
 			continue
 		}
 		withdrawn[row.Name] = true
@@ -748,7 +1065,7 @@ func (r *PlatformAgentReconciler) deleteWithheldSARoleWatchRows(ctx context.Cont
 
 // builtinRefusedWritePrefix opens the condition's entry for a write refused with a 403:
 // "<verb> <name> (". The renderer writes it (builtinRefusedWriteEntry) and
-// saRoleWatchConditionCovers matches it, so the two can't drift apart.
+// pinGateConditionCovers matches it, so the two can't drift apart.
 func builtinRefusedWritePrefix(verb, name string) string {
 	return verb + " " + name + " ("
 }
@@ -782,7 +1099,8 @@ func (r *PlatformAgentReconciler) createBuiltinSchedule(ctx context.Context, age
 }
 
 // updateBuiltinSchedule brings an owned built-in back to its row. Annotations other than
-// builtinAppliedSuspendAnnotation and builtinStoredReportAnnotation (run-now among them) and
+// builtinAppliedSuspendAnnotation, builtinStoredReportAnnotation and builtinTriageTermsAnnotation
+// (run-now among them) and
 // labels other than the origin label are left as they are, except the onboarding first-boot
 // run-now, which it sets once, and the onboarding note (onboardingRunNow).
 func (r *PlatformAgentReconciler) updateBuiltinSchedule(ctx context.Context, agent *agentv1alpha1.PlatformAgent, row builtinSchedule, sched *agentv1alpha1.AgentSchedule) error {
@@ -823,7 +1141,7 @@ func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builti
 	return builtinSchedulesConditionWithheld(agent, rows, replaced, forbidden, shipped, destinations, nil)
 }
 
-// builtinSchedulesConditionWithheld is builtinSchedulesCondition with withheldSARoleWatchRows'
+// builtinSchedulesConditionWithheld is builtinSchedulesCondition with withheldPinGateRows'
 // reasons, ranked after a squatter replaced (builtinSchedulesConditionReasons' order).
 func builtinSchedulesConditionWithheld(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, replaced, forbidden, shipped []string, destinations scheduleDestinationProblems, withheld []string) *metav1.Condition {
 	unknown, refused := builtinOverrideProblems(agent, rows, shipped)

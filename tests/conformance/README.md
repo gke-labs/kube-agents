@@ -284,8 +284,10 @@ suite once at the end: a run that ends red says so and exits non-zero.
    `..._precondition_...` test, which the self-check requires.
 6. Add its row to [invariants.md](invariants.md) at its sorted spot: by
    invariant, then test name. One line, cells separated by `|` with no
-   padding. The self-check holds the file sorted and well-formed, and every
-   test it names must exist.
+   padding. The Test cell is backticked test names separated by `, `,
+   optionally followed by ` (docstring)`, or, when it cites no test, a cell
+   that starts with `—`. The self-check holds the file sorted and well-formed,
+   and every test it names must exist.
 
 ## `chat/` and `chat-ux/` hold data, not tests
 

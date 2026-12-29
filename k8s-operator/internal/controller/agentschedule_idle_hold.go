@@ -18,7 +18,6 @@ package controller
 
 import (
 	"math"
-	"strconv"
 	"strings"
 	"time"
 
@@ -59,6 +58,10 @@ const (
 
 	// idleDay is the length of one of the settings' days.
 	idleDay = 24 * time.Hour
+
+	// idleDaysBase is the radix of the base-10 integer settings, matching
+	// Python's int(raw.strip()) in cron_idle_policy.py.
+	idleDaysBase = 10
 )
 
 // idleSpan is days as a duration, saturating at the longest one: a setting
@@ -71,6 +74,69 @@ func idleSpan(days int) time.Duration {
 		return math.MaxInt64
 	}
 	return time.Duration(days) * idleDay
+}
+
+// parseIdleDays parses a non-negative ASCII base-10 integer matching the
+// spellings Python's int() accepts for decimal config values: surrounding
+// whitespace is trimmed via strings.TrimSpace, an optional leading sign is
+// accepted, and '_' separators are allowed only between ASCII digits (no
+// 0x/0o prefixes). A valid non-negative value past math.MaxInt saturates to
+// math.MaxInt so idleSpan caps it instead of falling back to the default;
+// negative and malformed values return ok == false.
+func parseIdleDays(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	neg := false
+	switch s[0] {
+	case '+':
+		s = s[1:]
+	case '-':
+		neg = true
+		s = s[1:]
+	}
+	if s == "" {
+		return 0, false
+	}
+	val := 0
+	overflow := false
+	prevDigit := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '_' {
+			if !prevDigit {
+				return 0, false
+			}
+			prevDigit = false
+			continue
+		}
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		prevDigit = true
+		d := int(c - '0')
+		if !overflow {
+			if val > (math.MaxInt-d)/idleDaysBase {
+				overflow = true
+			} else {
+				val = val*idleDaysBase + d
+			}
+		}
+	}
+	if !prevDigit {
+		return 0, false
+	}
+	if neg {
+		if !overflow && val == 0 {
+			return 0, true
+		}
+		return 0, false
+	}
+	if overflow {
+		return math.MaxInt, true
+	}
+	return val, true
 }
 
 // idleDays reads one of the hold's settings from spec.deployment.env as the
@@ -91,8 +157,8 @@ func idleDays(agent *agentv1alpha1.PlatformAgent, name string, def int) int {
 	if !found {
 		return def
 	}
-	v, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil || v < 0 {
+	v, ok := parseIdleDays(value)
+	if !ok {
 		return def
 	}
 	return v

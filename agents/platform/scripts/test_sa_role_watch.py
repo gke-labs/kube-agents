@@ -6,9 +6,11 @@ is a real file."""
 import io
 import json
 import os
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -1123,9 +1125,12 @@ class BrokerReadsAnswerFromTheRoutes(unittest.TestCase):
         }
         self.reads = sa_role_watch.BrokerReads("http://broker.invalid:8080/")
 
-        def get(path):
+        def get(path, timeout):
             self.asked.append(path)
+            self.timeouts.append(timeout)
             return self.answers[path]
+
+        self.timeouts: list[float] = []
 
         patcher = patch.object(self.reads, "_get", side_effect=get)
         patcher.start()
@@ -1142,6 +1147,10 @@ class BrokerReadsAnswerFromTheRoutes(unittest.TestCase):
             self.client.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE,
             f"{self.client.SA_ROLE_WATCH_IAM_POLICY_ROUTE}?project={MANAGEMENT}",
         ], self.asked, "the ServiceAccount list is read once and serves the single read too")
+        # Each read is bounded by the watch's own budget for it, not left to the broker.
+        self.assertEqual([
+            sa_role_watch.KUBECTL_TIMEOUT_SECONDS, sa_role_watch.KUBECTL_TIMEOUT_SECONDS, sa_role_watch.POLICY_TIMEOUT_SECONDS,
+        ], self.timeouts)
 
     def test_a_namespace_or_account_the_broker_doesnt_list_is_a_failed_read(self):
         with self.assertRaisesRegex(RuntimeError, "no ServiceAccounts in namespace other"):
@@ -1162,6 +1171,169 @@ class BrokerReadsAnswerFromTheRoutes(unittest.TestCase):
                 patch.object(self.client, "task_credential_headers", return_value={}):
             with self.assertRaisesRegex(RuntimeError, "HTTP 403 for /v1/helpers/sa-role-watch/iam-policy: the project is not one"):
                 reads(["gcloud", "projects", "get-iam-policy", "other", "--format=json"], timeout=1)
+
+
+class StallingBroker:
+    """A broker on 127.0.0.1 that answers the paths in ``answers`` with their
+    JSON and, for any other path, accepts the request and never answers. Each
+    held connection is closed at close() or after HOLD_SECONDS, so a read with
+    no bound ends in a closed connection, which the tests tell apart from a
+    timeout by its message, instead of hanging the suite."""
+
+    HOLD_SECONDS = 10
+
+    def __init__(self, answers=None):
+        self.answers = answers or {}
+        self.released = threading.Event()
+        self.paths: list[str] = []
+        broker = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                line = self.rfile.readline().decode("latin-1")
+                while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+                    pass
+                path = line.split(" ")[1] if line.count(" ") >= 2 else ""
+                broker.paths.append(path)
+                if path not in broker.answers:
+                    broker.released.wait(broker.HOLD_SECONDS)
+                    return
+                body = json.dumps(broker.answers[path]).encode()
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+
+        class Server(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.released.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+#: Short enough that a stall fails fast, long enough for a loopback answer.
+STALL_TIMEOUT = 0.3
+
+
+def broker_answers(client):
+    """The three routes' answers for a clean run, keyed by the path the broker sees."""
+    return {
+        client.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE: {"items": [platform_agent()]},
+        client.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE: {"namespaces": {
+            NAMESPACE: {"items": [{"metadata": {"name": KSA, "annotations": {sa_role_watch.WORKLOAD_IDENTITY_ANNOTATION: AGENT_GSA}}}]},
+            NAMESPACE + "-profiles": {"items": []},
+        }},
+        f"{client.SA_ROLE_WATCH_IAM_POLICY_ROUTE}?project={MANAGEMENT}": read_only_policy(),
+    }
+
+
+class ABrokerThatStopsAnsweringFailsTheRead(unittest.TestCase):
+    """BrokerReads against a broker that accepts and never answers (#11079):
+    each read gives up after its own timeout with a line naming the route,
+    never a value, so the check reports it rather than the run hanging."""
+
+    def setUp(self):
+        import credential_proxy_client as client
+
+        self.client = client
+        for name in ("authorization_headers", "task_credential_headers"):
+            patcher = patch.object(client, name, return_value={})
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def broker(self, answers=None):
+        broker = StallingBroker(answers)
+        self.addCleanup(broker.close)
+        return broker
+
+    def test_each_route_times_out_naming_the_route_and_nothing_else(self):
+        reads = sa_role_watch.BrokerReads(self.broker().url)
+        for argv, route in (
+            (["kubectl", "get", sa_role_watch.PLATFORM_AGENT_RESOURCE, "-n", NAMESPACE, "-o", "json"], self.client.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE),
+            (["kubectl", "get", sa_role_watch.SERVICE_ACCOUNTS_RESOURCE, "-n", NAMESPACE, "-o", "json"], self.client.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE),
+            (["gcloud", "projects", "get-iam-policy", MANAGEMENT, "--format=json"], self.client.SA_ROLE_WATCH_IAM_POLICY_ROUTE),
+        ):
+            with self.subTest(route=route):
+                with self.assertRaises(RuntimeError) as raised:
+                    reads(argv, timeout=STALL_TIMEOUT)
+                self.assertEqual(f"the broker did not answer {route} within {STALL_TIMEOUT:g}s", str(raised.exception))
+                self.assertNotIn(MANAGEMENT, str(raised.exception))
+
+    def test_a_stalled_broker_is_a_failed_check_not_a_quiet_one(self):
+        state = sa_role_watch.empty_state()
+        with patch.multiple(sa_role_watch, KUBECTL_TIMEOUT_SECONDS=STALL_TIMEOUT, POLICY_TIMEOUT_SECONDS=STALL_TIMEOUT):
+            lines = sa_role_watch.evaluate(state, read=sa_role_watch.BrokerReads(self.broker().url), management=MANAGEMENT, ns=NAMESPACE, fleet_scope=False)
+        self.assertEqual(1, len(lines))
+        self.assertTrue(lines[0].startswith(sa_role_watch.CHECK_FAILED_PREFIX), lines)
+        self.assertIn("did not answer", lines[0])
+        self.assertIn("did not answer", state["check_error"])
+
+    def test_a_broker_that_answers_reads_as_before(self):
+        state = sa_role_watch.empty_state()
+        broker = self.broker(broker_answers(self.client))
+        with patch.multiple(sa_role_watch, KUBECTL_TIMEOUT_SECONDS=5, POLICY_TIMEOUT_SECONDS=5):
+            lines = sa_role_watch.evaluate(state, read=sa_role_watch.BrokerReads(broker.url), management=MANAGEMENT, ns=NAMESPACE, fleet_scope=False)
+        self.assertEqual([], lines)
+        self.assertIsNone(state.get("check_error"))
+
+
+#: The real class: ScriptMode stubs sa_role_watch.BrokerReads with the sandbox.
+REAL_BROKER_READS = sa_role_watch.BrokerReads
+
+
+class AStalledBrokerInScriptMode(ScriptMode):
+    """run_script end to end with the real BrokerReads aimed at a stalling
+    broker: the run says the check failed and the store records it failed."""
+
+    def setUp(self):
+        super().setUp()
+        import credential_proxy_client as client
+
+        self.client = client
+        for target, name, value in (
+            (client, "authorization_headers", lambda: {}),
+            (client, "task_credential_headers", lambda path: {}),
+            # The reads a test answers get a bound only a hang reaches; the
+            # policy read, which a test may stall, gets the short one. A
+            # stalled first read is bounded by the kubectl budget, so that
+            # test shortens it itself.
+            (sa_role_watch, "KUBECTL_TIMEOUT_SECONDS", 30),
+            (sa_role_watch, "POLICY_TIMEOUT_SECONDS", STALL_TIMEOUT),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_against(self, answers):
+        broker = StallingBroker(answers)
+        self.addCleanup(broker.close)
+        with patch.object(sa_role_watch, "BrokerReads", lambda url: REAL_BROKER_READS(broker.url)):
+            return self.run_once()
+
+    def test_a_stalled_first_read_is_said_and_recorded_as_failed(self):
+        with patch.object(sa_role_watch, "KUBECTL_TIMEOUT_SECONDS", STALL_TIMEOUT):
+            code, out, _ = self.run_against({})
+        self.assertEqual(0, code)
+        self.assertIn(sa_role_watch.CHECK_FAILED_PREFIX, out)
+        self.assertIn("did not answer", out)
+        self.assertNotIn(sa_role_watch.SILENT_MARKER, out)
+        envelope = json.loads(self.store.latest)
+        self.assertEqual("failed", envelope["outcome"])
+        self.assertFalse(envelope["silent_ok"])
+
+    def test_a_stalled_policy_read_leaves_the_management_project_unread(self):
+        answers = broker_answers(self.client)
+        del answers[f"{self.client.SA_ROLE_WATCH_IAM_POLICY_ROUTE}?project={MANAGEMENT}"]
+        code, _, _ = self.run_against(answers)
+        self.assertEqual(0, code)
+        envelope = json.loads(self.store.latest)
+        self.assertEqual("failed", envelope["outcome"])
+        self.assertIn("management project", envelope["failure"]["detail"])
+        record = json.loads(self.store.records["state-" + self.task])
+        self.assertIn("did not answer", record["project_errors"][MANAGEMENT])
 
 
 if __name__ == "__main__":
