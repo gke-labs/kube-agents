@@ -1854,9 +1854,9 @@ Optional. Absent or empty, the variable is not rendered, the broker serves `proj
 
 ## `spec.platformPersona`
 
-- `profile` — `platform-persona`, the only name the field takes. The operator adds that name to the reader list of the audit-report store, which the credential broker gets as `CREDENTIAL_PROXY_REPORT_PROFILES`, after `fleet-audit` and `platform`. A profile on that list reads every stream of the store ([Request paths](/reference/credential-isolation/#request-paths)). `spec.deployment.env` can't set the variable.
+- `profile` — `platform-persona`, the only name the field takes. The operator adds that name to the reader list of the audit-report store, which the credential broker gets as `CREDENTIAL_PROXY_REPORT_PROFILES`, after `fleet-audit` and `platform`. A profile worker whose task credential names a profile on that list reads every stream of the store ([Request paths](/reference/credential-isolation/#request-paths)). `spec.deployment.env` can't set the variable.
 
-Optional. Absent or empty, the list is `fleet-audit,platform` and nothing rolls. Setting the name rolls the credential broker once. The chart doesn't set this field.
+Optional. Absent or empty, the list is `fleet-audit,platform` and nothing rolls. Setting the name rolls the credential broker once. The chart doesn't set this field and renders no profile of that name; it refuses one in `profiles.custom`. With the field set, an `AgentProfile` named `platform-persona` that you apply yourself is the profile the entry names.
 
 ## `spec.schedules`
 

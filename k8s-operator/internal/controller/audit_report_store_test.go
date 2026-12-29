@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"os"
 	"reflect"
+	"regexp"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -12,6 +14,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -203,25 +206,69 @@ func TestTheReaderListNamesThePlatformPersonaWhenTheFieldNamesIt(t *testing.T) {
 	}
 }
 
+// Values of spec.platformPersona.profile that are not the interim name.
+var notTheInterimName = []string{
+	"attacker-profile",
+	"platform",
+	"fleet-audit",
+	"platform-persona,attacker-profile",
+	"attacker-profile,platform-persona",
+	" platform-persona",
+	"platform-persona ",
+	"Platform-Persona",
+	"platform-persona-2",
+	"*",
+}
+
 // No other value of the field adds a name: the operator compares the value
 // and never copies it, so a CRD that admits more still grants nothing.
 func TestAValueThatIsNotTheInterimNameAddsNothingToTheReaderList(t *testing.T) {
-	for _, value := range []string{
-		"attacker-profile",
-		"platform",
-		"fleet-audit",
-		"platform-persona,attacker-profile",
-		"attacker-profile,platform-persona",
-		" platform-persona",
-		"platform-persona ",
-		"Platform-Persona",
-		"platform-persona-2",
-		"*",
-	} {
+	for _, value := range notTheInterimName {
 		agent := reportStoreAgent("")
 		agent.Spec.PlatformPersona = &agentv1alpha1.PlatformPersonaSpec{Profile: value}
 		if got := renderedReaderList(t, agent); got != "fleet-audit,platform" {
 			t.Errorf("spec.platformPersona.profile %q: the reader list is %q", value, got)
+		}
+	}
+}
+
+// The generated CRD, the file the API server enforces, takes the empty text
+// and the name the operator compares with, and no other value. The name is
+// written in the marker and in platformPersonaProfile; this holds the two
+// together.
+func TestTheCRDTakesOnlyTheInterimNameForThePlatformPersona(t *testing.T) {
+	raw, err := os.ReadFile("../../config/crd/bases/kubeagents.x-k8s.io_platformagents.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var crd map[string]any
+	if err := yaml.Unmarshal(raw, &crd); err != nil {
+		t.Fatal(err)
+	}
+	node := crd["spec"].(map[string]any)["versions"].([]any)[0]
+	for _, key := range []string{"schema", "openAPIV3Schema", "properties", "spec", "properties", "platformPersona", "properties", "profile"} {
+		next, ok := node.(map[string]any)[key]
+		if !ok {
+			t.Fatalf("the CRD has no %q on the way to spec.platformPersona.profile", key)
+		}
+		node = next
+	}
+	pattern, _ := node.(map[string]any)["pattern"].(string)
+	if pattern == "" {
+		t.Fatal("spec.platformPersona.profile has no pattern in the CRD")
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		t.Fatalf("the pattern %q does not compile: %v", pattern, err)
+	}
+	for _, value := range []string{"", platformPersonaProfile} {
+		if !re.MatchString(value) {
+			t.Errorf("the pattern %q refuses %q", pattern, value)
+		}
+	}
+	for _, value := range notTheInterimName {
+		if re.MatchString(value) {
+			t.Errorf("the pattern %q takes %q", pattern, value)
 		}
 	}
 }
