@@ -1348,7 +1348,8 @@ type TuningSpec struct {
 	// `platform` while TASKS is narrower (SessionCapFitted reason
 	// SessionRouteRefused) or its width can't be read, and the next reading
 	// after TASKS is widened engages it; an install already on the session
-	// route keeps its fitted cap. On an existing install, until the operator
+	// route keeps it, fitted, including one with no cap stored whose live
+	// gateway renders it (one from 0.35 to 0.38, before the cap). On an existing install, until the operator
 	// has read the bus's width once, the provision Job waits. On the session route the session
 	// pods also get the read-only cluster view by default; the operator's
 	// A2A_SESSION_CLUSTER_VIEW overrides it ("false" keeps it off). On

@@ -6152,9 +6152,10 @@ func a2aSpecDefaultRoute(agent *agentv1alpha1.PlatformAgent) string {
 }
 
 // resolveA2ADefaultRoute is the route the operator renders: the spec's
-// (a2aSpecDefaultRoute), with two exceptions on the session route, both
-// read off status.effectiveSessionCap, which resolveA2ASessionCap writes
-// from the TASKS stream's live width before anything is rendered.
+// (a2aSpecDefaultRoute), with exceptions on the session route read off
+// status.effectiveSessionCap and the SessionCapFitted condition, which
+// resolveA2ASessionCap writes from the TASKS stream's live width before
+// anything is rendered.
 //
 // A cap below 1 is DefaultRoutePlatform: TASKS has no room for one session's
 // consumers, so a session route would spawn pods that cannot consume.
@@ -6167,14 +6168,14 @@ func a2aSpecDefaultRoute(agent *agentv1alpha1.PlatformAgent) string {
 // provision Job, and a switch refused because TASKS is narrower than
 // maxSessions needs (a2aSessionRouteRefused), and any other pass on a
 // provisioned bus with no cap stored (a2aBusExisted), such as one whose bus
-// answers without TASKS. Only a bus never provisioned renders session with
-// no cap stored: its TASKS will be created at maxSessions' width, and its
-// first pass stores maxSessions. An install already on the session route
-// keeps its stored cap, so none of these takes a live route away. One on it
-// with no cap stored (from 0.35 to 0.38, before the cap; resolveA2ASessionCap
-// reads its gateway) stores a fitted cap like any install on the route, and
-// while its width can't be read stays session as it waits
-// (a2aSessionCapWaitingOnRoute).
+// answers without TASKS. Two cases render session with no cap stored. A bus
+// never provisioned: its TASKS will be created at maxSessions' width, and its
+// first pass stores maxSessions. And an install already on the session route
+// with no cap stored (its live gateway renders it: one from 0.35 to 0.38,
+// before the cap, or one an earlier release rendered there while it waited),
+// while its width can't be read (a2aSessionCapWaitingOnRoute); a reading
+// stores its cap like any install on the route. An install with a stored cap
+// keeps it, so none of these takes a live route away.
 //
 // The gateway's A2A_DEFAULT_ADDRESSEE and the platform agent container's
 // (which the hermes-bridge sidecar copies) all come from here, so the two

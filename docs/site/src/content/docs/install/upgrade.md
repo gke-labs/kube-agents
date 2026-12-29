@@ -1199,7 +1199,7 @@ them.
      -o jsonpath='{.status.conditions[?(@.type=="SessionCapFitted")].reason}'
    ```
 
-   Nothing printed and `status.effectiveSessionCap` equal to `maxSessions`: the switch is done. `WaitingOnBusWidth`: the operator hasn't read the stream yet, and the install stays on `platform` until it has. `StatusFieldPruned`: the PlatformAgent CRD is older than the operator; apply the chart's `crds/` first. `SessionRouteRefused`: `TASKS` is too narrow. The PlatformAgent's Warning event `SessionCapFitted` gives the stream's `max_consumers`, what `maxSessions` needs and the sessions it would fit (`kubectl get events -n <namespace> --field-selector reason=SessionCapFitted`).
+   Nothing printed and `status.effectiveSessionCap` equal to `maxSessions`: the switch is done. `WaitingOnBusWidth`: the operator hasn't read the stream yet, and the install stays on `platform` until it has. `WaitingOnBusWidthOnSessionRoute`: the install was already on the session route, and stays there while the operator reads the stream. `StatusFieldPruned`: the PlatformAgent CRD is older than the operator; apply the chart's `crds/` first. `SessionRouteRefused`: `TASKS` is too narrow. The PlatformAgent's Warning event `SessionCapFitted` gives the stream's `max_consumers`, what `maxSessions` needs and the sessions it would fit (`kubectl get events -n <namespace> --field-selector reason=SessionCapFitted`).
 
 2. Widen `TASKS` one of two ways:
    - On a one-server bus, set `spec.harness.tuning.busReplicas: 3`. The move to three servers recreates `TASKS` at the wider width and keeps its history ([Changing the bus's server count](/operator/platformagent-crd/#changing-the-buss-server-count)).

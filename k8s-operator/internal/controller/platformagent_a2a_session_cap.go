@@ -69,7 +69,13 @@ import (
 // widened the next reading engages the route; nothing here widens it. An
 // install already on the session route (a stored cap of at least 1) is not
 // refused: a later narrow reading fits its cap as below, so the switch's
-// precondition never takes a live route away.
+// precondition never takes a live route away. Nor is one on it with no cap
+// stored (a2aGatewayOnSessionRoute: its live gateway renders the session
+// route, as an install from 0.35 to 0.38, before the cap, or one an earlier
+// release rendered there while it waited): it is fitted like any install on
+// the route, stores maxSessions on a bus answering without TASKS, and while
+// its width can't be read waits on the session route at maxSessions
+// (sessionCapWaitingOnRouteReason), the Job held as below.
 //
 // What a pass that cannot read the width does depends on what it has. With a
 // cap in status it keeps that cap. On a bus never provisioned (neither a
@@ -79,12 +85,12 @@ import (
 // nothing to fit, and a fresh install renders the spec's route from its first
 // pass. Only a provisioned bus with no stored cap whose width can't be read
 // (the monitoring endpoint doesn't answer, or a migration is under way),
-// an existing install's first pass after it opts in, waits: it renders
-// platform, holds the provision Job, and says so in the SessionCapFitted
+// an existing install's first pass after it opts in, waits: off the session
+// route it renders platform (on it, session, above), holds the provision Job, and says so in the SessionCapFitted
 // condition; the reconcile's requeue for the held Job brings the pass that
 // reads it. A bus that answers without TASKS, a stream deleted for
 // recreation or one a restarted server hasn't recovered yet, keeps a stored
-// cap. With nothing stored it stores none either, since the stream may be
+// cap. With nothing stored, off the session route, it stores none either, since the stream may be
 // there and narrower: the install stays on platform (a refusal stands), the
 // Job is not held, so it runs and creates TASKS at maxSessions' width or
 // refuses a stream that turns out to be there and narrower, and the next
@@ -475,8 +481,9 @@ func (r *PlatformAgentReconciler) fitA2ASessionCap(ctx context.Context, agent *a
 	// room for the warm pods beside maxSessions (a2aTasksMaxConsumers).
 	created := a2aWarmSessionsAt(asked, configured)
 	refused := a2aSessionRouteRefused(agent)
-	// On the session route with no cap stored: an install from before the
-	// cap (0.35 to 0.38) whose gateway renders the session route, or one an
+	// On the session route with no cap stored: an install whose live gateway
+	// renders the session route (one from 0.35 to 0.38, before the cap, or
+	// one an earlier release rendered there while it waited), or one an
 	// earlier pass found so and still waits on its first reading. It keeps
 	// the route, fitted like any install on it, never refused.
 	onRoute := stored == nil && !refused &&
