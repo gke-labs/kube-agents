@@ -9738,6 +9738,7 @@ class MCPRouteAdmissionTest(unittest.TestCase):
             credential_proxy.watcher_policy.WATCHER_GCP_PREFIX + "x",
             credential_proxy.watcher_policy.WATCHER_K8S_PREFIX + "api/v1/pods",
             feedback_broker.ROUTE,
+            credential_proxy.release_broker.ROUTE,
             "/v1/chat/slack/api",
             "/v1/chat/api",
             "/v1/chat/a2a/events",
@@ -9756,7 +9757,7 @@ class MCPRouteAdmissionTest(unittest.TestCase):
         # it; each family do_POST dispatches must be in the table.
         for path in (
             "/v1/exec", "/v1/github/refresh", "/v1/forge/refresh",
-            "/v1/vcs/x", feedback_broker.ROUTE, "/v1/chat/x",
+            "/v1/vcs/x", feedback_broker.ROUTE, credential_proxy.release_broker.ROUTE, "/v1/chat/x",
             credential_proxy.API_RELAY_PREFIX, credential_proxy.mcp_policy.MCP_RELAY_PREFIX,
             credential_proxy.watcher_policy.WATCHER_GCP_PREFIX,
             credential_proxy.watcher_policy.WATCHER_K8S_PREFIX,
@@ -14582,6 +14583,7 @@ class ScopeRouteAdmissionTest(unittest.TestCase):
             credential_proxy.watcher_policy.WATCHER_K8S_PREFIX + "api/v1/pods",
             credential_proxy.watcher_policy.PLATFORM_PUBSUB_PREFIX + "x",
             feedback_broker.ROUTE,
+            credential_proxy.release_broker.ROUTE,
             "/v1/chat/api",
             "/v1/chat/a2a/events",
             "/v1/chat/events",
@@ -16546,7 +16548,7 @@ class ExecPodRouteGateTest(unittest.TestCase):
     _HANDLERS = (
         "_handle_api_relay", "_handle_watcher_gcp", "_handle_platform_pubsub", "_handle_watcher_k8s",
         "_handle_mcp_relay", "_handle_slack_post", "_handle_teams_post", "_handle_chat_post",
-        "_handle_forge_refresh", "_handle_vcs_post", "_handle_feedback_post",
+        "_handle_forge_refresh", "_handle_vcs_post", "_handle_feedback_post", "_handle_releases_post",
     )
     _GCP_PATH = credential_proxy.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/x"
     _NOT_SERVED = (
@@ -16570,6 +16572,7 @@ class ExecPodRouteGateTest(unittest.TestCase):
         ("POST", "/v1/github/refresh"),
         ("POST", "/v1/vcs/probe"),
         ("POST", feedback_broker.ROUTE),
+        ("POST", credential_proxy.release_broker.ROUTE),
     )
 
     def setUp(self):

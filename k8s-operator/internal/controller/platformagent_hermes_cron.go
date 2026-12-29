@@ -161,6 +161,7 @@ var hermesCronGates = map[string]hermesCronGate{
 	"upgrade-readiness-weekly-brief":  {replaced: true},
 	"sa-role-watch":                   {replaced: true},
 	"leeway-watch":                    {replaced: true},
+	"self-update-watch":               {replaced: true},
 	// Replaced by the PlatformAgent's ChatDeliveryHealthy condition, not a
 	// built-in row (#5622): the Hermes job watches Hermes-scheduled reports
 	// only, and leaves the roster when the last chat-delivered Hermes job
