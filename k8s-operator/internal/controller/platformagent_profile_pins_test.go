@@ -122,6 +122,9 @@ func pinDocumentEntries(t *testing.T) map[string]map[string]any {
 			"images":      map[string]any{"harness": helpersHarness, "persona": helpersPersona},
 			"scriptsOnly": true, "tools": "none",
 			"scriptPaths": map[string]any{saRoleWatchScript: testSARoleWatchPath, upgradeReadinessWatchScriptForTest: "/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"},
+			// The bus pin's two lists (#11168), empty as the chart renders them: an entry
+			// without them is an older chart's, and its pin is not in force.
+			"scriptBus": []string{}, "scriptBusAllowed": []string{},
 		},
 		fleetAuditProfileName: {
 			"admissionPolicy": true,

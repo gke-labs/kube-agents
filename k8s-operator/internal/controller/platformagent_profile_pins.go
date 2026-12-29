@@ -111,6 +111,7 @@ const (
 	profilePinAgentProfileKind        = "AgentProfile"
 	profilePinImageSuffixName         = "imageSuffix"
 	profilePinPinnedName              = "pinned"
+	profilePinBusAllowedName          = "busAllowed"
 	profilePinParametersName          = "parameters"
 	profilePinHarnessRepositoryName   = "harnessRepository"
 	profilePinPersonaRepositoryName   = "personaRepository"
@@ -182,6 +183,10 @@ const (
 	profilePinHelpersScriptsRule     = `!has(object.spec.scripts) || object.spec.scripts.all(s, !(s.name in variables.pinned) || s.path == variables.pinned[s.name])`
 	profilePinHelpersScriptsOnlyRule = `has(object.spec.scriptsOnly) && object.spec.scriptsOnly == true`
 	profilePinHelpersToolsRule       = `!has(object.spec.tools) || size(object.spec.tools) == 0`
+	// The bus pin (#11168): kube-agents.helpersScriptBusAllowed as the chart renders it, and
+	// the rule that refuses bus on any other script.
+	profilePinHelpersBusAllowedVariable = `[]`
+	profilePinHelpersBusRule            = `!has(object.spec.scripts) || object.spec.scripts.all(s, !(has(s.bus) && s.bus) || s.name in variables.busAllowed)`
 
 	profilePinFleetAuditParametersVariable = `has(object.spec.parameters) ? object.spec.parameters : []`
 	profilePinFleetAuditParametersRule     = `variables.parameters.all(p, p.name in ['dry_run', 'report_only'] && (!has(p.required) || p.required == false)) && variables.parameters.exists(p, p.name == 'dry_run')`
@@ -208,12 +213,14 @@ var (
 	helpersPinPolicyCopy = profilePinPolicyCopy{
 		variables: [][2]string{
 			{profilePinPinnedName, profilePinHelpersPinnedVariable},
+			{profilePinBusAllowedName, profilePinHelpersBusAllowedVariable},
 			{profilePinImageSuffixName, profilePinImageSuffixVariable},
 			{profilePinHarnessImageName, profilePinHarnessImageVariable},
 			{profilePinPersonaImageName, profilePinPersonaImageVariable},
 		},
 		validations: []string{
 			profilePinHelpersScriptsRule,
+			profilePinHelpersBusRule,
 			profilePinHelpersScriptsOnlyRule,
 			profilePinHelpersToolsRule,
 			profilePinHarnessImageRule,
