@@ -435,7 +435,7 @@ class GcloudConfinementTest(unittest.TestCase):
             ["gcloud", "compute", "instances", "list", "--zones=us-central1-a"],
         ):
             with self.subTest(argv=argv):
-                self.assertIn("names several locations", self.refused(argv))
+                self.assertIn("is refused for this task: a profile task for cluster", self.refused(argv))
         project = task_confinement.project_target_from_claims("proj-a")
         confine(["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"], None, project)
 
@@ -451,10 +451,6 @@ class GcloudConfinementTest(unittest.TestCase):
         ):
             with self.subTest(argv=argv):
                 confine(argv, None, zonal)
-        # The recommender's containment admits a zone of a regional target's region, so its
-        # --zones does too.
-        self.assertTrue(task_confinement._single_zone_admitted(
-            ("recommender", "recommendations", "list"), "--zones", "us-central1-b", TARGET))
         for value in (
             "us-central1-b",                  # a sibling zone, which --zone refuses
             "us-central1-a,us-central1-b",    # two zones
@@ -469,15 +465,21 @@ class GcloudConfinementTest(unittest.TestCase):
             "",
         ):
             with self.subTest(value=value):
-                self.assertIn("names several locations", self.refused(
+                self.assertIn("is refused for this task: a profile task for cluster", self.refused(
                     ["gcloud", "compute", "machine-types", "list", f"--zones={value}"], zonal))
         # A second --zones is held on its own.
         self.refused(["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a", "--zones=us-central1-b"],
                      zonal)
-        # A regional target's own location is a region, so no zone passes for a read with no containment.
-        self.refused(["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"])
-        # --regions stays refused, even naming the target's own region.
+        # A regional target's location is a region, so no --zones value passes: not a zone of
+        # it (containment is never consulted), and not the region itself.
+        for value in ("us-central1-a", "us-central1"):
+            with self.subTest(regional=value):
+                self.refused(["gcloud", "compute", "machine-types", "list", f"--zones={value}"])
+        self.refused(["gcloud", "recommender", "recommendations", "list", "--recommender=r",
+                      "--location=us-central1", "--zones=us-central1-a"])
+        # --regions stays refused, even naming the target's own location, zonal or regional.
         self.refused(["gcloud", "compute", "routers", "list", "--regions=us-central1"])
+        self.refused(["gcloud", "compute", "disks", "list", "--regions=us-central1-a"], zonal)
 
     def test_project_less_reads_are_refused(self):
         for argv in (

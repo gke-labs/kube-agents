@@ -14642,8 +14642,8 @@ class A3AClusterTaskReadsAtItsOwnLocation(unittest.TestCase):
     Under a cluster target the broker holds each location a gcloud call names
     to the target's: a location flag, a region positional, a zone or region
     segment of a resource path, and capacity advice's zone policy. A flag that
-    names several locations at once is refused, except a --zones naming one
-    zone that --zone would be admitted for. Two read families may name
+    names several locations at once is refused, except a --zones naming a
+    zonal target's own zone alone. Two read families may name
     one level out by containment: capacity advice the region of a zonal
     cluster, and recommender results a zone of a regional cluster's region.
     Containment needs the public region and zone forms; any other form is
@@ -14685,6 +14685,9 @@ class A3AClusterTaskReadsAtItsOwnLocation(unittest.TestCase):
                 self.refused(["gcloud", "compute", "machine-types", "list", f"--zones={value}"], self.ZONAL)
         # Its own location is a region: --zones names a zone or nothing.
         self.refused(["gcloud", "compute", "machine-types", "list", "--zones=us-central1"], self.REGIONAL)
+        # --regions is never admitted, even naming the target's own location.
+        self.refused(["gcloud", "compute", "disks", "list", "--regions=us-central1-a"], self.ZONAL)
+        self.refused(["gcloud", "compute", "routers", "list", "--regions=us-central1"], self.REGIONAL)
 
     def test_A3_a_cluster_tasks_region_positional_is_its_own_region(self) -> None:
         for target in (self.ZONAL, self.REGIONAL):

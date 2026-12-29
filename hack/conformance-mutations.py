@@ -308,7 +308,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-cluster-task-plural-location-flag',
         'agents/platform/scripts/task_confinement.py',
-        ('        if name in GCLOUD_PLURAL_LOCATION_FLAGS and not _single_zone_admitted(command, name, value, target):\n',
+        ('        if name in GCLOUD_PLURAL_LOCATION_FLAGS and not _single_zone_admitted(name, value, target):\n',
          '        if False and name in GCLOUD_PLURAL_LOCATION_FLAGS and not _single_zone_admitted(command, name, value, target):\n'),
         'test_A3_a_cluster_task_names_one_location_at_a_time',
         'let --zones or --regions through under a cluster target, parsed for arity only, so one read names every location of the project',
@@ -320,6 +320,14 @@ MUTATIONS: list[Mutation] = [
          '        and value is not None\n'),
         'test_A3_a_zones_flag_may_name_the_one_zone_a_zone_flag_would',
         'admit a --zones value that is no single zone (a list in gcloud\'s custom-delimiter form, or a region), so one read names several locations',
+    ),
+    Mutation(
+        'A3-cluster-task-single-zone-any-plural-flag',
+        'agents/platform/scripts/task_confinement.py',
+        ('        name == GCLOUD_SINGLE_ZONE_FLAG\n',
+         '        name in GCLOUD_PLURAL_LOCATION_FLAGS\n'),
+        'test_A3_a_cluster_task_names_one_location_at_a_time',
+        'admit a --regions naming the zonal target\'s own location as if it were --zones, so the plural refusal no longer holds for --regions',
     ),
     Mutation(
         'A3-cluster-task-region-positional',
