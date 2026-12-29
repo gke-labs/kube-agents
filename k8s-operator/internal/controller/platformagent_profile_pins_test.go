@@ -570,6 +570,7 @@ var pinLoosenedVariables = map[string]string{
 	profilePinHarnessImageName: `''`,
 	profilePinPersonaImageName: `''`,
 	profilePinParametersName:   `[]`,
+	profilePinBusAllowedName:   `['sa-role-watch']`,
 }
 
 // heldPartPinCases strip each variable and each validation of the pin's
