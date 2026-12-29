@@ -284,7 +284,7 @@ The chart passes each to the console as an environment variable only when it is 
 
 ### Allow configuration changes
 
-`adminSubjects` lists the token subjects (`sub`) that may change settings through the ingress gateway: saving the repository list, connecting and disconnecting a repository, proposing a pull request, applying a patch, and saving or testing a model. It needs `identityToken`, which is where the subject comes from:
+`adminSubjects` lists the token subjects (`sub`) that may change settings through the ingress gateway: saving the repository list, connecting and disconnecting a repository, proposing a pull request, applying a patch, and saving or testing a model. It needs `identityToken`, which is where the subject comes from, and the chart refuses `adminSubjects` without it:
 
 ```yaml
 webConsole:
@@ -323,7 +323,7 @@ Give the ingress gateway's route a request timeout above 16 minutes: a turn's st
 
 ## Send turns through the A2A gateway
 
-`webConsole.gatewayTurns: true`, off by default, sends the console's turns and reads to the A2A gateway on the bus instead of the agent API. The chart then gives the console no agent API address (`HERMES_URL`) and no `API_SERVER_KEY`. The console refuses a reply into, or a transcript of, the agent's own sessions (event triage and scheduled checks), and its header, the Kubernetes Event Watcher card and the environment report show the agent API's status as not available.
+`webConsole.gatewayTurns: true`, off by default, sends the console's turns and reads to the A2A gateway on the bus instead of the agent API. The chart then gives the console no agent API address (`HERMES_URL`) and no `API_SERVER_KEY`. The console refuses a reply into, or a transcript of, the agent's own sessions (event triage and scheduled checks). It makes no agent API reads: the header, the Kubernetes Event Watcher card, the environment report and the scope roster show the agent API as not available. The scope roster lists only the install's own project and cluster, marked `unavailable`, and no longer lists the projects, clusters and profiles the agent API reports.
 
 ## Access control and privacy
 

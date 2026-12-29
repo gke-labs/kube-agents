@@ -783,7 +783,8 @@ optional `identityToken`, and an optional `signOutUrl` (a path or `https://`
 URL with no `$`, which the page's "Sign out" link opens, carried as
 `GATEWAY_SIGN_OUT_URL`). `adminSubjects`, carried as `GATEWAY_ADMIN_SUBJECTS`
 (a JSON list), names the verified token subjects that may use the
-configuration routes through the ingress gateway. `enforceTokenMaxLifetime`
+configuration routes through the ingress gateway; the render refuses it
+without `identityToken`. `enforceTokenMaxLifetime`
 and `refuseStaleKeys`, both `false` by default, render
 `GATEWAY_ENFORCE_TOKEN_MAX_LIFETIME` and `GATEWAY_REFUSE_STALE_KEYS` only when
 `true`; with `enforceTokenMaxLifetime` the console's `identityToken` also keeps

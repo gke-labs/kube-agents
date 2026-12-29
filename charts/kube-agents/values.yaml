@@ -2851,8 +2851,10 @@ webConsole:
   # (#10221, #10222, #10223). On, the chart gives the console no agent API
   # address (HERMES_URL) and no API_SERVER_KEY, and the console refuses a
   # reply into, or a transcript of, the agent's own sessions (event triage,
-  # scheduled checks); its status, scope and Hermes version reads show as
-  # not available.
+  # scheduled checks). It makes no agent API reads: the header, the event
+  # watcher, the environment report and the scope roster show the agent API
+  # as not available, and the roster lists only the install's own project and
+  # cluster, not the projects, clusters and profiles the agent API reports.
   gatewayTurns: false
   # GET /api/environment and PlatformAgent state: versions, install and
   # last-rollout dates, and counts of nodes, namespaces, pods and controllers
@@ -2921,8 +2923,9 @@ webConsole:
   #   # Optional. The verified token subjects (identityToken below) that may
   #   # use the configuration routes through the ingress gateway: saving
   #   # repositories and models, testing a model, applying a patch and
-  #   # proposing a pull request. At most 64, no "$". Unset, those routes
-  #   # answer 403 on a listed host; a port-forward is not affected.
+  #   # proposing a pull request. At most 64, no "$". Needs identityToken;
+  #   # the render fails without it. Unset, those routes answer 403 on a
+  #   # listed host; a port-forward is not affected.
   #   adminSubjects:
   #     - person@example.com
   #   # Optional, default false. True makes the console refuse a token whose
