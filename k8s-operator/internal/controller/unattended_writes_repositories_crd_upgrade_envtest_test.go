@@ -23,7 +23,11 @@ import (
 
 const (
 	// The rule of `repositories` of an unattended-writes entry in this
-	// release's CRD, as the file has it, and its message.
+	// release's CRD, as the file has it, and its message. The old-value part
+	// of the rule lets a status write pass on Kubernetes 1.32 and earlier for
+	// a list that was stored with a repeat. On the test API server of this
+	// package the test passes without that part too, so this text is what
+	// holds the part here: change it only with a run on 1.32.
 	unattendedRepositoriesRuleBlock = "                            x-kubernetes-validations:\n" +
 		"                              - message: a repository is in the list one time\n" +
 		"                                optionalOldSelf: true\n" +
@@ -71,7 +75,9 @@ func platformAgentCRDBeforeTheRepositoriesRule(t *testing.T) (earlier []byte, fu
 // entry, of the finalizers and of the status passes, and a delete ends. The
 // rule and the pattern hold for each change of the list: a change that keeps
 // the repeat or the host is refused, and a change that makes each item right
-// is stored.
+// is stored. The API server finds the stored list of an entry by the name of
+// the entry: entries in another order pass, and an entry under another name
+// is a new list.
 func TestAListStoredBeforeTheRepositoriesRuleStaysWritableAfterTheCRDGetsIt(t *testing.T) {
 	earlier, full := platformAgentCRDBeforeTheRepositoriesRule(t)
 	crdDir := t.TempDir()
@@ -122,6 +128,17 @@ func TestAListStoredBeforeTheRepositoriesRuleStaysWritableAfterTheCRDGetsIt(t *t
 		if err := c.Create(ctx, withList(tc.name+"-deleted", true, tc.stored...)); err != nil {
 			t.Fatalf("%s: creating the PlatformAgent with a finalizer under the earlier CRD: %v", tc.name, err)
 		}
+	}
+	// One PlatformAgent with two entries: the first holds a repeat.
+	const twoEntries, repeatEntry, otherEntry, renamedEntry = "two-entries", "a", "b", "c"
+	withTwoEntries := unattendedListPlatformAgent(ns, twoEntries, false, &agentv1alpha1.PlatformAgentSchedulesSpec{
+		UnattendedWrites: []agentv1alpha1.AgentScheduleUnattendedWrite{
+			{Name: repeatEntry, SetBy: "admin@example.com", Repositories: []agentv1alpha1.AgentScheduleUnattendedRepository{fleet, fleet}},
+			{Name: otherEntry, SetBy: "admin@example.com", Repositories: []agentv1alpha1.AgentScheduleUnattendedRepository{apps}},
+		},
+	})
+	if err := c.Create(ctx, withTwoEntries); err != nil {
+		t.Fatalf("%s: creating the PlatformAgent under the earlier CRD: %v", twoEntries, err)
 	}
 
 	live := &unstructured.Unstructured{}
@@ -223,5 +240,27 @@ func TestAListStoredBeforeTheRepositoriesRuleStaysWritableAfterTheCRDGetsIt(t *t
 		if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: tc.name + "-deleted"}, &gone); !apierrors.IsNotFound(err) {
 			t.Errorf("%s: the deleted PlatformAgent after its finalizer went: %v, want not found", tc.name, err)
 		}
+	}
+
+	// The stored list of an entry is found by the name of the entry.
+	var both agentv1alpha1.PlatformAgent
+	if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: twoEntries}, &both); err != nil {
+		t.Fatalf("%s: get: %v", twoEntries, err)
+	}
+	entries := both.Spec.Schedules.UnattendedWrites
+	entries[0], entries[1] = entries[1], entries[0]
+	if err := c.Update(ctx, &both); err != nil {
+		t.Errorf("%s: the two entries in the other order, each list as it is stored: %v", twoEntries, err)
+	}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: twoEntries}, &both); err != nil {
+		t.Fatalf("%s: get: %v", twoEntries, err)
+	}
+	for i := range both.Spec.Schedules.UnattendedWrites {
+		if both.Spec.Schedules.UnattendedWrites[i].Name == repeatEntry {
+			both.Spec.Schedules.UnattendedWrites[i].Name = renamedEntry
+		}
+	}
+	if err := c.Update(ctx, &both); !refused(err, unattendedRepositoriesRuleWords) {
+		t.Errorf("%s: the entry with the stored repeat under another name: %v, want a refusal with %q", twoEntries, err, unattendedRepositoriesRuleWords)
 	}
 }

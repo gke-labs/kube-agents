@@ -1923,7 +1923,7 @@ spec:
 
 `host` is the hostname of that forge, in lower case only; write it out also where the forge leaves its host to the provider's default. `path` is the repository's path on that host: two or more segments, such as an organisation and a name. An entry holds at most 32 repositories, and an entry with no list reaches no repository. The list gives no permit in this release.
 
-A repository is in the list one time: the API server refuses a second item with the same forge, the same host and the same path. The rule holds a new list and each change of a list; a list that an update leaves as it is stored passes. It compares the items as written. Two items stay two repositories where they differ only in the case of a letter of the path, in a `.git` at the end of the path, or in the spelling of a host (`github.com` and `www.github.com`).
+A repository is in the list one time: the API server refuses a second item with the same forge, the same host and the same path. The rule applies to a new list and to each change of a list; a list that an update leaves as it is stored passes. It compares the items as written, so it finds no repeat where two items differ only in the case of a letter of the path, in a `.git` at the end of the path, or in the spelling of a host (`github.com` and `www.github.com`).
 
 An entry gives no permit in this release. The operator cuts each entry to the families its built-in takes, and no built-in that ships takes one. So it copies nothing to the schedule's `spec.writes`, and nothing mints a write credential from the list.
 

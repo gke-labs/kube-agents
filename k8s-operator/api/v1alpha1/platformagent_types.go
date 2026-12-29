@@ -251,16 +251,22 @@ type AgentScheduleUnattendedWrite struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
 	SetBy string `json:"setBy"`
+
+	// The rule of Repositories reads the old value. With no old-value part,
+	// the API server of Kubernetes 1.32 and earlier refuses the status write
+	// of an object that holds a list stored with a repeat before the rule.
+	// Keep that part while the chart permits a version below 1.33.
+
 	// Repositories are the repositories the schedule's unattended runs
 	// reach. An entry with no list reaches no repository, and the list gives
 	// no permit in this release. The list is one value: a change of an item
 	// or of the order of the items is a change of the entry, which the
 	// admission policy holds to the account in setBy. A repository is in
 	// the list one time: a second item with the same forge, the same host
-	// and the same path is refused. The rule holds a new list and each
-	// change of a list; a list that an update leaves as it is stored
-	// passes. The items are compared as written. Two items stay two
-	// repositories where they differ only in the case of a letter of the
+	// and the same path is refused. The rule applies to a new list and to
+	// each change of a list; a list that an update leaves as it is stored
+	// passes. The items are compared as written, so the rule finds no
+	// repeat where two items differ only in the case of a letter of the
 	// path, in a .git at the end of the path, or in the spelling of a host
 	// (github.com and www.github.com).
 	// +listType=atomic
