@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -768,6 +769,15 @@ func TestAMigratedScheduleIsAdmittedOnlyWithAClusterTarget(t *testing.T) {
 		{"pinned, a required parameter the import doesn't name", pinned, []agentv1alpha1.AgentProfileParameter{{Name: "namespace", Required: true}}, false, nil, "requires parameter \"namespace\""},
 		{"pinned, an optional parameter unnamed", pinned, []agentv1alpha1.AgentProfileParameter{{Name: "namespace"}}, false, nil, ""},
 		{"pinned, a parameter the profile doesn't declare", pinned, nil, false, map[string]string{"namespace": "x"}, "doesn't declare the schedule's parameter \"namespace\""},
+		{"pinned, its target parameters required, none named (the pin fills them)", pinned, []agentv1alpha1.AgentProfileParameter{{Name: "project", Required: true}, {Name: "location", Required: true}, {Name: "cluster", Required: true}}, false, nil, ""},
+		{"pinned, an empty target value", pinned, nil, false, map[string]string{"project": ""}, "isn't one the gateway takes"},
+		{"pinned, an empty required value", pinned, []agentv1alpha1.AgentProfileParameter{{Name: "namespace", Required: true}}, false, map[string]string{"namespace": ""}, "isn't one the gateway takes"},
+		{"pinned, a value with a slash", pinned, []agentv1alpha1.AgentProfileParameter{{Name: "namespace"}}, false, map[string]string{"namespace": "a/b"}, "isn't one the gateway takes"},
+		{"pinned, its pin value outside the grammar", &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "bad/name"}, nil, false, nil, "pin filled in"},
+		{"pinned, over the parameter cap once the pin fills the target", pinned, manyDeclared(14), false, manyNamed(14), "pin filled in"},
+		{"pinned, its own full target named", pinned, nil, false, full, ""},
+		{"pinned with required target parameters, a partial target named", pinned, []agentv1alpha1.AgentProfileParameter{{Name: "project", Required: true}, {Name: "location", Required: true}, {Name: "cluster", Required: true}}, false, map[string]string{"project": "p1"}, "requires parameter"},
+		{"pinned, a value starting with a dash", pinned, []agentv1alpha1.AgentProfileParameter{{Name: "namespace"}}, false, map[string]string{"namespace": "-x"}, "isn't one the gateway takes"},
 		{"takes a target, all three named, another required one missing", nil, append(slices.Clone(takesTarget), agentv1alpha1.AgentProfileParameter{Name: "namespace", Required: true}), false, full, "requires parameter"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -784,6 +794,16 @@ func TestAMigratedScheduleIsAdmittedOnlyWithAClusterTarget(t *testing.T) {
 			migratedMut(s)
 			s.Spec.Parameters = map[string]string{"project": "p1"}
 		})
+		// A profile that takes a target, named only in part: the parameters
+		// pass, and the run names no cluster.
+		var p agentv1alpha1.AgentProfile
+		if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: "kubeagents-system", Name: "fleet-audit"}, &p); err != nil {
+			t.Fatal(err)
+		}
+		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "project"}, {Name: "location"}, {Name: "cluster"}}
+		if err := f.c.Update(context.Background(), &p); err != nil {
+			t.Fatal(err)
+		}
 		yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
 		f.at(t, hourAt(0, 45))
 		f.at(t, hourAt(1, 0))
@@ -798,4 +818,54 @@ func TestAMigratedScheduleIsAdmittedOnlyWithAClusterTarget(t *testing.T) {
 			t.Fatalf("submitted %d runs with no cluster target", len(f.gw.subs))
 		}
 	})
+}
+
+// The parameter bounds admission copies are the gateway's own (a2a/lib
+// payload.go): the operator can't import it, so the source is read.
+func TestTheMigratedParameterBoundsAreTheGateways(t *testing.T) {
+	src, err := os.ReadFile("../../../a2a/lib/payload.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		fmt.Sprintf("TaskParametersMax        = %d", migratedParamsMax),
+		fmt.Sprintf("TaskParameterValueMaxLen = %d", migratedParamValueMaxLen),
+		"TaskParameterNameRE = regexp.MustCompile(`" + migratedParamNameRE.String() + "`)",
+		"taskParameterValue  = regexp.MustCompile(`" + migratedParamValueRE.String() + "`)",
+	} {
+		if !strings.Contains(string(src), want) {
+			t.Errorf("a2a/lib/payload.go no longer holds %s", want)
+		}
+	}
+}
+
+func manyDeclared(n int) []agentv1alpha1.AgentProfileParameter {
+	out := make([]agentv1alpha1.AgentProfileParameter, n)
+	for i := range out {
+		out[i] = agentv1alpha1.AgentProfileParameter{Name: fmt.Sprintf("p%d", i)}
+	}
+	return out
+}
+
+func manyNamed(n int) map[string]string {
+	out := map[string]string{}
+	for i := range n {
+		out[fmt.Sprintf("p%d", i)] = "v"
+	}
+	return out
+}
+
+// A parameter refusal reads as one, through the reconciler, not as a
+// missing cluster.
+func TestAMigratedParameterRefusalSaysSo(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		migratedMut(s)
+		s.Spec.Parameters = map[string]string{"namespace": "a/b"}
+	})
+	pinFixtureProfile(t, f)
+	f.at(t, hourAt(0, 45))
+	c := acceptedOf(t, f)
+	if c == nil || c.Reason != agentScheduleReasonProfileDisallowed || !strings.Contains(c.Message, "the gateway would refuse a migrated run's parameters") || strings.Contains(c.Message, "must name a cluster") {
+		t.Fatalf("Accepted = %+v, want the parameters refusal", c)
+	}
 }
