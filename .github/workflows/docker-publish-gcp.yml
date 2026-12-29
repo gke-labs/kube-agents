@@ -25,6 +25,7 @@ concurrency:
 jobs:
   publish-gcp:
     runs-on: ubuntu-latest
+    timeout-minutes: 240
     if: github.repository == 'gke-labs/kube-agents'
     permissions:
       contents: read
@@ -39,19 +40,10 @@ jobs:
         run: cat tags.env >> "$GITHUB_ENV"
 
       - name: Authenticate to Google Cloud
-        id: auth
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
-          token_format: access_token
           workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
           service_account: github-actions@kube-agents-prow.iam.gserviceaccount.com
-
-      - name: Log in to Google Artifact Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: us-docker.pkg.dev
-          username: oauth2accesstoken
-          password: ${{ steps.auth.outputs.access_token }}
 
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
@@ -71,17 +63,9 @@ jobs:
           DIGEST=$(gcloud artifacts docker images describe "$GCP_REGISTRY/platform-agent:$GITHUB_SHA" --format="value(image_summary.digest)")
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
-      # replay-proxy, pubsub-platform and gke-stockout-investigator get their
-      # `:latest` from the `latest` job below; the other five images get it
-      # from their Cloud Build config, as a build cache.
-      - name: Build and Push Replay Proxy (GCP Cloud Build)
-        id: gcp-replay-proxy
-        run: |
-          .github/scripts/cloud_build_submit.sh examples/inference-replay/replay-proxy \
-            --tag="$GCP_REGISTRY/replay-proxy:$GITHUB_SHA"
-          DIGEST=$(gcloud artifacts docker images describe "$GCP_REGISTRY/replay-proxy:$GITHUB_SHA" --format="value(image_summary.digest)")
-          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-
+      # pubsub-platform and gke-stockout-investigator get their `:latest` from
+      # the `latest` job below; the other five images get it from their Cloud
+      # Build config, as a build cache.
       - name: Build and Push Credential Sidecar (GCP Cloud Build)
         id: gcp-credential-proxy
         run: |
@@ -141,22 +125,18 @@ jobs:
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      # Refresh the registry login just before signing (#6447). cosign is the
-      # only reader of the docker login above (every push happens inside
-      # Cloud Build, and tags go through gcloud), and that login holds a
-      # one-hour access token. When the builds run long, signing starts after
-      # it has expired: signing fails UNAUTHORIZED and the remaining images
-      # stay unsigned. gcloud itself is unaffected, because it reads the auth
-      # step's credentials file, which refreshes; so log docker in again with a
-      # token gcloud mints now. The token goes over stdin, never into argv or
-      # the log.
-      - name: Refresh the registry login for signing
+      # Log docker in right before signing (#6447). cosign is the only reader of
+      # the docker login (every push happens inside Cloud Build, and tags go
+      # through gcloud), and an access token lasts one hour. Logging in here
+      # rather than at job start keeps the token fresh even after long builds;
+      # gcloud reads the auth step's credentials file, which refreshes on its
+      # own. The token goes over stdin, never into argv or the log.
+      - name: Log in to Google Artifact Registry for signing
         run: gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin https://us-docker.pkg.dev
 
       - name: Sign the images
         env:
           PLATFORM_DIGEST: ${{ steps.gcp-platform.outputs.digest }}
-          REPLAY_PROXY_DIGEST: ${{ steps.gcp-replay-proxy.outputs.digest }}
           CREDENTIAL_PROXY_DIGEST: ${{ steps.gcp-credential-proxy.outputs.digest }}
           KUBE_PROXY_DIGEST: ${{ steps.gcp-kube-proxy.outputs.digest }}
           GITHUB_TOKEN_MINTER_DIGEST: ${{ steps.gcp-github-token-minter.outputs.digest }}
@@ -165,7 +145,6 @@ jobs:
           STOCKOUT_INVESTIGATOR_DIGEST: ${{ steps.gcp-stockout-investigator.outputs.digest }}
         run: |
           .github/scripts/cosign_retry.sh cosign sign --yes "$GCP_REGISTRY/platform-agent@$PLATFORM_DIGEST"
-          .github/scripts/cosign_retry.sh cosign sign --yes "$GCP_REGISTRY/replay-proxy@$REPLAY_PROXY_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$GCP_REGISTRY/credential-proxy@$CREDENTIAL_PROXY_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$GCP_REGISTRY/kube-proxy@$KUBE_PROXY_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$GCP_REGISTRY/github-token-minter@$GITHUB_TOKEN_MINTER_DIGEST"
@@ -173,7 +152,7 @@ jobs:
           .github/scripts/cosign_retry.sh cosign sign --yes "$GCP_REGISTRY/pubsub-platform@$PUBSUB_PLATFORM_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$GCP_REGISTRY/gke-stockout-investigator@$STOCKOUT_INVESTIGATOR_DIGEST"
 
-  # Points `:latest` of the three images that the builds above push by commit
+  # Points `:latest` of the two images that the builds above push by commit
   # SHA alone at the head of `main` (#8791). Two publish runs used to move
   # those tags from their build steps at once, and one failed with
   # ALREADY_EXISTS or NOT_FOUND. Whole runs now go one at a time too (the
@@ -194,6 +173,7 @@ jobs:
     needs: publish-gcp
     if: ${{ !cancelled() && github.repository == 'gke-labs/kube-agents' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     concurrency:
       group: ${{ github.workflow }}-latest
       queue: max
@@ -221,7 +201,7 @@ jobs:
             exit 0
           fi
           echo "The head of main is ${head}; this run built ${GITHUB_SHA}."
-          for image in replay-proxy pubsub-platform gke-stockout-investigator; do
+          for image in pubsub-platform gke-stockout-investigator; do
             # Only a missing image means the head has no such image yet; any other error fails the
             # step. gcloud says "Image not found." (docker_util.py); NOT_FOUND covers the API's own word.
             if ! error="$(gcloud artifacts docker images describe "$GCP_REGISTRY/$image:$head" --format="value(image_summary.digest)" 2>&1 > /dev/null)"; then

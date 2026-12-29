@@ -169,7 +169,7 @@ Two more stacks add to the total:
 A fleet of 60 clusters, 3,000 nodes, 3,900 controllers and 30,000 pods is on the `fleet` tier.
 The cluster, controller and pod counts each land in that column, the pod count on its lower
 edge. The node count alone is `medium`, and at about 500 pods a cluster the largest-cluster row
-is `small`.
+is `small`. With 1,680 node pools, 28 a cluster, the node-pool row is `fleet` too.
 
 Under `sizingProfile: auto`, the installer's default, the operator moves to its own `fleet`
 row at 25 clusters. The [`sizingProfile` table](/operator/platformagent-crd/#specdeployment)
@@ -213,9 +213,32 @@ table above means there:
   proxy's 8 GiB is the largest declared; raising `limits.ephemeral-storage` past 10 GiB leaves
   the pod unschedulable.
 
-Billed capacity for the fleet column is about 7 vCPU and 23 GiB, plus 328 GiB of `pd-balanced`
-(modeled, without bursting). At `us-central1` list prices that is about $400 to $500 a month
-including the cluster fee; modeled, so check the pricing calculator against your region.
+Under `sizingProfile: auto`, what Autopilot bills follows the tier the install runs at. The
+table sums the declared requests of the stack in [the pod table](#what-each-pod-needs), without
+the A2A stack, at each tier. The tiers differ in the requests of the credential proxy, the
+`agent-api-auth` sidecar and the shell sandbox.
+
+| Tier under `auto` | Declared requests (vCPU / GiB) | A month (modeled) |
+| ----------------- | ------------------------------ | ----------------- |
+| `small`           | 4.306 / 12.875                 | about $260        |
+| `medium`          | 4.956 / 18                     | about $300        |
+| `fleet`           | 7.956 / 26                     | about $425        |
+
+The month is 730 hours at `us-central1` list prices for general-purpose Pods and includes the
+cluster fee. Autopilot bills more than the declared sum where the rules above raise a request.
+With Pod bursting that is LiteLLM, whose CPU request rises to about 0.315 vCPU a replica: about
+0.43 vCPU and $14 a month on every row. Without bursting, the per-pod minimums raise the smaller
+pods too.
+
+The month leaves out storage. The persistent disks are in the pod table's last column. Autopilot
+bills the requested ephemeral storage as well, under $5 a month for this stack. While the
+operator rolls the proxy under `auto`, a second proxy pod runs beside the first and is billed for
+those minutes.
+
+The fleet column of the pod table is the example values file plus the one field it cannot set,
+not the `auto` row. It bills about 7 vCPU and 23 GiB, plus 328 GiB of `pd-balanced`: about $400
+to $500 a month with the cluster fee. Every figure here is modeled, so check the pricing
+calculator against your region.
 
 ### Option B: GKE Standard
 
@@ -254,7 +277,7 @@ the namespace's `ResourceQuota` (including the broker's surge pod) and `LimitRan
 allocatable capacity. It rolls back a `Pending` surge pod past two minutes with `SizingCappedByQuota` (`SurgeUnschedulable`) while keeping the running pod active. Explicit profiles (`small`, `medium`, `fleet`) bypass this quota and `LimitRange` gate and apply the selected row directly; ensure the namespace has headroom for the raised Autopilot gateway and shell requests before upgrading on an explicit `medium` or `fleet` profile.
 
 A Standard pool still needs nodes that fit the `fleet` row's 4 vCPU proxy
-request (`e2-standard-8` or larger) before load or count reaches `fleet` (`medium`'s 1 vCPU request fits an `e2-standard-4`). A `LimitRange` whose `max`, per container or per pod, is below a row's figure holds
+request (`e2-standard-8` or larger) before load or count reaches `fleet` (`medium`'s 1 vCPU request fits an `e2-standard-4`). Under `auto` a roll of the proxy runs two proxy pods until the new one is ready, so the pool needs room for a second request of that size, 4 vCPU and 8 GiB at `fleet`. A `LimitRange` whose `max`, per container or per pod, is below a row's figure holds
 the tier at the row it admits, and the CR's `SizingCappedByQuota` condition names it.
 
 | Pool             | Shape (modeled)                                                                            | Carries                                                              |
@@ -305,6 +328,32 @@ expansion. `standard-rwo` and `standard` do on GKE. Where a class doesn't, the
 claim holds no session stores and stays at `size` or the default. A namespace
 `requests.storage` quota counts the raised agent claim, and the chart's quota preflight
 counts it the same way.
+
+## Single-install limits
+
+Beyond pod and volume sizing, one PlatformAgent installation has hard CRD, runtime, and Kubernetes
+object caps. Full field semantics live on the [PlatformAgent CRD](/operator/platformagent-crd/) and
+[PlatformAgent fields](/operator/platformagent-fields/#spec) pages.
+
+| Surface                                          | Limit                                          | Behaviour at the cap                                                                                                                                              |
+| ------------------------------------------------ | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `spec.integration.repositories`                  | 2,000 entries (at most one `role: gitops`)     | Refused by CRD validation; see [`spec.integration.repositories`](/operator/platformagent-crd/#specintegrationrepositories)                                        |
+| `spec.schedules.unattendedWrites[].repositories` | 32 entries per schedule entry (64 entries max) | Refused by CRD validation; see [Unattended writes of a schedule](/operator/platformagent-crd/#unattended-writes-of-a-schedule)                                    |
+| `spec.scope.maxProjects`                         | Default 100, range 1 to 5,000                  | Counts the management project too; extra projects read `over-cap` with existing profiles kept and none created                                                    |
+| Explicit lists under `spec.scope`                | 100 entries per list                           | Covers `projects`, `folders`, `organizations`, `sharedVpcHosts`, `metricsScopes`, and `exclude` lists; see [`spec.scope`](/operator/platformagent-crd/#specscope) |
+| Cluster Agent profile creation rate              | 100 profiles per reconcile run (default)       | Set by `BOOTSTRAP_MAX_CREATES_PER_TICK` in `platformAgent.deployment.env` (CR: `spec.deployment.env`); remaining clusters wait for later hourly runs              |
+| Pull request conversation reads                  | 1,000 comments per pull request                | Threads past the ceiling return truncated and the sweep holds rather than acting on a partial conversation                                                        |
+| Fleet-sized ConfigMaps                           | 1 MiB data, 256 KiB annotations (Kubernetes)   | Bounds `<agent>-a2a-dispatch`, `<agent>-a2a-profile-names`, and each token-minter shard                                                                           |
+
+Use folder, organization, Shared VPC host, or Metrics Scope selectors instead of hand-listing more
+than 100 projects, and raise `spec.scope.maxProjects` to match the resolved project count. Each
+ConfigMap is individually capped at Kubernetes' 1 MiB data limit (and 256 KiB of annotations).
+Token-minter policies shard across `github-token-minter-config` and `-1` to `-8`, while the
+single-object `<agent>-a2a-dispatch` and `<agent>-a2a-profile-names` ConfigMaps grow with the
+`AgentProfile` count.
+
+When an estate approaches these single-install caps, split it across multiple kube-agents installs
+by environment, region, or line of business rather than pushing one installation past them.
 
 ## The fleet values file
 

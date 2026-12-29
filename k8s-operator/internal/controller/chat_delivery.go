@@ -201,7 +201,7 @@ func chatDeliveryCondition(schedules []agentv1alpha1.AgentSchedule) *metav1.Cond
 	}
 }
 
-// ChatDeliveryPoller writes each PlatformAgent's ChatDeliveryHealthy
+// ChatDeliveryPoller writes the cluster's active PlatformAgent's ChatDeliveryHealthy
 // condition from its namespace's AgentSchedules, on the usage poller's
 // cadence, on the leader only. It emits a Warning when the condition turns
 // False and a Normal when it recovers from False.

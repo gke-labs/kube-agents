@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io/fs"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -66,13 +67,18 @@ func ConfiguredRepoShadows() ([]RepoShadow, error) {
 	return out, nil
 }
 
+// brokerSCPRemote is repo_ref.SCP_REMOTE_RE, the broker's scp-like remote,
+// [user@]host:path: the user part, which may hold a colon, comes off before
+// the host is cut at the next colon.
+var brokerSCPRemote = regexp.MustCompile(`^(?:[^/@]+@)?([^/:]+):(.+)$`)
+
 // repoShadow reads one entry's host and path as loosely as any spelling the
 // broker might key: a URL of any scheme (userinfo, port, query and fragment
-// ignored), an scp remote (user@host:path), a schemeless path whose first
-// segment is a known host, or a bare path, which a github entry keys under
-// the install's GitHub host. The entry is trimmed as the broker's str.strip()
-// trims it (pythonStrip). Anything it can't read is {"", ""}, a shadow of
-// every repository.
+// ignored), an scp remote ([user@]host:path, read as the broker reads it), a
+// schemeless path whose first segment is a known host, or a bare path, which
+// a github entry keys under the install's GitHub host. The entry is trimmed
+// as the broker's str.strip() trims it (pythonStrip). Anything it can't read
+// is {"", ""}, a shadow of every repository.
 func repoShadow(repoType, rawURL, installHost string) RepoShadow {
 	text := pythonStrip(rawURL)
 	if text == "" || !isASCII(text) {
@@ -87,6 +93,10 @@ func repoShadow(repoType, rawURL, installHost string) RepoShadow {
 		}
 		host, path = u.Hostname(), u.Path
 	case strings.Contains(text, ":"):
+		if m := brokerSCPRemote.FindStringSubmatch(text); m != nil {
+			host, path = m[1], m[2]
+			break
+		}
 		before, after, _ := strings.Cut(text, ":")
 		if _, h, ok := strings.Cut(before, "@"); ok {
 			before = h
@@ -100,14 +110,19 @@ func repoShadow(repoType, rawURL, installHost string) RepoShadow {
 			host = installHost
 		}
 	}
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	path = strings.ToLower(strings.Trim(path, "/"))
+	rawHost := strings.ToLower(host)
+	host = strings.TrimSuffix(rawHost, ".")
+	path = strings.Trim(path, "/")
 	if name := strings.TrimSuffix(path, ".git"); name != path && name != "" {
 		path = strings.Trim(name, "/")
 	}
 	if path == "" {
 		return RepoShadow{}
 	}
+	if rawHost == azureDevOpsCanonicalHost || (rawHost != "" && pythonStrip(repoType) == azureDevOpsRepoType) {
+		path = normalizeAzureDevOpsGitPath(path)
+	}
+	path = strings.ToLower(path)
 	return RepoShadow{Host: host, Path: path}
 }
 

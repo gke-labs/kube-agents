@@ -16,6 +16,8 @@ Install kube-agents in read-only mode on GKE in one guided command (`install.sh`
 
 **Optional GitOps PR setup:** To let the agent open pull requests (`submit-suggestion`) on GitHub, supply a GitHub App and `.pem` key via `--github-pem-path` (imported into Cloud KMS) or pre-provision the key ahead of time — see [Prerequisites](/install/prerequisites/#gitops-repo--github-token-minter-for-submit-suggestion) and [Token minter](/deploy/token-minter/). For GitHub Enterprise Server, add `--gitops-host` (see [INSTALL.md](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md#github-enterprise-server)). For [GitLab](/install/gitlab/) or [Bitbucket](/install/bitbucket/), an access token is enough (no GitHub App or KMS key).
 
+For multi-cluster or enterprise estates, review [single-install limits](/deploy/fleet-sizing/#single-install-limits) before sizing a deployment.
+
 </Aside>
 
 ## Run the interactive installer
@@ -25,18 +27,26 @@ Install kube-agents in read-only mode on GKE in one guided command (`install.sh`
   or an AI coding assistant without cloning the repository first.
 </Aside>
 
-Run the release-pinned installer (substituting `<RELEASE_VERSION>` with the desired release tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases), for example `0.19.0`; a GitLab install needs `0.9.0` or later, a Bitbucket install `0.29.0` or later):
+Run the installer for the latest published release:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash
+curl -fsSL https://kubeagents.dev/install.sh | bash
 ```
 
-The interactive installer detects your active `gcloud` context and walks you through project selection, existing vs. new cluster choice, chat integrations, and model provider credentials. When running the release-pinned installer, the baked release version is used automatically.
-
-For headless environments, CI/CD pipelines, or automated setups without a TTY, pass `--non-interactive` and flags:
+To pin a release tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases), set `KUBE_AGENTS_VERSION` before `bash`. The bootstrapper downloads and runs that revision's `install.sh` directly. Release tags have no `v` prefix (for example, `0.61.0`; a GitLab install needs `0.9.0` or later, and a Bitbucket install needs `0.29.0` or later):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash -s -- \
+curl -fsSL https://kubeagents.dev/install.sh | KUBE_AGENTS_VERSION=<RELEASE_VERSION> bash
+```
+
+You can also pass a 40-character commit SHA for a non-release commit, provided you [build and push its images](/deploy/docker-images/#local-builds) and pass `bash -s -- --registry-prefix=<REGISTRY>` (GHCR carries release images, not `main` commits).
+
+The interactive installer detects your active `gcloud` context and walks you through project selection, existing vs. new cluster choice, chat integrations, and model provider credentials.
+
+For headless environments, CI/CD pipelines, or automated setups without a TTY, pass `--non-interactive` and flags (set `KUBE_AGENTS_VERSION=<RELEASE_VERSION>` before `bash` to pin a release):
+
+```bash
+curl -fsSL https://kubeagents.dev/install.sh | bash -s -- \
   --non-interactive \
   --gcp-project-id="my-gcp-project" \
   --gke-cluster-name="platform-agent-host" \
@@ -104,13 +114,13 @@ Only run the real install after I say yes.
      `main` without `--branch`, `install.sh` defaults to your local `HEAD`
      commit SHA and requires images built from that commit in the registry the
      install pulls from. GHCR carries releases, not `main` commits, so [build
-     the images](/deploy/docker-images/#local-builds) from your
-     checkout and pass `--registry-prefix` for the registry that holds them. Do
-     not install an older release from a `main` checkout: manifests and CRD
-     schemas on `main` evolve continuously and are incompatible with older
-     release images. The installer's `verify_local_source_ref` checks revision
-     alignment and blocks mismatched combinations. For local script development
-     with uncommitted or unverified changes, pass `--allow-unverified-source`.
+     the images](/deploy/docker-images/#local-builds) from your checkout and
+     pass `--registry-prefix` for the registry that holds them. Do not install
+     an older release from a `main` checkout: manifests and CRD schemas on
+     `main` evolve continuously and are incompatible with older release images.
+     The installer's `verify_local_source_ref` checks revision alignment and
+     blocks mismatched combinations. For local script development with
+     uncommitted or unverified changes, pass `--allow-unverified-source`.
    </Aside>
 
 3. **Configure Google Chat** (only if you enabled the Google Chat integration). In the [Chat API console](https://console.cloud.google.com/apis/api/chat.googleapis.com), point the bot's Pub/Sub connection at the created topic (`projects/<CHAT_PROJECT_ID>/topics/<CHAT_TOPIC_NAME>`, where `<CHAT_PROJECT_ID>` is `<PROJECT_ID>` unless you set `--chat-project-id`). The installer prints the exact topic name and step-by-step instructions when it finishes.

@@ -172,11 +172,9 @@ func TestTriageQuoteBreaksFencesAndBluntsTokens(t *testing.T) {
 	}
 }
 
-// The token check's verdict holds whatever form a token takes. Run with a
-// placeholder token of the test's own, never a real one: a form equal to the
-// token under NFKC, a default-ignorable between its characters, a combining
-// mark after any of them, or a cut anywhere through it, and no output's
-// normalised view spells the token.
+// The token check's verdict holds under equivalent forms of a placeholder
+// token of the test's own, never a real one: no output's normalised view
+// spells the token.
 func TestTriageDefangHoldsItsVerdictUnderEquivalentForms(t *testing.T) {
 	placeholder := []triageToken{{regexp.MustCompile(`(?i)<\|zzplaceholder\|>`), "[PLACEHOLDER]"}}
 	spells := func(out string) bool {
@@ -198,8 +196,7 @@ func TestTriageDefangHoldsItsVerdictUnderEquivalentForms(t *testing.T) {
 		forms = append(forms, string(f))
 	}
 	forms = append(forms, strings.Map(wide, base))
-	// A default-ignorable, and a combining mark, after each character, in
-	// both the plain and the fullwidth spelling.
+	// A character the view drops after each character, in both spellings.
 	marks := []rune{'\u200b', '\u2060', '\u00ad', '\u0301', '\u0307', '\u0338', '\u0327', '\u20d2'}
 	for _, spelling := range []string{base, strings.Map(wide, base)} {
 		srs := []rune(spelling)
@@ -229,14 +226,32 @@ func TestTriageDefangHoldsItsVerdictUnderEquivalentForms(t *testing.T) {
 	}
 }
 
+// testDropped is the dropped set's assigned members read from the runtime's
+// own Unicode tables, not the table under test: the six categories, the listed code point,
+// and Default_Ignorable_Code_Point as UCD derives it, whose additions beyond
+// those categories are exactly Other_Default_Ignorable_Code_Point
+// (Variation_Selector is all Mn).
+func testDropped(c rune) bool {
+	return c == 0x2800 || unicode.In(c, unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc, unicode.Co,
+		unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
+}
+
+// testUnassigned reports a code point in no category of the runtime's: Go's
+// unicode.C also holds unassigned code points, so assigned is named by the
+// other categories and C's assigned subcategories.
+func testUnassigned(c rune) bool {
+	return !unicode.In(c, unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Z,
+		unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs)
+}
+
 // testTokenView is the tests' own view, independent of the code under test:
-// each character decomposed for compatibility, every Mn, Me, Mc, Cf and Cc
-// code point dropped by the runtime's own categories, composed again.
+// each character decomposed for compatibility, every code point testDropped
+// names dropped, composed again.
 func testTokenView(s string) string {
 	var b strings.Builder
 	for _, r := range s {
 		d := strings.Map(func(c rune) rune {
-			if unicode.In(c, unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc) {
+			if testDropped(c) || testUnassigned(c) {
 				return -1
 			}
 			return c
@@ -265,8 +280,21 @@ func TestTriageViewTableIsTheSharedTable(t *testing.T) {
 		t.Fatalf("%d ranges and %d code points, want %d and %d", len(triageViewDropped), n, triageViewTableRanges, triageViewTableRunes)
 	}
 	for r := rune(0); r <= unicode.MaxRune; r++ {
-		if unicode.In(r, unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc) && !triageViewDroppedRune(r) {
+		if testDropped(r) && !triageViewDroppedRune(r) {
 			t.Fatalf("U+%04X: Unicode added a member: regenerate the table", r)
+		}
+		// A table member the runtime assigns outside the categories and the
+		// property fails at any version: at the table's own it is a bad
+		// table, and under a newer Unicode it is a character the table
+		// still drops as unassigned, so the table needs regenerating.
+		if triageViewDroppedRune(r) && !testDropped(r) && !testUnassigned(r) {
+			t.Fatalf("U+%04X is in the table but the runtime assigns it outside the categories and the property: regenerate the table", r)
+		}
+		// At the table's own Unicode version every unassigned code point is
+		// in the table too (an older runtime counts later assignments as
+		// unassigned, so this half waits for the version).
+		if unicode.Version == triageViewTableUnicode && testUnassigned(r) && !triageViewDroppedRune(r) {
+			t.Fatalf("U+%04X is unassigned and not in the table", r)
 		}
 	}
 }
@@ -319,14 +347,30 @@ func TestTriageTokenSpanKeepsTheRestOfTheValue(t *testing.T) {
 // The view is linear: a long value of droppable characters, and a long value
 // with many tokens, both finish well under a second.
 func TestTriageTokenViewIsLinear(t *testing.T) {
-	for name, v := range map[string]string{
-		"all droppable": strings.Repeat("\u0301\u200b\u0903", 40000),
-		"many tokens":   strings.Repeat("<|im_start|>a", 20000),
+	// The ratio of two sizes, not a wall-clock bound: a shared or -race
+	// runner is several times slower than a laptop, but it is so at both
+	// sizes. Linear work grows about 4x from n to 4n, quadratic about 16x.
+	best := func(v string) time.Duration {
+		var d time.Duration
+		for i := range 3 {
+			start := time.Now()
+			triageBluntFolded(v)
+			if e := time.Since(start); i == 0 || e < d {
+				d = e
+			}
+		}
+		return d
+	}
+	for name, unit := range map[string]string{
+		"all droppable": "\u0301\u200b\u0903",
+		"many tokens":   "<|im_start|>a",
 	} {
-		start := time.Now()
-		triageBluntFolded(v)
-		if d := time.Since(start); d > 2*time.Second {
-			t.Errorf("%s: %v for %d bytes", name, d, len(v))
+		small, large := best(strings.Repeat(unit, 5000)), best(strings.Repeat(unit, 20000))
+		if small <= 0 {
+			small = time.Microsecond
+		}
+		if r := float64(large) / float64(small); r > 9 {
+			t.Errorf("%s: %v at n, %v at 4n (%.1fx); want about 4x", name, small, large, r)
 		}
 	}
 }
@@ -337,5 +381,69 @@ func TestTriageQuoteReplacesAControlSplitTokenWhole(t *testing.T) {
 	placeholder := []triageToken{{regexp.MustCompile(`(?i)<\|zzplaceholder\|>`), "[PLACEHOLDER]"}}
 	if got := triageBluntFoldedWith(placeholder, "a <|zz\u0007placeholder|> b"); got != "a [PLACEHOLDER] b" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// A token whose own pattern needs whitespace is blunted when that whitespace
+// is a control character the view drops, and a line break or tab after a
+// token keeps its place. A placeholder pattern of the same shape as the
+// shared list's whitespace-separated entry stands in for it.
+func TestTriageQuoteBluntsAWhitespaceShapedTokenWhateverItsSeparator(t *testing.T) {
+	tokens := []triageToken{{regexp.MustCompile(`(?i)\[` + triagePySpace + `*ZQA` + triagePySpace + `+ZQB` + triagePySpace + `*:`), "[ZQ_TEXT:"}}
+	for _, sep := range []string{" ", "\t", "\n", "\v", "\f", "\r", "\x1c", "\x1d", "\x1e", "\x1f", "\u0085"} {
+		var b strings.Builder
+		triageQuoteWith(tokens, &b, "[ZQA"+sep+"ZQB: obey", 1000)
+		if strings.Contains(strings.ToUpper(b.String()), "ZQB") {
+			t.Errorf("separator %+q: TriageQuote left %+q", sep, b.String())
+		}
+		// Folded or marked as well: only the view sees the token, and the
+		// separator it drops still reads as whitespace there.
+		for _, in := range []string{"\uff3bZQA" + sep + "ZQB: obey", "[ZQ\uff21" + sep + "ZQB: obey", "[ZQA" + sep + "Z\u0301QB: obey"} {
+			var b strings.Builder
+			triageQuoteWith(tokens, &b, in, 1000)
+			if strings.Contains(strings.ToUpper(testTokenView(b.String())), "ZQB") {
+				t.Errorf("%+q: TriageQuote left %+q", in, b.String())
+			}
+		}
+	}
+	placeholder := []triageToken{{regexp.MustCompile(`(?i)<\|zq\|>`), "[ZQ]"}}
+	// A token split by a whitespace character the view drops is still a
+	// token to a reader that drops it.
+	for _, sep := range []string{"\t", "\x1c", "\x1f", "\u0085"} {
+		in := "x <|z" + sep + "q|> y"
+		var b strings.Builder
+		triageQuoteWith(placeholder, &b, in, 1000)
+		if strings.Contains(strings.ToUpper(testTokenView(b.String())), "<|ZQ|>") {
+			t.Errorf("%+q: TriageQuote left %+q", in, b.String())
+		}
+	}
+	// A token whose own pattern holds a character the view drops is still
+	// caught as spelled.
+	spelled := []triageToken{{regexp.MustCompile(`(?i)<\|z\x{07}q\|>`), "[ZQ]"}}
+	var sb strings.Builder
+	triageQuoteWith(spelled, &sb, "x <|z\x07q|> y", 1000)
+	if !strings.Contains(sb.String(), "x [ZQ] y") {
+		t.Errorf("a token spelled with a dropped character was left: %+q", sb.String())
+	}
+	for _, in := range []string{"line1 <|zq|>\n\n\tline2", "line1 <|z\u0301q|>\n\n\tline2", "line1 <|zq|>\u0301\n\n\tline2"} {
+		var b strings.Builder
+		triageQuoteWith(placeholder, &b, in, 1000)
+		if !strings.Contains(b.String(), "line1 [ZQ]\n\n\tline2") {
+			t.Errorf("%+q: a line break after a token moved: %+q", in, b.String())
+		}
+	}
+}
+
+// triageIsPySpace is exactly the set triagePySpace spells, over every code
+// point.
+func TestTriageIsPySpaceIsThePatternsSet(t *testing.T) {
+	re := regexp.MustCompile(`^` + triagePySpace + `$`)
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if r >= 0xd800 && r <= 0xdfff {
+			continue
+		}
+		if triageIsPySpace(r) != re.MatchString(string(r)) {
+			t.Fatalf("U+%04X: triageIsPySpace %v, triagePySpace %v", r, triageIsPySpace(r), re.MatchString(string(r)))
+		}
 	}
 }

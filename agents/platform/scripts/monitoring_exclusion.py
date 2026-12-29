@@ -78,15 +78,6 @@ GOOGLE_METRIC_PREFIXES = ("kubernetes.io/", "logging.googleapis.com/")
 # A log-based metric a project's user defines: named by that user, not Google.
 USER_METRIC_PREFIXES = ("logging.googleapis.com/user/",)
 
-
-def google_metric(metric_type: Any) -> bool:
-    """Whether ``metric_type`` is one Google's own services write."""
-    return (
-        isinstance(metric_type, str)
-        and metric_type.startswith(GOOGLE_METRIC_PREFIXES)
-        and not metric_type.startswith(USER_METRIC_PREFIXES)
-    )
-
 PROJECT_LABEL = "project_id"
 LOCATION_LABEL = "location"
 CLUSTER_LABEL = "cluster_name"
@@ -107,6 +98,18 @@ ANSWER_KEYS = ("timeSeries", "nextPageToken", "unit")
 DESCRIPTOR_ANSWER_KEYS = ("metricDescriptors", "nextPageToken")
 DESCRIPTORS_KEY = "metricDescriptors"
 TIMESERIES_KEY = "timeSeries"
+# A caller-supplied field or key named in a refusal is cut to this many
+# characters, so a refusal never echoes an unbounded value.
+REFUSAL_ECHO_LIMIT = 80
+
+
+def google_metric(metric_type: Any) -> bool:
+    """Whether ``metric_type`` is one Google's own services write."""
+    return (
+        isinstance(metric_type, str)
+        and metric_type.startswith(GOOGLE_METRIC_PREFIXES)
+        and not metric_type.startswith(USER_METRIC_PREFIXES)
+    )
 
 
 class Unanchored(ValueError):
@@ -134,7 +137,7 @@ def filter_terms(text: str) -> dict[str, str]:
             )
         field = _field(match.group(1))
         if field is None:
-            raise Unanchored(f"the filter names a field it may not: {match.group(1)[:80]}")
+            raise Unanchored(f"the filter names a field it may not: {match.group(1)[:REFUSAL_ECHO_LIMIT]}")
         if field in terms:
             raise Unanchored(f"the filter names {field} more than once")
         terms[field] = match.group(2)
@@ -186,7 +189,7 @@ def rebuilt_query(query: str, project: str, location: str, cluster: str) -> str:
         key = urllib.parse.unquote_plus(key)
         value = urllib.parse.unquote_plus(value)
         if key not in TIMESERIES_QUERY_KEYS:
-            raise Unanchored(f"the query key {key[:80]} is not one a timeSeries read carries while a cluster is excluded")
+            raise Unanchored(f"the query key {key[:REFUSAL_ECHO_LIMIT]} is not one a timeSeries read carries while a cluster is excluded")
         if not sep:
             raise Unanchored(f"the query key {key} has no value")
         if key in seen and key not in REPEATABLE_QUERY_KEYS:

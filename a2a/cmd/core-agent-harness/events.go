@@ -85,6 +85,12 @@ func (m *mapper) observe(ev *session.Event) {
 			m.answered[id] = true
 			out, _ := json.Marshal(p.FunctionResponse.Response)
 			_, failed := p.FunctionResponse.Response["error"]
+			// A bash call that hit its timeout is a result since core-agent
+			// v3.3.1 (timed_out, exit -1, the output so far), not an error.
+			// It still didn't finish, so it counts as failed.
+			if timedOut, _ := p.FunctionResponse.Response["timed_out"].(bool); timedOut {
+				failed = true
+			}
 			// Taken whatever the result, so a class never outlives its call.
 			class := m.reads.take(id)
 			ev := coreagentwire.Event{Type: coreagentwire.TypeToolResult, ID: id, Tool: p.FunctionResponse.Name, Text: string(out), Failed: failed}

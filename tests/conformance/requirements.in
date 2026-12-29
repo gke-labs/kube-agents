@@ -19,4 +19,4 @@
 # ago> to that command. Dependabot bumps both files (.github/dependabot.yml
 # lists this directory).
 cryptography==51.0.1
-pyyaml==6.0.4
+pyyaml==6.0.5

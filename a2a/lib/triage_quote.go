@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -77,18 +78,58 @@ func triageBluntWith(tokens []triageToken, s string) string {
 	return s
 }
 
-// triageBluntFolded blunts every prompt token in s, including one that only
-// its normalised view spells (triageViewPieces): each token is found in the
-// view and only the characters it came from are replaced, so everything else
-// in s comes back byte for byte.
+// triageBluntFolded blunts every prompt token in s: first as s spells it,
+// then one that only its normalised view spells (triageViewPiece), reading a
+// whitespace character the view drops both as nothing and as one space. In
+// the view each token is found and only the characters it came from are
+// replaced, so everything else in s comes back byte for byte. The first pass
+// keeps a token whose own pattern needs a character the view drops as caught
+// as it was before the view.
 func triageBluntFolded(s string) string { return triageBluntFoldedWith(triagePromptTokens, s) }
 
 // triageBluntFoldedWith is triageBluntFolded with the token list passed in.
 func triageBluntFoldedWith(tokens []triageToken, s string) string {
 	for _, t := range tokens {
-		s = triageReplaceSpans(t, s)
+		s = triageReplaceRaw(t, s)
+		s = triageReplaceSpansReading(t, s, false)
+		s = triageReplaceSpansReading(t, s, true)
 	}
 	return s
+}
+
+// triageIsPySpace reports whether r is whitespace as triagePySpace spells it
+// (Python's re \s): Go's unicode.IsSpace plus U+001C to U+001F.
+func triageIsPySpace(r rune) bool { return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f) }
+
+// triageReplaceRaw replaces every match of t in s as s spells it with
+// t.with, taking with it the characters right after the match whose view
+// pieces are empty and that are not whitespace, as triageReplaceSpansReading
+// does.
+func triageReplaceRaw(t triageToken, s string) string {
+	locs := t.re.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return s
+	}
+	var b strings.Builder
+	prev := 0
+	for _, loc := range locs {
+		if loc[1] <= loc[0] || loc[0] < prev {
+			continue
+		}
+		end := loc[1]
+		for end < len(s) {
+			r, n := utf8.DecodeRuneInString(s[end:])
+			if triageViewPiece(r) != "" || triageIsPySpace(r) {
+				break
+			}
+			end += n
+		}
+		b.WriteString(s[prev:loc[0]])
+		b.WriteString(t.with)
+		prev = end
+	}
+	b.WriteString(s[prev:])
+	return b.String()
 }
 
 // triageViewDroppedRune reports whether r is in the dropped set.
@@ -121,18 +162,26 @@ func triageViewPiece(r rune) string {
 	return norm.NFKC.String(d)
 }
 
-// triageReplaceSpans replaces every match of t in s's view with t.with: each
-// match covers the characters its view bytes came from, and any characters
-// right after it whose pieces are empty.
-func triageReplaceSpans(t triageToken, s string) string {
+// triageReplaceSpansReading replaces every match of t in s's view with
+// t.with: each match covers the characters its view bytes came from, and any
+// characters right after it whose pieces are empty and that are not
+// whitespace (so a line break or tab after a token keeps its place). A
+// whitespace character the view drops reads as nothing (wsAsSpace false) or
+// as one space (true): triageBluntFoldedWith runs both, one for a token such
+// a character splits, the other for a token whose own pattern needs
+// whitespace there.
+func triageReplaceSpansReading(t triageToken, s string, wsAsSpace bool) string {
 	var view strings.Builder
 	var owner []int  // view byte -> index into starts
 	var starts []int // byte offset of each character of s
-	var empty []bool // whether that character's piece is empty
+	var empty []bool // whether that character's piece is empty, and it is not whitespace
 	for i, r := range s {
 		piece := triageViewPiece(r)
+		if piece == "" && wsAsSpace && triageIsPySpace(r) {
+			piece = " "
+		}
 		starts = append(starts, i)
-		empty = append(empty, piece == "")
+		empty = append(empty, piece == "" && !triageIsPySpace(r))
 		for range len(piece) {
 			owner = append(owner, len(starts)-1)
 		}
@@ -246,6 +295,11 @@ func triageBreakFences(s string) string {
 // backtick and every format character replaced, and its backtick runs broken,
 // so a multi-line text stays inside one block.
 func TriageQuote(b *strings.Builder, s string, max int) {
+	triageQuoteWith(triagePromptTokens, b, s, max)
+}
+
+// triageQuoteWith is TriageQuote with the token list passed in.
+func triageQuoteWith(tokens []triageToken, b *strings.Builder, s string, max int) {
 	if max < 0 {
 		max = 0
 	}
@@ -262,6 +316,6 @@ func TriageQuote(b *strings.Builder, s string, max int) {
 		return r
 	}, s)
 	b.WriteString(TriageQuoteFence + "\n")
-	b.WriteString(triageBreakFences(triageBluntFolded(s)))
+	b.WriteString(triageBreakFences(triageBluntFoldedWith(tokens, s)))
 	b.WriteString("\n" + TriageQuoteFence + "\n")
 }

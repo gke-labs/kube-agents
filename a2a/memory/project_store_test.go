@@ -450,10 +450,11 @@ func TestTheProjectQueryDecodesStrictly(t *testing.T) {
 	}
 }
 
-// The query asks the project bank alone, for each listed repository's
-// active records, and answers each hit with its repository, tags, capped text
-// and sources as indexed ([] when the document has none). Hits from another
-// repository or not active are dropped, whatever the bank answered.
+// For project records, the query asks the project bank alone, for each listed
+// repository's active records, and answers each hit with its repository, tags,
+// capped text and sources as indexed ([] when the document has none). Hits
+// from another repository or not active are dropped, whatever the bank
+// answered.
 func TestTheProjectQueryAnswersFromTheProjectBank(t *testing.T) {
 	listProject(t, "acme/plans", "ACME/Plans")
 	const repo = "acme/plans"
@@ -554,6 +555,366 @@ func TestTheProjectQueryIsOffWithoutHindsightOrAProjectRepository(t *testing.T) 
 	}
 	if len(hs.banks) != 0 {
 		t.Errorf("Hindsight was asked with no project repository: %v", hs.banks)
+	}
+}
+
+// The records field is closed. Absent or "project" asks for project records
+// and "decisions" for decision records; an empty or null value reads as
+// absent, as an empty task does. Any other value, of any JSON type, and a
+// misspelled or repeated key are refused before anything is asked of
+// Hindsight.
+func TestTheProjectQueryRecordsFieldIsClosed(t *testing.T) {
+	accepted := map[string]struct {
+		raw  []byte
+		want string
+	}{
+		"absent":    {projectQuery(t, nil), ProjectQueryRecordsProject},
+		"project":   {projectQuery(t, map[string]any{"records": "project"}), ProjectQueryRecordsProject},
+		"decisions": {projectQuery(t, map[string]any{"records": "decisions"}), ProjectQueryRecordsDecisions},
+		"empty":     {projectQuery(t, map[string]any{"records": ""}), ProjectQueryRecordsProject},
+		"null":      {[]byte(`{"schema":"` + ProjectQuerySchema + `","query":"q","records":null}`), ProjectQueryRecordsProject},
+	}
+	for name, tc := range accepted {
+		t.Run("accepted/"+name, func(t *testing.T) {
+			req, err := decodeProjectQuery(tc.raw)
+			if err != nil || req.Records != tc.want {
+				t.Fatalf("records %q, err %v, want %q", req.Records, err, tc.want)
+			}
+		})
+	}
+
+	listProject(t, "acme/plans")
+	hs := &recallHindsight{}
+	srv := httptest.NewServer(http.HandlerFunc(hs.serve))
+	defer srv.Close()
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops", Hindsight: NewHindsightClient(srv.URL, DefaultBankID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := map[string][]byte{
+		"another case":   projectQuery(t, map[string]any{"records": "Decisions"}),
+		"singular":       projectQuery(t, map[string]any{"records": "decision"}),
+		"padded":         projectQuery(t, map[string]any{"records": " decisions"}),
+		"both values":    projectQuery(t, map[string]any{"records": "project,decisions"}),
+		"a bank's name":  projectQuery(t, map[string]any{"records": DefaultBankID}),
+		"a tag":          projectQuery(t, map[string]any{"records": SharedTag}),
+		"shared":         projectQuery(t, map[string]any{"records": "shared"}),
+		"a list":         projectQuery(t, map[string]any{"records": []string{"decisions"}}),
+		"an object":      projectQuery(t, map[string]any{"records": map[string]string{"bank": DefaultBankID}}),
+		"a number":       projectQuery(t, map[string]any{"records": 1}),
+		"a boolean":      projectQuery(t, map[string]any{"records": true}),
+		"uppercase key":  []byte(`{"schema":"` + ProjectQuerySchema + `","query":"q","Records":"decisions"}`),
+		"repeated key":   []byte(`{"schema":"` + ProjectQuerySchema + `","query":"q","records":"project","records":"decisions"}`),
+		"plural-less":    []byte(`{"schema":"` + ProjectQuerySchema + `","query":"q","record":"decisions"}`),
+		"with a bank":    projectQuery(t, map[string]any{"records": "decisions", "bank": DefaultBankID}),
+		"with some tags": projectQuery(t, map[string]any{"records": "decisions", "tags": []string{SharedTag}}),
+	}
+	for name, raw := range refused {
+		t.Run("refused/"+name, func(t *testing.T) {
+			resp := cur.HandleProjectQuery(context.Background(), raw)
+			if resp.Error == "" || len(resp.Results) != 0 || resp.Schema != ProjectReplySchema {
+				t.Fatalf("%+v, want a refusal under the project reply schema", resp)
+			}
+		})
+	}
+	if len(hs.banks) != 0 {
+		t.Errorf("a refused request reached Hindsight: %v", hs.banks)
+	}
+}
+
+// The decision branch is off unless the curator's environment sets
+// ProjectQueryDecisionsEnvVar to exactly "true", the one value
+// projectQueryEnabled takes for its own variable. Off, a request for decision
+// records gets backend "off" under the decision bank's name, with no record
+// and no reason, the bytes it gets with no Hindsight, and nothing is asked of
+// Hindsight.
+func TestDecisionRecordsAreOffUnlessTheSwitchIsSet(t *testing.T) {
+	const offReply = `{"schema":"kube-agents.memory.project-reply.v1","backend":"off","bank":"kube-agents-decisions","query":"","cached":false,"results":[]}`
+	decisions := projectQuery(t, map[string]any{"records": "decisions"})
+	hit := map[string]any{"id": "DEC-2026-321", "document_id": "okf:acme/gitops:DEC-2026-321", "text": "shared decision", "tags": []string{SharedTag}}
+	setOrUnset := func(t *testing.T, name, value string, set bool) {
+		t.Helper()
+		// Setenv puts the variable back when the subtest ends, also when the
+		// subtest goes on to unset it.
+		t.Setenv(name, value)
+		if !set {
+			if err := os.Unsetenv(name); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name, value string
+		set, on     bool
+	}{
+		{"unset", "", false, false},
+		{"empty", "", true, false},
+		{"true", "true", true, true},
+		{"TRUE", "TRUE", true, false},
+		{"True", "True", true, false},
+		{"1", "1", true, false},
+		{"yes", "yes", true, false},
+		{"on", "on", true, false},
+		{"false", "false", true, false},
+		{"a space in front", " true", true, false},
+		{"a space behind", "true ", true, false},
+		{"a line end behind", "true\n", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The same parse as the project query's own switch.
+			setOrUnset(t, ProjectQueryEnvVar, tc.value, tc.set)
+			setOrUnset(t, ProjectQueryDecisionsEnvVar, tc.value, tc.set)
+			if projectQueryEnabled() != tc.on || projectQueryDecisionsEnabled() != tc.on {
+				t.Fatalf("project query switch %v, decisions switch %v, want both %v", projectQueryEnabled(), projectQueryDecisionsEnabled(), tc.on)
+			}
+			hs := &recallHindsight{hits: []map[string]any{hit}}
+			srv := httptest.NewServer(http.HandlerFunc(hs.serve))
+			defer srv.Close()
+			cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops", Hindsight: NewHindsightClient(srv.URL, DefaultBankID)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := cur.HandleProjectQuery(context.Background(), decisions)
+			if tc.on {
+				if resp.Error != "" || resp.Backend != "hindsight" || len(resp.Results) != 1 || !slices.Equal(hs.banks, []string{DefaultBankID}) {
+					t.Fatalf("switched on: %+v, banks asked %v, want the shared record from one request", resp, hs.banks)
+				}
+				return
+			}
+			out, err := json.Marshal(resp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(out) != offReply {
+				t.Errorf("switched off:\n got %s\nwant %s", out, offReply)
+			}
+			if len(hs.banks) != 0 {
+				t.Errorf("switched off, Hindsight was asked: %v", hs.banks)
+			}
+		})
+	}
+
+	// Switched on with no Hindsight is the same reply: "off" gives no reason.
+	t.Setenv(ProjectQueryDecisionsEnvVar, "true")
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := json.Marshal(cur.HandleProjectQuery(context.Background(), decisions)); string(out) != offReply {
+		t.Errorf("no Hindsight:\n got %s\nwant %s", out, offReply)
+	}
+}
+
+// With the decision branch switched on, a request for decision records reads
+// the shared bank alone, under the shared tag alone, whatever project
+// repositories the install lists. The hits take the shared recall's passes: a
+// project record is dropped, by its tags or by what the curator knows of its
+// document, and a record from an untrusted source is framed, by its tags or by
+// the curator's own record of it. No hit carries a project record's fields,
+// even when Hindsight's answer has keys by those names.
+func TestADecisionsQueryReadsTheSharedBankUnderTheSharedTag(t *testing.T) {
+	t.Setenv(ProjectQueryDecisionsEnvVar, "true")
+	listProject(t, "acme/plans")
+	hs := &recallHindsight{hits: []map[string]any{
+		{"id": "DEC-2026-301", "document_id": "okf:acme/gitops:DEC-2026-301", "text": "shared decision", "tags": []string{SharedTag, "kind:decision"},
+			"source": []any{map[string]string{"type": "pr", "ref": "a/b#1"}}, "repo": "acme/evil"},
+		{"id": "LES-2026-302", "document_id": "okf:other/repo:LES-2026-302", "text": "project text by tag", "tags": []string{SharedTag, "project:other/repo"}},
+		{"id": "LES-2026-303", "document_id": "okf:other/repo:LES-2026-303", "text": "project text by role", "tags": []string{SharedTag, "Role:Project"}},
+		{"id": "LES-2026-304", "document_id": "okf:Acme/Project:LES-2026-304", "text": "project text by document", "tags": []string{SharedTag, "kind:lesson"}},
+		{"id": "LES-2026-305", "document_id": "okf:acme/context:LES-2026-305", "text": "context lesson", "tags": []string{SharedTag, roleContextTag}},
+		{"id": "LES-2026-307", "document_id": "okf:acme/external:LES-2026-307", "text": "external lesson", "tags": []string{SharedTag, "kind:lesson"}},
+		{"id": "DEC-2026-306", "document_id": "okf:acme/gitops:DEC-2026-306", "text": "over the record cap", "tags": []string{SharedTag, "kind:decision"}},
+	}}
+	srv := httptest.NewServer(http.HandlerFunc(hs.serve))
+	defer srv.Close()
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops", Hindsight: NewHindsightClient(srv.URL, DefaultBankID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur.mu.Lock()
+	cur.indexedRepoRecords = map[string][]Record{testProjectRepo: {projectRecord("LES-2026-304", goodPR)}}
+	// Untrusted by the curator's own record alone: the hit's tags don't say so.
+	cur.indexedRepoRecords["acme/external"] = []Record{{Meta: RecordMeta{ID: "LES-2026-307", Untrusted: true}}}
+	cur.mu.Unlock()
+
+	resp := cur.HandleProjectQuery(context.Background(), projectQuery(t, map[string]any{"records": "decisions", "max_records": 3, "task": "t-1"}))
+	if resp.Error != "" || resp.Backend != "hindsight" || resp.Schema != ProjectReplySchema || resp.Bank != DefaultBankID {
+		t.Fatalf("%+v", resp)
+	}
+	if len(hs.recall) != 1 || !slices.Equal(hs.recall[0], []string{SharedTag}) {
+		t.Errorf("recall tags %v, want one recall with the shared tag alone", hs.recall)
+	}
+	if !slices.Equal(hs.banks, []string{DefaultBankID}) {
+		t.Errorf("asked banks %v, want one request, of the shared bank", hs.banks)
+	}
+	var ids []string
+	for _, r := range resp.Results {
+		ids = append(ids, r.ID)
+		if r.Repo != "" || r.Source != nil {
+			t.Errorf("a decision record carries project fields: %+v", r)
+		}
+	}
+	if !slices.Equal(ids, []string{"DEC-2026-301", "LES-2026-305", "LES-2026-307"}) {
+		t.Fatalf("results %v, want the three shared records under the cap of 3, with no project record", ids)
+	}
+	if first := resp.Results[0]; first.Text != "shared decision" || first.Untrusted {
+		t.Errorf("first result %+v, want the record as recalled", first)
+	}
+	if framed := resp.Results[1]; !framed.Untrusted || framed.UntrustedSource != UntrustedSourceContext ||
+		!strings.HasPrefix(framed.Text, untrustedNoticeOpenPrefix) || !strings.HasSuffix(framed.Text, untrustedMemoryFooter) ||
+		!strings.Contains(framed.Text, "context lesson") {
+		t.Errorf("a context record came back unframed: %+v", framed)
+	}
+	if framed := resp.Results[2]; !framed.Untrusted || framed.UntrustedSource != UntrustedSourceExternal ||
+		!strings.HasPrefix(framed.Text, untrustedNoticeOpenPrefix) || !strings.HasSuffix(framed.Text, untrustedMemoryFooter) ||
+		!strings.Contains(framed.Text, "external lesson") {
+		t.Errorf("a record the curator knows as untrusted came back unframed: %+v", framed)
+	}
+	out, _ := json.Marshal(resp)
+	if bytes.Contains(out, []byte(`"source"`)) || bytes.Contains(out, []byte(`"repo"`)) {
+		t.Errorf("the reply serialises project fields: %s", out)
+	}
+}
+
+// Decision records, switched on, need no project repository: the request is
+// answered on an install that lists none and on one whose list can't be read,
+// where project records are off or refused. Without Hindsight the answer is
+// off, and a failed recall answers an error and no record.
+func TestADecisionsQueryAnswersWithNoProjectRepository(t *testing.T) {
+	t.Setenv(ProjectQueryDecisionsEnvVar, "true")
+	decisions := projectQuery(t, map[string]any{"records": "decisions"})
+	hit := map[string]any{"id": "DEC-2026-311", "document_id": "okf:acme/gitops:DEC-2026-311", "text": "shared decision", "tags": []string{SharedTag}}
+	for _, unreadable := range []bool{false, true} {
+		name := "no list"
+		if unreadable {
+			name = "an unreadable list"
+		}
+		t.Run(name, func(t *testing.T) {
+			state := t.TempDir()
+			if unreadable {
+				// A directory where the list file belongs: it exists and can't be read.
+				if err := os.Mkdir(filepath.Join(state, "project_repos"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("GITOPS_STATE_PATH", state)
+			hs := &recallHindsight{hits: []map[string]any{hit}}
+			srv := httptest.NewServer(http.HandlerFunc(hs.serve))
+			defer srv.Close()
+			cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops", Hindsight: NewHindsightClient(srv.URL, DefaultBankID)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			project := cur.HandleProjectQuery(context.Background(), projectQuery(t, nil))
+			if len(project.Results) != 0 || (!unreadable && (project.Backend != "off" || project.Error != "")) || (unreadable && project.Error == "") {
+				t.Fatalf("control: project records on this install: %+v, want off, or refused when the list can't be read", project)
+			}
+			resp := cur.HandleProjectQuery(context.Background(), decisions)
+			if resp.Error != "" || resp.Backend != "hindsight" || resp.Bank != DefaultBankID || len(resp.Results) != 1 || resp.Results[0].ID != "DEC-2026-311" {
+				t.Fatalf("%+v, want the shared record", resp)
+			}
+			if !slices.Equal(hs.banks, []string{DefaultBankID}) {
+				t.Errorf("asked banks %v, want one request, of the shared bank", hs.banks)
+			}
+		})
+	}
+
+	t.Run("without Hindsight", func(t *testing.T) {
+		cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := cur.HandleProjectQuery(context.Background(), decisions)
+		if resp.Backend != "off" || resp.Error != "" || resp.Bank != DefaultBankID || resp.Schema != ProjectReplySchema {
+			t.Fatalf("%+v, want off", resp)
+		}
+		if out, _ := json.Marshal(resp); !bytes.Contains(out, []byte(`"results":[]`)) {
+			t.Errorf("the reply has no empty result list: %s", out)
+		}
+	})
+
+	t.Run("a failed recall", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "the bank's own error text", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops", Hindsight: NewHindsightClient(srv.URL, DefaultBankID)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := cur.HandleProjectQuery(context.Background(), decisions)
+		if resp.Error != "decision recall failed" || len(resp.Results) != 0 || resp.Bank != DefaultBankID {
+			t.Fatalf("%+v, want the fixed error text and no record", resp)
+		}
+		if out, _ := json.Marshal(resp); !bytes.Contains(out, []byte(`"results":[]`)) {
+			t.Errorf("the reply has no empty result list: %s", out)
+		}
+	})
+}
+
+// The project records' answer does not change with the field, nor with the
+// decision branch's switch: a request without the field and one that says
+// "project" get the same bytes, switch on or off, on an install that answers
+// records and on the two where project memory is off. The reply to the
+// request without the field is spelled out, as it was before the field
+// existed.
+func TestTheProjectAnswerIsTheSameWithAndWithoutTheRecordsField(t *testing.T) {
+	const repo = "acme/plans"
+	doc := DocPrefix + repo + ":LES-2026-260"
+	newHindsight := func(t *testing.T) *HindsightClient {
+		hs := &recallHindsight{
+			hits: []map[string]any{{"id": "m1", "document_id": doc, "text": "raise the limit", "tags": []string{ProjectTagPrefix + repo, "status:active"}}},
+			docs: []HindsightDocument{{ID: doc, DocumentMetadata: map[string]string{projectSourcesMetadataKey: `[{"type":"pr","ref":"acme/gitops#297"}]`}}},
+		}
+		srv := httptest.NewServer(http.HandlerFunc(hs.serve))
+		t.Cleanup(srv.Close)
+		return NewHindsightClient(srv.URL, DefaultBankID)
+	}
+	cases := []struct {
+		name      string
+		listed    bool
+		hindsight bool
+		want      string
+	}{
+		{"records answered", true, true, `{"schema":"kube-agents.memory.project-reply.v1","backend":"hindsight","bank":"kube-agents-project","query":"","cached":false,` +
+			`"results":[{"id":"m1","document_id":"okf:acme/plans:LES-2026-260","text":"raise the limit","tags":["project:acme/plans","status:active"],` +
+			`"repo":"acme/plans","source":[{"type":"pr","ref":"acme/gitops#297"}]}]}`},
+		{"no Hindsight", true, false, `{"schema":"kube-agents.memory.project-reply.v1","backend":"off","bank":"kube-agents-project","query":"","cached":false,"results":[]}`},
+		{"no project repository", false, true, `{"schema":"kube-agents.memory.project-reply.v1","backend":"off","bank":"kube-agents-project","query":"","cached":false,"results":[]}`},
+	}
+	for _, tc := range cases {
+		for _, decisionsSwitch := range []string{"", "true"} {
+			t.Run(tc.name+"/switch="+decisionsSwitch, func(t *testing.T) {
+				t.Setenv(ProjectQueryDecisionsEnvVar, decisionsSwitch)
+				if tc.listed {
+					listProject(t, repo)
+				} else {
+					t.Setenv("GITOPS_STATE_PATH", t.TempDir())
+				}
+				cfg := CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops"}
+				if tc.hindsight {
+					cfg.Hindsight = newHindsight(t)
+				}
+				cur, err := NewCurator(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				absent, err := json.Marshal(cur.HandleProjectQuery(context.Background(), projectQuery(t, nil)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(absent) != tc.want {
+					t.Errorf("with no records field:\n got %s\nwant %s", absent, tc.want)
+				}
+				named, err := json.Marshal(cur.HandleProjectQuery(context.Background(), projectQuery(t, map[string]any{"records": "project"})))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(named, absent) {
+					t.Errorf("records \"project\":\n got %s\nwant %s", named, absent)
+				}
+			})
+		}
 	}
 }
 

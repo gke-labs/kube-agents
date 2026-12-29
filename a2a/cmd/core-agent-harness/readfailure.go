@@ -60,8 +60,10 @@ func (r *readFailures) take(callID string) string {
 
 // refusalSentinels are the errors a read_file refusal wraps where it says so
 // in a form errors.Is can test: core-agent's permission gate and the
-// harness's own tool policy. The gate's scope and plan-mode denials wrap
-// none, so they class as other until core-agent gives them a sentinel.
+// harness's own tool policy. The gate's scope and plan-mode denials class as
+// other: core-agent v3.3.1 gives them sentinels (permissions.ErrOutsideScope,
+// ErrPlanMode), and using them would reclassify a scope denial as refused,
+// which is a change of its own, not part of a version bump.
 var refusalSentinels = []error{
 	fs.ErrPermission,
 	errNotInGrant,

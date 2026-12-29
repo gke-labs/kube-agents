@@ -4346,9 +4346,9 @@ class ForgeWithoutLabelsTest(unittest.TestCase):
         self.assertIs(self.broker.capabilities({"repository": "acme/infra"})["labels"], True)
         for forge in providers.AVAILABLE:
             with self.subTest(forge=forge.name):
-                # Bitbucket Cloud and Data Center have no labels; every other
-                # forge does.
-                self.assertIs(forge.labels, not forge.name.startswith("bitbucket"))
+                # Bitbucket Cloud, Bitbucket Data Center, and Azure DevOps have
+                # no broker-managed labels; every other forge does.
+                self.assertIs(forge.labels, not (forge.name.startswith("bitbucket") or forge.name == "azure-devops"))
 
     def test_every_label_field_is_refused_before_the_forge_is_called(self):
         cases = (
@@ -4463,10 +4463,10 @@ class IdentityWithoutCurrentUserRouteTest(unittest.TestCase):
     def test_github_and_gitlab_do_not_require_an_identity(self):
         for forge in providers.AVAILABLE:
             with self.subTest(forge=forge.name):
-                # A Bitbucket token always acts as an account, so an unknown
-                # login there is a fault; GitHub and GitLab keep "" as "do not
-                # compare".
-                self.assertIs(forge.identity_required, forge.name.startswith("bitbucket"))
+                # Bitbucket and Azure DevOps tokens always act as an account,
+                # so an unknown login there is a fault; GitHub and GitLab keep
+                # "" as "do not compare".
+                self.assertIs(forge.identity_required, forge.name.startswith("bitbucket") or forge.name == "azure-devops")
                 self.assertEqual("", forge.identity)
 
 

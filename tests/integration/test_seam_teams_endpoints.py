@@ -19,6 +19,8 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 import credential_proxy
 from credential_proxy import CredentialProxyHandler, TeamsRelay
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 
 class TeamsEndpointsSeamTest(unittest.TestCase):
     def setUp(self):
@@ -31,7 +33,7 @@ class TeamsEndpointsSeamTest(unittest.TestCase):
         CredentialProxyHandler.max_request_bytes = 65536
         self.addCleanup(setattr, CredentialProxyHandler, "teams_relay", None)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
@@ -187,7 +189,7 @@ class TeamsEndpointsSeamTest(unittest.TestCase):
                 del format, args
 
         upstream = ThreadingHTTPServer(("127.0.0.1", 0), FakeBotFrameworkUpstream)
-        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(upstream.server_close)
         self.addCleanup(upstream.shutdown)
         upstream_base = f"http://127.0.0.1:{upstream.server_port}"

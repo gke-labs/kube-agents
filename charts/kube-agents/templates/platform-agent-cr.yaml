@@ -218,14 +218,22 @@ spec:
     stallWatch:
       {{- $stallWatchFields | nindent 6 }}
     {{- end }}
-    {{- $alertExcludeValues := .Values.platformAgent.harness.eventWatcher | default dict }}
+    {{- $eventWatcherValues := .Values.platformAgent.harness.eventWatcher | default dict }}
+    {{- $stockoutPlugin := (.Values.plugins | default dict).stockoutInvestigator | default dict }}
+    {{- $renderCapacityMetrics := or $stockoutPlugin.enabled (eq $eventWatcherValues.capacityMetricsEnabled true) }}
+    {{- $capacityMetricsValue := and (not $stockoutPlugin.enabled) (eq $eventWatcherValues.capacityMetricsEnabled true) }}
     {{- /*
-      Rendered only when an install sets a rule: with none the operator
-      renders an empty rules file, so an absent block and an empty list are
-      the same. The same CRD guard as stallWatch's above, one level down:
-      spec.harness.eventWatcher is older than its alertExclude field.
+      alertExclude is rendered only when an install sets a rule, and
+      capacityMetricsEnabled is omitted when off (default) unless
+      plugins.stockoutInvestigator.enabled is true, in which case the chart
+      renders capacityMetricsEnabled: false unconditionally so the built-in
+      ComputeClass check never competes with the legacy stockout-investigator
+      plugin. The CRD lookup guard fires on live upgrades when an install opts
+      into alertExclude or capacityMetricsEnabled: true against a CRD that
+      predates the field.
     */}}
-    {{- if $alertExcludeValues.alertExclude }}
+    {{- if or $eventWatcherValues.alertExclude $renderCapacityMetrics }}
+    {{- if or $eventWatcherValues.alertExclude $capacityMetricsValue }}
     {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
     {{- if $crd }}
     {{- $eventWatcherProps := dict }}
@@ -234,13 +242,26 @@ spec:
     {{- $eventWatcherProps = dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "harness" "properties" "eventWatcher" "properties" (dict) . }}
     {{- end }}
     {{- end }}
+    {{- if $eventWatcherValues.alertExclude }}
     {{- if not (hasKey $eventWatcherProps "alertExclude") }}
     {{- fail "platformAgent.harness.eventWatcher.alertExclude is set, but the installed PlatformAgent CRD predates spec.harness.eventWatcher.alertExclude and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the rules silently while the release record keeps them" }}
     {{- end }}
     {{- end }}
+    {{- if $capacityMetricsValue }}
+    {{- if not (hasKey $eventWatcherProps "capacityMetricsEnabled") }}
+    {{- fail "platformAgent.harness.eventWatcher.capacityMetricsEnabled is true, but the installed PlatformAgent CRD predates spec.harness.eventWatcher.capacityMetricsEnabled and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the setting silently while the release record keeps it" }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
     eventWatcher:
+      {{- if $eventWatcherValues.alertExclude }}
       alertExclude:
-        {{- toYaml $alertExcludeValues.alertExclude | nindent 8 }}
+        {{- toYaml $eventWatcherValues.alertExclude | nindent 8 }}
+      {{- end }}
+      {{- if $renderCapacityMetrics }}
+      capacityMetricsEnabled: {{ $capacityMetricsValue }}
+      {{- end }}
     {{- end }}
     {{- $retention := .Values.platformAgent.harness.retention | default dict }}
     {{- /*
@@ -275,7 +296,10 @@ spec:
       dropped (kube-agents.resourcesOverrideQuantities). */}}
     {{- include "kube-agents.sessionResourcesCheck" (dict "resources" $tuning.sessionResources "prefix" "platformAgent.harness.tuning.sessionResources") }}
     {{- $sessionQuantities := include "kube-agents.resourcesOverrideQuantities" $tuning.sessionResources | fromJson }}
-    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $sessionQuantities (hasKey $tuning "busReplicas") $tuning.defaultRoute (hasKey $tuning "warmSessions") (hasKey $tuning "sessionIdleMinutes") (hasKey $tuning "dmSessionIdleMinutes") (hasKey $tuning "runClaims") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles $tuning.admission }}
+    {{- /* Only true writes the triage field: false is the field's default, and writing it
+      would need a CRD that has the field (crdFieldGuard) for no change in behavior. */}}
+    {{- $triageOn := eq ((($tuning.triage | default dict).watcherSubmit) | toString) "true" }}
+    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $sessionQuantities (hasKey $tuning "busReplicas") $tuning.defaultRoute (hasKey $tuning "warmSessions") (hasKey $tuning "sessionIdleMinutes") (hasKey $tuning "dmSessionIdleMinutes") (hasKey $tuning "runClaims") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles $tuning.admission $triageOn }}
     tuning:
       {{- if hasKey $tuning "maxInProgress" }}
       maxInProgress: {{ $tuning.maxInProgress }}
@@ -425,6 +449,18 @@ spec:
       {{- end }}
       profiles:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- /*
+        The watchers' own triage submissions (spec.harness.tuning.triage.watcherSubmit).
+        The same value renders the triage AgentProfile (templates/profiles.yaml), so
+        the profile and the principal that submits to it come and go together. A CRD
+        that predates the field fails the render (crdFieldGuard) when the chart can read it, and
+        prunes the field on write when it can't (helm template with no cluster).
+      */}}
+      {{- if $triageOn }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.harness.tuning.triage.watcherSubmit" "path" (list "harness" "tuning" "triage") "field" "watcherSubmit") }}
+      triage:
+        watcherSubmit: true
       {{- end }}
       {{- with $tuning.admission }}
       {{- $defaultBudgetMiB := 4096 -}}
@@ -795,14 +831,44 @@ spec:
       upgrade-readiness watch routes (#5622) the same way and under the same
       guard: they trust the helpers profile's upgrade-readiness-watch entry,
       which the same admission policy pins.
+      CREDENTIAL_PROXY_EOD_REPORT_ROUTES=1 turns on the broker's weekday recap
+      read (#10605) the same way and under the same guard: it trusts the
+      helpers profile's eod-event-watcher-daily-report entry, which the same
+      admission policy pins.
     */}}
     {{- $upgradeReadinessWatchRoutesName := "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES" }}
     {{- if hasKey $userEnvNames $upgradeReadinessWatchRoutesName }}
     {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $upgradeReadinessWatchRoutesName) }}
     {{- end }}
+    {{- /*
+      CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES=1 turns on the broker's
+      listing-none watch route (#5622, I-1030) the same way and under the same
+      guard: it trusts the helpers profile's listing-none-watch entry, which
+      the same admission policy pins.
+    */}}
+    {{- $listingNoneWatchRoutesName := "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES" }}
+    {{- if hasKey $userEnvNames $listingNoneWatchRoutesName }}
+    {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $listingNoneWatchRoutesName) }}
+    {{- end }}
+    {{- /*
+      CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS is the broker's table of streams
+      for findings writes. The operator renders it on the broker from its own
+      built-in schedule rows and reserves the name; no value may set it, so the
+      render fails rather than drop the entry quietly.
+    */}}
+    {{- $findingsWriteStreamsName := "CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS" }}
+    {{- if hasKey $userEnvNames $findingsWriteStreamsName }}
+    {{- fail (printf "platformAgent.deployment.env sets %s. The operator renders it on the broker from its built-in schedule rows. Remove the entry." $findingsWriteStreamsName) }}
+    {{- end }}
+    {{- $eodReportRoutesName := "CREDENTIAL_PROXY_EOD_REPORT_ROUTES" }}
+    {{- if hasKey $userEnvNames $eodReportRoutesName }}
+    {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $eodReportRoutesName) }}
+    {{- end }}
     {{- if include "kube-agents.helpersScriptPinShips" . }}
     {{- $env = append $env (dict "name" $saRoleWatchRoutesName "value" "1") }}
     {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}
+    {{- $env = append $env (dict "name" $listingNoneWatchRoutesName "value" "1") }}
+    {{- $env = append $env (dict "name" $eodReportRoutesName "value" "1") }}
     {{- end }}
     {{- with concat $env $userEnv }}
     env:
@@ -1348,7 +1414,7 @@ spec:
   {{- if and (has "gitea" (splitList "," $providers)) (not (has "gitea" $enum)) }}
   {{- fail "platformAgent.integration.forges declares a gitea forge, but the installed PlatformAgent CRD does not accept provider gitea, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/)" }}
   {{- end }}
-  {{- range (list "bitbucket" "bitbucket-datacenter") }}
+  {{- range (list "bitbucket" "bitbucket-datacenter" "azure-devops") }}
   {{- if and (has . (splitList "," $providers)) (not (has . $enum)) }}
   {{- fail (printf "platformAgent.integration.forges declares a %s forge, but the installed PlatformAgent CRD does not accept provider %s, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/)" . .) }}
   {{- end }}

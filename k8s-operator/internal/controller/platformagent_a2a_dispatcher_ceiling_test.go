@@ -35,6 +35,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -243,6 +244,157 @@ func TestTheDispatcherCeilingWarnsOncePerTransition(t *testing.T) {
 	if meta.FindStatusCondition(agent.Status.Conditions, dispatcherCeilingCondition) != nil {
 		t.Error("switched off, the condition stayed")
 	}
+}
+
+func TestSyncDispatcherCeilingSkipsWarningOnConflict(t *testing.T) {
+	t.Parallel()
+	scheme := setupScheme()
+	agent := a2aTestAgent()
+	conflicts := 1
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if conflicts > 0 {
+					conflicts--
+					return apierrors.NewConflict(platformAgentGroupResource, obj.GetName(), nil)
+				}
+				return c.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		}).Build()
+	rec := record.NewFakeRecorder(16)
+	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: rec}
+	ctx := context.Background()
+	verdict := &metav1.Condition{
+		Type:    dispatcherCeilingCondition,
+		Status:  metav1.ConditionTrue,
+		Reason:  dispatcherCeilingReasonNear,
+		Message: "near budget",
+	}
+
+	if err := r.syncDispatcherCeiling(ctx, agent, verdict); !apierrors.IsConflict(err) {
+		t.Fatalf("first sync err = %v, want conflict", err)
+	}
+	if got := len(rec.Events); got != 0 {
+		t.Fatalf("conflicting sync recorded %d events, want 0", got)
+	}
+
+	// Next reconcile reads the unchanged stored object without the condition.
+	fresh := &agentv1alpha1.PlatformAgent{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), fresh); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if err := r.syncDispatcherCeiling(ctx, fresh, verdict); err != nil {
+			t.Fatalf("sync %d after conflict: %v", i, err)
+		}
+	}
+	if got := len(rec.Events); got != 1 {
+		t.Fatalf("recorded %d events after retry, want 1", got)
+	}
+	if got := <-rec.Events; !strings.Contains(got, "Warning DispatcherNearBudget") {
+		t.Errorf("event = %q, want Warning DispatcherNearBudget", got)
+	}
+	if c := meta.FindStatusCondition(fresh.Status.Conditions, dispatcherCeilingCondition); c == nil || c.Reason != dispatcherCeilingReasonNear {
+		t.Errorf("condition = %+v, want %s", c, dispatcherCeilingReasonNear)
+	}
+}
+
+func TestSyncDispatcherCeilingRollsBackStatusOnTransientError(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("set condition rolls back so a trailing writer does not persist an unwarned transition", func(t *testing.T) {
+		t.Parallel()
+		scheme := setupScheme()
+		agent := a2aTestAgent()
+		failFirst := true
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).
+			WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if failFirst {
+						failFirst = false
+						return apierrors.NewServiceUnavailable("transient")
+					}
+					return c.SubResource(sub).Update(ctx, obj, opts...)
+				},
+			}).Build()
+		rec := record.NewFakeRecorder(16)
+		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: rec}
+		verdict := &metav1.Condition{
+			Type:    dispatcherCeilingCondition,
+			Status:  metav1.ConditionTrue,
+			Reason:  dispatcherCeilingReasonNear,
+			Message: "near budget",
+		}
+
+		if err := r.syncDispatcherCeiling(ctx, agent, verdict); !apierrors.IsServiceUnavailable(err) {
+			t.Fatalf("first sync err = %v, want ServiceUnavailable", err)
+		}
+		if got := len(rec.Events); got != 0 {
+			t.Fatalf("failed sync recorded %d events, want 0", got)
+		}
+		if c := meta.FindStatusCondition(agent.Status.Conditions, dispatcherCeilingCondition); c != nil {
+			t.Fatalf("in-memory condition leaked after failed update: %+v", c)
+		}
+
+		// Simulate a trailing deferred writer succeeding on the same instance at the same RV.
+		meta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
+			Type:    dispatcherJobModeCondition,
+			Status:  metav1.ConditionTrue,
+			Reason:  "PerProfile",
+			Message: "job mode",
+		})
+		if err := cl.Status().Update(ctx, agent); err != nil {
+			t.Fatalf("trailing status update: %v", err)
+		}
+		stored := &agentv1alpha1.PlatformAgent{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), stored); err != nil {
+			t.Fatal(err)
+		}
+		if c := meta.FindStatusCondition(stored.Status.Conditions, dispatcherCeilingCondition); c != nil {
+			t.Fatalf("trailing writer persisted unwarned DispatcherCeiling: %+v", c)
+		}
+
+		// The requeued reconcile stores the condition and records the transition Warning once.
+		if err := r.syncDispatcherCeiling(ctx, stored, verdict); err != nil {
+			t.Fatalf("requeued sync: %v", err)
+		}
+		if got := len(rec.Events); got != 1 {
+			t.Fatalf("recorded %d events after requeue, want 1", got)
+		}
+		if got := <-rec.Events; !strings.Contains(got, "Warning DispatcherNearBudget") {
+			t.Errorf("event = %q, want Warning DispatcherNearBudget", got)
+		}
+	})
+
+	t.Run("remove condition rolls back on update error", func(t *testing.T) {
+		t.Parallel()
+		scheme := setupScheme()
+		agent := a2aTestAgent()
+		meta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
+			Type:    dispatcherCeilingCondition,
+			Status:  metav1.ConditionTrue,
+			Reason:  dispatcherCeilingReasonNear,
+			Message: "near budget",
+		})
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).
+			WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					return apierrors.NewServiceUnavailable("transient")
+				},
+			}).Build()
+		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+
+		if err := r.syncDispatcherCeiling(ctx, agent, dispatcherCeilingRemoved); !apierrors.IsServiceUnavailable(err) {
+			t.Fatalf("remove sync err = %v, want ServiceUnavailable", err)
+		}
+		if c := meta.FindStatusCondition(agent.Status.Conditions, dispatcherCeilingCondition); c == nil || c.Reason != dispatcherCeilingReasonNear {
+			t.Fatalf("in-memory condition after failed removal = %+v, want %s preserved", c, dispatcherCeilingReasonNear)
+		}
+	})
 }
 
 // Past the ceiling the dispatcher keeps serving the bound profiles; only the

@@ -1477,6 +1477,82 @@ func pageSnippet(t *testing.T, start, end string) string {
 	return page[i : i+j+len(end)]
 }
 
+// TestPageDismissedConversationsSyncAcrossTabs: with the console door on, a
+// conversation one tab removes stays removed in another tab open at the same
+// time (its recent-list merge skips what dismissedRecent holds), a removal in
+// the other tab keeps the first tab's rather than overwriting it, and a tab
+// that missed the event still adds to what is stored. Each tab runs the
+// shipped dismissal code and storage listener in its own context over one
+// shared localStorage that fires storage events at the other tabs, as a
+// browser does.
+func TestPageDismissedConversationsSyncAcrossTabs(t *testing.T) {
+	code := pageSnippet(t, "const DISMISSED_KEY", "// With the console door on, folds") + "\n" +
+		pageSnippet(t, `window.addEventListener("storage", (e) => {`, "\n      });\n")
+	script := `const vm = require("vm");
+const code = ` + strconv.Quote(code) + `;
+const store = new Map();
+const tabs = [];
+function tab(hears) {
+  const t = { handlers: [] };
+  t.ctx = vm.createContext({
+    JSON, Array, Set,
+    gatewayDoor: () => true,
+    THREADS_KEY: "threads", SEEN_KEY: "seen", PINNED_KEY: "pinned",
+    mergeStoredThreads() {}, loadSeen() {}, recountChannels() {}, renderRail() {}, loadPinned() {},
+    window: { addEventListener: (type, fn) => { if (type === "storage" && hears) t.handlers.push(fn); } },
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => {
+        store.set(k, String(v));
+        tabs.filter((o) => o !== t).forEach((o) => o.handlers.forEach((fn) => fn({ key: k, newValue: String(v) })));
+      },
+    },
+  });
+  vm.runInContext(code, t.ctx);
+  t.run = (src) => vm.runInContext(src, t.ctx);
+  tabs.push(t);
+  return t;
+}
+const a = tab(true), b = tab(true), deaf = tab(false);
+const out = {};
+a.run('dismissRecent("x")');
+out.bHasX = b.run('dismissedRecent.has("x")');
+b.run('dismissRecent("y")');
+out.afterB = JSON.parse(store.get("kube-agents-web-console-dismissed"));
+out.aHasY = a.run('dismissedRecent.has("y")');
+deaf.run('dismissRecent("z")');
+out.afterDeaf = JSON.parse(store.get("kube-agents-web-console-dismissed"));
+b.handlers.forEach((fn) => fn({ key: "kube-agents-web-console-dismissed", newValue: "not json" }));
+out.garbage = b.run("[...dismissedRecent]");
+b.handlers.forEach((fn) => fn({ key: "kube-agents-web-console-dismissed", newValue: null }));
+out.cleared = b.run("[...dismissedRecent]");
+console.log(JSON.stringify(out));`
+	var got struct {
+		BHasX     bool     `json:"bHasX"`
+		AfterB    []string `json:"afterB"`
+		AHasY     bool     `json:"aHasY"`
+		AfterDeaf []string `json:"afterDeaf"`
+		Garbage   []string `json:"garbage"`
+		Cleared   []string `json:"cleared"`
+	}
+	raw := runPageJS(t, script)
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("node output %q: %v", raw, err)
+	}
+	if !got.BHasX {
+		t.Errorf("tab B doesn't know tab A removed x, so its recent merge would bring it back: %s", raw)
+	}
+	if !slices.Equal(got.AfterB, []string{"x", "y"}) || !got.AHasY {
+		t.Errorf("after tab B removed y, stored = %v (tab A has y: %v); want [x y] with tab A knowing y", got.AfterB, got.AHasY)
+	}
+	if !slices.Equal(got.AfterDeaf, []string{"x", "y", "z"}) {
+		t.Errorf("a tab that missed the events stored %v on removing z; want [x y z]", got.AfterDeaf)
+	}
+	if len(got.Garbage) != 0 || len(got.Cleared) != 0 {
+		t.Errorf("garbage or cleared storage left %v / %v; want none", got.Garbage, got.Cleared)
+	}
+}
+
 func TestPageSkillPillsNeedAKnownSkill(t *testing.T) {
 	script := `const SKILL_BY_NAME = { "gke-cost-analysis": { name: "gke-cost-analysis", cat: "fleet", desc: "" } };
 const skillUsage = new Map([["custom-skill", {}]]);
@@ -1485,6 +1561,168 @@ const pills = s => (renderInline(s).match(/class="skill-pill/g) || []).length;
 console.log(JSON.stringify([pills("costs $120/month"), pills("set $pod_name first"), pills("use $gke-cost-analysis now"), pills("ran $custom-skill")]));`
 	if got, want := runPageJS(t, script), "[0,0,1,1]"; got != want {
 		t.Errorf("skill pills for [dollar amount, shell variable, catalog skill, reported skill] = %s, want %s", got, want)
+	}
+}
+
+func TestPageRenderInlineMarkdownTablesHeadingsAndNextChips(t *testing.T) {
+	script := `const SKILL_BY_NAME = {};
+const skillUsage = new Map();
+` + pageJS(t, "LABEL_IGNORABLE", "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline", "cleanPreviewText") + `
+const headingSingleNL = renderInline("### Status\nAll pods Ready.");
+const headingH5 = renderInline("##### Details");
+const bt = String.fromCharCode(96);
+const tableWithCodePipe = renderInline("Summary:\n| Cmd | State |\n| --- | --- |\n| " + bt + "kubectl get po | wc -l" + bt + " | OK |");
+const tableBoldAndEscaped = renderInline("| A | B |\n| :---: | ---: |\n| **a \\| b** | c \\| d |");
+const tableBoldUnescaped = renderInline("| A | B | C |\n| --- | --- | --- |\n| **a | b** | c |");
+const dashlessNotTable = renderInline("| a |\n| |\n| : |");
+const chip = renderInline("[next: check pod logs]");
+const t0 = Date.now();
+renderInline("[next:" + " ".repeat(50000) + "x");
+cleanPreviewText("[".repeat(50000));
+const elapsedMs = Date.now() - t0;
+const parenLink = cleanPreviewText("[logs](https://console.cloud.google.com/logs/query;query=severity%3D(ERROR))");
+const spoofLink = cleanPreviewText("[https://trusted.example/x](https://other.example/y)");
+const adjItalic = cleanPreviewText("_a_ _b_");
+console.log(JSON.stringify({
+  headingOK: headingSingleNL.includes('<h4 class="md-heading">Status</h4><p>All pods Ready.</p>'),
+  headingH5OK: headingH5.includes('<h4 class="md-heading">Details</h4>'),
+  tableHasTwoCells: (tableWithCodePipe.match(/<td>/g) || []).length === 2 && tableWithCodePipe.includes('<code>kubectl get po | wc -l</code>'),
+  tableHasIntro: tableWithCodePipe.includes('<p>Summary:</p><div class="md-table-wrap">'),
+  tableBoldAndEscapedOK: tableBoldAndEscaped.includes('<td><strong>a | b</strong></td><td>c | d</td>'),
+  tableBoldUnescapedNoMisnest: !tableBoldUnescaped.includes('<strong>') && (tableBoldUnescaped.match(/<td>/g) || []).length === 3,
+  dashlessNotTableOK: !dashlessNotTable.includes('<table'),
+  chipOK: chip.includes('class="next-step-chip"') && chip.includes('data-next-prompt="check pod logs"'),
+  linearTimeOK: elapsedMs < 2000,
+  parenLinkOK: parenLink === "logs",
+  spoofLinkOK: spoofLink === "[https://trusted.example/x](https://other.example/y)",
+  adjItalicOK: adjItalic === "a b",
+}));`
+	want := `{"headingOK":true,"headingH5OK":true,"tableHasTwoCells":true,"tableHasIntro":true,"tableBoldAndEscapedOK":true,"tableBoldUnescapedNoMisnest":true,"dashlessNotTableOK":true,"chipOK":true,"linearTimeOK":true,"parenLinkOK":true,"spoofLinkOK":true,"adjItalicOK":true}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("renderInline markdown/table/chip check = %s, want %s", got, want)
+	}
+}
+
+func TestPageShortTitleSilentAndDismissedThreads(t *testing.T) {
+	dismissedSnippet := pageSnippet(t, "const DISMISSED_THREADS_KEY", "// Removes a thread from this list only.") + "\n" +
+		pageJS(t, "removeThread") + "\n" +
+		pageSnippet(t, `window.addEventListener("storage", (e) => {`, "\n      });\n")
+	script := `const vm = require("vm");
+` + pageJS(t, "shortThreadTitle") + `
+// 1. shortThreadTitle
+const titles = [
+  shortThreadTitle(""),
+  shortThreadTitle("Please check pods"),
+  shortThreadTitle("Open a GitOps pull request in org/repo to bump nginx"),
+];
+
+// 2. [SILENT] filter in appendTo
+const appended = [];
+const container = { appendChild: (r) => appended.push(r), scrollHeight: 0, scrollTop: 0 };
+const silentCtx = {
+  $: () => null,
+  recordSpecialistFromCard() {},
+  nowSeconds: () => 1000,
+  dayLabel: () => "",
+  nearBottom: () => true,
+  messageRow: (role, text, tag, at, card) => ({ role, text, tag, card: Boolean(card) }),
+  centreLastDay: "",
+};
+const appendFn = vm.runInNewContext(
+  "let centreLastDay = '';\n" + ` + strconv.Quote(pageJS(t, "appendTo")) + ` + "\nappendTo;",
+  silentCtx,
+);
+const silentResults = [
+  appendFn(container, "assistant", "[SILENT]", "", 0, null, null, null),
+  appendFn(container, "agent", "  [silent]  ", "", 0, null, null, null),
+  appendFn(container, "assistant", "", "loading", 0, null, null, null) !== null,
+  appendFn(container, "user", "[SILENT]", "", 0, null, null, null) !== null,
+  appendFn(container, "assistant", "[SILENT]", "", 0, { id: "t1" }, null, null) !== null,
+];
+
+// 3. removeThread + DISMISSED_THREADS_KEY cross-tab sync
+const store = new Map();
+const tabs = [];
+function makeTab() {
+  const tab = { handlers: [] };
+  const localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => {
+      store.set(k, String(v));
+      tabs.filter((o) => o !== tab).forEach((o) => o.handlers.forEach((fn) => fn({ key: k, newValue: String(v) })));
+    },
+  };
+  tab.ctx = vm.createContext({
+    JSON, Array, Set, String,
+    threads: [{ id: "web-console-00000000000000000000000000000001", title: "Alpha", updated: 100 }],
+    inflight: {},
+    notices: {},
+    activeId: "",
+    isThreadBusy: () => false,
+    findThread: (id) => tab.ctx.threads.find((x) => x.id === id) || null,
+    dismissRecent() {},
+    saveThreads() {},
+    threadsChanged() {},
+    THREADS_KEY: "threads", SEEN_KEY: "seen", PINNED_KEY: "pinned", DISMISSED_KEY: "recent",
+    mergeStoredThreads() {}, loadSeen() {}, recountChannels() {}, renderRail() {}, loadPinned() {}, loadDismissed() {},
+    window: { addEventListener: (type, fn) => { if (type === "storage") tab.handlers.push(fn); } },
+    localStorage,
+  });
+  vm.runInContext(` + strconv.Quote(dismissedSnippet) + `, tab.ctx);
+  tabs.push(tab);
+  return tab;
+}
+const tabA = makeTab();
+const tabB = makeTab();
+const removed = tabA.ctx.removeThread("web-console-00000000000000000000000000000001");
+const tabBSynced = vm.runInContext('dismissedThreads.has("web-console-00000000000000000000000000000001")', tabB.ctx);
+
+// 4. fetchChatList generic title stripping + no 30s churn past MAX_THREADS
+const sessions = [];
+for (let i = 1; i <= 15; i++) {
+  const hex = i.toString(16).padStart(32, "0");
+  sessions.push({
+    kind: "console",
+    id: "web-console-" + hex,
+    title: "Web console " + hex,
+    summary: i === 15 ? { subject: "CrashLoop in billing" } : null,
+    last_active: 1000 + i,
+  });
+}
+let saves = 0;
+let renders = 0;
+const hydCtx = vm.createContext({
+  JSON, Array, Set, String, Math, Date,
+  MAX_THREADS: 12,
+  SESSION_ID_RE: /^web-console-[0-9a-f]{32}$/,
+  threads: [],
+  inflight: {},
+  activeId: "",
+  pinnedIds: new Set(),
+  dismissedThreads: new Set(["web-console-" + (14).toString(16).padStart(32, "0")]),
+  gatewayDoor: () => false,
+  fetch: async () => ({ ok: true, json: async () => ({ sessions }) }),
+  $: () => ({ hidden: false, innerHTML: "" }),
+  escapeHtml: (s) => String(s),
+  relativeTime: () => "",
+  cleanThread: (x) => x,
+  findThread: (id) => hydCtx.threads.find((x) => x.id === id) || null,
+  saveThreads: () => { saves++; },
+  renderThreads: () => { renders++; },
+});
+vm.runInContext(` + strconv.Quote(pageJS(t, "LABEL_IGNORABLE", "linkLabelMisnamesHost", "cleanPreviewText", "capThreads", "fetchChatList")) + `, hydCtx);
+(async () => {
+  await hydCtx.fetchChatList();
+  const afterFirst = { count: hydCtx.threads.length, saves, renders, topTitle: hydCtx.threads[0].title, genericStripped: hydCtx.threads[1].title };
+  const hasDismissed = hydCtx.threads.some((x) => x.id === "web-console-" + (14).toString(16).padStart(32, "0"));
+  await hydCtx.fetchChatList();
+  const afterSecond = { saves, renders };
+  console.log(JSON.stringify({ titles, silentResults, removed, tabBSynced, afterFirst, hasDismissed, afterSecond }));
+})();`
+	got := runPageJS(t, script)
+	want := `{"titles":["New chat","check pods","PR: bump nginx"],"silentResults":[null,null,true,true,true],"removed":true,"tabBSynced":true,"afterFirst":{"count":12,"saves":1,"renders":1,"topTitle":"CrashLoop in billing","genericStripped":""},"hasDismissed":false,"afterSecond":{"saves":1,"renders":1}}`
+	if got != want {
+		t.Errorf("shortTitle/silent/dismissed/hydration check = %s, want %s", got, want)
 	}
 }
 
@@ -1776,7 +2014,7 @@ const $ = () => stream; const unreadSepRow = () => "SEP";
 const clearStream = () => {}; const threadTitle = s => s; const noteMessageActivity = () => {};
 const appendMessage = (role, text) => shown.push(text); const refreshSkillsBars = () => {};
 const advanceMark = () => {}; const saveThreads = () => {}; const threadsChanged = () => {};
-` + pageJS(t, "activateThread") + `
+` + pageJS(t, "consoleDoor", "gatewayDoor", "activateThread") + `
 const t = { id: "s", title: "x" };
 const transcript = { latest_id: 3, messages: [1, 2, 3].map(id => ({ id, role: "assistant", content: "m" + id })) };
 activateThread(t, transcript, 1);
@@ -2412,6 +2650,7 @@ const startInflight = (id, text) => { calls.push(["turn", id, text]); return {};
 // side-pane local cards stay anchored to the transcript message they followed.
 func TestPageLocalSlashCommandsBypassBusyGuard(t *testing.T) {
 	fns := []string{
+		"consoleDoor", "gatewayDoor",
 		"SLASH_COMMANDS", "FEEDBACK_SUMMARY_WORD", "updateComposer", "updateSideComposer", "refreshPane",
 		"postFeedbackDraft", "handleSlashCommand", "insideCodeFence",
 		"wireAutocomplete", "useSkillInChat", "sendFromInput", "sendFromSide",
@@ -3038,6 +3277,8 @@ const fetch = async url => {
 		"insideCodeFence",
 		"recordSpecialistFromCard",
 		"fetchEnvironment",
+		"consoleDoor",
+		"gatewayDoor",
 		"getAgentDefinitions",
 		"renderRoster",
 		"openRoster",
@@ -3349,5 +3590,26 @@ console.log(feedbackContextMarkdown());`
 		if !strings.Contains(md, want) {
 			t.Errorf("feedbackContextMarkdown missing %q:\n%s", want, md)
 		}
+	}
+}
+
+// TestPageReadErrorTextIgnoresPrototypeNames: a non-2xx body whose error names
+// an Object.prototype property (from a proxy in front of the console) shows
+// the body's own text, never an inherited function.
+func TestPageReadErrorTextIgnoresPrototypeNames(t *testing.T) {
+	table := pageSnippet(t, "const DOOR_READ_ERRORS = {", "};")
+	fn := pageSnippet(t, "function readErrorText(", "\n      }")
+	script := "const gatewayDoor = () => true;\n" + table + "\n" + fn + `
+const out = [
+  readErrorText(502, {error: "constructor"}),
+  readErrorText(502, {error: "toString", detail: "proxy said no"}),
+  readErrorText(503, {error: "bus_not_connected"}),
+];
+console.log(JSON.stringify(out.map((v) => typeof v + ":" + v)));
+`
+	got := runPageJS(t, script)
+	want := `["string:constructor","string:proxy said no","string:The console isn't connected to the A2A gateway right now; try again in a moment."]`
+	if got != want {
+		t.Fatalf("readErrorText = %s, want %s", got, want)
 	}
 }

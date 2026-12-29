@@ -41,6 +41,8 @@ from devops_bench.verification.spec import parse_node
 from kube_agents_bench import incidents, onboarding, transcript
 from kube_agents_bench.incidents import WorkloadIncidentFoldedVerifier
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 REPO = Path(__file__).resolve().parents[2]
 SERVER = REPO / "agents" / "platform" / "scripts" / "session_kv_server.py"
 TASK = REPO / "bench" / "tasks" / "incident-triage-workload-fold" / "task.yaml"
@@ -107,7 +109,7 @@ def _local_shell(script: str, timeout: float) -> str:
 def feed(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Feed]:
     served = _Feed()
     server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(served))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
     monkeypatch.setenv("SESSION_KV_API_KEY", API_KEY)
     monkeypatch.setattr(incidents, "SESSION_KV_URL", f"http://127.0.0.1:{server.server_address[1]}")
     monkeypatch.setattr(onboarding, "agent_shell", _local_shell)

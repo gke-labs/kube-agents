@@ -751,19 +751,6 @@ def _is_redirect(tok: str) -> bool:
     return tok in _REDIRECT_OPERATORS or bool(_FD_REDIRECT_RE.match(tok))
 
 
-def _load_config_readonly() -> dict:
-    """Read config.yaml without taking a write lock, or ``{}``.
-
-    Deferred import so importing approval.py at startup does not load configuration early.
-    """
-    try:
-        from hermes_cli.config import load_config_readonly
-
-        return load_config_readonly() or {}
-    except Exception:
-        return {}
-
-
 def _lex_segments(command: str, expected_words: Optional[list[str]] = None) -> Optional[list[list[str]]]:
     """Tokenize a command into segments, honoring quotes and shell operators.
 

@@ -50,6 +50,7 @@ AUDIT_STREAMS: List[Tuple[str, str]] = [
     ("gcp-networking-fabric-audit", "GCP Networking Fabric & VPC IPAM Audit"),
     ("gce-compute-fleet-audit", "GCE Compute Engine and MIG Fleet Audit"),
     ("upgrade-retrospective", "Upgrade Retrospective"),
+    ("onboarding", "Cluster Inventory (Onboarding)"),
 ]
 
 _CLUSTER = "test-cluster"

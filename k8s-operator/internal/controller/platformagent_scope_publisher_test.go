@@ -215,7 +215,7 @@ func TestTheScopePublisherJob(t *testing.T) {
 		t.Errorf("pod security context %+v, want the broker's UID and group", pod.SecurityContext)
 	}
 	if len(pod.ImagePullSecrets) != 1 || pod.ImagePullSecrets[0].Name != "registry-creds" {
-		t.Errorf("pull secrets %v, want the agent image's registry-creds", pod.ImagePullSecrets)
+		t.Errorf("pull secrets %v, want the broker image's registry-creds", pod.ImagePullSecrets)
 	}
 	if pod.ServiceAccountName != "test-agent-scope-publisher" || pod.RestartPolicy != corev1.RestartPolicyNever ||
 		pod.AutomountServiceAccountToken == nil || *pod.AutomountServiceAccountToken {
@@ -237,6 +237,16 @@ func TestTheScopePublisherJob(t *testing.T) {
 	c := pod.Containers[0]
 	if strings.Join(c.Command, " ") != scopePublisherPython+" "+scopePublisherScript {
 		t.Errorf("command %v", c.Command)
+	}
+	// The Job runs from the broker image, which is not built on Hermes, and
+	// not from the agent image.
+	if c.Image != "ghcr.io/gke-labs/kube-agents/credential-proxy:latest" {
+		t.Errorf("image %q, want the broker image", c.Image)
+	}
+	tagged := agent.DeepCopy()
+	tagged.Spec.Deployment.Image = "example/platform-agent:v2"
+	if got := buildScopePublisherJob(tagged, start, hash).Spec.Template.Spec.Containers[0].Image; got != "example/credential-proxy:v2" {
+		t.Errorf("image %q for the agent image example/platform-agent:v2, want example/credential-proxy:v2", got)
 	}
 	wantEnv := map[string]string{
 		"KUBEAGENTS_SCOPE_FILE":               "/etc/kube-agents/scope.json",
@@ -499,11 +509,10 @@ func TestTheBrokerConfersTheScopeRoleOnlyBehindTheGatewayPodPolicy(t *testing.T)
 	}
 }
 
-// The broker learns the management project, which the scope role's
-// `clusters list` takes, only while the role is conferred
-// (scopePublisherMayRun) and spec.harness.projectId names one: the same
-// project the publisher's KUBEAGENTS_MANAGEMENT_PROJECT names.
-func TestTheBrokerLearnsTheManagementProjectOnlyWithTheScopeRole(t *testing.T) {
+// The broker learns the management project on every install where
+// spec.harness.projectId names one: profile project tasks exempt it from
+// exclusion, and the scope role's `clusters list` takes it.
+func TestTheBrokerLearnsTheManagementProjectWhenThereIsOne(t *testing.T) {
 	const name = "CREDENTIAL_PROXY_SCOPE_MANAGEMENT_PROJECT"
 	cases := []struct {
 		name    string
@@ -516,12 +525,12 @@ func TestTheBrokerLearnsTheManagementProjectOnlyWithTheScopeRole(t *testing.T) {
 		{"role conferred, harness project", "true", true, nil, &agentv1alpha1.HarnessSpec{ProjectID: "kagents-dev"}, "kagents-dev"},
 		{"role conferred, no harness", "true", true, nil, nil, ""},
 		{"role conferred, empty harness project", "true", true, nil, &agentv1alpha1.HarnessSpec{}, ""},
-		{"no gateway pod policy", "", true, nil, &agentv1alpha1.HarnessSpec{ProjectID: "kagents-dev"}, ""},
-		{"account not ours", "true", false, nil, &agentv1alpha1.HarnessSpec{ProjectID: "kagents-dev"}, ""},
+		{"no gateway pod policy", "", true, nil, &agentv1alpha1.HarnessSpec{ProjectID: "kagents-dev"}, "kagents-dev"},
+		{"account not ours", "true", false, nil, &agentv1alpha1.HarnessSpec{ProjectID: "kagents-dev"}, "kagents-dev"},
 		{"explicit projects only", "true", true, &agentv1alpha1.ScopeSpec{Projects: []string{"team-a"}},
 			&agentv1alpha1.HarnessSpec{ProjectID: "kagents-dev"}, "kagents-dev"},
 		{"explicit projects only, no gateway pod policy", "", true, &agentv1alpha1.ScopeSpec{Projects: []string{"team-a"}},
-			&agentv1alpha1.HarnessSpec{ProjectID: "kagents-dev"}, ""},
+			&agentv1alpha1.HarnessSpec{ProjectID: "kagents-dev"}, "kagents-dev"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -535,6 +544,12 @@ func TestTheBrokerLearnsTheManagementProjectOnlyWithTheScopeRole(t *testing.T) {
 			if tc.want == "" {
 				if count != 0 {
 					t.Errorf("%s rendered %d times (%q), want absent", name, count, value)
+				}
+				owned := allBrokerCallersOwned
+				owned.scope = tc.owned
+				c := buildCredentialProxyDeploymentForPlugins(agent, "hash", nil, owned, credentialProxyProfileConfig{}, false).Spec.Template.Spec.Containers[0]
+				if got, count := envValueCount(c.Env, name); count != 0 {
+					t.Errorf("broker container %s rendered %d times (%q), want absent", name, count, got)
 				}
 				return
 			}

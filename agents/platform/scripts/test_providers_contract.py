@@ -162,7 +162,7 @@ REVIEW_STATES = frozenset({"approved", "changes_requested", "commented", "dismis
 # the forge counted, and who closed the proposal in `proposal-closer`.
 RECORDED_TOTAL = 8
 # Forges whose listing gives no count of the query, so `total` is None.
-FORGES_WITHOUT_A_COUNT = frozenset({"bitbucket-datacenter"})
+FORGES_WITHOUT_A_COUNT = frozenset({"bitbucket-datacenter", "azure-devops"})
 # Forges whose author filter cannot find the install's account, so the forge
 # reads the repository's proposals and keeps the author's itself.
 FORGES_THAT_FILTER_THE_AUTHOR_HERE = frozenset({"bitbucket-datacenter"})
@@ -1173,6 +1173,10 @@ class ContractTest(unittest.TestCase):
                 "proposals-open": ("rest/api/latest/projects/acme/repos/infra/pull-requests", {"state": "OPEN", "order": "NEWEST", "limit": 5}),
                 "head-revision": ("rest/api/latest/projects/acme/repos/infra/commits", {"limit": 1}),
             },
+            "azure-devops": {
+                "proposals-open": ("acme/infra/_apis/git/repositories/infra/pullrequests", {"api-version": "7.1", "searchCriteria.status": "active", "$top": 5}),
+                "head-revision": ("acme/infra/_apis/git/repositories/infra/commits", {"api-version": "7.1", "$top": 1}),
+            },
         }
         checked = set()
         for name, forge, directory in self.instances():
@@ -1341,7 +1345,12 @@ class ContractTest(unittest.TestCase):
         for name, forge, _ in self.instances():
             with self.subTest(forge=name):
                 self.assertTrue(forge.hosts)
-                repo = forge.parse(f"https://{forge.hosts[0]}/acme/infra.git")
+                sample = (
+                    f"https://{forge.hosts[0]}/acme/infra/_git/infra.git"
+                    if name == "azure-devops"
+                    else f"https://{forge.hosts[0]}/acme/infra.git"
+                )
+                repo = forge.parse(sample)
                 url = forge.clone_url(repo)
                 self.assertTrue(url.startswith("https://"))
                 self.assertIn(forge.hosts[0], url)
@@ -1424,7 +1433,12 @@ class ContractTest(unittest.TestCase):
         # builds no forge URL, so capabilities carries the template.
         for name, forge, _ in self.instances():
             with self.subTest(forge=name):
-                repo = forge.parse(f"https://{forge.hosts[0]}/acme/infra.git")
+                sample = (
+                    f"https://{forge.hosts[0]}/acme/infra/_git/infra.git"
+                    if name == "azure-devops"
+                    else f"https://{forge.hosts[0]}/acme/infra.git"
+                )
+                repo = forge.parse(sample)
                 if forge.file_url(repo) is None:
                     # A forge with no file page answers no `fileUrl`; the
                     # property is about the forges that give one.

@@ -740,6 +740,7 @@ func TestAManagedListIsKeyedPerForge(t *testing.T) {
 		"a twin with userinfo":                   {"", withGitLab, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"https://bot@gitlab.com/acme/app"}]`, projectSourceRepoAmbiguous},
 		"a twin with a padded type":              {"", withGitLab, `[{"type":"github","url":"https://github.com/acme/app"},{"type":" gitlab","url":"https://gitlab.com/acme/app"}]`, projectSourceRepoAmbiguous},
 		"an scp twin ending in a separator":      {"", withGitLab, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"git@gitlab.com:acme/app\u001f"}]`, projectSourceRepoAmbiguous},
+		"an scp twin with a colon in its user":   {"", withGitLab, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"a:b@gitlab.com:acme/app"}]`, projectSourceRepoAmbiguous},
 		"a twin whose host can't be read":        {"", withGitLab, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"https://g%c4%b0tlab.com/acme/app"}]`, projectSourceRepoAmbiguous},
 		"the same repository in an scp spelling": {"", gitHubOnly, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"github","url":"git@github.com:acme/app.git"}]`, ""},
 		"a twin at another path":                 {"", withGitLab, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"git@gitlab.com:acme/web.git"}]`, ""},
