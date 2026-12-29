@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 
@@ -28,6 +29,14 @@ import (
 // agentPluginAgentSecretSuffix ends the name of a PlatformAgent's own Secret,
 // <agent name>-secrets, which an AgentPlugin secretKeyRef may not name.
 const agentPluginAgentSecretSuffix = "-secrets" // #nosec G101 -- Secret name suffix, not a credential
+
+// The classes filterAgentPluginEnvVars drops an AgentPlugin spec.env entry
+// under, as pluginEnvIssues reports them on status and in the log.
+const (
+	agentPluginEnvDropReserved = "reserved name"
+	agentPluginEnvDropRendered = "operator-rendered name"
+	agentPluginEnvDropSecret   = "forbidden Secret ref"
+)
 
 // agentPluginDisallowedEnvPrefixes names prefixes reserved for the runtime,
 // dynamic linker, Python interpreter, or operator-managed control surfaces.
@@ -171,20 +180,16 @@ func filterAgentPluginEnvVars(agent *agentv1alpha1.PlatformAgent, extEnvs []core
 	if agent != nil && agent.Spec.Integration != nil {
 		brokerSecrets = agent.Spec.Integration.BrokerCredentialSecretNames()
 	}
-	reserved := make(map[string]bool, len(existingEnv))
+	rendered := make(map[string]bool, len(existingEnv))
 	for _, e := range existingEnv {
-		reserved[e.Name] = true
+		rendered[e.Name] = true
 	}
 
 	var kept []corev1.EnvVar
 	indexByName := make(map[string]int, len(extEnvs))
 	pluginNames := make(map[string]bool, len(extEnvs))
 	for _, e := range extEnvs {
-		if isAgentPluginDisallowedEnvName(e.Name) || reserved[e.Name] {
-			continue
-		}
-		if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil &&
-			isAgentPluginForbiddenSecretName(agent, e.ValueFrom.SecretKeyRef.Name, brokerSecrets) {
+		if agentPluginEnvDropClass(agent, e, rendered, brokerSecrets) != "" {
 			continue
 		}
 		if idx, exists := indexByName[e.Name]; exists {
@@ -216,4 +221,72 @@ func withoutEnvNames(c corev1.Container, names map[string]bool) corev1.Container
 	}
 	c.Env = env
 	return c
+}
+
+// agentPluginEnvDropClass returns the class filterAgentPluginEnvVars drops e
+// under, or "" when e is kept. rendered holds the names the operator renders
+// on the platform-agent container.
+func agentPluginEnvDropClass(agent *agentv1alpha1.PlatformAgent, e corev1.EnvVar, rendered map[string]bool, brokerSecrets []string) string {
+	switch {
+	case isAgentPluginDisallowedEnvName(e.Name):
+		return agentPluginEnvDropReserved
+	case rendered[e.Name]:
+		return agentPluginEnvDropRendered
+	case e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil &&
+		isAgentPluginForbiddenSecretName(agent, e.ValueFrom.SecretKeyRef.Name, brokerSecrets):
+		return agentPluginEnvDropSecret
+	}
+	return ""
+}
+
+// agentPluginRenderedEnvNames returns the names the operator renders on the
+// platform-agent container for agent, from a render with no plugins.
+// Options the status pass does not have (OTLP discovery, the held GitHub
+// org, inference keys, optional profiles) are left at their zero values, so
+// a name only one of those options renders can be reported differently from
+// the live render. The report is informational: filterAgentPluginEnvVars in
+// buildPodTemplateSpec is what decides which entries reach the container.
+func agentPluginRenderedEnvNames(agent *agentv1alpha1.PlatformAgent, imageVolumeSupported bool) map[string]bool {
+	pt := buildPodTemplateSpec(agent, "", "", "", "", nil, renderOptions{imageVolumeSupported: imageVolumeSupported})
+	names := map[string]bool{}
+	for _, c := range pt.Spec.Containers {
+		if c.Name != platformAgentContainerName {
+			continue
+		}
+		for _, e := range c.Env {
+			names[e.Name] = true
+		}
+	}
+	return names
+}
+
+// pluginEnvIssues reports the spec.env entries of plugin that
+// filterAgentPluginEnvVars drops, by index, name and class (and the Secret
+// name for a refused secretKeyRef); it never reports a value. It mirrors that
+// filter as pluginConfigIssues mirrors the spec.config allowlist, so the
+// findings are surfaced on status and logged once rather than logged from the
+// render path on every reconcile.
+func pluginEnvIssues(agent *agentv1alpha1.PlatformAgent, plugin *agentv1alpha1.AgentPlugin, imageVolumeSupported bool) []string {
+	if plugin == nil || len(plugin.Spec.Env) == 0 {
+		return nil
+	}
+	var brokerSecrets []string
+	if agent != nil && agent.Spec.Integration != nil {
+		brokerSecrets = agent.Spec.Integration.BrokerCredentialSecretNames()
+	}
+	var rendered map[string]bool
+	if agent != nil {
+		rendered = agentPluginRenderedEnvNames(agent, imageVolumeSupported)
+	}
+	var issues []string
+	for i, e := range plugin.Spec.Env {
+		switch class := agentPluginEnvDropClass(agent, e, rendered, brokerSecrets); class {
+		case "":
+		case agentPluginEnvDropSecret:
+			issues = append(issues, fmt.Sprintf("Ignored spec.env[%d] %s: %s (Secret %s).", i, e.Name, class, e.ValueFrom.SecretKeyRef.Name))
+		default:
+			issues = append(issues, fmt.Sprintf("Ignored spec.env[%d] %s: %s.", i, e.Name, class))
+		}
+	}
+	return issues
 }

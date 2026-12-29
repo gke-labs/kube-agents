@@ -9224,7 +9224,9 @@ func evaluatePluginReadiness(
 	if !imageVolumeSupported {
 		message = fmt.Sprintf("Plugin successfully staged via init container for agent %s (ImageVolumeSource unsupported).", agent.Name)
 	}
-	if issues := append(pluginConfigIssues(plugin), pubsubRouteIssues(agent, plugin)...); len(issues) > 0 {
+	issues := append(pluginConfigIssues(plugin), pubsubRouteIssues(agent, plugin)...)
+	issues = append(issues, pluginEnvIssues(agent, plugin, imageVolumeSupported)...)
+	if len(issues) > 0 {
 		message = fmt.Sprintf("%s %s", message, strings.Join(issues, " "))
 	}
 	return "Ready", metav1.Condition{
@@ -9276,7 +9278,11 @@ func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agen
 			continue
 		}
 		plugin.Status.LastUpdated = &now
-		logPluginCondition(plugin, condition)
+		var envIssues []string
+		if condition.Status == metav1.ConditionTrue {
+			envIssues = pluginEnvIssues(agent, plugin, imageVolumeSupported)
+		}
+		logPluginCondition(plugin, condition, envIssues)
 
 		if err := r.Status().Patch(ctx, plugin, patch); err != nil {
 			logf.Log.WithName("platformagent-controller").Error(err, "Failed to update AgentPlugin status", "plugin", plugin.Name)
@@ -9284,13 +9290,19 @@ func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agen
 	}
 }
 
-// logPluginCondition emits one log line per genuine status transition.
-func logPluginCondition(plugin *agentv1alpha1.AgentPlugin, condition metav1.Condition) {
+// logPluginCondition emits one log line per genuine status transition, plus one
+// per dropped spec.config key and per dropped spec.env entry (envIssues, from
+// pluginEnvIssues: names only, never values) while the plugin is applied.
+func logPluginCondition(plugin *agentv1alpha1.AgentPlugin, condition metav1.Condition, envIssues []string) {
 	log := logf.Log.WithName("platformagent-controller")
 	if condition.Status == metav1.ConditionTrue {
 		// Surfaced as an error so operators notice keys silently dropped from config.yaml.
 		for _, issue := range pluginConfigIssues(plugin) {
 			log.Error(fmt.Errorf("%s", issue), "ignoring plugin config key outside allowed subtrees",
+				"plugin", plugin.Name)
+		}
+		for _, issue := range envIssues {
+			log.Error(fmt.Errorf("%s", issue), "ignoring plugin env entry",
 				"plugin", plugin.Name)
 		}
 		log.Info("AgentPlugin ready", "plugin", plugin.Name, "message", condition.Message)
@@ -9583,7 +9595,7 @@ func (r *PlatformAgentReconciler) markOrphanedPlugins(ctx context.Context, names
 			continue
 		}
 		plugin.Status.LastUpdated = &now
-		logPluginCondition(plugin, condition)
+		logPluginCondition(plugin, condition, nil)
 
 		if err := r.Status().Patch(ctx, plugin, patch); err != nil {
 			logf.Log.WithName("platformagent-controller").Error(err,

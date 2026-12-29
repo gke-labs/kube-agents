@@ -288,3 +288,45 @@ func TestValidateExtraVolumeMountsRejectsAgentPluginOperatorSecrets(t *testing.T
 		})
 	}
 }
+
+func TestPluginEnvIssues(t *testing.T) {
+	agent := a2aTestAgent()
+	plugin := &agentv1alpha1.AgentPlugin{
+		ObjectMeta: metav1.ObjectMeta{Name: "examplemcp", Namespace: agent.Namespace},
+		Spec: agentv1alpha1.AgentPluginSpec{
+			AgentRef: agent.Name,
+			Env: []corev1.EnvVar{
+				{Name: "EXAMPLE_MCP_URL", Value: "https://mcp.example"},
+				{Name: "LD_PRELOAD", Value: "plugin-value-one"},
+				{Name: "MEMORY_PROVIDER", Value: "plugin-value-two"},
+				{
+					Name: "EXAMPLE_MCP_TOKEN",
+					ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: defaultPlatformAgentSecrets},
+						Key:                  "token",
+					}},
+				},
+			},
+		},
+	}
+
+	issues := pluginEnvIssues(agent, plugin, true)
+	want := []string{
+		"Ignored spec.env[1] LD_PRELOAD: reserved name.",
+		"Ignored spec.env[2] MEMORY_PROVIDER: operator-rendered name.",
+		"Ignored spec.env[3] EXAMPLE_MCP_TOKEN: forbidden Secret ref (Secret " + defaultPlatformAgentSecrets + ").",
+	}
+	if strings.Join(issues, "\n") != strings.Join(want, "\n") {
+		t.Errorf("pluginEnvIssues() = %q, want %q", issues, want)
+	}
+	for _, issue := range issues {
+		if strings.Contains(issue, "plugin-value") {
+			t.Errorf("pluginEnvIssues() carries an env value: %q", issue)
+		}
+	}
+
+	none := &agentv1alpha1.AgentPlugin{Spec: agentv1alpha1.AgentPluginSpec{Env: plugin.Spec.Env[:1]}}
+	if issues := pluginEnvIssues(agent, none, true); len(issues) != 0 {
+		t.Errorf("pluginEnvIssues() for a kept entry = %q, want none", issues)
+	}
+}
