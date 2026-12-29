@@ -62,8 +62,6 @@ BOTTLENECK_CHART_HEIGHT = 440
 # The share axis stops at 4 times the limit: past that, every line has long since failed.
 BOTTLENECK_SHARE_CEILING = 4.0
 LIMIT_SHARE = 1.0
-LIMIT_SHARE_LABEL = "limit"
-MEASURED_RANGE_LABEL = "measured"
 MEASURED_RANGE_OPACITY = 0.12
 PROFILE_LINE_WIDTH = 1
 MEASURED_KEY = "measured run, at its own fleet shape"

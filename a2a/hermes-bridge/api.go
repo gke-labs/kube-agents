@@ -634,7 +634,8 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 			// filed (apiTraced), so it keeps the note rather than drop it
 			// where a result is lost.
 			if routeLost && (act.cardsFiled.Load() || run.cardsCarried.Load() || !act.traced) {
-				// Above a declared step's line, which has to stay last.
+				// Above a declared step's line, which has to stay last, and above a
+				// confirm marker the gateway takes, which has to be the very last line.
 				text = chatanswer.WithNote(text, routeLostNote)
 			}
 			b.finalize(run, lib.StateCompleted, "", &text)

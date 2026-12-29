@@ -7,13 +7,15 @@ engine to use. A copy that carries no version has no default, and each script
 then falls back to something the install never asked for — `main`'s engine, or a
 refusal that reads like a missing flag.
 
-GitHub Pages stages `install.sh`, `upgrade.sh` and `uninstall.sh` from the
-latest published GA release (`X.Y.Z`), so those URLs carry a stamped version
-but move whenever a new GA release deploys to Pages rather than naming a fixed
-version. Documentation and agent skills therefore point at version-pinned
-release artifacts (`raw.githubusercontent.com/.../<RELEASE_VERSION>/...` or the
-release bundle) rather than at the unpinned Pages URLs, and this test keeps it
-that way.
+GitHub Pages serves `install.sh` as a lightweight bootstrapper stamped with the
+latest published GA release (`X.Y.Z`) and its `install.sh` SHA-256 (supporting
+`KUBE_AGENTS_VERSION` to fetch any specific release tag or 40-char commit SHA).
+`https://kubeagents.dev/install.sh` is allowed only in the curated user-facing
+entry points in `_PAGES_INSTALL_ALLOWED_FILES` (never over plaintext HTTP or
+without `https://` in a `curl` command). `INSTALL.md`, agent skills,
+`upgrade.sh`, `uninstall.sh`, and the legacy `gke-labs.github.io/kube-agents/`
+subpath stay pinned to explicit release artifacts, and moving `main`/`HEAD`
+URLs stay banned everywhere.
 """
 
 import pathlib
@@ -23,8 +25,25 @@ import unittest
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-# The three unpinned front doors served at the GitHub Pages root (both custom domain and legacy subpath).
-_PAGES_SCRIPT_URL = re.compile(r"(?:kubeagents\.dev|gke-labs\.github\.io/kube-agents)/(?:install|upgrade|uninstall)\.sh")
+# Unpinned front doors banned everywhere: `upgrade.sh` and `uninstall.sh` on
+# `kubeagents.dev`, plus all three scripts on the legacy `gke-labs.github.io` subpath.
+_PAGES_SCRIPT_URL = re.compile(
+    r"(?:kubeagents\.dev/(?:upgrade|uninstall)\.sh|"
+    r"gke-labs\.github\.io/kube-agents/(?:install|upgrade|uninstall)\.sh)"
+)
+# The short `kubeagents.dev/install.sh` bootstrapper URL is allowed only in the
+# curated human entry points below, and every occurrence must start with `https://`.
+_PAGES_INSTALL_TARGET = r"kubeagents\.dev\.?(?::\d+)?/+(?:\.{1,2}/+|[^/\s\"'<>|`]+/+\.\./+)*install\.sh"
+_PAGES_INSTALL_URL = re.compile(_PAGES_INSTALL_TARGET, re.IGNORECASE)
+_INSECURE_PAGES_INSTALL_URL = re.compile(rf"(?<!https://){_PAGES_INSTALL_TARGET}", re.IGNORECASE)
+_PAGES_INSTALL_ALLOWED_FILES = frozenset(
+    {
+        "README.md",
+        "docs/site/install-bootstrap.sh",
+        "docs/site/src/content/docs/index.mdx",
+        "docs/site/src/content/docs/install/quickstart-gke.mdx",
+    }
+)
 # Moving branch URLs carry no baked version on main (`BAKED_RELEASE_VERSION=""`).
 _MOVING_RAW_URL = re.compile(
     r"(?:raw\.githubusercontent\.com/gke-labs/kube-agents/(?:refs/heads/)?(?:main|HEAD)/|"
@@ -111,6 +130,56 @@ class ReleasePinnedEntryPointsTest(unittest.TestCase):
             [],
             "pin these to a release tag instead:\n" + "\n".join(offenders),
         )
+
+    def test_pages_install_sh_is_https_and_scoped(self):
+        """`kubeagents.dev/install.sh` stays scoped to the curated entry points and uses HTTPS."""
+        outside_scope = []
+        insecure = []
+        for path in self.files:
+            posix = path.as_posix()
+            text = (_REPO_ROOT / path).read_text(encoding="utf-8", errors="replace")
+            for number, line in enumerate(text.splitlines(), start=1):
+                if _INSECURE_PAGES_INSTALL_URL.search(line):
+                    insecure.append(f"{posix}:{number}: {line.strip()}")
+                if posix not in _PAGES_INSTALL_ALLOWED_FILES and _PAGES_INSTALL_URL.search(line):
+                    outside_scope.append(f"{posix}:{number}: {line.strip()}")
+        self.assertEqual(insecure, [], "use https://kubeagents.dev/install.sh:\n" + "\n".join(insecure))
+        self.assertEqual(
+            outside_scope,
+            [],
+            "keep these pinned to a release tag instead of kubeagents.dev/install.sh:\n"
+            + "\n".join(outside_scope),
+        )
+        for bad in (
+            "http://kubeagents.dev/install.sh",
+            "HTTP://kubeagents.dev/install.sh",
+            "//kubeagents.dev/install.sh",
+            'curl -fsSL "kubeagents.dev/install.sh"',
+            "curl --url=kubeagents.dev/install.sh",
+            "wget -qO- kubeagents.dev/install.sh",
+            "kubeagents.dev//install.sh",
+            "kubeagents.dev:443/install.sh",
+            "http://kubeagents.dev./install.sh",
+            "http://kubeagents.dev/./install.sh",
+            "http://kubeagents.dev/././install.sh",
+            "http://kubeagents.dev/../install.sh",
+            "http://kubeagents.dev/a/../install.sh",
+            "kubeagents.dev.:443/./install.sh",
+        ):
+            with self.subTest(insecure=bad):
+                self.assertIsNotNone(_PAGES_INSTALL_URL.search(bad))
+                self.assertIsNotNone(_INSECURE_PAGES_INSTALL_URL.search(bad))
+        host = "kubeagents.dev"
+        for scoped in (
+            f"https://{host.upper()}/install.sh",
+            f"https://{host}./install.sh",
+            f"https://{host}/./install.sh",
+            f"https://{host}/a/../install.sh",
+        ):
+            with self.subTest(scoped=scoped):
+                self.assertIsNotNone(_PAGES_INSTALL_URL.search(scoped))
+        self.assertIsNone(_INSECURE_PAGES_INSTALL_URL.search(f"curl -fsSL https://{host}/install.sh | bash"))
+        self.assertIsNone(_PAGES_INSTALL_URL.search(f"https://{host}/.install.sh"))
 
     def test_the_feedback_link_is_untouched(self):
         """The Pages site itself is fine; only the scripts served from it are not.

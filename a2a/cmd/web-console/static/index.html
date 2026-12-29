@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231a73e8'/%3E%3Cpath d='M16 6l8.5 5v10L16 26l-8.5-5V11L16 6z' fill='none' stroke='%23fff' stroke-width='2.2'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%23fff'/%3E%3C/svg%3E" />
     <title>kube-agents</title>
     <style>
       :root {
@@ -137,7 +138,10 @@
         color: var(--rail-text);
         font-size: 12px;
         cursor: pointer;
-        padding: 2px 6px;
+        padding: 4px 6px;
+        min-height: 24px;
+        display: inline-flex;
+        align-items: center;
         border-radius: 4px;
       }
 
@@ -179,6 +183,20 @@
       }
       .rail-item.static:hover {
         background: transparent;
+      }
+      .rail-item.rail-note {
+        font-size: 12px;
+      }
+
+      /* With the console door on: a thread's expiry line, and the line under
+         a channel that has older reports than it shows. */
+      .thread-expiry-note {
+        max-width: 860px;
+        margin: 4px auto 8px;
+        width: 100%;
+        font-size: 12px;
+        color: var(--text-secondary);
+        text-align: center;
       }
 
       .rail-label {
@@ -337,8 +355,8 @@
         align-items: center;
         justify-content: flex-end;
         flex-wrap: wrap;
-        gap: 6px 10px;
-        padding: 6px 0;
+        gap: 5px 6px;
+        padding: 4px 0;
         min-width: 0;
         flex-shrink: 1;
       }
@@ -391,8 +409,8 @@
         background: var(--bg-surface);
         border: 1px solid var(--border-color);
         border-radius: 6px;
-        padding: 5px 12px;
-        font-size: 12.5px;
+        padding: 4px 9px;
+        font-size: 12px;
         color: var(--text-primary);
         cursor: pointer;
         flex-shrink: 0;
@@ -1136,7 +1154,8 @@
         align-items: center;
         gap: 5px;
         cursor: pointer;
-        padding: 0;
+        padding: 4px 2px;
+        min-height: 24px;
       }
 
       .rail-heading-toggle:hover {
@@ -1269,7 +1288,8 @@
         font-weight: 500;
         color: var(--text-primary);
         cursor: pointer;
-        padding: 1px 2px;
+        padding: 2px 4px;
+        min-height: 24px;
         max-width: 175px;
       }
       .header-reasoning-select {
@@ -1423,6 +1443,62 @@
       body.dense-mode .msg-card {
         padding: 7px 10px;
         gap: 4px;
+      }
+      .md-heading {
+        margin: 10px 0 4px;
+        font-size: 13.5px;
+        font-weight: 700;
+        color: var(--text-primary);
+      }
+      .md-heading:first-child { margin-top: 0; }
+      .md-table-wrap {
+        width: 100%;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        margin: 8px 0;
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+      }
+      .md-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12.5px;
+        text-align: left;
+      }
+      .md-table th,
+      .md-table td {
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--border-subtle);
+        vertical-align: top;
+      }
+      .md-table th {
+        background: #f8f9fa;
+        font-weight: 600;
+        color: var(--text-primary);
+        white-space: nowrap;
+      }
+      .md-table tr:last-child td {
+        border-bottom: none;
+      }
+      .next-step-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        margin-top: 4px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        border: 1px solid #d2e3fc;
+        background: #f1f6fe;
+        color: #1967d2;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        text-align: left;
+        max-width: 100%;
+      }
+      .next-step-chip:hover {
+        background: #e8f0fe;
+        border-color: #1a73e8;
       }
 
       /* Day separator and New messages unread divider */
@@ -2060,6 +2136,174 @@
         margin: 0;
         color: var(--text-primary);
       }
+      .mobile-menu-btn {
+        display: none;
+        align-items: center;
+        justify-content: center;
+        width: 34px;
+        height: 34px;
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        background: var(--bg-surface);
+        color: var(--text-primary);
+        font-size: 18px;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .mobile-backdrop {
+        display: none;
+      }
+      @media (max-width: 900px) {
+        .active-skills-bar {
+          flex-wrap: nowrap;
+          overflow-x: auto;
+          -webkit-overflow-scrolling: touch;
+          padding-bottom: 6px;
+        }
+        .active-skills-bar > * {
+          flex: 0 0 auto;
+        }
+      }
+      @media (max-width: 768px) {
+        .app {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .rail {
+          position: fixed;
+          top: 0;
+          left: 0;
+          bottom: 0;
+          width: 260px;
+          z-index: 50;
+          visibility: hidden;
+          transform: translateX(-100%);
+          transition: transform 0.2s ease, visibility 0.2s ease;
+          box-shadow: 0 10px 30px rgba(15, 23, 42, 0.35);
+        }
+        body.rail-open .rail {
+          visibility: visible;
+          transform: translateX(0);
+        }
+        body.rail-open .mobile-backdrop {
+          display: block;
+          position: fixed;
+          inset: 0;
+          background: rgba(15, 23, 42, 0.45);
+          z-index: 45;
+        }
+        .mobile-menu-btn {
+          display: inline-flex;
+        }
+        .topbar {
+          flex-wrap: wrap;
+          gap: 8px;
+          padding: 10px 12px;
+        }
+        .view-head {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          flex: 1 1 100%;
+          min-width: 0;
+        }
+        .header-actions {
+          flex: 1 1 100%;
+          flex-wrap: nowrap;
+          overflow-x: auto;
+          -webkit-overflow-scrolling: touch;
+          scrollbar-width: none;
+          padding-bottom: 4px;
+          justify-content: flex-start;
+        }
+        .header-actions::-webkit-scrollbar,
+        .active-skills-bar::-webkit-scrollbar,
+        .prompt-chips-bar::-webkit-scrollbar {
+          display: none;
+        }
+        .active-skills-bar,
+        .prompt-chips-bar {
+          scrollbar-width: none;
+        }
+        .header-actions > * {
+          flex: 0 0 auto;
+        }
+        .header-actions .dropdown-menu {
+          position: fixed;
+          top: 94px;
+          right: 12px;
+          z-index: 60;
+        }
+        .insights {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .insights .tile {
+          min-width: 0;
+          padding: 8px 10px;
+        }
+        .insights .tile-value {
+          font-size: 14px;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .side-pane:not([hidden]) {
+          position: fixed;
+          inset: 0;
+          z-index: 48;
+          width: 100%;
+          border-left: none;
+        }
+        .prompt-chips-bar {
+          flex-wrap: nowrap;
+          overflow-x: auto;
+          -webkit-overflow-scrolling: touch;
+          padding-bottom: 6px;
+        }
+        .prompt-chips-bar > * {
+          flex: 0 0 auto;
+        }
+        .composer {
+          padding: 8px 10px;
+          gap: 8px;
+        }
+        .input-box {
+          min-height: 40px;
+          padding: 9px 11px;
+          font-size: 13.5px;
+          line-height: 1.35;
+        }
+        .btn-send {
+          height: 40px;
+          padding: 0 14px;
+        }
+        .chat-stream {
+          padding: 10px 10px;
+          gap: 12px;
+        }
+        .message-row {
+          gap: 8px;
+        }
+        .avatar {
+          width: 24px;
+          height: 24px;
+          font-size: 11px;
+        }
+        body.view-thread .insights {
+          display: none;
+        }
+      }
+
+      /* Folded from #9050: avoid iOS Safari focus zoom and respect safe-area insets on small screens. */
+      @media (max-width: 767px) {
+        input, textarea, select {
+          font-size: 16px !important;
+        }
+        .composer {
+          padding-bottom: max(10px, env(safe-area-inset-bottom));
+          padding-left: max(12px, env(safe-area-inset-left));
+          padding-right: max(12px, env(safe-area-inset-right));
+        }
+      }
     </style>
   </head>
   <body>
@@ -2205,6 +2449,20 @@
                 + New chat
               </button>
             </div>
+            <div
+              class="rail-item static rail-note"
+              id="threads-expiry-note"
+              hidden
+            >
+              Conversations older than 72 hours expire.
+            </div>
+            <div
+              class="rail-item static rail-note"
+              id="threads-login-note"
+              hidden
+            >
+              Conversation history needs the ingress login; turns still work.
+            </div>
             <div class="rail-section-body" id="thread-list"></div>
           </div>
 
@@ -2229,11 +2487,15 @@
         </div>
       </nav>
 
+      <div class="mobile-backdrop" id="mobile-backdrop"></div>
       <div class="workspace">
         <header class="topbar">
           <div class="view-head">
-            <div class="view-title" id="view-title"># alerts</div>
-            <div class="view-sub" id="view-sub"></div>
+            <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Toggle navigation" aria-expanded="false">&#9776;</button>
+            <div style="min-width: 0; flex: 1;">
+              <h1 class="view-title" id="view-title" style="margin:0;"># alerts</h1>
+              <div class="view-sub" id="view-sub"></div>
+            </div>
           </div>
           <div class="header-actions">
             <div
@@ -2546,7 +2808,7 @@
                   class="input-box"
                   id="prompt-input"
                   rows="1"
-                  placeholder="Ask a question, type @ for agents, $ for skills, or / for commands"
+                  placeholder="Ask a question (@agent, $skill, /cmd)…"
                 ></textarea>
                 <button type="button" class="btn-send" id="btn-send">
                   Send
@@ -2621,7 +2883,7 @@
                   class="input-box"
                   id="side-input"
                   rows="1"
-                  placeholder="Reply in this thread (@ for agents, $ for skills, / for commands)"
+                  placeholder="Reply in thread (@agent, $skill, /cmd)…"
                 ></textarea>
                 <button type="button" class="btn-send" id="side-send">
                   Reply
@@ -3442,6 +3704,7 @@
                   <option value="bitbucket-datacenter">
                     Bitbucket Data Center
                   </option>
+                  <option value="azure-devops">Azure DevOps</option>
                 </select>
                 <input
                   type="text"
@@ -3532,6 +3795,7 @@
                   <option value="bitbucket-datacenter">
                     Bitbucket Data Center
                   </option>
+                  <option value="azure-devops">Azure DevOps</option>
                 </select>
                 <input
                   type="text"
@@ -3626,6 +3890,7 @@
                   <option value="bitbucket-datacenter">
                     Bitbucket Data Center
                   </option>
+                  <option value="azure-devops">Azure DevOps</option>
                 </select>
                 <input
                   type="text"
@@ -3708,6 +3973,7 @@
                   <option value="bitbucket-datacenter">
                     Bitbucket Data Center
                   </option>
+                  <option value="azure-devops">Azure DevOps</option>
                 </select>
                 <input
                   type="text"
@@ -4237,6 +4503,10 @@
       const CHANNEL_NAMES = ["alerts", "scheduled"];
       const STATUS_SENDING = "Sending your message to the agent";
       const APP_TITLE = "kube-agents";
+      // Where this console sends its turns, from /api/status: "gateway" with
+      // the console door on (webConsole.gatewayTurns), else "agent-api".
+      const DOOR_EXPIRY_NOTE = "Conversations older than 72 hours expire.";
+      const DOOR_REMOTE_TITLE = "Conversation from another device";
 
       let threads = [];
       let activeId = "";
@@ -4289,6 +4559,7 @@
           unreadFrom: typeof t.unreadFrom === "number" ? t.unreadFrom : 0,
           wakeOpen: !!t.wakeOpen,
           started: !!t.started,
+          remote: !!t.remote,
         };
       }
 
@@ -4416,16 +4687,143 @@
         return t;
       }
 
+      const DISMISSED_THREADS_KEY = "kube_agents_dismissed_threads_v1";
+      function loadDismissedThreads() {
+        try {
+          const arr = JSON.parse(localStorage.getItem(DISMISSED_THREADS_KEY) || "[]");
+          return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : []);
+        } catch (e) {
+          return new Set();
+        }
+      }
+      function saveDismissedThreads(set) {
+        try {
+          localStorage.setItem(DISMISSED_THREADS_KEY, JSON.stringify([...set].slice(-200)));
+        } catch (e) {}
+      }
+      const dismissedThreads = loadDismissedThreads();
+
       // Removes a thread from this list only. The agent's session stays.
       function removeThread(id) {
         const t = findThread(id);
         if (inflight[id] || isThreadBusy(t)) return false;
         threads = threads.filter((item) => item.id !== id);
+        dismissedThreads.add(id);
+        saveDismissedThreads(dismissedThreads);
         delete notices[id];
+        dismissRecent(id);
         if (activeId === id) activeId = threads[0] ? threads[0].id : "";
         saveThreads();
         threadsChanged();
         return true;
+      }
+
+      // Conversations removed from the list, kept in localStorage so the
+      // recent list's merge does not bring them back, in this tab or after a
+      // reload. Bounded: the oldest removals are forgotten first. Another
+      // tab's removals reach this one through the storage listener, and a
+      // removal here adds to what is stored rather than replacing it, so one
+      // tab never brings back or forgets another's.
+      const DISMISSED_KEY = "kube-agents-web-console-dismissed";
+      const DISMISSED_MAX = 200;
+      const dismissedRecent = new Set();
+      // The stored removals in raw, oldest first; [] for none or garbage.
+      function parseDismissed(raw) {
+        try {
+          const v = JSON.parse(raw || "[]");
+          return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+        } catch (e) {
+          return [];
+        }
+      }
+      function loadDismissed(raw) {
+        dismissedRecent.clear();
+        parseDismissed(raw).forEach((id) => dismissedRecent.add(id));
+      }
+      function storedDismissed() {
+        try {
+          return localStorage.getItem(DISMISSED_KEY);
+        } catch (e) {
+          return null;
+        }
+      }
+      loadDismissed(storedDismissed());
+      function dismissRecent(id) {
+        if (!gatewayDoor()) return;
+        const ids = [
+          ...new Set([
+            ...parseDismissed(storedDismissed()),
+            ...dismissedRecent,
+          ]),
+        ].filter((x) => x !== id);
+        ids.push(id);
+        loadDismissed(JSON.stringify(ids.slice(-DISMISSED_MAX)));
+        try {
+          localStorage.setItem(
+            DISMISSED_KEY,
+            JSON.stringify([...dismissedRecent]),
+          );
+        } catch (e) {
+          // Storage full or off: this tab still remembers.
+        }
+      }
+
+      // With the console door on, folds the person's console conversations
+      // from /api/sessions/recent (other devices and tabs included) into the
+      // list: an unknown one is added, named from its first ask when opened;
+      // a known one keeps its title and takes the later last-active time.
+      // One older than every thread in a full list is left out, so the cap
+      // does not drop and re-add it on every poll.
+      function mergeRecentConversations(sessions) {
+        let changed = false;
+        (sessions || [])
+          .filter(
+            (s) =>
+              s &&
+              s.kind === "console" &&
+              SESSION_ID_RE.test(s.id || "") &&
+              !dismissedRecent.has(s.id),
+          )
+          .sort((a, b) => (b.last_active || 0) - (a.last_active || 0))
+          .forEach((s) => {
+            const at = typeof s.last_active === "number" ? s.last_active : 0;
+            const t = findThread(s.id);
+            if (t) {
+              if (at > t.updated) {
+                t.updated = at;
+                changed = true;
+              }
+              return;
+            }
+            // Only threads capThreads may drop count: the open, pinned or
+            // busy ones stay whatever their age.
+            if (
+              threads.length >= MAX_THREADS &&
+              threads
+                .filter(
+                  (x) =>
+                    !inflight[x.id] &&
+                    x.id !== activeId &&
+                    !pinnedIds.has(x.id),
+                )
+                .every((x) => x.updated >= at)
+            )
+              return;
+            threads.push(
+              cleanThread({
+                id: s.id,
+                started: true,
+                remote: true,
+                updated: at || nowSeconds(),
+              }),
+            );
+            changed = true;
+          });
+        if (!changed) return;
+        threads.sort((a, b) => b.updated - a.updated);
+        capThreads();
+        saveThreads();
+        threadsChanged();
       }
 
       function threadTitle(text) {
@@ -4538,11 +4936,25 @@
       }
 
       // The one poll loop: every open thread in turn, one request at a time.
+      // On the gateway door each poll asks the gateway to read the thread's
+      // turns, so the threads not open are polled every POLL_IDLE_EVERY
+      // passes, the open one every pass.
+      const POLL_IDLE_EVERY = 6;
+      let pollPass = 0;
       async function pollAll() {
         if (pollRunning) return;
         pollRunning = true;
+        pollPass++;
         try {
-          for (const t of threads.slice()) await pollThread(t);
+          for (const t of threads.slice()) {
+            if (
+              gatewayDoor() &&
+              t.id !== activeId &&
+              pollPass % POLL_IDLE_EVERY !== 0
+            )
+              continue;
+            await pollThread(t);
+          }
         } finally {
           pollRunning = false;
           threadsChanged();
@@ -4644,7 +5056,13 @@
         t.unread = false;
         clearStream();
         const messages = (transcript && transcript.messages) || [];
-        if (!t.title) {
+        if (gatewayDoor()) {
+          // The gateway's title is the first ask it still keeps, so an
+          // expired turn's stand-in text never names the thread.
+          if (!t.title && transcript && transcript.title)
+            t.title = threadTitle(transcript.title);
+          showThreadExpiryNote();
+        } else if (!t.title) {
           const first = messages.find(
             (m) => m.role === "user" && (!m.author || m.author === "user"),
           );
@@ -4684,6 +5102,7 @@
           lastEventAt: now,
           steps: [],
           deltaText: "",
+          log: [],
         };
         return inflight[id];
       }
@@ -4693,6 +5112,9 @@
         if (!inflight[id]) return;
         inflight[id].status = text;
         inflight[id].lastEventAt = nowSeconds();
+        // The console door sends no steps: its progress lines are the log.
+        if (gatewayDoor())
+          (inflight[id].log = inflight[id].log || []).push(text);
         statusChanged(id);
       }
 
@@ -4747,6 +5169,7 @@
         const idle = t - last;
         let base = turn.status || "Working on it…";
         if (
+          !gatewayDoor() &&
           idle >= 3 &&
           !turn.deltaText &&
           (base === "The agent started working" || base.startsWith("Finished "))
@@ -4951,7 +5374,8 @@
       // properties, so it doesn't depend on the reader's browser's Unicode
       // tables and parses in every browser (#9316). A test pins it to the Go set
       // over every code point.
-      const LABEL_IGNORABLE = /[*_`\u{AD}\u{34F}\u{600}-\u{605}\u{61C}\u{6DD}\u{70F}\u{890}-\u{891}\u{8E2}\u{17B4}-\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{206F}\u{FE00}-\u{FE0F}\u{FEFF}\u{FFF0}-\u{FFFB}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
+      const LABEL_IGNORABLE =
+        /[*_`\u{AD}\u{34F}\u{600}-\u{605}\u{61C}\u{6DD}\u{70F}\u{890}-\u{891}\u{8E2}\u{17B4}-\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{206F}\u{FE00}-\u{FE0F}\u{FEFF}\u{FFF0}-\u{FFFB}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
 
       // linkLabelMisnamesHost: whether a link's label (escaped text) names an
       // http(s) URL whose host isn't the target's (escaped href), the check the
@@ -4967,7 +5391,11 @@
         // "//"): text the check can't read safely either way
         // (chattext.unsafeClaim).
         if (/[\u202A-\u202E\u2066-\u2069]/u.test(label)) return true;
-        if (/[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F]/u.test(label) && /http|ptth|\/\//i.test(shown)) return true;
+        if (
+          /[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F]/u.test(label) &&
+          /http|ptth|\/\//i.test(shown)
+        )
+          return true;
         const claims = shown.match(/https?:\/\/[^\s/?#&<>|'")]*/gi);
         if (!claims) return false;
         let dest;
@@ -5005,51 +5433,114 @@
       // link patterns allow (chatLinkURLPattern), and a label never takes in
       // an earlier [ on the line.
       function renderInline(text) {
-        let html = escapeHtml(String(text).replace(/[\u0000\u0001]/g, ""));
+        let html = escapeHtml(String(text).replace(/[\u0000\u0001\u0002\u0003]/g, ""));
+        // Extract [next: ...] lines while text is strictly escaped plain text
+        // so inline code/bold/mentions/links cannot break data-next-prompt.
+        const nextChips = [];
+        html = html.replace(/^\[next:[ \t]*(\S[^\n]*?)\]$/gim, (m0, action) => {
+          const trimmed = action.trim();
+          if (!trimmed) return m0;
+          nextChips.push(
+            `<button type="button" class="next-step-chip" data-next-prompt="${trimmed}" title="Fill composer with suggested next step">&#8594; Next: ${trimmed}</button>`,
+          );
+          return `\u0002${nextChips.length - 1}\u0002`;
+        });
         const codeSpans = [];
         html = html.replace(/`([^`\n]+)`/g, (m0, code) => {
           codeSpans.push(code);
           return `\u0000${codeSpans.length - 1}\u0000`;
         });
         const anchors = [];
-        html = html.replace(
-          /\[([^\][\n]+)\]\((https?:\/\/(?:[^\s()\u0000]|\([^\s()\u0000]*\))+)\)/g,
-          (m0, label, href) => {
-            // The check reads the label as written: a code span in it is put
-            // back first, so a URL in backticks is a claim like any other.
-            const written = label.replace(/\u0000(\d+)\u0000/g, (m1, i) => codeSpans[Number(i)]);
-            if (linkLabelMisnamesHost(written, href)) return m0;
-            const shown = label.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-            anchors.push(
-              `<a href="${href}" target="_blank" rel="noopener noreferrer">${shown}</a>`,
-            );
-            return `\u0001${anchors.length - 1}\u0001`;
-          },
-        );
-        html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-        html = html.replace(
-          /(^|\s)(@[a-zA-Z0-9_.-]+)/g,
-          '$1<span class="mention-pill">$2</span>',
-        );
-        // A $name becomes a skill pill only when it names a catalog skill or
-        // one the agent reported in this tab, so "$120/month" or a shell
-        // variable like "$pod_name" stays text.
-        html = html.replace(
-          /(^|\s)\$([a-z][a-z0-9_-]{2,63})/g,
-          (m0, pre, name) =>
-            Object.hasOwn(SKILL_BY_NAME, name) || skillUsage.has(name)
-              ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
-              : m0,
-        );
-        html = html.replace(/\u0001(\d+)\u0001/g, (m0, i) => anchors[Number(i)]);
-        html = html.replace(
+        const formatInline = (src) => {
+          let s = src.replace(
+            /\[([^\][\n]+)\]\((https?:\/\/(?:[^\s()\u0000]|\([^\s()\u0000]*\))+)\)/g,
+            (m0, label, href) => {
+              // The check reads the label as written: a code span in it is put
+              // back first, so a URL in backticks is a claim like any other.
+              const written = label.replace(/\u0000(\d+)\u0000/g, (m1, i) => codeSpans[Number(i)]);
+              if (linkLabelMisnamesHost(written, href)) return m0;
+              const shown = label.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+              anchors.push(
+                `<a href="${href}" target="_blank" rel="noopener noreferrer">${shown}</a>`,
+              );
+              return `\u0001${anchors.length - 1}\u0001`;
+            },
+          );
+          s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+          s = s.replace(
+            /(^|\s)(@[a-zA-Z0-9_.-]+)/g,
+            '$1<span class="mention-pill">$2</span>',
+          );
+          // A $name becomes a skill pill only when it names a catalog skill or
+          // one the agent reported in this tab, so "$120/month" or a shell
+          // variable like "$pod_name" stays text.
+          s = s.replace(
+            /(^|\s)\$([a-z][a-z0-9_-]{2,63})/g,
+            (m0, pre, name) =>
+              Object.hasOwn(SKILL_BY_NAME, name) || skillUsage.has(name)
+                ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
+                : m0,
+          );
+          return s;
+        };
+        const isPipeRow = (l) => /^\s*\|.+\|\s*$/.test(l);
+        const isSepRow = (l) => /^\s*\|(?:\s*:?-+:?\s*\|)+\s*$/.test(l);
+        const splitCells = (l) =>
+          l
+            .trim()
+            .replace(/\\\|/g, "\u0003")
+            .replace(/^\|/, "")
+            .replace(/\|$/, "")
+            .split("|")
+            .map((c) => formatInline(c.trim().replace(/\u0003/g, "|")));
+        const renderBlock = (block) => {
+          const rawLines = block.split("\n");
+          const parts = [];
+          let para = [];
+          const flushPara = () => {
+            if (para.length === 0) return;
+            if (para.length === 1 && /^\u0002\d+\u0002$/.test(para[0].trim())) {
+              parts.push(para[0].trim());
+            } else {
+              parts.push(`<p>${para.map(formatInline).join("<br>")}</p>`);
+            }
+            para = [];
+          };
+          for (let idx = 0; idx < rawLines.length; ) {
+            const line = rawLines[idx];
+            const hm = line.match(/^#{1,6}\s+(.+)$/);
+            if (hm) {
+              flushPara();
+              parts.push(`<h4 class="md-heading">${formatInline(hm[1])}</h4>`);
+              idx++;
+              continue;
+            }
+            if (idx + 1 < rawLines.length && isPipeRow(line) && isSepRow(rawLines[idx + 1])) {
+              flushPara();
+              const headers = splitCells(line);
+              let endIdx = idx + 2;
+              while (endIdx < rawLines.length && isPipeRow(rawLines[endIdx])) endIdx++;
+              const bodyRows = rawLines.slice(idx + 2, endIdx).map(splitCells);
+              const thead = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead>`;
+              const tbody = `<tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody>`;
+              parts.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
+              idx = endIdx;
+              continue;
+            }
+            para.push(line);
+            idx++;
+          }
+          flushPara();
+          return parts.join("");
+        };
+        let rendered = html.split(/\n{2,}/).map(renderBlock).join("");
+        rendered = rendered.replace(/\u0001(\d+)\u0001/g, (m0, i) => anchors[Number(i)]);
+        rendered = rendered.replace(
           /\u0000(\d+)\u0000/g,
           (m0, i) => `<code>${codeSpans[Number(i)]}</code>`,
         );
-        return html
-          .split(/\n{2,}/)
-          .map((p) => `<p>${p.replace(/\n/g, "<br>")}</p>`)
-          .join("");
+        rendered = rendered.replace(/\u0002(\d+)\u0002/g, (m0, i) => nextChips[Number(i)]);
+        return rendered;
       }
 
       // Registry of rendered code blocks and reports for the artifact viewer modal.
@@ -5337,6 +5828,14 @@
       let centreLastDay = "";
 
       function appendTo(container, role, text, tag, at, card, meta, msg) {
+        if (
+          (role === "agent" || role === "assistant") &&
+          !card &&
+          typeof text === "string" &&
+          text.trim().toUpperCase() === "[SILENT]"
+        ) {
+          return null;
+        }
         if (card) recordSpecialistFromCard(card);
         const centre = container === $("chat-stream");
         // Rows a turn adds locally (the typed message, the working row, the
@@ -5372,6 +5871,18 @@
         centreLastDay = "";
       }
 
+      // With the console door on, a loaded thread opens with the line that
+      // says turns expire, once.
+      function showThreadExpiryNote() {
+        const stream = $("chat-stream");
+        if (!gatewayDoor() || stream.querySelector(".thread-expiry-note"))
+          return;
+        const note = document.createElement("div");
+        note.className = "thread-expiry-note";
+        note.innerText = DOOR_EXPIRY_NOTE;
+        stream.prepend(note);
+      }
+
       function showIntro() {
         clearStream();
         $("chat-stream").appendChild(
@@ -5403,17 +5914,23 @@
         const streamEl = document.createElement("div");
         streamEl.className = "turn-stream";
         streamEl.hidden = true;
+        const logEl = document.createElement("div");
+        logEl.className = "turn-steps";
+        logEl.hidden = true;
         bubble.appendChild(line);
         bubble.appendChild(stepsEl);
+        bubble.appendChild(logEl);
         bubble.appendChild(streamEl);
         pending[where] = {
           row,
           line,
           stepsEl,
+          logEl,
           streamEl,
           id,
           lastStatus: "",
           lastStepsSig: "",
+          lastLogSig: "",
           lastDelta: "",
         };
         statusChanged(id);
@@ -5441,8 +5958,21 @@
           const sig = JSON.stringify(steps);
           if (sig !== p.lastStepsSig) {
             p.lastStepsSig = sig;
-            p.stepsEl.hidden = steps.length === 0;
+            p.stepsEl.hidden = steps.length === 0 || gatewayDoor();
             p.stepsEl.innerHTML = renderStepsHtml(steps);
+          }
+          // The console door's progress lines, as the turn's log.
+          const log = gatewayDoor() ? turn.log || [] : [];
+          const logSig = JSON.stringify(log);
+          if (logSig !== p.lastLogSig) {
+            p.lastLogSig = logSig;
+            p.logEl.hidden = log.length === 0;
+            p.logEl.innerHTML = log
+              .map(
+                (text) =>
+                  `<div class="step-row"><span class="step-title">${escapeHtml(text)}</span></div>`,
+              )
+              .join("");
           }
           const delta = turn.deltaText || "";
           if (delta !== p.lastDelta) {
@@ -5616,7 +6146,8 @@
           const t = findThread(id);
           if (t) {
             if (railFilter === "unread" && !t.unread && !onScreen(t.id)) return;
-            const title = t.title || "New chat";
+            const title =
+              t.title || (t.remote ? DOOR_REMOTE_TITLE : "New chat");
             const active = onScreen(t.id);
             items.push(`
             <div class="thread${active ? " active" : ""}">
@@ -5674,12 +6205,14 @@
               : t.unread
                 ? `<span class="thread-dot unread" title="New messages"></span>`
                 : "";
-            const title = t.title || "New chat";
+            const title =
+              t.title || (t.remote ? DOOR_REMOTE_TITLE : "New chat");
+            const shortLabel = shortThreadTitle(title);
             const isPinned = pinnedIds.has(t.id);
             return `
           <div class="thread${onScreen(t.id) ? " active" : ""}">
             <button type="button" class="${classes.join(" ")}" data-thread="${escapeHtml(t.id)}" title="${escapeHtml(title)}">
-              ${dot}<span class="rail-label">${escapeHtml(title)}</span>
+              ${dot}<span class="rail-label">${escapeHtml(shortLabel)}</span>
               <span class="rail-time">${escapeHtml(t.started ? relativeTime(t.updated) : "")}</span>
             </button>
             <button type="button" class="thread-pin${isPinned ? " pinned" : ""}" data-pin="${escapeHtml(t.id)}" title="${isPinned ? "Unpin thread" : "Pin thread"}">${isPinned ? "&#9733;" : "&#9734;"}</button>
@@ -5689,9 +6222,34 @@
           .join("");
       }
 
+      function cleanPreviewText(raw) {
+        return String(raw || "")
+          .replace(/^#{1,6}\s+/gm, "")
+          .replace(
+            /\[([^\][\n]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/g,
+            (m0, label, href) => (linkLabelMisnamesHost(label, href) ? m0 : label),
+          )
+          .replace(/`([^`]+)`/g, "$1")
+          .replace(/\*\*([^*]+)\*\*/g, "$1")
+          .replace(/(^|\s)_([^_]+)_(?=\s|$)/g, "$1$2")
+          .replace(/\*\*|__|`/g, "")
+          .replace(/\s+/g, " ")
+          .trim();
+      }
+
+      function shortThreadTitle(raw) {
+        const s = String(raw || "").trim();
+        if (!s) return "New chat";
+        const stripped = s
+          .replace(/^Open a GitOps (?:pull|merge) request (?:in [^\s]+ )?to\s+/i, "PR: ")
+          .replace(/^Please\s+/i, "");
+        return stripped || s;
+      }
+
       function showView(name) {
         $("feed-view").hidden = name !== "feed";
         $("thread-view").hidden = name !== "thread";
+        document.body.classList.toggle("view-thread", name === "thread");
       }
 
       // ---- Channels ----
@@ -5702,6 +6260,11 @@
       let feedIds = new Set();
       let feedSig = "";
       const channelErrors = {};
+      // With the console door on: whether a channel's read was refused for
+      // want of the ingress login (a note, not a failure), and whether older
+      // reports exist than the channel shows.
+      const channelLoginNote = {};
+      const channelMore = {};
 
       function postSubject(p) {
         return postHeadline(p).text;
@@ -5715,9 +6278,11 @@
         if (pane.mode === "post" && pane.id === p.id) classes.push("selected");
         const head = postHeadline(p);
         const label =
-          typeof replies === "number" && head.started
-            ? `${replies} ${replies === 1 ? "reply" : "replies"} · View thread`
-            : "View thread";
+          gatewayDoor() && p.report
+            ? "View report"
+            : typeof replies === "number" && head.started
+              ? `${replies} ${replies === 1 ? "reply" : "replies"} · View thread`
+              : "View thread";
         const isPinned = pinnedIds.has(p.id);
         return `
         <article class="${classes.join(" ")}">
@@ -5729,7 +6294,7 @@
               ${feedNew.has(p.id) ? `<span class="post-new">new</span>` : ""}
             </div>
             <div class="post-subject${head.muted ? " muted" : ""}">${escapeHtml(head.text)}</div>
-            ${latest ? `<div class="post-reply"><b>Agent:</b> ${escapeHtml(latest)}</div>` : ""}
+            ${latest ? `<div class="post-reply"><b>Agent:</b> ${escapeHtml(cleanPreviewText(latest))}</div>` : ""}
             ${skillRowHtml(p.summary && p.summary.skills, "Skills")}
             <div class="post-foot">
               <button type="button" class="post-open" data-post="${escapeHtml(p.id)}">${escapeHtml(label)}</button>
@@ -5755,6 +6320,7 @@
           [...feedNew],
           [...pinnedIds],
           channelErrors[view] || "",
+          !!channelMore[view] && gatewayDoor(),
           posts.map((p) => [p.id, p.message_count, p.last_active, p.summary]),
           posts.length === 0 && view === "alerts" ? lastScope : null,
         ]);
@@ -5766,12 +6332,19 @@
           const error = channelErrors[view];
           if (!error && view === "alerts") {
             feed.innerHTML = renderAlertsEmptyStateHtml(lastScope);
+          } else if (error && channelLoginNote[view]) {
+            feed.innerHTML = `<div class="empty-state"><div>${escapeHtml(error)}</div></div>`;
           } else {
             feed.innerHTML = `<div class="empty-state"><div>${escapeHtml(error ? "Could not load posts." : ch.empty)}</div>
           ${error ? `<div>${escapeHtml(error)}</div>` : ""}</div>`;
           }
         } else {
-          feed.innerHTML = posts.map((p) => postHtml(p, ch)).join("");
+          // The feed reads oldest at the top, so the older reports not
+          // shown would be above the list.
+          feed.innerHTML =
+            (channelMore[view] && gatewayDoor()
+              ? `<div class="thread-expiry-note">Older reports aren't shown here.</div>`
+              : "") + posts.map((p) => postHtml(p, ch)).join("");
         }
         const arrived = posts.some((p) => !feedIds.has(p.id));
         feedIds = new Set(posts.map((p) => p.id));
@@ -5804,9 +6377,10 @@
           const data = await readBody(resp);
           if (!resp.ok)
             return {
-              error: data.detail || data.error || `HTTP ${resp.status}`,
+              error: readErrorText(resp.status, data),
+              code: data.error || "",
             };
-          return { posts: data.posts || [] };
+          return { posts: data.posts || [], more: !!data.more };
         } catch (e) {
           return { error: e.message };
         }
@@ -5817,8 +6391,11 @@
           const result = await fetchChannel(name);
           if (result.error) {
             channelErrors[name] = result.error;
+            channelLoginNote[name] = result.code === "history_needs_login";
           } else {
             delete channelErrors[name];
+            channelLoginNote[name] = false;
+            channelMore[name] = result.more;
             const visible = view === name && !document.hidden;
             const { fresh, unreadIds } = updateChannel(
               name,
@@ -5961,7 +6538,13 @@
         pane.latestId = null;
         pane.lastMsgId = 0;
         $("side-input").value = "";
-        $("side-title").innerText = "Thread";
+        // A report post with the console door on is the run's report, not a
+        // session: it has no thread to reply in. A post no longer among the
+        // newest reports (an old notification, a pin) is one too: on the
+        // gateway door every post is a report, as refreshPane reads it.
+        const report = gatewayDoor() && (!post || post.report);
+        $("side-thread").querySelector(".composer").hidden = !!report;
+        $("side-title").innerText = report ? "Report" : "Thread";
         $("side-sub").innerText = post ? postSubject(post) : id;
         $("side-body").replaceChildren(
           messageRow("agent", "Loading this thread…", "loading"),
@@ -5976,6 +6559,23 @@
         await refreshPane(true);
       }
 
+      // Draws a report post's report in the right pane: the report's text,
+      // rendered like any agent message, with its state. No transcript read.
+      function showReportPost(post) {
+        const r = post.report || {};
+        const state = [r.state, r.status].filter(Boolean).join(" · ");
+        // A cut report already ends with the gateway's note saying so.
+        const text = r.text || "(The report has no text.)";
+        $("side-body").replaceChildren(
+          messageRow(
+            "agent",
+            text,
+            state ? `Report · ${state}` : "Report",
+            post.last_active,
+          ),
+        );
+      }
+
       function sideLocalRows(body) {
         return [...body.querySelectorAll('[data-local-row="1"]')];
       }
@@ -5985,6 +6585,24 @@
       async function refreshPane(force) {
         if (pane.mode !== "post") return false;
         const id = pane.id;
+        const reportPost = gatewayDoor() ? findPost(id) : null;
+        if (reportPost && reportPost.report) {
+          if (force) showReportPost(reportPost);
+          return true;
+        }
+        if (gatewayDoor() && !reportPost) {
+          // On the gateway door a post is a report; one no longer among the
+          // newest has no transcript to fall back to.
+          if (force)
+            $("side-body").replaceChildren(
+              messageRow(
+                "agent",
+                "This report is no longer among the newest reports shown here.",
+                "note",
+              ),
+            );
+          return true;
+        }
         const token = ++paneToken;
         const result = await fetchTranscript(id);
         if (token !== paneToken || pane.mode !== "post" || pane.id !== id)
@@ -5993,11 +6611,14 @@
         if (result.error) {
           if (force) {
             const localRows = sideLocalRows(body);
+            const note = result.code === "history_needs_login";
             body.replaceChildren(
               messageRow(
                 "agent",
-                `Could not load this thread: ${result.error}`,
-                "error",
+                note
+                  ? result.error
+                  : `Could not load this thread: ${result.error}`,
+                note ? "note" : "error",
               ),
               ...localRows,
             );
@@ -6212,8 +6833,10 @@
               undefined,
               meta,
             );
-            replyRow.dataset.fallbackReply = "1";
-            replyRow.dataset.fallbackUserText = text;
+            if (replyRow) {
+              replyRow.dataset.fallbackReply = "1";
+              replyRow.dataset.fallbackUserText = text;
+            }
           }
         }
         updateSideComposer();
@@ -6686,9 +7309,9 @@
                   if (shortenClusterProfileHandle(h) === handle) return true;
                   return Boolean(
                     !hostProj &&
-                      a.cluster &&
-                      targetCluster.startsWith(`${a.cluster.toLowerCase()}-`) &&
-                      h.endsWith(`-${targetCluster}`),
+                    a.cluster &&
+                    targetCluster.startsWith(`${a.cluster.toLowerCase()}-`) &&
+                    h.endsWith(`-${targetCluster}`),
                   );
                 });
                 if (byShortened.length === 1) {
@@ -6933,6 +7556,7 @@
         sessionStorage.setItem(VIEW_KEY, "thread");
         feedNew = new Set();
         showView("thread");
+        if (window.innerWidth <= 768 && typeof closeSide === "function") closeSide();
         t.unread = false;
         saveThreads();
         threadsChanged();
@@ -6944,7 +7568,11 @@
         appendMessage("agent", "Loading this chat…", "loading");
         const result = await fetchTranscript(id);
         if (token !== switchToken || !onScreen(id)) return;
-        if (result.error) {
+        if (result.error && result.code === "history_needs_login") {
+          // Not a failure: turns still work without the ingress login.
+          clearStream();
+          appendMessage("agent", result.error, "note");
+        } else if (result.error) {
           clearStream();
           appendMessage(
             "agent",
@@ -6986,6 +7614,30 @@
         } catch (e) {
           return { detail: text.trim() || resp.statusText };
         }
+      }
+
+      // What a failed read through the console door says, by its code.
+      const DOOR_READ_ERRORS = {
+        history_needs_login:
+          "Conversation history needs the ingress login; turns still work.",
+        login_refused:
+          "Your login could not be checked; reload the page to sign in again.",
+        session_not_found:
+          "This conversation isn't one of yours, or it has expired.",
+        gateway_unavailable:
+          "The A2A gateway can't read conversations right now; try again in a moment.",
+        bus_not_connected:
+          "The console isn't connected to the A2A gateway right now; try again in a moment.",
+        gateway_not_answering:
+          "The A2A gateway didn't answer in time; try again in a moment.",
+      };
+
+      // The text a failed read shows: with the console door on, the copy for
+      // its code; else the server's detail, as before.
+      function readErrorText(status, data) {
+        if (gatewayDoor() && Object.hasOwn(DOOR_READ_ERRORS, data.error))
+          return DOOR_READ_ERRORS[data.error];
+        return data.detail || data.error || `HTTP ${status}`;
       }
 
       // The text a refused turn shows. Another writer's turn running on an
@@ -7180,7 +7832,8 @@
           const data = await readBody(resp);
           if (!resp.ok)
             return {
-              error: data.detail || data.error || `HTTP ${resp.status}`,
+              error: readErrorText(resp.status, data),
+              code: data.error || "",
             };
           return { data };
         } catch (e) {
@@ -7190,14 +7843,80 @@
 
       // Slack and Google Chat sessions, by title only. The server refuses
       // their transcripts, so the rows are not links.
+      // With the console door on, the list is the person's console
+      // conversations, merged into the thread list; no chat sessions come
+      // back. A page without the ingress login gets one line saying so.
       async function fetchChatList() {
         let data;
         try {
           const resp = await fetch("/api/sessions/recent");
+          if (gatewayDoor()) {
+            data = await readBody(resp);
+            $("chat-section").hidden = true;
+            $("threads-login-note").hidden = !(
+              resp.status === 403 && data.error === "history_needs_login"
+            );
+            if (resp.ok) mergeRecentConversations(data.sessions);
+            return;
+          }
           if (!resp.ok) return;
           data = await resp.json();
         } catch (e) {
           return;
+        }
+        // Hydrate server-side web-console threads so fresh browsers or mobile
+        // devices see recent console conversations instead of "No threads yet".
+        const serverConsole = (data.sessions || []).filter(
+          (s) => s.kind === "console" && s.id && SESSION_ID_RE.test(s.id),
+        );
+        if (serverConsole.length > 0) {
+          const threadSig = () =>
+            threads.map((t) => `${t.id}\u0000${t.title}\u0000${t.updated}`).join("\n");
+          const beforeSig = threadSig();
+          let changed = false;
+          for (const s of serverConsole) {
+            if (dismissedThreads.has(s.id)) continue;
+            const existing = findThread(s.id);
+            const rawSubject =
+              (s.summary && cleanPreviewText(s.summary.subject)) || "";
+            const rawTitle = s.title || "";
+            const serverTitle =
+              rawSubject || (/^Web console [a-f0-9]{16,}$/i.test(rawTitle) ? "" : rawTitle);
+            const serverUpdated = Math.floor(s.last_active || s.started_at || 0);
+            if (!existing) {
+              threads.push(
+                cleanThread({
+                  id: s.id,
+                  title: serverTitle,
+                  updated: serverUpdated || Math.floor(Date.now() / 1000),
+                  started: true,
+                  mark: 0,
+                  markKnown: false,
+                  unread: false,
+                }),
+              );
+              changed = true;
+            } else {
+              const isGenericTitle =
+                !existing.title || /^Web console [a-f0-9]{16,}$/i.test(existing.title);
+              if (isGenericTitle && serverTitle && serverTitle !== existing.title) {
+                existing.title = serverTitle;
+                changed = true;
+              }
+              if (serverUpdated > (existing.updated || 0)) {
+                existing.updated = serverUpdated;
+                changed = true;
+              }
+            }
+          }
+          if (changed) {
+            threads.sort((a, b) => (b.updated || 0) - (a.updated || 0));
+            capThreads();
+            if (threadSig() !== beforeSig) {
+              saveThreads();
+              renderThreads();
+            }
+          }
         }
         const chats = (data.sessions || []).filter((s) => s.kind === "chat");
         $("chat-section").hidden = chats.length === 0;
@@ -7317,6 +8036,35 @@
         }
       }
 
+      // Where this console's turns go, from /api/status's door: "gateway"
+      // with webConsole.gatewayTurns on, else "agent-api". Parts of the page
+      // that change with it push a hook onto consoleDoorHooks; the first
+      // status can arrive after the first draw, so each hook redraws.
+      let consoleDoor = "agent-api";
+      const consoleDoorHooks = [];
+
+      function gatewayDoor() {
+        return consoleDoor === "gateway";
+      }
+
+      function setConsoleDoor(name) {
+        const next = name === "gateway" ? "gateway" : "agent-api";
+        if (next === consoleDoor) return;
+        consoleDoor = next;
+        for (const hook of consoleDoorHooks) hook();
+      }
+
+      // The rail's notes, the open thread or feed, an open post and the
+      // conversation list follow the door (#9347).
+      consoleDoorHooks.push(() => {
+        $("threads-expiry-note").hidden = !gatewayDoor();
+        if (!gatewayDoor()) $("threads-login-note").hidden = true;
+        if (view === "thread" && activeId) selectThread(activeId);
+        else renderFeed(true);
+        if (pane.mode === "post") openPost(pane.id);
+        fetchChatList();
+      });
+
       // "Sign out" ends the ingress gateway's session at the address the
       // install set (webConsole.gateway.signOutUrl): a path that starts with
       // one slash, or an https URL, with no dollar sign. The https URL's host
@@ -7357,6 +8105,7 @@
           const resp = await fetch("/api/status");
           const data = await readBody(resp);
           if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+          setConsoleDoor(data.door);
           showSignOut(data.sign_out_url);
           badge.title = data.agent ? data.agent.detail : "";
           if (data.agent && data.agent.healthy) {
@@ -7763,6 +8512,11 @@
           name: "upgrade-readiness-brief",
           cat: "lifecycle",
           desc: "Produces a pre-upgrade readiness brief covering deprecated APIs, PDBs and addon compatibility.",
+        },
+        {
+          name: "upgrade-preflight-check",
+          cat: "lifecycle",
+          desc: "Runs server-side GKE upgrade preflight checks via GKE OneMCP, verifies findings against live workloads, and hands off declarative fixes to submit-suggestion.",
         },
         {
           name: "decision-memory",
@@ -8177,11 +8931,19 @@
       function useSkillInChat(name) {
         closeSkillModal();
         const text = `Apply the $${name} skill: `;
-        if (pane.mode === "post") {
+        // A report post's pane has no composer (openPost hides it), so the
+        // text goes to the main prompt instead.
+        if (
+          pane.mode === "post" &&
+          !$("side-thread").querySelector(".composer").hidden
+        ) {
           $("side-input").value = text;
           updateSideComposer();
           $("side-input").focus();
         } else {
+          if (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(max-width: 768px)").matches) {
+            closeSide();
+          }
           if (view !== "thread") newChat();
           $("prompt-input").value = text;
           updateComposer();
@@ -9058,6 +9820,7 @@
             <option value="gitea" ${data.provider === "gitea" ? "selected" : ""}>Gitea</option>
             <option value="bitbucket" ${data.provider === "bitbucket" ? "selected" : ""}>Bitbucket Cloud</option>
             <option value="bitbucket-datacenter" ${data.provider === "bitbucket-datacenter" ? "selected" : ""}>Bitbucket Data Center</option>
+            <option value="azure-devops" ${data.provider === "azure-devops" ? "selected" : ""}>Azure DevOps</option>
           </select>
           <input type="text" class="input-box custom-repo-path" aria-label="Repository" value="${escapeHtml(data.repository || "")}" placeholder="org/repo or URL" style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" />
           <input type="text" class="input-box custom-repo-branch" aria-label="Base branch" value="${escapeHtml(isContext ? "" : data.base_branch || "main")}" placeholder="${isContext ? `n/a (${data.role})` : "main"}" ${isContext ? "disabled" : ""} style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" title="Base branch" />
@@ -10543,6 +11306,13 @@
       let usageReportLookup = { state: "unread", detail: "" };
 
       async function fetchLatestUsageReport() {
+        // On the gateway door there is no agent API session to find it in,
+        // and no usage-report job ships to make one: say none, ask nothing.
+        if (gatewayDoor()) {
+          usageReportLookup = { state: "none", detail: "" };
+          lastUsageReport = null;
+          return null;
+        }
         const post = (channelPosts.scheduled || []).find((p) =>
           USAGE_REPORT_SESSION_PATTERN.test(p.id || ""),
         );
@@ -11616,11 +12386,13 @@
           }
         });
 
-        // 4. Incident & Scheduled Posts
+        // 4. Incident & Scheduled Posts (search all loaded posts)
         CHANNEL_NAMES.forEach((name) => {
-          channelPosts[name].slice(0, 20).forEach((p) => {
+          const posts = q ? channelPosts[name] : channelPosts[name].slice(0, 15);
+          posts.forEach((p) => {
             const subj = postSubject(p);
-            if (match(subj, p.id)) {
+            const latest = (p.summary && p.summary.latest) || "";
+            if (match(subj, `${p.id} ${latest}`)) {
               out.push({
                 group: "Incidents & Checks",
                 label: subj,
@@ -11764,6 +12536,47 @@
         chip.addEventListener("click", () =>
           submitMessage(chip.dataset.prompt),
         );
+      });
+      function setMobileRailOpen(open) {
+        document.body.classList.toggle("rail-open", !!open);
+        if ($("mobile-menu-btn")) {
+          $("mobile-menu-btn").setAttribute("aria-expanded", open ? "true" : "false");
+        }
+      }
+      if ($("mobile-menu-btn")) {
+        $("mobile-menu-btn").addEventListener("click", () => {
+          setMobileRailOpen(!document.body.classList.contains("rail-open"));
+        });
+      }
+      if ($("mobile-backdrop")) {
+        $("mobile-backdrop").addEventListener("click", () => {
+          setMobileRailOpen(false);
+        });
+      }
+      document.addEventListener("click", (e) => {
+        if (document.body.classList.contains("rail-open") && e.target.closest(".rail .rail-item, #btn-new-chat")) {
+          setMobileRailOpen(false);
+        }
+        const nextBtn = e.target.closest(".next-step-chip[data-next-prompt]");
+        if (!nextBtn) return;
+        const promptText = nextBtn.dataset.nextPrompt || "";
+        if (!promptText) return;
+        closeArtifactModal();
+        let inp;
+        if (pane.mode === "post" && $("side-input")) {
+          inp = $("side-input");
+        } else {
+          if (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(max-width: 768px)").matches) {
+            closeSide();
+          }
+          if (view !== "thread") newChat();
+          inp = $("prompt-input");
+        }
+        if (inp) {
+          inp.value = promptText;
+          inp.focus();
+          inp.dispatchEvent(new Event("input", { bubbles: true }));
+        }
       });
       $("btn-new-chat").addEventListener("click", newChat);
       document.querySelectorAll("[data-channel]").forEach((b) => {
@@ -12292,6 +13105,14 @@
             closeSubmitPRModal();
             return;
           }
+          if (!$("export-menu").hidden) {
+            $("export-menu").hidden = true;
+            return;
+          }
+          if (document.body.classList.contains("rail-open")) {
+            setMobileRailOpen(false);
+            return;
+          }
           if (pane.mode) closeSide();
         }
       });
@@ -12311,6 +13132,11 @@
           loadPinned();
           renderRail();
         }
+        if (typeof DISMISSED_THREADS_KEY !== "undefined" && e.key === DISMISSED_THREADS_KEY) {
+          dismissedThreads.clear();
+          for (const id of loadDismissedThreads()) dismissedThreads.add(id);
+        }
+        if (e.key === DISMISSED_KEY) loadDismissed(e.newValue);
       });
 
       loadPinned();

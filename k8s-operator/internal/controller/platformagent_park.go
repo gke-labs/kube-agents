@@ -38,16 +38,19 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// The operator runs one PlatformAgent per namespace (#9261). A newer agent in
-// a namespace that already holds an older one is parked: it renders nothing,
+// The operator runs one PlatformAgent per cluster (active_agent.go), and the
+// namespace rule (#9261) parks first: a newer agent in a namespace that
+// already holds an older one is parked here: it renders nothing,
 // nothing else in the operator sees it (activeAgentOf), and it winds down what
 // it already runs, acting on its own objects alone. It never writes to, or
 // acts on, the active agent or its objects. When the older agent is gone, the
 // parked one is the active agent and its normal pass renders it again.
 
 const (
-	// reasonAnotherPlatformAgent is Ready's reason on a parked agent.
-	reasonAnotherPlatformAgent = "AnotherPlatformAgentInNamespace"
+	// reasonAnotherPlatformAgent is Ready's reason on a parked agent, one of
+	// agentv1alpha1.PlatformAgentParkedReasons(), which the MCP bridge's copy
+	// is checked against.
+	reasonAnotherPlatformAgent = agentv1alpha1.PlatformAgentParkedInNamespace
 	// parkRequeue is how often a parked agent looks again. A PlatformAgent
 	// deletion also enqueues every agent in its namespace
 	// (enqueueAgentsInNamespace), so promotion doesn't wait for it.
@@ -66,25 +69,44 @@ const (
 )
 
 // parkIfNotActive parks agent when an older PlatformAgent shares its
-// namespace, and reports whether it did. The list is read uncached. A failed
-// list is an error, not a park: no Degraded status, no wind-down, nothing
-// deleted; the guardrails are reconciled first only when the cached list says
-// this agent is the active one, so a parked agent's guardrail pass, which can
-// write names the active agent also renders, never runs on a guess.
+// namespace, or, failing that, when an older one exists anywhere in the
+// cluster (parkInCluster), and reports whether it did. The list is read
+// uncached, across the cluster. A failed list is an error, not a park: no
+// Degraded status, no wind-down, nothing deleted; the guardrails are
+// reconciled first only when the cached list says this agent is the active
+// one of its namespace, so a parked agent's guardrail pass, which can write
+// names the active agent also renders, never runs on a guess.
 func (r *PlatformAgentReconciler) parkIfNotActive(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (bool, ctrl.Result, error) {
-	var agents agentv1alpha1.PlatformAgentList
-	if err := r.a2aReader().List(ctx, &agents, client.InNamespace(agent.Namespace)); err != nil {
+	var all agentv1alpha1.PlatformAgentList
+	if err := r.a2aReader().List(ctx, &all); err != nil {
 		var cached agentv1alpha1.PlatformAgentList
 		if cerr := r.List(ctx, &cached, client.InNamespace(agent.Namespace)); cerr == nil && isActiveAgent(agent, cached.Items) {
 			if gerr := r.reconcileAgentNetworkGuardrails(ctx, agent); gerr != nil {
 				logf.FromContext(ctx).Error(gerr, "could not reconcile the network guardrails after a failed PlatformAgent list")
 			}
 		}
-		return true, ctrl.Result{}, fmt.Errorf("list the PlatformAgents in namespace %s to find the active one: %w", agent.Namespace, err)
+		return true, ctrl.Result{}, fmt.Errorf("list the cluster's PlatformAgents to find the active one: %w", err)
+	}
+	var agents agentv1alpha1.PlatformAgentList
+	for i := range all.Items {
+		if all.Items[i].Namespace == agent.Namespace {
+			agents.Items = append(agents.Items, all.Items[i])
+		}
 	}
 	if isActiveAgent(agent, agents.Items) {
-		r.forgetParked(agent.UID)
 		r.removeStaleProfileFences(ctx, agent, agents.Items)
+		if active := clusterActiveAgentOf(all.Items); active != nil && !sameAgent(active, agent) {
+			// Agents parked behind this one in its namespace, for the
+			// shared-name guard of its wind-down.
+			var inNamespace []agentv1alpha1.PlatformAgent
+			for i := range agents.Items {
+				if !sameAgent(&agents.Items[i], agent) {
+					inNamespace = append(inNamespace, agents.Items[i])
+				}
+			}
+			return r.parkInCluster(ctx, agent, active, inNamespace)
+		}
+		r.forgetParked(agent.UID)
 		return false, ctrl.Result{}, nil
 	}
 	active := activeAgentOf(agents.Items)
@@ -99,7 +121,7 @@ func (r *PlatformAgentReconciler) parkIfNotActive(ctx context.Context, agent *ag
 			others = append(others, agents.Items[i])
 		}
 	}
-	msg := parkedMessage(agent, active)
+	msg := parkedMessage(agent, active, clusterActiveAgentOf(all.Items))
 	logf.FromContext(ctx).Info(msg)
 
 	// The wind-down waits parkSettle from the first pass that found this
@@ -139,9 +161,18 @@ func (r *PlatformAgentReconciler) parkIfNotActive(ctx context.Context, agent *ag
 // parkedMessage says which agent is active and what this one does, and names
 // a terminating active agent's finalizers: until they clear, this one stays
 // parked and the namespace's profiles and schedules stall with the active one.
-func parkedMessage(agent, active *agentv1alpha1.PlatformAgent) string {
-	msg := fmt.Sprintf("PlatformAgent %s is the active agent in namespace %s, created before this one; the operator runs one PlatformAgent per namespace, so this one renders nothing and scales what it already runs to zero. It becomes the active agent when %s is deleted. Deleting this one is also safe unless the two agents' namespace-and-name strings share their first 63 characters (#9512).",
-		active.Name, agent.Namespace, active.Name)
+//
+// When the namespace's oldest agent is itself parked by the cluster's active
+// agent, clusterActive, in another namespace, it says so: deleting the
+// namespace's oldest then leaves this one parked in the cluster, not active.
+func parkedMessage(agent, active, clusterActive *agentv1alpha1.PlatformAgent) string {
+	becomes := fmt.Sprintf("It becomes the active agent when %s is deleted.", active.Name)
+	if clusterActive != nil && !sameAgent(clusterActive, active) {
+		becomes = fmt.Sprintf("%s is itself parked behind the cluster's active agent %s, so this one stays parked when %s is deleted, unless no older agent remains.",
+			active.Name, platformAgentKey(clusterActive), active.Name)
+	}
+	msg := fmt.Sprintf("PlatformAgent %s is the oldest agent in namespace %s, created before this one; the operator runs one PlatformAgent per cluster and parks a newer one beside an older one in its namespace, so this one renders nothing and scales what it already runs to zero. %s Deleting this one is also safe unless the two agents' namespace-and-name strings share their first 63 characters (#9512).",
+		active.Name, agent.Namespace, becomes)
 	if !active.DeletionTimestamp.IsZero() {
 		msg += fmt.Sprintf(" %s is being deleted and is waiting on finalizers %s.", active.Name, strings.Join(active.Finalizers, ", "))
 	}
@@ -465,6 +496,41 @@ func (r *PlatformAgentReconciler) podsSelectedBy(ctx context.Context, namespace 
 // by owner UID and a name only it renders, or by its full name. The active
 // agent keeps its own grants and fences, which are separate objects.
 func (r *PlatformAgentReconciler) removeParkedAgentGrants(ctx context.Context, agent, active *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) error {
+	if err := r.removeParkedAgentRBAC(ctx, agent, others); err != nil {
+		return err
+	}
+	// The session fence selects every session pod in the namespace, so a
+	// parked agent's widens the active agent's: removed once its own session
+	// pods are gone, and only while the active agent's own session fence is
+	// in place. NetworkPolicy is default-allow, so removing the only policy
+	// selecting the namespace's session pods would leave them unfenced.
+	activeSessionFence := types.NamespacedName{Namespace: active.Namespace, Name: a2aSessionNetpolName(active)}
+	if r.fenceInPlace(ctx, activeSessionFence) {
+		var fence networkingv1.NetworkPolicy
+		key := types.NamespacedName{Namespace: agent.Namespace, Name: a2aSessionNetpolName(agent)}
+		if err := r.Get(ctx, key, &fence); err == nil {
+			if parkedAgentMayTouch(&fence, agent, others) {
+				if err := client.IgnoreNotFound(r.Delete(ctx, &fence)); err != nil {
+					return fmt.Errorf("delete session fence %s of parked PlatformAgent %s: %w", key.Name, agent.Name, err)
+				}
+			}
+		} else if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("read session fence %s: %w", key, err)
+		}
+	}
+	return r.deleteParkedProfileFence(ctx, agent, active, others)
+}
+
+// removeParkedAgentRBAC deletes, once its pods are gone, the RBAC the parked
+// agent rendered before it was parked: its cluster RBAC and its
+// kubeagents:local and kubeagents:leader pairs (cleanupAgentRBAC, which
+// matches each by this agent's full name, namespace included), the callout's
+// TokenReview ClusterRoleBinding (its name carries the namespace and the
+// agent's full name), every other Role and RoleBinding it controls in its
+// namespace, and its Roles and RoleBindings in its profile namespace
+// (deleteParkedProfileRBAC). Nothing here acts in another agent's namespace
+// or on a cluster-scoped object another agent's name selects.
+func (r *PlatformAgentReconciler) removeParkedAgentRBAC(ctx context.Context, agent *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) error {
 	if err := r.cleanupAgentRBAC(ctx, agent, true); err != nil {
 		return err
 	}
@@ -498,29 +564,7 @@ func (r *PlatformAgentReconciler) removeParkedAgentGrants(ctx context.Context, a
 			}
 		}
 	}
-	// The session fence selects every session pod in the namespace, so a
-	// parked agent's widens the active agent's: removed once its own session
-	// pods are gone, and only while the active agent's own session fence is
-	// in place. NetworkPolicy is default-allow, so removing the only policy
-	// selecting the namespace's session pods would leave them unfenced.
-	activeSessionFence := types.NamespacedName{Namespace: active.Namespace, Name: a2aSessionNetpolName(active)}
-	if r.fenceInPlace(ctx, activeSessionFence) {
-		var fence networkingv1.NetworkPolicy
-		key := types.NamespacedName{Namespace: agent.Namespace, Name: a2aSessionNetpolName(agent)}
-		if err := r.Get(ctx, key, &fence); err == nil {
-			if parkedAgentMayTouch(&fence, agent, others) {
-				if err := client.IgnoreNotFound(r.Delete(ctx, &fence)); err != nil {
-					return fmt.Errorf("delete session fence %s of parked PlatformAgent %s: %w", key.Name, agent.Name, err)
-				}
-			}
-		} else if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("read session fence %s: %w", key, err)
-		}
-	}
-	if err := r.deleteParkedProfileRBAC(ctx, agent, others); err != nil {
-		return err
-	}
-	return r.deleteParkedProfileFence(ctx, agent, active, others)
+	return r.deleteParkedProfileRBAC(ctx, agent, others)
 }
 
 // deleteParkedProfileRBAC removes the parked agent's Roles and RoleBindings in

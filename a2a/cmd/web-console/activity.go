@@ -66,10 +66,10 @@ const (
 	// summaryTimeout bounds the summaries one session list request computes.
 	// A session not summarized in time is listed without one and tried again
 	// on the next refresh.
-	summaryTimeout = 4 * time.Second
+	summaryTimeout = 12 * time.Second
 	// summaryConcurrency bounds how many sessions are summarized at once,
 	// each with up to two Hermes calls.
-	summaryConcurrency = 4
+	summaryConcurrency = 12
 	// summaryFirstPageLimit is how many of a session's oldest messages are
 	// read to find its first user message.
 	summaryFirstPageLimit = 5
@@ -126,8 +126,8 @@ var (
 	titleClusterPattern   = regexp.MustCompile(`\bon\s+([a-z0-9-]+)$`)
 	gkeLocationSuffix     = regexp.MustCompile(`^(.+)-[a-z]{2,}-[a-z]+[0-9](?:-[a-z])?$`)
 
-	// summaryKinds are the kinds a channel reads content for.
-	summaryKinds = map[string]bool{kindEventTriage: true, kindScheduled: true}
+	// summaryKinds are the kinds a channel or recent-sessions list reads content for.
+	summaryKinds = map[string]bool{kindEventTriage: true, kindScheduled: true, kindConsole: true}
 )
 
 // classifySession sorts a session into the list's groups. The console's own
@@ -372,6 +372,12 @@ func (s *server) handleTranscript(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("id")
 	if !transcriptIDPattern.MatchString(sid) {
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "Session ID has characters a session ID does not use.")
+		return
+	}
+	if s.door != nil && sessionIDPattern.MatchString(sid) {
+		// The console door is on: the console's own thread is the
+		// gateway's conversation.
+		s.doorSessionTranscript(w, r, sid)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), transcriptTimeout)
@@ -659,6 +665,7 @@ var knownPlatformSkills = []string{
 	"chat-delivery",
 	"cron-runs",
 	"fleet-upgrade-verification",
+	"upgrade-preflight-check",
 	"gce-compute-fleet-audit",
 	"gcp-networking-fabric-audit",
 	"gcp-config-connector",

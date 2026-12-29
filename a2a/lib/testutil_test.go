@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/internal/bustest"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -159,29 +159,16 @@ func testCtx(t *testing.T) context.Context {
 // (#8931). The same hold as the worker adapter's restartableBus.stop.
 //
 // Call release right before starting the replacement server on the port; it
-// is also registered as a cleanup and is safe to call twice. Call holdPort
-// right after the server's WaitForShutdown: the port is free for the
-// microseconds between them, and a server that takes it in that gap fails
-// this bind with a clear message rather than leaving the test to time out.
+// closes the listener, waits until the port is bindable again (tolerating any
+// concurrent child fork/exec still finishing deferred O_CLOEXEC teardown), and
+// waits for the accept goroutine to exit. It is also registered as a cleanup
+// and is safe to call twice. Call
+// holdPort right after the server's WaitForShutdown: the port is free for the
+// microseconds between them, and a server that takes it in that gap fails this
+// bind with a clear message rather than leaving the test to time out.
 func holdPort(t *testing.T, port int) (release func()) {
 	t.Helper()
-	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-	if err != nil {
-		t.Fatalf("hold port %d while the server is down: %v", port, err)
-	}
-	go func() {
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			_ = c.Close()
-		}
-	}()
-	var once sync.Once
-	release = func() { once.Do(func() { _ = l.Close() }) }
-	t.Cleanup(release)
-	return release
+	return bustest.HoldPort(t, port)
 }
 
 func serverPort(s *natsserver.Server) int {

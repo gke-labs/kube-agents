@@ -18,6 +18,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_fleet  # noqa: E402
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 
 def _fleet_config_keys() -> set[str]:
     """The JSON keys of FleetConfig, which the real admin API decodes strictly."""
@@ -95,13 +97,42 @@ class MockFleetRunnerTest(unittest.TestCase):
         known_json_fields = _fleet_config_keys()
         self.assertIn("pubsub_node_lease_ratio", known_json_fields)
 
-        for name, expected_clusters in [("small", 10), ("medium-250", 250), ("large-2500", 2500)]:
+        for name, expected_clusters in [
+            ("small", 10),
+            ("l3-enterprise", 60),
+            ("medium-250", 250),
+            ("large-2500", 2500),
+        ]:
             prof = mock_fleet.load_profile(name)
             self.assertEqual(prof.name, name)
             self.assertEqual(prof.fleet["clusters"], expected_clusters)
             runtime_cfg = mock_fleet.build_runtime_config(prof, chaos=True)
             unknown = set(runtime_cfg.keys()) - known_json_fields
             self.assertEqual(unknown, set(), f"profile {name} has keys unknown to FleetConfig")
+
+    def test_l3_enterprise_profile_is_the_sixty_cluster_fleet_of_the_sizing_page(self) -> None:
+        # docs/site/src/content/docs/deploy/fleet-sizing.md, "A fleet of 60
+        # clusters": 3,000 nodes, 3,900 controllers and 30,000 pods.
+        prof = mock_fleet.load_profile("l3-enterprise")
+        fleet = prof.fleet
+        clusters = fleet["clusters"]
+        controllers = sum(
+            fleet[key]
+            for key in (
+                "deployments_per_cluster",
+                "stateful_sets_per_cluster",
+                "daemon_sets_per_cluster",
+                "cron_jobs_per_cluster",
+            )
+        )
+        self.assertEqual(clusters * fleet["nodes_per_cluster"], 3000)
+        self.assertEqual(clusters * controllers, 3900)
+        self.assertEqual(clusters * fleet["pods_per_cluster"], 30000)
+        self.assertEqual(fleet["node_pools_per_cluster"], 28)
+        pull_requests = fleet["github_open_prs_per_repo"] + fleet["github_closed_prs_per_repo"]
+        self.assertEqual(fleet["github_repos"] * pull_requests, 800)
+        # Its limits are those of medium-250 until a run calibrates them.
+        self.assertEqual(prof.thresholds, mock_fleet.load_profile("medium-250").thresholds)
 
     def test_chaos_overlay_sets_throttle_and_pubsub_bytes(self) -> None:
         prof = mock_fleet.load_profile("small")
@@ -189,7 +220,7 @@ class MockFleetRunnerTest(unittest.TestCase):
     def test_apply_profile_and_trigger_runtime_chaos(self) -> None:
         _FakeAdminHandler.state = {"config": {"clusters": 1}, "unmocked_refusals": 0}
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAdminHandler)
-        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
         thread.start()
         try:
             url = f"http://127.0.0.1:{srv.server_address[1]}"
@@ -216,7 +247,7 @@ class MockFleetRunnerTest(unittest.TestCase):
     def test_main_does_not_seed_unmocked_egress_from_pre_run_stats(self) -> None:
         _FakeAdminHandler.state = {"config": {"clusters": 1}, "unmocked_refusals": 7}
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAdminHandler)
-        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
         thread.start()
         try:
             url = f"http://127.0.0.1:{srv.server_address[1]}"
@@ -338,7 +369,7 @@ class MainExitCodeTest(unittest.TestCase):
     def setUp(self) -> None:
         _FakeAdminHandler.state = {"config": {"clusters": 1}}
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAdminHandler)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -570,6 +601,51 @@ class MainExitCodeTest(unittest.TestCase):
         self.assertEqual(code, mock_fleet.EXIT_VERDICT_PASS)
         self.assertEqual(json.loads(out)["config"]["clusters"], 10)
         self.assertNotIn("applies", _FakeAdminHandler.state)
+
+    def test_a_host_cluster_goes_into_the_config_as_the_file_describes_it(self) -> None:
+        described = {"name": "host", "endpoint": "203.0.113.7", "location": "us-central1"}
+        path = self._write("host.json", json.dumps(described))
+        code, out, _ = self._main("--profile", "small", "--dry-run", "--host-cluster", f"host={path}")
+        self.assertEqual(code, mock_fleet.EXIT_VERDICT_PASS)
+        self.assertEqual(json.loads(out)["config"]["host_clusters"], {"host": described})
+
+    def test_an_apply_posts_the_host_cluster(self) -> None:
+        path = self._write("host.json", json.dumps({"name": "host"}))
+        code, _, err = self._main(
+            "--profile", "small", "--admin-url", self.url, "--allow-unmeasured", "--host-cluster", f"host={path}",
+        )
+        self.assertEqual(code, mock_fleet.EXIT_VERDICT_PASS, err)
+        self.assertEqual(_FakeAdminHandler.state["config"]["host_clusters"], {"host": {"name": "host"}})
+
+    def test_no_host_cluster_flag_leaves_the_key_out(self) -> None:
+        code, out, _ = self._main("--profile", "small", "--dry-run")
+        self.assertEqual(code, mock_fleet.EXIT_VERDICT_PASS)
+        self.assertNotIn("host_clusters", json.loads(out)["config"])
+
+    def test_a_host_cluster_flag_that_is_not_a_pair_or_not_json_exits_2(self) -> None:
+        not_an_object = self._write("list.json", "[]")
+        not_json = self._write("bad.json", "{")
+        for value in ("host", "=x.json", "host=", f"host={not_an_object}", f"host={not_json}", "host=/no/such/file.json"):
+            with self.subTest(value=value):
+                code, _, err = self._main("--profile", "small", "--dry-run", "--host-cluster", value)
+                self.assertEqual(code, mock_fleet.EXIT_USAGE)
+                self.assertTrue(err.startswith(mock_fleet.ERROR_PREFIX))
+
+    def test_a_host_cluster_with_a_mode_that_applies_nothing_exits_2(self) -> None:
+        path = self._write("host.json", json.dumps({"name": "host"}))
+        for mode in ("--grade-only", "--trigger-chaos"):
+            with self.subTest(mode=mode):
+                code, _, err = self._main("--profile", "small", "--admin-url", self.url, mode, "--host-cluster", f"host={path}")
+                self.assertEqual(code, mock_fleet.EXIT_USAGE)
+                self.assertIn("--host-cluster", err)
+                self.assertNotIn("applies", _FakeAdminHandler.state)
+
+    def test_the_chaos_trigger_refuses_a_host_cluster_before_it_reads_the_file(self) -> None:
+        code, _, err = self._main(
+            "--profile", "small", "--admin-url", self.url, "--trigger-chaos", "--host-cluster", "host=/no/such/file.json"
+        )
+        self.assertEqual(code, mock_fleet.EXIT_USAGE)
+        self.assertIn("--trigger-chaos does not change the config", err)
 
 
 if __name__ == "__main__":

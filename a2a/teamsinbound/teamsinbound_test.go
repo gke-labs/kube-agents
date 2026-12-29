@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"math/big"
@@ -279,6 +280,56 @@ func TestARequestTheTokenDoesNotVouchForNeverReachesTheBroker(t *testing.T) {
 	r.handle.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("other path = %d", rec.Code)
+	}
+}
+
+func TestVerifierRefusesShortRSAKeys(t *testing.T) {
+	t.Parallel()
+	weak, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const weakKid = "key-weak-1024"
+	exp := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(weak.E)).Bytes())
+	paddedWeak := make([]byte, 256)
+	weak.N.FillBytes(paddedWeak)
+	bits2047 := make([]byte, 256)
+	bits2047[0] = 0x7f
+	for name, modulus := range map[string][]byte{
+		"1024-bit":             weak.N.Bytes(),
+		"zero-padded 1024-bit": paddedWeak,
+		"2047-bit":             bits2047,
+	} {
+		if _, err := rsaKey(base64.RawURLEncoding.EncodeToString(modulus), exp); err == nil {
+			t.Errorf("%s: rsaKey accepted a key shorter than 2048 bits", name)
+		}
+	}
+
+	// Alongside a 2048-bit key, the short key is skipped: a token signed by it
+	// is refused as an unpublished key while the 2048-bit key still verifies.
+	r := newRig(t)
+	strong := r.ms.keys[testKid]
+	if _, err := rsaKey(base64.RawURLEncoding.EncodeToString(strong.N.Bytes()), base64.RawURLEncoding.EncodeToString(big.NewInt(int64(strong.E)).Bytes())); err != nil {
+		t.Errorf("2048-bit: rsaKey rejected a valid key: %v", err)
+	}
+	r.ms.keys[weakKid] = weak
+	r.ms.endorsements[weakKid] = []string{"msteams"}
+	act := activity{ChannelID: "msteams", ServiceURL: testServiceURL}
+	weakTok := r.ms.mint(t, weakKid, signingAlgorithm, claimsAt(r.now))
+	if err := r.srv.verifier.Verify(context.Background(), weakTok, act); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "does not publish") {
+		t.Errorf("weak key alongside 2048-bit key: err = %v, want ErrRefused for unpublished key", err)
+	}
+	if rec := r.post(t, r.ms.mint(t, testKid, signingAlgorithm, claimsAt(r.now)), activityJSON(nil)); rec.Code != http.StatusAccepted {
+		t.Errorf("2048-bit key alongside weak key: status = %d, body %q", rec.Code, rec.Body.String())
+	}
+
+	// When the key set holds only a short key, no usable RSA key remains and
+	// the request fails as unchecked rather than being admitted.
+	onlyWeak := newRig(t)
+	onlyWeak.ms.keys = map[string]*rsa.PrivateKey{weakKid: weak}
+	onlyWeak.ms.endorsements = map[string][]string{weakKid: {"msteams"}}
+	if err := onlyWeak.srv.verifier.Verify(context.Background(), onlyWeak.ms.mint(t, weakKid, signingAlgorithm, claimsAt(onlyWeak.now)), act); !errors.Is(err, ErrUnchecked) {
+		t.Errorf("weak-only key set: err = %v, want ErrUnchecked", err)
 	}
 }
 

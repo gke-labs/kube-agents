@@ -147,12 +147,12 @@ Two defaults are load-bearing:
 
 ## Testing
 
-| Kind             | Where                                  | Needs a cluster |
-| ---------------- | -------------------------------------- | --------------- |
-| Unit             | `<plugin>/tests/test_*.py`             | no              |
-| Shared library   | `lib/tests/test_plugin_image.py`       | no              |
-| Live deployment  | `<plugin>/tests/*_e2e_test.py`         | yes             |
-| Manual scenarios | `gke-stockout-investigator/scenarios/` | yes             |
+| Kind             | Where                              | Needs a cluster |
+| ---------------- | ---------------------------------- | --------------- |
+| Unit             | `<plugin>/tests/test_*.py`         | no              |
+| Shared library   | `lib/tests/test_plugin_image.py`   | no              |
+| Live deployment  | `<plugin>/tests/*_e2e_test.py`     | yes             |
+| Manual scenarios | `../tests/e2e/stockout_scenarios/` | yes             |
 
 The shared-library suite shells out to bash and covers the parts of
 [`lib/plugin_image.sh`](lib/plugin_image.sh) whose failures are silent: the `.dockerignore`

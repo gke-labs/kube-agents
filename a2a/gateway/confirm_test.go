@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,8 +84,9 @@ func (c *confirmRig) propose(t *testing.T, canonical string) string {
 	if err != nil {
 		t.Fatalf("Propose: %v", err)
 	}
-	// The caller gets the change's hash, never the id a press names, and
-	// no part of the code a text card prints.
+	// The caller gets the change's sha256(canonical) hash, which
+	// deterministically guarantees handle carries neither p.ID nor its
+	// random text-card code.
 	kv, err := c.g.proposalStore(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -92,8 +95,10 @@ func (c *confirmRig) propose(t *testing.T, canonical string) string {
 	if err != nil || p == nil {
 		t.Fatalf("the proposal record: %+v, %v", p, err)
 	}
-	if handle != p.Hash || strings.Contains(handle, p.ID) || strings.Contains(strings.ToUpper(handle), proposalCode(p.ID)) {
-		t.Fatalf("Propose returned %q for proposal %s (hash %s); want the hash, carrying neither the id nor its code", handle, p.ID, p.Hash)
+	sum := sha256.Sum256([]byte(canonical))
+	wantHash := hex.EncodeToString(sum[:])
+	if handle != wantHash || p.Hash != wantHash || strings.Contains(handle, p.ID) {
+		t.Fatalf("Propose returned %q for proposal %s (stored hash %s, want %s); want sha256(canonical), carrying neither the id nor its code", handle, p.ID, p.Hash, wantHash)
 	}
 	return p.ID
 }

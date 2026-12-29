@@ -192,12 +192,12 @@ func TestThePrimerKeepsTheOpeningAndNewestTurnsWhenItMustDropSome(t *testing.T) 
 }
 
 // #8064: a short opening turn that states a fact, then three full-size turns
-// (the user's text at wakeAskCap, the answer at primerTaskResultCap). Keeping
+// (the user's text at primerTaskAskCap, the answer at primerTaskResultCap). Keeping
 // only the newest turns that fit dropped the fact; the follow-up after a
 // reap then couldn't use it.
 func TestThePrimerKeepsAnOpeningFactPastThreeFullTurns(t *testing.T) {
 	full := func(n int) string {
-		return "\n" + primerFenced("The user said", strings.Repeat("u", wakeAskCap-2)+fmt.Sprint(n)) +
+		return "\n" + primerFenced("The user said", strings.Repeat("u", primerTaskAskCap-2)+fmt.Sprint(n)) +
 			"\n" + primerFenced("You answered", strings.Repeat("a", primerTaskResultCap-2)+fmt.Sprint(n))
 	}
 	turns := []string{
@@ -214,6 +214,92 @@ func TestThePrimerKeepsAnOpeningFactPastThreeFullTurns(t *testing.T) {
 	}
 	if len(got) > primerCap {
 		t.Fatalf("primer is %d bytes, over the %d cap", len(got), primerCap)
+	}
+}
+
+// Long asks kept up to wakeAskCap for delegation wakes are still bounded to
+// primerTaskAskCap per turn in the rehydration primer, so two turns with
+// 2500-byte asks and 2000-byte answers both fit inside primerCap instead of
+// evicting the opening turn.
+func TestThePrimerCapsLongAsksSoOpeningAndNewestTurnsFit(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	someone := TaskRequester{Backend: "discord", Subject: "someone-hash"}
+
+	publish := func(msgID, answer string) *lib.Envelope {
+		t.Helper()
+		r.adapter.inbox <- InboundMessage{
+			Conversation: "discord:g1/primer-long-ask-" + msgID, Kind: "group", AuthorID: "1001",
+			MessageID: msgID, Text: "ask " + msgID,
+		}
+		var origin *lib.Envelope
+		waitFor(t, "the submission for "+msgID, func() bool {
+			for _, e := range inSubjectEnvelopes(t, r.url, "platform") {
+				if e.Kind == lib.KindMessage && envText(t, e) == "ask "+msgID {
+					origin = e
+					return true
+				}
+			}
+			return false
+		})
+		exec := r.execFor(t, origin, "platform")
+		if err := exec.PublishArtifact(ctx, lib.Artifact{
+			Name:  lib.ArtifactResult,
+			Parts: []lib.Part{{Kind: "text", Text: answer}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+			t.Fatal(err)
+		}
+		return origin
+	}
+
+	openAnswer := "opening-answer: " + strings.Repeat("a", primerTaskResultCap-16)
+	newAnswer := "newest-answer: " + strings.Repeat("b", primerTaskResultCap-15)
+	openTask := publish("d-long-open", openAnswer)
+	newTask := publish("d-long-new", newAnswer)
+
+	// Each ask is 2500+ bytes (fits within wakeAskCap, well past primerTaskAskCap)
+	// and uses 3-byte runes aligned so byte primerTaskAskCap lands mid-rune.
+	openAsk := "opening fact: heron-7: " + strings.Repeat("計", 840)
+	newAsk := "newest question falcon-9: " + strings.Repeat("n", 2500)
+	if len(openAsk) <= 2500 || len(openAsk) > wakeAskCap || len(newAsk) <= 2500 || len(newAsk) > wakeAskCap {
+		t.Fatalf("fixture assumption broken: open=%d new=%d wakeAskCap=%d", len(openAsk), len(newAsk), wakeAskCap)
+	}
+	if utf8.RuneStart(openAsk[primerTaskAskCap]) {
+		t.Fatalf("fixture assumption broken: byte %d of openAsk lands on a rune boundary", primerTaskAskCap)
+	}
+
+	rec := &SessionRecord{
+		Key:       "discord:g1/primer-long-ask",
+		Addressee: "platform",
+		Tasks: []TaskRef{
+			{ID: openTask.TaskID, Addressee: "platform", Request: openAsk, Requester: &someone},
+			{ID: newTask.TaskID, Addressee: "platform", Request: newAsk, Requester: &someone},
+		},
+	}
+
+	var primer string
+	waitFor(t, "both answers on the stream", func() bool {
+		primer, _, _, _ = r.g.buildRehydrationPrimer(ctx, rec, "")
+		return strings.Contains(primer, "newest-answer:")
+	})
+
+	if len(primer) > primerCap {
+		t.Fatalf("primer is %d bytes, over primerCap %d", len(primer), primerCap)
+	}
+	if strings.Contains(primer, primerOmitted) {
+		t.Errorf("primer omitted a turn when two capped turns should fit:\n%.400s", primer)
+	}
+	for _, want := range []string{"opening fact: heron-7:", "opening-answer:", "newest question falcon-9:", "newest-answer:"} {
+		if !strings.Contains(primer, want) {
+			t.Errorf("primer lacks %q (len=%d)", want, len(primer))
+		}
+	}
+	if !utf8.ValidString(primer) || strings.ContainsRune(primer, utf8.RuneError) {
+		t.Errorf("primer contains invalid UTF-8 or U+FFFD after cutting a multi-byte ask")
 	}
 }
 

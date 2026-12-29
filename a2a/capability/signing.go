@@ -16,8 +16,9 @@ import (
 
 // Entry signatures (#9150, step 1). The gateway signs each entry it mints,
 // and the verifier checks a signature when an entry carries one. An unsigned
-// entry is still accepted: an earlier gateway's entries, and a bucket
-// written before this, stay valid until they age out.
+// entry is still accepted below the signed-since gate (gate.go): an earlier
+// gateway's entries, and a bucket written before this, stay valid until they
+// age out.
 //
 // The signature is a last member of the entry's JSON, "sig", the base64url
 // (unpadded) Ed25519 signature over signedMessage(key, B), where B is the

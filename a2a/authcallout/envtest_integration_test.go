@@ -22,7 +22,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
 // The same suite as integration_test.go, against a real Kubernetes API server.
@@ -83,18 +82,7 @@ type liveHarness struct {
 
 func startLiveHarness(t *testing.T) *liveHarness {
 	t.Helper()
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		t.Skip("KUBEBUILDER_ASSETS is unset; install the envtest binaries with " +
-			"`make -C ../k8s-operator setup-envtest` from a2a/, then set it from " +
-			"`make -C ../k8s-operator -s envtest-path`")
-	}
-
-	env := &envtest.Environment{}
-	cfg, err := env.Start()
-	if err != nil {
-		t.Fatalf("starting the API server: %v", err)
-	}
-	t.Cleanup(func() { _ = env.Stop() })
+	cfg := startEnvtest(t)
 
 	admin, err := kubernetes.NewForConfig(cfg)
 	if err != nil {

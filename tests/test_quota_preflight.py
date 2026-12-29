@@ -18,6 +18,8 @@ decision rather than only that the templates exist.
 """
 
 import contextlib
+import copy
+import functools
 import json
 import math
 import os
@@ -44,6 +46,15 @@ _A2A_MANIFESTS = _ROOT / "k8s-operator" / "internal" / "controller" / "platforma
 
 _HELM = shutil.which("helm")
 _GO = shutil.which("go")
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+_CHART_DIR_NAME = "kube-agents"
+_PROBE_TEMPLATE_NAME = "zz-probe.yaml"
+_PROBE_SHOW_ONLY = ("--show-only", f"templates/{_PROBE_TEMPLATE_NAME}")
+_READONLY_FILE_MODE = 0o400
+_READONLY_DIR_MODE = 0o500
+_WRITABLE_FILE_MODE = 0o600
+_WRITABLE_DIR_MODE = 0o700
 
 # The release shapes the rendered-manifest oracle checks (#5002, #4876, #4883), and the
 # operator's count from the chart's workloads is held to (#5006).
@@ -217,9 +228,8 @@ _PROXY_OVERRIDE_CPU_LIMIT_MILLIS = 4000
 _PROXY_OVERRIDE_MEMORY_REQUEST_BYTES = 1536 * 1024**2
 _PROXY_FLOAT_CPU_LIMIT = 2.5
 _PROXY_FLOAT_CPU_LIMIT_MILLIS = 2500
-# The operator renders no ephemeral-storage request on the proxy, so the API server sets it
-# to the limit: footprint.yaml's 8Gi request is that defaulting, and it follows an override
-# of the limit alone.
+# The operator renders the proxy's ephemeral-storage request equal to the limit:
+# footprint.yaml's 8Gi request is that limit, and it follows an override of the limit alone.
 _PROXY_EPHEMERAL_LIMIT_BYTES = 8 * 1024**3
 _PROXY_OVERRIDE_EPHEMERAL_LIMIT_BYTES = 10 * 1024**3
 _PROXY_VALUE = "platformAgent.deployment.credentialProxy.resources"
@@ -255,6 +265,38 @@ _OPERATOR_VALUE = "operator.resources"
 _OPERATOR_LEGACY_MEMORY_LIMIT = "128Mi"
 
 
+def _load_yaml(text: str):
+    return yaml.load(text, Loader=_YAML_LOADER)  # noqa: S506 - CSafeLoader or SafeLoader
+
+
+def _load_yaml_all(text: str):
+    return yaml.load_all(text, Loader=_YAML_LOADER)  # noqa: S506 - CSafeLoader or SafeLoader
+
+
+@functools.lru_cache(maxsize=None)
+def _load_cached_yaml(path: pathlib.Path):
+    return _load_yaml(path.read_text())
+
+
+def _load_yaml_file(path: pathlib.Path):
+    """Return a fresh copy of an immutable chart YAML file."""
+    return copy.deepcopy(_load_cached_yaml(path))
+
+
+def _set_tree_writable(root: pathlib.Path, writable: bool) -> None:
+    file_mode = _WRITABLE_FILE_MODE if writable else _READONLY_FILE_MODE
+    dir_mode = _WRITABLE_DIR_MODE if writable else _READONLY_DIR_MODE
+    for dirpath, _, filenames in os.walk(root, topdown=writable):
+        if writable:
+            os.chmod(dirpath, dir_mode)
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if not os.path.islink(path):
+                os.chmod(path, file_mode)
+        if not writable:
+            os.chmod(dirpath, dir_mode)
+
+
 def _parse_gib_or_mib(quantity: str) -> int:
     """Bytes from the Gi/Mi spellings the patch generator emits."""
     for suffix, multiplier in (("Gi", 1024**3), ("Mi", 1024**2)):
@@ -286,15 +328,32 @@ class PreflightDecisionTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmp = tempfile.TemporaryDirectory()
-        cls.chart = pathlib.Path(cls._tmp.name) / "kube-agents"
-        shutil.copytree(_CHART, cls.chart)
-        # The probe adds a value the shipped schema does not declare, and the schema is
-        # closed. Dropping it from the throwaway copy keeps the probe out of the real chart.
-        (cls.chart / "values.schema.json").unlink(missing_ok=True)
-        (cls.chart / "templates" / "zz-probe.yaml").write_text(_PROBE_TEMPLATE)
+        cls.chart = pathlib.Path(cls._tmp.name) / _CHART_DIR_NAME
+        cls._base_chart = cls.chart
+        cls._render_cache: dict[
+            tuple[str, tuple[str, ...], tuple[str, ...]],
+            subprocess.CompletedProcess,
+        ] = {}
+        try:
+            shutil.copytree(_CHART, cls.chart)
+            # The probe adds a value the shipped schema does not declare, and the schema is
+            # closed. Dropping it from the throwaway copy keeps the probe out of the real chart.
+            (cls.chart / "values.schema.json").unlink(missing_ok=True)
+            (cls.chart / "templates" / _PROBE_TEMPLATE_NAME).write_text(_PROBE_TEMPLATE)
+            # Keep the shared probe chart read-only so a non-root test cannot mutate it in
+            # place and receive stale cached renders; mutating tests use _chart_copy().
+            _set_tree_writable(cls.chart, False)
+        except BaseException:
+            if cls.chart.exists():
+                _set_tree_writable(cls.chart, True)
+            cls._tmp.cleanup()
+            raise
 
     @classmethod
     def tearDownClass(cls) -> None:
+        cls._render_cache.clear()
+        if cls._base_chart.exists():
+            _set_tree_writable(cls._base_chart, True)
         cls._tmp.cleanup()
 
     def _render(
@@ -304,23 +363,40 @@ class PreflightDecisionTest(unittest.TestCase):
         extra_args: list[str] | None = None,
     ):
         """Render the probe chart. Returns the CompletedProcess without asserting on it."""
+        values_yaml = yaml.dump(values, Dumper=_YAML_DUMPER)
+        sets_key = tuple(sets or ())
+        extra_key = tuple(extra_args or ())
+        cache_key = (values_yaml, sets_key, extra_key) if self.chart == self._base_chart else None
+        if cache_key is not None:
+            cached = self._render_cache.get(cache_key)
+            if cached is not None:
+                return subprocess.CompletedProcess(
+                    list(cached.args), cached.returncode, cached.stdout, cached.stderr
+                )
         with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fh:
-            yaml.safe_dump(values, fh)
+            fh.write(values_yaml)
             values_path = fh.name
         args = [_HELM, "template", "test-release", str(self.chart), "-f", values_path]
         args += _REQUIRED_HARNESS
-        for item in sets or []:
+        for item in sets_key:
             args += ["--set", item]
-        args += extra_args or []
+        args += extra_key
         try:
-            return subprocess.run(args, capture_output=True, text=True)
+            res = subprocess.run(args, capture_output=True, text=True)
         finally:
             pathlib.Path(values_path).unlink(missing_ok=True)
+        if cache_key is not None:
+            self._render_cache[cache_key] = res
+            return subprocess.CompletedProcess(
+                list(res.args), res.returncode, res.stdout, res.stderr
+            )
+        return res
 
     def _requirements(self, sets: list[str] | None = None, values: dict | None = None, extra_args: list[str] | None = None) -> dict:
-        res = self._render({"probe": {"emitRequirements": True}, **(values or {})}, sets, extra_args)
+        render_args = [*(extra_args or ()), *_PROBE_SHOW_ONLY]
+        res = self._render({"probe": {"emitRequirements": True}, **(values or {})}, sets, render_args)
         self.assertEqual(res.returncode, 0, f"render failed:\n{res.stderr}")
-        for doc in yaml.safe_load_all(res.stdout):
+        for doc in _load_yaml_all(res.stdout):
             if doc and doc.get("metadata", {}).get("name") == "probe-requirements":
                 return json.loads(doc["data"]["requirements"])
         self.fail(f"probe ConfigMap not found in output:\n{res.stdout}")
@@ -413,7 +489,7 @@ class PreflightDecisionTest(unittest.TestCase):
         base = self._requirements()
         self.assertEqual(self._requirements([f"{_EXEC_VALUE}=0"]), base)
         three = self._requirements([f"{_EXEC_VALUE}=3"])
-        per = yaml.safe_load(_FOOTPRINT.read_text())["operatorRenderedPerReplica"]["credentialProxyExecTier"]
+        per = _load_yaml_file(_FOOTPRINT)["operatorRenderedPerReplica"]["credentialProxyExecTier"]
         for key, field in (("pods", "pods"), ("requestsCpu", "cpuMillisRequest"), ("limitsCpu", "cpuMillisLimit"),
                            ("requestsMemory", "memoryBytesRequest"), ("limitsMemory", "memoryBytesLimit"),
                            ("requestsEphemeral", "ephemeralStorageBytesRequest"),
@@ -461,7 +537,7 @@ class PreflightDecisionTest(unittest.TestCase):
         base = self._requirements()
         self.assertEqual(self._requirements([f"{_TEAMS_INBOUND_VALUE}=true"]), base)
         on = self._requirements([f"{_TEAMS_VALUE}=true", f"{_TEAMS_TENANT_VALUE}={_TEAMS_TENANT}", f"{_TEAMS_INBOUND_VALUE}=true"])
-        per = yaml.safe_load(_FOOTPRINT.read_text())["operatorRenderedPerReplica"]["teamsInboundReceiver"]
+        per = _load_yaml_file(_FOOTPRINT)["operatorRenderedPerReplica"]["teamsInboundReceiver"]
         for key, field in (("pods", "pods"), ("requestsCpu", "cpuMillisRequest"), ("limitsCpu", "cpuMillisLimit"),
                            ("requestsMemory", "memoryBytesRequest"), ("limitsMemory", "memoryBytesLimit"),
                            ("requestsEphemeral", "ephemeralStorageBytesRequest"),
@@ -473,10 +549,9 @@ class PreflightDecisionTest(unittest.TestCase):
         self.assertEqual(on["persistentVolumeClaims"], base["persistentVolumeClaims"])
 
     def test_the_teams_inbound_receiver_without_its_footprint_entry_fails_the_render(self) -> None:
-        footprint = self.chart / "files" / "footprint.yaml"
-        original = footprint.read_text()
-        try:
-            data = yaml.safe_load(original)
+        with self._chart_copy() as chart:
+            footprint = chart / "files" / "footprint.yaml"
+            data = _load_yaml(footprint.read_text())
             data["operatorRenderedPerReplica"].pop("teamsInboundReceiver")
             footprint.write_text(yaml.safe_dump(data))
             self.assertEqual(self._render({"probe": {"emitRequirements": True}}).returncode, 0)
@@ -484,14 +559,11 @@ class PreflightDecisionTest(unittest.TestCase):
                                [f"{_TEAMS_VALUE}=true", f"{_TEAMS_TENANT_VALUE}={_TEAMS_TENANT}", f"{_TEAMS_INBOUND_VALUE}=true"])
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("operatorRenderedPerReplica.teamsInboundReceiver", res.stderr)
-        finally:
-            footprint.write_text(original)
 
     def test_exec_tier_without_its_footprint_entry_fails_the_render(self) -> None:
-        footprint = self.chart / "files" / "footprint.yaml"
-        original = footprint.read_text()
-        try:
-            data = yaml.safe_load(original)
+        with self._chart_copy() as chart:
+            footprint = chart / "files" / "footprint.yaml"
+            data = _load_yaml(footprint.read_text())
             # The session pod's entry is required on every render, so drop the tier's alone.
             data["operatorRenderedPerReplica"].pop("credentialProxyExecTier")
             footprint.write_text(yaml.safe_dump(data))
@@ -499,8 +571,6 @@ class PreflightDecisionTest(unittest.TestCase):
             res = self._render({"probe": {"emitRequirements": True}}, [f"{_EXEC_VALUE}=1"])
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("operatorRenderedPerReplica.credentialProxyExecTier", res.stderr)
-        finally:
-            footprint.write_text(original)
 
     # The session pods (#6028): the gateway creates up to maxSessions of them at run time.
     _SESSION_KEYS = {
@@ -512,7 +582,7 @@ class PreflightDecisionTest(unittest.TestCase):
     }
 
     def _session_pod(self) -> dict:
-        return yaml.safe_load(_FOOTPRINT.read_text())["operatorRenderedPerReplica"]["sessionPod"]
+        return _load_yaml_file(_FOOTPRINT)["operatorRenderedPerReplica"]["sessionPod"]
 
     def test_the_session_share_is_one_footprint_pod_times_the_default_cap(self) -> None:
         pod = self._session_pod()
@@ -770,7 +840,7 @@ class PreflightDecisionTest(unittest.TestCase):
     def test_the_refusal_names_the_scope_publishers_pod(self) -> None:
         """Counted on every scope since #7106, so a quota that fit before reads what changed."""
         quota = {"probe": {"quotas": [{"metadata": {"name": "tight"}, "spec": {"hard": {"pods": "2"}}}]}}
-        sp = yaml.safe_load(_TRANSIENT_PODS.read_text())["scopePublisher"]
+        sp = _load_yaml_file(_TRANSIENT_PODS)["scopePublisher"]
         on = self._render(quota, ["platformAgent.scope.projects[0]=p"])
         self.assertNotEqual(on.returncode, 0)
         self.assertIn(
@@ -791,30 +861,25 @@ class PreflightDecisionTest(unittest.TestCase):
     def test_the_gate_is_the_one_switch(self) -> None:
         """kube-agents.quotaCountsSessions false keeps the share reported but out of the
         totals, so turning the count off again is that one define."""
-        gate = self.chart / "templates" / "_0-session-gate.tpl"
-        gate.write_text('{{- define "kube-agents.quotaCountsSessions" -}}\nfalse\n{{- end }}\n')
-        try:
+        with self._chart_copy() as chart:
+            gate = chart / "templates" / "_0-session-gate.tpl"
+            gate.write_text('{{- define "kube-agents.quotaCountsSessions" -}}\nfalse\n{{- end }}\n')
             off0 = self._requirements(["platformAgent.harness.tuning.maxSessions=0"])
             off = self._requirements(["platformAgent.harness.tuning.maxSessions=20"])
-        finally:
-            gate.unlink()
         self.assertGreater(off["sessionRequestsCpu"], 0)
         for key in ("pods", "requestsCpu", "limitsCpu", "requestsMemory", "limitsMemory",
                     "requestsEphemeral", "limitsEphemeral"):
             self.assertEqual(off[key], off0[key], key)
 
     def test_a_footprint_without_the_session_pod_fails_the_render(self) -> None:
-        footprint = self.chart / "files" / "footprint.yaml"
-        original = footprint.read_text()
-        try:
-            data = yaml.safe_load(original)
+        with self._chart_copy() as chart:
+            footprint = chart / "files" / "footprint.yaml"
+            data = _load_yaml(footprint.read_text())
             data["operatorRenderedPerReplica"].pop("sessionPod")
             footprint.write_text(yaml.safe_dump(data))
             res = self._render({"probe": {"emitRequirements": True}})
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("operatorRenderedPerReplica.sessionPod", res.stderr)
-        finally:
-            footprint.write_text(original)
 
     def test_an_operator_only_release_counts_no_sessions(self) -> None:
         req = self._requirements(["platformAgent.enabled=false"])
@@ -946,8 +1011,7 @@ class PreflightDecisionTest(unittest.TestCase):
     def test_credential_proxy_ephemeral_limit_alone_moves_the_request_with_it(self) -> None:
         """An override of limits.ephemeral-storage alone is counted as a request of the same size.
 
-        The operator renders no ephemeral-storage request, so the API server defaults it to
-        the limit; counting the footprint's 8Gi against a 10Gi limit passes a quota with 8
+        The operator renders the ephemeral-storage request equal to the limit; counting the footprint's 8Gi against a 10Gi limit passes a quota with 8
         to 10Gi of request headroom that then refuses the pod.
         """
         base = self._requirements()
@@ -1051,29 +1115,97 @@ class PreflightDecisionTest(unittest.TestCase):
         self.assertEqual(lowered["limitsMemory"] - base["limitsMemory"], 768 * 1024**2 - 2 * 1024**3)
 
     def test_sizing_profile_on_autopilot_counts_the_rows_autopilot_requests(self) -> None:
-        """On GKE Autopilot the proxy's requests are the row's Autopilot pair, not the
-        small one: medium requests 2 CPU and 4Gi (the Standard medium row requests 1 CPU),
-        fleet 4 CPU and 8Gi. The limits are the row's, as on Standard."""
+        """On GKE Autopilot the proxy, agent-api-auth sidecar, and shell sandbox
+        requests all use the row's Autopilot pair: medium requests 2 CPU / 4Gi on
+        the proxy, 500m / 2Gi on the sidecar, and 500m / 2Gi on the shell; fleet
+        requests 4 CPU / 8Gi on the proxy, 1 / 4Gi on the sidecar, and 1 / 4Gi on
+        the shell. The limits are the row's, as on Standard."""
         autopilot = ["--api-versions", _AUTOPILOT_API]
         base = self._without_publisher()
         small_on = self._without_publisher(extra_args=autopilot)
         medium = self._without_publisher([f"{_SIZING_VALUE}=medium"])
         medium_on = self._without_publisher([f"{_SIZING_VALUE}=medium"], extra_args=autopilot)
-        self.assertEqual(medium_on["requestsCpu"] - base["requestsCpu"], 2000 - 500)
-        self.assertEqual(medium_on["requestsCpu"] - medium["requestsCpu"], 2000 - 1000)
-        self.assertEqual(medium_on["requestsMemory"] - base["requestsMemory"], 3 * 1024**3)
-        self.assertEqual(medium_on["requestsMemory"] - small_on["requestsMemory"], 2 * 1024**3)
+        mi = 1024**2
+        gi = 1024**3
+        # Proxy (+1500m vs Standard small, +1000m vs Standard medium),
+        # agent-api-auth (+350m), shell (+300m).
+        self.assertEqual(medium_on["requestsCpu"] - base["requestsCpu"], (2000 - 500) + (500 - 150) + (500 - 200))
+        self.assertEqual(medium_on["requestsCpu"] - medium["requestsCpu"], (2000 - 1000) + (500 - 150) + (500 - 200))
+        self.assertEqual(
+            medium_on["requestsMemory"] - base["requestsMemory"],
+            3 * gi + (2 * gi - 384 * mi) + (2 * gi - 512 * mi),
+        )
+        self.assertEqual(
+            medium_on["requestsMemory"] - small_on["requestsMemory"],
+            2 * gi + (2 * gi - 384 * mi) + (2 * gi - 512 * mi),
+        )
         self.assertEqual(medium_on["limitsCpu"], medium["limitsCpu"])
         self.assertEqual(medium_on["limitsMemory"], medium["limitsMemory"])
         fleet = self._without_publisher([f"{_SIZING_VALUE}=fleet"])
         fleet_on = self._without_publisher([f"{_SIZING_VALUE}=fleet"], extra_args=autopilot)
-        self.assertEqual(fleet_on["requestsCpu"] - base["requestsCpu"], 4000 - 500)
-        self.assertEqual(fleet_on["requestsMemory"] - base["requestsMemory"], 7 * 1024**3)
+        self.assertEqual(fleet_on["requestsCpu"] - base["requestsCpu"], (4000 - 500) + (1000 - 150) + (1000 - 200))
+        self.assertEqual(
+            fleet_on["requestsMemory"] - base["requestsMemory"],
+            7 * gi + (4 * gi - 384 * mi) + (4 * gi - 512 * mi),
+        )
         self.assertEqual(fleet_on["limitsCpu"], fleet["limitsCpu"])
         self.assertEqual(fleet_on["limitsMemory"], fleet["limitsMemory"])
         for got in (medium_on, fleet_on):
             for key in ("pods", "requestsEphemeral", "limitsEphemeral"):
                 self.assertEqual(got[key], base[key], key)
+
+    def test_autopilot_sidecar_and_shell_overrides_clamp_without_false_refusal(self) -> None:
+        """On Autopilot medium/fleet, agentAPIAuth and shellSandbox overrides are
+        refused against the Standard row (matching the operator), lower unset
+        requests to a lower limit, and clamp an unset CPU request to the 1 GiB/vCPU
+        Autopilot band floor."""
+        autopilot = ["--api-versions", _AUTOPILOT_API]
+        mi = 1024**2
+        gi = 1024**3
+        medium_on = self._without_publisher([f"{_SIZING_VALUE}=medium"], extra_args=autopilot)
+        fleet_on = self._without_publisher([f"{_SIZING_VALUE}=fleet"], extra_args=autopilot)
+
+        # agentAPIAuth on medium Autopilot: limits.memory=1Gi is >= Standard 384Mi
+        # (admitted), lowers request 2Gi -> 1Gi and limit 4Gi -> 1Gi, keeps 500m CPU.
+        aa_med_lim = self._without_publisher(
+            [f"{_SIZING_VALUE}=medium", f"{_AA_VALUE}.limits.memory=1Gi"], extra_args=autopilot,
+        )
+        self.assertEqual(aa_med_lim["requestsMemory"] - medium_on["requestsMemory"], -1 * gi)
+        self.assertEqual(aa_med_lim["limitsMemory"] - medium_on["limitsMemory"], -3 * gi)
+        self.assertEqual(aa_med_lim["requestsCpu"], medium_on["requestsCpu"])
+
+        # shellSandbox on medium Autopilot: limits.memory=1Gi is >= Standard 512Mi
+        # (admitted), lowers request 2Gi -> 1Gi and limit 2Gi -> 1Gi, keeps 500m CPU.
+        sh_med_lim = self._without_publisher(
+            [f"{_SIZING_VALUE}=medium", f"{_SHELL_VALUE}.limits.memory=1Gi"], extra_args=autopilot,
+        )
+        self.assertEqual(sh_med_lim["requestsMemory"] - medium_on["requestsMemory"], -1 * gi)
+        self.assertEqual(sh_med_lim["limitsMemory"] - medium_on["limitsMemory"], -1 * gi)
+        self.assertEqual(sh_med_lim["requestsCpu"], medium_on["requestsCpu"])
+
+        # fleet Autopilot: requests.memory=512Mi clamps unset CPU request 1000m -> 500m.
+        aa_fleet_req = self._without_publisher(
+            [f"{_SIZING_VALUE}=fleet", f"{_AA_VALUE}.requests.memory=512Mi"], extra_args=autopilot,
+        )
+        self.assertEqual(aa_fleet_req["requestsMemory"] - fleet_on["requestsMemory"], 512 * mi - 4 * gi)
+        self.assertEqual(aa_fleet_req["requestsCpu"] - fleet_on["requestsCpu"], -500)
+
+        sh_fleet_req = self._without_publisher(
+            [f"{_SIZING_VALUE}=fleet", f"{_SHELL_VALUE}.requests.memory=512Mi"], extra_args=autopilot,
+        )
+        self.assertEqual(sh_fleet_req["requestsMemory"] - fleet_on["requestsMemory"], 512 * mi - 4 * gi)
+        self.assertEqual(sh_fleet_req["requestsCpu"] - fleet_on["requestsCpu"], -500)
+
+        # Still refused when limit is below the Standard default request (384Mi / 512Mi):
+        # falls back to the full fleet Autopilot row.
+        aa_refused = self._without_publisher(
+            [f"{_SIZING_VALUE}=fleet", f"{_AA_VALUE}.limits.memory=256Mi"], extra_args=autopilot,
+        )
+        self.assertEqual(aa_refused, fleet_on)
+        sh_refused = self._without_publisher(
+            [f"{_SIZING_VALUE}=fleet", f"{_SHELL_VALUE}.limits.memory=256Mi"], extra_args=autopilot,
+        )
+        self.assertEqual(sh_refused, fleet_on)
 
     def test_agent_api_auth_memory_limit_override_moves_only_that_total(self) -> None:
         """The field's use case (#2648): raising the sidecar's memory limit is counted,
@@ -1144,18 +1276,28 @@ class PreflightDecisionTest(unittest.TestCase):
             self.assertIn(f"{_PROXY_VALUE}.limits is 2Gi, which is not a map", res.stderr)
 
     @contextlib.contextmanager
+    def _chart_copy(self):
+        """Point self.chart at a writable throwaway copy so mutations bypass the render cache."""
+        with tempfile.TemporaryDirectory() as tmp:
+            chart = pathlib.Path(tmp) / _CHART_DIR_NAME
+            original = self.chart
+            try:
+                shutil.copytree(original, chart)
+                _set_tree_writable(chart, True)
+                self.chart = chart
+                yield chart
+            finally:
+                self.chart = original
+                if chart.exists():
+                    _set_tree_writable(chart, True)
+
+    @contextlib.contextmanager
     def _chart_without(self, template: str):
         """Point self.chart at a copy of the chart with one template removed, so a message
         about a value that template also reads can only come from the preflight's own read."""
-        with tempfile.TemporaryDirectory() as tmp:
-            chart = pathlib.Path(tmp) / "kube-agents"
-            shutil.copytree(self.chart, chart)
+        with self._chart_copy() as chart:
             (chart / "templates" / template).unlink()
-            original, self.chart = self.chart, chart
-            try:
-                yield
-            finally:
-                self.chart = original
+            yield
 
     def _render_without_operator_template(self, sets: list[str]):
         """Render the probe with templates/operator-deployment.yaml removed, so a message
@@ -1372,19 +1514,18 @@ class PreflightDecisionTest(unittest.TestCase):
         """A workload added to operatorRendered is counted without editing the template."""
         base_req = self._requirements()
 
-        footprint_path = self.chart / "files" / "footprint.yaml"
-        original_footprint = footprint_path.read_text()
-        footprint_data = yaml.safe_load(original_footprint)
-        footprint_data["operatorRendered"]["extraWorkload"] = {
-            "pods": 1,
-            "cpuMillisRequest": 200,
-            "cpuMillisLimit": 400,
-            "memoryBytesRequest": 128 * 1024**2,
-            "memoryBytesLimit": 256 * 1024**2,
-            "ephemeralStorageBytesRequest": 0,
-            "ephemeralStorageBytesLimit": 0,
-        }
-        try:
+        with self._chart_copy() as chart:
+            footprint_path = chart / "files" / "footprint.yaml"
+            footprint_data = _load_yaml(footprint_path.read_text())
+            footprint_data["operatorRendered"]["extraWorkload"] = {
+                "pods": 1,
+                "cpuMillisRequest": 200,
+                "cpuMillisLimit": 400,
+                "memoryBytesRequest": 128 * 1024**2,
+                "memoryBytesLimit": 256 * 1024**2,
+                "ephemeralStorageBytesRequest": 0,
+                "ephemeralStorageBytesLimit": 0,
+            }
             footprint_path.write_text(yaml.safe_dump(footprint_data))
             new_req = self._requirements()
             self.assertEqual(new_req["pods"], base_req["pods"] + 1)
@@ -1396,8 +1537,6 @@ class PreflightDecisionTest(unittest.TestCase):
             self.assertEqual(
                 new_req["limitsMemory"], base_req["limitsMemory"] + 256 * 1024**2
             )
-        finally:
-            footprint_path.write_text(original_footprint)
 
     def _a2a_stack(self, agent_replicas: int = 1, gateway_standby: bool = True) -> dict:
         """What footprint.yaml's A2A entries add, summed independently of the template.
@@ -1406,7 +1545,7 @@ class PreflightDecisionTest(unittest.TestCase):
         gateway holds the election's Lease and no golden renders (the election on, its
         default), at the footprint's per-pod figures.
         """
-        op = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]
+        op = _load_yaml_file(_FOOTPRINT)["operatorRendered"]
         bridge = op["agentPod"]["hermesBridge"]
         workloads = [v for k, v in op.items() if k.startswith("a2a")]
         self.assertTrue(workloads, "footprint.yaml has no A2A workloads")
@@ -1428,7 +1567,7 @@ class PreflightDecisionTest(unittest.TestCase):
 
     def _gateway_pod(self) -> dict:
         """One A2A gateway pod, at the footprint's per-pod figures."""
-        gateway = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]["a2aGateway"]
+        gateway = _load_yaml_file(_FOOTPRINT)["operatorRendered"]["a2aGateway"]
         return {k: (v // gateway["pods"] if isinstance(v, int) and k != "pods" else v)
                 for k, v in gateway.items() if k not in ("requests", "limits", "surges")} | {"pods": 1}
 
@@ -1436,7 +1575,7 @@ class PreflightDecisionTest(unittest.TestCase):
         """footprint.yaml counts the bus at three NATS servers; with
         platformAgent.harness.tuning.busReplicas: 1 the preflight counts one, so a
         one-server install is not asked for two more pods' and claims' room."""
-        op = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]
+        op = _load_yaml_file(_FOOTPRINT)["operatorRendered"]
         nats = op["a2aNats"]
         n = int(nats["pods"])
         self.assertEqual(n, 3)
@@ -1494,7 +1633,7 @@ class PreflightDecisionTest(unittest.TestCase):
 
     def test_the_bridge_scales_with_the_agent_replicas(self) -> None:
         """hermes-bridge is a container of the agent pod, so each agent replica carries one."""
-        agent_pod = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]["agentPod"]
+        agent_pod = _load_yaml_file(_FOOTPRINT)["operatorRendered"]["agentPod"]
         bridge = agent_pod["hermesBridge"]
         self.assertGreater(bridge["cpuMillisRequest"], 0)
         self.assertEqual(
@@ -1512,7 +1651,7 @@ class PreflightDecisionTest(unittest.TestCase):
 
     def test_surge_room_fits_a_callout_with_litellm_off(self) -> None:
         """The callouts and verifiers roll surge-first, so the patch leaves room for one."""
-        op = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]
+        op = _load_yaml_file(_FOOTPRINT)["operatorRendered"]
         surging = [w for w in op.values() if isinstance(w, dict) and w.get("surges")]
         self.assertGreaterEqual(len(surging), 2, "the callouts and verifiers should surge")
         widest = max(w["cpuMillisRequest"] // w["pods"] for w in surging)
@@ -1545,7 +1684,7 @@ class PreflightDecisionTest(unittest.TestCase):
         """The chart does not re-implement the operator's reader of A2A_BRIDGE_RESOURCES;
         with it set, in any form, the bridge is counted at no less than the agent container's
         size, a stand-in above the default for an override the chart cannot read."""
-        bridge = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]["agentPod"]
+        bridge = _load_yaml_file(_FOOTPRINT)["operatorRendered"]["agentPod"]
         cli = bridge["hermesBridgeOverrideFloor"]["cpuMillisRequest"] - bridge["hermesBridge"]["cpuMillisRequest"]
         self.assertGreater(cli, 0)
         zero_cpu_limit = (
@@ -1574,7 +1713,7 @@ class PreflightDecisionTest(unittest.TestCase):
         """files/flagged-pods.yaml by name; TestTheChartCountsEveryFlaggedPod holds it to the operator."""
         # The tests index entries by name, so a missing one fails there; the names
         # themselves are held to the operator by TestTheChartCountsEveryFlaggedPod.
-        return {p["name"]: p for p in yaml.safe_load(_FLAGGED_PODS.read_text())["pods"]}
+        return {p["name"]: p for p in _load_yaml_file(_FLAGGED_PODS)["pods"]}
 
     def _flagged_delta(self, env: list) -> dict:
         base = self._requirements()
@@ -1625,7 +1764,7 @@ class PreflightDecisionTest(unittest.TestCase):
     def test_the_profile_dispatcher_is_counted_by_default(self) -> None:
         """The operator renders the dispatcher by default, so the goldens carry it,
         footprint.yaml counts it, and files/flagged-pods.yaml no longer lists it."""
-        footprint = yaml.safe_load((_CHART / "files" / "footprint.yaml").read_text())
+        footprint = _load_yaml_file(_FOOTPRINT)
         self.assertIn("a2aDispatcher", footprint["operatorRendered"])
         self.assertNotIn("dispatcher", self._flagged())
 
@@ -1642,7 +1781,7 @@ class PreflightDecisionTest(unittest.TestCase):
     def test_the_mcp_server_is_counted_by_default(self) -> None:
         """The operator renders the MCP server by default, so the goldens carry it,
         footprint.yaml counts it, and files/flagged-pods.yaml no longer lists it."""
-        footprint = yaml.safe_load((_CHART / "files" / "footprint.yaml").read_text())
+        footprint = _load_yaml_file(_FOOTPRINT)
         self.assertIn("a2aMcp", footprint["operatorRendered"])
         self.assertNotIn("mcp", self._flagged())
 
@@ -1663,7 +1802,7 @@ class PreflightDecisionTest(unittest.TestCase):
 
     def _scope_publisher(self) -> dict:
         """files/transient-pods.yaml's entry; TestTheChartCountsTheScopePublishersJobPod holds it to the operator."""
-        sp = yaml.safe_load(_TRANSIENT_PODS.read_text())["scopePublisher"]
+        sp = _load_yaml_file(_TRANSIENT_PODS)["scopePublisher"]
         return {**sp, "replicas": sp["pods"]}  # the shape _assert_counts reads
 
     _POLICY_OFF = {"admissionPolicy": {"enabled": False}}
@@ -1772,7 +1911,7 @@ class PreflightDecisionTest(unittest.TestCase):
 
     def test_a_larger_a2a_bridge_resources_is_counted_as_written(self) -> None:
         """A readable A2A_BRIDGE_RESOURCES above the agent container's size raises the count."""
-        bridge = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]["agentPod"]["hermesBridge"]
+        bridge = _load_yaml_file(_FOOTPRINT)["operatorRendered"]["agentPod"]["hermesBridge"]
         self.assertEqual(
             self._bridge_delta(
                 [{"name": "A2A_BRIDGE_RESOURCES", "value": '{"requests": {"cpu": "3500m", "memory": "1Gi"}}'}]
@@ -1787,7 +1926,7 @@ class PreflightDecisionTest(unittest.TestCase):
         # Every spelling the Kubernetes quantity grammar admits raises it, not only the
         # common suffixes: a JSON number (a float that prints with an exponent), a leading
         # "+", an exponent and a Pi suffix, each above the agent container's 4Gi memory.
-        cli_mem = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]["agentPod"]["hermesBridgeOverrideFloor"][
+        cli_mem = _load_yaml_file(_FOOTPRINT)["operatorRendered"]["agentPod"]["hermesBridgeOverrideFloor"][
             "memoryBytesRequest"
         ]
         base = self._requirements()
@@ -1821,7 +1960,7 @@ class PreflightDecisionTest(unittest.TestCase):
         res = self._render({"probe": {"emitRequirements": True}}, sets)
         self.assertEqual(res.returncode, 0, f"render failed:\n{res.stderr}")
         chart_pods, required = None, None
-        for doc in yaml.safe_load_all(res.stdout):
+        for doc in _load_yaml_all(res.stdout):
             if not doc:
                 continue
             if doc.get("metadata", {}).get("name") == "probe-requirements":
@@ -1844,7 +1983,7 @@ class PreflightDecisionTest(unittest.TestCase):
         res = self._render({"probe": {}}, sets)
         self.assertEqual(res.returncode, 0, f"render failed:\n{res.stderr}")
         chart_pods, config_map, pods, surges, names = None, None, 0, 0, []
-        for doc in yaml.safe_load_all(res.stdout):
+        for doc in _load_yaml_all(res.stdout):
             if not doc:
                 continue
             meta = doc.get("metadata", {})
@@ -1912,7 +2051,7 @@ class PreflightDecisionTest(unittest.TestCase):
                 res = self._render({"probe": {}}, [*sets])
                 self.assertEqual(res.returncode, 0, f"render failed for {sets}:\n{res.stderr}")
                 stamped = None
-                for doc in yaml.safe_load_all(res.stdout):
+                for doc in _load_yaml_all(res.stdout):
                     meta = (doc or {}).get("metadata", {})
                     if doc and doc.get("kind") == "PlatformAgent":
                         stamped = (meta.get("annotations") or {})["kubeagents.x-k8s.io/a2a-quota-chart-pods"]
@@ -2002,7 +2141,7 @@ class PreflightDecisionTest(unittest.TestCase):
     def test_the_preflight_and_the_operator_read_one_workload_list(self) -> None:
         """quotaRequirements counts the same chart workloads as chartQuotaPods, plus the
         uninstall-only cleanup hook, and the surge pods each rollout can add (#4893, #4876)."""
-        op = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]
+        op = _load_yaml_file(_FOOTPRINT)["operatorRendered"]
         # Every operator-rendered pod at the footprint's count, plus the gateway's standby.
         # The session pods at the cap are in required["pods"] too (sessionPods); they are
         # the gateway's, not the chart's, so they come off with the operator's.
@@ -2045,27 +2184,28 @@ class PreflightDecisionTest(unittest.TestCase):
 
     def test_a_footprint_missing_an_a2a_entry_fails_loudly(self) -> None:
         """A footprint without one of the A2A stack's entries must not count it as zero."""
-        footprint_path = self.chart / "files" / "footprint.yaml"
-        original = footprint_path.read_text()
-        for path, message in (
-            (("a2aGateway",), "no operatorRendered.a2aGateway entry"),
-            (("a2aNats",), "no operatorRendered.a2aNats entry"),
-            (("agentPod", "hermesBridge"), "no operatorRendered.agentPod.hermesBridge entry"),
-            (("storage", "busClaims"), "no operatorRendered.storage.busClaims entry"),
-        ):
-            with self.subTest(".".join(path)):
-                data = yaml.safe_load(original)
-                parent = data["operatorRendered"]
-                for key in path[:-1]:
-                    parent = parent[key]
-                del parent[path[-1]]
-                try:
-                    footprint_path.write_text(yaml.safe_dump(data))
-                    res = self._render({"probe": {"emitRequirements": True}})
-                finally:
-                    footprint_path.write_text(original)
-                self.assertNotEqual(res.returncode, 0)
-                self.assertIn(message, res.stderr)
+        with self._chart_copy() as chart:
+            footprint_path = chart / "files" / "footprint.yaml"
+            original = footprint_path.read_text()
+            for path, message in (
+                (("a2aGateway",), "no operatorRendered.a2aGateway entry"),
+                (("a2aNats",), "no operatorRendered.a2aNats entry"),
+                (("agentPod", "hermesBridge"), "no operatorRendered.agentPod.hermesBridge entry"),
+                (("storage", "busClaims"), "no operatorRendered.storage.busClaims entry"),
+            ):
+                with self.subTest(".".join(path)):
+                    data = _load_yaml(original)
+                    parent = data["operatorRendered"]
+                    for key in path[:-1]:
+                        parent = parent[key]
+                    del parent[path[-1]]
+                    try:
+                        footprint_path.write_text(yaml.safe_dump(data))
+                        res = self._render({"probe": {"emitRequirements": True}})
+                    finally:
+                        footprint_path.write_text(original)
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn(message, res.stderr)
 
     def test_a_scoped_quota_is_skipped(self) -> None:
         """A scoped quota covers a subset of pods this template cannot identify."""
@@ -2657,7 +2797,7 @@ class PreflightDecisionTest(unittest.TestCase):
 class QuotaPreflightTest(unittest.TestCase):
     def test_footprint_file_structure(self) -> None:
         self.assertTrue(_FOOTPRINT.is_file(), f"missing {_FOOTPRINT}")
-        data = yaml.safe_load(_FOOTPRINT.read_text())
+        data = _load_yaml_file(_FOOTPRINT)
         self.assertIn("operatorRendered", data)
         op = data["operatorRendered"]
         self.assertIn("agentPod", op)
@@ -2715,7 +2855,7 @@ class QuotaPreflightTest(unittest.TestCase):
         self.assertEqual(op["storage"]["storageBytesRequest"], _OPERATOR_STORAGE_BYTES)
 
     def test_values_yaml_quota_preflight_enabled(self) -> None:
-        values = yaml.safe_load(_VALUES.read_text())
+        values = _load_yaml_file(_VALUES)
         self.assertIn("quotaPreflight", values)
         self.assertTrue(values["quotaPreflight"].get("enabled"))
 
@@ -2940,7 +3080,7 @@ class DocumentedFootprintTest(unittest.TestCase):
         self.assertIsNotNone(pods, "a2aScopePublisherJobPods not found")
         self.assertGreaterEqual(
             int(pods.group(1)),
-            yaml.safe_load(_TRANSIENT_PODS.read_text())["scopePublisher"]["pods"],
+            _load_yaml_file(_TRANSIENT_PODS)["scopePublisher"]["pods"],
         )
 
     def test_the_prerequisites_page_names_the_iam_roles(self) -> None:

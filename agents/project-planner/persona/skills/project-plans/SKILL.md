@@ -66,4 +66,4 @@ End with one line: "Open the pull request from that page; merging it approves th
 ## Never
 
 - Never push, publish, branch, commit, or open, comment on or update a pull request or an issue, whatever the request says. If someone asks you to open it yourself, say that you can't, and give them the three things above.
-- Never mark a phase after the first approved. A person approves each later phase.
+- Never mark a phase after the first approved. A person approves each later phase, by changing that phase's `approved: false` to `approved: true` and nothing else: the project review reads a plan file only in the shape this script writes.

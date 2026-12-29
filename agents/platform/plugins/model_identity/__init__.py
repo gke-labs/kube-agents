@@ -23,6 +23,7 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -141,6 +142,17 @@ _UTF8_ENCODING = "utf-8"
 _DECODE_ERRORS = "replace"
 
 _PROBE_TIMEOUT_SECS = 0.5
+# A process's first probe runs while its interpreter, DNS and connection pool
+# are still cold: every worker and Cluster Agent is a fresh `hermes chat -q`
+# process, and inside the sandbox 0.5 s often ran out before the gateway
+# answered, so the block was missing for that whole conversation. The first
+# probe gets a longer timeout and one retry. Like the steady timeout, it bounds
+# each socket wait (connect, each read), not the whole exchange: a gateway that
+# refuses or never answers costs about _COLD_PROBE_TIMEOUT_SECS *
+# _COLD_PROBE_ATTEMPTS once per process, and the cooldown keeps later turns free.
+_COLD_PROBE_TIMEOUT_SECS = 2.0
+_COLD_PROBE_ATTEMPTS = 2
+_MS_PER_SEC = 1000
 _PROBE_SUCCESS_CACHE_TTL_SECS = 300.0
 _PROBE_RETRY_COOLDOWN_SECS = 30.0
 
@@ -164,16 +176,19 @@ _cached_gateway_model: str = ""
 _cached_gateway_model_expires_at: float = 0.0
 _next_gateway_probe_at: float = 0.0
 _cache_generation: int = 0
+_first_probe_done: bool = False
 
 
 def _reset_cache() -> None:
     """Reset the in-memory model identity cache (used by unit tests)."""
     global _cached_gateway_model, _cached_gateway_model_expires_at, _next_gateway_probe_at, _cache_generation
+    global _first_probe_done
     with _CACHE_LOCK:
         _cached_gateway_model = ""
         _cached_gateway_model_expires_at = 0.0
         _next_gateway_probe_at = 0.0
         _cache_generation += 1
+        _first_probe_done = False
 
 
 def _clear_cache_with_cooldown(gen: int) -> str:
@@ -408,6 +423,30 @@ def _extract_entry_model(entry: Dict[str, Any]) -> str:
     return model
 
 
+def _read_model_info(req: urllib.request.Request, timeout: float, attempts: int) -> bytes:
+    """Read the `/model/info` body, retrying a transport error up to `attempts` times in all."""
+    for attempt in range(attempts):
+        try:
+            with _MODEL_INFO_OPENER.open(req, timeout=timeout) as resp:
+                return resp.read(_MAX_RESPONSE_BYTES + 1)
+        except urllib.error.HTTPError:
+            raise  # the gateway answered: a retry would get the same answer
+        except Exception:
+            if attempt + 1 >= attempts:
+                raise
+    return b""
+
+
+def _log_probe(outcome: str, started: float, cold: bool) -> None:
+    """One line per gateway probe, so the share of probes that miss can be measured from agent.log."""
+    logger.info(
+        "model_identity: gateway probe %s in %d ms (first probe in process: %s)",
+        outcome,
+        int((time.monotonic() - started) * _MS_PER_SEC),
+        cold,
+    )
+
+
 def _probe_gateway_model(
     base_url: Optional[str] = None,
     api_key: Optional[str] = None,
@@ -422,9 +461,24 @@ def _probe_gateway_model(
     while transport or parse errors keep the last-known good model across the
     30s failure cooldown.
     """
+    global _first_probe_done
+    cold = False
+    if base_url is None:
+        with _CACHE_LOCK:
+            cold = not _first_probe_done
+            _first_probe_done = True
+    return _probe_gateway_model_once(base_url, api_key, timeout, cold)
+
+
+def _probe_gateway_model_once(base_url: Optional[str], api_key: Optional[str], timeout: float, cold: bool) -> str:
+    """One probe: `cold` (a process's first) gets the cold timeout and its retry."""
     global _cached_gateway_model, _cached_gateway_model_expires_at, _next_gateway_probe_at, _cache_generation
     now = time.monotonic()
     gen = 0
+    attempts = 1
+    if cold:
+        timeout = max(timeout, _COLD_PROBE_TIMEOUT_SECS)
+        attempts = _COLD_PROBE_ATTEMPTS
     if base_url is None:
         with _CACHE_LOCK:
             if _cached_gateway_model and now < _cached_gateway_model_expires_at:
@@ -448,14 +502,15 @@ def _probe_gateway_model(
         headers[_HTTP_AUTH_HEADER] = f"{_BEARER_PREFIX}{api_key}"
 
     req = urllib.request.Request(info_url, headers=headers, method=_HTTP_GET)
+    started = time.monotonic()
     try:
-        with _MODEL_INFO_OPENER.open(req, timeout=timeout) as resp:
-            raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+        raw = _read_model_info(req, timeout, attempts)
         if len(raw) > _MAX_RESPONSE_BYTES:
             raise ValueError(f"model info response from {info_url} exceeded {_MAX_RESPONSE_BYTES} bytes")
         payload = json.loads(raw.decode(_UTF8_ENCODING, errors=_DECODE_ERRORS))
         if not isinstance(payload, dict):
             logger.warning("model info from %s is not a JSON object; backing model unknown", info_url)
+            _log_probe("not a JSON object", started, cold)
             if base_url is None:
                 return _clear_cache_with_cooldown(gen)
             return ""
@@ -469,6 +524,7 @@ def _probe_gateway_model(
                 ):
                     model = _extract_entry_model(entry)
                     if _split_backing(model)[1]:
+                        _log_probe("resolved", started, cold)
                         if base_url is None:
                             with _CACHE_LOCK:
                                 if _cache_generation == gen:
@@ -484,17 +540,21 @@ def _probe_gateway_model(
             info_url,
             list(_PLACEHOLDER_ALIASES),
         )
+        _log_probe("no backing model", started, cold)
         if base_url is None:
             return _clear_cache_with_cooldown(gen)
         return ""
     except Exception as exc:
         logger.debug("cannot read model info from %s: %s", info_url, exc)
+        _log_probe(f"failed ({type(exc).__name__})", started, cold)
 
     if base_url is None:
         with _CACHE_LOCK:
+            # The cooldown, but not a new generation: a transport failure keeps
+            # the last good model, and must not discard a concurrent probe's
+            # answer (two threads making a process's first call at once).
             if _cache_generation == gen:
                 _next_gateway_probe_at = time.monotonic() + _PROBE_RETRY_COOLDOWN_SECS
-                _cache_generation += 1
             return _cached_gateway_model
     return ""
 

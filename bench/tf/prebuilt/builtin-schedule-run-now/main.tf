@@ -38,6 +38,13 @@
 # findings checks read it), with the runner's credentials for the host
 # cluster. No Secret is read.
 #
+# A case written before the row it grades ships sets
+# absent_schedule_fails_the_case: a schedule the install does not have is then
+# recorded as `absent: true` in the state file, nothing is fired and the apply
+# succeeds, so the case's own checks fail on the mark (a red with a run to
+# link). Without it a missing schedule fails the apply, which the scorer reads
+# as infrastructure.
+#
 # Teardown: the apply first removes any state file an earlier apply left. A
 # failed apply (a wait that timed out, a SIGTERM) removes the run-now
 # annotation while it still holds this apply's token, so it can no longer be
@@ -78,6 +85,7 @@ resource "null_resource" "run_now" {
     schedule      = var.schedule
     state_file    = local.state_file
     run_now_b64   = local.run_now_b64
+    absent_fails  = tostring(var.absent_schedule_fails_the_case)
   }
 
   provisioner "local-exec" {
@@ -128,6 +136,18 @@ resource "null_resource" "run_now" {
 
       # A state file an earlier apply left is never this apply's.
       run_now reset "${local.state_file}"
+      # Opt-in, for a case written before its row ships: a schedule the
+      # install does not have is recorded as absent and nothing is fired, so
+      # the case's checks fail on it rather than the apply.
+      if [ "${var.absent_schedule_fails_the_case}" = "true" ]; then
+        present=0
+        run_now present "${var.schedule}" "${local.state_file}" || present=$?
+        if [ "$present" -eq 3 ]; then
+          exit 0
+        elif [ "$present" -ne 0 ]; then
+          exit "$present"
+        fi
+      fi
       run_now idle "${var.schedule}" "${var.idle_wait}"
       fired=1
       run_now fire --nonce "$nonce" "${var.schedule}" "${local.state_file}"

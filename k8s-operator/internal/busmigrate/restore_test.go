@@ -26,6 +26,7 @@ import (
 // everything back through another server. A snapshot changed after hashing is
 // refused before the restore's final message, and no stream is created.
 func TestOneToThreeKeepsTheBus(t *testing.T) {
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	ctx := context.Background()
 	base := t.TempDir()
 	d0 := filepath.Join(base, "0")
@@ -243,6 +244,7 @@ func withReplicas(cfg nats.StreamConfig, n int) nats.StreamConfig {
 // A restored stream whose config reads back outside its policy is deleted:
 // here a stream capturing another subject.
 func TestARestoredStreamOutsideItsPolicyIsDeleted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := startServer(t, "a2a-nats-0", t.TempDir(), 0)
 	defer shutdown(s)
@@ -288,6 +290,7 @@ func TestARestoredStreamOutsideItsPolicyIsDeleted(t *testing.T) {
 // A snapshot config outside the policy sends nothing: no RESTORE, so no
 // stream and no held name, and the right snapshot restores straight after.
 func TestASnapshotConfigOutsideThePolicySendsNothing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	src := startServer(t, "a2a-nats-0", t.TempDir(), 0)
 	seedBus(t, src.ClientURL(), 1)
@@ -311,12 +314,14 @@ func TestASnapshotConfigOutsideThePolicySendsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer nc.Close()
-	sent := 0
-	sub, err := nc.Subscribe("$JS.API.STREAM.RESTORE.>", func(*nats.Msg) { sent++ })
+	sub, err := nc.SubscribeSync("$JS.API.STREAM.RESTORE.>")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sub.Unsubscribe()
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	widened := meta.Config
 	widened.Subjects = []string{"a2a.>"}
 	if err := RestoreVerified(ctx, nc, widened, meta.State, meta.TakenAt, opener(buf.Bytes()), Digest(buf.Bytes()), policy); !errors.Is(err, ErrOutsidePolicy) {
@@ -325,8 +330,12 @@ func TestASnapshotConfigOutsideThePolicySendsNothing(t *testing.T) {
 	if err := nc.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if sent != 0 {
-		t.Errorf("%d RESTORE requests sent for a config outside the policy", sent)
+	got, _, err := sub.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 0 {
+		t.Errorf("%d RESTORE requests sent for a config outside the policy", got)
 	}
 	if err := RestoreVerified(ctx, nc, meta.Config, meta.State, meta.TakenAt, opener(buf.Bytes()), Digest(buf.Bytes()), policy); err != nil {
 		t.Fatalf("the snapshot's own config, inside the policy: %v", err)
@@ -339,6 +348,7 @@ func TestASnapshotConfigOutsideThePolicySendsNothing(t *testing.T) {
 // with --max-value-size (SCHEDULED_REPORTS at 256KiB, #5618), and StreamPolicy
 // has no field for it, so a migration must carry it over from the snapshot.
 func TestARestoredBucketKeepsItsValueCap(t *testing.T) {
+	t.Parallel()
 	snapshot := nats.StreamConfig{Name: "KV_SCHEDULED_REPORTS", MaxMsgSize: 262144, MaxBytes: 1, MaxAge: time.Hour}
 	policy := StreamPolicy{Name: "KV_SCHEDULED_REPORTS", MaxBytes: 268435456, MaxAge: 90 * 24 * time.Hour}
 	got := withRenderedLimits(snapshot, policy)
@@ -355,6 +365,7 @@ func TestARestoredBucketKeepsItsValueCap(t *testing.T) {
 // returns 10059 (stream not found, treated as an already-freed name) or
 // another error.
 func TestRestoreCheckedWaitsOutAbandonedRestoreOnLateMismatch(t *testing.T) {
+	// Serial: swaps package-level abandonedRestoreWait.
 	wait := abandonedRestoreWait
 	abandonedRestoreWait = 300 * time.Millisecond
 	t.Cleanup(func() { abandonedRestoreWait = wait })

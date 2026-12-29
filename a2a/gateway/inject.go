@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -243,6 +244,8 @@ const (
 	injectPollInterval = 250 * time.Millisecond
 )
 
+var injectMemoryScopePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
+
 // Entry kinds in a conversation's transcript. A reader reconstructs what the
 // conversation looks like from these: posts are messages the gateway sent,
 // edits are the rolling progress line being rewritten in place, and the two
@@ -435,6 +438,11 @@ type injectRequest struct {
 	// plant of this conversation (clickedRoot). Held to the bounds of
 	// MessageID.
 	Clicked string `json:"clicked,omitempty"`
+	// MemoryScope, when set on an armed eval-only inject door, isolates the
+	// eval author's personal conversational memory under a per-invocation
+	// scope token (^[a-z0-9][a-z0-9_-]{0,47}$), so concurrent or repeated
+	// multi-conversation eval runs do not share notes under one eval author.
+	MemoryScope string `json:"memoryScope,omitempty"`
 }
 
 // injectResponse is the POST /inject reply.
@@ -1782,6 +1790,10 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		injectError(w, http.StatusBadRequest, "replyTo is not a task id")
 		return
 	}
+	if req.MemoryScope != "" && !injectMemoryScopePattern.MatchString(req.MemoryScope) {
+		injectError(w, http.StatusBadRequest, "memoryScope must match ^[a-z0-9][a-z0-9_-]{0,47}$")
+		return
+	}
 
 	a.handlerMu.RLock()
 	handler := a.handler
@@ -1873,7 +1885,8 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		// backend, and the authority block has to name the door the message
 		// came through rather than the backend the process was configured
 		// with.
-		Backend: injectBackend,
+		Backend:     injectBackend,
+		MemoryScope: req.MemoryScope,
 	})
 
 	taskID, note, refusal := a.awaitTurn(turnCtx, key, prior, deadline)
@@ -2435,6 +2448,9 @@ func (a *InjectAdapter) runProbe(ctx context.Context, key, taskID string, chainU
 			// The probe was about this task: the one that the request names, or the active one.
 			a.log.Warn("the read route could not probe a conversation", "conversation", key, lib.LogKeyTask, state.TaskID, "err", err)
 		} else {
+			// No record says a task: the probe is about none, or the read
+			// of the conversation failed. The id that the request names is
+			// the caller's word, and the line does not carry it.
 			a.log.Warn("the read route could not probe a conversation", "conversation", key, "err", err)
 		}
 		report.Error = err.Error()

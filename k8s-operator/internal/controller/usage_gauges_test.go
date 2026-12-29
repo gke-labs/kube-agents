@@ -29,36 +29,45 @@ func gaugeTestAgent() *agentv1alpha1.PlatformAgent {
 	agent.Namespace = "ns"
 	agent.Status.Phase = "Ready"
 	agent.Status.Usage = agentv1alpha1.AgentUsageStatus{
-		ToolExecutionsTotal:             5,
-		ChatMessagesInboundTotal:        2,
-		NegativeFeedbackTotal:           1,
-		PositiveFeedbackTotal:           6,
-		AutonomousNegativeFeedbackTotal: 4,
-		AutonomousPositiveFeedbackTotal: 3,
-		ClustersRegistered:              ptr.To(int64(3)),
-		ClustersMonitored:               ptr.To(int64(1)),
-		RemediationsMergedTotal:         ptr.To(int64(4)),
-		RemediationsOpen:                ptr.To(int64(2)),
-		ProposalsAuthored:               ptr.To(int64(7)),
-		RemediationsClosedUnmergedTotal: ptr.To(int64(1)),
-		ProposalHumanTouches:            ptr.To(int64(9)),
-		ProposalsMergedUntouched:        ptr.To(int64(0)),
-		PeopleSeen7d:                    ptr.To(int64(6)),
-		PeopleSeen30d:                   ptr.To(int64(8)),
-		ProposalsFromChat:               ptr.To(int64(7)),
-		ProposalsFromConsole:            ptr.To(int64(1)),
-		ProposalsFromApi:                ptr.To(int64(0)),
-		ProposalsFromEvent:              ptr.To(int64(5)),
-		ProposalsFromDrift:              ptr.To(int64(2)),
-		ProposalsFromAudit:              ptr.To(int64(6)),
-		ProposalsFromScheduled:          ptr.To(int64(8)),
-		ProposalsFromIssue:              ptr.To(int64(9)),
-		ProposalsFromOther:              ptr.To(int64(10)),
-		StockoutProposalsAuthored:       ptr.To(int64(5)),
-		StockoutProposalsOpen:           ptr.To(int64(1)),
-		StockoutProposalsMerged:         ptr.To(int64(3)),
-		StockoutProposalsClosed:         ptr.To(int64(1)),
-		LastActiveTime:                  &metav1.Time{Time: usageClock(10)},
+		ToolExecutionsTotal:              5,
+		ChatMessagesInboundTotal:         2,
+		NegativeFeedbackTotal:            1,
+		PositiveFeedbackTotal:            6,
+		AutonomousNegativeFeedbackTotal:  4,
+		AutonomousPositiveFeedbackTotal:  3,
+		StockoutReportsPostedTotal:       11,
+		StockoutReportsStoredNoHomeTotal: 12,
+		ClustersRegistered:               ptr.To(int64(3)),
+		ClustersMonitored:                ptr.To(int64(1)),
+		FleetNodes:                       ptr.To(int64(120)),
+		FleetNodePools:                   ptr.To(int64(12)),
+		FleetControllers:                 ptr.To(int64(80)),
+		FleetPods:                        ptr.To(int64(900)),
+		FleetMaxClusterPods:              ptr.To(int64(450)),
+		RepositoriesCount:                ptr.To(int64(4)),
+		PRsScannedForMemoryTotal:         12,
+		RemediationsMergedTotal:          ptr.To(int64(4)),
+		RemediationsOpen:                 ptr.To(int64(2)),
+		ProposalsAuthored:                ptr.To(int64(7)),
+		RemediationsClosedUnmergedTotal:  ptr.To(int64(1)),
+		ProposalHumanTouches:             ptr.To(int64(9)),
+		ProposalsMergedUntouched:         ptr.To(int64(0)),
+		PeopleSeen7d:                     ptr.To(int64(6)),
+		PeopleSeen30d:                    ptr.To(int64(8)),
+		ProposalsFromChat:                ptr.To(int64(7)),
+		ProposalsFromConsole:             ptr.To(int64(1)),
+		ProposalsFromApi:                 ptr.To(int64(0)),
+		ProposalsFromEvent:               ptr.To(int64(5)),
+		ProposalsFromDrift:               ptr.To(int64(2)),
+		ProposalsFromAudit:               ptr.To(int64(6)),
+		ProposalsFromScheduled:           ptr.To(int64(8)),
+		ProposalsFromIssue:               ptr.To(int64(9)),
+		ProposalsFromOther:               ptr.To(int64(10)),
+		StockoutProposalsAuthored:        ptr.To(int64(5)),
+		StockoutProposalsOpen:            ptr.To(int64(1)),
+		StockoutProposalsMerged:          ptr.To(int64(3)),
+		StockoutProposalsClosed:          ptr.To(int64(1)),
+		LastActiveTime:                   &metav1.Time{Time: usageClock(10)},
 	}
 	return agent
 }
@@ -293,6 +302,37 @@ func TestUsageGauges_CounterRowsForTheThreeInferenceTotals(t *testing.T) {
 	}
 }
 
+// The two stockout report totals share one pruning record, and each is a
+// counter row published as the status holds it, zero included.
+func TestUsageGauges_CounterRowsForTheTwoStockoutReportTotals(t *testing.T) {
+	got := usageExportFieldsOfRecord(usageNewerFieldStockoutReports)
+	if !reflect.DeepEqual(got, []string{"stockoutReportsPostedTotal", "stockoutReportsStoredNoHomeTotal"}) {
+		t.Fatalf("record fields = %v", got)
+	}
+	rows := map[string]usageExportField{}
+	for _, f := range usageExportFields {
+		rows[f.name] = f
+	}
+	for _, name := range got {
+		if f, ok := rows[name]; !ok || f.pointer {
+			t.Errorf("%s: row %+v, want a counter row", name, f)
+		}
+	}
+	reg := prometheus.NewRegistry()
+	g := newUsageGauges(reg)
+	agent := &agentv1alpha1.PlatformAgent{}
+	agent.Name = "pa"
+	agent.Namespace = "ns"
+	agent.Status.Usage.StockoutReportsPostedTotal = 7
+	agent.Status.Usage.StockoutReportsStoredNoHomeTotal = 0
+	g.publishUsage(agent)
+	for field, want := range map[string]float64{"stockoutReportsPostedTotal": 7, "stockoutReportsStoredNoHomeTotal": 0} {
+		if got := testutil.ToFloat64(g.usage.WithLabelValues("ns", "pa", field)); got != want {
+			t.Errorf("%s = %v, want %v", field, got, want)
+		}
+	}
+}
+
 // Every counter and gauge of status.usage lands as one sample of the usage
 // family, labelled by the field's JSON name; the times land as unix seconds in
 // the time family; an absent pointer or time has no sample.
@@ -301,7 +341,7 @@ func TestUsageGauges_PublishEveryFieldOfTheStatus(t *testing.T) {
 	g := newUsageGauges(reg)
 	agent := gaugeTestAgent()
 	g.publishUsage(agent)
-	for field, want := range map[string]float64{"toolExecutionsTotal": 5, "chatMessagesInboundTotal": 2, "negativeFeedbackTotal": 1, "positiveFeedbackTotal": 6, "autonomousNegativeFeedbackTotal": 4, "autonomousPositiveFeedbackTotal": 3, "eventsIngestedTotal": 0, "clustersRegistered": 3, "clustersMonitored": 1} {
+	for field, want := range map[string]float64{"toolExecutionsTotal": 5, "chatMessagesInboundTotal": 2, "negativeFeedbackTotal": 1, "positiveFeedbackTotal": 6, "autonomousNegativeFeedbackTotal": 4, "autonomousPositiveFeedbackTotal": 3, "eventsIngestedTotal": 0, "clustersRegistered": 3, "clustersMonitored": 1, "repositoriesCount": 4, "prsScannedForMemoryTotal": 12} {
 		if got := testutil.ToFloat64(g.usage.WithLabelValues("ns", "pa", field)); got != want {
 			t.Errorf("%s = %v, want %v", field, got, want)
 		}
@@ -401,9 +441,10 @@ func TestUsageGauges_CoverEveryNumericAndTimeFieldOfTheStatus(t *testing.T) {
 	for i := 0; i < typ.NumField(); i++ {
 		field := typ.Field(i)
 		tag := strings.Split(field.Tag.Get("json"), ",")[0]
-		// The two lists are not gauges: the interfaces are words, and the
-		// top tools are rows the summary block prints from the status.
-		if tag == "" || tag == "activeInterfaces" || tag == "topTools" {
+		// The non-numeric fields are not gauges: the interfaces are words,
+		// sizingTier is a string tier name, sizingCappedByQuota is a boolean,
+		// and topTools are rows the summary block prints from the status.
+		if tag == "" || tag == "activeInterfaces" || tag == "topTools" || tag == "sizingTier" || tag == "sizingCappedByQuota" {
 			continue
 		}
 		if !named[tag] {

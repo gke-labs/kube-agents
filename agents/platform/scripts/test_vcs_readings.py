@@ -3865,5 +3865,24 @@ class StockoutProposalsTest(unittest.TestCase):
         self.assertGreaterEqual(checked, len(providers.AVAILABLE))
 
 
+class SignalTimesAreInstants(unittest.TestCase):
+    """The shared listing can date a row to the second (a combined request) where step 1's listing dates it to the millisecond."""
+
+    def test_a_listing_dated_to_the_millisecond_agrees_with_a_signal_dated_to_the_second(self):
+        proposals = [{"number": 1, "state": "open", "updated": "2026-12-01T10:20:30.456Z"}]
+        same = signal((1, "2026-12-01T10:20:30Z"))
+        self.assertIs(vcs_readings._held_by(same, proposals), same)
+        # Another second is another update time.
+        self.assertIsNone(vcs_readings._held_by(signal((1, "2026-12-01T10:20:31Z")), proposals))
+
+    def test_mark_time_is_the_instant_in_utc_cut_to_the_second(self):
+        self.assertEqual(vcs_readings.mark_time("2026-12-01T10:20:30.999Z"), "2026-12-01T10:20:30Z")
+        self.assertEqual(vcs_readings.mark_time("2026-12-01T12:20:30.100+02:00"), "2026-12-01T10:20:30Z")
+        self.assertEqual(vcs_readings.mark_time("2026-12-01T10:20:30Z"), "2026-12-01T10:20:30Z")
+        # A text that is no instant stays as it is, and so does none.
+        self.assertEqual(vcs_readings.mark_time("soon"), "soon")
+        self.assertEqual(vcs_readings.mark_time(""), "")
+
+
 if __name__ == "__main__":
     unittest.main()

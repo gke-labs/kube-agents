@@ -413,8 +413,9 @@ func TestTheOperatorsDispatchConfigDecodesAndValidates(t *testing.T) {
 // fixture, written by the operator's tests) agree with this package's
 // constants, and the durable passes SubscribeHeld's checks: the operator
 // can't import lib, so this is what holds its copies of the held mark, the
-// AckWait and the labels equal to these. The two tamper lists aren't
-// compared; a drift makes the dispatcher refuse to bind, which fails safe.
+// AckWait and the labels equal to these.
+// tests/test_held_config_tampered_parity.py keeps both heldConfigTampered
+// declarations (signature through closing brace) byte-identical.
 func TestTheOperatorsHeldDurableIsOneSubscribeHeldBinds(t *testing.T) {
 	t.Parallel()
 	raw, err := os.ReadFile("testdata/rendered-held-durable.json")

@@ -63,6 +63,35 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   on the worker of a profile that does not delegate. For a profile with `spec.delegates` it
   sets `A2A_PROFILE_DELEGATES=true`, and a turn of that worker gets the delegate server when
   its task lets it delegate.
+- A script's settings file (#10787). A built-in AgentSchedule row will carry the install's settings for
+  its helper (`spec.settings`, built-in only; for stall-watch, `spec.harness.stallWatch`, always
+  rendered, empty when unset), once the operator's half lands a release after the readers. The gateway attaches them as a `scheduleSettings` data part
+  (`a2a/lib/schedulesettings.go`, at most 16 KiB, omitted and never cut when larger) to the run and to
+  every script child minted below it, always copied from the root row its record names, never from the
+  parent, whose delegate request can carry no part. For any script run whose task carries the part, a
+  child included, the worker writes the object (`{"v":1,"settings":{...}}`) to a 0600 file in a fresh
+  0700 directory, names it in `KA_SCHEDULE_SETTINGS_FILE`, and removes it with the task
+  (`a2a/worker-adapter/schedulesettings.go`). With no part the variable is unset; a script that needs
+  its settings then fails visibly, since only version skew leaves a row's run without them. The
+  version, the byte bound and the outer object are checked for the part whole; the sections
+  (`stallWatch`, and `eodEventWatcherDailyReport` for the weekday recap helper) are read one at a time,
+  by the gateway from the row and by the worker from the part. A section the reader doesn't know is
+  ignored and never written, so a newer section can't cost an older reader the ones it knows; a known
+  section that doesn't read or breaks its bounds is dropped alone and logged by name, and the file
+  holds the sections that read.
+  An operator from before the field rewrites a built-in row only when something else in it changed,
+  so after such a rollback a row keeps the last settings written until then; an install's change to
+  `spec.harness.stallWatch` in that window takes effect only after the next release that writes the field.
+- A script's delegate socket. The operator renders `A2A_PROFILE_SCRIPTS_ONLY` on every worker,
+  `true` for a profile with `spec.scriptsOnly` and empty for any other. A script-run task gets a
+  unix socket of its own (`A2A_DELEGATE_SOCKET`) and a targets file (`KA_DELEGATE_TARGETS_FILE`)
+  only when the worker has delegates on, reads `A2A_PROFILE_SCRIPTS_ONLY=true`, and the task is
+  not a delegated child. Through the socket the script asks for script children and waits for
+  their ends; the worker refuses an entry that isn't a script the targets file advertises
+  (`a2a/worker-adapter/scriptdelegate.go`, with the client
+  `agents/platform/scripts/delegate_client.py`). The env check is the gate. A script runs only
+  in a one-shot Job, so no model turn shares its pod; that rule is the backstop under the gate,
+  not the gate. The socket's directory is removed when the script ends.
 - The worker's configuration. The worker makes no configuration directory for a task, and it
   writes no `settings.json`. This holds for each harness: the Antigravity driver has a method
   for a per-task `HOME`, and no code outside the tests calls it. The worker starts the
@@ -113,7 +142,9 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   rendered for no harness that runs a profile worker today.
   [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) says that nothing can require one
   harness's feature, so a record that the platform needs cannot depend on a persona hook.
-- Skills from AgentPlugins. No persona holds the stockout investigator's skill.
+- Skills from AgentPlugins. `agents/cluster/persona/skills/gke-stockout-investigator/SKILL.md`
+  now holds a standalone, diagnosis-only copy of the stockout investigator's skill (with the
+  opening chat post and pull-request creation dropped).
   [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) plans shared skill packs that mount
   as plugins (#1726). No code does that.
 
@@ -296,13 +327,13 @@ needs that proof.
 
 ### What an AgentPlugin carries
 
-| Part                                                                   | Example                                           | Where it will go                                                                                                                                                                                                              |
-| ---------------------------------------------------------------------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A skill                                                                | The stockout investigator's skill                 | A persona artifact. No persona holds it today. Its first step posts to chat, so the move waits for the chat delivery work (#6668)                                                                                             |
-| An ingress route or a platform adapter                                 | The Pub/Sub subscription route; `pubsub-platform` | The event-trigger path into profile tasks. The inventory puts it in the #6528 group and records no bus or trigger counterpart; the issue's list does not name it                                                              |
-| `config`, merged into a Hermes profile's configuration                 | The `platforms` block of the stockout plugin      | No counterpart. A profile's configuration is the AgentProfile and the persona                                                                                                                                                 |
-| `env` and a Secret                                                     | The optional service-account key                  | No counterpart. A worker holds no long-lived secret; a credentialed call goes through the broker                                                                                                                              |
-| The plugin's own code: the tools and hooks that it registers in Hermes | An install's own AgentPlugin image                | No counterpart on a profile worker. The plugin surface for agents (#1726) is its home. Until that exists, the plugin keeps running on the Hermes path of the platform agent, and work that moves to a profile runs without it |
+| Part                                                                   | Example                                           | Where it will go                                                                                                                                                                                                                            |
+| ---------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A skill                                                                | The stockout investigator's skill                 | A persona artifact. `agents/cluster/persona/skills/gke-stockout-investigator/SKILL.md` now holds a standalone, diagnosis-only copy (opening chat post and PR creation dropped); the full legacy plugin still ships for Hermes until removal |
+| An ingress route or a platform adapter                                 | The Pub/Sub subscription route; `pubsub-platform` | The event-trigger path into profile tasks. The inventory puts it in the #6528 group and records no bus or trigger counterpart; the issue's list does not name it                                                                            |
+| `config`, merged into a Hermes profile's configuration                 | The `platforms` block of the stockout plugin      | No counterpart. A profile's configuration is the AgentProfile and the persona                                                                                                                                                               |
+| `env` and a Secret                                                     | The optional service-account key                  | No counterpart. A worker holds no long-lived secret; a credentialed call goes through the broker                                                                                                                                            |
+| The plugin's own code: the tools and hooks that it registers in Hermes | An install's own AgentPlugin image                | No counterpart on a profile worker. The plugin surface for agents (#1726) is its home. Until that exists, the plugin keeps running on the Hermes path of the platform agent, and work that moves to a profile runs without it               |
 
 Row 14 is about the AgentPlugin CRD only. It does not replace the line of
 [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) that plans shared skill packs as

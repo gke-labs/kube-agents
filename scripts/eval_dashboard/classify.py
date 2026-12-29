@@ -466,7 +466,7 @@ def rep_kind(rep: dict) -> str:
     with FORGE_SAFEGUARD_MARKER; not a storm either. A dependent rep is an
     `infra` one the harness marked not independent of an earlier repetition
     (its reason leads with NOT_INDEPENDENT_MARKER); not a storm either.
-    A harness-declared replay error (#2328) is a graded fail, not a storm. The storm wording is read in storm_text(reason), without a graded reason's expectation literals (#9554)."""
+    A harness-declared replay error (#2328) is a graded fail, not a storm. The storm wording is read in storm_text(reason, case_spans), without the spans a producer marked as the case's and, in a graded reason, without the expectation literals the label parsing finds (#9554, #9885)."""
     result = str(rep.get("result") or "").lower()
     if result == "pass":
         return REP_PASS
@@ -489,7 +489,7 @@ def rep_kind(rep: dict) -> str:
         return REP_STORM
     if RUNG_2_ERRORED_PHRASE in reason:
         return REP_FAIL
-    if STORM_REASON_RE.search(storm_text(reason)):
+    if STORM_REASON_RE.search(storm_text(reason, rep.get("case_spans"))):
         return REP_STORM
     return REP_FAIL
 

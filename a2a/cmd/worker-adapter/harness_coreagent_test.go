@@ -324,8 +324,13 @@ func TestTheDelegateLineGoesWithTheDelegateTool(t *testing.T) {
 		"with the reads it depends on",
 		"unless they named another agent",
 		"only asked to propose is not a change",
-		// Read-only asks keep the view's latency win.
-		"answer yourself when you can",
+		// Read-only asks keep the view's latency win, and a session without
+		// the view still answers what needs no cluster.
+		"Answer yourself when what you have settles the ask: output the person pasted, a question one of your own skills covers, a conceptual question, or, with the cluster view, a few reads of one cluster, a value it shows such as its version or a replica count included.",
+		// A fact the cluster can't show goes to the agent with the docs.
+		"a fact the cluster can't show",
+		// An ask it delegates goes over before its own reads (#10339).
+		"your first tool call, before any read or skill load of your own",
 	} {
 		if !strings.Contains(delegatePrompt, want) {
 			t.Errorf("the delegate line lacks %q: %q", want, delegatePrompt)

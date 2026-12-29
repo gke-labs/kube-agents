@@ -189,7 +189,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 # One tick at a time, and one scan at a time -- set per job below rather than
 # here: a slow tick overlapping the next would race on the published
@@ -344,9 +343,9 @@ jobs:
     concurrency:
       group: ci-health
       cancel-in-progress: false
-    # The workflow-level grant plus the writes the header explains: the
-    # gate comment on a pull request (a red run, a lost build node, or a
-    # deadline kill), the tracking issue (an OUTAGE, or a lost_pods
+    # Read-only contents, OIDC for Google Cloud WIF, plus the writes the header
+    # explains: the gate comment on a pull request (a red run, a lost build
+    # node, or a deadline kill), the tracking issue (an OUTAGE, or a lost_pods
     # condition) and, once armed, the nightly bug and the coverage-gap issue.
     permissions:
       contents: read
@@ -392,7 +391,7 @@ jobs:
 
       # ---- A. collect, as the Prow-archive reader; no bucket writes ----------
       - name: Authenticate to Google Cloud (Prow-archive reader)
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ env.WIF_PROVIDER }}
           service_account: ${{ env.COLLECT_SA }}
@@ -639,7 +638,7 @@ jobs:
 
       # ---- B. everything that writes or posts, as the dedicated publisher --
       - name: Authenticate to Google Cloud (dashboard publisher and Chat app)
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ env.WIF_PROVIDER }}
           service_account: ${{ env.CI_HEALTH_SA }}
@@ -815,7 +814,7 @@ jobs:
         id: issues_token
         if: steps.issues_repo.outputs.valid == 'true'
         continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.ISSUES_APP_ID }}
           private-key: ${{ secrets.ISSUES_APP_PRIVATE_KEY }}
@@ -1179,7 +1178,7 @@ jobs:
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
       - name: Authenticate to Google Cloud (archive reader, for the evidence)
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ env.WIF_PROVIDER }}
           service_account: ${{ env.COLLECT_SA }}
@@ -1210,7 +1209,7 @@ jobs:
         id: issues_token
         if: steps.issues_repo.outputs.valid == 'true'
         continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.ISSUES_APP_ID }}
           private-key: ${{ secrets.ISSUES_APP_PRIVATE_KEY }}
@@ -1236,7 +1235,7 @@ jobs:
           python3 scripts/eval_dashboard/nightly_triage.py prepare --data work/data.json --out work/triage-bundles.json $ISSUE_ARGS
 
       - name: Authenticate to Google Cloud (publisher, for the model call)
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ env.WIF_PROVIDER }}
           service_account: ${{ env.CI_HEALTH_SA }}
@@ -1295,7 +1294,7 @@ jobs:
           install_components: gke-gcloud-auth-plugin,kubectl
 
       - name: Authenticate to Google Cloud (dashboard publisher)
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ env.WIF_PROVIDER }}
           service_account: ${{ env.CI_HEALTH_SA }}

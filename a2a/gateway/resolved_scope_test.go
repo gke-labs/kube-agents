@@ -405,3 +405,96 @@ func TestAnExplicitOnlyScopesVerdictsDoNotDependOnTheResolvedScope(t *testing.T)
 		}
 	}
 }
+
+// TestTheConsoleScopeKeysChangeNoAdmission (#10228): a document carrying the
+// console scope page's optional keys (containers, boundary, retiring,
+// retiringOmitted), read through the gateway's own reader, admits exactly the
+// targets the same document without them does. A project listed only as
+// retiring is refused like any project with no row, so a gateway that
+// predates the keys can never admit one.
+func TestTheConsoleScopeKeysChangeNoAdmission(t *testing.T) {
+	t.Parallel()
+	decl := folderScope(t)
+	base := freshDoc(decl, okRow("p1"), okRow("p2"))
+	raw, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var withKeys map[string]any
+	if err := json.Unmarshal(raw, &withKeys); err != nil {
+		t.Fatal(err)
+	}
+	withKeys["containers"] = []any{map[string]any{"id": "folders/111111111111", "outcome": "ok", "projects": 2}}
+	withKeys["boundary"] = true
+	withKeys["retiring"] = []any{map[string]any{"id": "p-gone", "via": []any{"folders/111111111111"}, "absentSince": base.ResolvedAt}}
+	withKeys["retiringOmitted"] = 3
+	extended, err := json.Marshal(withKeys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(body []byte) *resolvedScope {
+		t.Helper()
+		client := fake.NewSimpleClientset(&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "rs"},
+			Data:       map[string]string{resolvedScopeDataKey: string(body)},
+		})
+		doc, err := newConfigMapResolvedScope(client, "ns", "rs").read(context.Background())
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		return doc
+	}
+	plain, keyed := read(raw), read(extended)
+	for _, project := range []string{"p1", "p2", "p-gone", "p-never"} {
+		target := clusterTarget{Project: project, Location: "us-east1", Cluster: "prod"}
+		want := checkResolvedScope(plain, decl, resolvedNow, target)
+		got := checkResolvedScope(keyed, decl, resolvedNow, target)
+		if (want == nil) != (got == nil) || (want != nil && want.Error() != got.Error()) {
+			t.Fatalf("%s: with the console keys %v, without %v; want the same verdict", project, got, want)
+		}
+	}
+	if err := checkResolvedScope(keyed, decl, resolvedNow, clusterTarget{Project: "p-gone", Location: "us-east1", Cluster: "prod"}); err == nil ||
+		!strings.Contains(err.Error(), "can't confirm") {
+		t.Fatalf("a retiring-only project: %v, want refused as unconfirmed", err)
+	}
+}
+
+// TestResolvedClustersOfReadsAnEntryWithTheCompletenessKeysUnchanged: the
+// publisher writes `complete`, and `missingLocations` beside `complete: false`,
+// on each clusters entry (#10388). A gateway from before that release decodes
+// the entry with plain json.Unmarshal, which skips the unknown keys, so it reads
+// the same `at` and clusters it read without them: the readers-first proof for
+// an older gateway under a newer publisher.
+func TestResolvedClustersOfReadsAnEntryWithTheCompletenessKeysUnchanged(t *testing.T) {
+	t.Parallel()
+	const at = "2026-12-18T10:00:00Z"
+	read := func(clusters string) map[string]resolvedClusters {
+		t.Helper()
+		doc := &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, Clusters: json.RawMessage(clusters)}
+		got, ok := resolvedClustersOf(doc)
+		if !ok {
+			t.Fatalf("resolvedClustersOf(%s) read no map", clusters)
+		}
+		return got
+	}
+	without := read(`{
+		"team-a": {"at": "` + at + `", "clusters": [["us-central1-a", "prod"]]},
+		"team-b": {"at": "` + at + `", "clusters": []}
+	}`)
+	with := read(`{
+		"team-a": {"at": "` + at + `", "clusters": [["us-central1-a", "prod"]], "complete": false, "missingLocations": ["us-central1-b", "us-east1"]},
+		"team-b": {"at": "` + at + `", "clusters": [], "complete": true}
+	}`)
+	if len(with) != 2 || len(without) != 2 {
+		t.Fatalf("entries read: %d with the keys, %d without; want 2 and 2", len(with), len(without))
+	}
+	for project, want := range without {
+		got, ok := with[project]
+		if !ok || got.At != want.At || fmt.Sprint(got.Clusters) != fmt.Sprint(want.Clusters) || len(got.Clusters) != len(want.Clusters) {
+			t.Errorf("%s with the completeness keys = %+v (present %v), want %+v", project, got, ok, want)
+		}
+	}
+	if fmt.Sprint(with["team-a"].Clusters) != "[[us-central1-a prod]]" || with["team-a"].At != at {
+		t.Errorf("team-a = %+v, want at %s and one cluster us-central1-a/prod", with["team-a"], at)
+	}
+}

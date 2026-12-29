@@ -250,7 +250,7 @@ class DiscoveryTest(_Case):
         )
 
     def test_other_databases_on_the_volume_are_not_governed(self):
-        """Files whose opener sets its own journal mode are their owners', not this script's."""
+        """Discovery takes only the Hermes openers' files; anything else has to be named with --database."""
         others = [
             _make_db(self.home / "session_kv.db"),
             _make_db(self.home / "otel" / "live.db"),
@@ -274,6 +274,58 @@ class DiscoveryTest(_Case):
     def test_a_directory_named_like_a_database_is_skipped(self):
         (self.home / "state.db").mkdir()
         self.assertEqual(sjm.governed_databases(self.home), [])
+
+    def test_a_named_database_comes_after_the_home_and_only_once(self):
+        state = _make_db(self.home / "state.db")
+        session_kv = _make_db(self.root / "session" / "session_kv.db")
+        self.assertEqual(sjm.governed_databases(self.home, [session_kv, state, session_kv]), [state, session_kv])
+        self.assertEqual(sjm.governed_databases(self.home, [self.root / "absent.db"]), [state])
+
+
+class NamedDatabaseTest(_Case):
+    """--database: a store outside the agent home whose opener reads the pin, the Session KV store."""
+
+    def setUp(self):
+        super().setUp()
+        self.session_kv = self.root / "session" / "session_kv.db"
+
+    def test_a_named_wal_database_is_converted_under_the_pin(self):
+        _make_db(self.session_kv)
+        self.pin()
+        proc = self.run_script("--database", str(self.session_kv))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(_header(self.session_kv), (1, 1), proc.stderr)
+        self.assertEqual(_journal_mode(self.session_kv), "delete")
+        self.assertIn(f"{self.session_kv}: converted to delete", proc.stderr)
+
+    def test_a_named_database_is_left_in_wal_without_the_pin(self):
+        _make_db(self.session_kv)
+        for text in (None, _WAL_CONFIG):
+            with self.subTest(config=text):
+                if text is None:
+                    self.config.unlink(missing_ok=True)
+                else:
+                    self.pin(text)
+                proc = self.run_script("--database", str(self.session_kv))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(_header(self.session_kv), (2, 2))
+
+    def test_a_named_database_that_does_not_exist_is_not_created(self):
+        self.pin()
+        proc = self.run_script("--database", str(self.session_kv))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(self.session_kv.exists())
+        self.assertFalse(self.session_kv.parent.exists())
+
+    def test_check_waits_on_a_named_database_until_it_is_converted(self):
+        _make_db(self.session_kv)
+        self.pin()
+        self.assertEqual(self.run_script("--check").returncode, 0, "unnamed, it is not this script's")
+        proc = self.run_script("--check", "--database", str(self.session_kv))
+        self.assertEqual(proc.returncode, sjm.EXIT_WAL_REMAINS)
+        self.assertIn(f"{self.session_kv} still reads WAL", proc.stderr)
+        self.run_script("--database", str(self.session_kv))
+        self.assertEqual(self.run_script("--check", "--database", str(self.session_kv)).returncode, 0)
 
 
 class CheckTest(_Case):

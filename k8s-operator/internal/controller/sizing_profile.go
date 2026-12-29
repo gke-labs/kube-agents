@@ -66,6 +66,46 @@ const (
 	sizingMediumClusterThreshold int64 = 10
 	sizingFleetClusterThreshold  int64 = 25
 
+	// Multi-axis proactive floor thresholds (docs/site/src/content/docs/deploy/fleet-sizing.md
+	// plus measured node-pool and PR-volume ceilings). Under sizingProfile=auto the
+	// proactive floor is the highest tier earned by any observed dimension.
+	sizingMediumFleetNodesThreshold       int64 = 1000
+	sizingFleetFleetNodesThreshold        int64 = 15000
+	sizingMediumFleetNodePoolsThreshold   int64 = 100
+	sizingFleetFleetNodePoolsThreshold    int64 = 500
+	sizingMediumFleetControllersThreshold int64 = 500
+	sizingFleetFleetControllersThreshold  int64 = 3000
+	sizingMediumFleetPodsThreshold        int64 = 5000
+	sizingFleetFleetPodsThreshold         int64 = 30000
+	sizingMediumMaxClusterPodsThreshold   int64 = 2500
+	sizingFleetMaxClusterPodsThreshold    int64 = 7500
+	sizingMediumRemediationsOpenThreshold int64 = 25
+	sizingFleetRemediationsOpenThreshold  int64 = 100
+
+	// sizingFloorRetainPct is the retain band of the fleet-shape floor: once
+	// the install runs at a tier, a reading keeps that tier in the floor until
+	// it falls below this percentage of the tier's threshold. The floor steps
+	// the tier up on one reading at the threshold, and the step down waits for
+	// the idle soak and the cooldown, so without the band a reading that
+	// hovers at a threshold would move the tier, and restart the proxy, the
+	// gateway and the shell, each way. 80 leaves a fifth of the threshold
+	// between the step up and the release.
+	sizingFloorRetainPct int64 = 80
+
+	// Autopilot request rows for agent-api-auth and shell-sandbox on medium and
+	// fleet tiers (4 GiB/vCPU, inside Autopilot's 1..6.5 GiB/vCPU band and
+	// <= the tier's limits). Without bursting, Autopilot clamps limits down to
+	// requests, so keeping the small row's 384Mi / 512Mi requests would leave
+	// both containers with zero additional memory on medium and fleet.
+	agentAPIAuthMediumAutopilotCPURequest    = "500m"
+	agentAPIAuthMediumAutopilotMemoryRequest = "2Gi"
+	agentAPIAuthFleetAutopilotCPURequest     = "1"
+	agentAPIAuthFleetAutopilotMemoryRequest  = "4Gi"
+	shellSandboxMediumAutopilotCPURequest    = "500m"
+	shellSandboxMediumAutopilotMemoryRequest = "2Gi"
+	shellSandboxFleetAutopilotCPURequest     = "1"
+	shellSandboxFleetAutopilotMemoryRequest  = "4Gi"
+
 	// The medium row. The broker gets 1 CPU and 4Gi of requests, 2 CPU and
 	// 4Gi of limits; the Autopilot CPU request stays at the small row's 2
 	// CPU, because Autopilot without bursting runs the pod at its requests
@@ -77,7 +117,8 @@ const (
 	// unchanged). The sidecar's memory limit doubles to 4Gi for the event
 	// watcher's informers; its requests, CPU limit and ephemeral-storage
 	// limit keep the small row's figures, and the shell keeps the small row
-	// entirely.
+	// entirely. On GKE Autopilot the sidecar and the shell take the
+	// requests of the Autopilot constants above.
 	credentialProxyMediumCPURequest            = "1"
 	credentialProxyMediumMemoryRequest         = "4Gi"
 	credentialProxyMediumAutopilotCPURequest   = "2"
@@ -95,7 +136,8 @@ const (
 	// holds its two emptyDir caps and is the most Autopilot admits per pod
 	// with headroom. The sidecar's memory limit goes to 8Gi and the shell's
 	// to 4Gi, for the fan-out of a fleet sweep; every other figure keeps the
-	// small row's.
+	// small row's, except their requests on GKE Autopilot (the Autopilot
+	// constants above).
 	credentialProxyFleetCPURequest            = "4"
 	credentialProxyFleetMemoryRequest         = "8Gi"
 	credentialProxyFleetCPULimit              = "8"
@@ -131,13 +173,13 @@ const (
 	// was refused, the admitted candidate when a lower step was taken, so
 	// the figures the event and the log carry beside it (the refused step's
 	// free and need) belong to the step the message names.
-	sizingCappedByQuotaMessageFormat = "spec.deployment.sizingProfile is auto and the cluster count earns the %s tier, " +
+	sizingCappedByQuotaMessageFormat = "spec.deployment.sizingProfile is auto and the fleet shape earns the %s tier, " +
 		"but ResourceQuota %s has no room on %s for the step up from %s; the %s tier stays until the quota is raised " +
 		"or sizingProfile names the tier, which the operator applies without this check"
 	sizingCappedByUtilizationQuotaMessageFormat = "spec.deployment.sizingProfile is auto and sustained utilization requires the %s tier, " +
 		"but ResourceQuota %s has no room on %s for the step from %s; the %s tier stays until the quota is raised " +
 		"or sizingProfile names the tier, which the operator applies without this check"
-	sizingCappedByLimitRangeMessageFormat = "spec.deployment.sizingProfile is auto and the cluster count earns the %s tier, " +
+	sizingCappedByLimitRangeMessageFormat = "spec.deployment.sizingProfile is auto and the fleet shape earns the %s tier, " +
 		"but LimitRange %s sets a per-%s %s on %s that the %s crosses at the step up from %s; " +
 		"the %s tier stays until the LimitRange admits the row or sizingProfile names the tier, " +
 		"which the operator applies without this check"
@@ -147,6 +189,10 @@ const (
 		"which the operator applies without this check"
 	sizingSurgeStalledMessageFormat = "spec.deployment.sizingProfile is auto and surge pod %s for %s while transitioning to the %s tier stayed Pending (%s); " +
 		"the active %s tier stays until cluster capacity accommodates the surge or sizingProfile names the tier"
+	sizingUpgradeCappedByQuotaMessageFormat = "Autopilot %s tier raises agent-api-auth and shell-sandbox requests on upgrade, " +
+		"but ResourceQuota %s has no room on %s; previous requests stay until the quota is raised"
+	sizingUpgradeCappedByLimitRangeMessageFormat = "Autopilot %s tier raises agent-api-auth and shell-sandbox requests on upgrade, " +
+		"but LimitRange %s sets a per-%s %s on %s that the %s crosses; previous requests stay until the LimitRange admits the row"
 	// The two item scopes the step-up check reads, as the LimitRange spec's
 	// type field names them in lower case, and what each is read against:
 	// a Container item against the sized container, a Pod item against the
@@ -242,12 +288,15 @@ const (
 	// run and never exists, the name is what an audit log shows.
 	sizingDryRunPodSuffix = "-sizing-dry-run-"
 
-	// The annotation GKE Autopilot's admission writes on a pod template whose
-	// resources it changed: a JSON record with the containers' requests and
-	// limits as they came in (input) and as it left them (output). It is the
-	// one record of what the operator wrote before the rewrite, and the clamp
-	// readings below (autopilotClampedLimits) take the clamp from it and from
-	// nothing else; a template without it is read as written.
+	// The annotation GKE Autopilot's admission writes on a workload whose
+	// resources it changed, on the Deployment's or StatefulSet's own metadata
+	// and not on its pod template or its pods: a JSON record with the
+	// containers' requests and limits as they came in (input) and as it left
+	// them (output). It is the one record of what the operator wrote before
+	// the rewrite, and the clamp readings below (autopilotClampedLimits) take
+	// the clamp from it and from nothing else; a workload without it is read
+	// as written. The readers take a pod template, so a caller hands them the
+	// template with the workload's record (sizingTemplateWithWorkloadRecord).
 	autopilotResourceAdjustmentAnnotation = "autopilot.gke.io/resource-adjustment"
 )
 
@@ -275,11 +324,18 @@ type autopilotAdjustedContainer struct {
 // sizingSettledRequests and sizingSettledLimits are the resource names the
 // settled check (sizedContainerCarries) compares on a sized container's
 // template: the figures the tier rows move. The proxy's ephemeral-storage is
-// a limit alone, so it is read on that side only; an ephemeral-storage
-// request is what GKE Autopilot adds to a template and no row sets.
+// a limit alone in its row, so it is read on that side only; no row sets an
+// ephemeral-storage request (the broker's render adds one equal to the limit,
+// withEphemeralStorageRequest).
+//
+// sizingClampSignalLimits are the names whose lowered limit shows that the
+// cluster's admission sets limits to requests (sizingRunningLimitsClamped).
+// Ephemeral-storage is not one: Autopilot holds that limit at its request
+// with Pod bursting too.
 var (
-	sizingSettledRequests = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory}
-	sizingSettledLimits   = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage}
+	sizingSettledRequests   = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory}
+	sizingSettledLimits     = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage}
+	sizingClampSignalLimits = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory}
 )
 
 // sizingShortfall is one ResourceQuota dimension without room for a step up:
@@ -465,6 +521,78 @@ func observedClusterCount(agent *agentv1alpha1.PlatformAgent) (int64, bool) {
 	return count, true
 }
 
+// sizingTierForMetric returns the tier earned by a single metric value against
+// its medium and fleet thresholds.
+func sizingTierForMetric(value, mediumThreshold, fleetThreshold int64) sizingTier {
+	switch {
+	case value >= fleetThreshold:
+		return sizingTierFleet
+	case value >= mediumThreshold:
+		return sizingTierMedium
+	default:
+		return sizingTierSmall
+	}
+}
+
+// sizingRetainThreshold is the smallest reading that keeps a tier whose
+// threshold is threshold in the floor: sizingFloorRetainPct of it, rounded up.
+func sizingRetainThreshold(threshold int64) int64 {
+	return (threshold*sizingFloorRetainPct + sizingPercentScale - 1) / sizingPercentScale
+}
+
+// sizingTierRetainedForMetric returns the highest tier, no higher than
+// running, that a single metric value keeps in the floor through the retain
+// band (sizingFloorRetainPct). It never returns a tier above running, so the
+// band holds a tier the install already runs at and earns none.
+func sizingTierRetainedForMetric(value, mediumThreshold, fleetThreshold int64, running sizingTier) sizingTier {
+	switch {
+	case running >= sizingTierFleet && value >= sizingRetainThreshold(fleetThreshold):
+		return sizingTierFleet
+	case running >= sizingTierMedium && value >= sizingRetainThreshold(mediumThreshold):
+		return sizingTierMedium
+	default:
+		return sizingTierSmall
+	}
+}
+
+// observedSizingFloor returns the highest proactive tier earned across all
+// live fleet dimensions in status.usage (clusters, nodes, node pools,
+// controllers, pods, largest single-cluster pods, and currently open
+// remediation PRs), and whether at least one dimension has a reading.
+// Lifetime cumulative counters (such as proposalsAuthored) are intentionally
+// excluded so quiet installs can step back down.
+//
+// running is the tier the install runs at. Each dimension but the cluster
+// count also keeps, through the retain band, the tiers up to running that its
+// reading is still inside (sizingTierRetainedForMetric). The band reads the
+// running tier, which is in status.effectiveSizingTier, so it holds across an
+// operator restart; it does not record which dimension earned the tier, so any
+// dimension inside the band holds it. The cluster count keeps its thresholds
+// as they are.
+func observedSizingFloor(agent *agentv1alpha1.PlatformAgent, running sizingTier) (sizingTier, bool) {
+	floor := sizingTierSmall
+	known := false
+	if count, ok := observedClusterCount(agent); ok {
+		known = true
+		floor = max(floor, sizingTierForClusterCount(count))
+	}
+	usage := agent.Status.Usage
+	check := func(p *int64, med, flt int64) {
+		if p == nil {
+			return
+		}
+		known = true
+		floor = max(floor, sizingTierForMetric(*p, med, flt), sizingTierRetainedForMetric(*p, med, flt, running))
+	}
+	check(usage.FleetNodes, sizingMediumFleetNodesThreshold, sizingFleetFleetNodesThreshold)
+	check(usage.FleetNodePools, sizingMediumFleetNodePoolsThreshold, sizingFleetFleetNodePoolsThreshold)
+	check(usage.FleetControllers, sizingMediumFleetControllersThreshold, sizingFleetFleetControllersThreshold)
+	check(usage.FleetPods, sizingMediumFleetPodsThreshold, sizingFleetFleetPodsThreshold)
+	check(usage.FleetMaxClusterPods, sizingMediumMaxClusterPodsThreshold, sizingFleetMaxClusterPodsThreshold)
+	check(usage.RemediationsOpen, sizingMediumRemediationsOpenThreshold, sizingFleetRemediationsOpenThreshold)
+	return floor, known
+}
+
 // credentialProxyTierResources is the credential-proxy container's row before
 // the CR's override: the small row is the operator's defaults, with the
 // Autopilot requests when autopilot is true. Fresh maps on every call, because
@@ -527,20 +655,29 @@ func credentialProxySlotCapIntForAgent(agent *agentv1alpha1.PlatformAgent, tier 
 	return v
 }
 
-// agentAPIAuthTierResources is the agent-api-auth sidecar's row before the
-// CR's override. The rows differ in the memory limit alone.
-func agentAPIAuthTierResources(tier sizingTier) corev1.ResourceRequirements {
+// agentAPIAuthTierResourcesFor is the agent-api-auth sidecar's row before the
+// CR's override. On GKE Autopilot, medium and fleet raise CPU and memory
+// requests alongside limits so non-bursting Autopilot does not clamp the
+// sidecar back to 384Mi.
+func agentAPIAuthTierResourcesFor(tier sizingTier, autopilot bool) corev1.ResourceRequirements {
+	cpuRequest, memoryRequest := agentAPIAuthCPURequest, agentAPIAuthMemoryRequest
 	memoryLimit := agentAPIAuthMemoryLimit
 	switch tier {
 	case sizingTierMedium:
 		memoryLimit = agentAPIAuthMediumMemoryLimit
+		if autopilot {
+			cpuRequest, memoryRequest = agentAPIAuthMediumAutopilotCPURequest, agentAPIAuthMediumAutopilotMemoryRequest
+		}
 	case sizingTierFleet:
 		memoryLimit = agentAPIAuthFleetMemoryLimit
+		if autopilot {
+			cpuRequest, memoryRequest = agentAPIAuthFleetAutopilotCPURequest, agentAPIAuthFleetAutopilotMemoryRequest
+		}
 	}
 	return corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse(agentAPIAuthCPURequest),
-			corev1.ResourceMemory: resource.MustParse(agentAPIAuthMemoryRequest),
+			corev1.ResourceCPU:    resource.MustParse(cpuRequest),
+			corev1.ResourceMemory: resource.MustParse(memoryRequest),
 		},
 		Limits: corev1.ResourceList{
 			corev1.ResourceCPU:              resource.MustParse(agentAPIAuthCPULimit),
@@ -550,17 +687,27 @@ func agentAPIAuthTierResources(tier sizingTier) corev1.ResourceRequirements {
 	}
 }
 
-// shellSandboxTierResources is the shell container's row before the CR's
-// override. Only the fleet row differs, in the memory limit.
-func shellSandboxTierResources(tier sizingTier) corev1.ResourceRequirements {
+// shellSandboxTierResourcesFor is the shell container's row before the CR's
+// override. On GKE Autopilot, medium and fleet raise CPU and memory requests so
+// non-bursting Autopilot does not clamp the shell back to 512Mi.
+func shellSandboxTierResourcesFor(tier sizingTier, autopilot bool) corev1.ResourceRequirements {
+	cpuRequest, memoryRequest := shellSandboxCPURequest, shellSandboxMemoryRequest
 	memoryLimit := shellSandboxMemoryLimit
-	if tier == sizingTierFleet {
+	switch tier {
+	case sizingTierMedium:
+		if autopilot {
+			cpuRequest, memoryRequest = shellSandboxMediumAutopilotCPURequest, shellSandboxMediumAutopilotMemoryRequest
+		}
+	case sizingTierFleet:
 		memoryLimit = shellSandboxFleetMemoryLimit
+		if autopilot {
+			cpuRequest, memoryRequest = shellSandboxFleetAutopilotCPURequest, shellSandboxFleetAutopilotMemoryRequest
+		}
 	}
 	return corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse(shellSandboxCPURequest),
-			corev1.ResourceMemory: resource.MustParse(shellSandboxMemoryRequest),
+			corev1.ResourceCPU:    resource.MustParse(cpuRequest),
+			corev1.ResourceMemory: resource.MustParse(memoryRequest),
 		},
 		Limits: corev1.ResourceList{
 			corev1.ResourceCPU:    resource.MustParse(shellSandboxCPULimit),
@@ -594,7 +741,7 @@ type sizingStep struct {
 // moves the quota by nothing; the broker's 2 to 8 CPU limit over a 2 to 4 CPU
 // request moves it by 2, though its medium row's equal 2/2 pair would not
 // show the clamp on its own). It is read once per measuring pass off
-// Autopilot's own record on the running templates (sizingRunningLimitsClamped),
+// Autopilot's own record on the running workloads (sizingRunningLimitsClamped),
 // and false, the rows' limits as written, wherever that record shows no
 // clamp: a Standard cluster, and Autopilot with bursting, where limits
 // survive.
@@ -621,21 +768,21 @@ func renderedCredentialProxyResourcesAt(deployment *agentv1alpha1.DeploymentSpec
 // renderedAgentAPIAuthResourcesAt is the agent-api-auth sidecar as
 // reconcileWorkload renders it at tier, on renderedCredentialProxyResourcesAt's
 // rule.
-func renderedAgentAPIAuthResourcesAt(deployment *agentv1alpha1.DeploymentSpec, tier sizingTier) corev1.ResourceRequirements {
+func renderedAgentAPIAuthResourcesAt(deployment *agentv1alpha1.DeploymentSpec, autopilot bool, tier sizingTier) corev1.ResourceRequirements {
 	if errs, _ := validateAgentAPIAuthResourcesAt(deployment, tier, agentAPIAuthResourcesPath); len(errs) > 0 {
-		return agentAPIAuthTierResources(tier)
+		return agentAPIAuthTierResourcesFor(tier, autopilot)
 	}
-	return resolveAgentAPIAuthResources(deployment, tier)
+	return resolveAgentAPIAuthResourcesFor(deployment, autopilot, tier)
 }
 
 // renderedShellSandboxResourcesAt is the shell container as
 // reconcileShellSandbox renders it at tier, on
 // renderedCredentialProxyResourcesAt's rule.
-func renderedShellSandboxResourcesAt(agent *agentv1alpha1.PlatformAgent, tier sizingTier) corev1.ResourceRequirements {
+func renderedShellSandboxResourcesAt(agent *agentv1alpha1.PlatformAgent, autopilot bool, tier sizingTier) corev1.ResourceRequirements {
 	if errs, _ := validateShellSandboxResourcesAt(agent, tier, shellSandboxResourcesPath); len(errs) > 0 {
-		return shellSandboxTierResources(tier)
+		return shellSandboxTierResourcesFor(tier, autopilot)
 	}
-	return resolveShellSandboxResources(agent, tier)
+	return resolveShellSandboxResourcesFor(agent, autopilot, tier)
 }
 
 // sizingStepBetween is the sizingStep from tier from to tier to for agent,
@@ -694,6 +841,31 @@ func sizedContainerStepBetween(agent *agentv1alpha1.PlatformAgent, autopilot boo
 	return step
 }
 
+// sizingStepSum is the room two steps need when the namespace must admit
+// both: the positive entries of each side added, and the surge pods added. A
+// negative entry is left out, so a reduction in one step cannot offset the
+// other's increase: the two do not land in one admission.
+func sizingStepSum(a, b sizingStep) sizingStep {
+	sum := sizingStep{requests: corev1.ResourceList{}, limits: corev1.ResourceList{}, surgePods: a.surgePods + b.surgePods}
+	for _, step := range []sizingStep{a, b} {
+		addResourcePositive(sum.requests, step.requests)
+		addResourcePositive(sum.limits, step.limits)
+	}
+	return sum
+}
+
+func addResourcePositive(total, add corev1.ResourceList) {
+	for _, name := range sortedResourceNames(add) {
+		quantity := add[name]
+		if quantity.Sign() <= 0 {
+			continue
+		}
+		sum := total[name]
+		sum.Add(quantity)
+		total[name] = sum
+	}
+}
+
 // addSurgeStep charges the full replacement surge pod when either its
 // resources change or a tier transition changes CREDENTIAL_PROXY_MAX_CONCURRENT_COMMANDS
 // (which changes the pod template hash and still triggers a RollingUpdate surge).
@@ -734,8 +906,8 @@ func renderedSizedContainersAt(agent *agentv1alpha1.PlatformAgent, autopilot boo
 	deployment := agent.Spec.Deployment
 	return []sizedRender{
 		{credentialProxyContainerName, renderedCredentialProxyResourcesAt(deployment, autopilot, tier)},
-		{agentAPIAuthContainerName, renderedAgentAPIAuthResourcesAt(deployment, tier)},
-		{shellSandboxContainerName, renderedShellSandboxResourcesAt(agent, tier)},
+		{agentAPIAuthContainerName, renderedAgentAPIAuthResourcesAt(deployment, autopilot, tier)},
+		{shellSandboxContainerName, renderedShellSandboxResourcesAt(agent, autopilot, tier)},
 	}
 }
 
@@ -967,13 +1139,13 @@ func (r *PlatformAgentReconciler) sizingAdmittedPriorityClass(ctx context.Contex
 func sizingDeploymentSettled(dep *appsv1.Deployment, container string, rendered corev1.ResourceRequirements, replicas int32) bool {
 	return !bool(deploymentRollIncomplete(dep)) &&
 		dep.Status.AvailableReplicas >= max(ptr.Deref(dep.Spec.Replicas, 1), replicas) &&
-		sizedContainerCarries(dep.Spec.Template, container, rendered)
+		sizedContainerCarries(sizingTemplateWithWorkloadRecord(dep.Spec.Template, dep.Annotations), container, rendered)
 }
 
 func sizingStatefulSetSettled(sts *appsv1.StatefulSet, container string, rendered corev1.ResourceRequirements, replicas int32) bool {
 	return !bool(statefulSetRollIncomplete(sts)) &&
 		sts.Status.ReadyReplicas >= max(ptr.Deref(sts.Spec.Replicas, 1), replicas) &&
-		sizedContainerCarries(sts.Spec.Template, container, rendered)
+		sizedContainerCarries(sizingTemplateWithWorkloadRecord(sts.Spec.Template, sts.Annotations), container, rendered)
 }
 
 // sizedContainerCarries reports whether the container named name in a pod
@@ -991,7 +1163,7 @@ func sizingStatefulSetSettled(sts *appsv1.StatefulSet, container string, rendere
 // sidecar's 2Gi over 384Mi) never reaches the template, and a check that
 // wanted the row's limit there would hold the tier for good. The clamp is
 // taken from Autopilot's own record of the rewrite, the
-// autopilotResourceAdjustmentAnnotation on the template
+// autopilotResourceAdjustmentAnnotation on the workload
 // (autopilotClampedLimits): on a name the record shows lowered to its request,
 // and which the row also requests, the requests side, already compared,
 // stands for the limit. The quota is charged the one figure on both sides
@@ -1007,7 +1179,8 @@ func sizingStatefulSetSettled(sts *appsv1.StatefulSet, container string, rendere
 // a CR override pinned to the lower row's limit (a 2Gi memory request on the
 // sidecar), which the template's figures alone could not tell from a clamp;
 // and a name the row sets a limit for alone (the proxy's ephemeral-storage),
-// which Autopilot copies into the request and leaves where it was.
+// which the render requests in full, so a limit under the row there is a
+// template the row has not reached.
 //
 // A template rendered at a lower tier falls short on a figure the step raises;
 // one whose override has since been lowered reads as settled with the quota
@@ -1061,6 +1234,25 @@ func sizedContainer(template corev1.PodTemplateSpec, name string) *corev1.Contai
 	return found
 }
 
+// sizingTemplateWithWorkloadRecord is template carrying Autopilot's
+// resource-adjustment record when only the workload's own metadata has it,
+// which is where GKE writes it. A reader given the template alone finds no
+// record and counts every lowered limit as written. A record on the template
+// itself wins. The template handed in is not changed.
+func sizingTemplateWithWorkloadRecord(template corev1.PodTemplateSpec, workload map[string]string) corev1.PodTemplateSpec {
+	record, onWorkload := workload[autopilotResourceAdjustmentAnnotation]
+	if _, onTemplate := template.Annotations[autopilotResourceAdjustmentAnnotation]; onTemplate || !onWorkload {
+		return template
+	}
+	annotations := make(map[string]string, len(template.Annotations)+1)
+	for key, value := range template.Annotations {
+		annotations[key] = value
+	}
+	annotations[autopilotResourceAdjustmentAnnotation] = record
+	template.Annotations = annotations
+	return template
+}
+
 // autopilotAdjustmentOf is the autopilotResourceAdjustmentAnnotation record
 // on a pod template: nil with no error when the template carries none (a
 // Standard cluster, or Autopilot where admission changed nothing), an error
@@ -1096,8 +1288,13 @@ func (s autopilotAdjustmentSide) container(name string) (autopilotAdjustedContai
 // to its request: the output carries a limit equal to its request there, and
 // the input carried a higher one. Nil, nothing clamped, with no record, with
 // a record the container is not in, and on every name the record shows
-// unchanged, an equal pair the operator wrote itself included. The error is
-// autopilotAdjustmentOf's.
+// unchanged, an equal pair the operator wrote itself included. Autopilot
+// leaves the record of an earlier rewrite on a workload it later admits
+// unchanged, so a name whose limit and request on the template are no longer
+// the record's output is not clamped either: a later row can carry the old
+// clamped limit over a lower request; a template with no container to compare (a
+// caller that has only the annotations) is read from the record alone. The
+// error is autopilotAdjustmentOf's.
 func autopilotClampedLimits(template corev1.PodTemplateSpec, name string) (map[corev1.ResourceName]bool, error) {
 	record, err := autopilotAdjustmentOf(template)
 	if record == nil || err != nil {
@@ -1108,21 +1305,33 @@ func autopilotClampedLimits(template corev1.PodTemplateSpec, name string) (map[c
 	if !inputHas || !outputHas {
 		return nil, nil
 	}
+	running := sizedContainer(template, name)
 	clamped := map[corev1.ResourceName]bool{}
 	for resourceName, limit := range output.Limits {
 		request, requested := output.Requests[resourceName]
 		before, wasLimited := input.Limits[resourceName]
-		if requested && wasLimited && limit.Cmp(request) == 0 && before.Cmp(limit) > 0 {
-			clamped[resourceName] = true
+		if !requested || !wasLimited || limit.Cmp(request) != 0 || before.Cmp(limit) <= 0 {
+			continue
 		}
+		if running != nil {
+			nowLimit, limited := running.Resources.Limits[resourceName]
+			nowRequest, nowRequested := running.Resources.Requests[resourceName]
+			if !limited || !nowRequested || nowLimit.Cmp(limit) != 0 || nowRequest.Cmp(request) != 0 {
+				continue
+			}
+		}
+		clamped[resourceName] = true
 	}
 	return clamped, nil
 }
 
 // sizingRunningLimitsClamped reports whether the cluster's admission lowers
 // limits to requests, read off Autopilot's record on the three running
-// templates (autopilotClampedLimits): true when any sized container's record
-// shows a limit lowered to its request. The reads are the cache hits
+// workloads (autopilotClampedLimits): true when any sized container's record
+// shows a CPU or memory limit lowered to its request. Another name lowered
+// alone does not count: Autopilot holds an ephemeral-storage limit at its
+// request with Pod bursting too, which says nothing about CPU and memory. The
+// reads are the cache hits
 // sizingTierUnsettledWorkload makes, and the caller measures only once that
 // check has passed, so the templates read here carry the running tier. False
 // where no record shows a clamp: a Standard cluster, Autopilot with bursting,
@@ -1140,31 +1349,33 @@ func (r *PlatformAgentReconciler) sizingRunningLimitsClamped(ctx context.Context
 				"name", agent.Name, "namespace", agent.Namespace, "workload", workload, "error", err.Error())
 			return
 		}
-		if len(names) > 0 {
-			clamped = true
+		for _, resourceName := range sizingClampSignalLimits {
+			if names[resourceName] {
+				clamped = true
+			}
 		}
 	}
 	proxyKey := client.ObjectKey{Namespace: agent.Namespace, Name: credentialProxyName(agent)}
 	proxy := &appsv1.Deployment{}
 	if err := r.Get(ctx, proxyKey, proxy); err == nil {
-		note(proxy.Spec.Template, fmt.Sprintf(sizingUnsettledDeploymentFormat, proxyKey.Name), credentialProxyContainerName)
+		note(sizingTemplateWithWorkloadRecord(proxy.Spec.Template, proxy.Annotations), fmt.Sprintf(sizingUnsettledDeploymentFormat, proxyKey.Name), credentialProxyContainerName)
 	}
 	shellKey := client.ObjectKey{Namespace: agent.Namespace, Name: shellSandboxName(agent)}
 	shell := &appsv1.StatefulSet{}
 	if err := r.Get(ctx, shellKey, shell); err == nil {
-		note(shell.Spec.Template, fmt.Sprintf(sizingUnsettledStatefulSetFormat, shellKey.Name), shellSandboxContainerName)
+		note(sizingTemplateWithWorkloadRecord(shell.Spec.Template, shell.Annotations), fmt.Sprintf(sizingUnsettledStatefulSetFormat, shellKey.Name), shellSandboxContainerName)
 	}
 	gatewayKey := client.ObjectKey{Namespace: agent.Namespace, Name: agent.Name + gatewayWorkloadNameSuffix}
 	if useStatefulSet(agent) {
 		gateway := &appsv1.StatefulSet{}
 		if err := r.Get(ctx, gatewayKey, gateway); err == nil {
-			note(gateway.Spec.Template, fmt.Sprintf(sizingUnsettledStatefulSetFormat, gatewayKey.Name), agentAPIAuthContainerName)
+			note(sizingTemplateWithWorkloadRecord(gateway.Spec.Template, gateway.Annotations), fmt.Sprintf(sizingUnsettledStatefulSetFormat, gatewayKey.Name), agentAPIAuthContainerName)
 		}
 		return clamped
 	}
 	gateway := &appsv1.Deployment{}
 	if err := r.Get(ctx, gatewayKey, gateway); err == nil {
-		note(gateway.Spec.Template, fmt.Sprintf(sizingUnsettledDeploymentFormat, gatewayKey.Name), agentAPIAuthContainerName)
+		note(sizingTemplateWithWorkloadRecord(gateway.Spec.Template, gateway.Annotations), fmt.Sprintf(sizingUnsettledDeploymentFormat, gatewayKey.Name), agentAPIAuthContainerName)
 	}
 	return clamped
 }
@@ -1182,6 +1393,20 @@ func (r *PlatformAgentReconciler) sizingAutopilot(ctx context.Context, agent *ag
 		return false
 	}
 	return autopilot
+}
+
+// sizingAutopilotForTier is the cluster type resolveSizingTier decides the
+// tier and the same-tier upgrade hold at, or the error of the read. The pass
+// renders the gateway and the shell later and reads the type again there. A
+// failed read here that answered Standard would clear the hold, and a read
+// that then succeeds would render the Autopilot rows with no check, so the
+// pass ends on the error.
+func (r *PlatformAgentReconciler) sizingAutopilotForTier(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (bool, error) {
+	autopilot, _, err := r.credentialProxyAutopilot(ctx, agent)
+	if err != nil {
+		return false, fmt.Errorf("sizing could not read the cluster type: %w", err)
+	}
+	return autopilot, nil
 }
 
 // sizingTierUnsettledWorkload is "" when the three sized workloads have
@@ -1212,6 +1437,11 @@ func (r *PlatformAgentReconciler) sizingAutopilot(ctx context.Context, agent *ag
 // check, since it has no cluster reading to earn a step with.
 func (r *PlatformAgentReconciler) sizingTierUnsettledWorkload(ctx context.Context, agent *agentv1alpha1.PlatformAgent, tier sizingTier) string {
 	autopilot := r.sizingAutopilot(ctx, agent)
+	// The gateway and the shell are rendered at the Standard rows while a
+	// same-tier Autopilot upgrade is held (sizingUpgradeHeld), so that is the
+	// render they settle at; compared with the Autopilot rows they would never
+	// read as settled and the hold would stop every later tier step.
+	gatewayShellAutopilot := autopilot && !r.isSizingUpgradeHeld(agent)
 	// The proxy Deployment and the shell StatefulSet are rendered with one
 	// replica (credential_proxy_manifests.go, shell_sandbox_manifests.go);
 	// the gateway's count is the spec's, zero under scaleToZero.
@@ -1226,11 +1456,11 @@ func (r *PlatformAgentReconciler) sizingTierUnsettledWorkload(ctx context.Contex
 	shell := &appsv1.StatefulSet{}
 	shellKey := client.ObjectKey{Namespace: agent.Namespace, Name: shellSandboxName(agent)}
 	if err := r.Get(ctx, shellKey, shell); err != nil ||
-		!sizingStatefulSetSettled(shell, shellSandboxContainerName, renderedShellSandboxResourcesAt(agent, tier), singleReplica) {
+		!sizingStatefulSetSettled(shell, shellSandboxContainerName, renderedShellSandboxResourcesAt(agent, gatewayShellAutopilot, tier), singleReplica) {
 		return fmt.Sprintf(sizingUnsettledStatefulSetFormat, shellKey.Name)
 	}
 	gatewayKey := client.ObjectKey{Namespace: agent.Namespace, Name: agent.Name + gatewayWorkloadNameSuffix}
-	sidecar := renderedAgentAPIAuthResourcesAt(agent.Spec.Deployment, tier)
+	sidecar := renderedAgentAPIAuthResourcesAt(agent.Spec.Deployment, gatewayShellAutopilot, tier)
 	if useStatefulSet(agent) {
 		gateway := &appsv1.StatefulSet{}
 		if err := r.Get(ctx, gatewayKey, gateway); err != nil ||
@@ -1345,7 +1575,13 @@ func sizingQuotaShortfall(agent *agentv1alpha1.PlatformAgent, autopilot bool, cl
 	if len(quotas) == 0 {
 		return nil
 	}
-	step := sizingStepBetweenForRollout(agent, autopilot, clamped, canSurge, from, to)
+	return sizingQuotaShortfallForStep(quotas, classes, sizingStepBetweenForRollout(agent, autopilot, clamped, canSurge, from, to))
+}
+
+func sizingQuotaShortfallForStep(quotas []corev1.ResourceQuota, classes []string, step sizingStep) *sizingShortfall {
+	if len(quotas) == 0 {
+		return nil
+	}
 	for i := range quotas {
 		quota := &quotas[i]
 		if !sizingQuotaBindsThePods(quota, classes) {
@@ -1530,10 +1766,15 @@ func sizingPodFigures(template corev1.PodTemplateSpec, name string, rendered cor
 // The ratio is compared as the plugin compares it, limit over request in
 // milli-units against the item's figure.
 func sizingLimitRangeBound(agent *agentv1alpha1.PlatformAgent, autopilot bool, clamped bool, ranges []corev1.LimitRange, templates map[string]corev1.PodTemplateSpec, to sizingTier) *sizingBound {
+	return sizingLimitRangeBoundFor(renderedSizedContainersAt(agent, autopilot, to), clamped, ranges, templates)
+}
+
+// sizingLimitRangeBoundFor is sizingLimitRangeBound over the containers given,
+// for a step that moves fewer than the three sized containers.
+func sizingLimitRangeBoundFor(containers []sizedRender, clamped bool, ranges []corev1.LimitRange, templates map[string]corev1.PodTemplateSpec) *sizingBound {
 	if len(ranges) == 0 {
 		return nil
 	}
-	containers := renderedSizedContainersAt(agent, autopilot, to)
 	for i := range ranges {
 		for _, item := range ranges[i].Spec.Limits {
 			var scope string
@@ -2095,7 +2336,7 @@ func (r *PlatformAgentReconciler) sizingAutoRequeue(agent *agentv1alpha1.Platfor
 // so the status is the record of what the pods run even when a later step of
 // the pass fails. An explicit profile sets its tier and manual trigger state.
 // Under auto, tier selection starts from the active/latched tier, enforces the
-// cluster-count floor, promotes to the lowest relieving tier when sustained
+// fleet-shape floor, promotes to the lowest relieving tier when sustained
 // utilization hits sizingStepUpThresholdPct, and steps down one tier at a time
 // after sizingTransitionCooldown when strictly shrinking observed dimensions
 // stay at or below sizingStepDownThresholdPct of tier - 1. Quota/LimitRange
@@ -2136,6 +2377,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 			nextSizing.LastTransitionTime = &t
 		}
 		r.sizingNextRequeue.Delete(client.ObjectKeyFromObject(agent))
+		r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
 	} else {
 		tier = latched
 		running := tier
@@ -2159,6 +2401,20 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 				nextSizing.Trigger = sizingTriggerClusterCount
 			}
 			r.sizingNextRequeue.Delete(client.ObjectKeyFromObject(agent))
+			rollbackAutopilot := false
+			if tier > sizingTierSmall {
+				var typeErr error
+				if rollbackAutopilot, typeErr = r.sizingAutopilotForTier(ctx, agent); typeErr != nil {
+					return typeErr
+				}
+			}
+			if rollbackAutopilot {
+				if err := r.checkSameTierAutopilotUpgrade(ctx, agent, true, r.sizingRunningLimitsClamped(ctx, agent), tier, sizingStep{}, &capped, &short, &bound); err != nil {
+					return err
+				}
+			} else {
+				r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
+			}
 		} else {
 			var surgeWait time.Duration
 			stalled, surgeWait = r.sizingSurgeStalled(ctx, agent, tier, now)
@@ -2182,16 +2438,30 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 					nextSizing.Trigger = sizingTriggerUtilization
 				}
 				r.sizingNextRequeue.Delete(client.ObjectKeyFromObject(agent))
+				rollbackAutopilot := false
+				if tier > sizingTierSmall {
+					var typeErr error
+					if rollbackAutopilot, typeErr = r.sizingAutopilotForTier(ctx, agent); typeErr != nil {
+						return typeErr
+					}
+				}
+				if rollbackAutopilot {
+					if err := r.checkSameTierAutopilotUpgrade(ctx, agent, true, r.sizingRunningLimitsClamped(ctx, agent), tier, sizingStep{}, &capped, &short, &bound); err != nil {
+						return err
+					}
+				} else {
+					r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
+				}
 			} else {
 				observed, countKnown := observedClusterCount(agent)
 				if countKnown {
 					count = observed
 				}
-				floor := sizingTierSmall
-				if countKnown {
-					floor = sizingTierForClusterCount(count)
+				floor, floorKnown := observedSizingFloor(agent, running)
+				autopilot, typeErr := r.sizingAutopilotForTier(ctx, agent)
+				if typeErr != nil {
+					return typeErr
 				}
-				autopilot := r.sizingAutopilot(ctx, agent)
 				clamped := r.sizingRunningLimitsClamped(ctx, agent)
 				brokerMismatched := r.hasActiveBrokerAtOtherTier(ctx, agent, autopilot, clamped, running)
 				var sample SizingUtilizationSample
@@ -2227,7 +2497,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 						nextPoll = minRequeue(nextPoll, surgeWait)
 					}
 					r.sizingNextRequeue.Store(client.ObjectKeyFromObject(agent), nextPoll)
-				} else if !countKnown && !sample.HasAnyData() {
+				} else if !floorKnown && !sample.HasAnyData() {
 					// Preserve any standing cap when the event watcher is on (outage
 					// or pre-first-poll), or clear it when the watcher is switched off.
 					if eventWatcherEnabled(agent) {
@@ -2268,6 +2538,9 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 					if waitingOn == "" && !heldBack {
 						classes, answered = r.sizingQuotaPriorityClasses(ctx, agent, quotas)
 					}
+					// What a step down admitted in this pass and has not rolled
+					// yet; the same-tier upgrade check below adds it to its own step.
+					var pendingStep sizingStep
 					switch {
 					case waitingOn != "":
 						capped = sizingCappedCondition(agent)
@@ -2295,9 +2568,18 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 							"clusters", count)
 					default:
 						canSurge := r.canControlBroker() && credentialProxyActiveStandby(agent)
+						// While the same-tier upgrade is held, the gateway and the
+						// shell run below the running tier's Autopilot rows, and a
+						// step up also rolls them from there. heldStep is that
+						// part, which the tier step does not have.
+						held := autopilot && r.isSizingUpgradeHeld(agent)
 						templates := map[string]corev1.PodTemplateSpec{}
-						if len(ranges) > 0 {
+						if len(ranges) > 0 || held {
 							templates = r.sizedPodTemplates(ctx, agent)
+						}
+						var heldStep sizingStep
+						if held {
+							heldStep, _ = sizingSameTierAutopilotUpgradeStep(agent, clamped, templates, running)
 						}
 						if desired > running {
 							for candidate := desired; candidate > running; candidate-- {
@@ -2305,7 +2587,11 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 									bound, short = crossed, nil
 									continue
 								}
-								if shortfall := sizingQuotaShortfall(agent, autopilot, clamped, canSurge, quotas, classes, running, candidate); shortfall != nil {
+								tierStep := sizingStepBetweenForRollout(agent, autopilot, clamped, canSurge, running, candidate)
+								if held {
+									tierStep = sizingStepSum(tierStep, heldStep)
+								}
+								if shortfall := sizingQuotaShortfallForStep(quotas, classes, tierStep); shortfall != nil {
 									short, bound = shortfall, nil
 									continue
 								}
@@ -2314,7 +2600,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 							}
 							quotaFmt := sizingCappedByQuotaMessageFormat
 							rangeFmt := sizingCappedByLimitRangeMessageFormat
-							if !(countKnown && floor >= desired) {
+							if !(floorKnown && floor >= desired) {
 								quotaFmt = sizingCappedByUtilizationQuotaMessageFormat
 								rangeFmt = sizingCappedByUtilizationLimitRangeMessageFormat
 							}
@@ -2328,12 +2614,13 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 							}
 						} else {
 							// Step-down: ensure Limits and credential-proxy surge fit quota/LimitRange before rolling.
-							if crossed := sizingLimitRangeBound(agent, autopilot, clamped, ranges, templates, desired); crossed != nil {
+							if crossed := sizingLimitRangeBoundFor(sizingStepDownContainers(agent, autopilot, held, desired), clamped, ranges, templates); crossed != nil {
 								bound = crossed
 							} else if shortfall := sizingQuotaShortfall(agent, autopilot, clamped, canSurge, quotas, classes, running, desired); shortfall != nil {
 								short = shortfall
 							} else {
 								tier = desired
+								pendingStep = sizingStepBetweenForRollout(agent, autopilot, clamped, canSurge, running, desired)
 							}
 							switch {
 							case bound != nil:
@@ -2345,11 +2632,27 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 							}
 						}
 					}
+					if tier <= running {
+						if err := r.checkSameTierAutopilotUpgrade(ctx, agent, autopilot, clamped, tier, pendingStep, &capped, &short, &bound); err != nil {
+							return err
+						}
+					} else {
+						r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
+					}
 				} else {
-					if _, heldBack := r.sizingStepBackHeld(agent); heldBack {
+					// A watcher outage clears the cluster count and the fleet-shape
+					// fields but not remediationsOpen, which the broker reports, so
+					// the floor can still be known while the reading that earned a
+					// standing cap is gone. With no cluster count and no utilization
+					// sample the pass has nothing to judge the cap by: keep it.
+					watcherReadingGone := eventWatcherEnabled(agent) && !countKnown && !sample.HasAnyData()
+					if _, heldBack := r.sizingStepBackHeld(agent); heldBack || watcherReadingGone {
 						capped = sizingCappedCondition(agent)
 					}
-					if (countKnown || sample.HasAnyData()) && agent.Status.Sizing == nil && prevStatus == nil && !sample.HasAnyData() && sizingCappedConditionCurrent(agent, capped) && agent.Status.EffectiveSizingTier == tier.String() {
+					if err := r.checkSameTierAutopilotUpgrade(ctx, agent, autopilot, clamped, running, sizingStep{}, &capped, &short, &bound); err != nil {
+						return err
+					}
+					if (floorKnown || sample.HasAnyData()) && agent.Status.Sizing == nil && prevStatus == nil && !sample.HasAnyData() && sizingCappedConditionCurrent(agent, capped) && agent.Status.EffectiveSizingTier == tier.String() {
 						// Settled legacy/seeded CR with no utilization data yet: do not force a spurious Status write.
 						nextSizing = nil
 					}
@@ -2414,6 +2717,166 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 	r.noteSizingTierEcho(ctx, agent)
 	r.noteSizingStatusEcho(ctx, agent, nextSizing)
 	return nil
+}
+
+func (r *PlatformAgentReconciler) isSizingUpgradeHeld(agent *agentv1alpha1.PlatformAgent) bool {
+	if agent == nil {
+		return false
+	}
+	_, held := r.sizingUpgradeHeld.Load(client.ObjectKeyFromObject(agent))
+	return held
+}
+
+// checkSameTierAutopilotUpgrade runs sizingSameTierAutopilotUpgradePreflight
+// whenever an auto-sized Autopilot install resolves to medium or fleet without
+// stepping up (same-tier steady state, held/capped transition, step-down, or
+// refused/stalled rollback). When no prior cap reason is set, a LimitRange or
+// ResourceQuota shortfall populates capped/short/bound; an existing cap reason
+// is preserved while sizingUpgradeHeld still guards the workload renders.
+func (r *PlatformAgentReconciler) checkSameTierAutopilotUpgrade(
+	ctx context.Context,
+	agent *agentv1alpha1.PlatformAgent,
+	autopilot, clamped bool,
+	tier sizingTier,
+	pending sizingStep,
+	capped *sizingCap,
+	short **sizingShortfall,
+	bound **sizingBound,
+) error {
+	if !autopilot || tier <= sizingTierSmall {
+		r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
+		return nil
+	}
+	upShort, upBound, answered, err := r.sizingSameTierAutopilotUpgradePreflight(ctx, agent, clamped, tier, pending)
+	if err != nil {
+		return err
+	}
+	if capped == nil || capped.reason != "" {
+		return nil
+	}
+	switch {
+	case !answered:
+		*capped = sizingCappedCondition(agent)
+	case upBound != nil:
+		*bound = upBound
+		*capped = sizingCap{reason: sizingCappedByLimitRangeReason, message: fmt.Sprintf(sizingUpgradeCappedByLimitRangeMessageFormat,
+			tier, upBound.limitRange, upBound.scope, upBound.bound, upBound.key, upBound.subject())}
+	case upShort != nil:
+		*short = upShort
+		*capped = sizingCap{reason: sizingCappedByQuotaReason, message: fmt.Sprintf(sizingUpgradeCappedByQuotaMessageFormat,
+			tier, upShort.quota, upShort.key)}
+	}
+	return nil
+}
+
+// sizingStepDownContainers is the three sized containers as a step down to
+// tier renders them. While the same-tier upgrade is held, the gateway sidecar
+// and the shell render at the Standard rows, and the same-tier check that
+// follows the step down decides whether they take the Autopilot rows.
+func sizingStepDownContainers(agent *agentv1alpha1.PlatformAgent, autopilot, held bool, tier sizingTier) []sizedRender {
+	containers := renderedSizedContainersAt(agent, autopilot, tier)
+	if !held {
+		return containers
+	}
+	standard := renderedSizedContainersAt(agent, false, tier)
+	for i := range containers {
+		if containers[i].container != credentialProxyContainerName {
+			containers[i] = standard[i]
+		}
+	}
+	return containers
+}
+
+// sizingSameTierAutopilotUpgradeTargets is the two containers the same-tier
+// upgrade moves, at tier's Autopilot rows: the gateway sidecar and the shell.
+// The broker is not one: its Autopilot row did not change.
+func sizingSameTierAutopilotUpgradeTargets(agent *agentv1alpha1.PlatformAgent, tier sizingTier) []sizedRender {
+	return []sizedRender{
+		{agentAPIAuthContainerName, renderedAgentAPIAuthResourcesAt(agent.Spec.Deployment, true, tier)},
+		{shellSandboxContainerName, renderedShellSandboxResourcesAt(agent, true, tier)},
+	}
+}
+
+// sizingSameTierAutopilotUpgradeStep computes the net resource increase when
+// live gateway (agent-api-auth) or shell (shell-sandbox) templates on an
+// Autopilot medium/fleet install still carry pre-upgrade lower requests than
+// the current tier's Autopilot rows. Returns hasIncrease=false when neither
+// workload exists yet or both already carry at least the Autopilot row.
+func sizingSameTierAutopilotUpgradeStep(agent *agentv1alpha1.PlatformAgent, clamped bool, templates map[string]corev1.PodTemplateSpec, tier sizingTier) (sizingStep, bool) {
+	step := sizingStep{requests: corev1.ResourceList{}, limits: corev1.ResourceList{}}
+	for _, target := range sizingSameTierAutopilotUpgradeTargets(agent, tier) {
+		tmpl, ok := templates[target.container]
+		if !ok {
+			continue
+		}
+		live := sizedContainer(tmpl, target.container)
+		if live == nil {
+			continue
+		}
+		// The gateway and the shell are admitted apart, so a reduction on
+		// one does not pay for the other's increase.
+		containerStep := sizingStep{requests: corev1.ResourceList{}, limits: corev1.ResourceList{}}
+		addRenderStep(&containerStep, live.Resources, target.resources, clamped)
+		step = sizingStepSum(step, containerStep)
+	}
+	for _, q := range step.requests {
+		if q.Sign() > 0 {
+			return step, true
+		}
+	}
+	for _, q := range step.limits {
+		if q.Sign() > 0 {
+			return step, true
+		}
+	}
+	return step, false
+}
+
+// sizingSameTierAutopilotUpgradePreflight checks ResourceQuota and LimitRange
+// headroom before an Autopilot medium or fleet install rolls existing gateway
+// or shell workloads from pre-upgrade lower requests to the new Autopilot rows.
+// When refused (or while PriorityClass admission cannot answer), it marks
+// sizingUpgradeHeld so reconcileWorkload and reconcileShellSandbox keep the
+// pre-upgrade requests without deleting or disrupting running pods.
+//
+// pending is a step the same pass already admitted and has not rolled (the
+// broker's surge on a step down). The quota must take both, so the check reads
+// their sum.
+func (r *PlatformAgentReconciler) sizingSameTierAutopilotUpgradePreflight(ctx context.Context, agent *agentv1alpha1.PlatformAgent, clamped bool, tier sizingTier, pending sizingStep) (*sizingShortfall, *sizingBound, bool, error) {
+	key := client.ObjectKeyFromObject(agent)
+	templates := r.sizedPodTemplates(ctx, agent)
+	step, hasIncrease := sizingSameTierAutopilotUpgradeStep(agent, clamped, templates, tier)
+	if !hasIncrease {
+		r.sizingUpgradeHeld.Delete(key)
+		return nil, nil, true, nil
+	}
+	quotas, err := r.sizingQuotas(ctx, agent)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	ranges, err := r.sizingLimitRanges(ctx, agent)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if len(quotas) == 0 && len(ranges) == 0 {
+		r.sizingUpgradeHeld.Delete(key)
+		return nil, nil, true, nil
+	}
+	if crossed := sizingLimitRangeBoundFor(sizingSameTierAutopilotUpgradeTargets(agent, tier), clamped, ranges, templates); crossed != nil {
+		r.sizingUpgradeHeld.Store(key, struct{}{})
+		return nil, crossed, true, nil
+	}
+	classes, answered := r.sizingQuotaPriorityClasses(ctx, agent, quotas)
+	if !answered {
+		r.sizingUpgradeHeld.Store(key, struct{}{})
+		return nil, nil, false, nil
+	}
+	if shortfall := sizingQuotaShortfallForStep(quotas, classes, sizingStepSum(step, pending)); shortfall != nil {
+		r.sizingUpgradeHeld.Store(key, struct{}{})
+		return shortfall, nil, true, nil
+	}
+	r.sizingUpgradeHeld.Delete(key)
+	return nil, nil, true, nil
 }
 
 // sizingStepBackHeld reports whether this CR's latch was stepped back

@@ -1,4 +1,5 @@
-# NIGHTLY -- an entry in hack/eval/nightly-cases.txt.
+# Tier: validated-capabilities (the `suite:` line below; no roster file),
+# moved from the nightly (#6002); the capability row is scheduled fleet audits.
 #
 # Domain: fleet audits. Journey: the security audit runs as its schedule runs
 # it, with nobody asking, over a fleet that carries a defect, and the report of
@@ -9,7 +10,7 @@
 # prompt, never passes the scheduled flag, cannot stay silent and is not
 # delivered by the scheduler. A fault on that path shows in none of them. This
 # case grades one stream on it, compliance-audit, and the other
-# fleet-audit-scheduled-*-run-files-the-finding cases grade six more the
+# fleet-audit-scheduled-*-run-files-the-finding cases grade other streams the
 # same way; the audit jobs left share the scheduler and the skill and differ
 # in their prompts, which test_audit_report.py holds to the scheduled flag
 # with no model.
@@ -83,6 +84,8 @@ infrastructure:
 validated: false
 
 domain: fleet-audits
+suite: validated-capabilities
+suite_part: 2
 
 audit_streams: [compliance-audit]
 

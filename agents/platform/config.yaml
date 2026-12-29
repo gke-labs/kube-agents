@@ -136,8 +136,8 @@ mcp_servers:
       # lists fleet_scope_targets.list_scope_clusters reads.
       KUBEAGENTS_RESOLVED_SCOPE_FILE: "${KUBEAGENTS_RESOLVED_SCOPE_FILE}"
       # The cluster listings' own ConfigMap, mounted the same way (#9662): the
-      # gzip map the resolved scope's clustersRef points to. Read in its place
-      # when the pointer matches, else the document's own map.
+      # gzip map the resolved scope's clustersRef points to, read when the
+      # pointer matches; the document carries no map of its own (#10680).
       KUBEAGENTS_SCOPE_CLUSTERS_FILE: "${KUBEAGENTS_SCOPE_CLUSTERS_FILE}"
   # A remote MCP endpoint, proxied over stdio by mcp-remote. The explicit
   # timeout is a backstop: unpatched, mcp-remote drops the request id when the
