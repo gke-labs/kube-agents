@@ -35,6 +35,7 @@ A passing mention on another page that calls a feature preview links that word t
 | Microsoft Teams without a public address           | `platformAgent.integration.teams.inbound.delivery: socket`, with `inbound.enabled: true`                                                               | [Without a public address](/install/teams-app/#without-a-public-address-preview) |
 | Self-hosted Gemma                                  | pointing `openai_compatible` at a Gemma server, such as [`examples/vllm-gemma`](https://github.com/gke-labs/kube-agents/tree/main/examples/vllm-gemma) | [Self-hosted Gemma](/deploy/self-hosted-gemma/)                                  |
 | Earned Autonomy (the Autonomy dial and auto-merge) | `KUBEAGENTS_AUTOMERGE` set to `practice` or `on`, or `KUBEAGENTS_DIAL=on`                                                                              | [Autonomy pilot runbook](/deploy/autonomy-pilot/)                                |
+| Reader-list entry for the interim platform persona | `spec.platformPersona.profile: platform-persona` on the `PlatformAgent`                                                                                | [spec.platformPersona](/operator/platformagent-crd/#specplatformpersona-preview) |
 
 ## Preview and experimental
 

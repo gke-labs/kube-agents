@@ -139,6 +139,81 @@ class TestReportOnlyRun(base.BaseTestCase):
         self.assertFalse(again["silent_ok"])
         self.assertFalse(self.latest()[audit_report.ENVELOPE_REPORT_KEY]["silent"])
 
+    def run_starts(self):
+        directory = self.live_store() / audit_report._report_status().RUN_STARTS_DIR
+        return {path.stem: json.loads(path.read_text()) for path in directory.glob("*.json")}
+
+    def test_a_finish_the_store_does_not_keep_marks_the_start_record_unstored(self):
+        # The in-flight note carries the run id from `start` to `finish`.
+        self.patch_attr("claim_in_flight", self.real_claim_in_flight)
+        # A first run creates the store, so the next `start` records its run there.
+        self.finish(base.make_doc(findings=[]))
+        before = set(self.run_starts())
+        self.patch_attr("write_report", lambda *args, **kwargs: False)
+        self.finish(base.make_doc(findings=[]))
+        (run_id,) = set(self.run_starts()) - before
+        record = self.run_starts()[run_id]
+        # Marked where `start` wrote it, under the install's store key, though
+        # no envelope names that key.
+        self.assertIsInstance(record.get("done_at"), str)
+        self.assertEqual(record.get("outcome"), "unstored")
+
+    def test_an_unreadable_store_key_at_the_mark_logs_once_and_finish_succeeds(self):
+        self.patch_attr("claim_in_flight", self.real_claim_in_flight)
+        audit_report._RUN_START_LOGGED.clear()
+        self.addCleanup(audit_report._RUN_START_LOGGED.clear)
+        self.finish(base.make_doc(findings=[]))
+        before = set(self.run_starts())
+        # The store refuses the envelope, then the repository list can't be
+        # read: only `_mark_finished` asks for the store key after the write.
+        real_key = audit_report.shadow_store_repo
+        refused = []
+
+        def write_refused(*args, **kwargs):
+            refused.append(True)
+            return False
+
+        def key(audit_id):
+            if refused:
+                raise RuntimeError("repository list unreadable")
+            return real_key(audit_id)
+
+        self.patch_attr("write_report", write_refused)
+        self.patch_attr("shadow_store_repo", key)
+        self.finish(base.make_doc(findings=[]))
+        (run_id,) = set(self.run_starts()) - before
+        self.assertNotIn("done_at", self.run_starts()[run_id])
+        warnings = [line for line in self.err.splitlines() if "was not marked done" in line]
+        self.assertEqual(len(warnings), 1, self.err)
+        self.assertIn("repository list unreadable", warnings[0])
+
+    def test_a_stored_finish_never_asks_for_the_store_key_at_the_mark(self):
+        # The envelope names the key, so a repository list unreadable by then
+        # costs nothing and logs nothing.
+        self.patch_attr("claim_in_flight", self.real_claim_in_flight)
+        audit_report._RUN_START_LOGGED.clear()
+        self.addCleanup(audit_report._RUN_START_LOGGED.clear)
+        self.finish(base.make_doc(findings=[]))
+        before = set(self.run_starts())
+        real_key, real_write = audit_report.shadow_store_repo, audit_report.write_report
+        written = []
+
+        def write(*args, **kwargs):
+            written.append(True)
+            return real_write(*args, **kwargs)
+
+        def key(audit_id):
+            if written:
+                raise RuntimeError("repository list unreadable")
+            return real_key(audit_id)
+
+        self.patch_attr("write_report", write)
+        self.patch_attr("shadow_store_repo", key)
+        self.finish(base.make_doc(findings=[]))
+        (run_id,) = set(self.run_starts()) - before
+        self.assertIsInstance(self.run_starts()[run_id].get("done_at"), str)
+        self.assertNotIn("was not marked done", self.err)
+
     def test_start_probes_and_clones_nothing(self):
         record = mock.MagicMock(name="record_run_start")
         self.patch_attr("record_run_start", record)

@@ -25,6 +25,34 @@ from test_audit_report_store import BROKER, ISSUER, POD_PREFIX, RSAKey, mint  # 
 
 FINDINGS_KEY = findings_key.derive("the-session-kv-key")
 EVENTS_KEY = findings_key.derive_events("the-session-kv-key")
+RECORD_INSERT_KEY = findings_key.derive_record_insert("the-session-kv-key")
+RECORD_INSERT_PATH = "/v1/post-merge/records"
+RECORD_INSERT_BODY = (
+    b'{"url": "https://github.com/example/fleet/pull/12", "finding_id": "no-pdb.prod.shop.Deployment/checkout", '
+    b'"cluster": "prod", "namespace": "shop", "object": "Deployment/checkout", "origin": "audit"}'
+)
+# Requests to the record insert family that the allowlist refuses, with the status. None is forwarded.
+RECORD_INSERT_REFUSED = (
+    ("GET", "/v1/post-merge/records", 405),
+    ("PUT", "/v1/post-merge/records", 405),
+    ("PATCH", "/v1/post-merge/records", 405),
+    ("DELETE", "/v1/post-merge/records", 405),
+    ("POST", "/v1/post-merge/records/", 404),
+    ("POST", "/v1/post-merge/records/1", 404),
+    ("DELETE", "/v1/post-merge/records/1", 404),
+    ("POST", "/v1/post-merge/recordsx", 404),
+    ("POST", "/v1/post-merge/records/%2e%2e/clean-merges", 404),
+    ("POST", "/V1/post-merge/records", 404),
+    # The other route of Session KV under /v1/post-merge, and the prefix itself.
+    ("GET", "/v1/post-merge/clean-merges", 404),
+    ("POST", "/v1/post-merge/clean-merges", 404),
+    ("GET", "/v1/post-merge", 404),
+    ("POST", "/v1/post-merge", 404),
+    ("POST", "/v1/post-merge/", 404),
+    ("POST", "/v1/proposals/opened", 404),
+    # A finding id in a findings route: PATCH alone.
+    ("POST", "/v1/findings/records", 405),
+)
 EVENTS_QUERY = "since=2027-01-01+21%3A00%3A00&since_id=40&limit=500"
 # Requests to the events family that the allowlist refuses, with the status. None is forwarded.
 EVENTS_REFUSED = (
@@ -89,6 +117,7 @@ REFUSED = (
 SESSION_KV_SOURCE = Path(__file__).resolve().parent / "session_kv_server.py"
 SESSION_KV_ROUTE_RE = re.compile(r'^@app\.(get|post|put|patch|delete)\("(/v1/findings[^"]*)"', re.MULTILINE)
 SESSION_KV_EVENTS_ROUTE_RE = re.compile(r'^@app\.(get|post|put|patch|delete)\("(/v1/events(?:[/?][^"]*)?)"', re.MULTILINE)
+SESSION_KV_POST_MERGE_ROUTE_RE = re.compile(r'^@app\.(get|post|put|patch|delete)\("(/v1/post-merge(?:[/?][^"]*)?)"', re.MULTILINE)
 # The parameters of the two read handlers of Session KV that take filters, as its source declares them.
 SESSION_KV_HANDLER_RE = r"^def %s\((.*?)\) ->"
 PARAMETER_NAME_RE = re.compile(r"(\w+):")
@@ -116,6 +145,7 @@ class ListenerTestCase(unittest.TestCase):
             listener.ALLOWED_POD_PREFIX_ENV: POD_PREFIX,
             listener.LISTENER_KEY_ENV: FINDINGS_KEY,
             listener.LISTENER_EVENTS_KEY_ENV: EVENTS_KEY,
+            listener.LISTENER_RECORD_INSERT_KEY_ENV: RECORD_INSERT_KEY,
         }
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
@@ -218,8 +248,57 @@ class AllowlistTests(ListenerTestCase):
         declared = re.search(SESSION_KV_HANDLER_RE % "list_events", source, re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(declared)
         self.assertEqual(set(listener.EVENTS_ROUTES[0].query), set(PARAMETER_NAME_RE.findall(declared.group(1))))
-        self.assertEqual(listener.FAMILIES, (listener.FINDINGS, listener.EVENTS))
+        self.assertEqual(listener.FAMILIES, (listener.FINDINGS, listener.EVENTS, listener.RECORD_INSERT))
         self.assertIs(listener.FINDINGS.routes, listener.ROUTES)
+
+    def test_the_record_insert_is_forwarded_with_the_record_insert_key_alone(self) -> None:
+        response = self.call("POST", RECORD_INSERT_PATH, RECORD_INSERT_BODY)
+        self.assertEqual((response.status_code, response.content), (200, b'{"ok": true}'))
+        self.assertEqual(self.forwards, [("POST", RECORD_INSERT_PATH, RECORD_INSERT_BODY, RECORD_INSERT_KEY)])
+        self.assertNotIn(RECORD_INSERT_KEY, (FINDINGS_KEY, EVENTS_KEY))
+
+    def test_each_other_route_is_forwarded_without_the_record_insert_key(self) -> None:
+        for method, path, query, body in ADMITTED:
+            self.call(method, path + ("?" + query if query else ""), body)
+        self.call("GET", "/v1/events?" + EVENTS_QUERY)
+        self.assertEqual(len(self.forwards), len(ADMITTED) + 1)
+        self.assertEqual({forwarded[3] for forwarded in self.forwards}, {FINDINGS_KEY, EVENTS_KEY})
+
+    def test_each_other_method_and_path_of_the_record_insert_family_is_refused_before_a_forward(self) -> None:
+        for method, path, status in RECORD_INSERT_REFUSED:
+            with self.subTest(method=method, path=path):
+                response = self.call(method, path, RECORD_INSERT_BODY)
+                self.assertEqual(response.status_code, status, response.text)
+        for raw_path in (
+            b"/v1/post-merge/records/..",
+            b"/v1/post-merge/records/../clean-merges",
+            b"//v1/post-merge/records",
+            b"/v1/post-merge/records%00",
+            b"/v1/post-merge/records/",
+            b"/v1/post-merge/clean-merges",
+            b"/v1/post-merge/./records",
+        ):
+            with self.subTest(raw_path=raw_path), self.assertRaises(store.Refused):
+                listener.match_route("POST", raw_path)
+        self.assertEqual(self.forwards, [])
+
+    def test_the_record_insert_allowlist_is_the_record_insert_of_session_kv(self) -> None:
+        source = SESSION_KV_SOURCE.read_text(encoding="utf-8")
+        declared = SESSION_KV_POST_MERGE_ROUTE_RE.findall(source)
+        self.assertEqual(sorted(declared), [("get", "/v1/post-merge/clean-merges"), ("post", "/v1/post-merge/records")])
+        self.assertEqual(listener.RECORD_INSERT_PREFIX, "/v1/post-merge/records")
+        self.assertEqual(listener.RECORD_INSERT_ROUTES, (listener.Route("POST", (), body=True),))
+        self.assertEqual(listener.RECORD_INSERT_ROUTES[0].query, ())
+        self.assertIs(listener.RECORD_INSERT.routes, listener.RECORD_INSERT_ROUTES)
+        self.assertEqual(
+            [family.prefix for family in listener.FAMILIES], ["/v1/findings", "/v1/events", "/v1/post-merge/records"]
+        )
+
+    def test_the_record_insert_takes_no_query(self) -> None:
+        for query in ("track_risk=true", "url=x", "x"):
+            with self.subTest(query=query):
+                self.assertEqual(self.call("POST", RECORD_INSERT_PATH + "?" + query, RECORD_INSERT_BODY).status_code, 400)
+        self.assertEqual(self.forwards, [])
 
     def test_a_route_without_a_body_forwards_none(self) -> None:
         self.call("POST", "/v1/findings/expire-snoozes", b'{"ignored": true}')
@@ -273,6 +352,20 @@ class CallerTests(ListenerTestCase):
         ):
             with self.subTest(path=path):
                 self.assertEqual(self.call(method, path, token=None).status_code, 401)
+        self.assertEqual(self.forwards, [])
+
+    def test_the_record_insert_has_the_caller_check_of_each_other_route(self) -> None:
+        other_subject = mint(self.key, aud=[listener.AUDIENCE], sub="system:serviceaccount:agents:other")
+        exec_tier_pod = {"kubernetes.io": {"pod": {"name": POD_PREFIX + "exec-tier-7d9f8c6b5-x2k4q"}}}
+        other_pod = mint(self.key, aud=[listener.AUDIENCE], **exec_tier_pod)
+        for name, token, status in (
+            ("no token", None, 401),
+            ("the audience of the report store", mint(self.key), 401),
+            ("another subject", other_subject, 403),
+            ("another pod", other_pod, 403),
+        ):
+            with self.subTest(token=name):
+                self.assertEqual(self.call("POST", RECORD_INSERT_PATH, RECORD_INSERT_BODY, token=token).status_code, status)
         self.assertEqual(self.forwards, [])
 
     def test_a_token_of_the_report_store_audience_is_refused(self) -> None:
@@ -340,6 +433,42 @@ class KeyTests(ListenerTestCase):
             self.assertEqual(self.call("GET", "/v1/events?since=x").status_code, 200)
         self.assertEqual(self.forwards, [("GET", "/v1/events?since=x", b"", EVENTS_KEY)])
 
+    def test_the_record_insert_key_name_is_the_name_the_start_sets(self) -> None:
+        self.assertEqual(listener.LISTENER_RECORD_INSERT_KEY_ENV, findings_key.LISTENER_RECORD_INSERT_KEY_ENV)
+
+    def test_a_listener_with_no_record_insert_key_forwards_no_record_insert_and_still_the_other_routes(self) -> None:
+        for value in ("", "   "):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {listener.LISTENER_RECORD_INSERT_KEY_ENV: value}):
+                response = self.call("POST", RECORD_INSERT_PATH, RECORD_INSERT_BODY)
+                self.assertEqual(
+                    (response.status_code, response.json()), (503, {"error": "the listener has no record insert key"})
+                )
+        self.assertEqual(self.forwards, [])
+        with mock.patch.dict(os.environ, {listener.LISTENER_RECORD_INSERT_KEY_ENV: ""}):
+            self.assertEqual(self.call("GET", "/v1/findings/ranked").status_code, 200)
+            self.assertEqual(self.call("GET", "/v1/events?since=x").status_code, 200)
+        self.assertEqual([forwarded[3] for forwarded in self.forwards], [FINDINGS_KEY, EVENTS_KEY])
+
+    def test_a_listener_with_no_other_key_forwards_the_record_insert_with_the_record_insert_key(self) -> None:
+        with mock.patch.dict(os.environ, {listener.LISTENER_KEY_ENV: "", listener.LISTENER_EVENTS_KEY_ENV: ""}):
+            self.assertEqual(self.call("GET", "/v1/findings/ranked").status_code, 503)
+            self.assertEqual(self.call("GET", "/v1/events?since=x").status_code, 503)
+            self.assertEqual(self.call("POST", RECORD_INSERT_PATH, RECORD_INSERT_BODY).status_code, 200)
+        self.assertEqual(self.forwards, [("POST", RECORD_INSERT_PATH, RECORD_INSERT_BODY, RECORD_INSERT_KEY)])
+
+    def test_the_session_kv_key_in_the_environment_is_not_sent_with_the_record_insert(self) -> None:
+        with mock.patch.dict(os.environ, {findings_key.SESSION_KV_AUTH_ENV: "the-session-kv-key"}):
+            self.call("POST", RECORD_INSERT_PATH, RECORD_INSERT_BODY)
+        self.assertEqual([forwarded[3] for forwarded in self.forwards], [RECORD_INSERT_KEY])
+
+    def test_the_record_insert_log_line_holds_no_key_and_no_body(self) -> None:
+        with self.assertLogs(listener.LOGGER, level="INFO") as logs:
+            self.call("POST", RECORD_INSERT_PATH, RECORD_INSERT_BODY)
+        text = "\n".join(logs.output)
+        self.assertIn("POST /v1/post-merge/records -> 200 subject=" + BROKER, text)
+        for kept_out in (RECORD_INSERT_KEY, FINDINGS_KEY, EVENTS_KEY, self.token, "no-pdb.prod.shop"):
+            self.assertNotIn(kept_out, text)
+
     def test_the_session_kv_key_in_the_environment_is_not_sent(self) -> None:
         with mock.patch.dict(os.environ, {findings_key.SESSION_KV_AUTH_ENV: "the-session-kv-key"}):
             self.call("GET", "/v1/findings/ranked")
@@ -396,6 +525,27 @@ class AnswerTests(ListenerTestCase):
         with mock.patch.object(listener, "ANSWER_MAX_BYTES", 8):
             self.answer = (200, b"123456789")
             self.assertEqual(self.call("GET", "/v1/events?since=x").status_code, 502)
+
+    def test_a_key_refusal_of_the_record_insert_is_a_502_and_one_forward(self) -> None:
+        self.answer = (listener.SESSION_KV_KEY_REFUSED, b'{"detail": "invalid or missing API key"}')
+        response = self.call("POST", RECORD_INSERT_PATH, RECORD_INSERT_BODY)
+        self.assertEqual(
+            (response.status_code, response.json()), (502, {"error": "Session KV refused the record insert key (401)"})
+        )
+        self.assertEqual(len(self.forwards), 1)
+
+    def test_the_answers_of_the_record_insert_go_back_as_they_are(self) -> None:
+        # 200 for a first record and for a second one of the same url, 400 for a body Session KV refuses.
+        for status, answer in ((200, b'{"recorded": true}'), (200, b'{"recorded": false}'), (400, b'{"detail": "d"}'), (503, b"{}")):
+            with self.subTest(status=status, answer=answer):
+                self.answer = (status, answer)
+                response = self.call("POST", RECORD_INSERT_PATH, RECORD_INSERT_BODY)
+                self.assertEqual((response.status_code, response.content), (status, answer))
+
+    def test_a_record_insert_body_over_the_cap_is_refused_before_a_forward(self) -> None:
+        with mock.patch.object(listener, "BODY_MAX_BYTES", 8):
+            self.assertEqual(self.call("POST", RECORD_INSERT_PATH, RECORD_INSERT_BODY).status_code, 413)
+        self.assertEqual(self.forwards, [])
 
     def test_a_busy_findings_queue_goes_back_as_the_503_it_is(self) -> None:
         self.answer = (503, b'{"detail": "the findings queue is busy: database is locked"}')
@@ -485,6 +635,25 @@ class ForwardTests(ListenerTestCase):
         self.assertEqual(headers["Authorization"], f"Bearer {EVENTS_KEY}")
         self.assertNotIn("X-Api-Key", headers)
         self.assertNotIn(FINDINGS_KEY, json.dumps(headers))
+
+    def test_the_record_insert_forward_carries_the_record_insert_key_and_the_body(self) -> None:
+        fake = self.serve()
+        caller_headers = {"X-Api-Key": "from-the-caller", "Content-Type": "text/plain"}
+        response = self.call("POST", RECORD_INSERT_PATH, RECORD_INSERT_BODY, headers=caller_headers)
+        self.assertEqual((response.status_code, response.content), (200, b'{"from": "session-kv"}'))
+        ((method, path, headers, body),) = fake.requests
+        self.assertEqual((method, path, body), ("POST", RECORD_INSERT_PATH, RECORD_INSERT_BODY))
+        self.assertEqual(headers["Authorization"], f"Bearer {RECORD_INSERT_KEY}")
+        self.assertEqual(headers["Content-Type"], listener.JSON_MEDIA_TYPE)
+        self.assertNotIn("X-Api-Key", headers)
+        for kept_out in (FINDINGS_KEY, EVENTS_KEY, self.token):
+            self.assertNotIn(kept_out, json.dumps(headers))
+
+    def test_a_session_kv_without_the_record_insert_check_gets_one_request_and_the_listener_answers_502(self) -> None:
+        fake = self.serve(status=401)
+        self.assertEqual(self.call("POST", RECORD_INSERT_PATH, RECORD_INSERT_BODY).status_code, 502)
+        self.assertEqual(len(fake.requests), 1)
+        self.assertEqual(fake.requests[0][2]["Authorization"], f"Bearer {RECORD_INSERT_KEY}")
 
     def test_a_session_kv_without_the_findings_check_gets_one_request_and_the_listener_answers_502(self) -> None:
         fake = self.serve(status=401)

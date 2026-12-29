@@ -71,11 +71,20 @@ see is refused here.
 {{- fail (printf "webConsole.gateway.ingressFrom: %q is the release's own namespace; name the namespace the ingress gateway's pods run in" .namespace) }}
 {{- end }}
 {{- end }}
-{{- /* The schema refuses a "$" too. A render that skips the schema is refused
-here, because the console cannot do it: Kubernetes rewrites the value first. */}}
+{{- /* A "$" in signOutUrl or an adminSubjects entry is refused here, because
+the console cannot do it: Kubernetes rewrites the value first. The schema
+refuses it in signOutUrl too; for adminSubjects only this check does. */}}
 {{- $signOutUrl := toString ($gateway.signOutUrl | default "") }}
 {{- if contains "$" $signOutUrl }}
 {{- fail (printf "webConsole.gateway.signOutUrl: %q holds a \"$\"; Kubernetes expands $(NAME) in a container's environment, so the console could get another address than the one written. Write the dollar sign as %%24" $signOutUrl) }}
+{{- end }}
+{{- if and $gateway.adminSubjects (not $gateway.identityToken) }}
+{{- fail "webConsole.gateway.adminSubjects is set without webConsole.gateway.identityToken. The console matches adminSubjects against the subject of the login token it checks, so without identityToken no subject is verified and every configuration change through the ingress gateway is refused. Set identityToken, or remove adminSubjects" }}
+{{- end }}
+{{- range ($gateway.adminSubjects | default list) }}
+{{- if contains "$" (toString .) }}
+{{- fail (printf "webConsole.gateway.adminSubjects: %q holds a \"$\"; Kubernetes expands $(NAME) in a container's environment, so the console could get another subject than the one written" (toString .)) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- /*
@@ -87,9 +96,13 @@ the text is parsed here and anything else is refused with the reason.
 {{- if $gateway }}
 {{- with $gateway.identityToken }}
 {{- $identityToken = deepCopy . }}
-{{- /* The gateway's own keys (#9208), which the console doesn't read. */}}
+{{- /* The gateway's own keys (#9208), which the console doesn't read.
+       maxLifetimeSeconds reaches the console only with
+       enforceTokenMaxLifetime on, which makes the console apply it. */}}
 {{- $_ := unset $identityToken "gatewayAudiences" }}
+{{- if not $gateway.enforceTokenMaxLifetime }}
 {{- $_ := unset $identityToken "maxLifetimeSeconds" }}
+{{- end }}
 {{- if hasKey . "jwks" }}
 {{- if not (kindIs "string" .jwks) }}
 {{- fail "webConsole.gateway.identityToken.jwks must be text: the issuer's key set document as one JSON string, for example jwks: '{\"keys\":[...]}'. Written as YAML, a key's members n and y are read as booleans and the key is lost" }}
@@ -193,13 +206,31 @@ spec:
               value: {{ toJson $identityToken | quote }}
             {{- end }}
             {{- end }}
+            {{- /* Who may use the configuration routes through the gateway; unset, nobody can there.
+                   JSON, so a subject holding a comma stays one subject. */}}
+            {{- with ($gateway | default dict).adminSubjects }}
+            - name: GATEWAY_ADMIN_SUBJECTS
+              value: {{ toJson . | quote }}
+            {{- end }}
+            {{- /* Set only when on; unset, the console sets no bound on a
+                   token's life and keeps using a key set it cannot refetch. */}}
+            {{- if ($gateway | default dict).enforceTokenMaxLifetime }}
+            - name: GATEWAY_ENFORCE_TOKEN_MAX_LIFETIME
+              value: "true"
+            {{- end }}
+            {{- if ($gateway | default dict).refuseStaleKeys }}
+            - name: GATEWAY_REFUSE_STALE_KEYS
+              value: "true"
+            {{- end }}
             {{- /* Where the page's "Sign out" link goes; unset shows no link. */}}
             {{- with ($gateway | default dict).signOutUrl }}
             - name: GATEWAY_SIGN_OUT_URL
               value: {{ . | quote }}
             {{- end }}
+            {{- if not .Values.webConsole.gatewayTurns }}
             - name: HERMES_URL
               value: {{ printf "http://%s.%s.svc.cluster.local:8642" $agentName .Release.Namespace | quote }}
+            {{- end }}
             - name: CLUSTER_NAME
               value: {{ .Values.platformAgent.harness.clusterName | default "" | quote }}
             - name: PROJECT_ID
@@ -306,11 +337,13 @@ spec:
                   fieldPath: metadata.namespace
             - name: PLATFORM_AGENT_NAME
               value: {{ $agentName | quote }}
+            {{- if not .Values.webConsole.gatewayTurns }}
             - name: API_SERVER_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ $secretName | quote }}
                   key: API_SERVER_KEY
+            {{- end }}
             {{- /*
             This container's memory limit in bytes, which the console turns
             into the Go runtime's soft memory limit (nine tenths of it; an
