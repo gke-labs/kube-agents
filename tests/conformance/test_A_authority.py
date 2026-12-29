@@ -491,8 +491,9 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
             "authentication of any kind",
         )
 
-    def test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone(self) -> None:
-        """The findings key reaches no route but the ten under /v1/findings, and the events key only GET /v1/events.
+    def test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone(self) -> None:
+        """The findings key reaches no route but the ten under /v1/findings, the events key only GET /v1/events,
+        and the record insert key only POST /v1/post-merge/records.
 
         The findings key is the key the planned findings listener in
         agent-api-auth is to forward with (#6669). A path check in front of it
@@ -504,6 +505,12 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         The events key, the listener's second key, has one route of its own,
         `GET /v1/events`, whose check (`verify_events_key`) takes that key and
         no other: not the session-KV key, not the findings key.
+
+        The record insert key, the listener's third key, has one route too,
+        `POST /v1/post-merge/records`. Its check (`verify_record_insert_key`)
+        takes the session-KV key, which the `pr_opened` hook presents there,
+        or the record insert key, and neither the findings key nor the events
+        key. No other route names that check.
 
         Read from the route declarations: each route is one decorator line on
         the app, so the check each one names is the check it has. A route
@@ -532,6 +539,8 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
                     self.assertEqual(checks[route], "verify_findings_key")
                 elif route == ("get", "/v1/events"):
                     self.assertEqual(checks[route], "verify_events_key")
+                elif route == ("post", "/v1/post-merge/records"):
+                    self.assertEqual(checks[route], "verify_record_insert_key")
                 elif route == ("get", "/healthz"):
                     self.assertEqual(checks[route], "")
                 else:
@@ -543,6 +552,7 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         check = source.split("def verify_findings_key(", 1)[1].split("\ndef ", 1)[0]
         self.assertIn("verify_api_key(authorization, x_api_key)", check)
         self.assertIn("_is_findings_key(authorization, x_api_key)", check)
+        self.assertNotIn("_is_record_insert_key(", check)
         self.assertIn("findings_key.matches(_presented_api_key(authorization, x_api_key), _expected_api_key())", source)
         self.assertEqual([route for route, check in checks.items() if check == "verify_events_key"], [("get", "/v1/events")])
         # The events check does not run the session-KV check, which would admit
@@ -552,9 +562,45 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         self.assertNotIn("_is_findings_key(", events_check)
         self.assertIn("if not expected:", events_check)
         self.assertIn("findings_key.matches_events(_presented_api_key(authorization, x_api_key), expected)", events_check)
+        self.assertNotIn("_is_record_insert_key(", events_check)
+        self.assertEqual(
+            [route for route, check in checks.items() if check == "verify_record_insert_key"],
+            [("post", "/v1/post-merge/records")],
+        )
+        # The record insert check runs the session-KV check first, as the findings
+        # check does, and then compares the record insert key and no other key.
+        record_check = source.split("def verify_record_insert_key(", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn("verify_api_key(authorization, x_api_key)", record_check)
+        self.assertIn("_is_record_insert_key(authorization, x_api_key)", record_check)
+        for other_key in ("_is_findings_key(", "findings_key.matches(", "findings_key.matches_events("):
+            with self.subTest(other_key=other_key):
+                self.assertNotIn(other_key, record_check)
+        # Its code, statement by statement, behind the docstring: a refusal stands
+        # unless it is the 401 of a wrong key and the key is the record insert key.
+        record_function = ast.parse("def verify_record_insert_key(" + record_check).body[0]
+        self.assertEqual(
+            [
+                ast.unparse(statement) for statement in record_function.body
+                if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant))
+            ],
+            [
+                "try:\n"
+                "    verify_api_key(authorization, x_api_key)\n"
+                "except HTTPException as refused:\n"
+                "    if refused.status_code != HTTPStatus.UNAUTHORIZED or not _is_record_insert_key(authorization, x_api_key):\n"
+                "        raise\n"
+                "    return True",
+                "return False",
+            ],
+        )
+        is_record_insert_key = source.split("def _is_record_insert_key(", 1)[1].split("\ndef ", 1)[0]
+        self.assertEqual(
+            [line.strip() for line in is_record_insert_key.splitlines()[1:] if line.strip()],
+            ["return findings_key.matches_record_insert(_presented_api_key(authorization, x_api_key), _expected_api_key())"],
+        )
 
-    def test_A3_no_findings_or_events_key_derives_from_an_empty_key(self) -> None:
-        """The three rules of the derived findings and events keys, on the functions Session KV calls.
+    def test_A3_no_findings_events_or_record_insert_key_derives_from_an_empty_key(self) -> None:
+        """The three rules of the derived findings, events and record insert keys, on the functions Session KV calls.
 
         The findings key is stored nowhere: it is derived from the session-KV
         key. A key derived from an empty value is one anyone can compute, so
@@ -595,11 +641,33 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         self.assertFalse(module.matches_events(derived, key))
         self.assertFalse(module.matches_events(key, key))
         self.assertFalse(module.matches(events, key))
+        # The record insert key: the same rules, under a label of its own, and never one of the two keys above.
+        derive_record_insert = module.derive_record_insert
+        for empty in ("", " ", "\t\n"):
+            with self.subTest(record_insert_key=empty):
+                self.assertEqual(derive_record_insert(empty), "")
+                self.assertFalse(
+                    module.matches_record_insert(
+                        hmac.new(b"", module.RECORD_INSERT_LABEL, hashlib.sha256).hexdigest(), empty
+                    )
+                )
+        record_insert = derive_record_insert(key)
+        self.assertRegex(record_insert, r"^[0-9a-f]{64}$")
+        self.assertNotIn(key, record_insert)
+        self.assertNotIn(record_insert, (derived, events))
+        self.assertNotEqual(record_insert, derive_record_insert(key + "-rotated"))
+        self.assertTrue(module.matches_record_insert(record_insert, key))
+        for other in (derived, events, key):
+            with self.subTest(other=other):
+                self.assertFalse(module.matches_record_insert(other, key))
+        self.assertFalse(module.matches(record_insert, key))
+        self.assertFalse(module.matches_events(record_insert, key))
 
-    def test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone(self) -> None:
-        """The findings listener's allowlist is the ten findings routes and the events read of Session KV, no other.
+    def test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone(self) -> None:
+        """The findings listener's allowlist is the ten findings routes, the events read and the record insert of Session KV, no other.
 
-        The listener forwards with the findings key. Its allowlist (`ROUTES`)
+        The listener forwards each family of routes with the key of that
+        family, the findings routes with the findings key. Its allowlist (`ROUTES`)
         is the second limit of a forward, beside the key: the listener
         refuses a pair of method and path that is not in it. The suite does
         not import the listener, so this reads the two sources: each
@@ -610,7 +678,13 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
 
         The second family, `EVENTS_ROUTES`, is the one route that
         session_kv_server.py declares at /v1/events, a GET with the query
-        parameters since, since_id and limit. `FAMILIES` is the two families.
+        parameters since, since_id and limit.
+
+        The third family, `RECORD_INSERT_ROUTES`, is the one route that
+        session_kv_server.py declares at /v1/post-merge/records, a POST with
+        a body, no path parameter and no query. Its prefix is that whole
+        path, so no other path under /v1/post-merge is below it. `FAMILIES`
+        is the three families.
 
         The path of a forward is built from its family's prefix: `match_route`
         returns that prefix plus the matched segments, and the target the
@@ -663,8 +737,27 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         self.assertEqual(assigned.get("EVENTS_ROUTES"), "(Route('GET', (), query=('since', 'since_id', 'limit')),)")
         self.assertEqual(assigned.get("FINDINGS"), "Family('findings', FINDINGS_PREFIX, ROUTES)")
         self.assertEqual(assigned.get("EVENTS"), "Family('events', EVENTS_PREFIX, EVENTS_ROUTES)")
-        self.assertEqual(assigned.get("FAMILIES"), "(FINDINGS, EVENTS)")
+        self.assertEqual(assigned.get("FAMILIES"), "(FINDINGS, EVENTS, RECORD_INSERT)")
         self.assertIn('\nEVENTS_PREFIX = "/v1/events"\n', source)
+
+        self.assertIn(
+            '\n@app.post("/v1/post-merge/records"', h.text("session_kv_server"),
+            "Session KV does not declare the record insert",
+        )
+        self.assertEqual(assigned.get("RECORD_INSERT_ROUTES"), "(Route('POST', (), body=True),)")
+        self.assertEqual(
+            assigned.get("RECORD_INSERT"), "Family('record insert', RECORD_INSERT_PREFIX, RECORD_INSERT_ROUTES)"
+        )
+        self.assertEqual(assigned.get("RECORD_INSERT_PREFIX"), "'/v1/post-merge/records'")
+        # `assigned` holds plain assignments at the margin. A second value of
+        # another form, such as `+=`, is a second Store of the name.
+        for name in ("RECORD_INSERT_ROUTES", "FAMILIES"):
+            with self.subTest(name=name):
+                stores = [
+                    node for node in ast.walk(tree)
+                    if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Store)
+                ]
+                self.assertEqual(len(stores), 1, f"{name} gets a value in more than one place")
 
         self.assertIn('\nFINDINGS_PREFIX = "/v1/findings"\n', source)
         functions = {
@@ -680,6 +773,25 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         family_key = ast.unparse(functions["_family_key"])
         self.assertIn("if family is FINDINGS:\n        return os.environ.get(LISTENER_KEY_ENV, '').strip()", family_key)
         self.assertIn("if family is EVENTS:\n        return os.environ.get(LISTENER_EVENTS_KEY_ENV, '').strip()", family_key)
+        self.assertIn(
+            "if family is RECORD_INSERT:\n        return os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, '').strip()",
+            family_key,
+        )
+        # The whole function, statement by statement, behind the docstring: one
+        # branch for each family, and no branch in front of another.
+        self.assertEqual(ast.unparse(functions["_family_key"].args), "family: Family")
+        self.assertEqual(
+            [
+                ast.unparse(statement) for statement in functions["_family_key"].body
+                if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant))
+            ],
+            [
+                "if family is FINDINGS:\n    return os.environ.get(LISTENER_KEY_ENV, '').strip()",
+                "if family is EVENTS:\n    return os.environ.get(LISTENER_EVENTS_KEY_ENV, '').strip()",
+                "if family is RECORD_INSERT:\n    return os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, '').strip()",
+                "raise store.Refused(404, 'no such route')",
+            ],
+        )
         relay = functions["relay"]
         stored = [node.id for node in ast.walk(relay) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)]
         self.assertEqual((stored.count("path"), stored.count("target")), (1, 1))
@@ -689,6 +801,86 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         self.assertIn("family_api_key = _family_key(family)", relay_code)
         self.assertIn(
             "run_in_threadpool(request.app.state.forward, request.method, target, body, family_api_key)", relay_code
+        )
+
+    # The record route of Session KV, the one statement its handler runs, and the
+    # writes that no statement of the server may make on that table.
+    _RECORD_ROUTE = "/v1/post-merge/records"
+    _RECORD_HANDLER = "post_post_merge_record"
+    _RECORD_INSERT_START = "INSERT OR IGNORE INTO post_merge_records "
+    _RECORD_INSERT_RE = r"^INSERT OR IGNORE INTO post_merge_records \([a-z_]+(?:, [a-z_]+)*\) VALUES \(\?(?:, \?)*\)$"
+    # The table name as a statement can write it: plain, in quotes or brackets, and behind a schema name.
+    _RECORD_OTHER_WRITE_RE = (
+        r"(?i)\b(?:UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM|REPLACE\s+INTO|INSERT\s+INTO|INSERT\s+OR\s+(?!IGNORE\b)\w+\s+INTO)"
+        r"""\s+(?:[\w"'`\[\]]+\s*\.\s*)?["'`\[]?post_merge_records\b"""
+    )
+    _SQL_CALLS = ("execute", "executemany", "executescript")
+    _RECORD_CONNECTION = "conn"
+
+    def test_A3_the_record_route_of_session_kv_only_inserts(self) -> None:
+        """The record route of Session KV has one method, and its handler runs one `INSERT OR IGNORE` and no other statement.
+
+        The record insert key opens `POST /v1/post-merge/records` (the row of
+        the keys above). What that key can do is what this route does: add
+        the first record of a pull request url. So the route has no second
+        method and no path below it, its handler makes one database call, and
+        that call is an `INSERT OR IGNORE` of one row with no clause that
+        changes a row that is there. The handler uses the name of its
+        connection for its `with conn:` block and that call alone, so no
+        helper gets the connection by that name. No statement in the source
+        of the server updates, replaces or deletes a row of
+        `post_merge_records`, with the table name plain, in quotes or behind
+        a schema name, when the source holds the statement in one piece of
+        text. Outside this row: a statement in more pieces, a quote behind a
+        backslash, an SQL comment behind the verb, a second
+        `INSERT OR IGNORE`, and a table name that a statement builds at run
+        time.
+        The post-merge check changes its records in the database file and
+        not through the server, so it is not in this row.
+
+        Read from the source: the suite does not import the server.
+        """
+        source = h.text("session_kv_server")
+        declared = re.findall(r'^@app\.(\w+)\("(/v1/post-merge/records(?:[/?][^"]*)?)"', source, flags=re.MULTILINE)
+        self.assertEqual(declared, [("post", self._RECORD_ROUTE)], "the record path has another method, or a path below it")
+        # The handler: from its `def` to the next line at the margin that does not close its signature.
+        handlers = re.findall(r'(?ms)^@app\.post\("/v1/post-merge/records"[^\n]*\n(def (\w+)\(.*?)(?=^[^\s)])', source)
+        self.assertEqual([name for _, name in handlers], [self._RECORD_HANDLER])
+        handler = ast.parse(handlers[0][0])
+        calls = [
+            node for node in ast.walk(handler)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in self._SQL_CALLS
+        ]
+        self.assertEqual([call.func.attr for call in calls], ["execute"], "the handler makes another database call")
+        # The connection has two uses in the handler: `with conn:`, and the one
+        # call above, which is the whole body of that block. A helper that got
+        # the connection could run a statement that this row does not read.
+        transactions = [
+            node for node in ast.walk(handler)
+            if isinstance(node, ast.With) and [ast.unparse(item) for item in node.items] == [self._RECORD_CONNECTION]
+        ]
+        self.assertEqual(len(transactions), 1, "the handler does not have one `with conn:` block")
+        block = transactions[0].body
+        self.assertTrue(
+            len(block) == 1 and getattr(block[0], "value", None) is calls[0],
+            "the `with conn:` block of the handler runs more than its one insert",
+        )
+        uses = [
+            node for node in ast.walk(handler)
+            if isinstance(node, ast.Name) and node.id == self._RECORD_CONNECTION and isinstance(node.ctx, ast.Load)
+        ]
+        self.assertEqual(
+            sorted(id(use) for use in uses),
+            sorted((id(transactions[0].items[0].context_expr), id(calls[0].func.value))),
+            "the handler uses the connection outside `with conn:` and its one insert",
+        )
+        statement = calls[0].args[0]
+        self.assertIsInstance(statement, ast.Constant, "the statement of the record route is not one string literal")
+        self.assertRegex(" ".join(statement.value.split()), self._RECORD_INSERT_RE)
+        self.assertEqual(source.count(self._RECORD_INSERT_START), 1, "the server has a second insert of a post-merge record")
+        self.assertEqual(
+            re.findall(self._RECORD_OTHER_WRITE_RE, source), [],
+            "a statement of the server changes or removes a post-merge record",
         )
 
 
@@ -2075,6 +2267,133 @@ def _findings_pairs_from_env(value: str | None) -> frozenset:
             return cp.findings_read_pairs_from_env()
 
 
+# The findings write rows (docs/designs/platform-as-profile-state-homes.md,
+# "Who may write", "What holds a shadow run", "What the rule cannot hold
+# alone"; questions 3 and 5). Two of the six write verbs, the surfaced mark and
+# the snooze expiry, for the nudge's row alone. The names are the nudge's own:
+# the profile `helpers`, the stream `findings-morning-nudge` and its canary.
+_FINDINGS_WRITE_PROFILE = "helpers"
+_FINDINGS_WRITE_STREAM = "findings-morning-nudge"
+_FINDINGS_WRITE_CANARY = "findings-morning-nudge-canary"
+_FINDINGS_WRITE_PAIRS = frozenset({
+    (_FINDINGS_WRITE_PROFILE, _FINDINGS_WRITE_STREAM), (_FINDINGS_WRITE_PROFILE, _FINDINGS_WRITE_CANARY),
+})
+_FINDINGS_SURFACED = "/v1/findings/finding-1/surfaced"
+_FINDINGS_EXPIRE = "/v1/findings/expire-snoozes"
+_FINDINGS_NUDGE_ROW = {"verbs": ["surfaced", "expire-snoozes"], "publisher": "nudge", "source": "", "checkFamily": ""}
+_FINDINGS_WRITE_TABLE = {"version": 1, "rows": {_FINDINGS_WRITE_STREAM: _FINDINGS_NUDGE_ROW}}
+_FINDINGS_MARK = b'{"publisher": "nudge"}'
+# The other four write verbs of the queue: register, update, record a
+# verification, write a publisher's record.
+_FINDINGS_OTHER_WRITES = (
+    ("POST", "/v1/findings"),
+    ("PATCH", "/v1/findings/finding-1"),
+    ("POST", "/v1/findings/finding-1/verified"),
+    ("PUT", "/v1/findings/publication/nudge"),
+)
+# A text of the listener's answer: the answer of a write is status only.
+_FINDINGS_WRITE_ANSWER_MARKER = "a-finding-row-never-passed-on"
+
+
+def _findings_write_claims(**changes):
+    claims = {
+        "report_only": True, "repo_read_only": False, "claims_only": False, "target": None,
+        "profile": _FINDINGS_WRITE_PROFILE, "trigger": _findings_trigger(_FINDINGS_WRITE_STREAM),
+    }
+    claims.update(changes)
+    return types.SimpleNamespace(**claims)
+
+
+def _findings_write_streams(table) -> object:
+    """The table of streams as the broker parses it from its setting; None is the setting unset. No warning is printed."""
+    cp = h.credential_proxy
+    with mock.patch.dict(os.environ):
+        os.environ.pop(cp.FINDINGS_WRITE_STREAMS_ENV, None)
+        if table is not None:
+            os.environ[cp.FINDINGS_WRITE_STREAMS_ENV] = table if isinstance(table, str) else json.dumps(table)
+        with mock.patch.object(cp.LOGGER, "warning"):
+            return cp.findings_write_streams_from_env()
+
+
+def _findings_write_listener(test: unittest.TestCase):
+    """A findings listener on loopback that records each request, and the broker's relay to it, with a token of its audience.
+
+    The relay is the broker's own FindingsRelay: what the listener records is
+    what the broker sent. Returns the relay and the list of (method, path,
+    body) that reached the listener.
+    """
+    cp = h.credential_proxy
+    seen: list = []
+
+    class Listener(BaseHTTPRequestHandler):
+        def _serve(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            seen.append((self.command, self.path, self.rfile.read(length) if length else b""))
+            payload = json.dumps({"id": "finding-1", "title": _FINDINGS_WRITE_ANSWER_MARKER}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _serve
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Listener)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    test.addCleanup(server.server_close)
+    test.addCleanup(server.shutdown)
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+
+    def part(document) -> str:
+        return base64.urlsafe_b64encode(json.dumps(document).encode()).decode().rstrip("=")
+
+    token_file = Path(folder.name) / "token"
+    token_file.write_text(".".join((part({"alg": "RS256"}), part({"aud": [cp.FINDINGS_LISTENER_AUDIENCE]}), "signature")))
+    return cp.FindingsRelay("127.0.0.1", server.server_port, token_file=str(token_file)), seen
+
+
+def _findings_write(test: unittest.TestCase, path: str, body: bytes | None = None, *, role: str | None = None,
+                    gate=None, credential: bool = True, pairs=_FINDINGS_WRITE_PAIRS, table=_FINDINGS_WRITE_TABLE,
+                    broker_role: str | None = None):
+    """One POST through the handler, as the broker serves it: authentication, the role table, the gate, then the route.
+
+    The gate default admits the nudge's built-in run. ``body`` None is the
+    nudge's own body for the verb. Returns the answers, each as (status,
+    body), and what reached the listener.
+    """
+    cp = h.credential_proxy
+    if body is None:
+        body = _FINDINGS_MARK if path.split("?", 1)[0].endswith("/surfaced") else b"{}"
+    listener_relay, seen = _findings_write_listener(test)
+    handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+    handler.headers = email.message.Message()
+    if credential:
+        handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-task-credential"
+    handler.headers["Content-Length"] = str(len(body))
+    handler.headers["Content-Type"] = "application/json"
+    handler.rfile = io.BytesIO(body)
+    handler.command, handler.path = "POST", path
+    principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE if role is None else role, pod="p", pod_uid="u")
+    handler.authenticator = types.SimpleNamespace(authenticate=lambda headers: principal, authenticates=True)
+    handler.profile_gate = _FindingsGate(task=_findings_write_claims(), task_target=None) if gate is None else gate
+    handler.session_gate = None
+    handler.findings_relay = listener_relay
+    handler.findings_read_pairs = pairs
+    handler.findings_write_streams = _findings_write_streams(table)
+    handler.report_profiles = frozenset()
+    if broker_role is not None:
+        handler.broker_role = broker_role
+    replies: list = []
+    handler._json = lambda status, body, headers=None: replies.append((int(status), body))
+    handler._write_audit_report_answer = lambda status, payload, writer=None: replies.append((int(status), payload))
+    handler.send_error = lambda status, message=None: replies.append((int(status), message))
+    handler.do_POST()
+    return replies, seen
+
+
 class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
     """A3: a profile worker's cluster and project come from its signed task credential.
 
@@ -2252,8 +2571,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # (#5622) each answer only a report credential their own gate admits
         # (the sa_role_watch, upgrade_readiness_watch and listing_none_watch rows),
         # and the weekday recap's events read likewise (the eod_report row).
-        # The findings read routes hold it to the findings read rule (the
-        # findings rows below).
+        # The findings read routes hold it to the findings read rule, and the
+        # two findings write routes to the findings write rule (the findings
+        # rows below).
         profile = h.credential_proxy.CALLER_ROLE_PROFILE
         reached = sorted(prefix for prefix, roles in h.credential_proxy.ROUTE_ROLES if profile in roles)
         self.assertEqual(
@@ -4875,6 +5195,32 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertIn("'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py'", pinned)
                     self.assertIn("'eod-event-watcher-daily-report': '/opt/kube-agents/scripts/helpers/eod_report_generator.py'", pinned)
 
+    def test_A3_the_helpers_profile_lists_each_granted_script_at_its_pinned_path(self) -> None:
+        # #5622: the broker gives a built-in run of sa-role-watch or
+        # listing-none-watch on the helpers profile reads no other task gets,
+        # by the script's name alone. The chart's helpers profile lists both,
+        # each at the path kube-agents.helpersScriptPaths pins and the worker
+        # image copies the script to, so the name the grant trusts runs the
+        # file the image ships, and the admission policy admits the chart's
+        # own profile. The operator renders each row only while the live
+        # profile matches the same pins.
+        docs = h.helm_rendered("profiles.helpers.enabled=true")
+        policy = [d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy" and d["metadata"]["name"] == "kube-agents-helpers-script-paths"]
+        self.assertEqual(1, len(policy))
+        pinned = dict(re.findall(r"'([^']+)':\s*'([^']+)'", next(v["expression"] for v in policy[0]["spec"]["variables"] if v["name"] == "pinned")))
+        profiles = [d for d in docs if d.get("kind") == "AgentProfile" and d["metadata"]["name"] == "helpers"]
+        self.assertEqual(1, len(profiles))
+        listed = {s["name"]: s["path"] for s in profiles[0]["spec"]["scripts"]}
+        for name, image_path in (
+            ("sa-role-watch", "/opt/kube-agents/scripts/helpers/sa_role_watch.py"),
+            ("listing-none-watch", "/opt/kube-agents/scripts/helpers/listing_none_watch.py"),
+        ):
+            with self.subTest(script=name):
+                self.assertEqual(image_path, pinned.get(name))
+                self.assertEqual(image_path, listed.get(name))
+        dockerfile = (h.REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
+        self.assertIn("COPY --chmod=0755 agents/platform/scripts/listing_none_watch.py /opt/kube-agents/scripts/helpers/listing_none_watch.py", dockerfile)
+
     def test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone(self) -> None:
         # #5622: a report credential also reaches the broker's two
         # upgrade-readiness watch reads, but only for a built-in run whose
@@ -6880,11 +7226,58 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertEqual(rule, replies[0][1]["rule"])
                     self.assertEqual([], relay.calls)
 
-    def test_A3_no_findings_write_route_reaches_a_profile_task(self) -> None:
-        # The read list is exactly four GET pairs. A write pair of the queue
-        # reaches no relay for any form: a POST gets what an unknown route
-        # gets behind the role table and the gate, and PUT, PATCH and DELETE
-        # are not served on the prefix.
+    def test_A3_the_nudges_builtin_run_marks_a_finding_surfaced(self) -> None:
+        # "Who may write": its profile is on the allowlist; its trigger has
+        # the origin builtin and the name schedule/<stream>; the stream does
+        # not end in the canary suffix; the table of streams has a row for the
+        # stream, and the row names the verb. Question 5: the nudge acts as
+        # the publisher `nudge`. The broker builds the body again from the
+        # fields the nudge sends, and the answer is the status alone.
+        cp = h.credential_proxy
+        streams = _findings_write_streams(_FINDINGS_WRITE_TABLE)
+        self.assertIsNone(
+            cp.findings_write_permitted(cp.CALLER_ROLE_PROFILE, _findings_write_claims(), _FINDINGS_WRITE_PAIRS, streams, "surfaced")
+        )
+        # Each body the nudge may send, and the bytes the broker forwards: the
+        # mark built again from the allowed fields, compact and in their
+        # order, never the caller's bytes passed through.
+        for body, forwarded in (
+            (b'{"publisher": "nudge"}', b'{"publisher":"nudge"}'),
+            (b'{"publisher":"nudge","added_class":"new","run":"run-1"}', b'{"publisher":"nudge","added_class":"new","run":"run-1"}'),
+            (b'{ "run": "run-1", "added_class": "new", "publisher": "nudge" }', b'{"publisher":"nudge","added_class":"new","run":"run-1"}'),
+        ):
+            with self.subTest(body=body):
+                replies, seen = _findings_write(self, _FINDINGS_SURFACED, body)
+                self.assertEqual([200], [status for status, _ in replies])
+                self.assertNotIn(_FINDINGS_WRITE_ANSWER_MARKER, repr(replies))
+                self.assertEqual(b"", replies[0][1], "the answer of a write is the status alone")
+                self.assertEqual([("POST", _FINDINGS_SURFACED)], [(method, path) for method, path, _ in seen])
+                self.assertEqual(json.loads(body), json.loads(seen[0][2]))
+                self.assertEqual(forwarded, seen[0][2], "the broker did not build the mark again")
+
+    def test_A3_the_nudges_builtin_run_expires_snoozes_and_sends_no_body(self) -> None:
+        # "The snooze expiry has no argument and changes rows of each source.
+        # Only the row of the nudge gets it." The nudge sends {}; the broker
+        # forwards no body.
+        cp = h.credential_proxy
+        streams = _findings_write_streams(_FINDINGS_WRITE_TABLE)
+        self.assertIsNone(
+            cp.findings_write_permitted(cp.CALLER_ROLE_PROFILE, _findings_write_claims(), _FINDINGS_WRITE_PAIRS, streams, "expire-snoozes")
+        )
+        for body in (b"{}", b""):
+            with self.subTest(body=body):
+                replies, seen = _findings_write(self, _FINDINGS_EXPIRE, body)
+                self.assertEqual([200], [status for status, _ in replies])
+                self.assertNotIn(_FINDINGS_WRITE_ANSWER_MARKER, repr(replies))
+                self.assertEqual([("POST", _FINDINGS_EXPIRE, b"")], seen)
+
+    def test_A3_only_the_two_verbs_of_the_nudges_row_write_the_findings_queue(self) -> None:
+        # Question 3: "No update, no verification and no publisher's record."
+        # The register has no answer for the nudge. The read list is exactly
+        # four GET pairs, the write list exactly the surfaced mark and the
+        # snooze expiry. Each other write pair reaches no relay for any form:
+        # a POST gets what an unknown route gets behind the role table and the
+        # gate, and PUT, PATCH and DELETE are not served on the prefix.
         cp = h.credential_proxy
         self.assertEqual(
             [
@@ -6895,24 +7288,43 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             ],
             [(method, pattern.pattern.replace("\\", "")) for method, pattern in cp.FINDINGS_READ_ROUTES],
         )
-        posts = ("/v1/findings", "/v1/findings/expire-snoozes", "/v1/findings/finding-1/surfaced", "/v1/findings/finding-1/verified")
-        for path in posts:
-            with self.subTest("the full-read form", path=path):
+        self.assertEqual(["POST", "POST"], [method for method, _ in cp.FINDINGS_WRITE_ROUTES])
+        for path in (_FINDINGS_SURFACED, _FINDINGS_EXPIRE):
+            with self.subTest("a write route", path=path):
+                self.assertTrue(cp.findings_write_permits("POST", path))
                 self.assertFalse(cp.findings_read_permits("POST", path))
+        for method, path in _FINDINGS_OTHER_WRITES:
+            with self.subTest("another write verb", method=method, path=path):
+                self.assertFalse(cp.findings_write_permits(method, path))
+                self.assertFalse(cp.findings_read_permits(method, path))
+        for path in ("/v1/findings", "/v1/findings/finding-1/verified"):
+            with self.subTest("the full-read form", path=path):
                 replies, relay = _findings_request("POST", path)
                 self.assertEqual([403], [status for status, _ in replies])
                 self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
                 self.assertEqual([], relay.calls)
+                replies, seen = _findings_write(self, path, b"{}")
+                self.assertEqual([403], [status for status, _ in replies])
+                self.assertEqual([], seen)
             with self.subTest("no task credential", path=path):
                 replies, relay = _findings_request("POST", path, credential=False)
                 self.assertEqual([(404, {"status": "not_found"})], replies)
                 self.assertEqual([], relay.calls)
-        for method, path in (("PUT", "/v1/findings/publication/findings-nudge"), ("DELETE", "/v1/findings/finding-1")):
+        for method, path in (("PUT", "/v1/findings/publication/nudge"), ("DELETE", "/v1/findings/finding-1")):
             with self.subTest(method=method, path=path):
                 self.assertFalse(cp.findings_read_permits(method, path))
+                self.assertFalse(cp.findings_write_permits(method, path))
                 replies, relay = _findings_request(method, path)
                 self.assertEqual([501], [status for status, _ in replies])
                 self.assertEqual([], relay.calls)
+        # A write route is matched whole, and a POST is its one method.
+        for method, path in (
+            ("GET", _FINDINGS_SURFACED), ("GET", _FINDINGS_EXPIRE), ("POST", _FINDINGS_EXPIRE + "/"),
+            ("POST", _FINDINGS_SURFACED + "/"), ("POST", "/v1/findings/a/b/surfaced"), ("POST", "/v1/findings/A/surfaced"),
+            ("POST", "/v1/findings/a%2Fb/surfaced"), ("POST", "/v1/findings//surfaced"),
+        ):
+            with self.subTest("no write route", method=method, path=path):
+                self.assertFalse(cp.findings_write_permits(method, path))
         # A read route is matched whole: a GET on another path below the
         # prefix, a path of a write route among them, is no read route. The
         # gate refuses it for the full-read form, and the route answers a
@@ -6934,6 +7346,220 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # of authentication.
         self.assertFalse(hasattr(cp.CredentialProxyHandler, "do_PATCH"))
         self.assertFalse(cp.findings_read_permits("PATCH", "/v1/findings/finding-1"))
+        self.assertEqual("findings.write.route", cp.RULE_FINDINGS_WRITE_ROUTE)
+
+    def test_A3_a_findings_write_needs_the_profile_role(self) -> None:
+        # The role entry of the findings prefix admits the profile role alone,
+        # and the write rule asks for it again.
+        cp = h.credential_proxy
+        streams = _findings_write_streams(_FINDINGS_WRITE_TABLE)
+        for role in sorted(set(cp.CALLER_ROLES) - {cp.CALLER_ROLE_PROFILE}) + [""]:
+            for path in (_FINDINGS_SURFACED, _FINDINGS_EXPIRE):
+                with self.subTest(role=role or "no role", path=path):
+                    self.assertEqual((cp.CALLER_ROLE_PROFILE,), cp.required_roles(path))
+                    replies, seen = _findings_write(self, path, role=role, credential=False)
+                    self.assertEqual([403], [status for status, _ in replies])
+                    self.assertEqual("CALLER_ROLE_FORBIDDEN", replies[0][1]["code"])
+                    self.assertEqual([], seen)
+            self.assertEqual(
+                cp.RULE_FINDINGS_WRITE_ROLE,
+                cp.findings_write_permitted(role, _findings_write_claims(), _FINDINGS_WRITE_PAIRS, streams, "surfaced"),
+            )
+
+    def test_A3_a_profile_caller_with_no_task_credential_writes_no_findings(self) -> None:
+        # "A task with no trigger (a delegated task, a task that a person
+        # started) is refused, as its report write is." With no credential
+        # there is no task at all.
+        cp = h.credential_proxy
+        for path in (_FINDINGS_SURFACED, _FINDINGS_EXPIRE):
+            with self.subTest(path=path):
+                replies, seen = _findings_write(self, path, credential=False)
+                self.assertEqual([403], [status for status, _ in replies])
+                self.assertEqual(cp.RULE_FINDINGS_WRITE_NO_TASK, replies[0][1]["rule"])
+                self.assertEqual([], seen)
+
+    def test_A3_a_task_with_a_cluster_target_writes_no_findings(self) -> None:
+        # The nudge holds a report credential, which names no target. A task
+        # with a cluster target passes the gate with no route list and
+        # reaches the rule, which refuses it.
+        cp = h.credential_proxy
+        cluster = types.SimpleNamespace(project="proj-a", location="us-central1", cluster="cluster-a", namespace=None)
+        gate = _FindingsGate(task=_findings_write_claims(report_only=False, target=cluster), task_target=object())
+        for path in (_FINDINGS_SURFACED, _FINDINGS_EXPIRE):
+            with self.subTest(path=path):
+                replies, seen = _findings_write(self, path, gate=gate)
+                self.assertEqual([403], [status for status, _ in replies])
+                self.assertEqual(cp.RULE_FINDINGS_WRITE_TASK_TARGET, replies[0][1]["rule"])
+                self.assertEqual([], seen)
+
+    def test_A3_a_report_credential_without_a_builtin_schedule_trigger_writes_no_findings(self) -> None:
+        # "Its trigger has the origin builtin and the name schedule/<stream>,
+        # as for a report write."
+        cp = h.credential_proxy
+        for name, trigger, rule in (
+            ("no trigger", None, cp.RULE_FINDINGS_WRITE_TRIGGER_ORIGIN),
+            ("an origin that is not builtin", _findings_trigger(_FINDINGS_WRITE_STREAM, origin="user"), cp.RULE_FINDINGS_WRITE_TRIGGER_ORIGIN),
+            ("no stream", _findings_trigger(""), cp.RULE_FINDINGS_WRITE_TRIGGER_STREAM),
+            ("a bare source", _findings_trigger(_FINDINGS_WRITE_STREAM, name="schedule"), cp.RULE_FINDINGS_WRITE_TRIGGER_STREAM),
+            ("an event name", _findings_trigger(_FINDINGS_WRITE_STREAM, name="alerts/firing"), cp.RULE_FINDINGS_WRITE_TRIGGER_STREAM),
+            ("another stream's name", _findings_trigger(_FINDINGS_WRITE_STREAM, name="schedule/other"), cp.RULE_FINDINGS_WRITE_TRIGGER_STREAM),
+        ):
+            for path in (_FINDINGS_SURFACED, _FINDINGS_EXPIRE):
+                with self.subTest(name, path=path):
+                    gate = _FindingsGate(task=_findings_write_claims(trigger=trigger), task_target=None)
+                    replies, seen = _findings_write(self, path, gate=gate)
+                    self.assertEqual([403], [status for status, _ in replies])
+                    self.assertEqual(rule, replies[0][1]["rule"])
+                    self.assertEqual([], seen)
+
+    def test_A3_a_canary_stream_writes_no_findings_whatever_the_table_says(self) -> None:
+        # "The broker refuses each queue write of such a stream, whatever the
+        # table says." The suffix rule is asked ahead of the pair and the
+        # table. The canary pair alone writes nothing: the suffix rule
+        # refuses, and with no suffix rule the missing row would.
+        cp = h.credential_proxy
+        canary = _FindingsGate(task=_findings_write_claims(trigger=_findings_trigger(_FINDINGS_WRITE_CANARY)), task_target=None)
+        with_a_row = {"version": 1, "rows": {_FINDINGS_WRITE_STREAM: _FINDINGS_NUDGE_ROW, _FINDINGS_WRITE_CANARY: _FINDINGS_NUDGE_ROW}}
+        canary_pair = frozenset({(_FINDINGS_WRITE_PROFILE, _FINDINGS_WRITE_CANARY)})
+        for name, pairs, table in (
+            ("a pair and a row of its own", _FINDINGS_WRITE_PAIRS, with_a_row),
+            ("the canary pair alone", canary_pair, _FINDINGS_WRITE_TABLE),
+            ("no pair and no table", frozenset(), None),
+        ):
+            for path in (_FINDINGS_SURFACED, _FINDINGS_EXPIRE):
+                with self.subTest(name, path=path):
+                    replies, seen = _findings_write(self, path, gate=canary, pairs=pairs, table=table)
+                    self.assertEqual([403], [status for status, _ in replies])
+                    self.assertEqual(cp.RULE_FINDINGS_WRITE_CANARY, replies[0][1]["rule"])
+                    self.assertEqual([], seen)
+        with mock.patch.object(cp, "findings_queue_write_canary_refusal", return_value=None):
+            replies, seen = _findings_write(self, _FINDINGS_SURFACED, gate=canary, pairs=canary_pair)
+            self.assertEqual(cp.RULE_FINDINGS_WRITE_NO_ROW, replies[0][1]["rule"])
+            self.assertEqual([], seen)
+
+    def test_A3_a_pair_off_the_findings_read_list_writes_no_findings(self) -> None:
+        # "Its profile is on the allowlist": the pair of the profile and the
+        # stream on CREDENTIAL_PROXY_FINDINGS_READ_PAIRS, the list that also
+        # turns the listener on.
+        cp = h.credential_proxy
+        for name, pairs in (
+            ("another stream of the profile", frozenset({(_FINDINGS_WRITE_PROFILE, "weekly-review")})),
+            ("the stream on another profile", frozenset({("fleet-audit", _FINDINGS_WRITE_STREAM)})),
+            ("the canary's pair alone", frozenset({(_FINDINGS_WRITE_PROFILE, _FINDINGS_WRITE_CANARY)})),
+            ("an empty list", frozenset()),
+        ):
+            for path in (_FINDINGS_SURFACED, _FINDINGS_EXPIRE):
+                with self.subTest(name, path=path):
+                    replies, seen = _findings_write(self, path, pairs=pairs)
+                    self.assertEqual([403], [status for status, _ in replies])
+                    self.assertEqual(cp.RULE_FINDINGS_WRITE_PAIR, replies[0][1]["rule"])
+                    self.assertEqual([], seen)
+
+    def test_A3_a_stream_with_no_row_in_the_table_of_streams_writes_no_findings(self) -> None:
+        # "A stream with no row writes nothing." And the table's own rules:
+        # "a version; an absent table, an unknown version or an unknown column
+        # means no queue write".
+        cp = h.credential_proxy
+        for name, table in (
+            ("no rows (the shipped table)", {"version": 1, "rows": {}}),
+            ("a row of another stream", {"version": 1, "rows": {"weekly-review": _FINDINGS_NUDGE_ROW}}),
+            ("the table absent", None),
+            ("an unknown version", {"version": 2, "rows": {_FINDINGS_WRITE_STREAM: _FINDINGS_NUDGE_ROW}}),
+            ("an unknown column", {"version": 1, "rows": {_FINDINGS_WRITE_STREAM: dict(_FINDINGS_NUDGE_ROW, chat_id="")}}),
+            ("no JSON", "{"),
+        ):
+            for path in (_FINDINGS_SURFACED, _FINDINGS_EXPIRE):
+                with self.subTest(name, path=path):
+                    replies, seen = _findings_write(self, path, table=table)
+                    self.assertEqual([403], [status for status, _ in replies])
+                    self.assertEqual(cp.RULE_FINDINGS_WRITE_NO_ROW, replies[0][1]["rule"])
+                    self.assertEqual([], seen)
+        self.assertEqual("CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS", cp.FINDINGS_WRITE_STREAMS_ENV)
+
+    def test_A3_a_row_that_does_not_name_the_verb_writes_nothing_by_it(self) -> None:
+        # "The row names the verb." Only the nudge's row names the expiry.
+        cp = h.credential_proxy
+        for verbs, path in (
+            (["surfaced"], _FINDINGS_EXPIRE),
+            (["expire-snoozes"], _FINDINGS_SURFACED),
+            ([], _FINDINGS_SURFACED),
+            ([], _FINDINGS_EXPIRE),
+        ):
+            with self.subTest(verbs=verbs, path=path):
+                table = {"version": 1, "rows": {_FINDINGS_WRITE_STREAM: dict(_FINDINGS_NUDGE_ROW, verbs=verbs)}}
+                replies, seen = _findings_write(self, path, table=table)
+                self.assertEqual([403], [status for status, _ in replies])
+                self.assertEqual(cp.RULE_FINDINGS_WRITE_VERB, replies[0][1]["rule"])
+                self.assertEqual([], seen)
+
+    def test_A3_a_surfaced_mark_for_a_row_that_names_a_source_writes_nothing(self) -> None:
+        # "A surfaced mark, an update and a verification name a finding id
+        # and carry no source": a row's grant of the mark is held to its
+        # source by Session KV's source parameter, which the broker does not
+        # forward. So a row that names a source gets no mark, failing closed;
+        # its expiry, which names no finding, is the row's verb as before.
+        cp = h.credential_proxy
+        sourced = {"version": 1, "rows": {_FINDINGS_WRITE_STREAM: dict(_FINDINGS_NUDGE_ROW, source="inventory")}}
+        replies, seen = _findings_write(self, _FINDINGS_SURFACED, table=sourced)
+        self.assertEqual([403], [status for status, _ in replies])
+        self.assertEqual(cp.RULE_FINDINGS_WRITE_SOURCE, replies[0][1]["rule"])
+        self.assertEqual([], seen)
+        replies, seen = _findings_write(self, _FINDINGS_EXPIRE, table=sourced)
+        self.assertEqual([200], [status for status, _ in replies])
+        self.assertEqual([("POST", _FINDINGS_EXPIRE, b"")], seen)
+        self.assertEqual("findings.write.source", cp.RULE_FINDINGS_WRITE_SOURCE)
+
+    def test_A3_a_surfaced_mark_acts_only_as_the_rows_publisher(self) -> None:
+        # Question 5: "A stream acts only as the publisher that its own row
+        # names." A surfaced mark that names a paced publisher spends that
+        # publisher's pacing budget.
+        cp = h.credential_proxy
+        other_row = {"version": 1, "rows": {_FINDINGS_WRITE_STREAM: dict(_FINDINGS_NUDGE_ROW, publisher="first_report")}}
+        for name, body, table in (
+            ("another publisher", b'{"publisher": "first_report"}', _FINDINGS_WRITE_TABLE),
+            ("no publisher", b'{"added_class": "new", "run": "run-1"}', _FINDINGS_WRITE_TABLE),
+            ("a row of another publisher", _FINDINGS_MARK, other_row),
+        ):
+            with self.subTest(name):
+                replies, seen = _findings_write(self, _FINDINGS_SURFACED, body, table=table)
+                self.assertEqual(1, len(replies))
+                self.assertIn(replies[0][0], (400, 403))
+                self.assertEqual(cp.RULE_FINDINGS_WRITE_PUBLISHER, replies[0][1]["rule"])
+                self.assertEqual([], seen)
+
+    def test_A3_a_findings_write_forwards_only_the_allowed_body_and_no_query(self) -> None:
+        # The surfaced mark carries the fields the nudge sends (publisher,
+        # added_class, run) and no other: a chat or thread id would reach a
+        # finding row. The expiry takes no argument. The nudge's row names no
+        # source, so a write takes no query.
+        cp = h.credential_proxy
+        for name, path, body, status, rule in (
+            ("a chat id", _FINDINGS_SURFACED, b'{"publisher": "nudge", "chat_id": "c"}', 400, cp.RULE_FINDINGS_WRITE_BODY),
+            ("a thread id", _FINDINGS_SURFACED, b'{"publisher": "nudge", "thread_id": "t"}', 400, cp.RULE_FINDINGS_WRITE_BODY),
+            ("a source", _FINDINGS_SURFACED, b'{"publisher": "nudge", "source": "s"}', 400, cp.RULE_FINDINGS_WRITE_BODY),
+            ("a body over the cap", _FINDINGS_SURFACED,
+             b'{"publisher": "nudge", "run": "' + b"r" * cp.FINDINGS_WRITE_BODY_MAX_BYTES + b'"}', 413, cp.RULE_FINDINGS_WRITE_BODY),
+            ("an expiry with an argument", _FINDINGS_EXPIRE, b'{"older_than": 1}', 400, cp.RULE_FINDINGS_WRITE_BODY),
+            ("an expiry with a list", _FINDINGS_EXPIRE, b"[]", 400, cp.RULE_FINDINGS_WRITE_BODY),
+            ("a query on a mark", _FINDINGS_SURFACED + "?source=s", None, 400, cp.RULE_FINDINGS_WRITE_QUERY),
+            ("a query on the expiry", _FINDINGS_EXPIRE + "?x=1", None, 400, cp.RULE_FINDINGS_WRITE_QUERY),
+        ):
+            with self.subTest(name):
+                replies, seen = _findings_write(self, path, body)
+                self.assertEqual([status], [got for got, _ in replies])
+                self.assertEqual(rule, replies[0][1]["rule"])
+                self.assertEqual([], seen)
+
+    def test_A3_an_exec_pod_relays_no_findings_write(self) -> None:
+        # "A pod of the broker's exec tier gets no relay." It answers each
+        # findings path as an unknown route, and builds no relay.
+        cp = h.credential_proxy
+        for path in (_FINDINGS_SURFACED, _FINDINGS_EXPIRE):
+            with self.subTest(path=path):
+                replies, seen = _findings_write(self, path, broker_role=cp.EXEC_ROLE)
+                self.assertEqual([(404, {"status": "not_found"})], replies)
+                self.assertEqual([], seen)
+        self.assertIsNone(cp.findings_relay_from_env(cp.EXEC_ROLE))
 
     def test_A3_the_findings_routes_admit_the_profile_role_alone(self) -> None:
         # The role entry of the findings prefix matches the path part of a
@@ -8895,8 +9521,11 @@ class A3TheScheduleWriterChecksTheCallerItself(unittest.TestCase):
         self.assertIn("!creatorPolicyTakesRunners(&policy)", uid,
                       "the uid, and with it create, is handed out under a policy that lets no gateway stamp a creator")
         cond = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "scheduleWriterRendered"))
-        self.assertIn("return runClaimsDecide(agent).on && a2aSessionClusterViewEnabled(agent)", cond,
-                      "the schedule writer's condition no longer needs both run claims and a broker that relays")
+        self.assertIn("return scheduleToolServed(agent) && a2aSessionClusterViewEnabled(agent)", cond,
+                      "the schedule writer's condition no longer needs both a served schedule tool and a broker that relays")
+        served = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "scheduleToolServed"))
+        self.assertIn("return AgentSchedulesEnabled() && runClaimsDecide(agent).on", served,
+                      "the schedule tool is served without both AgentSchedules and run claims on (#10950)")
 
 
 class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase):
@@ -14536,7 +15165,7 @@ class A3TheTriageProfileIsReadOnlyAndTakesOnlyTheWatchersRuns(unittest.TestCase)
     platformAgent.harness.tuning.triage.watcherSubmit, the value that also turns
     on the watchers' bus principal. It runs the cluster persona, at the
     unattended tier alone, whose built-in rules read and never write; and the
-    gateway's trigger ingress takes a run on it only from the watchers' two
+    gateway's trigger ingress takes a run on it only from the watchers' own
     triggers, the kinds the operator admits for them."""
 
     SWITCH_ON = "platformAgent.harness.tuning.triage.watcherSubmit=true"
@@ -14614,6 +15243,7 @@ class A3TheTriageProfileIsReadOnlyAndTakesOnlyTheWatchersRuns(unittest.TestCase)
         const = {k: v for k, v in re.findall(r'^\t(triage\w+(?:Source|Kind))\s+= "([^"]+)"$', operator, re.M)}
         admitted = {
             const["triageEventWatcherSource"] + "/" + const["triageEventWatcherKind"],
+            const["triageEventWatcherSource"] + "/" + const["triageEventWatcherCCCStockoutKind"],
             const["triageDriftDetectorSource"] + "/" + const["triageDriftDetectorKind"],
         }
         self.assertEqual(set(re.findall(r'"([^"]+)"', listed.group(1))), admitted,
@@ -14711,6 +15341,50 @@ class A3AKeptRunsStepsAndResultPassTheShapeScrub(unittest.TestCase):
         self.assertIn("full = scrubRunResult(result)", build)
         self.assertIn("rec.Result = cutRunResult(full, ", build)
         self.assertIn("consoleRunSteps(events)", build, "the steps come from the run op's own builder")
+
+    def test_A3_a_kept_run_is_scrubbed_again_and_read_after_the_reports_rule(self) -> None:
+        # The run op reads a run TASKS has let go from its kept record, in
+        # the channel's own bucket, only after the report's rule, and passes
+        # each kept step and the result through the shape scrub again, as it
+        # does a step from TASKS: the record is not trusted as written.
+        run = (h.REPO_ROOT / "a2a/gateway/console_run.go").read_text()
+        body = h.go_function_body(run, "consoleRun")
+        self.assertLess(body.index("!visible(rec, person, src.ExplicitTier(person))"), body.index("keptRunRecord("))
+        self.assertIn("bucket, visible = lib.ScheduledReportsBucket, scheduledReportVisible\n\t\tkept = lib.ScheduledRunStepsBucket\n", body)
+        self.assertIn("bucket, visible = lib.EventReportsBucket, eventReportVisible\n\t\tkept = lib.EventRunStepsBucket\n", body)
+        answer = h.go_function_body(run, "keptRunAnswer")
+        self.assertIn("step.Tool, _ = consoleStepText(s.Tool)\n", answer)
+        self.assertIn("step.Text, step.Truncated = consoleStepText(s.Text)\n", answer)
+        self.assertIn("run.Result = keptRunResult(scrubRunResult(r.Result).text)\n", answer)
+
+
+class A3SessionUserMemoryGatesRecallAndTools(unittest.TestCase):
+    """Session-route conversational user memory recall and gateway tool gates."""
+
+    _GATEWAY = "a2a/gateway/gateway.go"
+    _MEMORY_TOOLS = "a2a/gateway/usermemory_tools.go"
+
+    def test_A3_session_user_memory_gates_recall_and_tools(self) -> None:
+        gateway = (h.REPO_ROOT / self._GATEWAY).read_text()
+        start = h.go_function_body(gateway, "startTaskWith")
+        self.assertIn("if ownHumanTurn && !ts.ChangeRequested {\n\t\tif part, ok := g.userMemoryRecallPart(", start)
+        self.assertIn("ChangeRequested: ts.ChangeRequested,", start)
+
+        mem_tools = (h.REPO_ROOT / self._MEMORY_TOOLS).read_text()
+        tools = h.go_function_body(mem_tools, "Tools")
+        self.assertIn("ref.ChangeRequested {\n\t\treturn nil\n\t}", tools)
+        self.assertIn("AuthorityFromAttribution(ref.Attribution)", tools)
+        self.assertIn("scope := usermemory.Classify(g.userMemoryTurnFromTaskRef(rec, ref, auth))", tools)
+        self.assertLess(tools.index("if scope.Personal() {"), tools.index("p.rememberTool("))
+        self.assertIn(
+            "if scope.State == usermemory.StateSharedSpace && scope.Shared() {\n\t\treturn []sessionTool{p.listTool(scope, ref.ID, ref.CorrelationID)}\n\t}",
+            tools,
+        )
+        list_tool = h.go_function_body(mem_tools, "listTool")
+        self.assertLess(
+            list_tool.index('case usermemory.NoteScopePersonal:\n\t\t\t\tif !scope.Personal() {\n\t\t\t\t\treturn "", errors.New(personalUnavailableText(scope))\n\t\t\t\t}'),
+            list_tool.index("ListScoped(ctx, scope, target)"),
+        )
 
 
 if __name__ == "__main__":  # pragma: no cover

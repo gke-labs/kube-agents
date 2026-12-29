@@ -614,8 +614,12 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-queue-write-unreadable-stream",
         "agents/platform/scripts/credential_proxy.py",
-        ("        or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n",
-         "        or not stream\n"),
+        ("        or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n"
+         "        or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX\n"
+         "        or not isinstance(bound, str)\n",
+         "        or not stream\n"
+         "        or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX\n"
+         "        or not isinstance(bound, str)\n"),
         "test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream",
         "pass each stream that is not empty to the suffix check, "
         "trusting the verifier to have held the name to a label",
@@ -1990,7 +1994,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-credential-any-route",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not report_listing_none_watch_permits(task, self.command, self.path) and not report_eod_report_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
+        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not findings_write_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not report_listing_none_watch_permits(task, self.command, self.path) and not report_eod_report_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
          "        if False:\n"),
         "test_A3_a_report_credential_reaches_the_audit_report_routes_alone",
         "let a report credential reach every route, since a fleet audit only "
@@ -2221,6 +2225,17 @@ MUTATIONS: list[Mutation] = [
         "leave the watch's entry unpinned until the image ships the script -- "
         "until a helpers entry by that name points at any file and still "
         "reaches the broker's listing",
+    ),
+    Mutation(
+        "A3-listing-none-watch-profile-entry-off-its-pin",
+        "charts/kube-agents/templates/profiles.yaml",
+        ('      path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "listing-none-watch" }}\n',
+         "      path: /opt/kube-agents/scripts/helpers/listing_none_watch_row.py\n"),
+        "test_A3_the_helpers_profile_lists_each_granted_script_at_its_pinned_path",
+        "name the profile's entry by the _row.py convention the other helper "
+        "ports use, since the profile is the chart's own -- until the entry "
+        "the broker's listing grant trusts runs a file the image never vetted, "
+        "or the admission policy refuses the chart's own helpers profile",
     ),
     Mutation(
         "A3-listing-none-watch-switch-ignored",
@@ -2873,6 +2888,15 @@ MUTATIONS: list[Mutation] = [
         "would refuse",
     ),
     Mutation(
+        "A3-schedule-tool-served-with-agentschedules-off",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\treturn AgentSchedulesEnabled() && runClaimsDecide(agent).on\n",
+         "\treturn runClaimsDecide(agent).on\n"),
+        "test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer",
+        "offer the schedule tool and hand the gateway its key with "
+        "AgentSchedules off -- a tool the gateway can only refuse",
+    ),
+    Mutation(
         "A3-schedule-writer-ignores-revocation",
         "a2a/gateway/schedule_writer.go",
         ("\t\tif cred := rec.Tasks[i].SessionCredential; cred == nil || cred.ID != c.ID {\n",
@@ -3354,6 +3378,40 @@ MUTATIONS: list[Mutation] = [
         "test_A3_project_memory_lives_in_its_own_bank",
         "trust Hindsight's answer not to carry source or repo keys -- a shared "
         "hit then passes as a project one",
+    ),
+    Mutation(
+        "A3-user-memory-recall-on-write-permit",
+        "a2a/gateway/gateway.go",
+        ("\tif ownHumanTurn && !ts.ChangeRequested {\n", "\tif ownHumanTurn {\n"),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "recall conversational memory on write-permit / confirmed-change turns "
+        "-- untrusted memory notes then ride alongside a write-authorized turn",
+    ),
+    Mutation(
+        "A3-user-memory-tools-allows-write-permit",
+        "a2a/gateway/usermemory_tools.go",
+        ("\t\tref.ChangeRequested {\n\t\treturn nil\n\t}\n", "\t\tfalse {\n\t\treturn nil\n\t}\n"),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "skip the write-permit check in memory provider Tools -- "
+        "confirmed-change turns could then project and run memory tools",
+    ),
+    Mutation(
+        "A3-user-memory-tools-projects-writes-on-shared",
+        "a2a/gateway/usermemory_tools.go",
+        ("\tif scope.State == usermemory.StateSharedSpace && scope.Shared() {\n\t\treturn []sessionTool{p.listTool(scope, ref.ID, ref.CorrelationID)}\n\t}\n",
+         "\tif scope.State == usermemory.StateSharedSpace && scope.Shared() {\n\t\treturn []sessionTool{p.listTool(scope, ref.ID, ref.CorrelationID), p.rememberTool(scope, ref.ID, ref.CorrelationID)}\n\t}\n"),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "project remember on shared-space turns -- shared conversations must "
+        "expose only read-only list_memories",
+    ),
+    Mutation(
+        "A3-user-memory-tools-list-allows-personal-on-shared",
+        "a2a/gateway/usermemory_tools.go",
+        ('\t\t\tcase usermemory.NoteScopePersonal:\n\t\t\t\tif !scope.Personal() {\n\t\t\t\t\treturn "", errors.New(personalUnavailableText(scope))\n\t\t\t\t}\n',
+         '\t\t\tcase usermemory.NoteScopePersonal:\n\t\t\t\tif false {\n\t\t\t\t\treturn "", errors.New(personalUnavailableText(scope))\n\t\t\t\t}\n'),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "skip personal-scope verification in list_memories -- a shared-space "
+        "turn could then request personal notes",
     ),
     Mutation(
         "A3-app-exports-second-service",
@@ -3943,8 +4001,10 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-with-a-target",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if getattr(task, \"report_only\", False) is not True or getattr(task, \"target\", True) is not None:\n",
-         "    if getattr(task, \"report_only\", False) is not True:\n"),
+        ("    if getattr(task, \"report_only\", False) is not True or getattr(task, \"target\", True) is not None:\n"
+         "        return RULE_FINDINGS_TASK_TARGET\n",
+         "    if getattr(task, \"report_only\", False) is not True:\n"
+         "        return RULE_FINDINGS_TASK_TARGET\n"),
         "test_A3_a_project_target_reads_no_findings",
         "leave the target to the verifier, since a report credential names "
         "none today -- claims with a target that say report then keep the "
@@ -3953,8 +4013,10 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-without-a-report-credential",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if getattr(task, \"report_only\", False) is not True or getattr(task, \"target\", True) is not None:\n",
-         "    if getattr(task, \"target\", True) is not None:\n"),
+        ("    if getattr(task, \"report_only\", False) is not True or getattr(task, \"target\", True) is not None:\n"
+         "        return RULE_FINDINGS_TASK_TARGET\n",
+         "    if getattr(task, \"target\", True) is not None:\n"
+         "        return RULE_FINDINGS_TASK_TARGET\n"),
         "test_A3_a_project_target_reads_no_findings",
         "ask only for no target, since a task with no target is a scheduled "
         "run -- each other credential form with no target then gets the full "
@@ -3963,8 +4025,10 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-with-no-target-field",
         "agents/platform/scripts/credential_proxy.py",
-        ("getattr(task, \"target\", True) is not None:\n",
-         "getattr(task, \"target\", None) is not None:\n"),
+        ("getattr(task, \"target\", True) is not None:\n"
+         "        return RULE_FINDINGS_TASK_TARGET\n",
+         "getattr(task, \"target\", None) is not None:\n"
+         "        return RULE_FINDINGS_TASK_TARGET\n"),
         "test_A3_a_project_target_reads_no_findings",
         "read claims that have no target field as claims with no target -- a "
         "claim that the rule cannot read is then defaulted, and not refused",
@@ -3992,8 +4056,10 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-by-the-profile-of-the-pair",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n",
-         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist}:\n"),
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n"
+         "        return RULE_FINDINGS_PROFILE\n",
+         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist}:\n"
+         "        return RULE_FINDINGS_PROFILE\n"),
         "test_A3_a_listed_profile_on_another_stream_reads_no_findings",
         "ask only for the profile of an entry, as the list of plain profile "
         "names did -- each other built-in schedule of a listed profile, the "
@@ -4002,8 +4068,10 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-by-the-stream-of-the-pair",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n",
-         "    if not isinstance(profile, str) or not profile or stream not in {listed for _, listed in allowlist}:\n"),
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n"
+         "        return RULE_FINDINGS_PROFILE\n",
+         "    if not isinstance(profile, str) or not profile or stream not in {listed for _, listed in allowlist}:\n"
+         "        return RULE_FINDINGS_PROFILE\n"),
         "test_A3_a_profile_off_the_findings_read_list_reads_no_findings",
         "ask only for the stream of an entry, since a stream is the name of "
         "one built-in schedule -- a run with that stream on a profile that "
@@ -4012,8 +4080,10 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-by-the-two-parts-apart",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n",
-         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist} or stream not in {listed for _, listed in allowlist}:\n"),
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n"
+         "        return RULE_FINDINGS_PROFILE\n",
+         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist} or stream not in {listed for _, listed in allowlist}:\n"
+         "        return RULE_FINDINGS_PROFILE\n"),
         "test_A3_a_listed_profile_on_another_stream_reads_no_findings",
         "ask for the profile in one entry and for the stream in one entry, "
         "each alone -- a listed profile then reads on the stream that the "
@@ -4054,7 +4124,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         ("    (\"GET\", re.compile(re.escape(FINDINGS_LIST_ROUTE))),\n",
          "    (\"GET\", re.compile(re.escape(FINDINGS_LIST_ROUTE))),\n    (\"POST\", re.compile(re.escape(FINDINGS_LIST_ROUTE))),\n"),
-        "test_A3_no_findings_write_route_reaches_a_profile_task",
+        "test_A3_only_the_two_verbs_of_the_nudges_row_write_the_findings_queue",
         "add the register route to the list, since the listener serves it -- "
         "the read list then holds a write pair, with no write rule and no "
         "table of streams",
@@ -4064,10 +4134,297 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         ("pattern.fullmatch(part) for allowed, pattern in FINDINGS_READ_ROUTES",
          "pattern.match(part) for allowed, pattern in FINDINGS_READ_ROUTES"),
-        "test_A3_no_findings_write_route_reaches_a_profile_task",
+        "test_A3_only_the_two_verbs_of_the_nudges_row_write_the_findings_queue",
         "match a read route by the start of the path part -- each path below "
         "the prefix then passes the gate and the route check as the list "
         "route, a path of a write route among them",
+    ),
+    # The findings write (docs/designs/platform-as-profile-state-homes.md,
+    # "Who may write"): the surfaced mark and the snooze expiry, for the
+    # nudge's row alone. One mutation per condition of a write row.
+    Mutation(
+        "A3-findings-write-stopped-at-the-gate",
+        "agents/platform/scripts/credential_proxy.py",
+        (" and not findings_write_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path)",
+         " and not report_vcs_read_permits(task, self.command, self.path)"),
+        "test_A3_the_nudges_builtin_run_marks_a_finding_surfaced",
+        "hold a report credential to the store and the read routes again -- "
+        "the nudge's built-in run then marks nothing surfaced",
+    ),
+    Mutation(
+        "A3-findings-write-mark-drops-the-addition",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    mark = {name: parsed[name] for name in FINDINGS_SURFACED_FIELDS if name in parsed}\n",
+         "    mark = {FINDINGS_SURFACED_PUBLISHER_FIELD: publisher}\n"),
+        "test_A3_the_nudges_builtin_run_marks_a_finding_surfaced",
+        "build the mark from its publisher alone, since that is the field the "
+        "rule reads -- an addition's class and run then never reach the row",
+    ),
+    Mutation(
+        "A3-findings-write-mark-forwards-the-callers-bytes",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    return json.dumps(mark, separators=(\",\", \":\"), ensure_ascii=False).encode(\"utf-8\"), None\n",
+         "    return raw, None\n"),
+        "test_A3_the_nudges_builtin_run_marks_a_finding_surfaced",
+        "pass a mark that passed every check on as the caller sent it, since "
+        "its fields are the allowed ones -- the listener then parses the "
+        "caller's bytes rather than a body the broker built",
+    ),
+    Mutation(
+        "A3-findings-write-expiry-forwards-the-callers-body",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if parsed != {} or not isinstance(parsed, dict):\n            return None, RULE_FINDINGS_WRITE_BODY\n        return None, None\n",
+         "        if parsed != {} or not isinstance(parsed, dict):\n            return None, RULE_FINDINGS_WRITE_BODY\n        return raw, None\n"),
+        "test_A3_the_nudges_builtin_run_expires_snoozes_and_sends_no_body",
+        "pass the expiry's empty object on as the caller sent it, since it is "
+        "empty -- the broker then forwards a body of the caller's on a route "
+        "that takes none",
+    ),
+    Mutation(
+        "A3-findings-write-register-on-the-expiry-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    (\"POST\", re.compile(re.escape(FINDINGS_EXPIRE_SNOOZES_ROUTE))),\n",
+         "    (\"POST\", re.compile(re.escape(FINDINGS_PREFIX) + \"(?:/expire-snoozes)?\")),\n"),
+        "test_A3_only_the_two_verbs_of_the_nudges_row_write_the_findings_queue",
+        "make the expiry's segment optional, so the route reads as the queue's "
+        "own -- a register then passes as a snooze expiry",
+    ),
+    Mutation(
+        "A3-findings-write-verification-on-the-mark-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("/{_FINDINGS_ID}/{FINDINGS_SURFACED_SEGMENT}\")),\n",
+         "/{_FINDINGS_ID}/(?:{FINDINGS_SURFACED_SEGMENT}|verified)\")),\n"),
+        "test_A3_only_the_two_verbs_of_the_nudges_row_write_the_findings_queue",
+        "admit the verification on the mark's route, since both mark one "
+        "finding -- the nudge then records a verification it never made",
+    ),
+    Mutation(
+        "A3-findings-write-update-as-a-mark",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if method == allowed and pattern.fullmatch(part):\n            return verb\n",
+         "        if method in (allowed, \"PATCH\") and (pattern.fullmatch(part) or pattern.fullmatch(part + \"/surfaced\")):\n            return verb\n"),
+        "test_A3_only_the_two_verbs_of_the_nudges_row_write_the_findings_queue",
+        "take an update of one finding as its surfaced mark, since the "
+        "listener's update can set the same field -- the nudge then updates "
+        "any field of any finding",
+    ),
+    Mutation(
+        "A3-findings-write-publisher-record-as-a-write",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if method == allowed and pattern.fullmatch(part):\n            return verb\n",
+         "        if method in (allowed, \"PUT\") and (pattern.fullmatch(part) or part.startswith(FINDINGS_PUBLICATION_ROUTE + \"/\")):\n            return verb\n"),
+        "test_A3_only_the_two_verbs_of_the_nudges_row_write_the_findings_queue",
+        "let the nudge write its publisher's record, since it acts as that "
+        "publisher -- it then sets its own pacing budget",
+    ),
+    Mutation(
+        "A3-findings-write-any-role",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if role != CALLER_ROLE_PROFILE:\n        return RULE_FINDINGS_WRITE_ROLE\n",
+         "    if False:\n        return RULE_FINDINGS_WRITE_ROLE\n"),
+        "test_A3_a_findings_write_needs_the_profile_role",
+        "leave the role to the role table, which already admits the profile "
+        "role alone on the prefix -- the rule then admits any role a table "
+        "change lets through",
+    ),
+    Mutation(
+        "A3-findings-write-with-no-task",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if task is None:\n        return RULE_FINDINGS_WRITE_NO_TASK\n",
+         "    if False:\n        return RULE_FINDINGS_WRITE_NO_TASK\n"),
+        "test_A3_a_profile_caller_with_no_task_credential_writes_no_findings",
+        "drop the no-task check, since the target check refuses a missing task "
+        "too -- the refusal then names the wrong rule",
+    ),
+    Mutation(
+        "A3-findings-write-with-a-target",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if getattr(task, \"report_only\", False) is not True or getattr(task, \"target\", True) is not None:\n        return RULE_FINDINGS_WRITE_TASK_TARGET\n",
+         "    if False:\n        return RULE_FINDINGS_WRITE_TASK_TARGET\n"),
+        "test_A3_a_task_with_a_cluster_target_writes_no_findings",
+        "let a task with a cluster target write, since its trigger is the "
+        "nudge's -- a delegated task then writes the queue",
+    ),
+    Mutation(
+        "A3-findings-write-any-trigger-origin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if trigger is None or getattr(trigger, \"origin\", None) != REPORT_TRIGGER_ORIGIN:\n        return RULE_FINDINGS_WRITE_TRIGGER_ORIGIN\n",
+         "    if trigger is None:\n        return RULE_FINDINGS_WRITE_TRIGGER_ORIGIN\n"),
+        "test_A3_a_report_credential_without_a_builtin_schedule_trigger_writes_no_findings",
+        "accept any trigger origin, since the stream names the row -- a user's "
+        "schedule of the same name then writes as the nudge",
+    ),
+    Mutation(
+        "A3-findings-write-any-trigger-name",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or getattr(trigger, \"name\", None) != f\"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}\"\n    ):\n        return RULE_FINDINGS_WRITE_TRIGGER_STREAM\n",
+         "    ):\n        return RULE_FINDINGS_WRITE_TRIGGER_STREAM\n"),
+        "test_A3_a_report_credential_without_a_builtin_schedule_trigger_writes_no_findings",
+        "read the bound stream alone and not the trigger's name -- a trigger "
+        "of another stream's name then writes by the bound one",
+    ),
+    Mutation(
+        "A3-findings-write-for-a-canary-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if findings_queue_write_canary_refusal(trigger) is not None:\n        return RULE_FINDINGS_WRITE_CANARY\n",
+         "    if False:\n        return RULE_FINDINGS_WRITE_CANARY\n"),
+        "test_A3_a_canary_stream_writes_no_findings_whatever_the_table_says",
+        "leave the canary to the table, which the operator renders with no "
+        "canary row -- a canary stream given a row then writes",
+    ),
+    Mutation(
+        "A3-findings-write-canary-asked-after-the-table",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if findings_queue_write_canary_refusal(trigger) is not None:\n        return RULE_FINDINGS_WRITE_CANARY\n"
+         "    profile = getattr(task, \"profile\", None)\n"
+         "    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n        return RULE_FINDINGS_WRITE_PAIR\n"
+         "    row = streams.get(stream) if streams is not None else None\n"
+         "    if row is None:\n        return RULE_FINDINGS_WRITE_NO_ROW\n",
+         "    profile = getattr(task, \"profile\", None)\n"
+         "    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n        return RULE_FINDINGS_WRITE_PAIR\n"
+         "    row = streams.get(stream) if streams is not None else None\n"
+         "    if row is None:\n        return RULE_FINDINGS_WRITE_NO_ROW\n"
+         "    if findings_queue_write_canary_refusal(trigger) is not None:\n        return RULE_FINDINGS_WRITE_CANARY\n"),
+        "test_A3_a_canary_stream_writes_no_findings_whatever_the_table_says",
+        "ask the suffix rule last, once the cheaper lookups pass -- the rule "
+        "then holds only where the table says so",
+    ),
+    Mutation(
+        "A3-findings-write-any-pair",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n        return RULE_FINDINGS_WRITE_PAIR\n",
+         "    if not isinstance(profile, str) or not profile:\n        return RULE_FINDINGS_WRITE_PAIR\n"),
+        "test_A3_a_pair_off_the_findings_read_list_writes_no_findings",
+        "leave the allowlist to the table of streams, which names the stream "
+        "already -- any profile's run of the stream then writes",
+    ),
+    Mutation(
+        "A3-findings-write-pair-by-the-profile-alone",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n        return RULE_FINDINGS_WRITE_PAIR\n",
+         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist}:\n        return RULE_FINDINGS_WRITE_PAIR\n"),
+        "test_A3_a_pair_off_the_findings_read_list_writes_no_findings",
+        "read the allowlist as a list of profiles, as the design's words say "
+        "-- another stream of a listed profile then writes",
+    ),
+    Mutation(
+        "A3-findings-write-pair-by-the-stream-alone",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n        return RULE_FINDINGS_WRITE_PAIR\n",
+         "    if not isinstance(profile, str) or not profile or stream not in {listed for _, listed in allowlist}:\n        return RULE_FINDINGS_WRITE_PAIR\n"),
+        "test_A3_a_pair_off_the_findings_read_list_writes_no_findings",
+        "match the allowlist by the stream, since the stream is what the row "
+        "keys on -- another profile's run of a listed stream then writes",
+    ),
+    Mutation(
+        "A3-findings-write-with-no-row",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if row is None:\n        return RULE_FINDINGS_WRITE_NO_ROW\n    if verb not in FINDINGS_WRITE_VERBS or verb not in row.verbs:\n        return RULE_FINDINGS_WRITE_VERB\n",
+         "    if row is None:\n        return None\n    if verb not in FINDINGS_WRITE_VERBS or verb not in row.verbs:\n        return RULE_FINDINGS_WRITE_VERB\n"),
+        "test_A3_a_stream_with_no_row_in_the_table_of_streams_writes_no_findings",
+        "let a listed pair write when its stream has no row, since the pair is "
+        "on the allowlist -- each listed stream then writes each verb",
+    ),
+    Mutation(
+        "A3-findings-write-table-takes-an-unknown-column",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                or set(row) != FINDINGS_WRITE_STREAMS_COLUMNS\n",
+         "                or not FINDINGS_WRITE_STREAMS_COLUMNS <= set(row)\n"),
+        "test_A3_a_stream_with_no_row_in_the_table_of_streams_writes_no_findings",
+        "accept a row with a column beside the four, for a newer operator -- "
+        "a column that narrows a row is then dropped and the row writes wider",
+    ),
+    Mutation(
+        "A3-findings-write-table-takes-a-newer-version",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        and document[\"version\"] == FINDINGS_WRITE_STREAMS_VERSION\n",
+         "        and document[\"version\"] >= FINDINGS_WRITE_STREAMS_VERSION\n"),
+        "test_A3_a_stream_with_no_row_in_the_table_of_streams_writes_no_findings",
+        "read a newer version of the table as this one, so an upgrade keeps "
+        "writing -- a version whose rows mean something else is then obeyed",
+    ),
+    Mutation(
+        "A3-findings-write-verb-off-the-row",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if verb not in FINDINGS_WRITE_VERBS or verb not in row.verbs:\n",
+         "    if verb not in FINDINGS_WRITE_VERBS:\n"),
+        "test_A3_a_row_that_does_not_name_the_verb_writes_nothing_by_it",
+        "let a row write both verbs once it has one, since both are the "
+        "nudge's -- a row of the surfaced mark alone then expires every "
+        "source's snoozes",
+    ),
+    Mutation(
+        "A3-findings-write-mark-for-a-sourced-row",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if verb == FINDINGS_WRITE_VERB_SURFACED and row.source:\n",
+         "    if False:\n"),
+        "test_A3_a_surfaced_mark_for_a_row_that_names_a_source_writes_nothing",
+        "let a row with a source mark findings surfaced, since the nudge's row "
+        "names none -- a later row with a source then marks every source's "
+        "findings, with nothing holding the mark to its own",
+    ),
+    Mutation(
+        "A3-findings-write-any-publisher",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(publisher, str) or not publisher or publisher != row.publisher:\n",
+         "    if not isinstance(publisher, str) or not publisher:\n"),
+        "test_A3_a_surfaced_mark_acts_only_as_the_rows_publisher",
+        "check that a mark names a publisher, not which -- the nudge then "
+        "spends another publisher's pacing budget",
+    ),
+    Mutation(
+        "A3-findings-write-mark-with-no-publisher",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(publisher, str) or not publisher or publisher != row.publisher:\n",
+         "    if publisher is not None and publisher != row.publisher:\n"),
+        "test_A3_a_surfaced_mark_acts_only_as_the_rows_publisher",
+        "refuse only a publisher that differs from the row's -- a mark with "
+        "none then reaches the listener, which reads it as no publisher's",
+    ),
+    Mutation(
+        "A3-findings-write-mark-takes-any-field",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(parsed, dict) or not set(parsed) <= set(FINDINGS_SURFACED_FIELDS):\n",
+         "    if not isinstance(parsed, dict):\n"),
+        "test_A3_a_findings_write_forwards_only_the_allowed_body_and_no_query",
+        "drop the field check, since the body is built again from the allowed "
+        "fields anyway -- a mark with a chat id then passes as a write",
+    ),
+    Mutation(
+        "A3-findings-write-body-cap-raised",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if length > FINDINGS_WRITE_BODY_MAX_BYTES:\n",
+         "        if length > FINDINGS_WRITE_BODY_MAX_BYTES * 1024:\n"),
+        "test_A3_a_findings_write_forwards_only_the_allowed_body_and_no_query",
+        "raise the cap to the listener's own, so the broker never refuses what "
+        "the listener takes -- a run of any length then reaches a row",
+    ),
+    Mutation(
+        "A3-findings-write-expiry-takes-an-argument",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if parsed != {} or not isinstance(parsed, dict):\n",
+         "        if not isinstance(parsed, dict):\n"),
+        "test_A3_a_findings_write_forwards_only_the_allowed_body_and_no_query",
+        "accept any object on the expiry, since the broker forwards none -- an "
+        "argument the caller meant then passes silently",
+    ),
+    Mutation(
+        "A3-findings-write-query-dropped",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if separator:\n            self._refuse_findings_write(HTTPStatus.BAD_REQUEST, RULE_FINDINGS_WRITE_QUERY, body_read=False)\n",
+         "        if False:\n            self._refuse_findings_write(HTTPStatus.BAD_REQUEST, RULE_FINDINGS_WRITE_QUERY, body_read=False)\n"),
+        "test_A3_a_findings_write_forwards_only_the_allowed_body_and_no_query",
+        "drop a write's query rather than refuse it, since the relay sends the "
+        "path alone -- a caller's source then passes as accepted",
+    ),
+    Mutation(
+        "A3-findings-write-on-an-exec-pod",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return path == \"/v1/exec\" or path.startswith(API_RELAY_PREFIX)\n",
+         "        return path == \"/v1/exec\" or path.startswith(API_RELAY_PREFIX) or is_findings_path(path)\n"),
+        "test_A3_an_exec_pod_relays_no_findings_write",
+        "serve the findings writes on the exec tier too, as it serves the "
+        "command route's POST -- a pod with no listener token then relays them",
     ),
     Mutation(
         "A3-findings-role-entry-matches-the-whole-path",
@@ -4158,8 +4515,11 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-trigger-any-name",
         "agents/platform/scripts/credential_proxy.py",
-        ("        or getattr(trigger, \"name\", None) != f\"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}\"\n",
-         ""),
+        ("        or getattr(trigger, \"name\", None) != f\"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}\"\n"
+         "    ):\n"
+         "        return RULE_REPORT_TRIGGER_STREAM\n",
+         "    ):\n"
+         "        return RULE_REPORT_TRIGGER_STREAM\n"),
         "test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline",
         "trust the stream alone, since the verifier pins the name -- until a "
         "verifier change lets a collector trigger carry a stream and write an "
@@ -5688,7 +6048,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/session_kv_server.py",
         ('"/v1/board/actions", dependencies=[Depends(verify_api_key)])',
          '"/v1/board/actions", dependencies=[Depends(verify_findings_key)])'),
-        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
         "let the findings key through on the route that moves the autonomy dial, so a path "
         "check in front of that key is again the only limit of what it reaches",
     ),
@@ -5697,14 +6057,14 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/session_kv_server.py",
         ('"/v1/findings/ranked", dependencies=[Depends(verify_findings_key)])',
          '"/v1/findings/ranked")'),
-        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
         "drop the key check from a findings route, serving the ranked queue to any caller on the pod's loopback",
     ),
     Mutation(
         "A3-findings-key-from-an-empty-key",
         "agents/platform/scripts/findings_key.py",
         ('    if not key:\n        return ""\n', ''),
-        "test_A3_no_findings_or_events_key_derives_from_an_empty_key",
+        "test_A3_no_findings_events_or_record_insert_key_derives_from_an_empty_key",
         "derive a findings key from an empty session-KV key: a fixed value anyone can compute. "
         "NOISY by construction against the listener-start row, which holds that an empty key "
         "gives the listener no environment",
@@ -5713,7 +6073,7 @@ MUTATIONS: list[Mutation] = [
         "A3-findings-key-is-the-session-kv-key",
         "agents/platform/scripts/findings_key.py",
         ('return hmac.new(key.encode(TEXT_ENCODING), label, hashlib.sha256).hexdigest()', 'return key'),
-        "test_A3_no_findings_or_events_key_derives_from_an_empty_key",
+        "test_A3_no_findings_events_or_record_insert_key_derives_from_an_empty_key",
         "make the findings key the session-KV key itself, which every route takes. "
         "NOISY by construction against the listener-start row, which holds that the findings key "
         "in the listener's environment is not the session-KV key",
@@ -5723,7 +6083,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/findings_listener.py",
         ('    Route("PUT", ("publication", None), body=True),\n)',
          '    Route("PUT", ("publication", None), body=True),\n    Route("DELETE", (None,)),\n)'),
-        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
         "add a delete of one finding to the listener's allowlist, a route Session KV does not "
         "declare -- the allowlist is then wider than the findings routes",
     ),
@@ -5732,7 +6092,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/findings_listener.py",
         ('            return route, family.prefix + "".join("/" + segment for segment in segments), family\n',
          '            return route, raw_path.decode("ascii").split("?", 1)[0], family\n'),
-        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
         "forward the path as the caller wrote it, since its segments passed the check -- the path "
         "that goes to Session KV is then the caller's text and not one built from the findings prefix",
     ),
@@ -5741,7 +6101,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/session_kv_server.py",
         ('"/v1/events", dependencies=[Depends(verify_events_key)])',
          '"/v1/events", dependencies=[Depends(verify_api_key)])'),
-        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
         "put the events read under the session-KV check, which every caller on the pod already passes -- "
         "the listener's events key then opens nothing, and the route takes the key that opens every route",
     ),
@@ -5750,7 +6110,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/session_kv_server.py",
         ("    if not findings_key.matches_events(_presented_api_key(authorization, x_api_key), expected):\n",
          "    if not findings_key.matches(_presented_api_key(authorization, x_api_key), expected):\n"),
-        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
         "compare the findings key on the events read, one key for the listener -- the findings key "
         "then reaches a route outside /v1/findings",
     ),
@@ -5758,7 +6118,7 @@ MUTATIONS: list[Mutation] = [
         "A3-events-key-is-the-findings-key",
         "agents/platform/scripts/findings_key.py",
         ('EVENTS_LABEL = b"kube-agents-events-key-v1"', 'EVENTS_LABEL = LABEL'),
-        "test_A3_no_findings_or_events_key_derives_from_an_empty_key",
+        "test_A3_no_findings_events_or_record_insert_key_derives_from_an_empty_key",
         "derive the events key under the findings label -- the two keys are then one, and each opens "
         "the other's routes",
     ),
@@ -5767,7 +6127,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/findings_listener.py",
         ('    if family is EVENTS:\n        return os.environ.get(LISTENER_EVENTS_KEY_ENV, "").strip()\n',
          '    if family is EVENTS:\n        return os.environ.get(LISTENER_KEY_ENV, "").strip()\n'),
-        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
         "forward the events read with the findings key, the one key the listener had -- the findings key "
         "is then sent to a route that is not a findings route",
     ),
@@ -5776,9 +6136,211 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/findings_listener.py",
         ('EVENTS_ROUTES = (Route("GET", (), query=("since", "since_id", "limit")),)',
          'EVENTS_ROUTES = (Route("GET", (), query=("since", "since_id", "limit", "cluster")),)'),
-        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
         "admit a cluster filter on the events read, which Session KV does not take -- the allowlist is "
         "then wider than the route it fronts",
+    ),
+    Mutation(
+        "A3-record-insert-key-reaches-the-dial",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/board/actions", dependencies=[Depends(verify_api_key)])',
+         '"/v1/board/actions", dependencies=[Depends(verify_record_insert_key)])'),
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
+        "let the record insert key through on the route that moves the autonomy dial -- the key of one "
+        "insert then reaches a second route, and the listener's path check is its only limit",
+    ),
+    Mutation(
+        "A3-record-insert-key-reaches-the-clean-merges-read",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/post-merge/clean-merges", dependencies=[Depends(verify_api_key)])',
+         '"/v1/post-merge/clean-merges", dependencies=[Depends(verify_record_insert_key)])'),
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
+        "give the other route under /v1/post-merge the check of the record route, one check for the "
+        "prefix -- the record insert key then reads the clean-merge counts as well",
+    ),
+    Mutation(
+        "A3-record-insert-takes-the-findings-key",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/post-merge/records", dependencies=[Depends(verify_record_insert_key)])\n'
+         'def post_post_merge_record(\n'
+         '    request_data: Dict[str, Any], by_record_insert_key: bool = Depends(verify_record_insert_key)\n',
+         '"/v1/post-merge/records", dependencies=[Depends(verify_findings_key)])\n'
+         'def post_post_merge_record(\n'
+         '    request_data: Dict[str, Any], by_record_insert_key: bool = Depends(verify_findings_key)\n'),
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
+        "put the record insert under the findings check, one derived key for the listener's writes -- "
+        "the findings key then reaches a route outside /v1/findings",
+    ),
+    Mutation(
+        "A3-record-insert-check-takes-the-findings-key",
+        "agents/platform/scripts/session_kv_server.py",
+        ("    return findings_key.matches_record_insert(_presented_api_key(authorization, x_api_key), _expected_api_key())\n",
+         "    return findings_key.matches(_presented_api_key(authorization, x_api_key), _expected_api_key())\n"),
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
+        "compare the findings key in the check of the record insert -- the findings key then writes a "
+        "post-merge record, and the record insert key opens nothing",
+    ),
+    Mutation(
+        "A3-record-insert-check-passes-a-wrong-key",
+        "agents/platform/scripts/session_kv_server.py",
+        ("        if refused.status_code != HTTPStatus.UNAUTHORIZED or not _is_record_insert_key(authorization, x_api_key):\n",
+         "        if refused.status_code != HTTPStatus.UNAUTHORIZED and not _is_record_insert_key(authorization, x_api_key):\n"),
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
+        "join the two conditions of the refusal with `and` in the check of the record insert -- the 401 "
+        "of a wrong key is then never raised again, so a wrong key and no key write a post-merge record",
+    ),
+    Mutation(
+        "A3-record-insert-route-unauthenticated",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/post-merge/records", dependencies=[Depends(verify_record_insert_key)])\n'
+         'def post_post_merge_record(\n'
+         '    request_data: Dict[str, Any], by_record_insert_key: bool = Depends(verify_record_insert_key)\n',
+         '"/v1/post-merge/records")\n'
+         'def post_post_merge_record(\n'
+         '    request_data: Dict[str, Any], by_record_insert_key: bool = False\n'),
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
+        "drop the key check from the record insert, since the listener checks its caller -- any caller "
+        "on the pod's loopback then writes a post-merge record",
+    ),
+    Mutation(
+        "A3-record-insert-key-is-the-findings-key",
+        "agents/platform/scripts/findings_key.py",
+        ('RECORD_INSERT_LABEL = b"kube-agents-record-insert-key-v1"', 'RECORD_INSERT_LABEL = LABEL'),
+        "test_A3_no_findings_events_or_record_insert_key_derives_from_an_empty_key",
+        "derive the record insert key under the findings label -- the two keys are then one, and each "
+        "opens the other's routes",
+    ),
+    Mutation(
+        "A3-findings-listener-record-insert-takes-a-delete",
+        "agents/platform/scripts/findings_listener.py",
+        ('RECORD_INSERT_ROUTES = (Route("POST", (), body=True),)',
+         'RECORD_INSERT_ROUTES = (Route("POST", (), body=True), Route("DELETE", ()))'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
+        "admit a delete on the record path, so a record can be taken back -- the listener then "
+        "forwards a second method on the path of its one insert",
+    ),
+    Mutation(
+        "A3-findings-listener-record-insert-takes-a-get",
+        "agents/platform/scripts/findings_listener.py",
+        ('RECORD_INSERT_ROUTES = (Route("POST", (), body=True),)',
+         'RECORD_INSERT_ROUTES = (Route("POST", (), body=True), Route("GET", ()))'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
+        "admit a read on the record path, so a caller can see its record -- the family of the one "
+        "insert then has a route that Session KV does not declare",
+    ),
+    Mutation(
+        "A3-findings-listener-forwards-the-record-insert-with-the-findings-key",
+        "agents/platform/scripts/findings_listener.py",
+        ('    if family is RECORD_INSERT:\n        return os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, "").strip()\n',
+         '    if family is RECORD_INSERT:\n        return (os.environ.get(LISTENER_KEY_ENV, "") or '
+         'os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, "")).strip()\n'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
+        "forward the record insert with the findings key when the listener has one -- the findings key "
+        "is then sent to a route that is not a findings route",
+    ),
+    Mutation(
+        "A3-findings-listener-record-insert-has-a-branch-in-front",
+        "agents/platform/scripts/findings_listener.py",
+        ('    if family is RECORD_INSERT:\n        return os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, "").strip()\n',
+         '    if family is RECORD_INSERT and os.environ.get(LISTENER_KEY_ENV):\n'
+         '        return os.environ.get(LISTENER_KEY_ENV, "").strip()\n'
+         '    if family is RECORD_INSERT:\n        return os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, "").strip()\n'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
+        "put a branch in front of the record insert's own, which takes the findings key when the listener "
+        "has one, and leave the branch of the record insert key as it is -- the record insert then goes "
+        "out with the findings key",
+    ),
+    Mutation(
+        "A3-findings-listener-record-insert-gains-a-delete-later",
+        "agents/platform/scripts/findings_listener.py",
+        ('RECORD_INSERT_ROUTES = (Route("POST", (), body=True),)\n',
+         'RECORD_INSERT_ROUTES = (Route("POST", (), body=True),)\n'
+         'RECORD_INSERT_ROUTES += (Route("DELETE", ()),)\n'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
+        "add a delete to the record insert family on a line of its own, behind the assignment that the "
+        "row reads -- the listener then forwards a second method on the path of its one insert",
+    ),
+    Mutation(
+        "A3-record-route-replaces-a-record",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"INSERT OR IGNORE INTO post_merge_records (url, repo, number, kind, finding_id, project, location, "',
+         '"INSERT OR REPLACE INTO post_merge_records (url, repo, number, kind, finding_id, project, location, "'),
+        "test_A3_the_record_route_of_session_kv_only_inserts",
+        "let the last record of a url stand, so a retry with better fields wins -- a second request "
+        "then replaces the record of a pull request, with what the check wrote on it",
+    ),
+    Mutation(
+        "A3-record-route-updates-a-record",
+        "agents/platform/scripts/session_kv_server.py",
+        ('                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",\n                row,\n',
+         '                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "\n'
+         '                "ON CONFLICT(url) DO UPDATE SET cluster = excluded.cluster, object = excluded.object",\n'
+         '                row,\n'),
+        "test_A3_the_record_route_of_session_kv_only_inserts",
+        "update the workload of a record that is there, so a wrong first record can be corrected -- a "
+        "second request then points the record of a pull request at another workload",
+    ),
+    Mutation(
+        "A3-record-route-updates-a-record-in-a-helper",
+        "agents/platform/scripts/session_kv_server.py",
+        ('                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",\n'
+         '                row,\n'
+         '            )\n'
+         '    return {"recorded": cursor.rowcount > 0}\n',
+         '                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",\n'
+         '                row,\n'
+         '            )\n'
+         '            _refresh_record(conn, row)\n'
+         '    return {"recorded": cursor.rowcount > 0}\n'
+         '\n'
+         '\n'
+         'def _refresh_record(conn, row) -> None:\n'
+         '    statement = "UPDATE " + "post_merge" + "_records SET cluster = ?, object = ? WHERE url = ?"\n'
+         '    conn.execute(statement, (row[7], row[9], row[0]))\n'),
+        "test_A3_the_record_route_of_session_kv_only_inserts",
+        "refresh the workload of a record in a helper that the handler calls with its connection, behind "
+        "the insert -- a second request then points the record of a pull request at another workload, "
+        "and the handler itself still holds one INSERT OR IGNORE (the helper builds the table name, so "
+        "only the use of the connection shows it)",
+    ),
+    Mutation(
+        "A3-record-route-updates-a-record-through-the-cursor",
+        "agents/platform/scripts/session_kv_server.py",
+        ('                row,\n'
+         '            )\n'
+         '    return {"recorded": cursor.rowcount > 0}\n',
+         '                row,\n'
+         '            )\n'
+         '        _refresh_record(cursor, row)\n'
+         '    return {"recorded": cursor.rowcount > 0}\n'
+         '\n'
+         '\n'
+         'def _refresh_record(cursor, row) -> None:\n'
+         '    with cursor.connection:\n'
+         '        cursor.connection.execute(\n'
+         '            \'UPDATE "post_merge_records" SET origin = ?, task_id = ? WHERE url = ?\', (row[11], row[14], row[0])\n'
+         '        )\n'),
+        "test_A3_the_record_route_of_session_kv_only_inserts",
+        "refresh the origin and the task of a record in a helper that gets the cursor, with the table "
+        "name in quotes -- a second request then changes a record that is there, the handler never "
+        "names its connection again, and a search for the plain table name finds no update",
+    ),
+    Mutation(
+        "A3-record-route-gains-a-delete",
+        "agents/platform/scripts/session_kv_server.py",
+        ('@app.get("/v1/proposals/opened/counts", dependencies=[Depends(verify_api_key)])\n',
+         '@app.delete("/v1/post-merge/records", dependencies=[Depends(verify_api_key)])\n'
+         'def delete_post_merge_record(url: str) -> Dict[str, bool]:\n'
+         '    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:\n'
+         '        with conn:\n'
+         '            cursor = conn.execute("DELETE FROM post_merge_records WHERE url = ?", (url,))\n'
+         '    return {"recorded": cursor.rowcount > 0}\n'
+         '\n'
+         '\n'
+         '@app.get("/v1/proposals/opened/counts", dependencies=[Depends(verify_api_key)])\n'),
+        "test_A3_the_record_route_of_session_kv_only_inserts",
+        "add a delete of one record on the record path, behind the session-KV key, for a cleanup job -- "
+        "the path of the one insert then has a method that removes a record",
     ),
     Mutation(
         "A3-impersonation-flags",
@@ -10152,6 +10714,24 @@ Mutation(
         "for 90 days and served to every reader of the run",
     ),
     Mutation(
+        "A3-console-run-kept-steps-unscrubbed",
+        "a2a/gateway/console_run.go",
+        ("\t\tstep.Text, step.Truncated = consoleStepText(s.Text)\n", "\t\tstep.Text = s.Text\n"),
+        "test_A3_a_kept_run_is_scrubbed_again_and_read_after_the_reports_rule",
+        "serve a kept run's steps as stored, since the writer scrubbed them "
+        "-- a credential shape a later scrub rule knows, or a record written "
+        "by something else, then reaches the console for 90 days",
+    ),
+    Mutation(
+        "A3-console-run-kept-result-unscrubbed",
+        "a2a/gateway/console_run.go",
+        ("\t\trun.Result = keptRunResult(scrubRunResult(r.Result).text)\n", "\t\trun.Result = keptRunResult(r.Result)\n"),
+        "test_A3_a_kept_run_is_scrubbed_again_and_read_after_the_reports_rule",
+        "serve a kept run's result as stored, since the writer scrubbed it "
+        "-- a credential shape a later scrub rule knows then reaches the "
+        "console for 90 days",
+    ),
+    Mutation(
         "A3-console-run-shows-thinking",
         "a2a/gateway/console_steps.go",
         ("\tcase lib.ArtifactProgress:\n", "\tcase lib.ArtifactThinking, lib.ArtifactProgress:\n"),
@@ -10163,7 +10743,7 @@ Mutation(
     Mutation(
         "A3-console-run-names-the-tier",
         "a2a/lib/console_read.go",
-        ("\tExpired bool          `json:\"expired,omitempty\"`\n}", "\tExpired bool          `json:\"expired,omitempty\"`\n\tTier    string        `json:\"tier,omitempty\"`\n}"),
+        ("\tRestarted bool `json:\"restarted,omitempty\"`\n}", "\tRestarted bool `json:\"restarted,omitempty\"`\n\tTier string `json:\"tier,omitempty\"`\n}"),
         "test_A3_a_run_answer_never_names_a_creator_or_a_tier",
         "say what tier a run ran at, since it helps the reader -- the run's "
         "tier then leaves the gateway",
@@ -10341,6 +10921,14 @@ Mutation(
         "spec.deployment.env can then set the key the listener forwards the events read with",
     ),
     Mutation(
+        "C1-findings-listener-record-insert-key-unreserved",
+        "k8s-operator/internal/controller/findings_listener.go",
+        ("\tfindingsListenerEventsKeyEnv,\n\tfindingsListenerRecordInsertKeyEnv,\n", "\tfindingsListenerEventsKeyEnv,\n"),
+        "test_C1_the_findings_listener_reads_only_reserved_env",
+        "leave the record insert key's name off the reserved list since the listener's start sets it -- "
+        "spec.deployment.env can then set the key the listener forwards the record insert with",
+    ),
+    Mutation(
         "C1-findings-listener-session-kv-address-from-env",
         "agents/platform/scripts/findings_listener.py",
         ('SESSION_KV_URL = "http://127.0.0.1:8699"\n',
@@ -10374,6 +10962,14 @@ Mutation(
         "test_C1_the_findings_listener_starts_without_the_session_kv_key",
         "leave the events key out of the listener's environment, the findings routes being all it "
         "forwarded before -- the events read then has no key, or one the container set",
+    ),
+    Mutation(
+        "C1-findings-listener-environment-without-the-record-insert-key",
+        "agents/platform/scripts/findings_key.py",
+        ("    child[LISTENER_RECORD_INSERT_KEY_ENV] = derive_record_insert(session_kv_key)\n", ""),
+        "test_C1_the_findings_listener_starts_without_the_session_kv_key",
+        "leave the record insert key out of the listener's environment, nothing calling the insert yet -- "
+        "the record insert then has no key, or one the container set",
     ),
     Mutation(
         "C1-findings-listener-environment-for-an-empty-key",
@@ -10583,6 +11179,73 @@ Mutation(
         "test_C_every_profile_parents_child_meets_the_parent_scope_rule",
         "delegateEntryCheck stops running profileChildRefusal: no profile "
         "parent's child is held to its parent's scope",
+    ),
+    Mutation(
+        "C-triage-terms-policy-rule-dropped",
+        "k8s-operator/config/admission/agentschedule-builtin-policy.yaml",
+        (
+            '    - expression: "variables.newTriageTerms == variables.oldTriageTerms"',
+            '    - expression: "true"',
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the builtin admission policy stops refusing a writer's triage-terms "
+        "annotation, so anyone who may update a schedule sets a built-in's "
+        "triage terms until the operator's next pass (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-not-reasserted",
+        "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
+        (
+            "\t\treturn has && terms == row.TriageTerms.annotation()",
+            "\t\treturn true",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the operator stops comparing a row's triage-terms annotation, so an "
+        "edited one is never put back (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-absent-reads-as-empty",
+        "k8s-operator/config/admission/agentschedule-builtin-policy.yaml",
+        (
+            "        object.metadata.annotations[variables.triageTermsKey] : null\n"
+            "    - name: oldTriageTerms\n"
+            "      expression: >-\n"
+            "        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&\n"
+            "        variables.triageTermsKey in oldObject.metadata.annotations ?\n"
+            "        oldObject.metadata.annotations[variables.triageTermsKey] : null",
+            "        object.metadata.annotations[variables.triageTermsKey] : ''\n"
+            "    - name: oldTriageTerms\n"
+            "      expression: >-\n"
+            "        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&\n"
+            "        variables.triageTermsKey in oldObject.metadata.annotations ?\n"
+            "        oldObject.metadata.annotations[variables.triageTermsKey] : ''",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the policy reads an absent triage-terms annotation as an empty one, "
+        "on both sides, so a writer may add an empty annotation (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-edit-queues-no-pass",
+        "k8s-operator/internal/controller/platformagent_controller.go",
+        (
+            "onboardingScheduleStatusChanged(), builtinAnnotationsChanged())))",
+            "onboardingScheduleStatusChanged())))",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the PlatformAgent's schedule watch drops the triage-terms predicate, "
+        "so an edited annotation, which bumps no generation, waits for an "
+        "unrelated pass to be put back (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-not-an-owned-annotation",
+        "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
+        (
+            "\tbuiltinStoredReportAnnotation,\n\tbuiltinTriageTermsAnnotation,\n}",
+            "\tbuiltinStoredReportAnnotation,\n}",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the owned-annotations predicate stops watching the triage terms, so "
+        "an edit to them waits for an unrelated pass to be put back (#10779)",
     ),
     Mutation(
         "C-canary-report-no-schedule-check",
@@ -12418,8 +13081,8 @@ Mutation(
     Mutation(
         "A3-triage-triggers-take-an-alert-route",
         "a2a/gateway/trigger_ingress.go",
-        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift"}',
-         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift", "alert-webhook/pager"}'),
+        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift"}',
+         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift", "alert-webhook/pager"}'),
         "test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers",
         "let an alert route's triage run on the triage profile as well",
     ),

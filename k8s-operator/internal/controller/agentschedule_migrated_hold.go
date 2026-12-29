@@ -21,7 +21,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -90,6 +92,20 @@ func migratedYielded(ctx context.Context, c client.Reader, sched *agentv1alpha1.
 	}
 	return slices.Contains(doc.Profiles[sched.Spec.ProfileRef.Name].Yield, sched.Annotations[MigratedJobIDAnnotation]), nil
 }
+
+// The bounds the gateway holds a task's parameters to (a2a/lib
+// TaskParametersMax, TaskParameterValueMaxLen, TaskParameterNameRE and the
+// value pattern), copied since the operator doesn't import a2a/lib; a test
+// reads them from that source.
+const (
+	migratedParamsMax        = 16
+	migratedParamValueMaxLen = 128
+)
+
+var (
+	migratedParamNameRE  = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
+	migratedParamValueRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]*$`)
+)
 
 // The parameter names a run's target is read from, as the gateway's
 // resolveProfile reads them (paramProject, paramLocation, paramCluster).
@@ -161,13 +177,34 @@ func migratedClusterProblem(profile *agentv1alpha1.AgentProfile, params map[stri
 	return ""
 }
 
+// migratedParamsGrammarProblem is why params break the grammar the gateway
+// holds every task's parameters to (a2a/lib ValidateTaskParameters: the
+// count, each name, each value), or "". whose names whose they are.
+func migratedParamsGrammarProblem(params map[string]string, whose string) string {
+	if len(params) > migratedParamsMax {
+		return fmt.Sprintf("%s %d parameters, and a run takes at most %d", whose, len(params), migratedParamsMax)
+	}
+	for _, name := range slices.Sorted(maps.Keys(params)) {
+		if v := params[name]; !migratedParamNameRE.MatchString(name) || len(v) > migratedParamValueMaxLen || !migratedParamValueRE.MatchString(v) {
+			return fmt.Sprintf("%s parameter %q, which isn't one the gateway takes (a lower-case name, and a value of one token: a letter or digit, then letters, digits, . _ : -, at most %d characters)", whose, name, migratedParamValueMaxLen)
+		}
+	}
+	return ""
+}
+
 // migratedParamsProblem is why the gateway would refuse a migrated run's
-// parameters (a2a/gateway checkDeclaredParameters), or "": each the schedule
-// names must be one the profile declares (a pinned profile also takes
-// project, location and cluster), and each the profile requires must be
-// named. The import names none, so a profile requiring one keeps the job on
-// Hermes cron rather than standing it down for runs that are all refused.
+// parameters, or "", in its order: the grammar first (ValidateTaskParameters,
+// in resolveProfile), then, once a pinned profile has filled project,
+// location and cluster from its pin for a run naming no target, the grammar
+// again over the merged set and the profile's declarations
+// (profileRouteRunning, checkDeclaredParameters): each named one declared (a
+// pinned profile also takes the three), and each required one named. The
+// import names none, so a profile requiring one keeps the job on Hermes cron
+// rather than standing it down for runs that are all refused.
 func migratedParamsProblem(profile *agentv1alpha1.AgentProfile, params map[string]string) string {
+	if why := migratedParamsGrammarProblem(params, "the schedule names"); why != "" {
+		return why
+	}
 	declared := map[string]bool{}
 	for _, p := range profile.Spec.Parameters {
 		declared[p.Name] = true
@@ -180,10 +217,140 @@ func migratedParamsProblem(profile *agentv1alpha1.AgentProfile, params map[strin
 			return fmt.Sprintf("AgentProfile %q doesn't declare the schedule's parameter %q", profile.Name, name)
 		}
 	}
+	// On a pinned profile the gateway fills project, location and cluster
+	// from the pin before it checks what's required (profileRouteRunning), so
+	// a run naming none of them still has them.
+	pinFills := profile.Spec.ClusterRef != nil && params[targetParamProject] == "" && params[targetParamLocation] == "" && params[targetParamCluster] == ""
+	if pinFills {
+		merged := maps.Clone(params)
+		if merged == nil {
+			merged = map[string]string{}
+		}
+		ref := profile.Spec.ClusterRef
+		merged[targetParamProject], merged[targetParamLocation], merged[targetParamCluster] = ref.ProjectID, ref.Location, ref.Cluster
+		if why := migratedParamsGrammarProblem(merged, fmt.Sprintf("with AgentProfile %q's pin filled in, the run names", profile.Name)); why != "" {
+			return why
+		}
+	}
 	for _, p := range profile.Spec.Parameters {
+		if pinFills && (p.Name == targetParamProject || p.Name == targetParamLocation || p.Name == targetParamCluster) {
+			continue
+		}
 		if _, ok := params[p.Name]; p.Required && !ok {
 			return fmt.Sprintf("AgentProfile %q requires parameter %q, which the schedule doesn't name", profile.Name, p.Name)
 		}
 	}
 	return ""
+}
+
+// agentScheduleReasonMigratedRunRefused is Accepted=False on a migrated
+// schedule whose runs the gateway refused migratedRefusedStop times in a row
+// under the same basis: it stops firing, so its Hermes cron copy runs again.
+const agentScheduleReasonMigratedRunRefused = "MigratedRunRefused"
+
+// agentScheduleEventMigratedRunRefused is the Warning a stop records, and
+// agentScheduleEventMigratedRunResumed the one its clearing does.
+const (
+	agentScheduleEventMigratedRunRefused = "MigratedRunRefused"
+	agentScheduleEventMigratedRunResumed = "MigratedRunResumed"
+)
+
+// migratedRefusedStop is how many consecutive refused runs stop a migrated
+// schedule: one can be transient (a profile mid-publish reads unknown).
+const migratedRefusedStop = 2
+
+// migratedRefusedBasis is what a migrated schedule's refusals were made
+// under. A change to any part can have fixed the cause (the profile edited or
+// recreated, or the install's config), so it ends a stop, as the schedule's
+// own spec change does (migratedRefusedStopped). The operator release isn't
+// part of it: releases are cut daily, so it would end every stop within a day
+// and refuse a low-frequency job's every slot. A fix on the gateway alone is
+// retried by toggling spec.suspend twice, which changes the generation.
+func migratedRefusedBasis(profile *agentv1alpha1.AgentProfile, agent *agentv1alpha1.PlatformAgent) agentv1alpha1.AgentScheduleMigratedRefused {
+	var b agentv1alpha1.AgentScheduleMigratedRefused
+	if profile != nil {
+		b.ProfileUID, b.ProfileGeneration = string(profile.UID), profile.Generation
+	}
+	if agent != nil {
+		b.AgentGeneration = agent.Generation
+	}
+	return b
+}
+
+func sameMigratedRefusedBasis(a, b agentv1alpha1.AgentScheduleMigratedRefused) bool {
+	return a.ProfileUID == b.ProfileUID && a.ProfileGeneration == b.ProfileGeneration && a.AgentGeneration == b.AgentGeneration
+}
+
+// migratedRefusedStopped is whether sched's refusals stop it under the basis
+// profile and agent give now: migratedRefusedStop in a row, all under this
+// basis, at the schedule's current generation.
+func migratedRefusedStopped(sched *agentv1alpha1.AgentSchedule, profile *agentv1alpha1.AgentProfile, agent *agentv1alpha1.PlatformAgent) bool {
+	r := sched.Status.MigratedRefused
+	if r == nil || r.Count < migratedRefusedStop {
+		return false
+	}
+	if c := apimeta.FindStatusCondition(sched.Status.Conditions, agentv1alpha1.AgentScheduleConditionSubmitted); c != nil && c.ObservedGeneration != sched.Generation {
+		return false
+	}
+	return sameMigratedRefusedBasis(*r, migratedRefusedBasis(profile, agent))
+}
+
+// recordMigratedRefusal counts a refused migrated run, recording the basis
+// it was refused under. The count runs across basis changes: only a run the
+// gateway takes resets it (or the stop clearing, in acceptMigrated), so a
+// job whose basis moves between slots still stops.
+func recordMigratedRefusal(sched *agentv1alpha1.AgentSchedule, profile *agentv1alpha1.AgentProfile, agent *agentv1alpha1.PlatformAgent, reason string, now time.Time) {
+	basis := migratedRefusedBasis(profile, agent)
+	r := sched.Status.MigratedRefused
+	if r == nil {
+		since := metav1.NewTime(now)
+		r = &agentv1alpha1.AgentScheduleMigratedRefused{Since: &since}
+	}
+	r.ProfileUID, r.ProfileGeneration, r.AgentGeneration = basis.ProfileUID, basis.ProfileGeneration, basis.AgentGeneration
+	r.Count++
+	r.Reason = truncateForCondition(reason, migratedRefusedReasonMax)
+	sched.Status.MigratedRefused = r
+}
+
+// migratedRefusedReasonMax bounds the refusal kept in status: the CRD's
+// maxLength (1024) less the three bytes of the ellipsis truncateForCondition
+// appends, so a clipped reason never fails the status write. Bytes bound
+// characters from above, so the CRD's character count holds too.
+const migratedRefusedReasonMax = 1024 - len("…")
+
+// recordMigratedRefusal is the reconciler's half of a refused migrated run:
+// counted under its profile's and the PlatformAgent's current basis, and at
+// the count that stops it a Warning naming the job and the refusal, the only
+// signal once Hermes cron is removed and nothing runs the job.
+func (r *AgentScheduleReconciler) recordMigratedRefusal(ctx context.Context, sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent, reason string, now time.Time, pass *schedulePass) error {
+	var profile agentv1alpha1.AgentProfile
+	if err := r.Get(ctx, client.ObjectKey{Namespace: sched.Namespace, Name: sched.Spec.ProfileRef.Name}, &profile); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	recordMigratedRefusal(sched, &profile, agent, reason, now)
+	if sched.Status.MigratedRefused.Count == migratedRefusedStop && r.Recorder != nil {
+		// Sent once the status recording the stop is written, as the
+		// reconciler's other Warnings are, so a conflict retried doesn't
+		// repeat it.
+		msg := migratedRefusedMessage(sched)
+		pass.events = append(pass.events, func() {
+			r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventMigratedRunRefused, "%s", msg)
+		})
+	}
+	return nil
+}
+
+// migratedRefusedMessage says why sched stopped and what clears it, naming
+// its Hermes job.
+func migratedRefusedMessage(sched *agentv1alpha1.AgentSchedule) string {
+	reason := ""
+	if r := sched.Status.MigratedRefused; r != nil {
+		reason = r.Reason
+	}
+	where := "its job runs on Hermes cron again"
+	if hermesCronRemovalReleased() {
+		where = "Hermes cron is removed, so its job runs nowhere until the cause is fixed"
+	}
+	return fmt.Sprintf("the gateway refused %d runs in a row of migrated job %q (profile %q): %s; it stopped firing and %s. It fires again once the profile or the PlatformAgent changes, or after spec.suspend is toggled",
+		migratedRefusedStop, sched.Annotations[MigratedJobIDAnnotation], sched.Spec.ProfileRef.Name, reason, where)
 }

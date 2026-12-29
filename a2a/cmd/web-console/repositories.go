@@ -44,6 +44,7 @@ var (
 const (
 	repoTopologyAnnotation = "kubeagents.x-k8s.io/repository-topology"
 	repoMetadataAnnotation = "kubeagents.x-k8s.io/repository-metadata"
+	reposCacheTTL          = 10 * time.Second
 
 	categoryMonorepo  = "monorepo"
 	categoryInfra     = "infra"
@@ -433,6 +434,11 @@ func (s *server) currentRepositories(ctx context.Context) []repositoryInfo {
 	return repos
 }
 
+func (s *server) currentRepositoriesFresh(ctx context.Context) []repositoryInfo {
+	state := s.readRepositoriesStateWithRefresh(ctx, true)
+	return state.repos
+}
+
 // readRepositories is the current list and whether the PlatformAgent could
 // not be read for it.
 func (s *server) readRepositories(ctx context.Context) (repos []repositoryInfo, unread bool) {
@@ -451,13 +457,14 @@ type repositoriesState struct {
 
 // readRepositoriesState reads the list again and returns it with its
 // topology, forges, notice and unread mark, all taken under one hold of the
-// lock so that they describe the same read. Taken under two holds, another
-// request's read between them pairs one read's list with the other's mark:
-// an empty list from a failed read then answers as a list that was read,
-// and the page offers a save from it.
+// lock so that they describe the same read.
 func (s *server) readRepositoriesState(ctx context.Context) repositoriesState {
+	return s.readRepositoriesStateWithRefresh(ctx, false)
+}
+
+func (s *server) readRepositoriesStateWithRefresh(ctx context.Context, forceRefresh bool) repositoriesState {
 	if s.kube != nil || !s.hasCachedRepositories() {
-		s.refreshRepositoriesFromCluster(ctx)
+		s.refreshRepositories(ctx, forceRefresh)
 	}
 
 	s.reposMu.RLock()
@@ -485,9 +492,19 @@ func (s *server) hasCachedRepositories() bool {
 }
 
 func (s *server) refreshRepositoriesFromCluster(ctx context.Context) {
+	s.refreshRepositories(ctx, false)
+}
+
+func (s *server) refreshRepositories(ctx context.Context, force bool) {
 	s.reposMu.Lock()
 	defer s.reposMu.Unlock()
 	if s.kube == nil && s.cachedRepos != nil {
+		return
+	}
+	s.channelCacheMu.Lock()
+	cacheOn := s.channelCacheEnabled
+	s.channelCacheMu.Unlock()
+	if !force && cacheOn && s.cachedRepos != nil && !s.reposCachedAt.IsZero() && time.Since(s.reposCachedAt) < reposCacheTTL {
 		return
 	}
 
@@ -609,16 +626,21 @@ func (s *server) refreshRepositoriesFromCluster(ctx context.Context) {
 	s.cachedRepos = repos
 	s.cachedTopology = topology
 	s.cachedForges = forges
+	if !unread && ctx.Err() == nil {
+		s.reposCachedAt = time.Now()
+	} else {
+		s.reposCachedAt = time.Time{}
+	}
 	s.cachedNotice, s.cachedUnread = notice, unread
 }
 
 // repositoriesToChange is the current list for a change that starts from it
-// (connect, disconnect). ok is false when the PlatformAgent could not be
-// read just now: the list in hand is then an older one or an empty one, and
-// writing it back would drop every repository it lacks.
+// (connect, disconnect). It forces a live read bypassing reposCacheTTL so a
+// concurrent kubectl/Helm/GitOps edit cannot be overwritten. ok is false when
+// the PlatformAgent could not be read just now.
 func (s *server) repositoriesToChange(ctx context.Context) (repos []repositoryInfo, ok bool) {
-	repos, unread := s.readRepositories(ctx)
-	return repos, !unread
+	state := s.readRepositoriesStateWithRefresh(ctx, true)
+	return state.repos, !state.unread
 }
 
 // parseRepositoriesPageQuery reads the paging parameters of a list request.
@@ -1169,6 +1191,7 @@ func (s *server) saveRepositoriesToCluster(ctx context.Context, topology string,
 	s.cachedRepos = validatedRepos
 	s.cachedTopology = topology
 	s.cachedForges = forgesList
+	s.reposCachedAt = time.Now()
 	s.cachedNotice, s.cachedUnread = "", false
 	s.reposMu.Unlock()
 	return forgesList, nil

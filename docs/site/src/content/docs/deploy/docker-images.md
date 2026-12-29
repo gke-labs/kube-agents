@@ -87,7 +87,6 @@ Tagged with the release version; `:latest` is the newest release.
 | `kube-proxy` | `ghcr.io/gke-labs/kube-agents/kube-proxy` | release tag | `KUBE_PROXY_IMAGE` | The kube-proxy Deployment the operator renders beside every agent pod. |
 | `agent-sandbox` | `ghcr.io/gke-labs/kube-agents/agent-sandbox` | release tag | `AGENT_SANDBOX_IMAGE` | The shell sandbox StatefulSet the operator renders beside every agent pod. |
 | `k8s-operator` | `ghcr.io/gke-labs/kube-agents/k8s-operator` | release tag | `OPERATOR_IMAGE` | The controller-manager Deployment. Where image volumes are unavailable, also the kube-agents-stager init container of the agent Pod with an AgentPlugin attached and of every profile worker pod that stages a persona or tools image. |
-| `replay-proxy` | `ghcr.io/gke-labs/kube-agents/replay-proxy` | release tag | `REPLAY_IMAGE` | The optional inference-replay integration. |
 | `pubsub-platform` | `ghcr.io/gke-labs/kube-agents/pubsub-platform` | release tag | — | The pubsub-platform AgentPlugin. |
 | `gke-stockout-investigator` | `ghcr.io/gke-labs/kube-agents/gke-stockout-investigator` | release tag | — | The gke-stockout-investigator AgentPlugin. |
 | `a2a-gateway` | `ghcr.io/gke-labs/kube-agents/a2a-gateway` | release tag | `A2A_GATEWAY_IMAGE` | The A2A gateway Deployment the operator renders. The operator derives it from its own image, else from the agent image it resolves (registry and tag), unless the override is set; the worker, the callout and the other a2a images resolve the same way. |
@@ -98,6 +97,7 @@ Tagged with the release version; `:latest` is the newest release.
 | `persona-helpers` | `ghcr.io/gke-labs/kube-agents/persona-helpers` | release tag | — | The worker pods of the helpers AgentProfile, when the chart's profiles.helpers.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
 | `persona-helpers-cluster` | `ghcr.io/gke-labs/kube-agents/persona-helpers-cluster` | release tag | — | The worker pods of the helpers-cluster AgentProfile, when the chart's profiles.helpersCluster.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
 | `persona-project-planner` | `ghcr.io/gke-labs/kube-agents/persona-project-planner` | release tag | — | The worker pods of the project-planner AgentProfile, when the chart's profiles.projectPlanner.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
+| `persona-triage` | `ghcr.io/gke-labs/kube-agents/persona-triage` | release tag | — | No AgentProfile pulls it yet: no triage AgentProfile runs this persona. Once one does, that AgentProfile's worker pods will pull it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
 | `a2a-authcallout` | `ghcr.io/gke-labs/kube-agents/a2a-authcallout` | release tag | `A2A_CALLOUT_IMAGE` | The auth callout Deployment the operator renders. |
 | `a2a-tools` | `ghcr.io/gke-labs/kube-agents/a2a-tools` | release tag | `A2A_TOOLS_IMAGE` | The MCP server Deployment the operator renders unless `operator.mcpServer.enabled` is `false`, and the opt-in OKF memory curator Deployment when A2A_CURATOR is set. |
 | `a2a-teams-inbound` | `ghcr.io/gke-labs/kube-agents/a2a-teams-inbound` | release tag | `A2A_TEAMS_INBOUND_IMAGE` | The Teams inbound receiver Deployment the operator renders when spec.integration.teams.inbound is enabled. |
@@ -190,10 +190,6 @@ The Kubernetes API reverse proxy (`k8s-api-proxy`), which runs in its own `<name
 ### `k8s-api-proxy`
 
 The same reverse proxy as a standalone binary, with no kube-agents code in it: the image to use when running the proxy for another platform. No install pulls it, so it is not in the inventory above and `make mirror-images` does not copy it; an install runs `kube-proxy`, which adds a kube-agents-specific check of the credentials its profile workers present. It is published, signed and tagged `X.Y.Z` with the other images, for `linux/amd64`; a release that ships it lists `k8s-api-proxy-<X.Y.Z>.spdx.json` among its assets. A release without that asset has no image of this name: that covers releases cut before the image joined the release, and later patches on those lines. Built from [`deploy/k8s-api-proxy/Dockerfile`](https://github.com/gke-labs/kube-agents/blob/main/deploy/k8s-api-proxy/Dockerfile) on `gcr.io/distroless/static:nonroot`; the [module README](https://github.com/gke-labs/kube-agents/tree/main/k8s-api-proxy) describes its flags.
-
-### `replay-proxy`
-
-The inference replay proxy used for record/replay of model traffic. Built from [`examples/inference-replay/replay-proxy/Dockerfile`](https://github.com/gke-labs/kube-agents/blob/main/examples/inference-replay/replay-proxy/Dockerfile).
 
 ### `k8s-operator`
 
@@ -459,7 +455,7 @@ Upstream builds `ubuntu:resolute`, `python:3.14-slim`, `distroless/static:nonroo
 their operating system packages get fixes, and the digest holds a rebuild to the build that the
 pin names. The pin moves when the project refreshes it. To take a newer build before that, pass the tag alone, or a newer `<tag>@sha256:<digest>`: `GOLANG_VERSION` on the `make`
 command, and `UBUNTU_VERSION`, `PYTHON_VERSION`, `DISTROLESS_VERSION` or `ENVOY_VERSION` as a `--build-arg` of
-`docker build`. The credential-proxy, worker, sandbox and inference replay proxy builds also upgrade the Ubuntu packages of the
+`docker build`. The credential-proxy, worker and sandbox builds also upgrade the Ubuntu packages of the
 `ubuntu` base when they run.
 
 A mirrored `golang` copy is frozen at whichever patch it was copied at, and the builder stages run
@@ -576,4 +572,4 @@ yourself from the mirror and set `enable_cert_manager = false`.
 
 ## Local builds
 
-`make docker-build` at the repository root builds the agent, credential-proxy, hermes-bridge, kube-proxy, k8s-api-proxy, github-token-minter and sandbox images; `make docker-build-agents`, `make docker-build-credential-proxy`, `make docker-build-kube-proxy`, `make docker-build-k8s-api-proxy`, `make docker-build-github-token-minter`, `make docker-build-sandbox` and `make docker-build-hermes-bridge` build one each. The operator image builds from `k8s-operator/` (above) and `replay-proxy` from its own Dockerfile. For iterating on the agent against a running cluster, `make dev-rebuild-agent` builds, pushes to a dev Artifact Registry repository and patches the running `PlatformAgent` — or a Deployment that pulls the image directly — to the new tag; [`k8s-operator/README.md`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/README.md) covers it.
+`make docker-build` at the repository root builds the agent, credential-proxy, hermes-bridge, kube-proxy, k8s-api-proxy, github-token-minter and sandbox images; `make docker-build-agents`, `make docker-build-credential-proxy`, `make docker-build-kube-proxy`, `make docker-build-k8s-api-proxy`, `make docker-build-github-token-minter`, `make docker-build-sandbox` and `make docker-build-hermes-bridge` build one each. The operator image builds from `k8s-operator/` (above), and the development-only `replay-proxy` example image builds locally from `examples/inference-replay/replay-proxy/Dockerfile` (it is not published as a release image). For iterating on the agent against a running cluster, `make dev-rebuild-agent` builds, pushes to a dev Artifact Registry repository and patches the running `PlatformAgent` — or a Deployment that pulls the image directly — to the new tag; [`k8s-operator/README.md`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/README.md) covers it.

@@ -71,11 +71,13 @@ const (
 	// scopeResolvedDataKey is the one key the publisher writes.
 	scopeResolvedDataKey = "resolved-scope.json"
 	// resolvedScopeVolumeName mounts that ConfigMap, read-only, into the agent
-	// container under mode next (#5621), at resolvedScopeDir, for the helper
-	// scripts' cluster lists (fleet_scope_targets.py). Not into the shell
-	// sandbox: the scripts read the list in the agent container. A volume,
-	// not an API read, so the agent needs no RBAC for it, and a directory
-	// mount, so the kubelet keeps it current as the publisher rewrites it.
+	// container under mode next (#5621) and into agent-api-auth for
+	// k8s-event-watcher, at resolvedScopeDir, for the helper scripts' and event
+	// watcher's cluster lists (fleet_scope_targets.py, k8s-event-watcher). Not
+	// into the shell sandbox: the scripts read the list in the agent container.
+	// A volume, not an API read, so neither container needs RBAC for it, and a
+	// directory mount, so the kubelet keeps it current as the publisher
+	// rewrites it.
 	resolvedScopeVolumeName = "platform-agent-resolved-scope-vol"
 	resolvedScopeDir        = "/etc/kube-agents-resolved"
 	// resolvedScopeFileEnvKey names the mounted document. Pinned in the
@@ -89,9 +91,10 @@ const (
 	// resolvedAt and a sha256 of the gzip bytes), so the listings no longer
 	// share the document's budget. Applied empty and owned like the resolved
 	// scope's, read by the gateway (A2A_SCOPE_CLUSTERS_CONFIGMAP) and mounted
-	// optional into the agent container for the helper scripts. A reader that
-	// can't read it, or whose bytes don't match the pointer, has no listing:
-	// the document carries no copy of its own (#10680).
+	// optional into the agent container (for helper scripts) and agent-api-auth
+	// (for k8s-event-watcher). A reader that can't read it, or whose bytes don't
+	// match the pointer, has no listing: the document carries no copy of its
+	// own (#10680).
 	scopeClustersConfigMapSuffix = "-scope-clusters"
 	scopeClustersDataKey         = "scope-clusters.json.gz"
 	scopeClustersVolumeName      = "platform-agent-scope-clusters-vol"
@@ -145,9 +148,10 @@ const (
 	// broker: the scope role's read-only `clusters list` takes it as it
 	// takes a declared project (scope_policy.MANAGEMENT_PROJECT_ENV).
 	credentialProxyScopeManagementProjectEnvVar = "CREDENTIAL_PROXY_SCOPE_MANAGEMENT_PROJECT" // #nosec G101 -- Environment variable name, not a credential
-	// brokerScopeDir is where the broker mounts the declaration: a directory
-	// of its own beside forgeCADir rather than scopeDir, because the forge CA
-	// Secrets mount under scopeDir in the broker, and the runtime cannot
+	// brokerScopeDir is where the broker, kube-proxy, and agent-api-auth mount
+	// the declaration: a directory of its own beside sibling mounts
+	// (forgeCADir, holdDir, eventWatcherAlertExcludeMountPath) rather than
+	// scopeDir, because those mounts sit under scopeDir, and the runtime cannot
 	// create a mount point inside a read-only ConfigMap volume.
 	brokerScopeDir = "/etc/kube-agents/scope"
 
@@ -585,7 +589,7 @@ func scopeConfigVolume(agent *agentv1alpha1.PlatformAgent) corev1.Volume {
 }
 
 // scopeConfigMount mounts scopeConfigVolume at dir: scopeDir in the
-// publisher, brokerScopeDir in the broker.
+// publisher, brokerScopeDir in the broker, kube-proxy, and agent-api-auth.
 func scopeConfigMount(dir string) corev1.VolumeMount {
 	return corev1.VolumeMount{Name: scopeVolumeName, MountPath: dir, ReadOnly: true}
 }

@@ -104,6 +104,7 @@ const (
 	unavailableInstallKey          = "install"
 	unavailableUsageKey            = "usage"
 	unavailableAgentProfilesKey    = "agent_profiles"
+	unavailableHermesKey           = "hermes"
 	agentProfilesUnavailablePrefix = "agentprofiles: "
 	noServiceAccountReason         = "no service account token is mounted; the chart grants one when webConsole.environment.enabled is true"
 	podNamespaceUnsetReason        = envPodNamespace + " is not set"
@@ -467,7 +468,9 @@ func (s *server) readEnvironment(ctx context.Context) environmentResponse {
 	var health struct {
 		Version string `json:"version"`
 	}
-	if resp, err := s.hermes(ctx, http.MethodGet, "/health/detailed", nil); err == nil {
+	if s.door != nil {
+		out.Unavailable[unavailableHermesKey] = agentAPIGatewayTurnsDetail
+	} else if resp, err := s.hermes(ctx, http.MethodGet, "/health/detailed", nil); err == nil {
 		if resp.StatusCode == http.StatusOK {
 			_ = json.NewDecoder(io.LimitReader(resp.Body, maxUpstreamBodyBytes)).Decode(&health)
 		}
