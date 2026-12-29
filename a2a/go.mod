@@ -28,7 +28,7 @@ require (
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.45.0
-	google.golang.org/adk/v2 v2.9.2
+	google.golang.org/adk/v2 v2.11.0
 	google.golang.org/genai v1.82.0
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4
@@ -108,7 +108,6 @@ require (
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.73.0 // indirect
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.48.0 // indirect
 	go.opentelemetry.io/otel/log v1.48.0 // indirect
-	go.opentelemetry.io/otel/log/global v1.48.0 // indirect
 	go.opentelemetry.io/otel/metric v1.48.0 // indirect
 	go.opentelemetry.io/proto/otlp v1.12.0 // indirect
 	go.yaml.in/yaml/v2 v2.4.5 // indirect
