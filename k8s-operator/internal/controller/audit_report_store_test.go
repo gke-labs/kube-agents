@@ -232,10 +232,9 @@ func TestAValueThatIsNotTheInterimNameAddsNothingToTheReaderList(t *testing.T) {
 	}
 }
 
-// The generated CRD, the file the API server enforces, takes the empty text
-// and the name the operator compares with, and no other value. The name is
-// written in the marker and in platformPersonaProfile; this holds the two
-// together.
+// The generated CRD takes the empty text and the name the operator compares
+// with, and no other value. The name is written in the marker and in
+// platformPersonaProfile; this holds the two together.
 func TestTheCRDTakesOnlyTheInterimNameForThePlatformPersona(t *testing.T) {
 	raw, err := os.ReadFile("../../config/crd/bases/kubeagents.x-k8s.io_platformagents.yaml")
 	if err != nil {
@@ -254,8 +253,8 @@ func TestTheCRDTakesOnlyTheInterimNameForThePlatformPersona(t *testing.T) {
 		node = next
 	}
 	pattern, _ := node.(map[string]any)["pattern"].(string)
-	if pattern == "" {
-		t.Fatal("spec.platformPersona.profile has no pattern in the CRD")
+	if want := "^$|^" + regexp.QuoteMeta(platformPersonaProfile) + "$"; pattern != want {
+		t.Fatalf("the pattern of spec.platformPersona.profile is %q, want %q", pattern, want)
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
