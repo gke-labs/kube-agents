@@ -106,7 +106,7 @@ const (
 	reportSeedStream = "upgrade-retrospective"
 
 	reportSeedHashSuffix  = "-report-seed-hash"
-	reportSeedCloneSuffix = "-report-seed-clone"
+	reportSeedCloneSuffix = agentv1alpha1.ReportSeedCloneSuffix
 	// reportSeedGrantTTL is how long a grant is valid after it is minted.
 	reportSeedGrantTTL = time.Hour
 

@@ -13,6 +13,8 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -61,7 +63,8 @@ func TestEveryManagedClaimIsMatched(t *testing.T) {
 		for _, run := range []string{"1-1", strings.Repeat("r", 40)} {
 			managed = append(managed, buildBusStagePVC(agent, &agentv1alpha1.BusMigrationStatus{RunID: run}).Name)
 		}
-		if len(managed) < 6 {
+		managed = append(managed, buildReportSeedClone(agent, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: shellSandboxDataClaimName(agent)}}, resource.MustParse("1Gi"), "n").Name)
+		if len(managed) < 7 {
 			t.Fatalf("%s: only %d managed claims rendered: %v", name, len(managed), managed)
 		}
 		for _, claim := range managed {
@@ -248,6 +251,7 @@ var managedClaimBuilders = map[string]string{
 	"buildShellSandboxStatefulSetFor": "managed: rendered above",
 	"buildA2ANATSStatefulSet":         "managed: rendered above",
 	"buildBusStagePVC":                "managed: rendered above",
+	"buildReportSeedClone":            "managed: rendered above",
 	"buildStatefulSet":                "the gateway's claim templates, from buildRWOVolumeClaimTemplates",
 	"cleanupBusMigration":             "names the staging claim to delete it; buildBusStagePVC creates it",
 }
