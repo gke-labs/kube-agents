@@ -226,8 +226,10 @@ it names the way to each bank.
   `kube-agents-decisions` under the tag `scope:shared`, behind its switch
   `CURATOR_PROJECT_QUERY_DECISIONS`. The gateway sends that request for a task of the named
   profile and attaches the records in the block `shared-memory`. A record that the curator
-  marked as untrusted has the line `untrusted: true` below its id in that block. The first way
-  and the third way are no part of the proposal.
+  marked as untrusted has the line `untrusted: true` below its id in that block. Each record
+  has one `sources:` line there. The curator gives the sources from its own record index: the
+  sources that the record names, `sources: none`, or `sources: not known` for a record that the
+  index does not hold. The first way and the third way are no part of the proposal.
 
 Beside that, the build adds a setting that names the profile and one more text part in a task.
 The build recalls both banks, as the platform agent gets both today. Of the build, the gateway

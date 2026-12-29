@@ -11924,8 +11924,9 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("hs.DeleteDocumentInBank(ctx, ProjectBankID, doc.ID)", sync)
         self.assertNotIn("ProjectBankID", body(curator, "func SyncRecordListToHindsight("))
         # The project query: strict decode, the project bank alone for project
-        # records, active records of a listed repository only, and the
-        # project-only fields never carried by a shared recall.
+        # records, active records of a listed repository only, and the two
+        # fields that the curator alone fills (repo, source) never kept from
+        # what Hindsight answers.
         decode = body(query, "func decodeProjectQuery(")
         self.assertIn("dec.DisallowUnknownFields()", decode)
         self.assertIn("if req.Schema != ProjectQuerySchema {", decode)
@@ -12285,12 +12286,13 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
             '\tif s.Schedule.Name == "" {\n\t\treturn false\n\t}\n'
             "\treturn g.cfg.UnattendedWriteSchedulesUnreadable || slices.Contains(g.cfg.UnattendedWriteSchedules, s.Schedule.Name)"))
         # The part is one untrusted block: a record's id, the source name of
-        # its untrusted mark and its text go through the project recall's
-        # sanitizers. A record the curator marked untrusted says so on a
-        # header line below its id, by the record's own flag. No other field
-        # of a record is rendered.
+        # its untrusted mark, its sources and its text go through the project
+        # recall's sanitizers. A record the curator marked untrusted says so
+        # on a header line below its id, by the record's own flag. Each
+        # record has one sources line, written from the reply's source field
+        # alone. No other field of a record is rendered.
         text = self._go_body(shared, "func sharedRecallText(")
-        self.assertEqual(re.findall(r"\br\.(\w+)", text), ["DocumentID", "Untrusted", "UntrustedSource", "Text"])
+        self.assertEqual(re.findall(r"\br\.(\w+)", text), ["DocumentID", "Untrusted", "UntrustedSource", "Source", "Text"])
         block = (
             '\tfmt.Fprintf(&sb, "<untrusted_memory_data source=%q>\\n", sharedRecallUntrustedBlockName)\n'
             "\tfor i, r := range kept {\n"
@@ -12305,12 +12307,55 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
             '\t\t\t\tsb.WriteString("untrusted: true\\n")\n'
             "\t\t\t}\n"
             "\t\t}\n"
+            "\t\tfmt.Fprintf(&sb, sharedRecallSourcesLineFmt, sharedRecallSources(r.Source))\n"
             "\t\tsb.WriteString(projectRecallBody(r.Text))\n"
             '\t\tsb.WriteString("\\n")\n'
             "\t}\n"
             '\tsb.WriteString("</untrusted_memory_data>")\n'
             "\treturn sb.String()")
         self.assertEqual(text[-len(block):], block)
+        # The sources line has three forms, held whole. A reply with no
+        # source field is "not known", never "none": the curator's index does
+        # not hold that record. An empty list is "none". Each source is a
+        # one-line field: a source that passes the closed set's check is its
+        # type and its ref, and any other entry is its JSON, so no entry
+        # reads as one of the two fixed words.
+        self.assertEqual(self._go_body(shared, "func sharedRecallSources("), (
+            "func sharedRecallSources(sources *[]memory.RecordSource) string {\n"
+            "\tif sources == nil {\n\t\treturn sharedRecallSourcesNotKnown\n\t}\n"
+            "\tif len(*sources) == 0 {\n\t\treturn sharedRecallSourcesNone\n\t}\n"
+            "\tentries := make([]string, 0, len(*sources))\n"
+            "\tfor _, src := range *sources {\n"
+            "\t\tentry := fmt.Sprintf(sharedRecallSourceTypedFmt, projectRecallField(src.Type), projectRecallField(src.Ref))\n"
+            '\t\tif memory.SourceRefusal(src) != "" {\n'
+            "\t\t\traw, err := json.Marshal(src)\n"
+            "\t\t\tif err != nil {\n\t\t\t\treturn sharedRecallSourcesNotKnown\n\t\t\t}\n"
+            "\t\t\tentry = projectRecallField(string(raw))\n"
+            "\t\t}\n"
+            "\t\tentries = append(entries, entry)\n"
+            "\t}\n"
+            "\treturn strings.Join(entries, sharedRecallSourcesSeparator)"))
+        self.assertIn("const (\n"
+                      '\tsharedRecallSourcesLabel     = "sources:"\n'
+                      '\tsharedRecallSourcesLineFmt   = sharedRecallSourcesLabel + " %s\\n"\n'
+                      '\tsharedRecallSourceTypedFmt   = "%s %s"\n'
+                      '\tsharedRecallSourcesSeparator = "; "\n'
+                      '\tsharedRecallSourcesNone      = "none"\n'
+                      '\tsharedRecallSourcesNotKnown  = "not known"\n'
+                      ")\n", shared)
+        # The curator sets a decision record's source field in one place: for
+        # a hit that its own record index holds, from that record. A hit the
+        # index does not hold keeps no field.
+        answer = self._go_body((h.REPO_ROOT / "a2a/memory/project_query.go").read_text(),
+                               "func (c *Curator) answerDecisionRecords(")
+        self.assertIn("\t\t\tresp.Results = FrameRecallResultsForRepo(hits, c.cfg.RepoID, byID, byDocID)\n"
+                      "\t\t\tfor i, hit := range hits {\n"
+                      "\t\t\t\tif rec, ok := lookupRecordForRecallResult(hit, c.cfg.RepoID, byID, byDocID); ok {\n"
+                      "\t\t\t\t\tsrc := append([]RecordSource{}, rec.Meta.Sources...)\n"
+                      "\t\t\t\t\tresp.Results[i].Source = &src\n"
+                      "\t\t\t\t}\n"
+                      "\t\t\t}\n", answer)
+        self.assertEqual(re.findall(r"[^\n]*\bSource\b[^\n]*", answer), ["\t\t\t\t\tresp.Results[i].Source = &src"])
         # The one record rule keeps each record the curator answered, in
         # order, up to the request's ceiling, and reads nothing of a record.
         # The part is built from what it kept. A filter on a record belongs

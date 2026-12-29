@@ -3679,6 +3679,98 @@ MUTATIONS: list[Mutation] = [
         "record's indented text",
     ),
     Mutation(
+        "A3-shared-recall-sources-line-dropped",
+        "a2a/gateway/shared_recall.go",
+        ("\t\tfmt.Fprintf(&sb, sharedRecallSourcesLineFmt, sharedRecallSources(r.Source))\n", ""),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "leave the sources line out, for a shorter block -- the reply's "
+        "source field is then read by nothing, and a record reaches the task "
+        "with no word on what its claim rests on",
+    ),
+    Mutation(
+        "A3-shared-recall-sources-not-known-record-dropped",
+        "a2a/gateway/shared_recall.go",
+        ("\t\tfmt.Fprintf(&sb, \"record: %s\\n\", projectRecallField(r.DocumentID))\n",
+         "\t\tif r.Source == nil {\n\t\t\tcontinue\n\t\t}\n"
+         "\t\tfmt.Fprintf(&sb, \"record: %s\\n\", projectRecallField(r.DocumentID))\n"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "skip a record whose reply has no source field while the block is "
+        "written, since the reader leaves it out anyway -- the field then "
+        "decides which records a task gets, outside the one keep rule",
+    ),
+    Mutation(
+        "A3-shared-recall-source-typed-unsanitized",
+        "a2a/gateway/shared_recall.go",
+        ("projectRecallField(src.Type), projectRecallField(src.Ref))", "src.Type, src.Ref)"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "write a checked source's type and ref raw, since the check passed "
+        "them -- the check trims a field before it reads it, so a line break "
+        "around a ref then ends the sources line early",
+    ),
+    Mutation(
+        "A3-shared-recall-source-free-form-unsanitized",
+        "a2a/gateway/shared_recall.go",
+        ("\t\t\tentry = projectRecallField(string(raw))\n", "\t\t\tentry = string(raw)\n"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "write a free-form source's JSON raw, since JSON escapes a line "
+        "break -- a chat-template token or a forged notice in it then "
+        "reaches the task as written",
+    ),
+    Mutation(
+        "A3-shared-recall-sources-not-known-as-none",
+        "a2a/gateway/shared_recall.go",
+        ("\tif sources == nil {\n\t\treturn sharedRecallSourcesNotKnown\n\t}\n\tif len(*sources) == 0 {\n",
+         "\tif sources == nil || len(*sources) == 0 {\n"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "read a reply with no source field as an empty list, one case for "
+        "both -- a record the curator's index does not hold then says none, "
+        "and is cited as a record that names no source",
+    ),
+    Mutation(
+        "A3-shared-recall-sources-not-known-word-is-none",
+        "a2a/gateway/shared_recall.go",
+        ('sharedRecallSourcesNotKnown  = "not known"', 'sharedRecallSourcesNotKnown  = "none"'),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "spell the two fixed words alike, one word for no sources to show -- "
+        "the code still tells the cases apart, and the line no longer does",
+    ),
+    Mutation(
+        "A3-shared-recall-sources-none-case-dropped",
+        "a2a/gateway/shared_recall.go",
+        ("\tif len(*sources) == 0 {\n\t\treturn sharedRecallSourcesNone\n\t}\n", ""),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "let an empty list fall through to the join -- the line of a record "
+        "that names no source is then empty, a form the notice does not name",
+    ),
+    Mutation(
+        "A3-shared-recall-sources-each-entry-as-type-and-ref",
+        "a2a/gateway/shared_recall.go",
+        ('\t\tif memory.SourceRefusal(src) != "" {\n', "\t\tif false {\n"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "write every entry as its type and its ref, one form for all -- a "
+        "free-form entry then prints as no text, and an entry whose type "
+        "spells none reads as the line of a record that names no source",
+    ),
+    Mutation(
+        "A3-shared-recall-sources-unwritable-entry-as-none",
+        "a2a/gateway/shared_recall.go",
+        ("\t\t\tif err != nil {\n\t\t\t\treturn sharedRecallSourcesNotKnown\n\t\t\t}\n",
+         "\t\t\tif err != nil {\n\t\t\t\treturn sharedRecallSourcesNone\n\t\t\t}\n"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "answer none when an entry can't be written -- a record with a "
+        "source nobody could show is then cited as one that names no source",
+    ),
+    Mutation(
+        "A3-shared-recall-curator-sources-for-a-record-not-held",
+        "a2a/memory/project_query.go",
+        ("\t\t\t\tif rec, ok := lookupRecordForRecallResult(hit, c.cfg.RepoID, byID, byDocID); ok {\n",
+         "\t\t\t\tif rec, _ := lookupRecordForRecallResult(hit, c.cfg.RepoID, byID, byDocID); true {\n"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "set the source field for every hit, so each result has one shape -- "
+        "a hit the curator's index does not hold then carries an empty list, "
+        "and the block says none for a record nobody looked up",
+    ),
+    Mutation(
         "A3-shared-recall-keep-reads-a-record",
         "a2a/gateway/shared_recall.go",
         ("\t\tkept = append(kept, r)\n",
