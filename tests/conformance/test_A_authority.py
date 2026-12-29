@@ -14642,7 +14642,8 @@ class A3AClusterTaskReadsAtItsOwnLocation(unittest.TestCase):
     Under a cluster target the broker holds each location a gcloud call names
     to the target's: a location flag, a region positional, a zone or region
     segment of a resource path, and capacity advice's zone policy. A flag that
-    names several locations at once is refused. Two read families may name
+    names several locations at once is refused, except a --zones naming one
+    zone that --zone would be admitted for. Two read families may name
     one level out by containment: capacity advice the region of a zonal
     cluster, and recommender results a zone of a regional cluster's region.
     Containment needs the public region and zone forms; any other form is
@@ -14663,12 +14664,27 @@ class A3AClusterTaskReadsAtItsOwnLocation(unittest.TestCase):
     def test_A3_a_cluster_task_names_one_location_at_a_time(self) -> None:
         for target in (self.ZONAL, self.REGIONAL):
             for argv in (
-                ["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"],
+                ["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a,us-central1-b"],
+                ["gcloud", "compute", "machine-types", "list", "--zones=us-central1-b"],
                 ["gcloud", "compute", "instances", "list", "--zones=us-east1-b"],
                 ["gcloud", "compute", "addresses", "list", "--regions=us-central1"],
             ):
                 with self.subTest(target=target.location, argv=argv):
                     self.refused(argv, target)
+        # A regional target's location is a region, so no zone is its own.
+        self.refused(["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"], self.REGIONAL)
+
+    def test_A3_a_zones_flag_may_name_the_one_zone_a_zone_flag_would(self) -> None:
+        # #11024: `machine-types list` takes --zones and no --zone. Naming the
+        # zonal target's own zone alone reaches what --zone would.
+        own = ["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"]
+        self.admitted(own, self.ZONAL)
+        self.admitted(own, h.task_confinement.project_target_from_claims("proj-a"))
+        for value in ("us-central1-a,us-central1-b", "us-central1-a,", "^:^us-central1-a", "us-central1"):
+            with self.subTest(value=value):
+                self.refused(["gcloud", "compute", "machine-types", "list", f"--zones={value}"], self.ZONAL)
+        # Its own location is a region: --zones names a zone or nothing.
+        self.refused(["gcloud", "compute", "machine-types", "list", "--zones=us-central1"], self.REGIONAL)
 
     def test_A3_a_cluster_tasks_region_positional_is_its_own_region(self) -> None:
         for target in (self.ZONAL, self.REGIONAL):
