@@ -28,8 +28,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -48,6 +50,7 @@ const (
 	seedTestValidLine  = "state-seed=" + seedTestStateHex + " report-seed=" + seedTestReportHex + " ledger=120@1700000000 guards=64@1700000001 report=0@0"
 	seedTestNode       = "node-a"
 	seedTestSandboxImg = "reg.example/proj/agent-sandbox:v1.2.3"
+	seedTestClass      = "standard-rwo"
 )
 
 var seedTestNow = time.Unix(1_800_000_000, 0)
@@ -70,7 +73,24 @@ func seedAgent(request string) *agentv1alpha1.PlatformAgent {
 func seedClaim(modes ...corev1.PersistentVolumeAccessMode) *corev1.PersistentVolumeClaim {
 	return &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "data-pa-shell-0", Namespace: "ns"},
-		Spec:       corev1.PersistentVolumeClaimSpec{AccessModes: modes},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes:      modes,
+			StorageClassName: ptr.To(seedTestClass),
+			VolumeMode:       ptr.To(corev1.PersistentVolumeFilesystem),
+			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("50Gi")}},
+		},
+		Status: corev1.PersistentVolumeClaimStatus{
+			Phase:    corev1.ClaimBound,
+			Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("50Gi")},
+		},
+	}
+}
+
+func seedStorageClass() *storagev1.StorageClass {
+	return &storagev1.StorageClass{
+		ObjectMeta:    metav1.ObjectMeta{Name: seedTestClass},
+		Provisioner:   "pd.csi.storage.gke.io",
+		ReclaimPolicy: ptr.To(corev1.PersistentVolumeReclaimDelete),
 	}
 }
 
@@ -144,7 +164,7 @@ func newSeedFixtureWith(t *testing.T, funcs interceptor.Funcs, agent *agentv1alp
 	scheme := setupScheme()
 	cl := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithObjects(append([]client.Object{agent, seedSandboxStatefulSet()}, objs...)...).
+		WithObjects(append([]client.Object{agent, seedSandboxStatefulSet(), seedStorageClass()}, objs...)...).
 		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
 		WithInterceptorFuncs(seedUIDs(funcs)).
 		Build()
@@ -197,6 +217,17 @@ func (f *seedFixture) hashPolicy() *networkingv1.NetworkPolicy {
 	return np
 }
 
+func (f *seedFixture) clone() *corev1.PersistentVolumeClaim {
+	pvc := &corev1.PersistentVolumeClaim{}
+	err := f.cl.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "pa-report-seed-clone"}, pvc)
+	if apierrors.IsNotFound(err) {
+		return nil
+	} else if err != nil {
+		f.t.Fatal(err)
+	}
+	return pvc
+}
+
 func (f *seedFixture) grant() *corev1.Secret {
 	s := &corev1.Secret{}
 	err := f.cl.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "pa-report-seed-grant"}, s)
@@ -241,8 +272,8 @@ func (f *seedFixture) wantRefused(reason string) {
 	if f.grant() != nil {
 		f.t.Fatal("a grant Secret was written")
 	}
-	if f.hashPod() != nil || f.hashPolicy() != nil {
-		f.t.Fatal("the hash pod or its policy was left behind")
+	if f.hashPod() != nil || f.hashPolicy() != nil || f.clone() != nil {
+		f.t.Fatal("the hash pod, its policy or the clone was left behind")
 	}
 }
 
@@ -289,8 +320,8 @@ func TestReportSeedGrantMintsFromAValidHash(t *testing.T) {
 	if f.agent.Status.ReportSeedHandledNonce != seedTestNonce {
 		t.Errorf("handled nonce = %q", f.agent.Status.ReportSeedHandledNonce)
 	}
-	if f.hashPod() != nil || f.hashPolicy() != nil {
-		t.Error("the hash pod or its policy is still there after the mint")
+	if f.hashPod() != nil || f.hashPolicy() != nil || f.clone() != nil {
+		t.Error("the hash pod, its policy or the clone is still there after the mint")
 	}
 }
 
@@ -368,10 +399,247 @@ func TestReportSeedGrantRefusesABadHashOutput(t *testing.T) {
 	}
 }
 
-func TestReportSeedGrantRefusesReadWriteOncePod(t *testing.T) {
+// A ReadWriteOncePod claim is no obstacle: the clone is a disk of its own.
+func TestReportSeedGrantClonesAReadWriteOncePodClaim(t *testing.T) {
 	f := newSeedFixture(t, seedAgent("upgrade-retrospective@"+seedTestNonce), seedClaim(corev1.ReadWriteOncePod), seedSandboxPod())
 	f.pass()
-	f.wantRefused(reportSeedReasonClaimReadWriteOnce)
+	if f.clone() == nil || f.hashPod() == nil {
+		t.Fatal("no clone or hash pod for a ReadWriteOncePod claim")
+	}
+}
+
+// A claim that cannot be cloned, or whose clone would outlive the request, is
+// refused before anything is created.
+func TestReportSeedGrantRefusesAClaimItCannotClone(t *testing.T) {
+	for name, tc := range map[string]struct {
+		claim func(*corev1.PersistentVolumeClaim)
+		class func(*storagev1.StorageClass) bool // false: delete the class
+	}{
+		"not bound":      {claim: func(c *corev1.PersistentVolumeClaim) { c.Status.Phase = corev1.ClaimPending }},
+		"no class":       {claim: func(c *corev1.PersistentVolumeClaim) { c.Spec.StorageClassName = nil }},
+		"empty class":    {claim: func(c *corev1.PersistentVolumeClaim) { c.Spec.StorageClassName = ptr.To("") }},
+		"class gone":     {class: func(*storagev1.StorageClass) bool { return false }},
+		"in-tree":        {class: func(sc *storagev1.StorageClass) bool { sc.Provisioner = "kubernetes.io/gce-pd"; return true }},
+		"no provisioner": {class: func(sc *storagev1.StorageClass) bool { sc.Provisioner = ""; return true }},
+		"retain": {class: func(sc *storagev1.StorageClass) bool {
+			sc.ReclaimPolicy = ptr.To(corev1.PersistentVolumeReclaimRetain)
+			return true
+		}},
+		"no size": {claim: func(c *corev1.PersistentVolumeClaim) {
+			c.Status.Capacity = nil
+			c.Spec.Resources.Requests = nil
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			claim := seedClaim(corev1.ReadWriteOnce)
+			if tc.claim != nil {
+				tc.claim(claim)
+			}
+			f := newSeedFixture(t, seedRequest(), claim, seedSandboxPod())
+			if tc.class != nil {
+				sc := &storagev1.StorageClass{}
+				if err := f.cl.Get(context.Background(), types.NamespacedName{Name: seedTestClass}, sc); err != nil {
+					t.Fatal(err)
+				}
+				if tc.class(sc) {
+					if err := f.cl.Update(context.Background(), sc); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := f.cl.Delete(context.Background(), sc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.pass()
+			f.wantRefused(reportSeedReasonClaimNotClonable)
+			if f.agent.Status.ReportSeedHandledNonce != seedTestNonce {
+				t.Error("the nonce was not recorded")
+			}
+		})
+	}
+}
+
+// The clone: the data claim as its source, the source's class, mode and size,
+// ReadWriteOnce, controlled by the PlatformAgent and labelled for the sweep.
+// The hash pod mounts it, read-only, and is pinned to no node.
+func TestReportSeedGrantClonesTheClaim(t *testing.T) {
+	f := newSeedFixture(t, seedRequest(), seedValidHashObjects()...)
+	f.pass()
+	c := f.clone()
+	if c == nil {
+		t.Fatal("no clone")
+	}
+	if !metav1.IsControlledBy(c, f.agent) {
+		t.Error("the clone is not controlled by the PlatformAgent")
+	}
+	if c.Labels[reportSeedCloneLabel] != "pa" {
+		t.Errorf("labels = %v", c.Labels)
+	}
+	if ds := c.Spec.DataSource; ds == nil || ds.Kind != "PersistentVolumeClaim" || ds.Name != "data-pa-shell-0" || ds.APIGroup != nil {
+		t.Errorf("dataSource = %+v", c.Spec.DataSource)
+	}
+	if ptr.Deref(c.Spec.StorageClassName, "") != seedTestClass || ptr.Deref(c.Spec.VolumeMode, "") != corev1.PersistentVolumeFilesystem {
+		t.Errorf("class %v mode %v", c.Spec.StorageClassName, c.Spec.VolumeMode)
+	}
+	if !slices.Equal(c.Spec.AccessModes, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}) {
+		t.Errorf("accessModes = %v", c.Spec.AccessModes)
+	}
+	if got := c.Spec.Resources.Requests[corev1.ResourceStorage]; got.Cmp(resource.MustParse("50Gi")) != 0 {
+		t.Errorf("size = %s", got.String())
+	}
+	pod := f.hashPod()
+	if pod.Spec.NodeName != "" || pod.Spec.Affinity != nil || len(pod.Spec.NodeSelector) != 0 {
+		t.Errorf("the hash pod is pinned: node %q affinity %v selector %v", pod.Spec.NodeName, pod.Spec.Affinity, pod.Spec.NodeSelector)
+	}
+	if v := pod.Spec.Volumes; len(v) != 1 || v[0].PersistentVolumeClaim == nil || v[0].PersistentVolumeClaim.ClaimName != "pa-report-seed-clone" {
+		t.Errorf("volumes = %+v, want the clone", v)
+	}
+	if m := pod.Spec.Containers[0].VolumeMounts; len(m) != 1 || !m[0].ReadOnly {
+		t.Errorf("mounts = %+v, want one read-only mount", m)
+	}
+}
+
+// The clone goes with every outcome, after the pod: a refusal, a failed hash,
+// a request withdrawn, and a foreign grant Secret.
+func TestReportSeedGrantDeletesTheCloneAfterThePod(t *testing.T) {
+	var deleted []string
+	recordDeletes := interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+		switch obj.(type) {
+		case *corev1.Pod:
+			deleted = append(deleted, "pod")
+		case *corev1.PersistentVolumeClaim:
+			deleted = append(deleted, "pvc:"+obj.GetName())
+		}
+		return c.Delete(ctx, obj, opts...)
+	}}
+	t.Run("failed hash", func(t *testing.T) {
+		deleted = nil
+		f := newSeedFixtureWith(t, recordDeletes, seedRequest(), seedValidHashObjects()...)
+		f.pass()
+		f.finishHash(corev1.PodFailed, 1, "")
+		f.pass()
+		f.wantRefused(reportSeedReasonHashFailed)
+		if !slices.Equal(deleted, []string{"pod", "pvc:pa-report-seed-clone"}) {
+			t.Errorf("deletes = %v, want the pod, then the clone", deleted)
+		}
+	})
+	t.Run("request withdrawn", func(t *testing.T) {
+		f := newSeedFixtureWith(t, recordDeletes, seedRequest(), seedValidHashObjects()...)
+		f.pass()
+		delete(f.agent.Annotations, reportSeedRequestAnnotation)
+		if err := f.cl.Update(context.Background(), f.agent); err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		if f.clone() != nil || f.hashPod() != nil {
+			t.Error("the clone or pod outlived the withdrawn request")
+		}
+	})
+	t.Run("foreign grant secret", func(t *testing.T) {
+		f := newSeedFixtureWith(t, recordDeletes, seedRequest(), seedValidHashObjects()...)
+		f.pass()
+		if err := f.cl.Create(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pa-report-seed-grant", Namespace: "ns"}}); err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		if f.clone() != nil {
+			t.Error("the clone outlived the ObjectNotOwned pass")
+		}
+	})
+	t.Run("restart", func(t *testing.T) {
+		f := newSeedFixtureWith(t, recordDeletes, seedRequest(), seedValidHashObjects()...)
+		f.pass()
+		f.finishHash(corev1.PodSucceeded, 0, seedTestValidLine)
+		f.r = &PlatformAgentReconciler{Client: f.cl, Scheme: f.r.Scheme, nowFn: f.r.nowFn}
+		f.pass()
+		f.wantRefused(reportSeedReasonHashFailed)
+	})
+}
+
+// A clone made in the operator's clone's place, even owned and pointing at
+// the data claim, is not the one the pod was meant to read: no grant.
+func TestReportSeedGrantRefusesAReplacedClone(t *testing.T) {
+	f := newSeedFixture(t, seedRequest(), seedValidHashObjects()...)
+	f.pass()
+	c := f.clone()
+	if err := f.cl.Delete(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	c.ResourceVersion = ""
+	c.UID = "replacement-uid"
+	if err := f.cl.Create(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	f.finishHash(corev1.PodSucceeded, 0, seedTestValidLine)
+	f.pass()
+	f.wantNoGrantRecorded(reportSeedReasonObjectNotOwned)
+	if f.clone() != nil {
+		t.Error("the replacement clone was left behind")
+	}
+}
+
+// A clone of this PlatformAgent's already at the name when a request starts
+// is deleted, not mounted, and the request starts over with a new one. One
+// it does not control is refused and left alone.
+func TestReportSeedGrantNeverMountsAClonePresentAtStart(t *testing.T) {
+	leftover := func(owned bool) *corev1.PersistentVolumeClaim {
+		c := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: "pa-report-seed-clone", Namespace: "ns", UID: "old-clone",
+			Labels: map[string]string{reportSeedCloneLabel: "pa"},
+		}}
+		if owned {
+			c.OwnerReferences = []metav1.OwnerReference{{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent", Name: "pa", UID: "pa-uid", Controller: ptr.To(true)}}
+		}
+		return c
+	}
+	t.Run("owned", func(t *testing.T) {
+		f := newSeedFixture(t, seedRequest(), append(seedValidHashObjects(), leftover(true))...)
+		f.pass()
+		if f.hashPod() != nil {
+			t.Fatal("a hash pod was created over a clone the operator has no record of")
+		}
+		if f.clone() != nil {
+			t.Fatal("the leftover clone was not deleted")
+		}
+		f.pass()
+		if c := f.clone(); c == nil || c.UID == "old-clone" || f.hashPod() == nil {
+			t.Fatal("the request did not start over with a new clone")
+		}
+	})
+	t.Run("foreign", func(t *testing.T) {
+		f := newSeedFixture(t, seedRequest(), append(seedValidHashObjects(), leftover(false))...)
+		f.pass()
+		f.wantNoGrantRecorded(reportSeedReasonObjectNotOwned)
+		if c := f.clone(); c == nil || c.UID != "old-clone" {
+			t.Error("a clone the PlatformAgent does not control was deleted")
+		}
+	})
+}
+
+// The sweep deletes every clone labelled for and controlled by this
+// PlatformAgent, whatever its name, never one it does not control, and never
+// the data claim itself even if it carries the label.
+func TestReportSeedCloneSweep(t *testing.T) {
+	owner := []metav1.OwnerReference{{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent", Name: "pa", UID: "pa-uid", Controller: ptr.To(true)}}
+	stale := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "pa-old-clone-name", Namespace: "ns", Labels: map[string]string{reportSeedCloneLabel: "pa"}, OwnerReferences: owner}}
+	foreign := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "someone-elses", Namespace: "ns", Labels: map[string]string{reportSeedCloneLabel: "pa"}}}
+	claim := seedClaim(corev1.ReadWriteOnce)
+	claim.Labels = map[string]string{reportSeedCloneLabel: "pa"}
+	claim.OwnerReferences = owner
+	f := newSeedFixture(t, seedAgent(""), stale, foreign, claim)
+	f.pass()
+	get := func(name string) bool {
+		err := f.cl.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: name}, &corev1.PersistentVolumeClaim{})
+		return err == nil
+	}
+	if get("pa-old-clone-name") {
+		t.Error("a stale clone was not swept")
+	}
+	if !get("someone-elses") {
+		t.Error("a clone the PlatformAgent does not control was deleted")
+	}
+	if !get("data-pa-shell-0") {
+		t.Fatal("the data claim was deleted")
+	}
 }
 
 func TestReportSeedGrantRefusesWithNoRunningSandbox(t *testing.T) {
@@ -402,8 +670,8 @@ func TestReportSeedGrantRefusesWithNoRunningSandbox(t *testing.T) {
 	}
 }
 
-// Every hardening field of the hash pod, its pin to the sandbox's node, its
-// image by digest, its exact argv, and its one read-only subPath mount.
+// Every hardening field of the hash pod, no node pin, its image by digest,
+// its exact argv, and its one read-only subPath mount of the clone.
 func TestReportSeedHashPodSpec(t *testing.T) {
 	f := newSeedFixture(t, seedAgent("upgrade-retrospective@"+seedTestNonce), seedClaim(corev1.ReadWriteOnce), seedSandboxPod())
 	f.pass()
@@ -418,8 +686,8 @@ func TestReportSeedHashPodSpec(t *testing.T) {
 		t.Errorf("labels = %v, want only the dedicated label", pod.Labels)
 	}
 	spec := pod.Spec
-	if spec.NodeName != seedTestNode {
-		t.Errorf("nodeName = %q", spec.NodeName)
+	if spec.NodeName != "" {
+		t.Errorf("nodeName = %q, want none (the scheduler places the pod)", spec.NodeName)
 	}
 	if spec.AutomountServiceAccountToken == nil || *spec.AutomountServiceAccountToken {
 		t.Error("automountServiceAccountToken is not false")
@@ -486,9 +754,11 @@ func TestReportSeedHashPodSpec(t *testing.T) {
 	if len(c.VolumeMounts) != 1 || !reflect.DeepEqual(c.VolumeMounts[0], wantMount) {
 		t.Errorf("mounts = %+v, want only %+v", c.VolumeMounts, wantMount)
 	}
+	// The clone, attached writable for its journal replay; the mount above
+	// is the read-only one.
 	if len(spec.Volumes) != 1 || spec.Volumes[0].PersistentVolumeClaim == nil ||
-		spec.Volumes[0].PersistentVolumeClaim.ClaimName != "data-pa-shell-0" || !spec.Volumes[0].PersistentVolumeClaim.ReadOnly {
-		t.Errorf("volumes = %+v, want the sandbox data claim read-only", spec.Volumes)
+		spec.Volumes[0].PersistentVolumeClaim.ClaimName != "pa-report-seed-clone" || spec.Volumes[0].PersistentVolumeClaim.ReadOnly {
+		t.Errorf("volumes = %+v, want the clone", spec.Volumes)
 	}
 }
 
@@ -840,9 +1110,10 @@ func TestReportSeedGrantRefusesAHashPodWhoseSpecChanged(t *testing.T) {
 		"mount writable": func(s *corev1.PodSpec) { s.Containers[0].VolumeMounts[0].ReadOnly = false },
 		"mount subPath":  func(s *corev1.PodSpec) { s.Containers[0].VolumeMounts[0].SubPath = "" },
 		"volume":         func(s *corev1.PodSpec) { s.Volumes[0].PersistentVolumeClaim.ClaimName = "other" },
-		"volume rw":      func(s *corev1.PodSpec) { s.Volumes[0].PersistentVolumeClaim.ReadOnly = false },
-		"extra volume":   func(s *corev1.PodSpec) { s.Volumes = append(s.Volumes, corev1.Volume{Name: "y"}) },
-		"node":           func(s *corev1.PodSpec) { s.NodeName = "node-b" },
+		"volume ro flip": func(s *corev1.PodSpec) {
+			s.Volumes[0].PersistentVolumeClaim.ReadOnly = !s.Volumes[0].PersistentVolumeClaim.ReadOnly
+		},
+		"extra volume": func(s *corev1.PodSpec) { s.Volumes = append(s.Volumes, corev1.Volume{Name: "y"}) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newSeedFixture(t, seedRequest(), seedValidHashObjects()...)

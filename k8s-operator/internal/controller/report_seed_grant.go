@@ -27,21 +27,26 @@ package controller
 // stream that can be granted is upgrade-retrospective. For a new nonce the
 // operator:
 //
-//  1. reads the shell sandbox's data claim and its running pod, and refuses
-//     when the claim is ReadWriteOncePod (a second pod could not mount it)
-//     or the pod is not running. It never scales the sandbox;
-//  2. creates a deny-all NetworkPolicy for, and then, a one-shot pod on the
-//     sandbox pod's node, running the image of the sandbox StatefulSet's
-//     template pinned to the digest the sandbox pod runs.
-//     The pod mounts only the claim's upgrade-retrospective directory,
-//     read-only, and runs upgrade_retrospective.py --export-digests from the
-//     image, which writes one line of digests to its termination message;
+//  1. reads the shell sandbox's data claim, its StorageClass and its running
+//     pod, and refuses when the claim cannot be cloned (not Bound, no class,
+//     an in-tree provisioner, or a class that retains volumes, which would
+//     leave the copy behind) or the pod is not running. It never scales or
+//     touches the sandbox;
+//  2. creates a CSI clone of the claim (<agent>-report-seed-clone), a
+//     deny-all NetworkPolicy, and a one-shot pod scheduled like any other
+//     pod (no node pin: a pin to the sandbox's node bypasses the scheduler,
+//     and the kubelet refuses the pod outright on a full node), running the
+//     image of the sandbox StatefulSet's template pinned to the digest the
+//     sandbox pod runs. The pod mounts only the clone's
+//     upgrade-retrospective directory, read-only, and runs
+//     upgrade_retrospective.py --export-digests from the image, which writes
+//     one line of digests to its termination message;
 //  3. reads the pod's output only if it is the pod this process created for
 //     the request (the UID its create returned) with the spec it built,
 //     checks that line against reportSeedDigestPattern and, when it matches,
 //     writes the grant Secret <agent>-report-seed-grant, records the nonce in
 //     status.reportSeedHandledNonce, sets the ReportSeedGranted condition with
-//     the digests, and deletes the pod and the policy.
+//     the digests, and deletes the pod, the policy and the clone.
 //
 // Every outcome records the nonce, refusals included, so a request is handled
 // once; asking again takes a new nonce. The annotation is left in place: the
@@ -55,8 +60,15 @@ package controller
 // reportSeedGrantMountPath in agent-api-auth only, so a new grant or its
 // removal reaches the listener without a restart.
 //
+// The clone is a full copy of the agent's sandbox data, so it exists only
+// while a request is hashed: every outcome deletes it (after the pod, which
+// pvc-protection waits for), as does every pass with no active request, and
+// garbage collection deletes it with the PlatformAgent. A clone this process
+// has no record of is deleted, never mounted.
+//
 // No RBAC is added: the operator's namespaced Role already creates and
-// deletes pods, Secrets and NetworkPolicies.
+// deletes pods, PersistentVolumeClaims, Secrets and NetworkPolicies, and its
+// ClusterRole reads StorageClasses.
 
 import (
 	"context"
@@ -72,6 +84,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -92,7 +105,8 @@ const (
 	// reportSeedStream is the only stream a grant can be minted for.
 	reportSeedStream = "upgrade-retrospective"
 
-	reportSeedHashSuffix = "-report-seed-hash"
+	reportSeedHashSuffix  = "-report-seed-hash"
+	reportSeedCloneSuffix = "-report-seed-clone"
 	// reportSeedGrantTTL is how long a grant is valid after it is minted.
 	reportSeedGrantTTL = time.Hour
 
@@ -105,6 +119,9 @@ const (
 	// reportSeedHashLabel selects the hash pod, and only it, for its
 	// NetworkPolicy. Its value is the PlatformAgent's name.
 	reportSeedHashLabel = "kubeagents.x-k8s.io/report-seed-hash"
+	// reportSeedCloneLabel marks the clone of the sandbox's data claim, for
+	// the sweep. Its value is the PlatformAgent's name.
+	reportSeedCloneLabel = "kubeagents.x-k8s.io/report-seed-clone"
 	// reportSeedNonceAnnotation records on the hash pod the nonce it runs for.
 	reportSeedNonceAnnotation = "kubeagents.x-k8s.io/report-seed-nonce"
 	reportSeedHashContainer   = "report-seed-hash"
@@ -121,9 +138,11 @@ const (
 	// reportSeedHashUID is the sandbox's agent user, which owns the files.
 	reportSeedHashUID = int64(1000)
 	// reportSeedHashDeadlineSeconds bounds the hash pod once it starts;
-	// reportSeedHashPendingLimit bounds a pod that never starts.
+	// reportSeedHashPendingLimit bounds a pod that never starts, which covers
+	// the clone being provisioned and bound (WaitForFirstConsumer binds it
+	// when the pod is scheduled) and a node being added for the pod.
 	reportSeedHashDeadlineSeconds = int64(120)
-	reportSeedHashPendingLimit    = 5 * time.Minute
+	reportSeedHashPendingLimit    = 10 * time.Minute
 	// reportSeedPollInterval is how often a pass looks at a running hash
 	// pod: pods are not watched.
 	reportSeedPollInterval = 5 * time.Second
@@ -135,7 +154,7 @@ const (
 	reportSeedReasonRequestInvalid      = "RequestInvalid"
 	reportSeedReasonStreamNotMintable   = "StreamNotMintable"
 	reportSeedReasonClaimMissing        = "SandboxClaimMissing"
-	reportSeedReasonClaimReadWriteOnce  = "SandboxClaimReadWriteOncePod"
+	reportSeedReasonClaimNotClonable    = "SandboxClaimNotClonable"
 	reportSeedReasonSandboxNotRunning   = "SandboxPodNotRunning"
 	reportSeedReasonImageNotPinned      = "SandboxImageDigestUnknown"
 	reportSeedReasonObjectNotOwned      = "ObjectNotOwned"
@@ -155,7 +174,7 @@ var reportSeedGrantedConditionReasons = []string{
 	reportSeedReasonRequestInvalid,
 	reportSeedReasonStreamNotMintable,
 	reportSeedReasonClaimMissing,
-	reportSeedReasonClaimReadWriteOnce,
+	reportSeedReasonClaimNotClonable,
 	reportSeedReasonSandboxNotRunning,
 	reportSeedReasonImageNotPinned,
 	reportSeedReasonObjectNotOwned,
@@ -176,6 +195,10 @@ func reportSeedGrantName(agent *agentv1alpha1.PlatformAgent) string {
 
 func reportSeedHashName(agent *agentv1alpha1.PlatformAgent) string {
 	return agent.Name + reportSeedHashSuffix
+}
+
+func reportSeedCloneName(agent *agentv1alpha1.PlatformAgent) string {
+	return agent.Name + reportSeedCloneSuffix
 }
 
 // reportSeedRequest is a parsed request annotation.
@@ -320,10 +343,33 @@ func buildReportSeedHashNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *netwo
 	return np
 }
 
-// buildReportSeedHashPod is the one-shot pod that digests the sandbox's
-// export files. It carries the dedicated label only, so no other policy the
-// operator renders selects it.
-func buildReportSeedHashPod(agent *agentv1alpha1.PlatformAgent, sandbox *corev1.Pod, image, claim, nonce string) *corev1.Pod {
+// buildReportSeedClone is the CSI clone of the sandbox's data claim: the
+// source's class, volume mode and size, ReadWriteOnce.
+func buildReportSeedClone(agent *agentv1alpha1.PlatformAgent, source *corev1.PersistentVolumeClaim, size resource.Quantity, nonce string) *corev1.PersistentVolumeClaim {
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        reportSeedCloneName(agent),
+			Namespace:   agent.Namespace,
+			Annotations: map[string]string{reportSeedNonceAnnotation: nonce},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			StorageClassName: source.Spec.StorageClassName,
+			VolumeMode:       source.Spec.VolumeMode,
+			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: size}},
+			DataSource:       &corev1.TypedLocalObjectReference{Kind: "PersistentVolumeClaim", Name: source.Name},
+		},
+	}
+	withCommonLabels(pvc, agent)
+	pvc.Labels[reportSeedCloneLabel] = agent.Name
+	return pvc
+}
+
+// buildReportSeedHashPod is the one-shot pod that digests the export files on
+// the clone of the sandbox's data claim. It carries the dedicated label only,
+// so no other policy the operator renders selects it. It is not pinned to a
+// node: the clone's volume decides the zone, and the scheduler the node.
+func buildReportSeedHashPod(agent *agentv1alpha1.PlatformAgent, sandbox *corev1.Pod, image, clone, nonce string) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        reportSeedHashName(agent),
@@ -332,7 +378,6 @@ func buildReportSeedHashPod(agent *agentv1alpha1.PlatformAgent, sandbox *corev1.
 			Annotations: map[string]string{reportSeedNonceAnnotation: nonce},
 		},
 		Spec: corev1.PodSpec{
-			NodeName:                     sandbox.Spec.NodeName,
 			RuntimeClassName:             sandbox.Spec.RuntimeClassName,
 			Tolerations:                  sandbox.Spec.Tolerations,
 			ImagePullSecrets:             resolveImagePullSecrets(agent.Spec.Deployment),
@@ -346,8 +391,11 @@ func buildReportSeedHashPod(agent *agentv1alpha1.PlatformAgent, sandbox *corev1.
 				RunAsGroup:     ptr.To(reportSeedHashUID),
 				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 			},
+			// The clone is attached writable so the node can replay its ext4
+			// journal (a clone of a mounted disk is crash-consistent); the
+			// container's one mount of it is read-only.
 			Volumes: []corev1.Volume{{Name: reportSeedHashVolume, VolumeSource: corev1.VolumeSource{
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim, ReadOnly: true},
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: clone},
 			}}},
 			Containers: []corev1.Container{{
 				Name:            reportSeedHashContainer,
@@ -546,6 +594,19 @@ func (r *PlatformAgentReconciler) advanceReportSeedHash(ctx context.Context, age
 	}
 	switch pod.Status.Phase {
 	case corev1.PodSucceeded:
+		// The files the pod read were on the clone this process created: a
+		// claim made in its place before the pod bound would be someone
+		// else's data.
+		clone := &corev1.PersistentVolumeClaim{}
+		err := r.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: reportSeedCloneName(agent)}, clone)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return 0, err
+		}
+		if err != nil || clone.UID != record.cloneUID || !metav1.IsControlledBy(clone, agent) ||
+			clone.Spec.DataSource == nil || clone.Spec.DataSource.Name != shellSandboxDataClaimName(agent) {
+			return 0, r.finishReportSeedAndClean(ctx, agent, req.nonce, metav1.ConditionFalse, reportSeedReasonObjectNotOwned,
+				fmt.Sprintf("the claim the hash pod for request %s read is not the clone the operator created; no grant was issued", req.nonce))
+		}
 		return 0, r.mintReportSeedGrant(ctx, agent, req, pod, now)
 	case corev1.PodFailed:
 		reason := pod.Status.Reason
@@ -581,8 +642,12 @@ func (r *PlatformAgentReconciler) startReportSeedHash(ctx context.Context, agent
 	case err != nil:
 		return 0, err
 	}
-	if slices.Contains(claim.Spec.AccessModes, corev1.ReadWriteOncePod) || slices.Contains(claim.Status.AccessModes, corev1.ReadWriteOncePod) {
-		return refuse(reportSeedReasonClaimReadWriteOnce, fmt.Sprintf("the shell sandbox's data claim %s is ReadWriteOncePod, so a second pod cannot mount it", claimName))
+	size, why, err := r.reportSeedClonable(ctx, claim)
+	if err != nil {
+		return 0, err
+	}
+	if why != "" {
+		return refuse(reportSeedReasonClaimNotClonable, fmt.Sprintf("the shell sandbox's data claim %s %s", claimName, why))
 	}
 	sandbox := &corev1.Pod{}
 	sandboxName := shellSandboxName(agent) + "-0"
@@ -630,7 +695,37 @@ func (r *PlatformAgentReconciler) startReportSeedHash(ctx context.Context, agent
 		return 0, err
 	}
 
-	pod := buildReportSeedHashPod(agent, sandbox, image, claimName, req.nonce)
+	// The clone. One left from an earlier request, or a pass this process
+	// has no record of, is deleted and the request starts again on the next
+	// pass: a clone is never mounted on trust.
+	clone := buildReportSeedClone(agent, claim, size, req.nonce)
+	if clone.Name == claimName {
+		return refuse(reportSeedReasonClaimNotClonable, fmt.Sprintf("the clone's name %s is the claim's own", clone.Name))
+	}
+	if err := ctrl.SetControllerReference(agent, clone, r.Scheme); err != nil {
+		return 0, err
+	}
+	switch err := r.Create(ctx, clone); {
+	case apierrors.IsAlreadyExists(err):
+		existing := &corev1.PersistentVolumeClaim{}
+		if err := r.Get(ctx, client.ObjectKeyFromObject(clone), existing); err != nil {
+			return 0, client.IgnoreNotFound(err)
+		}
+		if !metav1.IsControlledBy(existing, agent) {
+			return refuse(reportSeedReasonObjectNotOwned, fmt.Sprintf("PersistentVolumeClaim %s exists and is not controlled by this PlatformAgent", clone.Name))
+		}
+		if existing.DeletionTimestamp == nil {
+			if err := r.Delete(ctx, existing); err != nil && !apierrors.IsNotFound(err) {
+				return 0, err
+			}
+		}
+		return reportSeedPollInterval, nil
+	case err != nil:
+		return 0, err
+	}
+	r.reportSeedHashPods.Store(agent.UID, reportSeedHashRecord{nonce: req.nonce, cloneUID: clone.UID})
+
+	pod := buildReportSeedHashPod(agent, sandbox, image, clone.Name, req.nonce)
 	if err := ctrl.SetControllerReference(agent, pod, r.Scheme); err != nil {
 		return 0, err
 	}
@@ -643,13 +738,54 @@ func (r *PlatformAgentReconciler) startReportSeedHash(ctx context.Context, agent
 	case err != nil:
 		return 0, err
 	}
-	r.reportSeedHashPods.Store(agent.UID, reportSeedHashRecord{nonce: req.nonce, uid: pod.UID, want: want})
+	r.reportSeedHashPods.Store(agent.UID, reportSeedHashRecord{nonce: req.nonce, uid: pod.UID, cloneUID: clone.UID, want: want})
 	return reportSeedPollInterval, r.setReportSeedCondition(ctx, agent, metav1.Condition{
 		Type:    reportSeedGrantedConditionType,
 		Status:  metav1.ConditionUnknown,
 		Reason:  reportSeedReasonHashing,
 		Message: fmt.Sprintf("hashing the export files for request %s", req.nonce),
 	}, "")
+}
+
+// reportSeedClonable returns the size a clone of claim needs, or, in why, the
+// reason it cannot be cloned for a request: not Bound, no class, a class
+// that is gone, an in-tree provisioner (only a CSI driver clones), or a
+// class that retains volumes (deleting the clone would leave its copy of the
+// data behind). The class is read around the cache, as dataClaimCannotExpand
+// does: the role grants get on storageclasses and nothing more.
+func (r *PlatformAgentReconciler) reportSeedClonable(ctx context.Context, claim *corev1.PersistentVolumeClaim) (resource.Quantity, string, error) {
+	if claim.Status.Phase != corev1.ClaimBound {
+		return resource.Quantity{}, "is not Bound", nil
+	}
+	className := ptr.Deref(claim.Spec.StorageClassName, "")
+	if className == "" {
+		return resource.Quantity{}, "names no StorageClass, so it cannot be cloned", nil
+	}
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	class := &storagev1.StorageClass{}
+	switch err := reader.Get(ctx, client.ObjectKey{Name: className}, class); {
+	case apierrors.IsNotFound(err):
+		return resource.Quantity{}, fmt.Sprintf("names StorageClass %s, which does not exist", className), nil
+	case err != nil:
+		return resource.Quantity{}, "", err
+	}
+	if class.Provisioner == "" || strings.HasPrefix(class.Provisioner, "kubernetes.io/") {
+		return resource.Quantity{}, fmt.Sprintf("is provisioned by %q, which cannot clone a volume (a CSI driver can)", class.Provisioner), nil
+	}
+	if class.ReclaimPolicy != nil && *class.ReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
+		return resource.Quantity{}, fmt.Sprintf("uses StorageClass %s, which retains volumes, so a clone would outlive the request", className), nil
+	}
+	size := claim.Status.Capacity[corev1.ResourceStorage]
+	if size.IsZero() {
+		size = claim.Spec.Resources.Requests[corev1.ResourceStorage]
+	}
+	if size.IsZero() {
+		return resource.Quantity{}, "reports no size", nil
+	}
+	return size, "", nil
 }
 
 // reportSeedSandboxRunning reports whether pod is sts's running replica (its
@@ -873,6 +1009,23 @@ func (r *PlatformAgentReconciler) cleanupReportSeedHash(ctx context.Context, age
 	case !apierrors.IsNotFound(err):
 		return err
 	}
+	// The clone last: pvc-protection holds its deletion until the pod above
+	// is gone. Every clone labelled for this PlatformAgent and controlled by
+	// it goes, so a name an older operator used is swept too; one it does
+	// not control is left alone. The data claim itself is never deleted.
+	clones := &corev1.PersistentVolumeClaimList{}
+	if err := r.List(ctx, clones, client.InNamespace(agent.Namespace), client.MatchingLabels{reportSeedCloneLabel: agent.Name}); err != nil {
+		return err
+	}
+	for i := range clones.Items {
+		c := &clones.Items[i]
+		if c.Name == shellSandboxDataClaimName(agent) || !metav1.IsControlledBy(c, agent) || c.DeletionTimestamp != nil {
+			continue
+		}
+		if err := r.Delete(ctx, c); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -890,15 +1043,17 @@ func (r *PlatformAgentReconciler) reconcileReportSeedGrantStep(ctx context.Conte
 // reportSeedHashRecord is this process's record of the hash pod it created
 // for a request: the nonce, the UID the create returned, and the pod as built.
 type reportSeedHashRecord struct {
-	nonce string
-	uid   types.UID
-	want  *corev1.Pod
+	nonce    string
+	uid      types.UID
+	cloneUID types.UID
+	want     *corev1.Pod
 }
 
 // reportSeedHashPodMatches reports whether pod still has the spec the
 // operator built (want) on every field the result depends on: one container
 // and no other, its image, command and arguments, its one mount, the one
-// read-only claim volume, and the node.
+// claim volume (the clone). The node is the scheduler's choice, not the
+// operator's, so it is not compared.
 func reportSeedHashPodMatches(pod, want *corev1.Pod) bool {
 	if want == nil || len(pod.Spec.Containers) != 1 || len(pod.Spec.InitContainers) != 0 || len(pod.Spec.EphemeralContainers) != 0 {
 		return false
@@ -909,6 +1064,5 @@ func reportSeedHashPodMatches(pod, want *corev1.Pod) bool {
 		slices.Equal(got.Command, exp.Command) &&
 		slices.Equal(got.Args, exp.Args) &&
 		equality.Semantic.DeepEqual(got.VolumeMounts, exp.VolumeMounts) &&
-		equality.Semantic.DeepEqual(pod.Spec.Volumes, want.Spec.Volumes) &&
-		pod.Spec.NodeName == want.Spec.NodeName
+		equality.Semantic.DeepEqual(pod.Spec.Volumes, want.Spec.Volumes)
 }
