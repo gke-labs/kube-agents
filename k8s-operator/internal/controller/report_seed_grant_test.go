@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -260,6 +262,13 @@ func (f *seedFixture) finishHash(phase corev1.PodPhase, code int32, msg string) 
 	pod.Status.StartTime = &metav1.Time{Time: seedTestNow}
 	if err := f.cl.Status().Update(context.Background(), pod); err != nil {
 		f.t.Fatal(err)
+	}
+	// A pod that ran had its clone bound.
+	if c := f.clone(); c != nil && c.Status.Phase == "" {
+		c.Status.Phase = corev1.ClaimBound
+		if err := f.cl.Status().Update(context.Background(), c); err != nil {
+			f.t.Fatal(err)
+		}
 	}
 }
 
@@ -523,6 +532,7 @@ func TestReportSeedGrantDeletesTheCloneAfterThePod(t *testing.T) {
 		}
 	})
 	t.Run("request withdrawn", func(t *testing.T) {
+		deleted = nil
 		f := newSeedFixtureWith(t, recordDeletes, seedRequest(), seedValidHashObjects()...)
 		f.pass()
 		delete(f.agent.Annotations, reportSeedRequestAnnotation)
@@ -533,8 +543,12 @@ func TestReportSeedGrantDeletesTheCloneAfterThePod(t *testing.T) {
 		if f.clone() != nil || f.hashPod() != nil {
 			t.Error("the clone or pod outlived the withdrawn request")
 		}
+		if !slices.Equal(deleted, []string{"pod", "pvc:pa-report-seed-clone"}) {
+			t.Errorf("deletes = %v, want the pod, then the clone", deleted)
+		}
 	})
 	t.Run("foreign grant secret", func(t *testing.T) {
+		deleted = nil
 		f := newSeedFixtureWith(t, recordDeletes, seedRequest(), seedValidHashObjects()...)
 		f.pass()
 		if err := f.cl.Create(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pa-report-seed-grant", Namespace: "ns"}}); err != nil {
@@ -544,14 +558,21 @@ func TestReportSeedGrantDeletesTheCloneAfterThePod(t *testing.T) {
 		if f.clone() != nil {
 			t.Error("the clone outlived the ObjectNotOwned pass")
 		}
+		if !slices.Equal(deleted, []string{"pod", "pvc:pa-report-seed-clone"}) {
+			t.Errorf("deletes = %v, want the pod, then the clone", deleted)
+		}
 	})
 	t.Run("restart", func(t *testing.T) {
+		deleted = nil
 		f := newSeedFixtureWith(t, recordDeletes, seedRequest(), seedValidHashObjects()...)
 		f.pass()
 		f.finishHash(corev1.PodSucceeded, 0, seedTestValidLine)
 		f.r = &PlatformAgentReconciler{Client: f.cl, Scheme: f.r.Scheme, nowFn: f.r.nowFn}
 		f.pass()
 		f.wantRefused(reportSeedReasonHashFailed)
+		if !slices.Equal(deleted, []string{"pod", "pvc:pa-report-seed-clone"}) {
+			t.Errorf("deletes = %v, want the pod, then the clone", deleted)
+		}
 	})
 }
 
@@ -620,12 +641,16 @@ func TestReportSeedGrantNeverMountsAClonePresentAtStart(t *testing.T) {
 // the data claim itself even if it carries the label.
 func TestReportSeedCloneSweep(t *testing.T) {
 	owner := []metav1.OwnerReference{{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent", Name: "pa", UID: "pa-uid", Controller: ptr.To(true)}}
-	stale := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "pa-old-clone-name", Namespace: "ns", Labels: map[string]string{reportSeedCloneLabel: "pa"}, OwnerReferences: owner}}
+	fromClaim := corev1.PersistentVolumeClaimSpec{DataSource: &corev1.TypedLocalObjectReference{Kind: "PersistentVolumeClaim", Name: "data-pa-shell-0"}}
+	stale := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "pa-old-clone-name", Namespace: "ns", Labels: map[string]string{reportSeedCloneLabel: "pa"}, OwnerReferences: owner}, Spec: fromClaim}
+	// Labelled and owned, but not a clone of the data claim: not the
+	// operator's to delete.
+	notAClone := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "pa-labelled-not-clone", Namespace: "ns", Labels: map[string]string{reportSeedCloneLabel: "pa"}, OwnerReferences: owner}}
 	foreign := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "someone-elses", Namespace: "ns", Labels: map[string]string{reportSeedCloneLabel: "pa"}}}
 	claim := seedClaim(corev1.ReadWriteOnce)
 	claim.Labels = map[string]string{reportSeedCloneLabel: "pa"}
 	claim.OwnerReferences = owner
-	f := newSeedFixture(t, seedAgent(""), stale, foreign, claim)
+	f := newSeedFixture(t, seedAgent(""), stale, notAClone, foreign, claim)
 	f.pass()
 	get := func(name string) bool {
 		err := f.cl.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: name}, &corev1.PersistentVolumeClaim{})
@@ -636,6 +661,9 @@ func TestReportSeedCloneSweep(t *testing.T) {
 	}
 	if !get("someone-elses") {
 		t.Error("a clone the PlatformAgent does not control was deleted")
+	}
+	if !get("pa-labelled-not-clone") {
+		t.Error("a labelled claim that is not a clone of the data claim was deleted")
 	}
 	if !get("data-pa-shell-0") {
 		t.Fatal("the data claim was deleted")
@@ -673,11 +701,16 @@ func TestReportSeedGrantRefusesWithNoRunningSandbox(t *testing.T) {
 // Every hardening field of the hash pod, no node pin, its image by digest,
 // its exact argv, and its one read-only subPath mount of the clone.
 func TestReportSeedHashPodSpec(t *testing.T) {
-	f := newSeedFixture(t, seedAgent("upgrade-retrospective@"+seedTestNonce), seedClaim(corev1.ReadWriteOnce), seedSandboxPod())
+	sandbox := seedSandboxPod()
+	sandbox.Spec.NodeSelector = map[string]string{"sandbox.gke.io/runtime": "gvisor"}
+	f := newSeedFixture(t, seedAgent("upgrade-retrospective@"+seedTestNonce), seedClaim(corev1.ReadWriteOnce), sandbox)
 	f.pass()
 	pod := f.hashPod()
 	if pod == nil {
 		t.Fatal("no hash pod")
+	}
+	if !maps.Equal(pod.Spec.NodeSelector, sandbox.Spec.NodeSelector) {
+		t.Errorf("nodeSelector = %v, want the sandbox's", pod.Spec.NodeSelector)
 	}
 	if !metav1.IsControlledBy(pod, f.agent) {
 		t.Error("the hash pod is not controlled by the PlatformAgent")
@@ -833,6 +866,36 @@ func TestReportSeedGrantLeavesAForeignHashPod(t *testing.T) {
 	}
 	if f.grant() != nil {
 		t.Error("a foreign pod's message minted a grant")
+	}
+	if f.hashPod() == nil {
+		t.Error("the foreign pod was deleted")
+	}
+}
+
+// A pod put in place of the operator's after the clone was made is left
+// alone, and the clone is deleted with the refusal.
+func TestReportSeedGrantDeletesTheCloneWhenThePodIsReplaced(t *testing.T) {
+	f := newSeedFixture(t, seedRequest(), seedValidHashObjects()...)
+	f.pass()
+	if f.clone() == nil {
+		t.Fatal("no clone")
+	}
+	if err := f.cl.Delete(context.Background(), f.hashPod()); err != nil {
+		t.Fatal(err)
+	}
+	foreign := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "pa-report-seed-hash", Namespace: "ns",
+		Annotations: map[string]string{reportSeedNonceAnnotation: seedTestNonce},
+	}}
+	if err := f.cl.Create(context.Background(), foreign); err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	if c := f.condition(); c == nil || c.Reason != reportSeedReasonObjectNotOwned {
+		t.Fatalf("condition = %+v", c)
+	}
+	if f.clone() != nil {
+		t.Error("the clone outlived the refusal")
 	}
 	if f.hashPod() == nil {
 		t.Error("the foreign pod was deleted")
@@ -1284,5 +1347,150 @@ func TestReportSeedGrantFailsAPodStuckPending(t *testing.T) {
 	f.wantNoGrantRecorded(reportSeedReasonHashFailed)
 	if f.hashPod() != nil || f.hashPolicy() != nil {
 		t.Error("the stuck pod or its policy was left behind")
+	}
+}
+
+// A create the API server refuses ends the request instead of retrying it:
+// for the hash pod, the clone made for it is deleted, so a refusal that
+// repeats (a quota, an admission policy) cannot clone the claim every pass.
+func TestReportSeedGrantEndsARequestWhoseCreateIsRefused(t *testing.T) {
+	refuse := func(kind string) interceptor.Funcs {
+		return interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			switch obj.(type) {
+			case *corev1.Pod:
+				if kind == "pod" {
+					return apierrors.NewForbidden(corev1.Resource("pods"), obj.GetName(), fmt.Errorf("admission refused"))
+				}
+			case *corev1.PersistentVolumeClaim:
+				if kind == "pvc" {
+					return apierrors.NewForbidden(corev1.Resource("persistentvolumeclaims"), obj.GetName(), fmt.Errorf("exceeded quota"))
+				}
+			}
+			return nil
+		}}
+	}
+	for _, kind := range []string{"pod", "pvc"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newSeedFixtureWith(t, refuse(kind), seedRequest(), seedValidHashObjects()...)
+			f.pass()
+			f.wantNoGrantRecorded(reportSeedReasonHashFailed)
+			if c := f.condition(); !strings.Contains(c.Message, "Forbidden") {
+				t.Errorf("message = %q, want the API reason", c.Message)
+			}
+			if f.clone() != nil || f.hashPod() != nil || f.hashPolicy() != nil {
+				t.Error("the clone, pod or policy was left behind")
+			}
+			// One pass handled it: the next does nothing.
+			f.pass()
+			if f.clone() != nil {
+				t.Error("the handled request cloned the claim again")
+			}
+		})
+	}
+}
+
+// An earlier clone still deleting holds the request, with a condition that
+// says why, for at most the pending limit; then the request is refused.
+func TestReportSeedGrantBoundsTheWaitForAnEarlierClone(t *testing.T) {
+	deleting := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "pa-report-seed-clone", Namespace: "ns", UID: "old-clone",
+		Labels:            map[string]string{reportSeedCloneLabel: "pa"},
+		OwnerReferences:   []metav1.OwnerReference{{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent", Name: "pa", UID: "pa-uid", Controller: ptr.To(true)}},
+		Finalizers:        []string{"kubernetes.io/pvc-protection"},
+		DeletionTimestamp: &metav1.Time{Time: seedTestNow},
+	}}
+	f := newSeedFixture(t, seedRequest(), append(seedValidHashObjects(), deleting)...)
+	if d := f.pass(); d != reportSeedPollInterval {
+		t.Fatalf("requeue = %s, want the poll interval", d)
+	}
+	if c := f.condition(); c == nil || c.Status != metav1.ConditionUnknown || c.Reason != reportSeedReasonHashing || !strings.Contains(c.Message, "removing a clone") {
+		t.Fatalf("condition = %+v, want Hashing naming the earlier clone", c)
+	}
+	if f.hashPod() != nil {
+		t.Fatal("a hash pod was created while the earlier clone remains")
+	}
+	f.r.nowFn = func() time.Time { return seedTestNow.Add(reportSeedHashPendingLimit + time.Second) }
+	f.pass()
+	f.wantNoGrantRecorded(reportSeedReasonHashFailed)
+	if f.hashPod() != nil {
+		t.Error("a hash pod was created")
+	}
+}
+
+// The clone vanishing between the AlreadyExists and the read is retried on
+// the poll interval, not on a zero requeue.
+func TestReportSeedGrantPollsWhenTheCloneVanishes(t *testing.T) {
+	f := newSeedFixtureWith(t, interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if _, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+			return apierrors.NewAlreadyExists(corev1.Resource("persistentvolumeclaims"), obj.GetName())
+		}
+		return nil
+	}}, seedRequest(), seedValidHashObjects()...)
+	if d := f.pass(); d != reportSeedPollInterval {
+		t.Fatalf("requeue = %s, want the poll interval", d)
+	}
+	if f.hashPod() != nil {
+		t.Error("a hash pod was created with no clone")
+	}
+}
+
+// The hash pod takes the source volume's node affinity, so a zonal clone and
+// its pod land in the same zone; a claim bound to a missing volume is refused.
+func TestReportSeedGrantPlacesThePodInTheSourceZone(t *testing.T) {
+	zone := &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{
+		Key: "topology.gke.io/zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"us-central1-a"},
+	}}}}}
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-source"},
+		Spec:       corev1.PersistentVolumeSpec{NodeAffinity: &corev1.VolumeNodeAffinity{Required: zone}},
+	}
+	objs := func(withPV bool) []client.Object {
+		var out []client.Object
+		for _, o := range seedValidHashObjects() {
+			if c, ok := o.(*corev1.PersistentVolumeClaim); ok {
+				c.Spec.VolumeName = "pvc-source"
+			}
+			out = append(out, o)
+		}
+		if withPV {
+			out = append(out, pv.DeepCopy())
+		}
+		return out
+	}
+	t.Run("zone copied", func(t *testing.T) {
+		f := newSeedFixture(t, seedRequest(), objs(true)...)
+		f.pass()
+		pod := f.hashPod()
+		if pod == nil {
+			t.Fatal("no hash pod")
+		}
+		if pod.Spec.NodeName != "" {
+			t.Errorf("nodeName = %q", pod.Spec.NodeName)
+		}
+		a := pod.Spec.Affinity
+		if a == nil || a.NodeAffinity == nil || !equality.Semantic.DeepEqual(a.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution, zone) {
+			t.Errorf("affinity = %+v, want the source volume's", a)
+		}
+	})
+	t.Run("volume missing", func(t *testing.T) {
+		f := newSeedFixture(t, seedRequest(), objs(false)...)
+		f.pass()
+		f.wantNoGrantRecorded(reportSeedReasonClaimNotClonable)
+	})
+}
+
+// A grant needs the clone the pod read to be bound.
+func TestReportSeedGrantNeedsABoundClone(t *testing.T) {
+	f := newSeedFixture(t, seedRequest(), seedValidHashObjects()...)
+	f.pass()
+	f.finishHash(corev1.PodSucceeded, 0, seedTestValidLine)
+	c := f.clone()
+	c.Status.Phase = corev1.ClaimPending
+	if err := f.cl.Status().Update(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	if f.grant() != nil {
+		t.Fatal("a grant was minted from an unbound clone")
 	}
 }

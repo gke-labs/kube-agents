@@ -368,7 +368,9 @@ func buildReportSeedClone(agent *agentv1alpha1.PlatformAgent, source *corev1.Per
 // buildReportSeedHashPod is the one-shot pod that digests the export files on
 // the clone of the sandbox's data claim. It carries the dedicated label only,
 // so no other policy the operator renders selects it. It is not pinned to a
-// node: the clone's volume decides the zone, and the scheduler the node.
+// node: it takes the source volume's zone (startReportSeedHash) and the
+// sandbox's node selector, tolerations and runtime class, and the scheduler
+// picks the node.
 func buildReportSeedHashPod(agent *agentv1alpha1.PlatformAgent, sandbox *corev1.Pod, image, clone, nonce string) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -379,6 +381,7 @@ func buildReportSeedHashPod(agent *agentv1alpha1.PlatformAgent, sandbox *corev1.
 		},
 		Spec: corev1.PodSpec{
 			RuntimeClassName:             sandbox.Spec.RuntimeClassName,
+			NodeSelector:                 sandbox.Spec.NodeSelector,
 			Tolerations:                  sandbox.Spec.Tolerations,
 			ImagePullSecrets:             resolveImagePullSecrets(agent.Spec.Deployment),
 			AutomountServiceAccountToken: ptr.To(false),
@@ -566,7 +569,7 @@ func (r *PlatformAgentReconciler) advanceReportSeedHash(ctx context.Context, age
 		return 0, err
 	}
 	if !metav1.IsControlledBy(pod, agent) {
-		return 0, r.finishReportSeed(ctx, agent, req.nonce, metav1.ConditionFalse, reportSeedReasonObjectNotOwned,
+		return 0, r.finishReportSeedAndClean(ctx, agent, req.nonce, metav1.ConditionFalse, reportSeedReasonObjectNotOwned,
 			fmt.Sprintf("pod %s exists and is not controlled by this PlatformAgent; it was not used. Remove it and request again with a new nonce", pod.Name))
 	}
 	if pod.Annotations[reportSeedNonceAnnotation] != req.nonce {
@@ -598,11 +601,11 @@ func (r *PlatformAgentReconciler) advanceReportSeedHash(ctx context.Context, age
 		// claim made in its place before the pod bound would be someone
 		// else's data.
 		clone := &corev1.PersistentVolumeClaim{}
-		err := r.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: reportSeedCloneName(agent)}, clone)
+		err := r.podReader().Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: reportSeedCloneName(agent)}, clone)
 		if err != nil && !apierrors.IsNotFound(err) {
 			return 0, err
 		}
-		if err != nil || clone.UID != record.cloneUID || !metav1.IsControlledBy(clone, agent) ||
+		if err != nil || clone.UID != record.cloneUID || !metav1.IsControlledBy(clone, agent) || clone.Status.Phase != corev1.ClaimBound ||
 			clone.Spec.DataSource == nil || clone.Spec.DataSource.Name != shellSandboxDataClaimName(agent) {
 			return 0, r.finishReportSeedAndClean(ctx, agent, req.nonce, metav1.ConditionFalse, reportSeedReasonObjectNotOwned,
 				fmt.Sprintf("the claim the hash pod for request %s read is not the clone the operator created; no grant was issued", req.nonce))
@@ -708,8 +711,11 @@ func (r *PlatformAgentReconciler) startReportSeedHash(ctx context.Context, agent
 	switch err := r.Create(ctx, clone); {
 	case apierrors.IsAlreadyExists(err):
 		existing := &corev1.PersistentVolumeClaim{}
-		if err := r.Get(ctx, client.ObjectKeyFromObject(clone), existing); err != nil {
-			return 0, client.IgnoreNotFound(err)
+		if err := r.podReader().Get(ctx, client.ObjectKeyFromObject(clone), existing); err != nil {
+			if apierrors.IsNotFound(err) {
+				return reportSeedPollInterval, nil
+			}
+			return 0, err
 		}
 		if !metav1.IsControlledBy(existing, agent) {
 			return refuse(reportSeedReasonObjectNotOwned, fmt.Sprintf("PersistentVolumeClaim %s exists and is not controlled by this PlatformAgent", clone.Name))
@@ -718,14 +724,43 @@ func (r *PlatformAgentReconciler) startReportSeedHash(ctx context.Context, agent
 			if err := r.Delete(ctx, existing); err != nil && !apierrors.IsNotFound(err) {
 				return 0, err
 			}
+		} else if r.reportSeedNow().Sub(existing.DeletionTimestamp.Time) > reportSeedHashPendingLimit {
+			// Something holds it: a pod that mounts it, or a finalizer.
+			return refuse(reportSeedReasonHashFailed, fmt.Sprintf("an earlier clone %s has been deleting for more than %s; something still holds it", clone.Name, reportSeedHashPendingLimit))
 		}
-		return reportSeedPollInterval, nil
+		return reportSeedPollInterval, r.setReportSeedCondition(ctx, agent, metav1.Condition{
+			Type:    reportSeedGrantedConditionType,
+			Status:  metav1.ConditionUnknown,
+			Reason:  reportSeedReasonHashing,
+			Message: fmt.Sprintf("request %s: removing a clone left from an earlier request before cloning again", req.nonce),
+		}, "")
 	case err != nil:
-		return 0, err
+		// A refusal that would repeat on every pass (a storage quota, an
+		// admission policy) ends the request rather than retrying it.
+		return refuse(reportSeedReasonHashFailed, fmt.Sprintf("the clone %s could not be created (%s)", clone.Name, apierrors.ReasonForError(err)))
 	}
 	r.reportSeedHashPods.Store(agent.UID, reportSeedHashRecord{nonce: req.nonce, cloneUID: clone.UID})
 
+	// A zonal clone is provisioned where its source disk is, and with a
+	// WaitForFirstConsumer class the scheduler picks the node first: the pod
+	// takes the source volume's node affinity so it lands in that zone.
+	var placement *corev1.VolumeNodeAffinity
+	if claim.Spec.VolumeName != "" {
+		pv := &corev1.PersistentVolume{}
+		switch err := r.podReader().Get(ctx, client.ObjectKey{Name: claim.Spec.VolumeName}, pv); {
+		case apierrors.IsNotFound(err):
+			return refuse(reportSeedReasonClaimNotClonable, fmt.Sprintf("the shell sandbox's data claim %s is bound to volume %s, which does not exist", claimName, claim.Spec.VolumeName))
+		case err != nil:
+			return 0, err
+		}
+		placement = pv.Spec.NodeAffinity
+	}
 	pod := buildReportSeedHashPod(agent, sandbox, image, clone.Name, req.nonce)
+	if placement != nil && placement.Required != nil {
+		pod.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: placement.Required.DeepCopy(),
+		}}
+	}
 	if err := ctrl.SetControllerReference(agent, pod, r.Scheme); err != nil {
 		return 0, err
 	}
@@ -736,7 +771,9 @@ func (r *PlatformAgentReconciler) startReportSeedHash(ctx context.Context, agent
 		// it is not this request's pod.
 		return refuse(reportSeedReasonObjectNotOwned, fmt.Sprintf("pod %s was created by something other than the operator", pod.Name))
 	case err != nil:
-		return 0, err
+		// Retrying would clone the claim again on every pass; the request
+		// ends here, and the clone goes with it.
+		return refuse(reportSeedReasonHashFailed, fmt.Sprintf("the hash pod %s could not be created (%s)", pod.Name, apierrors.ReasonForError(err)))
 	}
 	r.reportSeedHashPods.Store(agent.UID, reportSeedHashRecord{nonce: req.nonce, uid: pod.UID, cloneUID: clone.UID, want: want})
 	return reportSeedPollInterval, r.setReportSeedCondition(ctx, agent, metav1.Condition{
@@ -1011,15 +1048,17 @@ func (r *PlatformAgentReconciler) cleanupReportSeedHash(ctx context.Context, age
 	}
 	// The clone last: pvc-protection holds its deletion until the pod above
 	// is gone. Every clone labelled for this PlatformAgent and controlled by
-	// it goes, so a name an older operator used is swept too; one it does
-	// not control is left alone. The data claim itself is never deleted.
+	// it, and cloned from the data claim, goes, so a name an older operator
+	// used is swept too; one it does not control, or that is not a clone of
+	// the data claim, is left alone. The data claim itself is never deleted.
 	clones := &corev1.PersistentVolumeClaimList{}
 	if err := r.List(ctx, clones, client.InNamespace(agent.Namespace), client.MatchingLabels{reportSeedCloneLabel: agent.Name}); err != nil {
 		return err
 	}
 	for i := range clones.Items {
 		c := &clones.Items[i]
-		if c.Name == shellSandboxDataClaimName(agent) || !metav1.IsControlledBy(c, agent) || c.DeletionTimestamp != nil {
+		if c.Name == shellSandboxDataClaimName(agent) || !metav1.IsControlledBy(c, agent) || c.DeletionTimestamp != nil ||
+			c.Spec.DataSource == nil || c.Spec.DataSource.Kind != "PersistentVolumeClaim" || c.Spec.DataSource.Name != shellSandboxDataClaimName(agent) {
 			continue
 		}
 		if err := r.Delete(ctx, c); err != nil && !apierrors.IsNotFound(err) {
