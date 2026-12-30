@@ -195,6 +195,21 @@ func (d *Dispatcher) runJob(ctx context.Context, log *slog.Logger, del lib.Deliv
 		// Not the worker's failure: the submission stays queued, and the
 		// next pass finds this Job by its task.
 		return lib.LeaseRecord{}, "", false, fmt.Errorf("the offer to the task's Job worker %s was not sent", pod)
+	case offerPermitHeld:
+		// Held before the offer: the Job's pod never heard one and still
+		// waits, so the Job stays, and the next pass finds it by its task.
+		return lib.LeaseRecord{}, "", false, fmt.Errorf("the task's Job worker %s was not offered the task: %w", pod, errPermitHeld)
+	case offerPermitHeldAccepted:
+		// Held at the mint, after the pod accepted: it was told to drop
+		// the task, and a Job's pod ends on that, so its Job never takes
+		// the task again. The Job goes and the submission stays queued,
+		// not failed: the next pass launches the task a new one. A pass
+		// while the old Job is still being deleted is requeued too, and so
+		// is one that finds it left because the delete failed: Launch
+		// refuses the first, and deletes the second again whatever its
+		// pod's phase (ErrJobTerminating).
+		d.deleteHeldJob(ctx, log, h)
+		return lib.LeaseRecord{}, "", false, fmt.Errorf("the task's Job worker %s accepted, and was told to drop the task: %w", pod, errPermitHeld)
 	}
 	if taken != offerTaken {
 		return noWorker(fmt.Sprintf("the task's Job worker %s did not take the task", pod))
@@ -202,11 +217,47 @@ func (d *Dispatcher) runJob(ctx context.Context, log *slog.Logger, del lib.Deliv
 	return rec, key, false, nil
 }
 
+// heldJobDeleteTimeout bounds deleteHeldJob's delete.
+const heldJobDeleteTimeout = 10 * time.Second
+
+// heldJobDeleter is a JobRunner that keeps the Job of a held mint whose
+// delete failed, and deletes it at the task's next Launch whatever its pod's
+// phase, rather than adopt it (KubeJobs.DeleteHeld).
+type heldJobDeleter interface {
+	DeleteHeld(ctx context.Context, profile, tier, kind, taskID string) error
+}
+
+// deleteHeldJob deletes the Job of a task held at its mint after its pod
+// accepted (runJob), on a context shutdown doesn't cancel, bounded by
+// heldJobDeleteTimeout: the pod ends on the abandon, and its Job, left
+// behind, would be adopted by the next pass while its pod exits, or found
+// finished. When the delete fails, KubeJobs keeps the Job's UID and the next
+// Launch deletes it, whatever its pod's phase (DeleteHeld); a Job found
+// finished cleanly is replaced anyway (replaceFinished). So a delete that
+// fails costs a pass, not the task.
+func (d *Dispatcher) deleteHeldJob(ctx context.Context, log *slog.Logger, h *holding) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), heldJobDeleteTimeout)
+	defer cancel()
+	del := d.jobs.Delete
+	if hd, ok := d.jobs.(heldJobDeleter); ok {
+		del = hd.DeleteHeld
+	}
+	if err := del(dctx, h.profile, h.tier, h.kind, h.taskID); err != nil {
+		log.Warn("delete the held task's Job; the next Launch replaces it", "err", err)
+	}
+}
+
 // endJob deletes an unattended task's Job once the task is over. hold
 // returns either after the task's outcome is settled or because the
 // dispatcher is stopping; only the first ends the Job, since a restarted
 // dispatcher re-adopts a live task and needs its Job.
+//
+// Either way, and before the delete whatever its outcome, the task's
+// credential-proxy credential has its end published when it carries a write
+// permit (publishTaskCredentialEnd): a restarted dispatcher re-adopts the
+// task but not the credential, which it did not mint.
 func (d *Dispatcher) endJob(ctx context.Context, log *slog.Logger, h *holding) {
+	d.publishTaskCredentialEnd(log, h)
 	if !h.onJob || d.jobs == nil || ctx.Err() != nil {
 		return
 	}

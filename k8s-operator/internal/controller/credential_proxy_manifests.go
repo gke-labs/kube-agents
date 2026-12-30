@@ -714,8 +714,8 @@ func buildCredentialProxyDeploymentForPlugins(agent *agentv1alpha1.PlatformAgent
 			},
 		},
 	}
-	if credentialProxySessionRevocationsEnabled(agent, profiles) {
-		withCredentialProxySessionRevocations(agent, &dep.Spec.Template.Spec)
+	if credentialProxyRevocationsProcessEnabled(agent, profiles) {
+		withCredentialProxySessionRevocations(agent, &dep.Spec.Template.Spec, credentialProxyTaskReaderOnly(agent, profiles))
 	}
 	// The pinned bases' file, and its digest: the broker reads the file
 	// once, at start, so a changed list has to change the pod template.
