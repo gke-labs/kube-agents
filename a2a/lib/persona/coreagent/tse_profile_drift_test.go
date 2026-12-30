@@ -156,13 +156,10 @@ func TestTheTsePersonaKeepsTheHermesProfilesSharedText(t *testing.T) {
 	tone := regexp.MustCompile(`(?s)<tone_preference>.*</tone_preference>`)
 	same("the tone", tone.FindString(soul), tone.FindString(instructions))
 
-	hermesGate := tseItems(tseSection(t, soul, "## 2. Pre-Report Self-Audit Gate", "SOUL.md"), true)
-	personaGate := tseItems(tseSection(t, instructions, "## 5. Pre-report self-audit gate", "instructions.md"), true)
-	if len(hermesGate) != 3 || len(personaGate) != len(hermesGate) {
-		t.Fatalf("self-audit gate: SOUL.md has %d questions and instructions.md %d, want the same 3", len(hermesGate), len(personaGate))
-	}
-	for i := range hermesGate {
-		same("self-audit question "+string(rune('1'+i)), hermesGate[i], personaGate[i])
+	// Experiment 1A (#9281): the persona replaces the 3-question Pre-report
+	// self-audit gate with direct audit-trail outcome criteria in §5.
+	if !strings.Contains(instructions, "Include the audit trail") {
+		t.Errorf("instructions.md lost the audit trail outcome criteria")
 	}
 
 	// Each passage is taken whole, with its continuation lines, so a wrapped

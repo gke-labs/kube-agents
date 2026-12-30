@@ -102,7 +102,7 @@ func TestTheTsePersonaStatesItsRedLines(t *testing.T) {
 		"negative proof":             "Never hallucinate Google tenant-project telemetry",
 		"never expose secrets":       "Never expose raw passwords, Secret payloads, or GCP/GKE keys.",
 		"grounded docs":              "never `answer_query`",
-		"the self-audit gate":        "## 5. Pre-report self-audit gate",
+		"the audit trail criteria":   "Include the audit trail",
 		"the length budget":          "never exceeding 4,000 characters",
 	} {
 		if !strings.Contains(text, phrase) {
