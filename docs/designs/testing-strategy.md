@@ -109,7 +109,7 @@ Four properties matter:
 - **Fixtures are named by role, never by cluster.** Each eval project gets its own set from the same module, so cases say `hpa-saturated` or `idle-nodepool`, never a cluster name or a project id. A case written once runs anywhere.
 - **The clock cannot be cheated.** `creationTimestamp` is server-set, and the cost SOP filters server-side, so the "usable from" column is a real wait. A fixture that has not aged in yet is dormant, not failing. The fleet README carries the dates.
 
-A presubmit run gets six hours of wall-clock and the nightly's main shards get fourteen (the writers thirds six) (§4.4). Compute is deliberately not the constraint.
+A presubmit run gets six hours of wall-clock and the nightly's main shards get fourteen (the writers thirds seven) (§4.4). Compute is deliberately not the constraint.
 
 #### What blocks, per case
 

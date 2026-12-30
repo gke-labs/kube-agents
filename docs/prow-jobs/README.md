@@ -328,7 +328,8 @@ default) and exits 0; four kube-agents smoke runs held past that point
 on 2026-10-14 lost their leases while still running, the reaper handed
 their projects to other runs, and at the ceiling their teardowns
 uninstalled the new tenants (gke-labs/kube-agents#3129). This job's
-timeout is 360m, so a heartbeat that stops before then means the
+timeout is 360m (420m on the writers nightlies, whose heartbeat is
+440m), so a heartbeat that stops before then means the
 project is about to be taken away, whatever its exit status says.
 ```
 
@@ -627,16 +628,17 @@ deadline keeps the cases it already recorded.
 
 ### s39
 
-**One unit at a time at three repetitions; 240m -> 360m (oss-test-infra#2758).** (near `timeout: 360m`, 6 occurrences)
+**One unit at a time at three repetitions; 240m -> 360m -> 420m.** (near `timeout: 420m`, 6 occurrences)
 
 Used by: [`ci-kube-agents-eval-nightly-writers`](periodics.md#ci-kube-agents-eval-nightly-writers), [`ci-kube-agents-eval-nightly-writers-b`](periodics.md#ci-kube-agents-eval-nightly-writers-b), [`ci-kube-agents-eval-nightly-writers-c`](periodics.md#ci-kube-agents-eval-nightly-writers-c), [`ci-kube-agents-eval-nightly-session-front-door-writers`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers), [`ci-kube-agents-eval-nightly-session-front-door-writers-b`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-b), [`ci-kube-agents-eval-nightly-session-front-door-writers-c`](periodics.md#ci-kube-agents-eval-nightly-session-front-door-writers-c)
 
 ```text
-One unit at a time at three repetitions; 240m -> 360m (oss-test-infra#2758).
-Since the part runs as three thirds, each job carries a third of the
-writers cases (a new writer lands in writers-a until a list moves it).
-360m holds with margin and is kept rather than raised. A run cut at 360m
-still ends by 06:00 UTC, before the digest.
+One unit at a time at three repetitions; 240m -> 360m (oss-test-infra#2758)
+-> 420m (gke-labs/kube-agents#11200). Since the part runs as three
+thirds, each job carries a third of the writers cases (a new writer lands
+in writers-a until a list moves it). The thirds outgrew 360m's margin, so
+the timeout is 420m and the heartbeat's --timeout 440m, 20m past it. A
+run cut at 420m still ends by 07:00 UTC, before the digest.
 [Model names and per-run counts/timings scrubbed per public_surfaces.md.]
 ```
 
@@ -931,7 +933,7 @@ inert. baseline-append.jsonl still rides as an artifact.
 
 EVAL_REPETITIONS stays at the script's default 3: at that count a
 case reaches the 20-run admission bar after seven nights, and a
-third of the writers part fits this job's 360m at three with margin
+third of the writers part fits this job's 420m at three with margin
 (see the timeout comment above). Raise it here on measured wall
 clock from the first nights, not on arithmetic.
 ```
@@ -946,7 +948,7 @@ Used by: [`ci-kube-agents-eval-nightly-session-front-door-writers`](periodics.md
 The front-door A/B, after the release so that the wait for the
 platform run holds no project. It records only. Its wait counts
 against this job's timeout, so it gets what is left of the
-360m less 15m, three hours at most (the script's cap); with
+420m less 15m, three hours at most (the script's cap); with
 nothing left it reads once and returns.
 ```
 
