@@ -105,7 +105,7 @@ CALL_LOG_FILE = "litellm_call_log_callback.py"
 # LITELLM_KEY_VERSION, and with it every key: the whole cache misses once.
 NEUTRAL_FILE_SHA256 = {
     # general_settings.custom_auth: decides who may call, and never edits a request.
-    CALLER_AUTH_FILE: "bf76f6781ae66bc43c9cedf64eab4159c18ba98675af73ec90ca15e70bef382a",
+    CALLER_AUTH_FILE: "6094459a4efb570a534589d319caca106724a892d0755076f9a5c21bf4fa63d4",
     # A success/failure logger: writes a trace file after the call.
     TRACE_LOGGER_FILE: "64356c1649191f0ff51307c01b4362b3c60fd25fd6a20d3673e09a2e00468872",
 }
@@ -134,6 +134,7 @@ KEYED_FILES = (
     "litellm_cache_control_strip_callback.py",
     "litellm_oauth2_callback.py",
     "litellm_session_affinity_callback.py",
+    "litellm_vertex_discovery.py",
 )
 # The files charts/kube-agents/templates/litellm.yaml lists in $checksumInput,
 # in its order, one line each: the file's name, a space, the sha256 of its
@@ -155,6 +156,7 @@ CHECKSUM_ORDER = (
     "litellm_oauth2_callback.py",
     TRACE_LOGGER_FILE,
     "litellm_session_affinity_callback.py",
+    "litellm_vertex_discovery.py",
 )
 RENDERED_YAML_SUFFIX = ".yaml"
 CHECKSUM_LINE_FORMAT = "{name} {digest}\n"

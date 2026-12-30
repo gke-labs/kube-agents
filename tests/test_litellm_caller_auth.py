@@ -76,6 +76,7 @@ _CALLER_ROUTES = {
     "/models",
     "/model/info",
     "/v1/model/info",
+    "/v1/vertex/models",
     "/health",
 }
 # The core-agent worker harness's Gemini-format generation calls: the

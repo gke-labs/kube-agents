@@ -152,17 +152,6 @@ func TestFaviconRequiresLocalHostAndReturns204(t *testing.T) {
 }
 
 func TestModelsGetCachesAndInvalidates(t *testing.T) {
-	probeCache.mu.Lock()
-	probeCache.tested = make(map[string]bool)
-	probeCache.lastRun = time.Time{}
-	probeCache.mu.Unlock()
-	t.Cleanup(func() {
-		probeCache.mu.Lock()
-		probeCache.tested = make(map[string]bool)
-		probeCache.lastRun = time.Time{}
-		probeCache.mu.Unlock()
-	})
-
 	var infoHits atomic.Int32
 	ll := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

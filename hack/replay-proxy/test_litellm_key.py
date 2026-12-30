@@ -413,6 +413,7 @@ class ChecksumTest(unittest.TestCase):
             f"litellm_redaction_callback.py {digest['litellm_redaction_callback.py']}\n"
             f"litellm_oauth2_callback.py {empty}\nllm_trace_logger.py {empty}\n"
             f"litellm_session_affinity_callback.py {empty}\n"
+            f"litellm_vertex_discovery.py {empty}\n"
         )
         self.assertEqual(K.chart_checksum(config_files), K.sha256_hex(expected.encode()))
 
