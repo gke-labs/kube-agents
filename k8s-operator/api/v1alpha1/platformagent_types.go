@@ -268,13 +268,27 @@ type AgentScheduleUnattendedWrite struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
 	SetBy string `json:"setBy"`
+
+	// The rule of Repositories reads the old value. With no old-value part,
+	// the API server of Kubernetes 1.32 and earlier refuses the status write
+	// of an object that holds a list stored with a repeat before the rule.
+	// Keep that part while the chart permits a version below 1.33.
+
 	// Repositories are the repositories the schedule's unattended runs
 	// reach. An entry with no list reaches no repository, and the list gives
 	// no permit in this release. The list is one value: a change of an item
 	// or of the order of the items is a change of the entry, which the
-	// admission policy holds to the account in setBy.
+	// admission policy holds to the account in setBy. A repository is in
+	// the list one time: a second item with the same forge, the same host
+	// and the same path is refused. The rule applies to a new list and to
+	// each change of a list; a list that an update leaves as it is stored
+	// passes. The items are compared as written, so the rule finds no
+	// repeat where two items differ only in the case of a letter of the
+	// path, in a .git at the end of the path, or in the spelling of a host
+	// (github.com and www.github.com).
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || self.all(r, self.exists_one(s, s == r))",optionalOldSelf=true,message="a repository is in the list one time"
 	// +optional
 	Repositories []AgentScheduleUnattendedRepository `json:"repositories,omitempty"`
 }
@@ -289,11 +303,11 @@ type AgentScheduleUnattendedRepository struct {
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`
 	Forge string `json:"forge"`
-	// Host is the hostname of that forge, written out also where the forge
-	// leaves its host to the provider's default.
+	// Host is the hostname of that forge, in lower case only, written out also
+	// where the forge leaves its host to the provider's default.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
-	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$`
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`
 	Host string `json:"host"`
 	// Path is the repository's path on that host: two or more segments with
 	// a slash between them, such as an organisation and a name. Not a URL,

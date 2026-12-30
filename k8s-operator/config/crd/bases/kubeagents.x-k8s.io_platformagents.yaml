@@ -6394,12 +6394,12 @@ spec:
                                   type: string
                                 host:
                                   description:
-                                    Host is the hostname of that forge, written
-                                    out also where the forge leaves its host to the
-                                    provider's default.
+                                    Host is the hostname of that forge, in
+                                    lower case only, written out also where the forge
+                                    leaves its host to the provider's default.
                                   maxLength: 253
                                   minLength: 1
-                                  pattern: ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$
+                                  pattern: ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
                                   type: string
                                 path:
                                   description:
@@ -6418,6 +6418,12 @@ spec:
                             maxItems: 32
                             type: array
                             x-kubernetes-list-type: atomic
+                            x-kubernetes-validations:
+                              - message: a repository is in the list one time
+                                optionalOldSelf: true
+                                rule:
+                                  (oldSelf.hasValue() && oldSelf.value() == self)
+                                  || self.all(r, self.exists_one(s, s == r))
                           setBy:
                             description:
                               "SetBy is the account that sets this entry:
