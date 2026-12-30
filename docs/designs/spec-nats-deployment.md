@@ -1642,6 +1642,14 @@ namespaces back, the verifier's `a2a.cap.verify.*` / `a2a.cap.reply.>` pattern, 
 all four to `web`, whose `a2a.>` would otherwise read them in APP. No other trigger subject
 crosses accounts.
 
+Every install's callout also lists `a2a-bus-broker-taskends` as an extra audience. Where the
+broker verifies task credentials without the session view, the operator projects a token for that
+audience into the broker container alone, and the map's `broker-taskends` entry, keyed on the
+broker's ServiceAccount and that audience, grants only a subscribe on `credential.task.end` and
+its own inbox. With the session view, the broker's own `a2a-bus` identity carries that subscribe
+instead, and nothing is projected for the extra audience. The webhook reserves it as it does
+`a2a-bus`.
+
 The callout service runs in its own `AUTH` account - not `$SYS`, despite subscribing to
 a `$SYS.REQ.*` subject - with 2 replicas, joined in a queue group. The queue group is
 not optional above one replica: with a plain subscription every replica answers every

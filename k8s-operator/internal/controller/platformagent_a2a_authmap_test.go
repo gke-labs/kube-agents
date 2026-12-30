@@ -430,6 +430,16 @@ func TestTheRenderTimeMapCheckRefusesWhatTheCalloutWouldRefuse(t *testing.T) {
 		"a held name twice": func(ids []a2aAuthMapIdentity) []a2aAuthMapIdentity {
 			return append(ids, a2aTestBucketedDispatcherEntry("a", "a"))
 		},
+		// The callout refuses a padded audience; so must the operator, or the
+		// callout keeps serving its previous map while this one reads Ready.
+		"a padded audience": func(ids []a2aAuthMapIdentity) []a2aAuthMapIdentity {
+			ids[0].Narrowing, ids[0].Audience = "", " a2a-bus-broker-taskends "
+			return ids
+		},
+		"an audience that is only spaces": func(ids []a2aAuthMapIdentity) []a2aAuthMapIdentity {
+			ids[0].Narrowing, ids[0].Audience = "", "   "
+			return ids
+		},
 	}
 
 	for name, mutate := range cases {

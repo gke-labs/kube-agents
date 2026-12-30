@@ -8,7 +8,9 @@
 // and holds the submission unacknowledged for the task's whole life while
 // the worker renews a liveness lease that starts at the confirm. A task
 // whose lease expires or whose deadline passes ends in a terminal failure
-// and is never run again.
+// and is never run again. When a task whose broker credential carries a
+// permit ends, it publishes that credential's end on
+// lib.TaskCredentialEndSubject, and heartbeats there (task_end.go).
 //
 // The wire shapes and the install config are #3655's interface contract
 // (lib/dispatch.go, from PR 2); the reason codes and the terminal notice
@@ -145,6 +147,10 @@ type Config struct {
 	// they are minted, the callout's A2A_TASK_CREDENTIAL_MAX_LIFETIME. Zero
 	// means the callout's default.
 	TaskCredentialMaxLifetime time.Duration
+
+	// PodName is this dispatcher's pod name, the source of its task
+	// credential end heartbeat; empty is the host name.
+	PodName string
 }
 
 // DefaultConfig is every default.

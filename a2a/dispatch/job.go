@@ -206,7 +206,13 @@ func (d *Dispatcher) runJob(ctx context.Context, log *slog.Logger, del lib.Deliv
 // returns either after the task's outcome is settled or because the
 // dispatcher is stopping; only the first ends the Job, since a restarted
 // dispatcher re-adopts a live task and needs its Job.
+//
+// Either way, and before the delete whatever its outcome, the task's
+// credential-proxy credential has its end published when it carries a write
+// permit (publishTaskCredentialEnd): a restarted dispatcher re-adopts the
+// task but not the credential, which it did not mint.
 func (d *Dispatcher) endJob(ctx context.Context, log *slog.Logger, h *holding) {
+	d.publishTaskCredentialEnd(log, h)
 	if !h.onJob || d.jobs == nil || ctx.Err() != nil {
 		return
 	}

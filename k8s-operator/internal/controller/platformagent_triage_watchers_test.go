@@ -96,8 +96,10 @@ func TestTheTriageWatcherSubmitSwitchOffRendersNothing(t *testing.T) {
 			}
 		}
 		callout := buildA2ACalloutDeployment(agent, "", 1).Spec.Template.Spec.Containers[0]
-		if _, n := triageEnv(callout.Env, a2aCalloutExtraAudiencesEnvVar); n != 0 {
-			t.Errorf("%s: the callout carries %s", name, a2aCalloutExtraAudiencesEnvVar)
+		// The broker's task-end reader's audience is listed whatever the
+		// switch; agent-api-auth's is not.
+		if v, n := triageEnv(callout.Env, a2aCalloutExtraAudiencesEnvVar); n != 1 || v != a2aBrokerTaskEndsTokenAudience {
+			t.Errorf("%s: the callout's %s = %q (%d entries), want %s alone", name, a2aCalloutExtraAudiencesEnvVar, v, n, a2aBrokerTaskEndsTokenAudience)
 		}
 		gw := containerByName(t, buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers, "gateway")
 		for _, env := range []string{a2aTriggerEventKindsEnvVar, a2aTriggerThreadSourcesEnvVar} {
@@ -178,8 +180,8 @@ func TestTheTriageWatchersEntryHoldsTheSubmitGrantsAlone(t *testing.T) {
 func TestTheTriageWatcherSubmitSwitchConfiguresTheCalloutAndTheGateway(t *testing.T) {
 	agent := triageWatchersTestAgent()
 	callout := buildA2ACalloutDeployment(agent, "", 1).Spec.Template.Spec.Containers[0]
-	if v, n := triageEnv(callout.Env, a2aCalloutExtraAudiencesEnvVar); n != 1 || v != "a2a-bus-agent-api-auth" {
-		t.Errorf("callout %s = %q (%d entries), want a2a-bus-agent-api-auth once", a2aCalloutExtraAudiencesEnvVar, v, n)
+	if v, n := triageEnv(callout.Env, a2aCalloutExtraAudiencesEnvVar); n != 1 || v != a2aBrokerTaskEndsTokenAudience+",a2a-bus-agent-api-auth" {
+		t.Errorf("callout %s = %q (%d entries), want the broker's task-end audience and a2a-bus-agent-api-auth, once", a2aCalloutExtraAudiencesEnvVar, v, n)
 	}
 	if v, _ := triageEnv(callout.Env, "A2A_TOKEN_AUDIENCE"); v != agentv1alpha1.A2ABusTokenAudience {
 		t.Errorf("callout A2A_TOKEN_AUDIENCE = %q, want the bus audience", v)
