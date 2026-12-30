@@ -759,7 +759,7 @@ SOURCES: dict[str, Source] = {
     ),
     # The A2A door's Microsoft Entra class: the same four seams, with the
     # token checked locally against the tenant's keys rather than asked of
-    # an endpoint.
+    # an endpoint, sharing RS256 JWS parsing and JWKS caching in a2a/lib/jwks.
     "a2a_door_entra": Source(
         "a2a/gateway/a2adoor_entra.go",
         (
@@ -768,6 +768,14 @@ SOURCES: dict[str, Source] = {
             "a2aEntraCallerPrefix =",
             ") identifyEntra(",
         ),
+    ),
+    "a2a_jwks": Source(
+        "a2a/lib/jwks/jwks.go",
+        ("AlgorithmRS256 =", "func ParseRSAPublicKey", "func (c *Cache) Lookup"),
+    ),
+    "a2a_jwks_token": Source(
+        "a2a/lib/jwks/token.go",
+        ("func ParseRS256", "func (t Token) VerifyClaims", "func CheckTimeClaims"),
     ),
     "a2a_door_entra_identity": Source(
         "a2a/gateway/gchat.go",

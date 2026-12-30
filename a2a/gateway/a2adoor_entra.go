@@ -2,20 +2,14 @@ package gateway
 
 import (
 	"context"
-	"crypto"
-	"crypto/rsa"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"math/big"
 	"net/http"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/jwks"
 )
 
 // The A2A door's third identity class: a person signed in with Microsoft
@@ -88,12 +82,7 @@ const (
 	// a2aEntraAlgorithm is the one signing algorithm accepted. Entra signs
 	// every token with it; a token naming any other (an HMAC alg with the
 	// public key as its secret, or none) is refused before any key is read.
-	a2aEntraAlgorithm = "RS256"
-	// a2aEntraKeyType is the JWK key type the key set is read for.
-	a2aEntraKeyType = "RSA"
-	// a2aEntraSegments is how many dot-separated segments a JWS compact
-	// serialization has.
-	a2aEntraSegments = 3
+	a2aEntraAlgorithm = jwks.AlgorithmRS256
 	// a2aEntraMaxTokenBytes bounds a bearer this class will parse. An Entra
 	// token with the usual claims is one to three kilobytes; one that also
 	// carries group membership claims grows by about fifty bytes per group
@@ -101,12 +90,6 @@ const (
 	// well above that. A bearer past it is refused by shape, so a junk
 	// bearer costs no decode.
 	a2aEntraMaxTokenBytes = 32 << 10
-	// a2aEntraMinExponent is the least RSA public exponent a published key
-	// may carry; a smaller one is not a key, and crypto/rsa refuses it.
-	a2aEntraMinExponent = 3
-	// a2aEntraMinRSABits is the least RSA modulus length a published key
-	// may carry, matching minRSABits in a2a/lib/identitytoken/identitytoken.go.
-	a2aEntraMinRSABits = 2048
 
 	// a2aEntraClockSkew is the tolerance on exp and nbf: a token is live
 	// from nbf minus this to exp plus this. Microsoft's own token
@@ -157,24 +140,7 @@ type entraTokenVerifier struct {
 	issuers []string
 	client  *http.Client
 	now     func() time.Time
-
-	// keysMu guards the fields below. No fetch runs under it: a fetch in
-	// progress is announced through pending, so tokens under a cached key
-	// are checked while it runs, and tokens that need it wait for that one
-	// rather than starting another.
-	keysMu sync.Mutex
-	keys   map[string]*rsa.PublicKey
-	// fetched is when the key set was last read successfully; a2aEntraKeysTTL
-	// is measured from it. attempted is when a fetch last started, successful
-	// or not; a2aEntraKeysMinRefresh is measured from it, so a failed fetch is
-	// tried again after a minute rather than after a day.
-	fetched   time.Time
-	attempted time.Time
-	// fetchErr is the last fetch's failure, kept so a token naming an
-	// unknown key can say whether the set is current or unreachable.
-	fetchErr error
-	// pending is closed when the fetch in progress ends; nil when none is.
-	pending chan struct{}
+	keys    *jwks.Cache
 }
 
 // entraIdentity is what a verified token says about its holder.
@@ -186,18 +152,12 @@ type entraIdentity struct {
 	username string
 }
 
-// entraHeader is the part of the JWS header the door reads.
-type entraHeader struct {
-	Alg string `json:"alg"`
-	Kid string `json:"kid"`
-}
-
 // entraClaims is the part of the payload the door reads. aud is a string
 // in every token Entra issues, and a JWT may carry it as an array; both
 // shapes decode.
 type entraClaims struct {
 	Iss      string        `json:"iss"`
-	Aud      entraAudience `json:"aud"`
+	Aud      jwks.Audience `json:"aud"`
 	Tid      string        `json:"tid"`
 	Oid      string        `json:"oid"`
 	Username string        `json:"preferred_username"`
@@ -212,34 +172,8 @@ type entraClaims struct {
 	Scp string `json:"scp"`
 }
 
-type entraAudience []string
-
-func (a *entraAudience) UnmarshalJSON(b []byte) error {
-	var one string
-	if err := json.Unmarshal(b, &one); err == nil {
-		*a = entraAudience{one}
-		return nil
-	}
-	var many []string
-	if err := json.Unmarshal(b, &many); err != nil {
-		return err
-	}
-	*a = entraAudience(many)
-	return nil
-}
-
-// entraKeySet is the JWK Set document, read for its RSA signing keys.
-type entraKeySet struct {
-	Keys []struct {
-		Kty string `json:"kty"`
-		Kid string `json:"kid"`
-		N   string `json:"n"`
-		E   string `json:"e"`
-	} `json:"keys"`
-}
-
 func newEntraTokenVerifier(tenantID, clientID string) *entraTokenVerifier {
-	return &entraTokenVerifier{
+	v := &entraTokenVerifier{
 		tenantID: tenantID,
 		clientID: clientID,
 		keysURL:  fmt.Sprintf(a2aEntraKeysURLFormat, tenantID),
@@ -249,8 +183,14 @@ func newEntraTokenVerifier(tenantID, clientID string) *entraTokenVerifier {
 		},
 		client: &http.Client{Timeout: a2aEntraKeysTimeout},
 		now:    time.Now,
-		keys:   map[string]*rsa.PublicKey{},
 	}
+	v.keys = jwks.NewCache(jwks.CacheConfig{
+		Fetch:      v.fetchKeys,
+		TTL:        a2aEntraKeysTTL,
+		MinRefresh: a2aEntraKeysMinRefresh,
+		Now:        func() time.Time { return v.now() },
+	})
+	return v
 }
 
 // entraVerifierFor is the verifier for a configured tenant and client, or
@@ -263,78 +203,54 @@ func entraVerifierFor(tenantID, clientID string) *entraTokenVerifier {
 	return newEntraTokenVerifier(tenantID, clientID)
 }
 
-// entraTokenShaped reports whether a bearer has the shape of a JWS compact
-// serialization: three non-empty segments of base64url, within the size
-// bound. It is the door's dispatch between the Google class and this one,
-// and the pre-filter that keeps a junk bearer from costing a decode.
-func entraTokenShaped(token string) bool {
-	if len(token) > a2aEntraMaxTokenBytes {
-		return false
-	}
-	segments := strings.Split(token, ".")
-	if len(segments) != a2aEntraSegments {
-		return false
-	}
-	for _, s := range segments {
-		if s == "" {
-			return false
-		}
-		for _, r := range s {
-			if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // verify returns the identity the token was issued to, or an error saying
 // why not. A refusal wraps errEntraTokenRefused; a failure to reach a
 // verdict (the key set unreachable and the token's key not cached) does
 // not.
 func (v *entraTokenVerifier) verify(ctx context.Context, token string) (entraIdentity, error) {
 	var id entraIdentity
-	if !entraTokenShaped(token) {
-		return id, fmt.Errorf("%w: it is not shaped like a signed JWT", errEntraTokenRefused)
-	}
-	segments := strings.Split(token, ".")
-	headerBytes, err := base64.RawURLEncoding.DecodeString(segments[0])
+	tok, err := jwks.ParseRS256(token, a2aEntraMaxTokenBytes)
 	if err != nil {
-		return id, fmt.Errorf("%w: its header does not decode", errEntraTokenRefused)
+		return id, entraParseError(err)
 	}
-	var header entraHeader
-	if err := json.Unmarshal(headerBytes, &header); err != nil {
-		return id, fmt.Errorf("%w: its header does not decode", errEntraTokenRefused)
-	}
-	// The algorithm is pinned before any key is read: the door never lets
-	// the token choose how it is checked.
-	if header.Alg != a2aEntraAlgorithm {
-		return id, fmt.Errorf("%w: it is not signed with %s", errEntraTokenRefused, a2aEntraAlgorithm)
-	}
-	if header.Kid == "" {
-		return id, fmt.Errorf("%w: it names no signing key", errEntraTokenRefused)
-	}
-	key, err := v.key(ctx, header.Kid)
+	key, err := v.keys.Lookup(ctx, tok.Kid)
 	if err != nil {
-		return id, err
-	}
-	signature, err := base64.RawURLEncoding.DecodeString(segments[2])
-	if err != nil {
-		return id, fmt.Errorf("%w: its signature does not decode", errEntraTokenRefused)
-	}
-	digest := sha256.Sum256([]byte(segments[0] + "." + segments[1]))
-	if err := rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], signature); err != nil {
-		return id, fmt.Errorf("%w: its signature does not verify against the tenant's key", errEntraTokenRefused)
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(segments[1])
-	if err != nil {
-		return id, fmt.Errorf("%w: its claims do not decode", errEntraTokenRefused)
+		switch {
+		case errors.Is(err, jwks.ErrKeyNotFound):
+			return id, fmt.Errorf("%w: it names a signing key the tenant does not publish", errEntraTokenRefused)
+		case errors.Is(err, jwks.ErrFetchCanceled):
+			return id, errors.New("the Microsoft Entra token could not be checked: the request ended while the tenant's signing keys were being fetched")
+		case errors.Is(err, jwks.ErrRefreshThrottled):
+			return id, errors.New("the Microsoft Entra token could not be checked: it names a signing key the cached set does not hold, and the set was refreshed too recently to refresh again; retry shortly")
+		default:
+			return id, err
+		}
 	}
 	var claims entraClaims
-	if err := json.Unmarshal(payload, &claims); err != nil {
-		return id, fmt.Errorf("%w: its claims do not decode", errEntraTokenRefused)
+	if err := tok.VerifyClaims(key.PublicKey, &claims); err != nil {
+		if errors.Is(err, jwks.ErrInvalidPayload) {
+			return id, fmt.Errorf("%w: its claims do not decode", errEntraTokenRefused)
+		}
+		return id, fmt.Errorf("%w: its signature does not verify against the tenant's key", errEntraTokenRefused)
 	}
 	return v.identity(claims)
+}
+
+func entraParseError(err error) error {
+	switch {
+	case errors.Is(err, jwks.ErrTokenTooLarge), errors.Is(err, jwks.ErrMalformedToken):
+		return fmt.Errorf("%w: it is not shaped like a signed JWT", errEntraTokenRefused)
+	case errors.Is(err, jwks.ErrInvalidHeader):
+		return fmt.Errorf("%w: its header does not decode", errEntraTokenRefused)
+	case errors.Is(err, jwks.ErrUnsupportedAlgorithm):
+		return fmt.Errorf("%w: it is not signed with %s", errEntraTokenRefused, a2aEntraAlgorithm)
+	case errors.Is(err, jwks.ErrMissingKeyID):
+		return fmt.Errorf("%w: it names no signing key", errEntraTokenRefused)
+	case errors.Is(err, jwks.ErrInvalidSignatureEncoding):
+		return fmt.Errorf("%w: its signature does not decode", errEntraTokenRefused)
+	default:
+		return fmt.Errorf("%w: %v", errEntraTokenRefused, err)
+	}
 }
 
 // identity checks the claims of a token whose signature verified and
@@ -353,12 +269,7 @@ func (v *entraTokenVerifier) identity(claims entraClaims) (entraIdentity, error)
 	if !issued || !strings.EqualFold(claims.Tid, v.tenantID) {
 		return id, fmt.Errorf("%w: it was not issued by this install's tenant", errEntraTokenRefused)
 	}
-	audience := false
-	for _, aud := range claims.Aud {
-		if strings.EqualFold(aud, v.clientID) || strings.EqualFold(aud, a2aEntraAudienceURIPrefix+v.clientID) {
-			audience = true
-		}
-	}
+	audience := claims.Aud.ContainsFold(v.clientID) || claims.Aud.ContainsFold(a2aEntraAudienceURIPrefix+v.clientID)
 	if !audience {
 		return id, fmt.Errorf("%w: it was not issued for this install's application (its audience must be %s or %s%s)", errEntraTokenRefused, v.clientID, a2aEntraAudienceURIPrefix, v.clientID)
 	}
@@ -370,12 +281,11 @@ func (v *entraTokenVerifier) identity(claims entraClaims) (entraIdentity, error)
 	if strings.TrimSpace(claims.Scp) == "" {
 		return id, fmt.Errorf("%w: it grants no scope for this install's application (an ID token is not an access token; request the exposed scope)", errEntraTokenRefused)
 	}
-	now := v.now()
-	if claims.Exp == 0 || !time.Unix(claims.Exp, 0).Add(a2aEntraClockSkew).After(now) {
+	if err := jwks.CheckTimeClaims(claims.Exp, claims.Nbf, v.now(), a2aEntraClockSkew); err != nil {
+		if errors.Is(err, jwks.ErrTokenNotYetValid) {
+			return id, fmt.Errorf("%w: it is not valid yet", errEntraTokenRefused)
+		}
 		return id, fmt.Errorf("%w: it has expired", errEntraTokenRefused)
-	}
-	if claims.Nbf != 0 && time.Unix(claims.Nbf, 0).Add(-a2aEntraClockSkew).After(now) {
-		return id, fmt.Errorf("%w: it is not valid yet", errEntraTokenRefused)
 	}
 	oid := strings.TrimSpace(claims.Oid)
 	if err := entraObjectIDWellFormed(oid); err != nil {
@@ -400,131 +310,15 @@ func entraObjectIDWellFormed(oid string) error {
 	return nil
 }
 
-// key is the tenant's public key named kid: from the cached set when it
-// holds it, else from a fresh fetch, rate-limited so invented key ids cost
-// at most one fetch a minute between them. Concurrent tokens that need the
-// fetch share the one in progress. A key a fresh set does not hold is a
-// refusal: the token was not signed by this tenant. A key that could not be
-// looked for, because the set could not be fetched or was fetched too
-// recently to fetch again, is a failure to check, not a refusal.
-func (v *entraTokenVerifier) key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
-	v.keysMu.Lock()
-	now := v.now()
-	if key, ok := v.keys[kid]; ok && !v.fetched.IsZero() && now.Sub(v.fetched) < a2aEntraKeysTTL {
-		v.keysMu.Unlock()
-		return key, nil
-	}
-	fresh := false
-	switch {
-	case v.pending != nil:
-		done := v.pending
-		v.keysMu.Unlock()
-		select {
-		case <-done:
-		case <-ctx.Done():
-			return nil, errors.New("the Microsoft Entra token could not be checked: the request ended while the tenant's signing keys were being fetched")
-		}
-		v.keysMu.Lock()
-		fresh = true
-	case v.attempted.IsZero() || now.Sub(v.attempted) >= a2aEntraKeysMinRefresh:
-		done := make(chan struct{})
-		v.pending = done
-		v.attempted = now
-		v.keysMu.Unlock()
-		// Not on the requester's context: others may be waiting on this
-		// fetch, and a client that leaves must not fail theirs or leave
-		// the set unread for the next minute. The HTTP client's timeout
-		// bounds it. A fetch that fails leaves the old set in place, so an
-		// outage costs nothing to tokens under a key already held.
-		keys, err := v.fetchKeys(context.WithoutCancel(ctx))
-		v.keysMu.Lock()
-		v.fetchErr = err
-		if err == nil {
-			v.keys = keys
-			v.fetched = v.now()
-		}
-		v.pending = nil
-		close(done)
-		fresh = true
-	}
-	defer v.keysMu.Unlock()
-	if key, ok := v.keys[kid]; ok {
-		return key, nil
-	}
-	if fresh && v.fetchErr == nil {
-		return nil, fmt.Errorf("%w: it names a signing key the tenant does not publish", errEntraTokenRefused)
-	}
-	if v.fetchErr != nil {
-		return nil, v.fetchErr
-	}
-	return nil, errors.New("the Microsoft Entra token could not be checked: it names a signing key the cached set does not hold, and the set was refreshed too recently to refresh again; retry shortly")
-}
-
 // fetchKeys reads the tenant's JWK Set and returns its RSA keys by id. A
 // failure to read it is said as such, since admitting a caller nobody
 // vouched for is the one outcome this must not have.
-func (v *entraTokenVerifier) fetchKeys(ctx context.Context) (map[string]*rsa.PublicKey, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.keysURL, nil)
+func (v *entraTokenVerifier) fetchKeys(ctx context.Context) (map[string]jwks.Key, error) {
+	keys, err := jwks.FetchKeySet(ctx, v.client, v.keysURL, a2aEntraKeysMaxBytes)
 	if err != nil {
-		return nil, errors.New("the Microsoft Entra token could not be checked")
-	}
-	resp, err := v.client.Do(req)
-	if err != nil {
-		// Not err itself: a *url.Error carries transport detail the client
-		// has no use for.
-		return nil, errors.New("the Microsoft Entra token could not be checked: the tenant's signing keys did not answer")
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, a2aEntraKeysMaxBytes))
-	if err != nil {
-		return nil, errors.New("the Microsoft Entra token could not be checked: the tenant's signing keys did not arrive whole")
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("the Microsoft Entra token could not be checked: the tenant's signing keys answered HTTP %d", resp.StatusCode)
-	}
-	var set entraKeySet
-	if err := json.Unmarshal(body, &set); err != nil {
-		return nil, errors.New("the Microsoft Entra token could not be checked: the tenant's signing keys did not decode")
-	}
-	keys := map[string]*rsa.PublicKey{}
-	for _, k := range set.Keys {
-		if k.Kty != a2aEntraKeyType || k.Kid == "" {
-			continue
-		}
-		key, err := entraRSAKey(k.N, k.E)
-		if err != nil {
-			continue
-		}
-		keys[k.Kid] = key
-	}
-	if len(keys) == 0 {
-		return nil, errors.New("the Microsoft Entra token could not be checked: the tenant's signing keys hold no RSA key")
+		return nil, fmt.Errorf("the Microsoft Entra token could not be checked: the tenant's signing keys %w", err)
 	}
 	return keys, nil
-}
-
-// entraRSAKey builds a public key from a JWK's modulus and exponent.
-func entraRSAKey(n, e string) (*rsa.PublicKey, error) {
-	modulus, err := base64.RawURLEncoding.DecodeString(n)
-	if err != nil {
-		return nil, err
-	}
-	exponent, err := base64.RawURLEncoding.DecodeString(e)
-	if err != nil {
-		return nil, err
-	}
-	if len(modulus) == 0 || len(exponent) == 0 {
-		return nil, errors.New("empty modulus or exponent")
-	}
-	ex := new(big.Int).SetBytes(exponent)
-	if !ex.IsInt64() || ex.Int64() > int64(^uint32(0)) || ex.Int64() < a2aEntraMinExponent {
-		return nil, errors.New("exponent out of range")
-	}
-	pub := &rsa.PublicKey{N: new(big.Int).SetBytes(modulus), E: int(ex.Int64())}
-	if pub.N.BitLen() < a2aEntraMinRSABits {
-		return nil, errors.New("modulus too short")
-	}
-	return pub, nil
 }
 
 // a2aEntraCaller is the door's caller for a verified object id.
