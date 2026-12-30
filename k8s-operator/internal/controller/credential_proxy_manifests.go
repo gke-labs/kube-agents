@@ -1251,6 +1251,8 @@ func buildAgentAPIAuthVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volum
 			LocalObjectReference: corev1.LocalObjectReference{Name: agent.Name + eventWatcherAlertExcludeSuffix},
 		}}},
 		eventWatcherHoldVolume(agent),
+		// The audit-report store's seed grant, optional (report_seed_grant.go).
+		buildReportSeedGrantSecretVolume(agent),
 	)
 }
 

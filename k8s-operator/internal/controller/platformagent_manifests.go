@@ -5074,6 +5074,11 @@ func buildAgentAPIAuthSidecarFor(agent *agentv1alpha1.PlatformAgent, homeDir str
 			// Operator hold file (<agent>-hold/hold.json), mounted read-only
 			// without subPath so holds take effect without rolling the pod.
 			eventWatcherHoldMount(),
+			// The audit-report store listener's seed grant, at the fixed path
+			// it reads. Here and in no other container, and no subPath, so a
+			// new grant or its removal arrives without a restart
+			// (report_seed_grant.go).
+			reportSeedGrantMount(),
 		}, eventWatcherScopeMounts(agent)...), triageWatchersAgentAPIAuthMounts(agent)...),
 		SecurityContext: securityContext,
 	}

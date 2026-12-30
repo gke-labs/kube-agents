@@ -187,6 +187,12 @@ class StoreTestCase(unittest.TestCase):
         # macOS puts the temp dir under /var, a symlink to /private/var.
         self.tmp = Path(tempfile.mkdtemp()).resolve()
         self.root = self.tmp / "reports"
+        self.grants = self.tmp / "grants"
+        self.grants.mkdir()
+        # Seed writes are granted by the operator (#11097's grant). Tests about
+        # something else get a grant for every seed they PUT; the grant's own
+        # tests turn this off.
+        self.auto_grant = True
         self.sa_dir = self.tmp / "sa"
         self.sa_dir.mkdir()
         (self.sa_dir / "token").write_text("pod-own-token\n")
@@ -207,7 +213,39 @@ class StoreTestCase(unittest.TestCase):
 
     def make_client(self, root: Path | None = None, **verifier_args) -> TestClient:
         verifier = store.TokenVerifier(fetch=self.fetch, **verifier_args)
-        return TestClient(store.create_app(verifier, root=str(root or self.root)))
+        return TestClient(store.create_app(verifier, root=str(root or self.root), grant_dir=str(self.grants)))
+
+    def grant(self, audit_id: str, records: dict[str, bytes], not_after: int | None = None, **override) -> None:
+        """Write the operator's grant for `audit_id`, naming each record's bytes by digest."""
+        doc = {
+            "stream": audit_id,
+            "nonce": "n0nce1234",
+            "not_after": int(time.time()) + 3600 if not_after is None else not_after,
+            "records": {name: hashlib.sha256(data).hexdigest() for name, data in records.items()},
+        }
+        doc.update(override)
+        (self.grants / audit_id).write_text(json.dumps(doc))
+
+    def _auto_grant(self, method: str, path: str, body: bytes | None) -> None:
+        if not self.auto_grant or method != "PUT" or body is None:
+            return
+        parts = path.split("/")
+        record = parts[-1]
+        if record not in (store.STATE_PREFIX + store.SEED_RUN, store.REPORT_RECORD_PREFIX + store.SEED_RUN):
+            return
+        audit_id = parts[3] if len(parts) > 3 and parts[1:3] == ["v1", "audit-reports"] else None
+        if audit_id is None:
+            return
+        existing = {}
+        try:
+            prior = json.loads((self.grants / audit_id).read_text())
+            existing = prior.get("records", {})
+        except (OSError, ValueError):
+            pass
+        digests = {**existing, record: hashlib.sha256(body).hexdigest()}
+        (self.grants / audit_id).write_text(
+            json.dumps({"stream": audit_id, "nonce": "auto1234", "not_after": int(time.time()) + 3600, "records": digests})
+        )
 
     def call(
         self, method: str, path: str, body: bytes | None = None, token: str | None = "default",
@@ -223,6 +261,7 @@ class StoreTestCase(unittest.TestCase):
             writer = store.REPORT_WRITER_SHELL if method == "PUT" else None
         if writer is not None:
             headers[store.REPORT_WRITER_HEADER] = writer
+        self._auto_grant(method, path, body)
         return self.client.request(method, path, content=body, headers=headers)
 
     def put_run(self, stamp: str, doc: dict | None = None, stream: str = STREAM):
@@ -1579,6 +1618,139 @@ class ReportRecordTests(DeclaredRecordTests):
             self.assertEqual(prefix, got.json()["kind"])
             self.assertTrue((self.root / kind.dir / "compliance-audit" / "acme" / "gitops" / f"{self.RUN}.json").exists())
         self.assertEqual([], self.call("GET", "/v1/audit-reports").json())
+
+class SeedGrantTests(StoreTestCase):
+    """A seed lands only as bytes an operator's grant names, on every stream (#11097)."""
+
+    RETRO = "/v1/audit-reports/upgrade-retrospective/acme%2Ffleet"
+    STATE = store.STATE_PREFIX + store.SEED_RUN
+    REPORT = store.REPORT_RECORD_PREFIX + store.SEED_RUN
+    BODY = json.dumps({"run_id": store.SEED_RUN, "ledger": {}}).encode()
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.auto_grant = False
+
+    def put(self, record: str, body: bytes | None = None, stream: str = STREAM):
+        return self.call("PUT", f"{stream}/runs/{record}", self.BODY if body is None else body)
+
+    def seeds(self, audit: str = "compliance-audit", owner: str = "acme", name: str = "gitops") -> list[str]:
+        found = []
+        for kind in (store.STATE_RECORD, store.REPORT_RECORD):
+            directory = self.root / kind.dir / audit / owner / name
+            if directory.is_dir():
+                found += [f"{kind.dir}/{p.name}" for p in directory.iterdir()]
+        return sorted(found)
+
+    def assert_refused(self, got) -> None:
+        self.assertEqual(409, got.status_code, got.text)
+        self.assertEqual({"error": store.SEED_UNGRANTED}, got.json())
+
+    def test_no_grant_refuses_every_seed_on_every_stream(self) -> None:
+        for stream, audit, name in ((STREAM, "compliance-audit", "gitops"), (self.RETRO, "upgrade-retrospective", "fleet")):
+            for record in (self.STATE, self.REPORT):
+                with self.subTest(stream=audit, record=record):
+                    self.assert_refused(self.put(record, stream=stream))
+            self.assertEqual([], self.seeds(audit, name=name))
+            # Nothing to read either: no seed was written.
+            self.assertEqual(404, self.call("GET", f"{stream}/runs/{self.STATE}").status_code)
+
+    def test_the_granted_bytes_land_once(self) -> None:
+        self.grant("upgrade-retrospective", {self.STATE: self.BODY, self.REPORT: self.BODY})
+        for record in (self.STATE, self.REPORT):
+            self.assertEqual(204, self.put(record, stream=self.RETRO).status_code)
+        self.assertEqual(["_report/seed.json", "_state/seed.json"], self.seeds("upgrade-retrospective", name="fleet"))
+        self.assertEqual(self.BODY, self.call("GET", f"{self.RETRO}/runs/{self.STATE}").content)
+
+    def test_other_bytes_are_refused(self) -> None:
+        self.grant("upgrade-retrospective", {self.STATE: self.BODY})
+        other = json.dumps({"run_id": store.SEED_RUN, "ledger": {"x": 1}}).encode()
+        self.assert_refused(self.put(self.STATE, other, stream=self.RETRO))
+        self.assertEqual([], self.seeds("upgrade-retrospective", name="fleet"))
+
+    def test_a_grant_names_each_record_on_its_own(self) -> None:
+        self.grant("upgrade-retrospective", {self.STATE: self.BODY})
+        self.assertEqual(204, self.put(self.STATE, stream=self.RETRO).status_code)
+        self.assert_refused(self.put(self.REPORT, stream=self.RETRO))
+
+    def test_an_expired_grant_allows_nothing(self) -> None:
+        self.grant("upgrade-retrospective", {self.STATE: self.BODY}, not_after=int(time.time()) - 1)
+        self.assert_refused(self.put(self.STATE, stream=self.RETRO))
+
+    def test_a_grant_lapses_at_its_expiry_and_one_too_far_off_is_refused(self) -> None:
+        digest = hashlib.sha256(self.BODY).hexdigest()
+        now = 1_800_000_000
+
+        def granted(not_after: int, nonce: str = "n0nce1234") -> bool:
+            self.grant("upgrade-retrospective", {self.STATE: self.BODY}, not_after=not_after, nonce=nonce)
+            return store._seed_granted(str(self.grants), "upgrade-retrospective", self.STATE, self.BODY, now=now)
+
+        self.assertTrue(granted(now + 1))
+        self.assertTrue(granted(now + store.SEED_GRANT_MAX_SECONDS))
+        self.assertFalse(granted(now))
+        self.assertFalse(granted(now + store.SEED_GRANT_MAX_SECONDS + 1))
+        for nonce in ("a" * 7, "a" * 33, "abcdefg-", "abcdefgh\n"):
+            with self.subTest(nonce=nonce):
+                self.assertFalse(granted(now + 60, nonce))
+        self.assertTrue(granted(now + 60, "a" * 32))
+        self.assertEqual(digest, json.loads((self.grants / "upgrade-retrospective").read_text())["records"][self.STATE])
+
+    def test_another_streams_grant_allows_nothing_here(self) -> None:
+        self.grant("upgrade-retrospective", {self.STATE: self.BODY})
+        self.assert_refused(self.put(self.STATE))
+        # A file named for this stream that names another stream inside.
+        self.grant("compliance-audit", {self.STATE: self.BODY}, stream="upgrade-retrospective")
+        self.assert_refused(self.put(self.STATE))
+
+    def test_a_malformed_grant_allows_nothing(self) -> None:
+        digest = hashlib.sha256(self.BODY).hexdigest()
+        later = int(time.time()) + 3600
+        for label, text in (
+            ("not json", "{"),
+            ("not an object", json.dumps([1])),
+            ("no nonce", json.dumps({"stream": "upgrade-retrospective", "not_after": later, "records": {self.STATE: digest}})),
+            ("bad nonce", json.dumps({"stream": "upgrade-retrospective", "nonce": "UP", "not_after": later, "records": {self.STATE: digest}})),
+            ("string expiry", json.dumps({"stream": "upgrade-retrospective", "nonce": "n0nce1234", "not_after": str(later), "records": {self.STATE: digest}})),
+            ("bool expiry", json.dumps({"stream": "upgrade-retrospective", "nonce": "n0nce1234", "not_after": True, "records": {self.STATE: digest}})),
+            ("upper-case digest", json.dumps({"stream": "upgrade-retrospective", "nonce": "n0nce1234", "not_after": later, "records": {self.STATE: digest.upper()}})),
+            ("records not a map", json.dumps({"stream": "upgrade-retrospective", "nonce": "n0nce1234", "not_after": later, "records": [digest]})),
+            ("oversized", json.dumps({"stream": "upgrade-retrospective", "nonce": "n0nce1234", "not_after": later, "records": {self.STATE: digest}, "pad": "x" * store.SEED_GRANT_MAX_BYTES})),
+        ):  # fmt: skip
+            with self.subTest(label):
+                (self.grants / "upgrade-retrospective").write_text(text)
+                self.assert_refused(self.put(self.STATE, stream=self.RETRO))
+        self.assertEqual([], self.seeds("upgrade-retrospective", name="fleet"))
+
+    def test_a_retry_of_a_stored_seed_needs_no_grant(self) -> None:
+        # The export's retry after a lost answer: the bytes are there, nothing is written.
+        self.grant("upgrade-retrospective", {self.STATE: self.BODY})
+        self.assertEqual(204, self.put(self.STATE, stream=self.RETRO).status_code)
+        (self.grants / "upgrade-retrospective").unlink()
+        self.assertEqual(204, self.put(self.STATE, stream=self.RETRO).status_code)
+        other = json.dumps({"run_id": store.SEED_RUN, "other": True}).encode()
+        self.assertEqual(409, self.put(self.STATE, other, stream=self.RETRO).status_code)
+
+    def test_a_runs_own_records_need_no_grant(self) -> None:
+        body = json.dumps({"run_id": "task-1"}).encode()
+        for prefix in (store.DECLARED_PREFIX, store.STATE_PREFIX, store.REPORT_RECORD_PREFIX):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(204, self.call("PUT", f"{STREAM}/runs/{prefix}task-1", body).status_code)
+
+    def test_a_grant_through_a_symlink_is_read(self) -> None:
+        # The kubelet mounts a Secret's keys as links into a ..data directory.
+        data = self.grants / "..data"
+        data.mkdir()
+        self.grant("upgrade-retrospective", {self.STATE: self.BODY})
+        (self.grants / "upgrade-retrospective").rename(data / "upgrade-retrospective")
+        (self.grants / "upgrade-retrospective").symlink_to(Path("..data") / "upgrade-retrospective")
+        self.assertEqual(204, self.put(self.STATE, stream=self.RETRO).status_code)
+
+    def test_the_grant_directory_is_fixed(self) -> None:
+        self.assertEqual("/var/run/secrets/kubeagents/report-seed-grant", store.SEED_GRANT_DIR)
+        with mock.patch.dict(os.environ, {"AUDIT_REPORT_SEED_GRANT_DIR": str(self.grants)}):
+            app = store.create_app(store.TokenVerifier(fetch=self.fetch), root=str(self.root))
+        self.assertEqual(store.SEED_GRANT_DIR, app.state.grant_dir)
+
 
 class SeedSupersededTests(StoreTestCase):
     """A stream's seed is refused once one of its scheduled runs completed (#10820)."""

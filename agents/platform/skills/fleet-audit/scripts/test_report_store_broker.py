@@ -810,6 +810,7 @@ class TestRunRecords(BrokerTestCase):
         self.assertEqual(constants[(listener, "REPORT_RECORD_PREFIX")], report_status.REPORT_RECORD_PREFIX)
         self.assertEqual(constants[(broker, "REPORT_SEED_RUN")], report_status.SEED_RUN)
         self.assertEqual(constants[(listener, "SEED_SUPERSEDED")], report_status.SEED_SUPERSEDED)
+        self.assertEqual(constants[(listener, "SEED_UNGRANTED")], report_status.SEED_UNGRANTED)
         self.assertEqual(constants[(broker, "REPORT_WRITER_HEADER")], report_status.REPORT_WRITER_HEADER)
         self.assertEqual(constants[(broker, "REPORT_WRITER_BUILTIN")], report_status.REPORT_WRITER_BUILTIN)
         listener_text = (scripts / listener).read_text(encoding="utf-8")

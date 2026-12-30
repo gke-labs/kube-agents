@@ -221,7 +221,7 @@ func TestIsOperatorCredentialSecretName(t *testing.T) {
 // and the form of a bus migration run's Secret, for an agent of any name. An
 // ending alone, with no agent part before it, does not have the form.
 func TestIsExternalMCPReservedSecretName(t *testing.T) {
-	endings := []string{"-a2a-mcp-token", "-a2a-inject", "-a2a-door", "-kube-proxy-tls", "-credential-proxy-control", "-profile-identities"}
+	endings := []string{"-a2a-mcp-token", "-a2a-inject", "-a2a-door", "-kube-proxy-tls", "-credential-proxy-control", "-profile-identities", "-report-seed-grant"}
 	var listed []string
 	for _, form := range OperatorSecretNameForms() {
 		if !form.VolumeRefused && form.kind == operatorSecretNameEnding {

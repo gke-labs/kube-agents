@@ -3233,6 +3233,9 @@ spec:
             - mountPath: /etc/kube-agents/hold
               name: event-watcher-hold
               readOnly: true
+            - mountPath: /var/run/secrets/kubeagents/report-seed-grant
+              name: report-seed-grant
+              readOnly: true
             - mountPath: /etc/kube-agents/scope
               name: platform-agent-scope-vol
               readOnly: true
@@ -3346,6 +3349,10 @@ spec:
             name: platformagent-hold
             optional: true
           name: event-watcher-hold
+        - name: report-seed-grant
+          secret:
+            optional: true
+            secretName: platformagent-report-seed-grant
         - name: agent-credential-proxy-token
           projected:
             defaultMode: 256

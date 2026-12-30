@@ -7331,6 +7331,13 @@ spec:
                     stream has no age limit).
                   format: int64
                   type: integer
+                reportSeedHandledNonce:
+                  description:
+                    ReportSeedHandledNonce is the nonce of the last kubeagents.x-k8s.io/report-seed-request
+                    annotation the operator finished handling, whether it minted a grant
+                    or refused the request.
+                  maxLength: 32
+                  type: string
                 resolvedUniverseDomain:
                   description:
                     ResolvedUniverseDomain is the Google Cloud API universe

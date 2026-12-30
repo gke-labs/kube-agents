@@ -26,7 +26,15 @@ var managedClaimPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`^.+-bus-stage-.+$`),
 	// The chart's hindsight StatefulSet hindsight-postgresql, template "data".
 	regexp.MustCompile(`^data-hindsight-postgresql-[0-9]+$`),
+	// The report seed grant's short-lived clone of the shell sandbox's data
+	// claim, <agent>-report-seed-clone: a full copy of the sandbox's data.
+	regexp.MustCompile(`^.+` + regexp.QuoteMeta(ReportSeedCloneSuffix) + `$`),
 }
+
+// ReportSeedCloneSuffix names the operator's clone of the shell sandbox's
+// data claim for a report seed grant, <agent>-report-seed-clone. Here so the
+// render and the managed-claim pattern share one spelling.
+const ReportSeedCloneSuffix = "-report-seed-clone"
 
 // AgentDataClaimSuffix and SystemMetadataClaimName name the agent Pod's own
 // claims, which a volume source may name: <agent>-data and system-metadata.

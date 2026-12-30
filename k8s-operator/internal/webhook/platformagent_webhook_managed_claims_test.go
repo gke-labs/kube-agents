@@ -38,6 +38,15 @@ func TestVolumeSourcesNamingAManagedClaimAreRefused(t *testing.T) {
 		{"an extra volume naming a bus staging claim", &agentv1alpha1.DeploymentSpec{
 			ExtraVolumes: []corev1.Volume{claimVol("v", "test-agent-bus-stage-1-1")},
 		}, "spec.deployment.extraVolumes[0].persistentVolumeClaim.claimName"},
+		{"an extra volume naming the report seed clone", &agentv1alpha1.DeploymentSpec{
+			ExtraVolumes: []corev1.Volume{claimVol("v", "test-agent-report-seed-clone")},
+		}, "spec.deployment.extraVolumes[0].persistentVolumeClaim.claimName"},
+		{"a sidecar volume naming the report seed clone", &agentv1alpha1.DeploymentSpec{
+			SidecarVolumes: []corev1.Volume{claimVol("v", "test-agent-report-seed-clone")},
+		}, "spec.deployment.sidecarVolumes[0].persistentVolumeClaim.claimName"},
+		{"a storage named like the report seed clone", &agentv1alpha1.DeploymentSpec{
+			Storages: []agentv1alpha1.StorageSpec{{Name: "test-agent-report-seed-clone"}},
+		}, "spec.deployment.storages[0].name"},
 		{"another agent's sandbox claim", &agentv1alpha1.DeploymentSpec{
 			ExtraVolumes: []corev1.Volume{claimVol("v", "data-other-shell-0")},
 		}, "spec.deployment.extraVolumes[0].persistentVolumeClaim.claimName"},
