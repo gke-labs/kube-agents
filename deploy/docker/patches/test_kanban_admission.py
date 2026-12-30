@@ -737,6 +737,19 @@ class TickWasLimitedTest(unittest.TestCase):
         )
         self.assertEqual((got, status(conn, "t_held")), (["t_waiting"], "ready"))
 
+    def test_the_siblings_cluster_cap_is_a_quota_hold_not_a_limit(self):
+        """A row held back by the per-cluster background cap waits for its
+        cluster quota and is never refused as a capacity failure."""
+        res = result(skipped_cluster_cap=["t_cluster_held"])
+        conn = board()
+        ready(conn, "t_cluster_held", age=6000)
+        ready(conn, "t_waiting", age=6000)
+        got = admission.refuse_overdue_ready(
+            conn, res, limited_by_capacity=True, settings=settings(queue_bound_seconds=600), now=NOW,
+            engine=FakeEngine(),
+        )
+        self.assertEqual((got, status(conn, "t_cluster_held")), (["t_waiting"], "ready"))
+
 
 
 # ---------------------------------------------------------------------------

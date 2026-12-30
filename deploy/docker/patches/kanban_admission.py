@@ -241,10 +241,17 @@ ADMISSION_WORDS = {ADMIT_ALL: "up to the headroom cap", ADMIT_ONE: "at most one 
 #: queued this tick: at the end of a tick that notice has already been posted,
 #: so a card on it is refused no earlier than the next limited tick and its
 #: thread reads the queued line before the refusal. ``skipped_reserved`` is
-#: the same patch's list of rows its per-class slot reservation held back:
-#: such a row waits for its class's slot, a quota, not for capacity the
-#: install lacks, so it is never refused.
-EXCLUDED_ID_FIELDS = ("skipped_unassigned", "skipped_nonspawnable", "queued_noticed", "skipped_reserved")
+#: the same patch's list of rows its per-class slot reservation held back, and
+#: ``skipped_cluster_cap`` is the list held back by the per-cluster background
+#: cap: such rows wait for a quota slot, not for capacity the install lacks, so
+#: they are never refused.
+EXCLUDED_ID_FIELDS = (
+    "skipped_unassigned",
+    "skipped_nonspawnable",
+    "queued_noticed",
+    "skipped_reserved",
+    "skipped_cluster_cap",
+)
 EXCLUDED_TUPLE_FIELDS = ("respawn_guarded", "skipped_per_profile_capped", "spawned")
 #: The lane the respawn guard is asked about.
 READY_LANE = "ready"
