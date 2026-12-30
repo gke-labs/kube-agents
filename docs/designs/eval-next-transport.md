@@ -99,7 +99,7 @@ Service, off by default, rendered by the operator only under the eval flag. Its 
 the gateway spec's "The inject backend" section; this document records what the harness does
 with it. The direct-bus transport survives as a diagnostic, below.
 
-Selected by `AGENT_TRANSPORT=inject`, which is also the harness's default when the variable is unset (#10235); `api`, set explicitly, is the agent API transport byte for byte (a legacy door kept until the card-wake replay and the gitops pilot move off it, and for the scale tooling's one comparison night, `SCALE_AGENT_TRANSPORT=api`; no CI lane uses it). The exchange:
+Selected by `AGENT_TRANSPORT=inject`, which is also the harness's default when the variable is unset (#10235); `api`, set explicitly, is the agent API transport byte for byte (a legacy door kept for the scale tooling's one comparison night, `SCALE_AGENT_TRANSPORT=api`; no CI lane uses it). A card-wake replay uses neither door: its turns run inside the agent pod with `kubectl exec`, on the pod's own API server, as the kanban notifier delivers a card's wake under next. The exchange:
 
 1. Port-forward the adapter's Service on `AGENT_CLUSTER_CONTEXT`, through the harness's existing
    forward machinery and its retry classes.
@@ -760,7 +760,7 @@ task file, which the unit hands devops-bench, over the leased project's GitOps r
 as `BENCH_GITOPS_REPO` (the run refuses to start without one), with the cases that request a pull
 request, the stopped asks and the cases that declare `writes_alone: true` run in a second phase
 after every first-phase unit (a case that declares `scope_exclude:` or `scope_hold:` runs after them, in a phase
-of its own), one at a time and each after a settle, so no repetition that requests nothing shares
+of its own, and a `watcher_submit:` case runs last of all, alone), one at a time and each after a settle, so no repetition that requests nothing shares
 the repository with one that writes by design and no window reaches back into the unit before;
 and after the fan-out the script lists in the job log what the run left on that repository,
 closing nothing.

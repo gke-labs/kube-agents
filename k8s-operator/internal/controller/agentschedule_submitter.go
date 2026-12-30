@@ -224,10 +224,10 @@ func (s *natsScheduleSubmitter) request(ctx context.Context, namespace, subject 
 	defer cancel()
 	msg, err := sub.NextMsgWithContext(wait)
 	if err != nil {
-		return fmt.Errorf("%w: no answer on %s: %v", ErrScheduleGatewayUnavailable, subject, err)
+		return fmt.Errorf("%w: %w: no answer on %s: %v", ErrScheduleGatewayUnavailable, ErrScheduleSubmitOutcomeUnknown, subject, err)
 	}
 	if err := json.Unmarshal(msg.Data, out); err != nil {
-		return fmt.Errorf("%w: the answer doesn't decode: %v", ErrScheduleGatewayUnavailable, err)
+		return fmt.Errorf("%w: %w: the answer doesn't decode: %v", ErrScheduleGatewayUnavailable, ErrScheduleSubmitOutcomeUnknown, err)
 	}
 	return nil
 }
@@ -315,9 +315,10 @@ func triggerSubmitFor(sub ScheduleSubmission) triggerSubmitWire {
 		Delivery:       scheduleDeliveryFor(sched),
 	}
 	// A user schedule names its creator, whose tier the gateway runs it at.
-	// The reconciler will submit a user schedule only once it is admitted
-	// (it submits none yet: UserSchedulesDeferred), which needs a creator in
-	// the gateway's form (hasUserScheduleCreator).
+	// The reconciler submits a user schedule only once it is admitted with a
+	// creator in the gateway's form (hasUserScheduleCreator) and its
+	// PlatformAgent's run claims are on (UserScheduleAdmitted). A migrated
+	// schedule is submitted under its own origin, with no creator.
 	if sub.Origin == agentv1alpha1.AgentScheduleOriginUser && hasUserScheduleCreator(sched) {
 		w.Creator = &triggerCreatorWire{
 			Backend: sched.Annotations[agentv1alpha1.AgentScheduleCreatedByBackendAnnotation],

@@ -157,14 +157,7 @@ func TestTheRestorePodWidensForwardAndNotOnTheWayBack(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(nc.Close)
-			js, _ := nc.JetStream()
-			for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-				if _, err := js.AccountInfo(); err == nil {
-					break
-				} else if time.Now().After(deadline) {
-					t.Fatalf("the cluster's JetStream never came up: %v", err)
-				}
-			}
+			waitMetaFormed(t, s0, s1, s2)
 			var created time.Time
 			for i := 1; i <= 2; i++ {
 				if _, _, err := restoreAll(ctx, nc, []string{"TASKS"}, dir, run, 3); err != nil {
@@ -271,14 +264,7 @@ func TestTheDriftWarningIsOfTheRestoredWidth(t *testing.T) {
 				}
 				nc = conn
 				t.Cleanup(nc.Close)
-				js, _ := nc.JetStream()
-				for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-					if _, err := js.AccountInfo(); err == nil {
-						break
-					} else if time.Now().After(deadline) {
-						t.Fatalf("the cluster's JetStream never came up: %v", err)
-					}
-				}
+				waitMetaFormed(t, s0, s1, s2)
 			} else {
 				dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
 				t.Cleanup(func() { shutdown(dst) })

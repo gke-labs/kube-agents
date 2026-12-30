@@ -59,6 +59,7 @@ const (
 	helpersPersonaImageRefusal   = "persona image must be in the persona image repository"
 	helpersSaRoleWatchPath       = testSARoleWatchPath // the operator's own pin: the policy must admit it
 	helpersUpgradeReadinessPath  = "/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"
+	helpersEodReportPath         = "/opt/kube-agents/scripts/helpers/eod_report_generator.py"
 	helpersListingNonePath       = "/opt/kube-agents/scripts/helpers/listing_none_watch.py"
 	helpersScriptPathsActivation = 30 * time.Second
 	helpersScriptPathsPoll       = 250 * time.Millisecond
@@ -134,6 +135,12 @@ func upgradeReadinessWatchAt(path string) agentv1alpha1.AgentProfileScript {
 // whose broker route the same policy pins.
 func listingNoneWatchAt(path string) agentv1alpha1.AgentProfileScript {
 	return agentv1alpha1.AgentProfileScript{Name: "listing-none-watch", Path: path, TimeoutSeconds: 600}
+}
+
+// eodReportAt is the weekday recap's entry (#10605), whose broker read the
+// same policy pins.
+func eodReportAt(path string) agentv1alpha1.AgentProfileScript {
+	return agentv1alpha1.AgentProfileScript{Name: "eod-event-watcher-daily-report", Path: path, TimeoutSeconds: 300}
 }
 
 // TestTheHelpersProfileKeepsItsPinnedScriptPathsModeAndImages runs the chart's
@@ -239,6 +246,15 @@ func helpersPolicyCases(t *testing.T, file string) {
 	} {
 		refusedCreate(pinnedHelpersProfile("helpers", worker, persona, pinned, listingNoneWatchAt(path)), helpersScriptPathRefusal, "listing-none-watch at "+path)
 	}
+	eodPinned := eodReportAt(helpersEodReportPath)
+	for _, path := range []string{
+		repointed,
+		helpersSaRoleWatchPath,
+		"/opt/kube-agents/scripts/eod_report_generator.py",
+		helpersEodReportPath + ".bak",
+	} {
+		refusedCreate(pinnedHelpersProfile("helpers", worker, persona, pinned, eodReportAt(path)), helpersScriptPathRefusal, "eod-event-watcher-daily-report at "+path)
+	}
 	notScriptsOnly := pinnedHelpersProfile("helpers", worker, persona, pinned)
 	notScriptsOnly.Spec.ScriptsOnly = false
 	refusedCreate(notScriptsOnly, helpersScriptsOnlyRefusal, "a helpers profile without scriptsOnly")
@@ -255,8 +271,8 @@ func helpersPolicyCases(t *testing.T, file string) {
 		"another profile at any path and image")
 	allowed(admin.Create(ctx, pinnedHelpersProfile("helpers", worker, persona,
 		agentv1alpha1.AgentProfileScript{Name: "stall-watch", Path: repointed, TimeoutSeconds: 60}, pinned,
-		upgradeReadinessWatchAt(helpersUpgradeReadinessPath), listingNoneWatchAt(helpersListingNonePath))),
-		"the chart's shape and the upgrade-readiness and listing-none watches at their paths, beside another entry name at any path")
+		upgradeReadinessWatchAt(helpersUpgradeReadinessPath), listingNoneWatchAt(helpersListingNonePath), eodPinned)),
+		"the chart's shape, the upgrade-readiness and listing-none watches and the weekday recap at their paths, beside another entry name at any path")
 
 	// Update.
 	key := client.ObjectKey{Namespace: helpersScriptPathsNamespace, Name: "helpers"}
@@ -280,6 +296,13 @@ func helpersPolicyCases(t *testing.T, file string) {
 		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{
 			{Name: "stall-watch", Path: repointed, TimeoutSeconds: 60}, saRoleWatchAt(repointed)}
 	}), helpersScriptPathRefusal, "repointing sa-role-watch")
+	refused(update(func(p *agentv1alpha1.AgentProfile) {
+		for i := range p.Spec.Scripts {
+			if p.Spec.Scripts[i].Name == eodPinned.Name {
+				p.Spec.Scripts[i].Path = repointed
+			}
+		}
+	}), helpersScriptPathRefusal, "repointing eod-event-watcher-daily-report")
 	if err := patch(`{"spec":{"scriptsOnly":false}}`); err == nil {
 		_ = patch(`{"spec":{"scriptsOnly":true}}`)
 		refused(err, helpersScriptsOnlyRefusal, "scriptsOnly set false")

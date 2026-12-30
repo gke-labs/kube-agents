@@ -215,9 +215,12 @@ Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream diges
 carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
-therefore wins, except `KUBE_AGENTS_PROFILE_PINS` and the
-`HELPERS_PROFILE_IMAGE_REPOSITORIES` it replaced: an entry of either name fails
-the render.
+therefore wins, except `KUBE_AGENTS_PROFILE_PINS`, the
+`HELPERS_PROFILE_IMAGE_REPOSITORIES` it replaced, and
+`CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS`: an entry of any of these names fails
+the render. The last is the credential broker's table of streams for findings
+writes, which the operator renders on the broker from its built-in schedules;
+an entry of that name in `platformAgent.deployment.env` fails the render too.
 
 `global.imagePullSecrets` is the pull identity for a mirror the nodes' own
 credentials cannot read — Harbor or Artifactory with token auth, rather than an
@@ -778,7 +781,14 @@ gateway, four at most), `ingressFrom` (the namespaces the ingress gateway's
 pods run in, four at most) and `gatewayAuthenticates: true`, all required, an
 optional `identityToken`, and an optional `signOutUrl` (a path or `https://`
 URL with no `$`, which the page's "Sign out" link opens, carried as
-`GATEWAY_SIGN_OUT_URL`). With the block the NetworkPolicy admits pods in the named
+`GATEWAY_SIGN_OUT_URL`). `adminSubjects`, carried as `GATEWAY_ADMIN_SUBJECTS`
+(a JSON list), names the verified token subjects that may use the
+configuration routes through the ingress gateway; the render refuses it
+without `identityToken`. `enforceTokenMaxLifetime`
+and `refuseStaleKeys`, both `false` by default, render
+`GATEWAY_ENFORCE_TOKEN_MAX_LIFETIME` and `GATEWAY_REFUSE_STALE_KEYS` only when
+`true`; with `enforceTokenMaxLifetime` the console's `identityToken` also keeps
+`maxLifetimeSeconds`. With the block the NetworkPolicy admits pods in the named
 namespaces that carry the label `kubeagents.x-k8s.io/console-ingress: "true"`
 on port 8080, the Deployment carries the hosts as `GATEWAY_HOSTS` and the
 `identityToken` block as `GATEWAY_IDENTITY_TOKEN`, its strategy is `Recreate`,
@@ -1119,7 +1129,7 @@ what it renders and how a client connects.
 
 The operator runs `AgentSchedule` objects by default (`operator.agentSchedules.enabled: true`):
 it submits each due run to the A2A gateway as an unattended task and renders the built-in
-schedules. The built-in rows are shadow canaries, each rendered only where its profile is enabled: the fleet audits' under `profiles.fleetAudit.enabled`, the helper scripts' under `profiles.helpers.enabled` (both off by default). A user-created schedule is admitted but doesn't fire yet. Setting
+schedules. The built-in rows are shadow canaries, each rendered only where its profile is enabled: the fleet audits' under `profiles.fleetAudit.enabled`, the helper scripts' under `profiles.helpers.enabled` (both off by default). A user-created schedule is admitted but doesn't fire yet. One the Hermes cron import made fires once admitted and its job yields from Hermes cron (nothing runs the import yet). Setting
 `operator.agentSchedules.enabled: false` sets `A2A_AGENT_SCHEDULES=false` on the controller
 manager: schedules are then stored and nothing fires, and the operator holds no trigger grant
 on the bus. An `A2A_AGENT_SCHEDULES` entry in `operator.extraEnv` still works and wins over the
@@ -1366,9 +1376,21 @@ API server would refuse fails the render. A change is in force within about two 
 pod restart (at the next pod restart if the agent image is older than the operator). On an existing
 install, apply the chart's `crds/` first: against a CRD that predates the field, the chart fails the
 upgrade instead of letting the API server prune the rules. A `helm upgrade` that removes the last
-rule also removes an `enabled: false` set on the CR by hand. The
+rule also removes an `enabled: false` set on the CR by hand when neither
+`capacityMetricsEnabled: true` nor `plugins.stockoutInvestigator.enabled: true` keeps the
+`eventWatcher` block rendered. The
 [`spec.harness.eventWatcher` section of the CRD reference](https://kubeagents.dev/operator/platformagent-crd/#specharnesseventwatcher)
 gives the rule parts, how they match, and an example.
+
+`platformAgent.harness.eventWatcher.capacityMetricsEnabled` defaults to `false` and is omitted from
+the CR while off. Setting it to `true` opts into polling Cloud Monitoring for sustained GKE
+ComputeClass `unable_to_provision` pending-pod metrics through the credential proxy (metrics-only on
+`:9095`; alert submission is wired separately). On an existing install, apply `crds/` first so the
+upgrade guard sees the field. Whenever `plugins.stockoutInvestigator.enabled` is `true`, the chart
+renders `capacityMetricsEnabled: false` unconditionally so the built-in check never competes with
+the legacy plugin. Turning `capacityMetricsEnabled` or `plugins.stockoutInvestigator.enabled` back
+off through Helm when no `alertExclude` rules are set removes the `eventWatcher` block from the CR,
+lifting any hand-set `enabled: false` emergency stop with it.
 
 `platformAgent.deployment.incidentWorkloadDedupSeconds` is the window in which a broken workload's
 later events fold into its open incident, rendered as the `INCIDENT_WORKLOAD_DEDUP_SECONDS` entry
@@ -1476,8 +1498,8 @@ These knobs need context beyond the chart:
   corrupts on the gofer mount and does not execute model-authored shell
   commands, so keeping it separate lets an install sandbox the untrusted
   execution pods without sandboxing the gateway pod. Set `gvisor` here only if
-  you also want to isolate `<agent>-gateway` (which pins Hermes' own SQLite
-  databases to `DELETE` journal mode; the session KV store stays in WAL).
+  you also want to isolate `<agent>-gateway` (which pins most of its SQLite
+  databases to `DELETE` journal mode; the CRD reference lists which).
 - `deployment.availability.{nodeSelector,tolerations,affinity}` and the matching
   `{nodeSelector,tolerations,affinity}` blocks under `operator`, `litellm`,
   `litellm.replayShadow`, `hindsight.api`, `hindsight.postgresql`, `githubMinter`,
@@ -1648,7 +1670,9 @@ Another, `kube-agents-agentschedule-builtin`, is generated from
 `k8s-operator/config/admission/agentschedule-builtin-policy.yaml`. It keeps
 everyone but the operator's ServiceAccount from making or unmaking a built-in
 `AgentSchedule`. Nobody else may set, change or remove its
-`kubeagents.x-k8s.io/origin: builtin` label or its controller reference, on create or update, or change a built-in schedule's spec (except `spec.suspend`). The garbage collector may still orphan a schedule. Annotating a built-in schedule (`run-now`) or suspending it (`spec.suspend`) still
+`kubeagents.x-k8s.io/origin: builtin` label or its controller reference, on create or update, or change a built-in schedule's spec (except `spec.suspend`). Nobody else may set, change or remove the
+`kubeagents.x-k8s.io/triage-terms` annotation on any `AgentSchedule` either: triage terms are
+operator-owned on built-ins. The garbage collector may still orphan a schedule. Annotating a built-in schedule with anything else (`run-now`) or suspending it (`spec.suspend`) still
 works for anyone the RBAC lets write it.
 
 Another, `kube-agents-agentschedule-creator`, is generated from
@@ -1775,21 +1799,35 @@ Another, `kube-agents-helpers-script-paths`, is written in the chart itself
 (`templates/helpers-script-paths-admission-policy.yaml`), since what it pins
 comes from the chart's values; it has no copy under `k8s-operator/config`. On a
 create or update of an `AgentProfile` named `helpers`, it refuses a
-`spec.scripts` entry named `sa-role-watch`, `upgrade-readiness-watch` or `listing-none-watch` whose
-path isn't the one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
+`spec.scripts` entry named `sa-role-watch`, `upgrade-readiness-watch`,
+`listing-none-watch` or `eod-event-watcher-daily-report` whose path isn't the
+one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
 `spec.tools` entry (a tools image's `bin/` would add commands to the script's `PATH`), and a
 `spec.harness.image` or `spec.persona.image` outside the repository the chart
 renders for the profile (`profiles.helpers.harness.image.repository` and
 `profiles.helpers.persona.image.repository`, through `global.imageRegistry`).
 Any tag, digest, or both after the repository passes, so an upgrade or a
-rollback is admitted. The credential broker gives a run of that script reads no
+rollback is admitted. The credential broker gives a run of each such script reads no
 other task gets, so what runs under the name can't be changed. It checks the
 content, not who writes it, since Helm applies the chart's profiles. Other
 entries and other profiles pass, and so does a `helpers` profile in another
 namespace (the broker serves only its own release's profiles). An update that
 leaves `spec` as it was on a profile being deleted passes too, so the
 operator's finalizer removal completes the delete of a profile that no longer
-matches.
+matches. The chart turns the broker's sa-role-watch, upgrade-readiness watch
+and listing-none watch routes on where it renders this policy, and the operator passes them to the
+broker only while the policy is in force: the policy and its binding are as the
+chart renders them, the live `helpers` profile passes the admission policy's
+pins (scripts, `scriptsOnly`, tools and images), a server-side dry-run of a
+fixed update of that profile that the policy refuses on any profile (a tools
+entry) is refused by this policy by name, so the API server enforces it, and
+a server-side dry-run of an unchanged update of the profile is admitted. A
+policy the API server has not loaded yet, or one on a cluster with the
+`ValidatingAdmissionPolicy` admission plugin off, is not in force. Otherwise the
+routes are off, no AgentSchedule on the `helpers` profile runs (each reads
+`Accepted=False`, `ProfilePinNotInForce`), and the PlatformAgent's
+`BuiltinSchedules` condition reads `ProfilePinNotInForce`. The operator looks
+again every 2 minutes while the routes are set.
 
 Another, `kube-agents-fleet-audit-shape`, is also written in the chart
 (`templates/fleet-audit-admission-policy.yaml`), with no copy under
@@ -1809,7 +1847,25 @@ built-ins on whatever profile holds that name, so the policy checks the content,
 as the helpers one does. It renders whether or not `profiles.fleetAudit.enabled`,
 and the profile doesn't depend on it: where admission policies are off, the
 profile renders unpinned. An update that leaves `spec` as it was on a profile
-being deleted passes.
+being deleted passes. Where the chart renders the policy it also tells the
+operator so (the fleet-audit entry's `admissionPolicy` in
+`KUBE_AGENTS_PROFILE_PINS`), and the operator then runs AgentSchedules on the `fleet-audit`
+profile only while the policy is in force (the policy and its binding as the
+chart renders them; a server-side dry-run of a fixed update of the live
+profile that the policy refuses on any profile, a tools entry, refused by this
+policy by name, so the API server enforces it; a server-side dry-run of an
+unchanged update of the live profile admitted; and its repository variables, and the live profile's
+images, are those in the fleet-audit entry of the operator's
+`KUBE_AGENTS_PROFILE_PINS`, which the chart sets from the same values):
+otherwise the built-ins are suspended, not removed,
+every AgentSchedule on the profile reads `Accepted=False`
+(`ProfilePinNotInForce`) and runs nothing, run-now included, and the
+`BuiltinSchedules` condition reads `ProfilePinNotInForce`. The operator looks
+again every 2 minutes while the chart says the policy ships. Where that entry
+is missing or malformed, or the document is malformed, the same holds. With no
+document on the operator at all, as on an install made without the chart, which
+renders no such policy, the operator runs them as it would without the policy,
+and the PlatformAgent's `FleetAuditNotGated` condition says so.
 Like the other admission policies, it checks writes only: a profile edited by
 hand before the policy shipped keeps its edits until it is written again. Helm
 updates the profile before the policy, so a change of the profile's image
@@ -1875,9 +1931,10 @@ release's operator only: it refuses a change of `status.unattendedWrites` by the
 second release's operator, which then uses no entry of
 `spec.schedules.unattendedWrites`. The second release ships no
 `kube-agents-helpers-script-paths`, so its broker does not serve the
-sa-role-watch, upgrade-readiness watch or listing-none watch routes, and its
-operator's `KUBE_AGENTS_PROFILE_PINS` marks the helpers profile's `admissionPolicy`
-false, so it renders no `sa-role-watch-canary`.
+sa-role-watch, upgrade-readiness watch, listing-none watch or weekday recap
+routes, and its operator's `KUBE_AGENTS_PROFILE_PINS` marks the helpers
+profile's `admissionPolicy` false, so it renders none of `sa-role-watch-canary`,
+`listing-none-watch-canary` and `eod-event-watcher-daily-report-canary`.
 
 ### Quota preflight
 
@@ -2142,15 +2199,17 @@ the cluster's tasks; a specialist such as `tse` keeps the tasks addressed to it.
 `profiles.fleetAudit.enabled` (default `false`) renders `AgentProfile/fleet-audit`,
 the parent of the install's fleet-wide scheduled audits and of onboarding's first
 inventory. It takes no target: it reads no cluster itself, and each cluster's
-checks run as a delegated `cluster` task. Its one parameter, `dry_run`, marks a
-shadow run. Its persona is the `persona-fleet-audit`
+checks run as a delegated `cluster` task. Its parameter `dry_run` marks a
+shadow run, and `report_only` a live built-in row's report-only finish (the
+operator sets it on such a row; `dry_run` wins when both are set). Its persona is the `persona-fleet-audit`
 image, built from `agents/fleet-audit/persona`, and its report scripts are in the
 `a2a-worker` image under `/opt/kube-agents/scripts/fleet-audit`. `profiles.fleetAudit.{description,persona.image,harness,allowedTiers,delegates,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
 at. It has no `read` tier until its persona can do an on-demand run, since a
 `read` tier would make it a delegate target of every chat session. With it
 enabled and the operator's schedules on, the operator runs the
-`compliance-audit-canary`, `obtainability-audit-canary` and `ai-security-audit-canary` built-ins on it daily and the
+`compliance-audit-canary`, `obtainability-audit-canary`, `ai-security-audit-canary` and
+`stockout-prevention-canary` built-ins on it daily and the
 `fleet-consistency-drift-canary`, `upgrade-retrospective-canary` and
 `security-patch-orchestrator-canary` built-ins weekly, shadow runs that keep their reports in the report store (and the
 retrospective its ledger and guards) and post nothing. It also renders `onboarding-canary`,
@@ -2159,8 +2218,9 @@ Its children go to the `cluster` profile,
 which must list `unattended` for a scheduled run's children. With admission
 policies on (Kubernetes 1.30 or later), the `kube-agents-fleet-audit-shape`
 admission policy holds an `AgentProfile/fleet-audit` in the release's namespace
-to that shape, whether or not the profile is enabled; with them off the profile
-still renders, unpinned.
+to that shape, whether or not the profile is enabled, and the built-ins run
+only while that policy is in force; with them off the profile still renders,
+unpinned, and the built-ins run on it.
 
 `profiles.helpers.enabled` (default `false`) renders `AgentProfile/helpers`, which
 runs the install's deterministic helper scripts as script-run tasks: each task
@@ -2175,7 +2235,12 @@ managed repository a live run would dream for, and runs no curator command.
 `sa-role-watch` is at the path the worker image puts that script (the
 `kube-agents-helpers-script-paths` admission policy pins it), run by the
 `sa-role-watch-canary` built-in at 25 minutes past each hour, a shadow run that
-posts nothing. The operator renders that built-in only in the release
+posts nothing. `listing-none-watch` is at its pinned path too, run by the
+`listing-none-watch-canary` built-in at 40 minutes past each hour, a shadow run of the
+repo watcher's notice about repositories the broker can't list, which posts
+nothing; it renders only where the incident count reads the proposal listing
+(`INCIDENT_TRIAGE_OPEN_PULL_REQUEST` true and
+`INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS` above 0). The operator renders those built-ins only in the release
 namespace, and only while the live profile passes the policy's pins, checked on
 every pass against the pins the chart passes it in `KUBE_AGENTS_PROFILE_PINS`
 (one JSON document keyed by profile name, rendered from the same values as the
@@ -2184,13 +2249,27 @@ profile is installed says why on the PlatformAgent's `BuiltinSchedules`
 condition. Where the policy doesn't ship, the helpers entry's `admissionPolicy`
 is false: the row isn't rendered, and the condition says `no-admission-policy`.
 Under an older chart, which sets no document, the operator renders no row, sets
-no condition, and logs that once. Its persona is the `persona-helpers`
+no condition, and logs that once.
+`eod-event-watcher-daily-report`, the weekday recap, which reads the event
+ledger through the broker, is at the path the worker image puts that script
+(the same policy pins it), run by the `eod-event-watcher-daily-report-canary`
+built-in at 21:00 UTC on weekdays, the Hermes job's time, a shadow run that
+records its recap in the report store, as a ring entry and `latest` on its own
+stream marked `shadow`, and posts nothing. The operator renders it on the same terms
+as `sa-role-watch-canary`, and only where it sees the findings listener
+rendered, since the recap reads its events from it; this operator doesn't yet
+detect the listener, so it leaves the row out of its table and says nothing. It passes the recap the cluster name the
+Hermes job titles it with (`spec.harness.clusterName`, left out on kind) as
+`cluster_name`; a script run takes the script's default namespace exclusions
+(`kube-system`, `kube-public`, `kube-node-lease`), since
+`EOD_EXCLUDE_NAMESPACES` doesn't reach it. The profile's persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
 `management_project`, `min_age_minutes`, leeway-watch's thresholds, and
-feedback-prompt's `installed_at`, `enabled` and `delay`, and memory-dream's
-`interval_hours`), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+feedback-prompt's `installed_at`, `enabled` and `delay`, memory-dream's
+`interval_hours`, and the weekday recap's `cluster_name`, the name it titles
+itself with and never a target), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
 prompt task on it (a chat turn, a model child, a schedule's prompt run).
@@ -2247,6 +2326,13 @@ other tier. The rendered field needs the
 current AgentProfile CRD: `helm upgrade` does not apply `crds/`, so the chart
 refuses to render it over an older CRD.
 
+`AgentProfile/triage` has no key under `profiles`. It renders while
+`platformAgent.harness.tuning.triage.watcherSubmit` is `true`, the value that
+also gives the event watcher and the drift detector their own bus principal.
+It runs the cluster profile's persona and images from `profiles.cluster`, lists
+the `unattended` tier alone, and takes runs only from those two watchers'
+triggers.
+
 `profiles.custom` is a list of profiles of your own, rendered when
 `platformAgent.enabled` is set, like the built-ins. Each entry renders one
 `AgentProfile` named by its `name`. It takes `name`, `description` and
@@ -2271,7 +2357,7 @@ as `{repository, tag}`, and follows the mirror and the chart's tag.
 Nothing compares the profile's list with the persona's, so keep them the same.
 
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
-`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `platform` or `session`. An entry takes no
+`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `triage`, `platform-persona`, `platform` or `session`. An entry takes no
 other field of the spec, such as a ServiceAccount of its own, topic grants,
 tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`
 resource; a profile that needs one is an `AgentProfile` manifest applied
@@ -2408,7 +2494,10 @@ helm uninstall kube-agents -n kubeagents-system
   first matters when upgrading between two published releases.
 - The CRD, RBAC and admission-policy manifests under this chart are generated
   copies of `k8s-operator/config/` — edit the source and run `make chart-sync`
-  (CI enforces this via `make chart-check`). `make chart-check` also renders
+  (CI enforces this via `make chart-check`; admission-policy copies strip YAML
+  `#` comments via `hack/strip_yaml_comments.py` to stay within Helm's 1 MiB
+  release Secret budget, while full policy comments remain in
+  `k8s-operator/config/admission/`). `make chart-check` also renders
   `templates/operator-webhooks.yaml`, which is hand-maintained, and fails when
   its webhooks or Service `targetPort` differ from `k8s-operator/config/webhook`
   (`hack/check_chart_webhooks.py`); fix that one by editing the template. It

@@ -639,6 +639,11 @@ type PlatformAgentReconciler struct {
 	Scheme          *runtime.Scheme
 	DiscoveryClient discovery.DiscoveryInterface
 
+	// OperatorUsername overrides how the operator learns its own username
+	// for the AgentSchedule creator policy check (creatorPolicyOperator);
+	// nil asks the API server.
+	OperatorUsername func(context.Context) (string, error)
+
 	// prunedUsageStatus records, per CR, when the served CRD was last seen to
 	// drop status.usage on a write: the operator is running ahead of its CRD.
 	// While the record is fresh the Ready writer stops gating on
@@ -745,7 +750,8 @@ type PlatformAgentReconciler struct {
 	// readings as one (usageNewerFieldPeople), the nine origin readings as one
 	// (usageNewerFieldOrigins), the four stockout proposal readings as one
 	// (usageNewerFieldStockoutProposals), the three inference totals as one
-	// (usageNewerFieldInference), lastHumanActiveTime, and each other
+	// (usageNewerFieldInference), the two stockout report totals as one
+	// (usageNewerFieldStockoutReports), lastHumanActiveTime, and each other
 	// counter after the first schema by its name -- the last poll in which the usage counters poller wrote the field
 	// and it came back absent: a served CRD at a previous schema, which has
 	// the first-schema counters and not every later field. A record per field
@@ -1835,6 +1841,13 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			brokerProfiles.config.SessionSigningPublic = key.Public
 		}
 	}
+	// The admission policy that pins the helpers profile, for the broker's
+	// helper route switches, read after kube-proxy for the same reason; carried
+	// on the context to the BuiltinSchedules condition. A read that fails is
+	// not in force: the routes stay off and the pass looks again
+	// (helpersPinRecheck).
+	brokerProfiles.config.HelpersPin = r.helpersPinForBroker(ctx, renderAgent)
+	ctx = withHelpersPinRead(ctx, brokerProfiles.config.HelpersPin)
 
 	// 10c. Reconcile the shell sandbox before the credential proxy, and both before
 	// the workload that connects to them. Neither client blocks on the proxy — the
@@ -1881,6 +1894,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	earlyRequeue := func(base time.Duration) time.Duration {
 		d := minPositive(base, handoffRequeue)
 		d = minPositive(d, proxyProfileMap.requeue)
+		// The helpers pin, while the helper routes are requested: nothing
+		// watches its policy or binding.
+		d = minPositive(d, helpersPinRecheck(renderAgent))
 		d = minPositive(d, r.sizingStepBackRequeue(instance))
 		return minPositive(d, r.sizingAutoRequeue(instance))
 	}
@@ -2320,6 +2336,12 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if proxyProfileMap.requeue > 0 {
 		requeueAfter = min(requeueAfter, proxyProfileMap.requeue)
 	}
+	// The helpers pin, while the helper routes are requested: nothing
+	// watches its policy or binding, so the pass looks again in
+	// profilePinRetry, in force or not.
+	if d := helpersPinRecheck(renderAgent); d > 0 {
+		requeueAfter = min(requeueAfter, d)
+	}
 	// A tier drain ending: its teardown is the pass after its end.
 	if a2aState.drainEndRequeue > 0 {
 		requeueAfter = min(requeueAfter, a2aState.drainEndRequeue)
@@ -2346,7 +2368,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // returns the secret re-read's interval, the ceiling the caller already
 // applies, so the min it feeds leaves the caller's value alone.
 func (r *PlatformAgentReconciler) usageStatusRequeue(agent *agentv1alpha1.PlatformAgent) time.Duration {
-	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.onboardingStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) || r.hermesCronRemainingPruned(agent) || r.hermesCronSuspendedMigratedPruned(agent) {
+	if r.usageStatusPruned(agent) || r.usageEnvScalePruned(agent) || r.busReplicasStatusPruned(agent) || r.onboardingStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) || r.hermesCronRemainingPruned(agent) || r.hermesCronSuspendedMigratedPruned(agent) {
 		return usageStatusReprobeInterval
 	}
 	return secretEnvReprobeInterval
@@ -5084,19 +5106,6 @@ func (r *PlatformAgentReconciler) reconcileCredentialBrokerTokenReviewRBAC(ctx c
 	return nil
 }
 
-// deleteIfManaged removes a cluster-scoped object this controller created.
-// Cluster-scoped objects cannot carry an owner reference to a namespaced agent,
-// so the managed-by label is the only evidence of provenance there is.
-func (r *PlatformAgentReconciler) deleteIfManaged(ctx context.Context, object client.Object) error {
-	if err := r.Get(ctx, client.ObjectKeyFromObject(object), object); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if object.GetLabels()[labelManagedBy] != fieldOwner {
-		return fmt.Errorf("refusing to delete unmanaged %T %s", object, object.GetName())
-	}
-	return client.IgnoreNotFound(r.Delete(ctx, object))
-}
-
 // reasonEgressAllowlistRefused refuses the contents of an egress policy: the
 // policy is fine and still gets rendered, minus the destinations that were
 // refused.
@@ -5230,8 +5239,9 @@ func (r *PlatformAgentReconciler) agentEgressDNSClusterIPs(ctx context.Context, 
 // open one.
 //
 // The cost is a stale policy after an opt-out: the door stays shut for anything
-// the agent Pod later needs to reach. The egressPolicy CRD field description
-// carries that warning, so it reaches kubectl explain.
+// the agent Pod later needs to reach. The EgressPolicy Go doc comment carries
+// that warning (cmd/crd-trim keeps the CRD description itself to a one-sentence
+// summary).
 //
 // otlpEndpoint is the endpoint resolveOTLPEndpoint returned for this
 // reconcile; the policy's OTel rule names the namespace it reads off it, so
@@ -6143,6 +6153,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 			scopeClustersListedConditionCurrent(a, a2a.scopeClustersCondition) &&
 			tierPermissionsConditionCurrent(a, a2a.tierPermissions) &&
 			builtinSchedulesConditionCurrent(a, a2a.builtinSchedulesCondition) &&
+			fleetAuditNotGatedConditionCurrent(a, a2a.fleetAuditNotGatedCondition) &&
 			r.onboardingStatusCurrent(a, a2a.onboarding) &&
 			gatewayElectedConditionCurrent(a, gatewayElectedImage(a, a2a.gatewayElected))
 	}
@@ -6183,6 +6194,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	setFleetAuditNotGatedCondition(agent, a2a.fleetAuditNotGatedCondition, now)
 	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElectedImage(agent, a2a.gatewayElected), now)
 	writtenBusReplicas, wroteBusMigration := agent.Status.BusReplicas, agent.Status.BusMigration != nil
@@ -6756,6 +6768,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition)
 	tierPermissionsUnchanged := tierPermissionsConditionCurrent(agent, a2a.tierPermissions)
 	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
+		fleetAuditNotGatedConditionCurrent(agent, a2a.fleetAuditNotGatedCondition) &&
 		r.onboardingStatusCurrent(agent, a2a.onboarding)
 	gatewayElected := gatewayElectedImage(agent, a2a.gatewayElected)
 	gatewayElectedUnchanged := gatewayElectedConditionCurrent(agent, gatewayElected)
@@ -6779,6 +6792,13 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	// From the spec alone, so it is resolved here rather than passed in like the
 	// telemetry and policy results, which take a discovery to produce.
 	newActiveInterfaces := resolveActiveInterfaces(agent)
+	newRepositoriesCount := ptr.To(resolveRepositoriesCount(agent))
+	newSizingTier, newSizingCappedByQuota := resolveUsageSizing(agent)
+	usageEnvScalePruned := r.usageStatusPruned(agent) || r.usageEnvScalePruned(agent)
+	usageEnvScaleUnchanged := usageEnvScalePruned ||
+		(usageGaugeEqual(agent.Status.Usage.RepositoriesCount, newRepositoriesCount) &&
+			agent.Status.Usage.SizingTier == newSizingTier &&
+			usageBoolPtrEqual(agent.Status.Usage.SizingCappedByQuota, newSizingCappedByQuota))
 
 	// The install's default model, read from its LiteLLM config, with the reasoning
 	// effort its entry states (empty on a found read when it states none). A negative
@@ -6828,6 +6848,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		agent.Status.Telemetry.OTLPEndpointSource == otlpSource &&
 		networkPolicyStatusUnchanged(agent.Status.NetworkPolicy, netpolProfile) &&
 		(r.usageStatusPruned(agent) || slices.Equal(agent.Status.Usage.ActiveInterfaces, newActiveInterfaces)) &&
+		usageEnvScaleUnchanged &&
 		inferenceUnchanged &&
 		universeDomainUnchanged &&
 		externalEgressUnchanged &&
@@ -6876,10 +6897,18 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	agent.Status.NetworkPolicy.MetadataDaemonIP = netpolProfile.MetadataDaemonIP
 	agent.Status.NetworkPolicy.MetadataDaemonPort = netpolProfile.MetadataDaemonPort
 	agent.Status.NetworkPolicy.MetadataDaemonIPSource = netpolProfile.MetadataDaemonSource
-	// The one usage field this writer owns. The counters beside it are carried
-	// through as read: Update sends the whole status, so leaving them alone
-	// here is what keeps them intact once something does write them.
+	// The spec- and sizing-derived usage fields this writer owns. The counters
+	// beside them are carried through as read: Update sends the whole status,
+	// so leaving them alone here is what keeps them intact once something does
+	// write them. The newer environment-scale fields are written only while
+	// unpruned so an unrelated status write does not refresh a fresh pruning
+	// record.
 	agent.Status.Usage.ActiveInterfaces = newActiveInterfaces
+	if !usageEnvScalePruned {
+		agent.Status.Usage.RepositoriesCount = newRepositoriesCount
+		agent.Status.Usage.SizingTier = newSizingTier
+		agent.Status.Usage.SizingCappedByQuota = newSizingCappedByQuota
+	}
 	agent.Status.Inference = newInference
 	agent.Status.ResolvedUniverseDomain = resolvedUniverseDomain
 	agent.Status.UniverseDomainSource = universeDomainSource
@@ -6961,6 +6990,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	setFleetAuditNotGatedCondition(agent, a2a.fleetAuditNotGatedCondition, now)
 	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElected, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
@@ -6977,6 +7007,9 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	}
 	r.noteProvisionRetrying(agent, retryingRose, a2a.provisionRetrying)
 	r.noteUsageStatusEcho(ctx, agent, newActiveInterfaces)
+	if !usageEnvScalePruned && !r.usageStatusPruned(agent) {
+		r.noteUsageEnvScaleEcho(ctx, agent, newRepositoriesCount, newSizingTier, newSizingCappedByQuota)
+	}
 	r.noteBusReplicasEcho(agent, writtenBusReplicas)
 	r.noteBusMigrationEcho(agent, wroteBusMigration)
 	r.noteOnboardingEcho(agent, wroteOnboarding)
@@ -7038,6 +7071,55 @@ func (r *PlatformAgentReconciler) noteUsageStatusEcho(ctx context.Context, agent
 		return
 	}
 	r.noteUsageEcho(ctx, agent, len(agent.Status.Usage.ActiveInterfaces) != 0)
+}
+
+func usageBoolPtrEqual(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// usageEnvScalePruned reports whether the served CRD was recently seen to
+// prune status.usage's environment-scale fields (repositoriesCount, sizingTier,
+// sizingCappedByQuota) while serving status.usage itself.
+func (r *PlatformAgentReconciler) usageEnvScalePruned(agent *agentv1alpha1.PlatformAgent) bool {
+	r.prunedNewerFieldsMu.Lock()
+	defer r.prunedNewerFieldsMu.Unlock()
+	recorded, ok := r.prunedNewerFields[usagePollKey(agent)][usageNewerFieldEnvScale]
+	return ok && time.Since(recorded) < usageStatusReprobeInterval
+}
+
+// noteUsageEnvScaleEcho records whether the served CRD echoed back the
+// environment-scale fields written to status.usage. RepositoriesCount is always
+// non-nil on write, so it is a reliable witness for the group.
+func (r *PlatformAgentReconciler) noteUsageEnvScaleEcho(ctx context.Context, agent *agentv1alpha1.PlatformAgent, wantRepos *int64, wantTier string, wantCapped *bool) {
+	if wantRepos == nil {
+		return
+	}
+	echoed := usageGaugeEqual(agent.Status.Usage.RepositoriesCount, wantRepos) &&
+		agent.Status.Usage.SizingTier == wantTier &&
+		usageBoolPtrEqual(agent.Status.Usage.SizingCappedByQuota, wantCapped)
+	key := usagePollKey(agent)
+	r.prunedNewerFieldsMu.Lock()
+	defer r.prunedNewerFieldsMu.Unlock()
+	if r.prunedNewerFields == nil {
+		r.prunedNewerFields = map[string]map[string]time.Time{}
+	}
+	if echoed {
+		delete(r.prunedNewerFields[key], usageNewerFieldEnvScale)
+		return
+	}
+	if r.prunedNewerFields[key] == nil {
+		r.prunedNewerFields[key] = map[string]time.Time{}
+	}
+	recorded, held := r.prunedNewerFields[key][usageNewerFieldEnvScale]
+	fresh := held && time.Since(recorded) < usageStatusReprobeInterval
+	r.prunedNewerFields[key][usageNewerFieldEnvScale] = time.Now()
+	if !fresh {
+		logf.FromContext(ctx).Info("the served CRD does not carry the newer status.usage field; apply this release's CRD to get it, which is probed again after the interval",
+			"platformagent", key, "field", usageNewerFieldEnvScale, "reprobeAfter", usageStatusReprobeInterval.String())
+	}
 }
 
 // noteUsageEcho is the one record both status.usage writers keep: echoed
@@ -8652,7 +8734,8 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	// The built-in AgentSchedules (reconcileBuiltinSchedules), so an edit to
-	// one, or its deletion, is put back. Spec and deletion, and for the
+	// one, or its deletion, is put back. Spec and deletion, an edit to an
+	// annotation the operator owns (builtinAnnotationsChanged), and for the
 	// onboarding canary alone its run-now and run status too
 	// (onboardingScheduleStatusChanged): status.onboarding follows that run.
 	// Any other schedule's status moves at every slot, and the PlatformAgent
@@ -8668,7 +8751,7 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			"denied", denied)
 	} else if mgr != nil && mgr.GetRESTMapper() != nil {
 		if _, err := mgr.GetRESTMapper().RESTMapping(scheduleGVK.GroupKind(), scheduleGVK.Version); err == nil {
-			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, onboardingScheduleStatusChanged())))
+			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, onboardingScheduleStatusChanged(), builtinAnnotationsChanged())))
 			// A migrated schedule (the Hermes cron import's, owned by no
 			// PlatformAgent) that stops firing must drop its job from the
 			// yield list at once, or the job runs nowhere until the next
@@ -9123,17 +9206,22 @@ type pluginFailure struct {
 
 // evaluatePluginReadiness decides a plugin's Ready condition. failure is the
 // detected failure (image pull or staging container exit), nil otherwise.
+// renderedEnv is agentPluginRenderedEnvNames' result for the pass (nil when no
+// plugin sets spec.env). envIssues is pluginEnvIssues' report, returned so the
+// caller logs the same findings the Ready message carries; it is empty unless
+// the plugin is applied.
 func evaluatePluginReadiness(
 	agent *agentv1alpha1.PlatformAgent,
 	plugin *agentv1alpha1.AgentPlugin,
 	imageVolumeSupported bool,
 	duplicate bool,
 	failure *pluginFailure,
-) (phase string, condition metav1.Condition) {
-	degraded := func(reason, message string) (string, metav1.Condition) {
+	renderedEnv map[string]bool,
+) (phase string, condition metav1.Condition, envIssues []string) {
+	degraded := func(reason, message string) (string, metav1.Condition, []string) {
 		return "Degraded", metav1.Condition{
 			Type: "Ready", Status: metav1.ConditionFalse, Reason: reason, Message: message,
-		}
+		}, nil
 	}
 
 	switch {
@@ -9161,12 +9249,15 @@ func evaluatePluginReadiness(
 	if !imageVolumeSupported {
 		message = fmt.Sprintf("Plugin successfully staged via init container for agent %s (ImageVolumeSource unsupported).", agent.Name)
 	}
-	if issues := append(pluginConfigIssues(plugin), pubsubRouteIssues(agent, plugin)...); len(issues) > 0 {
+	envIssues = pluginEnvIssues(agent, plugin, renderedEnv)
+	issues := append(pluginConfigIssues(plugin), pubsubRouteIssues(agent, plugin)...)
+	issues = append(issues, envIssues...)
+	if len(issues) > 0 {
 		message = fmt.Sprintf("%s %s", message, strings.Join(issues, " "))
 	}
 	return "Ready", metav1.Condition{
 		Type: "Ready", Status: metav1.ConditionTrue, Reason: "Applied", Message: message,
-	}
+	}, envIssues
 }
 
 func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agent *agentv1alpha1.PlatformAgent, plugins []*agentv1alpha1.AgentPlugin, imageVolumeSupported bool) {
@@ -9181,6 +9272,13 @@ func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agen
 		// instead; the requeue brings the scan back.
 		logf.FromContext(ctx).Error(err, "could not read the gateway's pods, so no AgentPlugin status is written this pass")
 		return
+	}
+
+	// The operator's env names, rendered once for every plugin's spec.env
+	// report, and only when some plugin declares spec.env.
+	var renderedEnv map[string]bool
+	if anyAgentPluginSetsEnv(plugins) {
+		renderedEnv = agentPluginRenderedEnvNames(agent, imageVolumeSupported)
 	}
 
 	for _, plugin := range plugins {
@@ -9199,7 +9297,7 @@ func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agen
 		if f, exists := pluginFailures[plugin.Name]; exists {
 			failure = &f
 		}
-		phase, condition := evaluatePluginReadiness(agent, plugin, imageVolumeSupported, duplicate, failure)
+		phase, condition, envIssues := evaluatePluginReadiness(agent, plugin, imageVolumeSupported, duplicate, failure, renderedEnv)
 		condition.LastTransitionTime = now
 		plugin.Status.Phase = phase
 		meta.SetStatusCondition(&plugin.Status.Conditions, condition)
@@ -9213,7 +9311,7 @@ func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agen
 			continue
 		}
 		plugin.Status.LastUpdated = &now
-		logPluginCondition(plugin, condition)
+		logPluginCondition(plugin, condition, envIssues)
 
 		if err := r.Status().Patch(ctx, plugin, patch); err != nil {
 			logf.Log.WithName("platformagent-controller").Error(err, "Failed to update AgentPlugin status", "plugin", plugin.Name)
@@ -9221,13 +9319,19 @@ func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agen
 	}
 }
 
-// logPluginCondition emits one log line per genuine status transition.
-func logPluginCondition(plugin *agentv1alpha1.AgentPlugin, condition metav1.Condition) {
+// logPluginCondition emits one log line per genuine status transition, plus one
+// per dropped spec.config key and per dropped spec.env entry (envIssues, from
+// pluginEnvIssues: names only, never values) while the plugin is applied.
+func logPluginCondition(plugin *agentv1alpha1.AgentPlugin, condition metav1.Condition, envIssues []string) {
 	log := logf.Log.WithName("platformagent-controller")
 	if condition.Status == metav1.ConditionTrue {
 		// Surfaced as an error so operators notice keys silently dropped from config.yaml.
 		for _, issue := range pluginConfigIssues(plugin) {
 			log.Error(fmt.Errorf("%s", issue), "ignoring plugin config key outside allowed subtrees",
+				"plugin", plugin.Name)
+		}
+		for _, issue := range envIssues {
+			log.Error(fmt.Errorf("%s", issue), "ignoring plugin env entry",
 				"plugin", plugin.Name)
 		}
 		log.Info("AgentPlugin ready", "plugin", plugin.Name, "message", condition.Message)
@@ -9520,7 +9624,7 @@ func (r *PlatformAgentReconciler) markOrphanedPlugins(ctx context.Context, names
 			continue
 		}
 		plugin.Status.LastUpdated = &now
-		logPluginCondition(plugin, condition)
+		logPluginCondition(plugin, condition, nil)
 
 		if err := r.Status().Patch(ctx, plugin, patch); err != nil {
 			logf.Log.WithName("platformagent-controller").Error(err,

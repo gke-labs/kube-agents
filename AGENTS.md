@@ -39,7 +39,7 @@ The Kubernetes Agentic Harness (`kube-agents`): agent configurations, personas a
 - **Yes, planted defect** — CI eval in `bench/tasks/<name>/task.yaml`
   ([`bench-case-format.md`](docs/designs/bench-case-format.md), `make bench-case-check`,
   `scripts/test_task_registration.py`). **A change to agent behaviour starts from one** (red,
-  implement, three greens, registered, or exempt):
+  implement, three greens, registered, or exempt/deferred):
   [`eval_driven_development.md`](.agents/rules/eval_driven_development.md).
 - **Yes, existing install** — manual critical user journey in `bench/cuj/`
   ([its README](bench/cuj/README.md)); grades a live deployment, plants nothing, not in CI.
@@ -188,7 +188,7 @@ agents follow this file.
 - **Show a user-facing change:** carry a screenshot under **UX change**; CI checks it
   ([mechanics](.agents/rules/pre_pr_review.md#ux-change)).
 - **Live-test before opening a PR:** under **Testing → Live validation**, record the live install
-  run, the eval loop or exemption for agent behaviour changes, or `Not live-tested` and why
+  run, the eval loop, exemption or deferral for agent behaviour changes, or `Not live-tested` and why
   ([`pre_pr_review.md`](.agents/rules/pre_pr_review.md#live-validation); what it may carry:
   [`public_surfaces.md`](.agents/rules/public_surfaces.md)).
 - **Keep `Self-Review` and `Live validation` current, not chronological:** fold later passes and

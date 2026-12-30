@@ -476,11 +476,12 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	report.JobKey = scheduledRunJobKey(rec, taskID)
 	key := scheduledReportKey(report.JobKey, taskID)
 	logArgs := []any{"jobKey", report.JobKey, lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID), "conversation", rec.Key}
+	isEvent := isEventConversation(rec.Key)
 	store := g.deliveryStore(ctx, rec, ref)
 
 	have, rev, err := store.get(key)
 	if err != nil {
-		return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status)
+		return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status, isEvent)
 	}
 	if have != nil && have.settled() {
 		// A redelivered terminal whose run is already settled: posted,
@@ -498,8 +499,10 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 			}
 			report.Status, report.PostStartedAt = scheduledPostUnknown, time.Time{}
 			report.LastError, report.DeliveryReason = scheduledOutcomeLostNote, lib.ScheduleReportOutcomeLost
-			if _, err := store.put(key, report, rev); err != nil {
+			if _, created, err := store.putChecked(key, report, rev); err != nil {
 				g.log.Error("scheduled report outcome not recorded", append(logArgs, "status", report.Status, "err", err)...)
+			} else if isEvent && created {
+				g.metrics.eventReportSettled(report.TriggerName, report.Status)
 			}
 			g.log.Warn("scheduled report post outcome unknown; not posting again", logArgs...)
 			return false
@@ -554,8 +557,12 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 		}
 	}
 	if report.Status != scheduledPosting {
-		if _, err := store.put(key, report, rev); err != nil {
-			return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status)
+		_, created, err := store.putChecked(key, report, rev)
+		if err != nil {
+			return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status, isEvent)
+		}
+		if isEvent && created {
+			g.metrics.eventReportSettled(report.TriggerName, report.Status)
 		}
 		g.log.Info("scheduled report recorded", append(logArgs, "status", report.Status)...)
 		return false
@@ -574,15 +581,19 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 			report.Status, report.LastError, report.DeliveryReason = scheduledPostFailed, scheduledNoTimeToPost, lib.ScheduleReportNoTime
 			g.log.Warn("scheduled report not posted: "+scheduledNoTimeToPost, logArgs...)
 		}
-		if _, err := store.put(key, report, rev); err != nil {
-			return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status)
+		_, created, err := store.putChecked(key, report, rev)
+		if err != nil {
+			return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status, isEvent)
+		}
+		if isEvent && !try.redeliverable && created {
+			g.metrics.eventReportSettled(report.TriggerName, report.Status)
 		}
 		return try.redeliverable
 	}
 	// The record first, saying a post is starting.
 	report.PostStartedAt = g.scheduleClock().UTC()
 	if rev, err = store.put(key, report, rev); err != nil {
-		return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status)
+		return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status, isEvent)
 	}
 
 	// Into the schedule's thread for the UTC day, or a new one
@@ -625,13 +636,17 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 		g.log.Info("scheduled report post failed; the terminal goes back for another try",
 			append(logArgs, "attempts", report.Attempts, "err", postErr)...)
 	}
-	if _, err := store.put(key, report, rev); err != nil {
+	_, created, err := store.putChecked(key, report, rev)
+	if err != nil {
 		// The record still says a post started. The terminal goes back
 		// when it can, and its redelivery reads the record as post_unknown
 		// once scheduledPostStale has passed, posting nothing; without
 		// one, the status reader does the same (scheduledReportStatus).
 		g.log.Error("scheduled report outcome not recorded", append(logArgs, "status", report.Status, "err", err)...)
 		return try.redeliverable
+	}
+	if isEvent && !redeliver && created {
+		g.metrics.eventReportSettled(report.TriggerName, report.Status)
 	}
 	if report.Status == scheduledPosted {
 		g.log.Info("scheduled report posted", append(logArgs, "platform", report.Platform, "chatId", report.ChatID, "threadId", report.ThreadID)...)
@@ -645,7 +660,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 // them it is given up on, logged, with a best-effort post_failed on a record
 // left posting. A run with no delivery has nothing to post and is not
 // handed back.
-func (g *Gateway) scheduledRecordFailed(store scheduledStore, key string, try terminalTry, err error, logArgs []any, status string) bool {
+func (g *Gateway) scheduledRecordFailed(store scheduledStore, key string, try terminalTry, err error, logArgs []any, status string, isEvent bool) bool {
 	if status != scheduledNoDelivery && try.redeliverable && try.delivery < scheduledRecordAttempts {
 		g.log.Warn("scheduled report record unavailable; the terminal goes back for another try", append(logArgs, "delivery", try.delivery, "err", err)...)
 		return true
@@ -658,7 +673,9 @@ func (g *Gateway) scheduledRecordFailed(store scheduledStore, key string, try te
 			have.Status, have.PostStartedAt = scheduledPostUnknown, time.Time{}
 			have.LastError, have.DeliveryReason = scheduledOutcomeLostNote, lib.ScheduleReportOutcomeLost
 		}
-		_, _ = store.put(key, *have, rev)
+		if _, created, perr := store.putChecked(key, *have, rev); perr == nil && created && isEvent {
+			g.metrics.eventReportSettled(have.TriggerName, have.Status)
+		}
 	}
 	return false
 }
@@ -742,22 +759,37 @@ func (st scheduledStore) get(key string) (r *ScheduledReport, rev uint64, err er
 	return r, rev, err
 }
 
-// put writes r at key over revision rev (0: a create). A write that meets
-// an existing key or a moved revision may be its own earlier try that
-// landed with its answer lost: the record is read back, and when it holds
-// the exact bytes sent, the write is taken as landed at the stored revision.
+// put writes r at key over revision rev (0: a create). For a retrying store
+// (once == false), a write that meets an existing key or a moved revision may
+// be its own earlier try that landed with its answer lost: the record is read
+// back, and when it holds the exact bytes sent, the write is taken as landed at
+// the stored revision. A single-try store (once == true, eventStore) skips the
+// read-back so a redelivered terminal always sees ErrKeyExists.
 func (st scheduledStore) put(key string, r ScheduledReport, rev uint64) (next uint64, err error) {
+	next, _, err = st.putChecked(key, r, rev)
+	return next, err
+}
+
+// putChecked is put, plus whether this call's own write won the revision
+// (created == true). A write recovered via the identical-bytes read-back
+// returns (rev, false, nil): delivery callers keep their idempotent success
+// semantics, while settled-outcome counters increment only when created is
+// true so two replicas racing on the same revision never both count it.
+func (st scheduledStore) putChecked(key string, r ScheduledReport, rev uint64) (next uint64, created bool, err error) {
 	data, err := encodeScheduledReport(r)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	err = st.do(func(ctx context.Context, kv jetstream.KeyValue) error {
 		var e error
 		next, e = writeScheduledReport(ctx, kv, key, data, rev)
 		return e
 	})
-	if !errors.Is(err, jetstream.ErrKeyExists) && !isMintedAlready(err) {
-		return next, err
+	if err == nil {
+		return next, true, nil
+	}
+	if st.once || (!errors.Is(err, jetstream.ErrKeyExists) && !isMintedAlready(err)) {
+		return 0, false, err
 	}
 	var stored jetstream.KeyValueEntry
 	if rerr := st.do(func(ctx context.Context, kv jetstream.KeyValue) error {
@@ -765,9 +797,9 @@ func (st scheduledStore) put(key string, r ScheduledReport, rev uint64) (next ui
 		stored, e = kv.Get(ctx, key)
 		return e
 	}); rerr == nil && bytes.Equal(stored.Value(), data) {
-		return stored.Revision(), nil
+		return stored.Revision(), false, nil
 	}
-	return 0, err
+	return 0, false, err
 }
 
 // getScheduledReport reads key's record and its revision, nil when there is

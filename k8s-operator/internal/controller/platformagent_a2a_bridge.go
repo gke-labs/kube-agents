@@ -154,7 +154,8 @@ const (
 	// (a2a/hermes-bridge/report_incident.go): the CR's Slack and Google
 	// Chat home channels, and the projected files a gateway's learned Slack
 	// and Google Chat homes are read from. Rendered only when there is one, and set here
-	// rather than inherited, so an AgentPlugin's env cannot widen them.
+	// rather than inherited, so only the operator sets them (AgentPlugin env stays off
+	// this container, and A2A_ is a reserved plugin env prefix).
 	a2aBridgeIncidentSlackHomeEnvVar = "A2A_BRIDGE_SLACK_HOME_CHANNEL"
 	a2aBridgeIncidentGchatHomeEnvVar = "A2A_BRIDGE_GCHAT_HOME_CHANNEL"
 	a2aBridgeIncidentSlackFileEnvVar = "A2A_BRIDGE_SLACK_HOME_FILE"
@@ -408,9 +409,8 @@ func a2aBridgeOwnEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 		{Name: a2aBridgeDurablePrecreatedEnvVar, Value: "true"},
 		a2aActivitySecretEnv(agent),
 		// The bearer the agent's API server accepts (the managed .env pins the
-		// same). Set here rather than inherited: the agent container's entry
-		// can come from an AgentPlugin's env, and a blank or unresolvable one
-		// would leave the bridge without the key it refuses to start without.
+		// same). Set here rather than inherited, so the bridge has the key it
+		// refuses to start without whatever the agent container's env carries.
 		{Name: a2aBridgeAPIServerKeyEnvVar, Value: loopbackAgentAPIKey},
 		// This container's own memory limit, not the agent container's: no
 		// containerName, so the kubelet resolves it against the container
@@ -418,7 +418,8 @@ func a2aBridgeOwnEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 		{Name: a2aBridgeMemoryLimitEnvVar, ValueFrom: &corev1.EnvVarSource{ResourceFieldRef: &corev1.ResourceFieldSelector{
 			Resource: a2aBridgeMemoryLimitResource,
 		}}},
-		// Off, whatever an AgentPlugin or an envFrom source says.
+		// Off, whatever an envFrom source says; AgentPlugin env does not reach
+		// this container.
 		{Name: a2aBridgeDebugErrorTextEnvVar, Value: "false"},
 	}
 	if executor := a2aRenderedBridgeExecutor(); executor != "" {
@@ -452,8 +453,8 @@ func a2aBridgeIncidentEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 // a2aBridgeDebugErrorTextEnvVar is the bridge's debugging switch that adds a
 // failed tool call's error text to its activity entry on TASKS. Error text is
 // free text a tool wrote and can carry a value it was handed, so it is not a
-// customer setting: the rendered bridge drops any inherited copy (an
-// AgentPlugin's env reaches the agent container unfiltered) and sets it false
+// customer setting: the rendered bridge drops any inherited copy (the agent
+// container can carry one from an AgentPlugin's env) and sets it false
 // itself, which also overrides an envFrom key. A maintainer turns it on by
 // editing the Deployment with the operator paused; a sidecar the CR declares
 // as its own bridge is the CR author's container and keeps its own env.

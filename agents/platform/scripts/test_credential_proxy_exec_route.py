@@ -43,6 +43,11 @@ from credential_proxy_test_support import (
 )
 
 SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+# The command timeout of the executors that these tests share. It exists to end
+# a hang: no test here gets its result from it, and a test of a timeout sets a
+# shorter one itself. At 5 seconds a stub that a busy runner held back ran past
+# it, and the test failed on the empty output.
+EXECUTOR_HANG_DEADLINE_SECONDS = 60
 
 
 def setUpModule():
@@ -69,7 +74,7 @@ class _ExecRouteServer(unittest.TestCase):
         )
         CredentialProxyHandler.policy = Policy.load(str(policy_path))
         CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=4096,
             state_dir=str(Path(self.temp_dir.name) / "state"),
             scoped_pool=None,
@@ -275,7 +280,7 @@ class ResourcePressureRouteTest(unittest.TestCase):
         policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
         CredentialProxyHandler.policy = Policy.load(str(policy_path))
         CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=4096,
             state_dir=str(root / "state"),
             scoped_pool=None,
@@ -519,7 +524,7 @@ class ExecRouteTruncationReplyTest(unittest.TestCase):
         policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
         CredentialProxyHandler.policy = Policy.load(str(policy_path))
         CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=4096,
             state_dir=str(Path(self.temp_dir.name) / "state"),
             scoped_pool=None,
@@ -600,7 +605,7 @@ class ExecOutputRedactionTest(unittest.TestCase):
         policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
         CredentialProxyHandler.policy = Policy.load(str(policy_path))
         CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=_REDACT_OUTPUT_CAP,
             state_dir=str(Path(self.temp_dir.name) / "state"),
             scoped_pool=None,
@@ -1532,7 +1537,7 @@ class ExecRouteCapacityTest(unittest.TestCase):
         )
         CredentialProxyHandler.policy = Policy.load(str(policy_path))
         CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=4096,
             state_dir=str(Path(self.temp_dir.name) / "state"),
             scoped_pool=None,
@@ -1743,7 +1748,7 @@ class ExecRouteCapacityTest(unittest.TestCase):
         # by design.
         executor = CredentialProxyHandler.executor
         single = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=4096,
             state_dir=str(Path(self.temp_dir.name) / "single"),
             scoped_pool=None,
@@ -1983,7 +1988,7 @@ class ClassAdmissionTest(unittest.TestCase):
 
     def executor(self, memory_limit_bytes=None, metrics=None):
         return CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=1024,
             state_dir=self.temp_dir.name,
             scoped_pool=None,
