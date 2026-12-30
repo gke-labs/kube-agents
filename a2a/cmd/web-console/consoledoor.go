@@ -518,7 +518,12 @@ func (s *server) doorTurnStream(w http.ResponseWriter, r *http.Request, sid, msg
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	out := &sseWriter{w: w, rc: http.NewResponseController(w), page: r.Context()}
+	out := &sseWriter{
+		w:        w,
+		rc:       http.NewResponseController(w),
+		page:     r.Context(),
+		onStatus: func(text string) { s.updateTurnStatus(sid, text) },
+	}
 	_ = out.rc.SetWriteDeadline(time.Now().Add(s.streamCeiling + streamWriteGrace))
 	out.send(eventStatus, statusEvent{Text: statusSending})
 	reply, err := s.door.turn(ctx, strings.TrimPrefix(sid, sessionIDPrefix), msg, s.loginToken(r), func(line string) {

@@ -1697,9 +1697,11 @@ const hydCtx = vm.createContext({
   SESSION_ID_RE: /^web-console-[0-9a-f]{32}$/,
   threads: [],
   inflight: {},
+  serverActiveTurns: {},
   activeId: "",
   pinnedIds: new Set(),
   dismissedThreads: new Set(["web-console-" + (14).toString(16).padStart(32, "0")]),
+  nowSeconds: () => 1000,
   gatewayDoor: () => false,
   fetch: async () => ({ ok: true, json: async () => ({ sessions }) }),
   $: () => ({ hidden: false, innerHTML: "" }),
@@ -1710,7 +1712,7 @@ const hydCtx = vm.createContext({
   saveThreads: () => { saves++; },
   renderThreads: () => { renders++; },
 });
-vm.runInContext(` + strconv.Quote(pageJS(t, "LABEL_IGNORABLE", "linkLabelMisnamesHost", "cleanPreviewText", "capThreads", "fetchChatList")) + `, hydCtx);
+vm.runInContext(` + strconv.Quote(pageJS(t, "LABEL_IGNORABLE", "linkLabelMisnamesHost", "cleanPreviewText", "isThreadBusy", "capThreads", "fetchChatList")) + `, hydCtx);
 (async () => {
   await hydCtx.fetchChatList();
   const afterFirst = { count: hydCtx.threads.length, saves, renders, topTitle: hydCtx.threads[0].title, genericStripped: hydCtx.threads[1].title };
@@ -1997,9 +1999,9 @@ console.log(JSON.stringify([kept, busyKept, activeId, calls]));`
 }
 
 func TestPageCapThreadsKeepsPinnedThreads(t *testing.T) {
-	script := `const MAX_THREADS = 2; const inflight = {}; let activeId = ""; let pinnedIds = new Set(["old"]);
+	script := `const MAX_THREADS = 2; const inflight = {}; let serverActiveTurns = {}; let activeId = ""; let pinnedIds = new Set(["old"]); const nowSeconds = () => 100;
 let threads = [{ id: "a", updated: 3 }, { id: "b", updated: 2 }, { id: "old", updated: 1 }];
-` + pageJS(t, "capThreads") + `
+` + pageJS(t, "isThreadBusy", "capThreads") + `
 capThreads();
 console.log(threads.map(t => t.id).join(","));`
 	if got, want := runPageJS(t, script), "a,old"; got != want {
@@ -3272,6 +3274,9 @@ const fetch = async url => {
 		"ENVIRONMENT_POLL_MS",
 		"seenSpecialists",
 		"lastEnvironment",
+		"serverActiveTurns",
+		"activeTurnForSession",
+		"allRunningTurnEntries",
 		"escapeHtml",
 		"readBody",
 		"insideCodeFence",

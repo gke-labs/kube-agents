@@ -361,3 +361,7 @@ func (r *statusRecorder) WriteHeader(status int) {
 }
 
 func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+func callerSubject(r *http.Request) string {
+	return requestSubject(r.Context())
+}

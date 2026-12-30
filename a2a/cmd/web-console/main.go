@@ -91,6 +91,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -555,7 +556,7 @@ type server struct {
 	createTimeout time.Duration
 
 	mu       sync.Mutex
-	inflight map[string]bool
+	inflight map[string]*activeTurn
 
 	// resolver finds the LiteLLM replicas and fetchMetrics reads one of
 	// them. Tests replace both.
@@ -632,7 +633,7 @@ func newServer(cfg config) *server {
 		cfg:           cfg,
 		client:        &http.Client{}, // deadlines come from each request's context
 		createTimeout: sessionCreateTimeout,
-		inflight:      map[string]bool{},
+		inflight:      map[string]*activeTurn{},
 		resolver:      net.DefaultResolver,
 		peerPort:      litellmMetricsPort,
 		summaries: summaryCache{
@@ -763,6 +764,17 @@ type upstreamStatus struct {
 	Detail  string `json:"detail"`
 }
 
+type activeTurn struct {
+	SessionID string `json:"session_id"`
+	Prompt    string `json:"prompt,omitempty"`
+	Status    string `json:"status,omitempty"`
+	StartedAt int64  `json:"started_at"`
+	UpdatedAt int64  `json:"updated_at"`
+	// owner holds the verified caller subject on console-door installs
+	// (s.door != nil) so active turns and 409 details stay per user.
+	owner string
+}
+
 type statusResponse struct {
 	Cluster      string         `json:"cluster"`
 	Project      string         `json:"project"`
@@ -770,6 +782,7 @@ type statusResponse struct {
 	ChatPlatform string         `json:"chat_platform,omitempty"`
 	SignOutURL   string         `json:"sign_out_url,omitempty"`
 	Agent        upstreamStatus `json:"agent"`
+	ActiveTurns  []activeTurn   `json:"active_turns,omitempty"`
 	// Door is where this console sends its turns: "gateway" with
 	// webConsole.gatewayTurns on (the A2A gateway's console door), else
 	// "agent-api". The page reads it to say what it is talking to.
@@ -807,6 +820,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		ChatPlatform: s.cfg.ChatPlatform,
 		SignOutURL:   s.cfg.SignOutURL,
 		Agent:        agent,
+		ActiveTurns:  s.activeTurnsSnapshot(callerSubject(r)),
 		Door:         s.doorName(),
 	})
 }
@@ -1302,8 +1316,17 @@ func (s *server) beginTurn(w http.ResponseWriter, r *http.Request) (sid, msg str
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "Session ID was not issued by this console.")
 		return "", "", false, false
 	}
-	if !s.claim(sid) {
-		writeError(w, http.StatusConflict, "turn_in_progress", "This session already has a turn running. Wait for its reply.")
+	caller := callerSubject(r)
+	if existing, ok := s.claimWithOwner(sid, msg, caller); !ok {
+		detail := "This session already has a turn running. Wait for its reply."
+		if s.canSeeActiveTurn(existing, caller) && existing.Status != "" {
+			elapsed := int64(0)
+			if now := time.Now().Unix(); now > existing.StartedAt {
+				elapsed = now - existing.StartedAt
+			}
+			detail = fmt.Sprintf("This session already has a turn running (%s · %ds). Wait for its reply.", existing.Status, elapsed)
+		}
+		writeError(w, http.StatusConflict, "turn_in_progress", detail)
 		return "", "", false, false
 	}
 	return sid, msg, agentSession, true
@@ -1383,14 +1406,82 @@ func turnFailure(turnCtx context.Context, err error, sid string) (int, errorResp
 	}
 }
 
+const activeTurnPromptRunes = 100
+
 func (s *server) claim(sid string) bool {
+	_, ok := s.claimWithPrompt(sid, "")
+	return ok
+}
+
+func (s *server) claimWithPrompt(sid, prompt string) (*activeTurn, bool) {
+	return s.claimWithOwner(sid, prompt, "")
+}
+
+func (s *server) claimWithOwner(sid, prompt, owner string) (*activeTurn, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.inflight[sid] {
+	if cur, exists := s.inflight[sid]; exists {
+		cp := *cur
+		return &cp, false
+	}
+	now := time.Now().Unix()
+	s.inflight[sid] = &activeTurn{
+		SessionID: sid,
+		Prompt:    clip(prompt, activeTurnPromptRunes),
+		Status:    statusSending,
+		StartedAt: now,
+		UpdatedAt: now,
+		owner:     owner,
+	}
+	return nil, true
+}
+
+func (s *server) canSeeActiveTurn(t *activeTurn, caller string) bool {
+	if t == nil {
 		return false
 	}
-	s.inflight[sid] = true
-	return true
+	if s.door == nil {
+		return true
+	}
+	return caller != "" && t.owner != "" && t.owner == caller
+}
+
+func (s *server) updateTurnStatus(sid, status string) {
+	status = strings.TrimSpace(status)
+	if status == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, exists := s.inflight[sid]; exists {
+		cur.Status = status
+		cur.UpdatedAt = time.Now().Unix()
+	}
+}
+
+func (s *server) activeTurnsSnapshot(caller string) []activeTurn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.inflight) == 0 {
+		return nil
+	}
+	var out []activeTurn
+	for _, t := range s.inflight {
+		if !s.canSeeActiveTurn(t, caller) {
+			continue
+		}
+		out = append(out, *t)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].StartedAt != out[j].StartedAt {
+			return out[i].StartedAt < out[j].StartedAt
+		}
+		return out[i].SessionID < out[j].SessionID
+	})
+	return out
 }
 
 func (s *server) release(sid string) {
