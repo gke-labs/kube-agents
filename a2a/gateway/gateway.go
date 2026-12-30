@@ -24,6 +24,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 	"github.com/gke-labs/kube-agents/a2a/lib/identitytoken"
 	"github.com/gke-labs/kube-agents/a2a/memory"
+	"github.com/gke-labs/kube-agents/a2a/usermemory"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel/trace"
@@ -536,6 +537,15 @@ type Gateway struct {
 	// the bucket's name: a slow store, a read held until the store's time
 	// ends, or a look at the time a store has.
 	scheduledKVHook func(ctx context.Context, bucket string)
+	// runSteps counts the run steps writes in flight (recordRunSteps),
+	// which a stop waits for; each ends within runStepsBudget.
+	// runStepsEvents, when a test sets it, reads a run's events in place
+	// of TASKS (lib.Client.TasksGetEvents).
+	runSteps       runStepsWrites
+	runStepsEvents func(ctx context.Context, addressee, taskID string) (*lib.Task, []*lib.Envelope, error)
+	// runStepsReadWarned holds each run steps bucket a failed read has
+	// been logged at Warn for (runStepsReadLevel).
+	runStepsReadWarned sync.Map
 	// reportIncidents keeps each posted report against the thread it
 	// landed in, for a reply there to be answered with it
 	// (schedule_threads.go); nil keeps nothing.
@@ -577,6 +587,14 @@ type Gateway struct {
 	// projectRecallPausedUntil is when the project recall may run again
 	// (UnixNano), after a round trip that timed out or found no curator.
 	projectRecallPausedUntil atomic.Int64
+	// userMemoryStore serves pre-turn conversational memory recall and the
+	// "memory" sessionToolProvider (usermemory_recall.go, usermemory_tools.go);
+	// nil when A2A_MEMORY_MODE is off or unconfigured. The duration fields are
+	// test hooks; zero uses the package defaults.
+	userMemoryStore          usermemory.Store
+	userMemoryPausedUntil    atomic.Int64
+	userMemoryRecallTimeout  time.Duration
+	userMemoryRecallCooldown time.Duration
 	// schedules is the AgentSchedule watch the schedule check reads
 	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
 	// answers every schedule submission unavailable while the check is on.
@@ -718,6 +736,16 @@ type Gateway struct {
 	capKick         chan struct{}
 	capWaitOverride atomic.Int64
 	capPollOverride atomic.Int64
+	// consoleStepInterval, when positive, stands in for
+	// consoleStepFrameInterval (tests only); set before Run.
+	consoleStepInterval time.Duration
+	// consoleStepNow and consoleStepAfter, when set, stand in for the
+	// pacers' clock and window timer (tests only); set before Run.
+	consoleStepNow   func() time.Time
+	consoleStepAfter func(time.Duration, func()) stepTimer
+	// consoleSteps, guarded by mu, paces each console turn's step frames,
+	// by task id (console_step_frames.go).
+	consoleSteps map[string]*consoleStepPacer
 	// reapCursor tracks the scan position in session-state across reap passes,
 	// so a scan that hits reapPassTimeout resumes from where it left off
 	// rather than restarting from the beginning.
@@ -767,6 +795,10 @@ type Gateway struct {
 	// and the next turn on the conversation expires a control past its
 	// bound instead (expireCardStop).
 	cardStopTimers map[string]*time.Timer
+	// consoleDeadlineTimers holds each console turn's client-deadline timer,
+	// by its conversation and frame id (consoleDeadlineKey,
+	// armConsoleDeadline, #10021). Guarded by mu.
+	consoleDeadlineTimers map[string]*time.Timer
 	// steerNoticesFrom is each addressee this gateway has heard a steer
 	// notice from since it started, under mu: the relay's evidence that the
 	// executor answers follow-ups at all (postSteerShortfall).
@@ -1106,50 +1138,51 @@ func New(o Options) (*Gateway, error) {
 		return nil, err
 	}
 	g := &Gateway{
-		turnBudget:       turnTimeout,
-		cfg:              o.Config,
-		client:           o.Client,
-		reg:              NewRegistry(o.Client),
-		adapter:          o.Adapter,
-		pm:               pm,
-		ps:               ps,
-		consoleIdentity:  consoleIdentity,
-		peopleKeyer:      peopleKeys,
-		peoplePurgeRetry: peopleRetryInterval,
-		feedbackRetry:    feedbackRetryInterval,
-		scheduledRetry:   scheduledPostRetryDelay,
-		scheduleClock:    time.Now,
-		claimClock:       time.Now,
-		peopleRetry:      peopleRetryInterval,
-		peoplePurgeList:  listPeopleKeys,
-		log:              log,
-		runCtx:           context.Background(),
-		sessionLocks:     map[string]*sessionLockEntry{},
-		capHolds:         map[string]capHold{},
-		profiles:         newProfileDirectory(),
-		taskSessions:     map[string]string{},
-		relays:           map[string]*relayState{},
-		cardStopTimers:   map[string]*time.Timer{},
-		steerNoticesFrom: map[string]bool{},
-		steersRefusedBy:  map[string]bool{},
-		backend:          backend,
-		injectPM:         injectPM,
-		injectAudience:   injectAudience,
-		a2aPM:            a2aPM,
-		a2aAudience:      a2aAudience,
-		gchatAllowed:     gchatAllowed,
-		gchatAllowAll:    o.Config.GchatAllowAllUsers,
-		targetAllowed:    targetAllowed,
-		tierMembers:      tierMembers,
-		slackAllowed:     slackAllowed,
-		slackAllowAll:    o.Config.SlackAllowAllUsers,
-		teamsAllowed:     teamsAllowed,
-		teamsAllowAll:    o.Config.TeamsAllowAllUsers,
-		a2aGoogleAllowed: a2aGoogleAllowed,
-		a2aEntraAllowed:  a2aEntraAllowed,
-		droppedNotices:   map[string]bool{},
-		relayDurable:     o.RelayDurable,
-		relayPrecreated:  o.Config.RelayPrecreated && o.RelayDurable == relayDurable,
+		turnBudget:            turnTimeout,
+		cfg:                   o.Config,
+		client:                o.Client,
+		reg:                   NewRegistry(o.Client),
+		adapter:               o.Adapter,
+		pm:                    pm,
+		ps:                    ps,
+		consoleIdentity:       consoleIdentity,
+		peopleKeyer:           peopleKeys,
+		peoplePurgeRetry:      peopleRetryInterval,
+		feedbackRetry:         feedbackRetryInterval,
+		scheduledRetry:        scheduledPostRetryDelay,
+		scheduleClock:         time.Now,
+		claimClock:            time.Now,
+		peopleRetry:           peopleRetryInterval,
+		peoplePurgeList:       listPeopleKeys,
+		log:                   log,
+		runCtx:                context.Background(),
+		sessionLocks:          map[string]*sessionLockEntry{},
+		capHolds:              map[string]capHold{},
+		profiles:              newProfileDirectory(),
+		taskSessions:          map[string]string{},
+		relays:                map[string]*relayState{},
+		cardStopTimers:        map[string]*time.Timer{},
+		consoleDeadlineTimers: map[string]*time.Timer{},
+		steerNoticesFrom:      map[string]bool{},
+		steersRefusedBy:       map[string]bool{},
+		backend:               backend,
+		injectPM:              injectPM,
+		injectAudience:        injectAudience,
+		a2aPM:                 a2aPM,
+		a2aAudience:           a2aAudience,
+		gchatAllowed:          gchatAllowed,
+		gchatAllowAll:         o.Config.GchatAllowAllUsers,
+		targetAllowed:         targetAllowed,
+		tierMembers:           tierMembers,
+		slackAllowed:          slackAllowed,
+		slackAllowAll:         o.Config.SlackAllowAllUsers,
+		teamsAllowed:          teamsAllowed,
+		teamsAllowAll:         o.Config.TeamsAllowAllUsers,
+		a2aGoogleAllowed:      a2aGoogleAllowed,
+		a2aEntraAllowed:       a2aEntraAllowed,
+		droppedNotices:        map[string]bool{},
+		relayDurable:          o.RelayDurable,
+		relayPrecreated:       o.Config.RelayPrecreated && o.RelayDurable == relayDurable,
 	}
 	// The relay's reports are also stored in the session-state bucket, so a
 	// reply under one outlives a restart (reports.go, reportstore.go).
@@ -1243,6 +1276,13 @@ func New(o Options) (*Gateway, error) {
 	}
 	if o.Config.SessionClusterView && o.Config.CredentialProxyURL == "" {
 		return nil, fmt.Errorf("A2A_SESSION_CLUSTER_VIEW=true requires A2A_CREDENTIAL_PROXY_URL: a session pod with the view and no broker address would have wrappers that dial nothing")
+	}
+	g.userMemoryStore = newUserMemoryStore(o.Config, o.Client)
+	if o.Config.MemoryMode == MemoryModeHindsight && g.userMemoryStore == nil {
+		log.Warn("conversational memory mode hindsight has no HINDSIGHT_API_URL configured; conversational memory is off")
+	}
+	if g.userMemoryStore != nil {
+		g.registerSessionToolProvider(newUserMemoryToolProvider(g))
 	}
 	g.metrics = o.Metrics
 	if g.metrics == nil {
@@ -1488,9 +1528,16 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 		// was not started while the adapter can still post.
 		g.refuseParkedAtStop()
 		g.relayInFlight.drain(drain)
+		// No batch renders past the drain, so no pacer starts after it.
+		g.drainConsoleSteps()
 		if sub != nil {
 			sub.Stop()
 		}
+		// The run steps writes the rendered terminals started, each on its
+		// own budget: waited for as long as the batches were, except on a
+		// lost lease (stopRunSteps), and after the give-back above, which
+		// they must not hold up.
+		g.stopRunSteps(context.Cause(ctx), drain)
 		closeAdapter(g.adapter)
 	}()
 
@@ -2154,6 +2201,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// held (it started before a restart) is given up here, before the stop
 	// switch reads it as in flight.
 	g.expireCardStop(ctx, rec, authority)
+	// A console turn whose client has stopped waiting is cancelled before
+	// this turn is routed, so this turn is never steered into it (#10021).
+	g.expireConsoleDeadline(ctx, rec, authority)
 
 	active := rec.ActiveTask
 	// The status matcher's wide rule only where a stolen steer costs
@@ -2191,6 +2241,14 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// above, so a post-flip "/session stop" is the stop it unwraps to. Any
 	// other intent keeps its own meaning whatever its text says.
 	stopping := msg.Intent == IntentCancel || (msg.Intent == "" && chattext.IsStop(msg.Text))
+	// A console client's cancel of a turn it gave up on names that turn's
+	// frame, never the conversation (#10021): the running chain's task if
+	// the turn started it, the turn itself if the session cap's line holds
+	// it, or nothing at all.
+	consoleCancelHandled, consoleCancelMiss := false, false
+	if stopping && msg.ConsoleCancelTurn != "" {
+		consoleCancelHandled, consoleCancelMiss = g.resolveConsoleCancel(rec, &msg)
+	}
 	// A program holds a delegation chain's root id only (observedAs), so a
 	// cancel naming the root while the chain runs is a cancel of the task
 	// that is running: the child, or the wake. Published at the root's own
@@ -2231,7 +2289,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// A conversation with a turn waiting at the session cap: what a later
 	// message does waits behind that turn, but a stop or a status ask is
 	// answered now (routeParked).
-	if stopping {
+	if stopWithdrawsProposals(msg, stopping) {
 		// The stopper's own change still waiting for a confirm is withdrawn.
 		g.voidProposals(ctx, rec.Key, &TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)})
 	}
@@ -2278,8 +2336,13 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	unreportedClick := !dropPress && !heldClick && !g.leftCapLine(rec.Key, msg) && g.unreportedOptionClick(rec, msg)
 	refusedClick := !dropPress && !heldClick && !unreportedClick && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
 		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
-	parked := !dropPress && !heldClick && !unreportedClick && !refusedClick && g.routeParked(rec, msg, backend, stopping, consoleTurnEndFrom(ctx))
+	parked := !dropPress && !heldClick && !unreportedClick && !refusedClick && !consoleCancelHandled && !consoleCancelMiss &&
+		g.routeParked(rec, msg, backend, stopping, consoleTurnEndFrom(ctx))
 	switch {
+	case consoleCancelHandled:
+	case consoleCancelMiss:
+		g.log.Info("console cancel: the turn it names isn't running; nothing stopped", "conversation", rec.Key)
+		g.post(rec.Key, consoleTurnCancelMissNotice)
 	case dropPress:
 		g.log.Info("dropping a press on a gateway prompt it can't answer", "conversation", msg.Conversation, "backend", backend)
 	case heldClick:
@@ -2586,7 +2649,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		}
 	}
 
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
 	}
 }
@@ -2685,7 +2748,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 	// Tasks a stop canceled whose terminal never came are ended first,
 	// whatever holds the conversation now (healStoppedTasks).
 	if g.healStoppedTasks(ctx, rec) {
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, "err", err)
 		}
 	}
@@ -2759,7 +2822,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		g.log.Info("healing an active task whose delegate request the relay never delivered",
 			"conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "state", task.State, "grace", g.relayLagGrace())
 		g.relayUnrelayedDelegation(ctx, rec, active.TaskID, addressee, task, terminalSubject)
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		}
 		return
@@ -2967,7 +3030,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// returns early — a cap refusal, on exactly the Delegate that
 		// follows a wedge — would otherwise announce a release it never
 		// wrote and announce it again on the next turn.
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		}
 	}
@@ -3980,6 +4043,9 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 	if !isConsoleConversation(rec.Key) {
 		return
 	}
+	// The task's last step frame goes out before its end, and none after;
+	// a canceled task's is dropped, as everything else it wrote is.
+	g.closeConsoleSteps(taskID, state != lib.StateCanceled)
 	delivered, ok := g.consoleResults.take(taskID)
 	// The chain's mark is on its root's entry (TaskRef.CardsPending), taken
 	// here once; the caller writes the record.
@@ -4600,7 +4666,7 @@ func (g *Gateway) mintSession(ctx context.Context, msg InboundMessage) (*Session
 		return nil, fmt.Errorf("lost the mint race but cannot read the winner: %w", gerr)
 	}
 	if winner == nil {
-		return nil, errors.New("lost the mint race but winner record not found")
+		return nil, errors.New("lost the mint race but no record for this conversation could be read")
 	}
 	return winner, nil
 }
@@ -4645,6 +4711,9 @@ func isMaxBytes(err error) bool {
 type taskStart struct {
 	// Text is the turn's ask.
 	Text string
+	// ClientDeadline is InboundMessage.ConsoleDeadline: when the console
+	// client stops waiting for this turn (#10021). Zero elsewhere.
+	ClientDeadline time.Time
 	// ReplyTo is InboundMessage's: the task whose report the turn answers,
 	// put on the submission as a replyTo part. Empty on a turn the gateway
 	// starts on its own.
@@ -4747,6 +4816,10 @@ type taskStart struct {
 	// WakeDelegate goes onto a wake's entry (TaskRef.WakeDelegate). Set
 	// only by startWake, from wakeMayDelegate.
 	WakeDelegate bool
+	// MemoryScope is the optional dev/eval-only per-invocation scope from
+	// POST /inject (InboundMessage.MemoryScope), isolating eval repetitions
+	// sharing one mapped eval author. Always empty on customer doors.
+	MemoryScope string
 }
 
 // scheduledChild reports whether the task is delegated below a schedule: it
@@ -4793,20 +4866,22 @@ func sessionTurnKeepsLine(ts taskStart, ownSession bool) bool {
 func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg InboundMessage, backend, principal string, authority Authority, route *profileRoute) string {
 	g.noteUnreadQuote(rec.Key, msg)
 	taskID, _ := g.startTaskWith(ctx, rec, taskStart{
-		Route:         route,
-		Text:          agentText(msg),
-		ReplyTo:       msg.ReplyTo,
-		MessageID:     msg.MessageID,
-		SubmissionKey: msg.SubmissionKey,
-		Click:         msg.Click,
-		Clicked:       msg.Clicked,
-		Answer:        msg.Answer,
-		ArrivedAt:     msg.ArrivedAt,
-		Principal:     principal,
-		Requester:     TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)},
-		Authority:     authority,
+		Route:          route,
+		Text:           agentText(msg),
+		ReplyTo:        msg.ReplyTo,
+		MessageID:      msg.MessageID,
+		ClientDeadline: msg.ConsoleDeadline,
+		SubmissionKey:  msg.SubmissionKey,
+		Click:          msg.Click,
+		Clicked:        msg.Clicked,
+		Answer:         msg.Answer,
+		ArrivedAt:      msg.ArrivedAt,
+		Principal:      principal,
+		Requester:      TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)},
+		Authority:      authority,
 		// A structured confirm action only: free text never sets it.
 		ChangeRequested: msg.Intent == IntentConfirm,
+		MemoryScope:     msg.MemoryScope,
 	})
 	return taskID
 }
@@ -5054,10 +5129,25 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	if ts.Route != nil && ts.Route.ChildScript != "" && ts.scheduledChild() {
 		extra = append(extra, g.scheduleSettingsParts(rec, taskID, correlationID)...)
 	}
-	if part, ok, err := g.sessionToolsPartForTurn(rec, ts, taskID, addressee, correlationID, ownSession, capRef, credentialed, sessionCredential, credentialDue); err != nil {
+	ownHumanTurn := ownSession && ts.Route == nil && ts.Role == ""
+	injectEvalAttr := ownHumanTurn && g.injectEvalMemoryAllowed(ts)
+	var injectMemPrincipal string
+	if injectEvalAttr {
+		injectMemPrincipal = g.userMemoryPrincipalFor(ts.Authority.Requester.Principal, ts.Principal, ts.MemoryScope, true)
+	}
+	memProj := sessionToolMemoryProjection{
+		injectEvalAttributed:  injectEvalAttr,
+		injectMemoryPrincipal: injectMemPrincipal,
+	}
+	if part, ok, err := g.sessionToolsPartForTurn(rec, ts, taskID, addressee, correlationID, ownSession, capRef, claims.Interactive || credentialed, sessionCredential, credentialDue, memProj); err != nil {
 		g.log.Warn("session tools not attached; the turn runs without them", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	} else if ok {
 		extra = append(extra, part)
+	}
+	if ownHumanTurn && !ts.ChangeRequested {
+		if part, ok := g.userMemoryRecallPart(ctx, rec, ts, ownSession, taskID, correlationID); ok {
+			extra = append(extra, part)
+		}
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {
@@ -5145,8 +5235,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
 		// The credential the submission carries, whose end the turn's
 		// terminal publishes (publishSessionTurnEnd).
-		SessionCredential:    sessionCredential,
-		SessionCredentialDue: credentialDue,
+		SessionCredential:     sessionCredential,
+		SessionCredentialDue:  credentialDue,
+		InjectEvalAttributed:  injectEvalAttr,
+		InjectMemoryPrincipal: injectMemPrincipal,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
@@ -5170,6 +5262,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		ref.Request = capAsk(strings.TrimSpace(ts.Text))
 		// The message the chain's mark is drawn on (mark.go).
 		ref.AskMessageID = ts.MessageID
+		if !ts.ClientDeadline.IsZero() && ts.MessageID != "" {
+			d := ts.ClientDeadline
+			ref.ClientDeadline = &d
+		}
 		if ts.Click || ts.Answer {
 			if ask, mark := rec.continuedAskMessage(); ask != "" {
 				ref.AskMessageID, ref.Mark = ask, mark
@@ -5301,6 +5397,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			rec.MarkTerminalObserved(taskID)
 		}
 		return "", false
+	}
+	if ts.Role == "" && !ts.ClientDeadline.IsZero() && ts.MessageID != "" {
+		// On the bus: the chain can now outlive its console client (#10021).
+		g.armConsoleDeadline(rec.Key, ts.MessageID, ts.ClientDeadline, ts.Authority)
 	}
 	if threadReportRead > 0 {
 		// The turn under a report kept for the thread (the newest for a
@@ -5511,7 +5611,7 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	if rec.AddressedToOwnSession() {
 		rec.addSessionAuthor(author)
 	}
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("steer author record write failed; steer not sent", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "conversation", rec.Key, "err", err)
 		g.post(rec.Key, noticeSteerNotSent)
 		return
@@ -5634,6 +5734,7 @@ func (g *Gateway) cancelTaskVoiced(ctx context.Context, rec *SessionRecord, auth
 	// residue; replaying the in subject for the cancel envelope is the
 	// close if it ever bites.
 	rec.MarkCanceled(active.TaskID)
+	g.dropConsoleSteps(active.TaskID)
 	if quiet {
 		rec.markQuietCancel(active.TaskID)
 	} else {
@@ -5699,6 +5800,7 @@ func (g *Gateway) cancelNamedTask(ctx context.Context, rec *SessionRecord, taskI
 		return
 	}
 	rec.MarkCanceled(taskID)
+	g.dropConsoleSteps(taskID)
 	// And its stop record, for a task submitted to an AgentProfile: the
 	// heal released it, so the dispatcher may still hold the submission
 	// queued, and the cancel on .in is not something it reads.

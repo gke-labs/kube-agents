@@ -102,7 +102,17 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # the versions of the day the layer was first built, until the base pin or
 # these lines change; the release build and the pull request build use no
 # cache.
-RUN sed -i 's|^Components: .*|Components: main universe|' /etc/apt/sources.list.d/ubuntu.sources && \
+# The Ubuntu base image carries /usr/bin/pebble, a Go binary that no package
+# owns and that nothing in this image starts. The first commands remove it and
+# its state directory, so a scan of the image's file system reports none of
+# its findings. The base layer keeps the bytes, so the image is no smaller.
+# The build fails if a later base has a package that owns the file, which
+# needs a purge and not a file removal, or if a `pebble` is still on PATH.
+RUN ! dpkg -S /usr/bin/pebble >/dev/null 2>&1 && \
+    rm -f /usr/bin/pebble && \
+    rm -rf /var/lib/pebble && \
+    ! command -v pebble && \
+    sed -i 's|^Components: .*|Components: main universe|' /etc/apt/sources.list.d/ubuntu.sources && \
     ! grep -Eq '^Components:.*\b(restricted|multiverse)\b' /etc/apt/sources.list.d/ubuntu.sources && \
     DEBIAN_FRONTEND=noninteractive apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && \
@@ -1213,7 +1223,11 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #   automerge_switch.py    the autonomy dial's per-kind switch: the rules-file pull
 #                          request that turns auto-merge on or off for a kind of
 #                          fix in one repository; imports automation_rules,
+#                          automerge_blockers, automerge_switch_proposal,
 #                          post_merge_stepdown, kubeagents_switches and vcs_client
+#   automerge_switch_proposal.py  what that pull request is: its branch name, its
+#                          texts and its edit of the rules file; imports
+#                          automation_rules
 #   post_merge_offer.py    opens the draft rules-file pull request that offers
 #                          auto-merge for a kind of fix; imports post_merge_stepdown,
 #                          repo_ref and clean_merges, whose thresholds it states
@@ -1335,6 +1349,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/post_merge_stepdown.py \
      agents/platform/scripts/automerge_blockers.py \
      agents/platform/scripts/automerge_switch.py \
+     agents/platform/scripts/automerge_switch_proposal.py \
      agents/platform/scripts/post_merge_offer.py \
      agents/platform/scripts/clean_merges.py \
      agents/platform/scripts/collector_run.py \

@@ -90,7 +90,7 @@ func TestADoorTurnTakesTheResultThatAnswersItsFrame(t *testing.T) {
 	})
 	d := testDoor(t, s.ClientURL())
 	var lines []string
-	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "how is the fleet", "Bearer tok", func(l string) { lines = append(lines, l) }, nil)
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "how is the fleet", "Bearer tok", func(l string) { lines = append(lines, l) }, nil, nil)
 	if err != nil || reply != "the fleet is green" {
 		t.Fatalf("turn = %q, %v", reply, err)
 	}
@@ -105,7 +105,7 @@ func TestADoorTurnTakesTheResultThatAnswersItsFrame(t *testing.T) {
 		t.Fatalf("status lines = %q", lines)
 	}
 	// Each turn names a new reply subject.
-	if _, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "again", "", func(string) {}, nil); err != nil {
+	if _, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "again", "", func(string) {}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if (*got)[1].ReplySubject == in.ReplySubject || (*got)[1].MessageID == in.MessageID {
@@ -125,7 +125,7 @@ func TestADoorTurnThatFiledCardsWaitsForTheReport(t *testing.T) {
 		}
 	})
 	d := testDoor(t, s.ClientURL())
-	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "audit the fleet", "", func(string) {}, nil)
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "audit the fleet", "", func(string) {}, nil, nil)
 	if err != nil || reply != "the cards' report" {
 		t.Fatalf("turn = %q, %v", reply, err)
 	}
@@ -162,7 +162,7 @@ func TestADoorTurnTakesACardReportThatCameBeforeItsResult(t *testing.T) {
 	first, cancelFirst := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelFirst()
 	var lines []string
-	reply, err := d.turn(first, "0123456789abcdef0123456789abcdef", "report first", "", func(l string) { lines = append(lines, l) }, nil)
+	reply, err := d.turn(first, "0123456789abcdef0123456789abcdef", "report first", "", func(l string) { lines = append(lines, l) }, nil, nil)
 	if err != nil || reply != "the cards' report" {
 		t.Fatalf("turn = %q, %v; want the report heard before the result, at once", reply, err)
 	}
@@ -172,7 +172,7 @@ func TestADoorTurnTakesACardReportThatCameBeforeItsResult(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	reply, err = d.turn(ctx, "0123456789abcdef0123456789abcdef", "someone else's report first", "", func(string) {}, nil)
+	reply, err = d.turn(ctx, "0123456789abcdef0123456789abcdef", "someone else's report first", "", func(string) {}, nil, nil)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("turn = %q, %v; want it to keep waiting for its own report", reply, err)
 	}
@@ -184,7 +184,7 @@ func TestADoorTurnToASilentGatewayEndsWithAClearError(t *testing.T) {
 	s := startDoorServer(t)
 	d := testDoor(t, s.ClientURL())
 	start := time.Now()
-	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil)
+	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil, nil)
 	if !errors.Is(err, errConsoleDoorSilent) {
 		t.Fatalf("err = %v, want errConsoleDoorSilent", err)
 	}
@@ -205,7 +205,7 @@ func TestADoorTurnWhoseConnectionClosesIsNotASilentGateway(t *testing.T) {
 		d.nc.Close()
 	}()
 	start := time.Now()
-	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil)
+	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil, nil)
 	if err == nil || errors.Is(err, errConsoleDoorSilent) {
 		t.Fatalf("err = %v, want the connection's own error, not errConsoleDoorSilent", err)
 	}
@@ -311,7 +311,7 @@ func TestADoorTurnEndsOnItsRefusalOrNotice(t *testing.T) {
 	})
 	d := testDoor(t, s.ClientURL())
 	var lines []string
-	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "refuse me", "", func(l string) { lines = append(lines, l) }, nil)
+	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "refuse me", "", func(l string) { lines = append(lines, l) }, nil, nil)
 	var refused *consoleDoorRefused
 	if !errors.As(err, &refused) || refused.notice != "This conversation belongs to someone else." || doorErrorCode(err) != "turn_refused" {
 		t.Fatalf("err = %v, want the refusal with its notice", err)
@@ -319,11 +319,11 @@ func TestADoorTurnEndsOnItsRefusalOrNotice(t *testing.T) {
 	if len(lines) != 0 {
 		t.Fatalf("another turn's line was shown as progress: %q", lines)
 	}
-	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "stop", "", func(string) {}, nil)
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "stop", "", func(string) {}, nil, nil)
 	if err != nil || reply != "Stopped." {
 		t.Fatalf("turn = %q, %v", reply, err)
 	}
-	reply, err = d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "any update?", "", func(string) {}, nil)
+	reply, err = d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "any update?", "", func(string) {}, nil, nil)
 	if err != nil || reply != "🤷 nothing is running" {
 		t.Fatalf("a text-less turn end: turn = %q, %v; want the notice before it", reply, err)
 	}
@@ -355,7 +355,7 @@ func TestAQuietDoorTurnTicks(t *testing.T) {
 	d := testDoor(t, s.ClientURL())
 	d.keepaliveEvery = 50 * time.Millisecond
 	var ticks int
-	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "audit", "", func(string) {}, func() { ticks++ })
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "audit", "", func(string) {}, nil, func() { ticks++ })
 	if err != nil || reply != "done" {
 		t.Fatalf("turn = %q, %v", reply, err)
 	}
@@ -373,7 +373,7 @@ func TestADoorTurnWithTheBusDownIsNotSent(t *testing.T) {
 	}
 	t.Cleanup(nc.Close)
 	d := &consoleDoor{nc: nc, firstFrame: time.Second}
-	_, err = d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil)
+	_, err = d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil, nil)
 	if !errors.Is(err, errConsoleDoorDown) || doorErrorCode(err) != "bus_not_connected" {
 		t.Fatalf("err = %v, want errConsoleDoorDown", err)
 	}
@@ -459,9 +459,9 @@ func TestADoorClosedForGoodRunsItsClosedHandler(t *testing.T) {
 	}
 }
 
-// A reply into an agent-owned session (event triage, a scheduled check)
-// stays on the agent API door with the console door on, streamed or not.
-func TestAnAgentSessionReplyStaysOnTheAgentAPIDoor(t *testing.T) {
+// With the console door on, replies into legacy agent-owned sessions (event
+// triage, scheduled checks) do not fall through to the agent API door.
+func TestAnAgentSessionReplyIsRefusedWhenGatewayTurnsIsOn(t *testing.T) {
 	s := startDoorServer(t)
 	got := fakeDoorGateway(t, s.ClientURL(), func(in consoleInFrame) []consoleOutFrame {
 		return []consoleOutFrame{{MessageID: "r", Kind: "result", InReplyTo: in.MessageID, Text: "from the gateway"}}
@@ -472,12 +472,11 @@ func TestAnAgentSessionReplyStaysOnTheAgentAPIDoor(t *testing.T) {
 	fake.mu.Lock()
 	fake.stream = hermesTurnStream
 	fake.mu.Unlock()
-	if rec := serve(srv.routes(), chatReq(`{"message":"is it fixed?","session_id":"k8s-evt-0000000a"}`)); rec.Code != 200 {
+	if rec := serve(srv.routes(), chatReq(`{"message":"is it fixed?","session_id":"k8s-evt-0000000a"}`)); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "gateway_turns_only") {
 		t.Fatalf("plain: status %d: %s", rec.Code, rec.Body.String())
 	}
-	events := readRelay(t, serve(srv.routes(), streamReq(`{"message":"is it fixed?","session_id":"k8s-evt-0000000a"}`)).Body.String())
-	if last := events[len(events)-1]; last.name != eventReply || last.data["session_id"] != "k8s-evt-0000000a" {
-		t.Fatalf("stream: final event = %+v", last)
+	if rec := serve(srv.routes(), streamReq(`{"message":"is it fixed?","session_id":"k8s-evt-0000000a"}`)); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "gateway_turns_only") {
+		t.Fatalf("stream: status %d: %s", rec.Code, rec.Body.String())
 	}
 	if len(*got) != 0 {
 		t.Fatalf("an agent-session reply went to the console door: %+v", *got)
@@ -519,5 +518,160 @@ console.log(out.join(","));`
 		if !strings.Contains(page, want) {
 			t.Errorf("the page lacks %q", want)
 		}
+	}
+}
+
+// barrierDeadline is a context with a deadline that ends as that deadline
+// passing does (context.DeadlineExceeded), but when the test calls expire,
+// not when the clock reaches it. A test of a turn that times out after the
+// gateway answered expires it from the status callback, once the answer is
+// in, so its result never depends on where a short timer lands.
+type barrierDeadline struct {
+	context.Context
+	deadline time.Time
+	done     chan struct{}
+	once     sync.Once
+}
+
+func newBarrierDeadline(deadline time.Time) *barrierDeadline {
+	return &barrierDeadline{Context: context.Background(), deadline: deadline, done: make(chan struct{})}
+}
+
+func (c *barrierDeadline) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c *barrierDeadline) Done() <-chan struct{}       { return c.done }
+func (c *barrierDeadline) expire()                     { c.once.Do(func() { close(c.done) }) }
+func (c *barrierDeadline) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// A turn the console gives up on (its deadline passes after the gateway took
+// it) sends a cancel frame naming that turn and returns what the gateway
+// answered; the turn frame itself carried the deadline.
+func TestADoorTurnThatTimesOutCancelsItsTurn(t *testing.T) {
+	s := startDoorServer(t)
+	got := fakeDoorGateway(t, s.ClientURL(), func(in consoleInFrame) []consoleOutFrame {
+		if in.Kind == "cancel" {
+			return []consoleOutFrame{
+				{MessageID: "c-2", Text: "🛑 cancel sent", InReplyTo: in.MessageID},
+				{MessageID: "e-2", Kind: "notice", InReplyTo: in.MessageID},
+			}
+		}
+		return []consoleOutFrame{{MessageID: "c-1", Text: "⏳ working"}}
+	})
+	d := testDoor(t, s.ClientURL())
+	// The deadline passes once the gateway's first line is in (the status
+	// callback), never before it: a first-frame wait that long is only a hang.
+	d.firstFrame = 30 * time.Second
+	deadline := time.Now().Add(time.Minute)
+	ctx := newBarrierDeadline(deadline)
+	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "Bearer tok", func(string) { ctx.expire() }, nil, nil)
+	var gaveUp *consoleTurnGaveUp
+	if !errors.As(err, &gaveUp) || gaveUp.outcome != "🛑 cancel sent" || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("turn err = %v (%T)", err, err)
+	}
+	if doorErrorCode(err) != "turn_timeout" {
+		t.Fatalf("code = %q", doorErrorCode(err))
+	}
+	if len(*got) != 2 {
+		t.Fatalf("frames sent = %+v, want the turn and its cancel", *got)
+	}
+	turn, c := (*got)[0], (*got)[1]
+	if turn.Deadline != deadline.UnixMilli() {
+		t.Fatalf("turn deadline = %d, want the context's (%d)", turn.Deadline, deadline.UnixMilli())
+	}
+	if c.Kind != "cancel" || c.Cancel != turn.MessageID || c.Text != "" || c.Token != "Bearer tok" ||
+		!replySubjectShape.MatchString(c.ReplySubject) || c.ReplySubject == turn.ReplySubject || c.MessageID == turn.MessageID {
+		t.Fatalf("cancel frame = %+v (turn %+v)", c, turn)
+	}
+}
+
+// A cancel nobody answers returns after the bound with no outcome. Serial: it
+// checks a wall clock bound, a short one injected (cancelWait) with a wide
+// margin above it; the bound in production is consoleDoorCancelWait.
+func TestADoorCancelNobodyAnswersEndsAtTheBound(t *testing.T) {
+	s := startDoorServer(t)
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	d := testDoor(t, s.ClientURL())
+	if got := d.cancelBound(); got != consoleDoorCancelWait {
+		t.Fatalf("cancel bound = %s, want consoleDoorCancelWait (%s)", got, consoleDoorCancelWait)
+	}
+	const bound = 2 * time.Second
+	d.cancelWait = bound
+	start := time.Now()
+	if out, ended := d.cancelTurn("0123456789abcdef0123456789abcdef", "m-1", ""); out != "" || ended {
+		t.Fatalf("outcome = %q, ended = %v, want none", out, ended)
+	}
+	// A timer never fires early, so the lower bound is exact; the upper one
+	// only catches a wait that ignores the bound.
+	if el := time.Since(start); el < bound || el > bound+30*time.Second {
+		t.Fatalf("waited %s, want about %s", el, bound)
+	}
+	// With no end at all, the page says the turn may still be running.
+	msg := (&consoleTurnGaveUp{cause: context.DeadlineExceeded}).Error()
+	if !strings.Contains(msg, "heard nothing back") || strings.Contains(msg, "took the cancel") {
+		t.Fatalf("no-answer message = %q", msg)
+	}
+}
+
+// A cancel whose own turn ends with no line before it was still taken: on an
+// unowned conversation, a turn taken out of the session cap's line gets its
+// "won't run" line on that turn's reply subject, so the cancel's subject sees
+// only the bare end. The page says the gateway took the cancel, not that it
+// heard nothing back.
+func TestADoorCancelAnsweredWithABareEndWasTaken(t *testing.T) {
+	s := startDoorServer(t)
+	fakeDoorGateway(t, s.ClientURL(), func(in consoleInFrame) []consoleOutFrame {
+		if in.Kind == "cancel" {
+			return []consoleOutFrame{{MessageID: "e-2", Kind: "notice", InReplyTo: in.MessageID}}
+		}
+		return []consoleOutFrame{{MessageID: "c-1", Text: "⏳ waiting for a free session"}}
+	})
+	d := testDoor(t, s.ClientURL())
+	d.firstFrame = 30 * time.Second
+	ctx := newBarrierDeadline(time.Now().Add(time.Minute))
+	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "", func(string) { ctx.expire() }, nil, nil)
+	var gaveUp *consoleTurnGaveUp
+	// ended is set only by the cancel's own end frame; the bound running out
+	// leaves it false, so it shows the end, not the bound, released the tab.
+	if !errors.As(err, &gaveUp) || gaveUp.outcome != "" || !gaveUp.ended {
+		t.Fatalf("turn err = %v (%+v)", err, gaveUp)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "the gateway took the cancel") || !strings.Contains(msg, "check the conversation for the outcome") || strings.Contains(msg, "heard nothing back") {
+		t.Fatalf("message = %q", msg)
+	}
+}
+
+// On the JSON route the turn's context is the request's: a request that ends
+// (a closed tab) after the gateway answered sends the cancel as the timeout
+// does.
+func TestADoorTurnWhoseRequestEndsCancelsItsTurn(t *testing.T) {
+	s := startDoorServer(t)
+	got := fakeDoorGateway(t, s.ClientURL(), func(in consoleInFrame) []consoleOutFrame {
+		if in.Kind == "cancel" {
+			return []consoleOutFrame{{MessageID: "e-2", Kind: "notice", InReplyTo: in.MessageID, Text: "🛑 cancel sent"}}
+		}
+		return []consoleOutFrame{{MessageID: "c-1", Text: "⏳ working"}}
+	})
+	d := testDoor(t, s.ClientURL())
+	d.firstFrame = 30 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The request ends once the gateway's first line is in.
+	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "", func(string) { cancel() }, nil, nil)
+	var gaveUp *consoleTurnGaveUp
+	if !errors.As(err, &gaveUp) || !errors.Is(err, context.Canceled) || gaveUp.outcome != "🛑 cancel sent" {
+		t.Fatalf("turn err = %v", err)
+	}
+	if len(*got) != 2 || (*got)[1].Kind != "cancel" || (*got)[1].Cancel != (*got)[0].MessageID || (*got)[0].Deadline != 0 {
+		t.Fatalf("frames = %+v, want the turn (no deadline: the context had none) and its cancel", *got)
 	}
 }

@@ -1118,6 +1118,9 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		"active", "cur",
 		// A trigger run or a card-stop run of the record.
 		"run",
+		// A run's steps write (runStepsJob), its entry's id copied at the
+		// terminal.
+		"job",
 		// A task that a dead session pod may owe a terminal for (sweptTask):
 		// the record's active task, or the annotation that the gateway
 		// wrote on the pod at spawn.
@@ -1304,6 +1307,9 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		// the door's line names that task in its text.
 		"a2adoor.go: send: a2a: the caller went away before the turn answered; the turn runs on",
 		"a2adoor.go: send: a2a: the door started nothing for a message/send",
+		// A console cancel naming a turn that isn't running: there is no task
+		// to name.
+		"gateway.go: routeTurn: console cancel: the turn it names isn't running; nothing stopped",
 		"gateway.go: routeTurn: dropping a press on a gateway prompt it can't answer",
 		"gateway.go: routeTurn: dropping a press on a gateway prompt that is no longer open",
 		"gateway.go: routeTurn: feedback notice",

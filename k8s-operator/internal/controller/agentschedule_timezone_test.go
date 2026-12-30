@@ -187,9 +187,10 @@ func TestAZonedScheduleTheReconcilerRefuses(t *testing.T) {
 	}
 }
 
-// A migrated job held for its Hermes time zone is admitted once spec.timeZone
-// names that zone, and held while it names another or none. The hold and
-// #5625's yield gate read the one predicate, migratedWaitsForAdoption.
+// A migrated job held for its Hermes time zone is admitted (ScheduleValid,
+// so it fires) once spec.timeZone names that zone, and held while it names
+// another or none. The hold and #5625's yield gate read the one predicate,
+// migratedWaitsForAdoption.
 func TestAMigratedJobRunsInItsHermesTimeZone(t *testing.T) {
 	for _, tc := range []struct {
 		name, zone string
@@ -209,7 +210,7 @@ func TestAMigratedJobRunsInItsHermesTimeZone(t *testing.T) {
 			c := acceptedOf(t, f)
 			why := migratedWaitsForAdoption(f.get(t))
 			if tc.admitted {
-				if why != "" || c == nil || c.Reason != agentScheduleReasonUserDeferred || !strings.Contains(c.Message, "migrated") {
+				if why != "" || c == nil || c.Reason != agentScheduleReasonValid || !strings.Contains(c.Message, "migrated") {
 					t.Fatalf("waits = %q, Accepted = %+v; want admitted as migrated", why, c)
 				}
 				return
@@ -343,6 +344,8 @@ func TestTheCapCountsAZonedScheduleOnlyWhenItsZoneLoads(t *testing.T) {
 	} {
 		t.Run(tc.zone, func(t *testing.T) {
 			g, mk := capFixture(t)
+			// A migrated run must name a cluster (migratedClusterProblem).
+			pinFixtureProfile(t, g)
 			for i := range 31 {
 				mk(fmt.Sprintf("u%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), nil)
 			}

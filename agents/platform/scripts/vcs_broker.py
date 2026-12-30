@@ -177,6 +177,9 @@ _SHORT_REF_PREFIXES = ("refs/heads/", "heads/")
 # `refs/heads/` so nothing here can be confused with a branch, and so a publish
 # of a leftover ref cannot happen by naming a plausible branch.
 _INCOMING = "refs/vcs/incoming"
+# What the identity check of `publish` answers for a list of commits that the
+# runner cut short, or that has a line that is no pair of addresses.
+COMMIT_LIST_NOT_COMPLETE = "the list of commits is not complete"
 DECISION_MEMORY_BLOCKED = "DECISION_MEMORY_BLOCKED"
 DECISION_MEMORY_CHECK_FAILED = "DECISION_MEMORY_CHECK_FAILED"
 DECISION_MEMORY_HEADING = "### Prior decisions and lessons"
@@ -471,6 +474,9 @@ _OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}", re.IGNORECASE)
 SNAPSHOT_REF_NAMESPACES = ("refs/heads/", "refs/tags/")
 # What `git archive` prints when a path names nothing in the tree.
 PATHSPEC_NO_MATCH = "did not match any files"
+# What `publish` answers for an answer of its branch read that the runner cut
+# short.
+REF_LIST_NOT_COMPLETE = "the list of refs is not complete"
 # What `snapshot` writes into its bare clone's `info/attributes`, the file
 # that outranks every `.gitattributes` in the tree, before `git archive` runs.
 # Each attribute named here makes `archive` write something other than the
@@ -609,6 +615,19 @@ def _as_pull_request(agent_forge: Any, proposal: Mapping[str, Any]) -> Any:
         author=str(proposal.get("author") or ""),
         head_repo=str(proposal.get("sourceRepo") or ""),
     )
+
+
+def _revision_of_ref(listing: str, ref: str) -> str:
+    """The revision of the line of an `ls-remote` answer whose name is exactly `ref`, or "".
+
+    `ls-remote` matches a pattern against the tail of each ref name, so the
+    answer can hold more than one line.
+    """
+    for line in (listing or "").split("\n"):
+        revision, _, name = line.partition("\t")
+        if name.strip() == ref:
+            return revision.strip()
+    return ""
 
 
 def _short_ref(branch: str) -> str:
@@ -775,6 +794,13 @@ AUTOMERGE_NOT_REJUDGED_REASON = "the proposal was not judged eligible for risk-b
 # How `_risk_proposal_provenance` opens its last refusal, the only one reached
 # by this credential's own open proposal from this repository.
 OFF_BASE_BRANCH_REASON_PREFIX = "the proposal does not target the repository's base branch"
+# Why no auto-merge label is granted when the recipe check could not read the proposal's files, or
+# read a file it cannot use at a path a recipe can match.
+RECIPE_CHECK_NOT_READ_REASON = (
+    "the recipe check could not read the proposal's files, so no risk-based auto-merge label is given"
+)
+# How `_base_file` opens its reason when the read raised.
+BASE_FILE_NOT_READ_PREFIX = "not read ("
 # How much of a revision id a log line about the auto-merge status read carries.
 _STATUS_LOG_REV_CHARS = 12
 
@@ -2723,8 +2749,15 @@ class VcsBroker:
                 root, "ls-remote", "--exit-code", "origin", f"refs/heads/{branch}",
                 check=False,
             )
+            if existing.returncode == 0 and getattr(existing, "truncated", False):
+                raise WorkspaceError(
+                    f"could not read {branch} from the remote: {REF_LIST_NOT_COMPLETE}",
+                    status=502,
+                    code="FORGE_CALL_FAILED",
+                )
             if existing.returncode == 0:
-                existing_head = (existing.stdout or "").split("\t", 1)[0].strip()
+                existing_head = _revision_of_ref(existing.stdout, f"refs/heads/{branch}")
+            if existing_head:
                 git(
                     root, "fetch", "--quiet", "--no-tags", "origin",
                     f"refs/heads/{branch}",
@@ -2920,6 +2953,15 @@ class VcsBroker:
                 status=403,
                 code="FORBIDDEN_COMMIT_IDENTITY",
             )
+        listed = (commits_res.stdout or "").splitlines()
+        if getattr(commits_res, "truncated", False) or any("\x00" not in line for line in listed):
+            # A list that the runner cut short, or that has a line that is no
+            # pair of addresses, is refused.
+            raise WorkspaceError(
+                f"could not verify commit identities before pushing: {COMMIT_LIST_NOT_COMPLETE}",
+                status=403,
+                code="FORBIDDEN_COMMIT_IDENTITY",
+            )
         try:
             viewer = self._viewer(bound)
         except Exception:  # noqa: BLE001 — best-effort viewer lookup for app noreply address
@@ -2930,9 +2972,7 @@ class VcsBroker:
             for addr in self._allowed_commit_emails(host, viewer)
             if str(addr).strip()
         }
-        for line in (commits_res.stdout or "").splitlines():
-            if "\x00" not in line:
-                continue
+        for line in listed:
             ae, ce = line.split("\x00", 1)
             author_email = ae.strip().casefold()
             committer_email = ce.strip().casefold()
@@ -3625,14 +3665,7 @@ class VcsBroker:
                 status=502,
                 code="FORGE_CALL_FAILED",
             )
-        # `ls-remote` matches a pattern against the tail of each ref name, so
-        # `refs/heads/foo/refs/heads/<branch>` answers too, and sorts first.
-        wanted = f"refs/heads/{branch}"
-        for line in (listed.stdout or "").splitlines():
-            revision, _, name = line.partition("\t")
-            if name.strip() == wanted:
-                return revision.strip()
-        return ""
+        return _revision_of_ref(listed.stdout, f"refs/heads/{branch}")
 
     def _refuse_a_carrier_not_ours(
         self,
@@ -4806,8 +4839,13 @@ class VcsBroker:
                 and viewer
                 and _login_key(str(proposal.get("author") or "")) == _login_key(viewer)
             ):
-                qualifies, risk_reason, risk_verdict = self._practice_risk_qualifies(
-                    bound, payload, number, proposal, switch
+                # `is_recipe_pr` is None when the recipe check could not read the
+                # proposal's files or read a file it cannot use at a path a recipe
+                # can match: the risk rules are asked only when it is False.
+                qualifies, risk_reason, risk_verdict = (
+                    self._practice_risk_qualifies(bound, payload, number, proposal, switch)
+                    if is_recipe_pr is False
+                    else (False, "", None)
                 )
                 if qualifies:
                     reason = None
@@ -5192,7 +5230,7 @@ class VcsBroker:
             current_body = str(
                 proposal.get("body") if proposal.get("body") is not None else (payload.get("body") or "")
             )
-            kind = self._recognized_recipe_kind(bound, payload, proposal, view.get("diff"))
+            kind, _ = self._recognized_recipe_kind(bound, payload, proposal, view.get("diff"))
             if kind is None:
                 stripped = clean_merges.strip_track_record_lines(current_body)
                 if stripped != current_body:
@@ -5235,39 +5273,45 @@ class VcsBroker:
         payload: dict[str, Any],
         proposal: dict[str, Any],
         diff: Any,
-    ) -> str | None:
-        """Return the recipe kind if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe."""
+    ) -> tuple[str | None, bool]:
+        """Return `(kind, not_read)`: the recipe kind if `diff` matches any registered `add-manifest` or
+        `edit-manifest` fix recipe, else None; `not_read` is True when the recipe check could not read
+        the proposal's files, or read a file it cannot use at a path a recipe can match
+        (`automerge_edit.cluster_of`): not one regular file, executable, larger than
+        `automerge_edit.MAX_FILE_BYTES`, or not UTF-8 (`_base_file`)."""
         if not isinstance(diff, str) or not diff:
-            return None
+            return None, False
         for recipe in fix_recipes_registry.recipes():
             if recipe.verify == "add-manifest":
                 if automerge_eligibility.verify_added_manifest(recipe.kind, diff, check_path=False) is not None:
-                    return recipe.kind
+                    return recipe.kind, False
         edit_recipes = [r for r in fix_recipes_registry.recipes() if r.verify == "edit-manifest"]
         mod = automerge_edit.modified_file_from_diff(diff) if edit_recipes else None
         if mod is None:
-            return None
+            return None, False
         path = mod[0]
         base = self._practice_base(bound)
         if not base:
-            return None
-        text, _, _ = self._base_file(payload, base, path)
+            return None, True
+        text, why, _ = self._base_file(payload, base, path)
         if text is None:
-            return None
+            return None, why.startswith(BASE_FILE_NOT_READ_PREFIX) or automerge_edit.cluster_of(path) is not None
         source, revision = str(proposal.get("source") or ""), str(proposal.get("sourceRevision") or "")
         if not source or not revision:
-            return None
-        head, _, read_at = self._base_file(payload, source, path)
-        if head is None or read_at != revision:
-            return None
+            return None, False
+        head, why, read_at = self._base_file(payload, source, path)
+        if head is None:
+            return None, why.startswith(BASE_FILE_NOT_READ_PREFIX) or automerge_edit.cluster_of(path) is not None
+        if read_at != revision:
+            return None, False
         for recipe in edit_recipes:
             try:
                 fix = fix_recipes_registry.generator(recipe.kind)
                 automerge_edit.verify_edited_manifest(recipe, fix, diff, path, text, head)
-                return recipe.kind
+                return recipe.kind, False
             except (automerge_edit.EditRefused, fix_recipes_registry.RecipeError):
                 continue
-        return None
+        return None, False
 
     def _is_recognized_recipe_proposal(
         self,
@@ -5275,9 +5319,14 @@ class VcsBroker:
         payload: dict[str, Any],
         proposal: dict[str, Any],
         diff: Any,
-    ) -> bool:
-        """Return True if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe."""
-        return self._recognized_recipe_kind(bound, payload, proposal, diff) is not None
+    ) -> bool | None:
+        """Return True if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe, None
+        if the recipe check could not read the proposal's files or read a file it cannot use at a path a
+        recipe can match (`_recognized_recipe_kind`), else False."""
+        kind, not_read = self._recognized_recipe_kind(bound, payload, proposal, diff)
+        if kind is not None:
+            return True
+        return None if not_read else False
 
     def _base_file(self, payload: dict[str, Any], ref: str, path: str) -> tuple[str | None, str, str]:
         """`(text, "", revision)` for `path` on `ref`, or `(None, why, "")`: one
@@ -5294,7 +5343,7 @@ class VcsBroker:
                 raw = tar.extractfile(members[0]).read(automerge_edit.MAX_FILE_BYTES + 1)
         except (WorkspaceError, subprocess.CalledProcessError, OSError, tarfile.TarError, KeyError, ValueError) as exc:
             # A clone that failed (a deleted branch, a fork's head) is a refusal too.
-            return None, f"not read ({type(exc).__name__})", ""
+            return None, f"{BASE_FILE_NOT_READ_PREFIX}{type(exc).__name__})", ""
         if len(raw) > automerge_edit.MAX_FILE_BYTES:
             return None, f"larger than {automerge_edit.MAX_FILE_BYTES} bytes", ""
         try:
@@ -6372,7 +6421,7 @@ class VcsBroker:
         try:
             if diff is None:
                 diff = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}).get("diff")
-            return self._is_recognized_recipe_proposal(bound, payload, proposal, diff)
+            return self._is_recognized_recipe_proposal(bound, payload, proposal, diff) is True
         except Exception as exc:  # noqa: BLE001 -- unread is not an answer
             LOGGER.info(
                 "auto-merge take-back: recipe check failed repo=%s number=%s type=%s: %s",
@@ -6553,9 +6602,13 @@ class VcsBroker:
                 )
                 if want_eval is not None:
                     diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
-                    if self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff")):
+                    recognized = self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff"))
+                    if recognized:
                         want_eval = None
                         am_reason = "the proposal matches a registered fix recipe and must pass its recipe safety checks"
+                    elif recognized is None:
+                        want_eval = None
+                        am_reason = RECIPE_CHECK_NOT_READ_REASON
                 if want_eval is not None:
                     if labels_ok:
                         want_label = want_eval
@@ -6640,9 +6693,13 @@ class VcsBroker:
             )
             if want_auto_eval is not None:
                 diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
-                if self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff")):
+                recognized = self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff"))
+                if recognized:
                     want_auto_eval = None
                     eval_reason = "the proposal matches a registered fix recipe and must pass its recipe safety checks"
+                elif recognized is None:
+                    want_auto_eval = None
+                    eval_reason = RECIPE_CHECK_NOT_READ_REASON
 
         carried_risk = _risk_labels_on(proposal)
         carried_auto = _reserved_labels_on(proposal)

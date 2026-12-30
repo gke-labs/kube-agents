@@ -149,7 +149,7 @@ var hermesCronGates = map[string]hermesCronGate{
 		"memory_proposals": "#9951",
 		"repo_memory":      "#9951",
 		"memory_dream":     "#9951",
-		"listing_none":     "#10647 (no home named yet)",
+		"listing_none":     "#10647 (listing-none-watch, a helpers script row)",
 	}},
 	"feedback-prompt":                 {replaced: true},
 	"eod-event-watcher-daily-report":  {replaced: true},
@@ -220,6 +220,16 @@ var hermesCronIdleHoldInRelease = true
 // that release is cut.
 var hermesCronIdleHoldSince = ""
 
+// hermesCronMigratedRefusedSince is the first release whose operator stops a
+// migrated schedule the gateway keeps refusing (MigratedRunRefused, #10994),
+// so its job runs on Hermes cron again rather than nowhere. The release a
+// rollback out of removal lands on must already do that: removal needs this
+// strictly before that release. The hold at removal on an install still on
+// the Hermes image (hermesCronGoneHere in migratedYielded) needs no row: it
+// acts only from the removal release, so the release a rollback lands on
+// never runs it.
+var hermesCronMigratedRefusedSince = "0.70.0"
+
 // hermesCronMarkerSince is the first release whose agent image honours the
 // yield mark (#9913: the cron syncs keep a marked job off while the list marks
 // it, and #10537: they refresh a marked job's recorded enabled, so a lift
@@ -240,11 +250,13 @@ var hermesCronMarkerSince = "0.62.0"
 // every job.
 var hermesCronRemovalSince = ""
 
-// hermesCronScheduleSettingsSince is the first release whose operator writes a
-// built-in row's helper settings (spec.settings, #10787), "" until that release
-// is known. A row carrying settings may replace its Hermes job only from the
-// release after (hermesCronLiveRowProblems).
-var hermesCronScheduleSettingsSince = ""
+// hermesCronScheduleSettingsSince is the first release whose operator carries
+// a built-in row's helper settings (spec.settings and its render, #10787 in
+// #11049): 0.66.0, checked against the released operator image, which 0.65.0's
+// lacks. It turns nothing on by itself: no row sets spec.settings until a
+// helper's row calls the render. A row carrying settings may replace its Hermes
+// job only from the release after (hermesCronLiveRowProblems).
+var hermesCronScheduleSettingsSince = "0.66.0"
 
 // hermesCronThisRelease is this operator's release: the tag of OPERATOR_IMAGE,
 // which the chart sets from its appVersion, taken only when checkOperatorImage
@@ -470,7 +482,7 @@ func hermesCronUnmet(rows []builtinSchedule, roster []string, migration, idleHol
 // ones whose operator first writes the yield marks, the profiles map, fires
 // migrated schedules, marks time-zoned jobs and holds idle installs.
 type hermesCronRemovalSinces struct {
-	marker, profiles, migrated, timeZone, idleHold string
+	marker, profiles, migrated, timeZone, idleHold, migratedRefused string
 }
 
 // hermesCronRemovalProblems is why removal can't be the release that removes
@@ -502,11 +514,12 @@ func hermesCronRemovalProblems(removal string, rows []builtinSchedule, roster []
 	for _, u := range hermesCronUnmet(rows, roster, migration, hermesCronIdleHoldInRelease) {
 		problems = append(problems, "unmet: "+u)
 	}
-	const yielded, unheld = "run yielded jobs again", "run idle installs' schedules unheld"
+	const yielded, unheld, nowhere = "run yielded jobs again", "run idle installs' schedules unheld", "keep yielding migrated jobs whose runs the gateway refuses, so they run nowhere"
 	for _, s := range []struct{ name, value, risk string }{
 		{"hermesCronMarkerSince", since.marker, yielded}, {"hermesCronProfilesSince", since.profiles, yielded},
 		{"hermesCronMigratedSince", since.migrated, yielded}, {"hermesCronTimeZoneSince", since.timeZone, yielded},
 		{"hermesCronIdleHoldSince", since.idleHold, unheld},
+		{"hermesCronMigratedRefusedSince", since.migratedRefused, nowhere},
 	} {
 		major, minor, ok := hermesCronRowRelease(s.value)
 		switch {
@@ -822,7 +835,8 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		if v.inEffect && migrated.overBound > 0 && v.status == metav1.ConditionTrue {
 			// The list is written within the reader's bounds (a list past them
 			// would read as unreadable, so nothing at all would yield);
-			// the jobs left off run on Hermes cron beside their schedules.
+			// the jobs left off run on Hermes cron alone, held by their schedules
+			// (migratedYielded).
 			v.status, v.reason = metav1.ConditionFalse, reasonHermesCronOverBound
 		}
 		v.message += hermesCronMigratedClause(migrated, profilesWritable, v.reason != reasonHermesCronYieldUnreadable)

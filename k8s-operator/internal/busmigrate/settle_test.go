@@ -34,6 +34,7 @@ func threeServerBusAtR1With(t *testing.T) (*nats.Conn, func(), func()) {
 	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
 	s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
 	s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+	waitMetaFormed(t, s0, s1, s2)
 	seedBus(t, s0.ClientURL(), 1)
 	nc, err := nats.Connect(s1.ClientURL())
 	if err != nil {

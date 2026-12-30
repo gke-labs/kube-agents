@@ -13,8 +13,10 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-// maxProjectReplyBytes bounds a project reply the asker decodes: ten records
-// at the 4 KiB text cap, with their tags, sources and envelope.
+// maxProjectReplyBytes bounds a project reply the asker decodes: ten project
+// records at the 4 KiB text cap, with their tags, sources and envelope. A
+// reply of decision records is held to the same bound; the curator caps
+// their count, not their text.
 const maxProjectReplyBytes = 256 << 10
 
 // ErrProjectReplySchema is a reply on the project subject that doesn't carry
@@ -23,7 +25,9 @@ var ErrProjectReplySchema = errors.New("reply is not a project query reply")
 
 // RequestProjectQuery asks the curator one project memory query on
 // SubjectProjectQuery and returns its reply. It is the gateway's: nobody else
-// may publish the subject. The request goes through the connection's muxed
+// may publish the subject. req.Records goes out as set
+// (ProjectQueryRecordsDecisions asks for decision records) and is left out of
+// the request when empty. The request goes through the connection's muxed
 // reply inbox, which keeps the first reply to a request and drops any later
 // one, so a second or late answer to the same request never reaches the
 // caller. ctx bounds the wait. A reply whose schema isn't ProjectReplySchema

@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import contextlib
+import io
 import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -2226,6 +2228,378 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
             self.assertFalse(risk_res["labelled"])
             self.assertIn("fix recipe", risk_res["reason"])
             self.assertEqual(self.forge.proposals[130]["labels"], ["risk:low"])
+
+    RECIPE_CHECK_NOT_READ = "the recipe check could not read the proposal's files, so no risk-based auto-merge label is given"
+    RECIPE_CHECK_EDITED_PATH = "clusters/dev-c1/web.yaml"
+    RECIPE_CHECK_READ_CASES = ("base", "head", "no-base-name")
+
+    @contextlib.contextmanager
+    def _recipe_check_reads(
+        self, case: str | None, branch: str, *, edit_kind: str = "Deployment", path: str = RECIPE_CHECK_EDITED_PATH
+    ) -> Any:
+        """Register an `edit-manifest` recipe for `edit_kind`; the edit of `_revocation_proposal` is a Deployment's.
+
+        `case` "base" or "head": the snapshot of the edited file `path` on
+        that ref raises. "no-base-name": the base lookup of the recipe check
+        gives no name. None: each read succeeds.
+        """
+        import types
+        from fix_recipes import registry as fix_reg
+
+        fake_recipe = fix_reg.Recipe(
+            kind="scale-floor",
+            name="scale floor",
+            title="Scale floor",
+            dial_environment="dev",
+            verify="edit-manifest",
+            edit_api_version="apps/v1",
+            edit_kind=edit_kind,
+            edit_paths="spec.replicas",
+        )
+        fake_fix_mod = types.SimpleNamespace(allowed_edit=lambda path, old, new: True)
+        read_snapshot = vcs_broker.VcsBroker.snapshot
+        failing_ref = {"base": "main", "head": branch}.get(case or "")
+
+        def snapshot(broker: vcs_broker.VcsBroker, payload: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+            if failing_ref and payload.get("ref") == failing_ref and payload.get("paths") == [path]:
+                raise vcs_broker.WorkspaceError("snapshot failed", status=502, code="FORGE_CALL_FAILED")
+            return read_snapshot(broker, payload, *args, **kwargs)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(fix_reg, "recipes", return_value=(*fix_reg.recipes(), fake_recipe)))
+            stack.enter_context(mock.patch.object(fix_reg, "generator", return_value=fake_fix_mod))
+            stack.enter_context(mock.patch.object(vcs_broker.VcsBroker, "snapshot", snapshot))
+            if case == "no-base-name":
+                stack.enter_context(mock.patch.object(vcs_broker.VcsBroker, "_practice_base", return_value=""))
+            yield
+
+    def _practice_label_when_the_recipe_check_could_not_read(self, case: str) -> None:
+        branch = f"platform-agent/recipe-check-practice-{case}"
+        self._revocation_proposal(140, branch)
+        ask_risk_rules = vcs_broker.VcsBroker._practice_risk_qualifies
+        with (
+            self._recipe_check_reads(case, branch),
+            mock.patch.object(
+                vcs_broker.VcsBroker, "_practice_risk_qualifies", autospec=True, side_effect=ask_risk_rules
+            ) as risk_rules,
+        ):
+            res = self._practice(140)
+        risk_rules.assert_not_called()
+        self.assertFalse(res["labelled"])
+        self.assertIsNone(res["label"])
+        self.assertEqual(self.forge.proposals[140]["labels"], [])
+        self.assertEqual(self._automerge_posts(), [])
+
+    def test_practice_label_asks_no_risk_rules_when_the_recipe_check_base_read_fails(self) -> None:
+        self._practice_label_when_the_recipe_check_could_not_read("base")
+
+    def test_practice_label_asks_no_risk_rules_when_the_recipe_check_head_read_fails(self) -> None:
+        self._practice_label_when_the_recipe_check_could_not_read("head")
+
+    def test_practice_label_asks_no_risk_rules_when_the_recipe_check_has_no_base_name(self) -> None:
+        self._practice_label_when_the_recipe_check_could_not_read("no-base-name")
+
+    def _classify_risk_when_the_recipe_check_could_not_read(self, case: str) -> None:
+        branch = f"platform-agent/recipe-check-classify-{case}"
+        self._revocation_proposal(141, branch)
+        broker = self._make_broker(switch="on")
+        with (
+            self._recipe_check_reads(case, branch),
+            mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True),
+        ):
+            res = broker.proposal_classify_risk({"repository": "acme/infra", "number": 141})
+        self.assertFalse(res["automerge"]["eligible_for_automerge"])
+        self.assertIsNone(res["automerge"]["would_label"])
+        self.assertEqual(res["automerge"]["reason"], self.RECIPE_CHECK_NOT_READ)
+
+    def test_classify_risk_offers_no_label_when_the_recipe_check_base_read_fails(self) -> None:
+        self._classify_risk_when_the_recipe_check_could_not_read("base")
+
+    def test_classify_risk_offers_no_label_when_the_recipe_check_head_read_fails(self) -> None:
+        self._classify_risk_when_the_recipe_check_could_not_read("head")
+
+    def test_classify_risk_offers_no_label_when_the_recipe_check_has_no_base_name(self) -> None:
+        self._classify_risk_when_the_recipe_check_could_not_read("no-base-name")
+
+    def _risk_label_when_the_recipe_check_could_not_read(self, case: str) -> None:
+        branch = f"platform-agent/recipe-check-label-{case}"
+        self._revocation_proposal(142, branch)
+        broker = self._make_broker(switch="on")
+        with (
+            self._recipe_check_reads(case, branch),
+            mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True),
+        ):
+            res = self._risk_label(broker, 142)
+        self.assertFalse(res["labelled"])
+        self.assertIsNone(res["label"])
+        self.assertEqual(res["reason"], self.RECIPE_CHECK_NOT_READ)
+        self.assertFalse(res["automerge_status_posted"])
+        self.assertEqual(self._automerge_posts(), [])
+        self.assertEqual(self.forge.proposals[142]["labels"], ["risk:low"])
+
+    def test_risk_label_gives_no_auto_merge_label_when_the_recipe_check_base_read_fails(self) -> None:
+        self._risk_label_when_the_recipe_check_could_not_read("base")
+
+    def test_risk_label_gives_no_auto_merge_label_when_the_recipe_check_head_read_fails(self) -> None:
+        self._risk_label_when_the_recipe_check_could_not_read("head")
+
+    def test_risk_label_gives_no_auto_merge_label_when_the_recipe_check_has_no_base_name(self) -> None:
+        self._risk_label_when_the_recipe_check_could_not_read("no-base-name")
+
+    def test_the_take_back_recipe_answer_is_false_when_the_recipe_check_could_not_read(self) -> None:
+        branch = "platform-agent/recipe-check-take-back-answer"
+        self._revocation_proposal(143, branch)
+        broker = self._make_broker(switch="on")
+        bound = broker._bind({})
+        payload = {"repository": "acme/infra", "number": 143}
+        proposal = self.forge.proposals[143]
+        diff = self.forge.proposal_view(None, "acme/infra", {"number": 143, "diff": True})["diff"]
+        with self._recipe_check_reads(None, branch):
+            self.assertIs(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff), True)
+            self.assertIs(broker._surely_a_recipes_fix(bound, payload, 143, proposal), True)
+        for case in self.RECIPE_CHECK_READ_CASES:
+            with self.subTest(case=case), self._recipe_check_reads(case, branch):
+                self.assertIsNone(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff))
+                self.assertIs(broker._surely_a_recipes_fix(bound, payload, 143, proposal), False)
+
+    def test_practice_label_takes_back_a_carried_label_unread_when_the_recipe_check_could_not_read(self) -> None:
+        """The carried label comes off and `pending` goes on with no status read."""
+        self.addCleanup(self._restore_forge)
+        branch = "platform-agent/recipe-check-carried-label"
+        am_key = self._revocation_proposal(144, branch)
+        self._grant_green(144, am_key)
+        self.assertIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[144]["labels"])
+        self.forge.status_calls.clear()
+        self.forge.status_reads.clear()
+        ask_risk_rules = vcs_broker.VcsBroker._practice_risk_qualifies
+        self.forge.fail_status_reads = True
+        try:
+            with (
+                self._recipe_check_reads("base", branch),
+                mock.patch.object(
+                    vcs_broker.VcsBroker, "_practice_risk_qualifies", autospec=True, side_effect=ask_risk_rules
+                ) as risk_rules,
+            ):
+                res = self._practice(144)
+        finally:
+            self.forge.fail_status_reads = False
+        risk_rules.assert_not_called()
+        self.assertFalse(res["labelled"])
+        self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[144]["labels"])
+        self.assertEqual(self._automerge_posts(), ["pending"])
+        self.assertEqual(
+            self.forge.statuses[am_key],
+            ("pending", f"{vcs_broker.DM_STATUS_HELD_PREFIX}{vcs_broker.AUTOMERGE_NOT_REJUDGED_REASON}"),
+        )
+        self.assertNotIn(am_key, self.forge.status_reads)
+
+    def test_risk_label_takes_back_a_carried_label_when_the_recipe_check_could_not_read(self) -> None:
+        """The carried label comes off and `pending` goes on with the reason of the recipe check."""
+        self.addCleanup(self._restore_forge)
+        branch = "platform-agent/recipe-check-label-carried"
+        am_key = self._revocation_proposal(146, branch)
+        self._grant_green(146, am_key)
+        self.assertIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[146]["labels"])
+        broker = self._make_broker(switch="on")
+        with (
+            self._recipe_check_reads("base", branch),
+            mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True),
+        ):
+            res = self._risk_label(broker, 146)
+        self.assertFalse(res["labelled"])
+        self.assertEqual(res["reason"], self.RECIPE_CHECK_NOT_READ)
+        self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[146]["labels"])
+        self.assertEqual(
+            self.forge.statuses[am_key],
+            ("pending", f"{vcs_broker.DM_STATUS_HELD_PREFIX}{self.RECIPE_CHECK_NOT_READ}"),
+        )
+
+    def test_risk_label_gives_the_label_when_the_recipe_check_read_the_files_and_no_recipe_matches(self) -> None:
+        self.addCleanup(self._restore_forge)
+        branch = "platform-agent/recipe-check-no-match"
+        am_key = self._revocation_proposal(147, branch)
+        broker = self._make_broker(switch="on")
+        bound = broker._bind({})
+        payload = {"repository": "acme/infra", "number": 147}
+        diff = self.forge.proposal_view(None, "acme/infra", {"number": 147, "diff": True})["diff"]
+        with (
+            self._recipe_check_reads(None, branch, edit_kind="StatefulSet"),
+            mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True),
+        ):
+            self.assertIs(
+                broker._is_recognized_recipe_proposal(bound, payload, self.forge.proposals[147], diff), False
+            )
+            res = self._risk_label(broker, 147)
+        self.assertTrue(res["automerge_status_posted"])
+        self.assertEqual(self.forge.statuses[am_key][0], "success")
+
+    def test_the_track_record_line_is_removed_when_the_recipe_check_could_not_read(self) -> None:
+        branch = "platform-agent/recipe-check-track-record"
+        self._revocation_proposal(145, branch)
+        marker = vcs_broker.clean_merges.TRACK_RECORD_MARKER
+        self.forge.proposals[145]["body"] = f"Raise the floor.\n\n**Track record (scale-floor in this repo):** 3 merged {marker}\n"
+        reader = mock.Mock(return_value=(3, 0, 3))
+        broker = self._make_broker(switch="on")
+        broker._track_record_reader = reader
+        bound = broker._bind({})
+        payload = {"repository": "acme/infra", "number": 145}
+        proposal = dict(self.forge.proposals[145])
+        diff = self.forge.proposal_view(None, "acme/infra", {"number": 145, "diff": True})["diff"]
+        with (
+            self._recipe_check_reads("base", branch),
+            mock.patch.object(self.forge, "proposal_update", wraps=self.forge.proposal_update) as update,
+        ):
+            self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), (None, True))
+            broker._best_effort_track_record(bound, payload, proposal)
+        reader.assert_not_called()
+        update.assert_called_once_with(mock.ANY, "acme/infra", {"number": 145, "body": "Raise the floor.\n"})
+
+    @contextlib.contextmanager
+    def _recipe_check_file_shape(
+        self,
+        shape: str | None,
+        ref: str,
+        branch: str,
+        *,
+        edit_kind: str = "Deployment",
+        path: str = RECIPE_CHECK_EDITED_PATH,
+    ) -> Any:
+        """As `_recipe_check_reads` with each read succeeding, but the snapshot of the edited file `path` on
+        `ref` is packed again with the file in `shape`.
+
+        `shape` "symlink": the path is a symbolic link. "executable": the file has an executable bit.
+        "oversize": the file is one byte larger than `automerge_edit.MAX_FILE_BYTES`. "not-utf-8": its
+        bytes do not decode. None: the file is packed again as it is.
+        """
+        with self._recipe_check_reads(None, branch, edit_kind=edit_kind, path=path):
+            read_snapshot = vcs_broker.VcsBroker.snapshot
+
+            def snapshot(broker: vcs_broker.VcsBroker, payload: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+                snap = read_snapshot(broker, payload, *args, **kwargs)
+                if payload.get("ref") != ref or payload.get("paths") != [path]:
+                    return snap
+                with tarfile.open(fileobj=io.BytesIO(base64.b64decode(snap["archiveBase64"]))) as tar:
+                    member = next(m for m in tar.getmembers() if m.isreg())
+                    data = tar.extractfile(member).read()
+                info = tarfile.TarInfo(member.name)
+                info.mode = member.mode
+                if shape == "symlink":
+                    info.type, info.linkname, data = tarfile.SYMTYPE, "other.yaml", b""
+                elif shape == "executable":
+                    info.mode = member.mode | 0o100
+                elif shape == "oversize":
+                    data += b"#" * (vcs_broker.automerge_edit.MAX_FILE_BYTES + 1 - len(data))
+                elif shape == "not-utf-8":
+                    data += b"\xff\n"
+                info.size = len(data)
+                packed = io.BytesIO()
+                with tarfile.open(fileobj=packed, mode="w") as out:
+                    out.addfile(info, io.BytesIO(data))
+                return {**snap, "archiveBase64": base64.b64encode(packed.getvalue()).decode()}
+
+            with mock.patch.object(vcs_broker.VcsBroker, "snapshot", snapshot):
+                yield
+
+    def _the_recipe_check_answer_for_a_file_it_cannot_use(self, number: int, shape: str, why: str) -> None:
+        """On the base and on the head: the file reader names `why`, and the check answers as for a failed read."""
+        branch = f"platform-agent/recipe-check-file-{shape}"
+        self._revocation_proposal(number, branch)
+        broker = self._make_broker(switch="on")
+        bound = broker._bind({})
+        payload = {"repository": "acme/infra", "number": number}
+        proposal = self.forge.proposals[number]
+        diff = self.forge.proposal_view(None, "acme/infra", {"number": number, "diff": True})["diff"]
+        for ref in ("main", branch):
+            with self.subTest(ref=ref), self._recipe_check_file_shape(shape, ref, branch):
+                self.assertEqual(broker._base_file(payload, ref, self.RECIPE_CHECK_EDITED_PATH), (None, why, ""))
+                self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), (None, True))
+                self.assertIsNone(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff))
+
+    def test_the_recipe_check_answers_as_for_a_failed_read_when_the_path_is_not_one_regular_file(self) -> None:
+        self._the_recipe_check_answer_for_a_file_it_cannot_use(150, "symlink", "not one regular file")
+
+    def test_the_recipe_check_answers_as_for_a_failed_read_when_the_file_is_executable(self) -> None:
+        self._the_recipe_check_answer_for_a_file_it_cannot_use(151, "executable", "executable")
+
+    def test_the_recipe_check_answers_as_for_a_failed_read_when_the_file_is_larger_than_the_limit(self) -> None:
+        self._the_recipe_check_answer_for_a_file_it_cannot_use(
+            152, "oversize", f"larger than {vcs_broker.automerge_edit.MAX_FILE_BYTES} bytes"
+        )
+
+    def test_the_recipe_check_answers_as_for_a_failed_read_when_the_file_is_not_utf_8(self) -> None:
+        self._the_recipe_check_answer_for_a_file_it_cannot_use(153, "not-utf-8", "not UTF-8")
+
+    def test_the_recipe_check_answer_does_not_change_for_a_file_it_can_use(self) -> None:
+        """The control of the four tests above: the same repacked snapshot, with the file as it is."""
+        branch = "platform-agent/recipe-check-file-as-it-is"
+        self._revocation_proposal(154, branch)
+        broker = self._make_broker(switch="on")
+        bound = broker._bind({})
+        payload = {"repository": "acme/infra", "number": 154}
+        proposal = self.forge.proposals[154]
+        diff = self.forge.proposal_view(None, "acme/infra", {"number": 154, "diff": True})["diff"]
+        for ref in ("main", branch):
+            with self.subTest(ref=ref, recipe="matches"), self._recipe_check_file_shape(None, ref, branch):
+                self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), ("scale-floor", False))
+                self.assertIs(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff), True)
+            with (
+                self.subTest(ref=ref, recipe="no match"),
+                self._recipe_check_file_shape(None, ref, branch, edit_kind="StatefulSet"),
+            ):
+                self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), (None, False))
+                self.assertIs(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff), False)
+
+    RECIPE_CHECK_PATH_OUTSIDE_A_CLUSTER_TREE = ".kube-agents/automation.yaml"
+
+    def _recipe_check_outside_a_cluster_tree(self, number: int, branch: str) -> tuple[Any, ...]:
+        """A proposal that edits one file outside each cluster tree: `(broker, bound, payload, proposal, diff)`."""
+        path = self.RECIPE_CHECK_PATH_OUTSIDE_A_CLUSTER_TREE
+        self.assertIsNone(vcs_broker.automerge_edit.cluster_of(path))
+        sha = self._push_branch(branch, {path: (self.work / path).read_text(encoding="utf-8") + "# One more line.\n"})
+        self.forge.proposals[number] = {
+            "number": number,
+            "state": "open",
+            "author": "kube-agents-bot",
+            "source": branch,
+            "sourceRepo": "acme/infra",
+            "sourceRevision": sha,
+            "target": "main",
+            "labels": [],
+        }
+        broker = self._make_broker(switch="on")
+        diff = self.forge.proposal_view(None, "acme/infra", {"number": number, "diff": True})["diff"]
+        self.assertEqual(vcs_broker.automerge_edit.modified_file_from_diff(diff)[0], path)
+        return broker, broker._bind({}), {"repository": "acme/infra", "number": number}, self.forge.proposals[number], diff
+
+    def test_the_recipe_check_answer_is_no_recipe_for_a_file_it_cannot_use_outside_a_cluster_tree(self) -> None:
+        """No recipe matches a path outside a cluster tree: there the four shapes answer no recipe, on the base and on the head."""
+        path = self.RECIPE_CHECK_PATH_OUTSIDE_A_CLUSTER_TREE
+        branch = "platform-agent/recipe-check-file-outside-a-cluster-tree"
+        broker, bound, payload, proposal, diff = self._recipe_check_outside_a_cluster_tree(155, branch)
+        shapes = (
+            ("symlink", "not one regular file"),
+            ("executable", "executable"),
+            ("oversize", f"larger than {vcs_broker.automerge_edit.MAX_FILE_BYTES} bytes"),
+            ("not-utf-8", "not UTF-8"),
+        )
+        for shape, why in shapes:
+            for ref in ("main", branch):
+                with self.subTest(shape=shape, ref=ref), self._recipe_check_file_shape(shape, ref, branch, path=path):
+                    self.assertEqual(broker._base_file(payload, ref, path), (None, why, ""))
+                    self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), (None, False))
+                    self.assertIs(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff), False)
+
+    def test_the_recipe_check_answer_for_a_failed_read_is_the_same_outside_a_cluster_tree(self) -> None:
+        """A read that fails gets the answer of a failed read on each path, also where no recipe matches."""
+        path = self.RECIPE_CHECK_PATH_OUTSIDE_A_CLUSTER_TREE
+        branch = "platform-agent/recipe-check-read-fails-outside-a-cluster-tree"
+        broker, bound, payload, proposal, diff = self._recipe_check_outside_a_cluster_tree(156, branch)
+        for case, ref in (("base", "main"), ("head", branch)):
+            with self.subTest(case=case), self._recipe_check_reads(case, branch, path=path):
+                why = broker._base_file(payload, ref, path)[1]
+                self.assertTrue(why.startswith(vcs_broker.BASE_FILE_NOT_READ_PREFIX), why)
+                self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), (None, True))
+                self.assertIsNone(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff))
 
     def test_declared_environments_paths_and_multi_project_gke_lookup(self) -> None:
         """Repos using `envs/dev/**` or `apps/*/envs/dev/**` and multi-project `GKE_PROJECTS` fleets resolve cleanly."""

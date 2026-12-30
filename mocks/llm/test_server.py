@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import unittest
+import weakref
 from http import HTTPStatus
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -29,6 +30,7 @@ from mocks.llm.server import (
     MockLLMState,
     decide_response,
     make_handler,
+    make_sigterm_handler,
     split_reply,
     validate_payload,
 )
@@ -215,6 +217,32 @@ class TestRequestHandling(unittest.TestCase):
             "".join(frame["choices"][0]["delta"]["content"] for frame in frames),
             "Mock fleet status verified: all virtual clusters reachable and healthy.",
         )
+
+
+class _Referent:
+    """An object a weak reference can point at."""
+
+
+class TestSigtermHandler(unittest.TestCase):
+    def test_a_sigterm_taken_inside_a_weakref_callback_still_stops_the_server(self) -> None:
+        # Python runs a signal handler in the frame the main thread is in. When
+        # that frame is a weakref callback, an exception the handler raises is
+        # printed and dropped, so a handler that stops the server by raising
+        # leaves it running. The callback below puts the handler in that frame.
+        srv = ThreadingHTTPServer((LOOPBACK_HOST, 0), make_handler(MockLLMState(sse_delay_ms=0)))
+        thread = threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True
+        )
+        thread.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        on_sigterm = make_sigterm_handler(srv)
+        referent = _Referent()
+        ref = weakref.ref(referent, lambda _ref: on_sigterm(signal.SIGTERM, None))
+        del referent
+        self.assertIsNone(ref())
+        thread.join(STOP_DEADLINE_S)
+        self.assertFalse(thread.is_alive(), "serve_forever did not return after the SIGTERM handler ran")
 
 
 class TestProcess(unittest.TestCase):
