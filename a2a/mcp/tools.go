@@ -260,9 +260,21 @@ func writeReports(sb *strings.Builder, out TurnOutcome, token string) {
 	if out.ReportsEnd == reportsNotGathered {
 		return
 	}
-	if len(out.Reports) > 0 {
-		fmt.Fprintf(sb, "\nCard reports on this turn (%d), in the order they arrived:\n", len(out.Reports))
+	renderedAnswer := strings.TrimSpace(turnRenderedAnswerText(out))
+	uniqueReports := out.Reports
+	if renderedAnswer != "" && len(out.Reports) > 0 {
+		filtered := make([]EventFrame, 0, len(out.Reports))
 		for _, f := range out.Reports {
+			if strings.TrimSpace(f.Text) == renderedAnswer {
+				continue
+			}
+			filtered = append(filtered, f)
+		}
+		uniqueReports = filtered
+	}
+	if len(uniqueReports) > 0 {
+		fmt.Fprintf(sb, "\nCard reports on this turn (%d), in the order they arrived:\n", len(uniqueReports))
+		for _, f := range uniqueReports {
 			sb.WriteString("\n")
 			writeEventHead(sb, "Report from a card", f)
 			sb.WriteString(inertBlock(f.Text))
@@ -272,7 +284,7 @@ func writeReports(sb *strings.Builder, out TurnOutcome, token string) {
 	switch out.ReportsEnd {
 	case reportsRunning:
 		fmt.Fprintf(sb, "\nThe turn's tasks were still running when the wait ended, so the card reports shown are only those that "+
-			"had arrived by then (%d); %s.\n", len(out.Reports), later)
+			"had arrived by then (%d); %s.\n", len(uniqueReports), later)
 	case reportsNoCards:
 		fmt.Fprintf(sb, "\nThe turn's tasks ended, and the gateway's result for task %s said no cards were left pending, "+
 			"so gathering stopped at once; %s.\n", inerttext.Cell(out.Root.TaskID), later)
@@ -284,10 +296,14 @@ func writeReports(sb *strings.Builder, out TurnOutcome, token string) {
 		fmt.Fprintf(sb, "\nThe turn's tasks ended with no handoff or card subtask seen on them, and no result from the gateway "+
 			"had been heard yet, so gathering stopped at once; %s.\n", later)
 	case reportsQuiet:
-		if len(out.Reports) == 0 {
+		switch {
+		case len(out.Reports) == 0:
 			fmt.Fprintf(sb, "\n%s No card report came within %s of the end; a card's report can take minutes: %s.\n",
 				cardsLine(out), reportQuiet, later)
-		} else {
+		case len(uniqueReports) == 0:
+			fmt.Fprintf(sb, "\n%s The card report repeated the answer above; stopped gathering after %s with no new report; %s.\n",
+				cardsLine(out), reportQuiet, later)
+		default:
 			fmt.Fprintf(sb, "\n%s Stopped gathering after %s with no new report; %s.\n", cardsLine(out), reportQuiet, later)
 		}
 	case reportsWaitOver:
@@ -300,6 +316,19 @@ func writeReports(sb *strings.Builder, out TurnOutcome, token string) {
 			"so a report on this turn may be among them and is lost.\n",
 			maxEventsPerConversation, maxEventBytesPerConversation>>10, maxEventBytesTotal>>20)
 	}
+}
+
+func turnRenderedAnswerText(out TurnOutcome) string {
+	if out.ChainResult != nil {
+		return out.ChainResult.Text
+	}
+	if out.ChainPending {
+		return ""
+	}
+	if len(out.Followed) > 0 && out.AnswerFrom != nil && *out.AnswerFrom != out.Root && out.Answer != nil {
+		return taskResultText(out.Answer)
+	}
+	return taskResultText(out.Task)
 }
 
 // cardsLine says the turn's tasks ended, and what the gateway's result said

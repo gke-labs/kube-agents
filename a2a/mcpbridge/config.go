@@ -1242,10 +1242,17 @@ func (s *ConfigStore) MergeRemoteConversations(convs map[string]ConversationEntr
 			existing.HostConversationID != entry.HostConversationID ||
 			existing.ParentHostConversationID != entry.ParentHostConversationID ||
 			existing.SubagentRole != entry.SubagentRole ||
-			existing.DebugMode != entry.DebugMode {
+			existing.DebugMode != entry.DebugMode ||
+			(entry.Description != "" && existing.Description != entry.Description) {
 			if ok {
 				if entry.SessionWorkerID == "" && existing.SessionWorkerID != "" {
 					entry.SessionWorkerID = existing.SessionWorkerID
+				}
+				if entry.Description == "" && existing.Description != "" {
+					entry.Description = existing.Description
+				}
+				if entry.CreatedAt.IsZero() && !existing.CreatedAt.IsZero() {
+					entry.CreatedAt = existing.CreatedAt
 				}
 				entry.Disconnected = existing.Disconnected
 			}

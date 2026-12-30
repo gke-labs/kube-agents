@@ -130,7 +130,22 @@ func FormatBusStatusMarkdown(st BusStatus) string {
 		if st.AgentCards == nil {
 			sb.WriteString("_The agent cards could not be read; see Problems._\n")
 		} else if len(st.AgentCards) == 0 {
-			sb.WriteString("_No agent cards on DIRECTORY._\n")
+			var dirMsgs uint64
+			for _, s := range st.Streams {
+				if s.Name == streamDirectory {
+					dirMsgs = s.Messages
+					break
+				}
+			}
+			if dirMsgs > 0 {
+				unit := "entries"
+				if dirMsgs == 1 {
+					unit = "entry"
+				}
+				fmt.Fprintf(&sb, "_No agent cards on DIRECTORY (the stream holds %d tombstone/historical %s; @platform and /session workers run on TASKS rather than publishing DIRECTORY cards)._\n", dirMsgs, unit)
+			} else {
+				sb.WriteString("_No agent cards on DIRECTORY._\n")
+			}
 		} else {
 			names := make([]string, 0, len(st.AgentCards))
 			for n := range st.AgentCards {

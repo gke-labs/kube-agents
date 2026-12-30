@@ -30,17 +30,23 @@ const (
 	activityTruncatedTool   = "activity-budget"
 	activityStatusTruncated = "truncated"
 
-	maxThoughtSentenceLen = 90
-	maxThoughtTitleLen    = 80
-	maxCardTitleLen       = 72
-	maxStepTitleLen       = 96
-	maxActivityCmdLen     = 180
-	maxActivityDetailLen  = 200
-	maxActivityErrLen     = 140
-	maxActivityErrTypeLen = 32
-	maxAnswerPreviewLen   = 400
-	maxWaitProgressLen    = 88
-	maxTableCardTitleLen  = 60
+	maxThoughtSentenceLen   = 90
+	maxThoughtTitleLen      = 80
+	maxCardTitleLen         = 72
+	maxStepTitleLen         = 96
+	maxActivityCmdLen       = 180
+	maxActivityDetailLen    = 200
+	maxActivityErrLen       = 140
+	maxActivityErrTypeLen   = 32
+	maxAnswerPreviewLen     = 400
+	maxWaitProgressLen      = 88
+	maxTableCardTitleLen    = 60
+	truncateWordSnapWindow  = 16
+	truncateWordSnapDivisor = 2
+	boldMarker              = "**"
+	italicMarker            = "*"
+	trimSpaceTabCutset      = " \t"
+	evenMarkerModulo        = 2
 )
 
 var (
@@ -498,7 +504,7 @@ func summarizeThoughtTitle(thought string) string {
 		}
 		return clean[:i+1]
 	}
-	return truncateInlineText(clean, maxThoughtTitleLen)
+	return truncateMarkdownInlineText(clean, maxThoughtTitleLen)
 }
 
 func isAbbrevPeriod(prefix string) bool {
@@ -588,7 +594,52 @@ func truncateInlineText(s string, maxLen int) string {
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return strings.TrimSpace(s[:cut]) + ellipsisText
+	// If cutting mid-word/extension (e.g. ".jso" of ".json"), prefer the nearest prior
+	// whitespace boundary when it is close enough to keep most of the text.
+	if cut < len(s) && !unicode.IsSpace(rune(s[cut])) && cut >= truncateWordSnapWindow {
+		if sp := strings.LastIndexByte(s[:cut], ' '); sp > 0 && cut-sp <= truncateWordSnapWindow && sp >= cut/truncateWordSnapDivisor {
+			cut = sp
+		}
+	}
+	prefix := strings.TrimSpace(s[:cut])
+	return prefix + ellipsisText
+}
+
+// truncateMarkdownInlineText truncates markdown prose cleanly and trims any
+// dangling unpaired bold markers introduced by the cut. Inline code callers
+// use truncateInlineText instead so globs (**/*.yaml) and operators (2 ** 10)
+// are never modified.
+func truncateMarkdownInlineText(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	truncated := truncateInlineText(s, maxLen)
+	if !strings.HasSuffix(truncated, ellipsisText) {
+		return truncated
+	}
+	prefix := strings.TrimSuffix(truncated, ellipsisText)
+	return trimUnbalancedBold(prefix) + ellipsisText
+}
+
+// trimUnbalancedBold removes a trailing unpaired "**" (or stray trailing "*") left after
+// truncating bold markdown so callers never render dangling bold markers.
+func trimUnbalancedBold(s string) string {
+	s = strings.TrimRight(s, trimSpaceTabCutset)
+	if strings.Count(s, boldMarker)%evenMarkerModulo == 1 {
+		if idx := strings.LastIndex(s, boldMarker); idx >= 0 {
+			s = strings.TrimRight(s[:idx]+s[idx+len(boldMarker):], trimSpaceTabCutset)
+		}
+	}
+	if strings.HasSuffix(s, italicMarker) && !strings.HasSuffix(s, boldMarker) && strings.Count(s, italicMarker)%evenMarkerModulo == 1 {
+		s = strings.TrimRight(s[:len(s)-1], trimSpaceTabCutset)
+	}
+	return s
+}
+
+// stripOuterBold removes bold markers from a step title before the caller wraps
+// it in "**...**", preventing nested "****Title**" or "**Checking **prod****" glitches.
+func stripOuterBold(s string) string {
+	return strings.TrimSpace(strings.ReplaceAll(strings.TrimSpace(s), boldMarker, ""))
 }
 
 func canonicalStepAgent(agent, convAlias string) string {
@@ -633,7 +684,7 @@ func humanizeStepTitle(d StepDetail) string {
 		if cardID != "" {
 			prefix = fmt.Sprintf("Kanban Card #%s", cardID)
 		}
-		shortTitle := truncateInlineText(cardTitle, maxCardTitleLen)
+		shortTitle := truncateMarkdownInlineText(cardTitle, maxCardTitleLen)
 		switch status {
 		case "done", "completed":
 			if verdict != "" {
@@ -657,7 +708,7 @@ func humanizeStepTitle(d StepDetail) string {
 		}
 	}
 	if title != "" && !isBareToolName(title) {
-		return truncateInlineText(title, maxStepTitleLen)
+		return truncateMarkdownInlineText(title, maxStepTitleLen)
 	}
 	if len(d.Activities) > 0 {
 		act := d.Activities[0]
@@ -669,7 +720,7 @@ func humanizeStepTitle(d StepDetail) string {
 			actTitle = collapseInlineWhitespace(act.Summary)
 		}
 		if actTitle != "" && !isBareToolName(actTitle) {
-			return truncateInlineText(actTitle, maxStepTitleLen)
+			return truncateMarkdownInlineText(actTitle, maxStepTitleLen)
 		}
 		if tool := collapseInlineWhitespace(act.Tool); tool != "" {
 			return fmt.Sprintf("Running %s", tool)
@@ -744,7 +795,7 @@ func describeActivityForMarkdown(act ActivityItem) string {
 	}
 
 	if detail != "" && detail != summary && detail != cmd {
-		parts = append(parts, truncateInlineText(detail, maxActivityDetailLen))
+		parts = append(parts, truncateMarkdownInlineText(detail, maxActivityDetailLen))
 	}
 	if act.DurationMs > 0 {
 		parts = append(parts, fmt.Sprintf("*(%dms)*", act.DurationMs))
@@ -780,7 +831,7 @@ func FormatStepDetailMarkdown(d StepDetail) string {
 func FormatStepDetailMarkdownWithOptions(d StepDetail, includeHeader bool) string {
 	var sb strings.Builder
 	if includeHeader {
-		fmt.Fprintf(&sb, "**%s**\n\n", humanizeStepTitle(d))
+		fmt.Fprintf(&sb, "**%s**\n\n", stripOuterBold(humanizeStepTitle(d)))
 	}
 
 	fmt.Fprintf(&sb, "- **Agent**: %s\n", formatAgentBadge(d.Agent))
@@ -911,7 +962,7 @@ func FormatTurnCustomToolEnvelope(stepOut TurnStepOutcome) (title, markdown, res
 			}
 			title = fmt.Sprintf("Task %s (%s)", out.Root, state)
 			if answerText != "" && !out.ChainPending {
-				markdown = truncateInlineText(collapseInlineWhitespace(answerText), maxAnswerPreviewLen)
+				markdown = truncateMarkdownInlineText(collapseInlineWhitespace(answerText), maxAnswerPreviewLen)
 			} else {
 				markdown = fmt.Sprintf("- **Agent**: %s\n- **Status**: `%s`", formatAgentBadge(activeAgent), state)
 			}
@@ -920,7 +971,7 @@ func FormatTurnCustomToolEnvelope(stepOut TurnStepOutcome) (title, markdown, res
 		waitTitle := strings.TrimSpace(stepOut.WaitStepTitle)
 		if waitTitle == "" {
 			if progressText != "" {
-				waitTitle = truncateInlineText(collapseInlineWhitespace(lastLine(progressText)), maxWaitProgressLen)
+				waitTitle = truncateMarkdownInlineText(collapseInlineWhitespace(lastLine(progressText)), maxWaitProgressLen)
 			} else if totalSteps > 0 && (activeTask != nil || activeRef == out.Root) {
 				waitTitle = humanizeStepTitle(details[totalSteps-1])
 			} else {
