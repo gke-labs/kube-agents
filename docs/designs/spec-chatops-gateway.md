@@ -1016,7 +1016,7 @@ run (a scheduled run whose bound trigger names a script, which its record entry 
 and one whose script the child profile's card doesn't list (`delegation.unknown-script`). It also refuses one whose
 target names no cluster (`delegation.script-target`), since the dispatcher runs a child script only on a cluster. A child
 written for one parent's script is taken only from that parent's run (`delegation.script-child-parent`): the gateway's
-`scriptChildParents` table, code and not chart config so no install widens it, gives `helpers-cluster`'s `stall-scan`
+`scriptChildParents` table, code and not chart config so no chart value widens it, gives `helpers-cluster`'s `stall-scan`
 the one parent `helpers`' `stall-watch` (#10730), read from the run's record (its profile and its trigger's script). The
 dispatcher also needs its Job runner and a Job template at `read`, which the card doesn't show. When the install runs Job
 mode, the operator renders a template at each live tier with an identity of a profile it admits, unless the profile's

@@ -582,8 +582,7 @@ type scriptRef struct{ profile, script string }
 // both at submit, and neither comes from the worker. A child it doesn't name
 // is held to the other rules alone.
 //
-// It's code, not chart or profile config, so that no install's values can
-// widen it: a profile's spec.scripts says what a child may run, and this
+// It's code, not chart config, so that no chart value can widen it: a profile's spec.scripts says what a child may run, and this
 // says who may start the children written to answer one parent alone.
 //
 // helpers-cluster's stall-scan is the stall watch's per-cluster child: it

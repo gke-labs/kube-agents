@@ -2308,7 +2308,7 @@ without `spec.scriptsOnly`. Its allowlist is the stall watch's `stall-scan` chil
 the `helpers` profile's `stall-watch` entry; no built-in schedule runs that parent yet.
 The gateway takes a `stall-scan` child only from that `stall-watch` run and refuses it
 from any other parent (`delegation.script-child-parent`). That rule is in the gateway's
-code (`scriptChildParents`), not a value, so no install can widen it.
+code (`scriptChildParents`), not a chart value, so no value widens it.
 At `read` the dispatcher runs only a script child, in Job mode, on a cluster target
 (#8282). As a `scriptsOnly` profile it gets no warm pool. Its `concurrency` (10)
 lets a round of a helper's children run side by side, but the install's

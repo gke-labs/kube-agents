@@ -3227,7 +3227,7 @@ profiles:
   # same worker-image file as the helpers profile's stall-watch entry; no
   # built-in schedule runs that parent yet. The gateway takes a stall-scan
   # child only from that stall-watch run (its scriptChildParents, in code so
-  # no value widens it). At read the dispatcher runs only
+  # no chart value widens it). At read the dispatcher runs only
   # a script child, in Job mode, on a cluster target (#8282).
   # Tool images mounted on this profile alone (leeway, #5622) assume every
   # task here is a helper script run; revisit that before it takes any other
