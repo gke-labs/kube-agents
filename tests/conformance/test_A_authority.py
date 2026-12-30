@@ -12374,18 +12374,20 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
                      'case profile == "":\n\t\treturn projectRecallNoProfile',
                      "case profile != planner:\n\t\treturn projectRecallNotPlanner",
                      "case !credential:\n\t\treturn projectRecallNoCredential",
+                     "case changeRequested:\n\t\treturn projectRecallChangeRequested",
                      "case scheduledChild:\n\t\treturn projectRecallBelowSchedule\n\t}\n\treturn \"\""):
             self.assertIn(line, rule)
         self.assertNotIn("EqualFold", rule)
         # The route's profile, the gateway's own, and the grant it minted.
         # A child below a schedule asks nothing; a schedule's own run is its
-        # chain's root and asks.
+        # chain's root and asks. A task whose change a person requested asks
+        # nothing: a turn passes the task's own value, and a run passes none.
         gw = (h.REPO_ROOT / "a2a/gateway/gateway.go").read_text()
-        self.assertIn("g.projectRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild())", gw)
+        self.assertIn("g.projectRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild(), ts.ChangeRequested)", gw)
         self.assertIn('return ts.ParentTaskID != "" && (ts.Scheduled || ts.ScheduledRun != "")',
                       self._go_body(gw, "func (ts taskStart) scheduledChild("))
         trig = (h.REPO_ROOT / "a2a/gateway/trigger_ingress.go").read_text()
-        self.assertIn("g.projectRecallParts(ctx, taskID, run.CorrelationID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil, false)", trig)
+        self.assertIn("g.projectRecallParts(ctx, taskID, run.CorrelationID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil, false, false)", trig)
         # Nothing else in the gateway asks.
         callers = [p.name for p in (h.REPO_ROOT / "a2a/gateway").glob("*.go")
                    if not p.name.endswith("_test.go") and "memory.RequestProjectQuery(" in p.read_text()]
