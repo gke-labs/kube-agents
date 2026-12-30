@@ -392,7 +392,7 @@ func TestASessionPodStartsWithThePeopleItsPrimerReplays(t *testing.T) {
 			{ID: "task-now", Addressee: "chat-otter-seed", Request: "hello"},
 		},
 	}
-	r.g.ensureSessionPod(ctx, rec, "task-now", 0)
+	r.g.ensureSessionPod(ctx, rec, "task-now", 0, false)
 	authors, _, _ := rec.sessionAuthorsOf()
 	found := false
 	for _, a := range authors {

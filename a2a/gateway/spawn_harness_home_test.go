@@ -27,7 +27,7 @@ func TestSpawnedPodLeavesTheHarnessHomeToTheImage(t *testing.T) {
 			CredentialProxyURL: "http://agent-credential-proxy.test-ns.svc.cluster.local:8765"}
 		s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 		rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-h", BusSession: "chat-otter-h0me", Addressee: "chat-otter-h0me"}
-		if _, err := s.Spawn(context.Background(), rec, "task-h", "", 1); err != nil {
+		if _, err := s.Spawn(context.Background(), rec, "task-h", "", 1, view); err != nil {
 			t.Fatal(err)
 		}
 		pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-h0me", metav1.GetOptions{})

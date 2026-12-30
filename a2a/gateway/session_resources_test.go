@@ -76,7 +76,7 @@ func TestASpawnedSessionPodRequestsTheConfiguredResources(t *testing.T) {
 		cfg.TaskDeadline, cfg.NATSURL = 15*time.Minute, "nats://bus:4222"
 		s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 		rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-9", BusSession: "chat-otter-1a2b", Addressee: "chat-otter-1a2b"}
-		if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1); err != nil {
+		if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1, false); err != nil {
 			t.Fatal(err)
 		}
 		pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-1a2b", metav1.GetOptions{})

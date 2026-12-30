@@ -37,7 +37,7 @@ func TestSessionPodsMountATmpfsForTheTurnCredential(t *testing.T) {
 				}
 			} else {
 				rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-9", BusSession: name, Addressee: name}
-				if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1); err != nil {
+				if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1, tc.view); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -1743,26 +1743,37 @@ func (g *Gateway) startWake(ctx context.Context, rec *SessionRecord, child, pare
 	if authority.Via != nil {
 		authority.Via.Delegate = mayDelegate
 	}
-	if !g.reuseLivePod(ctx, rec) {
+	inherited, inheritedUnknown, inheritedSince := rec.sessionAuthorsOf()
+	wakeExtra := append(slices.Clone(inherited), steered.SteerAuthors...)
+	wakeExtraUnknown := inheritedUnknown || steered.SteerAuthorsOverflow
+	wakeLiveView := g.clusterViewAllowedForTurn(rec, *parent.Requester, steered.SteerAuthors, steered.SteerAuthorsOverflow, false)
+	wakeFreshView := g.clusterViewAllowedForTurn(rec, *parent.Requester, wakeExtra, wakeExtraUnknown, true)
+	if !g.reuseLivePod(ctx, rec, g.liveReuseClusterView(rec, wakeLiveView, wakeFreshView)) {
 		// Otherwise the wake's pod is a fresh incarnation. It reads the
 		// transcript primer like any other, and its text also carries the
 		// child's result, and the child's ask was written by the parent's
 		// incarnation. So the wake's incarnation starts from the parent's
 		// set, taken before freshIncarnation rotates it away.
-		inherited, inheritedUnknown, inheritedSince := rec.sessionAuthorsOf()
 		// And the parent incarnation's tier stamp (SessionTier), which the
-		// wake keeps rather than stamps: it continues that turn, at its tier.
+		// wake keeps rather than stamps when the fresh pod still carries the
+		// cluster view: it continues that turn, at its tier. A fresh wake pod
+		// without the cluster view carries no tier-scoped access, so under
+		// TierIdentity it is stamped uncredentialed (matching
+		// sessionTurnStamp(requester, false)) so the next human turn can
+		// reuse it instead of retiring it.
 		stamped := rec.SessionTierFor != "" && rec.SessionTierFor == rec.BusSession
 		inheritedTier := rec.SessionTier
 		// The cap holds and the previous pod is retired here; a refusal
 		// has posted the standard notice, and the child's result stands
 		// as relayed.
-		if !g.freshIncarnation(ctx, rec) {
+		if !g.freshIncarnation(ctx, rec, wakeFreshView) {
 			log.Info("no wake: the session could not be started")
 			return false, "the session could not be started"
 		}
 		rec.seedSessionAuthors(inherited, inheritedUnknown, inheritedSince)
-		if stamped {
+		if g.cfg.TierIdentity && !wakeFreshView {
+			rec.SessionTier, rec.SessionTierFor = sessionTierUncredentialed, rec.BusSession
+		} else if stamped {
 			rec.SessionTier, rec.SessionTierFor = inheritedTier, rec.BusSession
 		}
 	}

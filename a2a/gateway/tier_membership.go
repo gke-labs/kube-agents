@@ -215,12 +215,12 @@ func (g *Gateway) tierFor(authors []TaskRequester, unknown bool) (capability.Tie
 // it has no tier to match: it stands as sessionTierUncredentialed, so it
 // doesn't run on a pod a tier's turns left state on, and a tier's turn
 // doesn't run on a pod it left state on.
-func (g *Gateway) sessionPodTierFits(rec *SessionRecord, requester TaskRequester) bool {
+func (g *Gateway) sessionPodTierFits(rec *SessionRecord, requester TaskRequester, clusterView bool) bool {
 	if !g.cfg.TierIdentity {
 		return true
 	}
 	return rec.BusSession != "" && rec.SessionTierFor == rec.BusSession &&
-		rec.SessionTier == g.sessionTurnStamp(requester, g.credentialsSessionTurn(taskStart{Requester: requester}, true))
+		rec.SessionTier == g.sessionTurnStamp(requester, clusterView && g.credentialsSessionTurn(taskStart{Requester: requester}, true))
 }
 
 // sessionTierUncredentialed is the stamp a turn without a session turn
@@ -255,13 +255,13 @@ func (g *Gateway) stampSessionTier(rec *SessionRecord, requester TaskRequester, 
 // pod's own authors when it is reused, and, for a fresh pod, every author
 // still on the record, as delegateAuthors reads them once a new incarnation
 // has replaced the current one. It changes nothing.
-func (g *Gateway) sessionTierRefusalAhead(rec *SessionRecord, requester TaskRequester, fresh bool) string {
+func (g *Gateway) sessionTierRefusalAhead(rec *SessionRecord, requester TaskRequester, fresh, clusterView bool) string {
 	if fresh {
 		next := *rec
 		next.BusSession = ""
 		rec = &next
 	}
-	return g.sessionTierRefusal(rec, taskStart{Requester: requester}, true)
+	return g.sessionTierRefusal(rec, taskStart{Requester: requester}, true, clusterView)
 }
 
 // sessionTierRefusal is the notice that refuses a person's own turn on a
@@ -276,8 +276,8 @@ func (g *Gateway) sessionTierRefusalAhead(rec *SessionRecord, requester TaskRequ
 // author's tier, as before. Only a turn that carries a session turn
 // credential is held to it (mintsSessionTurnCredential): a turn without
 // one is handed no tier-scoped access.
-func (g *Gateway) sessionTierRefusal(rec *SessionRecord, ts taskStart, ownSession bool) string {
-	if !g.cfg.TierIdentity || !g.mintsSessionTurnCredential(ts, ownSession) {
+func (g *Gateway) sessionTierRefusal(rec *SessionRecord, ts taskStart, ownSession, clusterView bool) string {
+	if !g.cfg.TierIdentity || !clusterView || !g.mintsSessionTurnCredential(ts, ownSession) {
 		return ""
 	}
 	authors, unknown, _ := delegateAuthors(rec, ts.Requester)
