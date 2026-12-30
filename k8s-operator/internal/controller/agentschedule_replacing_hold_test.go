@@ -2,11 +2,9 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 
-	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
@@ -15,21 +13,16 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// yieldBuiltin renders the yield list as the PlatformAgent reconciler does
-// with Off in effect, listing names as the built-in rows Hermes cron stands
-// down for. controlled false leaves out the PlatformAgent's controller
-// reference.
+// yieldBuiltin renders the yield list with the PlatformAgent reconciler's
+// own writer (hermesCronYieldConfigMap), listing names as the built-in rows
+// Hermes cron stands down for, so the hold reads what the writer writes.
+// controlled false leaves out the PlatformAgent's controller reference.
 func yieldBuiltin(t *testing.T, f *scheduleFixture, controlled bool, names ...string) {
 	t.Helper()
 	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: "kubeagents-system", UID: "agent-uid"}}
-	doc := map[string]any{"version": 2, "yield": names, "mark": names, "profiles": map[string]any{}}
-	raw, err := json.Marshal(doc)
+	cm, err := hermesCronYieldConfigMap(agent, names, nil, nil)
 	if err != nil {
 		t.Fatal(err)
-	}
-	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: hermesCronYieldConfigMapName(agent), Namespace: agent.Namespace},
-		Data:       map[string]string{hermesCronYieldKey: string(raw) + "\n"},
 	}
 	if controlled {
 		cm.OwnerReferences = []metav1.OwnerReference{{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent",

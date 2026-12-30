@@ -782,13 +782,13 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 			// In effect, then an override: the agent image may not skip the
 			// list at all. Empty the list, so no job runs nowhere: every job
 			// runs on Hermes cron (a job a mark holds off is lifted by a
-			// readable empty list), and each that yielded also runs as its
-			// built-in AgentSchedule, which nothing suspends. That double run
-			// is the visible way to fail. The switch stays on, degraded,
-			// until the image is the operator's again.
+			// readable empty list), and each that yielded is held on its
+			// built-in AgentSchedule (Submitted False, HermesStillRunning,
+			// replacingBuiltinYielded), so none runs twice. The switch stays
+			// on, degraded, until the image is the operator's again.
 			v.status, v.reason, v.yield = metav1.ConditionFalse, reasonHermesCronImagesOverridden, nil
 			migrated.clear()
-			v.message = imageWhy + ", so no job yields: every job runs on Hermes cron, and each that yielded also runs as its built-in AgentSchedule, until the agent image is the one this operator ships"
+			v.message = imageWhy + ", so no job yields: every job runs on Hermes cron, and its built-in AgentSchedule holds its runs, until the agent image is the one this operator ships"
 		}
 		if v.inEffect && st.OffSinceGeneration == 0 {
 			st.OffSinceGeneration = agent.Generation
@@ -801,8 +801,8 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		yield, profiles = v.yield, migrated.yield
 		if v.inEffect {
 			// The agent's own count, for remaining below, and whether it can
-			// read the list it mounts: if not, nothing yields there, and a job
-			// whose replacement runs runs twice.
+			// read the list it mounts: if not, nothing yields there, so every
+			// job runs on Hermes cron and its replacement is held.
 			var why string
 			gauge, why = r.hermesCronGaugeOf(ctx, agent)
 			if gauge == nil {
@@ -814,7 +814,7 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 				v.status, v.reason = metav1.ConditionFalse, reasonHermesCronYieldUnreadable
 				v.message = "the agent can't read the yield list it mounts, so no job yields there"
 				if len(v.yield) > 0 {
-					v.message += " and a job whose built-in AgentSchedule runs may run on Hermes cron too; it should yield: " + namedList(v.yield)
+					v.message += ", and a job whose built-in AgentSchedule would run stays on Hermes cron, its AgentSchedule holding its runs; it should yield: " + namedList(v.yield)
 				}
 				if len(lost) > 0 {
 					v.message += "; and these replacing AgentSchedules are missing or suspended: " + namedList(lost)
