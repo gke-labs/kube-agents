@@ -4,12 +4,17 @@ set -euo pipefail
 CASE_ID="${1:?usage: run-kind-case.sh <case-id>}"
 OUT_DIR="${EVAL_OUT_DIR:-/out}"
 CLUSTER="kube-agents-eval"
+readonly KIND_HOST_PROJECT="kind"
+readonly KIND_HOST_LOCATION="kind"
 CTX="kind-${CLUSTER}"
 NS="kubeagents-system"
 mkdir -p "${OUT_DIR}/logs"
 
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 export AGENT_CLUSTER_CONTEXT="${CTX}"
+export AGENT_CLUSTER_NAME="${CLUSTER}"
+export AGENT_CLUSTER_PROJECT="${KIND_HOST_PROJECT}"
+export AGENT_CLUSTER_LOCATION="${KIND_HOST_LOCATION}"
 export AGENT_TRANSPORT="${AGENT_TRANSPORT:-inject}"
 PLATFORM_AGENT_TOKEN="$(kubectl --context "${CTX}" -n "${NS}" get secret platform-agent-secrets -o go-template='{{index .data "API_SERVER_KEY" | base64decode}}')"
 export PLATFORM_AGENT_TOKEN
