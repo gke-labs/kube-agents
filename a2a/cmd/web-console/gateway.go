@@ -10,6 +10,8 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -53,7 +55,56 @@ const (
 	envGatewaySignOutURL = "GATEWAY_SIGN_OUT_URL"
 	// gatewaySignOutURLMax is the chart schema's limit.
 	gatewaySignOutURLMax = 2048
+
+	// envGatewayAdminSubjects carries webConsole.gateway.adminSubjects as a
+	// JSON list of verified token subjects permitted to call mutating
+	// configuration routes over the ingress gateway. JSON rather than a
+	// separated list: a subject may hold a comma (an X.509 or LDAP name).
+	envGatewayAdminSubjects = "GATEWAY_ADMIN_SUBJECTS"
+	// gatewayAdminSubjectsSetting is the setting's name in a refusal and a
+	// log line.
+	gatewayAdminSubjectsSetting = "webConsole.gateway.adminSubjects"
+	// gatewayAdminRefusalDetail answers a configuration route on a listed
+	// host that requireAdminOnGateway refuses, naming both settings.
+	gatewayAdminRefusalDetail = "Configuration changes through the ingress gateway need " + identityTokenSetting +
+		" and the signed-in subject listed in " + gatewayAdminSubjectsSetting + "."
+	// gatewayAdminRefusalCode is the refusal's error code.
+	gatewayAdminRefusalCode = "admin_required"
 )
+
+type subjectContextKeyType struct{}
+
+var subjectContextKey = subjectContextKeyType{}
+
+func withRequestSubject(ctx context.Context, subject string) context.Context {
+	return context.WithValue(ctx, subjectContextKey, subject)
+}
+
+func requestSubject(ctx context.Context) string {
+	s, _ := ctx.Value(subjectContextKey).(string)
+	return s
+}
+
+func parseGatewayAdminSubjects(raw string) (map[string]bool, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var entries []string
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		return nil, fmt.Errorf("%s is not a JSON list of subjects: %w", envGatewayAdminSubjects, err)
+	}
+	admins := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		if entry == "" {
+			return nil, fmt.Errorf("%s holds an empty subject", envGatewayAdminSubjects)
+		}
+		admins[entry] = true
+	}
+	if len(admins) == 0 {
+		return nil, nil
+	}
+	return admins, nil
+}
 
 // gatewayHostPattern is one exact host name: lowercase DNS labels, no scheme,
 // no path, no wildcard, no trailing dot, no port.
@@ -207,6 +258,7 @@ func (s *server) serveGateway(w http.ResponseWriter, r *http.Request, next http.
 				s.refuseIdentity(w, r, err)
 				return
 			}
+			r = r.WithContext(withRequestSubject(r.Context(), subject))
 		}
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
@@ -222,6 +274,33 @@ func (s *server) serveGateway(w http.ResponseWriter, r *http.Request, next http.
 			"The web console answers on localhost through kubectl port-forward, and through the ingress gateway on: "+
 				strings.Join(s.gatewayHostList(), ", ")+".")
 	}
+}
+
+// requireAdminOnGateway enforces per-user authorization and audit logging on
+// mutating configuration routes when reached through a listed ingress gateway
+// host. Localhost port-forward requests bypass this check.
+func (s *server) requireAdminOnGateway(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.listedHost(r.Host) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		subject := requestSubject(r.Context())
+		switch {
+		case s.identity == nil:
+			s.refuseGateway(w, r, gatewayAdminRefusalCode, "missing", identityTokenSetting, gatewayAdminRefusalDetail)
+			return
+		case len(s.cfg.GatewayAdminSubjects) == 0:
+			s.refuseGateway(w, r, gatewayAdminRefusalCode, "missing", gatewayAdminSubjectsSetting, gatewayAdminRefusalDetail)
+			return
+		case subject == "" || !s.cfg.GatewayAdminSubjects[subject]:
+			s.refuseGateway(w, r, gatewayAdminRefusalCode, "subject", subject, gatewayAdminRefusalDetail)
+			return
+		}
+		log.Printf(logPrefix+"gateway mutation method=%s path=%q host=%q peer=%s subject=%q", // #nosec G706 -- method is a token net/http parsed, peer is parsed remote address, and all other values are %q-quoted
+			r.Method, r.URL.Path, strings.ToLower(r.Host), peerHost(r.RemoteAddr), bounded(subject))
+		next.ServeHTTP(w, r)
+	})
 }
 
 // refuseGateway answers 403 and logs the refusal with the refused value,

@@ -90,7 +90,7 @@ func TestADoorTurnTakesTheResultThatAnswersItsFrame(t *testing.T) {
 	})
 	d := testDoor(t, s.ClientURL())
 	var lines []string
-	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "how is the fleet", "Bearer tok", func(l string) { lines = append(lines, l) }, nil)
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "how is the fleet", "Bearer tok", func(l string) { lines = append(lines, l) }, nil, nil)
 	if err != nil || reply != "the fleet is green" {
 		t.Fatalf("turn = %q, %v", reply, err)
 	}
@@ -105,7 +105,7 @@ func TestADoorTurnTakesTheResultThatAnswersItsFrame(t *testing.T) {
 		t.Fatalf("status lines = %q", lines)
 	}
 	// Each turn names a new reply subject.
-	if _, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "again", "", func(string) {}, nil); err != nil {
+	if _, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "again", "", func(string) {}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if (*got)[1].ReplySubject == in.ReplySubject || (*got)[1].MessageID == in.MessageID {
@@ -125,7 +125,7 @@ func TestADoorTurnThatFiledCardsWaitsForTheReport(t *testing.T) {
 		}
 	})
 	d := testDoor(t, s.ClientURL())
-	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "audit the fleet", "", func(string) {}, nil)
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "audit the fleet", "", func(string) {}, nil, nil)
 	if err != nil || reply != "the cards' report" {
 		t.Fatalf("turn = %q, %v", reply, err)
 	}
@@ -162,7 +162,7 @@ func TestADoorTurnTakesACardReportThatCameBeforeItsResult(t *testing.T) {
 	first, cancelFirst := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelFirst()
 	var lines []string
-	reply, err := d.turn(first, "0123456789abcdef0123456789abcdef", "report first", "", func(l string) { lines = append(lines, l) }, nil)
+	reply, err := d.turn(first, "0123456789abcdef0123456789abcdef", "report first", "", func(l string) { lines = append(lines, l) }, nil, nil)
 	if err != nil || reply != "the cards' report" {
 		t.Fatalf("turn = %q, %v; want the report heard before the result, at once", reply, err)
 	}
@@ -172,7 +172,7 @@ func TestADoorTurnTakesACardReportThatCameBeforeItsResult(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	reply, err = d.turn(ctx, "0123456789abcdef0123456789abcdef", "someone else's report first", "", func(string) {}, nil)
+	reply, err = d.turn(ctx, "0123456789abcdef0123456789abcdef", "someone else's report first", "", func(string) {}, nil, nil)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("turn = %q, %v; want it to keep waiting for its own report", reply, err)
 	}
@@ -184,7 +184,7 @@ func TestADoorTurnToASilentGatewayEndsWithAClearError(t *testing.T) {
 	s := startDoorServer(t)
 	d := testDoor(t, s.ClientURL())
 	start := time.Now()
-	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil)
+	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil, nil)
 	if !errors.Is(err, errConsoleDoorSilent) {
 		t.Fatalf("err = %v, want errConsoleDoorSilent", err)
 	}
@@ -205,7 +205,7 @@ func TestADoorTurnWhoseConnectionClosesIsNotASilentGateway(t *testing.T) {
 		d.nc.Close()
 	}()
 	start := time.Now()
-	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil)
+	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil, nil)
 	if err == nil || errors.Is(err, errConsoleDoorSilent) {
 		t.Fatalf("err = %v, want the connection's own error, not errConsoleDoorSilent", err)
 	}
@@ -311,7 +311,7 @@ func TestADoorTurnEndsOnItsRefusalOrNotice(t *testing.T) {
 	})
 	d := testDoor(t, s.ClientURL())
 	var lines []string
-	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "refuse me", "", func(l string) { lines = append(lines, l) }, nil)
+	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "refuse me", "", func(l string) { lines = append(lines, l) }, nil, nil)
 	var refused *consoleDoorRefused
 	if !errors.As(err, &refused) || refused.notice != "This conversation belongs to someone else." || doorErrorCode(err) != "turn_refused" {
 		t.Fatalf("err = %v, want the refusal with its notice", err)
@@ -319,11 +319,11 @@ func TestADoorTurnEndsOnItsRefusalOrNotice(t *testing.T) {
 	if len(lines) != 0 {
 		t.Fatalf("another turn's line was shown as progress: %q", lines)
 	}
-	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "stop", "", func(string) {}, nil)
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "stop", "", func(string) {}, nil, nil)
 	if err != nil || reply != "Stopped." {
 		t.Fatalf("turn = %q, %v", reply, err)
 	}
-	reply, err = d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "any update?", "", func(string) {}, nil)
+	reply, err = d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "any update?", "", func(string) {}, nil, nil)
 	if err != nil || reply != "🤷 nothing is running" {
 		t.Fatalf("a text-less turn end: turn = %q, %v; want the notice before it", reply, err)
 	}
@@ -355,7 +355,7 @@ func TestAQuietDoorTurnTicks(t *testing.T) {
 	d := testDoor(t, s.ClientURL())
 	d.keepaliveEvery = 50 * time.Millisecond
 	var ticks int
-	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "audit", "", func(string) {}, func() { ticks++ })
+	reply, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "audit", "", func(string) {}, nil, func() { ticks++ })
 	if err != nil || reply != "done" {
 		t.Fatalf("turn = %q, %v", reply, err)
 	}
@@ -373,7 +373,7 @@ func TestADoorTurnWithTheBusDownIsNotSent(t *testing.T) {
 	}
 	t.Cleanup(nc.Close)
 	d := &consoleDoor{nc: nc, firstFrame: time.Second}
-	_, err = d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil)
+	_, err = d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil, nil)
 	if !errors.Is(err, errConsoleDoorDown) || doorErrorCode(err) != "bus_not_connected" {
 		t.Fatalf("err = %v, want errConsoleDoorDown", err)
 	}
@@ -459,9 +459,9 @@ func TestADoorClosedForGoodRunsItsClosedHandler(t *testing.T) {
 	}
 }
 
-// A reply into an agent-owned session (event triage, a scheduled check)
-// stays on the agent API door with the console door on, streamed or not.
-func TestAnAgentSessionReplyStaysOnTheAgentAPIDoor(t *testing.T) {
+// With the console door on, replies into legacy agent-owned sessions (event
+// triage, scheduled checks) do not fall through to the agent API door.
+func TestAnAgentSessionReplyIsRefusedWhenGatewayTurnsIsOn(t *testing.T) {
 	s := startDoorServer(t)
 	got := fakeDoorGateway(t, s.ClientURL(), func(in consoleInFrame) []consoleOutFrame {
 		return []consoleOutFrame{{MessageID: "r", Kind: "result", InReplyTo: in.MessageID, Text: "from the gateway"}}
@@ -472,12 +472,11 @@ func TestAnAgentSessionReplyStaysOnTheAgentAPIDoor(t *testing.T) {
 	fake.mu.Lock()
 	fake.stream = hermesTurnStream
 	fake.mu.Unlock()
-	if rec := serve(srv.routes(), chatReq(`{"message":"is it fixed?","session_id":"k8s-evt-0000000a"}`)); rec.Code != 200 {
+	if rec := serve(srv.routes(), chatReq(`{"message":"is it fixed?","session_id":"k8s-evt-0000000a"}`)); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "gateway_turns_only") {
 		t.Fatalf("plain: status %d: %s", rec.Code, rec.Body.String())
 	}
-	events := readRelay(t, serve(srv.routes(), streamReq(`{"message":"is it fixed?","session_id":"k8s-evt-0000000a"}`)).Body.String())
-	if last := events[len(events)-1]; last.name != eventReply || last.data["session_id"] != "k8s-evt-0000000a" {
-		t.Fatalf("stream: final event = %+v", last)
+	if rec := serve(srv.routes(), streamReq(`{"message":"is it fixed?","session_id":"k8s-evt-0000000a"}`)); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "gateway_turns_only") {
+		t.Fatalf("stream: status %d: %s", rec.Code, rec.Body.String())
 	}
 	if len(*got) != 0 {
 		t.Fatalf("an agent-session reply went to the console door: %+v", *got)

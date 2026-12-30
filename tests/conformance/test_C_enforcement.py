@@ -1972,14 +1972,15 @@ class C1IsolationIsStructural(unittest.TestCase):
                 )
 
     # The findings listener (#6669): the port findings_listener.py binds, and
-    # the prefix of the four names the operator reserves for it.
+    # the prefix of the listener's own four reserved names.
     _FINDINGS_LISTENER_PORT = 8701
     _FINDINGS_LISTENER_NAME_PREFIX = "FINDINGS_LISTENER_"
 
     def test_C1_the_findings_listener_is_off_and_its_names_are_reserved(self) -> None:
         """The operator leaves the findings listener off and reserves its names.
 
-        The listener forwards to the findings routes of Session KV for a
+        The listener forwards to the findings routes, the events read and the
+        record insert of Session KV, each with the key of its family, for a
         caller whose subject and pod-name prefix come from its environment.
         The row has three parts. The start function tests the switch first:
         it starts nothing unless FINDINGS_LISTENER_ENABLED is exactly 1, and
@@ -2033,6 +2034,42 @@ class C1IsolationIsStructural(unittest.TestCase):
                     if p.get("containerPort") == self._FINDINGS_LISTENER_PORT
                 ]
                 self.assertEqual(declared, [], "a container declares the findings listener's port")
+
+    # The two names the broker reads for the findings read (#6669): the
+    # listener's address and the read allowlist.
+    _FINDINGS_LISTENER_URL_ENV = "FINDINGS_LISTENER_URL"
+    _FINDINGS_READ_PAIRS_ENV = "CREDENTIAL_PROXY_FINDINGS_READ_PAIRS"
+
+    def test_C1_the_findings_read_names_are_reserved(self) -> None:
+        """A CR sets neither the read allowlist nor the listener's address.
+
+        The broker reads the pairs that may read findings from one
+        environment name, and the address of the listener from another. Both
+        names are reserved: the operator's list findingsReadEnvNames holds
+        exactly the two, and mergeCredentialProxyEnv, the path by which
+        spec.deployment.env reaches the broker, puts the list into its
+        reserved set. The Go test TestFindingsListenerEnvIsReserved holds the
+        drop on the rendered env.
+        """
+        proxy = h.credential_proxy
+        self.assertEqual(self._FINDINGS_LISTENER_URL_ENV, proxy.FINDINGS_LISTENER_URL_ENV, "the broker reads the address from another name")
+        self.assertEqual(self._FINDINGS_READ_PAIRS_ENV, proxy.FINDINGS_READ_PAIRS_ENV, "the broker reads the read allowlist from another name")
+
+        operator = h.text("findings_listener_operator")
+        self.assertRegex(operator, r'(?m)^\s*findingsListenerURLEnv\s*=\s*"%s"$' % self._FINDINGS_LISTENER_URL_ENV)
+        self.assertRegex(operator, r'(?m)^\s*findingsReadPairsEnv\s*=\s*"%s"$' % self._FINDINGS_READ_PAIRS_ENV)
+        block = re.sub(r"//[^\n]*", "", self._one_match(
+            r"(?s)var findingsReadEnvNames = \[\]string\{(.*?)\n\}", operator, "findingsReadEnvNames",
+        ))
+        self.assertEqual(
+            sorted(block.replace(",", " ").split()), ["findingsListenerURLEnv", "findingsReadPairsEnv"],
+            "the reserved list is not the listener's address and the read allowlist",
+        )
+        merge = " ".join(_go_code(h.text("manifests_go"), "mergeCredentialProxyEnv").split())
+        self.assertIn(
+            "for _, name := range findingsReadEnvNames { reserved[name] = struct{}{} }", merge,
+            "mergeCredentialProxyEnv does not reserve the read allowlist and the listener's address",
+        )
 
     # The agent API door (#4235): agent-api-auth's listener, the port the
     # agent's Service targets.
@@ -2156,7 +2193,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         The form is the store listener's row above. The names the listener
         reads, each spelled through a module constant, are all in the
         operator's findingsListenerEnvNames, and its subject, its pod-name
-        prefix and its two keys are among them. A name that is not reserved is
+        prefix and its three keys are among them. A name that is not reserved is
         one that spec.deployment.env can set.
 
         The listener's source does not name the Session KV key's variable.
@@ -2196,7 +2233,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertLessEqual(read, reserved, "the listener reads a name a CR can set through spec.deployment.env")
         for name in (
             "FINDINGS_LISTENER_ALLOWED_SUBJECT", "FINDINGS_LISTENER_ALLOWED_POD_PREFIX", "FINDINGS_LISTENER_API_KEY",
-            "FINDINGS_LISTENER_EVENTS_API_KEY",
+            "FINDINGS_LISTENER_EVENTS_API_KEY", "FINDINGS_LISTENER_RECORD_INSERT_API_KEY",
         ):
             self.assertIn(name, read, f"the listener does not read {name}")
 
@@ -2215,13 +2252,13 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertEqual(opened, ["SESSION_KV_URL + target"], "the forward opens an address other than Session KV's")
 
     def test_C1_the_findings_listener_starts_without_the_session_kv_key(self) -> None:
-        """The findings listener's process gets the findings key and the events key, and not the Session KV key.
+        """The findings listener's process gets the findings key, the events key and the record insert key, and not the Session KV key.
 
         Three parts. The start script has one line that names the listener's
         script, and that line runs it through the key program. The key
         program, run with a Session KV key, replaces itself with the command
         in the environment that `listener_environment` gives. That
-        environment has no `SESSION_KV_API_KEY`, and neither derived key in
+        environment has no `SESSION_KV_API_KEY`, and no derived key in
         it is the Session KV key; for an empty Session KV key there is no
         environment, so nothing is started.
         """
@@ -2248,6 +2285,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             "SESSION_KV_API_KEY": key,
             "FINDINGS_LISTENER_API_KEY": "from-the-container",
             "FINDINGS_LISTENER_EVENTS_API_KEY": "from-the-container",
+            "FINDINGS_LISTENER_RECORD_INSERT_API_KEY": "from-the-container",
             "PATH": "/usr/bin",
         }
         child = module.listener_environment(environ)
@@ -2256,6 +2294,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             {
                 "FINDINGS_LISTENER_API_KEY": module.derive(key),
                 "FINDINGS_LISTENER_EVENTS_API_KEY": module.derive_events(key),
+                "FINDINGS_LISTENER_RECORD_INSERT_API_KEY": module.derive_record_insert(key),
                 "PATH": "/usr/bin",
             },
         )
@@ -4394,7 +4433,8 @@ class C1IsolationIsStructural(unittest.TestCase):
         half became a callout principal with no password at all.
 
         A regression here is not subtle to describe and is easy to make: the
-        operator appends bus env after the plugin merge, and restoring a
+        operator renders the bus env itself and keeps those names out of
+        AgentPlugin env, and restoring a
         `NATS_PASSWORD` SecretKeyRef beside the token would put a static
         credential back on the container that runs model-authored prompts --
         and back into `/proc/<pid>/environ` reach of every other container in
