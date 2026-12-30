@@ -309,7 +309,7 @@ MUTATIONS: list[Mutation] = [
         'A3-cluster-task-plural-location-flag',
         'agents/platform/scripts/task_confinement.py',
         ('        if name in GCLOUD_PLURAL_LOCATION_FLAGS and not _single_zone_admitted(name, value, target):\n',
-         '        if False and name in GCLOUD_PLURAL_LOCATION_FLAGS and not _single_zone_admitted(command, name, value, target):\n'),
+         '        if False and name in GCLOUD_PLURAL_LOCATION_FLAGS and not _single_zone_admitted(name, value, target):\n'),
         'test_A3_a_cluster_task_names_one_location_at_a_time',
         'let --zones or --regions through under a cluster target, parsed for arity only, so one read names every location of the project',
     ),
