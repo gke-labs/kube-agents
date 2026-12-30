@@ -11,13 +11,47 @@ request or discussion for it, and do not use the feedback form, which files a pu
 A report is easier to act on when it names the release or commit, the component, the steps that
 reproduce the problem, and the impact you expect. A vulnerability in kube-agents' own code is
 handled through Google's vulnerability process (g.co/vulnz) and published as a GitHub Security
-Advisory; one in a third-party component of an image follows
+Advisory, unless a maintainer's fix meets the [public track](#public-track); one in a third-party component of an image follows
 [Fixes for image vulnerabilities](#fixes-for-image-vulnerabilities).
 [Security & IAM](https://kubeagents.dev/reference/security-and-iam/) sets out what
 the agent is and is not permitted to do; a way around one of those limits is a vulnerability.
 
 The project is not eligible for the Google Open Source Software Vulnerability Rewards Program
 ([Disclaimer](https://github.com/gke-labs/kube-agents/blob/main/README.md#disclaimer)).
+
+## Fixing a vulnerability the maintainers find
+
+A maintainer who finds a vulnerability in kube-agents' own code, or fixes one, picks one of two tracks before writing anything public. The fix itself does not decide the track. The question is what a reader of the diff could do with it against an install that has not upgraded.
+
+### Private track
+
+Use the private track when any of these is true:
+
+- Someone can cross a limit in [Security & IAM](https://kubeagents.dev/reference/security-and-iam/) without already holding the access that limit protects. For example: no login, a signed-in user acting as another user, or the agent or a workload reaching a credential it is not granted.
+- The default install is affected, and the diff would show how to exploit it.
+- The impact is High or Critical: code execution, credential disclosure, or a write outside the agent's documented permissions.
+
+On the private track:
+
+1. Open a draft advisory from the [report form](https://github.com/gke-labs/kube-agents/security/advisories/new) and start a temporary private fork from it.
+2. Do the fix and its review in the fork. CI does not run there, so the author runs the test suites and, where the change needs it, a live check, and records the results in the pull request.
+3. A repository admin merges from the advisory once the branch is up to date with `main` and the checks in step 2 pass; this is the one merge that does not go through the merge queue.
+4. Publish the advisory after a release contains the fix. Use an emergency release if the flaw is under active exploitation.
+
+Nothing about the flaw goes in a public issue, pull request, commit message or discussion until the advisory is published.
+
+### Public track
+
+Use a normal pull request when all of these are true:
+
+- Exploiting it needs access that Security & IAM already treats as equivalent to what the flaw would grant, such as permission to create an `AgentPlugin`, cluster admin, or write access to the `PlatformAgent`, or the change is hardening with no known way to exploit it on its own.
+- The impact is Medium or lower.
+
+The title, description and commit messages say what the change does, not what was possible before it. A public-track fix gets no g.co/vulnz filing or advisory; its pull request is the record.
+
+### Choosing
+
+When every item of the public-track list holds, the public track applies even if a private-track item also does. When it is not clear which track applies, use the private track. A [security approver](https://github.com/gke-labs/kube-agents/blob/main/OWNERS_ALIASES) can move a fix from public to private, or the reverse, and says so on the advisory or the pull request.
 
 ## Which releases get security fixes
 

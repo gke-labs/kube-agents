@@ -31,7 +31,7 @@ import credential_proxy
 import findings_listener
 from credential_proxy import CredentialProxyHandler
 from test_audit_report_routes import CLAIMS_ONLY, REPORT, REPORT_COLLECTOR, TARGETED_SCHEDULE, RoutesTestCase
-from test_credential_proxy_profile import VALID
+from test_credential_proxy_profile import VALID, audit_records, task_keys_of
 from test_findings_read_routes import LISTENER_TOKEN
 
 PREFIX = credential_proxy.FINDINGS_PREFIX
@@ -563,6 +563,42 @@ class RelayTest(WriteTestCase):
         for path in (SURFACED, EXPIRE):
             with self.subTest(path=path):
                 self.assert_not_written(self.write(path), status=503, code=credential_proxy.FINDINGS_LISTENER_UNCONFIGURED_CODE)
+
+
+# The tier that AuditRecordTest gives the nudge's claims, and the task keys
+# that the record of its write then holds (the other claims are of `_claims`).
+NUDGE_TIER = "report"
+NUDGE_TASK_KEYS = {
+    "task": "task-1", "jti": "jti-1", "profile": PROFILE, "tier": NUDGE_TIER,
+    "trigger": f"schedule/{STREAM}", "triggerOrigin": "builtin",
+}
+
+
+class AuditRecordTest(WriteTestCase):
+    """An admitted write of each route leaves the broker's tool-execution audit record, with the task keys of its credential (#6674)."""
+
+    def setUp(self):
+        super().setUp()
+        self.as_nudge(tier=NUDGE_TIER)
+        self.audits = audit_records(self)
+
+    def record_of_an_admitted_write(self, path, forwarded):
+        """Send one admitted write of ``path``; the mapping of the one audit record that it leaves."""
+        before = len(self.audits.pairs)
+        self.assert_written(path, self.write(path), forwarded=forwarded)
+        (_, audit), = self.audits.of(credential_proxy.FINDINGS_AUDIT_TOOL, since=before)
+        self.assertEqual("tool_execution_audit", audit["event_type"])
+        self.assertEqual(NUDGE_TASK_KEYS, task_keys_of(audit))
+        self.assertNotIn("rule", audit)
+        return audit
+
+    def test_a_surfaced_mark_leaves_one_completed_record_with_the_task_keys(self):
+        audit = self.record_of_an_admitted_write(SURFACED, forwarded=MARK)
+        self.assertEqual(("completed", VERB_SURFACED), (audit["status"], audit["subcommand"]))
+
+    def test_a_snooze_expiry_leaves_one_completed_record_with_the_task_keys(self):
+        audit = self.record_of_an_admitted_write(EXPIRE, forwarded=None)
+        self.assertEqual(("completed", VERB_EXPIRE), (audit["status"], audit["subcommand"]))
 
 
 class DecisionTest(unittest.TestCase):

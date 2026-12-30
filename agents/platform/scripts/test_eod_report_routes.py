@@ -12,6 +12,7 @@ import base64
 import dataclasses
 import email.message
 import json
+import logging
 import os
 import tempfile
 import types
@@ -22,6 +23,7 @@ from unittest import mock
 import credential_proxy as cp
 import credential_proxy_client as client
 import findings_listener
+from test_credential_proxy_profile import audit_records, task_keys_of
 
 _SWITCH = mock.patch.dict(os.environ, {cp.EOD_REPORT_ROUTES_ENV: cp.EOD_REPORT_ROUTES_ON})
 
@@ -392,6 +394,53 @@ class TheDispatch(unittest.TestCase):
 
     def test_an_exec_pod_does_not_serve_it(self):
         self.assertFalse(cp.exec_pod_serves("GET", READ))
+
+
+# The claims that the tick of AnAdmittedReadWritesTheAuditRecord carries beside
+# the ones of `tick`, and the task keys that its record then holds.
+AUDIT_TICK_CLAIMS = dict(task="task-7", jti="JTI7", tier="report")
+AUDIT_TICK_KEYS = {
+    "task": "task-7", "jti": "JTI7", "profile": "helpers", "tier": "report",
+    "trigger": f"schedule/{SCRIPT}", "triggerOrigin": "builtin",
+}
+
+
+class AnAdmittedReadWritesTheAuditRecord(unittest.TestCase):
+    """An admitted read leaves the broker's tool-execution audit record, with the task keys of its credential (#6674)."""
+
+    def setUp(self):
+        # The record of an answered read is an info line, and the broker logs at that level (DEFAULT_LOG_LEVEL).
+        level = cp.LOGGER.level
+        cp.LOGGER.setLevel(logging.INFO)
+        self.addCleanup(cp.LOGGER.setLevel, level)
+        self.audits = audit_records(self)
+
+    def test_an_admitted_read_leaves_one_completed_record_with_the_task_keys(self):
+        # `serve` puts a function that does nothing in the place of
+        # _log_eod_report_read. This handler keeps the broker's own.
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+        handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+        handler.principal = dataclasses.replace(principal, task=tick(**AUDIT_TICK_CLAIMS))
+        handler.command, handler.path = "GET", READ
+        handler.findings_relay = relay = FakeRelay()
+        handler.broker_role = "stateful"
+        replies: list = []
+        handler._json = lambda status, body: replies.append(int(status))
+        handler._write_audit_report_answer = lambda status, payload: replies.append(int(status))
+        handler._handle_eod_report()
+        self.assertEqual([200], replies)
+        self.assertEqual(1, len(relay.targets))
+        (message, audit), = self.audits.pairs
+        self.assertEqual("tool_execution_audit", audit["event_type"])
+        self.assertEqual(
+            (cp.EOD_REPORT_AUDIT_TOOL, cp.EOD_REPORT_AUDIT_SUBCOMMAND, "completed"),
+            (audit["tool"], audit["subcommand"], audit["status"]),
+        )
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+        self.assertEqual("p", audit["pod"])
+        self.assertTrue(audit["request_id"])
+        self.assertNotIn("rule", audit)
+        self.assertTrue(message.startswith("eod-report-read GET path="), message)
 
 
 if __name__ == "__main__":
