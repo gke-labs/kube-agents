@@ -1973,10 +1973,11 @@ RUN install -m 0644 /tmp/kanban-scheduling/kanban_priority.py /opt/hermes/hermes
     test "$(grep -c 'from hermes_cli.kanban_priority import' /opt/hermes/hermes_cli/kanban_db_dispatch.py)" = "1" && \
     install -m 0644 /tmp/kanban-scheduling/kanban_admission.py /opt/hermes/hermes_cli/kanban_admission.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-scheduling/apply_kanban_admission.py /opt/hermes && \
-    grep -qF "pressure = _kanban_admission.pressure_level_for_tick(result)" /opt/hermes/hermes_cli/kanban_db_dispatch.py && \
-    grep -qF "spawn_budget = _kanban_admission.cap_spawn_budget(result, spawn_budget)" /opt/hermes/hermes_cli/kanban_db_dispatch.py && \
+    grep -qF "pressure = _kanban_admission.pressure_level_for_tick(result, conn=conn)" /opt/hermes/hermes_cli/kanban_db_dispatch.py && \
+    grep -qF "spawn_budget = _kanban_admission.cap_spawn_budget(result, spawn_budget, conn=conn)" /opt/hermes/hermes_cli/kanban_db_dispatch.py && \
     grep -qF "result.auto_blocked.extend(_kanban_admission.enforce_worker_rss_caps(conn))" /opt/hermes/hermes_cli/kanban_db_dispatch.py && \
     test "$(grep -c '_kanban_admission.refuse_overdue_ready(' /opt/hermes/hermes_cli/kanban_db_dispatch.py)" = "2" && \
+    test "$(grep -c '_kanban_admission.drain_slot_allows(' /opt/hermes/hermes_cli/kanban_db_dispatch.py)" = "2" && \
     test "$(grep -c 'from hermes_cli import kanban_admission as _kanban_admission' /opt/hermes/hermes_cli/kanban_db_dispatch.py)" = "1" && \
     grep -qF '"transient", "capacity"}' /opt/hermes/hermes_cli/kanban_db.py && \
     test "$(grep -c '    pressure = _memory_pressure_level()' /opt/hermes/hermes_cli/kanban_db_dispatch.py)" = "0" && \
@@ -2608,6 +2609,15 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
 # kanban_scheduling repair never releases such a follow-up early.
 # See the module docstring in deploy/docker/patches/kanban_self_copy.py.
 #
+# kanban_create_dedup: kanban_create deduplicates active cards per creator within a session.
+# When a model loops on kanban_create for the same (session_id, creator_task_id,
+# assignee, title) while an identical todo/ready/running card already exists, the
+# handler returns the existing card id instead of inserting a duplicate that would
+# saturate the dispatcher's worker pool. Calls with parents or idempotency_key
+# bypass deduplication so follow-ups and explicit idempotency keys still reach
+# kb.create_task.
+# See the module docstring in deploy/docker/patches/kanban_create_dedup.py.
+#
 # kanban_spillover_guard: kanban_create refuses a card whose title or body
 # names a saved tool result (`cache/spillover/` or a `<persisted-output>`
 # block). The file exists only where the creator's tool ran, so the worker
@@ -2718,6 +2728,9 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
      deploy/docker/patches/kanban_self_copy.py \
      deploy/docker/patches/apply_kanban_self_copy.py \
      deploy/docker/patches/verify_kanban_self_copy.py \
+     deploy/docker/patches/kanban_create_dedup.py \
+     deploy/docker/patches/apply_kanban_create_dedup.py \
+     deploy/docker/patches/verify_kanban_create_dedup.py \
      deploy/docker/patches/kanban_spillover_guard.py \
      deploy/docker/patches/apply_kanban_spillover_guard.py \
      deploy/docker/patches/verify_kanban_spillover_guard.py \
@@ -2849,6 +2862,9 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     cp /tmp/latency-patches/kanban_self_copy.py /opt/hermes/tools/kanban_self_copy.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_self_copy.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_self_copy(self_task, assignee, parents)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
+    cp /tmp/latency-patches/kanban_create_dedup.py /opt/hermes/tools/kanban_create_dedup.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_create_dedup.py /opt/hermes && \
+    test "$(grep -c '_kanban_dedup_active_card(conn, session_id, assignee, args.get("title"), creator_task_id=self_tid, parents=parents, idempotency_key=args.get("idempotency_key"))' /opt/hermes/tools/kanban_tools.py)" = "1" && \
     cp /tmp/latency-patches/kanban_spillover_guard.py /opt/hermes/tools/kanban_spillover_guard.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_spillover_guard.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_spillover_reference(title, args.get("body"))' /opt/hermes/tools/kanban_tools.py)" = "1" && \
@@ -2894,6 +2910,7 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_eval_run_tag.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_ended_run.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_self_copy.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_create_dedup.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_spillover_guard.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_spillover_refile.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_unknown_assignee.py && \
@@ -3276,13 +3293,14 @@ COPY agents/chat/scripts/ agents/platform/scripts/ bench/kube_agents_bench/shell
 #                              side — see tests/test_sandbox_mirror.py.
 #   sqlite_journal_migrate.py  converts the databases Hermes opens through
 #                              apply_wal_with_fallback (state.db, kanban.db, the cron,
-#                              project, evidence, response, memory and Discord stores)
-#                              out of WAL once the operator pins database.journal_mode:
-#                              delete (entrypoint step 1.7 in the owner, --check in the
-#                              non-owner's wait). Hermes never downgrades a database that
-#                              is already WAL, so without this the pin reaches only
-#                              databases created after it — see
-#                              tests/test_sqlite_journal_migrate.py.
+#                              project, evidence, response, memory and Discord stores),
+#                              and the Session KV store the entrypoint names with
+#                              --database, out of WAL once the operator pins
+#                              database.journal_mode: delete (entrypoint step 1.7 in the
+#                              owner, --check in the non-owner's wait). Hermes never
+#                              downgrades a database that is already WAL, so without
+#                              this the pin reaches only databases created after it —
+#                              see tests/test_sqlite_journal_migrate.py.
 #   terminal_env_pin.py        copies the managed terminal settings into every profile's
 #                              .env and checks with Hermes that scheduled runs resolve the
 #                              ssh backend (entrypoint step 4b, fatal; cluster_agent_profile.py
@@ -3332,15 +3350,29 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/generate_sop_geography.py --fill \
 # reason in step 2a.
 COPY --chown=hermes:hermes agents/platform/hindsight/ /opt/platform-template/hindsight/
 
-# Copy the Cluster Agent profile TEMPLATE (SOUL, config, skills), scaffolded
-# into per-cluster Hermes profiles at runtime by scripts/cluster_agent_profile.py,
-# plus persona/, copied but not scaffolded.
-COPY --chown=hermes:hermes agents/cluster/ /opt/cluster-template/
+# Copy the Cluster Agent profile TEMPLATE (SOUL, AGENTS, CAPABILITIES, config,
+# skills), scaffolded into per-cluster Hermes profiles at runtime by
+# scripts/cluster_agent_profile.py. Kept to the Hermes template items so
+# agents/cluster/persona/ (shipped in its own persona-cluster image by
+# a2a/Dockerfile.persona-cluster) stays out of this image and its build cache.
+COPY --chown=hermes:hermes agents/cluster/SOUL.md \
+     agents/cluster/AGENTS.md \
+     agents/cluster/CAPABILITIES.md \
+     agents/cluster/config.yaml \
+     /opt/cluster-template/
+COPY --chown=hermes:hermes agents/cluster/skills/ /opt/cluster-template/skills/
 
-# Copy the GKE Support Agent (tse) profile TEMPLATE (SOUL, config, skills),
-# scaffolded into the optional `tse` Hermes profile at runtime when enabled,
-# plus persona/, copied but not scaffolded.
-COPY --chown=hermes:hermes agents/tse/ /opt/tse-template/
+# Copy the GKE Support Agent (tse) profile TEMPLATE (SOUL, AGENTS,
+# CAPABILITIES, config, skills), scaffolded into the optional `tse` Hermes
+# profile at runtime when enabled. Kept to the Hermes template items so
+# agents/tse/persona/ (shipped in its own persona-tse image by
+# a2a/Dockerfile.persona-tse) stays out of this image and its build cache.
+COPY --chown=hermes:hermes agents/tse/SOUL.md \
+     agents/tse/AGENTS.md \
+     agents/tse/CAPABILITIES.md \
+     agents/tse/config.yaml \
+     /opt/tse-template/
+COPY --chown=hermes:hermes agents/tse/skills/ /opt/tse-template/skills/
 
 # Platform config is self-contained (scaffold does not merge again): build it by
 # merging the shared defaults base with the platform overrides and bake it into
@@ -3931,7 +3963,17 @@ ARG ENVOY_CARGO_LOCK_SHA256=5d56bce0f6c04ebf961e2b23405b61920b778a1e1ac5413be2c7
 # the agent image takes them into this image too. The first command only
 # puts the date in the build log.
 ARG DEBIAN_SNAPSHOT
+# The Ubuntu base image carries /usr/bin/pebble, a Go binary that no package
+# owns and that nothing in this image starts. The first commands remove it and
+# its state directory, so a scan of the image's file system reports none of
+# its findings. The base layer keeps the bytes, so the image is no smaller.
+# The build fails if a later base has a package that owns the file, which
+# needs a purge and not a file removal, or if a `pebble` is still on PATH.
 RUN : "Ubuntu packages as the archive has them, layer rebuilt when DEBIAN_SNAPSHOT (${DEBIAN_SNAPSHOT}) moves" && \
+    ! dpkg -S /usr/bin/pebble >/dev/null 2>&1 && \
+    rm -f /usr/bin/pebble && \
+    rm -rf /var/lib/pebble && \
+    ! command -v pebble && \
     sed -i 's|^Components: .*|Components: main universe|' /etc/apt/sources.list.d/ubuntu.sources && \
     ! grep -Eq '^Components:.*\b(restricted|multiverse)\b' /etc/apt/sources.list.d/ubuntu.sources && \
     apt-get update && \

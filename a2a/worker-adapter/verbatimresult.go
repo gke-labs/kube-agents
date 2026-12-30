@@ -67,10 +67,14 @@ const (
 	// verbatimBashTool is core-agent's shell tool, the one a collector runs
 	// through.
 	verbatimBashTool = "bash"
-	// verbatimTruncatedMark opens the line core-agent appends to a tool
-	// output it cut (core-agent pkg/tools.Truncate). A cut stdout's record
-	// is not the collector's whole line.
-	verbatimTruncatedMark = "\n... [truncated by core-agent:"
+	// verbatimTruncatedMark is in the marker core-agent writes into a tool
+	// output it cut: appended after a kept head (pkg/tools.Truncate), or,
+	// for bash since core-agent v3.3.1, as the first line before a kept
+	// tail (pkg/tools.truncateTail). It is a line of its own in both forms,
+	// so it is matched only at the start of stdout or after a newline: a
+	// record that quotes the text inside its JSON is not a cut output. A cut
+	// stdout's record is not the collector's whole line.
+	verbatimTruncatedMark = "... [truncated by core-agent:"
 
 	// verbatimNote follows the record the worker returns.
 	verbatimNote = "The line above is the collector's record as its command printed it, returned by the worker. The model's own reply follows."
@@ -373,12 +377,12 @@ func (c *verbatimCapture) ended(ev Event) {
 	if json.Unmarshal(ev.ToolResult, &out) != nil || out.ExitCode == nil || out.TimedOut {
 		return
 	}
-	if strings.Contains(out.Stdout, verbatimTruncatedMark) {
+	if strings.HasPrefix(out.Stdout, verbatimTruncatedMark) || strings.Contains(out.Stdout, "\n"+verbatimTruncatedMark) {
 		return
 	}
-	// A record line counts only when a newline ends it: core-agent cuts a
-	// stdout at its byte cap without a marker, which leaves the last line
-	// open.
+	// A record line counts only when a newline ends it, so an output that
+	// ends mid-line (a stream the process left open) gives no record. A
+	// cut output carries core-agent's marker, refused above.
 	var found []string
 	lines := strings.Split(out.Stdout, "\n")
 	for i, l := range lines {

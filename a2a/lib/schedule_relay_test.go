@@ -53,3 +53,27 @@ func TestTheGatewayAnswersAScheduleAskOnlyInItsReplyNamespace(t *testing.T) {
 		}
 	}
 }
+
+// An ask is one JSON value: anything after it, a second value or a stray
+// byte, is refused rather than ignored, as unknown fields are.
+func TestAScheduleAskIsOneJSONValue(t *testing.T) {
+	t.Parallel()
+	ok := `{"credential":"c","action":"list"}`
+	if ask, err := ParseScheduleAsk([]byte(ok)); err != nil || ask.Action != "list" {
+		t.Fatalf("ParseScheduleAsk(%s) = %+v, %v", ok, ask, err)
+	}
+	if _, err := ParseScheduleAsk([]byte(ok + "\n")); err != nil {
+		t.Fatalf("trailing whitespace refused: %v", err)
+	}
+	for _, bad := range []string{
+		ok + `{"credential":"c","action":"delete"}`,
+		ok + "x",
+		ok + " 1",
+		`{"credential":"c","action":"list","extra":1}`,
+		`{"credential":"","action":"list"}`,
+	} {
+		if _, err := ParseScheduleAsk([]byte(bad)); err == nil {
+			t.Errorf("ParseScheduleAsk(%s) accepted it", bad)
+		}
+	}
+}

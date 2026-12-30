@@ -11,12 +11,15 @@ from admin_console.connections import CommandResult
 from admin_console.domain import AttributionLevel, TriggerKind
 from admin_console.telemetry import (
     LOGGING_TIMEOUT_SECONDS,
+    TELEMETRY_LOAD_DEADLINE_SECONDS,
     CloudTelemetryProvider,
     _PageCursor,
     normalize_logging_row,
     normalize_trace,
     redact_evidence,
 )
+
+CLOUD_TRACE_SOURCE = "Cloud Trace"
 
 
 class TokenRunner:
@@ -77,6 +80,10 @@ def logging_payload(insert_id: str) -> dict:
             "tool_name": "terminal",
         },
     }
+
+
+def cloud_trace_source(snapshot):
+    return next(source for source in snapshot.sources if source.name == CLOUD_TRACE_SOURCE)
 
 
 class TelemetryNormalizationTest(unittest.TestCase):
@@ -217,14 +224,21 @@ class TelemetryNormalizationTest(unittest.TestCase):
             ),
             JsonResponse({"traces": [trace_payload("two")]}),
         ]
-        start = datetime(2026, 8, 1, tzinfo=UTC)
-        end = datetime(2026, 8, 2, tzinfo=UTC)
+        provider._start = datetime(2026, 8, 1, tzinfo=UTC)
+        provider._end = datetime(2026, 8, 2, tzinfo=UTC)
 
         with patch(
             "admin_console.telemetry.urllib.request.urlopen",
             side_effect=responses,
         ) as urlopen:
-            events, state = provider._load_trace(start, end, {})
+            provider._advance_trace(
+                provider.trace_pages,
+                time.monotonic() + TELEMETRY_LOAD_DEADLINE_SECONDS,
+            )
+
+        snapshot = provider._build_snapshot()
+        events = snapshot.events
+        state = cloud_trace_source(snapshot)
 
         self.assertEqual(len(events), 2)
         self.assertEqual(state.records_read, 2)
@@ -243,6 +257,8 @@ class TelemetryNormalizationTest(unittest.TestCase):
             trace_pages=1,
             runner=TokenRunner(),
         )
+        provider._start = datetime(2026, 8, 1, tzinfo=UTC)
+        provider._end = datetime(2026, 8, 2, tzinfo=UTC)
         response = JsonResponse(
             {"traces": [trace_payload("one")], "nextPageToken": "more"}
         )
@@ -251,11 +267,12 @@ class TelemetryNormalizationTest(unittest.TestCase):
             "admin_console.telemetry.urllib.request.urlopen",
             return_value=response,
         ):
-            _, state = provider._load_trace(
-                datetime(2026, 8, 1, tzinfo=UTC),
-                datetime(2026, 8, 2, tzinfo=UTC),
-                {},
+            provider._advance_trace(
+                provider.trace_pages,
+                time.monotonic() + TELEMETRY_LOAD_DEADLINE_SECONDS,
             )
+
+        state = cloud_trace_source(provider._build_snapshot())
 
         self.assertTrue(state.truncated)
         self.assertEqual(state.records_read, 1)

@@ -164,17 +164,11 @@ class ChoiceTest(unittest.TestCase):
                 self.assertIs(guard.is_candidate(uid, rss), expected)
 
     def test_picks_the_largest_candidate(self):
-        self.assertEqual(guard.choose_victim(PROCS), (
-            61, 1500 * MIB, "/usr/local/libexec/kubectl get deploy,sts,ds,cronjob,pod -A -o json"))
+        self.assertEqual(guard.choose_victims(PROCS, 1), [(
+            61, 1500 * MIB, "/usr/local/libexec/kubectl get deploy,sts,ds,cronjob,pod -A -o json")])
 
     def test_never_picks_root_or_small_processes(self):
-        self.assertIsNone(guard.choose_victim([p for p in PROCS if p[0] not in (60, 61)]))
-
-    def test_over_watermark_edges(self):
-        self.assertFalse(guard.over_watermark(1792 * MIB - 1, 2 * GIB))
-        self.assertTrue(guard.over_watermark(1792 * MIB, 2 * GIB))
-        self.assertFalse(guard.over_watermark(None, 2 * GIB))
-        self.assertFalse(guard.over_watermark(2 * GIB, None))
+        self.assertEqual(guard.choose_victims([p for p in PROCS if p[0] not in (60, 61)], 1), [])
 
     def test_gvisor_reserves_its_per_process_overhead(self):
         self.assertEqual(guard.effective_watermark(2 * GIB, False, 180), 1792 * MIB)
@@ -396,7 +390,7 @@ class RealProcessTest(unittest.TestCase):
             self.assertEqual(child.stdout.readline().strip(), "ready")  # allocated before /proc is read
             mine = [p for p in guard.processes() if p[0] == child.pid]
             self.assertTrue(mine and mine[0][2] >= guard.MIN_VICTIM_BYTES)
-            pid, _rss, _cmd = guard.choose_victim([(mine[0][0], 1000, mine[0][2], mine[0][3])])
+            [(pid, _rss, _cmd)] = guard.choose_victims([(mine[0][0], 1000, mine[0][2], mine[0][3])], 1)
             os.kill(pid, signal.SIGKILL)
             self.assertEqual(child.wait(timeout=10), -signal.SIGKILL)
         finally:

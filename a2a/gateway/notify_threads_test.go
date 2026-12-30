@@ -19,7 +19,7 @@ import (
 const (
 	alertThreadTS   = "1763100000.000100"
 	threadDelivJob  = "cluster-triage"
-	threadDelivSrc  = "a2a-triage"
+	threadDelivSrc  = "a2a-watch"
 	threadedHomeID  = "C0HOME"
 	otherChannelID  = "C0OTHER"
 	unrecordedTS    = "1763100999.000999"

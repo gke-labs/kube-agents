@@ -106,10 +106,10 @@ The bridge reads the same kubeconfig settings as `kubectl`, a `proxy-url` includ
 
 ## Get the bridge
 
-Each GitHub Release from 0.36.0 on attaches the bridge prebuilt for macOS and Linux on amd64 and arm64, as `kube-agents-mcp_<version>_<os>_<arch>.tar.gz`, covered by the release's `checksums.txt`. Download the archive for your machine and the checksums, check it, and put the binary on your `PATH`. For example, for 0.36.0 on an Apple silicon Mac:
+Each GitHub Release from 0.36.0 on attaches the bridge prebuilt for macOS and Linux on amd64 and arm64, as `kube-agents-mcp_<version>_<os>_<arch>.tar.gz`, covered by the release's `checksums.txt`. Download the archive for your machine and the checksums, check it, and put the binary on your `PATH`. For example, on an Apple silicon Mac, with the tag of the GitHub Release you want in place of `<RELEASE_VERSION>`:
 
 ```bash
-VERSION=0.36.0 OS=darwin ARCH=arm64
+VERSION="<RELEASE_VERSION>" OS=darwin ARCH=arm64
 gh release download "$VERSION" --repo gke-labs/kube-agents \
   -p "kube-agents-mcp_${VERSION}_${OS}_${ARCH}.tar.gz" -p checksums.txt
 grep "kube-agents-mcp_${VERSION}_${OS}_${ARCH}.tar.gz" checksums.txt | shasum -a 256 -c -

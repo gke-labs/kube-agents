@@ -1,4 +1,4 @@
-"""The findings listener: the broker's door to the findings routes of Session KV, and to its events read.
+"""The findings listener: the broker's door to the findings routes of Session KV, its events read and its record insert.
 
 The state homes design (docs/designs/platform-as-profile-state-homes.md,
 question 2) gives the findings routes a second listener in ``agent-api-auth``
@@ -7,20 +7,26 @@ with no routes, one middleware that answers each request, and a caller check
 on the broker's projected ServiceAccount token. It serves nothing itself. A
 request that passes is forwarded to Session KV on the pod's loopback.
 
-It admits two families of routes (``FAMILIES``), each forwarded with a key
-of its own: the ten findings routes, with the findings key, and the read of
-the events ledger that the weekday recap makes (``GET /v1/events``), with the
-events key. Two limits hold a forward, each without the other:
+It admits three families of routes (``FAMILIES``), each forwarded with a key
+of its own: the ten findings routes, with the findings key; the read of the
+events ledger that the weekday recap makes (``GET /v1/events``), with the
+events key; and the insert of one post-merge record
+(``POST /v1/post-merge/records``), with the record insert key. Two limits
+hold a forward, each without the other:
 
 - The allowlist here: the ten pairs of method and path under
-  ``/v1/findings`` (``ROUTES``), and ``GET /v1/events`` with the query
+  ``/v1/findings`` (``ROUTES``); ``GET /v1/events`` with the query
   parameters ``since``, ``since_id`` and ``limit`` and no other
-  (``EVENTS_ROUTES``). Each other request is refused before any forward.
+  (``EVENTS_ROUTES``); and ``POST /v1/post-merge/records`` with a body and no
+  query (``RECORD_INSERT_ROUTES``). Each other request is refused before any
+  forward: each other method on that path, and each other path under
+  ``/v1/post-merge``.
 - The key. A forward carries its family's key and no other (findings_key.py):
-  Session KV takes the findings key on the findings routes alone, and the
-  events key on ``GET /v1/events`` alone. The listener's start
+  Session KV takes the findings key on the findings routes alone, the events
+  key on ``GET /v1/events`` alone, and the record insert key on
+  ``POST /v1/post-merge/records`` alone. The listener's start
   (``findings_key.py`` as a program, from start-services.sh) gives this
-  process the two keys and takes the Session KV key out of its environment,
+  process the three keys and takes the Session KV key out of its environment,
   and no code here reads the Session KV key.
 
 That start does not separate this process from the others of the container:
@@ -76,16 +82,21 @@ ALLOWED_POD_PREFIX_ENV = "FINDINGS_LISTENER_ALLOWED_POD_PREFIX"
 LISTENER_KEY_ENV = "FINDINGS_LISTENER_API_KEY"
 # The events key, set by the same start (findings_key.LISTENER_EVENTS_KEY_ENV).
 LISTENER_EVENTS_KEY_ENV = "FINDINGS_LISTENER_EVENTS_API_KEY"
+# The record insert key, set by the same start (findings_key.LISTENER_RECORD_INSERT_KEY_ENV).
+LISTENER_RECORD_INSERT_KEY_ENV = "FINDINGS_LISTENER_RECORD_INSERT_API_KEY"
 # The port. start-services.sh runs this module as a script, which binds it.
 LISTEN_PORT = 8701
 LISTEN_HOST = "0.0.0.0"
 LISTEN_BACKLOG = 128
 # Session KV, on the pod's loopback. Fixed, never from the environment: a CR
-# that could move it would be sent the two keys.
+# that could move it would be sent the three keys.
 SESSION_KV_URL = "http://127.0.0.1:8699"
 FINDINGS_PREFIX = "/v1/findings"
 # The events read: one path, no segments below it.
 EVENTS_PREFIX = "/v1/events"
+# The record insert: one path, no segments below it. The read beside it in
+# Session KV (/v1/post-merge/clean-merges) is not below this prefix.
+RECORD_INSERT_PREFIX = "/v1/post-merge/records"
 # A finding id or a publisher name: the form of findings_queue.FINDING_ID_RE.
 # It has no "%" and no "/", so a segment that passes has one reading.
 SEGMENT_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?\Z")
@@ -150,6 +161,8 @@ ROUTES = (
 )
 # The events read of session_kv_server.py (list_events), and nothing else.
 EVENTS_ROUTES = (Route("GET", (), query=("since", "since_id", "limit")),)
+# The record insert of session_kv_server.py (post_post_merge_record), and nothing else.
+RECORD_INSERT_ROUTES = (Route("POST", (), body=True),)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -163,7 +176,8 @@ class Family:
 
 FINDINGS = Family("findings", FINDINGS_PREFIX, ROUTES)
 EVENTS = Family("events", EVENTS_PREFIX, EVENTS_ROUTES)
-FAMILIES = (FINDINGS, EVENTS)
+RECORD_INSERT = Family("record insert", RECORD_INSERT_PREFIX, RECORD_INSERT_ROUTES)
+FAMILIES = (FINDINGS, EVENTS, RECORD_INSERT)
 
 
 def _raw_segments(raw_path: bytes, prefix: str) -> list[str] | None:
@@ -206,11 +220,13 @@ def match_route(method: str, raw_path: bytes) -> tuple[Route, str, Family]:
 
 
 def _family_key(family: Family) -> str:
-    """The key a forward of `family` carries: its own, never the other family's."""
+    """The key a forward of `family` carries: its own, never another family's."""
     if family is FINDINGS:
         return os.environ.get(LISTENER_KEY_ENV, "").strip()
     if family is EVENTS:
         return os.environ.get(LISTENER_EVENTS_KEY_ENV, "").strip()
+    if family is RECORD_INSERT:
+        return os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, "").strip()
     raise store.Refused(404, "no such route")
 
 

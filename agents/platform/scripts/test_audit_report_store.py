@@ -1207,10 +1207,34 @@ class WriterTests(StoreTestCase):
         self.assertFalse(any(self.root.rglob("*.json")))
 
     def test_a_rewritten_run_takes_the_new_writer(self) -> None:
-        self.put(STAMP_1, self.BUILTIN)
-        response, body = self.put(STAMP_1, "shell", {"again": 1})
+        self.put(STAMP_1, "shell")
+        response, body = self.put(STAMP_1, self.BUILTIN, {"again": 1})
         self.assertEqual(204, response.status_code)
-        self.assertEqual(self.sidecar("shell", body), json.loads((self.runs / f"{STAMP_1}.writer").read_bytes()))
+        self.assertEqual(self.sidecar(self.BUILTIN, body), json.loads((self.runs / f"{STAMP_1}.writer").read_bytes()))
+
+    def test_a_scheduled_runs_entry_is_rewritten_by_its_own_writer_alone(self) -> None:
+        # #10820: the entry is what marks the run completed and what the reader
+        # walks to its record. Its own retry rewrites it; the shell, another
+        # task and an unstamped write are refused, and it stays as it was.
+        _, body = self.put(STAMP_1, self.BUILTIN)
+        sidecar = (self.runs / f"{STAMP_1}.writer").read_bytes()
+        for writer in ("shell", "builtin-schedule:compliance-audit:task-other", None):
+            with self.subTest(writer=writer):
+                response, _ = self.put(STAMP_1, writer, {"again": 1})
+                self.assertEqual(409, response.status_code)
+                self.assertEqual({"error": store.SCHEDULED_ENTRY_KEPT}, response.json())
+                self.assertEqual(body, (self.runs / f"{STAMP_1}.json").read_bytes())
+                self.assertEqual(sidecar, (self.runs / f"{STAMP_1}.writer").read_bytes())
+        response, _ = self.put(STAMP_1, self.BUILTIN, {"again": 1})
+        self.assertEqual(204, response.status_code)
+
+    def test_an_entry_whose_writer_no_longer_binds_is_rewritten_as_before(self) -> None:
+        # A sidecar for other bytes (a rollback's rewrite) binds no writer, so
+        # the entry is nobody's scheduled run and is replaced as before.
+        self.put(STAMP_1, self.BUILTIN)
+        (self.runs / f"{STAMP_1}.json").write_bytes(b'{"other": 1}')
+        response, _ = self.put(STAMP_1, "shell", {"again": 1})
+        self.assertEqual(204, response.status_code)
 
     def test_no_sidecar_answers_no_writer(self) -> None:
         # An envelope from before the sidecar, or the file store's own write.
@@ -1613,6 +1637,49 @@ class SeedSupersededTests(StoreTestCase):
     def fresh(self) -> None:
         shutil.rmtree(self.root, ignore_errors=True)
 
+    def test_a_seed_is_written_while_no_run_completed(self) -> None:
+        self.publish(0, None)
+        self.publish(1, "task-1")  # published, no record: not completed
+        for _, prefix in self.KINDS:
+            with self.subTest(seed=prefix):
+                self.assertEqual(204, self.put_record(prefix, store.SEED_RUN).status_code)
+        self.assertFalse(self.mark.exists())
+
+    def test_no_seed_is_written_once_a_run_completed(self) -> None:
+        # PR 2 of #10820: a seed lands only before the stream's first completed
+        # run. After it nothing reads one, so none is taken, whether a seed is
+        # there already (a retry of its own bytes included) or not.
+        for seeded_first in (False, True):
+            with self.subTest(seeded_first=seeded_first):
+                self.fresh()
+                if seeded_first:
+                    self.seed_both()
+                self.complete(0, "task-1")
+                for _, prefix in self.KINDS:
+                    with self.subTest(seed=prefix):
+                        got = self.put_record(prefix, store.SEED_RUN)
+                        self.assertEqual(409, got.status_code, got.text)
+                        self.assertEqual({"error": store.SEED_SUPERSEDED}, got.json())
+                kept = {kind.dir: sorted(p.name for p in (self.root / kind.dir).rglob("*.json")) for kind, _ in self.KINDS}
+                expected_seed = ["seed.json"] if seeded_first else []
+                self.assertEqual(sorted(expected_seed + ["task-1.json"]), kept[store.STATE_RECORD.dir])
+                self.assertEqual(expected_seed, kept[store.REPORT_RECORD.dir])
+
+    def test_a_seed_write_on_old_history_is_refused_and_marks(self) -> None:
+        # A stream with a completed run from before the mark existed: the seed
+        # write finds the pair, marks, and is refused, as the first read is.
+        self.complete(0, "task-1")
+        self.mark.unlink()
+        got = self.put_record(store.STATE_PREFIX, store.SEED_RUN)
+        self.assertEqual(409, got.status_code, got.text)
+        self.assertTrue(self.mark.is_file())
+
+    def test_a_seed_write_on_another_stream_is_unaffected(self) -> None:
+        self.complete(0, "task-1")
+        for _, prefix in self.KINDS:
+            with self.subTest(seed=prefix):
+                self.assertEqual(204, self.put_record(prefix, store.SEED_RUN, self.OTHER).status_code)
+
     def test_a_seed_is_served_while_no_run_completed(self) -> None:
         self.seed_both()
         self.assert_seed_served()
@@ -1685,8 +1752,9 @@ class SeedSupersededTests(StoreTestCase):
     def test_rewriting_the_ring_and_latest_brings_no_seed_back(self) -> None:
         self.seed_both()
         self.complete(1, "task-1")
-        # The shell overwrites the run's entry, pushes the ring past its bound and drops latest.
-        self.assertEqual(204, self.call("PUT", f"{STREAM}/runs/{self.stamp(1)}", b'{"finished_at": "x"}').status_code)
+        # The shell can't overwrite the run's entry (409), so it pushes the
+        # ring past its bound and drops latest.
+        self.assertEqual(409, self.call("PUT", f"{STREAM}/runs/{self.stamp(1)}", b'{"finished_at": "x"}').status_code)
         for i in range(2, store.REPORT_HISTORY + 4):
             self.publish(i, None)
         self.assertEqual(204, self.call("DELETE", f"{STREAM}/latest").status_code)
@@ -1766,11 +1834,12 @@ class SeedSupersededTests(StoreTestCase):
         # The operator's recovery: the mark alone, never the seed or a record.
         self.seed_both()
         self.complete(1, "task-1")
-        self.assertEqual(204, self.call("PUT", f"{STREAM}/runs/{self.stamp(1)}", b'{"finished_at": "x"}').status_code)
+        for i in range(2, store.REPORT_HISTORY + 3):
+            self.publish(i, None)
         self.assertEqual(204, self.call("DELETE", f"{STREAM}/latest").status_code)
         self.mark.unlink()
         self.assert_seed_served()
-        self.complete(2, "task-2")
+        self.complete(store.REPORT_HISTORY + 3, "task-2")
         self.assert_seed_refused()
 
 

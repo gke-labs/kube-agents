@@ -264,6 +264,16 @@ type AgentScheduleSpec struct {
 	// +optional
 	Writes []AgentScheduleWriteFamily `json:"writes,omitempty"`
 
+	// Settings are the install's settings for the built-in's helper script,
+	// which the operator copies from the PlatformAgent (stallWatch from
+	// spec.harness.stallWatch, always set, empty when the PlatformAgent sets
+	// nothing). The gateway hands them to the run's script and every script
+	// child of the run as one file. Only a built-in schedule, one the
+	// PlatformAgent renders, may carry them: any other schedule that does is
+	// not accepted, and never runs.
+	// +optional
+	Settings *AgentScheduleSettings `json:"settings,omitempty"`
+
 	// Delivery is where each run's report goes. Omitted, it is the home
 	// channel (chat).
 	// +kubebuilder:default={}
@@ -329,6 +339,11 @@ type AgentSchedulePendingSlot struct {
 	// ClaimedAt is when the slot was claimed; the starting deadline is
 	// counted from it for a run-now.
 	ClaimedAt metav1.Time `json:"claimedAt"`
+	// SubmitOutcomeUnknown is set once a submission of this slot reached
+	// the bus and its answer did not arrive: the gateway may have started
+	// the run. It stays set until the slot is taken or dropped.
+	// +optional
+	SubmitOutcomeUnknown bool `json:"submitOutcomeUnknown,omitempty"`
 }
 
 // AgentScheduleSkipCounts counts slots that did not run, by reason.
@@ -504,11 +519,43 @@ type AgentScheduleStatus struct {
 	// +kubebuilder:validation:MaxItems=10
 	// +optional
 	RecentRuns []AgentScheduleRun `json:"recentRuns,omitempty"`
+	// MigratedRefused counts a migrated schedule's consecutive runs the
+	// gateway refused. At two it stops firing (Accepted=False,
+	// MigratedRunRefused), so its Hermes cron copy runs again, until
+	// something its basis records changes. Only on migrated schedules.
+	// +optional
+	MigratedRefused *AgentScheduleMigratedRefused `json:"migratedRefused,omitempty"`
 	// Conditions are the latest observations of the schedule.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// AgentScheduleMigratedRefused is a migrated schedule's run refusals and
+// what they were refused under: the stop lasts while the basis is unchanged.
+type AgentScheduleMigratedRefused struct {
+	// Count is the refusals in a row, reset only by a run the gateway takes
+	// (or by its stop clearing).
+	// +kubebuilder:validation:Minimum=0
+	Count int32 `json:"count"`
+	// Reason is the gateway's last refusal.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// Since is when the first refusal in the row came.
+	// +optional
+	Since *metav1.Time `json:"since,omitempty"`
+	// ProfileUID is the profile's uid when refused.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	ProfileUID string `json:"profileUID,omitempty"`
+	// ProfileGeneration is the profile's generation when refused.
+	// +optional
+	ProfileGeneration int64 `json:"profileGeneration,omitempty"`
+	// AgentGeneration is the PlatformAgent's generation when refused.
+	// +optional
+	AgentGeneration int64 `json:"agentGeneration,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -542,4 +589,13 @@ type AgentScheduleList struct {
 
 func init() {
 	SchemeBuilder.Register(&AgentSchedule{}, &AgentScheduleList{})
+}
+
+// AgentScheduleSettings is a built-in schedule's helper settings, one section
+// per helper. Each section is the PlatformAgent's own field type, so its
+// limits are the PlatformAgent's.
+type AgentScheduleSettings struct {
+	// StallWatch is spec.harness.stallWatch, for the stall watch's script.
+	// +optional
+	StallWatch *StallWatchSpec `json:"stallWatch,omitempty"`
 }

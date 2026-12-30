@@ -41,13 +41,36 @@ HOST_SHEBANG_FITS = (
 )
 
 
-def closure(start: str) -> set[str]:
-    """The modules under SCRIPTS that `start` imports at load, transitively.
+# An import inside a function that the copy leaves out on purpose, by
+# (importer, module), with why the nudge never reaches it. Every other import
+# of a module under SCRIPTS, inside a function or not, is in the closure: a
+# lazy import whose module is missing can fall back quietly, as
+# slack_audit_report's install GitHub host did to github.com without
+# gitops_workspace.
+NOT_COPIED = {
+    # record_kubectl_write_attempt: the kubectl wrapper's, and the nudge runs no kubectl.
+    ("credential_proxy_client", "command_policy"),
+    # _pinned_base: a repository's pinned base, for the GitOps refresh; github_host reads none.
+    ("gitops_workspace", "vcs_client"),
+    # The local checkout's repository, for the GitOps workspace; github_host reads none.
+    ("gitops_workspace", "github_token_refresh"),
+}
 
-    Module level only, a try or if block included: an import inside a function
-    is the importer's to guard (slack_audit_report's gitops_workspace falls
-    back to github.com without it).
-    """
+
+def imports(name: str, local: set[str]) -> set[str]:
+    """The modules under SCRIPTS that `name` imports anywhere in its source."""
+    found: set[str] = set()
+    for node in ast.walk(ast.parse((SCRIPTS / f"{name}.py").read_text())):
+        if isinstance(node, ast.Import):
+            found |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            found.add(node.module.split(".")[0])
+    return found & local
+
+
+def closure(start: str) -> set[str]:
+    """The modules under SCRIPTS that `start` imports, transitively, wherever
+    the import is, less the NOT_COPIED ones."""
     local = {p.stem for p in SCRIPTS.glob("*.py")}
     seen: set[str] = set()
     todo = [start]
@@ -56,14 +79,7 @@ def closure(start: str) -> set[str]:
         if name in seen:
             continue
         seen.add(name)
-        tree = ast.parse((SCRIPTS / f"{name}.py").read_text())
-        for stmt in tree.body:
-            for node in ast.walk(stmt) if isinstance(stmt, (ast.Try, ast.If)) else [stmt]:
-                if isinstance(node, ast.Import):
-                    todo += [a.name.split(".")[0] for a in node.names if a.name.split(".")[0] in local]
-                elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-                    if node.module.split(".")[0] in local:
-                        todo.append(node.module.split(".")[0])
+        todo += [module for module in imports(name, local) if (name, module) not in NOT_COPIED]
     return seen
 
 
@@ -99,16 +115,21 @@ from datetime import datetime, timezone
 sys.path[:0] = ['.']
 import findings_nudge as nudge
 
-def fake(endpoint, path, body=None, method=""):
-    if path == "/v1/findings/ranked":
+def fake_read(endpoint, route, query=None):
+    assert endpoint == "http://broker.invalid", endpoint
+    if route == "/v1/findings/ranked" and not query:
         return {"findings": json.loads(sys.argv[1])}
-    if path.startswith("/v1/findings/additions"):
+    if route == "/v1/findings/additions" and list(query or {}) == ["day"]:
         return {"critical": 0, "noncritical": 0}
-    if path == "/v1/findings/publication/backlog":
+    if route == "/v1/findings/publication/backlog" and not query:
         return {"target_ref": ""}
-    raise AssertionError(path)
+    raise AssertionError(route)
 
-nudge._request = fake
+def no_session_kv(*args, **kwargs):
+    raise AssertionError("a script run reached the Session KV server")
+
+nudge.broker.findings_read = fake_read
+nudge._request = no_session_kv
 hour = int(sys.argv[2])
 sys.exit(nudge.main([], clock=lambda: datetime(2026, 10, 6, hour, tzinfo=timezone.utc)))
 """
@@ -128,6 +149,18 @@ class WorkerFindingsNudgeScriptTest(unittest.TestCase):
     def test_the_copy_names_exactly_the_closure(self):
         want = sorted(f"agents/platform/scripts/{m}.py" for m in closure(SCRIPT))
         self.assertEqual(sorted(copy_sources(WORKER_DOCKERFILE.read_text())), want)
+
+    def test_the_install_github_host_module_is_in_the_copy(self):
+        # slack_audit_report imports it inside _github_host; without it the
+        # nudge would read every ledger link as github.com's.
+        self.assertIn("agents/platform/scripts/gitops_workspace.py", copy_sources(WORKER_DOCKERFILE.read_text()))
+        self.assertIn("gitops_workspace", imports("slack_audit_report", {"gitops_workspace"}))
+
+    def test_every_left_out_import_is_still_one(self):
+        # A NOT_COPIED entry whose import is gone says nothing; drop it.
+        local = {p.stem for p in SCRIPTS.glob("*.py")}
+        for importer, module in NOT_COPIED:
+            self.assertIn(module, imports(importer, local), (importer, module))
 
     def test_only_the_entry_is_executable(self):
         # Script mode runs the entry by its path (a2a/worker-adapter/script.go),
@@ -219,6 +252,7 @@ class WorkerFindingsNudgeScriptTest(unittest.TestCase):
                 "HERMES_HOME": str(home),
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "CREDENTIAL_PROXY_TASK_TOKEN_FILE": str(Path(tmp) / "token"),
+                "CREDENTIAL_PROXY_URL": "http://broker.invalid",
                 **env_extra,
             }
             done = subprocess.run(
@@ -229,9 +263,24 @@ class WorkerFindingsNudgeScriptTest(unittest.TestCase):
             return done
 
     def test_a_quiet_script_run_from_the_copy_prints_the_silent_marker(self):
-        done = self.run_copy({}, ROW, 11)
+        done = self.run_copy({"KA_PARAM_DRY_RUN": "true"}, ROW, 11)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout, "[SILENT]\n")
+
+    def test_a_script_run_that_is_not_a_dry_run_fails_before_it_reads(self):
+        # The broker has no write route to the queue (#6669): a live run would
+        # post, mark nothing surfaced, and post the same findings next hour.
+        done = self.run_copy({}, ROW, 12)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertEqual(done.stdout, "")
+        self.assertIn("no write route to the findings queue", done.stderr)
+        self.assertEqual(done.home_files, [])
+
+    def test_a_script_run_without_the_broker_address_fails(self):
+        done = self.run_copy({"KA_PARAM_DRY_RUN": "true", "CREDENTIAL_PROXY_URL": ""}, ROW, 12)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertEqual(done.stdout, "")
+        self.assertIn("CREDENTIAL_PROXY_URL is unset", done.stderr)
 
     def test_a_dry_run_from_the_copy_writes_nothing(self):
         done = self.run_copy({"KA_PARAM_DRY_RUN": "true"}, ROW, 12)

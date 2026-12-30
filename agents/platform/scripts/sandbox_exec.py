@@ -36,7 +36,7 @@ let the model write it. `deploy/sandbox/Dockerfile` creates the second account.
 
 It does not build the ssh subprocess environment from `os.environ`. The agent
 pod holds `API_SERVER_KEY` and `SESSION_KV_API_KEY`, and `_run_env()` in
-`agent_common_server.py` — the helper most of these call sites used to pass —
+`agent_common_env.py` — the helper most of these call sites used to pass —
 is `{**os.environ, "HOME": "/tmp"}`. Nothing crosses today, because the
 sandbox's `sshd_config` sets `PermitUserEnvironment no` and accepts only `LANG`
 and `LC_*` — plus `HERMES_PROFILE_HOME` for the `agent` account alone, which

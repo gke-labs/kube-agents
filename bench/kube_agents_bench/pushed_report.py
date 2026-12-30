@@ -55,8 +55,10 @@ harness read only off the stream, or at its budget, is infrastructure, as it
 is for the opening. ``source`` is the writer's name of the stored row
 (``source`` in the body of ``POST /v1/incidents``), sent as the case writes
 it; without it the row has none, as the notification tool's rows have none.  An ``apply``
-acts only on a row the kanban notifier names ``kanban-triage``, so a case
-that replies ``apply`` gives that source.
+acts only on a row whose source is on the apply list, today only the kanban
+notifier's ``kanban-triage``, so a case that replies ``apply`` gives that
+source. The A2A gateway's ``a2a-triage`` is stored and relayed, but an
+``apply`` under it is refused until the source is added to the apply list.
 
 It runs on the inject transport only, which every CI lane uses: the API
 server has no conversation the bridge keys the row to.

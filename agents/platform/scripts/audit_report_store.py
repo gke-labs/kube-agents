@@ -113,8 +113,8 @@ REPORT_RECORD_MAX_BYTES) and history (STATE_HISTORY, REPORT_RECORD_HISTORY).
 They hold an audit's run-over-run state and the report a reader reads, for an
 audit that keeps them (the upgrade retrospective). Separate caps let the two
 grow independently. The broker lets only the run's own task write its
-records, or the shell write the one-time seed's
-(credential_proxy.report_run_record_permitted). Which record is current is the
+records, or the shell write the one-time seed's, on the retrospective's
+stream alone (credential_proxy.report_run_record_permitted). Which record is current is the
 reader's to decide (report_status.current_run_record).
 
 A stream's seed stops applying once one of its scheduled runs has completed
@@ -126,7 +126,12 @@ and rename as every write; a stream with older history gets it on the first
 seed read that finds such a pair (_stream_had_builtin_run). From then a GET
 of `state-seed` or `report-seed` is refused 409 SEED_SUPERSEDED, whether or
 not a seed is stored, and the reader raises rather than start from the seed
-or from nothing (report_status.current_run_record). The file is no route's
+or from nothing (report_status.current_run_record). A PUT of either seed is
+refused the same way, a retry of its own bytes included, so no seed lands
+where nothing reads it. And a ring entry bound to a scheduled run's writer is
+replaced by that writer alone (_refuse_replacing_a_scheduled_entry): the
+shell can't rewrite it in place, though the ring prune can still drop it
+once newer entries arrive. The file is no route's
 name, and nothing here removes it: the ring prune works in `runs/`, the
 record prune in `_state/` and `_report/`, and `DELETE latest` names
 `latest` alone. So no rewrite of the ring or `latest` brings the stream back
@@ -1333,6 +1338,7 @@ def _handle_store(
         with _DirChain(root, store, create=True) as chain, _locked(chain.fd):
             runs_fd = _open_child_dir(chain.fd, REPORT_RUNS_DIR, create=True)
             try:
+                _refuse_replacing_a_scheduled_entry(runs_fd, stamp, stamp_writer, audit_id)
                 # The old writer goes first, so a failure below leaves the
                 # entry with no writer, never with the one it replaced.
                 _drop_at(runs_fd, stamp + REPORT_WRITER_SUFFIX)
@@ -1350,6 +1356,29 @@ def _handle_store(
                 os.close(runs_fd)
         return 204, None, None
     raise Refused(405, "method not allowed")
+
+
+SCHEDULED_ENTRY_KEPT = "this ring entry is a scheduled run's, and only that run rewrites it"
+
+
+def _refuse_replacing_a_scheduled_entry(runs_fd: int, stamp: str, writer: str | None, audit_id: str) -> None:
+    """Refuse (409) a PUT that would replace a scheduled run's ring entry with another writer's (#10820).
+
+    An entry bound to `builtin-schedule:<audit_id>:<task>` is what marks a
+    completed run and what the reader walks to that run's record, so only the
+    same writer (its own retry) replaces it. A shell or another task writing
+    that stamp is refused. An entry with no bound writer, a shell's, or a
+    missing one is replaced as before.
+    """
+    try:
+        existing = _read_at(runs_fd, f"{stamp}.json")
+    except Refused as exc:
+        if exc.status == 404:
+            return
+        raise
+    bound = _bound_writer(runs_fd, stamp + REPORT_WRITER_SUFFIX, existing)
+    if _builtin_task(bound, audit_id) is not None and writer != bound:
+        raise Refused(409, SCHEDULED_ENTRY_KEPT)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1516,6 +1545,12 @@ def _handle_kept(
         # Checked as on a ring entry's PUT; not kept, since the record is no report.
         _validated_writer(writer, audit_id)
         data = _validated_kept(kind, body, run_id)
+        if run_id in kind.kept_runs and _stream_had_builtin_run(root, audit_id, store):
+            # A seed lands only before the stream's first completed run (#10820),
+            # a retry of the same bytes included: after it, nothing reads one.
+            # A run completing while this write is in flight can still leave
+            # a seed behind; the GET above refuses it all the same.
+            raise Refused(409, SEED_SUPERSEDED)
         with _DirChain(root, parts, create=True) as chain, _locked(chain.fd):
             # Written once, under the lock: the same bytes again is a retry.
             try:

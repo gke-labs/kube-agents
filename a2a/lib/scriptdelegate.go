@@ -74,4 +74,9 @@ const (
 type ScriptDelegateTargets struct {
 	DelegateTargets *DelegateTargets `json:"delegateTargets"`
 	ScopeClusters   *ScopeClusters   `json:"scopeClusters"`
+	// ScopeClustersSweep is a script run's sweep, when the gateway sent one:
+	// every cluster its scope accepts, as a rotating window, which the
+	// script's rounds work through (ScopeClustersSweep). Absent from a
+	// gateway before it, when the script sweeps the page in one round.
+	ScopeClustersSweep *ScopeClustersSweep `json:"scopeClustersSweep,omitempty"`
 }

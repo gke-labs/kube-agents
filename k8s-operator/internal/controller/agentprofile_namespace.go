@@ -626,21 +626,6 @@ func (r *PlatformAgentReconciler) deleteProfileObject(ctx context.Context, agent
 	return nil
 }
 
-// profileFenceRendered reports whether this agent's profile fence exists: it
-// is the first write of reconcileA2ANetworkFences, and it carries no owner
-// reference, so an owner test can't see it.
-func (r *PlatformAgentReconciler) profileFenceRendered(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (bool, error) {
-	var np networkingv1.NetworkPolicy
-	err := r.Get(ctx, types.NamespacedName{Namespace: profileNamespaceName(agent), Name: profileNetpolName(agent)}, &np)
-	if apierrors.IsNotFound(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return renderedByAgent(&np, agent, profileNetpolComponent), nil
-}
-
 // agentOfProfileFence maps a NetworkPolicy back to the one agent whose
 // profile fence it is, for the watch that re-reconciles that agent when its
 // fence changes or is deleted: the fence carries no owner reference, so

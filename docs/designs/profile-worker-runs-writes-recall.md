@@ -66,7 +66,7 @@ The harness of a profile worker is `core-agent` (`a2a/go.mod:9`).
   worker registers no memory tool of `core-agent` (`a2a/lib/persona/toolgrant/toolgrant.go:126-131`).
 - **The shell.** `shell` is the `bash` tool of `core-agent`. One call takes `timeout_seconds`;
   the default is 30 seconds, and the tool has no maximum of its own (`pkg/tools/bash.go` of
-  `core-agent` v3.3.0). A command that the credential broker runs (`kubectl`, `gcloud`)
+  `core-agent` v3.3.1, where a call that times out now returns its partial output marked `timed_out` rather than an error). A command that the credential broker runs (`kubectl`, `gcloud`)
   ends after 300 seconds, a bound that no install can change
   (`k8s-operator/internal/controller/credential_proxy_exec_tier.go:87-90`).
 - **The task.** `spec.lifecycle.activeDeadlineSeconds` is the task deadline: "the hard ceiling on
@@ -172,8 +172,8 @@ Three things that row 6 left open, with the answer of the security approver to e
   (`project_recall.go:70-91`); a child of the turn of a person gets the records. The memory
   states of the session route have another rule for the bank `kube-agents-memory`: a scheduled
   run with no person gets "Shared memory only", and "a task delegated to a profile" gets "No
-  conversational memory at all" (`a2a/usermemory/scope.go:80-87`; no code calls that package
-  yet). The platform agent has its read in each turn today. So two rules of the tree meet here.
+  conversational memory at all" (`a2a/usermemory/scope.go:87-94,175-184`, which
+  `a2a/gateway/usermemory_recall.go` calls for session-route recall). The platform agent has its read in each turn today. So two rules of the tree meet here.
   The answer: "yes, as you recommend. `kube-agents-memory`: the session route's rule (a
   delegated task gets none; a scheduled run gets shared entries only), plus shared entries for a
   task the gateway sent to the named profile at the root. Decision records: the identity rule as
@@ -197,10 +197,12 @@ it names the way to each bank.
   its query refuses each bank but `kube-agents-decisions` and the bank that its own config names
   (`a2a/memory/curator.go:3030-3045`). On a Hindsight-backed install the operator gives the
   gateway the address of Hindsight and an egress rule to it, for the per-user memory of the
-  session route (`k8s-operator/internal/controller/platformagent_a2a_manifests.go:8168-8183`,
-  `platformagent_a2a_gateway_egress.go:93-99`). A search of the Go code under `a2a/` finds the
-  name of that address in the curator alone, so on this path the build adds a Hindsight read to
-  the gateway. It adds no route and no grant. Hindsight has no per-caller auth
+  session route (`k8s-operator/internal/controller/platformagent_a2a_manifests.go`,
+  `platformagent_a2a_gateway_egress.go`). In `a2a/`, `a2a/gateway/usermemory_recall.go` wires
+  `usermemory.NewHindsightStore` against `kube-agents-memory` for session conversational memory when
+  `A2A_MEMORY_MODE=hindsight` and `HINDSIGHT_API_URL` is set, while profile workers do not yet read
+  `kube-agents-memory`; on this path build item 3 reuses the gateway's existing Hindsight egress for
+  profile shared recall. It adds no route and no grant. Hindsight has no per-caller auth
   (`a2a/memory/types.go:41-42`), so the split between the `scope:shared` entries and the
   `user:<id>` entries of that bank then rests on the tag filter of the gateway alone. The
   answer: "`scope:shared` comes through the gateway's existing memory egress, with no new route
@@ -330,9 +332,9 @@ Not checked:
   prompts tell the first and the provider does the second; the repository has no record of
   either.
 - The four other routes that the comment of the platform config counts; it does not list them.
-- If code of the gateway reads Hindsight today. The operator gives it the address and the egress
-  rule; a search of the Go code under `a2a/` for the name of that address finds it in the curator
-  alone.
+- Whether the gateway reads `kube-agents-memory` for profile workers today. The gateway dials
+  Hindsight on `kube-agents-memory` for session conversational memory (`a2a/gateway/usermemory_recall.go`
+  and `a2a/usermemory/hindsight.go`), not yet for profile workers' shared/decision recall.
 - The curator answers a shared query from local record files when it has no Hindsight
   (`a2a/memory/curator.go:3083`). The proposal does not use that: row 6 attaches nothing with no
   Hindsight-backed memory.

@@ -11,7 +11,7 @@ name: License Check
 # otherwise first fail the release build. A dependency outside the list
 # is added to it in a reviewed change, or replaced.
 #
-# Each Go module is found with git (any tracked go.mod but the tool pin's), so
+# Each Go module is found with git (any tracked go.mod but the tool pins'), so
 # a new module is checked without an edit here. Not a required check: the
 # `paths:` filters decide whether it runs, and a go.mod or go.sum change is
 # what brings in a new dependency.
@@ -74,8 +74,8 @@ jobs:
         env:
           GO_LICENSES_BIN: ${{ runner.temp }}/go-licenses
         run: |
-          # Every tracked go.mod but the tool pin's and test fixtures'.
-          modules=$(git ls-files -- ':(glob)**/go.mod' | grep -v -e '^hack/licenses/' -e '/testdata/' | xargs -r -n1 dirname)
+          # Every tracked go.mod but the tool pins' and test fixtures'.
+          modules=$(git ls-files -- ':(glob)**/go.mod' | grep -v -e '^hack/licenses/' -e '^hack/gosec/' -e '/testdata/' | xargs -r -n1 dirname)
           if [ -z "$modules" ]; then
             echo "::error::no Go module found to check"
             exit 1
