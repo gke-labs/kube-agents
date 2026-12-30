@@ -15,8 +15,7 @@ description: "How a release or a CVE fix handles third-party CVEs in the images:
    available fix, and only those: `not_affected` with the justification when the vulnerable code is
    unreachable, or `affected` with an `action_statement` while waiting on upstream.
 3. A High, Medium or Low upstream CVE with no fix goes in neither the release notes nor OpenVEX. The
-   SPDX SBOMs and SECURITY.md's targets cover it (7 days for Critical and 30 for High, from when an
-   upstream fix exists).
+   SPDX SBOMs cover it. `SECURITY.md` sets no time for a fix.
 4. A **first-party** kube-agents vulnerability goes through g.co/vulnz and a GitHub Security
    Advisory, never a public issue or pull request, unless SECURITY.md's public track allows a
    normal pull request.

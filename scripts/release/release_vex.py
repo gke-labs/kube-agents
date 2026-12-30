@@ -597,7 +597,7 @@ def render_notes(version, repo, document, asset_names):
         lines += [_statement_line(statement) for statement in statements]
     lines += [
         "",
-        f"The [security policy]({policy}) has the remediation targets and the steps to verify and use these files.",
+        f"The [security policy]({policy}) has the policy for fixes and the steps to verify and use these files.",
         "",
     ]
 

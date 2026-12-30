@@ -12,7 +12,7 @@ A report is easier to act on when it names the release or commit, the component,
 reproduce the problem, and the impact you expect. A vulnerability in kube-agents' own code is
 handled through Google's vulnerability process (g.co/vulnz) and published as a GitHub Security
 Advisory, unless a maintainer's fix meets the [public track](#public-track); one in a third-party component of an image follows
-[Remediation targets](#remediation-targets).
+[Fixes for image vulnerabilities](#fixes-for-image-vulnerabilities).
 [Security & IAM](https://kubeagents.dev/reference/security-and-iam/) sets out what
 the agent is and is not permitted to do; a way around one of those limits is a vulnerability.
 
@@ -68,37 +68,27 @@ the next scheduled one.
 [Release versioning](https://kubeagents.dev/deploy/release-versioning/) explains
 the version numbers, the release lines and the emergency release.
 
-The project is at `0.y.z`. It commits to no response time. The times in
-[Remediation targets](#remediation-targets) are targets, not guarantees.
+Security work on this project is best effort. The project commits to no response time, to no
+fix time and to no backport to an older release.
 
-## Remediation targets
+## Fixes for image vulnerabilities
 
-These targets apply to a known vulnerability in an image that a release ships, when
+This section is about a known vulnerability in an image that a release ships, when
 [Image Vulnerability Scan](https://github.com/gke-labs/kube-agents/blob/main/.github/workflows/image-scan.yml)
-reports it as Critical or High. A vulnerability is fixable when a fix is available upstream: in the
-base image or in the dependency that has the vulnerability. The time starts when the vulnerability
-is public and that fix is available, whichever comes later. The time stops when a kube-agents
-release contains the fix.
+reports it as Critical or High. The work is best effort: the project sets no time for a fix. The
+maintainers evaluate each Critical vulnerability case by case.
 
-The fix ships in the latest release
+A fix ships in the latest release
 ([Which releases get security fixes](#which-releases-get-security-fixes)). An older release gets
-no backport by default.
-
-Dependabot waits 7 days before it proposes a new version of a dependency. A fix for a Critical or
-High vulnerability does not wait for that time: a maintainer opens the pull request for the update.
-
-| Vulnerability              | Target                                              |
-| -------------------------- | --------------------------------------------------- |
-| Critical severity, fixable | A release contains the fix in 7 days.               |
-| High severity, fixable     | A release contains the fix in 30 days.              |
-| Under active exploitation  | An emergency release as soon as a fix is available. |
-| Critical, no fix upstream  | An OpenVEX statement and the release notes show it. |
+no backport by default. Dependabot waits 7 days before it proposes a new version of a dependency;
+for a Critical or High vulnerability, a maintainer can open the pull request for the update
+sooner.
 
 When no fix is available upstream for a Critical vulnerability, the maintainers assess it. The
 assessment says that the image is not affected, with the reason, or that the image is affected,
 with the action to take until a fix is available. A High, Medium or Low vulnerability with no
 upstream fix is not listed in the release notes or the OpenVEX document: the software bill of
-materials of each image lists its packages, and the targets above apply once a fix exists.
+materials of each image lists its packages.
 [`openvex_statements.json`](https://github.com/gke-labs/kube-agents/blob/main/scripts/release/openvex_statements.json)
 holds these assessments. Each assessment names the first release that it applies to. An earlier
 release, such as a patch of an older release line, does not get the statement. A release gets a
