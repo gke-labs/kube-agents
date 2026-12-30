@@ -323,7 +323,9 @@ Give the ingress gateway's route a request timeout above 16 minutes: a turn's st
 
 ## Send turns through the A2A gateway
 
-`webConsole.gatewayTurns: true`, off by default, sends the console's turns and reads to the A2A gateway on the bus instead of the agent API. The chart then gives the console no agent API address (`HERMES_URL`) and no `API_SERVER_KEY`. The console refuses a reply into, or a transcript of, the agent's own sessions (event triage and scheduled checks). It makes no agent API reads: the header, the Kubernetes Event Watcher card, the environment report and the scope roster show the agent API as not available. The scope roster lists only the install's own project and cluster, marked `unavailable`, and no longer lists the projects, clusters and profiles the agent API reports.
+`webConsole.gatewayTurns: true`, off by default, sends the console's turns and reads to the A2A gateway on the bus instead of the agent API. The chart then gives the console no agent API address (`HERMES_URL`) and no `API_SERVER_KEY`. The console refuses a reply into, or a transcript of, the agent's own sessions (event triage and scheduled checks). It makes no agent API reads.
+
+The status chip and the scope roster read the A2A gateway instead: the chip is the bus connection and a ping, and the roster is the gateway's scope, which needs the ingress login. On a port-forward, or when the gateway gives no scope, the roster lists only the install's own project and cluster, marked `unavailable`, with a notice. The Kubernetes Event Watcher card and the environment report's Hermes version show as not available, and the roster no longer lists each cluster's agent profiles.
 
 ## Access control and privacy
 

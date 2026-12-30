@@ -2851,10 +2851,11 @@ webConsole:
   # (#10221, #10222, #10223). On, the chart gives the console no agent API
   # address (HERMES_URL) and no API_SERVER_KEY, and the console refuses a
   # reply into, or a transcript of, the agent's own sessions (event triage,
-  # scheduled checks). It makes no agent API reads: the header, the event
-  # watcher, the environment report and the scope roster show the agent API
-  # as not available, and the roster lists only the install's own project and
-  # cluster, not the projects, clusters and profiles the agent API reports.
+  # scheduled checks). It makes no agent API reads: the status chip and the
+  # scope page read the gateway instead (#9348): health is the bus connection
+  # and a ping, and the scope is the gateway's (it needs a login; a
+  # port-forward gets a notice). The event watcher and the Hermes version
+  # show as not available.
   gatewayTurns: false
   # GET /api/environment and PlatformAgent state: versions, install and
   # last-rollout dates, and counts of nodes, namespaces, pods and controllers

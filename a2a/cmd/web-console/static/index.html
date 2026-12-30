@@ -6993,7 +6993,12 @@
       }
 
       function renderScopeSection() {
-        const html = renderScopeRosterHtml(lastScope);
+        // Why the A2A gateway showed no scope: no login, or its refusal (#9348).
+        const notice =
+          lastScope && lastScope.notice
+            ? `<div class="roster-card"><div class="roster-status">${escapeHtml(lastScope.notice)}</div></div>`
+            : "";
+        const html = notice + renderScopeRosterHtml(lastScope);
         const rosterEl = $("roster-scope");
         if (rosterEl) rosterEl.innerHTML = html;
         const aboutEl = $("about-scope");
@@ -7159,7 +7164,9 @@
             busy: platformBusy,
             statusText: platformBusy
               ? formatStatusWithTimer(activeTurn)
-              : "Ready · Listening on Hermes gateway",
+              : gatewayDoor()
+                ? "Ready · Listening on the A2A gateway"
+                : "Ready · Listening on Hermes gateway",
             prompt:
               "@platform Summarise current cluster health and open incidents",
           },
@@ -8080,6 +8087,8 @@
         for (const hook of consoleDoorHooks) hook();
       }
 
+      // The roster's idle line names the door (#9348).
+      consoleDoorHooks.push(() => renderRoster());
       // The rail's notes, the open thread or feed, an open post and the
       // conversation list follow the door (#9347).
       consoleDoorHooks.push(() => {
@@ -9032,7 +9041,10 @@
           c = env.counts || {};
         const rows = [
           ["kube-agents", releaseHtml()],
-          ["Agent runtime", `Hermes ${escapeHtml(v.hermes || "?")}`],
+          // No Hermes on the A2A gateway (#9348): the row is left out there.
+          ...(gatewayDoor() && !v.hermes
+            ? []
+            : [["Agent runtime", `Hermes ${escapeHtml(v.hermes || "?")}`]]),
           ["Installed", escapeHtml(fmtDate(inst.installed_at))],
           [
             "Last upgrade / rollout",
@@ -11129,7 +11141,8 @@
           ["latest", "behind", "ahead"].includes(lastRelease.status)
         )
           lines.push(`- Release check: ${lastRelease.detail}`);
-        lines.push(`- Agent runtime: Hermes ${v.hermes || "?"}`);
+        if (!gatewayDoor() || v.hermes)
+          lines.push(`- Agent runtime: Hermes ${v.hermes || "?"}`);
         lines.push(`- Installed: ${fmtDate(inst.installed_at)}`);
         lines.push(
           `- Last upgrade / rollout: ${fmtDate(inst.last_rollout_at)}${inst.phase ? ` · PlatformAgent ${inst.phase}, generation ${inst.generation}` : ""}`,

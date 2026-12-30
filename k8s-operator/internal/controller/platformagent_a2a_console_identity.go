@@ -108,6 +108,24 @@ func a2aConsoleIdentityEnv(agent *agentv1alpha1.PlatformAgent) ([]corev1.EnvVar,
 	}, ""
 }
 
+// a2aConsoleRouteEnv is the gateway's env for the console read route: the
+// login token check and the route together (a2aConsoleIdentityEnv) when the
+// setting renders, or the route alone while the web console is on the bus
+// (spec.integration.console.webConsoleBus) with no login check to render. A
+// console on the bus with no login (a port-forward) still pings the route for
+// its health (#9348); with no verifier the gateway refuses every read that
+// needs a login, so the route alone reads nothing. A setting that can't be
+// rendered still renders no check, so it fails closed the same way.
+func a2aConsoleRouteEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
+	if env, _ := a2aConsoleIdentityEnv(agent); env != nil {
+		return env
+	}
+	if _, onBus := webConsoleBusPeer(agent); onBus {
+		return []corev1.EnvVar{{Name: a2aConsoleReadEnvVar, Value: strconv.FormatBool(true)}}
+	}
+	return nil
+}
+
 // consoleJWKSUnreachable names why the gateway's egress policy
 // (buildA2AGatewayEgressPolicy) can't reach the jwksUri, for the two cases the
 // address alone settles: a port other than 443, which the policy never

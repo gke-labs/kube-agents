@@ -42,8 +42,9 @@ func TestWithGatewayTurnsTheStatusReadsNoAgentAPI(t *testing.T) {
 	if n := hits.Load(); n != 0 {
 		t.Fatalf("agent API requests = %d, want 0 with gateway turns", n)
 	}
-	if got.Door != doorGateway || got.Agent.Healthy || got.Agent.Detail != agentAPIGatewayTurnsDetail {
-		t.Fatalf("status = %+v, want door %q and agent detail %q", got, doorGateway, agentAPIGatewayTurnsDetail)
+	// The chip reads the gateway instead (#9348): with no bus here, it says so.
+	if got.Door != doorGateway || got.Agent.Healthy || got.Agent.Detail != gatewayBusDownDetail {
+		t.Fatalf("status = %+v, want door %q and agent detail %q", got, doorGateway, gatewayBusDownDetail)
 	}
 	if strings.Contains(got.Agent.Detail, "unreachable") {
 		t.Fatalf("agent detail %q says unreachable", got.Agent.Detail)
