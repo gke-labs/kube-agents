@@ -116,13 +116,13 @@ func isAgentPluginDisallowedEnvName(name string) bool {
 	return false
 }
 
-// The chart's LiteLLM master key Secret (charts/kube-agents/templates/litellm.yaml)
-// and the suffix of the operator's webhook certificate Secret
-// (kube-agents.webhookCertSecretName, k8s-operator/config/certmanager).
-const (
-	litellmMasterKeySecretName = "litellm-master-key"
-	webhookCertsSecretSuffix   = "-webhook-certs"
-)
+// litellmMasterKeySecretName is the chart's LiteLLM master key Secret
+// (charts/kube-agents/templates/litellm.yaml).
+const litellmMasterKeySecretName = "litellm-master-key" // #nosec G101 -- Secret name, not a credential
+
+// webhookCertsSecretSuffix ends the operator's webhook certificate Secret's
+// name (kube-agents.webhookCertSecretName, k8s-operator/config/certmanager).
+const webhookCertsSecretSuffix = "-webhook-certs" // #nosec G101 -- part of a Secret name, not a credential
 
 // isAgentPluginReservedSecretName reports whether secretName names an
 // operator-owned or PlatformAgent-owned Secret, or one the chart creates in the
