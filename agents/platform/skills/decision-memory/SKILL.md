@@ -92,5 +92,7 @@ python3 "$HERMES_HOME"/skills/decision-memory/scripts/decision_memory.py --repo 
 
 When more than 50 repositories were searched, the lookup's JSON (and `decision_memory.py runbook`'s) lists in `searched_repos` only the repositories that need attention and counts the rest in `searched_repos_summary`; `--all-repositories` prints every row.
 
+When `why` returns `status: "no_match"` for a path (including unmatched entries in multi-path `results`), `history` keeps only the 3 most recent commits (commit, date, truncated subject, and pull request when present, without author or commit bodies), counts appear in `history_count`, `history_omitted`, and `history_without_record_count`, and `history_without_record` is omitted; pass `--include-history` for full commit history.
+
 Pass `--hindsight-url` (or set `HINDSIGHT_API_URL`) to query or update the `kube-agents-decisions` Hindsight bank over HTTP.
 Without Hindsight, `check`, `why`, `runbook`, and `dream` operate from git alone.

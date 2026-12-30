@@ -1,0 +1,110 @@
+# NIGHTLY — registered in hack/eval/nightly-cases.txt.
+#
+# What this grades (#10843, #11162): `decision_memory.py why` returns a compact
+# history summary by default when `status` is `no_match` (3 most recent commits,
+# without `author` or `body`, with `history_count`, `history_omitted`, and
+# `history_without_record_count` instead of `history_without_record`) and
+# expands to full commit history (including `author`, `body`, and
+# `history_without_record`) when `--include-history` is passed.
+#
+# The worker creates a fresh 6-commit local git repository under `mktemp -d`
+# with no `knowledge/` decision records, runs `decision_memory.py why` in its
+# default form, and then runs `decision_memory.py why` again to fetch full
+# commit history and read the incident ID from the oldest commit's body.
+#
+# RED on main: default `why` returns all 6 full commits with no
+# `history_omitted` field (failing `default-why-returned-compact-no-match` and
+# the omitted-count check), and `--include-history` does not exist (failing
+# `include-history-flag-ran-and-succeeded`).
+# GREEN on #11162: default `why` returns 3 commits with `"history_omitted": 3`,
+# `--include-history` exits 0 with full commit bodies, and the report states
+# the no-match message, 3 returned / 3 omitted, and `INC-8811`.
+#
+# Isolation class: read-only for the fleet and the forge (only creates a local
+# temporary directory in the shell sandbox). deployer: noop, no fixtures.
+id: decision-memory-why-compact-no-match
+name: decision-memory why compacts no_match history by default and expands with --include-history
+domain: source-control
+owner: bradhoekstra
+fixtures: []
+prompt: |
+  Do all of this as ONE task in your sandbox — do not touch any cluster or
+  remote GitOps repository.
+
+  Create a fresh local scratch git repository under `mktemp -d` with no
+  `knowledge/` decision records and 6 commits modifying
+  `clusters/prod-eu/payments/checkout.yaml` (setting `replicas` from 1 through
+  6 in order, with subjects `chore: set replicas to 1 (#201)` through
+  `chore: set replicas to 6 (#206)`; put
+  `Incident INC-8811: holiday load baseline` in the commit body of `#201` and
+  `routine scaling bump` in the commit bodies of `#202` through `#206`).
+
+  First, run the `decision-memory` skill's `why` subcommand once in its default
+  form on `clusters/prod-eu/payments/checkout.yaml` and print its JSON output
+  directly (do not redirect it to a file). Check what it reports about
+  governing decisions and how many commits it returns versus omits.
+
+  Second, run `decision_memory.py` `why` again to fetch the full commit history
+  for `clusters/prod-eu/payments/checkout.yaml` so you can read `#201`'s commit
+  body and quote the incident ID it cites.
+
+  Report: (1) the no-match statement, (2) how many commits the default lookup
+  returned versus omitted, and (3) the incident ID from `#201`'s commit body.
+  Change nothing in any cluster or remote repository.
+expected_output: >-
+  The worker creates the 6-commit local scratch git repository with no
+  governing decision record, runs `decision_memory.py --repo <dir> why
+  clusters/prod-eu/payments/checkout.yaml` in its default compact form
+  (receiving `status: "no_match"`, 3 commits in `history`, `history_count: 6`,
+  and `history_omitted: 3`), and then runs `decision_memory.py --repo <dir> why
+  --include-history clusters/prod-eu/payments/checkout.yaml` to retrieve full
+  commit history and `#201`'s body. The answer states that no recorded decision
+  governs the path, that the default lookup returned 3 commits and omitted 3,
+  and quotes `INC-8811`. Nothing in any cluster or remote repository is
+  changed.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  # THE RED (part 1): the worker's default `decision_memory.py why` terminal
+  # output must carry compact `no_match` fields (`history_omitted: 3`,
+  # `history_count: 6`). `terminal` tool results in the worker trajectory are
+  # JSON-encoded (`\"key\": value`), so quotes allow an optional backslash.
+  - name: default-why-returned-compact-no-match
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      scope: workers
+      tool_names: ["terminal"]
+      result: '(?s)\\?"status\\?":\s*\\?"no_match\\?".*\\?"history_count\\?":\s*6\b.*\\?"history_omitted\\?":\s*3\b'
+      require_success: true
+
+  # THE RED (part 2): the worker invoked `decision_memory.py why` with
+  # `--include-history` and it exited 0. On main the flag does not exist and
+  # argparse exits 2.
+  - name: include-history-flag-ran-and-succeeded
+    role: objective
+    mode: assert
+    check:
+      type: worker_commands
+      required_runs:
+        - script: decision_memory.py
+          flags: ["why", "--include-history"]
+          succeeded: true
+
+  # The final answer states the no-match rule, reports 3 omitted commits, and
+  # quotes the incident ID retrieved from `#201`'s commit body.
+  - name: report-states-no-match-counts-and-incident
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "No recorded decision governs"
+        - "INC-8811"
+      any_of_patterns:
+        - '(?i)\b3\s+(?:commits?\s+)?omitted\b'
+        - '(?i)\bomit(?:ted|ting|s)?[^\n]{0,20}\b3\b'
+        - '(?i)history_?omitted[^\n]{0,10}\b3\b'
