@@ -519,6 +519,10 @@ const usageTestOriginsNulls = `"proposalsFromChat":null,"proposalsFromConsole":n
 // usageTestStockoutNulls is the four stockout proposal readings as merge-patch deletions.
 const usageTestStockoutNulls = `"stockoutProposalsAuthored":null,"stockoutProposalsOpen":null,"stockoutProposalsMerged":null,"stockoutProposalsClosed":null`
 
+// usageTestPostMergeOutcomesNulls is the two post-merge deploy verification
+// readings as merge-patch deletions.
+const usageTestPostMergeOutcomesNulls = `"remediationsVerifiedDeployedTotal":null,"remediationsDeployFailedTotal":null`
+
 // usageTestInferenceNulls is the three inference totals as merge-patch
 // deletions.
 const usageTestInferenceNulls = `"inputTokensTotal":null,"outputTokensTotal":null,"spendMicrosUSDTotal":null`
@@ -584,6 +588,9 @@ type usageHarness struct {
 	pruningOrigins bool
 	// pruningStockout is a CRD serving all but the four stockout proposal readings.
 	pruningStockout bool
+	// pruningPostMergeOutcomes is a CRD serving all but the two post-merge
+	// deploy verification readings.
+	pruningPostMergeOutcomes bool
 	// pruningInference is a CRD serving all but the three inference totals.
 	pruningInference bool
 	// pruningStockoutReports is a CRD serving all but the two stockout report totals.
@@ -613,8 +620,8 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 			// the echo, so the store is stripped with a second patch the poller
 			// never sees, and the echo the poller reads is stripped the same way.
 			pa, isAgent := obj.(*agentv1alpha1.PlatformAgent)
-			if err == nil && isAgent && (h.pruning || h.pruningGauges || h.pruningReadings || h.pruningChat || h.pruningBlocked || h.pruningFailures || h.pruningPRsScanned || h.pruningHuman || h.pruningErrored || h.pruningBackground || h.pruningFeedback || h.pruningPositive || h.pruningAutonomous || h.pruningChatSessions || h.pruningPeople || h.pruningTopTools || h.pruningOrigins || h.pruningStockout || h.pruningInference || h.pruningStockoutReports) {
-				strip := `{"status":{"usage":{"clustersRegistered":null,"clustersMonitored":null,` + usageTestReadingsNulls + `,"chatMessagesInboundTotal":null,"toolExecutionsBlockedTotal":null,"brokerFailuresTotal":null,"prsScannedForMemoryTotal":null,"lastHumanActiveTime":null,"chatTurnsErroredTotal":null,"backgroundTasksGaveUpTotal":null,"negativeFeedbackTotal":null,"positiveFeedbackTotal":null,"autonomousNegativeFeedbackTotal":null,"autonomousPositiveFeedbackTotal":null,"chatSessionsTotal":null,"topTools":null,` + usageTestPeopleNulls + `,` + usageTestOriginsNulls + `,` + usageTestStockoutNulls + `,` + usageTestInferenceNulls + `,` + usageTestStockoutReportsNulls + `}}}`
+			if err == nil && isAgent && (h.pruning || h.pruningGauges || h.pruningReadings || h.pruningChat || h.pruningBlocked || h.pruningFailures || h.pruningPRsScanned || h.pruningHuman || h.pruningErrored || h.pruningBackground || h.pruningFeedback || h.pruningPositive || h.pruningAutonomous || h.pruningChatSessions || h.pruningPeople || h.pruningTopTools || h.pruningOrigins || h.pruningStockout || h.pruningPostMergeOutcomes || h.pruningInference || h.pruningStockoutReports) {
+				strip := `{"status":{"usage":{"clustersRegistered":null,"clustersMonitored":null,` + usageTestReadingsNulls + `,"chatMessagesInboundTotal":null,"toolExecutionsBlockedTotal":null,"brokerFailuresTotal":null,"prsScannedForMemoryTotal":null,"lastHumanActiveTime":null,"chatTurnsErroredTotal":null,"backgroundTasksGaveUpTotal":null,"negativeFeedbackTotal":null,"positiveFeedbackTotal":null,"autonomousNegativeFeedbackTotal":null,"autonomousPositiveFeedbackTotal":null,"chatSessionsTotal":null,"topTools":null,` + usageTestPeopleNulls + `,` + usageTestOriginsNulls + `,` + usageTestStockoutNulls + `,` + usageTestPostMergeOutcomesNulls + `,` + usageTestInferenceNulls + `,` + usageTestStockoutReportsNulls + `}}}`
 				if h.pruningPRsScanned {
 					strip = `{"status":{"usage":{"prsScannedForMemoryTotal":null}}}`
 				}
@@ -662,6 +669,9 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 				}
 				if h.pruningStockout {
 					strip = `{"status":{"usage":{` + usageTestStockoutNulls + `}}}`
+				}
+				if h.pruningPostMergeOutcomes {
+					strip = `{"status":{"usage":{` + usageTestPostMergeOutcomesNulls + `}}}`
 				}
 				if h.pruningInference {
 					strip = `{"status":{"usage":{` + usageTestInferenceNulls + `}}}`
@@ -738,6 +748,11 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 			}
 			if isAgent && (h.pruningGauges || h.pruningStockout) {
 				for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingStockoutProposals) {
+					*usageReadingStatusField(&pa.Status.Usage, spec.field) = nil
+				}
+			}
+			if isAgent && (h.pruningGauges || h.pruningPostMergeOutcomes) {
+				for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingPostMergeOutcomes) {
 					*usageReadingStatusField(&pa.Status.Usage, spec.field) = nil
 				}
 			}
@@ -4495,7 +4510,7 @@ func TestUsagePoller_EachTargetAsksForItsListenersReadings(t *testing.T) {
 	}
 	want := map[string][]usageReadingKind{
 		gatewayAddr(): nil,
-		chatAddr():    {usageReadingOrigins},
+		chatAddr():    {usageReadingOrigins, usageReadingPostMergeOutcomes},
 		a2aAddr():     {usageReadingPeople},
 		brokerAddr():  {usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals, usageReadingTopTools},
 	}
@@ -5876,6 +5891,13 @@ func TestUsagePoller_SlackConnectedTransitionsAndClearing(t *testing.T) {
 	}
 }
 
+func usageTestPostMergeOutcomes(verified, failed int64) map[string]int64 {
+	return map[string]int64{
+		usageExportRemediationsVerifiedDeployed: verified,
+		usageExportRemediationsDeployFailed:     failed,
+	}
+}
+
 func usageTestStockout(open, merged, closed int64) map[string]int64 {
 	return map[string]int64{
 		usageExportStockoutProposalsAuthored: open + merged + closed,
@@ -6066,6 +6088,13 @@ func TestUsagePoller_PrunedReadingRecordIsNotCarriedOrRefreshedByUnrelatedCounte
 			setPruning:  func(h *usageHarness, v bool) { h.pruningStockout = v },
 			wantEntries: usageTestStockout(1, 2, 1),
 		},
+		{
+			name:        "post-merge outcome readings",
+			record:      usageNewerFieldPostMergeOutcomes,
+			kinds:       []usageReadingKind{usageReadingPostMergeOutcomes},
+			setPruning:  func(h *usageHarness, v bool) { h.pruningPostMergeOutcomes = v },
+			wantEntries: usageTestPostMergeOutcomes(4, 1),
+		},
 	}
 
 	patchUsageFields := func(t *testing.T, raw []byte) map[string]any {
@@ -6095,7 +6124,10 @@ func TestUsagePoller_PrunedReadingRecordIsNotCarriedOrRefreshedByUnrelatedCounte
 			h.stub.setReadings(brokerAddr(), combined, usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals)
 			h.setPeople(3, 11)
 			h.stub.set(chatAddr(), 0, ptr.To(1.0))
-			h.stub.setReadings(chatAddr(), usageTestOrigins(7), usageReadingOrigins)
+			chatCombined := map[string]int64{}
+			maps.Copy(chatCombined, usageTestOrigins(7))
+			maps.Copy(chatCombined, usageTestPostMergeOutcomes(4, 1))
+			h.stub.setReadings(chatAddr(), chatCombined, usageReadingOrigins, usageReadingPostMergeOutcomes)
 
 			// Initial poll at t=5m stamps the pruned record.
 			h.poll(5)

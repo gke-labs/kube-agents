@@ -58,6 +58,9 @@ const (
 	// usageNewerFieldOrigins names the nine origin readings' shared pruning
 	// record: they arrived in one release and a CRD serves all nine or none.
 	usageNewerFieldOrigins = "the nine origin readings"
+	// usageNewerFieldPostMergeOutcomes names the two post-merge deploy
+	// verification readings' shared pruning record.
+	usageNewerFieldPostMergeOutcomes = "the two post-merge deploy verification readings"
 	// usageNewerFieldStockoutProposals names the four stockout proposal
 	// readings' shared pruning record: they arrived in one release and a CRD
 	// serves all four or none.
@@ -1032,6 +1035,10 @@ func usageReadingStatusField(u *agentv1alpha1.AgentUsageStatus, field string) **
 		return &u.StockoutProposalsMerged
 	case usageExportStockoutProposalsClosed:
 		return &u.StockoutProposalsClosed
+	case usageExportRemediationsVerifiedDeployed:
+		return &u.RemediationsVerifiedDeployedTotal
+	case usageExportRemediationsDeployFailed:
+		return &u.RemediationsDeployFailedTotal
 	}
 	return nil
 }
@@ -1048,6 +1055,8 @@ func usageReadingRecord(kind usageReadingKind) string {
 		return usageNewerFieldOrigins
 	case usageReadingStockoutProposals:
 		return usageNewerFieldStockoutProposals
+	case usageReadingPostMergeOutcomes:
+		return usageNewerFieldPostMergeOutcomes
 	}
 	return usageNewerFieldReadings
 }
@@ -1142,7 +1151,7 @@ func (p *UsageCounterPoller) targets(ctx context.Context, agent *agentv1alpha1.P
 		{gatewayPodSelector(agent), usageGatewayCounters, nil, agentAPIAuthContainerName, eventWatcherMetricsPortName, eventWatcherEnabled(agent), everyPod, 0, usageMetricsPath},
 		// The chat listener also serves the origins reading, from the proposals
 		// ledger, on the same gate as its counters.
-		{gatewayPodSelector(agent), usageChatCounters, []usageReadingKind{usageReadingOrigins}, platformAgentContainerName, chatMetricsPortName, true, runsGateway, 0, usageMetricsPath},
+		{gatewayPodSelector(agent), usageChatCounters, []usageReadingKind{usageReadingOrigins, usageReadingPostMergeOutcomes}, platformAgentContainerName, chatMetricsPortName, true, runsGateway, 0, usageMetricsPath},
 		// The A2A gateway: the chat counter again, from the gateway that owns Chat
 		// ingress there, and the people reading. The selector matches no pod
 		// elsewhere.
@@ -1679,6 +1688,7 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 		usageNewerFieldReadings:          p.newerFieldPruned(agent, usageNewerFieldReadings),
 		usageNewerFieldPeople:            p.newerFieldPruned(agent, usageNewerFieldPeople),
 		usageNewerFieldOrigins:           p.newerFieldPruned(agent, usageNewerFieldOrigins),
+		usageNewerFieldPostMergeOutcomes: p.newerFieldPruned(agent, usageNewerFieldPostMergeOutcomes),
 		usageNewerFieldStockoutProposals: p.newerFieldPruned(agent, usageNewerFieldStockoutProposals),
 	}
 	chatPruned := p.newerFieldPruned(agent, usageCounterChatMessagesInbound)
@@ -1830,7 +1840,7 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 				usageGaugeEqual(agent.Status.Usage.FleetPods, wantFleetPods) &&
 				usageGaugeEqual(agent.Status.Usage.FleetMaxClusterPods, wantFleetMaxClusterPods))
 	}
-	for _, record := range []string{usageNewerFieldReadings, usageNewerFieldPeople, usageNewerFieldOrigins, usageNewerFieldStockoutProposals} {
+	for _, record := range []string{usageNewerFieldReadings, usageNewerFieldPeople, usageNewerFieldOrigins, usageNewerFieldStockoutProposals, usageNewerFieldPostMergeOutcomes} {
 		if len(written[record]) == 0 {
 			continue
 		}

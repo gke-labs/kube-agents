@@ -1702,6 +1702,7 @@ class TestSessionKvServerAuth(unittest.TestCase):
         ("GET", "/v1/proposals/opened/counts", None),
         ("POST", "/v1/post-merge/records", {"url": "https://github.com/a/b/pull/1", "finding_id": "no-pdb.c.n.D/x", "cluster": "c", "object": "D/x", "origin": "audit"}),
         ("GET", "/v1/post-merge/clean-merges", None),
+        ("GET", "/v1/post-merge/outcomes/counts", None),
         ("POST", "/v1/board/stamp-tickets", {"origin": "issue"}),
         ("POST", "/v1/board/stamp-tickets/tk-1/redeem", None),
     )
@@ -18692,6 +18693,56 @@ class TestCleanMergesRoute(unittest.TestCase):
         resp = self.client.get("/v1/post-merge/clean-merges")
         self.assertEqual(resp.status_code, 503, resp.text)
         self.assertIn("human_edited", resp.json()["detail"])
+
+
+class TestPostMergeOutcomeCountsRoute(unittest.TestCase):
+    """GET /v1/post-merge/outcomes/counts groups terminal post_merge_records outcomes."""
+
+    def setUp(self):
+        from fastapi.testclient import TestClient
+
+        os.environ["SESSION_KV_API_KEY"] = API_KEY
+        self.addCleanup(lambda: os.environ.pop("SESSION_KV_API_KEY", None))
+        self.client = TestClient(session_kv_server.app, headers=AUTH_HEADERS)
+        self.addCleanup(self._reset_table)
+        self._reset_table()
+
+    def _reset_table(self):
+        with closing_db() as conn, conn:
+            conn.execute("DROP TABLE IF EXISTS post_merge_records")
+        session_kv_server.init_db()
+
+    def test_empty_table_returns_zero_counts(self):
+        resp = self.client.get("/v1/post-merge/outcomes/counts")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json(), {"verified_deployed": 0, "deploy_failed": 0})
+
+    def test_groups_terminal_outcomes_and_ignores_non_terminal_or_null(self):
+        rows = [
+            ("https://github.com/a/b/pull/1", "verified_fixed"),
+            ("https://github.com/a/b/pull/2", "verified_fixed"),
+            ("https://github.com/a/b/pull/3", "verified_healthy"),
+            ("https://github.com/a/b/pull/4", "still_broken"),
+            ("https://github.com/a/b/pull/5", "not_applied"),
+            ("https://github.com/a/b/pull/6", "applied_not_rechecked"),
+            ("https://github.com/a/b/pull/7", "unexpected_outcome"),
+            ("https://github.com/a/b/pull/8", None),
+        ]
+        with closing_db() as conn, conn:
+            conn.executemany(
+                "INSERT INTO post_merge_records (url, outcome) VALUES (?, ?)",
+                rows,
+            )
+            plan = " ".join(
+                str(row)
+                for row in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT outcome, COUNT(*) FROM post_merge_records WHERE outcome IS NOT NULL GROUP BY 1"
+                ).fetchall()
+            )
+        self.assertIn("idx_post_merge_records_outcome", plan)
+        resp = self.client.get("/v1/post-merge/outcomes/counts")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json(), {"verified_deployed": 3, "deploy_failed": 2})
 
 
 class TestUnfiledTriageAutoRetry(unittest.TestCase):
