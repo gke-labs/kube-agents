@@ -235,3 +235,15 @@ d808bff6cd29defa76b10971e35b456a2da32760 an admitted migrated AgentSchedule now 
 49ad0dcbef44eecede09926a9bd026e4cd93666c The PlatformAgent gains spec.harness.eventWatcher.capacityMetricsEnabled (off by default), and agent-api-auth mounts <agent>-hold read-only and receives WATCHER_CCC_WATCH_CONFIG_FILE and WATCHER_HOLD_FILE
 e2a69263e8530c7bbec76b24252e12fe1bf97b3d the repo watcher's notice about repositories the broker can't list gets a dry-run canary on the helpers profile
 565a8a9273fb22a5ca155e9ea6e573e39534b248 the schedule tool's broker switch and the A2A gateway's task-signing key follow AgentSchedules
+38a59c1c367e57d613f73ee74553a1ada4009160 AgentPlugin spec.env no longer replaces a variable the operator renders, drops reserved names, refuses a secretKeyRef to an operator- or PlatformAgent-owned Secret, and stays off the hermes-bridge container
+fe247f40890b945628a0524c3a3c20622e41763d the A2A gateway sends a console turn's tool steps as live step frames
+2ea7df4e236f16b945e1e96e64d31ace0bbbfa35 the operator turns scope ConfigMap cluster discovery on for the event watcher in `agent-api-auth`
+19225fb1cdb250c5fc3eb7b73d3f945295e320e4 the operator runs AgentSchedules on the fleet-audit and helpers profiles, and passes the broker's helper route switches, only while the admission policy that pins the profile is in force
+5530042c9fef767a66860eeaf5fda20137147c96 the credential broker's read routes for the sa-role-watch, upgrade-readiness-watch and listing-none-watch helper scripts write audit records
+5981be2ec6482acb2d287122f04624d8763af6e6 a migrated AgentSchedule whose parameters the gateway would refuse stays on Hermes cron
+c2b018bad0f80e5d8bdc1b491bc2c7da08116809 a migrated AgentSchedule whose runs the gateway refuses twice in a row stops firing
+ca91e7c34c7c06954b2c48209e860a25cc35b393 the PlatformAgent takes `spec.platformPersona.profile`, and the chart reserves the profile name `platform-persona` (preview)
+f7585652d04a537481788e3a342fda25eafc8ae2 the credential broker refuses a publish when its read of the branch on the remote is not complete
+0f782c686c4b3961ba84e974876129d434b45eb7 the credential broker refuses a publish whose list of new commits is not complete
+9545168fba466501474fbb362a1a30068ddd91a1 the web console's configuration routes on a listed gateway host need a subject in webConsole.gateway.adminSubjects
+9545168fba466501474fbb362a1a30068ddd91a1 with webConsole.gatewayTurns on, the web console gets no HERMES_URL or API_SERVER_KEY
