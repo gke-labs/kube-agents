@@ -282,17 +282,35 @@ func (c scriptFileCheck) ownedAndUnwritable(path string, dir bool) error {
 	return nil
 }
 
+// scriptUnattendedMode is the script-run check's tier rule (#9887): the
+// built-in unattended tier (taskcred.ReportTier), and the pod's own tier when
+// the operator rendered its mode as unattended beside it
+// (lib.EnvProfileTierMode). Only the pod's own tier: the worker knows no other
+// tier's mode, so a credential at any other tier is held to the built-in rule.
+// An empty tier, an empty mode or any other mode leaves ReportTier alone,
+// taskcred's rule with no tier table, so a template that predates the mode
+// fails closed.
+func scriptUnattendedMode(tier, mode string) taskcred.UnattendedMode {
+	return func(t string) bool {
+		if t == taskcred.ReportTier {
+			return true
+		}
+		return tier != "" && t == tier && mode == lib.ProfileTierModeUnattended
+	}
+}
+
 // verifyScriptCredential checks that the task credential is the
 // dispatcher's for this task on this pod, and names script: the
-// confirm's script and the credential's must agree.
-func verifyScriptCredential(token string, keys []string, now time.Time, task, pod, script string) error {
+// confirm's script and the credential's must agree. unattended is the tier
+// rule its shape is checked under (scriptUnattendedMode).
+func verifyScriptCredential(token string, keys []string, now time.Time, task, pod, script string, unattended taskcred.UnattendedMode) error {
 	if len(keys) == 0 {
 		return errors.New("no task-signing key is configured on this worker, so its credential can't be verified")
 	}
 	if token == "" {
 		return errors.New("the confirm carries no task credential to verify")
 	}
-	c, err := taskcred.Verify(token, keys, taskcred.AudienceCredentialProxy, now, taskcred.DefaultMaxLifetime, taskcred.Skew)
+	c, err := taskcred.VerifyWith(token, keys, taskcred.AudienceCredentialProxy, now, taskcred.DefaultMaxLifetime, taskcred.Skew, unattended)
 	if err != nil {
 		return fmt.Errorf("the task credential doesn't verify: %w", err)
 	}

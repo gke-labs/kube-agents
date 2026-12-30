@@ -68,6 +68,15 @@ const (
 	// EnvProfileTier is the tier a profile worker's pool serves, which with
 	// the profile and the pod names its dispatch subject.
 	EnvProfileTier = "A2A_PROFILE_TIER"
+	// EnvProfileTierMode is the mode of EnvProfileTier, as the operator's
+	// tier catalog has it, rendered into a profile's Job template beside the
+	// tier (#9887): ProfileTierModeUnattended or another mode. A Job's pod
+	// is held to its template whole by the dispatcher-Job admission policy,
+	// so the worker reads it as the operator wrote it.
+	EnvProfileTierMode = "A2A_PROFILE_TIER_MODE"
+	// ProfileTierModeUnattended is EnvProfileTierMode's value for a tier in
+	// unattended mode: the Tier CRD's mode of that name.
+	ProfileTierModeUnattended = "unattended"
 	// EnvProfileWorkerOneShot ends a profile worker after its first task: a
 	// Job's pod. Literal "1" or "true" is on.
 	EnvProfileWorkerOneShot = "PROFILE_WORKER_ONE_SHOT"

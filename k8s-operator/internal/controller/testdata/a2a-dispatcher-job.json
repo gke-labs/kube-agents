@@ -339,6 +339,10 @@
               {
                 "name": "A2A_TASK_SIGNING_PUBLIC_KEYS",
                 "value": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+              },
+              {
+                "name": "A2A_PROFILE_TIER_MODE",
+                "value": "unattended"
               }
             ],
             "resources": {

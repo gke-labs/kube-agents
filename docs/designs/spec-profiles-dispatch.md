@@ -500,8 +500,9 @@ leave open:
   unattended-mode tier: the built-in `unattended`, or a Tier resource of that mode. The dispatcher
   passes taskcred its own answer for the tier's mode, and the broker reads the mode again from its
   tiers file (`tier_modes.py`), so a tier unknown to it gets no report credential. A script run is
-  the exception: the worker re-verifies its credential with no tier table, so the gateway starts a
-  script run that names no cluster at the built-in tier alone.
+  the exception for now: the worker re-verifies its credential, and a worker before #9887 knows the
+  built-in tier alone, so the gateway starts a script run that names no cluster at the built-in tier
+  alone until a release's worker reads its tier's rendered mode (below).
   When the submission's
   `taskParameters.changeRequested` is true, the `proxyToken` also carries
   `permits: ["vcs:proposal-create"]`, which admits the worker's version-control writes at the
@@ -537,7 +538,12 @@ leave open:
   Only the dispatcher may publish on a dispatch subject (`TestOnlyTheDispatcherPublishesAConfirm`). The
   one-shot worker runs the script in place of the harness when all of these hold:
   - its task credential verifies against `A2A_TASK_SIGNING_PUBLIC_KEYS`, which the operator renders into
-    each Job template from the key the callout and the proxy use;
+    each Job template from the key the callout and the proxy use. Its tier rules count the built-in
+    `unattended` tier as in unattended mode, and the pod's own tier (`A2A_PROFILE_TIER`) too when the
+    template renders that tier's mode as `unattended` beside it (`A2A_PROFILE_TIER_MODE`, #9887); a
+    template with no mode, or any other, leaves the built-in tier alone. The mode and the tier come from
+    the same template, and the dispatcher-Job admission policy holds a pod spec of a Job the dispatcher
+    creates to its template whole, so such a Job can't carry another mode;
   - the credential names this task and pod, and the confirm's script: its trigger's `script`, or with
     no trigger its `child_script`;
   - the path resolves to a regular file under the script root, owned by root, writable by no group

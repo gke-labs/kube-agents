@@ -99,6 +99,13 @@ const (
 	// profileWorkerTaskSigningKeysEnvVar is the callout's and the proxy's
 	// variable, read the same way by the worker (#5622).
 	profileWorkerTaskSigningKeysEnvVar = a2aCalloutTaskSigningKeysEnvVar
+	// profileWorkerTierModeEnvVar is the mode of the Job's tier, rendered
+	// beside the tier (#9887), as the tier catalog has it (tierModeOf). The
+	// worker counts its own tier as in unattended mode for a script run's
+	// credential only when this says so, and holds any other tier to the
+	// built-in rule. a2a/lib's EnvProfileTierMode; the admission policy holds
+	// a Job's pod spec to its template whole, so a Job can't carry another.
+	profileWorkerTierModeEnvVar = "A2A_PROFILE_TIER_MODE"
 )
 
 // profileWorkerPodSpecForJob is the worker pod a profile's Job runs: the warm
@@ -133,11 +140,17 @@ func buildProfileJobTemplate(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha
 // PodTemplate defaults it to Always, which would break the policy's exact
 // comparison), with the worker labels for that tier. At a tier that isn't
 // unattended only permit-carrying tasks run on it (#5646). Every tier's
-// carries the task-signing key, as a script-run task may run at any of them.
+// carries the task-signing key, as a script-run task may run at any of them,
+// and the tier's mode (profileWorkerTierModeEnvVar).
 func buildProfileJobTemplateAt(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.AgentProfile, tier string, imageVolumes bool, taskSigningPublic string) *corev1.PodTemplateSpec {
 	spec := profileWorkerPodSpecForJob(agent, p, tier, imageVolumes)
 	if taskSigningPublic != "" {
 		spec.Containers[0].Env = append(spec.Containers[0].Env, corev1.EnvVar{Name: profileWorkerTaskSigningKeysEnvVar, Value: taskSigningPublic})
+	}
+	// The tier's mode, where the catalog knows one: a tier with none renders
+	// nothing, which the worker reads as not unattended.
+	if mode := tierModeOf(p, tier); mode != "" {
+		spec.Containers[0].Env = append(spec.Containers[0].Env, corev1.EnvVar{Name: profileWorkerTierModeEnvVar, Value: mode})
 	}
 	settleForPlatformMutation(&spec, p)
 	return &corev1.PodTemplateSpec{

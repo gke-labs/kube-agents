@@ -710,6 +710,10 @@
               },
               {
                 "name": "A2A_PROFILE_SCRIPTS_ONLY"
+              },
+              {
+                "name": "A2A_PROFILE_TIER_MODE",
+                "value": "interactive"
               }
             ],
             "resources": {
@@ -1532,6 +1536,10 @@
               },
               {
                 "name": "A2A_PROFILE_SCRIPTS_ONLY"
+              },
+              {
+                "name": "A2A_PROFILE_TIER_MODE",
+                "value": "interactive"
               }
             ],
             "resources": {
@@ -2398,6 +2406,10 @@
               },
               {
                 "name": "A2A_PROFILE_SCRIPTS_ONLY"
+              },
+              {
+                "name": "A2A_PROFILE_TIER_MODE",
+                "value": "interactive"
               }
             ],
             "resources": {
@@ -3520,6 +3532,10 @@
               },
               {
                 "name": "A2A_PROFILE_SCRIPTS_ONLY"
+              },
+              {
+                "name": "A2A_PROFILE_TIER_MODE",
+                "value": "interactive"
               }
             ],
             "resources": {
