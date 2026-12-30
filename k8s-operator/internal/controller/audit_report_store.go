@@ -116,6 +116,13 @@ const (
 	// The fleet-audit profile the builtin audits run on, and the platform
 	// specialist (docs/designs/scheduling-on-profiles.md §1 item 4).
 	auditReportProfiles = "fleet-audit,platform"
+	// The interim platform persona profile
+	// (docs/designs/platform-as-profile-persona.md, row 11). It joins the list
+	// only on an install whose spec.platformPersona.profile is this name.
+	platformPersonaProfile = "platform-persona"
+	// What separates two names of the list
+	// (credential_proxy.report_profiles_from_env splits at it).
+	auditReportProfilesSeparator = ","
 	// The fleet-audit scripts' store switch (report_status.REPORT_STORE_ENV):
 	// "broker" sends their reads and writes to the broker's /v1/audit-reports
 	// rather than the pod's own /opt/data/fleet-audit/reports. Rendered on the
@@ -195,11 +202,23 @@ func auditReportStoreBrokerMounts(agent *agentv1alpha1.PlatformAgent) []corev1.V
 	return []corev1.VolumeMount{{Name: auditReportStoreTokenVolume, MountPath: auditReportStoreTokenMountPath, ReadOnly: true}}
 }
 
+// auditReportReaderProfiles is the broker's reports allowlist:
+// auditReportProfiles on every install, with platformPersonaProfile behind it
+// only when spec.platformPersona.profile is exactly that name. The field is
+// compared and never copied, so no value of it puts another name on the list,
+// also where an older CRD admits one.
+func auditReportReaderProfiles(agent *agentv1alpha1.PlatformAgent) string {
+	if agent == nil || agent.Spec.PlatformPersona == nil || agent.Spec.PlatformPersona.Profile != platformPersonaProfile {
+		return auditReportProfiles
+	}
+	return auditReportProfiles + auditReportProfilesSeparator + platformPersonaProfile
+}
+
 func auditReportStoreBrokerEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	return []corev1.EnvVar{
 		{Name: auditReportStoreURLEnv, Value: auditReportStoreURL(agent)},
 		{Name: auditReportStoreTokenFileEnv, Value: auditReportStoreTokenMountPath + "/token"},
-		{Name: auditReportProfilesEnv, Value: auditReportProfiles},
+		{Name: auditReportProfilesEnv, Value: auditReportReaderProfiles(agent)},
 	}
 }
 

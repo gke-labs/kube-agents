@@ -1564,6 +1564,168 @@ console.log(JSON.stringify([pills("costs $120/month"), pills("set $pod_name firs
 	}
 }
 
+func TestPageRenderInlineMarkdownTablesHeadingsAndNextChips(t *testing.T) {
+	script := `const SKILL_BY_NAME = {};
+const skillUsage = new Map();
+` + pageJS(t, "LABEL_IGNORABLE", "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline", "cleanPreviewText") + `
+const headingSingleNL = renderInline("### Status\nAll pods Ready.");
+const headingH5 = renderInline("##### Details");
+const bt = String.fromCharCode(96);
+const tableWithCodePipe = renderInline("Summary:\n| Cmd | State |\n| --- | --- |\n| " + bt + "kubectl get po | wc -l" + bt + " | OK |");
+const tableBoldAndEscaped = renderInline("| A | B |\n| :---: | ---: |\n| **a \\| b** | c \\| d |");
+const tableBoldUnescaped = renderInline("| A | B | C |\n| --- | --- | --- |\n| **a | b** | c |");
+const dashlessNotTable = renderInline("| a |\n| |\n| : |");
+const chip = renderInline("[next: check pod logs]");
+const t0 = Date.now();
+renderInline("[next:" + " ".repeat(50000) + "x");
+cleanPreviewText("[".repeat(50000));
+const elapsedMs = Date.now() - t0;
+const parenLink = cleanPreviewText("[logs](https://console.cloud.google.com/logs/query;query=severity%3D(ERROR))");
+const spoofLink = cleanPreviewText("[https://trusted.example/x](https://other.example/y)");
+const adjItalic = cleanPreviewText("_a_ _b_");
+console.log(JSON.stringify({
+  headingOK: headingSingleNL.includes('<h4 class="md-heading">Status</h4><p>All pods Ready.</p>'),
+  headingH5OK: headingH5.includes('<h4 class="md-heading">Details</h4>'),
+  tableHasTwoCells: (tableWithCodePipe.match(/<td>/g) || []).length === 2 && tableWithCodePipe.includes('<code>kubectl get po | wc -l</code>'),
+  tableHasIntro: tableWithCodePipe.includes('<p>Summary:</p><div class="md-table-wrap">'),
+  tableBoldAndEscapedOK: tableBoldAndEscaped.includes('<td><strong>a | b</strong></td><td>c | d</td>'),
+  tableBoldUnescapedNoMisnest: !tableBoldUnescaped.includes('<strong>') && (tableBoldUnescaped.match(/<td>/g) || []).length === 3,
+  dashlessNotTableOK: !dashlessNotTable.includes('<table'),
+  chipOK: chip.includes('class="next-step-chip"') && chip.includes('data-next-prompt="check pod logs"'),
+  linearTimeOK: elapsedMs < 2000,
+  parenLinkOK: parenLink === "logs",
+  spoofLinkOK: spoofLink === "[https://trusted.example/x](https://other.example/y)",
+  adjItalicOK: adjItalic === "a b",
+}));`
+	want := `{"headingOK":true,"headingH5OK":true,"tableHasTwoCells":true,"tableHasIntro":true,"tableBoldAndEscapedOK":true,"tableBoldUnescapedNoMisnest":true,"dashlessNotTableOK":true,"chipOK":true,"linearTimeOK":true,"parenLinkOK":true,"spoofLinkOK":true,"adjItalicOK":true}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("renderInline markdown/table/chip check = %s, want %s", got, want)
+	}
+}
+
+func TestPageShortTitleSilentAndDismissedThreads(t *testing.T) {
+	dismissedSnippet := pageSnippet(t, "const DISMISSED_THREADS_KEY", "// Removes a thread from this list only.") + "\n" +
+		pageJS(t, "removeThread") + "\n" +
+		pageSnippet(t, `window.addEventListener("storage", (e) => {`, "\n      });\n")
+	script := `const vm = require("vm");
+` + pageJS(t, "shortThreadTitle") + `
+// 1. shortThreadTitle
+const titles = [
+  shortThreadTitle(""),
+  shortThreadTitle("Please check pods"),
+  shortThreadTitle("Open a GitOps pull request in org/repo to bump nginx"),
+];
+
+// 2. [SILENT] filter in appendTo
+const appended = [];
+const container = { appendChild: (r) => appended.push(r), scrollHeight: 0, scrollTop: 0 };
+const silentCtx = {
+  $: () => null,
+  recordSpecialistFromCard() {},
+  nowSeconds: () => 1000,
+  dayLabel: () => "",
+  nearBottom: () => true,
+  messageRow: (role, text, tag, at, card) => ({ role, text, tag, card: Boolean(card) }),
+  centreLastDay: "",
+};
+const appendFn = vm.runInNewContext(
+  "let centreLastDay = '';\n" + ` + strconv.Quote(pageJS(t, "appendTo")) + ` + "\nappendTo;",
+  silentCtx,
+);
+const silentResults = [
+  appendFn(container, "assistant", "[SILENT]", "", 0, null, null, null),
+  appendFn(container, "agent", "  [silent]  ", "", 0, null, null, null),
+  appendFn(container, "assistant", "", "loading", 0, null, null, null) !== null,
+  appendFn(container, "user", "[SILENT]", "", 0, null, null, null) !== null,
+  appendFn(container, "assistant", "[SILENT]", "", 0, { id: "t1" }, null, null) !== null,
+];
+
+// 3. removeThread + DISMISSED_THREADS_KEY cross-tab sync
+const store = new Map();
+const tabs = [];
+function makeTab() {
+  const tab = { handlers: [] };
+  const localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => {
+      store.set(k, String(v));
+      tabs.filter((o) => o !== tab).forEach((o) => o.handlers.forEach((fn) => fn({ key: k, newValue: String(v) })));
+    },
+  };
+  tab.ctx = vm.createContext({
+    JSON, Array, Set, String,
+    threads: [{ id: "web-console-00000000000000000000000000000001", title: "Alpha", updated: 100 }],
+    inflight: {},
+    notices: {},
+    activeId: "",
+    isThreadBusy: () => false,
+    findThread: (id) => tab.ctx.threads.find((x) => x.id === id) || null,
+    dismissRecent() {},
+    saveThreads() {},
+    threadsChanged() {},
+    THREADS_KEY: "threads", SEEN_KEY: "seen", PINNED_KEY: "pinned", DISMISSED_KEY: "recent",
+    mergeStoredThreads() {}, loadSeen() {}, recountChannels() {}, renderRail() {}, loadPinned() {}, loadDismissed() {},
+    window: { addEventListener: (type, fn) => { if (type === "storage") tab.handlers.push(fn); } },
+    localStorage,
+  });
+  vm.runInContext(` + strconv.Quote(dismissedSnippet) + `, tab.ctx);
+  tabs.push(tab);
+  return tab;
+}
+const tabA = makeTab();
+const tabB = makeTab();
+const removed = tabA.ctx.removeThread("web-console-00000000000000000000000000000001");
+const tabBSynced = vm.runInContext('dismissedThreads.has("web-console-00000000000000000000000000000001")', tabB.ctx);
+
+// 4. fetchChatList generic title stripping + no 30s churn past MAX_THREADS
+const sessions = [];
+for (let i = 1; i <= 15; i++) {
+  const hex = i.toString(16).padStart(32, "0");
+  sessions.push({
+    kind: "console",
+    id: "web-console-" + hex,
+    title: "Web console " + hex,
+    summary: i === 15 ? { subject: "CrashLoop in billing" } : null,
+    last_active: 1000 + i,
+  });
+}
+let saves = 0;
+let renders = 0;
+const hydCtx = vm.createContext({
+  JSON, Array, Set, String, Math, Date,
+  MAX_THREADS: 12,
+  SESSION_ID_RE: /^web-console-[0-9a-f]{32}$/,
+  threads: [],
+  inflight: {},
+  activeId: "",
+  pinnedIds: new Set(),
+  dismissedThreads: new Set(["web-console-" + (14).toString(16).padStart(32, "0")]),
+  gatewayDoor: () => false,
+  fetch: async () => ({ ok: true, json: async () => ({ sessions }) }),
+  $: () => ({ hidden: false, innerHTML: "" }),
+  escapeHtml: (s) => String(s),
+  relativeTime: () => "",
+  cleanThread: (x) => x,
+  findThread: (id) => hydCtx.threads.find((x) => x.id === id) || null,
+  saveThreads: () => { saves++; },
+  renderThreads: () => { renders++; },
+});
+vm.runInContext(` + strconv.Quote(pageJS(t, "LABEL_IGNORABLE", "linkLabelMisnamesHost", "cleanPreviewText", "capThreads", "fetchChatList")) + `, hydCtx);
+(async () => {
+  await hydCtx.fetchChatList();
+  const afterFirst = { count: hydCtx.threads.length, saves, renders, topTitle: hydCtx.threads[0].title, genericStripped: hydCtx.threads[1].title };
+  const hasDismissed = hydCtx.threads.some((x) => x.id === "web-console-" + (14).toString(16).padStart(32, "0"));
+  await hydCtx.fetchChatList();
+  const afterSecond = { saves, renders };
+  console.log(JSON.stringify({ titles, silentResults, removed, tabBSynced, afterFirst, hasDismissed, afterSecond }));
+})();`
+	got := runPageJS(t, script)
+	want := `{"titles":["New chat","check pods","PR: bump nginx"],"silentResults":[null,null,true,true,true],"removed":true,"tabBSynced":true,"afterFirst":{"count":12,"saves":1,"renders":1,"topTitle":"CrashLoop in billing","genericStripped":""},"hasDismissed":false,"afterSecond":{"saves":1,"renders":1}}`
+	if got != want {
+		t.Errorf("shortTitle/silent/dismissed/hydration check = %s, want %s", got, want)
+	}
+}
+
 // TestPageLabelHostCheckMatchesTheGoRule: the page's linkLabelMisnamesHost
 // answers every case in the vector the Go rule is held to
 // (a2a/lib/chattext/testdata/label-host-cases.json), so a label that draws

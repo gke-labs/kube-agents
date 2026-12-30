@@ -41,11 +41,11 @@ func (e *consoleReadRefusal) Error() string {
 // on and the web console's bus identity reads (lib.ValidConsoleReadReplySubject),
 // never the client's default inbox. An answer with a code is a
 // *consoleReadRefusal; no answer within timeout (consoleReadTimeout when
-// zero) is errConsoleReadSilent, and a bus that is down is
-// errConsoleDoorDown.
+// zero) is errConsoleReadSilent, and a bus that is down, or a door with no
+// connection at all, is errConsoleDoorDown.
 func (d *consoleDoor) read(ctx context.Context, op string, ask lib.ConsoleReadAsk, timeout time.Duration) (lib.ConsoleReadAnswer, error) {
 	var answer lib.ConsoleReadAnswer
-	if !d.nc.IsConnected() {
+	if d.nc == nil || !d.nc.IsConnected() {
 		return answer, errConsoleDoorDown
 	}
 	if timeout <= 0 {

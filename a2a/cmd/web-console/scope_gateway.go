@@ -32,8 +32,6 @@ const (
 	scopeRefusedNoticePrefix = "The A2A gateway did not answer the scope: "
 	scopeMissingNotice       = "The A2A gateway answered without a scope."
 	scopeTruncatedNotice     = "The scope is too large to show whole; some projects or clusters are left out."
-	watcherStatusUnknown     = "unknown"
-	watcherNotReportedDetail = "The event watcher's status isn't reported through the A2A gateway yet."
 )
 
 // gatewayHealth is the status chip on the gateway: healthy when the bus is
@@ -68,8 +66,10 @@ func gatewayHealthDetail(err error) string {
 // why. A gateway that doesn't answer reads as unreachable.
 func (s *server) readGatewayScope(ctx context.Context, token string, now time.Time) scopeResponse {
 	if token == "" {
-		h := s.gatewayHealth(ctx)
-		out := gatewayScopeResponse(s.cfg, nil, h.Healthy, h.Detail, now)
+		// Nothing is asked: the install's own project and cluster as not
+		// available (gatewayTurnsScope), and the notice. The bus's state is
+		// the status chip's to say.
+		out := gatewayTurnsScope(s.cfg, now)
 		out.Notice = scopeNeedsLoginNotice
 		return out
 	}
@@ -104,11 +104,14 @@ func (s *server) readGatewayScope(ctx context.Context, token string, now time.Ti
 // projects (#10228) are left out, as buildScopeResponse leaves out every
 // project not in scope. The event watcher isn't reported on the gateway yet
 // (#10224). With no answer, or an answer with no project, the page gets the
-// install's own cluster from the console's settings, as buildScopeResponse
-// does.
+// install's own project and cluster from the console's settings, as not
+// available (gatewayTurnsScope).
 func gatewayScopeResponse(cfg config, sc *lib.ConsoleScope, healthy bool, detail string, now time.Time) scopeResponse {
 	if sc == nil || len(sc.Projects) == 0 {
-		out := buildScopeResponse(cfg, upstreamScopePayload{}, false, healthy, detail, now)
+		// The install's own project and cluster as not available, never as
+		// unreachable with a GKE remediation: what failed is the gateway's
+		// answer, which the event watcher block names.
+		out := gatewayTurnsScope(cfg, now)
 		out.EventWatcher = gatewayWatcherStatus(healthy, detail)
 		return out
 	}
@@ -180,14 +183,14 @@ func gatewayScopeResponse(cfg config, sc *lib.ConsoleScope, healthy bool, detail
 }
 
 // gatewayWatcherStatus is the event watcher block on the gateway, which
-// doesn't report the watcher yet (#10224): "unknown", never "watching", so
-// the page doesn't claim a watcher it can't see. An unreachable gateway still
-// reads as unreachable.
+// doesn't report the watcher yet (#10224): watcherStatusUnavailable, as with
+// any gateway-turns read of it, never "watching", so the page doesn't claim a
+// watcher it can't see. An unreachable gateway still reads as unreachable.
 func gatewayWatcherStatus(healthy bool, detail string) scopeWatcherStatus {
 	if !healthy {
 		return scopeWatcherStatus{Enabled: true, Status: watcherStatusUnreachable, Detail: detail}
 	}
-	return scopeWatcherStatus{Enabled: true, Status: watcherStatusUnknown, Detail: watcherNotReportedDetail}
+	return scopeWatcherStatus{Enabled: true, Status: watcherStatusUnavailable, Detail: watcherGatewayTurnsDetail}
 }
 
 // handleGatewayScope is handleScope with the console door on.

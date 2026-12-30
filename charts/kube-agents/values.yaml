@@ -1520,14 +1520,20 @@ platformAgent:
     # sets one or more of cluster ({projectId, location, clusterName}, only
     # clusterName required), namespace, reason, kind and name (a trailing *
     # is a prefix), and matches when every part it sets matches; an event is
-    # excluded when any rule matches. At most 64 rules. Empty omits the block.
-    # A change is in force within about two minutes, without a pod restart
-    # (at the next pod restart if the agent image is older than the operator).
-    # See spec.harness.eventWatcher in the PlatformAgent CRD reference.
-    # Removing the last rule through helm upgrade removes the CR's whole
-    # eventWatcher block, so an enabled: false set there with kubectl patch is
-    # lost too; set it again afterwards. The watcher's tuning settings are
-    # under platformAgent.deployment.eventWatcher.
+    # excluded when any rule matches. At most 64 rules. The chart omits the
+    # CR's eventWatcher block when alertExclude is empty,
+    # capacityMetricsEnabled is false, and
+    # plugins.stockoutInvestigator.enabled is false. A change is in force
+    # within about two minutes, without a pod restart (at the next pod restart
+    # if the agent image is older than the operator). See
+    # spec.harness.eventWatcher in the PlatformAgent CRD reference. A helm
+    # upgrade that removes the last rendered eventWatcher setting (removing
+    # the last alertExclude rule with both flags off, or turning off the last
+    # of capacityMetricsEnabled / plugins.stockoutInvestigator.enabled with no
+    # alertExclude rules) removes the CR's whole eventWatcher block, so an
+    # enabled: false set there with kubectl patch is lost too; set it again
+    # afterwards. The watcher's tuning settings are under
+    # platformAgent.deployment.eventWatcher.
     eventWatcher:
       alertExclude: []
         # - namespace: payments
@@ -1536,6 +1542,15 @@ platformAgent:
         # - namespace: shop
         #   kind: Pod
         #   name: inventory-api-*
+      # Opt into polling Cloud Monitoring for sustained GKE ComputeClass
+      # unable_to_provision pending-pod stockouts through the credential proxy.
+      # Default off. Enabling this requires a credential proxy release whose
+      # policy admits the Monitoring timeSeries route and roles/monitoring.viewer
+      # on the broker's Google service account. When
+      # plugins.stockoutInvestigator.enabled is true, the chart renders
+      # capacityMetricsEnabled: false unconditionally so the two paths do not
+      # compete. A change takes effect without rolling the gateway pod.
+      capacityMetricsEnabled: false
     # The controller stall watch, the stall-watch cron job that alerts on
     # controllers that stopped making progress. Empty omits the block and
     # keeps the watch's defaults. A change rolls the agent pod. The
@@ -2833,12 +2848,14 @@ webConsole:
   # than 72 hours expire, and threads started before this was turned on
   # show no history while it is on. Chat sessions aren't listed, report posts show no
   # step transcript and take no reply, and only the newest reports show
-  # (#10221, #10222, #10223). Replies into the agent's own sessions (event
-  # triage, scheduled checks) stay on the agent API door.
-  # The status chip, the scope page and the environment card also read the
-  # gateway then (#9348): health is the bus connection and a ping, the scope
-  # is the gateway's (it needs a login; a port-forward gets a notice), the
-  # event watcher shows as not reported, and the Hermes version is left out.
+  # (#10221, #10222, #10223). On, the chart gives the console no agent API
+  # address (HERMES_URL) and no API_SERVER_KEY, and the console refuses a
+  # reply into, or a transcript of, the agent's own sessions (event triage,
+  # scheduled checks). It makes no agent API reads: the status chip and the
+  # scope page read the gateway instead (#9348): health is the bus connection
+  # and a ping, and the scope is the gateway's (it needs a login; a
+  # port-forward gets a notice). The event watcher and the Hermes version
+  # show as not available.
   gatewayTurns: false
   # GET /api/environment and PlatformAgent state: versions, install and
   # last-rollout dates, and counts of nodes, namespaces, pods and controllers
@@ -2904,6 +2921,23 @@ webConsole:
   #   # container's environment; write it as %24.
   #   # Unset, the page shows no link; on a port-forward it never does.
   #   signOutUrl: /oauth2/sign_out
+  #   # Optional. The verified token subjects (identityToken below) that may
+  #   # use the configuration routes through the ingress gateway: saving
+  #   # repositories and models, testing a model, applying a patch and
+  #   # proposing a pull request. At most 64, no "$". Needs identityToken;
+  #   # the render fails without it. Unset, those routes answer 403 on a
+  #   # listed host; a port-forward is not affected.
+  #   adminSubjects:
+  #     - person@example.com
+  #   # Optional, default false. True makes the console refuse a token whose
+  #   # issuer gave it a longer life than identityToken.maxLifetimeSeconds
+  #   # (an hour when that is unset). False, the console sets no such bound.
+  #   enforceTokenMaxLifetime: false
+  #   # Optional, default false. True makes a fetched key set (jwksUri) past
+  #   # its lifetime that cannot be refetched check nothing, so every token
+  #   # is refused as unchecked until a fetch succeeds. False, the console
+  #   # keeps checking tokens under the last set it fetched.
+  #   refuseStaleKeys: false
   #   # Optional. The console checks the ingress gateway's signed login token
   #   # on each request to a listed host itself, and refuses a request without
   #   # a valid one. The ingress gateway must pass the token on in the named
@@ -2923,10 +2957,11 @@ webConsole:
   #         - example.com
   #     # The A2A gateway checks the same token when the console forwards it
   #     # (#9208); the chart gives it this setting as the PlatformAgent's
-  #     # spec.integration.console.identityToken. Two keys are the gateway's
-  #     # alone: gatewayAudiences, an audience minted for the gateway where the
-  #     # issuer can mint one (default: audiences), and maxLifetimeSeconds, the
-  #     # longest life the gateway accepts on a token (default: an hour).
+  #     # spec.integration.console.identityToken. gatewayAudiences is the
+  #     # gateway's alone: an audience minted for the gateway where the
+  #     # issuer can mint one (default: audiences). maxLifetimeSeconds is the
+  #     # longest life the gateway accepts on a token (default: an hour); the
+  #     # console applies it too only with enforceTokenMaxLifetime: true.
   #     gatewayAudiences:
   #       - kube-agents-gateway
   #     maxLifetimeSeconds: 600
@@ -3076,8 +3111,8 @@ profiles:
   # `unattended` for a scheduled run's children. Off by default; while on, the
   # operator runs the compliance-audit-canary, obtainability-audit-canary,
   # ai-security-audit-canary, fleet-consistency-drift-canary,
-  # upgrade-retrospective-canary and security-patch-orchestrator-canary
-  # built-ins (shadow runs) on it. It also renders
+  # upgrade-retrospective-canary, security-patch-orchestrator-canary and
+  # stockout-prevention-canary built-ins (shadow runs) on it. It also renders
   # onboarding-canary, which doesn't run yet: its first-boot run-now ships off.
   fleetAudit:
     enabled: false
@@ -3098,8 +3133,8 @@ profiles:
       maxTurns: 120
     # A scheduled audit runs at unattended. No read tier until the persona
     # can do an on-demand run: a read tier on the card makes the profile a
-    # delegate target of every chat session, and today a run without dry_run
-    # only says it can't and stops.
+    # delegate target of every chat session, and today a run with neither
+    # dry_run nor a built-in schedule's report_only only says it can't and stops.
     allowedTiers:
       - unattended
     # The profile's tasks delegate each cluster's checks to the cluster
@@ -3127,9 +3162,12 @@ profiles:
   # nothing), and memory-dream, by the memory-dream-canary built-in (hourly, a
   # shadow run that runs no curator command). It also holds sa-role-watch, run
   # hourly by the sa-role-watch-canary built-in (a shadow run that posts
-  # nothing), and eod-event-watcher-daily-report, run by the
+  # nothing), listing-none-watch, run hourly by the listing-none-watch-canary
+  # built-in (likewise) where the incident count reads the proposal listing,
+  # and eod-event-watcher-daily-report, run by the
   # eod-event-watcher-daily-report-canary built-in (21:00 UTC on weekdays, a
-  # shadow run that keeps its recap and posts nothing, rendered only once the
+  # shadow run that records its recap on its own report-store stream and
+  # posts nothing, rendered only once the
   # operator detects the findings listener, #10067), each only where the
   # policy below ships and the live profile passes its pins. The
   # kube-agents-helpers-script-paths admission policy pins those entries,
@@ -3280,7 +3318,8 @@ profiles:
   # same.
   # A name is a lowercase DNS label of at most 44 characters, and not one of
   # tse, cluster, fleet-audit, helpers, helpers-cluster, project-planner, triage,
-  # platform or session. Off unless platformAgent.enabled, like the built-ins.
+  # platform-persona, platform or session. Off unless platformAgent.enabled,
+  # like the built-ins.
   #
   #   custom:
   #     - name: finops

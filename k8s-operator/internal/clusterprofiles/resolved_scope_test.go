@@ -213,6 +213,13 @@ func TestScopeProfileName_DeterministicSafeAndCollisionFree(t *testing.T) {
 	if strings.ContainsAny(longName, "/:.") {
 		t.Fatalf("ScopeProfileName(%q) contains unsafe path chars", longName)
 	}
+
+	// Pin the trailing 8-hex hash matched by _count_active_discovery_errors in
+	// agents/platform/scripts/credential_proxy.py.
+	pinned := ScopeProfileName(Identity{Project: "p1", Location: "us-central1", Cluster: "broken"})
+	if !strings.HasSuffix(pinned, "-71ed2bf6") {
+		t.Fatalf("ScopeProfileName(p1/us-central1/broken) = %q, want suffix -71ed2bf6", pinned)
+	}
 }
 
 func TestLegacyProfileName_MatchesClusterAgentProfilePy(t *testing.T) {

@@ -104,6 +104,7 @@ const (
 	unavailableInstallKey          = "install"
 	unavailableUsageKey            = "usage"
 	unavailableAgentProfilesKey    = "agent_profiles"
+	unavailableHermesKey           = "hermes"
 	agentProfilesUnavailablePrefix = "agentprofiles: "
 	noServiceAccountReason         = "no service account token is mounted; the chart grants one when webConsole.environment.enabled is true"
 	podNamespaceUnsetReason        = envPodNamespace + " is not set"
@@ -463,21 +464,19 @@ func (s *server) readEnvironment(ctx context.Context) environmentResponse {
 		AgentProfiles: []environmentAgentProfile{},
 		ReadAt:        time.Now().UTC().Format(time.RFC3339),
 	}
-	// Hermes' own version, from the health route the console already trusts,
-	// only while the console still talks to Hermes: on the A2A gateway
-	// (s.door) there is no Hermes to ask, and the field is left out (#9348).
-	if s.door == nil {
-		var health struct {
-			Version string `json:"version"`
-		}
-		if resp, err := s.hermes(ctx, http.MethodGet, "/health/detailed", nil); err == nil {
-			if resp.StatusCode == http.StatusOK {
-				_ = json.NewDecoder(io.LimitReader(resp.Body, maxUpstreamBodyBytes)).Decode(&health)
-			}
-			drainAndClose(resp)
-		}
-		out.Versions.Hermes = health.Version
+	// Hermes' own version, from the health route the console already trusts.
+	var health struct {
+		Version string `json:"version"`
 	}
+	if s.door != nil {
+		out.Unavailable[unavailableHermesKey] = agentAPIGatewayTurnsDetail
+	} else if resp, err := s.hermes(ctx, http.MethodGet, "/health/detailed", nil); err == nil {
+		if resp.StatusCode == http.StatusOK {
+			_ = json.NewDecoder(io.LimitReader(resp.Body, maxUpstreamBodyBytes)).Decode(&health)
+		}
+		drainAndClose(resp)
+	}
+	out.Versions.Hermes = health.Version
 
 	k := s.kube
 	if k == nil {

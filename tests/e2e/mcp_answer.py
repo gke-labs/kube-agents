@@ -21,16 +21,32 @@ from typing import Optional, Tuple
 _HEAD = re.compile(r"^Task `(?P<ref>[^`]+)`: \*\*(?P<state>[^*]+)\*\*(?P<rest>[^\n]*)$", re.MULTILINE)
 _DELEGATED = "the answer came from a delegated task"
 _STILL_RUNNING = "still running"
-# What the server writes after the answer (writeFollowed, writeReports): the
-# answer ends at the first of these.
-_TRAILERS = (
-    "\nDelegated tasks:",
-    "\nCard reports on this turn",
-    "\nThe turn's tasks",
-    "\nThe delegated chain (root",
-    "\nThis server's buffer",
-    "\nThis is a re-read of a finished turn",
+# What the server writes after the answer (writeOutcome's re-read line,
+# writeFollowed, writeReports): the answer ends at the first of these. Each is
+# the fixed opening a2a/mcp/tools.go writes for that paragraph, up to its first
+# variable part, then a pattern for what must follow, so an answer line that
+# merely starts with a short phrase such as "The turn's tasks" doesn't end the
+# answer early (#10583). tests/test_e2e_mcp_answer.py checks each opening is
+# still in tools.go.
+OPENINGS = (
+    ("\nDelegated tasks:\n", ""),
+    # The count, then "), in the order they arrived:"; up to the count is
+    # enough to tell it from an answer line.
+    ("\nCard reports on this turn (", r"\d+"),
+    ("\nThe turn's tasks were still running when the wait ended, so the card reports shown are only those that ", ""),
+    ("\nThe turn's tasks ended, and the gateway's result for task ", ""),
+    ("\nThe turn's tasks ended with no handoff or card subtask seen on them, and no result from the gateway ", ""),
+    ("\nThe turn's tasks ended, and the gateway's result said work was handed to cards.", ""),
+    (
+        "\nThe turn's tasks ended; no result from the gateway said whether work was handed to cards, "
+        "so gathering waited for a quiet period.",
+        "",
+    ),
+    ("\nThe delegated chain (root ", r"[^\n]*?" + re.escape(") has not answered yet: ")),
+    ("\nThis server's buffer for the conversation dropped frames posted since this turn was sent ", ""),
+    ("\nThis is a re-read of a finished turn: its delegated tasks were not followed live, so their answers ", ""),
 )
+_TRAILERS = tuple(re.compile(re.escape(opening) + then) for opening, then in OPENINGS)
 
 
 def completed_answer(text: str) -> Tuple[Optional[str], str]:
@@ -38,7 +54,7 @@ def completed_answer(text: str) -> Tuple[Optional[str], str]:
     # Everything from the first trailer on is the server's own paragraphs,
     # card reports among them: an agent writes those, and a report line can
     # read like a head line at column 0. Only text before it is the turn's.
-    text = text[:min((i for i in (text.find(t) for t in _TRAILERS) if i >= 0), default=len(text))]
+    text = text[: min((m.start() for m in (t.search(text) for t in _TRAILERS) if m), default=len(text))]
     head = _HEAD.search(text)
     if head is None:
         return None, "no task in the answer (the gateway answered with notices only, or refused)"

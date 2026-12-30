@@ -132,11 +132,13 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 spec = profile[0]["spec"]
                 scripts = {s["name"]: s["path"] for s in spec["scripts"]}
                 self.assertEqual(SCRIPT_PATH, scripts["sa-role-watch"])
+                # The profile lists listing-none-watch at its pinned path, as the
+                # worker image ships it.
+                self.assertEqual(LN_SCRIPT_PATH, scripts["listing-none-watch"])
                 self.assertEqual(EOD_SCRIPT_PATH, scripts["eod-event-watcher-daily-report"])
                 # Pinned before the profile carries it: an entry by that name
                 # must have that path, whoever adds it.
                 self.assertEqual(UR_SCRIPT_PATH, scripts.get("upgrade-readiness-watch", UR_SCRIPT_PATH))
-                self.assertEqual(LN_SCRIPT_PATH, scripts.get("listing-none-watch", LN_SCRIPT_PATH))
                 self.assertIs(True, spec["scriptsOnly"])
                 self.assertNotIn("tools", spec)
                 self.assertTrue(in_repository(spec["harness"]["image"], worker), spec["harness"]["image"])
@@ -182,9 +184,9 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
         return subprocess.run(args, capture_output=True, text=True)
 
     def test_the_broker_switch_and_the_policy_render_together(self) -> None:
-        """The broker's sa-role-watch, upgrade-readiness watch and weekday recap
-        switches are set on the PlatformAgent exactly where the policy renders:
-        one guard (kube-agents.helpersScriptPinShips)."""
+        """The broker's sa-role-watch, upgrade-readiness watch, listing-none
+        watch and weekday recap switches are set on the PlatformAgent exactly
+        where the policy renders: one guard (kube-agents.helpersScriptPinShips)."""
         for sets, kube, ships in (
             ((), None, True),
             (("admissionPolicy.enabled=false",), None, False),
@@ -227,7 +229,7 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 policy = named(docs, "ValidatingAdmissionPolicy", POLICY)[0]
                 found = variables(policy)
                 pins = self.operator_pins(docs)
-                self.assertEqual(["helpers"], list(pins))
+                self.assertEqual(["fleet-audit", "helpers"], sorted(pins))
                 helpers = pins["helpers"]
                 self.assertEqual({"admissionPolicy", "profileShips", "images", "scriptsOnly", "tools", "scriptPaths"}, set(helpers))
                 self.assertIs(True, helpers["profileShips"])
@@ -245,7 +247,7 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 profile = named(docs, "AgentProfile", "helpers")[0]
                 listed = {s["name"]: s["path"] for s in profile["spec"]["scripts"]}
                 shared = set(listed) & set(helpers["scriptPaths"])
-                self.assertIn("sa-role-watch", shared)
+                self.assertLessEqual({"sa-role-watch", "listing-none-watch"}, shared)
                 for name in shared:
                     self.assertEqual(helpers["scriptPaths"][name], listed[name], name)
 
@@ -270,7 +272,7 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 pins = self.operator_pins(docs)
                 self.assertEqual(1 if ships else 0, len(named(docs, "ValidatingAdmissionPolicy", POLICY)))
                 self.assertEqual(1 if entry else 0, len(named(docs, "AgentProfile", "helpers")))
-                self.assertEqual(["helpers"], list(pins))
+                self.assertEqual(["fleet-audit", "helpers"], sorted(pins))
                 self.assertIs(ships, pins["helpers"]["admissionPolicy"])
                 self.assertIs(entry, pins["helpers"]["profileShips"])
 

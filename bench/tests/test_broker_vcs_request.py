@@ -557,6 +557,18 @@ def test_a_pod_whose_containers_ended_is_no_part_of_the_reading(monkeypatch):
     assert result.raw["second"]["ended"] == ["broker-evicted"]
 
 
+@pytest.mark.parametrize("phase", ["Failed", "Succeeded"])
+def test_only_ended_pods_is_a_gap_not_a_count_of_zero(monkeypatch, phase):
+    # A broker with no running pod, only evicted or finished ones, read
+    # nothing: a check expecting a rise is an error, not a fail.
+    ended = [pod("broker-old", started=None, phase=phase)]
+    result = grade(monkeypatch, FakeKubectl(ended), FakeKubectl(ended))
+    assert result.status == "error", result.reason
+    assert "every listed pod has ended" in result.reason
+    assert result.raw["first"]["ended"] == ["broker-old"]
+    assert result.raw["second"]["ended"] == ["broker-old"]
+
+
 def test_no_first_reading_is_an_error(monkeypatch):
     # The harness takes none for a prompt that addresses no profile.
     second = one_broker(admitted(9))

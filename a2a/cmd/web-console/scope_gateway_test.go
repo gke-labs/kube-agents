@@ -157,7 +157,7 @@ func TestTheScopeOnTheGatewayIsTheRoutesAnswerInThePagesShape(t *testing.T) {
 	if len(got.Containers) != 1 || got.Containers[0].Remediation == "" {
 		t.Fatalf("containers %+v", got.Containers)
 	}
-	if got.EventWatcher.Status != watcherStatusUnknown || got.EventWatcher.Healthy {
+	if got.EventWatcher.Status != watcherStatusUnavailable || got.EventWatcher.Healthy {
 		t.Fatalf("watcher %+v, want unknown: the gateway doesn't report it", got.EventWatcher)
 	}
 	if got.Schedule.NextAuditAt == "" {
@@ -178,7 +178,7 @@ func TestTheScopeOnTheGatewayWithoutAScope(t *testing.T) {
 		return lib.ConsoleReadAnswer{}
 	})
 	got := getConsoleJSON[scopeResponse](t, srv, "/api/scope", "")
-	if got.Notice != scopeNeedsLoginNotice || scopeAsks != 0 || got.EventWatcher.Status != watcherStatusUnknown {
+	if got.Notice != scopeNeedsLoginNotice || scopeAsks != 0 || got.EventWatcher.Status != watcherStatusUnavailable {
 		t.Fatalf("no token: notice %q, scope asks %d, watcher %+v", got.Notice, scopeAsks, got.EventWatcher)
 	}
 	got = getConsoleJSON[scopeResponse](t, srv, "/api/scope", "Bearer bad")
@@ -187,7 +187,7 @@ func TestTheScopeOnTheGatewayWithoutAScope(t *testing.T) {
 	}
 	// The gateway answered, so it is up: the watcher reads not reported,
 	// never unreachable.
-	if got.EventWatcher.Status != watcherStatusUnknown {
+	if got.EventWatcher.Status != watcherStatusUnavailable {
 		t.Fatalf("refused: watcher %+v, want unknown", got.EventWatcher)
 	}
 	silent := gatewayServer(t, nil)
@@ -228,7 +228,7 @@ func TestTheAlertsEmptyStateOnTheGatewaySaysTheWatcherIsNotReported(t *testing.T
 	script := pageJS(t, "escapeHtml", "CHANNELS", "renderAlertsEmptyStateHtml") +
 		"\nconst h = renderAlertsEmptyStateHtml(" + string(js) + ");\n" + `
 console.log(JSON.stringify({
-  notReported: h.includes("Not reported") && h.includes("badge-grey"),
+  notReported: h.includes("Not available") && h.includes("badge-grey"),
   noActiveClaim: !h.includes("Proactive fleet monitoring is active."),
   notUnreachable: !h.includes("Unreachable"),
   schedule: h.includes("UTC schedule"),
@@ -320,7 +320,7 @@ func TestTheScopeOnTheGatewaySaysWhatIsMissing(t *testing.T) {
 
 	answer = lib.ConsoleReadAnswer{}
 	got = getConsoleJSON[scopeResponse](t, srv, "/api/scope", "Bearer tok")
-	if got.Notice != scopeMissingNotice || got.EventWatcher.Status != watcherStatusUnknown {
+	if got.Notice != scopeMissingNotice || got.EventWatcher.Status != watcherStatusUnavailable {
 		t.Fatalf("no scope: notice %q, watcher %+v", got.Notice, got.EventWatcher)
 	}
 }
