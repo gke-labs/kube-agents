@@ -1,0 +1,2 @@
+change: "the operator reserves the `spec.deployment.env` names `FINDINGS_LISTENER_URL` and `CREDENTIAL_PROXY_FINDINGS_READ_PAIRS`"
+meets: "The operator reserves the two names on every install, on the credential broker, its exec tier and `agent-api-auth`: an entry of `spec.deployment.env` (`platformAgent.deployment.env`) with one of them is not applied there. The PlatformAgent is still admitted. Nothing changes for an install with no such entry."

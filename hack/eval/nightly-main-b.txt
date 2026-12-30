@@ -59,3 +59,6 @@ gitops-drift-ambiguous-manager-triage
 # (1450s) left main-b for the Validated Capabilities suite (#6005), which
 # left main-b the shortest chain (8950s against main-d 11200s).
 security-image-floating-tag-baseline
+# Added with the case (#6704), priced at the 200s default: the shortest chain
+# then (main-b 9850s against main-e 9900s, main-c 10200s and main-d 10300s).
+incident-triage-multihop-502-live
