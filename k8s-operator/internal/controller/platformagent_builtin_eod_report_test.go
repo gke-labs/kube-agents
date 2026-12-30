@@ -39,16 +39,18 @@ const (
 )
 
 // withEodReportPins sets the chart's pin document with the helpers entry pinning both
-// gated helpers scripts, as the chart renders it.
+// gated helpers scripts and no script required or allowed on the bus, as the chart renders it.
 func withEodReportPins(t *testing.T) {
 	t.Helper()
 	entry := map[string]any{
-		"admissionPolicy": true,
-		"profileShips":    true,
-		"images":          map[string]string{"harness": saRoleWatchTestWorkerRepo, "persona": saRoleWatchTestPersonaRepo},
-		"scriptsOnly":     true,
-		"tools":           "none",
-		"scriptPaths":     map[string]string{saRoleWatchScript: testSARoleWatchPath, eodReportScript: testEodReportPath},
+		"admissionPolicy":  true,
+		"profileShips":     true,
+		"images":           map[string]string{"harness": saRoleWatchTestWorkerRepo, "persona": saRoleWatchTestPersonaRepo},
+		"scriptsOnly":      true,
+		"tools":            "none",
+		"scriptPaths":      map[string]string{saRoleWatchScript: testSARoleWatchPath, eodReportScript: testEodReportPath},
+		"scriptBus":        []string{},
+		"scriptBusAllowed": []string{},
 	}
 	raw, err := json.Marshal(map[string]any{helpersProfileName: entry})
 	if err != nil {

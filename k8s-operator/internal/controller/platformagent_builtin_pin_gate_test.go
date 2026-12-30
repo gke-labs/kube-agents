@@ -24,25 +24,37 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// pinDoc is a pin document holding the helpers entry, with the script paths given.
+// pinDoc is a pin document holding the helpers entry, with the script paths given and no
+// script on the bus.
 func pinDoc(t *testing.T, admissionPolicy bool, paths map[string]string) map[string]json.RawMessage {
 	t.Helper()
+	return pinDocWithEntry(t, admissionPolicy, paths, func(map[string]any) {})
+}
+
+// pinDocWithEntry is pinDoc with its helpers entry changed by edit first.
+func pinDocWithEntry(t *testing.T, admissionPolicy bool, paths map[string]string, edit func(entry map[string]any)) map[string]json.RawMessage {
+	t.Helper()
 	entry := map[string]any{
-		"admissionPolicy": admissionPolicy,
-		"profileShips":    true,
-		"images":          map[string]string{"harness": saRoleWatchTestWorkerRepo, "persona": saRoleWatchTestPersonaRepo},
-		"scriptsOnly":     true,
-		"tools":           "none",
-		"scriptPaths":     paths,
+		"admissionPolicy":  admissionPolicy,
+		"profileShips":     true,
+		"images":           map[string]string{"harness": saRoleWatchTestWorkerRepo, "persona": saRoleWatchTestPersonaRepo},
+		"scriptsOnly":      true,
+		"tools":            "none",
+		"scriptPaths":      paths,
+		"scriptBus":        []string{},
+		"scriptBusAllowed": []string{},
 	}
+	edit(entry)
 	raw, err := json.Marshal(entry)
 	if err != nil {
 		t.Fatal(err)
@@ -106,7 +118,10 @@ func TestPinVerdictTable(t *testing.T) {
 		}(), false, []string{"no management project"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			pass, failed := pinVerdict(c.doc, profile, c.row)
+			pass, failed, older := pinVerdict(c.doc, profile, c.row)
+			if older != nil {
+				t.Fatalf("older = %v, want nil", older)
+			}
 			if pass != c.pass {
 				t.Fatalf("pass = %v, failed = %q, want %v", pass, failed, c.pass)
 			}
@@ -120,12 +135,161 @@ func TestPinVerdictTable(t *testing.T) {
 	}
 }
 
+// The bus pin, two lists: kube-agents.helpersScriptBusAllowed (scriptBusAllowed), the scripts
+// whose entry may set bus, and kube-agents.helpersScriptBus (scriptBus), those whose entry
+// must. Every spec.scripts entry is checked, not only the row's script: bus where not allowed
+// fails, and bus off where required fails, each named scripts.<name>.bus with the value seen
+// and the one expected; an allowed name that isn't required passes either way. A document
+// missing either key is an older chart's: pinVerdict says so (errOlderPinDocument), which
+// withholds the row silently, unless a pin an older chart writes fails, which stays loud. A
+// null list is malformed, and so is a required name the document doesn't allow.
+func TestPinVerdictBusTable(t *testing.T) {
+	paths := map[string]string{saRoleWatchScript: testSARoleWatchPath}
+	sa := saRoleWatchRow(saRoleWatchTestAgent())
+	lists := func(allowed, required []string) map[string]json.RawMessage {
+		return pinDocWithEntry(t, true, paths, func(e map[string]any) {
+			e["scriptBusAllowed"] = append([]string{}, allowed...)
+			e["scriptBus"] = append([]string{}, required...)
+		})
+	}
+	without := func(admissionPolicy bool, edit func(e map[string]any)) map[string]json.RawMessage {
+		return pinDocWithEntry(t, admissionPolicy, paths, edit)
+	}
+	onBus := func(names ...string) *agentv1alpha1.AgentProfile {
+		p := passingHelpersProfile("ns")
+		for i := range p.Spec.Scripts {
+			p.Spec.Scripts[i].Bus = slices.Contains(names, p.Spec.Scripts[i].Name)
+		}
+		return p
+	}
+	fb, sr := []string{feedbackPromptScript}, []string{saRoleWatchScript}
+	notAllowed := func(name string) string { return "scripts." + name + ".bus: its bus is true, not false" }
+	required := func(name string) string { return "scripts." + name + ".bus: its bus is false, not true" }
+	for _, c := range []struct {
+		name    string
+		doc     map[string]json.RawMessage
+		profile *agentv1alpha1.AgentProfile
+		pass    bool
+		names   []string
+		older   bool
+	}{
+		{"no bus anywhere and empty lists pass", lists(nil, nil), onBus(), true, nil, false},
+		{"an allowed, not required script with bus passes", lists(fb, nil), onBus(feedbackPromptScript), true, nil, false},
+		{"an allowed, not required script without bus passes", lists(fb, nil), onBus(), true, nil, false},
+		{"a required script with bus passes", lists(fb, fb), onBus(feedbackPromptScript), true, nil, false},
+		{"a required script without bus fails", lists(fb, fb), onBus(), false, []string{required(feedbackPromptScript)}, false},
+		{"bus on a script not allowed, not the row's", lists(nil, nil), onBus(feedbackPromptScript), false, []string{notAllowed(feedbackPromptScript)}, false},
+		{"bus on the row's own script, not allowed", lists(fb, nil), onBus(saRoleWatchScript), false, []string{notAllowed(saRoleWatchScript)}, false},
+		{"both directions at once, each named", lists(fb, fb), onBus(saRoleWatchScript), false,
+			[]string{required(feedbackPromptScript), notAllowed(saRoleWatchScript)}, false},
+		{"a required name with no entry asks nothing of the profile", lists([]string{"memory-dream"}, []string{"memory-dream"}), onBus(), true, nil, false},
+		{"a required name the document doesn't allow is malformed", lists(nil, sr), onBus(saRoleWatchScript), false,
+			[]string{"the pins for profile helpers are malformed: scriptBus names sa-role-watch, which scriptBusAllowed doesn't"}, false},
+		{"no scriptBus, an older chart's document, says so with no reason", without(true, func(e map[string]any) { delete(e, "scriptBus") }), onBus(feedbackPromptScript), false, nil, true},
+		{"no scriptBusAllowed, an older chart's document, says so with no reason", without(true, func(e map[string]any) { delete(e, "scriptBusAllowed") }), onBus(feedbackPromptScript), false, nil, true},
+		{"an older chart's document with no admission policy stays loud", without(false, func(e map[string]any) {
+			delete(e, "scriptBus")
+			delete(e, "scriptBusAllowed")
+		}), onBus(), false, []string{"no-admission-policy"}, false},
+		{"an older chart's document for a profile it doesn't ship stays loud", without(true, func(e map[string]any) {
+			delete(e, "scriptBus")
+			delete(e, "scriptBusAllowed")
+			e["profileShips"] = false
+		}), onBus(), false, []string{"profile-not-shipped"}, false},
+		{"a null scriptBus is malformed", without(true, func(e map[string]any) { e["scriptBus"] = nil }), onBus(), false,
+			[]string{"the pins for profile helpers are malformed: scriptBus is null"}, false},
+		{"a null scriptBusAllowed is malformed", without(true, func(e map[string]any) { e["scriptBusAllowed"] = nil }), onBus(), false,
+			[]string{"the pins for profile helpers are malformed: scriptBusAllowed is null"}, false},
+		{"a scriptBus that isn't a list of names is malformed", without(true, func(e map[string]any) { e["scriptBus"] = "memory-dream" }), onBus(), false,
+			[]string{"the pins for profile helpers are malformed: scriptBus:"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pass, failed, older := pinVerdict(c.doc, c.profile, sa)
+			if pass != c.pass {
+				t.Fatalf("pass = %v, failed = %q, want %v", pass, failed, c.pass)
+			}
+			if got := errors.Is(older, errOlderPinDocument); got != c.older {
+				t.Fatalf("older = %v, want errOlderPinDocument %v", older, c.older)
+			}
+			if len(failed) != len(c.names) {
+				t.Errorf("failures %q, want exactly %q", failed, c.names)
+			}
+			for _, n := range c.names {
+				if !slices.ContainsFunc(failed, func(f string) bool { return strings.HasPrefix(f, n) }) {
+					t.Errorf("failures %q don't hold %q", failed, n)
+				}
+			}
+		})
+	}
+}
+
+// A newer operator on an older chart (the pin document's helpers entry has no scriptBus):
+// the gated row is withheld silently, with no condition, as with no document at all, and the
+// operator logs it once. Read as an empty list instead, the row would render on a profile the
+// older chart's policy never held to the bus pin.
+func TestAnOlderChartsDocumentWithNoScriptBusWithholdsSilently(t *testing.T) {
+	doc, _ := json.Marshal(pinDocWithEntry(t, true, map[string]string{saRoleWatchScript: testSARoleWatchPath}, func(e map[string]any) {
+		delete(e, "scriptBus")
+		delete(e, "scriptBusAllowed")
+	}))
+	t.Setenv(profilePinsEnv, string(doc))
+	agent := saRoleWatchTestAgent()
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, passingHelpersProfile(agent.Namespace)).Build()
+	r := saRoleWatchReconciler(c, saRoleWatchOnly)
+	var lines []string
+	ctx := logf.IntoContext(context.Background(), funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{}))
+	for pass := 1; pass <= 2; pass++ {
+		cond, _, err := r.reconcileBuiltinSchedules(ctx, agent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if renderedSARoleWatch(t, c) != nil {
+			t.Fatalf("pass %d: the row rendered on an older chart's document", pass)
+		}
+		if cond != nil {
+			t.Fatalf("pass %d: condition %+v, want none (withheld silently)", pass, cond)
+		}
+		if n := strings.Count(strings.Join(lines, "\n"), olderPinDocumentLogMsg); n != 1 {
+			t.Fatalf("pass %d: the withholding was logged %d times, want once across the passes", pass, n)
+		}
+	}
+	// The chart catching up (scriptBus present) renders the row.
+	withHelpersImageRepositories(t)
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	if renderedSARoleWatch(t, c) == nil {
+		t.Fatal("the row didn't render once the document carried scriptBus")
+	}
+}
+
+// A live profile whose entry sets bus where the document doesn't list it is withheld loudly,
+// the condition naming the pin.
+func TestAnUnlistedBusScriptWithholdsTheRowNamingThePin(t *testing.T) {
+	withHelpersImageRepositories(t)
+	agent := saRoleWatchTestAgent()
+	profile := passingHelpersProfile(agent.Namespace)
+	profile.Spec.Scripts[0].Bus = true
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, profile).Build()
+	cond, _, err := saRoleWatchReconciler(c, saRoleWatchOnly).reconcileBuiltinSchedules(context.Background(), agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renderedSARoleWatch(t, c) != nil {
+		t.Fatal("the row rendered on a profile that fails the bus pin")
+	}
+	want := "scripts." + profile.Spec.Scripts[0].Name + ".bus: its bus is true, not false"
+	if cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, want) {
+		t.Fatalf("condition %+v, want %s naming %q", cond, builtinSchedulesReasonWithheld, want)
+	}
+}
+
 // A newer chart's extra profile key, one the operator doesn't know, doesn't break the
 // verdict for a profile it does: a rollback past a release that added a profile stays safe.
 func TestAnUnknownProfileKeyInThePinDocumentIsIgnored(t *testing.T) {
 	doc := pinDoc(t, true, map[string]string{saRoleWatchScript: testSARoleWatchPath})
 	doc["a-profile-from-a-later-release"] = json.RawMessage(`{"anything":[1,2,3]}`)
-	if pass, failed := pinVerdict(doc, passingHelpersProfile("ns"), saRoleWatchRow(saRoleWatchTestAgent())); !pass {
+	if pass, failed, _ := pinVerdict(doc, passingHelpersProfile("ns"), saRoleWatchRow(saRoleWatchTestAgent())); !pass {
 		t.Fatalf("failed = %q with an extra profile key, want pass", failed)
 	}
 }

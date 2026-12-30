@@ -82,6 +82,20 @@ func TestProfilePinVerdictTable(t *testing.T) {
 		{"a null entry", map[string]json.RawMessage{helpersProfileName: json.RawMessage("null")}, passingHelpersProfile("ns"), false, []string{"no pins configured for profile helpers"}},
 		{"a malformed entry", map[string]json.RawMessage{helpersProfileName: json.RawMessage(`{"admissionPolicy":true}`)}, passingHelpersProfile("ns"), false, []string{"the pins for profile helpers are malformed"}},
 		{"a profile the operator can't check", map[string]json.RawMessage{"other": json.RawMessage(`{}`)}, edited(func(p *agentv1alpha1.AgentProfile) { p.Name = "other" }), false, []string{"the operator has no pin checks for profile other"}},
+		// An older chart's entry (no scriptBus or scriptBusAllowed): a row withholds silently,
+		// but the profile as a whole fails closed and says so, naming what the entry lacks.
+		{"an older chart's entry, with neither bus list", pinDocEdit(t, true, paths, func(e map[string]any) {
+			delete(e, "scriptBus")
+			delete(e, "scriptBusAllowed")
+		}), passingHelpersProfile("ns"), false, []string{"the pin document is from an older chart: helpers lacks scriptBus and scriptBusAllowed; apply the chart that matches this operator"}},
+		{"an older chart's entry, with no scriptBusAllowed", pinDocEdit(t, true, paths, func(e map[string]any) { delete(e, "scriptBusAllowed") }),
+			passingHelpersProfile("ns"), false, []string{"the pin document is from an older chart: helpers lacks scriptBusAllowed"}},
+		{"an older chart's entry with no admission policy stays loud about the policy", pinDocEdit(t, false, paths, func(e map[string]any) {
+			delete(e, "scriptBus")
+			delete(e, "scriptBusAllowed")
+		}), passingHelpersProfile("ns"), false, []string{"no-admission-policy"}},
+		{"bus on a script the chart doesn't allow", pinDoc(t, true, paths), edited(func(p *agentv1alpha1.AgentProfile) { p.Spec.Scripts[0].Bus = true }),
+			false, []string{"scripts." + feedbackPromptScript + ".bus"}},
 		{"an unknown key beside the entry", func() map[string]json.RawMessage {
 			d := pinDoc(t, true, paths)
 			d["a-profile-from-a-later-release"] = json.RawMessage(`{"anything":[1,2,3]}`)
