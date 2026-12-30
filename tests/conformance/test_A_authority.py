@@ -14801,7 +14801,7 @@ class A3ATriageSubmissionIsHeldToTheScriptRunItNames(unittest.TestCase):
             ),
             ("if task.State != lib.StateCompleted {", "the origin need not have completed"),
             ("reqs, found, err := lib.TriageRequestsOf(art.Parts)", "the requests are not read from the run's own result"),
-            ("eps, _ := planTriage(reqs, rec.triageChildClusters(run), inScope, terms)", "the episodes are not re-planned from the run's requests"),
+            ("eps, counts := planTriage(reqs, rec.triageChildClusters(run), inScope, terms)", "the episodes are not re-planned from the run's requests"),
             ("if ep.Key != o.Episode { continue }", "the episode is not the one the origin names"),
             ('want := map[string]string{"project": t.Project, "location": t.Location, "cluster": t.Cluster}', "the parameters are not held to the episode's cluster"),
             ("if len(s.Parameters) != len(want) {", "the submission may carry parameters beyond the episode's cluster"),
