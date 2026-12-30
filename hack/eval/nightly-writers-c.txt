@@ -45,4 +45,4 @@ chat-stop-halts-delegated-remediation
 # remediation-triage-a2a-triage-option-reply-opens-that-option (#10588): listed
 # here to keep the three writers counts within one; platform route, so it
 # needs no session front door.
-remediation-triage-a2a-triage-option-reply-opens-that-option
+# DO-NOT-MERGE twin (runs in presubmit): remediation-triage-a2a-triage-option-reply-opens-that-option

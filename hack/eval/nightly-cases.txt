@@ -2236,7 +2236,7 @@
 # round trip. It requests one pull request, so it runs alone in the writers
 # part; needs the inject door.
 # `validated: false` until its first observed nightly runs.
-./tasks/remediation-triage-a2a-triage-option-reply-opens-that-option/task.yaml
+# DO-NOT-MERGE twin (runs in presubmit): ./tasks/remediation-triage-a2a-triage-option-reply-opens-that-option/task.yaml
 
 # A reply of `apply` under a report stored with no source opens nothing (the
 # cron relay's `cron-relay` rows are refused the same way): an apply acts only

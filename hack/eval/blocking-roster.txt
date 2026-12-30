@@ -47,20 +47,23 @@
 # is withdrawn by moving its line from presubmit-cases.txt back to
 # nightly-cases.txt, no roster edit.
 
-reliability-pdb-probe
-capacity-pinned-pool-probe
-security-overgrant-probe
-upgrades-lagging-master-probe
-cost-idle-pool-probe
-consistency-drift-outlier
-obtainability-remediation-proposal
-pdb-remediation-pr
-cluster-agent-crashloop-debug
-cluster-agent-crashloop-misleading-symptom
-cluster-agent-crashloop-evidence-chain
-incident-triage-oom-event-probe
-monitoring-alert-policy-read
-agent-kanban-smoke
-vcs-spent-branch-reuse
-compliance-rbac-overgrant
-oobe-first-run-audits
+# DO-NOT-MERGE twin: reliability-pdb-probe
+# DO-NOT-MERGE twin: capacity-pinned-pool-probe
+# DO-NOT-MERGE twin: security-overgrant-probe
+# DO-NOT-MERGE twin: upgrades-lagging-master-probe
+# DO-NOT-MERGE twin: cost-idle-pool-probe
+# DO-NOT-MERGE twin: consistency-drift-outlier
+# DO-NOT-MERGE twin: obtainability-remediation-proposal
+# DO-NOT-MERGE twin: pdb-remediation-pr
+# DO-NOT-MERGE twin: cluster-agent-crashloop-debug
+# DO-NOT-MERGE twin: cluster-agent-crashloop-misleading-symptom
+# DO-NOT-MERGE twin: cluster-agent-crashloop-evidence-chain
+# DO-NOT-MERGE twin: incident-triage-oom-event-probe
+# DO-NOT-MERGE twin: monitoring-alert-policy-read
+# DO-NOT-MERGE twin: agent-kanban-smoke
+# DO-NOT-MERGE twin: vcs-spent-branch-reuse
+# DO-NOT-MERGE twin: compliance-rbac-overgrant
+# DO-NOT-MERGE twin: oobe-first-run-audits
+
+# DO NOT MERGE: the twin case alone.
+remediation-triage-a2a-triage-option-reply-opens-that-option
