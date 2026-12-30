@@ -137,6 +137,18 @@ class FakeForge:
 
 ALLOW_DEV = automation_rules.parse("version: 1\nautomerge:\n  allow:\n    - fix: no-pdb\n      environments: [dev]\n")
 
+# Head branches outside `vcs_broker.AGENT_BRANCH_PREFIX`, as a forge can name
+# them: another name, a name that only starts like the prefix, another letter
+# case, the prefix after other text, `refs/heads/` in front, a space in front.
+HEADS_OUTSIDE_THE_NAMESPACE = (
+    "fix/raise-pdb",
+    "platform-agentx/raise-pdb",
+    "Platform-Agent/raise-pdb",
+    "x/platform-agent/raise-pdb",
+    "refs/heads/platform-agent/raise-pdb",
+    " platform-agent/raise-pdb",
+)
+
 
 class PracticeLabelTest(unittest.TestCase):
     def setUp(self):
@@ -450,6 +462,15 @@ class PracticeLabelTest(unittest.TestCase):
         self.assertFalse(answer["labelled"], answer)
         self.assertEqual(self.writes(calls), [("proposal-update", {"number": 7, "labelsRemove": [ae.PRACTICE_LABEL]})])
 
+    def test_a_proposal_outside_the_namespace_loses_a_label_it_carries(self):
+        for source in HEADS_OUTSIDE_THE_NAMESPACE:
+            with self.subTest(source=source):
+                answer, calls = self.run_verb(source=source, labels=[ae.PRACTICE_LABEL])
+                self.assertFalse(answer["labelled"], answer)
+                self.assertEqual(
+                    self.writes(calls), [("proposal-update", {"number": 7, "labelsRemove": [ae.PRACTICE_LABEL]})]
+                )
+
     def test_switch_off_answers_off_for_a_schedules_proposal_too(self):
         answer, calls = self.run_verb(switch="off", source="platform-agent/schedule/drift/fix-1")
         self.assertEqual(answer["reason"], "KUBEAGENTS_AUTOMERGE is off")
@@ -460,6 +481,19 @@ class PracticeLabelTest(unittest.TestCase):
             with self.subTest(source=source):
                 answer, _ = self.run_verb(source=source)
                 self.assertTrue(answer["labelled"], answer)
+
+    def test_a_proposal_outside_the_agent_namespace_is_never_labelled(self):
+        # A proposal from a head branch outside the install's namespace gets
+        # no auto-merge label, though every check of the recipe passes.
+        for switch in ("practice", "on"):
+            for source in HEADS_OUTSIDE_THE_NAMESPACE:
+                with self.subTest(switch=switch, source=source):
+                    answer, calls = self.run_verb(switch=switch, source=source)
+                    self.assertFalse(answer["labelled"], answer)
+                    self.assertIsNone(answer["label"])
+                    self.assertEqual(answer["reason"], vcs_broker.PROPOSAL_NOT_OWN_REASON)
+                    self.assertTrue(answer["checks"] and all(c["passed"] for c in answer["checks"]), answer)
+                    self.assertEqual(self.writes(calls), [])
 
 
 class ScheduleBranchTest(unittest.TestCase):
@@ -1210,7 +1244,7 @@ class ScheduleProposalRiskLabelTest(unittest.TestCase):
 
     GREEN = ("commit-status", (vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT, "success"))
 
-    def run_verb(self, source, *, switch="practice", labels=(), granted=True, verb="proposal_risk_label"):
+    def run_verb(self, source, *, switch="practice", labels=(), granted=True, verb="proposal_risk_label", evaluation=None):
         rc = vcs_broker.risk_classifier
         proposal = {
             "state": "open", "author": "kube-agents[bot]", "labels": list(labels), "target": "main",
@@ -1227,7 +1261,10 @@ class ScheduleProposalRiskLabelTest(unittest.TestCase):
         bound = types.SimpleNamespace(forge=forge, repo="acme/infra", api=None, stamp=lambda r: r, whoami=lambda: "kube-agents[bot]")
         # The rules grant the switch's label, or (not `granted`) grant nothing
         # while the recipe check passes, which keeps a carried label.
-        evaluated = mock.Mock(return_value=(ae.LABEL_FOR_SWITCH[switch], "") if granted else (None, "no rule grants it"))
+        # `evaluation` is another answer of the rules, such as a hold.
+        evaluated = mock.Mock(
+            return_value=evaluation or ((ae.LABEL_FOR_SWITCH[switch], "") if granted else (None, "no rule grants it"))
+        )
         with (
             mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True),
             mock.patch.object(broker, "_bind", return_value=bound),
@@ -1274,6 +1311,23 @@ class ScheduleProposalRiskLabelTest(unittest.TestCase):
                     self.assertNotIn(self.GREEN, calls)
                     evaluated.assert_not_called()
 
+    def test_a_proposal_outside_the_namespace_gets_its_risk_label_and_no_auto_merge_label(self):
+        # The rules are judged as for any head, and what they grant is not
+        # given. Where they grant the on label, the auto-merge status goes
+        # `pending` with no status read (this forge has no status read).
+        pending = ("commit-status", (vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT, "pending"))
+        for switch in ("practice", "on"):
+            for source in HEADS_OUTSIDE_THE_NAMESPACE:
+                with self.subTest(switch=switch, source=source):
+                    answer, calls, evaluated = self.run_verb(source, switch=switch)
+                    self.assertFalse(answer["labelled"], answer)
+                    self.assertIsNone(answer["label"])
+                    self.assertEqual(answer["reason"], vcs_broker.PROPOSAL_NOT_OWN_REASON)
+                    self.assertEqual(self.added(calls), [answer["risk_label"]])
+                    self.assertNotIn(self.GREEN, calls)
+                    self.assertEqual(pending in calls, switch == "on", calls)
+                    evaluated.assert_called_once()
+
     def test_a_schedules_proposal_loses_a_reserved_label_it_carries(self):
         # The rules grant nothing and the recipe check passes: a proposal
         # beside the namespace keeps the label it carries, a schedule's loses it.
@@ -1282,11 +1336,47 @@ class ScheduleProposalRiskLabelTest(unittest.TestCase):
         answer, calls, _ = self.run_verb("platform-agent/schedule/drift/fix-1", labels=[ae.PRACTICE_LABEL], granted=False)
         self.assertEqual(self.removed(calls), [ae.PRACTICE_LABEL], calls)
 
+    def test_a_proposal_outside_the_namespace_loses_a_reserved_label_it_carries(self):
+        # A proposal under the namespace keeps the label it carries when the
+        # rules grant it, and when they grant nothing and the recipe check
+        # passes. A proposal outside the namespace loses it in both cases.
+        for granted in (True, False):
+            with self.subTest(granted=granted):
+                answer, calls, _ = self.run_verb("platform-agent/raise-pdb", labels=[ae.PRACTICE_LABEL], granted=granted)
+                self.assertEqual(self.removed(calls), [], calls)
+                answer, calls, _ = self.run_verb("fix/raise-pdb", labels=[ae.PRACTICE_LABEL], granted=granted)
+                self.assertEqual(self.removed(calls), [ae.PRACTICE_LABEL], calls)
+                # The answer is the head branch's reason where the rules
+                # grant, and the reason of the rules where they do not.
+                self.assertEqual(
+                    answer["reason"], vcs_broker.PROPOSAL_NOT_OWN_REASON if granted else "no rule grants it"
+                )
+
     def test_the_on_label_comes_off_a_schedules_proposal_under_a_pending_status(self):
         answer, calls, _ = self.run_verb("platform-agent/schedule/drift/fix-1", switch="on", labels=[ae.AUTOMERGE_LABEL])
         self.assertEqual(self.removed(calls), [ae.AUTOMERGE_LABEL], calls)
         self.assertIn(("commit-status", (vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT, "pending")), calls)
         self.assertNotIn(self.GREEN, calls)
+
+    def test_the_on_label_comes_off_a_proposal_outside_the_namespace_under_a_pending_status(self):
+        answer, calls, _ = self.run_verb("fix/raise-pdb", switch="on", labels=[ae.AUTOMERGE_LABEL])
+        self.assertEqual(self.removed(calls), [ae.AUTOMERGE_LABEL], calls)
+        self.assertIn(("commit-status", (vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT, "pending")), calls)
+        self.assertNotIn(self.GREEN, calls)
+
+    def test_a_hold_is_answered_for_a_proposal_outside_the_namespace_as_for_any_other(self):
+        # A hold on every proposal is judged before the head branch: its
+        # reason is the answer, and its `pending` status goes on with no
+        # label carried and no status read (this forge has no status read).
+        pending = ("commit-status", (vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT, "pending"))
+        for source in ("platform-agent/raise-pdb", "fix/raise-pdb"):
+            for hold in (vcs_broker.DRAFT_MODE_AUTOMERGE_REASON, vcs_broker.DECISION_MEMORY_HOLDBACK_ERROR_REASON):
+                with self.subTest(source=source, hold=hold):
+                    answer, calls, _ = self.run_verb(source, switch="on", evaluation=(None, hold))
+                    self.assertFalse(answer["labelled"], answer)
+                    self.assertEqual(answer["reason"], hold)
+                    self.assertIn(pending, calls)
+                    self.assertNotIn(self.GREEN, calls)
 
     def test_the_read_verb_offers_no_label_for_a_schedules_proposal(self):
         for switch in ("practice", "on"):
@@ -1301,6 +1391,20 @@ class ScheduleProposalRiskLabelTest(unittest.TestCase):
                 self.assertEqual(answer["automerge"]["reason"], vcs_broker.SCHEDULE_HEAD_LABEL_REASON)
                 self.assertEqual(calls, [])
                 evaluated.assert_not_called()
+
+    def test_the_read_verb_offers_no_label_outside_the_namespace(self):
+        for switch in ("practice", "on"):
+            with self.subTest(switch=switch):
+                answer, _, _ = self.run_verb("platform-agent/raise-pdb", switch=switch, verb="proposal_classify_risk")
+                self.assertEqual(answer["automerge"]["would_label"], ae.LABEL_FOR_SWITCH[switch], answer["automerge"])
+            for source in HEADS_OUTSIDE_THE_NAMESPACE:
+                with self.subTest(switch=switch, source=source):
+                    answer, calls, evaluated = self.run_verb(source, switch=switch, verb="proposal_classify_risk")
+                    self.assertFalse(answer["automerge"]["eligible_for_automerge"], answer["automerge"])
+                    self.assertIsNone(answer["automerge"]["would_label"])
+                    self.assertEqual(answer["automerge"]["reason"], vcs_broker.PROPOSAL_NOT_OWN_REASON)
+                    self.assertEqual(calls, [])
+                    evaluated.assert_called_once()
 
 
 if __name__ == "__main__":

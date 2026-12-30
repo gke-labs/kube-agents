@@ -1704,6 +1704,216 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
         with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=dial):
             return self._make_broker(switch=switch).proposal_practice_label({"repository": "acme/infra", "number": number})
 
+    # -- a head branch outside AGENT_BRANCH_PREFIX gets no auto-merge label ----
+
+    HEAD_UNDER_THE_NAMESPACE = f"{vcs_broker.AGENT_BRANCH_PREFIX}raise-replicas"
+    HEADS_OUTSIDE_THE_NAMESPACE = ("fix/raise-replicas", "platform-agentx/raise-replicas", "x/platform-agent/raise-replicas")
+
+    def test_risk_label_gives_no_mark_to_a_head_outside_the_agent_namespace(self) -> None:
+        """Outside the install's namespace a proposal gets its risk label and risk status, and no auto-merge label or green status.
+
+        Under `on`, where the rules allow the change, its auto-merge status is `pending`."""
+        # The control: the same edit from a head branch under the namespace gets both.
+        am_key = self._revocation_proposal(201, self.HEAD_UNDER_THE_NAMESPACE)
+        self._grant_green(201, am_key)
+        self.assertIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[201]["labels"])
+        for number, head in enumerate(self.HEADS_OUTSIDE_THE_NAMESPACE, start=202):
+            am_key = self._revocation_proposal(number, head)
+            for switch in ("on", "practice"):
+                with self.subTest(head=head, switch=switch):
+                    self.forge.status_calls.clear()
+                    with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+                        res = self._risk_label(self._make_broker(switch=switch), number)
+                    self.assertFalse(res["labelled"])
+                    self.assertIsNone(res["label"])
+                    self.assertFalse(res["automerge_status_posted"])
+                    self.assertEqual(res["reason"], vcs_broker.PROPOSAL_NOT_OWN_REASON)
+                    self.assertEqual(self._automerge_posts(), ["pending"] if switch == "on" else [])
+                    self.assertEqual(self.forge.proposals[number]["labels"], ["risk:low"])
+                    self.assertEqual(self.forge.statuses[(am_key[0], vcs_broker.RISK_VERDICT_STATUS_CONTEXT)][0], "success")
+
+    def test_proposal_create_opens_a_head_outside_the_namespace_with_no_mark(self) -> None:
+        """The proposal opens and gets its risk label; its head branch is outside the namespace, so it gets no auto-merge label."""
+        head = self.HEADS_OUTSIDE_THE_NAMESPACE[0]
+        self._push_branch(head, {"clusters/dev-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 4")})
+        broker = self._make_broker(switch="on", auto_label_risk=True)
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+            created = broker.proposal_create({"repository": "acme/infra", "source": head, "target": "main", "title": "Bump"})
+        num = created["proposal"]["number"]
+        self.assertEqual(self.forge.proposals[num]["state"], "open")
+        self.assertEqual(self.forge.proposals[num]["labels"], ["risk:low"])
+        self.assertEqual(created["proposal"]["labels"], ["risk:low"])
+        self.assertFalse(created["risk"]["labelled"])
+        self.assertEqual(created["risk"]["reason"], vcs_broker.PROPOSAL_NOT_OWN_REASON)
+        self.assertEqual(self._automerge_posts(), ["pending"])
+
+    def _judged_after_a_write(self, number: int, head: str, marked: bool, risk: dict[str, Any], sha: str) -> None:
+        """What a write verb's own judgement left on proposal `number`: both marks under the namespace; outside it no label and a `pending` status."""
+        self.assertEqual(risk["risk_label"], "risk:low")
+        self.assertEqual(risk["labelled"], marked)
+        if not marked:
+            self.assertEqual(risk["reason"], vcs_broker.PROPOSAL_NOT_OWN_REASON)
+        labels = ["kube-agents:auto-merge", "risk:low"] if marked else ["risk:low"]
+        self.assertEqual(sorted(self.forge.proposals[number]["labels"]), labels)
+        am_state = self.forge.statuses.get((sha, vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT), (None, ""))[0]
+        self.assertEqual(am_state, "success" if marked else "pending")
+
+    def test_publish_gives_no_mark_to_a_head_outside_the_namespace(self) -> None:
+        """A push onto an open proposal judges it again: under the namespace it gets both marks, outside it only its risk label."""
+        broker = self._make_broker(switch="on", auto_label_risk=True)
+        bound = broker._bind({"repository": "acme/infra"})
+        for number, head, marked in (
+            (205, self.HEAD_UNDER_THE_NAMESPACE, True),
+            (206, self.HEADS_OUTSIDE_THE_NAMESPACE[0], False),
+        ):
+            with self.subTest(head=head):
+                base_rev = self._revocation_proposal(number, head)[0]
+                clone_dir = self.root / f"agent_clone_{number}"
+                subprocess.run(["git", "clone", "-q", "-b", head, str(self.remote), str(clone_dir)], check=True)
+                (clone_dir / "clusters" / "dev-c1" / "web.yaml").write_text(
+                    DEPLOY_V1.replace("replicas: 3", "replicas: 5"), encoding="utf-8"
+                )
+                subprocess.run(["git", "commit", "-q", "-a", "-m", "raise replicas"], cwd=clone_dir, check=True)
+                tip = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=clone_dir, text=True).strip()
+                bundle = self.root / f"{number}.bundle"
+                subprocess.run(["git", "bundle", "create", str(bundle), head, f"^{base_rev}"], cwd=clone_dir, check=True)
+
+                def forge_reads_the_push(cwd: Path, *args: str, **kw: Any) -> subprocess.CompletedProcess:
+                    proc = bound.git(cwd, *args, **kw)
+                    if args and args[0] == "push" and proc.returncode == 0:
+                        self.forge.proposals[number]["sourceRevision"] = tip
+                    return proc
+
+                pushed = vcs_broker.Binding(bound.forge, bound.repo, lambda: bound.api, forge_reads_the_push)
+                with (
+                    mock.patch.object(broker, "_bind", lambda payload: pushed),
+                    mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True),
+                ):
+                    published = broker.publish({
+                        "repository": "acme/infra",
+                        "branch": head,
+                        "target": "main",
+                        "baseRevision": base_rev,
+                        "clonedFrom": head,
+                        "advance": True,
+                        "bundleBase64": base64.b64encode(bundle.read_bytes()).decode("ascii"),
+                    })
+                self.assertEqual(published["revision"], tip)
+                self._judged_after_a_write(number, head, marked, published["risk"], tip)
+
+    def test_proposal_update_with_a_target_gives_no_mark_to_a_head_outside_the_namespace(self) -> None:
+        """An update that names the target judges the proposal again, by the same rule for its head branch."""
+        broker = self._make_broker(switch="on", auto_label_risk=True)
+        for number, head, marked in (
+            (207, self.HEAD_UNDER_THE_NAMESPACE, True),
+            (208, self.HEADS_OUTSIDE_THE_NAMESPACE[0], False),
+        ):
+            with self.subTest(head=head):
+                sha = self._revocation_proposal(number, head)[0]
+                with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+                    updated = broker.proposal_update({"repository": "acme/infra", "number": number, "target": "main"})
+                self._judged_after_a_write(number, head, marked, updated["risk"], sha)
+
+    def test_practice_label_risk_path_posts_no_green_status_outside_the_namespace(self) -> None:
+        """What the `max_risk` rules allow, the practice verb does not give outside the namespace: no label, no green status."""
+        # The control: under the namespace the rules grant the on label and its green status.
+        am_key = self._revocation_proposal(209, self.HEAD_UNDER_THE_NAMESPACE)
+        self.assertTrue(self._practice(209)["labelled"])
+        self.assertEqual(self.forge.statuses[am_key][0], "success")
+        self.assertEqual(self.forge.proposals[209]["labels"], [automerge_eligibility.AUTOMERGE_LABEL])
+        for number, head in enumerate(self.HEADS_OUTSIDE_THE_NAMESPACE, start=210):
+            am_key = self._revocation_proposal(number, head)
+            for switch in ("on", "practice"):
+                with self.subTest(head=head, switch=switch):
+                    self.forge.status_calls.clear()
+                    res = self._practice(number, switch=switch)
+                    self.assertFalse(res["labelled"])
+                    self.assertIsNone(res["label"])
+                    self.assertEqual(res["reason"], vcs_broker.PROPOSAL_NOT_OWN_REASON)
+                    self.assertEqual(self._automerge_posts(), ["pending"] if switch == "on" else [])
+                    self.assertEqual(self.forge.proposals[number]["labels"], [])
+
+    def test_a_green_head_outside_the_namespace_goes_pending(self) -> None:
+        """A green auto-merge status on a head branch outside the namespace goes `pending`, and an on label it carries comes off.
+
+        The rules allow the change here, so the status goes `pending` with no label carried and the status read failing too."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(213, self.HEADS_OUTSIDE_THE_NAMESPACE[0])
+        judges = (
+            ("proposal-risk-label", lambda: self._risk_label(self._make_broker(switch="on"), 213)),
+            ("proposal-practice-label", lambda: self._practice(213)),
+        )
+        cases = [
+            (verb, judge, carried, read_fails)
+            for verb, judge in judges
+            for carried in ([automerge_eligibility.AUTOMERGE_LABEL], [])
+            for read_fails in (False, True)
+        ]
+        for verb, judge, carried, read_fails in cases:
+            with self.subTest(verb=verb, carried=carried, read_fails=read_fails):
+                self.forge.proposals[213]["labels"] = list(carried)
+                self.forge.statuses[am_key] = ("success", "eligible")
+                self.forge.fail_status_reads = read_fails
+                try:
+                    with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+                        res = judge()
+                finally:
+                    self.forge.fail_status_reads = False
+                self.assertFalse(res["labelled"])
+                self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[213]["labels"])
+                self.assertEqual(
+                    self.forge.statuses[am_key],
+                    ("pending", f"{vcs_broker.DM_STATUS_HELD_PREFIX}{vcs_broker.PROPOSAL_NOT_OWN_REASON}"),
+                )
+
+    def test_no_green_status_outside_the_namespace_on_a_forge_without_broker_labels(self) -> None:
+        """Where no label is the broker's alone the status is the one signal: outside the namespace it is `pending`, and the read verb offers nothing."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(215, self.HEADS_OUTSIDE_THE_NAMESPACE[0])
+        for mode_name, has_labels, text_sets in self.FORGE_MODES:
+            with self.subTest(mode=mode_name):
+                self._set_forge_mode(has_labels, text_sets)
+                self.forge.statuses.pop(am_key, None)
+                self.forge.status_calls.clear()
+                broker = self._make_broker(switch="on")
+                with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+                    res = self._risk_label(broker, 215)
+                    offered = broker.proposal_classify_risk({"repository": "acme/infra", "number": 215})
+                self.assertFalse(res["labelled"])
+                self.assertFalse(res["automerge_status_posted"])
+                self.assertEqual(self._automerge_posts(), ["pending"])
+                self.assertFalse(offered["automerge"]["eligible_for_automerge"])
+                self.assertIsNone(offered["automerge"]["would_label"])
+                self.assertEqual(offered["automerge"]["reason"], vcs_broker.PROPOSAL_NOT_OWN_REASON)
+
+    def test_draft_mode_takes_back_a_green_status_outside_the_namespace_without_a_status_read(self) -> None:
+        """Draft mode holds a head branch outside the namespace as any other: its green status goes `pending` with no label carried and the status read failing."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(214, self.HEADS_OUTSIDE_THE_NAMESPACE[0])
+        judges = (
+            ("proposal-risk-label", lambda: self._risk_label(self._make_broker(switch="on"), 214)),
+            ("proposal-practice-label", lambda: self._practice(214)),
+        )
+        for verb, judge in judges:
+            with self.subTest(verb=verb):
+                self.forge.proposals[214]["labels"] = []
+                self.forge.statuses[am_key] = ("success", "eligible")
+                self.forge.fail_status_reads = True
+                try:
+                    with (
+                        mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}),
+                        mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True),
+                    ):
+                        res = judge()
+                finally:
+                    self.forge.fail_status_reads = False
+                self.assertFalse(res["labelled"])
+                self.assertEqual(res["reason"], vcs_broker.DRAFT_MODE_AUTOMERGE_REASON)
+                am_state, am_desc = self.forge.statuses[am_key]
+                self.assertEqual(am_state, "pending")
+                self.assertTrue(am_desc.startswith(vcs_broker.DM_STATUS_HELD_PREFIX), am_desc)
+                self.assertIn(vcs_broker.DRAFT_MODE_AUTOMERGE_REASON[:60], am_desc)
+
     def test_practice_label_refusal_takes_back_a_green_status_on_a_label_forge(self) -> None:
         """The audit's judgement runs first: it takes the label off and the green status with it."""
         self.addCleanup(self._restore_forge)

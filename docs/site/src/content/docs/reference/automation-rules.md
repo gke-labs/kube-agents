@@ -155,7 +155,8 @@ neither does one whose head branch the forge does not name. For each other pull 
 of these hold it adds a label, `kube-agents:would-auto-merge` under `practice` and
 `kube-agents:auto-merge` under `on`:
 
-1. The pull request is open and was opened by kube-agents.
+1. The pull request is open, was opened by kube-agents, and has its head branch under
+   `platform-agent/`.
 2. It adds one file and changes nothing else, and that file is, byte for byte, the
    PodDisruptionBudget the audit generates: `maxUnavailable: 1` over the workload's own selector. The
    file sits in its cluster's own directory, `clusters/<cluster>/`, as in the reference layout.
@@ -184,8 +185,11 @@ the broker also runs deterministic git risk classification (`proposal-risk-label
    guard-check error) may match the changed files. When all hold, it records a green
    `kube-agents/auto-merge` commit status on the head SHA (`on`) and applies
    `kube-agents:would-auto-merge` (`practice`) or `kube-agents:auto-merge` (`on`, when the autonomy
-   dial allows auto-merge). A pull request from `platform-agent/schedule` or a branch below it, or
-   one whose head branch the forge does not name, gets its `risk:` label and neither of these.
+   dial allows auto-merge).
+
+   A pull request from a branch outside `platform-agent/`, from `platform-agent/schedule` or a
+   branch below it, or one whose head branch the forge does not name, gets its `risk:` label, no
+   auto-merge label and no green status.
 
    If a Decision Memory finding or guard-check error holds back an eligible pull request under `on`,
    the pull request still opens without an auto-merge label. A finding posts a `pending`
