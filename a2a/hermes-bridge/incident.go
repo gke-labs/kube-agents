@@ -207,8 +207,9 @@ func incidentThread(key string) (incidentAddress, bool) {
 //     apply acts on the first row at the remaining addresses that does.
 //
 // A refused apply records nothing. It gets lib.IncidentApplyRefusedReply,
-// or, when it names an option of a relayed a2a-triage report that the
-// stored row, which does offer a fix, lacks,
+// or, when the stored row offers a fix and the apply either names an option
+// of a relayed a2a-triage report that the stored row lacks, or names no
+// option's title under a relay of another report than the stored one,
 // lib.IncidentApplyNotStoredOptionReply.
 // Any other reply gets the relayed report, or the first row found, as
 // before.
@@ -249,7 +250,8 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 			// An apply under the relayed text that the stored row, offering
 			// a fix, does not take as its apply names an option only a
 			// later report has: it is refused with the stored row's options,
-			// not as a report that offers no fix.
+			// not as a report that offers no fix. So is one that names no
+			// option's title under a relay of another report (otherReport).
 			var incident storedIncident
 			stored := false
 			if hasHome {
@@ -257,9 +259,18 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 				incident, _, stored = b.findIncident(ctx, env, sessionID, []incidentAddress{home}, triage)
 			}
 			found := stored && lib.IsIncidentApply(prompt, incident.report)
+			// A relay of another report than the stored one may itself ask
+			// for `apply Option B`. A reply that names no option's title
+			// reads the same under both, so it is not taken as an apply of
+			// the stored report the user may not be looking at.
+			otherReport := stored && strings.TrimSpace(incident.report) != strings.TrimSpace(report.Text)
 			switch {
 			case found && !lib.IncidentOffersFix(incident.source, incident.report):
 				return b.refuseIncidentApply(env, sessionID, key, incident.source, prompt)
+			case found && otherReport && !lib.IncidentApplyNamesOption(prompt):
+				b.cfg.Logger.Info("apply not acted on: it names no option of the thread's stored triage report by its title",
+					"task", env.TaskID, "session", sessionID, "conversation", key, incidentSourceLogKey, incident.source)
+				return lib.IncidentApplyNotStoredOptionReply(prompt, incident.report)
 			case found:
 				b.cfg.Logger.Info("pushed report attached to the reply under it",
 					"task", env.TaskID, "session", sessionID, "chat", home.chatID, "thread", home.threadID,

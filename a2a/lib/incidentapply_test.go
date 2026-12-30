@@ -234,3 +234,25 @@ func TestIncidentApplyMirrorsTheHook(t *testing.T) {
 		}
 	}
 }
+
+// IncidentApplyNamesOption is true only of a reply that names its option's
+// text: a colon form with text, or an option button's reply with its label.
+func TestIncidentApplyNamesOptionOnlyForAColonOrLabelReply(t *testing.T) {
+	t.Parallel()
+	for reply, want := range map[string]bool{
+		"apply":                                      false,
+		"apply Option B":                             false,
+		"apply B":                                    false,
+		"yes, apply Option B please":                 false,
+		"apply Option B:":                            false,
+		"apply B: Scale the deployment down":         true,
+		"apply: Scale the deployment down":           true,
+		"**apply Option B: Scale it down**":          true,
+		"Scale the deployment down — apply Option B": true,
+		"what does Option B change?":                 false,
+	} {
+		if got := IncidentApplyNamesOption(reply); got != want {
+			t.Errorf("IncidentApplyNamesOption(%q) = %v, want %v", reply, got, want)
+		}
+	}
+}
