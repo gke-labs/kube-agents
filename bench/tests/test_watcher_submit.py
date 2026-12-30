@@ -423,6 +423,69 @@ def test_restore_upgrades_over_a_failed_revision_vouched_for_by_the_one_before(c
     assert fake.upgrades == [(RELEASE, False, STAMP)]
 
 
+def test_restore_upgrades_over_consecutive_failed_revisions_after_a_stamped_one(chart):
+    fake = FakeInstall(chart_on=True)
+    fake.rows.extend(
+        [
+            {
+                "revision": 2,
+                "status": "failed",
+                "description": 'Upgrade "kube-agents" failed: boom',
+            },
+            {
+                "revision": 3,
+                "status": "failed",
+                "description": 'Upgrade "kube-agents" failed: boom again',
+            },
+        ]
+    )
+    assert _run(ws.restore, fake, chart) == 0
+    assert fake.upgrades == [(RELEASE, False, STAMP)]
+
+
+@pytest.mark.parametrize("step", ["apply", "restore"])
+@pytest.mark.parametrize("description", ["Upgrade complete", ""])
+def test_an_unstamped_deployed_revision_over_a_stamped_one_is_refused(chart, step, description):
+    fake = FakeInstall(chart_on=(step == "restore"))
+    fake.rows = [
+        {"revision": 1, "status": "superseded", "description": STAMP},
+        {"revision": 2, "status": "deployed", "description": description},
+    ]
+    with pytest.raises(ws.WatcherSubmitError, match="not installed from this chart"):
+        _run(getattr(ws, step), fake, chart)
+    assert fake.upgrades == []
+
+
+def test_restore_refuses_a_failed_revision_over_an_unstamped_deployed_one(chart):
+    fake = FakeInstall(chart_on=True)
+    fake.rows = [
+        {"revision": 1, "status": "superseded", "description": STAMP},
+        {"revision": 2, "status": "deployed", "description": "Upgrade complete"},
+        {
+            "revision": 3,
+            "status": "failed",
+            "description": 'Upgrade "kube-agents" failed: boom',
+        },
+    ]
+    with pytest.raises(ws.WatcherSubmitError, match="not installed from this chart"):
+        _run(ws.restore, fake, chart)
+    assert fake.upgrades == []
+
+
+def test_restore_refuses_an_all_failed_history(chart):
+    fake = FakeInstall(chart_on=True)
+    fake.rows = [
+        {
+            "revision": 1,
+            "status": "failed",
+            "description": 'Install "kube-agents" failed: boom',
+        },
+    ]
+    with pytest.raises(ws.WatcherSubmitError, match="no non-failed revision"):
+        _run(ws.restore, fake, chart)
+    assert fake.upgrades == []
+
+
 @pytest.mark.parametrize("left_on", ws.READ_BACKS)
 def test_any_one_read_back_still_on_fails_the_restore(chart, left_on, monkeypatch):
     fake = FakeInstall()

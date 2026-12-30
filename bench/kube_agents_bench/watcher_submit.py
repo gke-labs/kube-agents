@@ -36,9 +36,10 @@ word from ``helm history``, whose JSON has no values and no manifest.
 Before either upgrade the release must be the one this checkout's chart made.
 The deploy stamps the chart tree's digest into the release description
 (DESCRIPTION_PREFIX, ``hack/ci-env.sh`` ``chart_digest``), and the helper's own
-upgrades stamp the same, so the newest stamped revision's description is
-compared with the digest of the chart it is about to install (newest stamped,
-because helm replaces a failed upgrade's description with its error). The chart's version is no help
+upgrades stamp the same, so a ``deployed`` latest revision must carry the
+digest itself, and a ``failed`` latest revision (allowed on ``restore``, since
+helm replaces a failed upgrade's description with its error) is vouched for by
+the newest non-failed revision before it. The chart's version is no help
 here: it does not change from commit to commit. A release that is mid-upgrade
 (``pending-*``) or whose digest differs is a failed precondition (exit 1),
 recorded as infrastructure. A release whose last upgrade failed is upgraded
@@ -458,9 +459,9 @@ def _workloads(kubectl: Runner, key_prefix: str) -> dict[str, Any]:
 def check_release(install: Install, chart_digest: str, allow_failed: bool) -> None:
     """The latest revision deployed (or failed, for a restore), from this chart.
 
-    The digest is read from the newest revision that carries one: helm rewrites
-    a failed upgrade's description with its error, so a failed revision is
-    vouched for by the one before it."""
+    A deployed latest revision must carry the stamp itself. A failed latest
+    revision (whose description helm rewrites with its error) is vouched for by
+    the newest non-failed revision before it."""
     if not chart_digest:
         raise WatcherSubmitError("this checkout's chart digest is unavailable (hack/ci-env.sh chart_digest); nothing upgraded")
     rows = install.revisions()
@@ -469,12 +470,20 @@ def check_release(install: Install, chart_digest: str, allow_failed: bool) -> No
         raise WatcherSubmitError(
             f"release {install.release} is {status or 'of unknown status'}; nothing upgraded over it"
         )
-    stamped = [
-        str(r.get("description") or "")
-        for r in rows
-        if str(r.get("description") or "").startswith(DESCRIPTION_PREFIX)
-    ]
-    if not stamped or stamped[-1] != DESCRIPTION_PREFIX + chart_digest:
+    vouch = (
+        rows[-1]
+        if status == DEPLOYED
+        else next(
+            (r for r in reversed(rows[:-1]) if str(r.get("status") or "") != FAILED),
+            None,
+        )
+    )
+    if vouch is None:
+        raise WatcherSubmitError(
+            f"release {install.release} has no non-failed revision in the last {HISTORY_MAX} to vouch for "
+            f"{DESCRIPTION_PREFIX}{chart_digest}; nothing upgraded"
+        )
+    if str(vouch.get("description") or "") != DESCRIPTION_PREFIX + chart_digest:
         raise WatcherSubmitError(
             f"release {install.release} was not installed from this chart (its description does not carry "
             f"{DESCRIPTION_PREFIX}{chart_digest}); nothing upgraded"
