@@ -35,12 +35,13 @@ import (
 )
 
 // agentScheduleReasonHermesStillRunning is Submitted=False on an admitted
-// migrated schedule whose Hermes cron copy still runs: its run isn't
-// submitted, so the job doesn't run twice (I-1020's transition).
+// migrated schedule, or a built-in row that replaces a Hermes cron job, whose
+// Hermes cron copy still runs: its run isn't submitted, so the job doesn't
+// run twice (I-1020's transition).
 const agentScheduleReasonHermesStillRunning = "HermesStillRunning"
 
-// agentScheduleSkipHermesStillRunning counts a migrated slot dropped because
-// its Hermes copy ran it.
+// agentScheduleSkipHermesStillRunning counts a migrated or replacing built-in
+// slot dropped because its Hermes copy ran it.
 const agentScheduleSkipHermesStillRunning = "hermes_still_running"
 
 // hermesCronRemovalReleased is whether this release is at or after the one
@@ -68,6 +69,42 @@ func hermesCronRemovalReleased() bool {
 // The agent reads the mounted list on its own sync, so a run may overlap the
 // Hermes copy's for up to the kubelet's sync period once a job is listed.
 func migratedYielded(ctx context.Context, c client.Reader, sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent) (bool, error) {
+	return hermesCronYieldListHas(ctx, c, agent, func(doc hermesCronYieldDoc) bool {
+		return slices.Contains(doc.Profiles[sched.Spec.ProfileRef.Name].Yield, sched.Annotations[MigratedJobIDAnnotation])
+	})
+}
+
+// replacingBuiltinYielded is migratedYielded for a built-in row that replaces
+// the Hermes cron job of its name (hermesCronReplacingRow): its run is
+// submitted only once that job is in the rendered yield list's own yield
+// entries, or Hermes cron is removed. Until then the Hermes copy runs the job
+// on the same report stream (the stream is the schedule's name), and two runs
+// there would each read the other's report as their baseline. The yield list
+// names a replacing row from the schedule's existence, not from its runs
+// (hermesCronYield), so holding the row never keeps it off the list.
+func replacingBuiltinYielded(ctx context.Context, c client.Reader, sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent) (bool, error) {
+	return hermesCronYieldListHas(ctx, c, agent, func(doc hermesCronYieldDoc) bool {
+		return slices.Contains(doc.Yield, sched.Name)
+	})
+}
+
+// hermesCronYieldDoc is the part of the yield list (hermesCronYieldConfigMap)
+// the hold reads: the built-in jobs that yield, and the migrated ones by
+// profile.
+type hermesCronYieldDoc struct {
+	Yield    []string `json:"yield"`
+	Profiles map[string]struct {
+		Yield []string `json:"yield"`
+	} `json:"profiles"`
+}
+
+// hermesCronYieldListHas reads agent's rendered yield list and reports
+// whether listed finds the job in it. It is true once Hermes cron is gone
+// here (hermesCronGoneHere: the removal release, on an install not held on
+// Hermes cron), and false whenever the list isn't what the agent
+// applies (hermesCronYieldStandsDown), is missing, isn't controlled by agent,
+// or doesn't parse: in each case the Hermes copy still runs every job.
+func hermesCronYieldListHas(ctx context.Context, c client.Reader, agent *agentv1alpha1.PlatformAgent, listed func(hermesCronYieldDoc) bool) (bool, error) {
 	if hermesCronGoneHere(agent) {
 		return true, nil
 	}
@@ -84,15 +121,11 @@ func migratedYielded(ctx context.Context, c client.Reader, sched *agentv1alpha1.
 	if !metav1.IsControlledBy(&cm, agent) {
 		return false, nil
 	}
-	var doc struct {
-		Profiles map[string]struct {
-			Yield []string `json:"yield"`
-		} `json:"profiles"`
-	}
+	var doc hermesCronYieldDoc
 	if json.Unmarshal([]byte(cm.Data[hermesCronYieldKey]), &doc) != nil {
 		return false, nil
 	}
-	return slices.Contains(doc.Profiles[sched.Spec.ProfileRef.Name].Yield, sched.Annotations[MigratedJobIDAnnotation]), nil
+	return listed(doc), nil
 }
 
 // The bounds the gateway holds a task's parameters to (a2a/lib

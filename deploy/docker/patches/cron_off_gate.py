@@ -72,10 +72,11 @@ mark rather than honouring it.
 A file that is named but missing reads the same way: the mount is optional
 and the pod may start before the ConfigMap exists. A file that is present but
 can't be read or parsed also yields nothing, so every job runs, but it logs a
-warning once per process and reports ``unreadable``: once rows are live that
-means double runs for jobs not yet marked, and the gauge
-(``kubeagents_hermes_cron_jobs{state="yield_unreadable"}``) lets the operator's
-``HermesCron`` condition say so.
+warning once per process and reports ``unreadable``. The gauge
+(``kubeagents_hermes_cron_jobs{state="yield_unreadable"}``) turns the operator's
+``HermesCron`` condition to ``YieldUnreadable``, and from then on the operator
+holds each replacing built-in AgentSchedule, so a job doesn't run twice once the
+operator has read the gauge.
 """
 
 from __future__ import annotations
