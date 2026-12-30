@@ -10,6 +10,8 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -54,6 +56,10 @@ const (
 	// Every user schedule's run while the gateway mints no run claims:
 	// lib.TriggerRefusedRunClaimsOff.
 	triggerRefusedRunClaimsOff = "run_claims_off"
+	// A user schedule's run whose schedule the gateway's view doesn't read
+	// Accepted at its current generation (#11140):
+	// lib.TriggerRefusedNotAccepted.
+	triggerRefusedNotAccepted = "not_accepted"
 
 	// The delivery modes (lib.ScheduleDelivery*), and the A2A states a run's
 	// end is read from (lib.State*).
@@ -248,6 +254,15 @@ func (s *natsScheduleSubmitter) Submit(ctx context.Context, sub ScheduleSubmissi
 			return "", fmt.Errorf("%w: %s", ErrScheduleCreatorUnauthorized, r.Detail)
 		case triggerRefusedRunClaimsOff:
 			return "", fmt.Errorf("%w: %s", ErrScheduleRunClaimsOff, r.Detail)
+		case triggerRefusedNotAccepted:
+			// The operator stores its verdict before it submits, so a
+			// schedule its own copy reads Accepted at its generation was
+			// refused only because the gateway's watch hasn't delivered that
+			// write yet: retried as unavailable, until the slot's starting
+			// deadline. Any other refusal of this kind stands.
+			if scheduleAcceptedAtGeneration(sub.Schedule) {
+				return "", fmt.Errorf("%w: %s (the gateway's view of the schedule may lag its stored verdict)", ErrScheduleGatewayUnavailable, r.Detail)
+			}
 		}
 		return "", fmt.Errorf("%w (%s): %s", errTriggerRefused, r.Reason, r.Detail)
 	}
@@ -384,3 +399,13 @@ func scheduleOutcomeFor(state string) string {
 
 // forget closes the bus connection held for namespace's PlatformAgent.
 func (s *natsScheduleSubmitter) forget(namespace string) { s.bus.forget(namespace) }
+
+// scheduleAcceptedAtGeneration reports whether sched's Accepted condition is
+// True and was written for its current generation.
+func scheduleAcceptedAtGeneration(sched *agentv1alpha1.AgentSchedule) bool {
+	if sched == nil {
+		return false
+	}
+	c := meta.FindStatusCondition(sched.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
+	return c != nil && c.Status == metav1.ConditionTrue && c.ObservedGeneration == sched.Generation
+}
