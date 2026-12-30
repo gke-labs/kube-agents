@@ -312,6 +312,17 @@ version before opening the pull request. A bump of a tag reads its digest again 
 the digest with the tag, so a new tag beside the old digest passes it. The weekly pin report
 (below) reads the digest of each tag from its registry and marks a pin whose tag has another one. Any Envoy tag bump fails the `credential-proxy` build until `hack/licenses/envoy/` is regenerated with `python3 hack/licenses/envoy_notices.py generate --version <tag> --out hack/licenses/envoy` (digest-only refreshes of the same tag pass with the existing notices); if Envoy's `LICENSE`, `NOTICE`, or `Cargo.lock` changed, move `ENVOY_LICENSE_SHA256`, `ENVOY_NOTICE_SHA256`, or `ENVOY_CARGO_LOCK_SHA256` in `deploy/docker/Dockerfile` too (and update `hack/licenses/envoy-cargo-notice-exceptions.txt` if a new Envoy Rust crate omits its license file).
 
+**A new release image.** Adding a name to `REQUIRED_RELEASE_IMAGES` in `scripts/release/common.sh`
+makes every release promote that image to GHCR. The promote pushes with the release workflow's
+`GITHUB_TOKEN`, which can push to a package that exists but cannot create one in the org. So before
+the pull request merges, an org admin has to create the package `ghcr.io/gke-labs/kube-agents/<name>`,
+make it public, and grant `gke-labs/kube-agents` write access under "Manage Actions access". Until
+then the daily release fails at the promote. `validate.yml` probes GHCR anonymously for each name a
+pull request adds and posts a warning for one with no public package
+(`scripts/release/check_new_release_image_packages.sh`). The check is advisory and never fails the
+job. It can't see the Actions-access grant, so confirm that one with the admin. The release side of
+the list is described in [`scripts/release/README.md`](../scripts/release/README.md).
+
 **Refresh cadence.** The owners of the area "Container images and runtime assets" in
 [`ownership.md`](ownership.md) set the refresh cadence for the `third-party` and `build-time` pins
 of `images.json`, and they do the refresh, with the steps above. The cadence is 30 days as a first

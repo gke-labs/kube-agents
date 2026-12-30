@@ -442,8 +442,13 @@ A name added to `REQUIRED_RELEASE_IMAGES` is asked for only at commits whose own
 lists it (`required_release_images_at`), so the same change adds its build and its signing line to
 `docker-publish-ghcr.yml`, and earlier commits and release lines stay promotable without it. From
 that commit on, a failed build of it fails the publish run like any other image's: that commit is
-not deployed to autopush and cannot become a candidate, and the next push builds again. After the
-first release that ships it, confirm the new GHCR package answers an anonymous pull.
+not deployed to autopush and cannot become a candidate, and the next push builds again. Before
+the change merges, its GHCR package has to exist: the GA promote pushes with the release workflow's
+`GITHUB_TOKEN`, which cannot create a package in the org, so a release that ships a name with no
+package fails at the promote. An org admin creates the package, makes it public, and grants
+`gke-labs/kube-agents` write access under "Manage Actions access". `validate.yml` warns on the pull
+request that adds such a name (`check_new_release_image_packages.sh`, advisory; see "A new release
+image" in [`docs/pull-request-workflow.md`](../../docs/pull-request-workflow.md)).
 `registry_image_exists` on a caller without docker asks GHCR with no login (`ghcr_image_status`),
 and reads a package it cannot see as an error or a missing image.
 
