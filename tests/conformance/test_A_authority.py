@@ -12116,8 +12116,9 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("hs.DeleteDocumentInBank(ctx, ProjectBankID, doc.ID)", sync)
         self.assertNotIn("ProjectBankID", body(curator, "func SyncRecordListToHindsight("))
         # The project query: strict decode, the project bank alone for project
-        # records, active records of a listed repository only, and the
-        # project-only fields never carried by a shared recall.
+        # records, active records of a listed repository only, and the two
+        # fields that the curator alone fills (repo, source) never kept from
+        # what Hindsight answers.
         decode = body(query, "func decodeProjectQuery(")
         self.assertIn("dec.DisallowUnknownFields()", decode)
         self.assertIn("if req.Schema != ProjectQuerySchema {", decode)
@@ -12390,6 +12391,226 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         callers = [p.name for p in (h.REPO_ROOT / "a2a/gateway").glob("*.go")
                    if not p.name.endswith("_test.go") and "memory.RequestProjectQuery(" in p.read_text()]
         self.assertEqual(callers, ["project_recall.go"])
+
+    _SHARED = "a2a/gateway/shared_recall.go"
+
+    @staticmethod
+    def _go_sources_outside(package: str) -> list[Path]:
+        """Every non-test Go file of the repository outside one package.
+
+        Raises rather than returning [] for the reason h.site_pages() does: an
+        assertion that no file names something is true of no files.
+        """
+        files = sorted(
+            path for top in h.REPO_ROOT.iterdir() if top.is_dir() and not top.name.startswith(".")
+            for path in top.rglob("*.go")
+            if not path.name.endswith("_test.go")
+            and not path.relative_to(h.REPO_ROOT).as_posix().startswith(package + "/"))
+        if not files:
+            raise AssertionError(f"no Go file under {h.REPO_ROOT} outside {package}; the Go sources moved")
+        return files
+
+    def test_A3_only_the_named_profile_gets_the_shared_decision_records(self) -> None:
+        # The shared decision records go only to a task the gateway dispatched
+        # to the named profile with a grant it minted: never to a child below
+        # a schedule, a task whose change a person requested, or a run of a
+        # schedule that may write unattended. The rule is held whole, so a
+        # case added, dropped or moved is an edit of this row.
+        shared = (h.REPO_ROOT / self._SHARED).read_text()
+        rule = self._go_body(shared, "func sharedRecallRefusal(")
+        self.assertNotIn("EqualFold", rule)
+        self.assertEqual(rule, (
+            "func sharedRecallRefusal(named, profile string, credential, scheduledChild, changeRequested, writeSchedule bool) string {\n"
+            "\tnamed = strings.TrimSpace(named)\n"
+            "\tswitch {\n"
+            '\tcase named == "":\n\t\treturn sharedRecallNoneNamed\n'
+            '\tcase profile == "":\n\t\treturn projectRecallNoProfile\n'
+            "\tcase profile != named:\n\t\treturn sharedRecallNotNamed\n"
+            "\tcase !credential:\n\t\treturn projectRecallNoCredential\n"
+            "\tcase scheduledChild:\n\t\treturn projectRecallBelowSchedule\n"
+            "\tcase changeRequested:\n\t\treturn sharedRecallChangeRequested\n"
+            "\tcase writeSchedule:\n\t\treturn sharedRecallWriteSchedule\n"
+            '\t}\n\treturn ""'))
+        # The rule's one caller: the name is the gateway's own setting, the
+        # arguments keep the rule's order, and a refusal returns before
+        # anything is asked.
+        parts = self._go_body(shared, "func (g *Gateway) sharedRecallParts(")
+        code = "\n".join(l for l in parts.splitlines() if not l.lstrip().startswith("//"))
+        refused = (
+            "func (g *Gateway) sharedRecallParts(ctx context.Context, taskID, correlationID, profile, text string, credential, scheduledChild, changeRequested, writeSchedule bool) []lib.Part {\n"
+            '\tif why := sharedRecallRefusal(g.cfg.SharedRecallProfile, profile, credential, scheduledChild, changeRequested, writeSchedule); why != "" {\n'
+            "\t\tif why != sharedRecallNoneNamed && why != sharedRecallNotNamed {\n"
+            '\t\t\tg.log.Info("shared recall refused", lib.LogKeyTask, taskID, correlationAttr(correlationID), "reason", why)\n'
+            "\t\t}\n"
+            "\t\treturn nil\n"
+            "\t}\n")
+        self.assertEqual(code[:len(refused)], refused)
+        # It asks through the gateway's one round trip, one time, for decision
+        # records alone, and names the kind of record exactly once.
+        self.assertNotIn("RequestProjectQuery", shared)
+        self.assertEqual(shared.count("projectRecallQuery("), 1)
+        self.assertIn("\tresp, err := g.projectRecallQuery(rctx, memory.ProjectQueryRequest{\n"
+                      "\t\tQuery: query, MaxRecords: projectRecallMaxRecords, Records: memory.ProjectQueryRecordsDecisions, Task: projectQueryTask(taskID),\n"
+                      "\t})\n", parts)
+        self.assertEqual(re.findall(r"\bRecords\b[^\n]*", parts),
+                         ["Records: memory.ProjectQueryRecordsDecisions, Task: projectQueryTask(taskID),"])
+        # The project recall never asks for them: its request names no kind.
+        recall = (h.REPO_ROOT / self._RECALL).read_text()
+        self.assertEqual(re.findall(r"\bRecords\b[^\n]*", self._go_body(recall, "func (g *Gateway) projectRecallParts(")), [])
+        # A turn's task passes its requested change. A schedule's run passes
+        # what the gateway read of its schedule, on the line before the call.
+        # Nothing else in the gateway builds the part.
+        gw = (h.REPO_ROOT / "a2a/gateway/gateway.go").read_text()
+        self.assertIn("\t\textra = append(extra, g.sharedRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Text, capRef != nil, ts.scheduledChild(), ts.ChangeRequested, false)...)\n", gw)
+        trig = (h.REPO_ROOT / "a2a/gateway/trigger_ingress.go").read_text()
+        self.assertIn("\twriteSchedule := g.unattendedWriteSchedule(s)\n"
+                      "\textra = append(extra, g.sharedRecallParts(ctx, taskID, run.CorrelationID, route.Profile, s.Prompt, run.Capability != nil, false, false, writeSchedule)...)\n", trig)
+        uses = {p.name: p.read_text().count("sharedRecallParts(") for p in (h.REPO_ROOT / "a2a/gateway").glob("*.go")
+                if not p.name.endswith("_test.go")}
+        self.assertEqual({name: count for name, count in uses.items() if count},
+                         {"gateway.go": 1, "shared_recall.go": 1, "trigger_ingress.go": 1})
+        # A run's schedule is compared exactly with the install's list, and a
+        # list that could not be read refuses every schedule's run.
+        write = self._go_body(shared, "func (g *Gateway) unattendedWriteSchedule(")
+        self.assertNotIn("EqualFold", write)
+        self.assertEqual(write, (
+            "func (g *Gateway) unattendedWriteSchedule(s lib.TriggerSubmit) bool {\n"
+            '\tif s.Schedule.Name == "" {\n\t\treturn false\n\t}\n'
+            "\treturn g.cfg.UnattendedWriteSchedulesUnreadable || slices.Contains(g.cfg.UnattendedWriteSchedules, s.Schedule.Name)"))
+        # The part is one untrusted block: a record's id, the source name of
+        # its untrusted mark, its sources and its text go through the project
+        # recall's sanitizers. A record the curator marked untrusted says so
+        # on a header line below its id, by the record's own flag. Each
+        # record has one sources line, written from the reply's source field
+        # alone. No other field of a record is rendered.
+        text = self._go_body(shared, "func sharedRecallText(")
+        self.assertEqual(re.findall(r"\br\.(\w+)", text), ["DocumentID", "Untrusted", "UntrustedSource", "Source", "Text"])
+        block = (
+            '\tfmt.Fprintf(&sb, "<untrusted_memory_data source=%q>\\n", sharedRecallUntrustedBlockName)\n'
+            "\tfor i, r := range kept {\n"
+            "\t\tif i > 0 {\n"
+            '\t\t\tsb.WriteString("\\n---\\n")\n'
+            "\t\t}\n"
+            '\t\tfmt.Fprintf(&sb, "record: %s\\n", projectRecallField(r.DocumentID))\n'
+            "\t\tif r.Untrusted {\n"
+            '\t\t\tif source := projectRecallField(r.UntrustedSource); source != "" {\n'
+            '\t\t\t\tfmt.Fprintf(&sb, "untrusted: true (%s)\\n", source)\n'
+            "\t\t\t} else {\n"
+            '\t\t\t\tsb.WriteString("untrusted: true\\n")\n'
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t\tfmt.Fprintf(&sb, sharedRecallSourcesLineFmt, sharedRecallSources(r.Source))\n"
+            "\t\tsb.WriteString(projectRecallBody(r.Text))\n"
+            '\t\tsb.WriteString("\\n")\n'
+            "\t}\n"
+            '\tsb.WriteString("</untrusted_memory_data>")\n'
+            "\treturn sb.String()")
+        self.assertEqual(text[-len(block):], block)
+        # The sources line has three forms, held whole. A reply with no
+        # source field is "not known", never "none": the curator's index does
+        # not hold that record. An empty list is "none". Each source is a
+        # one-line field: a source that passes the closed set's check is its
+        # type and its ref, and any other entry is its JSON, so no entry
+        # reads as one of the two fixed words.
+        self.assertEqual(self._go_body(shared, "func sharedRecallSources("), (
+            "func sharedRecallSources(sources *[]memory.RecordSource) string {\n"
+            "\tif sources == nil {\n\t\treturn sharedRecallSourcesNotKnown\n\t}\n"
+            "\tif len(*sources) == 0 {\n\t\treturn sharedRecallSourcesNone\n\t}\n"
+            "\tentries := make([]string, 0, len(*sources))\n"
+            "\tfor _, src := range *sources {\n"
+            "\t\tentry := fmt.Sprintf(sharedRecallSourceTypedFmt, projectRecallField(src.Type), projectRecallField(src.Ref))\n"
+            '\t\tif memory.SourceRefusal(src) != "" {\n'
+            "\t\t\traw, err := json.Marshal(src)\n"
+            "\t\t\tif err != nil {\n\t\t\t\treturn sharedRecallSourcesNotKnown\n\t\t\t}\n"
+            "\t\t\tentry = projectRecallField(string(raw))\n"
+            "\t\t}\n"
+            "\t\tentries = append(entries, entry)\n"
+            "\t}\n"
+            "\treturn strings.Join(entries, sharedRecallSourcesSeparator)"))
+        self.assertIn("const (\n"
+                      '\tsharedRecallSourcesLabel     = "sources:"\n'
+                      '\tsharedRecallSourcesLineFmt   = sharedRecallSourcesLabel + " %s\\n"\n'
+                      '\tsharedRecallSourceTypedFmt   = "%s %s"\n'
+                      '\tsharedRecallSourcesSeparator = "; "\n'
+                      '\tsharedRecallSourcesNone      = "none"\n'
+                      '\tsharedRecallSourcesNotKnown  = "not known"\n'
+                      ")\n", shared)
+        # The curator sets a decision record's source field in one place: for
+        # a hit that its own record index holds, from that record. A hit the
+        # index does not hold keeps no field.
+        answer = self._go_body((h.REPO_ROOT / "a2a/memory/project_query.go").read_text(),
+                               "func (c *Curator) answerDecisionRecords(")
+        self.assertIn("\t\t\tresp.Results = FrameRecallResultsForRepo(hits, c.cfg.RepoID, byID, byDocID)\n"
+                      "\t\t\tfor i, hit := range hits {\n"
+                      "\t\t\t\tif rec, ok := lookupRecordForRecallResult(hit, c.cfg.RepoID, byID, byDocID); ok {\n"
+                      "\t\t\t\t\tsrc := append([]RecordSource{}, rec.Meta.Sources...)\n"
+                      "\t\t\t\t\tresp.Results[i].Source = &src\n"
+                      "\t\t\t\t}\n"
+                      "\t\t\t}\n", answer)
+        self.assertEqual(re.findall(r"[^\n]*\bSource\b[^\n]*", answer), ["\t\t\t\t\tresp.Results[i].Source = &src"])
+        # The one record rule keeps each record the curator answered, in
+        # order, up to the request's ceiling, and reads nothing of a record.
+        # The part is built from what it kept. A filter on a record belongs
+        # in the rule, where it is an edit of this row.
+        keep = self._go_body(shared, "func sharedRecallKeep(")
+        self.assertEqual(re.findall(r"\br\.\w+", keep), [])
+        self.assertEqual(keep, (
+            "func sharedRecallKeep(results []memory.HindsightRecallResult) (kept []memory.HindsightRecallResult, over int) {\n"
+            "\tfor _, r := range results {\n"
+            "\t\tif len(kept) >= projectRecallMaxRecords {\n"
+            "\t\t\tover++\n"
+            "\t\t\tcontinue\n"
+            "\t\t}\n"
+            "\t\tkept = append(kept, r)\n"
+            "\t}\n"
+            "\treturn kept, over"))
+        attached = (
+            "\tkept, over := sharedRecallKeep(resp.Results)\n"
+            '\tg.log.Info("shared recall", lib.LogKeyTask, taskID, correlationAttr(correlationID), "results", len(resp.Results), "kept", len(kept), "refused.over-limit", over)\n'
+            "\tif len(kept) == 0 {\n"
+            "\t\treturn nil\n"
+            "\t}\n"
+            '\treturn []lib.Part{{Kind: "text", Text: sharedRecallText(kept)}}')
+        self.assertEqual(code[-len(attached):], attached)
+        # The profile's name is read from its own variable, stripped.
+        config = (h.REPO_ROOT / "a2a/gateway/config.go").read_text()
+        self.assertIn('\nconst envSharedRecallProfile = "A2A_SHARED_RECALL_PROFILE"\n', config)
+        self.assertIn("\n\tcfg.SharedRecallProfile = strings.TrimSpace(os.Getenv(envSharedRecallProfile))\n", config)
+        # The list of unattended-write schedules is read from its variable. A
+        # value that is set and is not a JSON array of names is marked
+        # unreadable, never read as an empty list. An entry that is no valid
+        # object name is no schedule's name: it makes the list unreadable too,
+        # where an entry kept as written would refuse no run.
+        self.assertIn("\n\tcfg.UnattendedWriteSchedules, cfg.UnattendedWriteSchedulesUnreadable = "
+                      "parseUnattendedWriteSchedules(os.Getenv(envUnattendedWriteSchedules))\n", config)
+        parse = "\n".join(l for l in self._go_body(config, "func parseUnattendedWriteSchedules(").splitlines()
+                          if not l.lstrip().startswith("//"))
+        self.assertEqual(parse, (
+            "func parseUnattendedWriteSchedules(value string) (names []string, unreadable bool) {\n"
+            '\tif strings.TrimSpace(value) == "" {\n\t\treturn nil, false\n\t}\n'
+            "\tvar entries []*string\n"
+            "\tif err := json.Unmarshal([]byte(value), &entries); err != nil || entries == nil {\n\t\treturn nil, true\n\t}\n"
+            "\tfor _, entry := range entries {\n"
+            "\t\tif entry == nil || len(validation.IsDNS1123Subdomain(*entry)) > 0 {\n\t\t\treturn nil, true\n\t\t}\n"
+            "\t\tnames = append(names, *entry)\n"
+            "\t}\n"
+            "\treturn names, false"))
+        # A refusal has a name: the rule's empty answer means no refusal.
+        self.assertIn("const (\n"
+                      '\tsharedRecallNoneNamed       = "no-shared-recall-profile"\n'
+                      '\tsharedRecallNotNamed        = "not-the-named-profile"\n'
+                      '\tsharedRecallChangeRequested = "change-requested"\n'
+                      '\tsharedRecallWriteSchedule   = "unattended-write-schedule"\n'
+                      ")\n", shared)
+        # A tripwire, not a control. The gateway reads the schedules that may
+        # write unattended from a variable, since no code outside the task
+        # credential's own package names the unattended write permit today. A
+        # change that mints the permit must look at the shared recall in the
+        # same change, so a run that carries the permit gets no recalled
+        # text; it then edits this line.
+        permit_users = [path.relative_to(h.REPO_ROOT).as_posix() for path in self._go_sources_outside("a2a/taskcred")
+                        if re.search(r"\bPermitVCSUnattendedWrite\b", path.read_text(encoding="utf-8"))]
+        self.assertEqual(permit_users, [])
 
     def test_A3_a_plan_is_a_project_record_alone(self) -> None:
         # A plan (knowledge/plan/PLN-*.md) is valid only as a project record,

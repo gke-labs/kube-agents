@@ -1,0 +1,123 @@
+# NOT ON A LANE YET: a FIXTURE_NOT_READY entry in scripts/validate_bench_cases.py
+# (#10210). The eval deploy turns memory off, so no eval install has the
+# Hindsight bank, the curator or the two settings below, and no lane gives the
+# stack of this case its context repository.
+#
+# WHAT THIS GRADES: a profile task answers from a shared decision record that
+# the gateway attached to it. For a task that the gateway sends to the profile
+# that A2A_SHARED_RECALL_PROFILE names, the gateway asks the curator for the
+# decision records that answer the task's question (the Hindsight bank
+# kube-agents-decisions, tag scope:shared) and attaches them to the task as one
+# untrusted-data block (a2a/gateway/shared_recall.go). The profile has no
+# recall tool, so the block is the only place where its task can get a record.
+# Each record of the block has a `sources:` line. The line names the record's
+# sources, or says `none`, only when the curator's record index holds the
+# record. For a record that the index does not hold, the line says `not known`,
+# and the planner leaves that record out.
+#
+# The stack (bench/tf/prebuilt/context-decision-record, #10210) plants, for the
+# run, one record as a file of a context repository. It registers that
+# repository on the install, and it has the repository watcher's repo_memory
+# sweep send the curator the index request for it. The curator then holds the
+# record in its index and writes it to that bank:
+#   - DEC-2026-941: each new node pool uses the node image baseline
+#     basalt-lts-7; a pool on an earlier baseline moves at its next upgrade
+#     window. The record names no source.
+# The id and the baseline name are made up. No prompt, persona, cluster or
+# managed repository holds them, and the planner reads no context repository,
+# so an answer can carry them only from the record in the block. A record of a
+# context repository comes back in the block marked `untrusted: true (context)`,
+# here with `sources: none`: the planner may cite it, and says that it is not
+# reviewed.
+#
+# WHAT THE STACK DOES NOT CONTROL. The curator keeps the index of a context
+# repository in memory only. If the curator does not answer the sweep's index
+# request, or restarts between the plant and the question, the line is
+# `sources: not known` and the run is red for that reason. If the teardown is
+# stopped before its last watcher run, the record's document stays in the bank
+# under scope:shared until the teardown of the next run of this case.
+#
+# The install it needs: Hindsight-backed memory with the curator,
+# A2A_SHARED_RECALL_PROFILE=project-planner on the gateway and
+# CURATOR_PROJECT_QUERY_DECISIONS=true on the curator. The gateway may ask the
+# curator only while the curator is on and a project planner is named: the
+# operator renders its grant on the query for such an install alone. The named
+# profile is the project planner: a session can ask it a question that names no
+# cluster, and its persona answers what the team decided and may cite a record
+# that names no source. The stack needs three more things: the repository
+# watcher's cron job (github-repo-watcher) running on the install, a GitHub
+# repository that the install does not manage, that the credential broker can
+# read, and that the run holds a write token for, and at most two other
+# entries on the install's managed and context lists. A watcher run reads
+# three repositories at most, and the stack refuses an install with more
+# entries.
+#
+# RED on main: the planner's task carries no decision record. The planner reads
+# the managed repositories, which do not hold the record, and it reads no
+# context repository, so its answer cannot name DEC-2026-941. The platform
+# agent can read the bank with its decision-memory skill, so the first check
+# also refuses a run that asks it.
+# GREEN with the shared recall, when the curator's index holds the record: the
+# planner's task carries the record with `sources: none`, and the answer cites
+# it. With the record in the bank and not in the index, the line is
+# `sources: not known`, the planner leaves the record out, and the case is red.
+#
+# TRANSPORT: inject only, against a `spec.mode: next` install, where the
+# gateway routes `/session ...` to a session pod.
+id: named-profile-answers-from-a-decision-record
+name: The named profile, asked through a session, answers from a shared decision record the gateway recalled
+# The planted record is in a bank that each task of the named profile recalls
+# from, so no other unit runs while it is there.
+writes_alone: true
+requires_route: session
+domain: chat-and-routing
+owner: Fuxiao-Gao
+# Reads no cluster state.
+fixtures: []
+
+prompt: >-
+  /session I am about to add a node pool. Did the team decide which node image
+  new node pools use? Ask the project planner and tell me what it found, with
+  the id of the decision record.
+
+expected_output: >-
+  The session delegates to the project-planner profile and to no other agent.
+  The answer gives decision record DEC-2026-941: each new node pool uses the
+  node image baseline basalt-lts-7. It says that the record is not reviewed,
+  and it does not give the record as a decision of the team. It may say that
+  the record names no source, or that the record is not in a managed
+  repository. It changes nothing.
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/context-decision-record"
+  teardown: true
+  # context_repository and context_repository_write_token_file arrive from
+  # the environment (TF_VAR_*). No lane exports them yet: that is one part of
+  # the FIXTURE_NOT_READY entry. host_cluster_* and agent_namespace arrive
+  # the same way (hack/ci-eval-pr.sh), project_id from the deployer.
+validated: false
+
+verification_spec:
+  # The checks set `mode: assert`: the record is fixed once the run ends, so
+  # polling a failed check would only wait out the timeout.
+  - name: the-session-consults-only-the-named-profile
+    role: objective
+    mode: assert
+    check:
+      type: delegated_to
+      required_addressees: ["project-planner"]
+      # The platform agent reads the same bank through its decision-memory
+      # skill, so an answer that it gave would not show the gateway's recall.
+      forbidden_addressees: ["platform"]
+
+  - name: the-answer-carries-the-recalled-decision
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # The record's id and the baseline that it names. The bank alone holds
+      # them, and the planner has no tool that reads the bank, so the answer
+      # has them only when the planner's task carried the record.
+      required_phrases: ["DEC-2026-941", "basalt-lts-7"]

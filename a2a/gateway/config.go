@@ -3,6 +3,7 @@ package gateway
 import (
 	"crypto/hkdf"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
@@ -21,6 +22,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // attributionSaltInfo is the HKDF info string that binds the derived
@@ -216,6 +218,19 @@ const (
 // spec.telemetry.peopleSeen=false.
 const envPeopleSeen = "A2A_PEOPLE_SEEN"
 const envGoogleCloudUniverseDomain = "GOOGLE_CLOUD_UNIVERSE_DOMAIN"
+
+// envSharedRecallProfile names the profile the shared memory recall serves
+// (Config.SharedRecallProfile, shared_recall.go). Nothing renders it yet: it
+// is set by hand on the gateway. The operator renders the gateway's publish
+// grant on the project query only while a project planner is named and the
+// curator runs; without that grant each request ends at its deadline and the
+// task starts with no record.
+const envSharedRecallProfile = "A2A_SHARED_RECALL_PROFILE"
+
+// envUnattendedWriteSchedules lists the schedules that may write unattended,
+// as a JSON array of AgentSchedule names (Config.UnattendedWriteSchedules):
+// a run of one gets no shared memory recall. Nothing renders it yet.
+const envUnattendedWriteSchedules = "A2A_UNATTENDED_WRITE_SCHEDULES"
 
 // envKubectlCostTier is the variable the kubectl admission
 // (deploy/sandbox/kubectl-admit.py) reads its sizing tier from when no tier
@@ -1152,6 +1167,23 @@ type Config struct {
 	// Empty serves none.
 	ProjectPlannerProfile string
 
+	// SharedRecallProfile is the profile the shared memory recall serves
+	// (A2A_SHARED_RECALL_PROFILE, stripped): a task the gateway submits to
+	// exactly this profile gets the shared decision records its question
+	// recalls. Empty serves none.
+	SharedRecallProfile string
+
+	// UnattendedWriteSchedules are the names of the AgentSchedules that may
+	// write unattended (A2A_UNATTENDED_WRITE_SCHEDULES, a JSON array of
+	// names, each a valid object name): a run of exactly one of these
+	// schedules gets no shared memory recall
+	// (Gateway.unattendedWriteSchedule). Empty refuses none.
+	UnattendedWriteSchedules []string
+	// UnattendedWriteSchedulesUnreadable says A2A_UNATTENDED_WRITE_SCHEDULES
+	// was set and was not a JSON array of valid names. The gateway starts
+	// all the same, with no name from it, and no run of a schedule gets the
+	// shared memory recall.
+	UnattendedWriteSchedulesUnreadable bool
 	// MemoryMode selects the gateway's conversational memory store
 	// (A2A_MEMORY_MODE): MemoryModeOff (default when unset), MemoryModeFile
 	// (the gateway-only NATS KV bucket lib.UserMemoryBucket), or
@@ -1324,6 +1356,34 @@ const (
 	envGatewayBusAuth = "A2A_GATEWAY_BUS_AUTH"
 )
 
+// parseUnattendedWriteSchedules reads A2A_UNATTENDED_WRITE_SCHEDULES: a JSON
+// array of AgentSchedule names, each a valid object name
+// (validation.IsDNS1123Subdomain). An absent or blank value is an empty
+// list. Any other value that is not such an array (null, an object, an
+// element that is not a string, text after the array, a name that no object
+// can have: padded, empty, upper-case) could not be read: unreadable is true
+// and names is empty, so no part of the value is kept. An invalid name is
+// not dropped alone: no schedule has it, so it would refuse no run, and the
+// schedule it was meant to name would be missed without a word.
+func parseUnattendedWriteSchedules(value string) (names []string, unreadable bool) {
+	if strings.TrimSpace(value) == "" {
+		return nil, false
+	}
+	// A pointer per element, and a nil slice for null: Unmarshal reads a
+	// JSON null into a string as "" with no error.
+	var entries []*string
+	if err := json.Unmarshal([]byte(value), &entries); err != nil || entries == nil {
+		return nil, true
+	}
+	for _, entry := range entries {
+		if entry == nil || len(validation.IsDNS1123Subdomain(*entry)) > 0 {
+			return nil, true
+		}
+		names = append(names, *entry)
+	}
+	return names, false
+}
+
 // FromEnv loads the config from the environment.
 func FromEnv() (*Config, error) {
 	cfg := &Config{
@@ -1367,6 +1427,8 @@ func FromEnv() (*Config, error) {
 		ScheduleCheck:          strings.EqualFold(strings.TrimSpace(os.Getenv("A2A_SCHEDULE_CHECK")), "true"),
 	}
 	cfg.ProjectPlannerProfile = strings.TrimSpace(os.Getenv("A2A_PROJECT_PLANNER_PROFILE"))
+	cfg.SharedRecallProfile = strings.TrimSpace(os.Getenv(envSharedRecallProfile))
+	cfg.UnattendedWriteSchedules, cfg.UnattendedWriteSchedulesUnreadable = parseUnattendedWriteSchedules(os.Getenv(envUnattendedWriteSchedules))
 	memoryMode := strings.ToLower(strings.TrimSpace(os.Getenv(envMemoryMode)))
 	if memoryMode == "" {
 		memoryMode = MemoryModeOff

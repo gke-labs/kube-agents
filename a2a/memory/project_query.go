@@ -271,8 +271,15 @@ func (c *Curator) HandleProjectQuery(ctx context.Context, raw []byte) MemoryQuer
 // Hindsight client was started with, which HandleQuery reads. The hits take
 // the passes the shared query's Hindsight recall takes (HandleQuery): a
 // project record is never answered, and a record from an untrusted source is
-// framed as data. A hit carries no repository and no sources, which are a
-// project record's fields. With the branch switched off
+// framed as data. A hit carries no repository, which is a project record's
+// field. Its sources come from the curator's own record index, never from the
+// bank, which holds none for a shared record: the sources of the record a hit
+// resolves to (lookupRecordForRecallResult), [] when that record names none,
+// and no field at all for a hit the index doesn't hold. A record that only a
+// hit's text gives (the frame pass's parse) is not one the index holds. The
+// index is the curator's records at query time (its files, and what index
+// requests left in memory), so it can be newer or older than the bank's
+// document. With the branch switched off
 // (projectQueryDecisionsEnabled), or with no Hindsight, the answer is backend
 // "off" and says no more.
 func (c *Curator) answerDecisionRecords(ctx context.Context, resp MemoryQueryResponse, query string, maxRecords int, task string) MemoryQueryResponse {
@@ -301,6 +308,12 @@ func (c *Curator) answerDecisionRecords(ctx context.Context, resp MemoryQueryRes
 		}
 		if len(hits) > 0 {
 			resp.Results = FrameRecallResultsForRepo(hits, c.cfg.RepoID, byID, byDocID)
+			for i, hit := range hits {
+				if rec, ok := lookupRecordForRecallResult(hit, c.cfg.RepoID, byID, byDocID); ok {
+					src := append([]RecordSource{}, rec.Meta.Sources...)
+					resp.Results[i].Source = &src
+				}
+			}
 		}
 	}
 	c.log.Info("curator: project query answered", "task", task, "records", ProjectQueryRecordsDecisions, "results", len(resp.Results))

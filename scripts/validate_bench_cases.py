@@ -931,6 +931,23 @@ FIXTURE_NOT_READY = {
         "github.com GitOps repository runs its minter for each unit, so no CI tier "
         "can run it; run it by hand against such an install"
     ),
+    # Needs an install that recalls a shared decision record for a task of the
+    # named profile. The eval deploy turns memory off (MEMORY_ENABLED in
+    # hack/ci-deploy.sh), so no eval install has Hindsight or the curator, and
+    # nothing renders the two settings. The stack of the case
+    # (prebuilt/context-decision-record) plants the record as a file of a
+    # context repository and has the repository watcher's sweep send the
+    # curator the index request; no lane gives the stack that repository or a
+    # write token for it.
+    "named-profile-answers-from-a-decision-record": (
+        "#10210: needs Hindsight-backed memory with the curator on each eval install, beside the "
+        "project planner that the eval deploy already names, "
+        "A2A_SHARED_RECALL_PROFILE=project-planner on the gateway, "
+        "CURATOR_PROJECT_QUERY_DECISIONS=true on the curator, and, for the stack that plants the "
+        "decision record of the case header as a record of a context repository that the "
+        "curator's index holds, a context repository for each pool project and a write token "
+        "for it in the unit"
+    ),
 }
 
 # Cases graded by the judge alone. The OutcomeValidity >= 0.7 fallback in

@@ -710,8 +710,9 @@ func TestDecisionRecordsAreOffUnlessTheSwitchIsSet(t *testing.T) {
 // repositories the install lists. The hits take the shared recall's passes: a
 // project record is dropped, by its tags or by what the curator knows of its
 // document, and a record from an untrusted source is framed, by its tags or by
-// the curator's own record of it. No hit carries a project record's fields,
-// even when Hindsight's answer has keys by those names.
+// the curator's own record of it. No hit carries a repository, and a hit's
+// sources come from the curator's own index alone, even when Hindsight's
+// answer has keys by those names.
 func TestADecisionsQueryReadsTheSharedBankUnderTheSharedTag(t *testing.T) {
 	t.Setenv(ProjectQueryDecisionsEnvVar, "true")
 	listProject(t, "acme/plans")
@@ -750,8 +751,8 @@ func TestADecisionsQueryReadsTheSharedBankUnderTheSharedTag(t *testing.T) {
 	var ids []string
 	for _, r := range resp.Results {
 		ids = append(ids, r.ID)
-		if r.Repo != "" || r.Source != nil {
-			t.Errorf("a decision record carries project fields: %+v", r)
+		if r.Repo != "" {
+			t.Errorf("a decision record carries a repository: %+v", r)
 		}
 	}
 	if !slices.Equal(ids, []string{"DEC-2026-301", "LES-2026-305", "LES-2026-307"}) {
@@ -770,9 +771,21 @@ func TestADecisionsQueryReadsTheSharedBankUnderTheSharedTag(t *testing.T) {
 		!strings.Contains(framed.Text, "external lesson") {
 		t.Errorf("a record the curator knows as untrusted came back unframed: %+v", framed)
 	}
+	// The index holds neither of the first two records, so they carry no
+	// sources: the source key in Hindsight's answer for the first is not
+	// read. It holds the third, which names none.
+	if resp.Results[0].Source != nil || resp.Results[1].Source != nil {
+		t.Errorf("a record the index does not hold carries sources: %+v, %+v", resp.Results[0], resp.Results[1])
+	}
+	if src := resp.Results[2].Source; src == nil || len(*src) != 0 {
+		t.Errorf("the record the index holds with no source: %+v, want an empty list", resp.Results[2])
+	}
 	out, _ := json.Marshal(resp)
-	if bytes.Contains(out, []byte(`"source"`)) || bytes.Contains(out, []byte(`"repo"`)) {
-		t.Errorf("the reply serialises project fields: %s", out)
+	if bytes.Contains(out, []byte(`"repo"`)) {
+		t.Errorf("the reply serialises a repository: %s", out)
+	}
+	if bytes.Count(out, []byte(`"source"`)) != 1 || !bytes.Contains(out, []byte(`"source":[]`)) {
+		t.Errorf("the reply's source fields are not the one empty list of the record the index holds: %s", out)
 	}
 }
 

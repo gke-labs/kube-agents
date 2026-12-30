@@ -1044,6 +1044,12 @@ func New(o Options) (*Gateway, error) {
 	if o.Config.GchatRelayURL != "" && len(gchatAllowed) == 0 && !o.Config.GchatAllowAllUsers {
 		log.Warn("gchat allowlist is empty and allow-all is off; every inbound message will be dropped at verification")
 	}
+	// Said once, by the variable's name and never its value: the list of
+	// unattended-write schedules could not be read, so the shared recall
+	// treats each schedule's run as one of them (unattendedWriteSchedule).
+	if o.Config.UnattendedWriteSchedulesUnreadable {
+		log.Warn(envUnattendedWriteSchedules + " is not a JSON array of valid schedule names; no run of a schedule gets the shared memory recall")
+	}
 	ps := NewPseudonymizer(o.Config.AttributionSalt)
 	peopleKeys, err := newPeopleKeyer(o.Config.AttributionSalt)
 	if err != nil {
@@ -5122,6 +5128,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// attaches nothing.
 	if ts.Route != nil {
 		extra = append(extra, g.projectRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild())...)
+		// A task to the profile the shared recall names carries the shared
+		// decision records its question recalls (shared_recall.go), under the
+		// same conditions, and never a task whose change was requested. A
+		// schedule's own run starts at the trigger ingress, so no task here
+		// is a run of an unattended-write schedule.
+		extra = append(extra, g.sharedRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Text, capRef != nil, ts.scheduledChild(), ts.ChangeRequested, false)...)
 	}
 	// A script child delegated below a schedule's run carries the run's root
 	// row's install settings (#10787): taken from the row the record names,

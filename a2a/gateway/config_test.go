@@ -1593,6 +1593,95 @@ func TestScriptDelegationRoundsMaxFromEnv(t *testing.T) {
 	}
 }
 
+// A2A_SHARED_RECALL_PROFILE: unset names no profile, and a value is taken
+// stripped, since the shared recall compares it to a profile's name exactly.
+func TestSharedRecallProfileFromEnv(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv(envSharedRecallProfile, "")
+	cfg, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SharedRecallProfile != "" {
+		t.Fatalf("unset gave %q, want no profile", cfg.SharedRecallProfile)
+	}
+	t.Setenv(envSharedRecallProfile, "  advisor\n")
+	if cfg, err = FromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SharedRecallProfile != "advisor" {
+		t.Fatalf("a padded value gave %q, want %q", cfg.SharedRecallProfile, "advisor")
+	}
+}
+
+// The list of unattended-write schedules is a JSON array of names, each a
+// valid object name. An absent or blank value is an empty list; any other
+// value that is not such an array could not be read, and gives no name: one
+// entry that is no valid object name makes the whole list unreadable.
+func TestParseUnattendedWriteSchedules(t *testing.T) {
+	for _, c := range []struct {
+		name, value string
+		want        []string
+		unreadable  bool
+	}{
+		{"absent", "", nil, false},
+		{"spaces", " \t\n", nil, false},
+		{"an empty array", "[]", nil, false},
+		{"one name", `["compliance-audit"]`, []string{"compliance-audit"}, false},
+		{"two names", ` ["compliance-audit", "cost-report"]` + "\n", []string{"compliance-audit", "cost-report"}, false},
+		{"a name with dots and dashes", `["audit-2.compliance.v1"]`, []string{"audit-2.compliance.v1"}, false},
+		{"the longest name", `["` + strings.Repeat("a", 253) + `"]`, []string{strings.Repeat("a", 253)}, false},
+		{"a padded name", `["compliance-audit", " cost-report "]`, nil, true},
+		{"an empty name", `["compliance-audit", ""]`, nil, true},
+		{"an upper-case name", `["Compliance-Audit"]`, nil, true},
+		{"a name with a slash", `["kubeagents-system/compliance-audit"]`, nil, true},
+		{"a name longer than an object name", `["` + strings.Repeat("a", 254) + `"]`, nil, true},
+		{"null", "null", nil, true},
+		{"an object", `{"compliance-audit": true}`, nil, true},
+		{"a bare name", `"compliance-audit"`, nil, true},
+		{"names with commas", "compliance-audit,cost-report", nil, true},
+		{"an array with a number", `["compliance-audit", 7]`, nil, true},
+		{"an array with a null", `["compliance-audit", null]`, nil, true},
+		{"an array in an array", `[["compliance-audit"]]`, nil, true},
+		{"broken JSON", `["compliance-audit"`, nil, true},
+		{"text behind the array", `["compliance-audit"] cost-report`, nil, true},
+		{"a second array", `["compliance-audit"]["cost-report"]`, nil, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, unreadable := parseUnattendedWriteSchedules(c.value)
+			if !slices.Equal(got, c.want) || unreadable != c.unreadable {
+				t.Fatalf("parse(%q) = %q, unreadable %v; want %q, unreadable %v", c.value, got, unreadable, c.want, c.unreadable)
+			}
+		})
+	}
+}
+
+// A2A_UNATTENDED_WRITE_SCHEDULES: unset is an empty list, an array is the
+// list, and a value that could not be read is no start error: the config
+// carries the mark and no name.
+func TestUnattendedWriteSchedulesFromEnv(t *testing.T) {
+	setBaseEnv(t)
+	for _, c := range []struct {
+		value      string
+		want       []string
+		unreadable bool
+	}{
+		{"", nil, false},
+		{`["compliance-audit", "cost-report"]`, []string{"compliance-audit", "cost-report"}, false},
+		{`["compliance-audit", 7]`, nil, true},
+		{`["compliance-audit", "Cost Report"]`, nil, true},
+	} {
+		t.Setenv(envUnattendedWriteSchedules, c.value)
+		cfg, err := FromEnv()
+		if err != nil {
+			t.Fatalf("=%q: %v", c.value, err)
+		}
+		if !slices.Equal(cfg.UnattendedWriteSchedules, c.want) || cfg.UnattendedWriteSchedulesUnreadable != c.unreadable {
+			t.Fatalf("=%q gave %q, unreadable %v; want %q, unreadable %v", c.value, cfg.UnattendedWriteSchedules, cfg.UnattendedWriteSchedulesUnreadable, c.want, c.unreadable)
+		}
+	}
+}
+
 func TestFromEnvMemoryMode(t *testing.T) {
 	setBaseEnv(t)
 	cfg, err := FromEnv()
