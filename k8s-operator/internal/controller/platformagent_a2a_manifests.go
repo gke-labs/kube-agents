@@ -6152,24 +6152,30 @@ func a2aSpecDefaultRoute(agent *agentv1alpha1.PlatformAgent) string {
 }
 
 // resolveA2ADefaultRoute is the route the operator renders: the spec's
-// (a2aSpecDefaultRoute), with two exceptions on the session route, both
-// read off status.effectiveSessionCap, which resolveA2ASessionCap writes
-// from the TASKS stream's live width before anything is rendered.
+// (a2aSpecDefaultRoute), with exceptions on the session route read off
+// status.effectiveSessionCap and the SessionCapFitted condition, which
+// resolveA2ASessionCap writes from the TASKS stream's live width before
+// anything is rendered.
 //
 // A cap below 1 is DefaultRoutePlatform: TASKS has no room for one session's
 // consumers, so a session route would spawn pods that cannot consume.
 //
-// A cap still waiting on its first reading (a2aSessionCapWaiting: a pass on
-// a provisioned bus that could not read its width and has no earlier
-// reading) keeps `session` where the field says so and `platform` where it
-// is unset. An unset field resolves to platform today, so that second case
-// waits on a later change making session the default; until then the wait
-// is an opted-in install's, whose route stays session at maxSessions while
-// resolveA2ASessionCap holds the provision Job, and the pass that reads the
-// width fits the cap. A bus never provisioned does not wait: its TASKS will
-// be created at maxSessions' width. With no cap and no wait, which the
-// reconcile never renders on the session route (resolveA2ASessionCap sets
-// one or the other first), the route is the spec's at maxSessions.
+// With no cap stored, the switch to the session route waits for a reading
+// wide enough for maxSessions (gke-labs/kube-agents#8095), so the route is
+// platform while it waits: a cap still waiting on its first reading
+// (a2aSessionCapWaiting: a pass on a provisioned bus that could not read its
+// width and has no earlier reading, unless the install is on the route, below), while resolveA2ASessionCap holds the
+// provision Job, and a switch refused because TASKS is narrower than
+// maxSessions needs (a2aSessionRouteRefused), and any other pass on a
+// provisioned bus with no cap stored (a2aBusExisted), such as one whose bus
+// answers without TASKS. Two cases render session with no cap stored. A bus
+// never provisioned: its TASKS will be created at maxSessions' width, and its
+// first pass stores maxSessions. And an install already on the session route
+// with no cap stored (its live gateway renders it: one from 0.35 to 0.38,
+// before the cap, or one an earlier release rendered there while it waited),
+// while its width can't be read (a2aSessionCapWaitingOnRoute); a reading
+// stores its cap like any install on the route. An install with a stored cap
+// keeps it, so none of these takes a live route away.
 //
 // The gateway's A2A_DEFAULT_ADDRESSEE and the platform agent container's
 // (which the hermes-bridge sidecar copies) all come from here, so the two
@@ -6189,7 +6195,16 @@ func resolveA2ADefaultRoute(agent *agentv1alpha1.PlatformAgent) string {
 	}
 	stored := agent.Status.EffectiveSessionCap
 	if stored == nil {
-		if limits := agentTuning(agent); a2aSessionCapWaiting(agent) && (limits == nil || limits.DefaultRoute == nil) {
+		// The switch waits on a reading wide enough for maxSessions
+		// (gke-labs/kube-agents#8095): refused while TASKS is narrow, while
+		// its width can't be read, and on a provisioned bus with no stream
+		// read yet. Only a bus never provisioned renders session with no
+		// cap stored, before its first pass stores maxSessions, and an
+		// install already on the route that waits on its first reading.
+		if a2aSessionCapWaitingOnRoute(agent) {
+			return agentv1alpha1.DefaultRouteSession
+		}
+		if a2aSessionCapWaiting(agent) || a2aSessionRouteRefused(agent) || a2aBusExisted(agent) {
 			return agentv1alpha1.DefaultRoutePlatform
 		}
 		return agentv1alpha1.DefaultRouteSession
