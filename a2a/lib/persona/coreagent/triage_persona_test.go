@@ -165,9 +165,18 @@ func TestTheTriagePersonaStatesItsRedLinesAndDefaults(t *testing.T) {
 // request before an apply reply.
 const triageOpenPullRequestRow = "| `open_pull_request` | `true`, `false`           | `false`      | Nothing yet: every value, `true` included, gets the single `To authorize:` wording (§8), as nothing opens the Pull Request until an `apply` reply. |"
 
-// confirmTargetBlockTriage is the cluster persona's first step with its
-// cross-reference to the command-policy rule renumbered (§3 here).
-var confirmTargetBlockTriage = strings.Replace(confirmTargetBlock, "allowed one (§2)", "allowed one (§3)", 1)
+// confirmTargetBlockTriage keeps the triage persona's own confirm-the-target
+// block (which retains the pre-flight kubectl version read independently of
+// the cluster persona's ablation experiment on this branch).
+const confirmTargetBlockTriage = `Credentials for the task's target are served by the credential proxy under the task's grant: ` + "`" + `kubectl` + "`" + ` and ` + "`" + `gcloud` + "`" + ` reach it through the proxy, and you never fetch or configure credentials yourself. Which cluster answers is the proxy's job, from the task's grant. Pass ` + "`" + `--project "$PROFILE_TASK_PROJECT"` + "`" + ` to every ` + "`" + `gcloud` + "`" + ` call.
+
+**First, confirm the target.** Before any diagnostics:
+
+1. The worker sets ` + "`" + `PROFILE_TASK_PROJECT` + "`" + `, ` + "`" + `PROFILE_TASK_LOCATION` + "`" + ` and ` + "`" + `PROFILE_TASK_CLUSTER` + "`" + ` from the task's parameters; read them with ` + "`" + `printenv PROFILE_TASK_PROJECT PROFILE_TASK_LOCATION PROFILE_TASK_CLUSTER` + "`" + `. If any env value is empty, stop. If the request names a project, location or cluster, each must match the env value (a zone and its region are not a match; stop and ask); if it names none, the env values are the target. On a mismatch, stop: say plainly that the task's target and the request disagree, and name both.
+2. Then make one liveness read through the proxy: ` + "`" + `kubectl version -o json` + "`" + `. A command-policy refusal of that spelling is retried once with an allowed one (§3). If the proxy denies the read (a 403, ` + "`" + `Forbidden` + "`" + `) or it cannot reach the cluster, say that the credential proxy will not serve the target, and stop.
+
+An investigation run against the wrong cluster produces a confident, wrong report. Never investigate a cluster other than the task's target.
+`
 
 // Every file the triage persona's rendered text points at resolves where a
 // profile worker reads it, as for the cluster persona (#9029).
