@@ -45,7 +45,7 @@ func steersInto(t *testing.T, r *rig, addressee string, origin *lib.Envelope) bo
 func TestASteerIntoAChangeRequestedTaskIsRefused(t *testing.T) {
 	r := startProfileRigWithLogs(t)
 	conv := "discord:steer-cr/1"
-	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "dm", AuthorID: "1001", MessageID: "m-a", Text: "open the PR", Intent: IntentConfirm}
+	r.adapter.inbox <- armOffer(t, r, InboundMessage{Conversation: conv, Kind: "dm", AuthorID: "1001", MessageID: "m-a", Text: "open the PR", Intent: IntentConfirm})
 	origin := r.awaitTask(t, "platform")
 	waitForRecord(t, r, conv, "the confirmed entry", func(rec *SessionRecord) bool {
 		ref, ok := rec.TaskRefFor(origin.TaskID)
@@ -96,7 +96,7 @@ func TestAConsoleSteerIntoAChangeRequestedTaskIsRefused(t *testing.T) {
 func TestAChoiceClickIntoAChangeRequestedTaskIsRefused(t *testing.T) {
 	r := startProfileRigWithLogs(t)
 	conv := "discord:steer-cr/4"
-	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "dm", AuthorID: "1001", MessageID: "m-a", Text: "open the PR", Intent: IntentConfirm}
+	r.adapter.inbox <- armOffer(t, r, InboundMessage{Conversation: conv, Kind: "dm", AuthorID: "1001", MessageID: "m-a", Text: "open the PR", Intent: IntentConfirm})
 	origin := r.awaitTask(t, "platform")
 	waitForRecord(t, r, conv, "the confirmed entry", func(rec *SessionRecord) bool {
 		ref, ok := rec.TaskRefFor(origin.TaskID)

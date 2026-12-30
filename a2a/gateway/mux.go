@@ -350,6 +350,21 @@ func (m *MultiAdapter) PostPrivate(conversation, viewer, text string) error {
 	return poster.PostPrivate(conversation, viewer, text)
 }
 
+// PostConfirm goes to the backend that owns the conversation
+// (ConfirmPoster); one that draws no Confirm control answers
+// errNoConfirmControl.
+func (m *MultiAdapter) PostConfirm(conversation string, c ConfirmControl) (string, error) {
+	a, err := m.pick(conversation)
+	if err != nil {
+		return "", err
+	}
+	poster, ok := a.(ConfirmPoster)
+	if !ok {
+		return "", errNoConfirmControl
+	}
+	return poster.PostConfirm(conversation, c)
+}
+
 // AnswersOnLine answers for the backend that owns the conversation
 // (LineAnswerer); one that does not implement it keeps the post and the
 // terminal edit.

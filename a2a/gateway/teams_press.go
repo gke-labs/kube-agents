@@ -30,6 +30,11 @@ const (
 	teamsPressTaskKey    = "task"
 	teamsPressActionStop = "stop"
 	teamsStopTitle       = "Stop"
+	// teamsPressActionConfirm is the Confirm control's button
+	// (confirm_control.go), and teamsPressOfferKey the offer's id in its
+	// data.
+	teamsPressActionConfirm = "confirm"
+	teamsPressOfferKey      = "offer"
 )
 
 // teamsPress is a pressed button's data: which button, and the task it
@@ -40,6 +45,8 @@ type teamsPress struct {
 	Task   string `json:"task"`
 	Rating string `json:"rating"`
 	Note   string `json:"note"`
+	// Offer is a Confirm press's offer id (teamsConfirmActions).
+	Offer string `json:"offer"`
 	// Reply, Choice, Label and Next are a choice press's: the turn's text,
 	// the choice's index among its message's choices, its label, and
 	// whether it is a next step (teams_chat.go).
@@ -98,6 +105,9 @@ func (a *TeamsAdapter) classifyPress(act *teamsActivity, press teamsPress, conve
 		// over the board route, off the pull loop.
 		return InboundMessage{}, a.boardPress(act, press, conversation)
 	}
+	if press.Action == teamsPressActionConfirm {
+		return a.confirmPress(act, press, conversation, kind)
+	}
 	if press.Action != teamsPressActionStop {
 		return InboundMessage{}, "press of a button this adapter does not draw (" + press.Action + ")"
 	}
@@ -122,3 +132,56 @@ func (a *TeamsAdapter) classifyPress(act *teamsActivity, press teamsPress, conve
 		Click:        true,
 	}, ""
 }
+
+// teamsConfirmActions is the Confirm button for offer, labelled with its
+// summary (confirmLabel).
+func teamsConfirmActions(c ConfirmControl) []map[string]any {
+	return []map[string]any{{
+		"type":  teamsActionSubmit,
+		"title": confirmLabel(c.Summary),
+		"style": "positive",
+		"data":  map[string]any{teamsPressActionKey: teamsPressActionConfirm, teamsPressOfferKey: c.Offer},
+	}}
+}
+
+// PostConfirm posts the Confirm control for c (ConfirmPoster): the offer's
+// whole summary (confirmControlText) on a card of its own, with the
+// button. With cards off it posts nothing (errNoConfirmControl): the post
+// would be plain text with no button, and Teams has no typed confirm, so
+// the gateway shows the summary as a line saying it can't be confirmed
+// here, and the offer stays unconfirmable (postOfferControl).
+func (a *TeamsAdapter) PostConfirm(conversation string, c ConfirmControl) (string, error) {
+	if !a.adaptiveCards {
+		return "", errNoConfirmControl
+	}
+	return a.post(conversation, confirmControlText(c.Summary), teamsConfirmActions(c))
+}
+
+// confirmPress turns a press of the Confirm button into the confirm of the
+// offer it names: IntentConfirm with no text, from the presser, marked a
+// click, the pressed message in its id as a Stop press's is.
+func (a *TeamsAdapter) confirmPress(act *teamsActivity, press teamsPress, conversation, kind string) (InboundMessage, string) {
+	offer := strings.TrimSpace(press.Offer)
+	if offer == "" {
+		return InboundMessage{}, "confirm press names no offer"
+	}
+	pressed := strings.TrimSpace(act.ReplyToID)
+	if pressed == "" {
+		return InboundMessage{}, "confirm press names no message"
+	}
+	author, dup := a.admit(act, conversation)
+	if dup {
+		return InboundMessage{}, "duplicate delivery of " + act.ID
+	}
+	return InboundMessage{
+		Conversation: teamsConversationID(conversation),
+		Kind:         kind,
+		AuthorID:     author,
+		MessageID:    gchatClickID(pressed, act.ID),
+		Intent:       IntentConfirm,
+		OfferID:      offer,
+		Click:        true,
+	}, ""
+}
+
+var _ ConfirmPoster = (*TeamsAdapter)(nil)
