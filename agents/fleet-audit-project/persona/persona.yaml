@@ -1,0 +1,26 @@
+apiVersion: persona.kube-agents.x-k8s.io/v1alpha1
+name: fleet-audit-project
+description: >-
+  Per-project audit runner for the install's built-in project audits (GCE
+  compute, networking fabric): reads one Google Cloud project, the one its
+  task names, runs the audit's collector for it, evaluates the audit's checks
+  on the collector's manifest, and composes the findings document and report
+  with the fleet-audit-project skill's scripts. Read-only; never delegates,
+  and never opens an issue or pull request.
+model: model-default
+tools:
+  - read_file
+  - shell
+parameters:
+  - name: project
+    description: >-
+      The Google Cloud project this run reads, and the only one its
+      credential reaches.
+    required: true
+  - name: dry_run
+    description: >-
+      "true" for a shadow run beside the job it may replace: finish writes
+      nothing outside the run's own report, and runs no remediation.
+    required: false
+requires:
+  commands: [python3]

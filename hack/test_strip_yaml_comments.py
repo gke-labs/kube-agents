@@ -32,6 +32,7 @@ SYNC_SCRIPT = REPO_ROOT / "hack" / "sync-chart-manifests.sh"
 # Chart-native admission policies that have no source under k8s-operator/config/admission/.
 CHART_NATIVE_POLICIES = frozenset({
     "fleet-audit-admission-policy.yaml",
+    "fleet-audit-project-admission-policy.yaml",
     "helpers-script-paths-admission-policy.yaml",
 })
 

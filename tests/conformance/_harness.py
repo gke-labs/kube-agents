@@ -655,6 +655,12 @@ SOURCES: dict[str, Source] = {
         ("func (g *Gateway) handleTriggerSubmit(", "func (g *Gateway) mintTriggerGrant(", "func triggerScript(",
          "func (g *Gateway) publishTriggerRun(", "var triageProfileTriggers = ", "triageProfileName = "),
     ),
+    # The fleet-audit-project profile's content pin (#6667, P6): a chart
+    # ValidatingAdmissionPolicy, in #9907's shape for the helpers profile.
+    "chart_fleet_audit_project_policy": Source(
+        "charts/kube-agents/templates/fleet-audit-project-admission-policy.yaml",
+        ("name: kube-agents-fleet-audit-project-shape", "validationActions: [\"Deny\"]"),
+    ),
     # The watchers' own trigger principal and the event kinds the operator
     # admits for them: the triage profile takes runs from those alone.
     "operator_triage_watchers": Source(

@@ -47,6 +47,11 @@ SOURCES = (
     # session it shares with the waste collector.
     "agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py",
     "agents/platform/skills/fleet-audit/scripts/fleet_waste.py",
+    # The GCE compute and networking fabric audits' collectors (#10241,
+    # #10242), and the Logging reader the compute one adds.
+    "agents/platform/skills/gce-compute-fleet-audit/scripts/compute_fleet_audit.py",
+    "agents/platform/scripts/logging_reads.py",
+    "agents/platform/skills/gcp-networking-fabric-audit/scripts/networking_audit.py",
     # The security-patch audit's collector (#10244): collect.py's closure and
     # the readiness modules below, which it imports at load, and the reader
     # of the scope's cluster set its merge takes (--cluster-set).

@@ -64,6 +64,7 @@ build_and_push a2a-dispatcher -f a2a/Dockerfile.dispatcher a2a
 build_and_push persona-cluster -f a2a/Dockerfile.persona-cluster agents/cluster/persona
 build_and_push persona-tse -f a2a/Dockerfile.persona-tse agents/tse/persona
 build_and_push persona-fleet-audit -f a2a/Dockerfile.persona-fleet-audit agents/fleet-audit/persona
+build_and_push persona-fleet-audit-project -f a2a/Dockerfile.persona-fleet-audit-project agents/fleet-audit-project/persona
 build_and_push persona-helpers -f a2a/Dockerfile.persona-helpers agents/helpers/persona
 build_and_push persona-helpers-cluster -f a2a/Dockerfile.persona-helpers-cluster agents/helpers-cluster/persona
 build_and_push persona-project-planner -f a2a/Dockerfile.persona-project-planner agents/project-planner/persona

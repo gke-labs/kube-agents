@@ -47,7 +47,7 @@ _HELM_VERSION_COMMAND = ["helm", "version", "--short"]
 _HELM_MAJOR_PATTERN = re.compile(r"^v?(\d+)\.\d+")
 
 
-_SHIPPED_PROFILE_KEYS = ("tse", "cluster", "fleetAudit", "helpers", "helpersCluster", "projectPlanner")
+_SHIPPED_PROFILE_KEYS = ("tse", "cluster", "fleetAudit", "fleetAuditProject", "helpers", "helpersCluster", "projectPlanner")
 
 
 def _stamped_images():

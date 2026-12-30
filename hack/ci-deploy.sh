@@ -831,6 +831,10 @@ readonly PERSONA_TSE_IMAGE_NAME="persona-tse"
 # The fleet-audit AgentProfile's persona image (a2a/Dockerfile.persona-fleet-audit,
 # context agents/fleet-audit/persona), built the same way (#5623).
 readonly PERSONA_FLEET_AUDIT_IMAGE_NAME="persona-fleet-audit"
+# The fleet-audit-project AgentProfile's persona image
+# (a2a/Dockerfile.persona-fleet-audit-project, context
+# agents/fleet-audit-project/persona), built the same way (#6667).
+readonly PERSONA_FLEET_AUDIT_PROJECT_IMAGE_NAME="persona-fleet-audit-project"
 # The helpers AgentProfile's persona image (a2a/Dockerfile.persona-helpers,
 # context agents/helpers/persona), built the same way (#5622).
 readonly PERSONA_HELPERS_IMAGE_NAME="persona-helpers"
@@ -2317,6 +2321,7 @@ A2A_DISPATCHER_URI="${A2A_IMAGE_PREFIX}/${A2A_DISPATCHER_IMAGE_NAME}:${TAG}"
 PERSONA_CLUSTER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_CLUSTER_IMAGE_NAME}:${TAG}"
 PERSONA_TSE_URI="${A2A_IMAGE_PREFIX}/${PERSONA_TSE_IMAGE_NAME}:${TAG}"
 PERSONA_FLEET_AUDIT_URI="${A2A_IMAGE_PREFIX}/${PERSONA_FLEET_AUDIT_IMAGE_NAME}:${TAG}"
+PERSONA_FLEET_AUDIT_PROJECT_URI="${A2A_IMAGE_PREFIX}/${PERSONA_FLEET_AUDIT_PROJECT_IMAGE_NAME}:${TAG}"
 PERSONA_HELPERS_URI="${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_IMAGE_NAME}:${TAG}"
 PERSONA_HELPERS_CLUSTER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_CLUSTER_IMAGE_NAME}:${TAG}"
 PERSONA_PROJECT_PLANNER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_PROJECT_PLANNER_IMAGE_NAME}:${TAG}"
@@ -2377,6 +2382,10 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "profiles.fleetAudit.persona.image.tag=${TAG}"
   --set-string "profiles.fleetAudit.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
   --set-string "profiles.fleetAudit.harness.image.tag=${TAG}"
+  --set-string "profiles.fleetAuditProject.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_FLEET_AUDIT_PROJECT_IMAGE_NAME}"
+  --set-string "profiles.fleetAuditProject.persona.image.tag=${TAG}"
+  --set-string "profiles.fleetAuditProject.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
+  --set-string "profiles.fleetAuditProject.harness.image.tag=${TAG}"
   --set-string "profiles.helpers.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_IMAGE_NAME}"
   --set-string "profiles.helpers.persona.image.tag=${TAG}"
   --set-string "profiles.helpers.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
@@ -2412,7 +2421,9 @@ A2A_OPERATOR_ENV_ARGS=(
 # obtainability-audit-canary, ai-security-audit-canary and
 # stockout-prevention-canary daily, and fleet-consistency-drift-canary,
 # upgrade-retrospective-canary and security-patch-orchestrator-canary weekly,
-# all rendered with the fleet-audit profile) are suspended: their crons would otherwise fire real runs in the
+# all rendered with the fleet-audit profile, and
+# gce-compute-fleet-audit-canary daily, rendered with the
+# fleet-audit-project profile, which the lane turns on too) are suspended: their crons would otherwise fire real runs in the
 # middle of the shard, and a case fires one by run-now, which runs a
 # suspended schedule. So is onboarding-canary, which has no cron (it is
 # run-now-only) but whose first-boot run-now the operator sets on a new
@@ -2452,6 +2463,7 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
     )
     FLEET_AUDIT_LANE_HELM_SETS=(
       --set "profiles.fleetAudit.enabled=true"
+      --set "profiles.fleetAuditProject.enabled=true"
       --set "profiles.cluster.allowedTiers={read,unattended}"
       --set-string "platformAgent.schedules.overrides[0].name=compliance-audit-canary"
       --set "platformAgent.schedules.overrides[0].suspend=true"
@@ -2477,8 +2489,10 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
       --set "platformAgent.schedules.overrides[9].suspend=true"
       --set-string "platformAgent.schedules.overrides[10].name=memory-dream-canary"
       --set "platformAgent.schedules.overrides[10].suspend=true"
+      --set-string "platformAgent.schedules.overrides[11].name=gce-compute-fleet-audit-canary"
+      --set "platformAgent.schedules.overrides[11].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and the helpers and helpers-cluster profiles, and suspends the compliance-audit, obtainability-audit, drift, ai-security-audit, upgrade-retrospective, security-patch and stockout-prevention canaries' crons, the helpers canaries' crons (sa-role-watch, feedback-prompt, memory-dream) and the onboarding canary's first-boot run (a case fires one by run-now)"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit and fleet-audit-project profiles, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and the helpers and helpers-cluster profiles, and suspends the compliance-audit, obtainability-audit, drift, ai-security-audit, upgrade-retrospective, security-patch, stockout-prevention and gce-compute-fleet-audit canaries' crons, the helpers canaries' crons (sa-role-watch, feedback-prompt, memory-dream) and the onboarding canary's first-boot run (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
@@ -2493,7 +2507,7 @@ esac
 # a rebuild would not be grading the thing the release ships.
 if [ -n "${RC_COMMIT_SHA:-}" ]; then
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Skipping image builds: installing published images at ${RC_COMMIT_SHA:0:7} ==="
-  echo "the A2A gateway, auth callout, worker, verifier, dispatcher and tools images, the cluster, tse, fleet-audit, helpers, helpers-cluster and project-planner personas and the Hermes bridge sidecar are the candidate's published ones, from ${A2A_IMAGE_PREFIX}"
+  echo "the A2A gateway, auth callout, worker, verifier, dispatcher and tools images, the cluster, tse, fleet-audit, fleet-audit-project, helpers, helpers-cluster and project-planner personas and the Hermes bridge sidecar are the candidate's published ones, from ${A2A_IMAGE_PREFIX}"
 else
   STEP_START=$SECONDS
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Building Container Images (platform, credential-proxy, sandbox, operator) ==="
@@ -2523,8 +2537,8 @@ else
   # The GitHub token minter, built on every lane: a lane with a GitOps
   # repository installs it, at the reference section 2a gave the chart.
   GITHUB_TOKEN_MINTER_BUILD_SUBSTITUTIONS=",_GITHUB_TOKEN_MINTER_URI=${AR_REPO}/${GITHUB_TOKEN_MINTER_IMAGE_NAME}:${TAG}"
-  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_TOOLS_URI=${A2A_TOOLS_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI},_PERSONA_HELPERS_CLUSTER_URI=${PERSONA_HELPERS_CLUSTER_URI},_PERSONA_PROJECT_PLANNER_URI=${PERSONA_PROJECT_PLANNER_URI},_PERSONA_TRIAGE_URI=${PERSONA_TRIAGE_URI}"
-  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, tools and Teams inbound receiver images, the cluster, tse, fleet-audit, helpers, helpers-cluster, project-planner and triage personas and the Hermes bridge sidecar"
+  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_TOOLS_URI=${A2A_TOOLS_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_FLEET_AUDIT_PROJECT_URI=${PERSONA_FLEET_AUDIT_PROJECT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI},_PERSONA_HELPERS_CLUSTER_URI=${PERSONA_HELPERS_CLUSTER_URI},_PERSONA_PROJECT_PLANNER_URI=${PERSONA_PROJECT_PLANNER_URI},_PERSONA_TRIAGE_URI=${PERSONA_TRIAGE_URI}"
+  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, tools and Teams inbound receiver images, the cluster, tse, fleet-audit, fleet-audit-project, helpers, helpers-cluster, project-planner and triage personas and the Hermes bridge sidecar"
   REPLAY_SHADOW_BUILD_SUBSTITUTIONS=""
   if [ -n "${REPLAY_SHADOW_PROXY_URI:-}" ]; then
     REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}${REPLAY_SHADOW_CONTEXT_SUBSTITUTION}"

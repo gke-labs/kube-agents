@@ -834,11 +834,17 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 		"obtainability-audit-canary":         "50 6 * * *",
 		"security-patch-orchestrator-canary": "20 7 * * 1",
 		"stockout-prevention-canary":         "20 9 * * *",
+		"gce-compute-fleet-audit-canary":     "45 7 * * *",
 	}
 	// Each canary's deadline: an hour, the fleet-audit profile's own
 	// (lifecycle.activeDeadlineSeconds), since a schedule's isn't applied to its runs.
 	deadline := func(string) int64 { return 3600 }
-	rows := builtinSchedules(builtinTestAgent())
+	// The project-shaped canaries run on the fleet-audit-project profile, for the
+	// install's management project; the rest on fleet-audit.
+	projectRows := map[string]bool{"gce-compute-fleet-audit-canary": true}
+	agent := builtinTestAgent()
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{ProjectID: "mgmt-project"}
+	rows := builtinSchedules(agent)
 	// The fleet-audit canaries, the helpers profile's canaries: feedback-prompt,
 	// memory-dream and sa-role-watch (TestFeedbackPromptCanaryRow, TestMemoryDreamCanaryRow
 	// and TestSARoleWatchCanaryRow hold their shapes), and the run-now-only onboarding
@@ -851,8 +857,9 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %v", builtinScheduleNames(rows), len(want), others)
 	}
 	for _, row := range rows {
-		// Only sa-role-watch runs a script the broker grants reads to.
-		if row.PinGate != (row.Name == saRoleWatchCanaryName) {
+		// Only sa-role-watch, whose script the broker grants reads to, and the
+		// fleet-audit-project rows, whose runs get a project credential, are pin-gated.
+		if row.PinGate != (row.Name == saRoleWatchCanaryName || projectRows[row.Name]) {
 			t.Errorf("%s pinned %v", row.Name, row.PinGate)
 		}
 		if slices.Contains(others, row.Name) {
@@ -863,8 +870,17 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 			t.Errorf("row %+v, want one of the fleet-audit canaries, storing its report, not run-now-only", row)
 			continue
 		}
-		if row.Spec.ProfileRef.Name != "fleet-audit" || row.Spec.Schedule != schedule {
-			t.Errorf("%s runs %q at %q, want fleet-audit at the Hermes job's %s", row.Name, row.Spec.ProfileRef.Name, row.Spec.Schedule, schedule)
+		profile := "fleet-audit"
+		if projectRows[row.Name] {
+			profile = "fleet-audit-project"
+			if got, want := row.Spec.Parameters["project"], "mgmt-project"; got != want {
+				t.Errorf("%s runs for project %q, want the management project %q", row.Name, got, want)
+			}
+		} else if _, ok := row.Spec.Parameters["project"]; ok {
+			t.Errorf("%s names a project, %q, on a cluster-shaped profile", row.Name, row.Spec.Parameters["project"])
+		}
+		if row.Spec.ProfileRef.Name != profile || row.Spec.Schedule != schedule {
+			t.Errorf("%s runs %q at %q, want %s at the Hermes job's %s", row.Name, row.Spec.ProfileRef.Name, row.Spec.Schedule, profile, schedule)
 		}
 		audit := strings.TrimSuffix(row.Name, "-canary")
 		if !strings.Contains(row.Spec.Prompt, "(audit id "+audit+")") {
@@ -1498,8 +1514,10 @@ func TestAStoredReportRowIsNotRewrittenOncePut(t *testing.T) {
 // With the shipped table and none of its profiles (each is off by default), no built-in renders,
 // and a row renders once its own profile is installed and not before.
 func TestNoShippedBuiltinRendersWithoutItsProfile(t *testing.T) {
-	// The sa-role-watch canary also needs what its pins check (TestSARoleWatchRendersOnAPinnedProfile).
+	// The gated canaries also need what their pins check (TestSARoleWatchRendersOnAPinnedProfile,
+	// TestTheGCECanaryRendersOnAPinnedProjectProfile).
 	withHelpersImageRepositories(t)
+	withFleetAuditProjectImageRepositories(t)
 	agent := saRoleWatchTestAgent()
 	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).Build()
 	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules, OperatorNamespace: builtinTestNS}
@@ -1536,6 +1554,9 @@ func TestNoShippedBuiltinRendersWithoutItsProfile(t *testing.T) {
 		if name == helpersProfileName {
 			profile = passingHelpersProfile(agent.Namespace)
 		}
+		if name == fleetAuditProjectProfileName {
+			profile = passingFleetAuditProjectProfile(agent.Namespace)
+		}
 		if err := c.Create(context.Background(), profile); err != nil {
 			t.Fatal(err)
 		}
@@ -1571,5 +1592,26 @@ func TestEveryFleetAuditCanaryGivesEachClusterTasksText(t *testing.T) {
 	}
 	if seen == 0 {
 		t.Fatal("no built-in schedule runs on the fleet-audit profile")
+	}
+}
+
+// The GCE compute canary's prompt names its audit id, the collector the worker image carries,
+// one project by --project-id with the matching --scope-projects, and the finish it ends with,
+// on that manifest: everything the fleet-audit-project persona takes from the request.
+func TestTheGCEComputeCanaryNamesItsCollectorForOneProject(t *testing.T) {
+	for _, part := range []string{
+		"(audit id gce-compute-fleet-audit)",
+		"python3 /opt/kube-agents/scripts/fleet-audit/compute_fleet_audit.py --project-id <your project> --scope-projects <your project>",
+		"--output /tmp/manifest-gce-compute-fleet-audit.json",
+		"`audit_report.py finish --audit gce-compute-fleet-audit --findings-file <your findings document> --manifest-file /tmp/manifest-gce-compute-fleet-audit.json --store-only`",
+	} {
+		if !strings.Contains(gceComputeFleetAuditCanaryPrompt, part) {
+			t.Errorf("the GCE compute canary's prompt doesn't name %q", part)
+		}
+	}
+	for _, banned := range []string{"delegate", "cluster task", "kubectl"} {
+		if strings.Contains(gceComputeFleetAuditCanaryPrompt, banned) {
+			t.Errorf("the GCE compute canary's prompt says %q, which a project task has no use for", banned)
+		}
 	}
 }

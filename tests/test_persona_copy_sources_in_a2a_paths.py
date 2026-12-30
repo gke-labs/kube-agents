@@ -116,5 +116,20 @@ class FleetAuditPersonaCopySourcesInA2APathsTest(unittest.TestCase):
         self.assertEqual(missing, [], "add each to a2a-test.yml's push paths and its a2a filter")
 
 
+FLEET_AUDIT_PROJECT_TEST = REPO / "a2a/lib/persona/coreagent/fleet_audit_project_persona_test.go"
+
+
+class FleetAuditProjectPersonaCopySourcesInA2APathsTest(unittest.TestCase):
+    """The same for the fleet-audit-project persona's copies (fleetAuditProjectVendored)."""
+
+    def test_every_copied_source_and_the_persona_run_the_a2a_job(self):
+        sources, unreadable = _map_sources(FLEET_AUDIT_PROJECT_TEST, "fleetAuditProjectVendored")
+        self.assertEqual(unreadable, [], "write each fleetAuditProjectVendored source as a literal path")
+        self.assertTrue(sources, "read nothing from fleetAuditProjectVendored; the parser saw too little")
+        paths = _push_paths()
+        missing = [s for s in sources + ["agents/fleet-audit-project/persona/persona.yaml"] if not _covered(s, paths)]
+        self.assertEqual(missing, [], "add each to a2a-test.yml's push paths and its a2a filter")
+
+
 if __name__ == "__main__":
     unittest.main()
