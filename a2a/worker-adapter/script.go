@@ -100,6 +100,22 @@ var scriptHandoffEnv = []string{"PATH", "HOME", "CREDENTIAL_PROXY_URL", "CREDENT
 // task parameter can't name it, as those all carry scriptParamPrefix.
 const scriptDeadlineEnv = "KA_SCRIPT_DEADLINE"
 
+// formatScriptBound formats a script's bound for its timeout reason: whole
+// seconds at a second or more, and milliseconds below a second (at least
+// 1ms for any positive bound) so a tight cut never reads as "0s".
+func formatScriptBound(d time.Duration) string {
+	if d >= time.Second {
+		return d.Round(time.Second).String()
+	}
+	if ms := d.Round(time.Millisecond); ms > 0 {
+		return ms.String()
+	}
+	if d > 0 {
+		return time.Millisecond.String()
+	}
+	return d.Round(time.Second).String()
+}
+
 // scriptTimeoutReason is a timed-out run's terminal reason. It names the bound
 // the run was actually held to, which the task's deadline may have cut below
 // timeoutSeconds, and says so when the deadline passed before the script
@@ -110,9 +126,9 @@ func scriptTimeoutReason(name string, timeout time.Duration, res scriptResult) s
 		return fmt.Sprintf("reason: script-timeout - the task's deadline passed before script %s could start", name)
 	}
 	if res.bound < timeout {
-		return fmt.Sprintf("reason: script-timeout - script %s ran past its %s bound, cut to the task's deadline", name, res.bound.Round(time.Second))
+		return fmt.Sprintf("reason: script-timeout - script %s ran past its %s bound, cut to the task's deadline", name, formatScriptBound(res.bound))
 	}
-	return fmt.Sprintf("reason: script-timeout - script %s ran past its %s bound", name, res.bound.Round(time.Second))
+	return fmt.Sprintf("reason: script-timeout - script %s ran past its %s bound", name, formatScriptBound(res.bound))
 }
 
 // withScriptDeadline is env with scriptDeadlineEnv added for a script that
@@ -131,10 +147,10 @@ type scriptRun struct {
 	path    string
 	env     []string
 	timeout time.Duration
-	// end is when the task's deadline, less the worker's margin, runs out,
-	// as prepareScript measured it; zero for no such end. The script may
-	// start some time after it was prepared, so its bound is measured from
-	// its start against this end as well as its timeout (boundFrom).
+	// end is when the task's deadline, less the worker's margin, runs out;
+	// zero for no such end. The script may start some time after it was
+	// prepared, so its bound is measured from its start against this end as
+	// well as its timeout (boundFrom).
 	end time.Time
 }
 
@@ -749,11 +765,16 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 	}})
 	endDelegate()
 	removeSettings()
-	// The stderr's size only, never its text: a script, or a tool it calls, can print a credential, and a
-	// log line is not where a redactor's misses should land (#5954 review). Whoever debugs a failure reruns
-	// the script by hand.
-	a.log.Info("script ran", "script", sr.name, "exit", res.exitCode,
-		"took", time.Since(start).Round(time.Millisecond), "timedOut", res.timedOut, "stderrBytes", len(res.stderr))
+	if res.notStarted {
+		a.log.Info("script did not start", "script", sr.name,
+			"took", time.Since(start).Round(time.Millisecond), "timedOut", res.timedOut)
+	} else {
+		// The stderr's size only, never its text: a script, or a tool it calls, can print a credential, and a
+		// log line is not where a redactor's misses should land (#5954 review). Whoever debugs a failure reruns
+		// the script by hand.
+		a.log.Info("script ran", "script", sr.name, "exit", res.exitCode,
+			"took", time.Since(start).Round(time.Millisecond), "timedOut", res.timedOut, "stderrBytes", len(res.stderr))
+	}
 	switch {
 	case res.abandoned:
 		return done(Result{Abandoned: true}, nil)

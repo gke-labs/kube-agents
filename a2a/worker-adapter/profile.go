@@ -780,7 +780,8 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	removeActiveSkill := w.makeActiveSkillFile(&cfg)
 	// The worker stops short of the dispatcher's deadline, so its own
 	// terminal and final renewal land first.
-	cfg.TaskDeadline = time.Until(h.offer.Deadline) - w.pw.deadlineMargin
+	taskEnd := h.offer.Deadline.Add(-w.pw.deadlineMargin)
+	cfg.TaskDeadline = time.Until(taskEnd)
 	if h.script == nil {
 		// A credential, or the submission's own trigger, naming a script is
 		// a script task's, whatever the confirm says: one never runs as a
@@ -798,7 +799,7 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 		}
 	}
 	if h.script != nil {
-		plan.script, plan.scriptRefusal = w.prepareScript(h, cfg.TaskDeadline)
+		plan.script, plan.scriptRefusal = w.prepareScript(h, taskEnd)
 		if plan.scriptRefusal != "" {
 			cfg.Logger.Warn("refusing the script-run task", "script", h.script.Name, "reason", plan.scriptRefusal)
 		}
@@ -1166,7 +1167,7 @@ func scriptMarker(h *held) (from, script string, err error) {
 // prepareScript clears a script-run task's script to run, or says why it
 // can't (script.go): Job mode, the credential cross-check, the file, and the
 // environment. Its bound is the script's timeout within the task's own.
-func (w *profileWorker) prepareScript(h *held, taskDeadline time.Duration) (*scriptRun, string) {
+func (w *profileWorker) prepareScript(h *held, taskEnd time.Time) (*scriptRun, string) {
 	sc := h.script
 	if !w.pw.OneShot {
 		return nil, "a script runs only in Job mode, and this worker serves a pool"
@@ -1187,11 +1188,11 @@ func (w *profileWorker) prepareScript(h *held, taskDeadline time.Duration) (*scr
 		return nil, err.Error()
 	}
 	env = append(env, scriptBusEnv(*sc, w.cfg, w.pw.Tier, os.Getenv)...)
-	timeout := min(time.Duration(sc.TimeoutSeconds)*time.Second, taskDeadline)
+	timeout := min(time.Duration(sc.TimeoutSeconds)*time.Second, time.Until(taskEnd))
 	if timeout <= 0 {
 		return nil, "no time is left in the task's deadline to run the script"
 	}
-	return &scriptRun{name: sc.Name, path: path, env: env, timeout: timeout, end: time.Now().Add(taskDeadline)}, ""
+	return &scriptRun{name: sc.Name, path: path, env: env, timeout: timeout, end: taskEnd}, ""
 }
 
 // serveReadiness answers /readyz with 200 once the worker is listening, and

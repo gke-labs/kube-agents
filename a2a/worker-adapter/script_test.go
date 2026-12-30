@@ -1012,18 +1012,30 @@ func TestAScriptsBoundIsItsTimeoutWithinTheTasksDeadline(t *testing.T) {
 	for name, tc := range map[string]struct {
 		timeoutSeconds int
 		taskDeadline   time.Duration
-		want           time.Duration
+		scriptTighter  bool
 	}{
-		"the script's timeout, inside the deadline": {2, 10 * time.Second, 2 * time.Second},
-		"the deadline, inside the script's timeout": {60, 10 * time.Second, 10 * time.Second},
+		"the script's timeout, inside the deadline": {2, 10 * time.Second, true},
+		"the deadline, inside the script's timeout": {60, 10 * time.Second, false},
 	} {
-		sr, why := w.prepareScript(heldFor(tc.timeoutSeconds), tc.taskDeadline)
-		if why != "" || sr == nil || sr.timeout != tc.want {
-			t.Errorf("%s: bound %v, refusal %q; want a bound of %s", name, boundOf(sr), why, tc.want)
+		end := time.Now().Add(tc.taskDeadline)
+		sr, why := w.prepareScript(heldFor(tc.timeoutSeconds), end)
+		after := time.Until(end)
+		if why != "" || sr == nil {
+			t.Fatalf("%s: bound %v, refusal %q; want a prepared run", name, boundOf(sr), why)
+		}
+		if !sr.end.Equal(end) {
+			t.Errorf("%s: end %v; want exact %v", name, sr.end, end)
+		}
+		if tc.scriptTighter {
+			if want := time.Duration(tc.timeoutSeconds) * time.Second; sr.timeout != want {
+				t.Errorf("%s: bound %v; want %s", name, sr.timeout, want)
+			}
+		} else if sr.timeout <= 0 || sr.timeout > tc.taskDeadline || sr.timeout < after {
+			t.Errorf("%s: bound %v; want within [%s, %s]", name, sr.timeout, after, tc.taskDeadline)
 		}
 	}
 	for name, deadline := range map[string]time.Duration{"no time left": 0, "past the deadline": -time.Second} {
-		if sr, why := w.prepareScript(heldFor(60), deadline); sr != nil || !strings.Contains(why, "no time is left") {
+		if sr, why := w.prepareScript(heldFor(60), time.Now().Add(deadline)); sr != nil || !strings.Contains(why, "no time is left") {
 			t.Errorf("%s: bound %v, refusal %q; want it refused for the deadline", name, boundOf(sr), why)
 		}
 	}
@@ -1051,9 +1063,9 @@ func TestAScriptIsToldTheDeadlineItsBoundSets(t *testing.T) {
 		"the task's deadline, inside the script's timeout": {3600, 300 * time.Second, 300 * time.Second},
 	} {
 		// Taken before prepareScript: where the task's deadline is the tighter
-		// limit, the stamped deadline is prepareScript's time plus it.
+		// limit, the stamped deadline is the task's end.
 		before := time.Now()
-		sr, why := w.prepareScript(heldFor(tc.timeoutSeconds), tc.taskDeadline)
+		sr, why := w.prepareScript(heldFor(tc.timeoutSeconds), before.Add(tc.taskDeadline))
 		if why != "" || sr == nil {
 			t.Fatalf("%s: refused: %q", name, why)
 		}
@@ -1124,7 +1136,7 @@ func TestASlowStartingScriptIsStillToldTheTasksDeadline(t *testing.T) {
 		proxyToken: mintProxy(t, kp, "t1", pwPod, "stall-watch", taskcred.AudienceCredentialProxy),
 		script:     &lib.DispatchScript{Name: "stall-watch", Path: lib.ScriptRoot + "watch.sh", TimeoutSeconds: 600}}
 	prepared := time.Now()
-	sr, why := w.prepareScript(h, 10*time.Second)
+	sr, why := w.prepareScript(h, prepared.Add(10*time.Second))
 	if why != "" || sr == nil {
 		t.Fatalf("refused: %q", why)
 	}
@@ -1202,6 +1214,98 @@ func TestAScriptWhoseDeadlinePassedDuringSetupDoesNotStart(t *testing.T) {
 	ev := execScript(ctx, &scriptRun{name: "late", path: p, env: []string{"PATH=/usr/bin:/bin"}, timeout: time.Minute, end: time.Now().Add(-time.Second)}, scriptSignals{})
 	if !ev.stopped || ev.timedOut {
 		t.Errorf("result %+v; want it stopped, not timed out", ev)
+	}
+}
+
+// A sub-second bound in scriptTimeoutReason prints in milliseconds (at least 1ms for any
+// positive bound), never rounded down to "0s".
+func TestSubSecondScriptTimeoutReasonUsesMilliseconds(t *testing.T) {
+	for name, tc := range map[string]struct {
+		timeout time.Duration
+		bound   time.Duration
+		want    string
+	}{
+		"300ms cut by task deadline": {
+			timeout: time.Minute,
+			bound:   300 * time.Millisecond,
+			want:    "reason: script-timeout - script slow ran past its 300ms bound, cut to the task's deadline",
+		},
+		"sub-millisecond positive cut clamps to 1ms": {
+			timeout: time.Minute,
+			bound:   400 * time.Microsecond,
+			want:    "reason: script-timeout - script slow ran past its 1ms bound, cut to the task's deadline",
+		},
+		"999.6ms rounds cleanly to 1s": {
+			timeout: time.Minute,
+			bound:   999_600 * time.Microsecond,
+			want:    "reason: script-timeout - script slow ran past its 1s bound, cut to the task's deadline",
+		},
+		"sub-second script timeout itself": {
+			timeout: 500 * time.Millisecond,
+			bound:   500 * time.Millisecond,
+			want:    "reason: script-timeout - script slow ran past its 500ms bound",
+		},
+	} {
+		if got := scriptTimeoutReason("slow", tc.timeout, scriptResult{timedOut: true, bound: tc.bound}); got != tc.want {
+			t.Errorf("%s: got %q; want %q", name, got, tc.want)
+		}
+	}
+}
+
+// When the task's deadline passed before the script could start, runScript logs that the
+// script did not start instead of logging "script ran" with exit=-1.
+func TestRunScriptLogsDidNotStartWhenDeadlinePassedBeforeStart(t *testing.T) {
+	root, _ := scriptRoot(t)
+	marker := filepath.Join(root, "ran")
+	p := filepath.Join(root, "late.sh")
+	writeScript(t, p, "#!/bin/sh\ntouch "+marker+"\n", 0o755)
+
+	url := startServer(t)
+	task := "task-script-not-started"
+	logs := &syncBuffer{}
+	cfg := Config{
+		NATSURL: url,
+		Session: pwProfile,
+		TaskID:  task,
+		Logger:  slog.New(slog.NewTextHandler(logs, nil)),
+	}
+	cfg.applyDefaults()
+	b, closeBus, err := dialBus(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("dialBus: %v", err)
+	}
+	t.Cleanup(closeBus)
+	a := newTaskAdapter(cfg, b)
+	origin := profileSubmission(t, task, "run the watch", nil)
+	a.taskID, a.contextID, a.correlationID = origin.TaskID, origin.ContextID, origin.CorrelationID
+	if a.exec, err = a.c.NewTaskExecution(origin, a.from, cfg.Addressee()); err != nil {
+		t.Fatalf("NewTaskExecution: %v", err)
+	}
+	out := a.runScript(context.Background(), origin, 0, &scriptRun{
+		name:    "late",
+		path:    p,
+		env:     []string{"PATH=/usr/bin:/bin"},
+		timeout: time.Minute,
+		end:     time.Now().Add(-time.Second),
+	})
+	if out.err != nil {
+		t.Fatalf("runScript: %v", out.err)
+	}
+	if out.res.State != lib.StateFailed {
+		t.Errorf("state %q; want failed", out.res.State)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the script ran after its task's deadline had passed")
+	}
+	if msg := terminalText(t, url, pwProfile, task); !strings.Contains(msg, "passed before script late could start") {
+		t.Errorf("terminal %q; want not-started timeout reason", msg)
+	}
+	gotLogs := logs.String()
+	if !strings.Contains(gotLogs, "script did not start") {
+		t.Errorf("logs missing not-started line:\n%s", gotLogs)
+	}
+	if strings.Contains(gotLogs, "script ran") {
+		t.Errorf("logs must not say 'script ran' when the script never started:\n%s", gotLogs)
 	}
 }
 
