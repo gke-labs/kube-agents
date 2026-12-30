@@ -850,6 +850,7 @@ EXEMPT_CASES = (
     "fleet-audit-scheduled-gce-compute-run-files-the-finding",
     "fleet-audit-scheduled-ai-security-run-files-the-finding",
     "fleet-audit-canary-shadow-run-stores-only",
+    "fleet-audit-canary-seal-settles-a-scrubbed-record",
     "upgrade-retrospective-canary-merges-child-reviews",
     "fleet-drift-canary-votes-over-child-records",
     "onboarding-canary-merges-sealed-child-records",
@@ -893,6 +894,8 @@ EXEMPT_STACK_WAITS_BY_CASE = {
     "fleet-drift-canary-votes-over-child-records": ("idle_wait", "run_wait", "delivery_wait"),
     # The onboarding canary's case (#5623), on the same stack.
     "onboarding-canary-merges-sealed-child-records": ("idle_wait", "run_wait", "delivery_wait"),
+    # The record seal's case over a record the answer scrub changes (#9847), on the same stack.
+    "fleet-audit-canary-seal-settles-a-scrubbed-record": ("idle_wait", "run_wait", "delivery_wait"),
 }
 # The fleet-audit lane's canary stack, whose cases share one state file too.
 BUILTIN_SCHEDULE_RUN_NOW_STACK = "prebuilt/builtin-schedule-run-now"
@@ -998,6 +1001,7 @@ class StateLockTest(unittest.TestCase):
         self.assertIn("fleet-drift-canary-votes-over-child-records", cases)
         self.assertIn("onboarding-canary-merges-sealed-child-records", cases)
         self.assertIn("ai-security-canary-shadow-run-stores-only", cases)
+        self.assertIn("fleet-audit-canary-seal-settles-a-scrubbed-record", cases)
         for case in cases:
             with self.subTest(case=case):
                 self.assertEqual(self.state_lock(case), BUILTIN_SCHEDULE_RUN_NOW_LOCK)
