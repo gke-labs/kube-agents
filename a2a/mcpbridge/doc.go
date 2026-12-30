@@ -45,13 +45,17 @@
 //	                               base name or kube context); set, it
 //	                               decides even with one deployment saved,
 //	                               and naming no saved key sends the token
-//	                               nowhere, so after a rename (<context>/<name>)
+//	                               nowhere, so after a rename (<projectId>/<name> or <context>/<name>)
 //	                               or a prune the old value names nothing
 //	                               until it is updated (a different deployment
 //	                               later saved under the same key does get it,
 //	                               so update it when removing an install); unset, the token
 //	                               goes to the only saved deployment, or
 //	                               nowhere with several
+//	KUBE_AGENTS_IGNORED_CONTEXTS   comma- or whitespace-separated kubeconfig
+//	                               context names to skip during unfiltered
+//	                               discovery scans and automatic current-context
+//	                               probing (explicit kube_context still probes)
 //	GH_TOKEN / GITHUB_TOKEN        GitHub token for inspect_pr; when neither is
 //	                               set the bridge falls back to the github.com
 //	                               entry in ~/.git-credentials, if present

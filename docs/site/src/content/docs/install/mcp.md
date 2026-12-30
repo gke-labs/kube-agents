@@ -240,7 +240,7 @@ Replace both paths with your own. The entry carries no token: the bridge reads i
 - **`env.PATH`** must include the directory of any credential plugin your kubeconfig runs, such as `gke-gcloud-auth-plugin` for a GKE context. An editor started from the desktop does not always inherit your shell's `PATH`, and without the plugin every cluster call fails.
 - **`timeoutSeconds`** raises Antigravity's per-call limit, 180 seconds by default. A `send_message` call waits up to 150 seconds for an answer by default and 300 at most, plus up to 40 seconds for the gateway to take the turn. If Antigravity gives up on a call and cancels it, the bridge stops the turn in the cluster, so keep this above 340.
 
-Four optional settings go in `env` or `args`:
+Five optional settings go in `env` or `args`:
 
 | Setting                                                              | What it does                                                                                                                                                                                                                                                                                               |
 | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -248,12 +248,13 @@ Four optional settings go in `env` or `args`:
 | `KUBE_AGENTS_MCP_CONFIG`, or `--config <path>` in `args`             | The bridge's state file, `~/.config/kube-agents/mcp-config.json` by default. A separate file per workspace keeps each workspace's saved installs apart.                                                                                                                                                    |
 | `GH_TOKEN` or `GITHUB_TOKEN`                                         | The GitHub token the bridge's `inspect_pr` tool uses to fetch a pull request; without one it falls back to the `github.com` entry in `~/.git-credentials`, or to the `gh` CLI if it is on `PATH`.                                                                                                          |
 | `KUBE_AGENTS_MCP_STREAM_STEPS`, or `--stream-steps <mode>` in `args` | Whether `send_message` and `task_control` return a turn step by step. `auto`, the default, does so for a host that sends a conversation id, as Antigravity does. `off` always returns one plain answer, for a host that shows a running step but never asks for the next one. `on` streams for every host. |
+| `KUBE_AGENTS_IGNORED_CONTEXTS`                                       | Comma- or whitespace-separated kubeconfig context names to skip during unfiltered discovery scans and automatic `current-context` probing (also configurable via `ignoredContexts` in the state file; an explicit `kube_context` argument still probes an ignored context).                                |
 
 Save the file, then reload it: type `/mcp` in the agent panel, or refresh the list under **Manage MCP Servers**. The `kube-agents` server should list nine tools.
 
 ## What the bridge does for you
 
-On its first call the bridge connects by itself. It scans every context in your kubeconfig for `PlatformAgent` resources, eight contexts at a time, and saves what it finds to its state file. With exactly one install found, it connects to that one. With several, it asks you to name one (see [Several installs](#several-installs-or-namespaces)).
+On its first call the bridge connects by itself. It probes your active kubeconfig `current-context` first. If no install is found there, it scans the remaining kubeconfig contexts in parallel (up to 16 at a time, skipping any listed in `KUBE_AGENTS_IGNORED_CONTEXTS` or `ignoredContexts`) and saves what it finds to its state file. With exactly one install found, it connects to that one. With several, it asks you to name one (see [Several installs](#several-installs-or-namespaces)).
 
 To connect, it reads the token from `<name>-a2a-mcp-token` (key `token`) and holds it in memory; the state file never stores it. It then opens a port-forward to the pod behind the `<name>-a2a-mcp` Service, inside its own process, through the Kubernetes API server. Nothing listens on a local port, so you do not run `kubectl port-forward`, and no other process on the machine can reach the server through the bridge. When the pod is replaced, the bridge finds the new one on the next call.
 
@@ -321,7 +322,7 @@ The bridge's port-forward does not go stale: a call that fails on a dropped conn
 
 With more than one install saved and none chosen, a call fails with `more than one saved deployment matches: no deployment is active; name one of <a>, <b>`. Run `discover_deployments` to list the saved names, then `connect_deployment` with one of them. The choice is saved, and later sessions reconnect to it.
 
-A saved name is the install's `spec.harness.clusterName`, or the `PlatformAgent` name when that is empty. Two installs with the same name in one context are saved as `<namespace>/<name>`. When another context holds an install of the same name, the bridge saves it as `<context>/<name>`. `connect_deployment` also matches a cluster name, `PlatformAgent` name, project ID or kube context, and a part of one when only one install matches.
+A saved name is the install's `spec.harness.clusterName`, or the `PlatformAgent` name when that is empty. Two installs with the same name in one context are saved as `<namespace>/<name>`. When another context holds an install of the same name, the bridge saves it as `<projectId>/<name>` (falling back to `<context>/<name>` when `projectId` is empty or also collides). `connect_deployment` also matches a cluster name, `PlatformAgent` name, project ID or kube context, and a part of one when only one install matches.
 
 To pin a workspace to one install for good, give its entry a `KUBECONFIG` holding only that cluster's context, or its own state file, and connect once. The `kube_context` and `namespace` arguments of `connect_deployment` override the saved target for that connection only. They are not saved and do not change the active install.
 
@@ -331,7 +332,7 @@ You do not need `KUBE_AGENTS_MCP_TOKEN` when your account can read the token Sec
 
 - With one install saved and `KUBE_AGENTS_MCP_TOKEN_DEPLOYMENT` unset, the token goes to that install.
 - With several saved, set `KUBE_AGENTS_MCP_TOKEN_DEPLOYMENT` to the exact saved name the token belongs to, as `discover_deployments` shows it. Unset, the warning is `KUBE_AGENTS_MCP_TOKEN is not sent to any deployment: more than one is configured, and KUBE_AGENTS_MCP_TOKEN_DEPLOYMENT is not set to name one of them`.
-- A value that names no saved install sends the token nowhere, with the warning `... KUBE_AGENTS_MCP_TOKEN_DEPLOYMENT is not a saved deployment key; set it to the exact key discover_deployments shows`. This happens after the bridge renames an install to `<context>/<name>` or forgets it, so update the value then.
+- A value that names no saved install sends the token nowhere, with the warning `... KUBE_AGENTS_MCP_TOKEN_DEPLOYMENT is not a saved deployment key; set it to the exact key discover_deployments shows`. This happens after the bridge renames an install to `<projectId>/<name>` or `<context>/<name>` or forgets it, so update the value then.
 - A `connect_deployment` call that overrides `kube_context` or `namespace` never gets the token, with the warning `KUBE_AGENTS_MCP_TOKEN is not sent: the connection overrides its deployment's saved target`. The bridge reads that target's own Secret instead.
 
 When the token is set and belongs to the install, the bridge does not read the Secret. A wrong or old value fails every call with `a2a-mcp HTTP 401: unauthorized`.

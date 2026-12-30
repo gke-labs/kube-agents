@@ -594,7 +594,7 @@ var (
 // the selector exactly, however many are saved; a selector that is no saved key sends it nowhere.
 // The selector is never parsed or matched by base name, so saved keys being unique makes it
 // unambiguous. It fails closed: when the deployment is renamed (a cross-context collision
-// re-saves it as "<kubeContext>/<name>") or pruned, the old selector names nothing until it is
+// re-saves it as "<projectId>/<name>" or "<kubeContext>/<name>") or pruned, the old selector names nothing until it is
 // set to the new key. After a prune, a different deployment later saved under that same key does
 // receive the token: update or unset the selector when an install is removed. With the selector unset,
 // the token is the only saved profile's, and is sent nowhere when several are saved.
@@ -649,10 +649,14 @@ func envTokenOwner(saved map[string]DeploymentProfile) (string, bool) {
 }
 
 // deploymentBaseName is the name a profile saved as name had before a cross-context collision
-// renamed it to "<kubeContext>/<name>" (resolveDeploymentKeyLocked), or name itself.
+// renamed it to "<projectId>/<name>" or "<kubeContext>/<name>" (resolveDeploymentKeyLocked),
+// or name itself.
 func deploymentBaseName(name string, p DeploymentProfile) string {
-	if ctx := strings.TrimSpace(p.KubeContext); ctx != "" {
+	if ctx := strings.TrimSpace(p.KubeContext); ctx != "" && strings.HasPrefix(name, ctx+"/") {
 		return strings.TrimPrefix(name, ctx+"/")
+	}
+	if proj := strings.TrimSpace(p.ProjectID); proj != "" && strings.HasPrefix(name, proj+"/") {
+		return strings.TrimPrefix(name, proj+"/")
 	}
 	return name
 }

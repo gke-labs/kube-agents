@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"testing"
 
 	"k8s.io/client-go/kubernetes"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
 	"github.com/gke-labs/kube-agents/a2a/mcpbridge"
 )
@@ -453,5 +455,110 @@ func TestDiscoveryLeavesOutAParkedPlatformAgent(t *testing.T) {
 				t.Fatalf("AgentProfile list fetched = %v; want %v", listed, tc.wantProfiles)
 			}
 		})
+	}
+}
+
+func TestCurrentContextAndIgnoredContextsEnv(t *testing.T) {
+	var ignoredHits atomic.Int32
+	var prefixSiblingHits atomic.Int32
+	activeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == crdAbsPathPlatformAgents {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{
+					"metadata": map[string]any{"name": "pa", "namespace": testNamespace},
+					"spec":     map[string]any{"harness": map[string]any{"clusterName": "active-c"}},
+					"status":   map[string]any{"conditions": []map[string]any{{"type": "Ready", "status": "True"}}},
+				}},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer activeSrv.Close()
+	siblingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		prefixSiblingHits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer siblingSrv.Close()
+	ignoredSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ignoredHits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer ignoredSrv.Close()
+
+	kc := fmt.Sprintf("apiVersion: v1\nkind: Config\ncurrent-context: dev\nclusters:\n- name: a\n  cluster:\n    server: %s\n- name: s\n  cluster:\n    server: %s\n- name: b\n  cluster:\n    server: %s\ncontexts:\n- name: dev\n  context:\n    cluster: a\n- name: dev-staging\n  context:\n    cluster: s\n- name: ctx-ignored\n  context:\n    cluster: b\n", activeSrv.URL, siblingSrv.URL, ignoredSrv.URL)
+	kcPath := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(kcPath, []byte(kc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUBECONFIG", kcPath)
+	t.Setenv(envIgnoredContexts, "ctx-ignored")
+
+	cur, err := (Access{}).CurrentContext()
+	if err != nil || cur != "dev" {
+		t.Fatalf("CurrentContext() = (%q, %v), want (dev, nil)", cur, err)
+	}
+
+	// DiscoverExactContext must probe only "dev", never substring match "dev-staging".
+	exactGot, err := (Access{}).DiscoverExactContext(context.Background(), "dev")
+	if err != nil {
+		t.Fatalf("DiscoverExactContext(dev) failed: %v", err)
+	}
+	if deps := mcpbridge.Deployments(exactGot); len(deps) != 1 || deps[0].Name != "active-c" {
+		t.Fatalf("DiscoverExactContext(dev) deployments = %+v, want [active-c]", deps)
+	}
+	if hits := prefixSiblingHits.Load(); hits != 0 {
+		t.Errorf("DiscoverExactContext(dev) probed dev-staging %d times, want 0", hits)
+	}
+
+	// DiscoverDeploymentsExcluding skips both env-ignored and config-ignored contexts.
+	got, err := (Access{}).DiscoverDeploymentsExcluding(context.Background(), "", []string{"dev-staging"})
+	if err != nil {
+		t.Fatalf("DiscoverDeploymentsExcluding() failed: %v", err)
+	}
+	if deps := mcpbridge.Deployments(got); len(deps) != 1 || deps[0].Name != "active-c" {
+		t.Fatalf("Deployments = %+v, want [active-c]", deps)
+	}
+	if hits := ignoredHits.Load(); hits != 0 {
+		t.Errorf("env-ignored context received %d requests, want 0", hits)
+	}
+	if hits := prefixSiblingHits.Load(); hits != 0 {
+		t.Errorf("config-ignored context dev-staging received %d requests, want 0", hits)
+	}
+}
+
+func TestEnrichExecAuthErrorDeduplicationAndRedaction(t *testing.T) {
+	var calls atomic.Int32
+	fakeOAuth := "ya" + "29.synthetic_test_token_value"
+	fakeJWT := "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+	cache := newExecDiagCache()
+	cache.diagFn = func(_ context.Context, _ *clientcmdapi.ExecConfig) string {
+		calls.Add(1)
+		return "ERROR: Reauthentication required; Bearer supersecret123456 " + fakeOAuth + " " + fakeJWT
+	}
+
+	ep := &clientcmdapi.ExecConfig{Command: "gke-gcloud-auth-plugin"}
+	base := errors.New("listing PlatformAgents: exec: executable gke-gcloud-auth-plugin failed with exit code 1")
+	e1 := enrichExecAuthError(context.Background(), ep, base, cache)
+	e2 := enrichExecAuthError(context.Background(), ep, base, cache)
+	if calls.Load() != 1 {
+		t.Fatalf("diag calls = %d, want 1", calls.Load())
+	}
+	for _, e := range []error{e1, e2} {
+		if !strings.Contains(e.Error(), "gcloud auth login") || !strings.Contains(e.Error(), "[redacted]") {
+			t.Errorf("enriched error = %q, want hint and [redacted]", e.Error())
+		}
+		if strings.Contains(e.Error(), "supersecret123456") || strings.Contains(e.Error(), fakeOAuth) || strings.Contains(e.Error(), fakeJWT) {
+			t.Errorf("enriched error leaked token: %q", e.Error())
+		}
+	}
+
+	notFoundErr := errors.New("listing PlatformAgents: exec: executable gke-gcloud-auth-plugin not found")
+	if got := enrichExecAuthError(context.Background(), ep, notFoundErr, cache).Error(); !strings.Contains(got, "gcloud components install gke-gcloud-auth-plugin") {
+		t.Errorf("enrichExecAuthError(notFound) = %q, want install hint", got)
+	}
+	if got := execAuthRemediationHint("gke-gcloud-auth-plugin", "ERROR: credentials file not found"); !strings.Contains(got, "gcloud auth login") || strings.Contains(got, "gcloud components install") {
+		t.Errorf("execAuthRemediationHint(installed, not-found stderr) = %q, want gcloud auth login without install hint", got)
 	}
 }
