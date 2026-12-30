@@ -2608,6 +2608,15 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
 # kanban_scheduling repair never releases such a follow-up early.
 # See the module docstring in deploy/docker/patches/kanban_self_copy.py.
 #
+# kanban_create_dedup: kanban_create deduplicates active cards per creator within a session.
+# When a model loops on kanban_create for the same (session_id, creator_task_id,
+# assignee, title) while an identical todo/ready/running card already exists, the
+# handler returns the existing card id instead of inserting a duplicate that would
+# saturate the dispatcher's worker pool. Calls with parents or idempotency_key
+# bypass deduplication so follow-ups and explicit idempotency keys still reach
+# kb.create_task.
+# See the module docstring in deploy/docker/patches/kanban_create_dedup.py.
+#
 # kanban_spillover_guard: kanban_create refuses a card whose title or body
 # names a saved tool result (`cache/spillover/` or a `<persisted-output>`
 # block). The file exists only where the creator's tool ran, so the worker
@@ -2718,6 +2727,9 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
      deploy/docker/patches/kanban_self_copy.py \
      deploy/docker/patches/apply_kanban_self_copy.py \
      deploy/docker/patches/verify_kanban_self_copy.py \
+     deploy/docker/patches/kanban_create_dedup.py \
+     deploy/docker/patches/apply_kanban_create_dedup.py \
+     deploy/docker/patches/verify_kanban_create_dedup.py \
      deploy/docker/patches/kanban_spillover_guard.py \
      deploy/docker/patches/apply_kanban_spillover_guard.py \
      deploy/docker/patches/verify_kanban_spillover_guard.py \
@@ -2849,6 +2861,9 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     cp /tmp/latency-patches/kanban_self_copy.py /opt/hermes/tools/kanban_self_copy.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_self_copy.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_self_copy(self_task, assignee, parents)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
+    cp /tmp/latency-patches/kanban_create_dedup.py /opt/hermes/tools/kanban_create_dedup.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_create_dedup.py /opt/hermes && \
+    test "$(grep -c '_kanban_dedup_active_card(conn, session_id, assignee, args.get("title"), creator_task_id=self_tid, parents=parents, idempotency_key=args.get("idempotency_key"))' /opt/hermes/tools/kanban_tools.py)" = "1" && \
     cp /tmp/latency-patches/kanban_spillover_guard.py /opt/hermes/tools/kanban_spillover_guard.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_spillover_guard.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_spillover_reference(title, args.get("body"))' /opt/hermes/tools/kanban_tools.py)" = "1" && \
@@ -2894,6 +2909,7 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_eval_run_tag.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_ended_run.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_self_copy.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_create_dedup.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_spillover_guard.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_spillover_refile.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_unknown_assignee.py && \
