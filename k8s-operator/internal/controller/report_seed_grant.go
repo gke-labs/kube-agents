@@ -161,6 +161,7 @@ const (
 	reportSeedReasonHashFailed          = "HashFailed"
 	reportSeedReasonHashOutputInvalid   = "HashOutputInvalid"
 	reportSeedReasonGrantExpired        = "GrantExpired"
+	reportSeedReasonRequestWithdrawn    = "RequestWithdrawn"
 	reportSeedNonceMaxLen               = 32
 	reportSeedDigestHexLen              = 64
 	reportSeedTerminationMessageMaxSize = 4096
@@ -181,6 +182,7 @@ var reportSeedGrantedConditionReasons = []string{
 	reportSeedReasonHashFailed,
 	reportSeedReasonHashOutputInvalid,
 	reportSeedReasonGrantExpired,
+	reportSeedReasonRequestWithdrawn,
 }
 
 var (
@@ -505,8 +507,30 @@ func (r *PlatformAgentReconciler) reconcileReportSeedGrant(ctx context.Context, 
 		}
 	}
 	if !active {
+		withdrawn := ""
+		if value, ok := r.reportSeedHashPods.Load(agent.UID); ok {
+			withdrawn = value.(reportSeedHashRecord).nonce
+		}
 		if err := r.cleanupReportSeedHash(ctx, agent); err != nil {
 			return 0, err
+		}
+		// A request removed while it was hashed would otherwise leave the
+		// condition saying it is being hashed. Its nonce is not recorded as
+		// handled: no grant was issued for it.
+		if c := meta.FindStatusCondition(agent.Status.Conditions, reportSeedGrantedConditionType); c != nil &&
+			c.Status == metav1.ConditionUnknown && c.Reason == reportSeedReasonHashing {
+			msg := "the request being hashed was withdrawn before its hash finished; no grant was issued for it"
+			if withdrawn != "" {
+				msg = fmt.Sprintf("request %s was withdrawn before its hash finished; no grant was issued for it", withdrawn)
+			}
+			if err := r.setReportSeedCondition(ctx, agent, metav1.Condition{
+				Type:    reportSeedGrantedConditionType,
+				Status:  metav1.ConditionFalse,
+				Reason:  reportSeedReasonRequestWithdrawn,
+				Message: msg,
+			}, ""); err != nil {
+				return 0, err
+			}
 		}
 		return requeue, nil
 	}

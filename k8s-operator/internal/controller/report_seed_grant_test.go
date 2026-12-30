@@ -1617,3 +1617,93 @@ func TestReportSeedGrantNeedsABoundClone(t *testing.T) {
 		t.Fatal("a grant was minted from an unbound clone")
 	}
 }
+
+// withdraw removes the request annotation, as a person taking a request back.
+func (f *seedFixture) withdraw() {
+	f.t.Helper()
+	f.reload()
+	delete(f.agent.Annotations, reportSeedRequestAnnotation)
+	if err := f.cl.Update(context.Background(), f.agent); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// A request withdrawn while it is hashed ends RequestWithdrawn, not a
+// condition that says it is still being hashed; its nonce is not recorded,
+// the clone and pod go, and a later request is handled as any other.
+func TestReportSeedGrantSaysARequestWasWithdrawn(t *testing.T) {
+	t.Run("mid-hash", func(t *testing.T) {
+		f := newSeedFixture(t, seedRequest(), seedValidHashObjects()...)
+		f.pass()
+		if c := f.condition(); c == nil || c.Reason != reportSeedReasonHashing {
+			t.Fatalf("condition = %+v, want Hashing", c)
+		}
+		f.withdraw()
+		f.pass()
+		c := f.condition()
+		if c == nil || c.Status != metav1.ConditionFalse || c.Reason != reportSeedReasonRequestWithdrawn || !strings.Contains(c.Message, seedTestNonce) {
+			t.Fatalf("condition = %+v, want False/RequestWithdrawn naming the request", c)
+		}
+		if f.agent.Status.ReportSeedHandledNonce != "" {
+			t.Errorf("handled nonce = %q, want none recorded", f.agent.Status.ReportSeedHandledNonce)
+		}
+		if f.clone() != nil || f.hashPod() != nil || f.hashPolicy() != nil || f.grant() != nil {
+			t.Error("the clone, pod, policy or a grant outlived the withdrawal")
+		}
+		// The same nonce asked again is a new request, handled as any other.
+		f.reload()
+		f.agent.Annotations = map[string]string{reportSeedRequestAnnotation: "upgrade-retrospective@" + seedTestNonce}
+		if err := f.cl.Update(context.Background(), f.agent); err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		if c := f.condition(); c == nil || c.Reason != reportSeedReasonHashing || f.clone() == nil || f.hashPod() == nil {
+			t.Fatalf("the next request was not handled: condition %+v", c)
+		}
+		f.finishHash(corev1.PodSucceeded, 0, seedTestValidLine)
+		f.pass()
+		if c := f.condition(); c == nil || c.Reason != reportSeedReasonGranted || f.grant() == nil {
+			t.Fatalf("the next request was not granted: condition %+v", c)
+		}
+	})
+	t.Run("after a restart", func(t *testing.T) {
+		f := newSeedFixture(t, seedRequest(), seedValidHashObjects()...)
+		f.pass()
+		f.r = &PlatformAgentReconciler{Client: f.cl, Scheme: f.r.Scheme, nowFn: f.r.nowFn}
+		f.withdraw()
+		f.pass()
+		if c := f.condition(); c == nil || c.Status != metav1.ConditionFalse || c.Reason != reportSeedReasonRequestWithdrawn {
+			t.Fatalf("condition = %+v, want False/RequestWithdrawn", c)
+		}
+		if f.clone() != nil || f.hashPod() != nil {
+			t.Error("the clone or pod outlived the withdrawal")
+		}
+	})
+	t.Run("a finished request keeps its outcome", func(t *testing.T) {
+		f := newSeedFixture(t, seedRequest(), seedValidHashObjects()...)
+		f.pass()
+		f.finishHash(corev1.PodSucceeded, 0, seedTestValidLine)
+		f.pass()
+		f.withdraw()
+		f.pass()
+		if c := f.condition(); c == nil || c.Reason != reportSeedReasonGranted {
+			t.Fatalf("condition = %+v, want Granted kept", c)
+		}
+	})
+	t.Run("a malformed request keeps its refusal", func(t *testing.T) {
+		f := newSeedFixture(t, seedRequest(), seedValidHashObjects()...)
+		f.pass()
+		f.reload()
+		f.agent.Annotations = map[string]string{reportSeedRequestAnnotation: "not a request"}
+		if err := f.cl.Update(context.Background(), f.agent); err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		if c := f.condition(); c == nil || c.Reason != reportSeedReasonRequestInvalid {
+			t.Fatalf("condition = %+v, want RequestInvalid", c)
+		}
+		if f.clone() != nil || f.hashPod() != nil {
+			t.Error("the clone or pod outlived the malformed request")
+		}
+	})
+}
