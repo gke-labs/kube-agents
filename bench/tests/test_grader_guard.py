@@ -188,13 +188,7 @@ _replaying: list[AgentResult] = []
 class ReplayHarness(harness.KubeAgentsHarness):
     """The kube-agents harness with its transport replaced by a recording."""
 
-    def _execute(
-        self,
-        prompt: str,
-        workspace_path: Path | None = None,
-        *,
-        opening_turn: bool = True,
-    ) -> AgentResult:
+    def _execute(self, prompt: str, workspace_path: Path | None = None) -> AgentResult:
         return copy.deepcopy(_replaying[0])
 
 

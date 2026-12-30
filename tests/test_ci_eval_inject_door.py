@@ -35,7 +35,6 @@ _SECTION = (r"^# 4\. Token & Model Configuration\n.*?", r"^export JUDGE_API_KEY=
 # The retired flag, in the spellings a job environment could still carry.
 _FLAG_SPELLINGS = (None, "", "0", "1", "true", "yes")
 _NAMESPACE = "kubeagents-system"
-_AGENT_TOKEN = "agent-api-key"
 _INJECT_TOKEN = "door-bearer-token"
 _A2A_DOOR_TOKEN = "a2a-door-bearer-token-never-echoed"
 
@@ -43,7 +42,7 @@ _A2A_DOOR_TOKEN = "a2a-door-bearer-token-never-echoed"
 _CONNECTION_ERROR = "Unable to connect to the server: net/http: TLS handshake timeout"
 _NOT_FOUND_ERROR = "Error from server (NotFound): secrets not found"
 
-# A kubectl that answers the two Secret reads the section makes, with the
+# A kubectl that answers the Secret reads the section makes, with the
 # encoded values the real API returns for a jsonpath into .data, and records
 # every call. `<NAME>_READ_FAILURES=n` makes the first n reads of that Secret
 # fail as a connection error does; the count is in a file, because each read
@@ -68,7 +67,6 @@ _KUBECTL_STUB = textwrap.dedent(
     kubectl() {{
       echo "KUBECTL $*" >&2
       case "$*" in
-        *"secret platform-agent-secrets "*) fails_first AGENT || return 1; [ -z "${{AGENT_SECRET_MISSING:-}}" ] || {{ absent "$@"; return; }}; [ -z "${{AGENT_KEY_EMPTY:-}}" ] || return 0; printf '%s' '{base64.b64encode(_AGENT_TOKEN.encode()).decode()}' ;;
         *"secret platform-agent-a2a-inject "*) fails_first INJECT || return 1; [ -z "${{INJECT_SECRET_MISSING:-}}" ] || {{ absent "$@"; return; }}; printf '%s' '{base64.b64encode(_INJECT_TOKEN.encode()).decode()}' ;;
         *"secret platform-agent-a2a-door "*) [ -n "${{DOOR_SECRET_MISSING:-}}" ] && return 1; printf '%s' '{base64.b64encode(_A2A_DOOR_TOKEN.encode()).decode()}' ;;
         *) echo "unexpected kubectl call: $*" >&2; return 1 ;;
@@ -167,11 +165,9 @@ def run_section(
     secret_missing: bool = False,
     door_secret_missing: bool = False,
     read_failures: dict[str, int] | None = None,
-    agent_secret: str = "",
 ) -> subprocess.CompletedProcess:
-    """`agent_secret` is "" for a Secret with its key, or `AGENT_SECRET_MISSING` or `AGENT_KEY_EMPTY`."""
     with tempfile.TemporaryDirectory() as count_dir:
-        return _run_section(mode_next, secret_missing, door_secret_missing, read_failures or {}, agent_secret, count_dir)
+        return _run_section(mode_next, secret_missing, door_secret_missing, read_failures or {}, count_dir)
 
 
 def _run_section(
@@ -179,7 +175,6 @@ def _run_section(
     secret_missing: bool,
     door_secret_missing: bool,
     read_failures: dict[str, int],
-    agent_secret: str,
     count_dir: str,
 ) -> subprocess.CompletedProcess:
     script = "\n".join(
@@ -187,7 +182,6 @@ def _run_section(
             "set -euo pipefail",
             f'export READ_COUNT_DIR="{count_dir}"',
             *(f'export {name}_READ_FAILURES="{count}"' for name, count in read_failures.items()),
-            f'export {agent_secret}="1"' if agent_secret else "",
             # "Not exported by the test" has to mean unset, not whatever the
             # shell running the tests happens to export: the retired flags,
             # and the three variables the section exports, which a developer
@@ -201,7 +195,6 @@ def _run_section(
             _KUBECTL_STUB,
             constants_block(),
             section(),
-            'echo "TOKEN=${PLATFORM_AGENT_TOKEN:-<unset>}"',
             'echo "TRANSPORT=${AGENT_TRANSPORT:-<unset>}"',
             'echo "INJECT_TOKEN=${AGENT_INJECT_TOKEN:-<unset>}"',
             '[ -n "${AGENT_A2A_DOOR_TOKEN:-}" ] && echo "DOOR_TOKEN_SET=1" || echo "DOOR_TOKEN_SET=0"',
@@ -235,17 +228,16 @@ class EveryRunGoesThroughTheDoorTest(unittest.TestCase):
                 result = run_section(value)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 out = exported(result)
-                self.assertEqual(out["TOKEN"], _AGENT_TOKEN, "the agent token is still fetched")
                 self.assertEqual(out["TRANSPORT"], "inject")
                 self.assertEqual(out["INJECT_TOKEN"], _INJECT_TOKEN)
                 calls = kubectl_calls(result)
-                self.assertEqual(len(calls), 3, calls)
-                # No `--ignore-not-found` on this read: with it, an absent Secret goes on with an empty token.
-                self.assertEqual(calls[0], f"get secret platform-agent-secrets -n {_NAMESPACE} -o jsonpath={{.data.API_SERVER_KEY}}")
+                # The inject door's token and the A2A door's; the agent API's key is read no more (#10236).
+                self.assertEqual(len(calls), 2, calls)
                 self.assertEqual(
-                    calls[1],
+                    calls[0],
                     f"get secret platform-agent-a2a-inject -n {_NAMESPACE} --ignore-not-found -o jsonpath={{.data.token}}",
                 )
+                self.assertNotIn("platform-agent-secrets", result.stderr)
                 self.assertEqual(waits(result), [], "a read that succeeds is not tried again")
 
     def test_the_retired_flags_are_read_nowhere(self) -> None:
@@ -266,13 +258,13 @@ class EveryRunGoesThroughTheDoorTest(unittest.TestCase):
 
     def test_the_a2a_doors_token_is_exported_for_the_card_wait_stopped_ask(self) -> None:
         """The card-wait stopped ask (#5407) and door asks (#2478) go through the
-        A2A door. Its token is the third Secret the section reads, exported for
+        A2A door. Its token is the second Secret the section reads, exported for
         the harness and never printed."""
         result = run_section(None)
         self.assertEqual(result.returncode, 0, result.stderr)
         out = exported(result)
         calls = kubectl_calls(result)
-        self.assertEqual(calls[2], f"get secret platform-agent-a2a-door -n {_NAMESPACE} -o jsonpath={{.data.token}}")
+        self.assertEqual(calls[1], f"get secret platform-agent-a2a-door -n {_NAMESPACE} -o jsonpath={{.data.token}}")
         self.assertEqual((out["DOOR_TOKEN_SET"], out["DOOR_TOKEN_OK"]), ("1", "1"))
         self.assertNotIn(_A2A_DOOR_TOKEN, result.stdout + result.stderr)
 
@@ -298,11 +290,10 @@ class EveryRunGoesThroughTheDoorTest(unittest.TestCase):
         self.assertRegex(text(_API_SECRET_NAMES), r'(?m)^\s*a2aDoorNameSuffix\s*=\s*"-a2a-door"')
         self.assertEqual(c["EVAL_A2A_DOOR_TOKEN_SECRET_KEY"], "token")
 
-    def test_the_inject_tunnels_base_is_the_harnesss_variable_and_clear_of_the_api_range(self) -> None:
+    def test_the_inject_tunnels_base_is_the_harnesss_variable(self) -> None:
         """The harness owns one port-forward per process and tears it down at
-        exit, which is why run_one_unit gives each unit its own agent-API port;
-        the inject door reads a different variable, so it needs the same
-        treatment or every unit rides the first one's listener. That the unit
+        exit, which is why run_one_unit gives each unit its own inject door
+        port, or every unit rides the first one's listener. That the unit
         exports it, per unit, is run rather than read in
         scripts/test_ci_eval_fanout.py (the fan-out's own suite, which runs
         run_one_unit); what is pinned here is the name the harness reads and
@@ -312,8 +303,6 @@ class EveryRunGoesThroughTheDoorTest(unittest.TestCase):
         base = int(constants()["EVAL_INJECT_LOCAL_PORT_BASE"])
         default = int(re.search(r"^_INJECT_DEFAULT_LOCAL_PORT = (\d+)$", harness, re.MULTILINE).group(1))
         self.assertNotEqual(base, default, "a base equal to the harness default hides a unit that lost the export")
-        # The two per-unit ranges cannot meet for any seq the matrix can reach.
-        self.assertGreater(abs(base - 28642), 400)
 
     def test_a_missing_token_secret_stops_the_run_before_the_matrix(self) -> None:
         result = run_section(None, secret_missing=True)
@@ -326,7 +315,7 @@ class EveryRunGoesThroughTheDoorTest(unittest.TestCase):
         self.assertNotIn("TRANSPORT=", result.stdout)
         # The API server answered, so the read is not tried again.
         self.assertEqual(waits(result), [])
-        self.assertEqual(len(kubectl_calls(result)), 2, result.stderr)
+        self.assertEqual(len(kubectl_calls(result)), 1, result.stderr)
 
     def test_the_secret_and_transport_names_are_the_operators_and_the_harnesss(self) -> None:
         consts = constants()
@@ -364,7 +353,7 @@ class ASecretReadThatFailsTest(unittest.TestCase):
     of the install. One such error ended a nightly lane after its deploy, with a
     message that the Secret was missing (#6633)."""
 
-    SECRETS = (("AGENT", "platform-agent-secrets"), ("INJECT", "platform-agent-a2a-inject"))
+    SECRETS = (("INJECT", "platform-agent-a2a-inject"),)
 
     def test_a_read_that_fails_one_time_is_tried_again_and_the_run_goes_on(self) -> None:
         c = constants()
@@ -373,7 +362,7 @@ class ASecretReadThatFailsTest(unittest.TestCase):
                 result = run_section(None, read_failures={name: 1})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 out = exported(result)
-                self.assertEqual((out["TOKEN"], out["INJECT_TOKEN"], out["TRANSPORT"]), (_AGENT_TOKEN, _INJECT_TOKEN, "inject"))
+                self.assertEqual((out["INJECT_TOKEN"], out["TRANSPORT"]), (_INJECT_TOKEN, "inject"))
                 self.assertEqual(sum(f"secret {secret} " in call for call in kubectl_calls(result)), 2)
                 self.assertEqual(waits(result), [c["EVAL_SECRET_READ_RETRY_SECONDS"]])
                 self.assertEqual(error_lines(result), [])
@@ -397,25 +386,6 @@ class ASecretReadThatFailsTest(unittest.TestCase):
                 # The error of kubectl is in the log, above the message.
                 self.assertLess(result.stderr.index(_CONNECTION_ERROR), result.stderr.index(errors[0]))
                 self.assertNotIn("TRANSPORT=", result.stdout)
-
-
-    def test_an_absent_agent_secret_is_still_the_end_of_the_run(self) -> None:
-        result = run_section(None, agent_secret="AGENT_SECRET_MISSING")
-        self.assertNotEqual(result.returncode, 0)
-        errors = error_lines(result)
-        self.assertEqual(len(errors), 1, result.stderr)
-        self.assertIn("the read of Secret platform-agent-secrets ", errors[0])
-        # The message names no cause; the error of kubectl above it does.
-        self.assertLess(result.stderr.index(_NOT_FOUND_ERROR), result.stderr.index(errors[0]))
-        self.assertNotIn("not a state of the install", result.stderr)
-        self.assertNotIn("TOKEN=", result.stdout)
-
-    def test_an_agent_secret_with_an_empty_key_goes_on_as_before(self) -> None:
-        result = run_section(None, agent_secret="AGENT_KEY_EMPTY")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        out = exported(result)
-        self.assertEqual((out["TOKEN"], out["INJECT_TOKEN"]), ("<unset>", _INJECT_TOKEN))
-        self.assertEqual(waits(result), [])
 
 
 class RecordsUnderTheNextKeyTest(unittest.TestCase):

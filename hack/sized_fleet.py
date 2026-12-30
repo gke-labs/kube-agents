@@ -14,8 +14,7 @@ crashed run left.
   run        on a fleet that is up: reset the install on the host cluster, run the
              burst window (the first-run flow and every audit) and the soak window,
              and write the verdict; exit 1 when it is red. The soak window's eval
-             cases go through the gateway's inject door, or with
-             SCALE_AGENT_TRANSPORT=api through the legacy agent API door
+             cases go through the gateway's inject door
   install    upgrade the host cluster's install to the newest `main` commit whose
              images are published, at the size's tier, from the registry
              REGISTRY_PREFIX names (unset, GHCR), with the gateway's eval-only
@@ -432,7 +431,7 @@ def shielded() -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    # A transport that is neither door is refused before the host is touched, not at the soak window.
+    # A transport other than the inject door is refused before the host is touched, not at the soak window.
     transport = operations.agent_transport()
     kube.gcloud("container", "clusters", "get-credentials", args.host_cluster, f"--location={args.host_location}",
                 project=args.project)
@@ -532,35 +531,25 @@ def run_evals(args: argparse.Namespace, host_context: str, out: Path) -> dict:
     evals = out / EVALS_DIR
     evals.mkdir(parents=True, exist_ok=True)
     transport = operations.agent_transport()
-    # The inject door (the default) is on the gateway pod, which the harness port-forwards to
-    # itself, on a free local port. The legacy api door is on the agent pod, under GKE Sandbox,
-    # which a port-forward cannot reach, so that harness rides the exec relay (bench/README.md,
-    # "Sandboxed installs").
-    relay = operations.Relay(host_context, args.namespace) if transport == operations.API_TRANSPORT else None
+    # The inject door is on the gateway pod, which the harness port-forwards to itself, on a free
+    # local port.
     summary: dict[str, dict] = {}
-    if relay:
-        relay.start()
-    try:
-        env = {**os.environ,
-               **operations.worker_envs(operations.agent_env(host_context, args.namespace,
-                                                             relay.port if relay else 0, transport), 1)[0],
-               "PROJECT_ID": args.project, "GCP_PROJECT_ID": args.project, "CLUSTER_NAME": args.host_cluster,
-               "AGENT_SERVICE_NAME": AGENT_SERVICE, "BENCH_TF_ROOT": "./tf",
-               "JUDGE_PROVIDER": os.environ.get("JUDGE_PROVIDER", JUDGE_PROVIDER),
-               "JUDGE_MODEL": os.environ.get("JUDGE_MODEL", JUDGE_MODEL)}
-        for case in eval_cases(Path(args.eval_cases)):
-            name = Path(case).parent.name
-            LOG.info("eval case %s", name)
-            try:
-                entry = run_case(case, name, env, evals)
-            except (OSError, ValueError, LookupError, subprocess.SubprocessError) as exc:
-                # One case's failure does not cost the others their records.
-                entry = {"passed": False, "error": str(exc)}
-            LOG.info("eval case %s: %s", name, "passed" if entry["passed"] else "failed")
-            summary[name] = entry
-    finally:
-        if relay:
-            relay.stop()
+    env = {**os.environ,
+           **operations.worker_envs(operations.agent_env(host_context, args.namespace, transport), 1)[0],
+           "PROJECT_ID": args.project, "GCP_PROJECT_ID": args.project, "CLUSTER_NAME": args.host_cluster,
+           "AGENT_SERVICE_NAME": AGENT_SERVICE, "BENCH_TF_ROOT": "./tf",
+           "JUDGE_PROVIDER": os.environ.get("JUDGE_PROVIDER", JUDGE_PROVIDER),
+           "JUDGE_MODEL": os.environ.get("JUDGE_MODEL", JUDGE_MODEL)}
+    for case in eval_cases(Path(args.eval_cases)):
+        name = Path(case).parent.name
+        LOG.info("eval case %s", name)
+        try:
+            entry = run_case(case, name, env, evals)
+        except (OSError, ValueError, LookupError, subprocess.SubprocessError) as exc:
+            # One case's failure does not cost the others their records.
+            entry = {"passed": False, "error": str(exc)}
+        LOG.info("eval case %s: %s", name, "passed" if entry["passed"] else "failed")
+        summary[name] = entry
     (evals / EVAL_SUMMARY_FILE).write_text(json.dumps(summary, indent=2) + "\n")
     return summary
 
@@ -789,10 +778,9 @@ def test_bed_values(values: dict) -> tuple[list[str], list[dict]]:
 def operator_env(values: dict) -> list[dict]:
     """The release's operator env with the inject door armed (A2A_INJECT_BACKEND=true).
 
-    The door is what the harness's default transport submits to (#10235). It is armed on the
-    test bed whatever transport a night runs, so the night measured on the legacy api door
-    differs from an inject night in the transport alone. Eval installs only: a customer install
-    never carries it (bench/README.md, "Transports").
+    The door is what the harness's default transport submits to (#10235), and the only one the
+    scale and sized-fleet prompts take. Eval installs only: a customer install never carries it
+    (bench/README.md, "Transports").
     """
     env = [e for e in (values.get("operator") or {}).get("extraEnv") or [] if e.get("name") != INJECT_BACKEND_ENV]
     return env + [{"name": INJECT_BACKEND_ENV, "value": INJECT_BACKEND_ON}]

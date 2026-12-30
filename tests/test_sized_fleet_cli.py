@@ -75,9 +75,7 @@ class VerdictTransportTest(unittest.TestCase):
         return json.loads((out / cli.VERDICT_FILE).read_text())
 
     def test_the_verdict_records_the_door_the_prompts_took(self):
-        for transport in ("inject", "api"):
-            with self.subTest(transport=transport):
-                self.assertEqual(self.run_once(transport)["transport"], transport)
+        self.assertEqual(self.run_once("inject")["transport"], "inject")
 
 
 class RunDownTest(unittest.TestCase):
@@ -367,12 +365,10 @@ class EvalCaseIsolationTest(unittest.TestCase):
                 raise cli.subprocess.TimeoutExpired("devops-bench", 1)
             return {"passed": True}
 
-        relay = mock.Mock(port=1)
         with tempfile.TemporaryDirectory() as tmp:
             cases = Path(tmp) / "cases.txt"
             cases.write_text("./tasks/a/task.yaml\n./tasks/b/task.yaml\n")
-            with mock.patch.dict(cli.os.environ, {"SCALE_AGENT_TRANSPORT": "api"}), \
-                    mock.patch.object(cli.operations, "Relay", return_value=relay), \
+            with mock.patch.dict(cli.os.environ, {"SCALE_AGENT_TRANSPORT": "inject"}), \
                     mock.patch.object(cli.operations, "agent_env", return_value={}), \
                     mock.patch.object(cli, "run_case", side_effect=run_case):
                 summary = cli.run_evals(args(eval_cases=str(cases), namespace="ns", host_cluster="h"), "ctx",
@@ -381,54 +377,44 @@ class EvalCaseIsolationTest(unittest.TestCase):
         self.assertEqual(calls, ["a", "b"])
         self.assertFalse(summary["a"]["passed"])
         self.assertTrue(summary["b"]["passed"])
-        relay.stop.assert_called_once()
 
 
 class EvalTransportTest(unittest.TestCase):
     def _run(self, environ):
-        envs, made = [], []
+        envs = []
 
         def run_case(case, name, env, evals):
             envs.append(env)
             return {"passed": True}
 
-        def agent_env(context, namespace, port, transport):
-            return {"AGENT_TRANSPORT": transport, "PORT_GIVEN": str(port)}
+        def agent_env(context, namespace, transport):
+            return {"AGENT_TRANSPORT": transport}
 
-        relay = mock.Mock(port=4321)
         with tempfile.TemporaryDirectory() as tmp:
             cases = Path(tmp) / "cases.txt"
             cases.write_text("./tasks/a/task.yaml\n")
             with mock.patch.dict(cli.os.environ, environ), \
-                    mock.patch.object(cli.operations, "Relay", side_effect=lambda *a: made.append(a) or relay), \
                     mock.patch.object(cli.operations, "agent_env", side_effect=agent_env), \
                     mock.patch.object(cli, "run_case", side_effect=run_case):
                 cli.run_evals(args(eval_cases=str(cases), namespace="ns", host_cluster="h", project="p"), "ctx", Path(tmp))
-        return envs[0], made, relay
+        return envs[0]
 
-    def test_the_cases_take_the_inject_door_by_default_without_the_relay(self):
+    def test_the_cases_take_the_inject_door_by_default(self):
         with mock.patch.dict(cli.os.environ, {}, clear=False):
             cli.os.environ.pop("SCALE_AGENT_TRANSPORT", None)
-            env, made, _ = self._run({})
+            env = self._run({})
         self.assertEqual(env["AGENT_TRANSPORT"], "inject")
-        self.assertEqual(made, [])
         # The harness's own port-forward, on a port of its own.
         self.assertTrue(env["AGENT_INJECT_LOCAL_PORT"].isdigit())
 
-    def test_the_comparison_night_takes_the_api_door_through_the_relay(self):
-        env, made, relay = self._run({"SCALE_AGENT_TRANSPORT": "api"})
-        self.assertEqual((env["AGENT_TRANSPORT"], env["PORT_GIVEN"]), ("api", "4321"))
-        self.assertNotIn("AGENT_INJECT_LOCAL_PORT", env)
-        self.assertEqual(len(made), 1)
-        relay.start.assert_called_once()
-        relay.stop.assert_called_once()
-
-    def test_a_transport_that_is_neither_door_is_refused_before_the_host_is_touched(self):
-        with mock.patch.dict(cli.os.environ, {"SCALE_AGENT_TRANSPORT": "slack"}), \
-                mock.patch.object(cli.kube, "gcloud") as gcloud:
-            with self.assertRaises(ValueError):
-                cli.cmd_run(args(host_cluster="h", host_location="z", namespace="ns", down=False))
-        gcloud.assert_not_called()
+    def test_a_transport_other_than_the_inject_door_is_refused_before_the_host_is_touched(self):
+        for transport in ("slack", "api"):
+            with self.subTest(transport=transport), \
+                    mock.patch.dict(cli.os.environ, {"SCALE_AGENT_TRANSPORT": transport}), \
+                    mock.patch.object(cli.kube, "gcloud") as gcloud:
+                with self.assertRaises(ValueError):
+                    cli.cmd_run(args(host_cluster="h", host_location="z", namespace="ns", down=False))
+            gcloud.assert_not_called()
 
     def test_a_run_with_eval_cases_stops_before_the_lease_without_the_inject_token(self):
         reads = []
@@ -454,26 +440,27 @@ class EvalTransportTest(unittest.TestCase):
 
 
 class NightlyTransportTest(unittest.TestCase):
-    """hack/ci-scale-nightly.sh: inject by default, api on the comparison night, nothing else."""
+    """hack/ci-scale-nightly.sh: inject, and nothing else."""
 
     SCRIPT = REPO / "hack" / "ci-scale-nightly.sh"
 
     def test_the_script_defaults_to_inject_and_exports_the_choice(self):
         text = self.SCRIPT.read_text()
         self.assertIn('AGENT_TRANSPORT_DEFAULT="inject"', text)
-        self.assertIn('AGENT_TRANSPORT_LEGACY="api"', text)
+        self.assertNotIn("AGENT_TRANSPORT_LEGACY", text)
         self.assertIn('export SCALE_AGENT_TRANSPORT="${SCALE_AGENT_TRANSPORT:-$AGENT_TRANSPORT_DEFAULT}"', text)
-        self.assertEqual((cli.operations.INJECT_TRANSPORT, cli.operations.API_TRANSPORT,
-                          cli.operations.TRANSPORT_SELECT_ENV), ("inject", "api", "SCALE_AGENT_TRANSPORT"))
+        self.assertEqual((cli.operations.INJECT_TRANSPORT, cli.operations.TRANSPORTS,
+                          cli.operations.TRANSPORT_SELECT_ENV), ("inject", ("inject",), "SCALE_AGENT_TRANSPORT"))
 
     def test_another_transport_is_a_setup_failure_before_any_tool_runs(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            result = cli.subprocess.run(
-                ["bash", str(self.SCRIPT)], capture_output=True, text=True, timeout=30, check=False,
-                env={"PATH": cli.os.environ["PATH"], "HOME": tmp, "SCALE_PROJECT_ID": "p",
-                     "SCALE_AGENT_TRANSPORT": "slack", "ARTIFACTS": tmp})
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("SCALE_AGENT_TRANSPORT=slack", result.stderr)
+        for transport in ("slack", "api"):
+            with self.subTest(transport=transport), tempfile.TemporaryDirectory() as tmp:
+                result = cli.subprocess.run(
+                    ["bash", str(self.SCRIPT)], capture_output=True, text=True, timeout=30, check=False,
+                    env={"PATH": cli.os.environ["PATH"], "HOME": tmp, "SCALE_PROJECT_ID": "p",
+                         "SCALE_AGENT_TRANSPORT": transport, "ARTIFACTS": tmp})
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"SCALE_AGENT_TRANSPORT={transport}", result.stderr)
 
 
 class TestBedValuesTest(unittest.TestCase):

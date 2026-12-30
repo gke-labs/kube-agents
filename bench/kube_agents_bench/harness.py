@@ -1,19 +1,11 @@
-"""``kubeagents`` agent harness: HTTP transport to the in-cluster platform agent.
+"""``kubeagents`` agent harness: hands the task to the in-cluster platform agent.
 
-The agent runs inside the cluster, so this harness only ensures the service is
-reachable on a local port (lazily spawning ``kubectl port-forward``) and POSTs
-the prompt to its Responses-style endpoint. No model SDK is imported; all
-inference happens in the cluster, and reading the reply lives in
-:mod:`kube_agents_bench.parsing`.
-
-That port-forward cannot reach a pod running under GKE Sandbox (gVisor), which
-a stock install turns on. Nothing here notices: the forward binds its local
-port before anything dials the pod, so ``_ensure_port_forward`` sees an open
-port and returns, and the run dies later as a transport failure. Noticing at
-all takes a request rather than a port check, as ``tests/e2e/conftest.py``
-does -- though a request only separates a working transport from a broken one,
-never a sandboxed agent from one that is down. ``bench/README.md`` has the
-symptoms and the remedies.
+The agent runs inside the cluster, so this harness only reaches a door the
+install exposes -- by default the A2A gateway's inject door, through a
+``kubectl port-forward`` it spawns lazily -- and folds what comes back into an
+``AgentResult``. No model SDK is imported; all inference happens in the
+cluster, and reading the reply lives in :mod:`kube_agents_bench.parsing` and
+:mod:`kube_agents_bench.inject_transport`.
 
 The platform agent delegates substantive work to subagents by filing a kanban
 card and ending its turn -- there is no synchronous await tool, by design. Its
@@ -26,40 +18,32 @@ is followed by status turns on the same conversation until every card settles
 Registration is the ``devops_bench.agents`` entry point in ``pyproject.toml``,
 so importing this module has no side effects.
 
-Environment (the list down to ``PLATFORM_AGENT_TOKEN`` is written for the
-``api`` transport, which a run takes only when ``AGENT_TRANSPORT=api`` names
-it; the default transport is ``inject``, whose entry below says which of these
-it reads):
-    AGENT_LOCAL_PORT: Local side of the port-forward (default ``8642``). The
-        remote side is always the Service's 8642 and is not configurable. A
-        listener already on the port that this process did not spawn is
-        refused: ``PLATFORM_AGENT_TOKEN`` would go to whatever install it
-        reaches.
-    AGENT_URL: An agent API base URL to use instead of spawning a
-        port-forward; the way to use a listener you opened yourself, such as
-        the relay ``bench/README.md`` gives for a sandboxed install.
-    AGENT_API_PATH: Request path (default ``/v1/responses``).
-    AGENT_SERVICE_NAME: Service to port-forward to (default ``platform-agent``).
+Environment (the transport is ``AGENT_TRANSPORT``, last in this first list;
+its default, ``inject``, reads the variables after it):
+    AGENT_SERVICE_NAME: The agent's Service (default ``platform-agent``). The
+        inject Service, the gateway's Lease and the doors' token Secrets are
+        named from it, and ``kubectl exec`` reaches the agent through it.
     AGENT_NAMESPACE: Namespace of the service (default ``kubeagents-system``).
-    AGENT_CLUSTER_CONTEXT: Optional kubectl context for the port-forward.
+    AGENT_CLUSTER_CONTEXT: Optional kubectl context for every kubectl call.
     AGENT_CONTAINER: Container to exec into when reading back a delegated card's
         artifacts and its workers' session stores, when clearing its state,
         and for a card-wake replay's plant and turns (default
         ``platform-agent``).
-    AGENT_MODEL_NAME: ``model`` field sent to the endpoint (default
-        ``model-default``, the name the operator pins on ``/v1/models`` via
-        ``API_SERVER_MODEL_NAME`` and the one LiteLLM actually serves).
-    AGENT_CONVERSATION_ID: Pins the ``conversation`` field. Unset (the default)
-        generates a fresh id per invocation so each task's trajectory is
-        isolated on this stateful endpoint. A card-wake replay (a prompt
-        opening with :mod:`card_wake`'s directive) does not use this endpoint
-        on any transport: it plants its card and sends its turns with
-        ``kubectl exec`` into the agent container, on the pod's own API server
-        and a session it mints, as a card's wake reaches the front door under
-        ``spec.mode: next`` (#10235). It needs no ``PLATFORM_AGENT_TOKEN``.
-    AGENT_HTTP_TIMEOUT: Per-request timeout in seconds (default ``600``). On
-        any transport it is also a card-wake replay turn's budget in the pod;
-        that turn's ``kubectl exec`` gets a minute more.
+    AGENT_MODEL_NAME: ``model`` field a card-wake replay's turns send to the
+        pod's own API server (default ``model-default``, the name the
+        operator pins on ``/v1/models`` via ``API_SERVER_MODEL_NAME`` and the
+        one LiteLLM actually serves). A card-wake replay (a prompt opening
+        with :mod:`card_wake`'s directive) plants its card and sends its turns
+        with ``kubectl exec`` into the agent container, on the pod's own API
+        server and a session it mints, as a card's wake reaches the front door
+        under ``spec.mode: next`` (#10235), on any transport the harness
+        accepts.
+    AGENT_CONVERSATION_ID: Pins the run id a card-wake replay tags its turns
+        with; unset (the default), a fresh one is minted per invocation. The
+        inject path never reads it (see the end of this docstring).
+    AGENT_HTTP_TIMEOUT: A card-wake replay turn's budget in the pod, in
+        seconds (default ``600``); that turn's ``kubectl exec`` gets a minute
+        more.
     AGENT_DELEGATION_TIMEOUT: Total seconds to wait for delegated work across
         all status turns (default ``1800``). ``0`` disables waiting, restoring
         the single-turn behaviour. A card still running when it elapses is
@@ -76,9 +60,8 @@ it reads):
         and no transcript is kept.
     KUBE_AGENTS_TIMING_FILE: When set, the opening turn's wall-clock seconds
         are written there as ``{"turn1_s": ...}`` (best effort; the
-        presubmit sets it per repetition), on either transport: under
-        ``inject`` the opening task from the door accepting it to its
-        terminal. After the run the same file gains ``llm_s``, the seconds
+        presubmit sets it per repetition): under ``inject`` the opening task
+        from the door accepting it to its terminal. After the run the same file gains ``llm_s``, the seconds
         of the model calls in the front door's opening turn and in each
         delegated worker's session (from hermes' span store,
         :mod:`model_time`), with ``llm_calls``, the calls summed; when
@@ -116,7 +99,6 @@ it reads):
         per repetition), with ``complete`` False and the capture's gaps when
         the worker capture was partial (:mod:`kube_agents_bench.scratch_reads`,
         #9236). Recorded, never scored.
-    PLATFORM_AGENT_TOKEN: Bearer token for the endpoint.
 
     AGENT_CONSOLE_URL: (``AGENT_TRANSPORT=console``) ``http://localhost:<port>``
         for a console already forwarded; unset, the harness forwards
@@ -127,9 +109,7 @@ it reads):
         line of the stream (default 600 s); a turn past it is infrastructure.
     AGENT_CONSOLE_REPORT_WAIT: (console) How long after the turn's reply to
         keep reading the agent's later messages on the session (default 120 s).
-    AGENT_TRANSPORT: ``inject`` (the default, below), ``api`` (everything above;
-        an explicit, legacy choice, kept for the scale
-        and sized-fleet tooling's comparison night (#10235), and removed with the API door (#9209)), ``slack`` (advisory, for
+    AGENT_TRANSPORT: ``inject`` (the default, below), ``slack`` (advisory, for
         the Slack lane: a test user's post in a CI channel, read back from the
         thread, :mod:`kube_agents_bench.slack_transport`; its whole-turn budget is
         ``AGENT_SLACK_TIMEOUT``, 600 s unset; a prompt opening with
@@ -142,11 +122,13 @@ it reads):
         console-origin reply, :mod:`kube_agents_bench.console_transport`, #10581;
         its variables are above) or ``inject``, the transport every CI lane
         grades through, which hands the prompt to the agent through the A2A gateway's inject backend
-        instead -- ``POST /inject`` with the prompt, then the conversation's
+        -- ``POST /inject`` with the prompt, then the conversation's
         transcript folded until the task's terminal, the way the gateway
         drives a customer conversation under ``spec.mode: next``
         (:mod:`kube_agents_bench.inject_transport`). Same harness, same
-        ``AgentResult``, same transcript stash for the verifiers. The inject
+        ``AgentResult``, same transcript stash for the verifiers. Any other
+        value is refused, ``api`` among them: that transport went with the
+        agent API door (#10236). The inject
         path reads ``AGENT_NAMESPACE``, ``AGENT_CLUSTER_CONTEXT``, the
         delegation variables, and:
     AGENT_INJECT_SERVICE: The Service to port-forward to (default
@@ -171,8 +153,7 @@ it reads):
         inside the agent pod), a card-wait ask and a door ask, which never use
         this token, are not. The operator
         renders it into the ``<agent>-a2a-inject`` Secret under its eval
-        flag, and this is read the way the presubmit reads the agent's own
-        key out of ``platform-agent-secrets``::
+        flag, and this is read the way the presubmit reads it::
 
             AGENT_INJECT_TOKEN=$(kubectl get secret platform-agent-a2a-inject \
               -n kubeagents-system -o jsonpath='{.data.token}' | base64 --decode)
@@ -182,10 +163,8 @@ it reads):
         entry the operator renders).
     AGENT_INJECT_TIMEOUT: Seconds one task may run before the harness reads
         the conversation's record and classifies it (default ``1800``). This
-        is the whole task's budget, not a request's: on the api transport
-        ``AGENT_HTTP_TIMEOUT`` bounds one POST and the work's real budget is
-        ``AGENT_DELEGATION_TIMEOUT``, whereas here a single await covers the
-        work, so it takes the same scale as the latter. Its floor is the
+        is the whole task's budget, not a request's: a single await covers the
+        work, so it takes the same scale as ``AGENT_DELEGATION_TIMEOUT``. Its floor is the
         gateway's own first-event grace plus a margin, learned from a read
         of the fresh conversation before the POST, and a budget below the
         floor is refused before anything is started
@@ -212,8 +191,8 @@ it reads):
 
     The conversation key and the backend message id are not configurable.
     Both are ``<run>/<case>/<rep>``: the run id is a ``devops-bench-<hex>``
-    id minted fresh per invocation (``AGENT_CONVERSATION_ID`` is the api
-    path's and is not honoured here: a pinned id would have the door's
+    id minted fresh per invocation (``AGENT_CONVERSATION_ID`` is the card-wake
+    replay's and is not honoured here: a pinned id would have the door's
     dedupe answer a rerun with a previous invocation's task and terminal),
     and the case and repetition are ``EVAL_CASE_ID`` and ``EVAL_REPETITION``
     as the presubmit exports them (``adhoc`` and ``1`` outside it). The
@@ -233,7 +212,6 @@ import atexit
 import concurrent.futures
 import fcntl
 import functools
-import http.client
 import hashlib
 import json
 import logging
@@ -276,7 +254,6 @@ from kube_agents_bench.parsing import (
     extract_infra_failure_reason as _extract_infra_failure_reason,
     merge_new,
     new_calls,
-    parse_response,
     paused_questions,
     reported_statuses,
 )
@@ -284,8 +261,6 @@ from kube_agents_bench.parsing import (
 __all__ = ["INFRA_FAILURE_MARKER", "KubeAgentsHarness"]
 
 _log = logging.getLogger("kube_agents_bench.harness")
-
-SERVICE_API_PORT = 8642
 
 # Prefix on ``AgentResult.errors[0]`` that marks a run when the harness
 # recorded a condition under which no answer can be graded: transport exhausted,
@@ -310,11 +285,7 @@ SKIP_REPORT_ONLY_JUDGES_ENV = "KUBE_AGENTS_SKIP_REPORT_ONLY_JUDGES"
 
 # The doors ``AGENT_TRANSPORT`` selects between. ``inject`` goes through the
 # A2A gateway, the path every CI lane and every user takes, and is the default
-# (:func:`_agent_transport`). ``api`` is the agent's own HTTP endpoint, which
-# is identical under both modes and therefore says nothing about the next
-# stack: an explicit, legacy choice, kept for the scale
-# and sized-fleet tooling's comparison night (#10235), and removed with the API door (#9209).
-TRANSPORT_API = "api"
+# (:func:`_agent_transport`).
 TRANSPORT_INJECT = "inject"
 # ``slack`` goes the way a person does: a test user's post in a CI channel, the
 # reply read back from the thread (slack_transport.py). Advisory, for the Slack
@@ -325,7 +296,10 @@ TRANSPORT_SLACK = "slack"
 # gateway's console door with webConsole.gatewayTurns on (console_transport.py,
 # #10581). It grades the console-origin card wait and synthesis turn.
 TRANSPORT_CONSOLE = "console"
-_TRANSPORTS = frozenset({TRANSPORT_API, TRANSPORT_INJECT, TRANSPORT_SLACK, TRANSPORT_CONSOLE})
+_TRANSPORTS = frozenset({TRANSPORT_INJECT, TRANSPORT_SLACK, TRANSPORT_CONSOLE})
+# The agent API door's transport, removed with it (#10236): named only so a run
+# that still asks for it is told why it is refused (:func:`_transport_refusal`).
+_REMOVED_TRANSPORT_API = "api"
 # The transport a run takes when ``AGENT_TRANSPORT`` is unset.
 DEFAULT_TRANSPORT = TRANSPORT_INJECT
 # The Slack transport's whole-turn budget when AGENT_SLACK_TIMEOUT is unset.
@@ -449,7 +423,6 @@ _A2A_DOOR_DEFAULT_LOCAL_PORT = 28098
 # this process did not spawn on one of these ports is refused, because the
 # token would go to whatever install it reaches.
 _TOKEN_PORTS = (
-    ("AGENT_LOCAL_PORT", SERVICE_API_PORT, "AGENT_URL"),
     ("AGENT_INJECT_LOCAL_PORT", _INJECT_DEFAULT_LOCAL_PORT, "AGENT_INJECT_URL"),
     ("AGENT_A2A_DOOR_LOCAL_PORT", _A2A_DOOR_DEFAULT_LOCAL_PORT, "AGENT_A2A_DOOR_URL"),
     # The console carries no token, but a listener this run didn't spawn could
@@ -615,9 +588,9 @@ class _InjectFollowUp:
     # Per-invocation memory isolation scope carried from the opening turn to
     # the second conversation in a [bench:multi-conversation] run.
     memory_scope: str = ""
-# The three budgets both transports share, named here rather than spelled at
-# each _numeric_env call: one default per knob, or the two doors disagree
-# about how long a case may take.
+# The budgets the transports share, named here rather than spelled at each
+# _numeric_env call: one default per knob, or the doors disagree about how
+# long a case may take.
 _DEFAULT_HTTP_TIMEOUT = "600"
 _DEFAULT_DELEGATION_TIMEOUT = "1800"
 _DEFAULT_DELEGATION_POLL_INTERVAL = "30"
@@ -630,15 +603,14 @@ _DEFAULT_DELEGATION_POLL_INTERVAL = "30"
 # truthful value rather than a zero (``scoring.py`` reads the task's final
 # ``a2a.status-update`` entry in the trajectory as the liveness signal then).
 # The chain's child tasks, the addressees the front door delegated to (the
-# platform router that files the cards, which is the api transport's front
-# door), are reported apart under ``tokens["children"]`` and added into
+# platform router that files the cards), are reported apart under ``tokens["children"]`` and added into
 # ``total``. ``tokens["usage_partial"]`` is set when the gateway could not
 # read a link of the chain, so those counts are short of it.
 # The delegated workers are another matter: when the delegation wait found
 # the cards in the session store, ``_settle`` reads the workers' sessions and
 # their counts land under ``tokens["workers"]``. Their total is added into
 # the top-level ``total`` too (:func:`_fold_worker_total`), so ``total`` is
-# everything the run billed, as on the api transport, while ``input`` and
+# everything the run billed, while ``input`` and
 # ``output`` stay the front door's own and ``front_door`` keeps its buckets.
 # A run that holds no usage for the chain keeps a null total whatever its
 # workers billed, so the scorer's liveness rung still reads the task's
@@ -653,7 +625,7 @@ _INJECT_TOKENS_NOTE = (
     "for the front door; "
     "tokens.children holds the chain's child tasks (the platform router), and "
     "tokens.workers the delegated workers' counts when the delegation wait read them; "
-    "total adds both to the front door's, as on the api transport, and stays null when "
+    "total adds both to the front door's, and stays null when "
     "the harness holds no usage for the chain"
 )
 # Appended to the note when the exchange holds no usage for the front door:
@@ -695,16 +667,15 @@ _EVAL_REPETITION_FALLBACK = "1"
 # Service (<service>-a2a-inject) and the token Secret beside it.
 _DEFAULT_AGENT_SERVICE_NAME = "platform-agent"
 _DEFAULT_AGENT_NAMESPACE = "kubeagents-system"
-# The per-invocation run id: the api path's stateful ``conversation`` field
-# when AGENT_CONVERSATION_ID is unset, and always the inject path's key and
-# message id.
+# The per-invocation run id: a card-wake replay's eval run tag when
+# AGENT_CONVERSATION_ID is unset, and always the inject path's key and message
+# id.
 _RUN_ID_PREFIX = "devops-bench-"
 _RUN_ID_HEX_WIDTH = 12
 # How long one injected task may run before the harness reads the record and
-# classifies it. The api path's AGENT_HTTP_TIMEOUT is a PER-REQUEST bound
-# there, with AGENT_DELEGATION_TIMEOUT covering the work across status turns;
-# on this path one await covers the work, so the budget has to be of the
-# second kind. Borrowing the first cut every case to 600s, which a ten-minute
+# classifies it. One await covers the work, so the budget is of
+# AGENT_DELEGATION_TIMEOUT's kind, not a per-request bound like
+# AGENT_HTTP_TIMEOUT: borrowing the latter cut every case to 600s, which a ten-minute
 # case reached with no terminal and an empty answer. The floor under it is
 # the gateway's grace plus a margin, and the harness refuses to start below
 # it. Its own budget, not the grace: the bridge queues a task (``submitted``)
@@ -880,13 +851,13 @@ _EVAL_RUN_KEY = "eval_run"
 _EVAL_RUN_ID_KEY = "run_id"
 _EVAL_RUN_CASE_KEY = "case_id"
 _EVAL_RUN_REPETITION_KEY = "repetition"
-# The api transport sends the tag on each turn. The agent records it for the
-# turn's session and, while the install has KUBEAGENTS_EVAL_RUN_TAGS on, stamps
-# it on every model request the work makes (deploy/docker/patches/eval_run_tag.py),
-# where the replay proxy logs it. Off, the agent ignores it. Nothing the model
-# reads carries it. On the inject transport the bridge sends the same tag from
-# the conversation key (a2a/hermes-bridge/api.go).
-_EVAL_RUN_HEADER = "X-Kube-Agents-Eval-Run"
+# A card-wake replay's turns send the tag (card_wake.turn_headers). The agent
+# records it for the turn's session and, while the install has
+# KUBEAGENTS_EVAL_RUN_TAGS on, stamps it on every model request the work makes
+# (deploy/docker/patches/eval_run_tag.py), where the replay proxy logs it. Off,
+# the agent ignores it. Nothing the model reads carries it. On the inject
+# transport the bridge sends the same tag from the conversation key
+# (a2a/hermes-bridge/api.go).
 _EVAL_RUN_SEPARATOR = "/"
 _WORKER_LOG_SUBDIR = "worker-logs"
 _PF_LOG_SUBDIR = "port-forward"
@@ -991,7 +962,7 @@ def _pf_log_dir() -> Path:
 
 def _pf_log_path(port: int) -> Path:
     """One log per port. Each eval unit owns its own tunnel on its own port
-    (``AGENT_LOCAL_PORT``), so this keeps the units' stderr apart."""
+    (``AGENT_INJECT_LOCAL_PORT`` and its kin), so this keeps the units' stderr apart."""
     return _pf_log_dir() / f"pf-{port}.log"
 
 
@@ -1232,9 +1203,7 @@ def _gateway_door_target(agent_service: str, service: str) -> str | None:
     return f"pod/{holder}"
 
 
-def _port_forward_command(
-    local_port: int, service: str | None = None, remote_port: int = SERVICE_API_PORT
-) -> list[str]:
+def _port_forward_command(local_port: int, service: str, remote_port: int) -> list[str]:
     target, *rest = _kubectl_target(service)
     return ["kubectl", "port-forward", target, f"{local_port}:{remote_port}", *rest]
 
@@ -1331,17 +1300,15 @@ def _pod_start() -> tuple[int | None, bool]:
     return None, pending
 
 
-def _ensure_port_forward(
-    local_port: int, *, service: str | None = None, remote_port: int = SERVICE_API_PORT
-) -> None:
+def _ensure_port_forward(local_port: int, *, service: str, remote_port: int) -> None:
     """Start a background ``kubectl port-forward`` if the port is closed.
 
     An already-open port is a no-op when this process's live forward holds
     it, and refused otherwise on a bearer-token port
     (:func:`_refuse_foreign_listener`). Serialised per port, so different
     ports establish in parallel.
-    ``service`` and ``remote_port`` default to the agent's HTTP endpoint; the
-    inject transport forwards the gateway's inject Service instead.
+    ``service`` and ``remote_port`` name the door: the gateway's inject
+    Service or its Lease holder, the A2A door, or the web console.
 
     Raises:
         _ForeignListener: A bearer-token port is held by a listener this
@@ -1418,9 +1385,7 @@ def _owned_forward_target(local_port: int) -> str | None:
         return _PF_TARGETS.get(local_port) if local_port in _PF_PROCESSES else None
 
 
-def _reset_port_forward(
-    local_port: int, *, service: str | None = None, remote_port: int = SERVICE_API_PORT
-) -> None:
+def _reset_port_forward(local_port: int, *, service: str, remote_port: int) -> None:
     """Tear this process's forward down and stand a fresh one up.
 
     ``_ensure_port_forward`` returns immediately when ``_port_open`` is true,
@@ -1447,34 +1412,7 @@ def _reset_port_forward(
             _log.info("tearing down the port-forward on port %d before retrying", local_port)
             _stop_process(proc)
     # Outside the lock: _ensure_port_forward takes the same non-reentrant one.
-    # The agent's endpoint stays the positional-only call the api path has
-    # always made; only another target spells its service and port out.
-    if service is None and remote_port == SERVICE_API_PORT:
-        _ensure_port_forward(local_port)
-    else:
-        _ensure_port_forward(local_port, service=service, remote_port=remote_port)
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Refuses every redirect, turning it into an ``HTTPError`` instead.
-
-    urllib follows redirects by default and, unlike requests, does not strip
-    ``Authorization`` on a cross-host hop, so one ``302`` from whatever answers
-    on the local port would hand the bearer token to another origin. A
-    port-forward has no legitimate reason to redirect.
-    """
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        return None
-
-
-# ProxyHandler({}): urllib's default handler honours ``http_proxy`` and has no
-# implicit loopback bypass, so a proxy set in the environment would receive the
-# bearer token in cleartext.
-_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}), inject.PortGuard)
-
-_SESSION_ID_HEADER = "X-Hermes-Session-Id"
-_FAILURE_REASON_HEADER = "X-Hermes-Failure-Reason"
+    _ensure_port_forward(local_port, service=service, remote_port=remote_port)
 
 
 def _closed_explicitly(card: board.BoardCard | None) -> bool:
@@ -1564,10 +1502,6 @@ def _mark_result_infra_failure(result: AgentResult, detail: str) -> None:
     result.errors.insert(0, f"{INFRA_FAILURE_MARKER}: {detail}")
     result.metadata["infra_failure"] = detail
 
-# The session lookup only refines accounting, so it never inherits the agent's
-# (minutes-long) budget: a hung route would be billed as the agent's latency.
-_SESSION_LOOKUP_TIMEOUT = 15.0
-
 _SESSION_TOKEN_KEYS = (
     ("input", "input_tokens"),
     ("cached", "cache_read_tokens"),
@@ -1580,44 +1514,6 @@ _SESSION_TOKEN_KEYS = (
 # every bucket bills the thinking twice. Reported for its own sake, summed as
 # part of ``output``.
 _TOTAL_BUCKETS = ("input", "cached", "cache_write", "output")
-
-
-def _canonical_session_tokens(
-    tokens: dict[str, Any],
-    session_id: str,
-    base_url: str,
-    headers: dict[str, str],
-    timeout: float,
-) -> None:
-    """Replace the envelope's counts with the session row's canonical split.
-
-    The envelope reports hermes' ``prompt_tokens`` (input + cache_read +
-    cache_write), while ``TOKEN_BUCKETS`` defines ``input`` as the non-cached
-    prompt alone, so the row replaces the envelope wholesale and a partial row
-    is discarded. Best effort: any failure leaves the envelope in place.
-    """
-    quoted = urllib.parse.quote(session_id, safe="")
-    probe = urllib.request.Request(
-        f"{base_url}/api/sessions/{quoted}", headers=headers, method="GET"
-    )
-    try:
-        with _OPENER.open(probe, timeout=timeout) as response:
-            body = json.loads(response.read().decode("utf-8"))
-    except (OSError, http.client.HTTPException, ValueError) as exc:
-        _log.debug("session token lookup failed for %s: %s", session_id, exc)
-        return
-
-    session = body.get("session") if isinstance(body, dict) else None
-    if not isinstance(session, dict):
-        return
-    counts: dict[str, int] = {}
-    for bucket, key in _SESSION_TOKEN_KEYS:
-        value = session.get(key)
-        if not isinstance(value, int) or isinstance(value, bool):
-            return
-        counts[bucket] = value
-    tokens.update(counts)
-    tokens["total"] = sum(counts[bucket] for bucket in _TOTAL_BUCKETS)
 
 
 # A card in one of these has stopped moving on its own: done and archived are
@@ -1676,10 +1572,6 @@ _MAX_SILENT_TURNS = 3
 # abandoned. An idle keepalive dropping between turns is not a broken agent, and
 # retrying costs one poll interval against the whole delegated result.
 _MAX_TRANSPORT_FAILURES = 3
-# The pause before retrying a turn on a listener AGENT_URL names, where no
-# tunnel reset stands between attempts to give the relay time to recover.
-_AGENT_URL_RETRY_PAUSE = 2.0
-_AGENT_URL_SCHEMES = ("http://", "https://")
 
 
 def _predates_run(created_at: int | None, floor: int | None) -> bool:
@@ -3114,39 +3006,10 @@ def _worker_token_buckets(
     return workers
 
 
-def _fold_worker_tokens(tokens: dict[str, Any]) -> None:
-    """Add the workers' spend into the run's buckets, keeping the router's apart.
-
-    Runs after the front door's session row has replaced the summed envelopes
-    (:func:`_canonical_session_tokens`), because that replacement is
-    wholesale: folded any earlier, the workers would be overwritten with the
-    row. The router's own numbers move under ``front_door`` first, so the
-    record keeps both halves and the top level is the run. A run that
-    delegated nothing has no ``workers`` key and is left alone, and so is one
-    whose workers could not be billed (``workers`` is ``None``): its top level
-    stays the router's. Which of the two it was is on the in-process
-    ``metadata["worker_trajectory"]`` -- ``None`` when the pod read never ran,
-    a summary whose ``errors`` name the unbilled sessions when it did.
-    """
-    workers = tokens.get("workers")
-    if not isinstance(workers, dict):
-        return
-    buckets = [bucket for bucket, _ in _SESSION_TOKEN_KEYS] + ["total"]
-    tokens["front_door"] = {bucket: tokens.get(bucket) for bucket in buckets}
-    for bucket in buckets:
-        extra = workers.get(bucket)
-        if not isinstance(extra, int) or isinstance(extra, bool):
-            continue
-        current = tokens.get(bucket)
-        tokens[bucket] = extra if current is None else current + extra
-
-
 def _fold_worker_total(tokens: dict[str, Any]) -> None:
-    """The inject transport's half of :func:`_fold_worker_tokens`: the workers'
-    total into the run's, so ``total`` is everything the run billed on both
-    transports.
+    """The workers' total into the run's, so ``total`` is everything the run billed.
 
-    Written on the api path's condition, a ``workers`` object: the front
+    Written only when there is a ``workers`` object: the front
     door's own buckets are copied under ``front_door`` first (its ``total``
     the front door's alone, without the chain's children). The other
     top-level buckets stay the front door's (:func:`_inject_tokens`). A run
@@ -3285,14 +3148,6 @@ def _numeric_env(name: str, default: str, cast: Any) -> Any:
         raise ValueError(f"{name} must be numeric, got {raw!r}") from None
 
 
-def _http_error_detail(exc: urllib.error.HTTPError) -> str:
-    detail = exc.read().decode("utf-8", errors="replace")
-    try:
-        return json.loads(detail).get("error", {}).get("message", detail)
-    except (json.JSONDecodeError, AttributeError):
-        return detail
-
-
 class _TransportError(RuntimeError):
     """A turn that failed at the transport level or returned a server failure reason.
 
@@ -3317,49 +3172,6 @@ class _TransportError(RuntimeError):
         self.retryable = retryable
         self.failure_reason = failure_reason
         self.status_code = status_code
-
-
-# Gateway statuses a proxy in front of the agent emits when the upstream is
-# gone or saturated -- the pod restarted, the tunnel died -- and which clear
-# once it is back. 429 is the endpoint's own admission control ("Too many
-# concurrent runs"): the rejected request itself never reached an agent --
-# true of an opening turn and of a status poll alike, where the delegating
-# turn already ran but this poll was refused at the door -- and the condition
-# clears when a slot frees, the same run class as a saturated gateway. On
-# pure transport exhaustion both turn paths deliberately end in _infra_failure rather than
-# grading a partial record: see _DelegationTransportExhausted for why settling
-# the cards into a record that is about to be replaced wholesale is not a
-# rescue. A client error (non-429 4xx) or a body that is not JSON is an
-# answer about the request itself and repeating the request cannot change it:
-# a handler that raised will raise again, so those remain graded agent errors.
-# On the opening turn, a non-retryable 5xx is given one bounded retry to clear
-# transient endpoint races (such as the .env reload race, #2430); if it recurs,
-# it remains a graded agent error.
-# When the server attaches X-Hermes-Failure-Reason on an opening request,
-# the turn executed; a rate-limit or billing reason is routed to infrastructure
-# on the opening turn, while any other failure reason (or any failure reason
-# on subsequent answer turns) returns an errored result directly ahead of any
-# transport retry so the executed turn is graded as an agent error.
-_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
-
-
-def _connection_dropped(exc: BaseException) -> bool:
-    """Whether ``exc`` is a connection lost in flight rather than a timeout.
-
-    A reset or a half-closed keepalive says the socket went away and a fresh
-    one may not; a timeout says the request may still be running on the other
-    end, and re-issuing it would spend the whole HTTP budget a second time for
-    a turn that could yet return. ``URLError`` wraps the real ``OSError`` in
-    ``reason``, so unwrap before testing. ``card_wake._CONNECTION_DROPPED``
-    mirrors this for the in-pod card-wake turn, which cannot import it; a
-    test pins the two to one table.
-    """
-    reason = getattr(exc, "reason", None)
-    if isinstance(reason, BaseException):
-        exc = reason
-    if isinstance(exc, TimeoutError):
-        return False
-    return isinstance(exc, ConnectionError | http.client.IncompleteRead)
 
 
 def _write_turn_timing(turn1_s: float) -> None:
@@ -3423,8 +3235,7 @@ def _opening_ceiling(floor: int | None, metadata: dict[str, Any]) -> int | None:
 def _write_model_time(result: AgentResult, prompt: str, floor: int | None) -> None:
     """Add the run's model-call seconds to ``KUBE_AGENTS_TIMING_FILE`` (:mod:`model_time`).
 
-    The front door's session is the api transport's ``X-Hermes-Session-Id``
-    or the session the inject door's contextId runs in, summed up to its
+    The front door's session is the one the inject door's contextId runs in, summed up to its
     opening turn's return when that is known; the workers' come timed from
     the worker read.
     ``floor`` is the run's pod-clock floor, which the read tests the span
@@ -3494,7 +3305,7 @@ def _write_model_time(result: AgentResult, prompt: str, floor: int | None) -> No
             gaps.append(_WHY_DOOR_SILENT)
     if front:
         # The session goes on after the opening turn: hermes wakes it when a
-        # card sends word back, and the api transport asks it for status.
+        # card sends word back.
         # Calls are summed up to the turn's return. They are the turn's own,
         # each with its span, only when the session had begun no other turn
         # by then: a wake that came early or an attempt the harness gave up
@@ -3531,8 +3342,8 @@ def _write_chat_shape(result: AgentResult) -> None:
     Nothing is written for a run whose reply the thread never showed: none
     at all, a silence marker the gateway swallows, or an inject answer
     adopted from the stream because the relay posted nothing. The inject
-    transport counts the posts it saw; the api transport leaves the count to
-    the final message's delivered sections.
+    transport counts the posts it saw; any other run leaves the count to the
+    final message's delivered sections.
     """
     final_message = str(result.metadata.get("final_message") or "")
     if is_intentional_silence_response(final_message) or result.metadata.get("outcome") == inject.OUTCOME_STREAM_TERMINAL:
@@ -3630,57 +3441,6 @@ def _write_sidecar(env: str, payload: dict[str, Any], what: str) -> None:
                 os.unlink(tmp)
             except OSError:
                 pass
-
-
-def _post_turn(
-    url: str, body: dict[str, Any], headers: dict[str, str], timeout: float
-) -> tuple[AgentResult, str]:
-    """POST one turn and parse the reply, for the opening prompt and every poll.
-
-    Returns:
-        The parsed result and the session id header (``""`` when absent).
-
-    Raises:
-        _TransportError: The request failed or the reply was not a JSON object.
-    """
-    request = urllib.request.Request(
-        url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST"
-    )
-    try:
-        with _OPENER.open(request, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-            session_id = response.headers.get(_SESSION_ID_HEADER, "")
-    except urllib.error.HTTPError as exc:
-        failure_reason = (
-            exc.headers.get(_FAILURE_REASON_HEADER) if exc.headers else None
-        )
-        if failure_reason is not None:
-            failure_reason = failure_reason.strip()
-        retryable = exc.code in _RETRYABLE_STATUSES and failure_reason is None
-        raise _TransportError(
-            f"HTTP {exc.code} from agent endpoint: {_http_error_detail(exc)}",
-            retryable=retryable,
-            failure_reason=failure_reason,
-            status_code=exc.code,
-        ) from exc
-    except (OSError, http.client.HTTPException) as exc:
-        # Timeouts, resets, and mid-read protocol failures: transport bugs.
-        raise _TransportError(
-            f"{type(exc).__name__}: {exc}", retryable=_connection_dropped(exc)
-        ) from exc
-    except ValueError as exc:
-        # A body that is neither UTF-8 nor JSON: a handler answered, so this
-        # is an answered agent turn, not an unreached transport drop.
-        raise _TransportError(
-            f"{type(exc).__name__}: {exc}",
-            retryable=False,
-        ) from exc
-
-    if not isinstance(payload, dict):
-        raise _TransportError(
-            f"agent endpoint returned non-object JSON: {type(payload).__name__}"
-        )
-    return parse_response(payload), session_id
 
 
 # Placeholders a case prompt may use for the cluster the agent itself runs on,
@@ -4296,6 +4056,17 @@ def _agent_transport() -> str:
     return os.environ.get("AGENT_TRANSPORT", DEFAULT_TRANSPORT)
 
 
+def _transport_refusal(transport: str) -> str:
+    """Why ``transport``, a value outside :data:`_TRANSPORTS`, is refused."""
+    refusal = f"AGENT_TRANSPORT must be one of {sorted(_TRANSPORTS)}, got {transport!r}"
+    if transport == _REMOVED_TRANSPORT_API:
+        refusal += (
+            ": the api transport was removed with the agent API door (#10236); leave AGENT_TRANSPORT "
+            f"unset for the default, {DEFAULT_TRANSPORT!r}, which needs AGENT_INJECT_TOKEN"
+        )
+    return refusal
+
+
 def _skips_agent_transport(prompt: str) -> bool:
     """Whether :meth:`KubeAgentsHarness._execute` sends ``prompt`` by a fixed
     path whatever ``AGENT_TRANSPORT`` says: a card-wake replay (turns sent
@@ -4320,6 +4091,19 @@ def _skips_agent_transport(prompt: str) -> bool:
     return stop_hook.is_card_wait(prompt) or a2a_door.is_door_ask(prompt) or console_directive.is_console_ask(prompt)
 
 
+def _unknown_transport_refusal(prompt: str) -> str | None:
+    """Why ``prompt`` cannot start on the transport ``AGENT_TRANSPORT`` names, or ``None``.
+
+    Only for a value outside :data:`_TRANSPORTS` and a prompt that takes the
+    named transport; a prompt sent by a fixed path (:func:`_skips_agent_transport`)
+    is left to that path, as :func:`_default_transport_refusal` leaves it.
+    """
+    transport = _agent_transport()
+    if transport in _TRANSPORTS or _skips_agent_transport(prompt):
+        return None
+    return _transport_refusal(transport)
+
+
 def _default_transport_refusal(prompt: str) -> str | None:
     """Why ``prompt`` cannot start on the default transport, or ``None`` when it can.
 
@@ -4328,9 +4112,9 @@ def _default_transport_refusal(prompt: str) -> str | None:
     default is ``AGENT_INJECT_TOKEN``. A run that named its transport is left
     to that transport's own checks, and a prompt sent by a fixed path
     (:func:`_skips_agent_transport`) to the checks of that path. Without this,
-    a run that leaned on the old ``api`` default would contact the install
-    (the purge floor, a seeded board, a throwaway profile) before the inject
-    path refused it for the token.
+    a run with no token would contact the install (the purge floor, a seeded
+    board, a throwaway profile) before the inject path refused it for the
+    token.
     """
     if "AGENT_TRANSPORT" in os.environ or os.environ.get("AGENT_INJECT_TOKEN", "").strip():
         return None
@@ -4344,8 +4128,7 @@ def _default_transport_refusal(prompt: str) -> str | None:
         "and AGENT_INJECT_TOKEN is unset: the inject door authenticates every request. Read the token "
         f"from the {door_object} Secret's `{_INJECT_TOKEN_SECRET_KEY}` key in {namespace} (the operator "
         "renders the door only with A2A_INJECT_BACKEND=true in its own environment, as hack/ci-deploy.sh "
-        f"sets it), or set AGENT_TRANSPORT={TRANSPORT_API} to use the agent API door with "
-        "PLATFORM_AGENT_TOKEN, as before the default changed"
+        "sets it)"
     )
 
 
@@ -4700,11 +4483,10 @@ def _mint_run_id() -> str:
 
 
 def _run_id() -> str:
-    """The api path's run id: pinned by ``AGENT_CONVERSATION_ID`` or minted.
+    """A card-wake replay's run id: pinned by ``AGENT_CONVERSATION_ID`` or minted.
 
-    It is the stateful ``conversation`` field, fresh per invocation so no task
-    inherits the previous task's trajectory. A card-wake replay tags its
-    turns with it. The inject path does not use it: see :func:`_inject_identity`.
+    The replay tags its turns with it. The inject path does not use it: see
+    :func:`_inject_identity`.
     """
     return os.environ.get("AGENT_CONVERSATION_ID") or _mint_run_id()
 
@@ -4898,8 +4680,8 @@ def _inject_result(exchange: inject.Exchange, identity: dict[str, Any]) -> Agent
     read route showed and the terminal, as ``a2a.status-update`` entries --
     and the task's tool calls when the door showed them: the relay does not
     post ``activity`` artifacts to a conversation, so they come from the
-    read route's probe instead, one entry per call in the api transport's
-    shape behind an ``a2a.activity`` marker that says the door carried the
+    read route's probe instead, one entry per call in
+    :func:`~kube_agents_bench.parsing.parse_response`'s shape behind an ``a2a.activity`` marker that says the door carried the
     trace at all (``inject_transport.EVENT_ENTRY_ACTIVITY``; a door that
     cannot show it writes neither, and the scorer sets router-scope
     ``tool_called`` checks with no ``result`` pattern aside then, or when
@@ -5431,7 +5213,9 @@ class KubeAgentsHarness(AgentHarness):
         which that run left on the board for its own grading. Then a prompt
         that would take the default transport without the inject door's token
         is refused as infrastructure (:func:`_default_transport_refusal`),
-        before anything reaches the install; a card-wake replay, a card-wait
+        before anything reaches the install, and so is one whose
+        ``AGENT_TRANSPORT`` names no transport this harness has
+        (:func:`_unknown_transport_refusal`); a card-wake replay, a card-wait
         ask and a door ask go by their own paths and are not refused.
         """
         board_seed.teardown_pending(_log.warning)
@@ -5445,6 +5229,14 @@ class KubeAgentsHarness(AgentHarness):
             transcript.clear()
             transcript.set("", [], prompt=prompt, started_at=time.time())
             return _infra_failure(refusal)
+        unknown = _unknown_transport_refusal(prompt)
+        if unknown is not None:
+            # Before anything reaches the install, as above: a value no
+            # transport answers to (``api`` among them, #10236) sends nothing.
+            _log.error("the run was refused before it started: AGENT_TRANSPORT names no transport this harness has")
+            transcript.clear()
+            transcript.set("", [], prompt=prompt, started_at=time.time())
+            return _infra_failure(unknown)
         if board_seed.is_seed_ask(prompt):
             return self._run_with_seeded_board(prompt, workspace_path)
         return self._run_prompt(prompt, workspace_path)
@@ -5604,19 +5396,13 @@ class KubeAgentsHarness(AgentHarness):
             _log.warning("the run's scratch reads were not written: %r", exc)
         return result
 
-    def _execute(
-        self,
-        prompt: str,
-        workspace_path: Path | None = None,
-        *,
-        opening_turn: bool = True,
-    ) -> AgentResult:
+    def _execute(self, prompt: str, workspace_path: Path | None = None) -> AgentResult:
         try:
             replay = card_wake.parse(prompt)
         except ValueError as exc:
             return AgentResult.errored(str(exc))
         if replay is not None:
-            return self._execute_card_wake(replay, workspace_path)
+            return self._execute_card_wake(replay)
         unknown = _unknown_directive(prompt)
         retired = next((d for d in _RETIRED_DIRECTIVES if unknown.startswith(d)), "") if unknown else ""
         if retired:
@@ -5661,9 +5447,7 @@ class KubeAgentsHarness(AgentHarness):
             return _execute_console(ask)
         transport = _agent_transport()
         if transport not in _TRANSPORTS:
-            return AgentResult.errored(
-                f"AGENT_TRANSPORT must be one of {sorted(_TRANSPORTS)}, got {transport!r}"
-            )
+            return AgentResult.errored(_transport_refusal(transport))
         if transport != TRANSPORT_SLACK and prompt.lstrip().startswith(slack.HOME_POST_DIRECTIVE):
             # Only Slack shows a post the agent made on its own to reply under.
             return AgentResult.errored(
@@ -5685,9 +5469,9 @@ class KubeAgentsHarness(AgentHarness):
             return self._execute_burst_reads(prompt)
         if transport == TRANSPORT_INJECT:
             result = self._execute_inject(prompt)
-            # After the turn and its delegation wait, as on the api path. A
-            # run classed as infrastructure never reached the agent, or lost
-            # it, so there is no pull request of its to wait for.
+            # After the turn and its delegation wait. A run classed as
+            # infrastructure never reached the agent, or lost it, so there is
+            # no pull request of its to wait for.
             if not (result.errors and str(result.errors[0]).startswith(INFRA_FAILURE_MARKER)):
                 _await_gitops_fix_cycle(result, since=getattr(self, "_run_started_at", None))
             _fold_worker_total(result.tokens)
@@ -5719,9 +5503,7 @@ class KubeAgentsHarness(AgentHarness):
             )
         if transport == TRANSPORT_SLACK:
             return _execute_slack(prompt)
-        if transport == TRANSPORT_CONSOLE:
-            return _execute_console(prompt)
-        return self._execute_api(prompt, workspace_path, opening_turn=opening_turn)
+        return _execute_console(prompt)
 
     def _execute_planted_report(self, prompt: str) -> AgentResult:
         """A planted-report case (:mod:`planted_report`, #6870): plant a report
@@ -6893,231 +6675,6 @@ class KubeAgentsHarness(AgentHarness):
             return _abandon(str(exc))
         return result
 
-    def _execute_api(
-        self,
-        prompt: str,
-        workspace_path: Path | None = None,
-        *,
-        opening_turn: bool = True,
-    ) -> AgentResult:
-        """The api transport: one turn on the agent's API server, then the delegation wait.
-
-        :meth:`_execute` sends an ask here under ``AGENT_TRANSPORT=api``. A
-        card-wake replay never comes here: its turns run in the pod
-        (:meth:`_card_wake_turn`).
-        """
-        api_path = os.environ.get("AGENT_API_PATH", "/v1/responses")
-        agent_url = os.environ.get("AGENT_URL", "").strip()
-        base_url = agent_url.rstrip("/")
-        try:
-            local_port = _numeric_env("AGENT_LOCAL_PORT", str(SERVICE_API_PORT), int)
-            timeout = _numeric_env("AGENT_HTTP_TIMEOUT", _DEFAULT_HTTP_TIMEOUT, float)
-            delegation_timeout = _numeric_env(
-                "AGENT_DELEGATION_TIMEOUT", _DEFAULT_DELEGATION_TIMEOUT, float
-            )
-            poll_interval = _numeric_env(
-                "AGENT_DELEGATION_POLL_INTERVAL", _DEFAULT_DELEGATION_POLL_INTERVAL, float
-            )
-        except ValueError as exc:
-            return AgentResult.errored(str(exc))
-
-        # "@evil.example/..." would make 127.0.0.1:<port> the userinfo of
-        # another host and send the bearer token there.
-        if not api_path.startswith("/"):
-            return AgentResult.errored(f"AGENT_API_PATH must start with '/': {api_path!r}")
-        if agent_url and not agent_url.startswith(_AGENT_URL_SCHEMES):
-            return AgentResult.errored(f"AGENT_URL must start with http:// or https://: {agent_url!r}")
-
-        # A tunnel that cannot be established is the same outage as one that
-        # dies mid-run -- the gateway pod replaced, its node draining, its
-        # cluster unreachable -- so it gets the same bounded retry the two
-        # turn loops use and the same run class on exhaustion. Returning the
-        # RuntimeError text as an errored result put "kubectl port-forward
-        # exited with 1" in front of the judge as the agent's answer: 11 of
-        # the 17 no-agent-ran repetitions in #1116's 46-PR sweep are this
-        # shape, and three builds lost every repetition of a case to it,
-        # which repetition voting cannot absorb. INFRA instead drops the
-        # repetition from the denominator, the class terminal 429s join
-        # via #1095's _RETRYABLE_STATUSES entry.
-        own_tunnel = not base_url
-        transport_failures = 0
-        while own_tunnel:
-            try:
-                _ensure_port_forward(local_port)
-                break
-            except _ForeignListener as exc:
-                return _infra_failure(str(exc))
-            except RuntimeError as exc:
-                transport_failures += 1
-                _log.warning(
-                    "port-forward failed to establish (%d/%d): %s",
-                    transport_failures,
-                    _MAX_TRANSPORT_FAILURES,
-                    exc,
-                )
-                if transport_failures >= _MAX_TRANSPORT_FAILURES:
-                    # Not AgentResult.errored: see _infra_failure. No agent
-                    # ever saw the request, so this is the run class, not an
-                    # answer.
-                    return _infra_failure(
-                        f"the agent tunnel failed to establish {transport_failures} "
-                        f"times running; last failure: {exc}"
-                    )
-
-        if own_tunnel:
-            # 127.0.0.1 rather than localhost, matching _port_open's probe host: a
-            # v4/v6 mismatch would make the probe and the request disagree.
-            base_url = f"http://127.0.0.1:{local_port}"
-        url = f"{base_url}{api_path}"
-        run_id = _run_id()
-        eval_run = _eval_run_identity(run_id)
-        _write_eval_run(eval_run)
-        headers = {"Content-Type": "application/json", _EVAL_RUN_HEADER: eval_run[_EVAL_RUN_KEY]}
-        token = os.environ.get("PLATFORM_AGENT_TOKEN")
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        body = {
-            "model": os.environ.get("AGENT_MODEL_NAME", "model-default"),
-            # The endpoint is stateful and replays the whole conversation's tool
-            # calls, so a shared id would make each task inherit the previous
-            # task's trajectory and corrupt trajectory scoring.
-            "conversation": run_id,
-            "input": prompt,
-        }
-
-        # Same shape as the status-turn retry in _await_delegated_work: count
-        # the transport failures, log each one against the ceiling, respawn the
-        # tunnel between attempts, and give up at _MAX_TRANSPORT_FAILURES. What
-        # differs is only the pacing -- there is no poll interval to back off
-        # over here. The 502 both loops exist for is a live proxy over a dead
-        # upstream, so the tunnel is torn down and respawned, never merely
-        # probed.
-        transport_failures = 0
-        opening_5xx_retries = 0
-        while True:
-            try:
-                # Only the attempt that succeeds is timed: failed attempts,
-                # their backoff and the tunnel respawns are not the turn.
-                turn_started = time.monotonic()
-                result, session_id = _post_turn(url, body, headers, timeout)
-                turn1_s = time.monotonic() - turn_started
-                break
-            except _TransportError as exc:
-                # If the server response carried X-Hermes-Failure-Reason, an
-                # agent turn executed and produced a classified outcome.
-                # When the reason indicates an infrastructure condition
-                # (token budget exhausted on billing or provider rate limit)
-                # and this is the opening turn, it is classified as
-                # infrastructure. On subsequent turns
-                # or for agent errors (such as tool error), it returns an
-                # errored result directly ahead of any gateway transport retry
-                # so the executed and billed turn remains graded and preserved.
-                if exc.failure_reason is not None:
-                    if exc.failure_reason in _INFRA_FAILURE_REASONS and opening_turn:
-                        return _infra_failure(
-                            f"opening turn hit infrastructure failure ({exc.failure_reason}): {exc}"
-                        )
-                    detail = exc.failure_reason or "unknown"
-                    return AgentResult.errored(
-                        f"agent turn failed with {detail}: {exc}"
-                    )
-                # A 500, a 4xx other than 429, or a body that is not JSON says a handler
-                # answered. A handler that raised will raise again, so those remain graded
-                # agent errors. However, a non-retryable 5xx on the opening turn may be a
-                # transient race (such as the .env reload race, #2430) before any agent
-                # execution: give it one bounded retry without tunnel respawn. If it clears,
-                # execution continues normally. If it recurs, it remains a graded agent error.
-                if not exc.retryable:
-                    if (
-                        opening_turn
-                        and exc.status_code is not None
-                        and 500 <= exc.status_code < 600
-                        and opening_5xx_retries < 1
-                    ):
-                        opening_5xx_retries += 1
-                        _log.warning(
-                            "opening turn failed with HTTP %d: %s; retrying once (#2430)",
-                            exc.status_code,
-                            exc,
-                        )
-                        continue
-                    return AgentResult.errored(str(exc))
-                transport_failures += 1
-                _log.warning(
-                    "opening turn failed in transport (%d/%d): %s",
-                    transport_failures,
-                    _MAX_TRANSPORT_FAILURES,
-                    exc,
-                )
-                if transport_failures >= _MAX_TRANSPORT_FAILURES:
-                    # Not AgentResult.errored: see _infra_failure. This is the
-                    # run class, not an answer.
-                    tunnel_log = f"; tunnel log: {_tail(_pf_log_path(local_port))}" if own_tunnel else ""
-                    return _infra_failure(
-                        f"the opening turn failed in transport {transport_failures} times "
-                        f"running; last failure: {exc}{tunnel_log}"
-                    )
-                if not own_tunnel:
-                    time.sleep(_AGENT_URL_RETRY_PAUSE)
-                    continue
-                try:
-                    _reset_port_forward(local_port)
-                except _ForeignListener as pf_exc:
-                    return _infra_failure(str(pf_exc))
-                except RuntimeError as pf_exc:
-                    # Counted, not returned: a forward that will not come back
-                    # is the same outage, and the loop's own ceiling ends it.
-                    _log.warning("port-forward respawn failed before retry: %s", pf_exc)
-        if opening_turn:
-            _write_turn_timing(turn1_s)
-            self._note_opening_return(result, turn_started + turn1_s)
-
-        if delegation_timeout > 0:
-
-            def _status_turn(poll: str, turn_timeout: float) -> tuple[AgentResult, str]:
-                return _post_turn(url, {**body, "input": poll}, headers, turn_timeout)
-
-            def _respawn_tunnel() -> None:
-                if own_tunnel:
-                    _reset_port_forward(local_port)
-
-            try:
-                session_id = (
-                    self._await_delegated_work(
-                        result,
-                        turn=_status_turn,
-                        reset=_respawn_tunnel,
-                        local_port=local_port,
-                        timeout=timeout,
-                        delegation_timeout=delegation_timeout,
-                        poll_interval=poll_interval,
-                        opening_turn=opening_turn,
-                    )
-                    or session_id
-                )
-            except _DelegationTransportExhausted as exc:
-                # Not AgentResult.errored, and not the delegating turn's
-                # partial result either: see _infra_failure. The wait died in
-                # transport, so this is the run class, not an answer.
-                return _infra_failure(str(exc))
-
-        _await_gitops_fix_cycle(result, since=getattr(self, "_run_started_at", None))
-
-        # One lookup, after the last turn: the session row is cumulative over
-        # the conversation, so it supersedes the summed envelopes outright.
-        if session_id:
-            result.metadata["session_id"] = session_id
-            _canonical_session_tokens(
-                result.tokens,
-                session_id,
-                base_url,
-                headers,
-                min(timeout, _SESSION_LOOKUP_TIMEOUT),
-            )
-        # And only then the workers', which the row must not overwrite.
-        _fold_worker_tokens(result.tokens)
-        return result
-
     def _reply_under_pushed_report(
         self,
         opening: AgentResult,
@@ -7790,7 +7347,7 @@ class KubeAgentsHarness(AgentHarness):
         traj_entry = multi_conversation.entry(exchange.conversation, reply_conv)
         return multi_conversation.merge(opening, reply, traj_entry)
 
-    def _execute_card_wake(self, replay: card_wake.Replay, workspace_path: Path | None) -> AgentResult:
+    def _execute_card_wake(self, replay: card_wake.Replay) -> AgentResult:
         """Send a planted card's wake and the user's answer, or only the wake for a block replay.
 
         The answer goes on the wake's session, or on a new one for a
@@ -7807,14 +7364,12 @@ class KubeAgentsHarness(AgentHarness):
         """
         transport = _agent_transport()
         if transport not in _TRANSPORTS:
-            return AgentResult.errored(
-                f"AGENT_TRANSPORT must be one of {sorted(_TRANSPORTS)}, got {transport!r}"
-            )
+            return AgentResult.errored(_transport_refusal(transport))
         try:
             budget = _numeric_env("AGENT_HTTP_TIMEOUT", _DEFAULT_HTTP_TIMEOUT, float)
         except ValueError as exc:
             return AgentResult.errored(str(exc))
-        # Every turn runs inside the agent pod on either transport, the way a
+        # Every turn runs inside the agent pod whatever the transport, the way a
         # card's wake reaches the front door under spec.mode next: the
         # notifier self-posts it into the conversation's bridge session
         # through the in-pod API server (kanban_chat_notify.ConversationNotifyAdapter),
@@ -7825,8 +7380,8 @@ class KubeAgentsHarness(AgentHarness):
         # the click turn the plant builds (slack_ux_clicks._turn_text) is the
         # text next's gateway sends for a click (chat_message.NEEDS_YOU_REPLY,
         # slack_interactive.go); a session: fresh answer carries today's Slack
-        # thread context, which next's door does not send. Neither the agent
-        # API door nor PLATFORM_AGENT_TOKEN is used (#10235).
+        # thread context, which next's door does not send. No door and no
+        # token from outside the pod is used (#10235).
         try:
             planted = card_wake.plant(_agent_shell, replay, _EXEC_TIMEOUT)
         except card_wake.ReplayUnavailable as exc:
@@ -7904,17 +7459,18 @@ class KubeAgentsHarness(AgentHarness):
     ) -> AgentResult:
         """One card-wake turn sent from inside the agent pod (:func:`card_wake.send_turn`).
 
-        Classified as the api path classifies its turns: no answer seen (the
-        exec gave out, or the connection was refused or dropped in flight, as
-        _connection_dropped reads it) is infrastructure; a turn that hung past
+        Classified as follows: no answer seen (the exec gave out, or the
+        connection was refused or dropped in flight, as the script's
+        ``connection_dropped`` reads it, :data:`card_wake._CONNECTION_DROPPED`)
+        is infrastructure; a turn that hung past
         its budget or whose answer could not be read is an error; a refusal, or a 200 the server marks failed
         (``hermes.failed``, as the hermes-bridge's apiTurnFailed reads it),
         naming an infrastructure reason (rate limit, billing) is
         infrastructure on the wake turn and an error on the answer turn, whose
         wake reply stays graded; a failed 200 naming any other reason or none
         is an error; a 429, 502, 503 or 504 naming no reason, refused until
-        the pod's retries ran out, is infrastructure on either turn, as
-        _post_turn's retryable statuses end on the api path; another 5xx naming no reason
+        the pod's retries ran out, is infrastructure on either turn; another
+        5xx naming no reason
         on the wake turn is tried once more (the .env reload race, #2430); any
         other refusal is an error.
         """
@@ -7939,7 +7495,7 @@ class KubeAgentsHarness(AgentHarness):
                 return _infra_failure(str(exc))
             except card_wake.TurnErrored as exc:
                 # A turn that hung past its budget or came back unreadable is
-                # graded, as _post_turn's non-retryable transport failures are.
+                # graded: the turn reached the server.
                 return AgentResult.errored(f"no usable answer from the agent's API server: {exc}")
             except card_wake.ReplayBroken as exc:
                 return AgentResult.errored(str(exc))
@@ -7974,7 +7530,7 @@ class KubeAgentsHarness(AgentHarness):
             if isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool):
                 tokens[bucket] = usage[key]
         # The session row is cumulative over the session and splits the cached
-        # prompt out, so it supersedes the answer's own counts, as on the api path.
+        # prompt out, so it supersedes the answer's own counts.
         row = turn.tokens or {}
         counts = {bucket: row.get(column) for bucket, column in _SESSION_TOKEN_KEYS}
         if all(isinstance(v, int) and not isinstance(v, bool) for v in counts.values()):
@@ -8237,8 +7793,8 @@ class KubeAgentsHarness(AgentHarness):
                 local_port, agent_service, service, reset=reset, after_standby=after_standby, target=tunnel_target
             )
 
-        # Same establishment retry as the api path's, for the same reason: a
-        # tunnel that cannot come up is the run class, not an answer.
+        # A bounded establishment retry: a tunnel that cannot come up is the
+        # run class, not an answer.
         transport_failures = 0
         while True:
             try:
@@ -8267,8 +7823,7 @@ class KubeAgentsHarness(AgentHarness):
             base_url = f"http://127.0.0.1:{local_port}"
 
         # When the opening POST the door accepted went out: the opening
-        # turn's clock starts there, as the api path's starts at the attempt
-        # that succeeds, and a transport retry after the acceptance (a
+        # turn's clock starts there, and a transport retry after the acceptance (a
         # dropped poll) rejoins it rather than restarting it. An opening POST
         # whose reply was lost may have started the task already, and the
         # door's dedupe hands the retry the same task, so its start is
@@ -8648,8 +8203,7 @@ class KubeAgentsHarness(AgentHarness):
                 # The opening task completed and the relay posted it: timed from
                 # the door accepting the POST to the read that saw the terminal,
                 # any wait in the bridge's queue and the poll pause included.
-                # Nothing else is timed, as only a turn that answered is on the
-                # api path: not a failed or canceled terminal, not one read only
+                # Nothing else is timed, only a turn that answered: not a failed or canceled terminal, not one read only
                 # off the stream (its settle wait for the relay would pad the
                 # time), not one the deadline read found (the time is the
                 # budget), and nothing the paths above classified as
@@ -9327,10 +8881,9 @@ class KubeAgentsHarness(AgentHarness):
         (:mod:`kube_agents_bench.board`, one ``kubectl exec`` and no model
         turn). Only when a card has stopped moving -- or the board cannot be
         read -- does the harness ask the agent. ``turn`` issues that status
-        turn -- on the api transport a re-POST of the same stateful
-        ``conversation`` so the agent keeps its context and can carry the
-        card's result back, on the inject transport a further message on the
-        same conversation -- and returns the parsed reply with its session
+        turn -- on the inject transport a further message on the same
+        conversation, so the agent keeps its context and can carry the card's
+        result back -- and returns the parsed reply with its session
         id; ``reset`` respawns the transport's tunnel between failed turns,
         and ``local_port`` is the port that tunnel serves, whose kubectl
         stderr (:func:`_pf_log_path`) the transport-failure messages quote.
@@ -9674,11 +9227,7 @@ class KubeAgentsHarness(AgentHarness):
 
         The workers' token counts land under ``tokens["workers"]`` in the
         record's buckets, per profile and summed, or ``None`` when no session
-        could be billed. On the api transport they are added into the run's
-        top-level buckets later, in :meth:`_execute`, after the front door's
-        session row is read (:func:`_fold_worker_tokens` says why the order
-        matters). On the inject transport only their total is added, into the
-        run's ``total`` (:func:`_fold_worker_total`); the other top-level
+        could be billed. Only their total is added, into the run's ``total`` (:func:`_fold_worker_total`); the other top-level
         buckets stay the front door's (:func:`_inject_tokens`).
         """
         _append_delivered(result, observed, awaited)

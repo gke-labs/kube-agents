@@ -27,8 +27,8 @@ the harness already relies on for artifacts and session stores:
 
 Best effort in the same sense as the artifact read-back: a pod that cannot
 be reached or a store that cannot be opened returns ``None`` for that read,
-and the caller decides what to do without it. The api transport spends a
-status turn. The inject one retries a read three times; if the first read of
+and the caller decides what to do without it. The inject transport retries a
+read three times; if the first read of
 a wait never succeeds it falls back to the reply with a line on the record's
 errors, and if a later one never does the repetition is infrastructure. A
 wrong reading is
@@ -261,6 +261,17 @@ def call_text(value):
     return value[:MAX_CALL_TEXT]
 
 
+def clip_arg(value):
+    # One argument of a call, held to MAX_CALL_TEXT like the raw text and the
+    # result: a string is clipped where it stands, anything else whose JSON
+    # runs past the bound becomes that JSON clipped, and the rest is kept.
+    if isinstance(value, str):
+        return value[:MAX_CALL_TEXT]
+    if value is None or len(json.dumps(value)) <= MAX_CALL_TEXT:
+        return value
+    return call_text(value)
+
+
 def read_calls(rows):
     # The session's calls under CALLS_WANTED, in order, with their results.
     sys.path.insert(0, HERMES_ROOT)
@@ -290,7 +301,9 @@ def read_calls(rows):
                     args = json.loads(raw) if isinstance(raw, str) else raw
                 except ValueError:
                     args = None
-                if not isinstance(args, dict):
+                if isinstance(args, dict):
+                    args = {key: clip_arg(value) for key, value in args.items()}
+                else:
                     args = {"raw": call_text(raw)}
                 call = {"name": name, "args": args, "result": None, "refused": False}
                 calls.append(call)

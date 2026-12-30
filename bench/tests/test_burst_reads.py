@@ -131,8 +131,8 @@ def test_stamps_are_utc_with_a_z():
 # --- the harness's run ------------------------------------------------------
 
 
-def test_the_api_transport_refuses_a_burst_reads_ask(monkeypatch):
-    monkeypatch.setenv("AGENT_TRANSPORT", "api")
+def test_another_transport_refuses_a_burst_reads_ask(monkeypatch):
+    monkeypatch.setenv("AGENT_TRANSPORT", "console")
     got = harness.KubeAgentsHarness()._execute(f"{DIRECTIVE}\n{ASK}")
     assert DIRECTIVE in " ".join(got.errors)
 

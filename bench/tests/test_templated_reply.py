@@ -290,8 +290,8 @@ def test_only_empty_captures_say_so():
 # ── Wiring ──────────────────────────────────────────────────────────────────
 
 
-def test_the_api_transport_refuses_the_replay(monkeypatch):
-    monkeypatch.setenv("AGENT_TRANSPORT", "api")
+def test_another_transport_refuses_the_replay(monkeypatch):
+    monkeypatch.setenv("AGENT_TRANSPORT", "console")
     got = harness.KubeAgentsHarness()._execute(PROMPT)
     assert f"{DIRECTIVE} needs AGENT_TRANSPORT=inject" in " ".join(got.errors)
 

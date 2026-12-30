@@ -276,7 +276,7 @@ def test_the_cancel_goes_once_a_card_is_on_the_board_while_the_task_works(card_w
 
 
 def test_the_card_wait_ignores_the_lanes_transport(card_wait, monkeypatch):
-    monkeypatch.setenv("AGENT_TRANSPORT", "api")
+    monkeypatch.setenv("AGENT_TRANSPORT", "console")
     _, door, _ = card_wait(["working"], [["a2a-x"]])
     assert door.cancels == 1
 

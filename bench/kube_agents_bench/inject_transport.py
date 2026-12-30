@@ -205,8 +205,8 @@ DEFAULT_AUTHOR = "devops-bench"
 
 # How a run, a case and a repetition are joined into the conversation key and
 # the backend message id: ``<run>/<case>/<rep>``. The run id is minted fresh
-# per invocation and never pinned from the environment (the api path's
-# ``AGENT_CONVERSATION_ID`` is not honoured here), so the key is fresh per
+# per invocation and never pinned from the environment
+# (``AGENT_CONVERSATION_ID``, a card-wake replay's, is not honoured here), so the key is fresh per
 # case and repetition -- the gateway keeps a session record per conversation,
 # and a shared key would have each task inherit the previous one's context or
 # land as a steer on it -- and the message id is unique per invocation, which

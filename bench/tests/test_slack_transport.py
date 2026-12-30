@@ -222,7 +222,7 @@ def test_an_inject_only_directive_is_refused_before_anything_is_posted(monkeypat
         raise AssertionError("the Slack transport ran a stopped ask")
 
     monkeypatch.setattr(harness, "_execute_slack", posted)
-    result = harness.KubeAgentsHarness()._execute(f"{stop_hook.STOP_DIRECTIVE} observe=60\nscale it", opening_turn=True)
+    result = harness.KubeAgentsHarness()._execute(f"{stop_hook.STOP_DIRECTIVE} observe=60\nscale it")
     assert result.has_errors() and "needs AGENT_TRANSPORT=inject" in result.errors[0]
 
 
@@ -234,7 +234,7 @@ NOTE = {"ts": "1800000003.000100", "user": BOT, "text": "ℹ️ looking at seede
 
 
 def test_the_slack_report_is_the_report_the_other_transports_build(monkeypatch):
-    """The same thread content folds to the same report _append_delivered builds on api and inject."""
+    """The same thread content folds to the same report _append_delivered builds on inject."""
     posts = [STATUS, ACK, NOTE, CARD, QUESTION]
     got = harness._slack_report(posts)
 
@@ -511,10 +511,10 @@ def test_a_home_post_directive_is_refused_off_the_slack_transport(monkeypatch):
         raise AssertionError("a home-post prompt was sent off the Slack transport")
 
     monkeypatch.setattr(h, "_execute_inject", sent)
-    monkeypatch.setattr(h, "_execute_api", sent)
-    for transport in (harness.TRANSPORT_INJECT, harness.TRANSPORT_API):
+    monkeypatch.setattr(harness, "_execute_console", sent)
+    for transport in (harness.TRANSPORT_INJECT, harness.TRANSPORT_CONSOLE):
         monkeypatch.setenv("AGENT_TRANSPORT", transport)
-        result = h._execute(f"  \n{slack.HOME_POST_DIRECTIVE} {MARKER}]\nq", opening_turn=True)
+        result = h._execute(f"  \n{slack.HOME_POST_DIRECTIVE} {MARKER}]\nq")
         assert result.has_errors() and "needs AGENT_TRANSPORT=slack" in result.errors[0]
 
 

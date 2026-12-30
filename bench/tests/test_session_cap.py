@@ -223,8 +223,8 @@ def test_the_wait_ends_at_its_deadline():
 # --- the harness's run ------------------------------------------------------
 
 
-def test_the_api_transport_refuses_a_session_cap_ask(monkeypatch):
-    monkeypatch.setenv("AGENT_TRANSPORT", "api")
+def test_another_transport_refuses_a_session_cap_ask(monkeypatch):
+    monkeypatch.setenv("AGENT_TRANSPORT", "console")
     got = harness.KubeAgentsHarness()._execute(f"{DIRECTIVE}\n{ASK}")
     assert DIRECTIVE in " ".join(got.errors)
 
@@ -574,7 +574,7 @@ def test_the_session_cap_path_uses_the_shared_tunnel(monkeypatch, fake_tasks):
 # --- a directive the harness does not know ---------------------------------
 
 
-@pytest.mark.parametrize("transport", ["inject", "api"])
+@pytest.mark.parametrize("transport", ["inject", "console"])
 def test_an_unknown_directive_is_infrastructure_and_sends_nothing(monkeypatch, transport):
     """A case newer than the grader running it (a pull request is graded with
     its base commit's bench/) must not have its directive sent to the agent as

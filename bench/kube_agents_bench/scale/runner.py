@@ -221,9 +221,8 @@ class Runner:
         self.churner: fixtures.Churner | None = None
         # What the latest watcher check found; replaced at each check, so a record carries only its own.
         self.watch_errors: list[str] = []
-        # The door the prompts take: see the transport property. The relay serves the legacy api door alone.
+        # The door the prompts take: see the transport property.
         self._transport: str | None = None
-        self.relay_port = 0
         # The fleet values of the level applied last, so a level that keeps them skips the settle.
         self.applied_fleet: dict[str, float] | None = None
         # The latest trigger_soak's operation and start, until every job it started has finished.
@@ -615,7 +614,7 @@ class Runner:
         started_iso = _now_iso()
         LOG.info("run %s %s=%s #%s", op.name, spec.factor, spec.level, spec.run)
         if op.kind == "prompt":
-            env = operations.agent_env(self.install.context, self.install.namespace, self.relay_port, self.transport)
+            env = operations.agent_env(self.install.context, self.install.namespace, self.transport)
             outcome = operations.run_prompts(op, env, int(values["concurrent"]), self.cluster_names(count)[0])
         elif op.kind == "soak":
             outcome = operations.soak(op.window_seconds)
@@ -734,12 +733,7 @@ class Runner:
             operations.preflight_transport(self.install.context, self.install.namespace, self.transport)
         awaiting: list[tuple[float, records.Record]] = []
         stopped = False
-        relay = operations.Relay(self.install.context, self.install.namespace) \
-            if self.transport == operations.API_TRANSPORT else None
         try:
-            if relay:
-                relay.start()
-                self.relay_port = relay.port
             for (factor, level), group in itertools.groupby(todo, key=lambda s: (s.factor, s.level)):
                 try:
                     values = self.apply_level(factor, level)
@@ -774,8 +768,6 @@ class Runner:
                     self.backfill_peaks(skip={pending.key for _, pending in awaiting})
         finally:
             self.stop_churn()
-            if relay:
-                relay.stop()
             self.flush_peaks(awaiting, wait=True)
         return not stopped
 
@@ -1084,7 +1076,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.dry_run and args.command != "run":
         parser.error("--dry-run applies to run only")
-    # SIGTERM ends the run like Ctrl-C does, so the churner, the relay and pending peaks are cleaned up.
+    # SIGTERM ends the run like Ctrl-C does, so the churner and pending peaks are cleaned up.
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(TERMINATED_EXIT_CODE))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     plan = load_plan(args.config, validate_target=args.command != "plan")

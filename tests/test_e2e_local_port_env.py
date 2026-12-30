@@ -1,8 +1,8 @@
 """Unit tests for the agent-tunnel local port in tests/e2e/conftest.py.
 
 bench and this suite both reached for AGENT_LOCAL_PORT and meant different
-things by it (#971, finding 7): bench defaults it to a fixed 8642 and dials the
-URL it builds from the number, while this suite defaults it to 0 because a fixed
+things by it (#971, finding 7): bench defaulted it to a fixed 8642 and dialed the
+URL it built from the number (until its api transport was removed, #10236), while this suite defaults it to 0 because a fixed
 port turns a listener left behind by an earlier run into "address already in
 use". The mitigation was a warning in tests/e2e/.env.example telling the reader
 not to set it to 0; the suite now reads E2E_AGENT_LOCAL_PORT instead, and the

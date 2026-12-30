@@ -322,9 +322,6 @@ readonly EVAL_GRADING_STARTED_WRITE_FAILED_EXIT=1
 readonly EVAL_INJECT_TRANSPORT="inject"
 readonly EVAL_INJECT_TOKEN_SECRET_SUFFIX="-a2a-inject"
 readonly EVAL_INJECT_TOKEN_SECRET_KEY="token"
-# The agent's own Secret and the key of its API token.
-readonly EVAL_AGENT_TOKEN_SECRET="platform-agent-secrets"
-readonly EVAL_AGENT_TOKEN_SECRET_KEY="API_SERVER_KEY"
 # How many times section 4 tries the read of a Secret, and the wait between two
 # tries. A connection error to the API server is a failure of the read, not a
 # state of the install, and the run has built and deployed the install by then.
@@ -339,11 +336,9 @@ readonly EVAL_SECRET_READ_RETRY_SECONDS=5
 # through the door.
 readonly EVAL_A2A_DOOR_TOKEN_SECRET_SUFFIX="-a2a-door"
 readonly EVAL_A2A_DOOR_TOKEN_SECRET_KEY="token"
-# The inject door's port-forward is per unit for the same reason the agent
-# API's is (run_one_unit): the harness reads AGENT_INJECT_LOCAL_PORT for it,
-# not AGENT_LOCAL_PORT, and its default (28099) would put every unit of the
-# fan-out on one listener that the first unit to finish tears down. The base
-# sits clear of the API range (28642 + seq) for any matrix this job runs.
+# The inject door's port-forward is per unit (run_one_unit): the harness reads
+# AGENT_INJECT_LOCAL_PORT for it, and its default (28099) would put every unit
+# of the fan-out on one listener that the first unit to finish tears down.
 readonly EVAL_INJECT_LOCAL_PORT_BASE=29099
 
 # stop_model_calls_on_cancel (beside the TERM trap): the job types whose
@@ -3841,7 +3836,7 @@ export TF_VAR_prow_build_id="${BUILD_ID:-}"
 export TF_VAR_prow_pull_number="${PULL_NUMBER:-}"
 
 # 4. Token & Model Configuration
-# Dynamically fetches API_SERVER_KEY from GKE secret and locks down the agent model
+# Reads the doors' tokens from their Secrets and locks down the agent model
 
 # read_secret_data SECRET KEY [KUBECTL_FLAG...]: the encoded .data.KEY of SECRET
 # in TARGET_NAMESPACE, on stdout. A read that fails is tried again, with the
@@ -3871,22 +3866,11 @@ secret_read_failed() {
   exit 1
 }
 
-# No --ignore-not-found here: an absent Secret must stay the end of the run, and
-# with the flag it is a read with no value, which goes on with an empty token.
-
-PLATFORM_AGENT_TOKEN_DATA="$(read_secret_data "${EVAL_AGENT_TOKEN_SECRET}" "${EVAL_AGENT_TOKEN_SECRET_KEY}")" \
-  || secret_read_failed "${EVAL_AGENT_TOKEN_SECRET}" "${EVAL_AGENT_TOKEN_SECRET_KEY}"
-PLATFORM_AGENT_TOKEN="$(printf '%s' "${PLATFORM_AGENT_TOKEN_DATA}" | base64 --decode)"
-export PLATFORM_AGENT_TOKEN
 # The deploy armed the inject door and declared the bridge; the matrix goes
-# through the door. The agent token above is still fetched for the api
-# transport's remaining users (AGENT_TRANSPORT=api runs, the scale and
-# sized-fleet runs), none of which the matrix runs; the bench's card-wake
-# replay, its last reader here, sends its turns from inside the agent pod
-# (#10235). The token and the unit's api port (AGENT_LOCAL_PORT) go in the
-# pull request that removes the api transport, and with them this run's last
-# call on the door #9209 retires (#10236). Everything about the door the harness needs beyond these two
-# it derives from AGENT_SERVICE_NAME and AGENT_NAMESPACE, exported above.
+# through the door. The bench's card-wake replay sends its turns from inside
+# the agent pod (#10235), so the run reads no agent API key (#10236).
+# Everything about the door the harness needs beyond the token and the
+# transport it derives from AGENT_SERVICE_NAME and AGENT_NAMESPACE, exported above.
 EVAL_INJECT_TOKEN_SECRET="${AGENT_SERVICE_NAME}${EVAL_INJECT_TOKEN_SECRET_SUFFIX}"
 # --ignore-not-found: an absent Secret is then a read that succeeded with no
 # value, so "missing or empty" below is never the message for a failed read.
@@ -6997,8 +6981,6 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   # the process that spawned it and its atexit teardown would drop a shared
   # listener under every sibling mid-conversation. On its own port, each
   # unit owns its own tunnel and keeps the harness's stale-tunnel recycling.
-  export AGENT_LOCAL_PORT=$((28642 + seq))
-  # The inject door's tunnel, the same way; inert on the api transport.
   export AGENT_INJECT_LOCAL_PORT=$((EVAL_INJECT_LOCAL_PORT_BASE + seq))
   # The A2A door's tunnel, the same way: a door ask runs in the parallel
   # phase, so a shared default (28098) would put its siblings on one

@@ -126,8 +126,8 @@
 #         PROJECT_ID=<project> BENCH_FLEET_KUBECONFIG_DIR=<dir> hack/fleet-kubeconfigs.sh
 #       with FLEET_READONLY_SA set to the fleet's reader, or, on a fleet only
 #       you use, FLEET_ALLOW_RUNNER_CREDENTIAL=1 (the header of that script).
-#     - The bench port-forwards to the gateway (the inject door, its default
-#       transport, or the agent API with AGENT_TRANSPORT=api), and a
+#     - The bench port-forwards to the gateway (the inject door, its
+#       transport), and a
 #       port-forward to a pod under gVisor fails ("opening turn failed in transport"). If the
 #       PlatformAgent sets spec.deployment.availability.runtimeClassName,
 #       remove it for the runs and put it back after them.

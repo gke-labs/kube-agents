@@ -258,27 +258,13 @@ def test_a_rate_limited_failure_is_a_429_not_a_failed_prompt():
     assert outcome.response_seconds == []
 
 
-def test_agent_env_on_the_api_door_clears_the_inject_door(monkeypatch):
-    reads = []
-    monkeypatch.setattr(operations.kube, "kubectl", lambda *a, **k: reads.append(a) or "dG9rZW4=")
-    env = operations.agent_env("ctx", "ns", 12345, operations.API_TRANSPORT)
-    assert env["AGENT_TRANSPORT"] == "api" and env["AGENT_INJECT_TOKEN"] == ""
-    assert env["PLATFORM_AGENT_TOKEN"] == "token"
-    assert reads[0][3] == operations.AGENT_TOKEN_SOURCE_NAME
-    # The relay on 12345 is the caller's own listener, which the harness rides
-    # only when AGENT_URL names it; on AGENT_LOCAL_PORT it would be refused.
-    assert env["AGENT_URL"] == "http://127.0.0.1:12345"
-    assert "AGENT_LOCAL_PORT" not in env
-
-
-def test_agent_env_defaults_to_the_inject_door_and_clears_the_api_door(monkeypatch):
+def test_agent_env_takes_the_inject_door(monkeypatch):
     reads = []
     monkeypatch.setattr(operations.kube, "kubectl", lambda *a, **k: reads.append(a) or "dG9rZW4=")
     env = operations.agent_env("ctx", "ns")
     assert env["AGENT_TRANSPORT"] == "inject" and env["AGENT_INJECT_TOKEN"] == "token"
-    # The harness's own port-forward to the gateway: no caller listener, no API door key.
+    # The harness's own port-forward to the gateway: no caller listener.
     assert env["AGENT_INJECT_URL"] == env["AGENT_INJECT_SERVICE"] == ""
-    assert env["AGENT_URL"] == env["PLATFORM_AGENT_TOKEN"] == ""
     assert env["AGENT_CLUSTER_CONTEXT"] == "ctx" and env["AGENT_NAMESPACE"] == "ns"
     [read] = reads
     assert read[:6] == ("ctx", "get", "secret", "platform-agent-a2a-inject", "-n", "ns")
@@ -291,21 +277,26 @@ def test_agent_env_refuses_an_install_without_the_inject_door(monkeypatch, store
     with pytest.raises(kube.CommandError) as raised:
         operations.agent_env("ctx", "ns")
     message = str(raised.value)
-    assert "A2A_INJECT_BACKEND=true" in message and "SCALE_AGENT_TRANSPORT=api" in message
+    assert "A2A_INJECT_BACKEND=true" in message and "hack/sized_fleet.py install" in message
 
 
 def test_the_inject_token_names_are_the_harness_s(monkeypatch):
     from kube_agents_bench import harness
     assert operations.INJECT_TOKEN_SOURCE_NAME == harness._DEFAULT_AGENT_SERVICE_NAME + harness._INJECT_TOKEN_SECRET_SUFFIX
     assert operations.INJECT_TOKEN_FIELD == harness._INJECT_TOKEN_SECRET_KEY
-    assert (operations.INJECT_TRANSPORT, operations.API_TRANSPORT) == (harness.TRANSPORT_INJECT, harness.TRANSPORT_API)
+    assert operations.INJECT_TRANSPORT == harness.TRANSPORT_INJECT
     assert operations.INJECT_PORT_ENV in {name for name, _, _ in harness._TOKEN_PORTS}
 
 
-@pytest.mark.parametrize(("value", "expected"), [(None, "inject"), ("", "inject"), ("inject", "inject"), ("api", "api")])
-def test_the_transport_is_inject_unless_api_is_named(value, expected):
+@pytest.mark.parametrize("value", [None, "", "inject"])
+def test_the_transport_is_inject(value):
     environ = {} if value is None else {operations.TRANSPORT_SELECT_ENV: value}
-    assert operations.agent_transport(environ) == expected
+    assert operations.agent_transport(environ) == "inject"
+
+
+def test_the_removed_api_door_is_refused_and_says_so():
+    with pytest.raises(ValueError, match=r"SCALE_AGENT_TRANSPORT='api': expected one of inject \(the api door was removed, #10236\)"):
+        operations.agent_transport({operations.TRANSPORT_SELECT_ENV: "api"})
 
 
 def test_a_transport_that_is_neither_door_is_refused():
@@ -321,8 +312,6 @@ def test_each_inject_prompt_process_gets_a_port_of_its_own(monkeypatch):
     workers = operations.worker_envs(env, 3)
     assert [worker["AGENT_INJECT_LOCAL_PORT"] for worker in workers] == ["40001", "40002", "40003"]
     assert "AGENT_INJECT_LOCAL_PORT" not in env
-    api = {"AGENT_TRANSPORT": "api", "AGENT_URL": "http://127.0.0.1:1"}
-    assert all(worker is api for worker in operations.worker_envs(api, 2))
 
 
 def test_too_few_distinct_ports_is_an_error_not_a_shared_port(monkeypatch):
@@ -331,13 +320,11 @@ def test_too_few_distinct_ports_is_an_error_not_a_shared_port(monkeypatch):
         operations.worker_envs({"AGENT_TRANSPORT": "inject"}, 2)
 
 
-def test_the_preflight_reads_the_inject_token_once_and_skips_the_api_door(monkeypatch):
+def test_the_preflight_reads_the_inject_token_once(monkeypatch):
     reads = []
     monkeypatch.setattr(operations.kube, "kubectl", lambda *a, **k: reads.append(a) or "")
     with pytest.raises(kube.CommandError, match="A2A_INJECT_BACKEND=true"):
         operations.preflight_transport("ctx", "ns", "inject")
-    assert len(reads) == 1
-    operations.preflight_transport("ctx", "ns", "api")
     assert len(reads) == 1
 
 
@@ -649,21 +636,6 @@ def test_reclassify_counts_unfinished_prompts_and_trusts_failed_ones(tmp_path):
     # A prompt answered without its operation measures none of its cost; a completed one stays in.
     assert {"memory_peak_bytes", "cpu_peak_cores", "tokens_input"} <= set(by[1]["excluded_from"])
     assert by[2]["excluded_from"] == []
-
-
-def test_a_relay_that_dies_at_start_removes_its_kubeconfig(monkeypatch):
-    monkeypatch.setattr(operations.kube, "kubectl", lambda *a, **k: "apiVersion: v1\n")
-    monkeypatch.setattr(operations.time, "sleep", lambda s: None)
-
-    class Dead:
-        def poll(self):
-            return 1
-
-    monkeypatch.setattr(operations.subprocess, "Popen", lambda *a, **k: Dead())
-    relay = operations.Relay("ctx", "ns")
-    with pytest.raises(kube.CommandError):
-        relay.start()
-    assert not relay.kubeconfig.exists()
 
 
 def test_the_nats_wait_survives_the_moment_the_pod_does_not_exist(monkeypatch):
@@ -1142,43 +1114,10 @@ def test_a_level_that_cannot_be_applied_stops_the_run(monkeypatch, tmp_path):
     monkeypatch.setattr(run, "apply_level", apply_level)
     monkeypatch.setattr(run, "backfill_peaks", lambda *a, **k: None)
     monkeypatch.setattr(run, "pending", lambda specs: specs)
-    monkeypatch.setattr(runner.operations.Relay, "start", lambda self: None)
-    monkeypatch.setattr(runner.operations.Relay, "stop", lambda self: None)
     monkeypatch.setattr(runner.operations, "preflight_transport", lambda *a: None)
     assert run.run([s for s in plan.matrix() if s.factor == "clusters"], force=False) is False
     # The 8-cluster level, which would delete the clusters the 16-cluster level holds, never starts.
     assert applied == [16]
-
-
-@pytest.mark.parametrize(("transport", "relayed"), [(None, False), ("api", True)])
-def test_the_relay_runs_only_for_the_api_door(monkeypatch, tmp_path, transport, relayed):
-    if transport:
-        monkeypatch.setenv("SCALE_AGENT_TRANSPORT", transport)
-    else:
-        monkeypatch.delenv("SCALE_AGENT_TRANSPORT", raising=False)
-    plan = load_plan(PHASE3, environ=ENV)
-    run = runner.Runner(plan, tmp_path / "data.json")
-    assert run.transport == (transport or "inject")
-    seen = []
-
-    class FakeRelay:
-        port = 4321
-
-        def __init__(self, context, namespace):
-            seen.append("made")
-
-        def start(self):
-            seen.append("start")
-
-        def stop(self):
-            seen.append("stop")
-    monkeypatch.setattr(runner.operations, "Relay", FakeRelay)
-    monkeypatch.setattr(runner.operations, "preflight_transport", lambda *a: None)
-    monkeypatch.setattr(run, "apply_level", lambda factor, level: (_ for _ in ()).throw(kube.CommandError("stop")))
-    monkeypatch.setattr(run, "backfill_peaks", lambda *a, **k: None)
-    monkeypatch.setattr(run, "pending", lambda specs: specs)
-    run.run([s for s in plan.matrix() if s.factor == "clusters"], force=False)
-    assert seen == (["made", "start", "stop"] if relayed else [])
 
 
 def test_a_bad_transport_stops_a_run_but_not_a_teardown_or_reclassify(monkeypatch, tmp_path):
@@ -1423,8 +1362,6 @@ def test_a_triggered_window_writes_its_job_metrics_at_once(monkeypatch, tmp_path
     monkeypatch.setattr(run, "drain_jobs", lambda op, since: None)
     monkeypatch.setattr(run, "flush_peaks", lambda awaiting, wait: [])
     monkeypatch.setattr(runner.operations, "job_seconds", lambda *a: {"stall-watch": 418.5})
-    monkeypatch.setattr(runner.operations.Relay, "start", lambda self: None)
-    monkeypatch.setattr(runner.operations.Relay, "stop", lambda self: None)
     assert run.run([spec], force=False) is True
     [stored] = records.load(tmp_path / "data.json")["records"]
     assert {m["name"]: m["value"] for m in stored["metrics"]} == {"jobs_completed": 1.0, "job_seconds": 418.5}
