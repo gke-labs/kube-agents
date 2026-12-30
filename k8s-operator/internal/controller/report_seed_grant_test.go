@@ -1360,8 +1360,8 @@ func TestReportSeedGrantFailsAPodStuckPending(t *testing.T) {
 	f.r.nowFn = func() time.Time { return created.Add(reportSeedHashPendingLimit + time.Second) }
 	f.pass()
 	f.wantNoGrantRecorded(reportSeedReasonHashFailed)
-	if f.hashPod() != nil || f.hashPolicy() != nil {
-		t.Error("the stuck pod or its policy was left behind")
+	if f.hashPod() != nil || f.hashPolicy() != nil || f.clone() != nil {
+		t.Error("the stuck pod, its policy or the clone was left behind")
 	}
 }
 
@@ -1491,8 +1491,17 @@ func TestReportSeedGrantPlacesThePodInTheSandboxZone(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.pass()
-		if pod := f.hashPod(); pod == nil || pod.Spec.Affinity != nil {
+		pod := f.hashPod()
+		if pod == nil || pod.Spec.Affinity != nil {
 			t.Fatalf("want a hash pod with no affinity, got %+v", pod)
+		}
+		// Unplaced, it may sit Pending where the clone can't be made: the
+		// pending limit still ends the request, and the clone goes with it.
+		f.r.nowFn = func() time.Time { return pod.CreationTimestamp.Add(reportSeedHashPendingLimit + time.Second) }
+		f.pass()
+		f.wantNoGrantRecorded(reportSeedReasonHashFailed)
+		if f.clone() != nil || f.hashPod() != nil || f.hashPolicy() != nil {
+			t.Error("the clone, pod or policy outlived the pending limit")
 		}
 	})
 	t.Run("node gone", func(t *testing.T) {
