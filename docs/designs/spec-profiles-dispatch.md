@@ -417,7 +417,13 @@ leave open:
   mints for the pod that accepted, before the lease record is written (contract addendum 8, #3889).
   `taskCredential` (audience `nats`) is the password of the worker's task connection.
   `proxyToken` (audience `credential-proxy`) carries the cluster the verifier checked at
-  admission. When an unattended trigger submitted the
+  admission. A batch script child's confirm (#9950) leaves `proxyToken` empty and carries
+  `proxyTokens` instead: one single-cluster credential-proxy token per member, in member order,
+  each tagged with its cluster. It is never set beside `proxyToken` and holds at most
+  `lib.BatchTargetsMax` tokens. If any member's mint fails, the confirm fails as a single mint
+  failure does. A worker that reads only `proxyToken` runs no batch script, so it fails closed.
+  The worker's side is under "Script-run tasks" below.
+  When an unattended trigger submitted the
   task, `proxyToken` also carries that `trigger` (`{name, origin, stream, script}`), which the verifier
   found equal to the grant's at admission (added 11/11, #4685). The submission's run claims
   (`requester`, `interactive`, `scheduledRun` in the authority block's `runClaims` object, which the
@@ -532,7 +538,11 @@ leave open:
   child submission whose authority block names a `childScript` runs that script at `read`, on its own
   Job, which needs per-tier Job templates. Admission refuses it beside a trigger, at another tier,
   without a cluster or without a Job runner, and copies it into the credential-proxy credential only
-  when the verifier's answer says it compared it with the grant's. The dispatcher resolves the script from the config
+  when the verifier's answer says it compared it with the grant's. A batch script child (#9950) is
+  still read, still on a Job, and asks for no change. Each member is held to the parent's scope and
+  asked of the verifier separately, and one refused member refuses the whole batch. The permit
+  cache never reuses a single target's permit for a batch, or a batch's permit for another member
+  order. The dispatcher resolves the script from the config
   snapshot it admitted the task on, and the confirm carries `script` (`{name, path, timeoutSeconds}`).
   Only the dispatcher may publish on a dispatch subject (`TestOnlyTheDispatcherPublishesAConfirm`). The
   one-shot worker runs the script in place of the harness when all of these hold:
@@ -561,7 +571,9 @@ leave open:
   connection may do is the callout's grant to the helpers profile's unattended-tier pods. A script run on
   a scriptsOnly profile with delegates on also gets `A2A_DELEGATE_SOCKET` and `KA_DELEGATE_TARGETS_FILE`
   when it isn't a delegated child: the socket it asks for script children through, and the targets
-  file it reads them from ([the script's delegate socket](profile-worker-hooks.md)). Any script run,
+  file it reads them from ([the script's delegate socket](profile-worker-hooks.md)). A batch script
+  child (#9950) gets neither, and no `CREDENTIAL_PROXY_TASK_TOKEN_FILE`; it gets
+  `KA_BATCH_TARGETS_FILE` (below). Any script run,
   a delegated child included, whose task carries a `scheduleSettings` part also gets
   `KA_SCHEDULE_SETTINGS_FILE`: its built-in row's install settings, which the gateway copies from the
   run's root row (#10787) ([the script's settings file](profile-worker-hooks.md)). (A model
@@ -586,6 +598,20 @@ leave open:
   children's `childResult` and `delegationRefused` messages there go to its open wait. A child's end
   with no open wait for it is dropped and logged, and other messages there are refused. An abandon kills it and publishes nothing, since the dispatcher writes that terminal. A
   SIGTERM ends it as `worker-evicted`.
+
+  A batch script child's worker verifies each `proxyTokens` entry as it verifies a single script
+  credential, and holds each to its own member's cluster, in the order the task's `targets` name
+  them. It writes each member's token to a file of its own beside the task token, mode 0400, and
+  names them in `KA_BATCH_TARGETS_FILE`, in member order:
+  `{"v":1,"targets":[{project, location, cluster, token_file, start_namespace?}]}`. The files are
+  cleared when each task starts and again when it ends. A confirm whose `proxyTokens` break their
+  shape (beside `proxyToken`, past `lib.BatchTargetsMax`, a cluster twice, or a field missing) fails the dispatch
+  message's validation and is dropped. One with no `script`, or whose tokens don't match the
+  members, or on a worker with no task-token directory, is refused as `script-refused`, and nothing
+  runs. So is a task whose parameters name `targets` but whose confirm carries no `proxyTokens`,
+  with a `script` or without one: it never runs as a model turn. A
+  batch takes no kube-proxy loopback task: a script reads through the broker's shims, and its reads carry
+  no session key, since its environment carries neither `KUBE_PROXY_URL` nor a `HERMES_*` id.
 
 - **Write refusals.** A model-turn task's worker stops at the first write refusal the broker
   marked definitive, and reads no tool output to find it. The broker marks its 403 body
@@ -736,7 +762,10 @@ leave open:
   supervisor beside the gateway. The codes are
   `tier-not-allowed`, `tier-withdrawn` (queued at a tier its profile now drains, #3659),
   `no-worker` (an unattended task with no runner, under Job mode below),
-  `change-needs-job` (a confirmed change whose tier has no Job runner), `verifier-refused`, `parameters-invalid`,
+  `change-needs-job` (a confirmed change whose tier has no Job runner), `verifier-refused`, `parameters-invalid`
+  (including a batch's targets on a task with no child script, on a batch that asks for a
+  change, on a pinned profile, past `lib.BatchTargetsMax`, with a cluster twice or a member that is
+  not a full cluster, or whose first member is not the parameters' cluster),
   `queue-timeout`, `script-not-allowed` (the trigger or the child script names a script its profile's `spec.scripts`
   doesn't list, or one where the profile has no Job mode for it: an unattended tier for a trigger's,
   #5622, or the `read` tier on a cluster target for a child script's, #8282), `scripts-only` (the submission names no

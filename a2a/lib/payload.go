@@ -542,6 +542,80 @@ type TaskParameters struct {
 	// dispatcher from before the field ignores it, and the run keeps the
 	// profile's cap. A child task carries none: it keeps its own profile's.
 	MaxTurns int32 `json:"maxTurns,omitempty"`
+	// Targets are a batch script child's member clusters (#9950): set only
+	// for a script child that reads more than its one cluster, in the order
+	// the parent sent them, each read on a single-cluster credential of its
+	// own. The first member is the cluster the parameters name, so the
+	// task's single target stays its first member and never widens. Absent
+	// is no batch, and every other task carries none; a reader from before
+	// the field ignores it and sees the one cluster in the parameters.
+	Targets []TaskTarget `json:"targets,omitempty"`
+}
+
+// BatchTargetsMax bounds a batch script child's members (Targets) and the
+// per-member credential-proxy tokens its confirm carries (ProxyTokens). The
+// wire validators (ValidateTaskTargets, DispatchMessage.Validate) read it,
+// and the dispatcher's admission holds a batch to it through
+// TaskParametersOf; the gateway will read it too when it sends batches, so
+// the sender and the readers share one bound.
+const BatchTargetsMax = 12
+
+// TaskTarget is one member cluster of a batch script child (#9950). Project,
+// location and cluster are each one task-parameter token, held to the same
+// bounds as the parameters themselves (ValidateTaskParameters), since the
+// dispatcher joins them into a verifier resource path the same way.
+// StartNamespace, when set, is a DNS-1123 label: where the script starts
+// reading that cluster, a hint for the script and nothing the credential
+// carries.
+type TaskTarget struct {
+	Project        string `json:"project"`
+	Location       string `json:"location"`
+	Cluster        string `json:"cluster"`
+	StartNamespace string `json:"startNamespace,omitempty"`
+}
+
+// taskTargetNamespaceMaxLen is a DNS-1123 label's length bound, the most a
+// Kubernetes namespace name can be.
+const taskTargetNamespaceMaxLen = 63
+
+// taskTargetNamespace is a DNS-1123 label, the shape of a namespace name.
+var taskTargetNamespace = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+
+// ValidateTaskTargets reports the first way a batch's members break their
+// bounds, or nil: 1 to BatchTargetsMax members (the caller treats none as no
+// batch), each a full cluster of task-parameter tokens with a DNS-1123
+// start namespace or none, and no cluster named twice, since two tokens for
+// one cluster would let a script read it twice under one task's count.
+func ValidateTaskTargets(ts []TaskTarget) error {
+	if len(ts) == 0 {
+		return errors.New("task targets: the list is empty")
+	}
+	if len(ts) > BatchTargetsMax {
+		return fmt.Errorf("task targets: %d, at most %d", len(ts), BatchTargetsMax)
+	}
+	seen := make(map[TaskTarget]bool, len(ts))
+	for i, t := range ts {
+		for _, f := range []struct{ name, value string }{{"project", t.Project}, {"location", t.Location}, {"cluster", t.Cluster}} {
+			if !validTaskParameterValue(f.value) {
+				return fmt.Errorf("task target %d: the %s is not one token (a letter or digit, then letters, digits, . _ : -) of at most %d characters", i+1, f.name, TaskParameterValueMaxLen)
+			}
+		}
+		if ns := t.StartNamespace; ns != "" && (len(ns) > taskTargetNamespaceMaxLen || !taskTargetNamespace.MatchString(ns)) {
+			return fmt.Errorf("task target %d: the start namespace is not a DNS-1123 label of at most %d characters", i+1, taskTargetNamespaceMaxLen)
+		}
+		key := TaskTarget{Project: t.Project, Location: t.Location, Cluster: t.Cluster}
+		if seen[key] {
+			return fmt.Errorf("task target %d: cluster %s/%s/%s is named twice", i+1, t.Project, t.Location, t.Cluster)
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
+// validTaskParameterValue is one task-parameter value token within its
+// length bound: the test ValidateTaskParameters applies to each value.
+func validTaskParameterValue(v string) bool {
+	return len(v) <= TaskParameterValueMaxLen && taskParameterValue.MatchString(v)
 }
 
 // The bounds ValidateTaskParameters holds a parameter set to. A name is a
@@ -575,7 +649,7 @@ func ValidateTaskParameters(params map[string]string) error {
 		if !TaskParameterNameRE.MatchString(name) {
 			return fmt.Errorf("task parameter name %q is not a lower-case identifier of at most 63 characters", name)
 		}
-		if len(value) > TaskParameterValueMaxLen || !taskParameterValue.MatchString(value) {
+		if !validTaskParameterValue(value) {
 			return fmt.Errorf("task parameter %s: the value is not one token (a letter or digit, then letters, digits, . _ : -) of at most %d characters", name, TaskParameterValueMaxLen)
 		}
 	}
@@ -603,6 +677,13 @@ func TaskParametersPart(p TaskParameters) (Part, error) {
 	}
 	if err := validateTaskMaxTurns(p.MaxTurns); err != nil {
 		return Part{}, err
+	}
+	// No members is no batch: omitempty writes an empty list as absent,
+	// which is how every task that isn't a batch reads.
+	if len(p.Targets) > 0 {
+		if err := ValidateTaskTargets(p.Targets); err != nil {
+			return Part{}, err
+		}
 	}
 	if p.Parameters == nil {
 		p.Parameters = map[string]string{}
@@ -644,6 +725,14 @@ func TaskParametersOf(parts []Part) (TaskParameters, bool, error) {
 		}
 		if err := validateTaskMaxTurns(tp.MaxTurns); err != nil {
 			return TaskParameters{}, true, err
+		}
+		// Absent (or null) is no batch. A list that is present but empty
+		// is no writer's (TaskParametersPart omits it), so it is a broken
+		// part, refused rather than read as a task with no members.
+		if tp.Targets != nil {
+			if err := ValidateTaskTargets(tp.Targets); err != nil {
+				return TaskParameters{}, true, err
+			}
 		}
 		found = &tp
 	}

@@ -434,6 +434,9 @@ type held struct {
 	// taskCredential and proxyToken are the confirm's task credentials, when
 	// the dispatcher holds a task-signing key (addendum 8).
 	taskCredential, proxyToken string
+	// proxyTokens is a batch script child's per-member cluster credentials
+	// (batch.go), in place of proxyToken.
+	proxyTokens []lib.DispatchProxyToken
 	// script is the confirm's helper script for a script-run task (#5622),
 	// nil for a model task.
 	script *lib.DispatchScript
@@ -583,7 +586,7 @@ func (w *profileWorker) loop(ctx context.Context) error {
 					continue
 				}
 				cur.running, acceptTimer = true, nil
-				cur.taskCredential, cur.proxyToken, cur.script = m.TaskCredential, m.ProxyToken, m.Script
+				cur.taskCredential, cur.proxyToken, cur.proxyTokens, cur.script = m.TaskCredential, m.ProxyToken, m.ProxyTokens, m.Script
 				taskDone = w.start(ctx, cur)
 
 			case lib.DispatchAbandon:
@@ -775,6 +778,9 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 		cfg.AnswerOpensWith = w.persona.AnswerOpensWith
 	}
 	removeToken := w.writeTaskToken(h.proxyToken, cfg.Logger)
+	// Cleared now and at the task's end, whatever the task is: no batch
+	// file outlives its task, and none from an earlier one is read.
+	removeBatch := w.clearBatchFiles()
 	endKubeProxy := w.beginKubeProxyTask(&cfg, h)
 	removeRefusals := w.makeWriteRefusalFile(&cfg)
 	removeActiveSkill := w.makeActiveSkillFile(&cfg)
@@ -789,6 +795,14 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 		// refused too.
 		from, script, err := scriptMarker(h)
 		switch {
+		case len(h.proxyTokens) > 0:
+			plan.scriptRefusal = "the confirm carries a batch's per-member cluster credentials but no script, and only a script reads a batch"
+			cfg.Logger.Warn("refusing a model turn for a confirm carrying per-member cluster credentials")
+		case namesBatchTargets(h.origin):
+			// A batch's members are a script child's to read; a model turn
+			// would read only the one cluster its credential names.
+			plan.scriptRefusal = "the task names a batch's members, and only a script reads a batch"
+			cfg.Logger.Warn("refusing a model turn for a task naming a batch's members")
 		case err != nil:
 			plan.scriptRefusal = "the submission's authority block can't be read (" + err.Error() + "), so the task may be a script's, and a script task never runs as a model turn"
 			cfg.Logger.Warn("refusing a model turn for a task whose authority block can't be read", "err", err)
@@ -824,6 +838,7 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 		// leftover process still holds ends here.
 		endKubeProxy()
 		removeToken()
+		removeBatch()
 		removeRefusals()
 		removeActiveSkill()
 		closeTaskBus()
@@ -922,9 +937,11 @@ func (w *profileWorker) writeTaskToken(token string, log *slog.Logger) func() {
 // credential the confirm carried, and points the task's harness at the
 // loopback in place of the pod's kube-proxy, with the task's target cluster
 // as the context a bare kubectl reads. It returns what ends the task there.
-// Without a loopback it does nothing.
+// Without a loopback it does nothing, and for a batch neither: a batch's
+// script reads through the credential proxy's shims, one member's token at
+// a time (batch.go), and the loopback holds one cluster.
 func (w *profileWorker) beginKubeProxyTask(cfg *Config, h *held) func() {
-	if w.kubeProxy == nil {
+	if w.kubeProxy == nil || len(h.proxyTokens) > 0 {
 		return func() {}
 	}
 	env := cfg.HarnessEnv
@@ -1175,8 +1192,26 @@ func (w *profileWorker) prepareScript(h *held, taskDeadline time.Duration) (*scr
 	if err != nil {
 		return nil, "the worker's task-signing keys are malformed: " + err.Error()
 	}
-	if err := verifyScriptCredential(h.proxyToken, keys, time.Now(), h.offer.TaskID, w.cfg.PodName, sc.Name); err != nil {
-		return nil, err.Error()
+	batchFile := ""
+	if len(h.proxyTokens) > 0 {
+		var refusal string
+		if batchFile, refusal = w.prepareBatch(h, keys, time.Now()); refusal != "" {
+			return nil, refusal
+		}
+	} else {
+		// A task naming a batch's members that arrives with one credential
+		// (a dispatcher that predates batches mints member 1's alone) is
+		// refused, not run on its first member.
+		targets, err := taskTargets(h.origin)
+		if err != nil {
+			return nil, "the task's parameters can't be read: " + err.Error()
+		}
+		if len(targets) > 0 {
+			return nil, "the task names a batch's members but the confirm carries no per-member credentials"
+		}
+		if err := verifyScriptCredential(h.proxyToken, keys, time.Now(), h.offer.TaskID, w.cfg.PodName, sc.Name); err != nil {
+			return nil, err.Error()
+		}
 	}
 	path, err := w.pw.scriptCheck.resolve(sc.Path)
 	if err != nil {
@@ -1187,11 +1222,14 @@ func (w *profileWorker) prepareScript(h *held, taskDeadline time.Duration) (*scr
 		return nil, err.Error()
 	}
 	env = append(env, scriptBusEnv(*sc, w.cfg, w.pw.Tier, os.Getenv)...)
+	if batchFile != "" {
+		env = batchScriptEnv(env, batchFile)
+	}
 	timeout := min(time.Duration(sc.TimeoutSeconds)*time.Second, taskDeadline)
 	if timeout <= 0 {
 		return nil, "no time is left in the task's deadline to run the script"
 	}
-	return &scriptRun{name: sc.Name, path: path, env: env, timeout: timeout, end: time.Now().Add(taskDeadline)}, ""
+	return &scriptRun{name: sc.Name, path: path, env: env, timeout: timeout, end: time.Now().Add(taskDeadline), batch: batchFile != ""}, ""
 }
 
 // serveReadiness answers /readyz with 200 once the worker is listening, and

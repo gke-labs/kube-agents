@@ -171,8 +171,9 @@ type DispatchMessage struct {
 	// worker runs no task. TaskCredential (audience nats) is what the
 	// worker presents on its task connection to the bus. ProxyToken
 	// (audience credential-proxy) confines the task to the cluster the
-	// dispatcher checked at admission. A task that names no cluster gets
-	// none, except an unattended task a trigger started, which gets a report
+	// dispatcher checked at admission, except a batch script child, which
+	// gets ProxyTokens. A task that names no cluster gets none, except an
+	// unattended task a trigger started, which gets a report
 	// credential with no target that the broker holds to the audit-report
 	// routes (#5619), and a top-level interactive turn whose run claims the
 	// verifier checked, which gets a claims-only credential with no target,
@@ -186,6 +187,14 @@ type DispatchMessage struct {
 	// past the configured maximum lifetime.
 	TaskCredential string `json:"taskCredential,omitempty"`
 	ProxyToken     string `json:"proxyToken,omitempty"`
+	// ProxyTokens are a batch script child's credential-proxy tokens
+	// (#9950): one per member cluster (TaskParameters.Targets), in member
+	// order, each a single-cluster token exactly like ProxyToken's. A
+	// confirm only. A batch confirm leaves ProxyToken empty, so a worker
+	// from before the field, which reads ProxyToken alone, has no proxy
+	// credential and runs no script: it fails closed. The two are never
+	// both set.
+	ProxyTokens []DispatchProxyToken `json:"proxyTokens,omitempty"`
 	// Script is the helper script a script-run task runs (#5622): the entry
 	// of the profile's spec.scripts the task's trigger names, resolved at
 	// admission from the dispatch config the dispatcher checked it against.
@@ -202,6 +211,9 @@ func (m DispatchMessage) Validate() error {
 	}
 	if m.Type != DispatchConfirm && (m.TaskCredential != "" || m.ProxyToken != "") {
 		return fmt.Errorf("dispatch %s: task credentials ride on a confirm only", m.Type)
+	}
+	if err := m.validateProxyTokens(); err != nil {
+		return err
 	}
 	if m.Script != nil {
 		if m.Type != DispatchConfirm {
@@ -232,6 +244,45 @@ func (m DispatchMessage) Validate() error {
 		}
 	default:
 		return fmt.Errorf("dispatch message type %q is not %s, %s or %s", m.Type, DispatchOffer, DispatchConfirm, DispatchAbandon)
+	}
+	return nil
+}
+
+// DispatchProxyToken is one batch member's credential-proxy token
+// (#9950): the member cluster it is confined to, named so the worker can
+// match each token to the member it reads, and the token itself.
+type DispatchProxyToken struct {
+	Project  string `json:"project"`
+	Location string `json:"location"`
+	Cluster  string `json:"cluster"`
+	Token    string `json:"token"`
+}
+
+// validateProxyTokens holds ProxyTokens to their shape: a confirm only,
+// never beside ProxyToken (a worker would not know which one confines it),
+// at most BatchTargetsMax, every field set, and no cluster twice.
+func (m DispatchMessage) validateProxyTokens() error {
+	if len(m.ProxyTokens) == 0 {
+		return nil
+	}
+	switch {
+	case m.Type != DispatchConfirm:
+		return fmt.Errorf("dispatch %s: task credentials ride on a confirm only", m.Type)
+	case m.ProxyToken != "":
+		return errors.New("dispatch confirm: a confirm carries a proxy token or per-member proxy tokens, not both")
+	case len(m.ProxyTokens) > BatchTargetsMax:
+		return fmt.Errorf("dispatch confirm: %d proxy tokens, at most %d", len(m.ProxyTokens), BatchTargetsMax)
+	}
+	seen := make(map[[3]string]bool, len(m.ProxyTokens))
+	for i, t := range m.ProxyTokens {
+		if t.Project == "" || t.Location == "" || t.Cluster == "" || t.Token == "" {
+			return fmt.Errorf("dispatch confirm: proxy token %d is missing its project, location, cluster or token", i+1)
+		}
+		key := [3]string{t.Project, t.Location, t.Cluster}
+		if seen[key] {
+			return fmt.Errorf("dispatch confirm: proxy token %d names cluster %s/%s/%s twice", i+1, t.Project, t.Location, t.Cluster)
+		}
+		seen[key] = true
 	}
 	return nil
 }
