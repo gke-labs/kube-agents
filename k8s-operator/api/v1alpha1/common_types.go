@@ -918,6 +918,22 @@ type EventWatcherSpec struct {
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	AlertExclude []EventWatcherAlertExcludeRule `json:"alertExclude,omitempty"`
+
+	// CapacityMetricsEnabled opts into polling Cloud Monitoring for sustained
+	// GKE ComputeClass unable_to_provision pending-pod metrics through the
+	// credential proxy's Monitoring route. Defaults to false when omitted.
+	//
+	// Enabling this requires a credential proxy image whose policy admits the
+	// Monitoring timeSeries read route and roles/monitoring.viewer on the
+	// broker's Google service account. Installs running the legacy
+	// stockout-investigator plugin should keep this false so the two paths do
+	// not compete.
+	//
+	// Like alertExclude, a change takes effect without rolling the gateway pod:
+	// the operator writes ccc-watch.json into the event-watcher ConfigMap and
+	// the watcher re-reads it on each poll tick.
+	// +optional
+	CapacityMetricsEnabled *bool `json:"capacityMetricsEnabled,omitempty"`
 }
 
 // EventWatcherAlertExcludeRule is one alertExclude entry. Every part is
@@ -3838,9 +3854,10 @@ type BusMigrationStatus struct {
 
 	// PhaseDeadline is a deadline the current phase has of its own, shorter
 	// than Deadline, which applies as well: the one to three leg's
-	// Converting phase has 15 minutes to get three servers Ready, since the
-	// bus is write-frozen and its only copy is on the staging claim while it
-	// waits. Unset in every other phase.
+	// Converting phase has 15 minutes to get three servers Ready and into
+	// one JetStream meta group, since the bus is write-frozen and its only
+	// copy is on the staging claim while it waits. Unset in every other
+	// phase.
 	// +optional
 	PhaseDeadline *metav1.Time `json:"phaseDeadline,omitempty"`
 
@@ -4464,6 +4481,40 @@ type AgentUsageStatus struct {
 	// +optional
 	FleetMaxClusterPods *int64 `json:"fleetMaxClusterPods,omitempty"`
 
+	// PRsScannedForMemoryTotal is the cumulative count of pull requests fetched
+	// from a forge for decision-memory scanning (such as historical bootstrap
+	// harvests). Read every five minutes from the credential broker's
+	// kubeagents_decision_memory_prs_scanned_total counter and kept monotonic
+	// across pod, process and operator restarts, like ToolExecutionsTotal.
+	// Does not move LastActiveTime or LastHumanActiveTime. Absent while the
+	// served CRD predates it.
+	// +optional
+	PRsScannedForMemoryTotal int64 `json:"prsScannedForMemoryTotal,omitempty"`
+
+	// RepositoriesCount is the number of distinct configured repositories in
+	// spec.integration.repositories (or 1 when the deprecated
+	// spec.integration.github.gitRepo field names a repository, 0 when none are
+	// configured). Resolved on every reconcile with zero network calls and
+	// written by the Ready status update when it changes. A 0 is a reading.
+	// Absent while the served CRD predates it.
+	// +optional
+	RepositoriesCount *int64 `json:"repositoriesCount,omitempty"`
+
+	// SizingTier mirrors status.effectiveSizingTier ("small", "medium", or
+	// "fleet") inside status.usage so telemetry readers that inspect
+	// status.usage see the active resolved sizing tier alongside fleet and
+	// repository scale. Empty before the first reconcile pass that resolves
+	// sizing, and absent while the served CRD predates it.
+	// +optional
+	SizingTier string `json:"sizingTier,omitempty"`
+
+	// SizingCappedByQuota reports whether the SizingCappedByQuota condition is
+	// currently True on this PlatformAgent, mirrored beside SizingTier for
+	// status.usage readers. Absent before sizing is resolved and while the
+	// served CRD predates it.
+	// +optional
+	SizingCappedByQuota *bool `json:"sizingCappedByQuota,omitempty"`
+
 	// ActiveInterfaces lists the communication channels the spec enables, sorted:
 	// "dashboard" unless spec.harness.hermes.dashboardEnabled is false, and
 	// "googlechat", "slack" and "teams" for each spec.integration entry whose
@@ -4478,7 +4529,7 @@ type AgentUsageStatus struct {
 	// LastActiveTime is the time of the last poll in which a counter above
 	// moved: a brokered command ran or was refused, a proposal was opened, a
 	// chat message reached the gateway, or an event was accepted for triage;
-	// BrokerFailuresTotal, ChatTurnsErroredTotal, BackgroundTasksGaveUpTotal,
+	// BrokerFailuresTotal, PRsScannedForMemoryTotal, ChatTurnsErroredTotal, BackgroundTasksGaveUpTotal,
 	// NegativeFeedbackTotal, PositiveFeedbackTotal, the two autonomous
 	// feedback totals and the three inference totals (InputTokensTotal,
 	// OutputTokensTotal, SpendMicrosUSDTotal) alone leave it where it was,

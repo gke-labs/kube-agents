@@ -88,8 +88,8 @@ type PlatformAgentSpec struct {
 	// profile and its place in fleet answers and audits, and nothing restarts:
 	// the operator renders the hold into the <name>-hold ConfigMap, which no
 	// pod-template hash covers, the kubelet syncs the mounted file (usually
-	// within a minute or two), and both components re-read it on the next
-	// request. Like an exclusion it is checked when a request starts: a watch, a
+	// within a minute or two), and the credential broker, kube-proxy, and event
+	// watcher re-read it on the next request or poll. Like an exclusion it is checked when a request starts: a watch, a
 	// followed log, or an exec, attach, port-forward or proxy stream opened before the
 	// hold reached them keeps running until it ends. The installer does not
 	// carry it: an upgrade keeps the live value.
@@ -115,6 +115,23 @@ type PlatformAgentSpec struct {
 	// repositories (role project).
 	// +optional
 	ProjectPlanner *ProjectPlannerSpec `json:"projectPlanner,omitempty"`
+
+	// PlatformPersona puts the interim platform persona profile on the reader
+	// list of the audit-report store.
+	// +optional
+	PlatformPersona *PlatformPersonaSpec `json:"platformPersona,omitempty"`
+}
+
+// PlatformPersonaSpec names the install's interim platform persona profile.
+// The operator adds the name to the credential broker's reader list of the
+// audit-report store. With no name, the list is the one every install renders.
+type PlatformPersonaSpec struct {
+	// Profile is the AgentProfile's name. The only name it takes is
+	// platform-persona. Empty means no entry.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^$|^platform-persona$`
+	// +optional
+	Profile string `json:"profile,omitempty"`
 }
 
 // ProjectPlannerSpec names the install's project planner profile. The operator

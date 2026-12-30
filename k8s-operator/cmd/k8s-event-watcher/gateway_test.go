@@ -17,7 +17,6 @@ package main
 import (
 	"context"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -37,18 +37,9 @@ import (
 // realMainStopAfter bounds a test that runs realMain until a log line.
 const realMainStopAfter = 5 * time.Second
 
-// refusingURL returns a loopback URL nothing listens on, and the listener's
-// address so a test can bind it later.
-func refusingURL(t *testing.T) (string, string) {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	addr := ln.Addr().String()
-	ln.Close()
-	return "http://" + addr, addr
-}
+// refusingURL is a loopback URL nothing listens on. Port 1 is outside the
+// ephemeral range, so no listener in this or another test can be given it.
+const refusingURL = "http://127.0.0.1:1"
 
 // writeKubeconfig writes a kubeconfig that parses and points at server.
 func writeKubeconfig(t *testing.T, server string) string {
@@ -109,24 +100,27 @@ func TestWaitForGateway_AnyHTTPAnswerIsReady(t *testing.T) {
 }
 
 func TestWaitForGateway_WaitsUntilTheGatewayBinds(t *testing.T) {
-	url, addr := refusingURL(t)
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			return
+	var probes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if probes.Add(1) <= 3 {
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = conn.Close()
+			}
 		}
-		_ = http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	}()
+	}))
+	defer srv.Close()
 
-	if !waitForGateway(context.Background(), url, 5*time.Second, 10*time.Millisecond) {
-		t.Fatal("waitForGateway = false for a gateway that binds after 100ms; want true")
+	if !waitForGateway(context.Background(), srv.URL, 5*time.Second, 10*time.Millisecond) {
+		t.Fatal("waitForGateway = false for a gateway that starts answering after probe failures; want true")
+	}
+	if probes.Load() < 4 {
+		t.Fatalf("probes = %d; want at least 4", probes.Load())
 	}
 }
 
 func TestWaitForGateway_GivesUpAtTheLimit(t *testing.T) {
 	logs := captureLog(t)
-	url, _ := refusingURL(t)
+	url := refusingURL
 	start := time.Now()
 	if waitForGateway(context.Background(), url, 50*time.Millisecond, 10*time.Millisecond) {
 		t.Fatal("waitForGateway = true with nothing listening; want false")
@@ -142,7 +136,7 @@ func TestWaitForGateway_GivesUpAtTheLimit(t *testing.T) {
 }
 
 func TestWaitForGateway_StopsOnShutdown(t *testing.T) {
-	url, _ := refusingURL(t)
+	url := refusingURL
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(50*time.Millisecond, cancel)
 	start := time.Now()
@@ -212,8 +206,6 @@ func TestParseFlags_GatewayDefaults(t *testing.T) {
 func TestRealMain_HoldsTheInformersUntilTheGatewayWaitEnds(t *testing.T) {
 	logs := captureLog(t)
 	t.Setenv("WATCHER_TEST_TOKEN", "token")
-	url, _ := refusingURL(t)
-	_, metricsAddr := refusingURL(t)
 	const wait = time.Second
 
 	sigtermWhenLogged(t, logs, "starting: preflight")
@@ -221,10 +213,14 @@ func TestRealMain_HoldsTheInformersUntilTheGatewayWaitEnds(t *testing.T) {
 	go func() {
 		waitForLog(logs, "waiting up to")
 		body := ""
-		if resp, err := http.Get("http://" + metricsAddr + "/metrics"); err == nil {
-			b, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			body = string(b)
+		if _, after, ok := strings.Cut(logs.String(), "/metrics listening on "); ok {
+			if fields := strings.Fields(after); len(fields) > 0 {
+				if resp, err := http.Get("http://" + fields[0] + "/metrics"); err == nil {
+					b, _ := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					body = string(b)
+				}
+			}
 		}
 		scraped <- body
 	}()
@@ -232,7 +228,7 @@ func TestRealMain_HoldsTheInformersUntilTheGatewayWaitEnds(t *testing.T) {
 	err := realMain([]string{
 		"--daemon-url", "http://127.0.0.1:1", "--token-env", "WATCHER_TEST_TOKEN", "--owner", "watcher",
 		"--kubeconfig", writeKubeconfig(t, "http://127.0.0.1:1"), "--cluster-name", "x",
-		"--gateway-url", url, "--gateway-wait", wait.String(), "--metrics-addr", metricsAddr,
+		"--gateway-url", refusingURL, "--gateway-wait", wait.String(), "--metrics-addr", "127.0.0.1:0",
 	})
 	if err != nil {
 		t.Fatalf("realMain: %v", err)
@@ -267,7 +263,7 @@ func TestRealMain_AnUnbuildableWatchSetDoesNotWaitForTheGateway(t *testing.T) {
 	if err := os.WriteFile(badKubeconfig, []byte("not: [a kubeconfig"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	url, _ := refusingURL(t)
+	url := refusingURL
 	const wait = 2 * time.Second
 
 	start := time.Now()
@@ -287,7 +283,7 @@ func TestRealMain_AnUnbuildableWatchSetDoesNotWaitForTheGateway(t *testing.T) {
 // --dry-run makes no daemon call, so there is no triage turn to wait for.
 func TestRealMain_DryRunDoesNotWaitForTheGateway(t *testing.T) {
 	logs := captureLog(t)
-	url, _ := refusingURL(t)
+	url := refusingURL
 	sigtermWhenLogged(t, logs, "starting: preflight")
 
 	start := time.Now()

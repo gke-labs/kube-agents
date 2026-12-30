@@ -55,14 +55,14 @@ func TestFindingsListenerEnvIsReserved(t *testing.T) {
 	for _, name := range findingsListenerEnvNames {
 		agent.Spec.Deployment.Env = append(agent.Spec.Deployment.Env, corev1.EnvVar{Name: name, Value: fromTheCR})
 	}
-	if len(agent.Spec.Deployment.Env) != 5 {
-		t.Fatalf("findingsListenerEnvNames has %d names, want the switch, the subject, the prefix and the two keys", len(agent.Spec.Deployment.Env))
+	if len(agent.Spec.Deployment.Env) != 6 {
+		t.Fatalf("findingsListenerEnvNames has %d names, want the switch, the subject, the prefix and the three keys", len(agent.Spec.Deployment.Env))
 	}
 	reserved := map[string]bool{}
 	for _, name := range findingsListenerEnvNames {
 		reserved[name] = true
 	}
-	for _, name := range []string{"FINDINGS_LISTENER_API_KEY", "FINDINGS_LISTENER_EVENTS_API_KEY"} {
+	for _, name := range []string{"FINDINGS_LISTENER_API_KEY", "FINDINGS_LISTENER_EVENTS_API_KEY", "FINDINGS_LISTENER_RECORD_INSERT_API_KEY"} {
 		if !reserved[name] {
 			t.Errorf("%s is not reserved", name)
 		}
