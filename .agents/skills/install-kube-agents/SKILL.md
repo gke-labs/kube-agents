@@ -50,7 +50,7 @@ Several exits (the service-account ownership check, input validation, a missing 
 `--dry-run`, the GitHub App PEM import) write no report and leave an earlier run's in place.
 
 Resolve the latest stable release tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases)
-(e.g. `0.4.0`; a GitLab install needs `0.9.0` or later, a Bitbucket install `0.29.0` or later) first, and substitute it for `<RELEASE_VERSION>` in every command you run or hand
+(a tag has no `v` prefix; a GitLab install needs `0.9.0` or later, a Bitbucket install `0.29.0` or later) first, and substitute it for `<RELEASE_VERSION>` in every command you run or hand
 over; never leave the placeholder unrendered.
 
 ### Stage 1: Detect and interview
