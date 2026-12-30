@@ -240,9 +240,12 @@ def identity_in_map(configmaps: dict[str, Any], name: str) -> bool:
 
 
 def gateway_container(deployment: dict[str, Any]) -> dict[str, Any] | None:
+    """``agent-api-auth`` in the gateway Deployment. The operator renders it as a native
+    sidecar, under ``initContainers`` (``asNativeSidecar`` in
+    ``k8s-operator/internal/controller/platformagent_manifests.go``); both lists are searched."""
     spec = ((deployment.get("spec") or {}).get("template") or {}).get("spec") or {}
-    for container in spec.get("containers") or []:
-        if container.get("name") == GATEWAY_CONTAINER:
+    for container in [*(spec.get("initContainers") or []), *(spec.get("containers") or [])]:
+        if isinstance(container, dict) and container.get("name") == GATEWAY_CONTAINER:
             return container
     return None
 
