@@ -570,6 +570,30 @@ the list plans and applies none of it. Adding a new pool project to the list is 
 its pool steps, reviewed like any fixture change; a dev fleet passes
 `-var 'post_merge_sync_projects=["<project>"]'`.
 
+## The standing RolloutSequence, per project
+
+`rollout-sequence.tf` gives a project a fleet resource and one RolloutSequence, `seeded-train`,
+for a project listed in `var.rollout_sequence_projects` and for no other. It's the fixture of
+`upgrades-readiness-rollout-sequence-precheck` (#3798, #11122). The sequence has three stages on
+the project itself: the canary and rest selectors on `upgrade_stage`, then a catch-all. It has no
+members and starts nothing, so a worker's `gcloud container fleet rolloutsequences list` answers
+`existing 1; plan blocked`, the line the case pins.
+
+The list defaults to the pool, the same projects as `post_merge_sync_projects`, so the scheduled
+reconcile creates both resources on every pool project on its next pass after a merge: the merge is
+the apply. A listed project needs `gkehub.googleapis.com` enabled and the reconciler holding
+`roles/gkehub.editor`, which every pool project has. A dev fleet passes
+`-var 'rollout_sequence_projects=["<project>"]'`. The hourly pool-state scan reads both back
+(`rollout_sequence` in `scripts/verify_ci_pool_project.py`) and warns on a project with no fleet,
+or with `seeded-train` missing or not these stages. Both resources are create-only:
+
+- `deletion_policy = "PREVENT"`;
+- no `reconcile-allow.json` entry lets a plan delete or replace either one.
+
+A project that already holds a fleet or a sequence made by hand is imported, never replaced. A host
+project holds one sequence at most, so the create fails with "already exists" and the reconcile
+names the project.
+
 ## The one fixture a reconciler writes
 
 `seeded-post-merge` on `seeded-a` is the one namespace with a second writer, on a project listed

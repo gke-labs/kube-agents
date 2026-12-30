@@ -206,6 +206,10 @@ CHECK_DRIFT_INGRESS = "drift_audit_ingress"
 # either is a warning: neither check fails.
 CHECK_POOL_INSTALL_RECONCILE = "pool_install_reconcile"
 CHECK_POOL_INSTALL_MARKER = "pool_install_marker"
+# The rollout-sequence precheck case's fixture (bench/tf/fleet/rollout-sequence.tf):
+# the fleet resource and the standing RolloutSequence seeded-train. Every
+# finding is a warning: the check never fails.
+CHECK_ROLLOUT_SEQUENCE = "rollout_sequence"
 CHECK_IDS = (
     CHECK_CODEBASE_MAPPING,
     CHECK_PROJECT_AND_APIS,
@@ -228,6 +232,7 @@ CHECK_IDS = (
     CHECK_DRIFT_INGRESS,
     CHECK_POOL_INSTALL_RECONCILE,
     CHECK_POOL_INSTALL_MARKER,
+    CHECK_ROLLOUT_SEQUENCE,
 )
 # What a run without --checks does: every check but the KMS half of the
 # minter check, which CHECK_TOKEN_MINTER covers. The one definition, read by
@@ -270,6 +275,7 @@ CHECK_DISPLAY_NAMES = {
     CHECK_DRIFT_INGRESS: "Drift Audit Ingress",
     CHECK_POOL_INSTALL_RECONCILE: "Pool Install Reconciler Roles",
     CHECK_POOL_INSTALL_MARKER: "Pool Install Reconcile Marker",
+    CHECK_ROLLOUT_SEQUENCE: "Rollout Sequence Fixture",
     CHECK_POST_MERGE_SYNC: "Post-merge Sync Deploy Key & Seeds",
     CHECK_TOKEN_MINTER: "Token Minter KMS & GSA",
     CHECK_TOKEN_MINTER_KMS: "Token Minter KMS & GSA",
@@ -313,7 +319,9 @@ GCP_CHECKS = (frozenset(CHECK_IDS) - {CHECK_CODEBASE_MAPPING, CHECK_GITOPS_DEFAU
 # IAM policy (securityReviewer). The marker check is out: its read is one
 # object in the state bucket, which the scan's identity (bucketViewer) cannot
 # read, so it is a hand-run check for now.
-POOL_STATE_CHECKS = (CHECK_PROJECT_AND_APIS, CHECK_IAM, CHECK_ARTIFACT_REGISTRY, CHECK_GKE_AND_STATE, CHECK_FORGE_PIECES, CHECK_GITOPS_DEFAULT_BRANCH, CHECK_GEMINI_KEY, CHECK_TOKEN_MINTER_KMS, CHECK_DRIFT_INGRESS, CHECK_POOL_INSTALL_RECONCILE)
+# The rollout-sequence fixture is in: its two reads are the fleet's get and
+# the sequence list, which gkehub.viewer carries (GCLOUD_SURFACE_READ_ROLES).
+POOL_STATE_CHECKS = (CHECK_PROJECT_AND_APIS, CHECK_IAM, CHECK_ARTIFACT_REGISTRY, CHECK_GKE_AND_STATE, CHECK_FORGE_PIECES, CHECK_GITOPS_DEFAULT_BRANCH, CHECK_GEMINI_KEY, CHECK_TOKEN_MINTER_KMS, CHECK_DRIFT_INGRESS, CHECK_POOL_INSTALL_RECONCILE, CHECK_ROLLOUT_SEQUENCE)
 # --report's document (docs/ci-health.md, "The pool-state scan").
 REPORT_SCHEMA_VERSION = 1
 REPORT_STATUS_PASS = "pass"
@@ -1337,6 +1345,9 @@ POOL_STATE_READER_ROLES = {
     # without them those scan as unchecked (the VM identity still reads).
     "roles/compute.networkViewer",
     "roles/dns.reader",
+    # CHECK_ROLLOUT_SEQUENCE reads the fleet resource and its rollout
+    # sequences (gkehub.fleet.get, gkehub.rolloutsequences.list).
+    "roles/gkehub.viewer",
 }
 
 # Each gcloud surface the checks read, and the roles above that read it. The
@@ -1356,7 +1367,9 @@ GCLOUD_SURFACE_READ_ROLES = {
     "artifacts": ("roles/artifactregistry.reader",),
     "auth": (),
     "compute": ("roles/compute.networkViewer",),
-    "container": ("roles/container.clusterViewer",),
+    # `container fleet` is the GKE Hub API under the same surface:
+    # check_rollout_sequence's fleet get and sequence list, gkehub.viewer's.
+    "container": ("roles/container.clusterViewer", "roles/gkehub.viewer"),
     "dns": ("roles/dns.reader",),
     "iam": ("roles/iam.securityReviewer",),
     "kms": ("roles/cloudkms.viewer",),
@@ -1549,6 +1562,24 @@ POOL_INSTALL_MARKER_SCHEMA_KEY = "schema_version"
 POOL_INSTALL_MARKER_SCHEMA_VERSION = 1
 FINDING_POOL_INSTALL_MARKER_MISSING = "pool-install/marker/missing"
 FINDING_POOL_INSTALL_MARKER_BEHIND = "pool-install/marker/behind"
+# The rollout-sequence fixture (bench/tf/fleet/rollout-sequence.tf), kept equal
+# to the stack by scripts/test_verify_ci_pool_project.py: the sequence's id and
+# its stages' selectors in order, the last stage a catch-all with none.
+ROLLOUT_SEQUENCE_ID = "seeded-train"
+ROLLOUT_SEQUENCE_SELECTORS = (
+    "resource.labels.upgrade_stage=='seeded-regular-canary'",
+    "resource.labels.upgrade_stage=='seeded-regular-rest'",
+    None,
+)
+FINDING_ROLLOUT_FLEET_MISSING = "rollout-sequence/fleet/missing"
+# Missing, or present with other stages: either way the case's read answers
+# something other than the line it pins.
+FINDING_ROLLOUT_SEQUENCE_WRONG = "rollout-sequence/seeded-train/wrong"
+REPAIR_ROLLOUT_SEQUENCE = (
+    "the next pass of hack/fleet_reconcile.py creates it on a project listed in "
+    "rollout_sequence_projects; one made by hand is imported, never replaced (bench/tf/fleet/README.md)"
+)
+ROLLOUT_ERR_EXCERPT = 200
 REPAIR_POOL_INSTALL_MARKER = "the next pass of hack/pool_install_reconcile.py writes it; a project it refuses or fails is named in the job's report (docs/ci-pool-projects.md section 6.4)"
 POOL_INSTALL_ERR_EXCERPT = 200
 
@@ -5605,6 +5636,67 @@ def check_pool_install_marker(project_id: str, now: Optional[float] = None) -> C
     return CheckResult(name, True, "Marker current", details, warnings, findings, read=True)
 
 
+def check_rollout_sequence(project_id: str) -> CheckResult:
+    """The rollout-sequence precheck case's fixture on this project: a fleet
+    resource, and the RolloutSequence ROLLOUT_SEQUENCE_ID with the stages
+    ROLLOUT_SEQUENCE_SELECTORS names, in order.
+
+    Every finding is a warning and the check passes: no case on the blocking
+    roster reads the fixture, and a project between a merge and the
+    reconcile pass that applies it has neither piece. A fleet is missing only
+    on the API's NOT_FOUND; any other failed read leaves the check unread.
+    """
+    name = CHECK_DISPLAY_NAMES[CHECK_ROLLOUT_SEQUENCE]
+    details: List[str] = []
+    warnings: List[str] = []
+    findings: List[Finding] = []
+
+    def unread(what: str, err: str) -> CheckResult:
+        reason = _unread_reason(err) or (err or "").strip()[:ROLLOUT_ERR_EXCERPT] or "gcloud printed nothing usable"
+        warnings.append(Unread(f"Could not read {project_id}'s {what}, so the rollout-sequence fixture was not checked: {reason}"))
+        return CheckResult(name, True, "Not checked", details, warnings, findings, read=False)
+
+    def warn(finding_id: str, observed: str) -> None:
+        warnings.append(observed)
+        findings.append(Finding(finding_id, observed, REPAIR_ROLLOUT_SEQUENCE))
+
+    rc, _, err = run_cmd(["gcloud", "container", "fleet", "describe", f"--project={project_id}", "--format=json"])
+    if rc != 0:
+        if "NOT_FOUND" not in (err or "") or f"projects/{project_id}/locations/global/fleets/default" not in err:
+            return unread("fleet resource", err)
+        warn(FINDING_ROLLOUT_FLEET_MISSING, f"{project_id} has no fleet resource, so no rollout sequence can exist there")
+    else:
+        details.append(f"✓ {project_id} has a fleet resource")
+    rc, out, err = run_cmd(["gcloud", "container", "fleet", "rolloutsequences", "list", f"--project={project_id}", "--format=json"])
+    try:
+        listed = json.loads(out or "null") if rc == 0 else None
+    except ValueError:
+        listed = None
+    if not isinstance(listed, list):
+        return unread("rollout sequences", err if rc != 0 else "gcloud printed no list")
+    suffix = f"/rolloutSequences/{ROLLOUT_SEQUENCE_ID}"
+    found = [s for s in listed if isinstance(s, dict) and str(s.get("name") or "").endswith(suffix)]
+    if not found:
+        warn(FINDING_ROLLOUT_SEQUENCE_WRONG, f"{project_id} has no rollout sequence {ROLLOUT_SEQUENCE_ID}")
+    else:
+        stages = found[0].get("stages") if isinstance(found[0].get("stages"), list) else []
+        selectors = tuple(
+            ((stage.get("clusterSelector") or {}).get("labelSelector") or None) if isinstance(stage, dict) else "?"
+            for stage in stages
+        )
+        if selectors != ROLLOUT_SEQUENCE_SELECTORS:
+            warn(
+                FINDING_ROLLOUT_SEQUENCE_WRONG,
+                f"{project_id}'s rollout sequence {ROLLOUT_SEQUENCE_ID} has {len(selectors)} stage(s) with selectors "
+                f"{list(selectors)}, not the fixture's {list(ROLLOUT_SEQUENCE_SELECTORS)}",
+            )
+        else:
+            details.append(f"✓ {ROLLOUT_SEQUENCE_ID} has the fixture's {len(selectors)} stages")
+    if findings:
+        return CheckResult(name, True, f"{len(findings)} warning(s); none blocks a lease (bench/tf/fleet/rollout-sequence.tf)", details, warnings, findings, read=True)
+    return CheckResult(name, True, "Fleet and seeded-train as declared", details, warnings, findings, read=True)
+
+
 def check_post_merge_sync(project_id: str) -> CheckResult:
     """The post-merge sync's repository side: an enabled latest version of the
     deploy key's secret, the fleet reconciler's accessor grant on it, and the
@@ -6314,6 +6406,7 @@ def run_checks(
     run(CHECK_DRIFT_INGRESS, lambda: check_drift_audit_ingress(project_id))
     run(CHECK_POOL_INSTALL_RECONCILE, lambda: check_pool_install_reconcile(project_id))
     run(CHECK_POOL_INSTALL_MARKER, lambda: check_pool_install_marker(project_id))
+    run(CHECK_ROLLOUT_SEQUENCE, lambda: check_rollout_sequence(project_id))
     if CHECK_TOKEN_MINTER in wanted:
         run(CHECK_TOKEN_MINTER, lambda: check_token_minter(project_id, app_id, location, key_version=key_version))
     elif CHECK_TOKEN_MINTER_KMS in wanted:
