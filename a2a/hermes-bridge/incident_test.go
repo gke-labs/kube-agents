@@ -987,3 +987,111 @@ func TestAPI_AnApplyUnderARelayedTriageReportIsRefusedOffTheApplyList(t *testing
 		})
 	}
 }
+
+// Two a2a-triage reports in one thread whose options differ: session-kv keeps
+// the first (incidentApplyReport) and the gateway relays the newest. A colon
+// or label apply naming the first report's option is not an apply against the
+// relayed text, so the bridge checks lib.MayBeIncidentApply, reads the stored
+// home-thread a2a-triage row, and judges the reply against it (refused today
+// while a2a-triage is off lib.IncidentApplySources, rather than framing the
+// newest report as ordinary chat). An apply naming the newest report's option
+// or an ordinary question still does no store read.
+func TestAPI_AnApplyUnderARelayedTriageReportChecksTheStoredFirstReport(t *testing.T) {
+	const secondTriageReport = "## What's wrong\nCrashLoopBackOff.\n\n## What to do\n" +
+		"- **Option A (Scale the deployment to 3 replicas):** edit replicas.\n" +
+		"- **Option B (Restart the pod):** delete the stuck pod.\n"
+	key := [2]string{"C0HOME", "1712.0001"}
+	cases := []struct {
+		name          string
+		relayedSource string
+		storedSource  string
+		reply         string
+		wantReads     int
+		want          string
+	}{
+		{
+			name:          "colon apply naming stored first report",
+			relayedSource: lib.IncidentSourceTriage,
+			storedSource:  lib.IncidentSourceTriage,
+			reply:         "apply Option A: Raise the memory limit to 128Mi",
+			wantReads:     1,
+			want:          lib.IncidentApplyRefusedReply("apply Option A: Raise the memory limit to 128Mi"),
+		},
+		{
+			name:          "label apply naming stored first report",
+			relayedSource: lib.IncidentSourceTriage,
+			storedSource:  lib.IncidentSourceTriage,
+			reply:         "Raise the memory limit to 128Mi — apply Option A",
+			wantReads:     1,
+			want:          lib.IncidentApplyRefusedReply("Raise the memory limit to 128Mi — apply Option A"),
+		},
+		{
+			name:          "colon apply naming newest relayed report",
+			relayedSource: lib.IncidentSourceTriage,
+			storedSource:  lib.IncidentSourceTriage,
+			reply:         "apply Option A: Scale the deployment to 3 replicas",
+			wantReads:     0,
+			want:          lib.IncidentApplyRefusedReply("apply Option A: Scale the deployment to 3 replicas"),
+		},
+		{
+			name:          "colon apply naming neither report",
+			relayedSource: lib.IncidentSourceTriage,
+			storedSource:  lib.IncidentSourceTriage,
+			reply:         "apply Option A: Drain the node",
+			wantReads:     1,
+			want:          incidentReply(secondTriageReport, "apply Option A: Drain the node"),
+		},
+		{
+			name:          "ordinary chat under relayed report",
+			relayedSource: lib.IncidentSourceTriage,
+			storedSource:  lib.IncidentSourceTriage,
+			reply:         "what does Option A change?",
+			wantReads:     0,
+			want:          incidentReply(secondTriageReport, "what does Option A change?"),
+		},
+		{
+			name:          "stored row of another source is not acted on",
+			relayedSource: lib.IncidentSourceTriage,
+			storedSource:  lib.IncidentSourceKanbanTriage,
+			reply:         "apply Option A: Raise the memory limit to 128Mi",
+			wantReads:     1,
+			want:          incidentReply(secondTriageReport, "apply Option A: Raise the memory limit to 128Mi"),
+		},
+		{
+			name:          "relayed report of another source does not read store",
+			relayedSource: "",
+			storedSource:  lib.IncidentSourceTriage,
+			reply:         "apply Option A: Raise the memory limit to 128Mi",
+			wantReads:     0,
+			want:          incidentReply(secondTriageReport, "apply Option A: Raise the memory limit to 128Mi"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, url := startServer(t)
+			store := newIncidentStore(t, map[[2]string]string{key: incidentApplyReport})
+			store.sources = map[[2]string]string{key: tc.storedSource}
+			stub := newAPIStub(t, nil)
+			startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+			c := gatewayClient(t, url)
+			relayed, err := lib.PushedReportPart(lib.PushedReport{TaskID: "task-second", Text: secondTriageReport, IncidentSource: tc.relayedSource})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			submitParts(t, c, "task-rtr2", "ctx-rtr2", "slack:C0HOME/1712.0001", tc.reply, relayed)
+			if task := waitTerminal(t, c, "task-rtr2"); task.State != lib.StateCompleted {
+				t.Fatalf("state = %s, want completed", task.State)
+			}
+			if got := store.applied(); len(got) != 0 {
+				t.Fatalf("applies = %+v, want none", got)
+			}
+			if got := store.seen(); len(got) != tc.wantReads {
+				t.Fatalf("store reads = %d (%+v), want %d", len(got), got, tc.wantReads)
+			}
+			if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != tc.want {
+				t.Fatalf("prompt = %+v, want %q", calls, tc.want)
+			}
+		})
+	}
+}

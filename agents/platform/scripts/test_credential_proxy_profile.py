@@ -5464,6 +5464,21 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
         self.assertEqual({tool}, {audit["tool"] for audit in audits})
         return audits
 
+    def test_the_routes_are_the_route_table_entries_of_the_profile_role(self):
+        # An entry of the route table that admits the role later, with no
+        # route in ROUTES, would not fail a test of the record. Each entry of
+        # the table that admits the role takes the path of exactly one route
+        # here, read as required_roles reads the table: the first entry that
+        # matches. It holds the entries, not each route below an entry.
+        reached = sorted(
+            prefix for prefix, roles in credential_proxy.ROUTE_ROLES if credential_proxy.CALLER_ROLE_PROFILE in roles
+        )
+        covered = sorted(
+            next(prefix for prefix, _ in credential_proxy.ROUTE_ROLES if credential_proxy._route_matches(path, prefix))
+            for _, path, _, _ in self.ROUTES.values()
+        )
+        self.assertEqual(reached, covered)
+
     def test_a_credential_with_a_builtin_schedule_trigger_gives_the_six_keys(self):
         for route in self.ROUTES:
             with self.subTest(route=route):

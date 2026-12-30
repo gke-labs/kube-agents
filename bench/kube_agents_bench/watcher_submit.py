@@ -510,12 +510,24 @@ def _settle(
     # written its new template, so a rollout status read before that write
     # cannot pass on the old one.
     targets = sorted(k for k in before if install.rolling(k) and not k.startswith(PROFILES_KEY))
+    unmoved = list(targets)
+    last_error: WatcherSubmitError | None = None
     while True:
-        now = install.workloads()
-        unmoved = [k for k in targets if now.get(k, {}).get("generation") == before[k]["generation"]]
-        if not unmoved:
-            break
+        try:
+            now = install.workloads()
+        except WatcherSubmitError as exc:
+            last_error = exc
+        else:
+            last_error = None
+            unmoved = [k for k in targets if now.get(k, {}).get("generation") == before[k]["generation"]]
+            if not unmoved:
+                break
         if clock() >= deadline:
+            if last_error is not None:
+                raise WatcherSubmitError(
+                    f"could not read workloads within {SETTLE_SECONDS}s of the switch "
+                    f"turning {'on' if want_on else 'off'}: {last_error}"
+                ) from last_error
             raise WatcherSubmitError(
                 f"{', '.join(unmoved)} did not take a new template within {SETTLE_SECONDS}s of the switch "
                 f"turning {'on' if want_on else 'off'}"

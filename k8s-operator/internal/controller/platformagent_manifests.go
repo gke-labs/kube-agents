@@ -5947,6 +5947,11 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 	for _, name := range findingsListenerEnvNames {
 		reserved[name] = struct{}{}
 	}
+	// And the broker's two names for it: the listener's address and the read
+	// allowlist (findingsReadEnvNames).
+	for _, name := range findingsReadEnvNames {
+		reserved[name] = struct{}{}
+	}
 	reserved[credentialProxyPlannerProfileEnv] = struct{}{}
 	reserved[credentialProxyStandbyEnv] = struct{}{}
 	reserved[credentialProxyControlFileEnv] = struct{}{}
@@ -6217,7 +6222,19 @@ func safeSandboxEnvOverrides(custom []corev1.EnvVar) []corev1.EnvVar {
 		// repositories with the same credential, so it changes how many
 		// forge calls a run makes and adds no job, path, destination or
 		// credential.
-		"PR_AGENT_SHARED_LISTING": {},
+		// Explicit hard container memory limit in MiB for kanban_admission's
+		// drain-headroom burst on cgroup v1 installs (for example GKE Sandbox,
+		// where memory.limit_in_bytes reports the sandbox's 10.25 GiB virtual
+		// memory and is intentionally not read; gke-labs/kube-agents#9257).
+		// Parsed as a positive integer MiB; any non-integer, zero, or negative
+		// value is ignored and disables drain burst. It names no path, URL,
+		// credential, or image, and cannot redirect state or grant access; a
+		// misconfigured high value raises the drain-burst ceiling (75% of the
+		// value minus 512 MiB) for children of waiting parents, trading
+		// eviction risk above the memory request against deadlock. ValueFrom
+		// sources remain refused below.
+		"KANBAN_ADMISSION_MEMORY_LIMIT_MIB": {},
+		"PR_AGENT_SHARED_LISTING":           {},
 	}
 	// KAGE_SLACK_UX also gates Slack's agent-view manifest text
 	// (`apply_slack_agent_view.py`), under the same
