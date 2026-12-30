@@ -152,10 +152,10 @@ class FakeInstall:
                         "spec": {
                             "template": {
                                 "spec": {
-                                    "containers": [
-                                        {"name": "platform-agent"},
-                                        container,
-                                    ]
+                                    # As the operator renders it: agent-api-auth is a
+                                    # native sidecar, under initContainers.
+                                    "initContainers": [container],
+                                    "containers": [{"name": "platform-agent"}],
                                 }
                             }
                         }
@@ -546,9 +546,19 @@ def test_the_upgrade_discards_helm_output_and_never_rolls_back(monkeypatch):
         ({"name": "platform-agent", "env": [{"name": ws.SUBMIT_ENV}]}, False),
     ],
 )
-def test_the_gateway_shows_on_by_the_env_or_the_mount_on_agent_api_auth_alone(container, on):
-    deployment = {"spec": {"template": {"spec": {"containers": [container]}}}}
+@pytest.mark.parametrize("key", ["initContainers", "containers"])
+def test_the_gateway_shows_on_by_the_env_or_the_mount_on_agent_api_auth_alone(container, on, key):
+    deployment = {"spec": {"template": {"spec": {key: [container]}}}}
     assert ws.gateway_on(deployment) is on
+
+
+def test_the_operators_gateway_shape_shows_the_switch_on():
+    # agent-api-auth as a native sidecar beside the agent container, which carries no switch.
+    deployment = {"spec": {"template": {"spec": {
+        "initContainers": [{"name": "init"}, {"name": ws.GATEWAY_CONTAINER, "env": [{"name": ws.SUBMIT_ENV, "value": "true"}]}],
+        "containers": [{"name": "platform-agent", "env": [{"name": "OTHER"}]}],
+    }}}}
+    assert ws.gateway_on(deployment) is True
 
 
 def test_a_restore_that_rolls_anything_but_the_gateway_fails(chart):
