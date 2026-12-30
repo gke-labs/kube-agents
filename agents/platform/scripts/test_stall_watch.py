@@ -3780,6 +3780,17 @@ if __name__ == "__main__":
     unittest.main()
 
 
+def _real_delegate_client():
+    """The worker's delegate_client, loaded from beside this test by path, so
+    a test can run the real RoundGate."""
+    import importlib.util  # noqa: PLC0415
+
+    spec = importlib.util.spec_from_file_location("_real_delegate_client", Path(__file__).resolve().parent / "delegate_client.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class FakeHelperState:
     """Stands in for helper_state (#5622) as its API is pinned: ``stream_name``
     maps a canary's dry_run parameter to the ``-canary`` stream, ``load``
@@ -4683,6 +4694,8 @@ class RunRecord(ResolvedScope):
 
     def test_the_gate_stops_the_rounds_and_the_next_tick_resumes_after_the_last_read(self):
         cids = self.fleet_of(5)
+        # No worker deadline (as when this suite runs inside a script task that exports one).
+        os.environ.pop(stall_watch.SCRIPT_DEADLINE_ENV, None)
         out, asked, store = self.rounds_run(self.rounds_client(cids, width=1, rounds_max=5, gate_more=1))
         self.assertEqual([len(r) for r in asked], [1, 1], "the first round and one the gate let start")
         [gate] = RunRecord.Gate.made
@@ -4788,6 +4801,38 @@ class RunRecord(ResolvedScope):
         self.rounds_run(self.rounds_client(cids, width=1, rounds_max=3))
         [gate] = RunRecord.Gate.made
         self.assertEqual(gate.started, stall_watch._PROCESS_STARTED)
+
+    def test_the_gate_plans_within_the_workers_script_deadline(self):
+        cids = self.fleet_of(3)
+        start = stall_watch._PROCESS_STARTED_WALL
+        limit = stall_watch.RECORD_SCRIPT_TIMEOUT_SECONDS
+        cases = (
+            (str(int(start) + 900), int(start) + 900 - start),  # a bound under the entry's timeout
+            (f"  {int(start) + 900}\n", int(start) + 900 - start),
+            (str(int(start) + 9000), limit),  # never more than the entry's timeout
+            (str(int(start) - 60), 0.0),  # already spent
+            (None, limit), ("", limit), ("soon", limit), ("1.7e9", limit), ("12.5", limit),  # an older worker, or not seconds
+        )
+        for raw, want in cases:
+            with self.subTest(deadline=raw):
+                RunRecord.Gate.made.clear()
+                if raw is None:
+                    os.environ.pop(stall_watch.SCRIPT_DEADLINE_ENV, None)
+                else:
+                    os.environ[stall_watch.SCRIPT_DEADLINE_ENV] = raw
+                self.rounds_run(self.rounds_client(cids, width=1, rounds_max=3))
+                [gate] = RunRecord.Gate.made
+                self.assertAlmostEqual(gate.deadline_s, want, places=6)
+
+    def test_a_spent_script_deadline_starts_no_later_round(self):
+        # The real gate, not the stand-in: a bound already spent leaves no
+        # room after the first round, which starts regardless.
+        cids = self.fleet_of(3)
+        os.environ[stall_watch.SCRIPT_DEADLINE_ENV] = str(int(stall_watch._PROCESS_STARTED_WALL) - 1)
+        client = self.rounds_client(cids, width=1, rounds_max=3)
+        client.RoundGate = _real_delegate_client().RoundGate
+        _, asked, _ = self.rounds_run(client)
+        self.assertEqual([len(r) for r in asked], [1])
 
     def test_results_pair_with_their_own_round(self):
         cids = self.fleet_of(2)
