@@ -1,7 +1,7 @@
 name: Release Notes Check
 
 # Fails when a release's notes list a CVE under Known Issues (#8899). Known
-# Issues is for functional or operational regressions only; a Critical CVE with
+# Issues is for functional or operational regressions only; a Critical or High CVE with
 # no upstream fix goes in the OpenVEX statements, and others are not listed
 # (SECURITY.md, .agents/rules/third_party_cves.md). Maintainers edit Known
 # Issues after a release, so the check runs on every published or edited
