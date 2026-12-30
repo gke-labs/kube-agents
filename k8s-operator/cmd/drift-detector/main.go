@@ -629,6 +629,18 @@ func realMain(argv []string) error {
 	}
 
 	injectHandler := newDriftInjectHandler(inject)
+	if inject != nil {
+		// Off, or on with the pod's environment incomplete, keeps live records
+		// on /inject; the second is logged, not fatal.
+		triage, err := newDriftTriage(os.Getenv, inject)
+		if err != nil {
+			log.Printf("%s: ALERT %v; drift triage stays on /inject", commandName, err)
+		}
+		injectHandler.triage = triage
+		if injectHandler.gateActive() {
+			log.Printf("%s: triage submit on; live records take the store's gate", commandName)
+		}
+	}
 	filter, join := newFilterFromFlags(f, clusters, injectHandler.Handle, injectHandler.AlreadyInjected, injectHandler.routes())
 
 	// Said at startup, because the difference between the two modes is nearly

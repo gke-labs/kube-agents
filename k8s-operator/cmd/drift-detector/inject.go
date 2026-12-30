@@ -743,6 +743,10 @@ type driftInjectHandler struct {
 	// ownReleaseRoute is whether the daemon also advertises
 	// featureDriftOwnRelease. The joiner marks own-release writes only then.
 	ownReleaseRoute bool
+
+	// triage is the submit path (driftTriage); nil keeps live records on
+	// /inject.
+	triage *driftTriage
 }
 
 // digestRoutes is what the daemon said it takes on driftBacklogPath: late
@@ -835,6 +839,12 @@ func (h *driftInjectHandler) Handle(ctx context.Context, event DriftEvent) {
 	// duplicate count and failure count climb together is the shape to look
 	// for.
 	h.seen.Add(record.InsertID)
+
+	// A live record takes the store's gate when the submit path is on; a
+	// digest record keeps its own route below either way.
+	if !event.Digest && h.gateActive() && h.handleGate(ctx, event) {
+		return
+	}
 
 	// Derived from the handler's context rather than replacing it, so a SIGTERM
 	// or an exhausted batch budget still cuts the escalation short: this caps

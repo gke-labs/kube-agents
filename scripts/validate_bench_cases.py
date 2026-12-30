@@ -543,6 +543,13 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # The watcher route of triage (#6572). The case turns the switch on for
+    # itself (watcher_submit: true), but its triage_route verifier is new, and
+    # the eval grades with the base branch's bench, so nothing can grade it
+    # until that verifier is on main.
+    "triage-watcher-submit": (
+        "#11333: its triage_route verifier must be on main before the eval can grade it"
+    ),
     # Waiting on public GKE MCP server rollout (#9868): `run_preflight_check`
     # is not yet published on the public GKE MCP endpoint used by pool projects.
     "upgrade-preflight-check-report": (
@@ -1129,6 +1136,9 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # post a fired audit run produced is the report its `finish` rendered is the
     # whole assertion.
     "audit_chat_report_posted": (),
+    # This repository, agent-pod-reading. The namespace names the planted
+    # incident whose admitted alerts must each record the watcher's own start.
+    "triage_route": ("namespace",),
     # This repository, agent-pod- and cluster-reading: the namespace names the
     # burst whose admitted alerts must each have started a triage turn.
     "triage_starts": ("namespace",),

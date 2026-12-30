@@ -1726,9 +1726,13 @@ platformAgent:
       # their own that may submit their triage runs to the A2A gateway, and
       # renders the triage AgentProfile those runs go to: the cluster profile's
       # persona and images (profiles.cluster), the unattended tier only, and
-      # taking runs from those two watchers alone. The watchers in this release
-      # don't submit yet. Turned on against a PlatformAgent CRD that predates
-      # the field the chart fails; apply crds/ first (upgrade.sh does).
+      # taking runs from those two watchers alone. On, and with a session store
+      # that serves the triage gate, the watchers submit each admitted alert's
+      # triage run themselves, with the result in the alert's thread. The
+      # result lacks the triage card's report format until that reaches
+      # parity, so leave it off until then. Turned on against a PlatformAgent
+      # CRD that predates the field the chart fails; apply crds/ first
+      # (upgrade.sh does).
       # triage:
       #   watcherSubmit: true
       # admission is the memory admission the kanban dispatcher applies to its
