@@ -510,8 +510,8 @@ const (
 	// TriggerRefusedNotAccepted refuses a user schedule's run when the
 	// gateway's settled view of the AgentSchedule doesn't read Accepted=True
 	// at its current generation (#11140): defence in depth behind the
-	// operator, which submits only a schedule it accepted. An operator that
-	// doesn't know the reason counts it as a plain refusal.
+	// operator, which stores that verdict before it submits. An operator
+	// that doesn't know the reason counts it as a plain refusal.
 	TriggerRefusedNotAccepted = "not_accepted"
 )
 

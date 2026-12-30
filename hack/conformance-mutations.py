@@ -6813,6 +6813,14 @@ MUTATIONS: list[Mutation] = [
         "read an Accepted verdict written for an older spec as a verdict on the current one",
     ),
     Mutation(
+        "A3-operator-pending-retry-without-status-write",
+        "k8s-operator/internal/controller/agentschedule_controller.go",
+        ("\tif st.PendingSlot != nil {\n\t\tif err := r.writeStatus(ctx, sched, pass); err != nil {\n\t\t\treturn ctrl.Result{}, err\n\t\t}\n",
+         "\tif st.PendingSlot != nil {\n"),
+        "test_A3_the_operator_stores_a_passs_status_before_a_pending_retry",
+        "retry a held claim before storing the pass's status, so the gateway reads the verdict for the old spec",
+    ),
+    Mutation(
         "A3-operator-accepted-without-generation",
         "k8s-operator/internal/controller/agentschedule_controller.go",
         ("cond := metav1.Condition{Type: agentv1alpha1.AgentScheduleConditionAccepted, ObservedGeneration: sched.Generation}",

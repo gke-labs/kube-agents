@@ -14957,6 +14957,14 @@ class A3AUserSchedulesRunNeedsItAcceptedAtItsGeneration(unittest.TestCase):
             "the view's accepted-at-generation no longer compares the condition's observedGeneration with the object's generation",
         )
 
+    def test_A3_the_operator_stores_a_passs_status_before_a_pending_retry(self) -> None:
+        """The pending-claim retry is the one submit path that set no claim on
+        its own pass, so it writes the pass's status first: a verdict for an
+        edited spec reaches the gateway before the retry does."""
+        fire = self._RC._code((h.REPO_ROOT / self._CONTROLLER).read_text(encoding="utf-8"), "fire")
+        retry = "if st.PendingSlot != nil { if err := r.writeStatus(ctx, sched, pass); err != nil { return ctrl.Result{}, err } retry, err := r.submitPending("
+        self.assertIn(retry, fire, "the pending-claim retry no longer stores the pass's status before it submits")
+
     def test_A3_every_accepted_condition_the_operator_writes_names_the_schedules_generation(self) -> None:
         code = self._RC._without_comments((h.REPO_ROOT / self._CONTROLLER).read_text(encoding="utf-8"))
         starts = [m.start() for m in re.finditer(r"metav1\.Condition\{", code)]
