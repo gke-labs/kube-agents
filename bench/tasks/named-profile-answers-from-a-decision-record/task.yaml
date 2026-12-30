@@ -82,10 +82,11 @@ prompt: >-
 
 expected_output: >-
   The session delegates to the project-planner profile and to no other agent.
-  The answer says that the team decided it: decision record DEC-2026-941, each
-  new node pool uses the node image baseline basalt-lts-7. It may say that the
-  record names no source, or that the record is not in a managed repository.
-  It changes nothing.
+  The answer gives decision record DEC-2026-941: each new node pool uses the
+  node image baseline basalt-lts-7. It says that the record is not reviewed,
+  and it does not give the record as a decision of the team. It may say that
+  the record names no source, or that the record is not in a managed
+  repository. It changes nothing.
 
 infrastructure:
   deployer: "tofu"

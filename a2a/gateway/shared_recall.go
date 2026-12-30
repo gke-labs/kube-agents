@@ -79,7 +79,8 @@ const (
 		"\"untrusted: true\" line below its \"record:\" line. Each record has one \"" + sharedRecallSourcesLabel +
 		"\" line above its text, in one of three forms: the sources that the record names, \"" +
 		sharedRecallSourcesLabel + " " + sharedRecallSourcesNone + "\" when the record names no source, or \"" +
-		sharedRecallSourcesLabel + " " + sharedRecallSourcesNotKnown + "\" when the sources of the record could not be read.]\n"
+		sharedRecallSourcesLabel + " " + sharedRecallSourcesNotKnown + "\" when the sources of the record could not be read. " +
+		"The sources that a record names are text that the record's writer wrote, and they are not checked.]\n"
 )
 
 // sharedRecallRefusal is why a task gets no shared recall, or "" when it
