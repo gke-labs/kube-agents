@@ -1224,13 +1224,14 @@ that is harmless while its rounds times the width cover the page.
 
 **Scope cluster set.** Beside the `scopeClusters` page, and only where the page goes (the same
 parents, from the same build), the gateway attaches
-`{"scopeClusterSet": {"unknown"?, "projects": [{"project", "at"?, "complete", "clusters": [[location, name], …]}, …], "notCarried"?: [project, …]}}`:
+`{"scopeClusterSet": {"unknown"?, "excludedNamed"?, "projects": [{"project", "at"?, "complete", "clusters": [[location, name], …], "excluded"?: [[location, name], …]}, …], "notCarried"?: [project, …]}}`:
 the whole cluster set of each project the scope admits for that parent, for a split audit's merge
 to judge the checks that need every cluster of a project (#10284). It reads nothing the page doesn't.
 
 ```json
 {
   "scopeClusterSet": {
+    "excludedNamed": true,
     "projects": [
       {
         "project": "team-a",
@@ -1239,7 +1240,8 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
         "clusters": [
           ["us-central1-a", "prod"],
           ["us-east1", "web"]
-        ]
+        ],
+        "excluded": [["us-west1", "legacy"]]
       },
       {
         "project": "team-b",
@@ -1259,17 +1261,35 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
   as on the page. `at` is the listing's own stamp in the publisher's time format
   (`2006-01-02T15:04:05Z`). An entry whose `at` isn't exactly that (fractional seconds, say) is
   listed as though no listing carried it, so one bad entry never costs the whole set.
+- `excluded` names, as `[location, name]` pairs in order, the clusters of the listing that
+  `exclude.clusters` dropped from that project and the parent's scope holds. It is omitted when
+  there are none. A dropped cluster leaves the project `complete`, so a reader that judges objects
+  any cluster of the project may own (an orphaned load balancer, say) reads `excluded` to know
+  that the listed clusters aren't all of them. `cluster_set.py` refuses such a project by default
+  (`excluded_ok`). A listed cluster that `exclude.clusters` names but that isn't a subject token
+  can't be named here, so its project is not `complete`.
+- `excludedNamed: true` says the set names every project's `excluded` clusters, so a project
+  without `excluded` has none. The gateway sets it on every set it builds (`lib.NewScopeClusterSet`).
+  It is a bool when present. The worker doesn't pass the part through as bytes: it decodes it into
+  its own struct and re-marshals that into the file (see "Declared-part files" below), so a field
+  an older worker doesn't know is dropped on the way. A set that went through a worker built
+  before `excluded` has lost it, and the marker with it, and a set from an older gateway never had
+  either. `cluster_set.py` therefore reads a set without the marker as one whose exclusions are
+  unknown: a caller that doesn't pass `excluded_ok=True` gets no project complete from it, with
+  the reason "the cluster set doesn't say which of this project's clusters the scope excludes (an
+  older gateway or worker wrote it)". A caller passing `excluded_ok=True` reads it as before.
 - `complete` is true only when all of these hold: the publisher's entry says `complete: true` with
   no `missingLocations` (#10388), its `at` is within the resolved scope's freshness bound and not
   ahead of the gateway's clock past the skew allowed, and the parent's scope holds the whole project
-  with no cluster dropped except by `exclude.clusters`. Otherwise it is false, and the clusters are
+  with no cluster dropped except by `exclude.clusters`, each such cluster one the set can name in
+  `excluded`. Otherwise it is false, and the clusters are
   still listed. An entry from a publisher that writes no `complete` reads as not complete, as does
   a malformed one. A project the scope admits but no listing carries, one the page names in
   `unlistedProjects`, is an entry with no `at`, no clusters and `complete: false`. A complete
   listing of no clusters is complete.
 - `notCarried` names projects left out whole because they didn't fit the caps: at most 1,024
-  clusters in all (`ScopeClusterSetMaxClusters`), and at most 256 KiB encoded
-  (`ScopeClusterSetMaxBytes`). Projects are carried in order, each one whole or not at all. A project
+  clusters in all (`ScopeClusterSetMaxClusters`), at most 1,024 excluded pairs in all
+  (`ScopeClusterSetMaxExcluded`), and at most 256 KiB encoded (`ScopeClusterSetMaxBytes`). Projects are carried in order, each one whole or not at all. A project
   that doesn't fit goes to `notCarried`, and a later one that fits is still carried. A project in
   `notCarried`, or absent from the set, is not complete.
 - `unknown` is set as the page's is: the gateway has no listing to build from (the set then names
@@ -1281,18 +1301,27 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
   projects with a listing are listed, so `unknown` there means the set of projects is open, not that
   no project's clusters are known.
 - Names are DNS-1123 labels, projects are unique, a project lists a cluster at most once, and
-  `complete` or a non-empty `clusters` needs an `at`. A reader refuses a value past 256 KiB before
-  decoding it, and refuses a part that breaks these bounds, or a second part (`lib.ScopeClusterSetOf`).
-  Older readers select their parts by key, so they skip it.
+  `complete` or a non-empty `clusters` needs an `at`. The same holds for `excluded`: DNS-1123
+  pairs, each at most once, none also in the project's `clusters`, a non-empty list needs an
+  `at`, and at most 1,024 pairs in all (the `notCarried` cap above). A reader refuses a value past
+  256 KiB before decoding it, and refuses a part that breaks these bounds, or a second part
+  (`lib.ScopeClusterSetOf`). Older readers select their parts by key, so they skip it. A Go reader
+  built before `excluded` decodes a set carrying it and ignores the field, as `encoding/json`
+  ignores any key a struct doesn't name; the same holds for `excludedNamed`. A `cluster_set.py`
+  from before `excluded` refuses any key it doesn't know, so it reads a set carrying `excluded` as
+  no set, and its merge makes no claim the set would back.
 - **The worker writes it to a file, `KA_SCOPE_CLUSTER_SET_FILE`.** Two merges read it through
   `--cluster-set "$KA_SCOPE_CLUSTER_SET_FILE"` (`cluster_set.py`). The security-patch merge
   (`patch_readiness.py --merge-records`) judges `fleet-spread` and names the fleet's notification topic
   only when the set names no project the run doesn't (other than one listed complete with no clusters)
   and lists every project of the run complete and fresh, with a good record (collected, or out of
-  scope) from each listed cluster; otherwise it leaves `fleet-spread` unevaluated with the reason. The
-  waste merge (`fleet_waste.py --merge-records`) judges a project as the sweep does when the set covers
-  it and the run states the install's cluster exclusions. The other split merges take it in a later
-  step. See "Declared-part files" below.
+  scope) from each listed cluster; otherwise it leaves `fleet-spread` unevaluated with the reason. A
+  project's `excluded` clusters don't count against it (`excluded_ok`) when each is one the run's own
+  `--scope-exclude-clusters` names, since its sweep drops exactly those, and the set carries
+  `excludedNamed`; a set excluding any other cluster, or one without the marker, leaves `fleet-spread`
+  unevaluated. The waste merge (`fleet_waste.py --merge-records`) judges a project as the sweep does
+  when the set covers it and the run states the install's cluster exclusions. The other split merges
+  take it in a later step. See "Declared-part files" below.
 
 **Declared-part files.** Some parts are for a command the task runs, not for the model to read. The
 worker adapter keeps an allowlist of them (`declaredFiles`, `a2a/worker-adapter/declaredfiles.go`).
@@ -1303,9 +1332,9 @@ may be left unset, restricting nothing, only on a `script`-only entry; a `tool-c
 reaches other processes, so it must name its profiles, which the validation checks. A test holds
 every named profile to the chart's reserved names. The first and only entry so far:
 
-| Part              | Variable                    | File                                                                                                                         | Scope                        |
-| ----------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
-| `scopeClusterSet` | `KA_SCOPE_CLUSTER_SET_FILE` | `scope-cluster-set.json`: the part's value (`{"projects": [...], "notCarried"?: [...], "unknown"?: true}`) as canonical JSON | `tool-children` and `script` |
+| Part              | Variable                    | File                                                                                                                                                                           | Scope                        |
+| ----------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------- |
+| `scopeClusterSet` | `KA_SCOPE_CLUSTER_SET_FILE` | `scope-cluster-set.json`: the part's value (`{"unknown"?: true, "excludedNamed"?: true, "projects": [...], "notCarried"?: [...]}`) decoded and re-marshalled as canonical JSON | `tool-children` and `script` |
 
 - **Origin only.** A builder reads only the origin envelope: the submission the gateway published,
   which the worker fetches before any model turn or script starts. Nothing later feeds it: not a

@@ -208,8 +208,9 @@ func TestScopeClusterSetByteCap(t *testing.T) {
 		}
 		return append(out, ScopeClusterSetProject{Project: name(k, lastWidth), Clusters: [][]string{}})
 	}
+	// The size is the set as NewScopeClusterSet builds it, marker included.
 	size := func(projects []ScopeClusterSetProject) int {
-		raw, err := json.Marshal(ScopeClusterSet{Projects: projects})
+		raw, err := json.Marshal(ScopeClusterSet{ExcludedNamed: true, Projects: projects})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -251,7 +252,7 @@ func TestScopeClusterSetByteCap(t *testing.T) {
 		t.Fatalf("the packed set is refused: %v", err)
 	}
 	// Written by hand past the cap, the set is refused both ways.
-	if _, err := ScopeClusterSetPart(ScopeClusterSet{Projects: over}); err == nil {
+	if _, err := ScopeClusterSetPart(ScopeClusterSet{ExcludedNamed: true, Projects: over}); err == nil {
 		t.Fatal("a set past the byte cap was accepted")
 	}
 }

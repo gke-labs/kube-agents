@@ -11178,8 +11178,9 @@ PVC_DESCRIPTION = json.dumps({"kubernetes.io/created-for/pvc/name": "data", "kub
 
 
 def covering_set(at=SET_AT, **extra):
-    """The WasteFleet's whole cluster set, both projects complete."""
-    doc = {"projects": [
+    """The WasteFleet's whole cluster set, both projects complete, from a
+    gateway that names each project's excluded clusters (`excludedNamed`)."""
+    doc = {"excludedNamed": True, "projects": [
         {"project": "acme", "at": at, "complete": True, "clusters": [["us-central1", "c1"], ["us-central1-a", "c2"]]},
         {"project": "beta", "at": at, "complete": True, "clusters": [["us-east1", "b1"]]},
     ]}
@@ -11273,7 +11274,9 @@ class ClusterSetMergeTest(unittest.TestCase):
         }
         for name, doc in cases.items():
             with self.subTest(name):
-                merged = self.merge(self.results(bodies), cs=self.load(doc))
+                # Each from a gateway that names excluded clusters, so only the
+                # case's own defect leaves acme uncovered.
+                merged = self.merge(self.results(bodies), cs=self.load({"excludedNamed": True, **doc}))
                 self.assertEqual(entry_of(merged, "project/acme"), entry_of(unset, "project/acme"))
                 want_beta = unset if name in ("unknown", "no projects at all") else direct
                 self.assertEqual(entry_of(merged, "project/beta"), entry_of(want_beta, "project/beta"))
@@ -11296,6 +11299,19 @@ class ClusterSetMergeTest(unittest.TestCase):
         merged = self.merge(self.results(bodies), cs=self.load(covering_set()))
         self.assertEqual(entry_of(merged, "project/acme"), entry_of(unset, "project/acme"))
         self.assertNotIn("checks_unevaluated", entry_of(merged, "project/beta"))
+
+    def test_a_set_without_the_excluded_named_marker_keeps_split_mode(self):
+        """A set an older gateway or worker wrote may have lost its excluded
+        pairs on the way, so none showing proves nothing: no project of it is
+        covered, even with the exclusions stated."""
+        _, bodies = self.both()
+        unset = self.merge(self.results(bodies))
+        fw.declared_scope.set("acme,beta", None, "")
+        doc = covering_set()
+        del doc["excludedNamed"]
+        merged = self.merge(self.results(bodies), cs=self.load(doc))
+        for project in ("project/acme", "project/beta"):
+            self.assertEqual(entry_of(merged, project), entry_of(unset, project))
 
     def test_a_delegated_cluster_the_set_does_not_list_must_be_collected(self):
         """A cluster the parent delegated that the listing predates still owns
