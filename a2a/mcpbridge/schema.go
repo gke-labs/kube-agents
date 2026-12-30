@@ -207,6 +207,9 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 			}
 		}
 	}
+	if s.verifyEnabled() {
+		defs = append(defs, verifyPRDefinition())
+	}
 	if s.host != nil {
 		defs = s.host.AugmentToolSchemas(defs)
 	} else {
