@@ -140,8 +140,7 @@ Needed only to rebuild the images above from source, not to run an install. Each
 | `envoy` | `docker.io/envoyproxy/envoy` | `v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed` | `ENVOY_IMAGE` | Envoy binary stage of the credential-proxy image build. |
 | `golang` | `docker.io/library/golang` | `1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1` | `GOLANG_IMAGE` | Go builder stages across the repository. |
 | `python` | `docker.io/library/python` | `3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e` | `PYTHON_IMAGE` | Python-based eval and mock fixture images. |
-| `distroless-static` | `gcr.io/distroless/static` | `nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5` | `DISTROLESS_IMAGE` | Runtime stages for Go binaries. |
-| `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | — | AgentPlugin and persona images. |
+| `distroless-static` | `gcr.io/distroless/static` | `nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5` | `DISTROLESS_IMAGE` | Runtime stages for Go binaries, and the persona and AgentPlugin images. |
 | `ubuntu` | `docker.io/library/ubuntu` | `resolute@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd` | `UBUNTU_IMAGE` | Ubuntu-based worker, sandbox, and proxy images. |
 
 <!-- prettier-ignore-end -->

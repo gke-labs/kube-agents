@@ -131,8 +131,8 @@ Docker Hub image from the mirror by digest, and from Docker Hub when the mirror 
 digest. Cloud Build has no
 buildkitd mirror config: the smoke's `deploy/docker/cloudbuild-ci.yaml` passes each Dockerfile's
 Docker Hub base-image ARGs as `$_DOCKER_HUB_MIRROR/...` (#7033), checked by
-`tests/test_cloudbuild_ci_docker_hub_mirror.py`. The publish-side Cloud Build files and literal
-`FROM debian:trixie-slim` lines still pull from Docker Hub.
+`tests/test_cloudbuild_ci_docker_hub_mirror.py`. The publish-side Cloud Build files still pull from
+Docker Hub.
 
 ## Cap the Actions cache segment download wait
 

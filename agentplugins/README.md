@@ -37,35 +37,25 @@ establishes. Everything after that point is idempotent.
 
 ## Images
 
-A plugin image is built on `debian:trixie-slim` (pinned by immutable multi-arch digest in `images.json`),
-with that base's Debian packages upgraded and then a COPY of the plugin files. On clusters where native `ImageVolumeSource`
-is unsupported (such as GKE Autopilot, where GKE Warden restricts raw image volume mounts) a staging init container
-copies the files into the agent pod. It runs the `stage` copier of the operator image, which needs nothing from the
-plugin image. The Debian base provides the userland (`/bin/sh`, `cp`, `ls`) for the shell script that an operator
-before the copier runs there, and that a newer operator runs when it could not read its own image digest at startup. The
-builder (Docker, or crane appending the plugin directory layer onto `debian:trixie-slim` to create a
-dual-layer image) is driven locally by [`lib/plugin_image.sh`](lib/plugin_image.sh) — shared by both
+A plugin image is built on `gcr.io/distroless/static:nonroot` (pinned by immutable multi-arch digest in
+`images.json`) with a COPY of the plugin files, and nothing else: the image carries files and runs nothing. On clusters
+where native `ImageVolumeSource` is unsupported (such as GKE Autopilot, where GKE Warden restricts raw image volume
+mounts) a staging init container copies the files into the agent pod. It runs the `stage` copier of the operator image,
+which needs nothing from the plugin image, so the plugin image has no shell (#9327). An operator older than 0.62.0
+staged with a `/bin/sh` script from the plugin image, and a newer operator still does when it could not read its own
+image digest at startup; neither can stage these images. A release ships the operator and its plugin images together,
+and a rollback moves both back. The builder (Docker, or crane appending the plugin directory layer onto the pinned
+base to create a dual-layer image) is driven locally by [`lib/plugin_image.sh`](lib/plugin_image.sh) — shared by both
 installers. Nothing here submits a Cloud Build: that needs the API, the billing and a credential
 Cloud Build will accept for quota, none of which a laptop reliably has, and the installers have to
-work there. A Docker build of a plugin image has to reach the Debian archive, and fails if it
-cannot; a crane build reads the registry alone.
+work there.
 
-The two builders ship the same plugin files, and not the same Debian packages. The upgrade is
-a `RUN` in the `Dockerfile`, which takes the security updates Debian has published since the
-pinned base was built. Docker runs it, without its build cache, so the packages are those of
-the day of the build. crane cannot run a command: its image is the plugin layer on the base as
-pinned, and the installer prints a note that says so. Docker runs the `RUN` on
-`TARGET_PLATFORM`, so a platform that is not the build machine's needs emulation (binfmt and
-QEMU) under Docker; crane runs nothing and only stamps the platform on the image. The plugin
-loads the same from either; the difference is what an image scanner reports. The content tag
-does not record the builder,
-and a content tag that is already published is not rebuilt, so the first builder to publish a
-tag decides which image it names. To replace a crane-built image with a Docker-built one, set
-`IMAGE_BUILDER=docker` and a new `PLUGIN_IMAGE_TAG`, and repeat both on each later install: an
-install without them goes back to the content tag and the image it names. A published image
-also keeps the packages of its build day until the plugin's source changes. The release images
-are built when their commit lands on `main`, and a release retags them without a rebuild; a
-locally built one is rebuilt only when its source changes.
+For the shipped plugins the two builders make the same image: the `Dockerfile` is a `FROM` and a `COPY`, and crane
+appends the same plugin layer onto the same base. A plugin of your own whose `Dockerfile` has a `RUN` step is the
+exception: Docker runs it on `TARGET_PLATFORM` (a platform that is not the build machine's needs emulation, binfmt and
+QEMU), crane cannot and says so, and the content tag does not record which builder published it, so the first builder
+to publish a tag decides which image it names. The release images are built when their commit lands on `main`, and a
+release retags them without a rebuild; a locally built one is rebuilt only when its source changes.
 
 | Variable           | Default                                                    | What it changes                                       |
 | ------------------ | ---------------------------------------------------------- | ----------------------------------------------------- |
@@ -182,8 +172,7 @@ renders an `AgentPlugin`, a `Dockerfile` over the files the agent loads, and an
   `<plugin>:<skill>` and does not resolve anywhere else. See
   [the AgentPlugin CRD reference](../docs/site/src/content/docs/operator/agentplugin-crd.md).
 - **`make images-check` fences the `Dockerfile`.** After comment and blank lines it must be
-  exactly three lines: `FROM <the debian reference images.json pins>`, the upgrade `RUN` copied
-  byte for byte from an existing plugin (`DEBIAN_UPGRADE_RUN` in the script), and
+  exactly two lines: `FROM <the distroless-static reference images.json pins>` and
   `COPY <src> /`. `hack/check-image-inventory.sh` needs a `check_literal_from` line for it
   beside the existing two, naming the inventory entry and the `COPY` source. The check fails,
   naming the file, for a plugin `Dockerfile` that has no such line.

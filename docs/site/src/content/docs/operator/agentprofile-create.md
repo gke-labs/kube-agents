@@ -96,7 +96,7 @@ Run both, because `render` refuses some things that `validate` accepts. For a pe
 
 ## 2. Build and push the persona image
 
-The persona image carries the directory under `/files`. The pod mounts it read-only at `/persona`. Where the cluster can't mount image volumes (GKE Autopilot, or Kubernetes below 1.35), an init container copies `/files` with the image's own `/bin/sh`, `cp` and `ls`, so use a base image that has them. The shipped persona images use `debian:trixie-slim`.
+The persona image carries the directory under `/files`. The pod mounts it read-only at `/persona`. Where the cluster can't mount image volumes (GKE Autopilot, or Kubernetes below 1.35), an init container copies `/files` with a static copier from the operator's own image, so the persona image needs no shell. The shipped persona images use `gcr.io/distroless/static:nonroot`; an image with any base works.
 
 `/files` must hold only the persona's own files: the worker refuses a persona with any other top-level entry, such as a Dockerfile. So keep the Dockerfile one level up, beside the persona directory:
 
