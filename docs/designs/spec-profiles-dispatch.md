@@ -537,7 +537,11 @@ leave open:
   Only the dispatcher may publish on a dispatch subject (`TestOnlyTheDispatcherPublishesAConfirm`). The
   one-shot worker runs the script in place of the harness when all of these hold:
   - its task credential verifies against `A2A_TASK_SIGNING_PUBLIC_KEYS`, which the operator renders into
-    each Job template from the key the callout and the proxy use;
+    each Job template from the key the callout and the proxy use. Its tier rules count the built-in
+    `unattended` tier as in unattended mode, and the pod's own tier (`A2A_PROFILE_TIER`) too when the
+    template renders that tier's mode as `unattended` beside it (`A2A_PROFILE_TIER_MODE`, #9887); a
+    template with no mode, or any other, leaves the built-in tier alone. The dispatcher-Job admission
+    policy holds a Job's pod spec to its template whole, so a Job can't carry another mode;
   - the credential names this task and pod, and the confirm's script: its trigger's `script`, or with
     no trigger its `child_script`;
   - the path resolves to a regular file under the script root, owned by root, writable by no group
