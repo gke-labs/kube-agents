@@ -5,7 +5,7 @@ template: splash
 tableOfContents: false
 hero:
   title: kube-agents
-  tagline: Read-only in your clusters, delivering reviewed GitOps changes around the clock with opt-in post-merge verification. Works alongside coding agents and defaults to Gemini.
+  tagline: Safe production delivery for the agent age. Read-only in your clusters, reviewed GitOps changes around the clock with opt-in post-merge verification, and Gemini by default.
   actions:
     - text: Quick start
       link: /install/quickstart-gke/
@@ -40,30 +40,30 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
   <div class="ka-grid-3">
     <div class="ka-card">
       <span class="ka-card-tag">A · Priority 1</span>
-      <h3>Ship reviewed production changes</h3>
+      <h3>Ship safe production changes</h3>
       <p>
-        Coding agents accelerate code changes. kube-agents delivers routine GKE fixes
-        as reviewed GitOps pull requests, checks upgrade readiness, and verifies merged
-        supported changes with opt-in post-merge health checks.
+        Coding agents multiply app and config changes. kube-agents checks launch
+        readiness, delivers routine GKE fixes as reviewed GitOps pull requests, and
+        verifies supported merged changes with opt-in post-merge health checks.
       </p>
     </div>
     <div class="ka-card">
       <span class="ka-card-tag">B · Priority 2</span>
       <h3>Proactive fleet health</h3>
       <p>
-        Runs scheduled audits including security, reliability, capacity, and network
-        checks plus weekly upgrade-patch readiness across every cluster. Daily automated
-        patching, additional fix recipes, and risk-based auto-merge beyond dev/test
-        remain on the roadmap.
+        Runs scheduled security, reliability, capacity, and network audits plus weekly
+        upgrade-patch readiness across every cluster. Automated daily patching,
+        additional fix recipes, and risk-based auto-merge beyond dev/test are on the
+        roadmap.
       </p>
     </div>
     <div class="ka-card">
       <span class="ka-card-tag">C · Priority 3</span>
-      <h3>Faster triage &amp; less toil</h3>
+      <h3>Minutes, not days</h3>
       <p>
-        Developers ask in Google Chat, Slack, Microsoft Teams, or the Web Console why a
-        pod is failing or how to scale a service and receive a grounded answer or a pull
-        request to review.
+        Engineers ask in Slack, Google Chat, Microsoft Teams, or the Web Console
+        whether a rollout is safe or a workload needs patching, and get a grounded
+        answer or a review-ready pull request.
       </p>
     </div>
   </div>
@@ -77,6 +77,8 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
 <ChatDemo />
 
 <section class="ka-section" id="see-it-in-action">
+  <span id="demo-prod-readiness" aria-hidden="true"></span>
+  <span id="demo-fleet-patching" aria-hidden="true"></span>
   <span id="demo-reliability" aria-hidden="true"></span>
   <span id="demo-capacity" aria-hidden="true"></span>
   <span id="demo-security" aria-hidden="true"></span>
@@ -84,12 +86,12 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
   <span id="demo-cost" aria-hidden="true"></span>
   <span id="demo-rollback" aria-hidden="true"></span>
   <div class="ka-section-header not-content">
-    <span class="ka-eyebrow">Live Web Console demos</span>
-    <h2>See it work across six GKE domains</h2>
+    <span class="ka-eyebrow">Live demos</span>
+    <h2>Start in Slack, ship via GitOps, verify live</h2>
     <p>
-      Real cluster investigations from the Web Console: root-cause triage, manifest and
-      ComputeClass fixes, security posture audits, upgrade checks, cost right-sizing, and
-      degraded canary rollbacks.
+      Start with production launch hardening and coordinated fleet security patching
+      in clean Slack channels, followed by six GKE domain walkthroughs covering
+      reliability, capacity, security, upgrades, cost, and rollback.
     </p>
   </div>
   <WebConsoleDemos />
@@ -198,17 +200,19 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
     </div>
     <div class="ka-metric">
       <div class="ka-metric-val">BYOT</div>
-      <div class="ka-metric-label">One gateway, any model</div>
+      <div class="ka-metric-label">Gemini default, any model</div>
       <div class="ka-metric-sub">
-        Gemini (API key) is the default; Vertex AI Workload Identity (keyless),
-        Claude, GPT, SAP AI Core, or self-hosted Gemma are supported.
+        Gemini (API key) is default today; keyless Vertex AI Workload Identity works
+        opt-in on GKE. Claude, GPT, SAP AI Core, or self-hosted Gemma are also
+        supported.
       </div>
     </div>
     <div class="ka-metric">
       <div class="ka-metric-val">Built-in</div>
-      <div class="ka-metric-label">Caching &amp; spend caps</div>
+      <div class="ka-metric-label">Spend &amp; token visibility</div>
       <div class="ka-metric-sub">
-        Automatic prompt caching on supported providers, configurable spend caps, and install-wide spend telemetry.
+        Tracks per-install token usage and estimated spend. Supports prompt caching
+        on supported providers and optional per-replica spend caps (off by default).
       </div>
     </div>
   </div>
