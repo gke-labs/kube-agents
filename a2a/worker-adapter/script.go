@@ -44,7 +44,8 @@ import (
 // The script gets a cleared environment: the worker's own PATH and HOME and
 // the broker hand-off (all rendered by the operator), plus the task's
 // parameters as KA_PARAM_<NAME>, and the declared-part files its profile is
-// allowed (declaredfiles.go), and nothing else from the task; a script
+// allowed (declaredfiles.go), and nothing else from the task; every script
+// gets the time its bound ends as KA_SCRIPT_DEADLINE (scriptDeadlineEnv); a script
 // that may ask for script children also gets its delegate socket and targets
 // file (A2A_DELEGATE_SOCKET and KA_DELEGATE_TARGETS_FILE, scriptdelegate.go),
 // only when every gate there holds. Its stdout,
@@ -92,6 +93,37 @@ var scriptParamName = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,31}$`)
 // operator rendered them: never a task's.
 var scriptHandoffEnv = []string{"PATH", "HOME", "CREDENTIAL_PROXY_URL", "CREDENTIAL_PROXY_TOKEN_FILE", "CREDENTIAL_PROXY_TASK_TOKEN_FILE"}
 
+// scriptDeadlineEnv names the time the worker kills a script at its bound,
+// in whole unix seconds, so a script can stop starting work in time and
+// keep its own margin. It is taken just before the script starts and
+// floored, so it is never later than the kill. Every script gets it; a
+// task parameter can't name it, as those all carry scriptParamPrefix.
+const scriptDeadlineEnv = "KA_SCRIPT_DEADLINE"
+
+// scriptTimeoutReason is a timed-out run's terminal reason. It names the bound
+// the run was actually held to, which the task's deadline may have cut below
+// timeoutSeconds, and says so when the deadline passed before the script
+// could start, so the reason never points at a timeoutSeconds that changing
+// wouldn't help.
+func scriptTimeoutReason(name string, timeout time.Duration, res scriptResult) string {
+	if res.notStarted {
+		return fmt.Sprintf("reason: script-timeout - the task's deadline passed before script %s could start", name)
+	}
+	if res.bound < timeout {
+		return fmt.Sprintf("reason: script-timeout - script %s ran past its %s bound, cut to the task's deadline", name, res.bound.Round(time.Second))
+	}
+	return fmt.Sprintf("reason: script-timeout - script %s ran past its %s bound", name, res.bound.Round(time.Second))
+}
+
+// withScriptDeadline is env with scriptDeadlineEnv added for a script that
+// starts at now and is killed after timeout. It never writes into env's
+// backing array, which the caller's scriptRun still holds.
+func withScriptDeadline(env []string, now time.Time, timeout time.Duration) []string {
+	out := make([]string, 0, len(env)+1)
+	out = append(out, env...)
+	return append(out, scriptDeadlineEnv+"="+strconv.FormatInt(now.Add(timeout).Unix(), 10))
+}
+
 // scriptRun is a script cleared to run: its resolved path, the environment
 // it runs with, and its bound.
 type scriptRun struct {
@@ -99,6 +131,22 @@ type scriptRun struct {
 	path    string
 	env     []string
 	timeout time.Duration
+	// end is when the task's deadline, less the worker's margin, runs out,
+	// as prepareScript measured it; zero for no such end. The script may
+	// start some time after it was prepared, so its bound is measured from
+	// its start against this end as well as its timeout (boundFrom).
+	end time.Time
+}
+
+// boundFrom is how long a script that starts at now may run: its timeout,
+// cut to what is left before end. The kill timer, the deadline the script
+// is told and the delegate's reserve all measure from it, so none of them
+// lies past the task's deadline however long the run took to start.
+func (sr *scriptRun) boundFrom(now time.Time) time.Duration {
+	if sr.end.IsZero() {
+		return sr.timeout
+	}
+	return min(sr.timeout, sr.end.Sub(now))
 }
 
 // scriptFileCheck holds a script's file to the root it must lie under and
@@ -369,14 +417,19 @@ func (b *cappedBuffer) text() string {
 
 // scriptResult is how a script run ended.
 type scriptResult struct {
-	stdout    string
-	stderr    string
-	exitCode  int
-	startErr  error
-	timedOut  bool
-	stopped   bool // the worker's context ended (SIGTERM)
-	abandoned bool
-	canceled  bool
+	stdout   string
+	stderr   string
+	exitCode int
+	startErr error
+	timedOut bool
+	// bound is the bound the run was held to (scriptRun.boundFrom at its
+	// start), and notStarted says the task's deadline passed before it could
+	// start, for the terminal's reason.
+	bound      time.Duration
+	notStarted bool
+	stopped    bool // the worker's context ended (SIGTERM)
+	abandoned  bool
+	canceled   bool
 }
 
 // scriptSignals are what can end a running script early besides its bound
@@ -476,10 +529,6 @@ func execScript(ctx context.Context, sr *scriptRun, sig scriptSignals) scriptRes
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, sr.path) // #nosec G204 -- an allowlisted, resolved and ownership-checked path; no shell, no arguments
-	cmd.Env = sr.env
-	if cmd.Env == nil {
-		cmd.Env = []string{}
-	}
 	// Setsid makes the script a session leader, so its session id and its
 	// process group id are both its pid.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -502,6 +551,26 @@ func execScript(ctx context.Context, sr *scriptRun, sig scriptSignals) scriptRes
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 
 	var res scriptResult
+	// Taken here, as late as it can be before Start, so the deadline the
+	// script is told is no later than the timer armed after Start fires.
+	// The one assignment of cmd.Env: withScriptDeadline never returns nil,
+	// and exec gives a command with a nil Env the worker's own environment.
+	now := time.Now()
+	bound := sr.boundFrom(now)
+	if bound <= 0 {
+		res.exitCode = -1
+		if ctx.Err() != nil {
+			// A SIGTERM that came during the setup is an eviction, whatever
+			// the clock says.
+			res.stopped = true
+			return res
+		}
+		// The task's deadline ran out while the run was being set up.
+		res.timedOut, res.notStarted = true, true
+		return res
+	}
+	res.bound = bound
+	cmd.Env = withScriptDeadline(sr.env, now, bound)
 	if err := cmd.Start(); err != nil {
 		res.exitCode = -1
 		if ctx.Err() != nil {
@@ -512,7 +581,7 @@ func execScript(ctx context.Context, sr *scriptRun, sig scriptSignals) scriptRes
 		return res
 	}
 	var timedOut atomic.Bool
-	timer := time.AfterFunc(sr.timeout, func() {
+	timer := time.AfterFunc(bound, func() {
 		timedOut.Store(true)
 		cancel()
 	})
@@ -699,7 +768,7 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 		return done(Result{State: state}, a.finalize(state, fmt.Sprintf("reason: script-failed - script %s could not start: %v", sr.name, res.startErr), ""))
 	case res.timedOut:
 		state := lib.StateFailed
-		return done(Result{State: state}, a.finalize(state, fmt.Sprintf("reason: script-timeout - script %s ran past its %s bound", sr.name, sr.timeout), ""))
+		return done(Result{State: state}, a.finalize(state, scriptTimeoutReason(sr.name, sr.timeout, res), ""))
 	case res.exitCode != 0:
 		state := lib.StateFailed
 		return done(Result{State: state}, a.finalize(state, fmt.Sprintf("reason: script-failed - script %s exited %d", sr.name, res.exitCode), ""))

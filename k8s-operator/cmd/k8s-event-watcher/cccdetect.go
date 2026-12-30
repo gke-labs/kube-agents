@@ -823,6 +823,36 @@ func (d *cccDetector) Episode(key cccEpisodeKey) (cccEpisode, bool) {
 	return *ep, true
 }
 
+// DropActiveMatching ends tracking for every active episode matching match
+// without emitting a clear and without starting or extending any post-recovery
+// cooldown. Existing cooldowns are preserved while active fields are cleared;
+// entries without a cooldown are removed. Increments stateGen whenever at least
+// one active episode is dropped so the next Evaluate persists the change.
+func (d *cccDetector) DropActiveMatching(match func(cccEpisodeKey) bool) int {
+	if match == nil {
+		return 0
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	dropped := 0
+	for key, ep := range d.episodes {
+		if !ep.active() || !match(key) {
+			continue
+		}
+		ep.FirstUnhealthyAt = time.Time{}
+		ep.LastAlertAt = time.Time{}
+		ep.HealthyTicks = 0
+		if ep.CooldownUntil.IsZero() {
+			delete(d.episodes, key)
+		}
+		dropped++
+	}
+	if dropped > 0 {
+		d.stateGen++
+	}
+	return dropped
+}
+
 func (d *cccDetector) recordHealthyTickLocked(key cccEpisodeKey, ep *cccEpisode, now time.Time) bool {
 	ep.HealthyTicks++
 	if ep.HealthyTicks < cccRecoveryTicks {

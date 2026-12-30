@@ -918,6 +918,22 @@ type EventWatcherSpec struct {
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	AlertExclude []EventWatcherAlertExcludeRule `json:"alertExclude,omitempty"`
+
+	// CapacityMetricsEnabled opts into polling Cloud Monitoring for sustained
+	// GKE ComputeClass unable_to_provision pending-pod metrics through the
+	// credential proxy's Monitoring route. Defaults to false when omitted.
+	//
+	// Enabling this requires a credential proxy image whose policy admits the
+	// Monitoring timeSeries read route and roles/monitoring.viewer on the
+	// broker's Google service account. Installs running the legacy
+	// stockout-investigator plugin should keep this false so the two paths do
+	// not compete.
+	//
+	// Like alertExclude, a change takes effect without rolling the gateway pod:
+	// the operator writes ccc-watch.json into the event-watcher ConfigMap and
+	// the watcher re-reads it on each poll tick.
+	// +optional
+	CapacityMetricsEnabled *bool `json:"capacityMetricsEnabled,omitempty"`
 }
 
 // EventWatcherAlertExcludeRule is one alertExclude entry. Every part is
@@ -3838,9 +3854,10 @@ type BusMigrationStatus struct {
 
 	// PhaseDeadline is a deadline the current phase has of its own, shorter
 	// than Deadline, which applies as well: the one to three leg's
-	// Converting phase has 15 minutes to get three servers Ready, since the
-	// bus is write-frozen and its only copy is on the staging claim while it
-	// waits. Unset in every other phase.
+	// Converting phase has 15 minutes to get three servers Ready and into
+	// one JetStream meta group, since the bus is write-frozen and its only
+	// copy is on the staging claim while it waits. Unset in every other
+	// phase.
 	// +optional
 	PhaseDeadline *metav1.Time `json:"phaseDeadline,omitempty"`
 

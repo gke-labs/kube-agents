@@ -643,7 +643,7 @@ The proxy uses a `PersistentVolumeClaim` for the cache so replays survive pod re
 - CI tests against the agent's tool loop where LLM cost or non-determinism would be a problem.
 - Cost containment during development.
 
-Deploy it with `make -C k8s-operator deploy-inference-replay` — it is a development tool, never part of the installer.
+Deploy it by building the example image locally and running `make -C k8s-operator deploy-inference-replay REPLAY_IMAGE=<registry>/replay-proxy:<tag>` — it is a development tool, never part of the installer.
 
 ## What the agent doesn't care about
 
@@ -651,7 +651,7 @@ The Platform Agent's config (`agents/platform/config.yaml`) doesn't mention the 
 
 - Swapping Gemini for Anthropic is a LiteLLM `ConfigMap` change.
 - So is [prompt caching](#prompt-caching) — the breakpoints are injected gateway-side, because only the gateway knows which model they are for.
-- Turning on replay is a `make -C k8s-operator deploy-inference-replay` on a dev cluster.
+- Turning on replay is a `make -C k8s-operator deploy-inference-replay REPLAY_IMAGE=<registry>/replay-proxy:<tag>` on a dev cluster.
 - Neither touches the agent's persona, skills, or governance layer.
 
 ## Where to go next
