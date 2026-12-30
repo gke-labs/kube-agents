@@ -48,7 +48,7 @@ func withEodReportPins(t *testing.T) {
 		"images":          map[string]string{"harness": saRoleWatchTestWorkerRepo, "persona": saRoleWatchTestPersonaRepo},
 		"scriptsOnly":     true,
 		"tools":           "none",
-		"scriptPaths":     map[string]string{saRoleWatchScript: testSARoleWatchPath, eodReportScript: testEodReportPath},
+		"scriptPaths":     map[string]string{saRoleWatchScript: testSARoleWatchPath, eodReportScript: testEodReportPath, upgradeReadinessWatchScript: testUpgradeReadinessWatchPath},
 	}
 	raw, err := json.Marshal(map[string]any{helpersProfileName: entry})
 	if err != nil {

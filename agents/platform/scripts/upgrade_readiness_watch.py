@@ -122,7 +122,7 @@ written to ``logs/upgrade_readiness_watch.log`` under the agent home, and to
 stderr for a person running the watch by hand. A quiet tick prints only ``[SILENT]``,
 and nothing reaches chat on Hermes or under an AgentSchedule with
 ``delivery.silentWhenClean``. A failed tick's line says what happens next and
-the detail goes to the same log. Exit code is 0 on every path, a ledger or report that cannot be written included: a
+the detail goes to the same log. On Hermes the exit code is 0 on every path, a ledger or report that cannot be written included: a
 non-zero exit made the scheduler post its own failure line in place of the
 tick's, and that line promises a retry, where a tick whose ledger did not save
 needs a person (it would report the same version as new again tomorrow).
@@ -138,19 +138,36 @@ or touching the ledger. The script-run parameter ``dry_run``
 ``[SILENT]`` on stdout; it fails closed, so any value but ``0``, ``false``,
 ``no``, ``off`` or empty is a dry run. A failed run still prints its line on
 stdout, led by ``dry run:``.
+
+Script mode (`run_script`) is the run on the helpers profile, where the worker
+hands the script a task credential (``CREDENTIAL_PROXY_TASK_TOKEN_FILE``). It
+reads its projects and their version tables through the broker's
+upgrade-readiness routes instead of the sandbox, keeps its ledger as a state
+record in its own report-store stream, and doesn't grade readiness yet: each
+due version's line says so. The ``dry_run`` parameter isn't read there (a
+canary writes only its own stream, which is all a script run writes); a
+canary's stream is marked shadow. It exits 2 for a run that can't start and 1
+for a store that can't be read or written, else 0.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import copy
 import dataclasses
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1287,6 +1304,11 @@ def run_report(
     is whether the last tick filed the project asked for as outside the
     resolved scope, which ``refusal_cause`` keeps while the scope is merely
     unresolved again."""
+    if SCRIPT_BROKER is not None:
+        # Script mode reads the version table through the broker; it never grades readiness.
+        if readiness:
+            raise RuntimeError("script mode doesn't run the readiness report")
+        return run_report_from_routes(names, SCRIPT_BROKER)
     if timeout is None:
         timeout = READINESS_TIMEOUT_SECONDS if readiness else VERSION_TABLE_TIMEOUT_SECONDS
     try:
@@ -2809,6 +2831,427 @@ def announce_failure_once(detail: str, key: str | None = None) -> bool:
     return True
 
 
+# --- script mode: the helpers profile's run (#5622) ----------------------------
+#
+# On the helpers profile the watch runs as a script, on a report credential, with
+# no sandbox, no Hermes home and no gcloud of its own. Its roster and its version
+# table come from the broker's two upgrade-readiness routes
+# (credential_proxy_client.UPGRADE_READINESS_WATCH_*): the projects the broker
+# derives, then each project's cluster list and server configs. The report
+# script grades them in this process, as it grades its own reads in the
+# sandbox, through a runner that answers its two commands from the routes and
+# refuses every other (``route_runner``). The per-cluster readiness report reads
+# inside each cluster, which no route serves, so this run doesn't grade
+# readiness: each due version's line says so (``SCRIPT_PENDING_LINE``). The
+# ledger is a state record in the install's audit-report store, as the
+# sa-role-watch keeps its ledger, and the chat text is printed, or SILENT_MARKER
+# when there is none.
+SCRIPT_MODE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
+BROKER_URL_ENV = "CREDENTIAL_PROXY_URL"
+#: Where the worker image puts the report script for this watch: a directory of
+#: its own, not the fleet-upgrade-verification scripts directory, where the
+#: security-patch audit's patch_readiness.py looks for a reporter of its own.
+WORKER_SKILL_SCRIPTS_DIR = "/opt/kube-agents/scripts/helpers/fleet-upgrade-report"
+#: Where the readiness modules the report imports sit, from the report's own
+#: directory when they aren't beside it: in the image, two levels up from
+#: helpers/fleet-upgrade-report/, under fleet-upgrade-verification/scripts.
+READINESS_DIR_FROM_REPORT = ("..", "..", "..", "fleet-upgrade-verification", "scripts")
+READINESS_MODULE_FILE = "upgrade_readiness.py"
+#: The exit a refused command gets from the route runner: never a gcloud's.
+SCRIPT_REFUSED_EXIT = 126
+SCRIPT_REFUSED_DETAIL = "script mode reads only the broker's version routes; refused: {command}"
+SCRIPT_CONFIG_UNREAD_DETAIL = "the broker could not read the server config for {location}: {error}"
+SCRIPT_SUBPROCESS_REFUSED = "script mode starts no process; refused: {command}"
+BROKER_ANSWER_MAX_BYTES = 4096
+#: The store key an install that registers no repository writes under.
+NO_FORGE_REPO = "no_forge/local"
+SCRIPT_CHECK_STAGE = "check"
+ERROR_KIND_NOT_CHECKED = "not checked"
+# A due version's line in script mode. It never reads as a readiness verdict:
+# this run grades versions only, and the word for a verdict isn't in it.
+SCRIPT_PENDING_LINE = (
+    "**GKE {version} is pending for {count}:** {names}. "
+    "Readiness isn't graded yet: this run reads versions only."
+)
+SCRIPT_MEMBERS_LINE = "**Part of the declared scope wasn't listed today:** {gap}. Clusters there aren't in this table."
+# The ledger's announced-block keys script mode adds, so a failure and a scope gap
+# are each said once while they stand (the Hermes tick keeps its failure marker
+# on disk instead).
+SCRIPT_ANNOUNCED_FAILURE_KEY = "script_failure"
+SCRIPT_ANNOUNCED_MEMBERS_KEY = "members_gap"
+SCRIPT_PREFIX = "upgrade_readiness_watch"
+
+#: The broker the version table is read from in script mode, set by ``run_script``
+#: for the run; ``run_report`` reads through it when it is set.
+SCRIPT_BROKER: "BrokerVersions | None" = None
+
+
+def script_mode() -> bool:
+    """Whether this run is a script run on a profile: the worker hands it a task credential."""
+    return bool(os.environ.get(SCRIPT_MODE_ENV, "").strip())
+
+
+# Each read of a broker answer waits at most this long: a broker that stalls
+# after the connect ends the run with a stored failure, rather than holding it
+# until the profile's script timeout kills it. The broker answers a versions read
+# only once all of its own reads are done (the roster, the cluster listing, and a
+# server config per location, each bounded on its side), so the bound is the
+# version table's own budget, not one read's.
+SCRIPT_BROKER_READ_TIMEOUT_SECONDS = VERSION_TABLE_TIMEOUT_SECONDS
+
+
+class BrokerVersions:
+    """The broker's two upgrade-readiness routes, for script mode. A refusal or
+    a failure raises RuntimeError with a short text, never the broker's body."""
+
+    def __init__(self, url: str):
+        self.url = url.rstrip("/")
+
+    def projects(self) -> dict:
+        import credential_proxy_client as client
+
+        answer = self._get(client.UPGRADE_READINESS_WATCH_PROJECTS_ROUTE)
+        if not isinstance(answer, dict) or not isinstance(answer.get("projects"), list):
+            raise RuntimeError("the broker's projects answer is not a project list")
+        return answer
+
+    def versions(self, project: str) -> dict:
+        import credential_proxy_client as client
+
+        # The broker matches the raw query, so a domain-scoped project's colon
+        # goes as itself (example.com:proj), never percent-encoded.
+        query = urllib.parse.urlencode({client.UPGRADE_READINESS_WATCH_PROJECT_QUERY: project}, safe=":")
+        answer = self._get(f"{client.UPGRADE_READINESS_WATCH_VERSIONS_ROUTE}?{query}")
+        if not isinstance(answer, dict) or not isinstance(answer.get("clusters"), list):
+            raise RuntimeError(f"the broker's versions answer for {project} is not a cluster list")
+        if "apiDisabled" in answer and answer["apiDisabled"] is not True:
+            raise RuntimeError(f"the broker's versions answer for {project} has a malformed apiDisabled")
+        return answer
+
+    def _get(self, path: str):
+        import credential_proxy_client as client
+
+        route = path.partition("?")[0]
+        try:
+            headers = {**client.authorization_headers(), **client.task_credential_headers(path)}
+            request = urllib.request.Request(self.url + path, headers=headers, method="GET")
+            with client.open_broker_request(request, read_timeout=SCRIPT_BROKER_READ_TIMEOUT_SECONDS) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                answer = json.loads(exc.read(BROKER_ANSWER_MAX_BYTES).decode("utf-8"))
+                detail = str(answer.get("message") or answer.get("error") or "") if isinstance(answer, dict) else ""
+            except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+                pass
+            finally:
+                exc.close()
+            raise RuntimeError(f"the broker answered HTTP {exc.code} for {route}" + (f": {detail}" if detail else "")) from None
+        except (urllib.error.URLError, OSError, UnicodeDecodeError, ValueError, RecursionError, client.TokenUnavailable) as exc:
+            raise RuntimeError(f"the broker could not be read for {route} ({type(exc).__name__})") from None
+
+
+def route_runner(project: str, answer: dict):
+    """The report script's ``run_cmd`` for one project in script mode: its
+    cluster list and each listed location's server config, answered from the
+    broker's versions ``answer``, and every other command refused with
+    SCRIPT_REFUSED_EXIT. Fails closed: nothing it is handed reaches a process
+    or the network."""
+    listing = ["gcloud", "container", "clusters", "list", f"--project={project}", "--format=json"]
+    configs = answer.get("locations") if isinstance(answer.get("locations"), dict) else {}
+    # The broker answers apiDisabled for a project whose own GKE API is off
+    # (#10654): the list is empty, as the report script reads that refusal itself
+    # on the sandbox path, so the project holds no cluster and is not unread.
+    clusters = [] if answer.get("apiDisabled") is True else (answer.get("clusters") or [])
+
+    def run_cmd(cmd, timeout=0, env=None):  # noqa: ARG001 - the report script's signature
+        argv = [str(word) for word in cmd]
+        if argv == listing:
+            return 0, json.dumps(clusters), ""
+        if (
+            len(argv) == 6
+            and argv[:3] == ["gcloud", "container", "get-server-config"]
+            and argv[3].startswith("--location=")
+            and argv[4:] == [f"--project={project}", "--format=json"]
+        ):
+            location = argv[3].removeprefix("--location=")
+            config = configs.get(location)
+            if isinstance(config, dict) and "error" not in config:
+                return 0, json.dumps(config), ""
+            error = config.get("error") if isinstance(config, dict) else "the broker listed no such location"
+            return 1, "", SCRIPT_CONFIG_UNREAD_DETAIL.format(location=location, error=error)
+        return SCRIPT_REFUSED_EXIT, "", SCRIPT_REFUSED_DETAIL.format(command=" ".join(argv[:4]))
+
+    return run_cmd
+
+
+class _NoProcess:
+    """A stand-in for a module's ``subprocess`` while the report runs in script
+    mode: any call to start a process raises, so a command the runner doesn't
+    see still never runs."""
+
+    TimeoutExpired = subprocess.TimeoutExpired
+    CalledProcessError = subprocess.CalledProcessError
+    PIPE = subprocess.PIPE
+    DEVNULL = subprocess.DEVNULL
+
+    def __getattr__(self, name):
+        def refused(*args, **kwargs):
+            command = args[0] if args else kwargs.get("args", "")
+            raise RuntimeError(SCRIPT_SUBPROCESS_REFUSED.format(command=" ".join(map(str, command)) if isinstance(command, (list, tuple)) else command))
+
+        return refused
+
+
+def report_module():
+    """The report script, imported from the worker image's copy (or the checkout's)."""
+    import importlib
+
+    directory = os.environ.get(SKILL_SCRIPTS_DIR_ENV, "").strip()
+    for candidate in ([directory] if directory else []) + [WORKER_SKILL_SCRIPTS_DIR, str(LOCAL_SKILL_SCRIPTS_DIR)]:
+        if (Path(candidate) / (REPORT_MODULE + PYTHON_SOURCE_SUFFIX)).is_file():
+            if candidate not in sys.path:
+                sys.path.insert(0, candidate)
+            # In the image the report sits apart from the readiness modules it
+            # imports (WORKER_SKILL_SCRIPTS_DIR); in a checkout they share a directory.
+            if not (Path(candidate) / READINESS_MODULE_FILE).is_file():
+                readiness = str(Path(candidate).joinpath(*READINESS_DIR_FROM_REPORT).resolve())
+                if readiness not in sys.path:
+                    sys.path.append(readiness)
+            return importlib.import_module(REPORT_MODULE)
+    raise RuntimeError("the upgrade report script is not in this image")
+
+
+def run_report_from_routes(names: list[str], broker: BrokerVersions) -> dict:
+    """The version table for ``names`` (one project) in script mode, as the
+    sandbox run's envelope: the broker's answer graded by the report script in
+    this process, its commands answered by ``route_runner`` and any process it
+    would start refused."""
+    if len(names) != 1:
+        raise RuntimeError("script mode reads one project per version-table run")
+    project = names[0]
+    answer = broker.versions(project)
+    report = report_module()
+    private = tempfile.mkdtemp(prefix=SANDBOX_TMP_PREFIX)
+    output = os.path.join(private, SANDBOX_OUTPUT_NAME)
+    state = os.path.join(private, SANDBOX_STATE_DIR_NAME)
+    tables = io.StringIO()
+    data = None
+    guarded = [report] + [m for m in (getattr(report, "collector_run", None),) if m is not None]
+    saved = [(module, module.__dict__.get("subprocess")) for module in guarded]
+    saved_run = report.run_cmd
+    try:
+        report.run_cmd = route_runner(project, answer)
+        for module, _ in saved:
+            module.subprocess = _NoProcess()
+        with contextlib.redirect_stdout(tables):
+            code = report.main(report_argv(names, False, None) + [OUTPUT_FLAG, output, STATE_DIR_FLAG, state])
+        if os.path.exists(output):
+            with open(output, encoding="utf-8") as handle:
+                data = json.load(handle)
+    finally:
+        report.run_cmd = saved_run
+        for module, original in saved:
+            module.subprocess = original
+        shutil.rmtree(private, ignore_errors=True)
+    if not isinstance(data, dict):
+        raise RuntimeError(f"the report script exited {code} and wrote no report")
+    return {ENVELOPE_EXIT_KEY: code, ENVELOPE_TABLES_KEY: tables.getvalue(), ENVELOPE_REPORT_KEY: data}
+
+
+def script_sweep(ledger: dict, roster: dict, now: datetime) -> tuple[list[str], list[str]]:
+    """Script mode's tick on ``ledger``: the version table for the broker's
+    ``roster`` (its projects answer), what is due and what retires, and a line
+    per due version that names its clusters and says readiness isn't checked.
+    Returns the chat lines and the coverage gaps (each project or part of the
+    scope not read). A version is retired only on a complete table."""
+    days = refresh_days()
+    started = time.monotonic()
+    standing = ledger[STANDING_OUTSIDE_KEY]
+    names = [str(p) for p in roster.get("projects") or [] if isinstance(p, str)]
+    versions = versions_by_project(names, started + TABLE_BUDGET_SECONDS, ledger, now, None, standing)
+    report = versions[ENVELOPE_REPORT_KEY]
+    for row in roster.get("notChecked") or []:
+        if isinstance(row, dict):
+            report[ERRORS_KEY].append(
+                {MEMBER_ID_KEYS[0]: str(row.get("project")), MEMBER_ID_KEYS[1]: None, ERROR_KIND_KEY: ERROR_KIND_NOT_CHECKED, MESSAGE_KEY: str(row.get("reason"))}
+            )
+    members_gap = roster.get("membersNotRead")
+    canonicalise_projects(report, ledger[PROJECT_IDS_KEY])
+    read_errors = report.get(ERRORS_KEY) or []
+    complete = not read_errors and not members_gap
+    pending = pending_targets(report, ledger[PROJECT_IDS_KEY])
+    # Scope members the broker couldn't read are outside the table as an
+    # unresolved scope is on the Hermes path (resolved_scope_gap): their
+    # clusters' pending versions carry forward rather than drop out.
+    carry_errors = read_errors
+    if members_gap:
+        carry_errors = [*read_errors, {MEMBER_ID_KEYS[0]: fleet_scope_targets.UNRESOLVED_SCOPE_ROW, MEMBER_ID_KEYS[1]: None,
+                                       ERROR_KIND_KEY: ERROR_KIND_RESOLVED_SCOPE_UNREAD, MESSAGE_KEY: str(members_gap)}]
+    prune_read_projects(ledger, pending, names, carry_errors, ledger[PROJECT_IDS_KEY])
+    carry_forward_unlisted(pending, ledger, carry_errors, names, ledger[PROJECT_IDS_KEY])
+    due, retired = decide(ledger, pending, now, days, retire=complete)
+    lines = [RETIRED_LINE.format(version=v) for v in retired]
+    for version in sorted(due):
+        clusters = pending[version]
+        lines.append(SCRIPT_PENDING_LINE.format(version=version, count=counted(len(clusters), CLUSTER_FORMS), names=cluster_names(clusters)))
+        ledger[TARGETS_KEY][version][LAST_REPORT_KEY] = iso(now)
+    signature = partial_signature(read_errors) if read_errors else None
+    if signature and signature != announced(ledger).get(ANNOUNCED_PARTIAL_KEY):
+        lines.append(PARTIAL_LINE.format(names=chat_project_names(unread_places(read_errors)), next=failure_next(errors_need_admin(read_errors))))
+    announced(ledger)[ANNOUNCED_PARTIAL_KEY] = signature
+    if members_gap and members_gap != announced(ledger).get(SCRIPT_ANNOUNCED_MEMBERS_KEY):
+        lines.append(SCRIPT_MEMBERS_LINE.format(gap=members_gap))
+    announced(ledger)[SCRIPT_ANNOUNCED_MEMBERS_KEY] = members_gap or None
+    ledger[TABLE_ERRORS_KEY] = read_errors
+    ledger[LAST_TICK_KEY] = iso(now)
+    gaps = [f"{place}: {reason}" for place, reason in sorted({place_of(e): str(e.get(MESSAGE_KEY) or error_kind(e)) for e in read_errors}.items())]
+    if members_gap:
+        gaps.append(f"scope members: {members_gap}")
+    return lines, gaps
+
+
+def script_ledger(data: bytes | None) -> dict:
+    """The ledger a state record holds, checked as ``load_ledger`` checks the
+    Hermes file; a fresh ledger when there is none."""
+    if data is None:
+        return empty_ledger()
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / LEDGER_FILE_NAME
+        path.write_bytes(data)
+        ledger = load_ledger(path)
+    ledger.pop("run_id", None)
+    return ledger
+
+
+def script_state_record(run: str, ledger: dict) -> bytes:
+    import report_status
+
+    data = (json.dumps({**ledger, "run_id": run}, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(data) > report_status.STATE_MAX_BYTES:
+        raise ValueError(f"the state record is {len(data)} bytes, over the store's {report_status.STATE_MAX_BYTES}")
+    return data
+
+
+# A canary schedule's name, and so its stream, ends in this (the operator's
+# builtinCanarySuffix; helper_state.CANARY_SUFFIX).
+SCRIPT_CANARY_SUFFIX = "-canary"
+
+
+def script_envelope(stream: str, repo: str, run: str, lines: list[str], gaps: list[str], now: datetime, failure: str | None) -> bytes:
+    """The run's ring entry and ``latest``: failed when the run could not read
+    its roster, else ok, partial when a part of the fleet wasn't read, and
+    silent only when there is nothing to say and nothing unread. A canary's
+    (its stream, the schedule's name, ends in ``-canary``) is marked shadow, as
+    helper_state marks one, so nothing that reports the fleet's audits shows
+    it as a live run's."""
+    import report_status
+
+    envelope: dict = {"audit_id": stream, "repo": repo, "run_id": run, "finished_at": now.isoformat()}
+    if stream.endswith(SCRIPT_CANARY_SUFFIX):
+        envelope[report_status.SHADOW_KEY] = True
+    if failure:
+        envelope[report_status.OUTCOME_KEY] = report_status.FAILED_OUTCOME
+        envelope["failure"] = {"stage": SCRIPT_CHECK_STAGE, "detail": failure}
+        envelope["silent_ok"] = False
+    else:
+        envelope[report_status.OUTCOME_KEY] = report_status.OK_OUTCOME
+        envelope["partial"] = bool(gaps)
+        envelope["coverage_gaps"] = gaps
+        envelope["silent_ok"] = not lines and not gaps
+    return (json.dumps(envelope, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def script_save(store, stream: str, repo: str, run: str, ledger: dict, envelope: bytes, now: datetime) -> bool:
+    """Claim the run with its state record, then publish the ring entry and
+    ``latest``, the entry named for ``now``, the run's ``finished_at``. False
+    when an earlier attempt of this run already claimed it. The listener's 409
+    is also its answer for a store path it can't use, so the record is read
+    back, as helper_state does: only a record that is there is this run's, and
+    any other 409 raises."""
+    import report_status
+
+    try:
+        store.write_run_record(report_status.STATE_RECORD_PREFIX, stream, repo, run, script_state_record(run, ledger))
+    except report_status.ReportStoreError as exc:
+        if exc.status != 409 or isinstance(exc, report_status.ReportStoreUnavailable):
+            raise
+        if store.read_run_record(report_status.STATE_RECORD_PREFIX, stream, repo, run) is None:
+            raise
+        return False
+    stamp = now.strftime(report_status.RUN_STAMP_FORMAT) + ".json"
+    store.write_run(stream, repo, stamp, envelope)
+    store.write_latest(stream, repo, envelope)
+    return True
+
+
+def run_script(out=None, err=None, dry_run: bool = False) -> int:
+    """Script mode's one run. Exit 2 for a run that can't start, 1 for a store
+    that can't be read or written (nothing is printed to ``out`` then), else 0.
+
+    ``dry_run`` is the --dry-run flag alone, which writes nothing. A canary row's
+    dry_run task parameter isn't read here: a canary writes only its own
+    report-store stream (the operator's builtinDryRunParameter contract), which
+    is all this run writes in any case, and its schedule is StoredReport."""
+    global SCRIPT_BROKER
+    out = out or sys.stdout
+    err = err or sys.stderr
+    url = os.environ.get(BROKER_URL_ENV, "").strip()
+    if not url:
+        print(f"{SCRIPT_PREFIX}: {BROKER_URL_ENV} is unset", file=err)
+        return 2
+    import gitops_workspace
+    import report_status
+
+    stream = report_status.task_trigger_stream()
+    run = report_status.task_id_from_credential()
+    if not stream or not run:
+        print(f"{SCRIPT_PREFIX}: the task credential names no built-in schedule run to keep state under", file=err)
+        return 2
+    store = report_status.BrokerReportStore(url, log=lambda line: print(line, file=err))
+    try:
+        repo = gitops_workspace.report_publish_repository() or NO_FORGE_REPO
+        current = report_status.current_run_record(store, report_status.STATE_RECORD_PREFIX, stream, repo)
+        ledger = script_ledger(current[1] if current is not None else None)
+    except Exception as exc:  # noqa: BLE001 - no state, no run: one line on stderr
+        print(f"{SCRIPT_PREFIX}: the run state could not be read: {type(exc).__name__}: {exc}", file=err)
+        return 1
+    broker = BrokerVersions(url)
+    now = now_utc()
+    failure = None
+    # A failed sweep keeps the ledger as it was loaded: the sweep changes it in
+    # place as it goes, and a half-changed ledger saved as the next baseline
+    # would record a version as reported that chat never heard of.
+    loaded = copy.deepcopy(ledger)
+    SCRIPT_BROKER = broker
+    try:
+        roster = broker.projects()
+        lines, gaps = script_sweep(ledger, roster, now)
+    except Exception as exc:  # noqa: BLE001 - one plain line to chat, never a traceback
+        failure = f"{type(exc).__name__}: {exc}" if not isinstance(exc, RuntimeError) else str(exc)
+        ledger = loaded
+        reason = failure_reason(exc)
+        # Said once while it stands, keyed on its kind, as the Hermes tick's marker is.
+        said = announced(ledger).get(SCRIPT_ANNOUNCED_FAILURE_KEY) == reason
+        lines = [] if said else [FAILED_TICK_LINE.format(reason=reason, next=next_attempt(needs_admin(exc)))]
+        announced(ledger)[SCRIPT_ANNOUNCED_FAILURE_KEY] = reason
+        gaps = []
+    else:
+        if announced(ledger).pop(SCRIPT_ANNOUNCED_FAILURE_KEY, None):
+            lines.insert(0, RECOVERED_LINE)
+    finally:
+        SCRIPT_BROKER = None
+    if not dry_run:
+        try:
+            claimed = script_save(store, stream, repo, run, ledger, script_envelope(stream, repo, run, lines, gaps, now, failure), now)
+        except Exception as exc:  # noqa: BLE001 - unsaved, so unsaid
+            print(f"{SCRIPT_PREFIX}: the run state could not be written: {type(exc).__name__}: {exc}", file=err)
+            return 1
+        if not claimed:
+            print(SILENT_MARKER, file=out)
+            return 0
+    print(CHAT_ITEM_SEPARATOR.join(lines) if lines else SILENT_MARKER, file=out)
+    return 0
 # What a scheduled run prints when it has nothing to say. Hermes drops it
 # (an empty no_agent result too). The gateway drops it only on a schedule with
 # delivery.silentWhenClean set, or a local one, and otherwise posts it
@@ -2849,6 +3292,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Produce the upgrade readiness report when a new GKE version is pending.")
     parser.add_argument("--dry-run", action="store_true", help="Read the versions and the ledger, print what would be reported, change nothing.")
     args = parser.parse_args(argv)
+    if script_mode():
+        return run_script(dry_run=args.dry_run)
     quiet_out = dry_run_parameter()
     args.dry_run = args.dry_run or quiet_out
     try:
