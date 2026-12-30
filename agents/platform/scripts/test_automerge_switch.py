@@ -349,6 +349,29 @@ class TestMain(unittest.TestCase):
         body = dict(forge.calls)["proposal-create"]["body"]
         self.assertNotIn("Unattended merge check", body)
 
+    def test_on_with_a_workflow_and_the_setting_off_notes_it_in_the_pr_body_only(self):
+        workflow = "on:\n  status:\njobs:\n  merge:\n    if: github.event.context == 'kube-agents/auto-merge'\n"
+        protection = {
+            "branch": "main",
+            "allowAutoMerge": False,
+            "protection": {
+                "status": "none",
+                "reason": "",
+                "requiredApprovals": 0,
+                "requireCodeOwners": False,
+                "hasBypassActors": False,
+                "rulesetsStatus": "none",
+                "rulesetsReason": "",
+            },
+        }
+        forge, vcs = FakeForge(protection=protection), FakeVcs(EMPTY, workflow=workflow)
+        result = sw.toggle(REPO, "no-pdb", "dev", True, forge=forge, vcs=vcs, now=lambda: 0)
+        self.assertEqual(result["state"], sw.PROPOSED)
+        self.assertNotIn("mergeBlocker", result)
+        body = dict(forge.calls)["proposal-create"]["body"]
+        self.assertIn("**Unattended merge check:** the forge's auto-merge setting is off", body)
+        self.assertNotIn("Won't merge on its own", body)
+
     def test_check_blockers_cli_checks_without_opening_pr(self):
         seen = []
 
