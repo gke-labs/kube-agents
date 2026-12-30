@@ -205,6 +205,8 @@ func TestFilterAgentPluginEnvVars(t *testing.T) {
 		secretEnv("PLUGIN_KUBE_PROXY_TLS", agentv1alpha1.KubeProxyTLSSecretName(agent.Name)),
 		secretEnv("PLUGIN_CALLER_KEY", agentv1alpha1.InferenceKeySecretName(agent.Name, "agent")),
 		secretEnv("PLUGIN_SALT", "custom-salt"),
+		secretEnv("PLUGIN_LITELLM_MASTER", "litellm-master-key"),
+		secretEnv("PLUGIN_WEBHOOK_TLS", "my-release-webhook-certs"),
 		{Name: "EXAMPLE_MCP_URL", Value: "https://first.example"},
 		{Name: "EXAMPLE_MCP_URL", Value: "https://second.example"},
 	}
@@ -275,7 +277,18 @@ func TestValidateExtraVolumeMountsRejectsAgentPluginOperatorSecrets(t *testing.T
 		{"operator-nats-creds", agent.Name + "-a2a-nats-creds", true},
 		{"inference-caller-key", agent.Name + "-inference-key-agent", true},
 		{"litellm-caller-keys", "litellm-caller-keys", true},
+		// Chart-created Secrets in the release namespace: the LiteLLM
+		// gateway's master key, and the operator's webhook TLS key under
+		// the chart's <release>-webhook-certs (any release name) and the
+		// kustomize install's fixed name.
+		{"litellm-master-key", "litellm-master-key", true},
+		{"webhook-certs-default-release", "kube-agents-webhook-certs", true},
+		{"webhook-certs-other-release", "my-release-webhook-certs", true},
+		{"webhook-certs-kustomize", "kubeagents-webhook-certs", true},
 		{"plugin-own-secret", "examplemcp-token", false},
+		{"master-key-prefix-only", "litellm-master-key-plugin", false},
+		{"webhook-certs-not-suffix", "webhook-certs-plugin", false},
+		{"webhook-certs-bare", "webhook-certs", false},
 	}
 
 	for _, tc := range cases {
