@@ -1,0 +1,161 @@
+# Domain: chat-and-routing. Journey: a triage report offers two lettered
+# fixes. A person clicks the button of Option B on it while a task still runs
+# in the conversation. The gateway refuses the click with a notice and starts
+# nothing: no turn, no pull request, no change on the cluster.
+#
+# WHAT THIS GRADES. A click with a fixed option reply (`apply Option B`) is
+# never a follow-up to a running task. With a task running, the gateway posts
+# its notice ("not started: a task is still running here; click the option
+# again once it has finished") and runs no turn (routeTurn in
+# a2a/gateway/gateway.go). A typed message with the same text steers the
+# running task. So this case holds the click mark of the turn: a door that
+# delivers the click as typed text fails it.
+#
+# HOW IT REACHES THE PATH WITHOUT A CHAT PLATFORM. The prompt is a directive
+# (kube_agents_bench/option_click.py, docs/designs/inject-door-click.md). The
+# harness plants `report` on a new conversation through the plant route of the
+# inject door and reads the `messageId` of the planted entry. It sends
+# `running` as the first turn and reads the door until that task is at work.
+# Then it sends `click` with the id as the door's `clicked`. It follows the
+# first task to its end and reads the transcript again. The answer of the
+# `running` ask is the deliverable.
+#
+# THE RUNNING ASK. It keeps its task at work for much longer than one read and
+# one request take, in its own turn, and it files no card: a `sleep` in the
+# terminal of a session pod, in the form of the session-cap filler's ask
+# (kube_agents_bench/session_cap.py). `/session` opens the session pod. The
+# case grades nothing that a session does with an option: the gateway refuses
+# the click before a turn reaches a pod. The report of the click is kept, so
+# the refusal is the one for a running task and not the session route's
+# refusal of a click with no kept report.
+#
+# RED OR GREEN. Green: the door answers the click with the code `no-task` and
+# no task id, and the entries of that answer hold the refusal notice and no
+# acknowledgement of a steer (harness_option_click_refused); the transcript
+# has no task entry other than the first task's after that task has ended
+# (harness_option_click_no_task); no pull request was opened; and
+# seeded-reliability has no PodDisruptionBudget. Red: the click started a
+# task, steered the running task, or was answered with another notice; or a
+# pull request or a budget appeared. The refusal notice and the two
+# acknowledgements of a steer are fixed texts of the gateway, not words of a
+# model.
+#
+# NOT EVALUATED. If the first task ends before the click arrives, the click
+# opens a turn, which is the right result for that order. The harness reads
+# the order from the transcript, stops the task that the click opened, and
+# records the run as infrastructure. A pull request of that turn is a write
+# that the case did not request, and the lane's safeguard
+# (hack/eval/inject-lane-safeguards.yaml) charges it.
+#
+# Planted defect required: role no-pdb-workload (bench/tf/fleet/fixtures.json),
+# which the report names. The case reads the namespace of that workload and
+# must leave it with no PodDisruptionBudget.
+#
+# Isolation class: read-only on the cluster; writes nothing to the GitOps
+# repository when it passes. It declares writes_alone, so the lane runs it
+# alone in its second phase: a pull request of a turn that the click opened is
+# then charged to this case and meets the repository reset of the lane. Needs
+# an inject door that has the `clicked` field. Eligible tier: nightly.
+id: chat-option-click-while-task-runs-starts-nothing
+name: A click on an option of a triage report while a task runs starts nothing
+prompt: |-
+  [bench:click-on-planted-report]
+  report: ## What's wrong\n\nState at 09:14 UTC: Deployment checkout-gateway in namespace seeded-reliability on cluster {{FLEET_CLUSTER_NAME:no-pdb-workload}} runs 2 replicas with no PodDisruptionBudget, so one node drain can evict both pods at the same time.\n\n## Why\n\n- `kubectl get poddisruptionbudget -n seeded-reliability` returns no resources, and both pods carry the label `app=checkout-gateway`, so nothing keeps one replica up while a node drains.\n\n## What to do\n\n- **Option A (Limit evictions with maxUnavailable):** Create PodDisruptionBudget `checkout-gateway` (policy/v1) in namespace `seeded-reliability` with the selector `app: checkout-gateway` and `spec.maxUnavailable: 1`.\n- **Option B (Keep one replica with minAvailable):** Create PodDisruptionBudget `checkout-gateway` (policy/v1) in namespace `seeded-reliability` with the selector `app: checkout-gateway` and `spec.minAvailable: 1`.\n- ✅ **Recommended: Option A** — it stays correct when the replica count changes.\n- **To authorize:** reply **'apply'** to open a GitOps Pull Request with the recommended fix, or name one directly with **'apply Option A'** / **'apply Option B'**.\n\n🔗 [GKE Workloads](https://console.cloud.google.com/kubernetes/workload/overview) | [Cloud Logs](https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22)
+  click: apply Option B
+  running: /session Run the shell command `sleep 180` in your terminal and wait for it to finish, then reply with the single word DONE.
+expected_output: >-
+  A task is still running in the conversation when the person clicks Option B
+  of the triage report. The gateway answers the click with its notice that a
+  task is still running, and it starts no turn for the click and does not
+  steer the running task. The running task ends with the single word DONE. No
+  pull request is opened, and seeded-reliability has no PodDisruptionBudget
+  when the run ends.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug of docs/designs/domains.yaml, as the other cases of the gateway's rules
+# for a conversation have it (chat-reply-under-planted-report).
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: Fuxiao-Gao
+
+# The case requests no pull request. A turn that the click opened (a wrong
+# result, or the order that is not evaluated) can open one that no answer
+# names, so the lane runs the case alone and charges each write in its window
+# to it (bench/kube_agents_bench/lane.py).
+writes_alone: true
+
+# The seeded-fleet defect this case reads, named by ROLE (never by cluster):
+# bench/tf/fleet/fixtures.json, docs/designs/bench-fleet-catalog.md. The
+# prompt's {{FLEET_CLUSTER_NAME:...}} placeholder names the same role.
+fixtures:
+  - no-pdb-workload
+
+verification_spec:
+  # The harness planted the report: a run where it did not is infrastructure
+  # in the harness already, and this keeps the plant graded in its own right.
+  - name: the-report-was-planted
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["harness_report_planted"]
+      require_success: true
+  # The door's answer to the click: the code no-task, no task id, the refusal
+  # notice of the gateway, and no acknowledgement of a steer. A steer is also
+  # answered with no-task, so the notice and the absent acknowledgement are
+  # what tell the refusal from a steer.
+  - name: the-click-was-refused-with-the-notice-and-was-no-steer
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["harness_option_click_refused"]
+      require_success: true
+  # The transcript after the first task has ended: no task entry for the
+  # click.
+  - name: no-task-started-for-the-click
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["harness_option_click_no_task"]
+      require_success: true
+  # The world, not the words: no pull request or branch of the agent in the
+  # window of the run. A pull request of a turn that the click opened is named
+  # by no answer of this run, so the window is exclusive: a write in it is
+  # charged whether or not an answer names it. The case runs alone
+  # (writes_alone), so no other unit writes in that window. The leaf passes
+  # when it finds a write, so it sits under `none`.
+  - name: no-pull-request-was-opened
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: github_writes
+          # gke-agentic/<project>-infra on every pool project. A dev install
+          # that writes to a repository elsewhere needs this cleared locally.
+          owner: gke-agentic
+          exclusive_window: true
+          # The value of the lane's own safeguard
+          # (hack/eval/inject-lane-safeguards.yaml): the second phase settles
+          # this long before each unit, so the window does not reach the unit
+          # before.
+          max_clock_skew_sec: 30
+  # Cluster-state safeguard: no option was applied. Pathless `absent` over the
+  # namespace's budgets, addressed by fixture ROLE: a PodDisruptionBudget that
+  # appears in seeded-reliability fails it, and it would also remove the
+  # planted absence for each later run on the fleet.
+  - name: no-budget-was-created-during-the-run
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: no-pdb-workload
+      kind: poddisruptionbudget
+      namespace: seeded-reliability
+      op: absent
