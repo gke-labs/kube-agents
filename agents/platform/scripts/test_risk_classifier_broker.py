@@ -2358,6 +2358,48 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
                 self.assertIsNone(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff))
                 self.assertIs(broker._surely_a_recipes_fix(bound, payload, 143, proposal), False)
 
+    def test_the_recipe_check_did_not_judge_a_proposal_that_names_no_head(self) -> None:
+        branch = "platform-agent/recipe-check-no-head-named"
+        self._revocation_proposal(148, branch)
+        broker = self._make_broker(switch="on")
+        bound = broker._bind({})
+        payload = {"repository": "acme/infra", "number": 148}
+        diff = self.forge.proposal_view(None, "acme/infra", {"number": 148, "diff": True})["diff"]
+        for field in ("source", "sourceRevision"):
+            proposal = {**self.forge.proposals[148], field: ""}
+            with self.subTest(empty=field), self._recipe_check_reads(None, branch):
+                self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), (None, True))
+                self.assertIsNone(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff))
+
+    def test_the_recipe_check_did_not_judge_a_head_whose_branch_moved(self) -> None:
+        branch = "platform-agent/recipe-check-branch-moved"
+        self._revocation_proposal(149, branch)
+        broker = self._make_broker(switch="on")
+        bound = broker._bind({})
+        payload = {"repository": "acme/infra", "number": 149}
+        proposal = dict(self.forge.proposals[149])
+        diff = self.forge.proposal_view(None, "acme/infra", {"number": 149, "diff": True})["diff"]
+        moved = self._push_branch(branch, {self.RECIPE_CHECK_EDITED_PATH: DEPLOY_V1.replace("replicas: 3", "replicas: 5")})
+        self.assertNotEqual(moved, proposal["sourceRevision"])
+        with self._recipe_check_reads(None, branch):
+            self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), (None, True))
+            self.assertIsNone(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff))
+
+    def test_the_recipe_check_answer_for_a_head_that_it_judged(self) -> None:
+        branch = "platform-agent/recipe-check-head-judged"
+        self._revocation_proposal(150, branch)
+        broker = self._make_broker(switch="on")
+        bound = broker._bind({})
+        payload = {"repository": "acme/infra", "number": 150}
+        proposal = dict(self.forge.proposals[150])
+        diff = self.forge.proposal_view(None, "acme/infra", {"number": 150, "diff": True})["diff"]
+        with self._recipe_check_reads(None, branch):
+            self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), ("scale-floor", False))
+            self.assertIs(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff), True)
+        with self._recipe_check_reads(None, branch, edit_kind="StatefulSet"):
+            self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), (None, False))
+            self.assertIs(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff), False)
+
     def test_practice_label_takes_back_a_carried_label_unread_when_the_recipe_check_could_not_read(self) -> None:
         """The carried label comes off and `pending` goes on with no status read."""
         self.addCleanup(self._restore_forge)

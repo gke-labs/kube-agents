@@ -794,7 +794,8 @@ AUTOMERGE_NOT_REJUDGED_REASON = "the proposal was not judged eligible for risk-b
 # How `_risk_proposal_provenance` opens its last refusal, the only one reached
 # by this credential's own open proposal from this repository.
 OFF_BASE_BRANCH_REASON_PREFIX = "the proposal does not target the repository's base branch"
-# Why no auto-merge label is granted when the recipe check could not read the proposal's files.
+# Why no auto-merge label is granted when the recipe check could not read the proposal's files, or
+# did not judge the proposal's head.
 RECIPE_CHECK_NOT_READ_REASON = (
     "the recipe check could not read the proposal's files, so no risk-based auto-merge label is given"
 )
@@ -4839,7 +4840,8 @@ class VcsBroker:
                 and _login_key(str(proposal.get("author") or "")) == _login_key(viewer)
             ):
                 # `is_recipe_pr` is None when the recipe check could not read the
-                # proposal's files: the risk rules are asked only when it is False.
+                # proposal's files or did not judge its head: the risk rules are
+                # asked only when it is False.
                 qualifies, risk_reason, risk_verdict = (
                     self._practice_risk_qualifies(bound, payload, number, proposal, switch)
                     if is_recipe_pr is False
@@ -5274,7 +5276,9 @@ class VcsBroker:
     ) -> tuple[str | None, bool]:
         """Return `(kind, not_read)`: the recipe kind if `diff` matches any registered `add-manifest` or
         `edit-manifest` fix recipe, else None; `not_read` is True when the recipe check could not read
-        the proposal's files."""
+        the proposal's files, and when the `edit-manifest` check did not judge the proposal's head:
+        the proposal names no source branch or no head revision, or the revision it read on the
+        source branch is not the proposal's head revision."""
         if not isinstance(diff, str) or not diff:
             return None, False
         for recipe in fix_recipes_registry.recipes():
@@ -5294,12 +5298,12 @@ class VcsBroker:
             return None, why.startswith(BASE_FILE_NOT_READ_PREFIX)
         source, revision = str(proposal.get("source") or ""), str(proposal.get("sourceRevision") or "")
         if not source or not revision:
-            return None, False
+            return None, True
         head, why, read_at = self._base_file(payload, source, path)
         if head is None:
             return None, why.startswith(BASE_FILE_NOT_READ_PREFIX)
         if read_at != revision:
-            return None, False
+            return None, True
         for recipe in edit_recipes:
             try:
                 fix = fix_recipes_registry.generator(recipe.kind)
@@ -5317,7 +5321,8 @@ class VcsBroker:
         diff: Any,
     ) -> bool | None:
         """Return True if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe, None
-        if the recipe check could not read the proposal's files, else False."""
+        if the recipe check could not read the proposal's files or did not judge its head
+        (`_recognized_recipe_kind`), else False."""
         kind, not_read = self._recognized_recipe_kind(bound, payload, proposal, diff)
         if kind is not None:
             return True
