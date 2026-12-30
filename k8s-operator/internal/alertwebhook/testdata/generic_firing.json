@@ -1,0 +1,26 @@
+{
+  "schema": "kube-agents.alert/v1",
+  "sender": "a-name-from-the-payload",
+  "format": "a-format-from-the-payload",
+  "state": "firing",
+  "dedupeId": "example-episode-1",
+  "title": "Example queue is too long",
+  "summary": "The example queue holds 1200 messages.",
+  "severity": "warning",
+  "startsAt": "2026-11-26T05:00:00-05:00",
+  "labels": { "team": "payments" },
+  "target": {
+    "project": "example-workload-project",
+    "location": "us-central1",
+    "cluster": "example-cluster-1",
+    "namespace": "shop",
+    "workload": "checkout",
+    "pod": ""
+  },
+  "source": {
+    "site": "",
+    "monitorId": "example-monitor-7",
+    "incidentId": "",
+    "url": "https://alerts.example.com/monitors/7"
+  }
+}

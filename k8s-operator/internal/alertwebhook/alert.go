@@ -20,9 +20,11 @@ limitations under the License.
 // It also has the key rules of an incident ("5. The incident key"): what one
 // record of one sender does (IncidentRules).
 //
-// It has no adapter for the notice of a sender: its caller reads a notice
-// into a record and gives the record to Normalize. It is a library: it reads
-// no network, no file and no environment.
+// It has two parsers, which read the notice of a sender into a record and
+// give the record to Normalize: ParseGeneric for the generic format, and
+// ParseCloudMonitoring for a Cloud Monitoring notice. For each other sender,
+// its caller reads a notice into a record and gives the record to Normalize.
+// It is a library: it reads no network, no file and no environment.
 //
 // The text of a notice comes from outside the install. Normalize cleans each
 // text: control and format characters go out, each white space character
