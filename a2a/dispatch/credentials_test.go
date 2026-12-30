@@ -918,7 +918,7 @@ func TestNoPermitIsMintedForAPoolPod(t *testing.T) {
 		cluster: &taskcred.Target{Project: "proj-1", Location: "us-central1", Cluster: "prod-1"}}
 	for _, onJob := range []bool{false, true} {
 		h.onJob = onJob
-		_, proxy, err := d.taskCredentials(quietLog(), h, "tse-0", "uid-0", time.Now().Add(time.Hour))
+		_, proxy, _, err := d.taskCredentials(quietLog(), h, "tse-0", "uid-0", time.Now().Add(time.Hour))
 		if err != nil {
 			t.Fatal(err)
 		}

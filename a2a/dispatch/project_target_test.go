@@ -53,7 +53,7 @@ func TestAProjectShapedProfileTakesNoClusterFromTheSubmission(t *testing.T) {
 		{"a pinned profile that declares project alone", pinned, full, "project/p1/location/us-east1/cluster/prod", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			target, cluster, _, bad := taskTarget(submissionEnv(t, tc.prof.Name, "task-1", "cap-ok", tc.params), tc.prof, recheckNS)
+			target, cluster, _, _, bad := taskTarget(submissionEnv(t, tc.prof.Name, "task-1", "cap-ok", tc.params), tc.prof, recheckNS)
 			if string(target) != tc.target || (bad == "") != (tc.bad == "") || !strings.Contains(bad, tc.bad) {
 				t.Fatalf("target %q, bad %q; want target %q, bad naming %q", target, bad, tc.target, tc.bad)
 			}
@@ -87,7 +87,7 @@ func TestAnEmptyTargetFieldIsRefusedBeforeATargetIsBuilt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		target, cluster, _, bad := taskTarget(env, prof, recheckNS)
+		target, cluster, _, _, bad := taskTarget(env, prof, recheckNS)
 		if target != "" || cluster != nil || !strings.Contains(bad, "not one token") {
 			t.Errorf("%s: target %q, cluster %+v, bad %q; want a refusal of the empty value", params, target, cluster, bad)
 		}

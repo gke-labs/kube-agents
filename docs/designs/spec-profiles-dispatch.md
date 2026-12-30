@@ -417,7 +417,12 @@ leave open:
   mints for the pod that accepted, before the lease record is written (contract addendum 8, #3889).
   `taskCredential` (audience `nats`) is the password of the worker's task connection.
   `proxyToken` (audience `credential-proxy`) carries the cluster the verifier checked at
-  admission. When an unattended trigger submitted the
+  admission. A batch script child's confirm (#9950) leaves `proxyToken` empty and carries
+  `proxyTokens` instead: one single-cluster credential-proxy token per member, in member order,
+  each tagged with its cluster. It is never set beside `proxyToken` and holds at most
+  `lib.BatchTargetsMax` tokens. If any member's mint fails, the confirm fails as a single mint
+  failure does. A worker that reads only `proxyToken` runs no batch script, so it fails closed.
+  When an unattended trigger submitted the
   task, `proxyToken` also carries that `trigger` (`{name, origin, stream, script}`), which the verifier
   found equal to the grant's at admission (added 11/11, #4685). The submission's run claims
   (`requester`, `interactive`, `scheduledRun` in the authority block's `runClaims` object, which the
@@ -532,7 +537,11 @@ leave open:
   child submission whose authority block names a `childScript` runs that script at `read`, on its own
   Job, which needs per-tier Job templates. Admission refuses it beside a trigger, at another tier,
   without a cluster or without a Job runner, and copies it into the credential-proxy credential only
-  when the verifier's answer says it compared it with the grant's. The dispatcher resolves the script from the config
+  when the verifier's answer says it compared it with the grant's. A batch script child (#9950) is
+  still read, still on a Job, and asks for no change. Each member is held to the parent's scope and
+  asked of the verifier separately, and one refused member refuses the whole batch. The permit
+  cache never reuses a single target's permit for a batch, or a batch's permit for another member
+  order. The dispatcher resolves the script from the config
   snapshot it admitted the task on, and the confirm carries `script` (`{name, path, timeoutSeconds}`).
   Only the dispatcher may publish on a dispatch subject (`TestOnlyTheDispatcherPublishesAConfirm`). The
   one-shot worker runs the script in place of the harness when all of these hold:
@@ -736,7 +745,10 @@ leave open:
   supervisor beside the gateway. The codes are
   `tier-not-allowed`, `tier-withdrawn` (queued at a tier its profile now drains, #3659),
   `no-worker` (an unattended task with no runner, under Job mode below),
-  `change-needs-job` (a confirmed change whose tier has no Job runner), `verifier-refused`, `parameters-invalid`,
+  `change-needs-job` (a confirmed change whose tier has no Job runner), `verifier-refused`, `parameters-invalid`
+  (including a batch's targets on a task with no child script, on a batch that asks for a
+  change, on a pinned profile, past `lib.BatchTargetsMax`, with a cluster twice or a member that is
+  not a full cluster, or whose first member is not the parameters' cluster),
   `queue-timeout`, `script-not-allowed` (the trigger or the child script names a script its profile's `spec.scripts`
   doesn't list, or one where the profile has no Job mode for it: an unattended tier for a trigger's,
   #5622, or the `read` tier on a cluster target for a child script's, #8282), `scripts-only` (the submission names no
