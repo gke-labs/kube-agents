@@ -20,8 +20,8 @@ and the cluster. [Measure your own install](#measure-before-and-after) before an
 An event starts a triage turn only when it passes every step below. Steps 1 to 4 run in the
 watcher, and the others run in the agent's session server.
 
-1. The watcher watches its cluster: the cluster that the agent runs on, and each cluster in scope
-   that has a Cluster Agent.
+1. The watcher watches its cluster: the cluster that the agent runs on, and each GKE cluster in
+   scope (discovered from the scope ConfigMaps or from a Cluster Agent profile).
 2. Its reason is on the watcher's list. The list holds failure reasons, such as crash loops, failed
    image pulls, out-of-memory kills, failed scheduling and Config Connector reconcile failures. No
    setting changes the list.

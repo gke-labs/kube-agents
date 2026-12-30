@@ -1,7 +1,7 @@
 ---
 # Claude Code loads a rule without `paths` unconditionally; Antigravity uses `trigger` and `description`.
 trigger: model_decision
-description: "How a release or a CVE fix handles third-party CVEs in the images: Known Issues lists regressions only, OpenVEX covers Critical and High CVEs with no upstream fix, nothing else is listed, and first-party vulnerabilities go through g.co/vulnz and GitHub Security Advisories."
+description: "How a release or a CVE fix handles third-party CVEs in the images: Known Issues lists regressions only, OpenVEX covers Critical and High CVEs with no upstream fix, nothing else is listed, and first-party vulnerabilities go through g.co/vulnz and GitHub Security Advisories unless SECURITY.md's public track applies."
 ---
 
 # Third-party CVEs in releases
@@ -27,4 +27,5 @@ description: "How a release or a CVE fix handles third-party CVEs in the images:
    release or publish an assessed OpenVEX statement, and 7 days to ship a release once a later fix
    becomes available in the consumed artifact).
 4. A **first-party** kube-agents vulnerability goes through g.co/vulnz and a GitHub Security
-   Advisory, never a public issue or pull request.
+   Advisory, never a public issue or pull request, unless SECURITY.md's public track allows a
+   normal pull request.

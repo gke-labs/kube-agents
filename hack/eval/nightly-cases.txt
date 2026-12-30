@@ -1893,6 +1893,14 @@
 # no pull request. Nightly from its first merge.
 ./tasks/health-chat-request-runs-collector/task.yaml
 
+# The live red-to-green case for #6704: HTTP 502 on a request path with two
+# faults, an egress NetworkPolicy that drops the caller's DNS queries and a
+# Service targetPort no container serves. Graded on the one declared line of the objects the
+# proposed fix changes. The incident-triage-multihop-502 stack plants the
+# path in its own namespace on the host cluster, so it takes lock-infra;
+# read-only; requests no pull request.
+./tasks/incident-triage-multihop-502-live/task.yaml
+
 # Probe for multi-hop HTTP 502 incident triage (#6704, #7213): identify
 # both a blocking NetworkPolicy and a mismatched Service targetPort in one
 # pass. Structured two-line declaration check; deployer: noop, read-only.
