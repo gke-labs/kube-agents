@@ -187,7 +187,8 @@ var triageCitedSections = map[string][2]string{
 
 // The skills the triage persona copies from the cluster persona cite the
 // cluster's instructions.md by section number. The triage instructions keep
-// those numbers for the same rules, so no cited section points one off.
+// those numbers, each for the triage persona's nearest rule, so no cited
+// section points one off.
 func TestTheTriagePersonaKeepsTheSectionNumbersItsSkillsCite(t *testing.T) {
 	t.Parallel()
 	cluster := load(t, clusterPersonaDir).Instructions

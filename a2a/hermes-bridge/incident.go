@@ -191,9 +191,9 @@ func incidentThread(key string) (incidentAddress, bool) {
 //
 // An `apply` (lib.IsIncidentApply) acts only on a report that offers a fix
 // (lib.IncidentOffersFix):
-//   - A relayed report is acted on only when its own incident source and
-//     text offer a fix; under any other the apply is refused, with no read
-//     of the store. The relay's source is the one the gateway kept with
+//   - A relayed report other than lib.IncidentSourceTriage is acted on only
+//     when its own incident source and text offer a fix; under any other the
+//     apply is refused, with no read of the store. The relay's source is the one the gateway kept with
 //     the post (lib.PushedReport.Source): a kanban card's report carries the
 //     card relay's source, so an apply under it is acted on. Under a relayed
 //     lib.IncidentSourceTriage report the reply is judged against the stored

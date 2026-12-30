@@ -9631,7 +9631,8 @@ def _inject_stall_update(
 # `gitops-drift`, or closed/aborted without starting legacy for `ccc-stockout`.
 #
 # The answer is the decision and where the alert went, and nothing the task is
-# built from: no prompt, profile, parameters or idempotency key. The bearer is
+# built from: no prompt, profile, free-text parameter or idempotency key. An
+# allow may carry enumerated task parameters (_gate_task_parameters). The bearer is
 # the inject route's, so the route gives a caller nothing `/inject` did not.
 # Nothing calls it until a watcher finds `triage-gate` in `/healthz` and is
 # switched on to submit; `/inject` is unchanged by it.

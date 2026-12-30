@@ -180,7 +180,8 @@ TEMPLATES = sorted({template for _, template in CONTRACTS})
 #: The persona that writes the same reports on the A2A gateway's triage path,
 #: and the report kind each template's cases grade there. The persona's format
 #: for a kind is the text between its two markers, read with the rules every
-#: kind shares (the persona's section 8 up to the first marker).
+#: kind shares (the persona's section 8 up to the first marker, which also holds
+#: its note on who acts on the report).
 PERSONA_INSTRUCTIONS = REPO_ROOT / "agents" / "triage" / "persona" / "instructions.md"
 PERSONA_SHARED_START = "## 8. The report"
 PERSONA_FORMAT_OPEN = "<!-- triage-format: {kind} -->"
