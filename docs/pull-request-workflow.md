@@ -320,7 +320,8 @@ make it public, and grant `gke-labs/kube-agents` write access under "Manage Acti
 then the daily release fails at the promote. `validate.yml` probes GHCR anonymously for each name a
 pull request adds and posts a warning for one with no public package
 (`scripts/release/check_new_release_image_packages.sh`). The check is advisory and never fails the
-job. It can't see the Actions-access grant, so confirm that one with the admin.
+job. It can't see the Actions-access grant, so confirm that one with the admin. The release side of
+the list is described in [`scripts/release/README.md`](../scripts/release/README.md).
 
 **Refresh cadence.** The owners of the area "Container images and runtime assets" in
 [`ownership.md`](ownership.md) set the refresh cadence for the `third-party` and `build-time` pins

@@ -130,8 +130,7 @@ class CheckNewReleaseImagePackagesTest(unittest.TestCase):
         self._add_images("persona-new", "persona-other")
         self._answer(persona_new="200", persona_other="403")
         out = self._run(self.base)
-        probed = sorted(line for line in self.log.read_text().splitlines() if line)
-        self.assertEqual(len(probed), 2, f"probed more than the added names: {probed}")
+        self.assertEqual(self._probed(), ["persona-new", "persona-other"])
         self.assertIn("persona-other is a new release image with no public GHCR package", out)
 
     def test_an_outage_is_a_notice_not_a_warning(self):
@@ -151,6 +150,40 @@ class CheckNewReleaseImagePackagesTest(unittest.TestCase):
         out = self._run()
         self.assertIn("No base commit", out)
         self.assertEqual(self.log.read_text(), "")
+
+    def _probed(self):
+        names = []
+        for url in self.log.read_text().splitlines():
+            if url:
+                names.append(url.split("repository:gke-labs/kube-agents/", 1)[1].split(":pull", 1)[0])
+        return sorted(names)
+
+    def test_a_rename_probes_the_new_name_and_a_removal_probes_nothing(self):
+        common = self.repo / _COMMON
+        text = common.read_text()
+        self.assertIn('  "kube-proxy"\n', text, "the fixture name moved; update this test")
+        self.assertIn('  "platform-agent"\n', text, "the fixture name moved; update this test")
+        text = text.replace('  "kube-proxy"\n', '  "kube-proxy-renamed"\n', 1)
+        text = text.replace('  "platform-agent"\n', "", 1)
+        common.write_text(text)
+        self._answer(kube_proxy_renamed="200")
+        self._run(self.base)
+        self.assertEqual(self._probed(), ["kube-proxy-renamed"])
+
+    def test_a_missing_package_is_also_written_to_the_run_summary(self):
+        self._add_images("persona-new")
+        self._answer(persona_new="403")
+        summary = self.root / "summary.md"
+        result = subprocess.run(
+            ["bash", str(self.repo / _SCRIPT), self.base],
+            check=False,
+            cwd=self.repo,
+            env={**self._env(), "GITHUB_STEP_SUMMARY": str(summary)},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("persona-new is a new release image with no public GHCR package", summary.read_text())
 
     def test_an_unreadable_base_list_checks_nothing(self):
         self._add_images("persona-new")

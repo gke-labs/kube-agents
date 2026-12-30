@@ -45,7 +45,7 @@ readonly GHCR_ADMIN_STEPS="an org admin should create the GHCR package, make it 
 # Arguments: $1 = image name under GHCR_PACKAGE_NAMESPACE
 ghcr_package_status() {
   local name="${1}" http_code
-  if ! http_code="$(curl -sS \
+  if ! http_code="$(curl -sS --retry 2 \
     --connect-timeout "${REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS}" \
     --max-time "${REGISTRY_PROBE_MAX_TIME_SECONDS}" \
     -o /dev/null -w '%{http_code}' \
@@ -61,7 +61,7 @@ ghcr_package_status() {
 }
 
 main() {
-  local base="${1:-}" base_text base_names head_names added name status
+  local base="${1:-}" base_text base_names head_names added name status message
   if [ -z "${base}" ]; then
     echo "ℹ️ No base commit: not a pull request, so no new release images to check."
     return 0
@@ -87,7 +87,12 @@ main() {
         echo "✅ ${GHCR_REGISTRY_HOST}/${GHCR_PACKAGE_NAMESPACE}/${name}: the package exists and is public. The release also needs it to grant gke-labs/kube-agents write access, which this check cannot see."
         ;;
       missing)
-        echo "::warning title=GHCR package missing::${GHCR_REGISTRY_HOST}/${GHCR_PACKAGE_NAMESPACE}/${name} is a new release image with no public GHCR package. The release promote cannot create one, so the daily release will fail at it: ${GHCR_ADMIN_STEPS}."
+        message="${GHCR_REGISTRY_HOST}/${GHCR_PACKAGE_NAMESPACE}/${name} is a new release image with no public GHCR package. The release promote cannot create one, so the daily release will fail at it: ${GHCR_ADMIN_STEPS}."
+        echo "::warning title=GHCR package missing::${message}"
+        # An annotation on a green job is easy to miss; the run summary is not.
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          printf -- '- :warning: %s\n' "${message}" >>"${GITHUB_STEP_SUMMARY}"
+        fi
         ;;
       *)
         echo "::notice title=GHCR package check::${GHCR_REGISTRY_HOST}/${GHCR_PACKAGE_NAMESPACE}/${name} could not be checked (GHCR did not answer, or answered something other than 200 or 403)."
