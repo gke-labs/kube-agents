@@ -195,11 +195,11 @@ func TestAScriptRunsOnlyWithAVerifiedCredentialNamingIt(t *testing.T) {
 	old, oldPub := signingKey(t)
 	now := time.Now()
 	good := mintProxy(t, kp, "t1", pwPod, "stall-watch", taskcred.AudienceCredentialProxy)
-	if err := verifyScriptCredential(good, []string{pub}, now, "t1", pwPod, "stall-watch"); err != nil {
+	if err := verifyScriptCredential(good, []string{pub}, now, "t1", pwPod, "stall-watch", scriptUnattendedMode("", "")); err != nil {
 		t.Fatalf("a good credential: %v", err)
 	}
 	byOld := mintProxy(t, old, "t1", pwPod, "stall-watch", taskcred.AudienceCredentialProxy)
-	if err := verifyScriptCredential(byOld, []string{pub, oldPub}, now, "t1", pwPod, "stall-watch"); err != nil {
+	if err := verifyScriptCredential(byOld, []string{pub, oldPub}, now, "t1", pwPod, "stall-watch", scriptUnattendedMode("", "")); err != nil {
 		t.Errorf("a credential from the key a rotation replaces, while both are trusted: %v", err)
 	}
 	for name, tc := range map[string]struct {
@@ -217,7 +217,7 @@ func TestAScriptRunsOnlyWithAVerifiedCredentialNamingIt(t *testing.T) {
 		"the nats credential":      {mintProxy(t, kp, "t1", pwPod, "", taskcred.AudienceNATS), []string{pub}, "stall-watch"},
 		"a tampered credential":    {good[:len(good)-2] + "xx", []string{pub}, "stall-watch"},
 	} {
-		if err := verifyScriptCredential(tc.token, tc.keys, now, "t1", pwPod, tc.script); err == nil {
+		if err := verifyScriptCredential(tc.token, tc.keys, now, "t1", pwPod, tc.script, scriptUnattendedMode("", "")); err == nil {
 			t.Errorf("%s: verified; want a refusal", name)
 		}
 	}
@@ -241,14 +241,14 @@ func TestAScriptChildRunsOnlyTheScriptItsCredentialsClaimNames(t *testing.T) {
 		}
 		return tok
 	}
-	if err := verifyScriptCredential(mint("drift-record"), []string{pub}, now, "t1", pwPod, "drift-record"); err != nil {
+	if err := verifyScriptCredential(mint("drift-record"), []string{pub}, now, "t1", pwPod, "drift-record", scriptUnattendedMode("", "")); err != nil {
 		t.Fatalf("a script child's credential naming its script: %v", err)
 	}
 	for name, tc := range map[string]struct{ token, script string }{
 		"another script":          {mint("drift-record"), "retro-review"},
 		"a read credential, none": {mint(""), "drift-record"},
 	} {
-		if err := verifyScriptCredential(tc.token, []string{pub}, now, "t1", pwPod, tc.script); err == nil {
+		if err := verifyScriptCredential(tc.token, []string{pub}, now, "t1", pwPod, tc.script, scriptUnattendedMode("", "")); err == nil {
 			t.Errorf("%s: verified; want a refusal", name)
 		}
 	}
@@ -283,7 +283,7 @@ func TestTheScriptCheckTakesEachTargetShapeTheVerifierTakes(t *testing.T) {
 			continue
 		}
 		delete(want, c.Name)
-		if err := verifyScriptCredential(c.Token, file.Trusted, time.Unix(c.Now, 0), "task-1", "auditor-read-x7k2p", "compliance-audit"); err != nil {
+		if err := verifyScriptCredential(c.Token, file.Trusted, time.Unix(c.Now, 0), "task-1", "auditor-read-x7k2p", "compliance-audit", scriptUnattendedMode("", "")); err != nil {
 			t.Errorf("%s: %v", c.Name, err)
 		}
 	}
@@ -322,7 +322,7 @@ func TestTheScriptCheckRefusesATargetWithANamespaceKey(t *testing.T) {
 			continue
 		}
 		found = true
-		err := verifyScriptCredential(c.Token, file.Trusted, time.Unix(c.Now, 0), "task-1", "auditor-read-x7k2p", "compliance-audit")
+		err := verifyScriptCredential(c.Token, file.Trusted, time.Unix(c.Now, 0), "task-1", "auditor-read-x7k2p", "compliance-audit", scriptUnattendedMode("", ""))
 		if err == nil || !strings.Contains(err.Error(), "doesn't verify") || !strings.Contains(err.Error(), "unknown field") {
 			t.Errorf("%s: %v; want a credential that doesn't verify, for an unknown field", name, err)
 		}
@@ -1498,5 +1498,52 @@ func TestAScriptsKillAsInitReachesAChildInASessionOfItsOwn(t *testing.T) {
 				t.Error("not init, the child in a session of its own is gone; the group and session kills shouldn't reach it, so this test no longer shows what the namespace-wide kill adds")
 			}
 		})
+	}
+}
+
+// A script run's credential at a Tier resource of the unattended mode (#9887): the worker takes
+// it only when the pod's own tier is that tier and the operator rendered its mode as unattended
+// beside it. Any other mode, no mode, junk, another pod tier or no pod tier leaves the built-in
+// unattended tier alone, taskcred's rule with no tier table, so a template without the mode
+// fails closed. A credential at the built-in tier verifies with no mode at all.
+func TestAScriptRunAtACustomUnattendedTierNeedsThePodsRenderedMode(t *testing.T) {
+	kp, pub := signingKey(t)
+	now := time.Now()
+	const custom = "opsauto"
+	c := taskcred.Claims{Task: "t1", Profile: pwProfile, Tier: custom, Pod: pwPod,
+		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: taskcred.AudienceCredentialProxy, Expires: now.Add(10 * time.Minute),
+		Trigger: &taskcred.Trigger{Name: "schedule/stall-watch", Origin: lib.TriggerOriginBuiltin, Script: "stall-watch"}}
+	// The gateway mints it under its tier table, where the custom tier is in unattended mode.
+	tok, err := taskcred.MintWith(kp, c, func(tier string) bool { return tier == custom || tier == taskcred.ReportTier })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyScriptCredential(tok, []string{pub}, now, "t1", pwPod, "stall-watch", scriptUnattendedMode(custom, lib.ProfileTierModeUnattended)); err != nil {
+		t.Fatalf("the pod's tier, rendered unattended: %v, want it taken", err)
+	}
+	for name, rule := range map[string]taskcred.UnattendedMode{
+		"the pod's tier rendered interactive":   scriptUnattendedMode(custom, "interactive"),
+		"no mode rendered":                      scriptUnattendedMode(custom, ""),
+		"a mode that isn't one":                 scriptUnattendedMode(custom, "Unattended"),
+		"another pod tier, rendered unattended": scriptUnattendedMode("other", lib.ProfileTierModeUnattended),
+		"no pod tier":                           scriptUnattendedMode("", lib.ProfileTierModeUnattended),
+	} {
+		if err := verifyScriptCredential(tok, []string{pub}, now, "t1", pwPod, "stall-watch", rule); err == nil {
+			t.Errorf("%s: the credential at %s was taken, want refused", name, custom)
+		}
+	}
+	builtin := mintProxy(t, kp, "t1", pwPod, "stall-watch", taskcred.AudienceCredentialProxy)
+	for _, rule := range []taskcred.UnattendedMode{scriptUnattendedMode("", ""), scriptUnattendedMode(custom, "interactive"), scriptUnattendedMode(custom, lib.ProfileTierModeUnattended)} {
+		if err := verifyScriptCredential(builtin, []string{pub}, now, "t1", pwPod, "stall-watch", rule); err != nil {
+			t.Errorf("the built-in tier: %v, want it taken whatever the pod's mode", err)
+		}
+	}
+}
+
+// The worker's mode value is the Tier CRD's (agentv1alpha1.TierModeUnattended), which the
+// operator renders; k8s-operator's test holds the two names equal from its side.
+func TestTheTierModeEnvIsTheOperatorsName(t *testing.T) {
+	if lib.EnvProfileTierMode != "A2A_PROFILE_TIER_MODE" || lib.ProfileTierModeUnattended != "unattended" {
+		t.Fatalf("env %q, value %q", lib.EnvProfileTierMode, lib.ProfileTierModeUnattended)
 	}
 }

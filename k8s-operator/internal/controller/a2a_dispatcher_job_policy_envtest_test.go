@@ -287,6 +287,16 @@ func TestTheDispatcherJobPolicyHoldsJobsToTheRenderedTemplate(t *testing.T) {
 		"an extra env var": {pod: func(p *corev1.PodTemplateSpec) {
 			main(&p.Spec).Env = append(main(&p.Spec).Env, corev1.EnvVar{Name: "X", Value: "y"})
 		}, rule: equality},
+		// The tier's mode and the tier (#9887): the worker trusts its own
+		// tier's mode as the template renders it, so a Job claiming another
+		// mode, or none, or another tier, is refused.
+		"the tier's mode changed": {pod: func(p *corev1.PodTemplateSpec) {
+			setJobEnv(t, &p.Spec, profileWorkerTierModeEnvVar, agentv1alpha1.TierModeInteractive)
+		}, rule: equality},
+		"the tier's mode removed": {pod: func(p *corev1.PodTemplateSpec) {
+			main(&p.Spec).Env = slices.DeleteFunc(main(&p.Spec).Env, func(e corev1.EnvVar) bool { return e.Name == profileWorkerTierModeEnvVar })
+		}, rule: equality},
+		"the tier changed": {pod: func(p *corev1.PodTemplateSpec) { setJobEnv(t, &p.Spec, "A2A_PROFILE_TIER", "opsauto") }, rule: equality},
 		"an extra emptyDir": {pod: func(p *corev1.PodTemplateSpec) {
 			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "e", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
 		}, rule: equality},
@@ -439,6 +449,18 @@ func TestTheDispatcherJobPolicyHoldsJobsToTheRenderedTemplate(t *testing.T) {
 // dispatcherJob is a Job as the dispatcher stamps it from a template: a name,
 // its marker label, the shape the policy's static rule requires, and the
 // template as it is. mutate, when not nil, is applied last.
+// setJobEnv sets name, which the worker container must already carry, to value.
+func setJobEnv(t *testing.T, spec *corev1.PodSpec, name, value string) {
+	t.Helper()
+	for i, e := range spec.Containers[0].Env {
+		if e.Name == name {
+			spec.Containers[0].Env[i].Value = value
+			return
+		}
+	}
+	t.Fatalf("the worker container carries no %s", name)
+}
+
 func dispatcherJob(name string, tmpl *corev1.PodTemplateSpec, mutate func(*batchv1.Job)) *batchv1.Job {
 	j := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test-ns-profiles", Labels: dispatchJobLabels(a2aTestAgent())},

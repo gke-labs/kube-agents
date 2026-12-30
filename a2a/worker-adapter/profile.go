@@ -138,6 +138,12 @@ type ProfileWorkerConfig struct {
 	// what a script-run task's credential is verified against (#5622).
 	// Without them no script runs.
 	TaskSigningKeys string
+	// TierMode is the mode of Tier (lib.EnvProfileTierMode), rendered into a
+	// profile's Job template beside it (#9887). The script-run check counts
+	// Tier as in unattended mode only when this is
+	// lib.ProfileTierModeUnattended; empty or any other value leaves the
+	// built-in unattended tier alone in that mode (scriptUnattendedMode).
+	TierMode string
 	// KubeProxy is the pod's kube-proxy, when its environment names one
 	// (kubeproxy.go): the worker then stands a loopback proxy in front of it
 	// and points each task's kubectl there. Without one, nothing starts and
@@ -1175,7 +1181,7 @@ func (w *profileWorker) prepareScript(h *held, taskDeadline time.Duration) (*scr
 	if err != nil {
 		return nil, "the worker's task-signing keys are malformed: " + err.Error()
 	}
-	if err := verifyScriptCredential(h.proxyToken, keys, time.Now(), h.offer.TaskID, w.cfg.PodName, sc.Name); err != nil {
+	if err := verifyScriptCredential(h.proxyToken, keys, time.Now(), h.offer.TaskID, w.cfg.PodName, sc.Name, scriptUnattendedMode(w.pw.Tier, w.pw.TierMode)); err != nil {
 		return nil, err.Error()
 	}
 	path, err := w.pw.scriptCheck.resolve(sc.Path)

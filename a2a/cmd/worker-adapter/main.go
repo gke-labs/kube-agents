@@ -325,6 +325,9 @@ func run() int {
 			// What a script-run task's credential is verified against
 			// (#5622): rendered into Job templates only.
 			TaskSigningKeys: os.Getenv("A2A_TASK_SIGNING_PUBLIC_KEYS"),
+			// The mode of the pod's tier (#9887): rendered into Job
+			// templates beside the tier and the keys.
+			TierMode: os.Getenv(lib.EnvProfileTierMode),
 			// The pod's kube-proxy, when the operator names one: kubectl then
 			// goes through the worker's loopback rather than the broker.
 			KubeProxy: workeradapter.KubeProxyLoopbackConfig{
