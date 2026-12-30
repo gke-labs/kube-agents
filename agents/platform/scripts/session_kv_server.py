@@ -40,7 +40,7 @@ from pathlib import Path
 import logging
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
-from agent_common_server import _run_env, CONFIG_PATH, DOTENV_PATH
+from agent_common_env import _run_env, CONFIG_PATH, DOTENV_PATH
 import board_health_card
 import board_snapshot
 import chat_notify
@@ -1042,10 +1042,11 @@ def verify_events_key(
 
     The events key (``findings_key.derive_events``) is the second key the
     findings listener forwards with, and this route is the only one that takes
-    it. Neither the session-KV key nor the findings key passes here: the
-    listener holds no session-KV key, and the findings key opens the findings
-    routes alone. Fails closed as :func:`verify_api_key` does: with the
-    session-KV key unset there is no events key, and every request is refused.
+    it. No other key passes here, not the session-KV key, not the findings key
+    and not the record insert key: the listener holds no session-KV key, and
+    each of the two other derived keys opens its own routes alone. Fails
+    closed as :func:`verify_api_key` does: with the session-KV key unset there
+    is no events key, and every request is refused.
     """
     expected = _expected_api_key()
     if not expected:
@@ -1057,6 +1058,35 @@ def verify_events_key(
         raise HTTPException(status_code=503, detail="session KV authentication is not configured")
     if not findings_key.matches_events(_presented_api_key(authorization, x_api_key), expected):
         raise HTTPException(status_code=401, detail="invalid or missing API key")
+
+
+def _is_record_insert_key(authorization: str, x_api_key: str) -> bool:
+    return findings_key.matches_record_insert(_presented_api_key(authorization, x_api_key), _expected_api_key())
+
+
+def verify_record_insert_key(
+    authorization: str = Header(default=""),
+    x_api_key: str = Header(default=""),
+) -> bool:
+    """Admit the pod's session-KV key, or the record insert key, on `POST /v1/post-merge/records`.
+
+    The record insert key (``findings_key.derive_record_insert``) is the third
+    key the findings listener forwards with, and this route is the only one
+    that takes it. The session-KV key passes here as well: the ``pr_opened``
+    hook presents it. Neither the findings key nor the events key passes.
+    Fails closed as :func:`verify_api_key` does: with the session-KV key unset
+    there is no record insert key, and every request is refused.
+
+    Returns which key passed: True for the record insert key, False for the
+    session-KV key. The route writes no placeholder row for the first.
+    """
+    try:
+        verify_api_key(authorization, x_api_key)
+    except HTTPException as refused:
+        if refused.status_code != HTTPStatus.UNAUTHORIZED or not _is_record_insert_key(authorization, x_api_key):
+            raise
+        return True
+    return False
 
 
 # Identity fields that predate pseudonymisation. `user_id` is only plaintext on
@@ -12263,8 +12293,10 @@ def _cluster_coordinates(cluster: str) -> tuple[str, str]:
     return found.pop() if len(found) == 1 else ("", "")
 
 
-@app.post("/v1/post-merge/records", dependencies=[Depends(verify_api_key)])
-def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
+@app.post("/v1/post-merge/records", dependencies=[Depends(verify_record_insert_key)])
+def post_post_merge_record(
+    request_data: Dict[str, Any], by_record_insert_key: bool = Depends(verify_record_insert_key)
+) -> Dict[str, bool]:
     """Record one fix pull request for the post-merge check; the first record of a url stands.
 
     The url must be a pull request url (PROPOSAL_URL_RE). The finding it fixes
@@ -12273,6 +12305,11 @@ def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
     and a ``kind`` the caller sends is ignored. The cluster's project and location
     come from the Cluster Agent profiles (:func:`_cluster_coordinates`). 200 either
     way, so a retry after a lost answer is not told it failed.
+
+    A request with no finding and ``track_risk`` gets a placeholder row
+    (POST_MERGE_RISK_PENDING_KIND) only when the session-KV key admitted it. One
+    that the record insert key admitted (``by_record_insert_key``) needs a
+    finding, as above.
     """
     url = request_data.get("url")
     parts = proposal_url_parts(url.strip()) if isinstance(url, str) and len(url) <= PROPOSAL_URL_MAX_CHARS else None
@@ -12283,7 +12320,7 @@ def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
     if sent_number is not None and sent_number != number:
         raise HTTPException(status_code=400, detail="number must match the pull request url")
     finding_id = _bounded_text(request_data, "finding_id")
-    track_risk = not finding_id and request_data.get("track_risk") is True
+    track_risk = not by_record_insert_key and not finding_id and request_data.get("track_risk") is True
     if track_risk:
         # Never trust opener-supplied kind, risk_level, reason_codes, cluster,
         # object, or environment: post_merge_check populates them on merge from

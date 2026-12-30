@@ -147,9 +147,10 @@ type Options struct {
 	Now    func() time.Time
 	Client func() *http.Client
 	// KeepStaleKeys keeps checking tokens under a fetched set past KeysTTL
-	// while it cannot be refetched (the web console's long-standing
-	// behaviour). Off, such a set checks nothing and every token under it is
-	// refused as unchecked until a fetch succeeds.
+	// while it cannot be refetched (the web console's default, which
+	// webConsole.gateway.refuseStaleKeys turns off). Off, such a set checks
+	// nothing and every token under it is refused as unchecked until a fetch
+	// succeeds.
 	KeepStaleKeys bool
 	// MaxLifetime, when set, refuses a token whose issuer gave it a longer
 	// life (from iat when present, else from now to exp).

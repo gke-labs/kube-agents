@@ -17,6 +17,7 @@ These tests pin:
 
 import json
 import pathlib
+import re
 import stat
 import subprocess
 import tempfile
@@ -62,6 +63,16 @@ def _heal_function(text):
     end = text.find("\n}\n", start)
     assert end != -1, "closing brace of heal_poisoned_release_record() not found"
     return text[start : end + 3]
+
+
+def _chart_digest_helpers():
+    """ci-env.sh's chart digest and its description prefix, as written: the block
+    stamps the release with them, and ci-deploy.sh has them from sourcing ci-env.sh."""
+    env = (_REPO_ROOT / "hack" / "ci-env.sh").read_text(encoding="utf-8")
+    prefix = re.search(r"^readonly CHART_DIGEST_DESCRIPTION_PREFIX=.*$", env, re.MULTILINE)
+    func = re.search(r"^chart_digest\(\) \{.*?^\}$", env, re.DOTALL | re.MULTILINE)
+    assert prefix and func, "chart_digest or CHART_DIGEST_DESCRIPTION_PREFIX not found in hack/ci-env.sh"
+    return prefix.group(0) + "\n" + func.group(0)
 
 
 def _deploy_block(text):
@@ -279,6 +290,7 @@ GITHUB_MINTER_ARGS=(--set "githubMinter.enabled=false")
 FORGE_ARGS=(--set-string "platformAgent.integration.github.gitRepo=test-repo")
 A2A_OPERATOR_ENV_ARGS=()
 MODE_NEXT_MAX_SESSIONS=6
+{_chart_digest_helpers()}
 {sleep_func}
 """
             proc = subprocess.run(

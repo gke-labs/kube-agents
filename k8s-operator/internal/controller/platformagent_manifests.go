@@ -336,6 +336,12 @@ const (
 	// in bytes, so it can set the Go runtime's soft limit to a share of it. The
 	// watcher reads it under the same name (cmd/k8s-event-watcher/main.go).
 	eventWatcherMemoryLimitEnv = "EVENT_WATCHER_MEMORY_LIMIT_BYTES"
+	// eventWatcherClusterLocationEnv carries the install's GKE location
+	// (spec.harness.location) to deploy/shared/start-services.sh, which passes
+	// it as --cluster-location alongside --management-project and
+	// --cluster-name so the watcher's direct in-cluster watch carries an exact
+	// cluster identity triple for scope ConfigMap deduplication.
+	eventWatcherClusterLocationEnv = "EVENT_WATCHER_CLUSTER_LOCATION"
 	// watcherAlertExcludeEnv carries spec.harness.eventWatcher.alertExclude to
 	// the watcher as JSON; start-services.sh passes it as --alert-exclude when
 	// watcherAlertExcludeFileEnv is unset.
@@ -344,10 +350,14 @@ const (
 	// JSON; start-services.sh passes it as --alert-exclude-file.
 	watcherAlertExcludeFileEnv = "WATCHER_ALERT_EXCLUDE_FILE"
 	// eventWatcherAlertExcludeSuffix names the ConfigMap that holds the
-	// rules, after the agent's name; eventWatcherAlertExcludeKey is its one
-	// key, and the file's name in eventWatcherAlertExcludeMountPath.
+	// alert-exclude rules and ComputeClass capacity-metrics poll config,
+	// after the agent's name; eventWatcherAlertExcludeKey and
+	// eventWatcherCCCWatchKey are its keys, mounted together under
+	// eventWatcherAlertExcludeMountPath without subPath for hot-reload.
 	eventWatcherAlertExcludeSuffix    = "-event-watcher-alert-exclude"
 	eventWatcherAlertExcludeKey       = "rules.json"
+	eventWatcherCCCWatchKey           = "ccc-watch.json"
+	watcherCCCWatchConfigFileEnv      = "WATCHER_CCC_WATCH_CONFIG_FILE"
 	eventWatcherAlertExcludeVolume    = "event-watcher-alert-exclude"
 	eventWatcherAlertExcludeMountPath = "/etc/kube-agents/event-watcher"
 	// containerMemoryLimitResource is the Downward API resource selector for
@@ -1275,13 +1285,14 @@ const (
 	// moves the config hash and rolls the pod (docs/designs/multi-project-scope.md §5).
 	scopeConfigKey = "scope.json"
 
-	// scopeVolumeName projects scopeConfigKey into scopeDir for the agent container (and,
-	// under mode next, for the scope publisher, and into brokerScopeDir for the broker). The
-	// volume is marked optional so a ConfigMap written by an older operator, which has no
-	// such key, still mounts (as an empty directory) instead of holding the pod in
-	// ContainerCreating during a roll; the reader treats the missing file as "no render",
-	// not as an empty scope. It is not under managedScopeDir on purpose: /etc/hermes is
-	// Hermes' administrator policy directory and holds exactly what managed_scope.py reads.
+	// scopeVolumeName projects scopeConfigKey into scopeDir for the agent container and
+	// the scope publisher, and into brokerScopeDir for the broker, kube-proxy, and
+	// agent-api-auth. The volume is marked optional so a ConfigMap written by an older
+	// operator, which has no such key, still mounts (as an empty directory) instead of
+	// holding the pod in ContainerCreating during a roll; the reader treats the missing
+	// file as "no render", not as an empty scope. It is not under managedScopeDir on
+	// purpose: /etc/hermes is Hermes' administrator policy directory and holds exactly
+	// what managed_scope.py reads.
 	scopeVolumeName = "platform-agent-scope-vol"
 	scopeDir        = "/etc/kube-agents"
 	scopeFileName   = "scope.json"
@@ -3585,96 +3596,12 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		)
 	}
 
-	if len(agentPlugins) > 0 {
-		extEnvs := extractAgentPluginEnvVars(agentPlugins)
-		// The bus names are reserved while the A2A surface is up, because the
-		// operator appends them AFTER this merge (below) and an appended name
-		// does not shadow a same-named plugin entry — it sits beside it, and
-		// server-side apply refuses a duplicate key in `env`, which would wedge
-		// every reconcile of this CR (the EVENT_WATCHER_ENABLED comment in
-		// buildCredentialProxyContainer records the same rule).
-		//
-		// NATS_USER and NATS_PASSWORD are not appended any more — A5 moved this
-		// container onto a projected token — so the duplicate-key argument does
-		// not reach them and a different one does: the `a2a` CLI falls back to
-		// user/password when no bus token is readable, so a plugin that set
-		// them would be choosing the identity this container connects as. The
-		// CR's own spec.deployment.env never reaches this container to begin
-		// with — safeSandboxEnvOverrides copies a fixed allowlist and no bus
-		// name is on it — and their SensitiveEnvVars entries are what turn an
-		// attempt into a webhook rejection rather than a silent no-op. This
-		// drop is the same refusal one layer further out, at the env source
-		// with no allowlist in front of it and no webhook looking at it.
-		//
-		// A2A_BUS_TOKEN_FILE is dropped for the stronger version of that: the
-		// operator never renders it, the client prefers it over the projected
-		// path with no fallback, and a plugin that set it would choose which
-		// file this container presents as its bearer token.
-		//
-		// A2A_CURATOR_ENABLED (a2aCuratorAgentEnvVar) is the operator's signal
-		// that the curator is rendered, and the agent's curator grants with it.
-		// A plugin that set it would turn the scan gate's curator calls on where
-		// the bus refuses them (#9190). It is not in SensitiveEnvVars: it grants
-		// nothing, and a CR entry never reaches this container.
-		kept := extEnvs[:0]
-		for _, e := range extEnvs {
-			if e.Name == "NATS_URL" || e.Name == a2aNATSCAFileEnv || e.Name == a2aNATSTLSServerNameEnv || e.Name == a2aBusUserEnv ||
-				e.Name == a2aBusTokenFileEnv || e.Name == a2aCuratorAgentEnvVar ||
-				e.Name == "NATS_USER" || e.Name == "NATS_PASSWORD" {
-				continue
-			}
-			kept = append(kept, e)
-		}
-		extEnvs = kept
-		// A2A_NOTIFY_PLATFORM, A2A_NOTIFY_CONVERSATIONS, and
-		// KUBE_AGENTS_ENABLED_PROFILES are dropped too: a plugin's notify
-		// value would reroute Google Chat posts, and a plugin's
-		// KUBE_AGENTS_ENABLED_PROFILES would scaffold or archive optional
-		// specialist profiles outside the operator's AgentProfile
-		// reconciliation. The operator renders them after this merge.
-		// The incident count's two settings are dropped as well
-		// (isIncidentCountEnv): the broker reads them too and gets no plugin
-		// env, so a plugin's value would have the session server and the
-		// broker disagree on whether the count runs. Only spec.deployment.env
-		// sets them, merged above.
-		// Drop any plugin env entry that references a forge credentialsRef
-		// Secret, matching the reconcile-time refusal in
-		// validateExtraVolumeMounts so buildPodTemplateSpec never renders a
-		// forge Secret into the platform-agent container even when called
-		// directly in unit tests.
-		var brokerSecrets []string
-		if agent.Spec.Integration != nil {
-			brokerSecrets = agent.Spec.Integration.BrokerCredentialSecretNames()
-		}
-		kept = extEnvs[:0]
-		for _, e := range extEnvs {
-			if e.Name == a2aNotifyPlatformEnvVar || e.Name == a2aNotifyConversationsEnvVar || e.Name == chatIntegrationEnabledEnvVar || e.Name == enabledProfilesEnvVar ||
-				e.Name == agentv1alpha1.GoogleCloudUniverseDomainEnv || e.Name == agentv1alpha1.CloudSDKUniverseDomainEnv ||
-				e.Name == agentv1alpha1.KubeProxyUniverseDomainEnv || strings.HasPrefix(e.Name, agentv1alpha1.CloudSDKEndpointOverridesEnvPrefix) ||
-				isIncidentCountEnv(e.Name) {
-				continue
-			}
-			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(brokerSecrets, e.ValueFrom.SecretKeyRef.Name) {
-				continue
-			}
-			kept = append(kept, e)
-		}
-		extEnvs = kept
-		if len(extEnvs) > 0 {
-			envVars = mergeEnvVars(envVars, extEnvs)
-		}
-	}
-
-	// APPENDED AFTER THE PLUGIN MERGE, for the same reason as CREDENTIAL_PROXY_URL below
-	// and AGENT_SHARED_STATE_SETUP in buildBaseContainers: extractAgentPluginEnvVars copies
-	// an AgentPlugin's spec.env verbatim with no allowlist, and mergeEnvVars replaces a
-	// same-named default in place. This variable is the switch for the whole pin layer, so
-	// it is the last one that may sit on the overridable side. A plugin naming it could
-	// repoint the managed scope at the writable PVC, and every pin would evaporate at once
-	// — model.base_url no longer overruled at load, save_config stripping nothing, and the
-	// managed .env (applied with override=True) becoming an agent-writable file, so a
-	// GOOGLE_CHAT_ALLOW_ALL_USERS=true written there would beat the CR's allowlist. The
-	// scope fails open by design, so none of that shows up as an unhealthy pod.
+	// This variable is the switch for the whole pin layer, so it stays operator-owned.
+	// AgentPlugin env is appended at the end of this function, and
+	// filterAgentPluginEnvVars drops a plugin entry whose name is already rendered here
+	// (HERMES_ is a reserved prefix as well). The scope fails open by design, so a wrong
+	// value here would not show up as an unhealthy pod: the managed scope would point at
+	// the writable PVC and the pins it carries would stop applying.
 	//
 	// managed_scope.py defaults to this same path. Set explicitly so the policy is visible
 	// in the pod spec, and so moving it later is a one-line change.
@@ -3723,9 +3650,9 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// the worker does any work, so a directory widened by hand is 0700 again by the time
 	// the first process runs.
 	//
-	// Appended after the plugin merge like HERMES_MANAGED_DIR above it: an arbitrary value
-	// here would widen every directory Hermes secures on the PVC, so it is not a plugin's
-	// to set.
+	// Operator-rendered like HERMES_MANAGED_DIR above it, so filterAgentPluginEnvVars
+	// keeps a plugin entry of this name off the container: the value sets the mode of
+	// every directory Hermes secures on the PVC, so it is not a plugin's to set.
 	envVars = append(envVars, corev1.EnvVar{
 		Name:  "HERMES_HOME_MODE",
 		Value: hermesHomeMode,
@@ -3768,13 +3695,11 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// through sandbox_exec.py to the shell sandbox instead. Neither has a reader
 	// here any more, and buildShellSandboxStatefulSet sets the URL on the sandbox.
 	//
-	// Empty rather than absent, and unconditionally, for the reason
-	// HERMES_GATEWAY_PROFILE is: last-wins only settles a duplicate, so a name the
-	// operator never emits leaves an AgentPlugin's spec.env as the only writer —
-	// and extractAgentPluginEnvVars copies that verbatim, with no allowlist. A
-	// shim reinstated in this container is meant to need deliberate wiring; a
-	// plugin able to supply the URL is that wiring, arriving from a field further
-	// down the same CR.
+	// Empty rather than absent, and unconditionally: filterAgentPluginEnvVars
+	// keeps a plugin entry off when the operator renders the name, so rendering
+	// it empty keeps the name operator-owned (CREDENTIAL_PROXY_ is also a
+	// reserved prefix). A shim reinstated in this container is meant to need
+	// deliberate wiring in the operator.
 	//
 	// This is tidiness, not containment. TEAMS_RELAY_URL above names the broker
 	// when Teams is on, and anything in this container that can form an HTTP
@@ -3809,10 +3734,10 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// The Pub/Sub platform adapter's relay, whatever the chat integration:
 	// the broker's URL exactly when the broker is told the subscription set
 	// (buildCredentialProxyEnvForPlugins), so the two cannot disagree, and
-	// empty otherwise. Unconditional and after the plugin merge for the reason
-	// the MCP relay URL above is: a name the operator never emits leaves an
-	// AgentPlugin's spec.env as the only writer, and this one names where the
-	// adapter presents the token above. Pinned in the managed .env too
+	// empty otherwise. Unconditional for the reason the MCP relay URL above is:
+	// filterAgentPluginEnvVars keeps plugin env off a name the operator renders,
+	// and this one names where the adapter presents the token above. Pinned in
+	// the managed .env too
 	// (renderManagedEnvForPlugins).
 	envVars = append(envVars, corev1.EnvVar{
 		Name:  pubsubRelayURLEnvVar,
@@ -3820,10 +3745,10 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	})
 	// The project the adapter qualifies a short route name with: the one the
 	// operator composed the broker's set with, so the two cannot disagree.
-	// GCP_PROJECT_ID above is on the overridable side of the plugin merge; a
-	// plugin that set it would have the adapter ask for a subscription the
-	// broker refuses, and the route would deliver nothing. Pinned in the
-	// managed .env too.
+	// GCP_PROJECT_ID above is rendered only when spec.harness.projectId is
+	// set, so plugin env can supply it otherwise; a different value there
+	// would have the adapter ask for a subscription the broker refuses, and
+	// the route would deliver nothing. Pinned in the managed .env too.
 	envVars = append(envVars, corev1.EnvVar{
 		Name:  pubsubRelayProjectEnvVar,
 		Value: pubsubRelayProject(agent),
@@ -3844,18 +3769,15 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// cannot drift; the provision Job does the same thing with a literal in its
 	// script.
 	//
-	// APPENDED AFTER THE PLUGIN MERGE, and the reason survives the move off a
-	// password. A plugin that could set NATS_URL would point this container's
-	// bus client at an address of its choosing, and egress rule 7 permits 443
-	// to the internet whenever FQDN policy is off. A bearer token in a CONNECT
-	// frame to an attacker's server is the same exfiltration the password was;
-	// it is audience-bound, so it does not authenticate anywhere else, but it
-	// still names this ServiceAccount to whoever catches it. So the names stay
-	// dropped from plugin env above while the surface is up. The CR's own
-	// spec.deployment.env is a different layer: safeSandboxEnvOverrides is an
-	// allowlist and no bus name is on it, so a CR entry cannot reach this
-	// container at all — the SensitiveEnvVars membership is what turns the
-	// attempt into a webhook rejection instead of a silent no-op.
+	// The bus names are the operator's alone, so this container's bus client
+	// connects only to the address and presents only the token the operator
+	// renders. Plugin env is refused for them at the plugin append at the end
+	// of this function, by constant and through filterAgentPluginEnvVars. The
+	// CR's own spec.deployment.env is a different layer:
+	// safeSandboxEnvOverrides is an allowlist and no bus name is on it, so a CR
+	// entry cannot reach this container at all — the SensitiveEnvVars
+	// membership is what turns such an entry into a webhook rejection instead
+	// of a silent no-op.
 	//
 	// Nothing here is Optional, which is the one thing the token makes
 	// simpler (the bus CA bundle volume further down is, and says why): a
@@ -3972,12 +3894,45 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	})
 	// The agent class's inference gateway key, once the gateway serves it: the
 	// managed config's model.api_key expands it (renderConfigYAMLWith), and the
-	// pod's other in-process callers read it by this name. After the plugin
-	// merge, so a plugin's entry of the same name gives way (lastWinsEnv in
-	// buildBaseContainers). The platform-agent container alone: the shell
+	// pod's other in-process callers read it by this name. The name is
+	// reserved for AgentPlugin env (isAgentPluginDisallowedEnvName), so
+	// filterAgentPluginEnvVars drops a plugin's entry whether or not the key is
+	// rendered this pass. The platform-agent container alone: the shell
 	// sandbox stays keyless.
 	if env, ok := opts.inferenceKeys.envVar(inferenceKeyClassAgent, agentInferenceKeyEnv); ok {
 		envVars = append(envVars, env)
+	}
+
+	// Append allowed AgentPlugin env vars last, after every variable this
+	// function renders is present in envVars, so filterAgentPluginEnvVars drops
+	// a plugin entry for any of those names. The few names buildBaseContainers
+	// appends after this point are settled there by lastWinsEnv.
+	var pluginEnvNames map[string]bool
+	if len(agentPlugins) > 0 {
+		extEnvs := extractAgentPluginEnvVars(agentPlugins)
+		// The bus names are dropped here by their constants, ahead of the
+		// general filter. filterAgentPluginEnvVars refuses them too (the A2A_
+		// and NATS_ prefixes, SensitiveEnvVars), but the conformance suite pins
+		// a2aBusTokenFileEnv at this site: it is the name compared against
+		// a2a/lib, and a refusal that only matches a hand-spelled literal or a
+		// prefix would survive a rename of the constant unnoticed.
+		// A2A_BUS_TOKEN_FILE matters most: the client prefers it over the
+		// projected path with no fallback, so its value decides which file this
+		// container presents as its bearer token.
+		kept := extEnvs[:0]
+		for _, e := range extEnvs {
+			if e.Name == "NATS_URL" || e.Name == a2aNATSCAFileEnv || e.Name == a2aNATSTLSServerNameEnv || e.Name == a2aBusUserEnv ||
+				e.Name == a2aBusTokenFileEnv || e.Name == a2aCuratorAgentEnvVar ||
+				e.Name == "NATS_USER" || e.Name == "NATS_PASSWORD" {
+				continue
+			}
+			kept = append(kept, e)
+		}
+		var pluginEnvs []corev1.EnvVar
+		pluginEnvs, pluginEnvNames = filterAgentPluginEnvVars(agent, kept, envVars)
+		if len(pluginEnvs) > 0 {
+			envVars = append(envVars, pluginEnvs...)
+		}
 	}
 
 	var runtimeClassName *string
@@ -4058,7 +4013,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	if a2aBridgeInPod(agent) {
 		for _, c := range containers {
 			if c.Name == a2aAgentContainerName {
-				sidecars = append(sidecars, a2aExecutorSidecarEnv([]corev1.Container{buildA2ABridgeContainer(agent, c)})...)
+				sidecars = append(sidecars, a2aExecutorSidecarEnv([]corev1.Container{buildA2ABridgeContainer(agent, withoutEnvNames(c, pluginEnvNames))})...)
 				break
 			}
 		}
@@ -4855,6 +4810,67 @@ func resolveAgentAPIAuthResourcesFor(deployment *agentv1alpha1.DeploymentSpec, a
 	return resolved
 }
 
+// eventWatcherScopeMounts mounts the three scope ConfigMaps read-only as
+// directories (no subPath, so the kubelet updates them in place) into
+// agent-api-auth for k8s-event-watcher's scope ConfigMap cluster discovery. All
+// three volumes are already declared on the gateway Pod by buildDefaultVolumes
+// with Optional: true, so cold boot before the scope publisher writes its
+// ConfigMaps never blocks Pod startup.
+//
+// scopeVolumeName mounts at brokerScopeDir (/etc/kube-agents/scope) rather than
+// scopeDir (/etc/kube-agents): agent-api-auth already mounts
+// eventWatcherAlertExcludeVolume at /etc/kube-agents/event-watcher, and the
+// container runtime cannot create a mount point inside a read-only ConfigMap
+// volume (the same reason the broker and kube-proxy use brokerScopeDir).
+func eventWatcherScopeMounts(agent *agentv1alpha1.PlatformAgent) []corev1.VolumeMount {
+	if !scopePublisherRendered(agent) {
+		return nil
+	}
+	return []corev1.VolumeMount{
+		scopeConfigMount(brokerScopeDir),
+		{Name: resolvedScopeVolumeName, MountPath: resolvedScopeDir, ReadOnly: true},
+		{Name: scopeClustersVolumeName, MountPath: scopeClustersDir, ReadOnly: true},
+	}
+}
+
+// eventWatcherScopeEnv returns the five opt-in environment variables that
+// deploy/shared/start-services.sh translates into k8s-event-watcher's scope
+// ConfigMap discovery and direct-cluster identity flags.
+//
+// The three file paths are always emitted together (never partially, which
+// start-services.sh warns on and ignores) whenever scopePublisherRendered
+// mounts their volumes. KUBEAGENTS_MANAGEMENT_PROJECT and
+// EVENT_WATCHER_CLUSTER_LOCATION come from spec.harness when the install is not
+// on kind (where location is the sentinel "kind" and projectId is not a GCP
+// project). EVENT_WATCHER_CLUSTER_LOCATION is emitted only when projectId,
+// location, and clusterName are all explicitly set: when clusterName is empty,
+// EVENT_WATCHER_CLUSTER_NAME falls back to "platform-agent-host", and pairing a
+// real location with that fallback name would fabricate a direct cluster triple
+// that never matches scope-clusters.json.gz.
+//
+// All five names are reserved in mergeCredentialProxyEnv so spec.deployment.env
+// can neither duplicate them (which server-side apply rejects) nor spoof them
+// when conditional fields are omitted.
+func eventWatcherScopeEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
+	var env []corev1.EnvVar
+	if scopePublisherRendered(agent) {
+		env = append(env,
+			corev1.EnvVar{Name: scopeFileEnvKey, Value: path.Join(brokerScopeDir, scopeFileName)},
+			corev1.EnvVar{Name: resolvedScopeFileEnvKey, Value: path.Join(resolvedScopeDir, scopeResolvedDataKey)},
+			corev1.EnvVar{Name: scopeClustersFileEnvKey, Value: path.Join(scopeClustersDir, scopeClustersDataKey)},
+		)
+	}
+	if harness := agent.Spec.Harness; harness != nil && !harnessOnKind(harness) {
+		if harness.ProjectID != "" {
+			env = append(env, corev1.EnvVar{Name: scopePublisherManagementProjectEnvVar, Value: harness.ProjectID})
+			if harness.Location != "" && harness.ClusterName != "" {
+				env = append(env, corev1.EnvVar{Name: eventWatcherClusterLocationEnv, Value: harness.Location})
+			}
+		}
+	}
+	return env
+}
+
 // buildAgentAPIAuthSidecar returns what is left in the gateway pod after the
 // credential runtime moved out: the authenticated front door for the Hermes API,
 // the k8s-event-watcher, and the drift-detector where an install has enabled it.
@@ -4889,13 +4905,14 @@ func buildAgentAPIAuthSidecarFor(agent *agentv1alpha1.PlatformAgent, homeDir str
 	}
 	envVars := buildAgentAPIAuthEnv(agent)
 	envVars = append(envVars, corev1.EnvVar{Name: "CREDENTIAL_PROXY_WORKSPACE_ROOT", Value: homeDir})
-	// The one piece of the event watcher's configuration that varies per
-	// install. Set unconditionally and from the same resolver the rest of the
-	// operator uses, rather than letting the entrypoint fall back to
-	// GKE_CLUSTER_NAME: that variable is only set when projectID, location and
-	// clusterName are all present, so a CR naming its cluster but omitting the
-	// project would silently label every payload and metric with the default
-	// name instead of the one the user chose. The watcher's remaining flags
+	// The event watcher's direct cluster name. Set unconditionally from the
+	// same resolver the rest of the operator uses, rather than letting the
+	// entrypoint fall back to GKE_CLUSTER_NAME: that variable is only set when
+	// projectID, location and clusterName are all present, so a CR naming its
+	// cluster but omitting the project would silently label every payload and
+	// metric with the default name instead of the one the user chose. The scope
+	// ConfigMap paths and optional management-project / cluster-location vars
+	// follow below (eventWatcherScopeEnv); the watcher's remaining flags
 	// describe loopback plumbing inside this container and live in the
 	// entrypoint.
 	envVars = append(envVars, corev1.EnvVar{Name: "EVENT_WATCHER_CLUSTER_NAME", Value: resolveHarnessClusterName(agent)})
@@ -4932,6 +4949,12 @@ func buildAgentAPIAuthSidecarFor(agent *agentv1alpha1.PlatformAgent, homeDir str
 	// reason: a CR that moved the listener would leave the container port and
 	// the policy pointing at a port nothing answers on.
 	envVars = append(envVars, corev1.EnvVar{Name: eventWatcherMetricsPortEnv, Value: strconv.Itoa(int(eventWatcherMetricsPort))})
+	// Scope ConfigMap discovery paths and direct-cluster identity for
+	// k8s-event-watcher (eventWatcherScopeEnv). Appended after
+	// mergeCredentialProxyEnv and reserved there like the four watcher
+	// variables above, so spec.deployment.env can neither duplicate them nor
+	// spoof them when conditional fields are omitted.
+	envVars = append(envVars, eventWatcherScopeEnv(agent)...)
 	// The drift-detector's switch, the second peer process in this container.
 	// Written on every reconcile rather than only when on, for the reason the
 	// watcher's block above gives: the pod stays Ready either way, so the Deployment
@@ -5027,11 +5050,13 @@ func buildAgentAPIAuthSidecarFor(agent *agentv1alpha1.PlatformAgent, homeDir str
 		// through EVENT_WATCHER_MEMORY_LIMIT_BYTES below and sets GOMEMLIMIT to
 		// half of it, so a raised limit raises the soft limit with no other change.
 		Resources: resolveAgentAPIAuthResourcesFor(agent.Spec.Deployment, autopilot, renderedSizingTier(agent)),
-		// The watchers' bus token and the bus CA come last, and only with
-		// spec.harness.tuning.triage.watcherSubmit on: the token here and in
-		// no other container of this Pod, since it is what the callout maps
-		// to triage-watchers (triageWatchersAgentAPIAuthMounts).
-		VolumeMounts: append([]corev1.VolumeMount{
+		// Scope ConfigMap mounts follow the alert-exclude and hold mounts
+		// (read-only directories, no subPath, backed by optional volumes
+		// declared in buildDefaultVolumes). The watchers' bus token and the
+		// bus CA come last, and only with spec.harness.tuning.triage.watcherSubmit
+		// on: the token here and in no other container of this Pod, since it is
+		// what the callout maps to triage-watchers (triageWatchersAgentAPIAuthMounts).
+		VolumeMounts: append(append([]corev1.VolumeMount{
 			// No policy mount: the executor it configures is not built in this
 			// role, and a policy file here would only be misleading.
 			{Name: "credential-proxy-tmp", MountPath: "/tmp"},
@@ -5046,10 +5071,13 @@ func buildAgentAPIAuthSidecarFor(agent *agentv1alpha1.PlatformAgent, homeDir str
 			// The watchers' broker token. Here and in no other container of this
 			// Pod: the watcher role is what reaches the fleet through the broker.
 			{Name: watcherTokenVolume, MountPath: watcherTokenMountPath, ReadOnly: true},
-			// The alert-exclude rules. No subPath: a subPath mount never sees
-			// a change to the ConfigMap.
+			// The alert-exclude rules and ccc-watch.json config. No subPath:
+			// a subPath mount never sees a change to the ConfigMap.
 			{Name: eventWatcherAlertExcludeVolume, MountPath: eventWatcherAlertExcludeMountPath, ReadOnly: true},
-		}, triageWatchersAgentAPIAuthMounts(agent)...),
+			// Operator hold file (<agent>-hold/hold.json), mounted read-only
+			// without subPath so holds take effect without rolling the pod.
+			eventWatcherHoldMount(),
+		}, eventWatcherScopeMounts(agent)...), triageWatchersAgentAPIAuthMounts(agent)...),
 		SecurityContext: securityContext,
 	}
 }
@@ -5107,12 +5135,23 @@ func buildAgentAPIAuthEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 			corev1.EnvVar{Name: watcherAlertExcludeFileEnv, Value: eventWatcherAlertExcludeMountPath + "/" + eventWatcherAlertExcludeKey},
 		)
 	}
+	// ComputeClass capacity-metrics config file (hot-reloaded from the same
+	// non-subPath ConfigMap mount as rules.json) and operator hold file
+	// (hot-reloaded from <agent>-hold). Written unconditionally so changing
+	// capacityMetricsEnabled or spec.hold never rolls the gateway pod, and
+	// reserved in mergeCredentialProxyEnv below.
+	envVars = append(envVars,
+		corev1.EnvVar{Name: watcherCCCWatchConfigFileEnv, Value: eventWatcherAlertExcludeMountPath + "/" + eventWatcherCCCWatchKey},
+		corev1.EnvVar{Name: watcherHoldFileEnvVar, Value: holdFilePath()},
+	)
 	// The audit-report store listener's switch and subject
 	// (audit_report_store.go). This container runs it: the PVC and the pod's
 	// API-audience token, which the listener reads the JWKS with, are here.
 	envVars = append(envVars, auditReportStoreSidecarEnv(agent)...)
 	if agent.Spec.Deployment != nil {
-		envVars = mergeCredentialProxyEnv(envVars, agent.Spec.Deployment.Env)
+		// The helper route switches are the broker's alone: this container
+		// serves no helper route, so it never gets them.
+		envVars = mergeCredentialProxyEnv(envVars, withoutHelperRoutes(agent.Spec.Deployment.Env))
 	}
 	return envVars
 }
@@ -5130,11 +5169,11 @@ func deploymentEnvSets(agent *agentv1alpha1.PlatformAgent, name string) bool {
 	return false
 }
 
-// buildEventWatcherAlertExcludeConfigMap holds the alert-exclude rules for the
-// agent-api-auth container, as eventWatcherAlertExclude renders them, or ""
-// for none. It is mounted without subPath and is in no pod-template hash, so
-// the kubelet updates the file in place, usually within a minute, and the
-// watcher puts the change in force on its next read of the file.
+// buildEventWatcherAlertExcludeConfigMap holds the alert-exclude rules and
+// ComputeClass capacity-metrics config (ccc-watch.json) for the
+// agent-api-auth container. It is mounted without subPath and is in no
+// pod-template hash, so the kubelet updates both files in place, usually
+// within a minute, and the watcher puts changes in force without a restart.
 func buildEventWatcherAlertExcludeConfigMap(agent *agentv1alpha1.PlatformAgent) *corev1.ConfigMap {
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
@@ -5142,8 +5181,37 @@ func buildEventWatcherAlertExcludeConfigMap(agent *agentv1alpha1.PlatformAgent) 
 			Name:      agent.Name + eventWatcherAlertExcludeSuffix,
 			Namespace: agent.Namespace,
 		},
-		Data: map[string]string{eventWatcherAlertExcludeKey: eventWatcherAlertExclude(agent)},
+		Data: map[string]string{
+			eventWatcherAlertExcludeKey: eventWatcherAlertExclude(agent),
+			eventWatcherCCCWatchKey:     eventWatcherCCCWatchJSON(agent),
+		},
 	}
+}
+
+// eventWatcherCapacityMetricsEnabled reports whether ComputeClass
+// unable_to_provision metric polling is enabled. Defaults to false when
+// omitted or nil (fail closed).
+func eventWatcherCapacityMetricsEnabled(agent *agentv1alpha1.PlatformAgent) bool {
+	if harness := agent.Spec.Harness; harness != nil && harness.EventWatcher != nil && harness.EventWatcher.CapacityMetricsEnabled != nil {
+		return *harness.EventWatcher.CapacityMetricsEnabled
+	}
+	return false
+}
+
+type eventWatcherCCCWatchConfig struct {
+	CapacityMetricsEnabled bool `json:"capacityMetricsEnabled"`
+}
+
+// eventWatcherCCCWatchJSON renders ccc-watch.json for the event watcher.
+func eventWatcherCCCWatchJSON(agent *agentv1alpha1.PlatformAgent) string {
+	out, err := json.Marshal(eventWatcherCCCWatchConfig{
+		CapacityMetricsEnabled: eventWatcherCapacityMetricsEnabled(agent),
+	})
+	if err != nil {
+		manifestsLog.Error(err, "rendering ccc-watch.json failed; rendering disabled config")
+		return `{"capacityMetricsEnabled":false}` + "\n"
+	}
+	return string(out) + "\n"
 }
 
 // eventWatcherAlertExclude renders spec.harness.eventWatcher.alertExclude as
@@ -5552,6 +5620,13 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 		if proxyConfigured(agent) {
 			custom = withoutProxyEnv(custom)
 		}
+		// The helper route switches, only while the admission policy that
+		// pins the helpers profile is in force (platformagent_profile_pins.go):
+		// never where the chart's pin document says that policy doesn't
+		// ship, since the chart sets the switches only where it does.
+		if !profiles.HelpersPin.inForce() {
+			custom = withoutHelperRoutes(custom)
+		}
 		envVars = mergeCredentialProxyEnv(envVars, custom)
 	}
 	// The per-tier identity switch, only while it is active
@@ -5656,8 +5731,12 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		credentialProxyScopeCallersEnvVar,
 		credentialProxyScopeFileEnvVar,
 		credentialProxyScopeManagementProjectEnvVar,
-		// One that could set the hold file would lift an operator's hold.
+		// One that could set the hold file would lift an operator's hold;
+		// one that could set the watcher's ccc-watch config file would bypass
+		// spec.harness.eventWatcher.capacityMetricsEnabled.
 		credentialProxyHoldFileEnvVar,
+		watcherHoldFileEnvVar,
+		watcherCCCWatchConfigFileEnv,
 		credentialProxyCuratorAudienceEnvVar,
 		credentialProxyCuratorCallersEnvVar,
 		a2aMCPBrokerURLEnvVar,
@@ -5816,7 +5895,7 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		"CREDENTIAL_PROXY_TIMEOUT_SECONDS",
 		"CREDENTIAL_PROXY_UNIX_SOCKET",
 		"CREDENTIAL_PROXY_WORKSPACE_ROOT",
-		// These twelve are appended by buildAgentAPIAuthSidecar after this merge
+		// These seventeen are appended by buildAgentAPIAuthSidecar after this merge
 		// runs, so none is in `managed` above and none reserves its own name.
 		// Without them here a same-named entry in spec.deployment.env is kept
 		// and the operator's is appended alongside it — two entries with one
@@ -5827,6 +5906,11 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		"EVENT_WATCHER_ENABLED",
 		eventWatcherMemoryLimitEnv,
 		eventWatcherMetricsPortEnv,
+		scopeFileEnvKey,
+		resolvedScopeFileEnvKey,
+		scopeClustersFileEnvKey,
+		scopePublisherManagementProjectEnvVar,
+		eventWatcherClusterLocationEnv,
 		driftDetectorEnabledEnv,
 		driftDetectorProjectEnv,
 		driftDetectorLocationEnv,
@@ -6451,14 +6535,14 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 	// through mergeEnvVars because this is the operator's own declaration rather than a
 	// default a user may replace, and one caller can in fact try: `spec.deployment.env`
 	// cannot reach this container (safeSandboxEnvOverrides copies a fixed allowlist and
-	// drops the rest), but extractAgentPluginEnvVars copies an AgentPlugin's spec.env
-	// verbatim into envVars with no allowlist at all. A plugin naming this variable would
+	// drops the rest), but buildPodTemplateSpec appends AgentPlugin spec.env to envVars,
+	// and filterAgentPluginEnvVars drops only reserved names and the names already
+	// rendered when it runs, which this one is not. A plugin entry of this name would
 	// otherwise turn the shared-state setup off for the whole agent, and the symptom —
 	// plugins mounted but never enabled — would look like the plugin was broken rather
-	// than the cause. Appending after the merge leaves the operator's entry last, and
-	// lastWinsEnv below keeps the last of each name. Same mechanism, same reason, as
-	// CREDENTIAL_PROXY_URL in buildPodTemplateSpec; both are pinned by tests, because a
-	// reordering here is silent. What happens without that collapse is not the kubelet
+	// than the cause. Appending here leaves the operator's entry last, and lastWinsEnv
+	// below keeps the last of each name. This is pinned by tests, because a reordering
+	// here is silent. What happens without that collapse is not the kubelet
 	// picking a winner -- see the comment on lastWinsEnv below, which owns that.
 	gatewayEnvVars := append(append([]corev1.EnvVar{}, envVars...), corev1.EnvVar{
 		Name:  sharedStateSetupEnvVar,
@@ -6471,9 +6555,9 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 		Value: agentModelName,
 	})
 
-	// Appended last for the same reason as the two above: an AgentPlugin's spec.env
-	// reaches envVars verbatim, and a plugin that named this variable would re-home the
-	// gateway — or, worse, un-home it while the overlay still configures the platform
+	// Appended last for the same reason as the two above (filterAgentPluginEnvVars also
+	// drops it from plugin env under the reserved HERMES_ prefix): a plugin entry of this
+	// name would re-home the gateway — or, worse, un-home it while the overlay still configures the platform
 	// profile as the front door, leaving chat on the default profile while the toolsets,
 	// ingress plugins and kanban settings meant for it sit on a profile receiving none.
 	//
