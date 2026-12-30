@@ -45,6 +45,7 @@ SHARED_PLUMBING = tuple(
         "vcs_broker.py",
         "automerge_eligibility.py",
         "automerge_switch.py",
+        "automerge_switch_proposal.py",
         "post_merge_check.py",
         "post_merge_report.py",
         "post_merge_environment.py",
