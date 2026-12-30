@@ -1478,7 +1478,8 @@ type TriageTuning struct {
 	// alert-webhook, for the trigger source alert-webhook: its token is
 	// mounted in no container, nothing submits on the source, and the gateway
 	// admits no event kind of it. Off when unset or false, which renders the
-	// install as before.
+	// install as before. On or off, a volume of the custom resource that
+	// projects one of the switch's two bus audiences is refused and stripped.
 	//
 	// On, the operator projects a ServiceAccount token for the bus audience
 	// a2a-bus-agent-api-auth into agent-api-auth and no other container, and
