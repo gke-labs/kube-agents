@@ -551,6 +551,14 @@ class AgentProfileFieldGuardTest(unittest.TestCase):
             r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpers.enabled" "field" "scriptsOnly"\) \}\}\n\s*scriptsOnly: true',
         )
 
+    def test_the_helpers_profile_guards_delegates(self):
+        # An older CRD would prune spec.delegates and a fan-out helper's
+        # children would be refused, so the render fails there instead.
+        self.assertRegex(
+            self.template,
+            r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpers.enabled" "field" "delegates"\) \}\}\n\s*delegates: true',
+        )
+
     def test_the_helpers_profile_guards_scripts(self):
         # An older CRD would prune spec.scripts and the profile would run no
         # scripts, so its built-in script rows would be refused; the render fails there instead.
@@ -768,6 +776,8 @@ class HelmHelpersProfileTest(unittest.TestCase):
             {"name": "sa-role-watch", "path": "/opt/kube-agents/scripts/helpers/sa_role_watch.py", "timeoutSeconds": 600},
             {"name": "listing-none-watch", "path": "/opt/kube-agents/scripts/helpers/listing_none_watch.py", "timeoutSeconds": 600},
             {"name": "eod-event-watcher-daily-report", "path": "/opt/kube-agents/scripts/helpers/eod_report_generator.py", "timeoutSeconds": 300},
+            # The stall watch's parent (tests/test_worker_helper_scripts.py holds its copy).
+            {"name": "stall-watch", "path": "/opt/kube-agents/scripts/helpers/stall_watch.py", "timeoutSeconds": 1500},
         ])
         dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
         for script in spec["scripts"]:
@@ -782,7 +792,10 @@ class HelmHelpersProfileTest(unittest.TestCase):
         # The weekday recap's canary passes cluster_name (platformagent_builtin_eod_report.go):
         # undeclared, the gateway would refuse every run of it.
         self.assertIn("cluster_name", names)
-        self.assertNotIn("delegates", spec)
+        # A helper that fans out asks for script children (leeway-watch, one
+        # per cluster on helpers-cluster); scriptsOnly keeps them script
+        # children only.
+        self.assertIs(spec["delegates"], True)
         self.assertNotIn("clusterRef", spec)
 
     def test_the_worker_image_ships_the_curator_client_for_bus_scripts(self):
@@ -944,8 +957,14 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
         # that tier on it without scriptsOnly.
         self.assertEqual(spec["allowedTiers"], ["read", "unattended"])
         self.assertIs(spec["scriptsOnly"], True)
-        # It ships with an empty allowlist.
-        self.assertNotIn("scripts", spec)
+        # Its allowlist is the stall watch's per-cluster child, the same file as
+        # the helpers profile's stall-watch entry (tests/test_worker_helper_scripts.py
+        # holds its copy), within the pod's deadline.
+        self.assertEqual(spec["scripts"], [
+            {"name": "stall-scan", "path": "/opt/kube-agents/scripts/helpers/stall_watch.py", "timeoutSeconds": 600},
+        ])
+        for script in spec["scripts"]:
+            self.assertLessEqual(script["timeoutSeconds"], spec["lifecycle"]["activeDeadlineSeconds"])
         # The cluster target, all required, then the optional start_namespace,
         # in the persona's order and with its required flags: nothing at run
         # time compares the profile's parameters with its persona's.
@@ -960,8 +979,13 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
                 {"name": "start_namespace", "required": False},
             ],
         )
+        # It doesn't delegate, so a helper's child can't hand on again.
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
+        # A round of a helper's children (up to 10) side by side; the
+        # install's ceiling binds first. One cluster's read stays short.
+        self.assertEqual(spec["concurrency"], 10)
+        self.assertEqual(spec["lifecycle"]["activeDeadlineSeconds"], 600)
         self.assertNotIn("tools", spec)
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")

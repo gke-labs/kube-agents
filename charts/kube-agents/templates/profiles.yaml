@@ -405,6 +405,16 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
   prompt tasks again, so the render fails there instead. */}}
   {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpers.enabled" "field" "scriptsOnly") }}
   scriptsOnly: true
+  {{- /* Not a value either: a helper script that fans out (the stall watch, one
+  stall-scan child per cluster on helpers-cluster) asks for script children over the
+  worker's delegate socket (a2a/worker-adapter/scriptdelegate.go), which the
+  worker opens only on a scriptsOnly profile that delegates. Being scriptsOnly,
+  this profile can hand on only script children, each one a script the target's
+  card offers it, never a model child. helpers-cluster doesn't delegate, so a
+  child can't hand on again. An AgentProfile CRD from before the field would
+  prune it silently, so the render fails there instead. */}}
+  {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpers.enabled" "field" "delegates") }}
+  delegates: true
   {{- /* The persona's own parameters (agents/helpers/persona/persona.yaml), in
   its order: the non-target set helper schedules pass. The gateway refuses a
   parameter the card doesn't declare. Nothing compares this list with the
@@ -440,7 +450,8 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
       required: false
   {{- /* The helper scripts the profile may run (#5622), each a port of a
   Hermes job, copied into the worker image under /opt/kube-agents/scripts/
-  (a2a/Dockerfile.worker) and run by a built-in schedule. Not a value: the
+  (a2a/Dockerfile.worker) and run by a built-in schedule (stall-watch has none
+  yet). Not a value: the
   operator's rows name these. The credential broker gives a run of
   sa-role-watch, listing-none-watch or eod-event-watcher-daily-report on this
   profile reads of its own, as it does upgrade-readiness-watch, which isn't
@@ -465,13 +476,20 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
     - name: eod-event-watcher-daily-report
       path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "eod-event-watcher-daily-report" }}
       timeoutSeconds: 300
+    {{- /* The stall watch's parent (#10730): the Hermes job's own 1500 s sweep
+    budget, which the script's round gate plans within when the worker gives no
+    shorter deadline (stall_watch.RECORD_SCRIPT_TIMEOUT_SECONDS; a test holds the
+    two equal). No broker route of its own, so no pinned path. */}}
+    - name: stall-watch
+      path: /opt/kube-agents/scripts/helpers/stall_watch.py
+      timeoutSeconds: 1500
   {{- include "kube-agents.helpersProfileTail" $hp }}
 {{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpersCluster .Values.profiles.helpersCluster.enabled }}
 {{- $hc := mergeOverwrite (include "kube-agents.helpersProfileDefaults" . | fromYaml) (dict
   "description" "Deterministic helper-script runner for one target cluster: each task runs one script from the profile's allowlist against the cluster it names, with no model turn."
   "persona" (dict "image" (dict "repository" "ghcr.io/gke-labs/kube-agents/persona-helpers-cluster"))
-  "lifecycle" (dict "activeDeadlineSeconds" 600) "concurrency" 4
+  "lifecycle" (dict "activeDeadlineSeconds" 600) "concurrency" 10
   "resources" (dict "requests" (dict "cpu" "100m" "memory" "256Mi") "limits" (dict "cpu" "500m" "memory" "1Gi"))) (deepCopy .Values.profiles.helpersCluster) }}
 {{ include "kube-agents.helpersProfileHead" (dict "root" . "name" "helpers-cluster" "p" $hc) }}
   allowedTiers:
@@ -488,6 +506,17 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
       required: true
     - name: start_namespace
       required: false
+  {{- /* The scripts a helper's per-cluster child may run (#5622): the stall
+  watch's stall-scan child (#10730), the same file as the helpers profile's
+  stall-watch entry, which reads one cluster in its 480 s budget
+  (stall_watch.CHILD_BUDGET_SECONDS) and prints its part under this bound. The
+  gateway takes a stall-scan child only from the helpers stall-watch run
+  (scriptChildParents in a2a/gateway/delegation.go, code so no chart value widens it). */}}
+  {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpersCluster.enabled" "field" "scripts") }}
+  scripts:
+    - name: stall-scan
+      path: /opt/kube-agents/scripts/helpers/stall_watch.py
+      timeoutSeconds: 600
   {{- include "kube-agents.helpersProfileTail" $hc }}
 {{- end }}
 {{- /*

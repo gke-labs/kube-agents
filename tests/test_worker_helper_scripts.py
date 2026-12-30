@@ -245,7 +245,8 @@ class WorkerHelperScriptsTest(unittest.TestCase):
                 [sys.executable, "-c", "import sys; sys.path[:0] = ['.']; import sa_role_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref"],
                 cwd=d, env=env, check=True, capture_output=True, text=True,
             )
-            # The shell sandbox's and the fleet scope's modules are not shipped, and not needed.
+            # The shell sandbox's and the fleet scope's modules aren't in its closure
+            # (the stall watch ships them, WorkerStallWatchTest below), and not needed.
             for absent in ("sandbox_exec.py", "fleet_scope_targets.py"):
                 self.assertFalse((d / absent).exists())
 
@@ -542,6 +543,143 @@ class WorkerEodScriptTest(unittest.TestCase):
         self.assertEqual((EOD_SCRIPT_NAME, "no_forge/local", "task-1", "ok", True),
                          (body["audit_id"], body["repo"], body["run_id"], body["outcome"], body["shadow"]))
         self.assertEqual(run.stdout.rstrip("\n").split("\n"), body["lines"])
+
+STALL_SCRIPT = "agents/platform/scripts/stall_watch.py"
+STALL_SCRIPT_DEST = DEST + "stall_watch.py"
+# Its own copy, beside it: its imports at load, credential_shapes on a failure,
+# and the per-cluster report a stall-scan child runs (no /opt/defaults/scripts here).
+STALL_MODULES = (
+    "agents/platform/scripts/fleet_scope_targets.py",
+    "agents/platform/scripts/fleet_scope_args.py",
+    "agents/platform/scripts/sandbox_exec.py",
+    "agents/platform/scripts/gke_endpoint.py",
+    "agents/platform/scripts/script_task_exec.py",
+    "agents/platform/scripts/credential_shapes.py",
+    "agents/platform/scripts/stall_report.py",
+)
+# What else it imports from beside it, copied by other helpers' COPYs above.
+STALL_SHARED = ("credential_proxy_client", "gitops_workspace", "helper_state", "report_status", "repo_ref")
+# Imported only on the Hermes job's path, which never runs in this image.
+STALL_HERMES_ONLY = {"cluster_agent_profile", "hermes_cli"}
+LIB_DEST = "/opt/kube-agents/scripts/lib/"
+DELEGATE_CLIENT = "agents/platform/scripts/delegate_client.py"
+STALL_IMPORTS = ("import stall_watch, fleet_scope_targets, fleet_scope_args, sandbox_exec, gke_endpoint, "
+                 "script_task_exec, credential_shapes, helper_state, delegate_client")
+STALL_PROFILES = {"helpers": ("stall-watch", 1500), "helpers-cluster": ("stall-scan", 600)}
+
+
+def stall_layout(tmp: str, interpreter: str = HOST_SHEBANG) -> Path:
+    """The helpers directory and its lib sibling, as the image lays them out."""
+    d = image_layout(tmp, interpreter)
+    source = (REPO_ROOT / STALL_SCRIPT).read_text()
+    assert source.startswith(SOURCE_SHEBANG + "\n")
+    (d / "stall_watch.py").write_text(interpreter + source[len(SOURCE_SHEBANG):])
+    (d / "stall_watch.py").chmod(0o755)
+    for src in (*STALL_MODULES, HELPER_STATE):
+        shutil.copy(REPO_ROOT / src, d / Path(src).name)
+    lib = d.parent / "lib"
+    lib.mkdir()
+    shutil.copy(REPO_ROOT / DELEGATE_CLIENT, lib / "delegate_client.py")
+    return d
+
+
+class WorkerStallWatchTest(unittest.TestCase):
+    """The stall watch (#10730): the helpers profile's stall-watch parent and
+    helpers-cluster's stall-scan child, one file."""
+
+    def test_the_copies_name_exactly_the_script_and_its_own_modules(self):
+        found = copies(WORKER_DOCKERFILE.read_text())
+        self.assertEqual([["COPY", "--chmod=0755", STALL_SCRIPT, STALL_SCRIPT_DEST]], [c for c in found if c[-1] == STALL_SCRIPT_DEST])
+        modules = [c for c in found if c[-1] == DEST and set(STALL_MODULES) & set(c[1:-1])]
+        self.assertEqual(1, len(modules))
+        self.assertEqual(["--chmod=0644"], [w for w in modules[0][1:-1] if w.startswith("--")])
+        self.assertEqual(sorted(STALL_MODULES), sorted(w for w in modules[0][1:-1] if not w.startswith("--")))
+        shipped = {Path(w).stem for c in found if c[-1] == DEST for w in c[1:-1] if not w.startswith("--")}
+        self.assertLessEqual(set(STALL_SHARED), shipped)
+        # delegate_client is in the script root's lib, beside the helpers directory.
+        self.assertIn(["COPY", "--chmod=0644", DELEGATE_CLIENT, LIB_DEST + "delegate_client.py"], found)
+        self.assertEqual(str(Path(DEST).parent / "lib") + "/", LIB_DEST)
+
+    def test_every_import_is_shipped_or_hermes_only(self):
+        """A new import that isn't copied fails here, not on an install."""
+        imported = set()
+        for node in ast.walk(ast.parse((REPO_ROOT / STALL_SCRIPT).read_text())):
+            if isinstance(node, ast.Import):
+                imported |= {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imported.add(node.module.split(".")[0])
+        local = imported - set(sys.stdlib_module_names) - {"__future__"}
+        shipped = {Path(src).stem for src in STALL_MODULES} | set(STALL_SHARED) | {"delegate_client"}
+        self.assertEqual(set(), local - shipped - STALL_HERMES_ONLY)
+
+    def test_the_image_names_the_interpreter_by_absolute_path(self):
+        joined = re.sub(r"\\\n\s*", " ", WORKER_DOCKERFILE.read_text())
+        self.assertIn(f"sed -i '1s|^{SOURCE_SHEBANG}$|{IMAGE_SHEBANG}|' stall_watch.py", joined)
+        self.assertIn(f"test \"$(head -n 1 stall_watch.py)\" = '{IMAGE_SHEBANG}'", joined)
+        self.assertIn("test \"$(stat -c '%U %a' stall_watch.py)\" = 'root 755'", joined)
+        self.assertTrue((REPO_ROOT / STALL_SCRIPT).read_text().startswith(SOURCE_SHEBANG + "\n"))
+
+    def test_the_image_checks_the_closure_as_the_worker_runs_it(self):
+        # Isolated as the interpreter line is (-sE), as the worker's user:
+        # delegate_client resolves only through the lib path the script appends.
+        joined = re.sub(r"\\\n\s*", " ", WORKER_DOCKERFILE.read_text())
+        self.assertEqual([STALL_IMPORTS], re.findall(r"import stall_watch,[^\"\\]*", joined))
+        self.assertIn("su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/helpers && PYTHONDONTWRITEBYTECODE=1 python3 -sE -c", joined)
+        self.assertIn("./stall_watch.py --help | grep -q -- --export-state", joined)
+
+    def test_the_closure_imports_from_the_layout_with_no_pythonpath(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = stall_layout(tmp)
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1",
+                   # Ignored under -E, as in the image: only the appended lib path finds delegate_client.
+                   "PYTHONPATH": str(REPO_ROOT / "agents" / "platform" / "scripts")}
+            run = subprocess.run(
+                [sys.executable, "-sE", "-c", f"import sys; sys.path[:0] = ['.']; {STALL_IMPORTS}; print(delegate_client.__file__)"],
+                cwd=d, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(0, run.returncode, run.stderr)
+            self.assertEqual(str((d.parent / "lib" / "delegate_client.py").resolve()), str(Path(run.stdout.strip()).resolve()))
+            # Without the lib directory, delegate_client doesn't resolve: the append is what finds it.
+            shutil.rmtree(d.parent / "lib")
+            run = subprocess.run([sys.executable, "-sE", "-c", f"import sys; sys.path[:0] = ['.']; {STALL_IMPORTS}"],
+                                 cwd=d, env=env, capture_output=True, text=True)
+            self.assertNotEqual(0, run.returncode)
+            self.assertIn("delegate_client", run.stderr)
+
+    def test_the_script_answers_help_by_its_path(self):
+        if not HOST_SHEBANG_FITS:
+            self.skipTest("this suite's interpreter path does not fit a #! line")
+        with tempfile.TemporaryDirectory() as tmp:
+            d = stall_layout(tmp)
+            env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
+            run = subprocess.run([str(d / "stall_watch.py"), "--help"], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(0, run.returncode, run.stderr)
+        self.assertIn("--export-state", run.stdout)
+
+    def test_the_entries_and_their_bounds(self):
+        """Both entries name the copy. The parent's timeout is the bound the
+        script's round gate assumes when the worker gives none; the child's
+        covers its budget."""
+        text = PROFILES.read_text()
+        for name, timeout in STALL_PROFILES.values():
+            self.assertRegex(text, rf"- name: {name}\n\s+path: {re.escape(STALL_SCRIPT_DEST)}\n\s+timeoutSeconds: {timeout}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            d = stall_layout(tmp)
+            run = subprocess.run(
+                [sys.executable, "-sE", "-c", "import sys; sys.path[:0] = ['.']; import stall_watch as s; "
+                 "print(s.RECORD_SCRIPT_TIMEOUT_SECONDS, s.CHILD_BUDGET_SECONDS)"],
+                cwd=d, env={"PATH": os.environ.get("PATH", ""), "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"},
+                capture_output=True, text=True, check=True,
+            )
+        record_timeout, child_budget = (int(v) for v in run.stdout.split())
+        self.assertEqual(STALL_PROFILES["helpers"][1], record_timeout)
+        # The worker ends a script its kill grace and margin before the task's
+        # deadline (by default, a2a/worker-adapter: KillGrace 10 s, deadlineMargin
+        # KillGrace + 5 s), so the child's real bound is the entry's timeout less
+        # that; after its budget it still needs room to print its part.
+        worker_margin = 15
+        self.assertGreaterEqual(STALL_PROFILES["helpers-cluster"][1] - worker_margin, child_budget + 60)
+
 
 if __name__ == "__main__":
     unittest.main()

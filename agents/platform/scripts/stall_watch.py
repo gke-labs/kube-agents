@@ -211,6 +211,11 @@ from pathlib import Path
 # Siblings in `$HERMES_HOME/scripts`, this script's own directory and therefore
 # already on `sys.path` when the scheduler runs it as a plain subprocess.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# The worker image's shared library directory, beside the helpers directory
+# (a2a/Dockerfile.worker): delegate_client ships there, and the image runs the
+# script under `python3 -sE`, so no PYTHONPATH can add it. Appended, so nothing
+# in it shadows a sibling or the standard library.
+sys.path.append(str(Path(__file__).resolve().parent.parent / "lib"))
 import credential_proxy_client  # noqa: E402
 import fleet_scope_targets  # noqa: E402
 import gitops_workspace  # noqa: E402

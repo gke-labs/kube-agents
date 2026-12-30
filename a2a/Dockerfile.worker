@@ -495,6 +495,35 @@ RUN cd /opt/kube-agents/scripts/helpers \
     && test "$(stat -c '%U %a' eod_report_generator.py)" = 'root 755' \
     && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import eod_report_generator, credential_proxy_client, report_status, gitops_workspace, repo_ref" \
     && PYTHONDONTWRITEBYTECODE=1 ./eod_report_generator.py --help | grep -q -- --window-hours
+# The stall watch (stall_watch.py, #10730), one file for two entries: the
+# helpers profile's stall-watch parent, which reads the fleet over delegate
+# rounds and keeps its ledger in its run record (helper_state, copied above),
+# and helpers-cluster's stall-scan child, one cluster each, which the script
+# tells apart by its KA_PARAM_* target. It imports its siblings from beside
+# it: fleet_scope_targets (with fleet_scope_args), sandbox_exec, gke_endpoint
+# and script_task_exec at load, credential_shapes on a failure, and runs
+# stall_report.py beside it as a child's per-cluster report, since this image
+# has no /opt/defaults/scripts. It appends the script root's lib directory to
+# its path for delegate_client, copied above: -sE takes no PYTHONPATH. The
+# import below checks that too, as the worker's user. It has no broker route of
+# its own (the report store's own-stream rule, the delegate socket and the
+# generic exec on a child's cluster-confined credential), so the admission
+# policy pins no path for it.
+COPY --chmod=0755 agents/platform/scripts/stall_watch.py /opt/kube-agents/scripts/helpers/stall_watch.py
+COPY --chmod=0644 agents/platform/scripts/fleet_scope_targets.py \
+     agents/platform/scripts/fleet_scope_args.py \
+     agents/platform/scripts/sandbox_exec.py \
+     agents/platform/scripts/gke_endpoint.py \
+     agents/platform/scripts/script_task_exec.py \
+     agents/platform/scripts/credential_shapes.py \
+     agents/platform/scripts/stall_report.py \
+     /opt/kube-agents/scripts/helpers/
+RUN cd /opt/kube-agents/scripts/helpers \
+    && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' stall_watch.py \
+    && test "$(head -n 1 stall_watch.py)" = '#!/usr/bin/python3 -sE' \
+    && test "$(stat -c '%U %a' stall_watch.py)" = 'root 755' \
+    && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/helpers && PYTHONDONTWRITEBYTECODE=1 python3 -sE -c "import sys; sys.path[:0] = [\".\"]; import stall_watch, fleet_scope_targets, fleet_scope_args, sandbox_exec, gke_endpoint, script_task_exec, credential_shapes, helper_state, delegate_client"' \
+    && PYTHONDONTWRITEBYTECODE=1 ./stall_watch.py --help | grep -q -- --export-state
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile
 # namespace's NetworkPolicy bounds the pod's egress. deploy/shared/worker-gitconfig,

@@ -1518,7 +1518,8 @@ class A4AScriptChildIsAskedForAndMintedOnlyAsChecked(unittest.TestCase):
         """A script child meets every model child's rule: the parent-scope
         rule runs on every profile parent's entry, whatever it names, and the
         script child's own lines in delegateEntryCheck are the parent check,
-        the route's script and the card check, none of which skips a rule."""
+        the route's script, the card check and the reserved-child check
+        (scriptChildParents), none of which skips a rule."""
         entry = self._entry_check()
         self.assertRegex(
             entry,
@@ -1541,6 +1542,9 @@ class A4AScriptChildIsAskedForAndMintedOnlyAsChecked(unittest.TestCase):
             'if route.ChildScript != "" {',
             "return nil, refuseEntry(ruleDelegationScriptTarget, noticeDelegationRefusedFor+fmt.Sprintf(noticeScriptNeedsCluster, "
             'route.Profile), "child", route.Profile)',
+            'if e.Script != "" && !scriptChildParentAllowed(parent, route.Profile, e.Script) {',
+            "return nil, refuseEntry(ruleDelegationScriptChildParent, noticeDelegationRefusedFor+fmt.Sprintf(noticeScriptChildReserved, "
+            'route.Profile, e.Script), "child", route.Profile)',
         ]
         self.assertEqual(
             [line for line in lines if "Script" in line], allowed,

@@ -65,6 +65,9 @@ const (
 	// ruleDelegationUnknownScript refuses a script child whose script the
 	// child profile's card doesn't name (cardListsScript).
 	ruleDelegationUnknownScript = "delegation.unknown-script"
+	// ruleDelegationScriptChildParent refuses a script child that
+	// scriptChildParents reserves for other parents than the one asking.
+	ruleDelegationScriptChildParent = "delegation.script-child-parent"
 	// ruleDelegationScriptTarget refuses a script child whose target names
 	// no cluster, which the dispatcher would refuse.
 	ruleDelegationScriptTarget = "delegation.script-target"
@@ -568,6 +571,34 @@ func refuseEntry(rule, notice string, extra ...any) *entryRefusal {
 	return &entryRefusal{rule: rule, notice: notice, extra: extra}
 }
 
+// scriptRef names one script entry: a profile and a script on its
+// spec.scripts.
+type scriptRef struct{ profile, script string }
+
+// scriptChildParents is, for each script child it names (the child's profile
+// and script), the only script runs that may ask for it: the parent's profile
+// (TaskRef.Addressee, the profile its grant was minted for) and its run's
+// script (TaskRef.TriggerScript, its bound trigger's). The gateway writes
+// both at submit, and neither comes from the worker. A child it doesn't name
+// is held to the other rules alone.
+//
+// It's code, not chart config, so that no chart value can widen it: a profile's spec.scripts says what a child may run, and this
+// says who may start the children written to answer one parent alone.
+//
+// helpers-cluster's stall-scan is the stall watch's per-cluster child: it
+// reads one cluster for the helpers stall-watch run's ledger (#10730).
+var scriptChildParents = map[scriptRef][]scriptRef{
+	{profile: "helpers-cluster", script: "stall-scan"}: {{profile: "helpers", script: "stall-watch"}},
+}
+
+// scriptChildParentAllowed reports whether parent may ask for the script
+// child script on profile: always, unless scriptChildParents names the child,
+// and then only when it names parent's profile and script among its parents.
+func scriptChildParentAllowed(parent TaskRef, profile, script string) bool {
+	parents, reserved := scriptChildParents[scriptRef{profile: profile, script: script}]
+	return !reserved || slices.Contains(parents, scriptRef{profile: parent.Addressee, script: parent.TriggerScript})
+}
+
 // delegateEntryCheck is whether parent may start a child for one entry of
 // its delegate request: the entry's route (nil for platform), or why not. It
 // is the one statement of the per-child rules, read by the delegation as it
@@ -666,6 +697,12 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 			if _, ok := scopeCluster(route.Scope); !ok {
 				return nil, refuseEntry(ruleDelegationScriptTarget, noticeDelegationRefusedFor+fmt.Sprintf(noticeScriptNeedsCluster, route.Profile), "child", route.Profile)
 			}
+		}
+		// A script child written for one parent's script runs only for that
+		// parent (scriptChildParents); the list, through offeredScripts,
+		// offers it to no other.
+		if e.Script != "" && !scriptChildParentAllowed(parent, route.Profile, e.Script) {
+			return nil, refuseEntry(ruleDelegationScriptChildParent, noticeDelegationRefusedFor+fmt.Sprintf(noticeScriptChildReserved, route.Profile, e.Script), "child", route.Profile)
 		}
 		if profileParent && parent.belowSchedule() {
 			// The child runs at read, but for a schedule, with nobody

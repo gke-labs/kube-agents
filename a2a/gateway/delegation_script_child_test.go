@@ -50,7 +50,14 @@ func scriptChildCards() []*lib.AgentCard {
 // its executor, working.
 func startScriptRun(t *testing.T, tr *triggerRig, profile, script string, params map[string]string) (lib.Envelope, *lib.TaskExecution) {
 	t.Helper()
-	for _, c := range scriptChildCards() {
+	return startScriptRunWith(t, tr, scriptChildCards(), profile, script, params)
+}
+
+// startScriptRunWith is startScriptRun with cards put in place of
+// scriptChildCards.
+func startScriptRunWith(t *testing.T, tr *triggerRig, cards []*lib.AgentCard, profile, script string, params map[string]string) (lib.Envelope, *lib.TaskExecution) {
+	t.Helper()
+	for _, c := range cards {
 		tr.g.profiles.put(c.Name, c)
 	}
 	s := goodScheduleSubmit()

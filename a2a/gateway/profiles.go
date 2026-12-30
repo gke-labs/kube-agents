@@ -96,6 +96,9 @@ const (
 	// noticeUnknownScript refuses a script child whose script the child
 	// profile's card doesn't name.
 	noticeUnknownScript = "%s has no script %s"
+	// noticeScriptChildReserved refuses a script child scriptChildParents
+	// reserves for another parent.
+	noticeScriptChildReserved = "%s runs %s only for the script it was written for"
 	// noticeScriptNeedsCluster refuses a script child whose target names no
 	// cluster: the dispatcher runs a child script only for one.
 	noticeScriptNeedsCluster = "%s runs a script only on a cluster; name one, or hand the script to an agent whose card lists it and takes a cluster"

@@ -3583,13 +3583,18 @@ class C1IsolationIsStructural(unittest.TestCase):
     #: tokens, the batch-of-one collapse carrying the entry's script, the
     #: script-run parent check, the entry's script handed to the route (so a
     #: scriptsOnly profile takes a script child alone), the card check and
-    #: the one assignment of the checked script to the route. And the log
+    #: the one assignment of the checked script to the route, the cluster
+    #: target check, then the
+    #: reserved-child check (scriptChildParents: a child written for one
+    #: parent's script, keyed on the entry's script, runs for that parent
+    #: alone; it only refuses, never skips a check). And the log
     #: lines that name a script child's script (#9080), on a refusal and on
     #: each mint, through scriptAttr, which branches only on whether there
     #: is a script to name.
     DELEGATION_SCRIPT_LINES = (
         'ruleDelegationScriptParent = "delegation.script-parent"',
         'ruleDelegationUnknownScript = "delegation.unknown-script"',
+        'ruleDelegationScriptChildParent = "delegation.script-child-parent"',
         'ruleDelegationScriptTarget = "delegation.script-target"',
         "req = lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}",
         "refuse(no.rule, no.notice, append(append([]any{}, no.extra...), scriptAttr(e.Script)...)...)",
@@ -3598,6 +3603,12 @@ class C1IsolationIsStructural(unittest.TestCase):
         "func scriptAttr(script string) []any {",
         'if script == "" {',
         'return []any{"script", script}',
+        "type scriptRef struct{ profile, script string }",
+        "var scriptChildParents = map[scriptRef][]scriptRef{",
+        '{profile: "helpers-cluster", script: "stall-scan"}: {{profile: "helpers", script: "stall-watch"}},',
+        "func scriptChildParentAllowed(parent TaskRef, profile, script string) bool {",
+        "parents, reserved := scriptChildParents[scriptRef{profile: profile, script: script}]",
+        "return !reserved || slices.Contains(parents, scriptRef{profile: parent.Addressee, script: parent.TriggerScript})",
         'if e.Script != "" && (!profileParent || parent.TriggerScript == "") {',
         "return nil, refuseEntry(ruleDelegationScriptParent, noticeDelegationRefusedFor+noticeScriptChildParent)",
         "if route, err = g.profileRouteRunning(addressee, e.Parameters, tier, lib.SubmitKindChild, scopeChecked, e.Script, routed); err != nil {",
@@ -3609,6 +3620,9 @@ class C1IsolationIsStructural(unittest.TestCase):
         'if route.ChildScript != "" {',
         "return nil, refuseEntry(ruleDelegationScriptTarget, noticeDelegationRefusedFor+fmt.Sprintf(noticeScriptNeedsCluster, "
         'route.Profile), "child", route.Profile)',
+        'if e.Script != "" && !scriptChildParentAllowed(parent, route.Profile, e.Script) {',
+        "return nil, refuseEntry(ruleDelegationScriptChildParent, noticeDelegationRefusedFor+fmt.Sprintf(noticeScriptChildReserved, "
+        'route.Profile, e.Script), "child", route.Profile)',
         "func cardListsScript(card lib.AgentCard, script string) bool {",
         "return slices.Contains(card.Scripts, script)",
         'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, "addressee", addressee, '
