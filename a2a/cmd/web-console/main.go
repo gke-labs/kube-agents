@@ -305,6 +305,10 @@ type config struct {
 	// (webConsole.gateway.hosts); empty leaves the console port-forward
 	// only. See gateway.go.
 	GatewayHosts map[string]bool
+	// GatewayAdminSubjects are the verified token subjects allowed to invoke
+	// mutating configuration routes over a listed gateway host
+	// (webConsole.gateway.adminSubjects). See gateway.go.
+	GatewayAdminSubjects map[string]bool
 	// SignOutURL is where the page's "Sign out" link goes
 	// (webConsole.gateway.signOutUrl); empty shows no link. See gateway.go.
 	SignOutURL string
@@ -669,15 +673,15 @@ func (s *server) routes() http.Handler {
 	mux.Handle("GET /api/insights", s.requireLocalHost(http.HandlerFunc(s.handleInsights)))
 	mux.Handle("GET /api/scope", s.requireLocalHost(http.HandlerFunc(s.handleScope)))
 	mux.Handle("GET /api/repositories", s.requireLocalHost(http.HandlerFunc(s.handleRepositoriesGet)))
-	mux.Handle("POST /api/repositories", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleRepositoriesSet))))
-	mux.Handle("POST /api/repositories/connect", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleRepositoriesConnect))))
-	mux.Handle("POST /api/repositories/disconnect", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleRepositoriesDisconnect))))
-	mux.Handle("POST /api/repositories/propose-pr", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleRepositoriesProposePR))))
+	mux.Handle("POST /api/repositories", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleRepositoriesSet)))))
+	mux.Handle("POST /api/repositories/connect", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleRepositoriesConnect)))))
+	mux.Handle("POST /api/repositories/disconnect", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleRepositoriesDisconnect)))))
+	mux.Handle("POST /api/repositories/propose-pr", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleRepositoriesProposePR)))))
 	mux.Handle("GET /api/patches", s.requireLocalHost(http.HandlerFunc(s.handlePatchesGet)))
-	mux.Handle("POST /api/patches", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handlePatchesPost))))
+	mux.Handle("POST /api/patches", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handlePatchesPost)))))
 	mux.Handle("GET /api/models", s.requireLocalHost(http.HandlerFunc(s.handleModelsGet)))
-	mux.Handle("POST /api/models", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsPost))))
-	mux.Handle("POST /api/models/test", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsTest))))
+	mux.Handle("POST /api/models", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleModelsPost)))))
+	mux.Handle("POST /api/models/test", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleModelsTest)))))
 	mux.Handle("GET /api/environment", s.requireLocalHost(http.HandlerFunc(s.handleEnvironment)))
 	mux.Handle("GET /api/feedback-summary", s.requireLocalHost(http.HandlerFunc(s.handleFeedbackSummary)))
 	mux.Handle("GET /api/release", s.requireLocalHost(http.HandlerFunc(s.handleRelease)))
@@ -794,8 +798,14 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
 	defer cancel()
 	agent := upstreamStatus{}
-	resp, err := s.hermes(ctx, http.MethodGet, "/health", nil)
+	var resp *http.Response
+	var err error
+	if s.door == nil {
+		resp, err = s.hermes(ctx, http.MethodGet, "/health", nil)
+	}
 	switch {
+	case s.door != nil:
+		agent.Detail = agentAPIGatewayTurnsDetail
 	case err != nil:
 		agent.Detail = "agent gateway unreachable: " + err.Error()
 	default:
@@ -813,6 +823,16 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		ActiveTurns:  s.activeTurnsSnapshot(callerSubject(r)),
 		Door:         s.doorName(),
 	})
+}
+
+// listeningLogLine is the start log line: where turns go, which is the A2A
+// gateway on the bus while the console door is on and the agent API
+// otherwise.
+func (s *server) listeningLogLine(addr string) string {
+	if s.door != nil {
+		return fmt.Sprintf(logPrefix+"listening on %s, turns go through the A2A gateway on the bus", addr)
+	}
+	return fmt.Sprintf(logPrefix+"listening on %s, agent gateway %s", addr, s.cfg.HermesURL)
 }
 
 // doorName is the status's door: the gateway's when the console door is on.
@@ -1148,7 +1168,9 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 	defer s.invalidateRecentCache()
 	defer s.invalidateChannelCache()
 	defer s.release(sid)
-	if s.door != nil && !agentSession {
+	// beginTurn refuses an agent session's ID while the console door is on,
+	// so every turn here is the console's own.
+	if s.door != nil {
 		s.doorTurn(w, r, sid, msg)
 		return
 	}
@@ -1282,6 +1304,10 @@ func (s *server) beginTurn(w http.ResponseWriter, r *http.Request) (sid, msg str
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "Session ID was not issued by this console.")
 		return "", "", false, false
 	case transcriptIDPattern.MatchString(sid):
+		if s.door != nil {
+			writeError(w, http.StatusForbidden, "gateway_turns_only", "Direct agent session turns are disabled when gateway turns are enabled.")
+			return "", "", false, false
+		}
 		if !s.allowAgentSessionReply(w, r.Context(), sid) {
 			return "", "", false, false
 		}
@@ -1828,17 +1854,22 @@ func main() {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
 	cfg.GatewayHosts = gatewayHosts
+	gatewayAdmins, err := parseGatewayAdminSubjects(os.Getenv(envGatewayAdminSubjects))
+	if err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	cfg.GatewayAdminSubjects = gatewayAdmins
 	signOutURL, err := parseGatewaySignOutURL(os.Getenv(envGatewaySignOutURL))
 	if err != nil {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
 	cfg.SignOutURL = signOutURL
-	if cfg.APIServerKey == "" {
-		log.Printf(logPrefix + "API_SERVER_KEY is empty; the agent gateway will refuse every turn")
-	}
 	s := newServer(cfg)
 	identityCfg, err := parseIdentityToken(os.Getenv(envGatewayIdentityToken))
 	if err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	if err := applyIdentitySwitches(identityCfg, os.Getenv); err != nil {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
 	if identityCfg != nil {
@@ -1859,6 +1890,9 @@ func main() {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
 	defer s.door.close()
+	if s.door == nil && cfg.APIServerKey == "" {
+		log.Printf(logPrefix + "API_SERVER_KEY is empty; the agent gateway will refuse every turn")
+	}
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.ListenPort,
@@ -1876,7 +1910,7 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
-		log.Printf(logPrefix+"listening on %s, agent gateway %s", srv.Addr, cfg.HermesURL)
+		log.Print(s.listeningLogLine(srv.Addr))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf(logPrefix+"server error: %v", err)
 		}

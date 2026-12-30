@@ -170,10 +170,14 @@ func (s *server) warmChannelCaches(ctx context.Context) {
 	s.channelCacheEnabled = true
 	s.channelCacheMu.Unlock()
 	warmOnce := func() {
-		for chName, chKind := range channelKinds {
-			wctx, cancel := context.WithTimeout(ctx, channelWarmTimeout)
-			_, _, _ = s.buildChannelPostsResponse(wctx, chName, chKind, false)
-			cancel()
+		// With the console door on, the channels are the gateway's reports
+		// (handleChannelPosts), so there is no agent API list to warm.
+		if s.door == nil {
+			for chName, chKind := range channelKinds {
+				wctx, cancel := context.WithTimeout(ctx, channelWarmTimeout)
+				_, _, _ = s.buildChannelPostsResponse(wctx, chName, chKind, false)
+				cancel()
+			}
 		}
 		ictx, icancel := context.WithTimeout(ctx, sessionListTimeout)
 		_ = s.currentModel(ictx)

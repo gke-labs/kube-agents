@@ -374,7 +374,11 @@ func (s *server) handleTranscript(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "Session ID has characters a session ID does not use.")
 		return
 	}
-	if s.door != nil && sessionIDPattern.MatchString(sid) {
+	if s.door != nil {
+		if !sessionIDPattern.MatchString(sid) {
+			writeError(w, http.StatusForbidden, "gateway_turns_only", "Direct agent session transcripts are disabled when gateway turns are enabled.")
+			return
+		}
 		// The console door is on: the console's own thread is the
 		// gateway's conversation.
 		s.doorSessionTranscript(w, r, sid)
