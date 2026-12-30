@@ -509,7 +509,9 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
   {{- /* The scripts a helper's per-cluster child may run (#5622): the stall
   watch's stall-scan child (#10730), the same file as the helpers profile's
   stall-watch entry, which reads one cluster in its 480 s budget
-  (stall_watch.CHILD_BUDGET_SECONDS) and prints its part under this bound. */}}
+  (stall_watch.CHILD_BUDGET_SECONDS) and prints its part under this bound. The
+  gateway takes a stall-scan child only from the helpers stall-watch run
+  (scriptChildParents in a2a/gateway/delegation.go, code so no value widens it). */}}
   {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpersCluster.enabled" "field" "scripts") }}
   scripts:
     - name: stall-scan

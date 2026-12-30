@@ -280,6 +280,28 @@ var toolChildWithheldOnPurpose = map[string]string{
 	"EOD_EXCLUDE_NAMESPACES": "read by eod_report_generator.py from its own environment on the platform agent; script mode's (script.go's scriptHandoffEnv plus KA_PARAM_<NAME>) does not carry it, so a script run takes the default; the script is not run as a tool child",
 	"KA_PARAM_CLUSTER_NAME":  "a script-mode parameter (script.go's scriptParamPrefix), the row's cluster_name, which script mode hands eod_report_generator.py itself; the script is not run as a tool child",
 	"CLUSTER_NAME":           "read by eod_report_generator.py from its own environment on the platform agent for the recap's header; a script run reads it from its cluster_name row parameter instead; the script is not run as a tool child",
+	// stall_watch.py ships in the image as the helpers profile's stall-watch
+	// entry and helpers-cluster's stall-scan entry (#10730), with the modules
+	// it imports. Script mode starts it with its own environment, not a tool
+	// child's, and nothing a model runs imports those modules.
+	"KA_PARAM_CLUSTER":               "a script-mode parameter (script.go's scriptParamPrefix), the stall-scan child's cluster target, which script mode hands stall_watch.py itself; the script is not run as a tool child",
+	"KA_PARAM_CUTOVER_AT":            "a script-mode parameter (script.go's scriptParamPrefix), the stall watch row's cutover, which script mode hands stall_watch.py itself; the script is not run as a tool child",
+	"KA_PARAM_HERMES_OWNER":          "a script-mode parameter (script.go's scriptParamPrefix), the stall watch row's Hermes job owner, which script mode hands stall_watch.py itself; the script is not run as a tool child",
+	"KA_PARAM_PROJECT":               "a script-mode parameter (script.go's scriptParamPrefix), the stall-scan child's cluster target, which script mode hands stall_watch.py itself; the script is not run as a tool child",
+	"KA_PARAM_LOCATION":              "a script-mode parameter (script.go's scriptParamPrefix), the stall-scan child's cluster target, which script mode hands stall_watch.py itself; the script is not run as a tool child",
+	"KA_PARAM_MIN_AGE_MINUTES":       "a script-mode parameter (script.go's scriptParamPrefix), the stall watch row's alert age, which script mode hands stall_watch.py itself; the script is not run as a tool child",
+	"KA_SCHEDULE_SETTINGS_FILE":      "the built-in row's settings file (schedulesettings.go), which the worker names in a script run's own environment and a script child's; stall_watch.py is not run as a tool child",
+	"STALL_WATCH_STATE":              "read on stall_watch.py's Hermes path, which runs on the Platform Agent, not in this image; a helper run keeps its state through helper_state",
+	"STALL_WATCH_PROJECT":            "read on stall_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
+	"STALL_WATCH_EXCLUDE_NAMESPACES": "read on stall_watch.py's Hermes path, which runs on the Platform Agent; a helper run reads the row's settings file instead",
+	"STALL_WATCH_MIN_AGE_MINUTES":    "read on stall_watch.py's Hermes path, which runs on the Platform Agent; a helper run reads the row's settings file instead",
+	"STALL_WATCH_KINDS":              "read on stall_watch.py's Hermes path, which runs on the Platform Agent; a helper run reads the row's settings file instead",
+	"STALL_WATCH_REPORT_SCRIPT":      "an override of stall_report.py's path on stall_watch.py's Hermes path; in this image the script finds stall_report.py beside itself, and is not run as a tool child",
+	"KUBEAGENTS_SCOPE_FILE":          "read by fleet_scope_targets.py, which ships here only as stall_watch.py's import; a helper run takes its clusters from the gateway's scope listing, and the file reads are the module's platform-agent path; not run as a tool child",
+	"KUBEAGENTS_RESOLVED_SCOPE_FILE": "read by fleet_scope_targets.py, which ships here only as stall_watch.py's import; a helper run takes its clusters from the gateway's scope listing, and the file reads are the module's platform-agent path; not run as a tool child",
+	"KUBEAGENTS_SCOPE_CLUSTERS_FILE": "read by fleet_scope_targets.py, which ships here only as stall_watch.py's import; a helper run takes its clusters from the gateway's scope listing, and the file reads are the module's platform-agent path; not run as a tool child",
+	"KUBE_PROXY_IN_USE_URL":          "read by gke_endpoint.py, which ships here only as stall_watch.py's import; the platform-agent container sets it for callers that hop into the shell sandbox, and the module is not run as a tool child",
+	"HERMES_MANAGED_CONFIG_PATH":     "read by sandbox_exec.py, which ships here only as stall_watch.py's import, for the Hermes config on the platform agent; a helper run never reads it, and the module is not run as a tool child",
 }
 
 var (
