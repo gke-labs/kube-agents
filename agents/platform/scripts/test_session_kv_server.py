@@ -17099,13 +17099,84 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
         self.assertEqual(self.forge_calls, [])
         self.assertEqual(self.reservations(), set())
 
-    def test_the_limit_needs_the_opt_in_and_an_event(self):
+    def test_the_limit_needs_the_opt_in_and_excludes_drift(self):
         with patch.dict(os.environ, {self.OPEN: "false"}, clear=False):
             self.assertEqual(self.decide("k8s-evt-1", "api-0"), (None, None))
-        for kind in (session_kv_server.INJECT_KIND_DRIFT, session_kv_server.INJECT_KIND_STALL):
-            with self.subTest(kind=kind):
-                self.assertEqual(self.decide("k8s-evt-1", "api-0", kind=kind), (None, None))
+            self.assertEqual(
+                self.decide("k8s-evt-stall-1", "api-0", kind=session_kv_server.INJECT_KIND_STALL),
+                (None, None),
+            )
+        self.assertEqual(
+            self.decide("k8s-evt-1", "api-0", kind=session_kv_server.INJECT_KIND_DRIFT),
+            (None, None),
+        )
         self.assertEqual(self.forge_calls, [])
+
+    def test_controller_stall_participates_in_open_pr_opt_in_and_limit(self):
+        stall_payload = {
+            "kind": session_kv_server.INJECT_KIND_STALL,
+            "project": "proj-a",
+            "location": "us-central1",
+            "cluster": "prod",
+            "namespace": "ate-system",
+            "objects": [{"object": "Deployment/ate-controller", "heuristic": "rollout-stalled", "stalled_for": "2h"}],
+        }
+        start = session_kv_server._TriageStart("k8s-evt-stall-1", stall_payload, None, None, time.monotonic())
+        open_pr, note = session_kv_server._triage_pull_request_decision(start)
+        self.assertIs(open_pr, True)
+        self.assertIsNone(note)
+        expected_branch = session_kv_server._incident_branch("k8s-evt-stall-1", stall_payload)
+        self.assertTrue(expected_branch.startswith(self.PREFIX))
+        self.assertEqual(self.reservations(), {(expected_branch, "k8s-evt-stall-1")})
+
+        # Same stalled namespace with a changed object set keeps the same branch so
+        # subsequent episodes revise the open PR rather than opening a duplicate.
+        stall_more_objects = dict(
+            stall_payload,
+            objects=stall_payload["objects"] + [{"object": "StatefulSet/valkey", "heuristic": "rollout-stalled", "stalled_for": "1h"}],
+        )
+        self.assertEqual(
+            session_kv_server._incident_branch("k8s-evt-stall-2", stall_more_objects),
+            expected_branch,
+        )
+
+        # Same bare cluster name in another project or location gets a distinct branch.
+        other_project = dict(stall_payload, project="proj-b")
+        other_location = dict(stall_payload, location="europe-west1")
+        self.assertNotEqual(session_kv_server._incident_branch("k8s-evt-stall-3", other_project), expected_branch)
+        self.assertNotEqual(session_kv_server._incident_branch("k8s-evt-stall-4", other_location), expected_branch)
+
+        # Query emits two kanban_create calls (diagnosis + Open GitOps PR) when open_pull_request=True.
+        query_pr = session_kv_server._build_agent_query(stall_payload, "k8s-evt-stall-1", open_pull_request=True)
+        self.assertIn("Make exactly two `kanban_create` calls", query_pr)
+        self.assertIn(session_kv_server.TRIAGE_PR_CARD_TITLE_PREFIX, query_pr)
+        self.assertIn(expected_branch, query_pr)
+        self.assertIn(session_kv_server.TRIAGE_OPEN_PR_MARKER, query_pr)
+        self.assertNotIn("reply **'apply'** to open a GitOps Pull Request", query_pr)
+        pr_body = session_kv_server._stall_pr_task_body(stall_payload, "k8s-evt-stall-1")
+        self.assertIn("proj-a", pr_body)
+        self.assertIn("us-central1", pr_body)
+
+        # When held at cap (open_pull_request=False), falls back to single diagnosis card
+        # with the baseline controller-stall wording preserved verbatim.
+        query_default = session_kv_server._build_agent_query(stall_payload, "k8s-evt-stall-1", open_pull_request=False)
+        self.assertEqual(query_default, session_kv_server._stall_agent_query(stall_payload))
+        self.assertIn("Make exactly one `kanban_create` call", query_default)
+        self.assertNotIn("Open GitOps PR for", query_default)
+        self.assertIn("No Recommended line, and nothing after **'apply'** in the call to action.\n\n", query_default)
+        self.assertIn(
+            "Name the change each option needs precisely enough that someone can open the Pull Request from your report alone.",
+            query_default,
+        )
+        self.assertIn("(no `kubectl create`, `patch`, or `apply`)", query_default)
+        self.assertIn(
+            "reply **'apply'** to open a GitOps Pull Request with the recommended fix, or name one "
+            "directly with **'apply Option A'** / **'apply Option B'**.",
+            query_default,
+        )
+        self.assertNotIn("— a bare 'apply' is unambiguous when there is one fix.", query_default)
+        self.assertNotIn("Your job is to make that possible:", query_default)
+        self.assertNotIn("kubectl scale", query_default)
 
     def test_under_the_limit_the_branch_is_reserved_and_the_pull_request_card_filed(self):
         self.pages = [[self.PREFIX + "other-0123abcd", "feature/unrelated"]]
