@@ -569,7 +569,7 @@ func TestADoorTurnThatTimesOutCancelsItsTurn(t *testing.T) {
 	d.firstFrame = 30 * time.Second
 	deadline := time.Now().Add(time.Minute)
 	ctx := newBarrierDeadline(deadline)
-	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "Bearer tok", func(string) { ctx.expire() }, nil)
+	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "Bearer tok", func(string) { ctx.expire() }, nil, nil)
 	var gaveUp *consoleTurnGaveUp
 	if !errors.As(err, &gaveUp) || gaveUp.outcome != "🛑 cancel sent" || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("turn err = %v (%T)", err, err)
@@ -638,7 +638,7 @@ func TestADoorCancelAnsweredWithABareEndWasTaken(t *testing.T) {
 	d := testDoor(t, s.ClientURL())
 	d.firstFrame = 30 * time.Second
 	ctx := newBarrierDeadline(time.Now().Add(time.Minute))
-	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "", func(string) { ctx.expire() }, nil)
+	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "", func(string) { ctx.expire() }, nil, nil)
 	var gaveUp *consoleTurnGaveUp
 	// ended is set only by the cancel's own end frame; the bound running out
 	// leaves it false, so it shows the end, not the bound, released the tab.
@@ -666,7 +666,7 @@ func TestADoorTurnWhoseRequestEndsCancelsItsTurn(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// The request ends once the gateway's first line is in.
-	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "", func(string) { cancel() }, nil)
+	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "", func(string) { cancel() }, nil, nil)
 	var gaveUp *consoleTurnGaveUp
 	if !errors.As(err, &gaveUp) || !errors.Is(err, context.Canceled) || gaveUp.outcome != "🛑 cancel sent" {
 		t.Fatalf("turn err = %v", err)
