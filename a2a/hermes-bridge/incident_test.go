@@ -954,6 +954,9 @@ func TestAPI_AQuestionGetsTheFirstStoredRow(t *testing.T) {
 // the apply is refused.
 func TestAPI_AnApplyUnderARelayedTriageReportActsOnTheStoredRow(t *testing.T) {
 	key := [2]string{"C0HOME", "1712.0001"}
+	// The reply names the option's title: the relayed text differs from the
+	// stored row, so a letter alone is refused there (the later-relay test).
+	const reply = "yes, apply Option B: Restore the secret"
 	session := [2]string{"a2a-ctx-rtr", "slack:C0HOME/1712.0001"}
 	for name, tc := range map[string]struct {
 		stored  map[[2]string]string
@@ -982,7 +985,7 @@ func TestAPI_AnApplyUnderARelayedTriageReportActsOnTheStoredRow(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			submitParts(t, c, "task-rtr", "ctx-rtr", "slack:C0HOME/1712.0001", "yes, apply Option B", relayed)
+			submitParts(t, c, "task-rtr", "ctx-rtr", "slack:C0HOME/1712.0001", reply, relayed)
 			if task := waitTerminal(t, c, "task-rtr"); task.State != lib.StateCompleted {
 				t.Fatalf("state = %s, want completed", task.State)
 			}
@@ -991,7 +994,7 @@ func TestAPI_AnApplyUnderARelayedTriageReportActsOnTheStoredRow(t *testing.T) {
 				if got := store.applied(); len(got) != 0 {
 					t.Fatalf("applies = %+v, want none", got)
 				}
-				if want := lib.IncidentApplyRefusedReply("yes, apply Option B"); len(calls) != 1 || calls[0].prompt != want {
+				if want := lib.IncidentApplyRefusedReply(reply); len(calls) != 1 || calls[0].prompt != want {
 					t.Fatalf("prompt = %+v, want %q", calls, want)
 				}
 				return
@@ -999,7 +1002,7 @@ func TestAPI_AnApplyUnderARelayedTriageReportActsOnTheStoredRow(t *testing.T) {
 			if got := store.applied(); len(got) != 1 || got[0]["chat_id"] != "C0HOME" || got[0]["thread_id"] != "1712.0001" {
 				t.Fatalf("applies = %+v, want one at the home thread", got)
 			}
-			if len(calls) != 1 || calls[0].prompt != incidentReply(incidentApplyReport, "yes, apply Option B") {
+			if len(calls) != 1 || calls[0].prompt != incidentReply(incidentApplyReport, reply) {
 				t.Fatalf("prompt = %+v, want the stored row framed ahead of the reply, not the relayed text", calls)
 			}
 		})
@@ -1159,12 +1162,22 @@ func TestAPI_AnApplyNamingTheStoredTriageReportsOptionIsActedOnUnderALaterRelay(
 		stored string
 		reply  string
 		want   string // "stored", "refused", "nothing" or "relayed"
+		relay  string // the relayed report; laterTriageReport when ""
 	}{
-		{"", storedTriageReport, "apply B: Scale the deployment down", "stored"},
-		{"", storedTriageReport, "Scale the deployment down — apply Option B", "stored"},
-		{"", storedTriageReport, "apply B: Pin the previous image", "refused"},
-		{"", storedTriageReport, "apply B: delete the namespace", "relayed"},
-		{"stored row offers no fix", noFixReport, "apply B: Pin the previous image", "nothing"},
+		{"", storedTriageReport, "apply B: Scale the deployment down", "stored", ""},
+		{"", storedTriageReport, "Scale the deployment down — apply Option B", "stored", ""},
+		{"", storedTriageReport, "apply B: Pin the previous image", "refused", ""},
+		{"", storedTriageReport, "apply B: delete the namespace", "relayed", ""},
+		{"stored row offers no fix", noFixReport, "apply B: Pin the previous image", "nothing", ""},
+		// A reply that names no title reads the same under the later
+		// relay's own call to action, so it is refused, not acted on.
+		{"letter alone under a later relay", storedTriageReport, "apply Option B", "refused", ""},
+		{"bare apply under a later relay", storedTriageReport, "apply", "refused", ""},
+		{"letter the stored report lacks", storedTriageReport, "apply Option C", "refused", ""},
+		// Under a relay of the stored report itself, the same replies are
+		// acted on, as before.
+		{"identical relay", storedTriageReport, "apply Option B", "stored", storedTriageReport},
+		{"identical relay", storedTriageReport, "apply", "stored", storedTriageReport},
 	} {
 		name := tc.reply
 		if tc.name != "" {
@@ -1177,7 +1190,11 @@ func TestAPI_AnApplyNamingTheStoredTriageReportsOptionIsActedOnUnderALaterRelay(
 			stub := newAPIStub(t, nil)
 			startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
 			c := gatewayClient(t, url)
-			relayed, err := lib.PushedReportPart(lib.PushedReport{TaskID: "task-later", Text: laterTriageReport, IncidentSource: lib.IncidentSourceTriage})
+			relay := tc.relay
+			if relay == "" {
+				relay = laterTriageReport
+			}
+			relayed, err := lib.PushedReportPart(lib.PushedReport{TaskID: "task-later", Text: relay, IncidentSource: lib.IncidentSourceTriage})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1205,7 +1222,7 @@ func TestAPI_AnApplyNamingTheStoredTriageReportsOptionIsActedOnUnderALaterRelay(
 					t.Fatalf("prompt = %+v, want %q", calls, want)
 				}
 				for _, line := range []string{
-					"not one of the stored report's options",
+					"does not name one of the stored report's options by its title",
 					"Only the first triage report in this thread can be applied",
 					"its options are: Option A; Option B.",
 				} {

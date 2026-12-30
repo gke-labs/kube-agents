@@ -2,6 +2,7 @@ package coreagent_test
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -203,7 +204,11 @@ func TestTheTriagePersonaKeepsTheSectionNumbersItsSkillsCite(t *testing.T) {
 			return err
 		}
 		for _, m := range citedSectionRE.FindAllSubmatch(raw, -1) {
-			cited[string(m[1])] = true
+			for _, n := range m[1:] {
+				if len(n) > 0 {
+					cited[string(n)] = true
+				}
+			}
 		}
 		return nil
 	})
@@ -228,7 +233,7 @@ func TestTheTriagePersonaKeepsTheSectionNumbersItsSkillsCite(t *testing.T) {
 	}
 }
 
-var citedSectionRE = regexp.MustCompile("`instructions\\.md` §(\\d+)")
+var citedSectionRE = regexp.MustCompile("`instructions\\.md`\\s+§(\\d+)(?:\\s+and\\s+§(\\d+))?")
 
 func hasHeading(text, heading string) bool {
 	for _, line := range strings.Split(text, "\n") {
@@ -237,4 +242,46 @@ func hasHeading(text, heading string) bool {
 		}
 	}
 	return false
+}
+
+// triageInFileReferences is each section reference inside the triage
+// instructions, by the words around it, with the section it must name. A new
+// reference needs a row here, so a renumbering can't leave one pointing off.
+var triageInFileReferences = map[string]string{
+	"three report parameters (§%s)":          "6",
+	"retried once with an allowed one (§%s)": "2",
+	"in the format of §%s for":               "8",
+	"for the report kind §%s picks":          "6",
+	"will not serve the target (§%s)":        "1",
+	"name the skill they need (§%s)":         "8",
+	"Which report format of §%s you write":   "8",
+	"`To authorize:` wording (§%s)":          "8",
+	"and open no Pull Request (§%s)":         "2",
+	"`open_pull_request` says (§%s)":         "6",
+	"`gitops` is `none`** (§%s)":             "6",
+}
+
+// The triage instructions read each optional report parameter with its own
+// printenv (the worker sets only the parameters a task carries, and one
+// printenv of several exits 1 when any is unset), and each section reference
+// inside them names the section it means.
+func TestTheTriageInstructionsReadEachParameterAndReferToTheirOwnSections(t *testing.T) {
+	t.Parallel()
+	text := load(t, triagePersonaDir).Instructions
+	for _, env := range []string{"PROFILE_TASK_REPORT", "PROFILE_TASK_OPEN_PULL_REQUEST", "PROFILE_TASK_GITOPS"} {
+		if !strings.Contains(text, "`printenv "+env+"`") {
+			t.Errorf("instructions don't read %s with its own `printenv %s`", env, env)
+		}
+	}
+	if regexp.MustCompile(`printenv PROFILE_TASK_(REPORT|OPEN_PULL_REQUEST|GITOPS) PROFILE_TASK_`).MatchString(text) {
+		t.Error("instructions read two report parameters with one printenv, which exits 1 when either is unset")
+	}
+	for context, n := range triageInFileReferences {
+		if want := fmt.Sprintf(context, n); !strings.Contains(text, want) {
+			t.Errorf("instructions lack %q", want)
+		}
+	}
+	if got, want := strings.Count(text, "§"), len(triageInFileReferences); got != want {
+		t.Errorf("instructions hold %d section references, triageInFileReferences pins %d: pin each new one", got, want)
+	}
 }
