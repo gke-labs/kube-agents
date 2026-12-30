@@ -42,6 +42,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -59,6 +60,38 @@ SCRATCH_ROOT = REPO_ROOT / ".skill-sync"
 UPSTREAM_CACHE = SCRATCH_ROOT / "upstream.git"
 REFRESH_SCRATCH = SCRATCH_ROOT / "refresh"
 PARTIAL_CLONE_FILTER = "--filter=blob:none"
+# Retry schedule for transient network failures when fetching from upstream (4 attempts,
+# 5s -> 10s -> 20s = 35s total backoff, matching Terraform init retries in validate.yml).
+UPSTREAM_FETCH_MAX_ATTEMPTS = 4
+UPSTREAM_FETCH_INITIAL_DELAY_SECONDS = 5
+UPSTREAM_FETCH_BACKOFF_MULTIPLIER = 2
+# Lowercase substrings of git/curl stderr that indicate a transient transport failure rather
+# than a permanent error such as an unknown ref.
+TRANSIENT_GIT_ERROR_MARKERS = (
+    "failed to connect",
+    "could not connect",
+    "could not resolve host",
+    "connection timed out",
+    "connection reset",
+    "operation timed out",
+    "early eof",
+    "rpc failed",
+    "recv failure",
+    "send failure",
+    "broken pipe",
+    "unexpected disconnect",
+    "ssl_connect",
+    "ssl_read",
+    "ssl_write",
+    "tls handshake",
+    "gnutls_handshake",
+    "schannel",
+    "returned error: 5",
+    "http 5",
+    "returned error: 429",
+    "http 429",
+    "too many requests",
+)
 LOCK_NAME = "upstream.lock"
 LOCK_COMMIT_KEY = "commit"
 LOCK_SHA256_KEY = "sha256"
@@ -194,6 +227,37 @@ def git(args, cwd, check=True, extra_env=None, input_text=None):
     if check and res.returncode != 0:
         raise OverlayError(f"git {' '.join(args)} failed:\n{decode(res.stderr)}")
     return res
+
+
+def is_transient_git_error(stderr_text):
+    lower = stderr_text.lower()
+    return any(marker in lower for marker in TRANSIENT_GIT_ERROR_MARKERS)
+
+
+def git_with_retry(args, cwd, check=True, extra_env=None, input_text=None,
+                   max_attempts=UPSTREAM_FETCH_MAX_ATTEMPTS,
+                   initial_delay=UPSTREAM_FETCH_INITIAL_DELAY_SECONDS,
+                   sleep=None):
+    sleep_fn = time.sleep if sleep is None else sleep
+    attempts = max(1, max_attempts)
+    delay = initial_delay
+    for attempt in range(1, attempts + 1):
+        res = git(args, cwd, check=False, extra_env=extra_env, input_text=input_text)
+        if res.returncode == 0:
+            return res
+        stderr = decode(res.stderr)
+        if attempt < attempts and is_transient_git_error(stderr):
+            print(
+                f"warning: git {' '.join(args)} failed (attempt {attempt}/{attempts}); "
+                f"retrying in {delay}s: {stderr.strip()}",
+                file=sys.stderr,
+            )
+            sleep_fn(delay)
+            delay *= UPSTREAM_FETCH_BACKOFF_MULTIPLIER
+            continue
+        if check:
+            raise OverlayError(f"git {' '.join(args)} failed:\n{stderr}")
+        return res
 
 
 def git_out(args, cwd, **kw):
@@ -503,20 +567,27 @@ def require_generated_matches(skill, action):
 # ------------------------------------------------------------- upstream
 
 
-def upstream_cache():
+def upstream_cache(retry=True):
     if not (UPSTREAM_CACHE / "HEAD").exists():
         UPSTREAM_CACHE.mkdir(parents=True, exist_ok=True)
         git(["init", "-q", "--bare"], cwd=UPSTREAM_CACHE)
     # A partial clone: trees for every commit, file contents only when an export needs them.
-    git(["fetch", "-q", "--tags", "--force", PARTIAL_CLONE_FILTER, upstream_url(),
-         f"+refs/heads/{UPSTREAM_BRANCH}:refs/heads/{UPSTREAM_BRANCH}"], cwd=UPSTREAM_CACHE)
+    fetch_args = ["fetch", "-q", "--tags", "--force", PARTIAL_CLONE_FILTER, upstream_url(),
+                  f"+refs/heads/{UPSTREAM_BRANCH}:refs/heads/{UPSTREAM_BRANCH}"]
+    git_with_retry(fetch_args, cwd=UPSTREAM_CACHE,
+                   max_attempts=UPSTREAM_FETCH_MAX_ATTEMPTS if retry else 1)
     return UPSTREAM_CACHE
 
 
 def resolve(cache, ref):
     res = git(["rev-parse", "--verify", "-q", f"{ref}^{{commit}}"], cwd=cache, check=False)
     if res.returncode != 0:
-        git(["fetch", "-q", PARTIAL_CLONE_FILTER, upstream_url(), ref], cwd=cache, check=False)
+        fetch_args = ["fetch", "-q", PARTIAL_CLONE_FILTER, upstream_url(), ref]
+        fetch_res = git_with_retry(fetch_args, cwd=cache, check=False)
+        if fetch_res.returncode != 0:
+            stderr = decode(fetch_res.stderr)
+            if is_transient_git_error(stderr):
+                raise OverlayError(f"git {' '.join(fetch_args)} failed:\n{stderr}")
         res = git(["rev-parse", "--verify", "-q", f"{ref}^{{commit}}"], cwd=cache, check=False)
     if res.returncode != 0:
         raise OverlayError(f"upstream has no commit or ref {ref!r}")
@@ -562,7 +633,7 @@ def export_skill(cache, commit, skill, dest):
     path = f"{UPSTREAM_SKILLS_PATH}/{skill}"
     if git(["cat-file", "-e", f"{commit}:{path}"], cwd=cache, check=False).returncode != 0:
         return False
-    data = git(["archive", "--format=tar", commit, path], cwd=cache).stdout
+    data = git_with_retry(["archive", "--format=tar", commit, path], cwd=cache).stdout
     with tempfile.TemporaryDirectory() as tmp:
         with tarfile.open(fileobj=io.BytesIO(data)) as tar:
             tar.extractall(tmp, filter="tar")
@@ -582,7 +653,7 @@ def newer_upstream_commits(cache, commit, skill):
 
 def staleness_notice(skill):
     try:
-        cache = upstream_cache()
+        cache = upstream_cache(retry=False)
     except OverlayError:
         return
     commit = read_lock(skill)[LOCK_COMMIT_KEY]

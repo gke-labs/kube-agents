@@ -6,14 +6,18 @@ reaches the network: SKILL_OVERLAY_UPSTREAM points the tool at the local upstrea
 Run: python3 -m unittest scripts.test_skill_overlay
 """
 
+import contextlib
 import importlib.util
+import io
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 TOOL = HERE / "skill_overlay.py"
@@ -848,6 +852,242 @@ class Helpers(unittest.TestCase):
         finally:
             if d.exists():
                 shutil.rmtree(d)
+
+
+def _completed(returncode, stdout=b"", stderr=b""):
+    return subprocess.CompletedProcess(["git"], returncode, stdout=stdout, stderr=stderr)
+
+
+class Retry(unittest.TestCase):
+    """Unit tests for bounded exponential-backoff retry on transient upstream git errors."""
+
+    tool = load_tool()
+
+    def test_upstream_cache_retries_transient_error_and_succeeds(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cache = tmp / "upstream.git"
+        cache.mkdir()
+        (cache / "HEAD").write_text("ref: refs/heads/main\n")
+
+        transient = _completed(
+            128,
+            stderr=b"fatal: unable to access 'https://github.com/google/skills.git/': "
+                   b"Failed to connect to github.com port 443: Could not connect to server\n",
+        )
+        outcomes = [transient, transient, _completed(0)]
+        sleeps = []
+        stderr = io.StringIO()
+        with mock.patch.object(self.tool, "UPSTREAM_CACHE", cache), \
+             mock.patch.object(self.tool.subprocess, "run", side_effect=outcomes) as run_mock, \
+             mock.patch.object(self.tool.time, "sleep", side_effect=sleeps.append), \
+             contextlib.redirect_stderr(stderr):
+            got = self.tool.upstream_cache()
+
+        self.assertEqual(got, cache)
+        self.assertEqual(run_mock.call_count, 3)
+        self.assertEqual(sleeps, [5, 10])
+        self.assertIn("retrying in 5s", stderr.getvalue())
+        self.assertIn("retrying in 10s", stderr.getvalue())
+
+    def test_upstream_cache_exhausts_retries_with_exponential_backoff(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cache = tmp / "upstream.git"
+        cache.mkdir()
+        (cache / "HEAD").write_text("ref: refs/heads/main\n")
+
+        transient = _completed(128, stderr=b"fatal: Could not connect to server\n")
+        sleeps = []
+        stderr = io.StringIO()
+        with mock.patch.object(self.tool, "UPSTREAM_CACHE", cache), \
+             mock.patch.object(self.tool.subprocess, "run", return_value=transient) as run_mock, \
+             mock.patch.object(self.tool.time, "sleep", side_effect=sleeps.append), \
+             contextlib.redirect_stderr(stderr):
+            with self.assertRaises(self.tool.OverlayError) as ctx:
+                self.tool.upstream_cache()
+
+        self.assertIn("Could not connect to server", str(ctx.exception))
+        self.assertEqual(run_mock.call_count, 4)
+        self.assertEqual(sleeps, [5, 10, 20])
+
+    def test_non_transient_git_error_fails_fast_without_sleeping(self):
+        for stderr in (
+            b"fatal: repository 'https://example.invalid/repo.git/' not found\n",
+            b"fatal: unable to access 'https://github.com/google/skills.git/': "
+            b"The requested URL returned error: 403\n",
+            b"fatal: repository 'https://example.invalid/tls-ssl-429.git/' not found\n",
+        ):
+            with self.subTest(stderr=stderr):
+                sleeps = []
+                permanent = _completed(128, stderr=stderr)
+                with mock.patch.object(self.tool.subprocess, "run", return_value=permanent) as run_mock:
+                    with self.assertRaises(self.tool.OverlayError):
+                        self.tool.git_with_retry(["fetch", "origin"], cwd=HERE, sleep=sleeps.append)
+                self.assertEqual(run_mock.call_count, 1)
+                self.assertEqual(sleeps, [])
+
+    def test_transient_http_429_and_tls_handshake_markers(self):
+        for stderr in (
+            "fatal: unable to access 'https://github.com/google/skills.git/': "
+            "The requested URL returned error: 429",
+            "fatal: unable to access 'https://github.com/google/skills.git/': "
+            "gnutls_handshake() failed: The TLS connection was non-properly terminated.",
+            "fatal: unable to access 'https://github.com/google/skills.git/': "
+            "OpenSSL SSL_connect: Connection reset by peer",
+        ):
+            with self.subTest(stderr=stderr):
+                self.assertTrue(self.tool.is_transient_git_error(stderr))
+
+    def test_resolve_fails_fast_on_nonexistent_ref_containing_429_or_tls(self):
+        for ref in ("9a429b1c2d3e", "gke-tls-policy"):
+            with self.subTest(ref=ref):
+                fetch_calls = []
+
+                def fake_run(cmd, **_kw):
+                    if cmd[1] == "rev-parse":
+                        return _completed(1)
+                    if cmd[1] == "fetch":
+                        fetch_calls.append(cmd)
+                        return _completed(128, stderr=f"fatal: couldn't find remote ref {ref}\n".encode())
+                    raise AssertionError(f"unexpected git command: {cmd}")
+
+                sleeps = []
+                with mock.patch.object(self.tool.subprocess, "run", side_effect=fake_run), \
+                     mock.patch.object(self.tool.time, "sleep", side_effect=sleeps.append):
+                    with self.assertRaises(self.tool.OverlayError) as ctx:
+                        self.tool.resolve(HERE, ref)
+
+                self.assertIn(f"upstream has no commit or ref {ref!r}", str(ctx.exception))
+                self.assertEqual(len(fetch_calls), 1)
+                self.assertEqual(sleeps, [])
+
+    def test_resolve_retries_transient_fetch_and_succeeds(self):
+        commit = "a" * 40
+        fetch_calls = []
+
+        def fake_run(cmd, **_kw):
+            if cmd[1] == "rev-parse":
+                if len(fetch_calls) >= 2:
+                    return _completed(0, stdout=(commit + "\n").encode())
+                return _completed(1)
+            if cmd[1] == "fetch":
+                fetch_calls.append(cmd)
+                if len(fetch_calls) == 1:
+                    return _completed(128, stderr=b"error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502\n")
+                return _completed(0)
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        sleeps = []
+        stderr = io.StringIO()
+        with mock.patch.object(self.tool.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(self.tool.time, "sleep", side_effect=sleeps.append), \
+             contextlib.redirect_stderr(stderr):
+            got = self.tool.resolve(HERE, commit)
+
+        self.assertEqual(got, commit)
+        self.assertEqual(len(fetch_calls), 2)
+        self.assertEqual(sleeps, [5])
+
+    def test_resolve_raises_transport_error_on_exhaustion(self):
+        fetch_calls = []
+
+        def fake_run(cmd, **_kw):
+            if cmd[1] == "rev-parse":
+                return _completed(1)
+            if cmd[1] == "fetch":
+                fetch_calls.append(cmd)
+                return _completed(128, stderr=b"fatal: unable to access 'https://github.com/google/skills.git/': "
+                                             b"Could not resolve host: github.com\n")
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        sleeps = []
+        stderr = io.StringIO()
+        with mock.patch.object(self.tool.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(self.tool.time, "sleep", side_effect=sleeps.append), \
+             contextlib.redirect_stderr(stderr):
+            with self.assertRaises(self.tool.OverlayError) as ctx:
+                self.tool.resolve(HERE, "deadbeef")
+
+        self.assertIn("Could not resolve host", str(ctx.exception))
+        self.assertNotIn("upstream has no commit or ref", str(ctx.exception))
+        self.assertEqual(len(fetch_calls), 4)
+        self.assertEqual(sleeps, [5, 10, 20])
+
+    def test_resolve_fails_fast_on_nonexistent_ref(self):
+        fetch_calls = []
+
+        def fake_run(cmd, **_kw):
+            if cmd[1] == "rev-parse":
+                return _completed(1)
+            if cmd[1] == "fetch":
+                fetch_calls.append(cmd)
+                return _completed(128, stderr=b"fatal: couldn't find remote ref nonexistent\n")
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        sleeps = []
+        with mock.patch.object(self.tool.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(self.tool.time, "sleep", side_effect=sleeps.append):
+            with self.assertRaises(self.tool.OverlayError) as ctx:
+                self.tool.resolve(HERE, "nonexistent")
+
+        self.assertIn("upstream has no commit or ref 'nonexistent'", str(ctx.exception))
+        self.assertEqual(len(fetch_calls), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_export_skill_retries_transient_archive_failure(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        dest = tmp / "exported"
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            content = b"# Basics\n"
+            info = tarfile.TarInfo("skills/cloud/basics/SKILL.md")
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content))
+        tar_bytes = buf.getvalue()
+
+        archive_calls = []
+
+        def fake_run(cmd, **_kw):
+            if cmd[1] == "cat-file":
+                return _completed(0)
+            if cmd[1] == "archive":
+                archive_calls.append(cmd)
+                if len(archive_calls) == 1:
+                    return _completed(128, stderr=b"fatal: early EOF\nfatal: fetch-pack: invalid index-pack output\n")
+                return _completed(0, stdout=tar_bytes)
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        sleeps = []
+        stderr = io.StringIO()
+        with mock.patch.object(self.tool.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(self.tool.time, "sleep", side_effect=sleeps.append), \
+             contextlib.redirect_stderr(stderr):
+            exported = self.tool.export_skill(HERE, "a" * 40, "basics", dest)
+
+        self.assertTrue(exported)
+        self.assertEqual((dest / "SKILL.md").read_text(), "# Basics\n")
+        self.assertEqual(len(archive_calls), 2)
+        self.assertEqual(sleeps, [5])
+
+    def test_staleness_notice_makes_single_attempt_without_sleeping(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cache = tmp / "upstream.git"
+        cache.mkdir()
+        (cache / "HEAD").write_text("ref: refs/heads/main\n")
+
+        transient = _completed(128, stderr=b"fatal: Could not connect to server\n")
+        sleeps = []
+        with mock.patch.object(self.tool, "UPSTREAM_CACHE", cache), \
+             mock.patch.object(self.tool.subprocess, "run", return_value=transient) as run_mock, \
+             mock.patch.object(self.tool.time, "sleep", side_effect=sleeps.append):
+            self.tool.staleness_notice("basics")
+
+        self.assertEqual(run_mock.call_count, 1)
+        self.assertEqual(sleeps, [])
 
 
 if __name__ == "__main__":
