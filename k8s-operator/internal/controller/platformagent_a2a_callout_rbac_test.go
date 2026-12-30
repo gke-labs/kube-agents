@@ -158,8 +158,8 @@ func TestTheCalloutRoleAuthorizesTheInformerItIsPairedWith(t *testing.T) {
 		lastEvalErr = review.Status.EvaluationError
 		return review.Status.Allowed, nil
 	}); err != nil {
-		t.Fatalf("callout RBAC did not settle within %v: %v (lastErr=%v, reason=%q, evalErr=%q)",
-			calloutRBACSettleTimeout, err, lastErr, lastReason, lastEvalErr)
+		t.Fatalf("callout RBAC did not settle within %v (or the Role no longer grants %q on %s/%s): %v (lastErr=%v, reason=%q, evalErr=%q)",
+			calloutRBACSettleTimeout, calloutRBACReadinessVerb, calloutRBACReadinessResource, shardName, err, lastErr, lastReason, lastEvalErr)
 	}
 
 	byName := "metadata.name=" + shardName
