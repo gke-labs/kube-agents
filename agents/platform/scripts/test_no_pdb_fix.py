@@ -39,6 +39,8 @@ PINNED = [
             "metadata:\n"
             "  name: checkout-pdb\n"
             "  namespace: shop\n"
+            "  labels:\n"
+            "    app.kubernetes.io/created-by: kube-agents\n"
             "spec:\n"
             "  maxUnavailable: 1\n"
             '  selector: {"matchLabels": {"app": "checkout", "tier": "web"}}\n'
@@ -63,10 +65,36 @@ PINNED = [
             "metadata:\n"
             "  name: db-pdb\n"
             "  namespace: data\n"
+            "  labels:\n"
+            "    app.kubernetes.io/created-by: kube-agents\n"
             "spec:\n"
             "  maxUnavailable: 1\n"
             '  selector: {"matchExpressions": [{"key": "app", "operator": "In", "values": ["db", "db-replica"]}], '
             '"matchLabels": {"a": "\\u00e9", "z": "1"}}\n'
+        ),
+    ),
+    (
+        # An install with attribution off: the budget as it was written before
+        # the label, which the broker must still verify.
+        {
+            "cluster": "prod-us",
+            "object": "Deployment/checkout",
+            "namespace": "shop",
+            "pod_selector": {"matchLabels": {"app": "checkout"}},
+            "attributed": False,
+        },
+        "no-pdb.3f9a2c",
+        "checkout-pdb",
+        (
+            "# prod-us: no-pdb on Deployment/checkout (no-pdb.3f9a2c)\n"
+            "apiVersion: policy/v1\n"
+            "kind: PodDisruptionBudget\n"
+            "metadata:\n"
+            "  name: checkout-pdb\n"
+            "  namespace: shop\n"
+            "spec:\n"
+            "  maxUnavailable: 1\n"
+            '  selector: {"matchLabels": {"app": "checkout"}}\n'
         ),
     ),
     (
@@ -81,6 +109,8 @@ PINNED = [
             "metadata:\n"
             "  name: x-pdb\n"
             "  namespace: ns\n"
+            "  labels:\n"
+            "    app.kubernetes.io/created-by: kube-agents\n"
             "spec:\n"
             "  maxUnavailable: 1\n"
             '  selector: {"matchLabels": {"k": "v"}}\n'
@@ -123,7 +153,7 @@ class NoPdbGenerate(unittest.TestCase):
 
 class ReadInputs(unittest.TestCase):
     def test_reads_back_what_generate_wrote(self):
-        for candidate, finding_id, _, text in PINNED[:1]:
+        for candidate, finding_id, _, text in PINNED[:1] + PINNED[2:3]:
             self.assertEqual(FIX.read_inputs(text), (candidate, finding_id))
 
     def test_finding_id_shape_is_the_audits(self):

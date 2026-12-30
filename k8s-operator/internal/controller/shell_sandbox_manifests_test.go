@@ -809,6 +809,42 @@ func TestShellSandboxAuditAutoPromoteEnv(t *testing.T) {
 	}
 }
 
+// The attribution switch reaches the sandbox pod the same way as the audits'
+// switch: only from a literal spec.deployment.env entry, as the operator's two
+// words, because submit_suggestion.py runs here.
+func TestShellSandboxGitopsAttributionEnv(t *testing.T) {
+	read := func(agent *agentv1alpha1.PlatformAgent) (string, bool) {
+		sts := buildShellSandboxStatefulSet(agent, "sandbox-ssh", "", "settings-hash")
+		for _, env := range sts.Spec.Template.Spec.Containers[0].Env {
+			if env.Name == envGitopsAttribution {
+				return env.Value, true
+			}
+		}
+		return "", false
+	}
+	if _, ok := read(shellSandboxTestAgent()); ok {
+		t.Errorf("%s is set on the sandbox container with no spec.deployment.env entry; unset means on", envGitopsAttribution)
+	}
+	for value, want := range map[string]string{"false": "false", " FALSE ": "false", "true": "true", "off": "true"} {
+		agent := shellSandboxTestAgent()
+		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{
+			{Name: envAuditAutoPromote, Value: "false"},
+			{Name: envGitopsAttribution, Value: value},
+		}}
+		if got, ok := read(agent); !ok || got != want {
+			t.Errorf("%s = %q, %v for the CR value %q; want %q", envGitopsAttribution, got, ok, value, want)
+		}
+	}
+	fromSecret := shellSandboxTestAgent()
+	fromSecret.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{{
+		Name:      envGitopsAttribution,
+		ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "k"}},
+	}}}
+	if _, ok := read(fromSecret); ok {
+		t.Errorf("%s with a valueFrom reached the sandbox container: only a literal value may", envGitopsAttribution)
+	}
+}
+
 func TestShellSandboxHostContextAndGKEEnv(t *testing.T) {
 	agent := shellSandboxTestAgent()
 	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{
