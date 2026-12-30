@@ -253,8 +253,8 @@ func TestDoorTurnIDsHoldWhenTheOldestTurnIsTrimmed(t *testing.T) {
 }
 
 // With the door on and no login token, the recent list isn't asked for;
-// a session id that isn't the console's own still reads from the agent API
-// door's transcript, not the route.
+// a session id that isn't the console's own is refused rather than falling
+// through to the legacy agent API door.
 func TestDoorRecentWithoutALoginAndANonConsoleTranscript(t *testing.T) {
 	s := startDoorServer(t)
 	var asked atomic.Int32
@@ -266,7 +266,7 @@ func TestDoorRecentWithoutALoginAndANonConsoleTranscript(t *testing.T) {
 	}
 	fake.seed("k8s-evt-0000000a", "api_server", "Triage k8s-evt-0000000a")
 	srv.identity = writtenInVerifier(t, newIdentityKeys(t), nil)
-	if rec := serve(srv.routes(), doorGet("/api/sessions/k8s-evt-0000000a/transcript", "Bearer tok")); rec.Code != 200 {
+	if rec := serve(srv.routes(), doorGet("/api/sessions/k8s-evt-0000000a/transcript", "Bearer tok")); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "gateway_turns_only") {
 		t.Fatalf("agent session transcript: %d %s", rec.Code, rec.Body.String())
 	}
 	if n := asked.Load(); n != 0 {

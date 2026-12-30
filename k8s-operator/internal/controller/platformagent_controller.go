@@ -1841,6 +1841,13 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			brokerProfiles.config.SessionSigningPublic = key.Public
 		}
 	}
+	// The admission policy that pins the helpers profile, for the broker's
+	// helper route switches, read after kube-proxy for the same reason; carried
+	// on the context to the BuiltinSchedules condition. A read that fails is
+	// not in force: the routes stay off and the pass looks again
+	// (helpersPinRecheck).
+	brokerProfiles.config.HelpersPin = r.helpersPinForBroker(ctx, renderAgent)
+	ctx = withHelpersPinRead(ctx, brokerProfiles.config.HelpersPin)
 
 	// 10c. Reconcile the shell sandbox before the credential proxy, and both before
 	// the workload that connects to them. Neither client blocks on the proxy — the
@@ -1887,6 +1894,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	earlyRequeue := func(base time.Duration) time.Duration {
 		d := minPositive(base, handoffRequeue)
 		d = minPositive(d, proxyProfileMap.requeue)
+		// The helpers pin, while the helper routes are requested: nothing
+		// watches its policy or binding.
+		d = minPositive(d, helpersPinRecheck(renderAgent))
 		d = minPositive(d, r.sizingStepBackRequeue(instance))
 		return minPositive(d, r.sizingAutoRequeue(instance))
 	}
@@ -2325,6 +2335,12 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// A proxy replica not yet on the map: its reload moves nothing watched.
 	if proxyProfileMap.requeue > 0 {
 		requeueAfter = min(requeueAfter, proxyProfileMap.requeue)
+	}
+	// The helpers pin, while the helper routes are requested: nothing
+	// watches its policy or binding, so the pass looks again in
+	// profilePinRetry, in force or not.
+	if d := helpersPinRecheck(renderAgent); d > 0 {
+		requeueAfter = min(requeueAfter, d)
 	}
 	// A tier drain ending: its teardown is the pass after its end.
 	if a2aState.drainEndRequeue > 0 {
@@ -6137,6 +6153,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 			scopeClustersListedConditionCurrent(a, a2a.scopeClustersCondition) &&
 			tierPermissionsConditionCurrent(a, a2a.tierPermissions) &&
 			builtinSchedulesConditionCurrent(a, a2a.builtinSchedulesCondition) &&
+			fleetAuditNotGatedConditionCurrent(a, a2a.fleetAuditNotGatedCondition) &&
 			r.onboardingStatusCurrent(a, a2a.onboarding) &&
 			gatewayElectedConditionCurrent(a, gatewayElectedImage(a, a2a.gatewayElected))
 	}
@@ -6177,6 +6194,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	setFleetAuditNotGatedCondition(agent, a2a.fleetAuditNotGatedCondition, now)
 	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElectedImage(agent, a2a.gatewayElected), now)
 	writtenBusReplicas, wroteBusMigration := agent.Status.BusReplicas, agent.Status.BusMigration != nil
@@ -6750,6 +6768,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition)
 	tierPermissionsUnchanged := tierPermissionsConditionCurrent(agent, a2a.tierPermissions)
 	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
+		fleetAuditNotGatedConditionCurrent(agent, a2a.fleetAuditNotGatedCondition) &&
 		r.onboardingStatusCurrent(agent, a2a.onboarding)
 	gatewayElected := gatewayElectedImage(agent, a2a.gatewayElected)
 	gatewayElectedUnchanged := gatewayElectedConditionCurrent(agent, gatewayElected)
@@ -6971,6 +6990,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	setFleetAuditNotGatedCondition(agent, a2a.fleetAuditNotGatedCondition, now)
 	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElected, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
@@ -9186,17 +9206,22 @@ type pluginFailure struct {
 
 // evaluatePluginReadiness decides a plugin's Ready condition. failure is the
 // detected failure (image pull or staging container exit), nil otherwise.
+// renderedEnv is agentPluginRenderedEnvNames' result for the pass (nil when no
+// plugin sets spec.env). envIssues is pluginEnvIssues' report, returned so the
+// caller logs the same findings the Ready message carries; it is empty unless
+// the plugin is applied.
 func evaluatePluginReadiness(
 	agent *agentv1alpha1.PlatformAgent,
 	plugin *agentv1alpha1.AgentPlugin,
 	imageVolumeSupported bool,
 	duplicate bool,
 	failure *pluginFailure,
-) (phase string, condition metav1.Condition) {
-	degraded := func(reason, message string) (string, metav1.Condition) {
+	renderedEnv map[string]bool,
+) (phase string, condition metav1.Condition, envIssues []string) {
+	degraded := func(reason, message string) (string, metav1.Condition, []string) {
 		return "Degraded", metav1.Condition{
 			Type: "Ready", Status: metav1.ConditionFalse, Reason: reason, Message: message,
-		}
+		}, nil
 	}
 
 	switch {
@@ -9224,12 +9249,15 @@ func evaluatePluginReadiness(
 	if !imageVolumeSupported {
 		message = fmt.Sprintf("Plugin successfully staged via init container for agent %s (ImageVolumeSource unsupported).", agent.Name)
 	}
-	if issues := append(pluginConfigIssues(plugin), pubsubRouteIssues(agent, plugin)...); len(issues) > 0 {
+	envIssues = pluginEnvIssues(agent, plugin, renderedEnv)
+	issues := append(pluginConfigIssues(plugin), pubsubRouteIssues(agent, plugin)...)
+	issues = append(issues, envIssues...)
+	if len(issues) > 0 {
 		message = fmt.Sprintf("%s %s", message, strings.Join(issues, " "))
 	}
 	return "Ready", metav1.Condition{
 		Type: "Ready", Status: metav1.ConditionTrue, Reason: "Applied", Message: message,
-	}
+	}, envIssues
 }
 
 func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agent *agentv1alpha1.PlatformAgent, plugins []*agentv1alpha1.AgentPlugin, imageVolumeSupported bool) {
@@ -9244,6 +9272,13 @@ func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agen
 		// instead; the requeue brings the scan back.
 		logf.FromContext(ctx).Error(err, "could not read the gateway's pods, so no AgentPlugin status is written this pass")
 		return
+	}
+
+	// The operator's env names, rendered once for every plugin's spec.env
+	// report, and only when some plugin declares spec.env.
+	var renderedEnv map[string]bool
+	if anyAgentPluginSetsEnv(plugins) {
+		renderedEnv = agentPluginRenderedEnvNames(agent, imageVolumeSupported)
 	}
 
 	for _, plugin := range plugins {
@@ -9262,7 +9297,7 @@ func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agen
 		if f, exists := pluginFailures[plugin.Name]; exists {
 			failure = &f
 		}
-		phase, condition := evaluatePluginReadiness(agent, plugin, imageVolumeSupported, duplicate, failure)
+		phase, condition, envIssues := evaluatePluginReadiness(agent, plugin, imageVolumeSupported, duplicate, failure, renderedEnv)
 		condition.LastTransitionTime = now
 		plugin.Status.Phase = phase
 		meta.SetStatusCondition(&plugin.Status.Conditions, condition)
@@ -9276,7 +9311,7 @@ func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agen
 			continue
 		}
 		plugin.Status.LastUpdated = &now
-		logPluginCondition(plugin, condition)
+		logPluginCondition(plugin, condition, envIssues)
 
 		if err := r.Status().Patch(ctx, plugin, patch); err != nil {
 			logf.Log.WithName("platformagent-controller").Error(err, "Failed to update AgentPlugin status", "plugin", plugin.Name)
@@ -9284,13 +9319,19 @@ func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agen
 	}
 }
 
-// logPluginCondition emits one log line per genuine status transition.
-func logPluginCondition(plugin *agentv1alpha1.AgentPlugin, condition metav1.Condition) {
+// logPluginCondition emits one log line per genuine status transition, plus one
+// per dropped spec.config key and per dropped spec.env entry (envIssues, from
+// pluginEnvIssues: names only, never values) while the plugin is applied.
+func logPluginCondition(plugin *agentv1alpha1.AgentPlugin, condition metav1.Condition, envIssues []string) {
 	log := logf.Log.WithName("platformagent-controller")
 	if condition.Status == metav1.ConditionTrue {
 		// Surfaced as an error so operators notice keys silently dropped from config.yaml.
 		for _, issue := range pluginConfigIssues(plugin) {
 			log.Error(fmt.Errorf("%s", issue), "ignoring plugin config key outside allowed subtrees",
+				"plugin", plugin.Name)
+		}
+		for _, issue := range envIssues {
+			log.Error(fmt.Errorf("%s", issue), "ignoring plugin env entry",
 				"plugin", plugin.Name)
 		}
 		log.Info("AgentPlugin ready", "plugin", plugin.Name, "message", condition.Message)
@@ -9583,7 +9624,7 @@ func (r *PlatformAgentReconciler) markOrphanedPlugins(ctx context.Context, names
 			continue
 		}
 		plugin.Status.LastUpdated = &now
-		logPluginCondition(plugin, condition)
+		logPluginCondition(plugin, condition, nil)
 
 		if err := r.Status().Patch(ctx, plugin, patch); err != nil {
 			logf.Log.WithName("platformagent-controller").Error(err,

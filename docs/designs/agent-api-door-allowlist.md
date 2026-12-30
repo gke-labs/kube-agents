@@ -93,12 +93,14 @@ The callers that do cross the door fall into three classes:
 | Class       | Who                                                                                              | How it reaches `:8643`                                                                                                                     |
 | ----------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | **console** | the web console (`a2a/cmd/web-console`)                                                          | the Service, `HERMES_URL=http://<agent>.<ns>.svc.cluster.local:8642` (`charts/kube-agents/templates/web-console.yaml:94-95`)               |
-| **eval**    | the bench's api transport (`bench/kube_agents_bench/harness.py`), driven by `hack/ci-eval-pr.sh` | a port-forward to the Service (`harness.py:181,529-532`), or an exec relay to `agent-api-auth:8643` under gVisor (`bench/README.md:60-63`) |
+| **eval**    | the bench's api transport (`bench/kube_agents_bench/harness.py`), driven by `hack/ci-eval-pr.sh` | a port-forward to the Service (`_ensure_port_forward()`), or an exec relay to `agent-api-auth:8643` under gVisor (`bench/README.md:60-63`) |
 | **ops**     | install and CI smoke checks: `hack/ci-deploy.sh` and the e2e suite (`tests/e2e/conftest.py`)     | the Service, or the e2e exec relay                                                                                                         |
 
 The bench's inject transport goes to the gateway's `:8099`, and its board, worker-session and
 triage reads use `kubectl exec` and sqlite, so none of those cross the door
-(`inject_transport.py:122-125`, `harness.py:54-58`).
+(`inject_transport.py:122-125`, `harness._agent_shell`). Nor does a card-wake replay on any
+transport: its turns run in the agent pod with `kubectl exec`, on `127.0.0.1:8642` with the
+loopback sentinel, as the kanban notifier's wake self-post does (`card_wake.py`, #10235).
 
 ### 3.2 Loopback callers
 

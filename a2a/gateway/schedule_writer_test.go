@@ -725,8 +725,8 @@ func TestScheduleAsk_RunOnAScheduleTheOperatorDoesNotAdmitWritesNothing(t *testi
 			t.Errorf("run on a schedule reading %s = %+v, want refused with what to do", reason, ans)
 		}
 	}
-	if ans := r.call(t, r.pod, "run", "deferred"); ans.Code != lib.ScheduleCodeRefused || !strings.Contains(ans.Text, "don't run yet in this release") {
-		t.Errorf("run on an admitted user schedule this release doesn't fire = %+v, want refused", ans)
+	if ans := r.call(t, r.pod, "run", "deferred"); ans.Code != lib.ScheduleCodeRefused || !strings.Contains(ans.Text, "only once run claims are on") {
+		t.Errorf("run on an admitted user schedule whose run claims are off = %+v, want refused", ans)
 	}
 	for _, name := range []string{"unread", "earlier"} {
 		if ans := r.call(t, r.pod, "run", name); ans.Code != lib.ScheduleCodeRefused || ans.Text != scheduleRunUnreadText {

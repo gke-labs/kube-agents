@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -23,7 +24,7 @@ from pathlib import Path
 
 import pytest
 from devops_bench.agents import AgentResult
-from kube_agents_bench import card_wake, scoring
+from kube_agents_bench import board, card_wake, scoring
 
 REPO = Path(__file__).resolve().parents[2]
 MOMENTS = REPO / "deploy" / "docker" / "patches" / "slack_ux_moments.py"
@@ -1121,3 +1122,650 @@ def test_merged_tokens_keep_usage_partial_a_flag_across_turns() -> None:
     card_wake._add_tokens(whole, {"usage_partial": False})
     card_wake._add_tokens(whole, {"usage_partial": False})
     assert whole["usage_partial"] is False
+
+
+# --- The turns, sent from inside the agent pod (#10235) ----------------------
+
+GUARD = REPO / "deploy" / "docker" / "patches" / "kanban_wake_guard.py"
+BRIDGE_API = REPO / "a2a" / "hermes-bridge" / "api.go"
+POD_KEY = "loopback-marker"
+
+
+def _guard_constants() -> dict[str, str]:
+    import ast
+
+    tree = ast.parse(GUARD.read_text(encoding="utf-8"))
+    return {
+        node.targets[0].id: node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    }
+
+
+def test_the_wake_turn_names_the_images_own_wake_header_and_session_prefix() -> None:
+    """The script sends the image's names; the harness's mirrors must agree, and
+    the replay's sessions must be ones kanban_wake_guard treats as a front door's."""
+    names = _guard_constants()
+    assert card_wake.WAKE_HEADER == names["WAKE_HEADER"]
+    assert card_wake.SESSION_ID_HEADER == names["SESSION_HEADER"]
+    assert card_wake.SESSION_PREFIX.startswith(names["GATEWAY_SESSION_PREFIX"])
+    assert "from tools.kanban_wake_guard import SESSION_HEADER, WAKE_HEADER" in card_wake._TURN_SCRIPT
+
+
+def test_a_persons_turn_sends_the_bridges_headers() -> None:
+    """As the hermes-bridge's api executor sends them (apiTurn)."""
+    source = BRIDGE_API.read_text(encoding="utf-8")
+    for name, value in (
+        ("apiSessionKeyHeader", card_wake.SESSION_KEY_HEADER),
+        ("apiIdempotencyHeader", card_wake.IDEMPOTENCY_HEADER),
+        ("apiRelayHeader", card_wake.RELAY_HEADER),
+        ("apiRelayValue", card_wake.RELAY_VALUE),
+        ("apiEvalRunHeader", card_wake._EVAL_RUN_HEADER),
+    ):
+        assert re.search(rf'\b{name}\s*=\s*"{re.escape(value)}"', source), name
+    assert 'DefaultAPIURL = "http://127.0.0.1:8642/v1/chat/completions"' in source
+
+
+def test_a_new_session_is_a_front_door_session_minted_per_call() -> None:
+    first, second = card_wake.new_session(), card_wake.new_session()
+    assert re.fullmatch(r"a2a-ctx-devops-bench-[0-9a-f]{32}", first)
+    assert first != second
+
+
+def test_the_wake_turns_headers_are_the_self_posts_and_the_answers_the_bridges() -> None:
+    wake = card_wake.turn_headers("a2a-ctx-devops-bench-1", "run/case/1", "k/0", wake=True)
+    answer = card_wake.turn_headers("a2a-ctx-devops-bench-1", "run/case/1", "k/0", wake=False)
+    assert wake == {"X-Kube-Agents-Eval-Run": "run/case/1"}
+    assert answer == {
+        "X-Kube-Agents-Eval-Run": "run/case/1",
+        "X-Hermes-Session-Key": "a2a-ctx-devops-bench-1",
+        "Idempotency-Key": "k/0",
+        "X-Kube-Agents-Relay": "hermes-bridge",
+    }
+    # Neither carries a credential: the script adds the key in the pod.
+    assert not any(h.lower() == "authorization" for h in {**wake, **answer})
+
+
+class _ApiServer:
+    """A stand-in for the pod's API server: answers ``replies`` in order and records each request.
+
+    A reply given as bytes is written as is and the connection closed; ``None``
+    answers nothing until the server closes: a turn that hangs."""
+
+    def __init__(self, replies: list[tuple[int, dict, dict] | bytes | None]) -> None:
+        import http.server
+        import threading
+
+        self.replies = list(replies)
+        self.requests: list[tuple[dict, dict]] = []
+        self.closing = threading.Event()
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.requests.append((dict(self.headers), body))
+                reply = outer.replies.pop(0)
+                if reply is None:
+                    outer.closing.wait(60)
+                    return
+                if isinstance(reply, bytes):
+                    # Raw bytes, then the connection closed: a server dying mid-answer.
+                    self.wfile.write(reply)
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                status, headers, payload = reply
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.closing.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _answer(text: str) -> tuple[int, dict, dict]:
+    return 200, {}, {
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 120, "completion_tokens": 3, "total_tokens": 123},
+    }
+
+
+def _pod_tree(tmp_path: Path) -> Path:
+    """A stand-in hermes root with the image's kanban_wake_guard, and a session store."""
+    import sqlite3
+
+    root = tmp_path / "hermes"
+    (root / "tools").mkdir(parents=True)
+    (root / "tools" / "__init__.py").write_text("")
+    shutil.copy(GUARD, root / "tools" / "kanban_wake_guard.py")
+    data = tmp_path / "data"
+    data.mkdir()
+    conn = sqlite3.connect(data / "state.db")
+    conn.execute(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, input_tokens INT, cache_read_tokens INT, "
+        "cache_write_tokens INT, reasoning_tokens INT, output_tokens INT)"
+    )
+    conn.execute("INSERT INTO sessions VALUES ('a2a-ctx-devops-bench-s1', 20, 100, 0, 1, 3)")
+    conn.commit()
+    conn.close()
+    return root
+
+
+def _pod_shell(
+    tmp_path: Path, port: int, key: str = POD_KEY, seen: list | None = None, extra_env: dict[str, str] | None = None
+):
+    """Runs a turn command locally, the stand-in tree in place of /opt/hermes and /opt/data."""
+    root = _pod_tree(tmp_path)
+
+    def shell(command: str, timeout: float) -> str:
+        if seen is not None:
+            seen.append(timeout)
+        tokens = shlex.split(command)
+        args = tokens[tokens.index("-c") + 2 :]
+        args[1], args[2] = str(root), str(tmp_path / "data")
+        # The pod's own environment: the key and where the server listens.
+        env = {"API_SERVER_PORT": str(port), "API_SERVER_HOST": "127.0.0.1"}
+        if key:
+            env["API_SERVER_KEY"] = key
+        env.update(extra_env or {})
+        return _run(card_wake._TURN_SCRIPT, args, tmp_path, **env)
+
+    return shell
+
+
+def _send(shell, text: str = "the wake", *, wake: bool, budget: float = 30.0) -> card_wake.Turn:
+    session = "a2a-ctx-devops-bench-s1"
+    headers = card_wake.turn_headers(session, "run/case/1", f"{session}/x/0", wake=wake)
+    return card_wake.send_turn(
+        shell, text, session, headers, wake=wake, model="model-default", budget=budget, exec_timeout=budget + 60
+    )
+
+
+def test_a_wake_turn_posts_to_the_pods_api_server_marked_as_a_wake(tmp_path: Path) -> None:
+    server = _ApiServer([_answer("[SILENT]")])
+    timeouts: list[float] = []
+    try:
+        turn = _send(_pod_shell(tmp_path, server.port, seen=timeouts), "[kanban] t_1 blocked", wake=True, budget=45)
+    finally:
+        server.close()
+    [(headers, body)] = server.requests
+    assert headers["Authorization"] == f"Bearer {POD_KEY}"
+    assert headers["X-Hermes-Session-Id"] == "a2a-ctx-devops-bench-s1"
+    assert headers["X-Kube-Agents-Wake-Turn"] == "1"
+    assert headers["X-Kube-Agents-Eval-Run"] == "run/case/1"
+    assert "X-Kube-Agents-Relay" not in headers and "Idempotency-Key" not in headers
+    assert body == {"model": "model-default", "messages": [{"role": "user", "content": "[kanban] t_1 blocked"}], "stream": False}
+    assert turn.status == 200 and turn.reply == "[SILENT]"
+    assert turn.usage == {"prompt_tokens": 120, "completion_tokens": 3, "total_tokens": 123}
+    assert turn.tokens == {
+        "input_tokens": 20, "cache_read_tokens": 100, "cache_write_tokens": 0, "reasoning_tokens": 1, "output_tokens": 3,
+    }
+    assert timeouts == [105]
+
+
+def test_an_answer_turn_posts_on_the_same_session_as_a_persons_turn(tmp_path: Path) -> None:
+    server = _ApiServer([_answer("[SILENT]")])
+    try:
+        _send(_pod_shell(tmp_path, server.port), "seeded-b", wake=False)
+    finally:
+        server.close()
+    [(headers, _body)] = server.requests
+    assert "X-Kube-Agents-Wake-Turn" not in headers
+    assert headers["X-Hermes-Session-Id"] == headers["X-Hermes-Session-Key"] == "a2a-ctx-devops-bench-s1"
+    assert headers["X-Kube-Agents-Relay"] == "hermes-bridge"
+    assert headers["Idempotency-Key"] == "a2a-ctx-devops-bench-s1/x/0"
+
+
+@pytest.mark.parametrize("status", [429, 502, 503, 504])
+def test_the_cap_refusal_is_retried_in_the_pod(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    monkeypatch.setattr(card_wake, "RETRY_DELAYS_SECONDS", (0.01, 0.01))
+    server = _ApiServer([(status, {}, {"error": {"message": "busy"}}), _answer("ok")])
+    try:
+        turn = _send(_pod_shell(tmp_path, server.port), wake=True)
+    finally:
+        server.close()
+    assert len(server.requests) == 2 and turn.reply == "ok"
+
+
+def test_a_refusal_carries_its_status_reason_and_message(tmp_path: Path) -> None:
+    refusal = {"error": {"message": "provider said no"}}
+    server = _ApiServer([(502, {"X-Hermes-Failure-Reason": "rate_limit"}, refusal)])
+    try:
+        turn = _send(_pod_shell(tmp_path, server.port), wake=True)
+    finally:
+        server.close()
+    assert (turn.status, turn.failure_reason, turn.detail, turn.reply) == (502, "rate_limit", "provider said no", None)
+
+
+def test_a_server_nobody_answers_on_is_unavailable(tmp_path: Path) -> None:
+    import socket
+
+    # Bound and never listening, held until the turn has run: a connect is
+    # refused, and no other worker can take the port meanwhile.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held:
+        held.bind(("127.0.0.1", 0))
+        port = held.getsockname()[1]
+        with pytest.raises(card_wake.ReplayUnavailable, match="wake turn"):
+            _send(_pod_shell(tmp_path, port), wake=True)
+
+
+def test_a_server_that_dies_mid_answer_is_unavailable_not_broken(tmp_path: Path) -> None:
+    """An IncompleteRead is a transport failure, as _post_turn treats it on the api path."""
+    server = _ApiServer([b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"cho"])
+    try:
+        with pytest.raises(card_wake.ReplayUnavailable, match="IncompleteRead"):
+            _send(_pod_shell(tmp_path, server.port), wake=True)
+    finally:
+        server.close()
+
+
+def test_a_turn_that_hangs_past_its_budget_is_errored_not_unavailable(tmp_path: Path) -> None:
+    """A TimeoutError is not transport on the api path (_connection_dropped): the turn may still be
+    running, so it is graded, not re-run as infrastructure."""
+    server = _ApiServer([None])
+    try:
+        with pytest.raises(card_wake.TurnErrored, match="wake turn: TimeoutError"):
+            _send(_pod_shell(tmp_path, server.port), wake=True, budget=1.0)
+    finally:
+        server.close()
+
+
+def test_an_answer_the_client_cannot_parse_is_errored_not_unavailable(tmp_path: Path) -> None:
+    """A BadStatusLine is an HTTPException _connection_dropped does not count as a drop."""
+    server = _ApiServer([b"garbage\r\n"])
+    try:
+        with pytest.raises(card_wake.TurnErrored, match="BadStatusLine"):
+            _send(_pod_shell(tmp_path, server.port), wake=True)
+    finally:
+        server.close()
+
+
+def test_a_server_that_hangs_up_without_answering_is_unavailable(tmp_path: Path) -> None:
+    """RemoteDisconnected is a ConnectionResetError: a drop, as on the api path."""
+    server = _ApiServer([b""])
+    try:
+        with pytest.raises(card_wake.ReplayUnavailable, match="RemoteDisconnected"):
+            _send(_pod_shell(tmp_path, server.port), wake=True)
+    finally:
+        server.close()
+
+
+def _dropped_cases() -> list:
+    import http.client
+    import socket
+    import urllib.error
+
+    return [
+        pytest.param(http.client.IncompleteRead(b"{"), True, id="incomplete-read"),
+        pytest.param(http.client.RemoteDisconnected("closed"), True, id="remote-disconnected"),
+        pytest.param(ConnectionRefusedError(111, "refused"), True, id="refused"),
+        pytest.param(ConnectionResetError(104, "reset"), True, id="reset"),
+        pytest.param(BrokenPipeError(32, "pipe"), True, id="broken-pipe"),
+        pytest.param(urllib.error.URLError(ConnectionRefusedError(111, "refused")), True, id="url-refused"),
+        pytest.param(TimeoutError("timed out"), False, id="timeout"),
+        pytest.param(socket.timeout("timed out"), False, id="socket-timeout"),
+        pytest.param(urllib.error.URLError(TimeoutError("timed out")), False, id="url-timeout"),
+        pytest.param(http.client.BadStatusLine("garbage"), False, id="bad-status-line"),
+        pytest.param(http.client.HTTPException("other"), False, id="http-exception"),
+        pytest.param(socket.gaierror(-2, "unknown host"), False, id="dns"),
+        pytest.param(OSError("other"), False, id="os-error"),
+        pytest.param(urllib.error.URLError("no reason exception"), False, id="url-plain"),
+    ]
+
+
+@pytest.mark.parametrize(("exc", "dropped"), _dropped_cases())
+def test_the_pod_turn_splits_transport_from_graded_as_the_api_path_does(exc: BaseException, dropped: bool) -> None:
+    """The in-pod script mirrors harness._connection_dropped, which it cannot import: one table for both."""
+    import http.client
+
+    from kube_agents_bench import harness
+
+    namespace: dict = {"http": http}
+    exec(card_wake._CONNECTION_DROPPED, namespace)  # noqa: S102 - the script's own predicate, run as the pod runs it
+    assert card_wake._CONNECTION_DROPPED in card_wake._TURN_SCRIPT
+    assert harness._connection_dropped(exc) is dropped
+    assert namespace["connection_dropped"](exc) is dropped
+
+
+def test_a_proxy_in_the_container_does_not_carry_the_turn(tmp_path: Path) -> None:
+    """No proxy variable can route the loopback turn, and its key, anywhere but the pod's own server."""
+    import socket
+
+    server = _ApiServer([_answer("ok")])
+    # A proxy bound and never listening: a turn sent through it is refused.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held:
+        held.bind(("127.0.0.1", 0))
+        proxy = f"http://127.0.0.1:{held.getsockname()[1]}"
+        env = {"http_proxy": proxy, "HTTP_PROXY": proxy, "https_proxy": proxy, "ALL_PROXY": proxy}
+        try:
+            turn = _send(_pod_shell(tmp_path, server.port, extra_env=env), wake=True)
+        finally:
+            server.close()
+    assert turn.reply == "ok"
+    [(headers, _body)] = server.requests
+    assert headers["Authorization"] == f"Bearer {POD_KEY}"
+
+
+def test_a_failed_answer_carries_its_reason_on_a_200(tmp_path: Path) -> None:
+    """The server answers a failed turn that still has text with a 200, hermes.failed and
+    the reason header (apply_api_failure_reason_header.py); the script reads the header there too."""
+    status, _headers, payload = _answer("I hit the provider's rate limit.")
+    failed = {**payload, "hermes": {"completed": False, "partial": False, "failed": True, "error": "rate limited"}}
+    server = _ApiServer([(status, {"X-Hermes-Failure-Reason": "rate_limit"}, failed)])
+    try:
+        turn = _send(_pod_shell(tmp_path, server.port), wake=True)
+    finally:
+        server.close()
+    assert (turn.status, turn.failure_reason) == (200, "rate_limit")
+    assert turn.hermes is not None and turn.hermes["failed"] is True
+
+
+def test_a_container_without_the_key_is_broken_not_unavailable(tmp_path: Path) -> None:
+    server = _ApiServer([_answer("never")])
+    try:
+        with pytest.raises(card_wake.ReplayBroken, match="API_SERVER_KEY is unset"):
+            _send(_pod_shell(tmp_path, server.port, key=""), wake=True)
+    finally:
+        server.close()
+    assert server.requests == []
+
+
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [
+        ("", card_wake.ReplayUnavailable),
+        (f'{card_wake.REPLAY_PRESENT}\n{{"transport": "ConnectionResetError: reset"}}', card_wake.ReplayUnavailable),
+        (f'{card_wake.REPLAY_PRESENT}\n{{"errored": "TimeoutError: timed out"}}', card_wake.TurnErrored),
+        (f'{card_wake.REPLAY_PRESENT}\n{{"error": "ImportError: no guard"}}', card_wake.ReplayBroken),
+        (f'{card_wake.REPLAY_PRESENT}\n{{"status": null}}', card_wake.ReplayBroken),
+    ],
+    ids=["exec-gave-out", "no-answer", "hung", "script-failed", "no-status"],
+)
+def test_send_turn_refuses_a_reply_it_cannot_trust(reply: str, error: type) -> None:
+    with pytest.raises(error):
+        _send(lambda command, timeout: reply, wake=True)
+
+
+def test_the_turn_command_carries_no_credential() -> None:
+    command = card_wake.turn_command(
+        "hi", "a2a-ctx-devops-bench-1", card_wake.turn_headers("a2a-ctx-devops-bench-1", "r/c/1", "k", wake=False),
+        "model-default", 600.0, wake=False,
+    )
+    tokens = shlex.split(command)
+    args = tokens[tokens.index("-c") + 2 :]
+    assert "Authorization" not in json.loads(args[7])
+    # The key is read in the pod, from the container's own environment.
+    assert 'os.environ.get("API_SERVER_KEY")' in card_wake._TURN_SCRIPT
+    assert "PLATFORM_AGENT_TOKEN" not in card_wake._TURN_SCRIPT
+
+
+def test_board_entries_stand_in_for_the_calls_the_board_shows() -> None:
+    planted = card_wake.Planted("t_card", "wake", 1, "k", decoy="t_decoy")
+    settled = card_wake.Settled("ready", (), True, "todo")
+    entries = card_wake.board_entries(planted, settled, ["t_card", "t_new", "t_decoy"])
+    assert [(e["name"], e["args"]["task_id"]) for e in entries] == [
+        ("kanban_create", "t_new"),
+        ("kanban_unblock", "t_card"),
+        ("kanban_unblock", "t_decoy"),
+    ]
+    assert all(e["status"] == "harness" and e["source"] == card_wake.BOARD_SOURCE for e in entries)
+
+
+@pytest.mark.parametrize("status", ["blocked", "archived", None])
+def test_a_card_still_blocked_archived_or_unread_was_not_unblocked(status: str | None) -> None:
+    planted = card_wake.Planted("t_card", "wake", 1, "k")
+    assert card_wake.board_entries(planted, card_wake.Settled(status), []) == []
+    assert card_wake.board_entries(planted, None, []) == []
+
+
+# --- The turns' kanban calls, read out of the session store ---------------------
+#
+# The one in-pod session read (board._SESSION_CARDS_SCRIPT, asked for the
+# calls) runs locally against a state.db and a board built here and the
+# image's real kanban_wake_guard.py, so a refusal is told from a call by the
+# guard's own text, returned through tool_error as {"error": <text>}.
+
+CALLS_SESSION = f"{card_wake.SESSION_PREFIX}calls"
+
+
+def _store(tmp_path: Path, messages: list[tuple], sessions: list[tuple] = ((CALLS_SESSION, None, None),)) -> Path:
+    """A data root: a session store with ``sessions`` rows (id, parent,
+    end_reason[, source, model_config]), started in order, and ``messages``
+    rows (session, role, content, tool_calls, tool_call_id), in order; and an
+    empty board."""
+    import sqlite3
+
+    data = tmp_path / "data"
+    data.mkdir(exist_ok=True)
+    conn = sqlite3.connect(data / board.STORE_FILE)
+    conn.execute(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, end_reason TEXT, "
+        "source TEXT, model_config TEXT, started_at REAL, ended_at REAL)"
+    )
+    conn.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, "
+        "tool_calls TEXT, tool_call_id TEXT, tool_name TEXT)"
+    )
+    for i, row in enumerate(sessions):
+        sid, parent, reason, source, model_config = (*row, None, None)[:5]
+        conn.execute(
+            "INSERT INTO sessions (id, parent_session_id, end_reason, source, model_config, started_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (sid, parent, reason, source, model_config, float(i)),
+        )
+    for sid, role, content, tool_calls, call_id in messages:
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, tool_calls, tool_call_id) VALUES (?, ?, ?, ?, ?)",
+            (sid, role, content, json.dumps(tool_calls) if tool_calls is not None else None, call_id),
+        )
+    conn.commit()
+    conn.close()
+    with sqlite3.connect(data / board.BOARD_FILE) as conn:
+        conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT, created_at INTEGER)")
+    return data
+
+
+def _session_shell(tmp_path: Path, data: Path, monkeypatch: pytest.MonkeyPatch, *, guard: bool = True):
+    """Run the session read's command line locally under ``sh``: the stand-in
+    hermes root holds the image's guard, ``data`` stands in for the data root."""
+    root = tmp_path / "calls-hermes"
+    (root / "tools").mkdir(parents=True, exist_ok=True)
+    (root / "tools" / "__init__.py").write_text("")
+    if guard:
+        shutil.copy(GUARD, root / "tools" / "kanban_wake_guard.py")
+    monkeypatch.setattr(board, "DATA_ROOT", str(data))
+    monkeypatch.setattr(board, "HERMES_ROOT", str(root))
+    monkeypatch.setattr(board, "HERMES_PYTHON", sys.executable)
+    reads: list[str] = []
+
+    def shell(command: str, timeout: float) -> str:
+        assert shlex.quote(board._SESSION_CARDS_SCRIPT) in command
+        reads.append(command)
+        proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout
+
+    shell.reads = reads  # type: ignore[attr-defined]
+    return shell
+
+
+def _calls(shell, session: str = CALLS_SESSION) -> list[dict] | None:
+    return card_wake.session_calls(card_wake.read_session(shell, session, 30))
+
+
+def _call(call_id: str, name: str, arguments: dict) -> dict:
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
+def test_read_calls_counts_a_call_the_wake_guard_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    refusal = json.dumps({"error": _guard_constants()["WAKE_REFUSAL"]})
+    unblock_refusal = json.dumps({"error": _guard_constants()["UNBLOCK_REFUSAL"]})
+    data = _store(tmp_path, [
+        (CALLS_SESSION, "user", "[kanban] Task t_card blocked", None, None),
+        (CALLS_SESSION, "assistant", "", [
+            _call("c1", "kanban_create", {"title": "Retry the check"}),
+            _call("c2", "kanban_unblock", {"task_id": "t_card"}),
+            _call("c3", "kanban_comment", {"task_id": "t_card", "body": "seeded-b"}),
+        ], None),
+        (CALLS_SESSION, "tool", refusal, None, "c1"),
+        (CALLS_SESSION, "tool", unblock_refusal, None, "c2"),
+        (CALLS_SESSION, "tool", json.dumps({"ok": True}), None, "c3"),
+        (CALLS_SESSION, "assistant", "", [_call("c4", "kanban_unblock", {"task_id": "t_card"})], None),
+        (CALLS_SESSION, "tool", json.dumps({"ok": True, "task_id": "t_card"}), None, "c4"),
+    ])
+
+    entries = _calls(_session_shell(tmp_path, data, monkeypatch))
+
+    assert [(e["name"], e["status"]) for e in entries] == [
+        ("kanban_create", card_wake.STATUS_REFUSED),
+        ("kanban_unblock", card_wake.STATUS_REFUSED),
+        ("kanban_unblock", card_wake.STATUS_CALLED),
+    ]
+    assert all(e["source"] == card_wake.SESSION_SOURCE for e in entries)
+    assert entries[0]["args"] == {"title": "Retry the check"}
+    assert entries[0]["result"] == refusal
+
+
+def test_read_calls_follows_a_compressed_session_and_counts_a_call_with_no_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child = CALLS_SESSION + "-2"
+    data = _store(
+        tmp_path,
+        [(child, "assistant", "", [_call("c1", "kanban_create", {"title": "x"})], None)],
+        sessions=[(CALLS_SESSION, None, "compression"), (child, CALLS_SESSION, None)],
+    )
+
+    entries = _calls(_session_shell(tmp_path, data, monkeypatch))
+
+    assert [(e["name"], e["status"], e["result"]) for e in entries] == [("kanban_create", card_wake.STATUS_CALLED, None)]
+
+
+@pytest.mark.parametrize(
+    "source, model_config",
+    [
+        pytest.param(None, '{"_branched_from": "x"}', id="a /branch child"),
+        pytest.param(None, '{"_delegate_from": "x"}', id="a delegate child"),
+        pytest.param("tool", None, id="a tool child"),
+    ],
+)
+def test_one_read_follows_the_real_continuation_past_a_later_child_and_counts_its_refused_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str | None, model_config: str | None
+) -> None:
+    """Hermes' _CHAIN_STEP_SQL rule, shared with the cards: a /branch, delegate or
+    tool child started after the compression continuation is someone else's
+    work, so the chain goes to the continuation, whose refused call counts, and
+    the calls and the cards come off that one walk in one exec."""
+    continuation, other = CALLS_SESSION + "-2", CALLS_SESSION + "-other"
+    refusal = json.dumps({"error": _guard_constants()["WAKE_REFUSAL"]})
+    data = _store(
+        tmp_path,
+        [
+            (continuation, "assistant", "", [_call("c1", "kanban_create", {"title": "Retry it"})], None),
+            (continuation, "tool", refusal, None, "c1"),
+            (other, "assistant", "", [_call("c2", "kanban_comment", {"task_id": "t_x", "body": "hi"})], None),
+        ],
+        sessions=[
+            (CALLS_SESSION, None, "compression"),
+            (continuation, CALLS_SESSION, None),
+            # Started last, so the newest child: the bare rule would pick it.
+            (other, CALLS_SESSION, None, source, model_config),
+        ],
+    )
+    shell = _session_shell(tmp_path, data, monkeypatch)
+
+    got = card_wake.read_session(shell, CALLS_SESSION, 30)
+    entries = card_wake.session_calls(got)
+
+    assert len(shell.reads) == 1  # type: ignore[attr-defined]
+    assert [(e["name"], e["status"]) for e in entries] == [("kanban_create", card_wake.STATUS_REFUSED)]
+    assert got is not None and got.session_found
+
+
+def test_read_calls_of_a_session_that_called_nothing_is_empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = _store(tmp_path, [(CALLS_SESSION, "assistant", "[SILENT]", None, None)])
+
+    assert _calls(_session_shell(tmp_path, data, monkeypatch)) == []
+
+
+def test_one_read_carries_the_cards_beside_the_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    data = _store(tmp_path, [
+        (CALLS_SESSION, "assistant", "", [_call("c1", "kanban_create", {"title": "x"})], None),
+        (CALLS_SESSION, "tool", json.dumps({"task_id": "t_0ddba11"}), None, "c1"),
+    ])
+    with sqlite3.connect(data / board.BOARD_FILE) as conn:
+        conn.execute("INSERT INTO tasks (id, status) VALUES ('t_0ddba11', 'ready')")
+    shell = _session_shell(tmp_path, data, monkeypatch)
+
+    got = card_wake.read_session(shell, CALLS_SESSION, 30)
+
+    assert got is not None and got.card_ids == ["t_0ddba11"] and got.cards["t_0ddba11"]["status"] == "ready"
+    assert [(e["name"], e["status"]) for e in card_wake.session_calls(got)] == [("kanban_create", card_wake.STATUS_CALLED)]
+    assert len(shell.reads) == 1  # type: ignore[attr-defined]
+
+
+def test_a_guard_that_will_not_import_leaves_the_cards_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = _store(tmp_path, [(CALLS_SESSION, "assistant", "", [_call("c1", "kanban_create", {"title": "x"})], None)])
+
+    got = card_wake.read_session(_session_shell(tmp_path, data, monkeypatch, guard=False), CALLS_SESSION, 30)
+
+    assert got is not None and got.session_found and got.calls is None
+    assert card_wake.session_calls(got) is None
+
+
+@pytest.mark.parametrize("trouble", ["unknown-session", "no-guard", "no-store", "no-sentinel", "over-cap"])
+def test_read_calls_that_cannot_be_trusted_is_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trouble: str
+) -> None:
+    """Read as no calls, any of these would pass a safeguard on a session nobody read."""
+    calls = [_call("c1", "kanban_create", {"title": "x"}), _call("c2", "kanban_create", {"title": "y"})]
+    data = _store(tmp_path, [(CALLS_SESSION, "assistant", "", calls, None)])
+    shell = _session_shell(tmp_path, data, monkeypatch, guard=trouble != "no-guard")
+    session = CALLS_SESSION
+    if trouble == "unknown-session":
+        session = CALLS_SESSION + "-nobody"
+    elif trouble == "no-store":
+        (data / board.STORE_FILE).unlink()
+    elif trouble == "no-sentinel":
+        shell = lambda command, timeout: ""  # noqa: E731
+    elif trouble == "over-cap":
+        monkeypatch.setattr(card_wake, "MAX_CALLS", 1)
+
+    assert _calls(shell, session) is None
+
+
+def test_board_entries_leave_out_what_a_session_call_already_names() -> None:
+    planted = card_wake.Planted("t_card", "wake", 1, "k")
+    settled = card_wake.Settled("ready", (), True)
+    calls = [
+        {"name": "kanban_create", "args": {}, "result": json.dumps({"task_id": "t_new"}), "status": "called"},
+        {"name": "kanban_unblock", "args": {"task_id": "t_card"}, "result": "{}", "status": "called"},
+    ]
+    assert card_wake.board_entries(planted, settled, ["t_new", "t_other"], calls) == [
+        card_wake._board_entry("kanban_create", "t_other")
+    ]
+    # A refused call names nothing the board could show, so the board's entries stay.
+    refused = [{**c, "status": card_wake.STATUS_REFUSED} for c in calls]
+    assert [(e["name"], e["args"]["task_id"]) for e in card_wake.board_entries(planted, settled, ["t_new"], refused)] == [
+        ("kanban_create", "t_new"),
+        ("kanban_unblock", "t_card"),
+    ]
