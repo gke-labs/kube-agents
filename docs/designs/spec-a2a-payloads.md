@@ -1294,6 +1294,43 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
   it and the run states the install's cluster exclusions. The other split merges take it in a later
   step. See "Declared-part files" below.
 
+**Scope projects.** On a person's own turn addressed to the conversation's session pod (never on
+platform, profile, or wake turns), the gateway attaches
+`{"scopeProjects": {"projects": [project, …], "total": <int>, "partial"?: true, "unbounded"?: true}}`
+when `A2A_SCOPE_FILE` is readable, so the front door can answer which GCP projects are in scope in
+the same turn without delegating to `platform`. When `A2A_SCOPE_FILE` is absent or unreadable, the
+gateway omits the part and the session agent falls back to delegating scope questions.
+
+- `projects` lists admitted GCP project IDs in strictly increasing, unique DNS-1123 label order,
+  built from the scope declaration (`A2A_SCOPE_FILE`), `A2A_MANAGEMENT_PROJECT`, and — when folders,
+  organizations, Shared VPC hosts, or Metrics Scopes are declared — the resolved scope ConfigMap
+  (`A2A_RESOLVED_SCOPE_CONFIGMAP`), under the same target scope verdict used for profile tasks. It
+  carries at most 20 project IDs (`ScopeProjectsMax`).
+- `total` is the full count of admitted projects before truncation (`>= len(projects)`, and `0` when
+  `projects` is empty).
+- `partial` is set when discovery or confirmation is incomplete: declared containers or selectors
+  without a fresh, current `ok` resolved scope document; any container in `containers` whose outcome
+  is not `ok` (or a malformed `containers` field); any non-excluded resolved project row whose
+  outcome is not `ok` or whose `confirmedAt` is outside the freshness bound; any entry in `carried`
+  not already in the admitted project set (such as an unnamed numeric Metrics Scope member) or with
+  a non-`ok` outcome (or a malformed `carried` field); or any non-excluded explicit project refused
+  as unconfirmed (for example against a numeric `exclude.projects` entry or an invalid glob).
+- `unbounded` is set when `spec.scope` is unset (`present: false`), carrying `projects: []`,
+  `total: 0`, and `partial` unset.
+- **Bounds and validation.** The part encodes to at most 4 KiB (`ScopeProjectsMaxBytes = 4096`) and
+  at most 20 named projects (`ScopeProjectsMax = 20`). `lib.ScopeProjectsOf` rejects a raw value
+  past 4 KiB before unmarshaling, rejects a second `scopeProjects` part, requires `projects` to be a
+  JSON array of unique strictly increasing DNS-1123 labels, rejects `len(projects) == 0` with
+  `total > 0` or `total < len(projects)`, and rejects `unbounded` combined with projects, nonzero
+  `total`, or `partial`.
+- **Reader behavior.** On a session worker (`!ProfileExecutor` and `!delegateOffForTask(origin)`),
+  `worker-adapter` reads the part with `lib.ScopeProjectsOf` and appends one
+  `GCP Projects in Scope: …` line to the turn's `Envelope.Instructions` (per turn, never carried
+  onto a subsequent turn or wake). When the part is absent or invalid, the line is omitted.
+- **Rolling-upgrade skew.** Older session workers select their parts by key, ignore `scopeProjects`,
+  and keep delegating scope questions to `platform`. Older gateways omit `scopeProjects`, and newer
+  session workers omit the instruction line and keep the same fallback behavior.
+
 **Declared-part files.** Some parts are for a command the task runs, not for the model to read. The
 worker adapter keeps an allowlist of them (`declaredFiles`, `a2a/worker-adapter/declaredfiles.go`).
 Each entry has a file name, an environment variable, a scope, the profiles whose runs get it, and a

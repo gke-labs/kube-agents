@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 	"sort"
 	"strings"
@@ -408,4 +409,143 @@ func (g *Gateway) scopeClusterSetParts(view scopeClustersView, parent TaskRef, t
 	}
 	g.log.Warn("scope cluster set not attached to a profile task", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", err)
 	return nil
+}
+
+// sessionScopeProjectsPart builds the scopeProjects part for a session turn
+// from the install's rendered scope.json and resolved scope ConfigMap. When
+// scope.json is absent or unreadable, it returns false so the turn runs
+// without a scope block and delegates scope questions to platform.
+func (g *Gateway) sessionScopeProjectsPart(taskID, correlationID string) (lib.Part, bool) {
+	decl, err := loadScope(g.cfg.ScopeFile)
+	if err != nil {
+		if !errors.Is(err, errNoScopeFile) {
+			g.log.Warn("scope file unreadable; session scope projects not attached", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
+		}
+		return lib.Part{}, false
+	}
+	var sp lib.ScopeProjects
+	if !decl.Present {
+		sp = lib.ScopeProjects{Projects: []string{}, Unbounded: true}
+	} else {
+		var doc *resolvedScope
+		var idx *resolvedIndex
+		armed := false
+		now := time.Now()
+		if declaresResolution(decl) {
+			var lerr error
+			doc, lerr = g.loadResolvedScope()
+			if lerr != nil && !errors.Is(lerr, errNoResolvedScope) {
+				g.log.Warn("resolved scope unreadable; session scope projects may be partial", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", lerr)
+			}
+			armed = g.resolvedScope != nil
+			idx = newResolvedIndex(doc, decl)
+		}
+		sp = buildScopeProjects(decl, doc, idx, armed, g.cfg.ManagementProject, now, g.scopeVerdict(decl, idx, armed, now))
+	}
+	part, err := lib.ScopeProjectsPart(sp)
+	if err != nil {
+		g.log.Warn("scope projects not attached to session turn", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
+		return lib.Part{}, false
+	}
+	return part, true
+}
+
+// buildScopeProjects summarizes the install's in-scope GCP project IDs for a
+// session turn using the same declaration, resolved scope and verdict rules as
+// buildScopeView.
+func buildScopeProjects(decl *scopeDeclaration, doc *resolvedScope, idx *resolvedIndex, armed bool, management string, now time.Time, verdict func(clusterTarget) error) lib.ScopeProjects {
+	if !decl.Present {
+		return lib.ScopeProjects{Projects: []string{}, Unbounded: true}
+	}
+	candidates := slices.Clone(decl.Projects)
+	if management != "" {
+		candidates = append(candidates, management)
+	}
+	if doc != nil {
+		for _, r := range doc.Projects {
+			candidates = append(candidates, r.ID)
+		}
+	}
+	slices.Sort(candidates)
+	candidates = slices.Compact(candidates)
+	probe := clusterTarget{Location: probeTargetToken, Cluster: probeTargetToken}
+	inScope := make([]string, 0, len(candidates))
+	for _, p := range candidates {
+		if !lib.ValidSubjectToken(p) {
+			continue
+		}
+		probe.Project = p
+		if verdict(probe) == nil {
+			inScope = append(inScope, p)
+		}
+	}
+	partial := false
+	if declaresResolution(decl) {
+		if !armed || doc == nil || idx == nil || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK || !idx.current || !freshWithin(doc.ResolvedAt, now, idx.bound) {
+			partial = true
+		} else {
+			if containers, ok := resolvedContainersOf(doc); !ok {
+				partial = true
+			} else {
+				for _, c := range containers {
+					if c.Outcome != resolvedOutcomeOK {
+						partial = true
+						break
+					}
+				}
+			}
+			if !partial {
+				for _, r := range doc.Projects {
+					if r.ID == management || idx.excluded[r.ID] {
+						continue
+					}
+					if excl, err := projectExcluded(r.ID, decl.Exclude.Projects); err != nil {
+						partial = true
+						break
+					} else if excl {
+						continue
+					}
+					if r.Outcome != resolvedOutcomeOK || !freshWithin(r.ConfirmedAt, now, idx.bound) {
+						partial = true
+						break
+					}
+				}
+			}
+			if !partial {
+				if carried, ok := resolvedCarriedOf(doc); !ok {
+					partial = true
+				} else {
+					for _, c := range carried {
+						_, found := slices.BinarySearch(inScope, c.ID)
+						if !found || (c.Outcome != "" && c.Outcome != resolvedOutcomeOK) {
+							partial = true
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	if !partial {
+		for _, p := range decl.Projects {
+			if !lib.ValidSubjectToken(p) || p == management {
+				continue
+			}
+			if excl, err := projectExcluded(p, decl.Exclude.Projects); err != nil {
+				partial = true
+				break
+			} else if excl {
+				continue
+			}
+			if _, found := slices.BinarySearch(inScope, p); !found {
+				partial = true
+				break
+			}
+		}
+	}
+	total := len(inScope)
+	if len(inScope) > lib.ScopeProjectsMax {
+		inScope = inScope[:lib.ScopeProjectsMax]
+	}
+	return lib.ScopeProjects{Projects: inScope, Total: total, Partial: partial}
 }

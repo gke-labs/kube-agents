@@ -41,8 +41,9 @@ it when the ask:
   audit find"). Route these to `platform`, not `project-planner` — `project-planner` reads
   only managed repositories' issues, pull requests, and reviewed decision/lesson records —
   and preserve any instruction to read recorded state rather than run a fresh scan or audit;
-- is about kube-agents itself: installing or upgrading it, what it manages and how to change
-  that (taking a cluster out of management, for one), or how it is configured;
+- is about kube-agents itself: installing or upgrading it, what it manages (except which GCP
+  projects are in scope when your system prompt lists them below) and how to change that (taking
+  a cluster out of management, for one), or how it is configured;
 - turns on a fact the cluster can't show you and your memory may have wrong: a product
   number, limit or quota, a supported version, a release or date, what the documentation
   says, or how kube-agents behaves. `platform` holds the product skills and the
@@ -61,6 +62,12 @@ waits there, and why, or a value the cluster shows, such as its control-plane ve
 deployment's replica count), or a conceptual or design explanation that doesn't turn on such
 a fact. "When should I use a readiness probe rather than a liveness probe?" is one: answer it
 yourself, in the format the person asked for.
+
+When your system prompt carries a `GCP Projects in Scope` line, answer questions about which
+GCP projects are in scope directly from that line in the same turn without delegating to
+`platform` (if it says no project scope is declared or marks the list partial, say so plainly).
+If the line is truncated (`and N more`) and the person asks for projects beyond those named,
+delegate to `platform`.
 
 The `delegate` tool's addressee field lists every agent you may hand a task to. Besides
 `platform` it can name agent profiles, each with a line on what it does. When the person

@@ -65,6 +65,9 @@ const (
 	// and still count as fresh: the operator's scopeClockSkewAllowance. A stamp
 	// further ahead would never go stale.
 	resolvedScopeClockSkew = time.Minute
+	// jsonNullLiteral is the JSON null token treated as absent when decoding
+	// optional raw fields on resolvedScope.
+	jsonNullLiteral = "null"
 )
 
 // resolvedScope is the publisher's document.
@@ -102,9 +105,61 @@ type resolvedScope struct {
 	// Carried is the publisher's carry-forward of members it counts against
 	// the cap but gives no row (a Metrics Scope member no run could name, a
 	// member also declared explicitly or the management project), kept raw:
-	// admissions never read it, and only scopeHoldsNoCluster does, failing
-	// closed on any entry it can't account for.
+	// admissions never read it, and only scopeHoldsNoCluster and
+	// buildScopeProjects do, failing closed on any entry they can't account
+	// for.
 	Carried json.RawMessage `json:"carried,omitempty"`
+	// Containers is each declared folder, organization, Shared VPC host or
+	// selector with this run's outcome and member count (scope_publisher.py
+	// DOC_CONTAINERS: [{"id", "outcome", "projects"}]). Kept raw so a
+	// malformed entry never costs the admissions the rows decide;
+	// resolvedContainersOf decodes it for session scope summaries.
+	Containers json.RawMessage `json:"containers,omitempty"`
+}
+
+// resolvedContainer is one container or selector entry in
+// resolvedScope.Containers.
+type resolvedContainer struct {
+	ID       string `json:"id"`
+	Outcome  string `json:"outcome"`
+	Projects int    `json:"projects"`
+}
+
+// resolvedCarriedEntry is one carry-forward member entry in
+// resolvedScope.Carried.
+type resolvedCarriedEntry struct {
+	ID          string   `json:"id"`
+	Via         []string `json:"via"`
+	Outcome     string   `json:"outcome"`
+	ConfirmedAt string   `json:"confirmedAt"`
+}
+
+// resolvedContainersOf decodes doc.Containers. Absent or null returns nil,
+// true; malformed JSON returns nil, false so callers that check completeness
+// fail closed.
+func resolvedContainersOf(doc *resolvedScope) ([]resolvedContainer, bool) {
+	if doc == nil || len(doc.Containers) == 0 || string(doc.Containers) == jsonNullLiteral {
+		return nil, true
+	}
+	var containers []resolvedContainer
+	if err := json.Unmarshal(doc.Containers, &containers); err != nil {
+		return nil, false
+	}
+	return containers, true
+}
+
+// resolvedCarriedOf decodes doc.Carried. Absent or null returns nil, true;
+// malformed JSON returns nil, false so callers that check completeness fail
+// closed.
+func resolvedCarriedOf(doc *resolvedScope) ([]resolvedCarriedEntry, bool) {
+	if doc == nil || len(doc.Carried) == 0 || string(doc.Carried) == jsonNullLiteral {
+		return nil, true
+	}
+	var carried []resolvedCarriedEntry
+	if err := json.Unmarshal(doc.Carried, &carried); err != nil {
+		return nil, false
+	}
+	return carried, true
 }
 
 // resolvedClusters is one member project's entry in the cluster listing:
