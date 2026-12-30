@@ -4397,7 +4397,8 @@ class C1IsolationIsStructural(unittest.TestCase):
         half became a callout principal with no password at all.
 
         A regression here is not subtle to describe and is easy to make: the
-        operator appends bus env after the plugin merge, and restoring a
+        operator renders the bus env itself and keeps those names out of
+        AgentPlugin env, and restoring a
         `NATS_PASSWORD` SecretKeyRef beside the token would put a static
         credential back on the container that runs model-authored prompts --
         and back into `/proc/<pid>/environ` reach of every other container in

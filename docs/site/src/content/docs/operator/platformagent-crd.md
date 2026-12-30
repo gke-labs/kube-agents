@@ -94,7 +94,10 @@ A one-server bus starts its server with a `stale-cluster-meta` init step. A serv
 1. **The freeze.** The callout is rolled so that every replica authenticates only the migration. Then the bus restarts without its static application users. From then on, until the freeze lifts, connections drop and are refused: the console and web logins fail, the gateway and the bridge cannot publish, and tasks wait.
 2. **The copy.** The operator's pod snapshots every stream to a staging claim. A pod with no bus access digests the snapshots, and the operator keeps the digests.
 3. **The clear.** With the snapshot pinned, the operator's pod deletes the streams from the single server, so it joins the cluster with nothing on disk; the conversion would have dropped them anyway.
-4. **The conversion.** The bus renders three servers. On a cluster that provisions nodes on demand, such as Autopilot, that includes the nodes for servers 1 and 2. The conversion has 15 minutes of its own (`status.busMigration.phaseDeadline`) to get all three Ready, so a cluster that cannot schedule servers 1 and 2 turns the run back then, not at the run's two-hour deadline.
+4. **The conversion.** The bus renders three servers. On a cluster that provisions nodes on demand, such as Autopilot, that includes the nodes for servers 1 and 2. The conversion has 15 minutes of its own (`status.busMigration.phaseDeadline`) to get all three Ready and into one JetStream meta group, with the leader listing the other two as current. Ready alone is not enough, because a cluster member reports Ready once JetStream is enabled, before it has joined, and a restore started then has its raise to three replicas refused.
+
+   A cluster that cannot schedule servers 1 and 2, or a server that stays outside the group, turns the run back then, not at the run's two-hour deadline. No server is restarted on that account during the conversion: if one stays outside, `kubectl logs` on it says why, and deleting that pod lets the StatefulSet start it again within the phase's time. If the operator cannot read the servers' meta group view at all, it does not hold the conversion on it, as with stream provisioning.
+
 5. **The restore.** The operator's restore pod restores each stream, with its consumers, and raises it to three replicas. Before it restores a stream, it checks the snapshot against the operator's digests and against the operator's policy for that stream: its subjects, limits and retention. The stream comes back with the limits the install renders now. A snapshot that does not fit them is refused, which turns the run back: more bytes than the rendered `max_bytes`, or an oldest message older than the rendered `max_age` by more than 10 seconds. After, it checks the restored stream against the same policy and deletes one that fails.
 
    A restore attempt that fails partway is retried, after a wait of 7 seconds for the server to clean up the failed attempt, whose cleanup would otherwise remove the retried stream. Before the step ends, it checks that every restored stream is still on the bus; a stream that vanished fails the step, with the snapshot kept.
@@ -716,6 +719,17 @@ card is blocked with kind `capacity` and a reason that names the figures, so the
 it is told it is throttled. The budget is the request, not the limit, because the kubelet evicts the
 pod under node pressure once its working set passes the request. Under GKE Sandbox the limit the container can read is the sandbox's, not the
 cgroup's, so Hermes' own `/proc/meminfo` guard never fires there.
+
+One narrow exception breaks parent-waits-on-child deadlocks on Burstable pods. It fires when a
+running coordinator waits on unsettled children and the hard limit still has 512 MiB free below 75%.
+In that state, a tick may borrow at most one drain slot, launching only an ungated child of a
+waiting coordinator.
+
+The hard limit comes from cgroup v2 (`memory.max`) or an explicit `KANBAN_ADMISSION_MEMORY_LIMIT_MIB`
+literal in `spec.deployment.env`. This trades eviction risk above the memory request (up to 75% of
+the limit minus 512 MiB) against deadlock. Cgroup v1 `memory.limit_in_bytes` is never read because
+GKE Sandbox reports 10.25 GiB of sandbox virtual memory there. Guaranteed QoS pods
+(`limit == request`) never trigger drain burst.
 
 Unset, `memoryBudgetMiB` is the agent container's memory request in MiB (`spec.deployment.resources`,
 `4096` at the default `4Gi`), so raising the request raises the budget. `workerRssCapMiB` (`1536`)
@@ -1982,7 +1996,7 @@ Enables external integrations. Only the enabled ones need to be present.
   - The gateway checks the signature, issuer, audience, expiry and required claims. It refuses a token whose issuer gave it a longer life than the bound, and refuses every token while a fetched key set past its lifetime can't be refetched.
   - With it set, the gateway serves the console read route, which answers a person only from the console conversations they own, and attributes a verified console turn to its person. The first verified turn of a conversation owns it, and another person's turn on it is refused.
   - `jwksUri` must be reachable through the gateway's egress policy, which admits public addresses on 443 (or a private one inside the custom egress CIDRs). The operator refuses the two cases it can tell from the address alone, another port and a cluster-local host: it renders nothing and records a `ConsoleIdentityNotRendered` Warning event. Any other unreachable address shows in the gateway's log, and every token is refused as unchecked until its keys can be fetched. Write the keys in with `jwks` to avoid the fetch.
-  - The Helm chart renders it from `webConsole.gateway.identityToken`, with `gatewayAudiences` and `maxLifetimeSeconds` there being the gateway's own.
+  - The Helm chart renders it from `webConsole.gateway.identityToken`. `gatewayAudiences` there is the gateway's own. The web console applies `maxLifetimeSeconds` too only with `webConsole.gateway.enforceTokenMaxLifetime: true`, and by default keeps using a fetched key set it can't refetch unless `webConsole.gateway.refuseStaleKeys` is `true`.
 - **`github`** — deprecated alias for one forge with `provider: github`: `org` is its `namespace` and `gitRepo`, when set, is one `gitops` repository on it; the two resolve identically. Set `forges`/`repositories` or `github`, not both; a resource setting both is refused by a CEL rule on the CRD and by the webhook.
 
   This is still the spelling `install.sh` and the `full-install` Terraform composition write for a github.com install (a GitLab, Bitbucket or GitHub Enterprise Server install writes `forges`/`repositories`; see [GitLab as the GitOps forge](/install/gitlab/) and [Bitbucket as the GitOps forge](/install/bitbucket/)). The Helm chart renders one GitHub forge with no `credentialsRef`, no `caBundleRef`, no host other than a spelling of github.com, and at most one repository, the `gitops` one, with no namespace of its own, this way whichever values key set it, because `helm upgrade` does not update CRDs and an older CRD would prune `forges`. To register more repositories on such an install, see [Adding repositories to a github.com install](#adding-repositories-to-a-githubcom-install).

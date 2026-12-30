@@ -15,9 +15,14 @@
 # answer on a new one, prefixed with the thread's context as the image's own
 # SlackAdapter._format_thread_context renders it: the ask, the posted
 # question, and the front door's reply to the wake unless it was silent.
-# What it does not reproduce: the turns arrive on /v1/responses instead of
-# Slack sessions, and the context is the cold-start fetch only (no 60 s cache,
+# What it does not reproduce: the turns are sent from inside the agent pod
+# on sessions minted for the run (#10235) instead of Slack sessions, and the context is the cold-start fetch only (no 60 s cache,
 # no thread longer than the fetch's limit).
+#
+# WHAT THE NO-NEW-CARD SAFEGUARD MEASURES: the model's attempt, on either
+# session. The harness reads every kanban_create the replay's sessions
+# recorded out of the session store, one the wake guard refused on the wake
+# turn included (status: refused), and every card they filed off the board.
 #
 # RED WITHOUT THE CARD ID IN THE THREAD, GREEN WITH IT. On an image whose
 # question post does not name its card, the new session sees two identical

@@ -845,7 +845,8 @@ Five ways that goes wrong quietly:
 ## How a change merges
 
 Nobody presses Merge. `main` merges through a GitHub merge queue, and a pull request gets there in
-four steps:
+four steps. The one exception is a private-track security fix, which a repository admin merges from
+its advisory ([`SECURITY.md`](../SECURITY.md#private-track)):
 
 1. Prow sets the labels from the commands and reviews below. The enqueue sweep (step 2) takes a pull request that is
    not a draft and carries `lgtm` and `approved`, with `do-not-merge`, `do-not-merge/hold`,

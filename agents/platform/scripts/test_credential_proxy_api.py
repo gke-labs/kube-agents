@@ -1374,6 +1374,42 @@ class AgentAPIProxyTest(unittest.TestCase):
         )
         self.assertEqual(1, unreadable_res["discovery_errors"])
 
+    def test_parse_event_watcher_metrics_counts_scope_discovery_errors(self):
+        # Synthetic scope-* labels from clusterprofiles.ScopeProfileName (ending in
+        # sha256(project\0location\0cluster)[:8]): failing counts 1 and recovered counts 0,
+        # with or without an on-disk profile.
+        scope_label = "scope-p1-broken-us-central1-71ed2bf6"
+        prof_ident = [
+            {"profile": "cluster-p1-broken", "project": "p1", "cluster": "broken", "location": "us-central1", "ready": True},
+        ]
+        watched_line = 'k8s_event_watcher_cluster_up{cluster="broken",location="us-central1",project="p1"} 1\n'
+        scope_only_err = (
+            f'k8s_event_watcher_cluster_discovery_errors_total{{profile="{scope_label}"}} 2\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="scope-proj-a-zero-us-west1-deadbeef"} 0\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="scoped-removed"} 3\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-scope-removed"} 4\n'
+            "k8s_event_watcher_watch_set_ready 1\n"
+        )
+        both_err = (
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-p1-broken"} 2\n'
+            + scope_only_err
+        )
+        parse = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics
+        self.assertEqual(1, parse(scope_only_err, profile_identities=[], present_profiles=set())["discovery_errors"])
+        self.assertEqual(0, parse(scope_only_err + watched_line, profile_identities=[], present_profiles=set())["discovery_errors"])
+        self.assertEqual(
+            1,
+            parse(both_err, profile_identities=prof_ident, present_profiles={"cluster-p1-broken"})["discovery_errors"],
+        )
+        self.assertEqual(
+            0,
+            parse(
+                both_err + watched_line,
+                profile_identities=prof_ident,
+                present_profiles={"cluster-p1-broken"},
+            )["discovery_errors"],
+        )
+
     def test_scope_route_clears_recovered_and_removed_discovery_errors_end_to_end(self):
         root = Path(self.workspace_dir.name)
         profiles_dir = root / "profiles"
@@ -1450,6 +1486,14 @@ class AgentAPIProxyTest(unittest.TestCase):
             with urllib.request.urlopen(req) as resp:
                 second = json.loads(resp.read())
             self.assertEqual(0, second["event_watcher"]["discovery_errors"])
+
+            # A synthetic scope-* error has no directory on disk and must still be reported.
+            metrics_state["body"] += (
+                b'k8s_event_watcher_cluster_discovery_errors_total{profile="scope-proj-a-c3-us-west1-abcdef01"} 1\n'
+            )
+            with urllib.request.urlopen(req) as resp:
+                third = json.loads(resp.read())
+            self.assertEqual(1, third["event_watcher"]["discovery_errors"])
 
     def test_scope_route_skips_unreadable_profile_and_coerces_bool_max_projects(self):
         root = Path(self.workspace_dir.name)

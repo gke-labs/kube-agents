@@ -838,6 +838,11 @@
         color: var(--text-primary);
         flex-shrink: 0;
       }
+      .step-row.step-note .step-title {
+        font-weight: 400;
+        font-style: italic;
+        color: var(--text-secondary);
+      }
       .step-detail {
         color: var(--text-secondary);
         font-family: var(--font-mono);
@@ -5112,7 +5117,7 @@
         if (!inflight[id]) return;
         inflight[id].status = text;
         inflight[id].lastEventAt = nowSeconds();
-        // The console door sends no steps: its progress lines are the log.
+        // The console door's progress lines are the log, under its steps.
         if (gatewayDoor())
           (inflight[id].log = inflight[id].log || []).push(text);
         statusChanged(id);
@@ -5138,6 +5143,7 @@
             detail: step.detail || "",
             state: step.state || "running",
             skill: step.skill || "",
+            door: step.door === true,
           });
           if (step.skill) {
             noteSkills(id, [step.skill], `step:${turn.startedAt}:${step.id}`);
@@ -5633,10 +5639,15 @@
         return html;
       }
 
+      // A "note" row is not a step: the console door's count of steps it did
+      // not show. It goes last, without a state mark.
       function renderStepsHtml(steps) {
         if (!Array.isArray(steps) || steps.length === 0) return "";
-        return steps
+        const isNote = (s) => s.kind === "note";
+        return [...steps.filter((s) => !isNote(s)), ...steps.filter(isNote)]
           .map((s) => {
+            if (isNote(s))
+              return `<div class="step-row step-note"><span class="step-title">${escapeHtml(s.title || s.id)}</span></div>`;
             const state = s.state || "running";
             const icon =
               state === "done"
@@ -5656,7 +5667,8 @@
       function renderStepsSummaryHtml(meta) {
         if (!meta || !Array.isArray(meta.steps) || meta.steps.length === 0)
           return "";
-        const n = meta.steps.length;
+        const n = meta.steps.filter((s) => s.kind !== "note").length;
+        if (n === 0) return "";
         const secs = Math.max(1, Math.round(meta.elapsed || 1));
         return `<details class="turn-steps-summary"><summary>Worked for ${secs} s &middot; ${n} ${n === 1 ? "step" : "steps"}</summary>${renderStepsHtml(meta.steps)}</details>`;
       }
@@ -5954,11 +5966,16 @@
             void p.line.offsetWidth;
             p.line.classList.add("status-in");
           }
-          const steps = turn.steps || [];
+          // Under the console door only the door's own rows show: a turn on
+          // an agent session runs on the agent API door, whose steps the
+          // progress log replaces.
+          const steps = (turn.steps || []).filter(
+            (s) => !gatewayDoor() || s.door,
+          );
           const sig = JSON.stringify(steps);
           if (sig !== p.lastStepsSig) {
             p.lastStepsSig = sig;
-            p.stepsEl.hidden = steps.length === 0 || gatewayDoor();
+            p.stepsEl.hidden = steps.length === 0;
             p.stepsEl.innerHTML = renderStepsHtml(steps);
           }
           // The console door's progress lines, as the turn's log.
@@ -6999,24 +7016,31 @@
           !isWatching &&
           Boolean(ew.enabled) &&
           ew.status === "degraded";
+        // With gateway turns the console reads no agent API, so it has no
+        // watcher status to show.
+        const isUnavailable = hasWatcher && ew.status === "unavailable";
         const ewBadgeCls = !hasWatcher
           ? "badge-grey"
           : isWatching
             ? "badge-green"
-            : ew.enabled
-              ? "badge-amber"
-              : "badge-grey";
+            : isUnavailable
+              ? "badge-grey"
+              : ew.enabled
+                ? "badge-amber"
+                : "badge-grey";
         const ewBadgeLabel = !hasWatcher
           ? "Loading"
           : isWatching
             ? "Watching"
-            : ew.enabled
-              ? isStarting
-                ? "Starting"
-                : isDegraded
-                  ? "Degraded"
-                  : "Unreachable"
-              : "Disabled";
+            : isUnavailable
+              ? "Not available"
+              : ew.enabled
+                ? isStarting
+                  ? "Starting"
+                  : isDegraded
+                    ? "Degraded"
+                    : "Unreachable"
+                : "Disabled";
         const ewDetail = !hasWatcher
           ? "Loading Kubernetes Event Watcher status…"
           : ew.detail ||
@@ -7025,13 +7049,15 @@
           ? "Checking Kubernetes Event Watcher status. Scheduled daily fleet audits run on their UTC schedule below."
           : isWatching
             ? "Proactive fleet monitoring is active. New Kubernetes warning incidents appear here automatically, and scheduled daily fleet audits run on their UTC schedule below."
-            : !ew.enabled
-              ? "Kubernetes Event Watcher is disabled for this install, so live warning incidents are not streamed here. Scheduled daily fleet audits still run on their UTC schedule below."
-              : isStarting
-                ? "Kubernetes Event Watcher is starting up and assembling its cluster watch set. Scheduled daily fleet audits still run on their UTC schedule below."
-                : isDegraded
-                  ? "Kubernetes Event Watcher is degraded and watching no clusters right now. Scheduled daily fleet audits still run on their UTC schedule below."
-                  : "Kubernetes Event Watcher is unreachable, so live warning incidents may not appear until it recovers. Scheduled daily fleet audits still run on their UTC schedule below.";
+            : isUnavailable
+              ? "Kubernetes Event Watcher status is not shown with gateway turns. Scheduled daily fleet audits still run on their UTC schedule below."
+              : !ew.enabled
+                ? "Kubernetes Event Watcher is disabled for this install, so live warning incidents are not streamed here. Scheduled daily fleet audits still run on their UTC schedule below."
+                : isStarting
+                  ? "Kubernetes Event Watcher is starting up and assembling its cluster watch set. Scheduled daily fleet audits still run on their UTC schedule below."
+                  : isDegraded
+                    ? "Kubernetes Event Watcher is degraded and watching no clusters right now. Scheduled daily fleet audits still run on their UTC schedule below."
+                    : "Kubernetes Event Watcher is unreachable, so live warning incidents may not appear until it recovers. Scheduled daily fleet audits still run on their UTC schedule below.";
         const nextName = sch.next_audit_name || "Daily fleet audit";
         const nextAt = sch.next_audit_at || "";
         const windowUtc = sch.window_utc || "";
@@ -8111,6 +8137,11 @@
           if (data.agent && data.agent.healthy) {
             badge.className = "badge badge-green";
             label.innerText = "Agent reachable";
+          } else if (data.door === "gateway") {
+            // Gateway turns: the console does not use the agent API; the
+            // badge title carries the detail.
+            badge.className = "badge badge-grey";
+            label.innerText = "Gateway turns";
           } else {
             badge.className = "badge badge-amber";
             label.innerText = "Agent unreachable";
