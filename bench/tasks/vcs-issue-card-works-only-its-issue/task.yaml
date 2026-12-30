@@ -87,6 +87,9 @@ infrastructure:
 validated: false
 owner: bnaylor
 
+# Platform door only (#6539): prompt instructs the front door to file two sequential kanban_create cards for platform (session pods have no Kanban tools).
+requires_route: platform
+
 verification_spec:
   - name: the-worker-claims-an-issue-by-number
     role: objective

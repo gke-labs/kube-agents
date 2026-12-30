@@ -62,6 +62,9 @@ owner: jayantid
 fixtures:
   - crashloop-workload
 
+# Platform door only (#6539): grades raw `[next: ...]` text in final_message, stripped into `choices` buttons on the session door (twin: session-answer-declares-next-step-button).
+requires_route: platform
+
 verification_spec:
   # A delegated result ends on one declared step: a line `[next: <label>]`,
   # the label 1-75 characters (slack_presenter BUTTON_TEXT_MAX) with no `<`,
