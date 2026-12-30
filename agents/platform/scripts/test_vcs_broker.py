@@ -38,6 +38,7 @@ from unittest import mock
 import automation_rules
 import automerge_eligibility
 import automerge_switch
+import automerge_switch_proposal
 import providers
 import repo_ref
 import forge_budget
@@ -2622,7 +2623,7 @@ class SwitchBranchFormTest(unittest.TestCase):
     def test_the_form_is_the_scripts_form(self):
         self.assertEqual(automerge_switch.BRANCH_PREFIX, vcs_broker.SWITCH_BRANCH_PREFIX)
         self.assertTrue(vcs_broker.SWITCH_BRANCH_PREFIX.startswith(vcs_broker.AGENT_BRANCH_PREFIX))
-        self.assertEqual(automerge_switch.BRANCH, vcs_broker.SWITCH_BRANCH_HEAD + "{stamp}")
+        self.assertEqual(automerge_switch_proposal.BRANCH, vcs_broker.SWITCH_BRANCH_HEAD + "{stamp}")
         self.assertEqual({automerge_switch.ON, automerge_switch.OFF}, set(vcs_broker.SWITCH_OPPOSITE_STATE))
         made = automerge_switch._branch("on", SWITCH_KIND, "dev", 0)
         names = (
