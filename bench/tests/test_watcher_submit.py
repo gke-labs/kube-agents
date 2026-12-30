@@ -552,6 +552,15 @@ def test_the_gateway_shows_on_by_the_env_or_the_mount_on_agent_api_auth_alone(co
     assert ws.gateway_on(deployment) is on
 
 
+def test_a_gateway_without_agent_api_auth_shows_off():
+    deployment = {"spec": {"template": {"spec": {
+        "initContainers": [{"name": "init", "env": [{"name": ws.SUBMIT_ENV}]}],
+        "containers": [{"name": "platform-agent", "env": [{"name": ws.SUBMIT_ENV}]}],
+    }}}}
+    assert ws.gateway_container(deployment) is None
+    assert ws.gateway_on(deployment) is False
+
+
 def test_the_operators_gateway_shape_shows_the_switch_on():
     # agent-api-auth as a native sidecar beside the agent container, which carries no switch.
     deployment = {"spec": {"template": {"spec": {
