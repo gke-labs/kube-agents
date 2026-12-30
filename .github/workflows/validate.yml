@@ -243,6 +243,22 @@ jobs:
       - name: Check the container-image inventory
         run: make images-check
 
+      # Advisory: a release image a pull request adds needs its GHCR package to
+      # exist first, since the release promote cannot create one (0.68.0). The
+      # script probes GHCR anonymously for the names this change adds and posts
+      # a warning annotation for a missing package; it always exits 0, and
+      # continue-on-error keeps a fetch failure from failing the job. A pull
+      # request only: the checkout is its merge commit, so the base commit's
+      # list against the checkout's is exactly what the change adds.
+      - name: GHCR packages for new release images (advisory)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          scripts/release/check_new_release_image_packages.sh "$BASE_SHA"
+
       - name: Validate Helm Chart
         run: |
           # clusterName/location/projectId are required values with no
