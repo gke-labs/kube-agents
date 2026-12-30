@@ -149,7 +149,13 @@ func TestTheRefusalsAndThreadPlatformsAreTheGatewaysNames(t *testing.T) {
 		t.Errorf("rate_limited: lib %q, here %q", got, RefusedRateLimited)
 	}
 	n := parseLib(t, "notify.go")
-	want := map[string]bool{libConst(t, n, "NotifyPlatformSlack"): true, libConst(t, n, "NotifyPlatformGchat"): true}
+	want := map[string]bool{}
+	for _, name := range gatewayThreadPlatforms(t) {
+		want[libConst(t, n, name)] = true
+	}
+	if len(want) == 0 {
+		t.Fatal("read no thread platform from the gateway's notifyThreadPlatform")
+	}
 	if !reflect.DeepEqual(threadPlatforms, want) {
 		t.Errorf("thread platforms %v, the gateway delivers threads on %v", threadPlatforms, want)
 	}
@@ -189,4 +195,30 @@ func TestTheCopiedLimitsAreTheGatewaysLimits(t *testing.T) {
 	if !paramValue.MatchString(long) || paramValue.MatchString(long+"b") {
 		t.Errorf("paramValue does not bound values at lib's %d characters", max)
 	}
+}
+
+// gatewayThreadPlatforms is the lib constants the gateway's notifyThreadPlatform
+// compares against (a2a/gateway/notify_threads.go), by name.
+func gatewayThreadPlatforms(t *testing.T) []string {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), "../../../a2a/gateway/notify_threads.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse notify_threads.go: %v", err)
+	}
+	var names []string
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "notifyThreadPlatform" {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				if x, ok := sel.X.(*ast.Ident); ok && x.Name == "lib" {
+					names = append(names, sel.Sel.Name)
+				}
+			}
+			return true
+		})
+	}
+	return names
 }

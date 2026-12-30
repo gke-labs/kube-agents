@@ -201,7 +201,7 @@ func TestAnAlertThatCannotThreadIsHandedBackUnsubmitted(t *testing.T) {
 		{"no chat id (a store before the gate named it)", &Alert{Status: "posted", GatewayHeld: true, Platform: "slack", ThreadID: "1700.1"}, "chat or thread not a plain target"},
 		{"no platform", &Alert{Status: "posted", GatewayHeld: true, ThreadID: "1700.1"}, "no platform in the answer"},
 		{"queued, not gateway held", &Alert{Status: "queued", Platform: "slack", ChatID: "C1", ThreadID: "1700.1"}, "alert queued, not held by the gateway"},
-		{"teams", &Alert{Status: "posted", GatewayHeld: true, Platform: "teams", ChatID: "19:x", ThreadID: "t1"}, "no thread delivery on teams"},
+		{"a platform with no thread delivery", &Alert{Status: "posted", GatewayHeld: true, Platform: "discord", ChatID: "c1", ThreadID: "t1"}, "no thread delivery on discord"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			store := &fakeStore{}
@@ -223,6 +223,28 @@ func TestAnAlertThatCannotThreadIsHandedBackUnsubmitted(t *testing.T) {
 				t.Errorf("record %+v %v", e, ok)
 			}
 		})
+	}
+}
+
+// TestATeamsAlertsRunGoesIntoItsThread: the gateway delivers into a Teams
+// thread, so a Teams alert held by the gateway is submitted with its thread
+// and started, not handed back.
+func TestATeamsAlertsRunGoesIntoItsThread(t *testing.T) {
+	store := &fakeStore{}
+	bus := &fakeBus{steps: []busStep{{reply: `{"taskId":"t-1"}`}}}
+	f, clk := newFlow(t, bus, store)
+	ans := allow("6")
+	ans.Alert = &Alert{Status: "posted", GatewayHeld: true, Platform: "teams", ChatID: "19:x@thread.tacv2", ThreadID: "1700000000001"}
+	out, err := f.Run(context.Background(), ans, sampleSubmission(), clk.t)
+	if err != nil || out.Route != RouteStarted || bus.count() != 1 {
+		t.Fatalf("outcome %+v err %v after %d sends", out, err, bus.count())
+	}
+	d := decodeSubmit(t, bus.sent[0]).Delivery
+	if d.Mode != modeThread || d.Platform != "teams" || d.ChatID != "19:x@thread.tacv2" || d.ThreadID != "1700000000001" {
+		t.Errorf("delivery %+v, want the alert's Teams thread", d)
+	}
+	if got := store.routeCalls(); len(got) != 1 || got[0] != `/v1/triage-gate/6/started {"task_id":"t-1"}` {
+		t.Errorf("store calls %q", got)
 	}
 }
 

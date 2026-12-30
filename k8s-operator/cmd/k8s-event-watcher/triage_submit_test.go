@@ -252,7 +252,7 @@ func TestARefusalHandsTheRowBack(t *testing.T) {
 func TestAnAllowWithNoThreadHandsTheRowBackUnsubmitted(t *testing.T) {
 	for _, alert := range []string{
 		`{"status":"posted","gateway_held":true,"thread_id":"1700.1"}`,
-		`{"status":"posted","gateway_held":true,"platform":"teams","chat_id":"19:x","thread_id":"t1"}`,
+		`{"status":"posted","gateway_held":true,"platform":"discord","chat_id":"c1","thread_id":"t1"}`,
 	} {
 		store := &gateStore{features: []string{triagesubmit.GateFeature}, gate: func() (int, string) {
 			return 200, `{"decision":"allow","ledger_row_id":"6","session_id":"k8s-evt-b","alert":` + alert + `}`

@@ -315,7 +315,7 @@ facts, the `triage` profile, the event's project, cluster and location as parame
 `<source>/<kind>/<session_id>` under the answer's session, so a replayed allow is the same run. The
 result goes into the alert's thread when the answer names the thread's platform and chat as well
 as its `thread_id`, and the gateway holds it, or stays local on a headless install. With neither
-(Teams, an older gateway, an alert the gateway didn't post) the watcher submits nothing and hands
+(a Teams group or personal chat home, an older gateway, an alert the gateway didn't post) the watcher submits nothing and hands
 the row back with `/legacy`: the gateway posts an event trigger's run only into a thread
 (`deliversRunReport` in `a2a/gateway/scheduled_reports.go`), so a chat delivery would be a run
 whose result nobody sees. It submits on the gateway's trigger ingress, making up to three tries

@@ -169,9 +169,9 @@ func (s Submission) noDelivery() string {
 }
 
 // threadPlatforms are the platforms the gateway delivers into a thread on
-// (a2a/gateway notify_threads.go). Teams has no thread delivery yet, so a
-// Teams alert goes back to the store with /legacy rather than to a refusal.
-var threadPlatforms = map[string]bool{"slack": true, "google_chat": true}
+// (notifyThreadPlatform in a2a/gateway/notify_threads.go). An alert on any
+// other platform goes back to the store with /legacy rather than to a refusal.
+var threadPlatforms = map[string]bool{"slack": true, "google_chat": true, "teams": true}
 
 // plainTarget is lib's thread target rule (ValidateScheduleDelivery): non-empty,
 // at most 256 bytes, no surrounding space, no control character.

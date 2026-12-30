@@ -137,7 +137,8 @@ func TestDeliveryIsTheAlertsThreadOrNone(t *testing.T) {
 		{"not gateway held (queued)", &Alert{Status: "queued", Platform: "slack", ChatID: "C1", ThreadID: "1700.1"}, none},
 		{"thread but no platform (store before the platform field)", &Alert{Status: "posted", GatewayHeld: true, ThreadID: "1700.1"}, none},
 		{"thread but no chat id", &Alert{Status: "posted", GatewayHeld: true, Platform: "slack", ThreadID: "1700.1"}, none},
-		{"teams has no thread delivery", held("teams", "19:x", "t1"), none},
+		{"teams thread", held("teams", "19:x", "t1"), delivery{Mode: modeThread, JobKey: "event-watcher-triage", Platform: "teams", ChatID: "19:x", ThreadID: "t1"}},
+		{"a platform with no thread delivery", held("discord", "c1", "t1"), none},
 		{"padded chat id", held("slack", " C1", "1700.1"), none},
 		{"control character in thread", held("slack", "C1", "17\n00"), none},
 		{"over-long thread", held("slack", "C1", strings.Repeat("x", threadTargetMaxLen+1)), none},
@@ -161,7 +162,7 @@ func TestDeliveryIsTheAlertsThreadOrNone(t *testing.T) {
 func TestASubmissionWithNoDeliveryIsNeverSent(t *testing.T) {
 	bus := &fakeBus{steps: []busStep{{reply: `{"taskId":"t-1"}`}}}
 	s := sampleSubmission()
-	s.Alert = &Alert{Status: "posted", GatewayHeld: true, Platform: "teams", ChatID: "19:x", ThreadID: "t1"}
+	s.Alert = &Alert{Status: "posted", GatewayHeld: true, Platform: "discord", ChatID: "c1", ThreadID: "t1"}
 	res := (&Submitter{Bus: bus}).Submit(context.Background(), s)
 	if !errors.Is(res.Err, ErrNoDelivery) || res.Submitted() || bus.count() != 0 {
 		t.Fatalf("result %+v after %d sends, want ErrNoDelivery and nothing sent", res, bus.count())
