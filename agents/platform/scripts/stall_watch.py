@@ -189,6 +189,7 @@ ledger rather than timed by hand.
 from __future__ import annotations
 
 import argparse
+import bisect
 import copy
 import http.client
 import json
@@ -421,9 +422,23 @@ BUDGET_SCOPE = "sweep budget"
 #: from where the last tick stopped, so every scope is reached in turn and the
 #: remainder is reported, not lost.
 TICK_BUDGET_SECONDS = 1500
+#: How many no-progress clusters the coverage line names before "and N more".
+NO_PROGRESS_NAMED = 3
 #: Ledger key for where an exhausted sweep stopped: the cluster and namespace
 #: the next tick starts from.
 CURSOR_KEY = "cursor"
+#: Ledger key for where a script run's child stopped in a cluster it could
+#: not finish, by cluster id: {cluster id: the first namespace not read}. The
+#: cluster's next child starts there (its `start_namespace` parameter), so a
+#: cluster too big for one child is read across runs instead of from its
+#: first namespace every time. A cluster read to the end loses its entry. The
+#: helpers path only; the Hermes job resumes at the cursor.
+CLUSTER_RESUME_KEY = "cluster_resume"
+#: A Kubernetes namespace name, a DNS-1123 label: the one check a resume
+#: namespace passes, wherever it is read (the ledger, the child's task, the
+#: child's parameter). The gateway's parameter grammar alone allows more.
+NAMESPACE_LABEL_MAX = 63
+NAMESPACE_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?")
 #: Ledger key for when each swept cluster's credentials were last fetched, by
 #: cluster id, as the tick's own ISO time. The per-cluster kubeconfig outlives
 #: the tick (the sandbox's `.kubeconfigs`, or the agent home's), and what it
@@ -1589,6 +1604,7 @@ def empty_state() -> dict:
         UNROUTED_KEY: None,
         "updated_at": None,
         CURSOR_KEY: None,
+        CLUSTER_RESUME_KEY: {},
         CREDENTIALS_KEY: {},
         DISCOVERED_KINDS_KEY: {},
         CLUSTER_TIMINGS_KEY: {},
@@ -1623,7 +1639,23 @@ def parse_state(data: object, project: str | None = None) -> dict:
         return empty_state()
     state = empty_state()
     state.update({k: data.get(k, v) for k, v in state.items()})
+    state[CLUSTER_RESUME_KEY] = valid_resume(state[CLUSTER_RESUME_KEY])
     return state
+
+
+def namespace_label(value: object) -> bool:
+    """Whether a value is a namespace name (a DNS-1123 label)."""
+    return isinstance(value, str) and len(value) <= NAMESPACE_LABEL_MAX and NAMESPACE_LABEL.fullmatch(value) is not None
+
+
+def valid_resume(value: object) -> dict[str, str]:
+    """The resume map's entries a run may act on: a cluster id with all three
+    parts and a namespace name. Anything else is dropped, so a garbled entry
+    costs that cluster a read from its first namespace, never a task the
+    gateway refuses on every run."""
+    if not isinstance(value, dict):
+        return {}
+    return {cid: ns for cid, ns in value.items() if isinstance(cid, str) and all(split_cluster_id(cid)) and namespace_label(ns)}
 
 
 def save_state(path: Path, state: dict) -> None:
@@ -1740,6 +1772,18 @@ class Sweep:
         self.budget_exhausted = False
         #: Where the budget stopped the sweep, for the next tick to start from.
         self.cursor: dict | None = None
+        #: The helpers path's resume map (CLUSTER_RESUME_KEY), for the
+        #: ledger; and this run's cut clusters, for the coverage line: those
+        #: that resume part-way, and those cut where they started.
+        self.cluster_resume: dict[str, str] = {}
+        self.resume_cut: list[str] = []
+        self.no_progress: list[str] = []
+        #: This run's clusters whose child was sent a start (a resume entry)
+        #: and failed: still mid-pass, with no progress made.
+        self.failed_resume: list[str] = []
+        #: This run's clusters a child read to the end from a resume point,
+        #: past namespaces it did not read: not a whole read of the cluster.
+        self.resumed: list[str] = []
         #: When each listed cluster's credentials were last fetched, for the
         #: ledger: the records this tick reused or renewed, less the clusters a
         #: fresh fetch did not make readable and the ones no longer listed.
@@ -1869,7 +1913,12 @@ class Sweep:
         worker had already begun when the budget ran out were read whole and
         are read again next tick, which is the price of reading several at
         once. A flag raised by a reading that every worker then outran is
-        lowered: everything was read, so the fleet fit."""
+        lowered: everything was read, so the fleet fit.
+        A script run's cut is a child's, not the run's: see
+        `_settle_record`."""
+        if _record_mode:
+            self._settle_record(parts)
+            return
         for part in parts:
             if part.started and not part.cut:
                 continue
@@ -1879,6 +1928,58 @@ class Sweep:
             return
         self.budget_exhausted = False
 
+    def _settle_record(self, parts: list["ClusterPart"]) -> None:
+        """A script run's settle. The cursor goes on the first cluster no
+        child started: a child cut by its own budget or the output cap
+        stopped only its cluster, so the clusters after it were read. The cut
+        cluster's next child starts at the namespace it stopped at
+        (cluster_resume), and a cluster read to the end starts at its first
+        namespace again. A cut with no namespace keeps the entry, as a failed
+        or unstarted cluster does; a cut that read no namespace, whatever it
+        names, made no progress. A child that stopped early on a namespace's
+        timeout (a cluster-level unreadable entry, not cut and not failed)
+        read the cluster part-way, not to the end: its entry stays. The fleet
+        still was not read whole while any cluster is unstarted, cut or
+        stopped early, or was read to the end from a resume point past its
+        first namespace: that run did not read the namespaces before it, so
+        the flag stays up until a run reads the cluster from the top."""
+        self.resume_cut, self.no_progress, self.resumed, self.failed_resume = [], [], [], []
+        self.stopped_early: list[str] = []
+        for part in parts:
+            if not part.started:
+                if self.cursor is None:
+                    self.cursor = {"cluster": part.cid, "namespace": None}
+            elif part.cut:
+                if part.cut_namespace:
+                    self.cluster_resume[part.cid] = part.cut_namespace
+                if part.cid in self.cluster_resume:
+                    self.resume_cut.append(part.cid)
+                if part.cut_namespace is None or part.cut_namespace == part.start_namespace or not part.read_scopes:
+                    self.no_progress.append(part.cid)
+            elif part.failed:
+                # A child sent a start (child_task sends one exactly when the
+                # cluster has an entry) that failed keeps its entry: the
+                # cluster is still mid-pass, and this run moved it no further.
+                if part.cid in self.cluster_resume:
+                    self.failed_resume.append(part.cid)
+            elif scope_key(part.cid) in part.unreadable:
+                # Stopped early: a namespace's read timed out with budget left,
+                # and the child skipped the rest of the cluster this run. Not
+                # read to the end, so the entry stays and the cluster resumes
+                # where it was.
+                self.stopped_early.append(part.cid)
+                if part.cid in self.cluster_resume:
+                    self.resume_cut.append(part.cid)
+            else:
+                self.cluster_resume.pop(part.cid, None)
+                if resumed_past_namespaces(part):
+                    self.resumed.append(part.cid)
+        self.budget_exhausted = (self.cursor is not None or bool(self.resumed) or bool(self.failed_resume)
+                                 or bool(self.stopped_early)
+                                 or any(p.started and p.cut for p in parts))
+        if self.budget_exhausted:
+            self.unreadable[BUDGET_SCOPE] = self.coverage_text()
+
     def coverage_text(self) -> str:
         """What an exhausted sweep covered and where the next tick picks up:
         the clusters read of the ones it could sweep (listed, in a status it
@@ -1887,20 +1988,65 @@ class Sweep:
         the cursor. On a fleet the budget does not cover, a cluster is read
         across consecutive ticks, so this is the operator's interval, not the
         schedule."""
+        failed = f"; {len(self.failed_clusters)} could not be read" if self.failed_clusters else ""
+        # A helpers run's cut clusters: how many resume part-way, and which
+        # were cut where they started, so made no progress (#11242).
+        cut = ""
+        if self.resume_cut:
+            n = len(self.resume_cut)
+            cut += f"; {n} cluster resumes part-way" if n == 1 else f"; {n} clusters resume part-way"
+        if self.no_progress:
+            named = ", ".join(cluster_label(c) for c in self.no_progress[:NO_PROGRESS_NAMED])
+            more = len(self.no_progress) - NO_PROGRESS_NAMED
+            named += f" and {more} more" if more > 0 else ""
+            cut += f"; no progress in {named}, cut where it started (#11242)"
+        if self.failed_resume:
+            # Named from the resume entry the failed child was sent.
+            named = ", ".join(f"{cluster_label(c)} at namespace `{self.cluster_resume[c]}`"
+                              for c in self.failed_resume[:NO_PROGRESS_NAMED])
+            more = len(self.failed_resume) - NO_PROGRESS_NAMED
+            named += f" and {more} more" if more > 0 else ""
+            cut += f"; no progress in {named}, its child failed where it resumed"
+        if self.resumed:
+            # Read to the end from where it resumed: its namespaces before
+            # that point were read on an earlier run, not this one.
+            n = len(self.resumed)
+            cut += (f"; {n} cluster was read from where it resumed, not from its first namespace" if n == 1
+                    else f"; {n} clusters were read from where they resumed, not from their first namespace")
+        read = f"read {self.clusters} of {len(self.sweepable_clusters)} clusters ({self.namespaces} namespaces){failed}"
+        if self.cursor is None:
+            # Every cluster was asked, and some were cut part-way.
+            return f"{read}; the next tick starts from the top{cut}"
         resume = cluster_label(self.cursor["cluster"])
         if self.cursor.get("namespace"):
             resume += f" at namespace `{self.cursor['namespace']}`"
-        failed = f"; {len(self.failed_clusters)} could not be read" if self.failed_clusters else ""
         # On a helpers run the tick's reach is its delegate rounds (their
         # width, how many the gateway allows and the gate let start), not a
         # time budget, so the line says that.
         used = _record_coverage.get("rounds_used", 1)
         reach = ("one delegate round" if used == 1 else f"{used or 'no'} delegate rounds") if _record_mode else f"sweep budget of {TICK_BUDGET_SECONDS}s"
         return (
-            f"{reach} exhausted: read {self.clusters} of "
-            f"{len(self.sweepable_clusters)} clusters ({self.namespaces} namespaces){failed}; "
-            f"the rest were not read this tick; the next tick resumes at {resume}"
+            f"{reach} exhausted: {read}; "
+            f"the rest were not read this tick; the next tick resumes at {resume}{cut}"
         )
+
+
+
+def resumed_past_namespaces(part: "ClusterPart") -> bool:
+    """Whether a script child that was given a start namespace left listed
+    namespaces before it unread, so its read to the end was not a whole read
+    of the cluster. The child walks the sorted listing from its start, so with
+    the whole listing that is: some listed namespace sorts before the start
+    (one no longer listed resumes at the first listed namespace after it).
+    With the listing omitted only the namespaces read are known: one read
+    before the start says the child read from the first namespace; else it is
+    counted as resumed, so the flag errs up, never down."""
+    start = part.start_namespace
+    if start is None:
+        return False
+    if part.namespaces is not None and not part.listing_omitted:
+        return any(ns < start for ns in part.namespaces)
+    return not any(ns is not None and ns < start for ns in (split_scope(s)[1] for s in part.read_scopes))
 
 
 #: What one scope may fail with and the sweep carry on. SandboxUnavailable is a
@@ -2008,15 +2154,19 @@ class ClusterPart:
         self.discovery: dict | None = None
         #: The cluster's CLUSTER_TIMINGS_KEY record, None when not started.
         self.timing: dict | None = None
+        #: The namespace a script child was asked to start from, else None.
+        self.start_namespace: str | None = None
 
 
 class SweepContext:
     """What every worker reads and none writes: the tick's time and clock,
     the ledger's records as the tick began, the script source, the knobs,
-    the cursor, and the sweep whose budget flag they share. The discovery
-    refresh count is the one thing they take turns on."""
+    the cursor, the resume map a script run's children start from, and the
+    sweep whose budget flag they share. The discovery refresh count is the
+    one thing they take turns on."""
 
-    def __init__(self, sweep: Sweep, now: str, started: float, source: str, cursor: dict | None, records: dict, discoveries: dict, timings: dict) -> None:
+    def __init__(self, sweep: Sweep, now: str, started: float, source: str, cursor: dict | None, records: dict, discoveries: dict, timings: dict,
+                 resume: dict | None = None) -> None:
         self.sweep = sweep
         self.now = now
         self.started = started
@@ -2025,6 +2175,7 @@ class SweepContext:
         self.records = records
         self.discoveries = discoveries
         self.timings = timings
+        self.resume = dict(resume or {})
         self.excluded = excluded_namespaces()
         self.wildcards = wildcard_kinds()
         self._refreshed = 0
@@ -2164,6 +2315,13 @@ def read_cluster_part(ctx: SweepContext, cid: str) -> ClusterPart:
             scans = previous.get(TIMING_SCANS_KEY) or 0
         if ctx.cursor.get("namespace") in namespaces:
             namespaces = namespaces[namespaces.index(ctx.cursor["namespace"]):]
+        elif _child_mode and isinstance(ctx.cursor.get("namespace"), str):
+            # A stall-scan child whose start namespace is gone resumes at the
+            # first listed one after it (the listing is sorted), so the
+            # namespaces before it, read on an earlier run, are not read
+            # again; past every listed one, it reads none. The Hermes tick's
+            # cursor reads from the first namespace, as before.
+            namespaces = namespaces[bisect.bisect_left(namespaces, ctx.cursor["namespace"]):]
     # The cluster-wide read, over the namespaces that ask for a kind: one
     # with nothing to ask (an explicit list of wildcards alone, none of whose
     # kinds have objects there) is read without a call, as before.
@@ -2293,6 +2451,7 @@ def sweep_fleet(
     now: str | None = None,
     discovered: dict[str, dict] | None = None,
     cluster_timings: dict[str, dict] | None = None,
+    cluster_resume: dict[str, str] | None = None,
 ) -> Sweep:
     """Sweep the management project and every project on the roster. One
     project's listing failing holds that project's rows; every listing failing
@@ -2300,14 +2459,16 @@ def sweep_fleet(
     cluster's kubeconfig was last fetched (see CREDENTIALS_KEY), `discovered`
     its record of each cluster's wildcard discovery (DISCOVERED_KINDS_KEY),
     `cluster_timings` its record of what each cluster cost to read
-    (CLUSTER_TIMINGS_KEY), and `now` the tick's time, which a fetch, a
+    (CLUSTER_TIMINGS_KEY), `cluster_resume` a script run's resume map
+    (CLUSTER_RESUME_KEY), and `now` the tick's time, which a fetch, a
     discovery or a read this tick is recorded as."""
     # A script task on the helpers profile lists nothing itself: its clusters
     # are the gateway's scope-checked sweep part (record_listing).
     listed = record_listing(management_project) if _record_mode else None
     if listed is not None:
         sweep, listed_sweepable = listed
-        return _read_and_settle(sweep, listed_sweepable, management_project, cursor, credentials, now, discovered, cluster_timings, listing_seconds=0.0)
+        return _read_and_settle(sweep, listed_sweepable, management_project, cursor, credentials, now, discovered, cluster_timings, listing_seconds=0.0,
+                                cluster_resume=cluster_resume)
     scope = fleet_scope_targets.list_scope_clusters(gitops_workspace.agent_home(), management_project=management_project)
     # Under spec.mode: next the resolved scope answers (#5621): the management
     # and explicit projects are listed live, a member project's clusters come
@@ -2383,13 +2544,13 @@ def sweep_fleet(
     if len(failures) == len(live) and not resolved_listed:
         raise failures[management_project]
     return _read_and_settle(sweep, sweepable, management_project, cursor, credentials, now, discovered, cluster_timings,
-                            listing_seconds=listing_seconds, started=started, clock=clock)
+                            listing_seconds=listing_seconds, started=started, clock=clock, cluster_resume=cluster_resume)
 
 
 def _read_and_settle(sweep: Sweep, sweepable: list, management_project: str, cursor: dict | None,
                      credentials: dict[str, str] | None, now: str | None, discovered: dict[str, dict] | None,
                      cluster_timings: dict[str, dict] | None, *, listing_seconds: float,
-                     started: float | None = None, clock: float | None = None) -> Sweep:
+                     started: float | None = None, clock: float | None = None, cluster_resume: dict[str, str] | None = None) -> Sweep:
     """Read the listed clusters and fold their parts into the sweep: the half
     of sweep_fleet after the listing, shared by the live listing and a script
     task's gateway-listed one."""
@@ -2407,7 +2568,8 @@ def _read_and_settle(sweep: Sweep, sweepable: list, management_project: str, cur
     # sandbox on any worker ends the tick: the pending clusters are dropped
     # and the tick reports one sweep failure, as before.
     order = [cid for cid, _ in rotate_to_cursor(sweepable, cursor)]
-    ctx = SweepContext(sweep, now, started, source, cursor, records, discoveries, timings)
+    ctx = SweepContext(sweep, now, started, source, cursor, records, discoveries, timings, resume=cluster_resume)
+    sweep.cluster_resume = dict(cluster_resume or {})
     parts: list[ClusterPart] = []
     if order and _record_mode:
         parts = delegate_parts(ctx, order)
@@ -2454,6 +2616,13 @@ def _read_and_settle(sweep: Sweep, sweepable: list, management_project: str, cur
     sweep.cluster_timings = {
         cid: record
         for cid, record in timings.items()
+        if cid in sweep.listed_clusters or sweep.holds_unlisted(cid)
+    }
+    # A resume entry goes only with a cluster the sweep vouches gone, as its
+    # rows do: a cut sweep window holds every cluster outside it.
+    sweep.cluster_resume = {
+        cid: namespace
+        for cid, namespace in sweep.cluster_resume.items()
         if cid in sweep.listed_clusters or sweep.holds_unlisted(cid)
     }
     # `tick` fills TIMING_SECONDS_KEY once the alerts are raised and closed; a
@@ -3388,7 +3557,8 @@ def tick(ledger: FileLedger | RecordLedger | Path, *, dry_run: bool, persist: bo
     try:
         if lookup_error:
             raise lookup_error
-        sweep = sweep_fleet(project, state.get(CURSOR_KEY), state.get(CREDENTIALS_KEY), now, state.get(DISCOVERED_KINDS_KEY), state.get(CLUSTER_TIMINGS_KEY))
+        sweep = sweep_fleet(project, state.get(CURSOR_KEY), state.get(CREDENTIALS_KEY), now, state.get(DISCOVERED_KINDS_KEY), state.get(CLUSTER_TIMINGS_KEY),
+                            state.get(CLUSTER_RESUME_KEY))
     except Exception as exc:  # noqa: BLE001 - on the Hermes path a failed sweep is reported once, not raised every tick
         if _record_mode:
             # A helper run records every sweep failure, its own delegate
@@ -3407,6 +3577,7 @@ def tick(ledger: FileLedger | RecordLedger | Path, *, dry_run: bool, persist: bo
             lines.append(SWEEP_RECOVERED_LINE)
         state["sweep_error"] = None
         state[CURSOR_KEY] = sweep.cursor
+        state[CLUSTER_RESUME_KEY] = sweep.cluster_resume
         state[CREDENTIALS_KEY] = sweep.credentials
         state[DISCOVERED_KINDS_KEY] = sweep.discovered
         state[CLUSTER_TIMINGS_KEY] = sweep.cluster_timings
@@ -3481,6 +3652,10 @@ RUN_RECORD_TRIAGE_PROFILE = "cluster"
 CHILD_PROFILE = "helpers-cluster"
 CHILD_SCRIPT = "stall-scan"
 CHILD_TARGET_PARAMS = ("project", "location", "cluster")
+#: The optional parameter naming the namespace a child starts from
+#: (helpers-cluster's start_namespace), and the child's variable for it.
+CHILD_START_PARAM = "start_namespace"
+CHILD_START_ENV = "KA_PARAM_START_NAMESPACE"
 #: One round's width when the gateway advertises none, a conservative fallback
 #: (the gateway gives a script parent scriptDelegationWidth, 16, in
 #: a2a/gateway/config.go, and advertises it), and the most any round carries
@@ -3525,6 +3700,9 @@ RUN_RECORD_STAGE_DELEGATE = "delegate-unavailable"
 RUN_RECORD_STAGE_NO_CLUSTER_READ = "no-cluster-read"
 RUN_RECORD_LINES_KEY = "lines"
 RUN_RECORD_TRIMMED_KEY = "trimmed_discoveries"
+#: The clusters whose resume entry trim_state dropped (their next child reads
+#: from the first namespace), beside the dropped discoveries.
+RUN_RECORD_TRIMMED_RESUME_KEY = "trimmed_resume"
 RUN_RECORD_FAILED_LINE = "Stall watch: the tick failed ({error_class}); it runs again on the next tick."
 RUN_RECORD_UNSAVED_LINE = "⚠️ Stall watch: the run record was not saved ({error_class}); the next tick starts from the last saved record."
 RUN_RECORD_RECOVERED_LINE = "Stall watch: the tick runs again after a failure."
@@ -3609,16 +3787,20 @@ def run_record_mode() -> bool:
     return bool(os.environ.get(TASK_TOKEN_FILE_ENV)) and not os.environ.get(HERMES_HOME_ENV)
 
 
-def child_task(cid: str) -> dict:
+def child_task(cid: str, start: str | None = None) -> dict:
     """One cluster's read as a delegate entry: a script child, no text, its
     target in parameters (fanout-plan §6a; the gateway checks the script
     against the child profile's own spec.scripts and the target against the
-    run's scope)."""
+    run's scope), and the namespace it starts from when `start` is a
+    namespace name."""
     project, name, location = split_cluster_id(cid)
+    parameters = dict(zip(CHILD_TARGET_PARAMS, (project, location, name)))
+    if namespace_label(start):
+        parameters[CHILD_START_PARAM] = start
     return {
         "addressee": CHILD_PROFILE,
         "script": CHILD_SCRIPT,
-        "parameters": dict(zip(CHILD_TARGET_PARAMS, (project, location, name))),
+        "parameters": parameters,
     }
 
 
@@ -3800,7 +3982,9 @@ def part_from_child(cid: str, text: object) -> ClusterPart:
     part.started = data.get("started") is True
     part.cut = data.get("cut") is True
     cut_namespace = data.get("cut_namespace")
-    part.cut_namespace = cut_namespace if isinstance(cut_namespace, str) else None
+    # Only a namespace name: it becomes the cluster's resume entry and the
+    # next child's start_namespace parameter.
+    part.cut_namespace = cut_namespace if namespace_label(cut_namespace) else None
     read = _str_set(data.get("read", []))
     listing = data.get("listing")
     if listing == LISTING_FULL:
@@ -3973,7 +4157,7 @@ def delegate_parts(ctx: SweepContext, order: list[str]) -> list[ClusterPart]:
         order = order[step:] + order[:step]
         first = order[:width]
         begun = time.monotonic()
-        delegate_client.delegate([child_task(cid) for cid in first])
+        delegate_client.delegate([child_task(cid, ctx.resume.get(cid)) for cid in first])
         results = delegate_client.wait()
     except DelegateUnavailable:
         raise
@@ -3994,7 +4178,7 @@ def delegate_parts(ctx: SweepContext, order: list[str]) -> list[ClusterPart]:
             batch = order[len(asked) : len(asked) + width]
             begun = time.monotonic()
             try:
-                delegate_client.delegate([child_task(cid) for cid in batch])
+                delegate_client.delegate([child_task(cid, ctx.resume.get(cid)) for cid in batch])
                 results = delegate_client.wait()
             except Exception as exc:  # noqa: BLE001 - the worker refused a later round: the rounds before it stand
                 sys.stderr.write(f"stall_watch: round {rounds_used + 1} was not taken: {redacted_detail(f'{type(exc).__name__}: {exc}')}\n")
@@ -4027,6 +4211,11 @@ def delegate_parts(ctx: SweepContext, order: list[str]) -> list[ClusterPart]:
             parts.append(part_from_child(cid, result.get("text")))
         except (ValueError, TypeError):
             parts.append(failed_part(cid, "its read child printed no readable part"))
+    # What each child was asked to start from, for the coverage line's
+    # no-progress check.
+    for part in parts:
+        start = ctx.resume.get(part.cid)
+        part.start_namespace = start if namespace_label(start) else None
     # The clusters no round reached are left unstarted, so the cursor
     # resumes at the first of them on the next tick.
     parts.extend(ClusterPart(cid) for cid in order[len(asked):])
@@ -4058,7 +4247,7 @@ def round_cut(asked: list[str], by_cluster: dict[str, dict]) -> bool:
 def trim_state(state: dict) -> tuple[dict, list[str]]:
     """The state a run record can hold: no kubeconfig records (none exist on
     this path) and, past the broker's cap, the oldest wildcard discoveries
-    dropped first. Rows are never dropped: a dropped row reads as cleared.
+    dropped first, then the resume map. Rows are never dropped: a dropped row reads as cleared.
     Returns the state and the clusters whose discovery was dropped."""
     state = dict(state)
     state[CREDENTIALS_KEY] = {}
@@ -4076,6 +4265,10 @@ def trim_state(state: dict) -> tuple[dict, list[str]]:
         oldest = min(discovered, key=lambda cid: (at(cid), cid))
         discovered.pop(oldest)
         dropped.append(oldest)
+    if state.get(CLUSTER_RESUME_KEY) and size() > RUN_RECORD_STATE_MAX_BYTES:
+        # Next the resume map: a cut cluster read from its first namespace
+        # again costs a re-read, and clears no row.
+        state[CLUSTER_RESUME_KEY] = {}
     state[DISCOVERED_KINDS_KEY] = discovered
     return state, dropped
 
@@ -4100,6 +4293,21 @@ def child_target_from_env() -> str | None:
     return cluster_id(project, name, location)
 
 
+def child_start(cid: str) -> dict | None:
+    """The cursor a child resumes at: its start_namespace parameter, when
+    that is a namespace name, as the Hermes path's cursor on this cluster
+    (read_cluster_part reads from it to the end; one no longer listed reads
+    from the first listed namespace after it). Any other value is ignored,
+    said on stderr, and the child reads from the first namespace."""
+    start = os.environ.get(CHILD_START_ENV, "")
+    if not start:
+        return None
+    if not namespace_label(start):
+        sys.stderr.write(f"stall_watch: {CHILD_START_ENV} is not a namespace name; reading from the first namespace\n")
+        return None
+    return {"cluster": cid, "namespace": start}
+
+
 def run_as_child(cid: str) -> int:
     """A stall-scan child: read one cluster, with the run's schedule
     settings, and print its part for the parent (part_from_child). Every
@@ -4110,7 +4318,7 @@ def run_as_child(cid: str) -> int:
     try:
         _settings = handed_settings()
         _child_mode = True
-        ctx = SweepContext(Sweep({split_cluster_id(cid)[0]}), now_iso(), time.monotonic(), report_source(), None, {}, {}, {})
+        ctx = SweepContext(Sweep({split_cluster_id(cid)[0]}), now_iso(), time.monotonic(), report_source(), child_start(cid), {}, {}, {})
         part = read_cluster(ctx, cid)
     except SettingsUnavailable as exc:
         part = failed_part(cid, f"skipped: {exc}")
@@ -4329,10 +4537,13 @@ def run_as_script(dry_run: bool) -> int:
         lines = [RUN_RECORD_RECOVERED_LINE, *lines]
     # Printed before the save: a save that fails repeats an announcement rather than losing it.
     emit(lines)
-    state, dropped = trim_state(ledger.saved or empty_state())
+    saved = ledger.saved or empty_state()
+    state, dropped = trim_state(saved)
     summary = {RUN_RECORD_LINES_KEY: lines}
     if dropped:
         summary[RUN_RECORD_TRIMMED_KEY] = dropped
+    if dropped_resume := sorted(set(saved.get(CLUSTER_RESUME_KEY) or {}) - set(state.get(CLUSTER_RESUME_KEY) or {})):
+        summary[RUN_RECORD_TRIMMED_RESUME_KEY] = dropped_resume
     if _record_coverage:
         summary[RUN_RECORD_COVERAGE_KEY] = dict(_record_coverage)
     if _record_seeded.get(RUN_RECORD_SEEDED_KEY):
