@@ -101,7 +101,7 @@ func isAgentPluginDisallowedEnvName(name string) bool {
 	if agentv1alpha1.IsSensitiveEnvVar(name) || isIncidentCountEnv(name) {
 		return true
 	}
-	if name == a2aNATSTLSServerNameEnv || name == a2aCuratorAgentEnvVar || name == agentInferenceKeyEnv {
+	if name == a2aNATSTLSServerNameEnv || name == a2aCuratorAgentEnvVar || name == agentInferenceKeyEnv || name == chatIntegrationEnabledEnvVar {
 		return true
 	}
 	upper := strings.ToUpper(name)
