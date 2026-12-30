@@ -46,7 +46,7 @@ import pytest
 from kube_agents_bench import chat_shape, evidence_store, gate
 from kube_agents_bench.baselines import CaseOutOfScope
 from kube_agents_bench.gate import REPORT_EXCERPT_MAX_CHARS, _report_excerpt, main
-from kube_agents_bench.scoring import MISSING
+from kube_agents_bench.scoring import MISSING, Rung
 
 from conftest import FIXTURE_RUNS, GREEN_RUNS, INJECT_RUN, RED_RUNS, read_fixture, write_run
 from kube_agents_bench.evidence_store import _key_segments
@@ -151,6 +151,47 @@ def test_an_infra_case_gets_its_own_label(write_task, tmp_path, capsys):
     ) == 0
     assert "[RESOURCE_PREPARATION_FAILED]" in capsys.readouterr().out
     assert payload(out)["blocking"] is False
+
+
+def test_a_run_now_wait_expiry_is_labelled_failed_not_resource_prep_failed(
+    write_task, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("BOOTSTRAP_ADMITTED", "fleet-audit-canary-shadow-run-stores-only")
+    task = write_task(
+        "fleet-audit-canary-shadow-run-stores-only",
+        {"id": "fleet-audit-canary-shadow-run-stores-only", "name": "x", "infrastructure": {"deployer": "tofu"}},
+    )
+    result_dir = tmp_path / "result"
+    result_dir.mkdir()
+    error_msg = (
+        "command failed with exit code 1: tofu apply -auto-approve\n"
+        "stderr: AgentSchedule compliance-audit-canary: the fired run did not end within 2700s of 2026-12-16T09:00:00+00:00"
+    )
+    (result_dir / "results.json").write_text(
+        json.dumps([
+            {
+                "status": "failed",
+                "verification_status": "not_evaluated",
+                "trajectory": [],
+                "scores": {},
+                "error": error_msg,
+                "errors": [error_msg],
+            }
+        ])
+    )
+    out = tmp_path / "case.json"
+    assert main(
+        [
+            "case", "--task", str(task), "--baseline-dir", str(BASELINES),
+            "--result", str(result_dir), "--json-out", str(out),
+        ]
+    ) == 0
+    captured = capsys.readouterr().out
+    assert "Result: [FAILED]" in captured
+    assert "[RESOURCE_PREPARATION_FAILED]" not in captured
+    assert payload(out)["blocking"] is True
+    assert payload(out)["label"] == "FAILED"
+    assert payload(out)["rung"] == int(Rung.COLLAPSE)
 
 
 def test_a_case_that_failed_everything_without_collapsing_is_not_passed(
