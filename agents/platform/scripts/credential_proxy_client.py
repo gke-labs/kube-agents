@@ -375,7 +375,8 @@ GET_CREDENTIALS_LOCAL_BARE_FLAGS = frozenset({"--internal-ip", "--dns-endpoint",
 # The one relay read that tells a typo from a cluster: the route the Cluster
 # Agent reconcile already uses to ask whether a cluster still exists. Its
 # answer is projected to name, location, status and id. A relay read takes
-# well under a second; past this bound the broker answers instead.
+# well under a second; when its connect or one read from the socket passes
+# this bound, the broker answers instead.
 GET_CREDENTIALS_CHECK_URL = "https://container.googleapis.com/v1/projects/{project}/locations/{location}/clusters/{cluster}"
 GET_CREDENTIALS_CHECK_TIMEOUT_SECONDS = 5
 # Sent on that read so the broker refuses it for a cluster the install's
@@ -2261,8 +2262,9 @@ def answer_get_credentials_locally(
 
     The check is one attempt at `endpoint`, the broker `execute` sends the
     command to: no retry of a busy or draining refusal and no fallback of its
-    own, so it costs at most GET_CREDENTIALS_CHECK_TIMEOUT_SECONDS before
-    `execute`'s own retries and fallback take the call.
+    own. GET_CREDENTIALS_CHECK_TIMEOUT_SECONDS bounds its connect and each read
+    from the socket, not the whole answer: a relay that sends its answer slowly
+    holds the call for longer before `execute`'s own retries and fallback take it.
     """
     if not os.environ.get("KUBE_PROXY_URL", "").strip():
         return None
@@ -3422,11 +3424,11 @@ class ApiSession:
     host in that domain. `.get(url, params=, timeout=)` is what a
     `requests.Session` offers, so code written against one runs against this
     unchanged. `requests` is imported here and not at module scope: it is in
-    the sandbox image, where this class runs, and nowhere else this module is
-    imported needs it. `http` is injectable for tests and for a caller that
-    already holds a configured session; the session built here takes no
-    proxy from the environment, and a `requests` session, built here or
-    passed, follows no redirect (`max_redirects = 0`).
+    the sandbox image and in the worker image, where this class runs, and
+    nowhere else this module is imported needs it. `http` is injectable for
+    tests and for a caller that already holds a configured session; the
+    session built here takes no proxy from the environment, and a `requests`
+    session, built here or passed, follows no redirect (`max_redirects = 0`).
     """
 
     def __init__(

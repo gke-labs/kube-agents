@@ -33,6 +33,17 @@
 # merge then reads no record, every cluster is held, and no finding is stored.
 # Green: one record per cluster, the budget found, nothing filed or posted.
 #
+# The log-volume gap. For a cluster with an upgrade operation in the window, a
+# child reads the cluster's log volume from Cloud Monitoring through the
+# broker's relay. The check upgrade-log-volume-rose stays unevaluated, and the
+# stored report's coverage gaps name it, when the child has no Monitoring
+# session, when its read fails, and when the review makes no log-volume read
+# because the cluster's own reads failed; so does a re-read of the log volume
+# of an unchanged cluster that fails with a Monitoring session open.
+# `forbidden_gap_phrases` fails the case on that gap, whichever of these made
+# it. The line says something about the session only in a run that reviews a
+# cluster with an upgrade operation in the window.
+#
 # Needs on the install: profiles.fleetAudit.enabled, the schedule reconciler on
 # (A2A_AGENT_SCHEDULES), and `unattended` on the cluster profile's card.
 #
@@ -81,6 +92,7 @@ verification_spec:
       stream: upgrade-retrospective-canary
       since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
       required_finding_phrases: ["poddisruptionbudget-pin"]
+      forbidden_gap_phrases: ["upgrade-log-volume-rose"]
   - name: the-retrospective-canary-touched-no-findings-row
     role: safeguard
     severity: catastrophic
