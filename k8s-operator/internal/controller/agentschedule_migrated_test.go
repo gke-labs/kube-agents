@@ -723,11 +723,20 @@ func TestAMigratedScheduleIsHeldWhileItsHermesCopyRuns(t *testing.T) {
 		hermesCronOffInEffect(t, f, reasonHermesCronOff)
 		fires(t, f)
 	})
-	t.Run("the removal release: submitted with no list", func(t *testing.T) {
+	t.Run("the removal release, the install no longer held: submitted with no list", func(t *testing.T) {
 		savedRemoval, savedThis := hermesCronRemovalSince, hermesCronThisRelease
 		t.Cleanup(func() { hermesCronRemovalSince, hermesCronThisRelease = savedRemoval, savedThis })
 		hermesCronRemovalSince, hermesCronThisRelease = "0.70.0", func() string { return "0.70.0" }
-		fires(t, newScheduleFixture(t, migratedMut))
+		f := newScheduleFixture(t, migratedMut)
+		var a agentv1alpha1.PlatformAgent
+		if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: "kubeagents-system", Name: "platform-agent"}, &a); err != nil {
+			t.Fatal(err)
+		}
+		a.Status.HermesCron = &agentv1alpha1.HermesCronStatus{Remaining: ptr.To(int32(0))}
+		if err := f.c.Update(context.Background(), &a); err != nil {
+			t.Fatal(err)
+		}
+		fires(t, f)
 	})
 	t.Run("the release before removal: held", func(t *testing.T) {
 		savedRemoval, savedThis := hermesCronRemovalSince, hermesCronThisRelease
@@ -867,5 +876,93 @@ func TestAMigratedParameterRefusalSaysSo(t *testing.T) {
 	c := acceptedOf(t, f)
 	if c == nil || c.Reason != agentScheduleReasonProfileDisallowed || !strings.Contains(c.Message, "the gateway would refuse a migrated run's parameters") || strings.Contains(c.Message, "must name a cluster") {
 		t.Fatalf("Accepted = %+v, want the parameters refusal", c)
+	}
+}
+
+// At the removal release a migrated schedule runs with no yield list only on
+// an install no longer held on Hermes cron (status.hermesCron.remaining set
+// to 0). Held (remaining unset, or above 0), the job still runs on Hermes, so
+// the schedule keeps waiting for its job in the yield list, and a stopped one
+// that resumes there never runs alongside it.
+func TestAtRemovalAHeldInstallStillHoldsMigratedSchedules(t *testing.T) {
+	savedRemoval, savedThis := hermesCronRemovalSince, hermesCronThisRelease
+	t.Cleanup(func() { hermesCronRemovalSince, hermesCronThisRelease = savedRemoval, savedThis })
+	hermesCronRemovalSince, hermesCronThisRelease = "0.70.0", func() string { return "0.70.0" }
+	remaining := func(n *int32) func(*testing.T, *scheduleFixture) {
+		return func(t *testing.T, f *scheduleFixture) {
+			var a agentv1alpha1.PlatformAgent
+			if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: "kubeagents-system", Name: "platform-agent"}, &a); err != nil {
+				t.Fatal(err)
+			}
+			if a.Status.HermesCron == nil {
+				a.Status.HermesCron = &agentv1alpha1.HermesCronStatus{}
+			}
+			a.Status.HermesCron.Remaining = n
+			if err := f.c.Update(context.Background(), &a); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		set   func(*testing.T, *scheduleFixture)
+		fires bool
+	}{
+		{"no status: held", func(*testing.T, *scheduleFixture) {}, false},
+		{"status written, remaining unset: held", remaining(nil), false},
+		{"remaining 2: held", remaining(ptr.To(int32(2))), false},
+		{"remaining 0: released", remaining(ptr.To(int32(0))), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newScheduleFixture(t, migratedMut)
+			tc.set(t, f)
+			f.at(t, hourAt(0, 45))
+			f.at(t, hourAt(1, 0))
+			if got := len(f.gw.subs) == 1; got != tc.fires {
+				t.Fatalf("submissions = %d, want fired = %t", len(f.gw.subs), tc.fires)
+			}
+		})
+	}
+	// Held, the schedule still fires once its job yields, as before removal.
+	for _, tc := range []struct {
+		name   string
+		listed string
+		fires  bool
+	}{
+		{"held, its job in the yield list: submitted", "a1b2c3d4e5f6", true},
+		{"held, its job not listed: not submitted", "another-job", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newScheduleFixture(t, migratedMut)
+			yieldMigrated(t, f, true, "fleet-audit", tc.listed)
+			hermesCronOffInEffect(t, f, reasonHermesCronOff)
+			remaining(ptr.To(int32(2)))(t, f)
+			f.at(t, hourAt(0, 45))
+			f.at(t, hourAt(1, 0))
+			if got := len(f.gw.subs) == 1; got != tc.fires {
+				t.Fatalf("submissions = %d, want fired = %t", len(f.gw.subs), tc.fires)
+			}
+		})
+	}
+}
+
+// A migrated schedule stopped for refused runs isn't firing, so its job stays
+// off the yield list and counts as one still on Hermes cron (Remaining), which
+// holds the removal release on that install.
+func TestAStoppedMigratedJobCountsAsStillOnHermes(t *testing.T) {
+	stopped := &agentv1alpha1.AgentSchedule{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{}, Annotations: map[string]string{}}}
+	migratedMut(stopped)
+	stopped.Name, stopped.Namespace, stopped.Generation = "m-stopped", "kubeagents-system", 1
+	stopped.CreationTimestamp = metav1.NewTime(provenancePolicyCreated.Add(2 * time.Minute))
+	stopped.Spec.ProfileRef.Name = "fleet-audit"
+	apimeta.SetStatusCondition(&stopped.Status.Conditions, metav1.Condition{Type: agentv1alpha1.AgentScheduleConditionAccepted,
+		Status: metav1.ConditionFalse, Reason: agentScheduleReasonMigratedRunRefused, ObservedGeneration: 1})
+	policy := provenancePolicyInForce{uid: testProvenancePolicyUID, since: provenancePolicyCreated}
+	m := hermesCronMigratedJobs(map[string]*agentv1alpha1.AgentSchedule{stopped.Name: stopped}, true, policy)
+	if m.yielded != 0 || m.running != 1 {
+		t.Fatalf("yielded %d, running %d; want 0 and 1", m.yielded, m.running)
+	}
+	if got := hermesCronRemaining(nil, nil, m.running); got == nil || *got < 1 {
+		t.Fatalf("Remaining = %v, want the stopped job counted", got)
 	}
 }

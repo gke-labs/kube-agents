@@ -220,6 +220,16 @@ var hermesCronIdleHoldInRelease = true
 // that release is cut.
 var hermesCronIdleHoldSince = ""
 
+// hermesCronMigratedRefusedSince is the first release whose operator stops a
+// migrated schedule the gateway keeps refusing (MigratedRunRefused, #10994),
+// so its job runs on Hermes cron again rather than nowhere. The release a
+// rollback out of removal lands on must already do that: removal needs this
+// strictly before that release. The hold at removal on an install still on
+// the Hermes image (hermesCronGoneHere in migratedYielded) needs no row: it
+// acts only from the removal release, so the release a rollback lands on
+// never runs it.
+var hermesCronMigratedRefusedSince = "0.70.0"
+
 // hermesCronMarkerSince is the first release whose agent image honours the
 // yield mark (#9913: the cron syncs keep a marked job off while the list marks
 // it, and #10537: they refresh a marked job's recorded enabled, so a lift
@@ -472,7 +482,7 @@ func hermesCronUnmet(rows []builtinSchedule, roster []string, migration, idleHol
 // ones whose operator first writes the yield marks, the profiles map, fires
 // migrated schedules, marks time-zoned jobs and holds idle installs.
 type hermesCronRemovalSinces struct {
-	marker, profiles, migrated, timeZone, idleHold string
+	marker, profiles, migrated, timeZone, idleHold, migratedRefused string
 }
 
 // hermesCronRemovalProblems is why removal can't be the release that removes
@@ -504,11 +514,12 @@ func hermesCronRemovalProblems(removal string, rows []builtinSchedule, roster []
 	for _, u := range hermesCronUnmet(rows, roster, migration, hermesCronIdleHoldInRelease) {
 		problems = append(problems, "unmet: "+u)
 	}
-	const yielded, unheld = "run yielded jobs again", "run idle installs' schedules unheld"
+	const yielded, unheld, nowhere = "run yielded jobs again", "run idle installs' schedules unheld", "keep yielding migrated jobs whose runs the gateway refuses, so they run nowhere"
 	for _, s := range []struct{ name, value, risk string }{
 		{"hermesCronMarkerSince", since.marker, yielded}, {"hermesCronProfilesSince", since.profiles, yielded},
 		{"hermesCronMigratedSince", since.migrated, yielded}, {"hermesCronTimeZoneSince", since.timeZone, yielded},
 		{"hermesCronIdleHoldSince", since.idleHold, unheld},
+		{"hermesCronMigratedRefusedSince", since.migratedRefused, nowhere},
 	} {
 		major, minor, ok := hermesCronRowRelease(s.value)
 		switch {
