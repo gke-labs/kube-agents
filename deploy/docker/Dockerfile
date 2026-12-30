@@ -194,8 +194,11 @@ RUN GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICEN
 # tofu-builder): verifies github.com/cli/cli/v2@v${GH_VERSION} against
 # GH_MODULE_SUM and its proxy go.mod with GOSUMDB=off, then builds inside a
 # temporary wrapper module with floor-guarded `go get` bumps verified via
-# sum.golang.org (currently github.com/go-openapi/swag/yamlutils@v0.30.1 for
-# CVE-2026-85280). Building via the wrapper module records the pinned module
+# sum.golang.org (currently github.com/go-openapi/validate@v1.1.0 for the
+# linear-time UniqueItems fix, and github.com/go-openapi/swag/yamlutils@v0.31.0,
+# which validate v1.1.0 requires, superseding the v0.30.1 floor for
+# CVE-2026-85280; drop both once GH_VERSION ships them).
+# Building via the wrapper module records the pinned module
 # and its h1: sum in `go version -m` instead of (devel), and running
 # hack/licenses/go_tool_notices.sh against that wrapper module with GOPROXY=off
 # covers the exact linked dependency versions (including any bumped module).
@@ -227,7 +230,7 @@ RUN --mount=type=bind,source=hack/licenses,target=/mnt \
       go mod init build && \
       awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}/go.mod" >> go.mod && \
       go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}" && \
-      for req in github.com/go-openapi/swag/yamlutils@v0.30.1; do \
+      for req in github.com/go-openapi/validate@v1.1.0 github.com/go-openapi/swag/yamlutils@v0.31.0; do \
         pkg="${req%@*}"; floor="${req#*@}"; \
         cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
         if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
