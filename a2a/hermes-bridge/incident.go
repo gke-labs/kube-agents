@@ -227,9 +227,9 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 	if report, ok := b.relayedReport(env, parts); ok {
 		apply := lib.IsIncidentApply(prompt, report.Text)
 		if !apply && report.Source() == lib.IncidentSourceTriage && hasHome && lib.MayBeIncidentApply(prompt) {
-			if stored, _, found := b.findIncident(ctx, env, sessionID, []incidentAddress{home}, func(r storedIncident) bool {
-				return r.source == lib.IncidentSourceTriage
-			}); found && lib.IsIncidentApply(prompt, stored.report) {
+			if stored, _, found := b.findIncidentWithLog(ctx, env, sessionID, []incidentAddress{home},
+				"stored a2a-triage report not read; the relayed report is still attached",
+				func(r storedIncident) bool { return r.source == lib.IncidentSourceTriage }); found && lib.IsIncidentApply(prompt, stored.report) {
 				if lib.IncidentOffersFix(stored.source, stored.report) {
 					b.cfg.Logger.Info("pushed report attached to the reply under it",
 						"task", env.TaskID, "session", sessionID, "chat", home.chatID, "thread", home.threadID,
@@ -301,6 +301,10 @@ func addrsAfter(addrs []incidentAddress, addr incidentAddress) []incidentAddress
 // takes, with its address, when the bridge has a route store. A failed
 // lookup is logged and ends the search with none.
 func (b *Bridge) findIncident(ctx context.Context, env *lib.Envelope, sessionID string, addrs []incidentAddress, accept func(storedIncident) bool) (storedIncident, incidentAddress, bool) {
+	return b.findIncidentWithLog(ctx, env, sessionID, addrs, "pushed report not attached; the turn runs without it", accept)
+}
+
+func (b *Bridge) findIncidentWithLog(ctx context.Context, env *lib.Envelope, sessionID string, addrs []incidentAddress, failLog string, accept func(storedIncident) bool) (storedIncident, incidentAddress, bool) {
 	if b.cfg.RouteURL == "" || strings.TrimSpace(b.cfg.RouteKey) == "" {
 		return storedIncident{}, incidentAddress{}, false
 	}
@@ -310,7 +314,7 @@ func (b *Bridge) findIncident(ctx context.Context, env *lib.Envelope, sessionID 
 			continue
 		}
 		if err != nil {
-			b.cfg.Logger.Warn("pushed report not attached; the turn runs without it",
+			b.cfg.Logger.Warn(failLog,
 				"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID, "err", err)
 			return storedIncident{}, incidentAddress{}, false
 		}
