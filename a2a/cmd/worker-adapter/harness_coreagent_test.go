@@ -293,7 +293,13 @@ func TestACoreAgentSessionGetsItsClusterPromptInTheEnvelope(t *testing.T) {
 // ask over whole, in the turn it arrives, when platform is listed and the
 // person named no other agent, and rests that on the shorter path, not on a
 // wake turn being unable to delegate, which a later change makes false
-// (#6861); a fix only asked for as a proposal stays in the reply.
+// (#6861); a fix only asked for as a proposal stays in the reply unless it
+// needs Terraform/IaC or alerting-policy authoring or curated team runbook or
+// internal SOP lookup, which still go to platform first. Named profiles
+// (including a listed cluster profile) still come first, except a Cluster
+// Agent backing-model / runtime-identity ask or a "Cluster Agent" ask when no
+// cluster profile is listed; delegated calls keep user-specified output format
+// constraints in `text` and do not ask the wake to relay results verbatim.
 func TestTheDelegateLineGoesWithTheDelegateTool(t *testing.T) {
 	t.Setenv("TASK_ID", "task-1")
 	t.Setenv("PROFILE", "chat")
@@ -331,6 +337,21 @@ func TestTheDelegateLineGoesWithTheDelegateTool(t *testing.T) {
 		"a fact the cluster can't show",
 		// An ask it delegates goes over before its own reads (#10339).
 		"your first tool call, before any read or skill load of your own",
+		// Named profiles (including a listed cluster profile) still come first;
+		// only a Cluster Agent backing-model/runtime-identity ask or a
+		// "Cluster Agent" ask with no cluster profile listed routes to platform.
+		"including a listed `cluster` profile",
+		"backing model or runtime identity",
+		"no `cluster` profile is listed in `addressee`",
+		"when `platform` is listed in `addressee`",
+		// Delegated calls preserve user-specified output format constraints in
+		// the real `text` parameter, not a nonexistent `ask` parameter.
+		"user-specified output format constraints verbatim in the `text` field",
+		// Proposal-only Terraform/IaC, alerting-policy, and curated-runbook
+		// asks still route to platform first.
+		"Terraform/IaC or alerting-policy authoring",
+		"curated team runbook or internal SOP lookup",
+		"unless it requires Terraform/IaC or alerting-policy authoring or curated team runbook or internal SOP lookup",
 	} {
 		if !strings.Contains(delegatePrompt, want) {
 			t.Errorf("the delegate line lacks %q: %q", want, delegatePrompt)
@@ -339,6 +360,15 @@ func TestTheDelegateLineGoesWithTheDelegateTool(t *testing.T) {
 	for _, never := range []string{"can't delegate again", "cannot delegate again", "only one delegation"} {
 		if strings.Contains(strings.ToLower(delegatePrompt), never) {
 			t.Errorf("the delegate line rests the handoff on %q, which re-delegation on a wake makes false: %q", never, delegatePrompt)
+		}
+	}
+	for _, never := range []string{
+		"in the `ask`",
+		"relay its answer verbatim",
+		"When an ask is addressed to a \"Cluster Agent\", delegate it straight to `platform`",
+	} {
+		if strings.Contains(delegatePrompt, never) {
+			t.Errorf("the delegate line must not contain %q: %q", never, delegatePrompt)
 		}
 	}
 

@@ -939,3 +939,71 @@ func TestPersonaRoutesOperationalStateToPlatform(t *testing.T) {
 		}
 	}
 }
+
+// Guards the session persona's delegation carve-outs, scoped Cluster Agent
+// routing, `text` parameter wording, Read-only alignment, and absence-voice
+// rule against drift or regression.
+func TestPersonaDelegationCarveOutsAndVoiceRules(t *testing.T) {
+	data, err := os.ReadFile(repoPersona)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := string(data)
+
+	whenStart := strings.Index(p, "## When to delegate")
+	whenEnd := strings.Index(p, "## Starting over")
+	readOnlyStart := strings.Index(p, "## Read-only")
+	readOnlyEnd := strings.Index(p, "## Skills")
+	howStart := strings.Index(p, "## How to answer")
+	if whenStart < 0 || whenEnd <= whenStart || readOnlyStart < 0 || readOnlyEnd <= readOnlyStart || howStart < 0 {
+		t.Fatalf("persona missing expected section headings")
+	}
+	norm := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+	whenSection := norm(p[whenStart:whenEnd])
+	readOnlySection := norm(p[readOnlyStart:readOnlyEnd])
+	howSection := norm(p[howStart:])
+	fullNorm := norm(p)
+
+	for _, want := range []string{
+		"authors Terraform, IaC, or alerting policies",
+		"proposed HCL snippet only",
+		"curated team runbooks or internal SOPs",
+		"backing model or runtime identity (when `platform` is listed in `addressee`)",
+		"no `cluster` profile is listed in `addressee`",
+		"delegate to `cluster` when it is listed",
+		"user-specified output format constraints verbatim in the `text` field",
+	} {
+		if !strings.Contains(whenSection, want) {
+			t.Errorf("## When to delegate lacks %q", want)
+		}
+	}
+
+	for _, want := range []string{
+		"Terraform/IaC or alerting-policy authoring",
+		"curated team runbook or internal SOP lookup",
+		"to `platform` first when the delegate tool lists it",
+	} {
+		if !strings.Contains(readOnlySection, want) {
+			t.Errorf("## Read-only lacks %q", want)
+		}
+	}
+
+	for _, want := range []string{
+		"Absent is an answer when presence was the question",
+		"do not quote `kubectl`, `gcloud`, or shell commands in the answer",
+	} {
+		if !strings.Contains(howSection, want) {
+			t.Errorf("## How to answer lacks %q", want)
+		}
+	}
+
+	for _, never := range []string{
+		"in the `ask`",
+		"relay its answer verbatim",
+		`is addressed to a "Cluster Agent"`,
+	} {
+		if strings.Contains(fullNorm, never) {
+			t.Errorf("persona must not contain %q", never)
+		}
+	}
+}
