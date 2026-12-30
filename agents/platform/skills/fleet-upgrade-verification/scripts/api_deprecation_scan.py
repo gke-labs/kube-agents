@@ -227,6 +227,30 @@ HIT_COLUMNS = (
 )
 JSON_INDENT = 2
 NO_REPOS_HEADING = "## No managed repositories configured"
+# A report over this many sources or fewer prints one section for each, as it
+# always has. Over it, the printed report keeps the section of every source
+# that needs attention and counts the clean ones: at 2,000 repositories the
+# clean sections were about 339 KB of the report. The --output file is not
+# shortened.
+FULL_LIST_MOST = 50
+ALL_REPOSITORIES_FLAG = "--all-repositories"
+# A clean section with nothing else to say is this many lines: the heading, a
+# blank, the `Clean:` line, a blank. A partial read, a skipped file or a moved
+# branch adds a line, and that section then needs attention. So does a source
+# in which no manifest was read, whether it holds no file or only files with
+# no Kubernetes document: "clean" would say nothing about it.
+CLEAN_SECTION_LINES = 4
+SOURCES_HEADING = "## Sources"
+SOURCES_SUMMARY = (
+    "{scanned:,} sources scanned, {attention}; {quiet}. Clean here means that at least one "
+    "Kubernetes document was read, none declares an apiVersion removed after {floor} up to {target}, and "
+    "no file was skipped or left unread. Every source that needs attention has its section below. "
+    "The clean ones are counted, not listed: --output writes a file that names each with the "
+    "commit it was read at, and " + ALL_REPOSITORIES_FLAG + " prints a section for each."
+)
+# Each pair is the form for a count of one, then for any other count.
+SOURCES_ATTENTION = ("{count:,} needs attention", "{count:,} need attention")
+SOURCES_QUIET = ("{count:,} source scanned and clean", "{count:,} sources scanned and clean")
 
 # Exit codes: the Phase 1 contract. A repository that could not be read is
 # reported and does not abort the others; the exit code says whether every
@@ -873,7 +897,25 @@ def render_section(name: str, section: dict, floor: Version, target: Version) ->
     return lines
 
 
-def render_report(report: dict) -> str:
+def section_is_quiet(section: dict, rendered: list[str]) -> bool:
+    """Whether a source's section plainly says "read whole, nothing found".
+
+    Not one that failed to read, has a hit, read no Kubernetes document at
+    all (no manifest file, or only files that hold none), or
+    carries any line beyond the clean verdict (read in parts, the branch
+    moved, a part unread, a cap reached, a file skipped).
+    """
+    return (
+        not section["error"]
+        and not section["hits"]
+        and section["documents"] > 0
+        and len(rendered) == CLEAN_SECTION_LINES
+    )
+
+
+def render_report(report: dict, all_repositories: bool = False) -> str:
+    """The report as text. Over `FULL_LIST_MOST` sources the clean ones are counted, not listed,
+    unless `all_repositories` asks for every section."""
     floor = tuple(report["floor_version"])
     target = tuple(report["target_version"])
     table = report["table"]
@@ -907,8 +949,29 @@ def render_report(report: dict) -> str:
                 "",
             ]
         )
-    for name, section in report["sources"].items():
-        lines.extend(render_section(name, section, floor, target))
+    sections = [(section, render_section(name, section, floor, target)) for name, section in report["sources"].items()]
+    if len(sections) > FULL_LIST_MOST and not all_repositories:
+        attention = [rendered for section, rendered in sections if not section_is_quiet(section, rendered)]
+        lines.extend(
+            [
+                SOURCES_HEADING,
+                "",
+                SOURCES_SUMMARY.format(
+                    scanned=len(sections),
+                    attention=SOURCES_ATTENTION[0 if len(attention) == 1 else 1].format(count=len(attention)),
+                    quiet=SOURCES_QUIET[0 if len(sections) - len(attention) == 1 else 1].format(
+                        count=len(sections) - len(attention)
+                    ),
+                    floor=format_version(floor),
+                    target=format_version(target),
+                ),
+                "",
+            ]
+        )
+    else:
+        attention = [rendered for _section, rendered in sections]
+    for rendered in attention:
+        lines.extend(rendered)
     lines.extend(
         [
             "---",
@@ -1021,6 +1084,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-files", type=int, default=DEFAULT_MAX_FILES, help="Manifest files read per source before the scan stops and says so.")
     parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES, help="Bytes read per source before the scan stops and says so.")
     parser.add_argument("--output", help="Path to write the report as JSON.")
+    parser.add_argument(
+        ALL_REPOSITORIES_FLAG,
+        action="store_true",
+        help=f"Print a section for every source when more than {FULL_LIST_MOST} were scanned (the default counts the clean ones).",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1093,7 +1161,7 @@ def main(argv: list[str] | None = None) -> int:
     broker_mode = reads_repos and bool(proxy_endpoint())
     readers = build_readers(args, broker_mode)
     report = build_report(table, floor, target, members, readers)
-    print(render_report(report))
+    print(render_report(report, all_repositories=args.all_repositories))
 
     if args.output:
         try:

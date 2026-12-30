@@ -125,7 +125,7 @@ func main() {
 		case cronmigrate.Subcommand:
 			// The one-time import of hand-made Hermes cron jobs (#5624).
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-			code := cronmigrate.Main(ctx, os.Args[2:], os.Stderr)
+			code := cronmigrate.Main(ctx, os.Args[2:], os.Stdout)
 			stop()
 			os.Exit(code)
 		case "kv-compact":
@@ -538,7 +538,10 @@ func main() {
 			setupLog.Error(nil, "The operator's role cannot read AgentProfiles; skipping the AgentSchedule controller, which reads profiles. Restart the operator after applying the current ClusterRole.", "denied", profileDenied)
 		case schedMapErr == nil:
 			if err := (&controller.AgentScheduleReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), APIReader: mgr.GetAPIReader(),
-				Recorder: mgr.GetEventRecorderFor("agentschedule-controller")}).SetupWithManager(mgr); err != nil {
+				Recorder: mgr.GetEventRecorderFor("agentschedule-controller"),
+				// As the AgentProfile controller's: a cached list of Tiers
+				// the role can't read would never sync.
+				TiersUnreadable: len(controller.TierAccessDenied(rbacChecker)) > 0}).SetupWithManager(mgr); err != nil {
 				setupLog.Error(err, "Failed to create controller", "controller", "agentschedule")
 				os.Exit(1)
 			}

@@ -14,7 +14,14 @@
 //   - an answer that ends by asking which of its options to take offers them
 //     as choices (answer_choices, choices.go);
 //   - one that declares its next step on a last line of its own offers that
-//     step as its one choice (next_step).
+//     step as its one choice (next_step);
+//   - one that ends, step lines aside, on a confirm marker the gateway will
+//     take from the posted text, "[confirm: <summary>]", is laid out without
+//     it and makes no choice of it, since the gateway draws the offer's
+//     Confirm control (posted_offer, PostedOffer: one finder for both). The
+//     layout can't know a task's role, so it hides the marker too where the
+//     gateway makes no offer for other reasons (a delegated child's reply, a
+//     schedule's run, the console).
 //
 // The Hermes bridge and the worker adapter both lay out their answers with
 // it, so a chat user reads the same structure from either executor.
@@ -72,6 +79,10 @@ func ResultPart(answer string) (lib.Part, bool) { return resultChatPart(answer) 
 // (visibleText).
 func VisibleText(answer string) string { return visibleText(answer) }
 
+// ProgressText is a streamed piece as progress shows it: no step line and
+// no confirm marker at its end (progressText).
+func ProgressText(piece string) string { return progressText(piece) }
+
 // HeldStepTail splits a piece of streamed prose before a last line that
 // may still become a step line once the next piece arrives, with any step
 // lines directly above it, up to a bounded tail (heldStepTail).
@@ -110,8 +121,12 @@ func pyStrip(s string) string { return strings.TrimFunc(s, isPySpace) }
 // its length or a bracket (refusedStep) is said in words at the end of the
 // rest instead, so the offer is not lost with its line; a command word is
 // not, since saying it would invite the typed command its button was
-// refused to prevent.
+// refused to prevent. The confirm marker the gateway will take from the
+// posted text (PostedOffer) comes off first, wherever the step lines around
+// it are, so a step line just above or below it is still the answer's step;
+// a marker it won't take stays, as prose.
 func answerChat(answer string) (chatmsg.Message, bool) {
+	answer = withoutPostedOffer(answer)
 	_, step := nextStep(answer)
 	refused := refusedStep(answer)
 	answer = visibleText(answer)

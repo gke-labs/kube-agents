@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -279,7 +280,7 @@ func TestLoadFleetConfig_ReadsAProfileOverTheDefaults(t *testing.T) {
 	}
 	defaults := defaultFleetConfig()
 
-	if cfg, err := loadFleetConfig(""); err != nil || cfg != defaults {
+	if cfg, err := loadFleetConfig(""); err != nil || !reflect.DeepEqual(cfg, defaults) {
 		t.Errorf("no profile: %+v, %v; want the defaults", cfg, err)
 	}
 	cfg, err := loadFleetConfig(write("ok.json", `{"clusters": 60, "nodes_per_cluster": 50}`))
@@ -1069,5 +1070,25 @@ func TestPlainHTTPProxy_RefusesAnUnmockedHostBeforeAuth(t *testing.T) {
 	resp, err = plain.Do(req)
 	if got := status(t, resp, err); got != http.StatusOK {
 		t.Errorf("a cluster host with a token: status %d, want 200", got)
+	}
+}
+
+// A host cluster entry is answered as the cluster object of a get, so a null
+// value or an empty name is a broken config and not a cluster.
+func TestAHostClusterEntryWithNoObjectOrNoNameIsRefused(t *testing.T) {
+	for name, entry := range map[string]map[string]map[string]any{
+		"null value": {"install-host": nil},
+		"empty name": {"": {"name": ""}},
+	} {
+		cfg := defaultFleetConfig()
+		cfg.HostClusters = entry
+		if err := validateFleetConfig(cfg); err == nil {
+			t.Errorf("%s: validateFleetConfig accepted %v", name, entry)
+		}
+	}
+	cfg := defaultFleetConfig()
+	cfg.HostClusters = map[string]map[string]any{"install-host": {"name": "install-host"}}
+	if err := validateFleetConfig(cfg); err != nil {
+		t.Errorf("a host cluster with an object was refused: %v", err)
 	}
 }

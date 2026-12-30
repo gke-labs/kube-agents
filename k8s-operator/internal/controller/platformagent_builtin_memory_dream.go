@@ -26,15 +26,18 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// The decision-memory dream pass as a helpers script row (#9951), shipped
-// as a canary beside the Hermes github-repo-watcher job's memory_dream sweep,
-// which keeps running unchanged. The canary decides which managed repository
-// a live run would dream for and records it in its own report stream; it
-// runs no curator command and posts nothing, so it needs no curator bus
-// grant and does the Hermes sweep's work never. The live row, with that
-// grant, replaces the sweep in a later release.
+// The decision-memory dream pass as a helpers script row (#9951). While this
+// release's image still ships the Hermes github-repo-watcher job, whose
+// memory_dream sweep does the work, the row is a canary beside it: it
+// decides which managed repository a live run would dream for and records it
+// in its own report stream, runs no curator command and posts nothing. The
+// watcher leaves the roster only once all of its sweeps have live homes
+// (decided on #9951), so the row goes live in the release whose roster no longer ships
+// the watcher: it dreams through the curator and posts the sweep's diary
+// (repoWatcherSweepRowLive). Until then the live row is never rendered.
 const (
-	memoryDreamCanaryName = "memory-dream" + builtinCanarySuffix
+	memoryDreamName       = "memory-dream"
+	memoryDreamCanaryName = memoryDreamName + builtinCanarySuffix
 	// Hourly, deciding for up to six repositories a run (memory_dream_row.py
 	// MAX_REPOS_PER_RUN): the Hermes sweep dreams for one a 10-minute tick, so
 	// the canary keeps the same throughput with a sixth of the runs.
@@ -60,6 +63,19 @@ const (
 )
 
 func memoryDreamRow(agent *agentv1alpha1.PlatformAgent) builtinSchedule {
+	if repoWatcherSweepRowLive(agent) {
+		// Not a canary: chat delivery (the diary, or "[SILENT]") and no
+		// dry_run, which the script reads as a live run.
+		return builtinSchedule{
+			Name: memoryDreamName,
+			Spec: agentv1alpha1.AgentScheduleSpec{
+				Schedule:   memoryDreamSchedule,
+				ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: helpersProfileName},
+				Script:     memoryDreamScript,
+				Parameters: memoryDreamParameters(agent),
+			},
+		}
+	}
 	return builtinSchedule{
 		Name:   memoryDreamCanaryName,
 		Canary: true,

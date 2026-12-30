@@ -37,6 +37,8 @@ import tempfile
 import threading
 import unittest
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 REPO = pathlib.Path(__file__).resolve().parents[1]
 STACK = REPO / "bench" / "tf" / "prebuilt" / "relay-report"
 PROBE = STACK / "relay_probe.py"
@@ -88,7 +90,7 @@ class RelayProbeTest(unittest.TestCase):
         self.hermes.chmod(self.hermes.stat().st_mode | stat.S_IXUSR)
         Route.status, Route.seen = 200, []
         self.server = http.server.HTTPServer(("127.0.0.1", 0), Route)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.shutdown)
         self.base = f"http://127.0.0.1:{self.server.server_port}"
         self.report = (STACK / "report.txt").read_text()

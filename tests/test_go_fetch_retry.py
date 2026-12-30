@@ -258,6 +258,14 @@ class AgentImageGoBuildersTest(unittest.TestCase):
                 proxy_lines = [line for line in after.splitlines() if "GOPROXY" in line and not line.startswith("#")]
                 self.assertEqual(proxy_lines, ["ENV GOPROXY=off"])
 
+    def test_gh_builder_fetches_through_the_helper(self):
+        body = self.stage("gh-builder")
+        self.assertIn("COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry", body)
+        fetching = [r for r in _run_lines(body) if _FETCH.search(r)]
+        self.assertTrue(fetching, "gh-builder has no module fetch to check")
+        for run in fetching:
+            self.assertEqual(_bare_fetches(run), [], f"a module fetch in gh-builder is not behind go-fetch-retry: {run[:160]}")
+
 
 if __name__ == "__main__":
     unittest.main()

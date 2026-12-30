@@ -12,16 +12,19 @@ import contextlib
 import dataclasses
 import email.message
 import json
+import logging
 import os
 import tempfile
 import types
 import unittest
+import sys
 from pathlib import Path
 from unittest import mock
 
 import credential_proxy as cp
 import credential_proxy_client as client
 import scope_publisher
+from test_credential_proxy_profile import audit_records, task_keys_of
 
 NAMESPACE = "kubeagents-system"
 AGENT_NAME = "platform-agent"
@@ -97,8 +100,10 @@ def table(*, agent=None, resolved_scope=None, clusters=None, configs=None) -> di
 class FakeExecutor:
     """execute_helper_read on an argv table: records each argv and bound; an argv not in the table exits 1."""
 
-    def __init__(self, rows: dict, *, stderr: str = "", timed_out: bool = False, truncated: bool = False):
+    def __init__(self, rows: dict, *, stderr: str = "", timed_out: bool = False, truncated: bool = False, refusals: dict | None = None):
         self.rows = rows
+        self.refusals = refusals or {}
+        self.refusal_flags: dict = {}
         self.calls: list[tuple[list[str], int]] = []
         self.stderr = stderr
         self.timed_out = timed_out
@@ -107,6 +112,11 @@ class FakeExecutor:
     def execute_helper_read(self, argv, bound, caller=None):
         self.calls.append((list(argv), bound))
         key = tuple(argv)
+        if key in self.refusals:
+            # The flags apply to the refused read alone, so a test reaches it.
+            refused = dict(exit_code=1, stdout="", stderr=self.refusals[key], duration_ms=1, truncated=False, timed_out=False)
+            refused.update(self.refusal_flags)
+            return cp.ExecutionResult(**refused)
         if key not in self.rows:
             return cp.ExecutionResult(exit_code=1, stdout="", stderr="NotFound" + self.stderr, duration_ms=1, truncated=False, timed_out=False)
         answer = self.rows[key]
@@ -785,6 +795,316 @@ class TheHandler(unittest.TestCase):
             "        if self.path.startswith(UPGRADE_READINESS_WATCH_PREFIX):\n            self._handle_upgrade_readiness_watch()\n            return\n",
             source,
         )
+
+
+
+
+class AProjectWithItsApiDisabled(unittest.TestCase):
+    """#10654: the versions route answers a project whose own GKE API is off as a
+    project with no clusters, as the report script reads that refusal; any other
+    failure stays the 502 it was."""
+
+    LISTING = ("gcloud", "container", "clusters", "list", f"--project={MANAGEMENT}", "--format=json")
+    BY_ID = (
+        "ERROR: (gcloud.container.clusters.list) PERMISSION_DENIED: Kubernetes Engine API has not been used "
+        f"in project {MANAGEMENT} before or it is disabled. reason: SERVICE_DISABLED"
+    )
+
+    def by_number(self, number):
+        return (
+            "ERROR: (gcloud.container.clusters.list) PERMISSION_DENIED: Kubernetes Engine API has not been used "
+            f"in project {number} before or it is disabled. reason: SERVICE_DISABLED"
+        )
+
+    def versions(self, refusal, resolved_scope=None, project=MANAGEMENT, **flags):
+        rows = table(resolved_scope=resolved_scope, clusters={project: [cluster()]})
+        listing = ("gcloud", "container", "clusters", "list", f"--project={project}", "--format=json")
+        del rows[listing]
+        executor = FakeExecutor(rows, refusals={listing: refusal})
+        executor.refusal_flags = flags
+        status, body = serve(tick(), "GET", versions(project), executor)
+        return status, body, executor
+
+    def test_the_markers_and_pattern_are_the_report_scripts(self):
+        sys.path.insert(0, str(Path(cp.__file__).resolve().parents[1] / "skills" / "fleet-upgrade-verification" / "scripts"))
+        import fleet_upgrade_report as fur
+
+        self.assertEqual(tuple(fur.API_DISABLED_MARKERS), cp.UPGRADE_READINESS_WATCH_API_DISABLED_MARKERS)
+        self.assertEqual(fur.REFUSED_PROJECT_NUMBER_RE.pattern, cp.UPGRADE_READINESS_WATCH_REFUSED_NUMBER_RE.pattern)
+        self.assertEqual(fur.REFUSED_PROJECT_ID_PATTERN, cp.UPGRADE_READINESS_WATCH_REFUSED_ID_PATTERN)
+        self.assertEqual(scope_publisher.DOC_NUMBERS, cp.UPGRADE_READINESS_WATCH_DOC_NUMBERS_KEY)
+
+    def test_a_refusal_naming_the_project_by_id_is_no_clusters(self):
+        status, body, executor = self.versions(self.BY_ID)
+        self.assertEqual((200, {"project": MANAGEMENT, "clusters": [], "locations": {}, "apiDisabled": True}), (status, body))
+        self.assertEqual([], [argv for argv, _ in executor.calls if argv[2] == "get-server-config"])
+        self.assertNotIn("PERMISSION_DENIED", json.dumps(body), "the refusal's text is never answered")
+
+    def member_scope(self, number="123456789012", project="member-proj", numbers=None):
+        # The publisher's shape: rows carry no number; the document's numbers map
+        # gives number -> project id.
+        rows = [{"id": project, "via": ["metricsScopes/scope-project"], "outcome": "ok"}]
+        document = {"v": 1, "state": "ok", "projects": rows, "excludedProjects": [],
+                    "numbers": {number: project} if numbers is None else numbers}
+        return {"data": {"resolved-scope.json": json.dumps(document)}}
+
+    def test_a_refusal_naming_a_members_resolved_number_is_no_clusters(self):
+        status, body, _ = self.versions(self.by_number("123456789012"), resolved_scope=self.member_scope(), project="member-proj")
+        self.assertEqual((200, True), (status, body.get("apiDisabled")))
+
+    def test_the_number_comes_from_a_document_the_publisher_built(self):
+        # The scope publisher's own build of a member reached by number (a metrics
+        # scope naming 123456789012, which resolves to foo-project): the route reads
+        # its number from that document as written, not from a hand-built shape.
+        import test_scope_publisher as tsp
+
+        broker = tsp.FakeBroker(assets={}, scopes={"scope-project": ["123456789012"]}, names={"123456789012": "foo-project"})
+        with mock.patch.object(tsp.rec, "COMMAND_RUNNER", broker):
+            document = scope_publisher.build_document(tsp._scope(metricsScopes=["scope-project"]), tsp.MANAGEMENT, None)
+        self.assertEqual({"123456789012": "foo-project"}, document.get(scope_publisher.DOC_NUMBERS), "setup: the publisher records the number")
+        self.assertNotIn(scope_publisher.ROW_NUMBER, document["projects"][0], "setup: the publisher's rows carry no number")
+        scope = {"data": {"resolved-scope.json": json.dumps(document)}}
+        status, body, _ = self.versions(self.by_number("123456789012"), resolved_scope=scope, project="foo-project")
+        self.assertEqual((200, True), (status, body.get("apiDisabled")))
+
+    def test_a_project_the_numbers_map_gives_two_numbers_is_not_matched(self):
+        scope = self.member_scope(numbers={"123456789012": "member-proj", "210987654321": "member-proj"})
+        for number in ("123456789012", "210987654321"):
+            with self.subTest(number=number):
+                status, _, _ = self.versions(self.by_number(number), resolved_scope=scope, project="member-proj")
+                self.assertEqual(502, status)
+
+    def test_the_numbers_map_inverts_to_one_number_per_project(self):
+        self.assertEqual({"a-proj": "1"}, cp.upgrade_readiness_watch_numbers({"1": "a-proj", "2": "b-proj", "3": "b-proj"}))
+        self.assertEqual({}, cp.upgrade_readiness_watch_numbers({"12x": "a-proj", "4": "", "5": 7}))
+        for raw in (None, [], "numbers"):
+            with self.subTest(raw=raw):
+                self.assertEqual({}, cp.upgrade_readiness_watch_numbers(raw))
+
+    def test_a_number_the_scope_gives_the_management_project_is_not_used(self):
+        # The publisher writes no row for the management project, so a number there
+        # is not one it vouches for: the refusal stays unread.
+        scope = self.member_scope(project=MANAGEMENT)
+        status, _, _ = self.versions(self.by_number("123456789012"), resolved_scope=scope)
+        self.assertEqual(502, status)
+
+    def test_every_other_failure_stays_unread(self):
+        document = {"v": 1, "state": "ok", "projects": [{"id": MANAGEMENT}], "excludedProjects": [], "numbers": {"123456789012": MANAGEMENT}}
+        scope = {"data": {"resolved-scope.json": json.dumps(document)}}
+        for name, refusal, resolved_scope in (
+            ("a number the broker doesn't hold", self.by_number("123456789012"), None),
+            ("another project's number (a quota project)", self.by_number("999999999999"), scope),
+            ("another project by id", self.BY_ID.replace(MANAGEMENT, "quota-proj"), None),
+            ("no disabled-API marker", f"ERROR: PERMISSION_DENIED: caller lacks container.clusters.list on project {MANAGEMENT}", None),
+            ("no output", "", None),
+            ("an id that has this one as a prefix", self.BY_ID.replace(f"project {MANAGEMENT} ", f"project {MANAGEMENT}-2 "), None),
+        ):
+            with self.subTest(case=name):
+                status, body, _ = self.versions(refusal, resolved_scope=resolved_scope)
+                self.assertEqual((502, {"error": cp.SA_ROLE_WATCH_READ_FAILED}), (status, body))
+        both = self.by_number("123456789012") + " also project 999999999999"
+        status, _, _ = self.versions(both, resolved_scope=self.member_scope(), project="member-proj")
+        self.assertEqual(502, status, "a refusal naming another number too isn't this project's alone")
+        status, body, executor = self.versions(self.BY_ID, timed_out=True)
+        self.assertEqual((502, {"error": cp.SA_ROLE_WATCH_READ_TIMED_OUT}), (status, body), "a timeout is a timeout")
+        self.assertIn(list(self.LISTING), [argv for argv, _ in executor.calls], "the timeout was the cluster list's")
+        status, body, _ = self.versions(self.BY_ID, truncated=True)
+        self.assertEqual((502, {"error": cp.SA_ROLE_WATCH_READ_FAILED}), (status, body), "a cut answer's refusal isn't read")
+        status, body, _ = self.versions(self.BY_ID, exit_code=cp.DRAINED_COMMAND_EXIT_CODE)
+        self.assertEqual((502, {"error": cp.SA_ROLE_WATCH_READ_FAILED}), (status, body), "a drained command's stderr is cut")
+
+    def test_a_hang_up_on_the_list_gets_no_answer(self):
+        rows = table()
+        del rows[self.LISTING]
+        executor = FakeExecutor(rows, refusals={self.LISTING: self.BY_ID})
+        executor.refusal_flags = {"abandoned": True}
+        handler, replies = handler_for(tick(), "GET", versions(MANAGEMENT), executor)
+        with mock.patch.dict(os.environ, {cp.PLATFORM_NAMESPACE_ENV: NAMESPACE}):
+            handler._handle_upgrade_readiness_watch()
+        self.assertEqual([], replies)
+
+    def test_the_reader_carries_the_refusal_and_never_answers_it(self):
+        def run(argv, bound):
+            return cp.ExecutionResult(exit_code=1, stdout="", stderr="the refusal", duration_ms=1, truncated=False, timed_out=False)
+
+        read = cp.helper_reader(run, lambda argv: True)
+        with self.assertRaises(cp.HelperReadFailed) as caught:
+            read(["gcloud", "x"])
+        self.assertEqual(("the refusal", cp.SA_ROLE_WATCH_READ_FAILED), (caught.exception.refusal, str(caught.exception)))
+
+
+# The claims that a tick of EachReadWritesTheAuditRecord carries beside the
+# ones of `tick`, and the task keys that its record then holds.
+AUDIT_TICK_CLAIMS = dict(task="task-7", jti="JTI7", tier="report")
+AUDIT_TICK_KEYS = {
+    "task": "task-7", "jti": "JTI7", "profile": "helpers", "tier": "report",
+    "trigger": "schedule/upgrade-readiness-watch", "triggerOrigin": "builtin",
+}
+
+
+class EachReadWritesTheAuditRecord(unittest.TestCase):
+    """Each exit of the handler writes the broker's tool-execution audit record, with the task keys of its credential (#6674)."""
+
+    def setUp(self):
+        # The record of an answered read is an info line, and the broker logs at that level (DEFAULT_LOG_LEVEL).
+        level = cp.LOGGER.level
+        cp.LOGGER.setLevel(logging.INFO)
+        self.addCleanup(cp.LOGGER.setLevel, level)
+        self.audits = audit_records(self)
+
+    def records(self, task, path, executor=None, ns=NAMESPACE, prepare=None):
+        """Serve one GET; its replies, and the message and the mapping of each audit record that it leaves."""
+        handler, replies = handler_for(task, "GET", path, executor)
+        if prepare is not None:
+            prepare(handler, replies)
+        del self.audits.pairs[:]
+        with mock.patch.dict(os.environ, {cp.PLATFORM_NAMESPACE_ENV: ns}):
+            handler._handle_upgrade_readiness_watch()
+        return replies, list(self.audits.pairs)
+
+    def record(self, task, path, executor=None, ns=NAMESPACE, prepare=None):
+        """Serve one GET; its replies, and the message and the mapping of the one audit record that it leaves."""
+        replies, pairs = self.records(task, path, executor, ns, prepare)
+        (message, audit), = pairs
+        self.assertEqual("tool_execution_audit", audit["event_type"])
+        self.assertEqual("upgrade-readiness-watch", audit["tool"])
+        self.assertTrue(audit["request_id"])
+        return replies, message, audit
+
+    def test_the_subcommand_words_are_of_the_routes_of_the_client(self):
+        # A read route with no word here would write `other` for an admitted read.
+        self.assertEqual(set(client.UPGRADE_READINESS_WATCH_ROUTES), set(cp.UPGRADE_READINESS_WATCH_AUDIT_SUBCOMMANDS))
+
+    def test_an_admitted_read_of_each_route_leaves_one_completed_record(self):
+        for path, word in ((PROJECTS, "projects"), (versions(MANAGEMENT), "versions")):
+            with self.subTest(path=path):
+                replies, message, audit = self.record(tick(**AUDIT_TICK_CLAIMS), path, FakeExecutor(table()))
+                self.assertEqual([200], [status for status, _ in replies])
+                self.assertEqual(("completed", word), (audit["status"], audit["subcommand"]))
+                self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+                self.assertEqual("p", audit["pod"])
+                self.assertNotIn("rule", audit)
+                # The record holds labels and keys of the credential: no word of the query, and no answer.
+                self.assertNotIn(MANAGEMENT, json.dumps(audit))
+                self.assertTrue(message.startswith("upgrade-readiness-watch read GET principal="), message)
+                self.assertTrue(message.endswith(f" status=completed path={path}"), message)
+
+    def test_the_gate_of_the_handler_leaves_a_blocked_record_with_its_rule(self):
+        for name, task, keys in (
+            ("the report credential of another script", tick(trigger={"script": "sa-role-watch"}, **AUDIT_TICK_CLAIMS), AUDIT_TICK_KEYS),
+            ("a task with a target", types.SimpleNamespace(report_only=False, profile="auditor", trigger=None, **AUDIT_TICK_CLAIMS),
+             {"task": "task-7", "jti": "JTI7", "profile": "auditor", "tier": "report"}),
+            ("no task", None, {}),
+        ):
+            with self.subTest(caller=name):
+                executor = FakeExecutor(table())
+                replies, _, audit = self.record(task, PROJECTS, executor)
+                self.assertEqual([403], [status for status, _ in replies])
+                self.assertEqual(
+                    ("blocked", "projects", cp.RULE_UPGRADE_READINESS_WATCH_ROUTE),
+                    (audit["status"], audit["subcommand"], audit["rule"]),
+                )
+                self.assertEqual(keys, task_keys_of(audit))
+                self.assertEqual([], executor.calls)
+
+    def test_a_path_that_is_no_route_has_the_label_other(self):
+        # Each word of the path here has a letter that no request id holds.
+        replies, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), f"{cp.UPGRADE_READINESS_WATCH_PREFIX}no-such-read?project=zq-probe")
+        self.assertEqual([403], [status for status, _ in replies])
+        self.assertEqual(("blocked", "other"), (audit["status"], audit["subcommand"]))
+        self.assertNotIn("no-such-read", json.dumps(audit))
+        self.assertNotIn("zq-probe", json.dumps(audit))
+
+    def test_a_project_outside_the_derived_set_leaves_a_blocked_record_with_its_rule(self):
+        executor = FakeExecutor(table(clusters={MANAGEMENT: [cluster()], "other-proj": [cluster()]}))
+        replies, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), versions("other-proj"), executor)
+        self.assertEqual([403], [status for status, _ in replies])
+        self.assertEqual(
+            ("blocked", "versions", cp.RULE_UPGRADE_READINESS_WATCH_PROJECT),
+            (audit["status"], audit["subcommand"], audit["rule"]),
+        )
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+        self.assertNotIn("other-proj", json.dumps(audit))
+
+    def test_the_line_ends_with_the_whole_target_of_the_longest_project(self):
+        # The longest id that the route's pattern takes: the line of a refusal names the project that was refused.
+        target = versions(f"{'a' * 63}:{'b' * 63}")
+        replies, message, audit = self.record(tick(**AUDIT_TICK_CLAIMS), target, FakeExecutor(table()))
+        self.assertEqual([403], [status for status, _ in replies])
+        self.assertEqual(cp.RULE_UPGRADE_READINESS_WATCH_PROJECT, audit["rule"])
+        self.assertTrue(message.endswith(f" status=blocked path={target}"), message)
+
+    def test_at_the_warning_level_a_refusal_and_a_failure_keep_the_record(self):
+        cp.LOGGER.setLevel(logging.WARNING)
+        _, _, audit = self.record(None, PROJECTS, FakeExecutor(table()))
+        self.assertEqual("blocked", audit["status"])
+        _, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), PROJECTS, FakeExecutor(table()), ns="")
+        self.assertEqual("failed", audit["status"])
+        # An answered read is an info line.
+        replies, pairs = self.records(tick(**AUDIT_TICK_CLAIMS), PROJECTS, FakeExecutor(table()))
+        self.assertEqual(([200], []), ([status for status, _ in replies], pairs))
+
+    def test_a_failed_read_leaves_a_failed_record_with_no_text_of_the_failure(self):
+        leak = "token ya29.leaked-from-stderr"
+        executor = FakeExecutor({AGENT_ARGV: {"items": [platform_agent()]}, RESOLVED_ARGV: None}, stderr=leak)
+        replies, message, audit = self.record(tick(**AUDIT_TICK_CLAIMS), versions(MANAGEMENT), executor)
+        self.assertEqual([502], [status for status, _ in replies])
+        self.assertEqual(("failed", "versions"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+        self.assertNotIn("ya29", json.dumps(audit) + message)
+
+        class Raises:
+            def execute_helper_read(self, argv, bound, caller=None):
+                raise RuntimeError("kubectl said: " + leak)
+
+        replies, message, audit = self.record(tick(**AUDIT_TICK_CLAIMS), PROJECTS, Raises())
+        self.assertEqual([502], [status for status, _ in replies])
+        self.assertEqual(("failed", "projects"), (audit["status"], audit["subcommand"]))
+        self.assertNotIn("ya29", json.dumps(audit) + message)
+
+        # A failure that is no failed read of the reader: the handler's last branch.
+        with mock.patch.object(cp, "upgrade_readiness_watch_answer", side_effect=RuntimeError("the answer said: " + leak)):
+            replies, message, audit = self.record(tick(**AUDIT_TICK_CLAIMS), PROJECTS, FakeExecutor(table()))
+        self.assertEqual([(502, {"error": cp.SA_ROLE_WATCH_READ_FAILED})], replies)
+        self.assertEqual(("failed", "projects"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+        self.assertNotIn("ya29", json.dumps(audit) + message)
+
+    def test_no_namespace_leaves_a_failed_record(self):
+        replies, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), PROJECTS, FakeExecutor(table()), ns="")
+        self.assertEqual([503], [status for status, _ in replies])
+        self.assertEqual(("failed", "projects"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+
+    def test_a_refused_slot_leaves_a_busy_record(self):
+        def refuse(handler, replies):
+            handler.metrics = types.SimpleNamespace(record_refusal=lambda bound, klass: None)
+            handler._json = lambda status, body, headers=None: replies.append((int(status), body))
+
+            def refused(klass=cp.CLASS_INTERACTIVE, charge=None):
+                raise cp.CommandSlotUnavailable("queued too long", bound=cp.ADMISSION_BOUND_OTHER, klass=cp.CLASS_BACKGROUND)
+
+            handler._request_slot = refused
+
+        executor = FakeExecutor(table())
+        replies, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), PROJECTS, executor, prepare=refuse)
+        self.assertEqual([503], [status for status, _ in replies])
+        self.assertEqual(("busy", "projects"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+        self.assertEqual([], executor.calls)
+
+    def test_a_caller_that_hung_up_leaves_an_abandoned_record_and_no_answer(self):
+        class HangsUpOnConfigs(FakeExecutor):
+            def execute_helper_read(self, argv, bound, caller=None):
+                result = super().execute_helper_read(argv, bound, caller)
+                if argv[2] == "get-server-config":
+                    return cp.ExecutionResult(exit_code=-9, stdout="", stderr="", duration_ms=1, truncated=False, timed_out=False, abandoned=True)
+                return result
+
+        replies, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), versions(MANAGEMENT), HangsUpOnConfigs(table()))
+        self.assertEqual([], replies)
+        self.assertEqual(("abandoned", "versions"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
 
 
 if __name__ == "__main__":

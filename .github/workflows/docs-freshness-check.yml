@@ -26,19 +26,18 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          # The merge commit and its first parent, the base it merges onto:
+          # the diff between them is exactly this pull request's change.
+          fetch-depth: 2
+          persist-credentials: false
 
       - name: Verify Code and Documentation Coverage
-        env:
-          BASE_REF: ${{ github.base_ref }}
         run: |
-          git fetch origin "$BASE_REF"
-
           # Identify modified code files (excluding documentation and metadata)
-          mapfile -t CODE_FILES < <(git diff --name-only --diff-filter=d "origin/$BASE_REF...HEAD" | grep -E '^(k8s-operator/|agents/|deploy/|scripts/|examples/|tests/)' | grep -v -E '\.md$' || true)
+          mapfile -t CODE_FILES < <(git diff --name-only --diff-filter=d HEAD^1 HEAD | grep -E '^(k8s-operator/|agents/|deploy/|scripts/|examples/|tests/)' | grep -v -E '\.md$' || true)
 
           # Identify modified documentation files
-          mapfile -t DOC_FILES < <(git diff --name-only --diff-filter=d "origin/$BASE_REF...HEAD" | grep -E '(\.md$|^docs/)' || true)
+          mapfile -t DOC_FILES < <(git diff --name-only --diff-filter=d HEAD^1 HEAD | grep -E '(\.md$|^docs/)' || true)
 
           echo "## Documentation Freshness Assessment" >> "$GITHUB_STEP_SUMMARY"
 

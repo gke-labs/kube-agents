@@ -43,6 +43,10 @@ readonly USAGE_EXIT=2
 # Each loop spins while its parent, the script, is alive, so a script killed outright
 # (SIGKILL, the OOM killer) does not leave loops burning; kill -0 is a builtin, no fork.
 readonly BUSY_LOOP='while kill -0 "$PPID" 2>/dev/null; do :; done'
+# What ends a busy loop. A loop holds nothing to clean up, and a TERM that lands in the
+# instant between bash's fork of a loop and its exec can be lost: the loop then spins
+# on and the script waits on it forever. KILL cannot be lost.
+readonly STOP_LOAD_SIGNAL="KILL"
 # What the script exits with when a signal stops it, as a shell would.
 readonly SIGHUP_EXIT=129
 readonly SIGINT_EXIT=130
@@ -171,7 +175,7 @@ echo "logs: $log_dir" >&2
 load_pids=()
 stop_load() {
   if [ ${#load_pids[@]} -gt 0 ]; then
-    kill "${load_pids[@]}" 2>/dev/null || true
+    kill "-$STOP_LOAD_SIGNAL" "${load_pids[@]}" 2>/dev/null || true
     wait "${load_pids[@]}" 2>/dev/null || true
   fi
 }

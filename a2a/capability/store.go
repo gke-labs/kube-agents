@@ -312,7 +312,7 @@ func (m *Minter) Write(ctx context.Context, key string, e Entry) (Ref, error) {
 // profile task's child takes its parent's (read under an unattended parent).
 // The scope is the install namespace, or the task's target cluster when the
 // task names one. A schedule's task is minted by mintTriggerGrant
-// (a2a/gateway/trigger_ingress.go) at the unattended tier, on the same
+// (a2a/gateway/trigger_ingress.go) at the profile's unattended-mode tier, on the same
 // route scope, and names no run claims.
 // With the gateway's default-off A2A_MINT_RUN_CLAIMS set, a person's profile
 // root may also name its requester and, on the turn's own root, the

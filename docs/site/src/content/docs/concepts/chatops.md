@@ -494,17 +494,17 @@ Besides [`/session`](#session), a bare [`/feedback`](#feedback) and [`/feedback 
 
   Nothing the stopped task writes after the stop reaches the conversation: no note, question or answer. Its line closes at 🛑 instead of a separate `🛑 canceled` message. A task with no line of its own, such as a delegated task on Slack, which shows task status itself, posts one `🛑 canceled` so the conversation sees it end. If the session had handed the work to other agents, one `stop` stops every one of those tasks too, with the one reply; the conversation can hand off new work once they have all ended.
 
-  On Google Chat and Microsoft Teams the status line answers instead, as it does for the Stop button below: the gateway posts nothing, the line reads `🛑 cancel sent — the task ends when the executor confirms` with its button gone, and `🛑 **canceled**` when the executor confirms. A second `stop` changes the line to `🛑 cancel already sent — the task ends when the executor confirms`. A task with no status line keeps the posted replies below, as does a `stop` that the cards' stop answers (`A2A_CARD_STOP=true`, outside a conversation whose tasks go to a session worker).
+  On Google Chat and Microsoft Teams the status line answers instead, as it does for the Stop button below: the gateway posts nothing, the line reads `🛑 cancel sent — the task ends when the executor confirms` with its button gone, and `🛑 **canceled**` when the executor confirms. A second `stop` changes the line to `🛑 cancel already sent — the task ends when the executor confirms`. A task with no status line keeps the posted replies below, as does a `stop` that the cards' stop answers (`A2A_CARD_STOP=true`, outside a conversation whose tasks go to a `delegate` session or non-default agent).
 
   A second `stop` before the task ends gets `🛑 cancel already sent — the task ends when the executor confirms`. With nothing running in the conversation, `stop` gets `🤷 nothing is running`. In a conversation that has run a task, the reply adds that if the agent filed a card for it, that card keeps working until it finishes. A card outlives the turn that filed it, and by default `stop` cannot reach it.
 
-  On an install whose operator sets `A2A_CARD_STOP=true`, `stop` stops the cards instead, except in a conversation whose tasks go to a session worker (the `/session` route below, or after `delegate`), which keeps the card notice. It posts `🛑 stopping this conversation's cards…`, which becomes `🛑 stopped 2 cards: <title>, <title>` naming up to five cards, with a note for anything it could not promise, such as cards that had already finished or a card that may still start. `CARD_STOP_ENABLED=true` in `install.env`, or the chart's `operator.cardStop.enabled`, sets it.
+  On an install whose operator sets `A2A_CARD_STOP=true`, `stop` stops the cards instead. On a session-routed conversation, it forwards the stop to the platform bridge for any cards filed under that conversation. A conversation whose tasks go to a `delegate` session or non-default agent keeps the card notice. It posts `🛑 stopping this conversation's cards…`, which becomes `🛑 stopped 2 cards: <title>, <title>` naming up to five cards, with a note for anything it could not promise, such as cards that had already finished or a card that may still start. `CARD_STOP_ENABLED=true` in `install.env`, or the chart's `operator.cardStop.enabled`, sets it.
 
   With no card open it answers `🤷 nothing is running`, or `🤷 no card was open in this conversation` if you've asked something new in the meantime. Card titles are shown as plain text, so a title can't mention anyone or add a link; dots and colons in a title show as look-alikes, so a URL in it isn't clickable.
 
   With a task running, the cards are stopped right after the cancel. A second `stop` while the cards are being stopped gets `🛑 already stopping this conversation's cards — the answer comes when the executor confirms`. Once the first stop finishes the gateway checks once more for cards filed since, saying nothing unless it stops one.
 
-  It skips that check, and says why, if you've asked something new by then, if the conversation has moved to a session worker, or if card stopping has been turned off. If the cards can't be stopped, or the answer takes longer than 75 seconds, you get `⚠️ couldn't confirm that this conversation's cards stopped; if the agent filed a card for it, it may still be working`. In the console the page may also show the agent's own short summary of the stop beside this reply.
+  It skips that check, and says why, if you've asked something new by then, if the conversation has moved to a `delegate` session or non-default agent, or if card stopping has been turned off. If the cards can't be stopped, or the answer takes longer than 75 seconds, you get `⚠️ couldn't confirm that this conversation's cards stopped; if the agent filed a card for it, it may still be working`. In the console the page may also show the agent's own short summary of the stop beside this reply.
 
   A `stop` acts only on the conversation it is sent in, so on Slack or Google Chat send it in the task's thread: a new top-level message in a channel or a DM is a new conversation. A top-level `stop` in a Slack or Google Chat DM starts nothing and gets `🤷 nothing is running here — each question runs in its own thread, so reply in that question's thread`.
 
@@ -521,11 +521,11 @@ Besides [`/session`](#session), a bare [`/feedback`](#feedback) and [`/feedback 
   - `No tasks were running yet. I'm still answering your latest question.` when there was nothing to stop but a newer question of yours is running;
   - `I couldn't stop the work in this thread. Press Stop again.` when the stop could not be confirmed and another press can help, or `I couldn't stop the work in this thread.` when it can't.
 
-  Pressing it again while a stop is still running adds nothing, unless you had asked something new since, which it stops too. Without `A2A_CARD_STOP`, and in a conversation whose tasks go to a session worker, the button does exactly what typing `stop` does.
+  Pressing it again while a stop is still running adds nothing, unless you had asked something new since, which it stops too. Without `A2A_CARD_STOP`, and in a conversation whose tasks go to a `delegate` session or non-default agent, the button does exactly what typing `stop` does.
 
 - **The Stop button on Google Chat and Microsoft Teams.** The status line has a **Stop** button while the task runs. On Microsoft Teams the button is on the line's card, so an install with `adaptiveCards: false` has none; type `stop` there. A press sends the same cancel as `stop`, and the line itself answers, as for a typed `stop`: it reads `🛑 cancel sent — the task ends when the executor confirms` with the button gone, and `🛑 **canceled**` when the executor confirms. The press posts nothing else; a second press adds nothing.
 
-  A press the cards' stop answers (`A2A_CARD_STOP=true`, outside a conversation whose tasks go to a session worker) is a typed `stop` instead: its messages, the cards stopped, and the button gone at the line's next edit. A press on the line of a task that has ended cancels nothing: the line reads `ℹ️ this task has ended` when the gateway no longer knows the task, or `🛑 **canceled**` again when the gateway stopped it.
+  A press the cards' stop answers (`A2A_CARD_STOP=true`, outside a conversation whose tasks go to a `delegate` session or non-default agent) is a typed `stop` instead: its messages, the cards stopped, and the button gone at the line's next edit. A press on the line of a task that has ended cancels nothing: the line reads `ℹ️ this task has ended` when the gateway no longer knows the task, or `🛑 **canceled**` again when the gateway stopped it.
 
 - **A status question**, exactly one of `status`, `progress`, `any progress`, `any update`, `any updates`, `what is it doing`, `what's it doing`, `what are you doing`, `what's happening`, `what is happening`, `what's going on`, `what is going on`, `where are we`, `how's it going` or `how is it going`. With a task running, the gateway answers from the task's event stream without asking the agent: `🔎 task <id> is **working** (2m14s so far)`, the request it is working on, its state history, its latest progress note, and the line `(answered by stream replay — no live connection to the executor)`. A task with no events yet gets `📭 no events on the stream for this task yet`. With nothing running, a status question is an ordinary message and starts a task, except at the top level of a Slack or Google Chat DM, where it gets the same `nothing is running here` reply as `stop`. Any other wording, such as "how is the upgrade doing", is a follow-up, which the agent answers itself.
 
@@ -563,6 +563,8 @@ On Slack, start the message with the bot's mention, `@bot /session`, because Sla
 | `/new`            | On the session route, a prompt first: `🆕 start a fresh conversation here? it ends this conversation's session and its history`, with **Start fresh** and **Keep this conversation** buttons. Only the person who sent `/new` can answer it, by button or typed `yes` or `no`. Their yes ends the conversation's session pod and its history, and the prompt becomes `🆕 fresh conversation — the next message here starts with no history`. A conversation opted in with `/session` stays on the session route. Their no keeps the conversation (`↩️ kept this conversation; nothing changed`). It lapses after 5 minutes, and a message that starts a task sets it aside. `/reset` and `/hermes new` do the same. With a task still running: `⚠️ a task is still running — stop it first, then /new`. On Slack, send it as `@bot /new`. On the `platform` route the platform agent answers it. |
 
 If a task is already running on the `platform` route when you send `/session`, that task finishes there, and the message after it opens the first session pod; `/session <text>` sent then is not run, and the gateway says so. A message that starts with `delegate`, such as `delegate check the node pools`, sends that one task to a fresh session pod and leaves the conversation on the `platform` route.
+
+Unless [`spec.harness.memory.provider`](/operator/platformagent-crd/#specharnessmemory) is `none`, session turns recall saved notes across conversations. You can ask the agent to remember, list, or forget brief personal preferences. Personal notes are stored and recalled only in attributed direct messages, and shared team notes are read-only from session turns. Running `/new` clears conversation history without erasing saved memories.
 
 ### Answer feedback
 
@@ -812,7 +814,7 @@ A run publishes to one repository, the one with `role: gitops`. Only a run that 
 
 ### Daily alert ceiling
 
-Each cluster-event alert and each drift alert spends one unit of a daily budget. When a bucket is spent, the alert does not go to chat, and no triage turn starts. The budget is fleet-wide: one count serves all the clusters that the install watches. It resets at 00:00 UTC. A value of `0` removes the cap for that bucket.
+Each cluster-event alert, drift alert and ComputeClass stockout alert spends one unit of a daily budget. When a bucket is spent, the alert does not go to chat, and no triage turn starts. The budget is fleet-wide: one count serves all the clusters that the install watches. It resets at 00:00 UTC. A value of `0` removes the cap for that bucket.
 
 | Bucket        | What it counts                                            | Default | `install.env` key            |
 | ------------- | --------------------------------------------------------- | ------- | ---------------------------- |
@@ -820,6 +822,7 @@ Each cluster-event alert and each drift alert spends one unit of a daily budget.
 | `Warning`     | Warning cluster events                                    | `5`     | `ALERT_DAILY_LIMIT_WARNING`  |
 | `Info`        | Nothing today: the severity gate drops Info events        | `5`     | `ALERT_DAILY_LIMIT_INFO`     |
 | `GitOpsDrift` | Drift alerts for cluster changes that people make by hand | `20`    | `ALERT_DAILY_LIMIT_DRIFT`    |
+| `CCCStockout` | Nothing today: reserved for ComputeClass stockout alerts  | `5`     | —                            |
 
 [`agents/platform/docs/session_management.md`](https://github.com/gke-labs/kube-agents/blob/main/agents/platform/docs/session_management.md#daily-alert-ceiling) gives the reasons for these defaults and for each bucket.
 
@@ -852,6 +855,8 @@ Set a ceiling in one of these places:
 - The Terraform variable `alert_daily_limits` in `terraform/examples/full-install`, with the same keys.
 - An `ALERT_DAILY_LIMIT_*` entry in the `PlatformAgent` CR's `spec.deployment.env`, on an install that no chart manages.
 
+The `CCCStockout` ceiling cannot be changed through `install.env`, the chart, Terraform or `spec.deployment.env` on an operator-managed install yet, so those installs keep the default of 5.
+
 Each of the first three routes renders the keys that are set into `spec.deployment.env`. Helm replaces the full `spec.deployment.env` list on the CR at each apply that changes the list that the chart renders. This includes the apply that sets the first key, an apply that changes a value, and the apply that removes the last key. Entries that you added to the CR by hand are then lost. Before you set a key, move a ceiling to its key, and move another name to the chart value `platformAgent.deployment.env` (`extra_helm_values` on the Terraform install).
 
 A change to a ceiling restarts the agent pod and the credential-proxy pod. A re-tag with `upgrade.sh --upgrade-mode=operator` or `harness` to a release whose chart does not declare `alertDailyLimits` needs `--drop-undeclared-values`. The ceilings then go back to the defaults.
@@ -872,7 +877,7 @@ kubectl -n kubeagents-system exec deployment/platform-agent-gateway -c platform-
 
 Add `?day=YYYY-MM-DD` to the URL for an earlier day. The reply gives `limit`, `sent` and `suppressed` for each bucket that has a cap. `suppressed` counts each offer that the ceiling refused. The event watcher offers a refused workload again on its next sighting, so one workload can add many offers to `suppressed`. The event watcher also counts these refusals in the `k8s_event_watcher_events_quota_suppressed_total` metric.
 
-The daily recap has the line "N alerts from M workloads withheld by the daily ceiling and never reached chat". N counts each pod and reason one time, so it can be lower than `suppressed`. M counts the workloads that sent those alerts. The pods of one Deployment are one workload. N is one count for the `Critical` and `Warning` buckets together. The recap runs at 21:00 UTC on weekdays, and each recap covers the time since the previous recap. Thus the recap period is not the UTC day of `/v1/alert-quota`, and the Monday recap covers the weekend.
+The daily recap has the line "N alerts from M workloads withheld by the daily ceiling and never reached chat". N counts each pod and reason one time, so it can be lower than `suppressed`. M counts the workloads that sent those alerts. The pods of one Deployment are one workload. N is one count for the `Critical`, `Warning` and `CCCStockout` buckets together. The recap runs at 21:00 UTC on weekdays, and each recap covers the time since the previous recap. Thus the recap period is not the UTC day of `/v1/alert-quota`, and the Monday recap covers the weekend.
 
 Drift refusals never appear in the recap. The `GitOpsDrift` row of `/v1/alert-quota` and the session server log show them. The drift detector does not offer a refused record again, so that alert is lost from chat.
 

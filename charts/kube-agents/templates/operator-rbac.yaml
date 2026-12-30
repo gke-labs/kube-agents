@@ -70,6 +70,24 @@ rules:
   - apiGroups:
       - admissionregistration.k8s.io
     resourceNames:
+      - kube-agents-fleet-audit-shape
+    resources:
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+    verbs:
+      - get
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resourceNames:
+      - kube-agents-helpers-script-paths
+    resources:
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+    verbs:
+      - get
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resourceNames:
       - kube-agents-unattended-writes
     resources:
       - validatingadmissionpolicies
@@ -378,6 +396,7 @@ rules:
   - apiGroups:
       - ""
     resources:
+      - pods/eviction
       - podtemplates
     verbs:
       - create

@@ -324,27 +324,25 @@ class TestRedactText(unittest.TestCase):
 
     def test_text_cut_off_inside_an_escaped_string_stays_linear(self):
         # Output clipped mid-annotation: every `\"` used to start a scan to
-        # the end of the text.
-        started = time.monotonic()
-        AuditRedactor.redact_text('"' + '\\"' * 80000)
-        self.assertLess(time.monotonic() - started, 2.0)
+        # the end of the text. Linear in the text, timed against its quarter
+        # in CPU time (#10564).
+        text, quarter = wrapped('"', '\\"', 80000)
+        self.assertTrue(scales_linearly(AuditRedactor.redact_text, text, quarter=quarter), "not linear")
 
     def test_a_long_hyphenated_run_stays_linear(self):
         # The key/value name prefix used to rescan from every word boundary,
         # and the e-mail local part from every character: 20 KB took about
-        # 0.7 s, enough for a slow runner to overrun the bound.
-        started = time.monotonic()
-        AuditRedactor.redact_text("a-" * 10000 + "password=x")
-        self.assertLess(time.monotonic() - started, 2.0)
+        # 0.7 s, enough for a slow runner to overrun a bound in seconds
+        # (#10564), so it's timed against its quarter in CPU time.
+        text, quarter = wrapped("", "a-", 10000, "password=x")
+        self.assertTrue(scales_linearly(AuditRedactor.redact_text, text, quarter=quarter), "not linear")
 
     def test_a_long_run_of_local_part_characters_stays_linear(self):
         # A base64 blob or a long identifier: 80 KB of e-mail local-part
         # characters with no `@` after them. Only the e-mail pattern is slow on
         # it (about 6 s rescanning from every character); every other pattern
-        # finishes in milliseconds, so the bound is far from either outcome.
-        started = time.monotonic()
-        AuditRedactor.redact_text("a" * 80000)
-        self.assertLess(time.monotonic() - started, 2.0)
+        # finishes in milliseconds. Timed against its quarter in CPU time (#10564).
+        self.assertTrue(scales_linearly(AuditRedactor.redact_text, "a" * 80000), "not linear")
 
     def test_env_block_scalar_value_is_masked_and_stays_a_block(self):
         manifest = (
@@ -372,14 +370,13 @@ class TestRedactText(unittest.TestCase):
 
     def test_a_long_run_of_spaces_in_an_env_value_stays_linear(self):
         # The value capture used to rescan the run once per character: 64 KB
-        # took about nine seconds. The bound is loose on purpose.
-        for text in (
-            "- name: A\n  value: x" + " " * 65536 + "y\n",
-            "- value: x" + " " * 65536 + "y\n  name: A\n",
+        # took about nine seconds. Timed against its quarter in CPU time (#10564).
+        for text, quarter in (
+            wrapped("- name: A\n  value: x", " ", 65536, "y\n"),
+            wrapped("- value: x", " ", 65536, "y\n  name: A\n"),
         ):
-            started = time.monotonic()
-            AuditRedactor.redact_text(text)
-            self.assertLess(time.monotonic() - started, 2.0)
+            with self.subTest(text=text[:12]):
+                self.assertTrue(scales_linearly(AuditRedactor.redact_text, text, quarter=quarter), "not linear")
 
     def test_env_value_from_a_secret_ref_is_left_alone(self):
         manifest = (
@@ -743,17 +740,16 @@ class TestWrappedToken(unittest.TestCase):
         # break after the head backtracked through the rest of the text from
         # each one.
         # And heads glued into one run that wraps at its end.
-        for text in (
-            "sk-proj-AAAA " * 400_000,
-            "xoxb-AAAAAAAAAAAA-\nB " * 200_000,
-            "eyJA." * 800_000 + "-\nNOTATOKEN0\n",
-            "AIza-" * 800_000 + "\nNOTATOKEN0\n",
+        for text, quarter in (
+            wrapped("", "sk-proj-AAAA ", 400_000),
+            wrapped("", "xoxb-AAAAAAAAAAAA-\nB ", 200_000),
+            wrapped("", "eyJA.", 800_000, "-\nNOTATOKEN0\n"),
+            wrapped("", "AIza-", 800_000, "\nNOTATOKEN0\n"),
         ):
             with self.subTest(text=text[:24]):
-                started = time.monotonic()
-                AuditRedactor._redact_wrapped_tokens(text)
-                # Well under a second on a laptop; room left for a loaded runner.
-                self.assertLess(time.monotonic() - started, 4.0)
+                self.assertTrue(
+                    scales_linearly(AuditRedactor._redact_wrapped_tokens, text, quarter=quarter), "not linear"
+                )
 
     def test_a_token_wrapped_across_more_lines_goes_whole(self):
         # Each line but the last ends in a joiner and is one run alone on its
@@ -807,15 +803,16 @@ class TestWrappedToken(unittest.TestCase):
         self.assertEqual(f"v {self.MARK}\nnext line\n", AuditRedactor.redact_text(text))
 
     def test_a_token_wrapped_across_many_lines_is_read_in_linear_time(self):
-        for text in (
-            f"v {self.HEAD}\n" + "AAAA-\n" * 400_000 + "END0\n",
-            (f"v {self.HEAD}\n" + "AAAA-\n" * 1_000 + "END0\n") * 400,
+        block = f"v {self.HEAD}\n" + "AAAA-\n" * 1_000 + "END0\n"
+        for text, quarter in (
+            wrapped(f"v {self.HEAD}\n", "AAAA-\n", 400_000, "END0\n"),
+            (block * 400, block * 100),
         ):
             with self.subTest(size=len(text)):
-                started = time.monotonic()
-                out = AuditRedactor._redact_wrapped_tokens(text)
-                self.assertLess(time.monotonic() - started, 4.0)
-                self.assertNotIn("AAAA", out)
+                self.assertTrue(
+                    scales_linearly(AuditRedactor._redact_wrapped_tokens, text, quarter=quarter), "not linear"
+                )
+                self.assertNotIn("AAAA", AuditRedactor._redact_wrapped_tokens(text))
 
     def test_a_head_ending_in_a_letter_or_digit_keeps_the_next_line(self):
         text = f"xoxb-SYNTHETIC-WHOLE-VALUE0\n{self.HEAD}\n{self.REST}\n"

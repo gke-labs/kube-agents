@@ -126,134 +126,277 @@ _DESTROY_INTERPOLATIONS = {
 }
 
 # Records every call to $CALLS, tagging the in-pod Python by what it reads, and
-# keeps scenario state as files under $STATE. The leader pod is listed second so
-# that a check of the first pod alone reads idle. Without the Running filter the
-# listing also returns an evicted pod whose exec fails.
-_KUBECTL_STUB = r'''#!/usr/bin/env python3
-import os, pathlib, signal, sys
+# keeps scenario state as files under $STATE. Written in pure bash builtins (no
+# external forks or per-call Python startup) because ceiling tests spawn kubectl
+# hundreds of times. The leader pod is listed second so that a check of the
+# first pod alone reads idle. Without the Running filter the listing also
+# returns an evicted pod whose exec fails.
+_KUBECTL_STUB = r'''#!/bin/bash
+set -euo pipefail
 
-argv = sys.argv[1:]
-state = pathlib.Path(os.environ["STATE"])
-line = " ".join(argv)
+readonly EXEC_ERR='error: unable to upgrade connection: container not found'
+readonly SANDBOX_LIST_ERR='error: You must be logged in to the server (Unauthorized)'
+readonly GW_SELECTOR='app=gw'
+readonly SANDBOX_SELECTOR='app=platform-agent-shell'
+readonly RUNNING_SELECTOR='--field-selector=status.phase=Running'
+readonly GW_FOLLOWER='pod/gw-follower'
+readonly GW_LEADER='pod/gw-leader'
+readonly GW_EVICTED='pod/gw-evicted'
+readonly SANDBOX_POD='pod/platform-agent-shell-0'
+readonly CAP_FILE='/opt/data/.first_run_cluster_cards'
+readonly CAP_MARK='/opt/data/.first_run_cluster_cards.bench'
+readonly INVENTORY_MD='/opt/data/INVENTORY.md'
+readonly SCAN_FILED_MARKER='/opt/data/.bootstrap_scan_filed'
+readonly PRIORITIZE_KEY='bootstrap-inventory-prioritize'
+readonly UNCAP_UNMARK_SCRIPT='rm -f "$1" && rm -f "$2"'
+readonly SWEEP_ID_PATTERN='task_id[[:space:]]*='
+readonly RESTORE_PATTERN='task_id=$1'
+readonly GATE_DONE_FILE='gate_done'
+readonly DEFAULT_STEP_1_STATE='clear'
+readonly DEFAULT_OLD_ID='t_old'
+readonly DEFAULT_CAP_STATE='none'
+readonly DEFAULT_HANDOFF_STATES='1 1 0'
+readonly DEFAULT_RACED_CARD='t_raced'
+readonly NEW_SWEEP_CARD='t_new'
+readonly SPACE_IFS=' '
+readonly DEFAULT_IFS=$' \t\n'
 
+IFS="$SPACE_IFS"
+line="$*"
+IFS="$DEFAULT_IFS"
+line="${line//$'\n'/ }"
 
-def bump(name):
-    path = state / name
-    n = int(path.read_text()) if path.exists() else 0
-    path.write_text(str(n + 1))
-    return n
+bumped=0
+bump() {
+  local path="$STATE/$1"
+  local n=0
+  if [[ -f "$path" ]]; then
+    IFS= read -r n < "$path" || true
+    n="${n:-0}"
+  fi
+  printf '%s\n' "$((n + 1))" > "$path"
+  bumped="$n"
+}
 
+record() {
+  local tag="${1-}"
+  if [[ -n "$tag" ]]; then
+    printf 'kubectl %s [%s]\n' "$line" "${tag//$'\n'/ }" >> "$CALLS"
+  else
+    printf 'kubectl %s\n' "$line" >> "$CALLS"
+  fi
+}
 
-def record(tag=""):
-    with open(os.environ["CALLS"], "a") as fh:
-        fh.write(("kubectl " + line + (" [" + tag + "]" if tag else "")).replace("\n", " ") + "\n")
+fail_exec() {
+  printf '%s\n' "$EXEC_ERR" >&2
+  exit 1
+}
 
+has_arg() {
+  local needle="$1"
+  shift
+  local arg
+  for arg in "$@"; do
+    [[ "$arg" == "$needle" ]] && return 0
+  done
+  return 1
+}
 
-if argv[:1] == ["get"]:
-    record()
-    if argv[1] == "deployment":
-        print("app=gw,")
-    elif "app=gw" in argv and os.environ.get("NO_PODS") != "1":
-        print("pod/gw-follower\npod/gw-leader")
-        if "--field-selector=status.phase=Running" not in argv:
-            print("pod/gw-evicted")
-    elif "app=platform-agent-shell" in argv:
-        if os.environ.get("SANDBOX_LIST_FAIL") == "1":
-            sys.stderr.write("error: You must be logged in to the server (Unauthorized)\n")
-            sys.exit(1)
-        print("pod/platform-agent-shell-0")
-    sys.exit(0)
+word_in_list() {
+  local needle="$1"
+  local list="${2//[$'\t\r\n']/ }"
+  [[ -n "$needle" && "$needle" != *[$' \t\r\n']* && " $list " == *" $needle "* ]]
+}
 
-cmd = argv[argv.index("--") + 1 :]
-target = next(a for a in argv if a.startswith(("deployment/", "pod/")))
-script = cmd[2] if cmd[:2] == ["sh", "-c"] else ""
-stdin = sys.stdin.read() if cmd[1:2] == ["-"] else ""
+if [[ "${1-}" == "get" ]]; then
+  record
+  if [[ "${2-}" == "deployment" ]]; then
+    printf '%s,\n' "$GW_SELECTOR"
+  elif has_arg "$GW_SELECTOR" "$@" && [[ "${NO_PODS-}" != "1" ]]; then
+    printf '%s\n%s\n' "$GW_FOLLOWER" "$GW_LEADER"
+    if ! has_arg "$RUNNING_SELECTOR" "$@"; then
+      printf '%s\n' "$GW_EVICTED"
+    fi
+  elif has_arg "$SANDBOX_SELECTOR" "$@"; then
+    if [[ "${SANDBOX_LIST_FAIL-}" == "1" ]]; then
+      printf '%s\n' "$SANDBOX_LIST_ERR" >&2
+      exit 1
+    fi
+    printf '%s\n' "$SANDBOX_POD"
+  fi
+  exit 0
+fi
 
-if ".user_aligned" in stdin:
-    record("state")
-    print(os.environ.get("STEP_1_STATE", "clear"))
-elif ".bootstrap_scan_filed" in stdin:
-    record("old_id")
-    old_id = os.environ.get("OLD_ID", "t_old")
-    if old_id == "fail":
-        sys.stderr.write("error: unable to upgrade connection: container not found\n")
-        sys.exit(1)
-    print(old_id)
-elif "task_id[[:space:]]*=" in script:
-    record("sweep_id")
-    if os.environ.get("GATE_FILES") == "1" and bump("sweep_reads") >= 1:
-        print("t_new")
-elif "task_id=$1" in script:
-    record("restore")
-    if bump("restores") < int(os.environ.get("RESTORE_FAILS", "0")):
-        sys.stderr.write("error: unable to upgrade connection: container not found\n")
-        sys.exit(1)
-    if os.environ.get("SIGNAL_ON_RESTORE"):
-        os.kill(os.getppid(), getattr(signal, "SIG" + os.environ["SIGNAL_ON_RESTORE"]))
-elif script == 'rm -f "$1" && rm -f "$2"':
-    # The trap's, the destroy's and step 2's removal of a bench cap: one exec,
-    # the cap and then the sentinel, so the sentinel outlives a failed cap rm.
-    record("uncap+unmark")
-    if os.environ.get("UNCAP_FAIL") == "1":
-        sys.stderr.write("error: unable to upgrade connection: container not found\n")
-        sys.exit(1)
-elif "/opt/data/.first_run_cluster_cards.bench" in cmd:
-    if "echo bench" in script:
-        record("cap_state")
-        answer = os.environ.get("CAP_STATE", "none")
-        if answer == "fail":
-            sys.stderr.write("error: unable to upgrade connection: container not found\n")
-            sys.exit(1)
-        print(answer)
-    else:
-        record("unmark" if "rm" in cmd else "mark")
-elif "/opt/data/.first_run_cluster_cards" in cmd:
-    record("uncap" if "rm" in cmd else "cap")
-    if os.environ.get("UNCAP_FAIL" if "rm" in cmd else "CAP_FAIL") == "1":
-        sys.stderr.write("error: unable to upgrade connection: container not found\n")
-        sys.exit(1)
-elif "rm" in cmd and "/opt/data/.bootstrap_scan_filed" in cmd:
-    record("rearm")
-elif ("rm" in cmd or script.startswith("rm -f ")) and "/opt/data/INVENTORY.md" in " ".join(cmd):
-    # The agent pod's rm is a bare argv; the sandbox's is `sh -c "rm -f <files> && rm -rf <dir>"`,
-    # the files and the collector's sweep directory in one exec.
-    record("clear " + target)
-    if os.environ.get("INVENTORY_RM_FAIL") == target:
-        sys.stderr.write("error: unable to upgrade connection: container not found\n")
-        sys.exit(1)
-elif "archive" in cmd:
-    record("archive")
-    if cmd[-1] in os.environ.get("ARCHIVE_FAIL", "").split():
-        sys.stderr.write("error: unable to upgrade connection: container not found\n")
-        sys.exit(1)
-elif "/proc" in stdin:
-    record("gate " + target)
-    if target == "pod/gw-evicted":
-        sys.exit(1)
-    busy = int(os.environ.get("GATE_BUSY_CHECKS", "0"))
-    if target == "pod/gw-leader" and bump("leader_checks") < busy:
-        print("running")
-    else:
-        if target == "pod/gw-leader":
-            (state / "gate_done").touch()
-        print("idle")
-elif "bootstrap-inventory-prioritize" in cmd:
-    record("handoff_state")
-    states = os.environ.get("HANDOFF_STATES", "1 1 0").split(";")
-    answer = states[min(bump("handoff_state"), len(states) - 1)]
-    if answer == "fail":
-        sys.stderr.write("error: unable to upgrade connection: container not found\n")
-        sys.exit(1)
-    print(answer)
-elif "idempotency_key LIKE" in stdin:
-    record("open_cards")
-    if str(bump("listings") + 1) in os.environ.get("FAILED_LISTINGS", "").split():
-        sys.stderr.write("error: unable to upgrade connection: container not found\n")
-        sys.exit(1)
-    raced = os.environ.get("RACE") == "1" and (state / "gate_done").exists()
-    print(os.environ.get("OPEN_CARDS", "t_raced" if raced else ""))
-else:
-    record()
+target=""
+found_sep=0
+cmd=()
+for arg in "$@"; do
+  if [[ -z "$target" && ( "$arg" == deployment/* || "$arg" == pod/* ) ]]; then
+    target="$arg"
+  fi
+  if (( found_sep )); then
+    cmd+=("$arg")
+  elif [[ "$arg" == "--" ]]; then
+    found_sep=1
+  fi
+done
+if (( ! found_sep )) || [[ -z "$target" ]]; then
+  printf 'kubectl stub: missing -- or target in: %s\n' "$line" >&2
+  exit 1
+fi
+
+cmd0=""
+cmd1=""
+cmd2=""
+cmd_last=""
+if (( ${#cmd[@]} >= 1 )); then
+  cmd0="${cmd[0]}"
+  cmd_last="${cmd[${#cmd[@]}-1]}"
+fi
+if (( ${#cmd[@]} >= 2 )); then
+  cmd1="${cmd[1]}"
+fi
+if (( ${#cmd[@]} >= 3 )); then
+  cmd2="${cmd[2]}"
+fi
+
+script=""
+if [[ "$cmd0" == "sh" && "$cmd1" == "-c" ]]; then
+  script="$cmd2"
+fi
+
+stdin=""
+if [[ "$cmd1" == "-" ]]; then
+  IFS= read -r -d '' stdin || true
+fi
+
+IFS="$SPACE_IFS"
+cmd_line="${cmd[*]+"${cmd[*]}"}"
+IFS="$DEFAULT_IFS"
+
+if [[ "$stdin" == *".user_aligned"* ]]; then
+  record "state"
+  printf '%s\n' "${STEP_1_STATE-$DEFAULT_STEP_1_STATE}"
+elif [[ "$stdin" == *".bootstrap_scan_filed"* ]]; then
+  record "old_id"
+  old_id="${OLD_ID-$DEFAULT_OLD_ID}"
+  if [[ "$old_id" == "fail" ]]; then
+    fail_exec
+  fi
+  printf '%s\n' "$old_id"
+elif [[ "$script" == *"$SWEEP_ID_PATTERN"* ]]; then
+  record "sweep_id"
+  if [[ "${GATE_FILES-}" == "1" ]]; then
+    bump "sweep_reads"
+    if (( bumped >= 1 )); then
+      printf '%s\n' "$NEW_SWEEP_CARD"
+    fi
+  fi
+elif [[ "$script" == *"$RESTORE_PATTERN"* ]]; then
+  record "restore"
+  bump "restores"
+  restore_fails="${RESTORE_FAILS-0}"
+  if (( bumped < restore_fails )); then
+    fail_exec
+  fi
+  if [[ -n "${SIGNAL_ON_RESTORE-}" ]]; then
+    kill -s "$SIGNAL_ON_RESTORE" "$PPID"
+  fi
+elif [[ "$script" == "$UNCAP_UNMARK_SCRIPT" ]]; then
+  # The trap's, the destroy's and step 2's removal of a bench cap: one exec,
+  # the cap and then the sentinel, so the sentinel outlives a failed cap rm.
+  record "uncap+unmark"
+  if [[ "${UNCAP_FAIL-}" == "1" ]]; then
+    fail_exec
+  fi
+elif has_arg "$CAP_MARK" ${cmd[@]+"${cmd[@]}"}; then
+  if [[ "$script" == *"echo bench"* ]]; then
+    record "cap_state"
+    answer="${CAP_STATE-$DEFAULT_CAP_STATE}"
+    if [[ "$answer" == "fail" ]]; then
+      fail_exec
+    fi
+    printf '%s\n' "$answer"
+  elif has_arg "rm" ${cmd[@]+"${cmd[@]}"}; then
+    record "unmark"
+  else
+    record "mark"
+  fi
+elif has_arg "$CAP_FILE" ${cmd[@]+"${cmd[@]}"}; then
+  if has_arg "rm" ${cmd[@]+"${cmd[@]}"}; then
+    record "uncap"
+    if [[ "${UNCAP_FAIL-}" == "1" ]]; then
+      fail_exec
+    fi
+  else
+    record "cap"
+    if [[ "${CAP_FAIL-}" == "1" ]]; then
+      fail_exec
+    fi
+  fi
+elif has_arg "rm" ${cmd[@]+"${cmd[@]}"} && has_arg "$SCAN_FILED_MARKER" ${cmd[@]+"${cmd[@]}"}; then
+  record "rearm"
+elif { has_arg "rm" ${cmd[@]+"${cmd[@]}"} || [[ "$script" == "rm -f "* ]]; } && [[ "$cmd_line" == *"$INVENTORY_MD"* ]]; then
+  # The agent pod's rm is a bare argv; the sandbox's is `sh -c "rm -f <files> && rm -rf <dir>"`,
+  # the files and the collector's sweep directory in one exec.
+  record "clear $target"
+  if [[ "${INVENTORY_RM_FAIL-}" == "$target" ]]; then
+    fail_exec
+  fi
+elif has_arg "archive" ${cmd[@]+"${cmd[@]}"}; then
+  record "archive"
+  if word_in_list "$cmd_last" "${ARCHIVE_FAIL-}"; then
+    fail_exec
+  fi
+elif [[ "$stdin" == *"/proc"* ]]; then
+  record "gate $target"
+  if [[ "$target" == "$GW_EVICTED" ]]; then
+    exit 1
+  fi
+  busy="${GATE_BUSY_CHECKS-0}"
+  if [[ "$target" == "$GW_LEADER" ]]; then
+    bump "leader_checks"
+    if (( bumped < busy )); then
+      printf 'running\n'
+      exit 0
+    fi
+    : > "$STATE/$GATE_DONE_FILE"
+  fi
+  printf 'idle\n'
+elif has_arg "$PRIORITIZE_KEY" ${cmd[@]+"${cmd[@]}"}; then
+  record "handoff_state"
+  rest="${HANDOFF_STATES-$DEFAULT_HANDOFF_STATES}"
+  states=()
+  while [[ "$rest" == *";"* ]]; do
+    states+=("${rest%%;*}")
+    rest="${rest#*;}"
+  done
+  states+=("$rest")
+  bump "handoff_state"
+  idx="$bumped"
+  last_idx=$(( ${#states[@]} - 1 ))
+  if (( idx > last_idx )); then
+    idx="$last_idx"
+  fi
+  answer="${states[$idx]}"
+  if [[ "$answer" == "fail" ]]; then
+    fail_exec
+  fi
+  printf '%s\n' "$answer"
+elif [[ "$stdin" == *"idempotency_key LIKE"* ]]; then
+  record "open_cards"
+  bump "listings"
+  if word_in_list "$((bumped + 1))" "${FAILED_LISTINGS-}"; then
+    fail_exec
+  fi
+  default_open=""
+  if [[ "${RACE-}" == "1" && -e "$STATE/$GATE_DONE_FILE" ]]; then
+    default_open="$DEFAULT_RACED_CARD"
+  fi
+  printf '%s\n' "${OPEN_CARDS-$default_open}"
+else
+  record
+fi
 '''
 
 _GCLOUD_STUB = '#!/bin/bash\necho "gcloud $*" >> "$CALLS"\n'

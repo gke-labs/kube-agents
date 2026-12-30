@@ -397,6 +397,88 @@ _forge_job = ""
 # heard.
 _large: dict = {}
 
+# The combined request a walking poll asks before it lists a repository, when
+# the gate says it runs the stuck-work check (`WALK_COMBINED_FLAG`): the
+# broker's `batch-list` verb with the shape "open issues carrying none of
+# these labels", the skip labels. A repository it answers with no row has
+# nothing to pick up and is not listed. Any other answer (a row, a repository
+# the forge has no answer for, a forge with no combined request) is followed by
+# the visit the poll has always made. Copies of the names in `providers/base.py`
+# rather than an import, for the reason at `FORGE_JOB_ISSUE_POLL`;
+# `test_resolver_combined` pins them equal.
+BATCH_VERB = "batch-list"
+BATCH_REPOSITORIES_FIELD = "repositories"
+BATCH_SHAPE_FIELD = "shape"
+BATCH_ROWS_FIELD = "rows"
+BATCH_LABEL_FIELD = "label"
+BATCH_EXCLUDE_LABELS_FIELD = "excludeLabels"
+BATCH_ISSUES_FIELD = "issues"
+BATCH_COMPLETE_FIELD = "complete"
+BATCH_UNLABELLED = "issues-unlabelled"
+BATCH_LABELLED = "issues-labelled"
+# Asks for combined requests alone: a repository on a forge with none is
+# answered `combined: false` at no forge call, and a broker that read the field
+# sends it back.
+BATCH_COMBINED_FIELD = "combined"
+BATCH_COMBINED_ONLY = "only"
+# How many repositories one request names: one combined request's worth on
+# GitLab for either issue shape (`BATCH_SIZES` in `providers/gitlab/forge.py`),
+# so a refusal loses no answer that an earlier combined request gave.
+POLL_BATCH_REPOS = 13
+# One row says the repository has work, and the visit that follows lists it.
+POLL_BATCH_ROWS = 1
+# The stuck-work check asks for open issues carrying the in-progress label,
+# the most rows a request may ask. A repository that answers that many may hold
+# more, and takes the swept listing of `sweep_stale_issues`.
+POLL_STUCK_ROWS = 20
+# The part of a run's limit the stuck-work check may use before the walk
+# starts. It is waited for `POLL_VISIT_GRACE_SECONDS` longer.
+POLL_STUCK_RUN_SHARE = 0.25
+# The gate's arguments for it, and the two parts of the walk's report: how many
+# repositories the combined request answered with nothing to pick up, which
+# every walking run reports so the gate knows this resolver takes the
+# arguments, and how far a stuck-work check got.
+WALK_COMBINED_FLAG = "--combined"
+WALK_STUCK_FLAG = "--stuck"
+WALK_STUCK_AFTER_FLAG = "--stuck-after"
+WALK_COMBINED_FIELD = "combined"
+WALK_STUCK_FIELD = "stuck"
+STUCK_AFTER_FIELD = "after"
+STUCK_DONE_FIELD = "done"
+
+# What the combined request said of a repository in this run (`_combined_answer`).
+_COMBINED_QUIET = "quiet"
+_COMBINED_VISIT = "visit"
+_COMBINED_HELD = "held"
+# Whether this run asks the combined request, the set of names each
+# repository's request holds, and each repository's answer. A forge is known here by
+# `_forge_key`. One whose request was refused for rate limit is asked nothing
+# more in this run, by the combined request or by a visit; one that refused it
+# for any other reason, or has no combined request, is listed one repository at
+# a time for the rest of the run.
+_combined_on = False
+_combined_sets: dict = {}
+_combined_answers: dict = {}
+_combined_held: set = set()
+_combined_off: set = set()
+# The forges of `_combined_off` whose request was refused or misanswered, as
+# against the ones with no combined request: the stuck-work check sweeps their
+# repositories one by one, since the walk may not reach them in this run. A
+# forge is added here before it is added to `_combined_off`, so a check that
+# reads it as off finds it refused.
+_combined_refused: set = set()
+# `_combined_lock` guards `_combined_locks` and the reset of a run. A forge's
+# own lock, kept there, is held across the walk's request of that forge and
+# guards its answers, so one request of the walk is in flight on a forge and a
+# slow forge keeps no other forge's visits waiting. The stuck-work check's
+# requests take no lock: it sends `POLL_REPOS_AT_A_TIME` of them at a time.
+_combined_lock = threading.Lock()
+_combined_locks: dict = {}
+# Set when a stuck-work check has ended: a combined request of it that
+# answers after that starts no escalation. A repository's sweep that had begun
+# is finished.
+_stuck_ended = threading.Event()
+
 
 def refuse(
     reason: str, error: str, code: str | None = None, **fields: object
@@ -530,7 +612,8 @@ def _forward_to_sandbox(argv: list, args) -> int:
 def forge(verb: str, payload: dict, repo: str, named: bool = True) -> dict:
     """One broker call against one repository.
 
-    Every forge call in this file goes through here, so there is one place that
+    Every forge call in this file that names one repository goes through here
+    (`_batch_list` names several), so there is one place that
     knows the repository is named in the payload and one exception type —
     `vcs_client.VcsError` — for a caller to think about. The broker's refusal
     carries a `code` (`FORGE_UNAUTHENTICATED`, `FORGE_NOT_FOUND`,
@@ -624,8 +707,9 @@ def sweep_stale_issues(repo: str) -> bool:
     Past the SLA the label comes off, a human is told why on the issue itself,
     and the next tick can see the issue again.
 
-    Nothing here raises. The sweep runs before the query on every managed
-    repository, and a repository this credential cannot read is a fact the
+    Nothing here raises. The sweep runs before the query on every repository
+    a poll visits (one the combined request leaves unlisted is covered by the
+    stuck-work check, `_stuck_visit`), and a repository this credential cannot read is a fact the
     query is about to establish anyway — with a refusal code attached. Failing
     here would lose the other repositories' polls to it.
     """
@@ -943,6 +1027,12 @@ def _visit(repo: str, walking: bool) -> tuple:
     `_large`, which it reads and does not change.
     """
     large = _LARGE_SAME
+    if walking and _combined_on:
+        known = _combined_answer(repo)
+        if known == _COMBINED_QUIET:
+            return _VISIT_LISTED, [], large
+        if known == _COMBINED_HELD:
+            return _VISIT_HELD, None, large
     kept = walking and repo in _large
     testing = kept and _large.get(repo, 0) >= POLL_LARGE_TEST_EVERY - 1
     if walking and (testing or not kept):
@@ -1032,18 +1122,21 @@ def _apply_large(repo: str, answer: tuple) -> tuple:
     return kind, value
 
 
-def _visit_together(repos: list, walking: bool, visit_by: float | None = None) -> list:
+def _visit_together(repos: list, walking: bool, visit_by: float | None = None, visit=None) -> list:
     """`_visit` for each of `repos` at once, answers in the order given.
 
     With `visit_by`, a clock time, a repository still in flight then is
     answered `_VISIT_UNFINISHED` and its visit is left to end with the process:
-    what that visit asks of `_large` is not made.
+    what that visit asks of `_large` is not made. `visit` stands in for
+    `_visit`: the stuck-work check hands its own, and a set of repositories
+    where this takes one.
     """
+    visit = visit or _visit
     if visit_by is None:
         if len(repos) == 1:
-            return [_apply_large(repos[0], _visit(repos[0], walking))]
+            return [_apply_large(repos[0], visit(repos[0], walking))]
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(repos)) as pool:
-            visits = list(pool.map(lambda repo: _visit(repo, walking), repos))
+            visits = list(pool.map(lambda repo: visit(repo, walking), repos))
         return [_apply_large(repo, visit) for repo, visit in zip(repos, visits)]
 
     answers: list = [None] * len(repos)
@@ -1052,7 +1145,7 @@ def _visit_together(repos: list, walking: bool, visit_by: float | None = None) -
 
     def run(index: int, repo: str) -> None:
         try:
-            answers[index] = _visit(repo, walking)
+            answers[index] = visit(repo, walking)
         except BaseException as fault:  # noqa: BLE001 -- raised again below, in the poll's own thread
             faults[index] = fault
         finally:
@@ -1110,6 +1203,217 @@ def _leave(code: int) -> None:
     except (OSError, ValueError):
         return
     os._exit(code)
+
+
+def _forge_key(repo: str) -> str:
+    """The forge a repository is on, as far as its name says: its host, or the empty string for a name with none.
+
+    One key is never two forges: a name with no host is GitHub's wherever the
+    install has more than one forge (`gitops_workspace.get_managed_repos`). A
+    request of the combined verb names repositories of one key, so its refusal
+    is that forge's.
+    """
+    segments = repo.casefold().split(REPO_NAME_SEPARATOR)
+    return segments[0] if len(segments) > BARE_NAME_SEGMENTS else ""
+
+
+def _combined_begin(repos: list, on: bool) -> None:
+    """Start a poll's run with nothing known from the combined request; `on` is whether this run asks it."""
+    global _combined_on
+    with _combined_lock:
+        _combined_on = on
+        # Cut once, here, and not by whichever visit comes first: the visits
+        # of one set run at once, and a request cut from the asking repository
+        # onwards would hold different names, and the run send more requests,
+        # with the order its threads happened to start in.
+        _combined_sets.clear()
+        by_key: dict = {}
+        for name in sorted(set(repos)) if on else []:
+            names = by_key.get(_forge_key(name))
+            if names is None or len(names) >= POLL_BATCH_REPOS:
+                names = by_key[_forge_key(name)] = []
+            names.append(name)
+            _combined_sets[name] = names
+        _combined_answers.clear()
+        _combined_held.clear()
+        _combined_off.clear()
+        _combined_refused.clear()
+        _combined_locks.clear()
+    _stuck_ended.clear()
+
+
+def _batch_list(shape: str, names: list, fields: dict) -> list | None:
+    """Ask the combined request `shape` of `names`, repositories of one forge: one entry each, in order.
+
+    None when the request was refused for rate limit: that forge is asked
+    nothing more in this run. An empty list when it was refused for any other
+    reason, or the answer is not one entry for each name: the caller reads
+    these repositories one by one, and so does the rest of the run on that
+    forge. So does it after an answer in which no repository was combined (the
+    forge has no combined request) or that a broker from before `combined` gave;
+    the entries of that answer are still the forge's and are returned.
+    """
+    key = _forge_key(names[0])
+    try:
+        answer = vcs_client.call(
+            BATCH_VERB,
+            {
+                BATCH_REPOSITORIES_FIELD: list(names),
+                BATCH_SHAPE_FIELD: shape,
+                BATCH_COMBINED_FIELD: BATCH_COMBINED_ONLY,
+                **fields,
+            },
+            job=_forge_job,
+        )
+    except vcs_client.VcsError as refusal:
+        if refusal.code == RATE_LIMITED:
+            _combined_held.add(key)
+            print(f"resolver: {BATCH_VERB} {shape}: {RATE_LIMITED}: left for a later run", file=sys.stderr)
+            return None
+        _combined_refused.add(key)
+        _combined_off.add(key)
+        print(
+            f"resolver: {BATCH_VERB} {shape}: {refusal.code or BROKER_UNREACHABLE}: {refusal}; "
+            "listing each repository in this run",
+            file=sys.stderr,
+        )
+        return []
+    entries = answer.get(BATCH_REPOSITORIES_FIELD) if isinstance(answer, dict) else None
+    if not isinstance(entries, list) or len(entries) != len(names) or not all(isinstance(entry, dict) for entry in entries):
+        _combined_refused.add(key)
+        _combined_off.add(key)
+        return []
+    if answer.get(BATCH_COMBINED_FIELD) != BATCH_COMBINED_ONLY or all(
+        entry.get(BATCH_COMBINED_FIELD) is False for entry in entries
+    ):
+        _combined_off.add(key)
+    return entries
+
+
+def _combined_answer(repo: str) -> str:
+    """What the combined request says of `repo` in this run; it is asked at most once of a repository.
+
+    A repository with no answer yet is asked together with the others of its
+    set: the sorted names of a forge, cut into sets of `POLL_BATCH_REPOS` when
+    the run began (`_combined_begin`). So which names share a request, and how
+    many requests a run sends, do not depend on which visit asks first. One
+    request is in flight on a forge at a time: the visits of one set wait here
+    for the answer they share. Once a rate limit has answered for the forge, a repository an
+    earlier request found work in is held too: its listing is not asked.
+    """
+    key = _forge_key(repo)
+    with _combined_lock:
+        forge_lock = _combined_locks.setdefault(key, threading.Lock())
+    with forge_lock:
+        known = _combined_answers.get(repo)
+        if known == _COMBINED_QUIET:
+            return known
+        if key in _combined_held:
+            return _COMBINED_HELD
+        if known is not None:
+            return known
+        if key in _combined_off:
+            return _COMBINED_VISIT
+        names = list(_combined_sets.get(repo) or [repo])
+        entries = _batch_list(
+            BATCH_UNLABELLED, names, {BATCH_EXCLUDE_LABELS_FIELD: SKIP_LABELS, BATCH_ROWS_FIELD: POLL_BATCH_ROWS}
+        )
+        if entries is None:
+            return _COMBINED_HELD
+        for name, entry in zip(names, entries):
+            # Only a whole answer with no row is a repository with nothing to
+            # pick up. One the forge has no answer for takes the visit, whose
+            # refusal names it as before.
+            quiet = entry.get(BATCH_ISSUES_FIELD) == [] and entry.get(BATCH_COMPLETE_FIELD) is True
+            _combined_answers[name] = _COMBINED_QUIET if quiet else _COMBINED_VISIT
+        return _combined_answers.get(repo, _COMBINED_VISIT)
+
+
+def _stuck_visit(names: tuple, walking: bool) -> tuple:
+    """The stuck-work check of `names`, repositories of one forge: escalate their stale claims.
+
+    The combined request asks each for its open issues carrying the
+    in-progress label. A whole answer is swept as it stands; a repository that
+    may hold more takes the swept listing. Answers as `_visit` does:
+    `_VISIT_HELD` when a rate limit answered, `_VISIT_LISTED` otherwise, also
+    for a forge with no combined request, where every visit sweeps as it
+    always has. A forge that refused the request for another reason has each
+    of these repositories swept by its own listing here: the walk lists that
+    forge one by one in this run and may not reach them.
+    """
+    held = (_VISIT_HELD, None, _LARGE_SAME)
+    key = _forge_key(names[0])
+    if key in _combined_held:
+        return held
+    entries: list = []
+    if key not in _combined_off:
+        found = _batch_list(BATCH_LABELLED, list(names), {BATCH_LABEL_FIELD: IN_PROGRESS, BATCH_ROWS_FIELD: POLL_STUCK_ROWS})
+        if found is None:
+            return held
+        entries = found
+    if not entries and key in _combined_refused:
+        entries = [{} for _ in names]
+    for repo, entry in zip(names, entries):
+        if _stuck_ended.is_set():
+            break
+        claimed = entry.get(BATCH_ISSUES_FIELD)
+        if not entry:
+            limited = sweep_stale_issues(repo)
+        elif not isinstance(claimed, list) or not claimed:
+            continue
+        elif entry.get(BATCH_COMPLETE_FIELD) is True:
+            limited = _escalate_stale(repo, claimed)
+        else:
+            limited = sweep_stale_issues(repo)
+        if limited:
+            _combined_held.add(key)
+            return held
+    return _VISIT_LISTED, None, _LARGE_SAME
+
+
+def _stuck_pass(repos: list, after: str, run_seconds: int | None, began: float) -> dict:
+    """One run's part of a stuck-work check: where it got, and whether it reached the end of the list.
+
+    The check goes through the sorted list once, from the repository after
+    `after`, `POLL_REPOS_AT_A_TIME` requests at a time, for
+    `POLL_STUCK_RUN_SHARE` of the run's limit. It stops in front of the first
+    set of repositories a rate limit answered for or whose request did not
+    end, and the next run goes on from there.
+    """
+    ordered = sorted(set(repos))
+    ordered = ordered[bisect.bisect_right(ordered, after) :] if after else ordered
+    by_key: dict = {}
+    sets: list = []
+    for name in ordered:
+        names = by_key.get(_forge_key(name))
+        if names is None or len(names) >= POLL_BATCH_REPOS:
+            names = by_key[_forge_key(name)] = []
+            sets.append(names)
+        names.append(name)
+    stop_at = began + run_seconds * POLL_STUCK_RUN_SHARE if run_seconds else None
+    done = 0
+    while done < len(sets):
+        if stop_at is not None and time.monotonic() >= stop_at:
+            break
+        together = [tuple(names) for names in sets[done : done + POLL_REPOS_AT_A_TIME]]
+        wait_by = stop_at + POLL_VISIT_GRACE_SECONDS if stop_at is not None else None
+        answered = 0
+        for kind, _ in _visit_together(together, True, wait_by, _stuck_visit):
+            if kind != _VISIT_LISTED:
+                break
+            answered += 1
+        done += answered
+        if answered < len(together):
+            break
+    _stuck_ended.set()
+    if done >= len(sets):
+        return {STUCK_DONE_FIELD: True}
+    # The sets are in the order of their first names, and each holds names
+    # later than that: the place kept is the last name before the first set
+    # not done, so no repository of a set not done is passed.
+    first = sets[done][0]
+    before = [name for name in ordered if name < first]
+    return {STUCK_DONE_FIELD: False, STUCK_AFTER_FIELD: before[-1] if before else after}
 
 
 def _quota_of(repo: str) -> str:
@@ -1595,6 +1899,13 @@ def _poll(args, walking: bool, began: float) -> None:
     # other poll visits the whole list in the order it is declared.
     walk = None
     _large.clear()
+    # Only a walking poll the gate asked it of takes the combined request, and
+    # only such a run makes the stuck-work check, before the walk.
+    combined = walking and bool(getattr(args, "combined", False))
+    _combined_begin(repos, combined)
+    stuck = None
+    if combined and getattr(args, "stuck", False):
+        stuck = _stuck_pass(repos, _saved_name(getattr(args, "stuck_after", "")), _run_limit(args), began)
     if walking:
         managed = set(repos)
         _large.update(
@@ -1641,6 +1952,13 @@ def _poll(args, walking: bool, began: float) -> None:
         if large:
             # Only when there are some, as the walk reports its own.
             extra[WALK_FIELD][WALK_LARGE_FIELD] = large
+        # In every walking run, so the gate learns that this resolver takes
+        # `WALK_COMBINED_FLAG`: 0 in a run that was not handed it.
+        extra[WALK_FIELD][WALK_COMBINED_FIELD] = sum(
+            1 for answer in list(_combined_answers.values()) if answer == _COMBINED_QUIET
+        )
+        if stuck is not None:
+            extra[WALK_FIELD][WALK_STUCK_FIELD] = stuck
 
     _answer_poll(
         repos,
@@ -2049,6 +2367,10 @@ def main():
     poll_parser.add_argument(WALK_TURN_FLAG, default="", help=argparse.SUPPRESS)
     poll_parser.add_argument(WALK_UNFINISHED_FLAG, default="", help=argparse.SUPPRESS)
     poll_parser.add_argument(WALK_LARGE_FLAG, default="", help=argparse.SUPPRESS)
+    # Absent unless handed, so a poll without them parses to what it always did.
+    poll_parser.add_argument(WALK_COMBINED_FLAG, action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    poll_parser.add_argument(WALK_STUCK_FLAG, action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    poll_parser.add_argument(WALK_STUCK_AFTER_FLAG, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     poll_parser.add_argument(WALK_RUN_SECONDS_FLAG, type=int, default=None, help=argparse.SUPPRESS)
     poll_parser.add_argument(
         ALL_REPOSITORIES_FLAG,

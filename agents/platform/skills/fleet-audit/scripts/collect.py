@@ -338,7 +338,12 @@ BOOT_DISK_EPHEMERAL_ALIGNMENT_PERIOD = "300s"
 BOOT_DISK_RATE_ALIGNER = "ALIGN_RATE"
 BOOT_DISK_MAX_ALIGNER = "ALIGN_MAX"
 BOOT_DISK_REDUCE_SUM = "REDUCE_SUM"
-BOOT_DISK_LOG_GROUP_BY: tuple[str, ...] = ("resource.label.node_name",)
+# The three cluster labels too: while the install excludes a cluster, the
+# broker passes a series only when its labels name the task's cluster.
+BOOT_DISK_LOG_GROUP_BY: tuple[str, ...] = (
+    "resource.label.node_name",
+    "resource.label.project_id", "resource.label.location", "resource.label.cluster_name",
+)
 BOOT_DISK_CACHE_KWARG = "boot_disk_cache"
 GKE_NODE_NAME_PREFIX_TEMPLATE = "gke-{cluster}-{pool}-"
 GKE_NODE_TAIL_MAX_HYPHENS = 1
@@ -356,8 +361,9 @@ FILTER_TIME_BOUND = 'timestamp>="{start}" AND ({filter})'
 FILTER_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 BOOT_DISK_COMMAND_JOIN = "; "
 # Below `audit_report.MAX_COMMAND_CHARS` (2000), which `finish` enforces on
-# every `checks_run[].command`.
-BOOT_DISK_MAX_COMMAND_CHARS = 1900
+# every `checks_run[].command`. The logging read's project anchor and its three
+# cluster group-by fields (#10271) take the longest-name chain past 1900.
+BOOT_DISK_MAX_COMMAND_CHARS = 1960
 KUBELET_LOG_TIMEOUT_S = 30
 KUBELET_ROTATE_FAIL_PHRASE = "Failed to rotate log for container"
 KUBELET_NO_SPACE_PHRASE = "no space left on device"
@@ -7744,6 +7750,7 @@ def _read_boot_disk_monitoring(
     log_params = {
         "filter": (
             f'metric.type="{LOGGING_BYTE_COUNT_METRIC}" AND resource.type="k8s_node" '
+            f'AND resource.labels.project_id="{project}" '
             f'AND resource.labels.cluster_name="{cluster_name}" '
             f'AND resource.labels.location="{location}"'
         ),
@@ -7759,6 +7766,7 @@ def _read_boot_disk_monitoring(
     eph_params = {
         "filter": (
             f'metric.type="{NODE_EPHEMERAL_USED_METRIC}" AND resource.type="k8s_node" '
+            f'AND resource.labels.project_id="{project}" '
             f'AND resource.labels.cluster_name="{cluster_name}" '
             f'AND resource.labels.location="{location}"'
         ),

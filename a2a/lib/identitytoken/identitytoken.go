@@ -147,9 +147,10 @@ type Options struct {
 	Now    func() time.Time
 	Client func() *http.Client
 	// KeepStaleKeys keeps checking tokens under a fetched set past KeysTTL
-	// while it cannot be refetched (the web console's long-standing
-	// behaviour). Off, such a set checks nothing and every token under it is
-	// refused as unchecked until a fetch succeeds.
+	// while it cannot be refetched (the web console's default, which
+	// webConsole.gateway.refuseStaleKeys turns off). Off, such a set checks
+	// nothing and every token under it is refused as unchecked until a fetch
+	// succeeds.
 	KeepStaleKeys bool
 	// MaxLifetime, when set, refuses a token whose issuer gave it a longer
 	// life (from iat when present, else from now to exp).
@@ -332,6 +333,11 @@ type jwsHeader struct {
 	// refused.
 	Crit json.RawMessage `json:"crit"`
 }
+
+// Issuer is the one issuer this verifier accepts tokens from. A token's
+// subject is unique only within its issuer, so a caller that keys a person
+// on the subject keys them on this pair.
+func (v *Verifier) Issuer() string { return v.cfg.Issuer }
 
 // Verify checks a token, with or without a leading "Bearer ", and returns its
 // subject. Every failure is an ErrRefused or an ErrUnchecked.

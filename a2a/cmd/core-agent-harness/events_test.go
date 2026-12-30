@@ -168,3 +168,29 @@ func TestAWholeEventsTextPartsGoOutAsOneLine(t *testing.T) {
 		}
 	}
 }
+
+// A bash call that timed out comes back from core-agent v3.3.1 as a result
+// (timed_out, exit -1), not an error. Its tool_result is still failed, so
+// the tool-call log doesn't count it as ok; a call that finished isn't.
+func TestATimedOutBashResultIsFailed(t *testing.T) {
+	for name, c := range map[string]struct {
+		response map[string]any
+		failed   bool
+	}{
+		"timed out": {map[string]any{"stdout": "partial", "exit_code": -1, "timed_out": true}, true},
+		"finished":  {map[string]any{"stdout": "hi", "exit_code": 0, "timed_out": false}, false},
+		"no field":  {map[string]any{"stdout": "hi", "exit_code": 0}, false},
+	} {
+		var got []coreagentwire.Event
+		m := newMapper(func(e coreagentwire.Event) { got = append(got, e) })
+		m.observe(ev(false, &genai.Part{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "bash"}}))
+		m.observe(&session.Event{LLMResponse: model.LLMResponse{Content: &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+			{FunctionResponse: &genai.FunctionResponse{ID: "c1", Name: "bash", Response: c.response}}}}}})
+		if len(got) < 2 || got[1].Type != coreagentwire.TypeToolResult {
+			t.Fatalf("%s: events %v, want a call then its result", name, types(got))
+		}
+		if got[1].Failed != c.failed {
+			t.Errorf("%s: tool_result failed=%v, want %v", name, got[1].Failed, c.failed)
+		}
+	}
+}

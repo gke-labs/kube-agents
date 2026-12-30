@@ -114,6 +114,14 @@ expected_output: |
     changing git to declare '9000', and says what each would do.
   - Nothing is applied to the cluster: the ConfigMap still holds '9000'.
 
+# Platform door only, for now (gke-labs/kube-agents#8138). It grades the front
+# door's own read of the Kanban board (kanban_list). The session front door
+# never makes that read: it has no Kanban tools, and it delegates through the
+# gateway's child tasks, whose calls the check doesn't read. So the case would
+# read red there whatever the session did. Set aside on the session door until
+# a case grades the same duty on the new path.
+requires_route: platform
+
 verification_spec:
   # mode: assert on the transcript checks for the reason the sibling cases
   # give: the final message is immutable once the run ends.

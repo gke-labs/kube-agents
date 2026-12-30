@@ -43,9 +43,11 @@ func parseConsoleIdentity(raw string) (*ConsoleIdentityConfig, error) {
 	return &ci, nil
 }
 
-// newConsoleIdentityVerifier builds the gateway's check. Unlike the web
-// console's, a fetched key set past its lifetime that can't be refetched
-// checks nothing, and a token living longer than the bound is refused.
+// newConsoleIdentityVerifier builds the gateway's check. A fetched key set
+// past its lifetime that can't be refetched checks nothing, and a token
+// living longer than the bound is refused. The web console does neither by
+// default; webConsole.gateway.refuseStaleKeys and enforceTokenMaxLifetime
+// turn each on there.
 func newConsoleIdentityVerifier(ci *ConsoleIdentityConfig, log *slog.Logger) (*identitytoken.Verifier, error) {
 	if ci == nil {
 		return nil, nil

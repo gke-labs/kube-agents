@@ -22,6 +22,8 @@ KubectlJson = Callable[[dict, list], dict]
 Selects = Callable[[dict, dict], bool]
 #: The health probe that passes the window once the fix is applied.
 HEALTH_NONE = "none"
+#: The record field naming the fix's own PodDisruptionBudget, when recorded.
+BUDGET_FIELD = "budget"
 
 
 def holds_health_window(recipe) -> bool:
@@ -69,9 +71,15 @@ def applied(recipe, kubectl_json: KubectlJson, record: dict, workload: dict | No
         found = kubectl_json(record, ["get", recipe.applied_resource, "-n", namespace, "-o", "json"])
         if workload is not None:
             labels = (((workload.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("labels") or {}
+            expected = str(record.get(BUDGET_FIELD) or "").strip()
             for item in found.get("items", []):
+                item_name = str((item.get("metadata") or {}).get("name") or "")
+                if expected and item_name != expected:
+                    continue
                 if selects((item.get("spec") or {}).get("selector") or {}, labels):
-                    return True, f"{_noun(recipe)} {item['metadata']['name']} selects the workload"
+                    return True, f"{_noun(recipe)} {item_name} selects the workload"
+            if expected:
+                return False, f"no {_noun(recipe)} {expected} selects the workload yet"
             return False, f"no {_noun(recipe)} selects the workload yet"
         for item in found.get("items", []):
             if (item.get("metadata") or {}).get("name") == name:

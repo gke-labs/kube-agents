@@ -120,7 +120,12 @@ const a2aIdentityMapSchemaAnnotation = "a2a.kubeagents.x-k8s.io/identity-map-sch
 //	     console server's principal, #9208): no new key, but a callout from
 //	     before it refuses the whole map, so the callout must roll with it
 //	     even where its image reference doesn't change
-const a2aIdentityMapSchema = "10"
+//	11 -> adds audience (an entry for an extra token audience, keyed on
+//	     (serviceAccount, audience): the agent-api-auth container's
+//	     triage-watchers, rendered only with
+//	     spec.harness.tuning.triage.watcherSubmit on); a callout from
+//	     before it refuses an entry that carries it
+const a2aIdentityMapSchema = "11"
 
 const (
 	// Release surface, resolved by a2aReleaseImage like the gateway and the
@@ -814,7 +819,11 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 						// callout writes nothing - it needs to enter its cwd,
 						// not write to it.
 						WorkingDir: "/",
-						Env: []corev1.EnvVar{
+						// The agent-api-auth audience is last, and only with
+						// spec.harness.tuning.triage.watcherSubmit on
+						// (triageWatchersCalloutEnv), so an install that
+						// leaves it off renders the callout it had.
+						Env: append([]corev1.EnvVar{
 							{Name: "NATS_URL", Value: a2aNATSClientURL(agent)},
 							a2aNATSCAFileEnvVar(),
 							{Name: "NATS_USER", Value: a2aCalloutConfUser},
@@ -871,7 +880,7 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 								LocalObjectReference: corev1.LocalObjectReference{Name: a2aCalloutKeysName(agent)},
 								Key:                  a2aCalloutXKeySeedKey,
 							}}},
-						},
+						}, triageWatchersCalloutEnv(agent)...),
 						VolumeMounts: []corev1.VolumeMount{a2aNATSCABundleMount()},
 						// The operator GETs /status on this port by pod IP, from
 						// every Ready replica, for A2AIdentityMapApplied (#4487):

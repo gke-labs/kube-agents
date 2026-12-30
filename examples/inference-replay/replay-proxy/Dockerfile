@@ -1,31 +1,28 @@
 # Build args so this can be rebuilt from a mirrored base; see
-# deploy/docker/Dockerfile for the reasoning. Defaults are upstream.
-ARG PYTHON_IMAGE=python
-ARG PYTHON_VERSION=3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
-FROM ${PYTHON_IMAGE}:${PYTHON_VERSION}
-WORKDIR /app
-# The upgrade takes the fixes Debian has published since the base image was
-# built.
-RUN apt-get update \
-    && apt-get upgrade -y --no-install-recommends \
-    && rm -rf /var/lib/apt/lists/*
-# pip installs the pinned requirements and then removes itself: nothing runs it
-# after the build, and the packages it vendors are the image's Python findings
-# in a scan.
-#
-# Then the license files of each package that is left go to
-# /usr/share/licenses/python-packages, and the build fails on a package that
-# carries none. python_notices.py is a copy of hack/licenses/python_notices.py,
-# which this build context does not reach; tests/test_python_notices.py holds
-# the two identical.
-COPY requirements.txt .
-COPY python_notices.py /tmp/python_notices.py
-RUN pip install --no-cache-dir -r requirements.txt \
-    && pip uninstall -y pip \
-    && ! python3 -c 'import pip' 2>/dev/null \
-    && python3 -B /tmp/python_notices.py save /usr/share/licenses/python-packages \
-    && rm /tmp/python_notices.py
-COPY replay_proxy.py .
-EXPOSE 8080
-CMD ["uvicorn", "replay_proxy:app", "--host", "0.0.0.0", "--port", "8080"]
+# deploy/kube-proxy/Dockerfile for the reasoning. Defaults are upstream.
+ARG GOLANG_IMAGE=golang
+ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
+ARG DISTROLESS_IMAGE=gcr.io/distroless/static
+ARG DISTROLESS_VERSION=nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
+FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS builder
+
+ENV GOTOOLCHAIN=local
+
+WORKDIR /src
+COPY go.mod main.go ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/replay-proxy . \
+    && test -f /out/replay-proxy \
+    && install -d -m 0755 /out/data \
+    && install -d -m 0755 /out/licenses/go \
+    && cp "$(go env GOROOT)/LICENSE" /out/licenses/go/LICENSE
+
+FROM ${DISTROLESS_IMAGE}:${DISTROLESS_VERSION}
+
+COPY --from=builder /out/replay-proxy /usr/local/bin/replay-proxy
+COPY --from=builder --chown=65532:65532 /out/data /data
+COPY --from=builder /out/licenses/ /usr/share/licenses/replay-proxy/
+
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/replay-proxy"]

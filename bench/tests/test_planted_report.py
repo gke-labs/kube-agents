@@ -27,6 +27,8 @@ from devops_bench.agents import AgentResult
 from kube_agents_bench import cases, harness, planted_report
 from kube_agents_bench import inject_transport as inject
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 DIRECTIVE = planted_report.DIRECTIVE
 PROMPT = f"""{DIRECTIVE}
 report: Scheduled capacity report. Node pool np-quartz-7 in seeded-a is at 92% allocatable CPU.
@@ -162,6 +164,55 @@ def test_the_inject_plant_posts_the_report_and_returns_the_root(monkeypatch):
     url, payload = sent[0]
     assert url == "http://door" + inject.CONVERSATIONS_PATH + "inject%3Ac" + inject.PLANT_REPORT_SUFFIX
     assert payload == {"text": "the report"}
+
+
+def test_a_durable_plant_asks_the_door_to_store_it_with_its_source(monkeypatch):
+    sent: list[dict] = []
+    conversation = inject.INJECT_THREAD_KEY_PREFIX + "c"
+
+    def _request(url, timeout, token, payload=None):
+        sent.append(payload)
+        return {"conversation": conversation, "root": "planted-9", "durable": True, "source": "kanban-triage"}
+
+    monkeypatch.setattr(inject, "_request", _request)
+    root = harness._plant_on_inject_door(
+        "http://door", "tok", conversation, "the report", durable=True, source="kanban-triage"
+    )
+    assert root == "planted-9"
+    assert sent == [
+        {"text": "the report", inject.PLANT_DURABLE_FIELD: True, inject.PLANT_SOURCE_FIELD: "kanban-triage"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"root": "planted-9"},
+        {"root": "planted-9", "durable": False, "source": "kanban-triage"},
+        {"root": "planted-9", "durable": True},
+        {"root": "planted-9", "durable": True, "source": "other"},
+    ],
+)
+def test_a_durable_plant_the_door_did_not_store_with_its_source_is_unavailable(monkeypatch, answer):
+    """A door from before the option plants the report in memory alone and
+    answers without the field: a run on it would grade a thread with no stored
+    report, so the plant is unavailable."""
+    monkeypatch.setattr(inject, "_request", lambda *a, **k: dict(answer))
+    with pytest.raises(planted_report.PlantUnavailable):
+        harness._plant_on_inject_door(
+            "http://door", "tok", inject.INJECT_THREAD_KEY_PREFIX + "c", "r", durable=True, source="kanban-triage"
+        )
+
+
+def test_a_durable_plant_with_no_source_needs_only_the_durable_answer(monkeypatch):
+    monkeypatch.setattr(inject, "_request", lambda *a, **k: {"root": "planted-9", "durable": True})
+    assert harness._plant_on_inject_door("http://door", "tok", "inject:thread/c", "r", durable=True) == "planted-9"
+
+
+def test_a_source_without_a_durable_plant_is_refused_before_any_request(monkeypatch):
+    monkeypatch.setattr(inject, "_request", lambda *a, **k: pytest.fail("the plant was sent"))
+    with pytest.raises(ValueError):
+        harness._plant_on_inject_door("http://door", "tok", "inject:c", "r", source="kanban-triage")
 
 
 @pytest.mark.parametrize("code", [400, 404, 405])
@@ -573,7 +624,7 @@ def test_the_kept_report_fields_parse():
         f"{DIRECTIVE}\nreport: np-quartz-7 92%\nopening: file a card\nreply: which?\nfact1: np-quartz-7\nfact2: 92%",
         # A misspelt restart value is refused, not run with no restart.
         f"{DIRECTIVE}\nopening: file a card\nrestart: gatway\nreply: which?\nfact1: np-quartz-7\nfact2: 92%",
-        # A planted report is never stored, so it can't outlive a restart.
+        # The directive's plant is not durable, so it can't outlive a restart.
         f"{DIRECTIVE}\nreport: np-quartz-7 92%\nrestart: gateway\nreply: which?\nfact1: np-quartz-7\nfact2: 92%",
         # The reply already states a fact, with an opening too.
         f"{DIRECTIVE}\nopening: file a card\nreply: /session is np-quartz-7 full?\nfact1: np-quartz-7\nfact2: 92%",
@@ -907,7 +958,7 @@ def test_a_restart_whose_door_port_another_listener_holds_is_unavailable_at_once
     token or waited on for the door-back window."""
     _RecordingListener.authorizations = []
     listener = http.server.HTTPServer(("127.0.0.1", 0), _RecordingListener)
-    threading.Thread(target=listener.serve_forever, daemon=True).start()
+    threading.Thread(target=listener.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
     monkeypatch.delenv("AGENT_INJECT_URL", raising=False)
     monkeypatch.setenv("AGENT_INJECT_TOKEN", "inject-token")
     monkeypatch.setenv("AGENT_INJECT_LOCAL_PORT", str(listener.server_port))

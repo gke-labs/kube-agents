@@ -1,97 +1,6 @@
 {{- if include "kube-agents.agentScheduleCreatorPolicyEnabled" . }}
 # GENERATED from k8s-operator/config/admission/agentschedule-creator-policy.yaml and k8s-operator/config/admission/fallback/agentschedule-creator-policy-paramless.yaml — do not edit by hand; run `make chart-sync`.
-# Rendered where kube-agents.agentScheduleCreatorPolicyEnabled (_helpers.tpl) holds: the
-# admissionPolicy values gate, on Kubernetes >= 1.30. The operator's A2A_AGENTSCHEDULE_CREATOR_POLICY
-# is set from the same helper. The ScheduleRunners param shape renders only where the API server
-# serves that kind (its CRD applied; Helm never upgrades crds/), else the paramless fallback.
 {{- if .Capabilities.APIVersions.Has "kubeagents.x-k8s.io/v1alpha1/ScheduleRunners" }}
-# Admission control on a user AgentSchedule's creator: one ValidatingAdmissionPolicy and its
-# binding.
-#
-# This file is the source of truth. charts/kube-agents/templates/agentschedule-creator-admission-policy.yaml
-# holds a generated copy (`make chart-sync`, verified by `make chart-check`), and the chart is what
-# the install engine applies. Edit it here. It is not in config/default's kustomization, like the
-# other policies under config/admission.
-#
-# WHY. A user schedule runs at its creator's tier: the gateway resolves the tier, when the schedule
-# fires, from the `kubeagents.x-k8s.io/created-by-backend` and `created-by-subject` annotations
-# (docs/designs/scheduling-on-profiles.md, section 6). Whoever writes an AgentSchedule writes its
-# annotations, so without this a principal that may write schedules could name anyone as the
-# creator and have a run go at that person's tier, or rewrite what someone's schedule does and keep
-# it running at theirs. Decided on #5624 (2026-12-01): only the writer the schedule tool runs as
-# may set them, and anyone else's change to what a run does must clear them.
-#
-# WHAT IT CHECKS, for a CREATE or UPDATE of an AgentSchedule by anyone but the operator's
-# ServiceAccount. Each rule has one alternative for a username the schedule's own namespace's
-# ScheduleRunners lists (kube-agents-schedule-runners, the param below, #9233): the operator writes
-# that list from the namespace's PlatformAgents, naming each one's A2A gateway, and is its only
-# writer. The gateway is the schedule tool's writer: it verifies the requester's credential itself
-# and writes only what that person confirmed or asked for (#4685).
-#
-#   1. Neither creator annotation, nor the creator's provenance (below), is set or changed: a create may not carry one, and an update may
-#      not add one or change its value. Removing one is allowed; a schedule without a creator
-#      reads NeedsAdoption and never fires. A listed gateway may set all three on CREATE (a
-#      person's confirmed create), never on UPDATE.
-#   2. An update that changes the spec, other than spec.suspend, leaves none of those annotations: a
-#      change to what a run does needs a new creator, so it clears the old one in the same write
-#      or is refused. Pausing and resuming (spec.suspend) keep the creator, as the design says. A
-#      listed gateway may change the spec (a person's confirmed update) only while all three keys
-#      stay exactly as they were, so it can't move a schedule to another person or claim one.
-#   3. On a schedule that names a creator (any of those annotations, before or after the write),
-#      kubeagents.x-k8s.io/run-now isn't added or changed (removing it is fine), except by a
-#      member of system:masters (an admin; on GKE, IAM-authenticated users usually aren't one). A run-now fires the same authority as the spec, at the creator's tier, so it is
-#      held the same way. A listed gateway may set it by a change to run-now alone (no spec,
-#      label or other annotation), after its own check that the requester is the creator. A
-#      built-in or creatorless schedule's run-now is untouched.
-#
-# Anything else passes: a person may still write, annotate (run-now) or pause a schedule that
-# names no creator.
-#
-# TRUST. Admission bounds who may stamp a creator: the operator and the namespace's listed gateway.
-# The reconciler bounds which stamps count: a creator not in the gateway's form, or a provenance
-# that isn't the live policy's uid, reads NeedsAdoption. A ValidatingAdmissionPolicy can't name its
-# own uid, so this policy never compares the provenance's value; it only bounds its writer. For who
-# the requester is, the policy trusts the gateway's verified-credential path, which is no wider than
-# the gateway's own authority.
-#
-# THE PARAM. The binding asks for kube-agents-schedule-runners in the schedule's own namespace and
-# denies without it (Deny, never Allow: with Allow a missing list switches the whole binding off for
-# that request, rules 1 and 2 included). The API server looks the param up before it evaluates the
-# match condition that exempts the operator, so in a namespace with no list every AgentSchedule
-# write is refused, the operator's own included: the operator writes the list before any schedule.
-#
-# The operator reads this policy and its binding before it admits a user schedule
-# (agentschedule_creator_policy.go), on each reconcile, and admits no user schedule
-# (Accepted=False, CreatorPolicyMissing) while either is missing, loosened, or exempts anyone but
-# the operator's own username, or while its Deployment lacks A2A_AGENTSCHEDULE_CREATOR_POLICY=true:
-# Kubernetes 1.29 and admissionPolicy.enabled=false, where the chart renders neither, and the
-# kustomize path, whose config/manager doesn't set the variable (add it by hand there).
-#
-# PROVENANCE (decided on #5624, 2026-12-01): the creator's writer also stamps
-# `kubeagents.x-k8s.io/created-under-policy` with this policy's metadata.uid, and the rules below
-# hold that key as they hold the creator's. The operator admits a user schedule only when it equals
-# the live policy's uid, so a creator stamped before this policy was in place, or under an earlier
-# copy of it (a reinstall recreates it with a new uid), reads NeedsAdoption until it is adopted
-# again. Someone who can edit this policy in place, keeping its uid, could still stamp one while it
-# was loosened; that takes admin over admission policies and is accepted.
-#
-# FOR MAINTAINERS: the provenance key has been protected since this policy's first release, so no
-# released uid ever existed without it. Keep it that way. A change that would stop protecting the
-# creator or provenance keys, even briefly, must ship as a new policy object (a new name), so its uid
-# changes and every earlier stamp needs re-adoption. Never loosen this one in place.
-# That rule is about editing the shipped policy on a live install, which the operator's shape check
-# (creatorPolicyLoosened) reads as loosened. A release may still change the shipped shape, as long as
-# it changes the operator's expected shape in the same release (the ScheduleRunners alternatives,
-# #9233): that is a new shape the operator recognises, not an in-place edit, and the creator and
-# provenance keys stay protected from everyone but their named writers.
-#
-# The operator's identity is listed below: the kustomize path's here, and the release's in the
-# chart's copy (hack/sync-chart-manifests.sh). DELETE is not matched: deleting a schedule names
-# no creator.
-#
-# agentschedule_creator_policy_envtest_test.go runs this file in a real API server.
-#
-# Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -111,11 +20,6 @@ spec:
         operations: ["CREATE", "UPDATE"]
         resources: ["agentschedules"]
   matchConditions:
-    # One operator username, the install's own. This file names the kustomize path's
-    # (`kubeagents-controller` in kubeagents-system); the chart's copy names `<release>-operator-sa`
-    # in the release namespace instead, which hack/sync-chart-manifests.sh writes in its place.
-    # Unlike agentschedule-builtin-policy.yaml, the other path's name isn't exempt too: the
-    # operator checks the policy exempts exactly its own username before it trusts it.
     - name: is-not-the-operator
       expression: >-
         !(request.userInfo.username in [
@@ -179,18 +83,6 @@ spec:
     name: kube-agents-schedule-runners
     parameterNotFoundAction: Deny
 {{- else }}
-# The AgentSchedule creator admission policy and its binding WITHOUT a param, the shape the
-# release before #9233's second step shipped. The chart renders this in place of
-# ../agentschedule-creator-policy.yaml while the API server doesn't serve the ScheduleRunners kind
-# (its CRD not applied yet: Helm never upgrades crds/), since a policy whose paramKind isn't served,
-# or a binding that asks for a param of it, fails to configure and refuses every AgentSchedule
-# write. Under this shape nobody but the operator may stamp a creator or run a creator's schedule
-# now, so run-from-chat and creator stamping are off until the CRD is applied. The operator reads
-# this shape as in place too (agentschedule_creator_policy.go). The kustomize path applies the CRD
-# bases with the admission config, so it uses the source file and needs no fallback.
-#
-# The rules are the source file's paramless rules word for word; see that file for what each one
-# checks and why. agentschedule_creator_policy_test.go holds the two equal.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -207,11 +99,6 @@ spec:
         operations: ["CREATE", "UPDATE"]
         resources: ["agentschedules"]
   matchConditions:
-    # One operator username, the install's own. This file names the kustomize path's
-    # (`kubeagents-controller` in kubeagents-system); the chart's copy names `<release>-operator-sa`
-    # in the release namespace instead, which hack/sync-chart-manifests.sh writes in its place.
-    # Unlike agentschedule-builtin-policy.yaml, the other path's name isn't exempt too: the
-    # operator checks the policy exempts exactly its own username before it trusts it.
     - name: is-not-the-operator
       expression: >-
         !(request.userInfo.username in [
