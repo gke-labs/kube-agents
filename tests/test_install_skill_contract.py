@@ -282,9 +282,9 @@ class DryRunPrecedesApplyTest(unittest.TestCase):
             self.assertEqual(expected, sorted(settings(apply)), apply.strip())
 
     def test_no_apply_outside_the_workflow(self) -> None:
-        # An agent lifts fenced commands out of any section, not only the
-        # workflow. Every apply lives in the workflow, where the test above
-        # ties it to the dry run; a command elsewhere is a preflight.
+        # An agent lifts fenced commands out of any section or reference file,
+        # not only the workflow. Every apply lives in the workflow, where the
+        # test above ties it to the dry run; a command elsewhere is a preflight.
         start, end = self.workflow_bounds()
         for offset, command in self.invocations:
             if start <= offset < end:
@@ -295,6 +295,16 @@ class DryRunPrecedesApplyTest(unittest.TestCase):
                 f"SKILL.md line {line}: install.sh applies outside {WORKFLOW_HEADING!r} "
                 f"({command.strip()!r}); show it with --dry-run",
             )
+        refs_dir = SKILL.parent / "references"
+        for ref in sorted(refs_dir.glob("*.md")) if refs_dir.is_dir() else ():
+            ref_text = ref.read_text(encoding="utf-8")
+            for offset, command in install_invocations(ref_text):
+                line = ref_text.count("\n", 0, offset) + 1
+                self.assertTrue(
+                    is_preflight(command),
+                    f"{ref.relative_to(SKILL.parent)} line {line}: install.sh applies "
+                    f"outside {WORKFLOW_HEADING!r} ({command.strip()!r}); show it with --dry-run",
+                )
 
 
 class NamespaceMatchesInstallerDefaultTest(unittest.TestCase):
@@ -314,7 +324,14 @@ class NamespaceMatchesInstallerDefaultTest(unittest.TestCase):
     def test_every_kubectl_namespace_is_the_default(self) -> None:
         # Any namespace not listed in OTHER_NAMESPACES is taken to mean the
         # install's, so a stale or misspelt one (`kube-agents`) fails here.
-        namespaces = set(KUBECTL_NAMESPACE.findall(self.text)) - OTHER_NAMESPACES
+        refs_dir = SKILL.parent / "references"
+        all_texts = [self.text] + [
+            ref.read_text(encoding="utf-8")
+            for ref in (sorted(refs_dir.glob("*.md")) if refs_dir.is_dir() else ())
+        ]
+        namespaces = {
+            ns for doc in all_texts for ns in KUBECTL_NAMESPACE.findall(doc)
+        } - OTHER_NAMESPACES
         self.assertTrue(namespaces, "SKILL.md shows no `kubectl ... -n` into the install")
         self.assertEqual({self.namespace}, namespaces)
 
