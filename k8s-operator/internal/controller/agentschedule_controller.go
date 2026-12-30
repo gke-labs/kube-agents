@@ -1198,8 +1198,16 @@ func (r *AgentScheduleReconciler) fire(ctx context.Context, sched *agentv1alpha1
 	}
 
 	// 2. A claimed slot the gateway has not taken yet (a retry, or a
-	// restart between the claim and the status write after it).
+	// restart between the claim and the status write after it). This pass's
+	// status is written first, as on every other path to a submit: the
+	// gateway takes a user schedule's run only for a schedule Accepted at its
+	// current generation (#11140), so a verdict accept() just made for an
+	// edited spec has to be stored before the retry reaches it. A pass that
+	// changed nothing writes nothing.
 	if st.PendingSlot != nil {
+		if err := r.writeStatus(ctx, sched, pass); err != nil {
+			return ctrl.Result{}, err
+		}
 		retry, err := r.submitPending(ctx, sched, agent, cronSched, now, startingDeadline, pass)
 		if err != nil {
 			return ctrl.Result{}, err

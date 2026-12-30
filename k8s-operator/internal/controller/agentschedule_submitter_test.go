@@ -12,6 +12,7 @@ import (
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -104,6 +105,14 @@ func TestTheTriggerScheduleFixturesAreTheSubmissionsSchedules(t *testing.T) {
 	}
 	user := userSubmission().Schedule
 	user.Labels = map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginUser}
+	// A user schedule the operator submits is one it accepted at its current
+	// generation (accept writes the condition's observedGeneration from the
+	// schedule's), which the gateway's check reads (#11140).
+	user.Generation = 2
+	meta.SetStatusCondition(&user.Status.Conditions, metav1.Condition{
+		Type: agentv1alpha1.AgentScheduleConditionAccepted, Status: metav1.ConditionTrue, Reason: agentScheduleReasonValid,
+		ObservedGeneration: user.Generation, LastTransitionTime: metav1.Unix(1763000000, 0),
+	})
 	for path, sched := range map[string]*agentv1alpha1.AgentSchedule{
 		triggerScheduleFixturePath:       builtin(submitterSubmission().Schedule),
 		triggerScheduleScriptFixturePath: builtin(scriptSubmission().Schedule),
@@ -383,6 +392,46 @@ func TestTheSubmitterMapsTheGatewaysAnswers(t *testing.T) {
 //
 // The deadline only ends a hang. "no answer" ends the wait once the gateway has
 // the submission, so the result never depends on how fast the bus delivers.
+// A not_accepted refusal of a run whose schedule the operator's own copy
+// reads Accepted at its generation is the gateway's watch lagging the
+// operator's stored verdict (#11140): retried as unavailable. With the copy
+// not accepted at its generation, the refusal stands.
+func TestTheSubmitterRetriesANotAcceptedRefusalItsOwnVerdictContradicts(t *testing.T) {
+	refused := func(string, []byte) any {
+		return triggerSubmitReplyWire{Refused: &triggerRefusalWire{Reason: "not_accepted", Detail: "AgentSchedule x isn't Accepted at its current generation"}}
+	}
+	for name, c := range map[string]struct {
+		edit func(*agentv1alpha1.AgentSchedule)
+		want error
+	}{
+		"accepted at its generation": {func(s *agentv1alpha1.AgentSchedule) {
+			s.Generation = 4
+			meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{Type: agentv1alpha1.AgentScheduleConditionAccepted, Status: metav1.ConditionTrue, Reason: agentScheduleReasonValid, ObservedGeneration: 4})
+		}, ErrScheduleGatewayUnavailable},
+		"accepted at an older generation": {func(s *agentv1alpha1.AgentSchedule) {
+			s.Generation = 4
+			meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{Type: agentv1alpha1.AgentScheduleConditionAccepted, Status: metav1.ConditionTrue, Reason: agentScheduleReasonValid, ObservedGeneration: 3})
+		}, errTriggerRefused},
+		"not accepted": {func(s *agentv1alpha1.AgentSchedule) {
+			s.Generation = 4
+			meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{Type: agentv1alpha1.AgentScheduleConditionAccepted, Status: metav1.ConditionFalse, Reason: agentScheduleReasonInvalidSchedule, ObservedGeneration: 4})
+		}, errTriggerRefused},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sub, _ := submitterRig(t, refused)
+			s := userSubmission()
+			c.edit(s.Schedule)
+			_, err := sub.Submit(context.Background(), s)
+			if !errors.Is(err, c.want) {
+				t.Fatalf("err = %v, want %v", err, c.want)
+			}
+			if c.want == errTriggerRefused && errors.Is(err, ErrScheduleGatewayUnavailable) {
+				t.Fatalf("err = %v retries a refusal the operator's own copy agrees with", err)
+			}
+		})
+	}
+}
+
 func TestTheSubmitterSaysWhenASubmissionsOutcomeIsUnknown(t *testing.T) {
 	for name, silent := range map[string]bool{"no answer": true, "an undecodable one": false} {
 		t.Run(name, func(t *testing.T) {

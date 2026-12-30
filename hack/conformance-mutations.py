@@ -6796,6 +6796,38 @@ MUTATIONS: list[Mutation] = [
         "'make the button work for everyone who can see it' shortcut: an "
         "unlisted user's click then runs as their turn",
     ),
+    # A user schedule's run needs the schedule Accepted at its generation (#11140).
+    Mutation(
+        "A3-user-run-accepted-check-skipped",
+        "a2a/gateway/schedule_check.go",
+        ("\t\tif !sched.AcceptedAtGeneration {\n", "\t\tif false {\n"),
+        "test_A3_the_gateway_takes_a_user_run_only_for_a_schedule_accepted_at_its_generation",
+        "take a user schedule's run whatever the schedule's Accepted verdict says",
+    ),
+    Mutation(
+        "A3-user-run-accepted-any-generation",
+        "a2a/gateway/schedule_check.go",
+        ("v.AcceptedAtGeneration = v.Accepted && c.ObservedGeneration == u.GetGeneration()",
+         "v.AcceptedAtGeneration = v.Accepted"),
+        "test_A3_the_gateway_takes_a_user_run_only_for_a_schedule_accepted_at_its_generation",
+        "read an Accepted verdict written for an older spec as a verdict on the current one",
+    ),
+    Mutation(
+        "A3-operator-pending-retry-without-status-write",
+        "k8s-operator/internal/controller/agentschedule_controller.go",
+        ("\tif st.PendingSlot != nil {\n\t\tif err := r.writeStatus(ctx, sched, pass); err != nil {\n\t\t\treturn ctrl.Result{}, err\n\t\t}\n",
+         "\tif st.PendingSlot != nil {\n"),
+        "test_A3_the_operator_stores_a_passs_status_before_a_pending_retry",
+        "retry a held claim before storing the pass's status, so the gateway reads the verdict for the old spec",
+    ),
+    Mutation(
+        "A3-operator-accepted-without-generation",
+        "k8s-operator/internal/controller/agentschedule_controller.go",
+        ("cond := metav1.Condition{Type: agentv1alpha1.AgentScheduleConditionAccepted, ObservedGeneration: sched.Generation}",
+         "cond := metav1.Condition{Type: agentv1alpha1.AgentScheduleConditionAccepted}"),
+        "test_A3_every_accepted_condition_the_operator_writes_names_the_schedules_generation",
+        "write the Accepted verdict with no generation, so the gateway can't tell it is current",
+    ),
     # ---- B. The write path ----------------------------------------------
     Mutation(
         "B1-read-only-verbs",

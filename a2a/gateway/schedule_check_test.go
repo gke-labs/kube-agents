@@ -46,6 +46,7 @@ func userSchedule() scheduleView {
 	v := complianceSchedule()
 	v.Name, v.Builtin = "morning-check", false
 	v.CreatedByBackend, v.CreatedBySubject = "gchat", "hmac:0123456789abcdef0123456789abcdef"
+	v.Accepted, v.AcceptedAtGeneration = true, true
 	return v
 }
 
@@ -527,5 +528,66 @@ func TestTheScheduleCheckRefusesAnOriginItHasNoRuleFor(t *testing.T) {
 	s.Trigger.Origin = "imported"
 	if reason, detail := scheduleCheck(src, s, time.Now()); reason != lib.TriggerRefusedInvalid || !strings.Contains(detail, "no rule") {
 		t.Fatalf("an origin with no rule: %q %q; want invalid", reason, detail)
+	}
+}
+
+// A user schedule's run needs the schedule Accepted at its current
+// generation (#11140): not accepted, accepted for an older generation, or no
+// verdict at all runs nothing, under its own reason once the view has
+// settled and unavailable while it may lag. Built-in runs don't read it.
+func TestAUserSchedulesRunNeedsItAcceptedAtItsGeneration(t *testing.T) {
+	notAccepted := func(edit func(*scheduleView)) scheduleView {
+		v := userSchedule()
+		edit(&v)
+		return v
+	}
+	for name, v := range map[string]scheduleView{
+		"refused":                         notAccepted(func(v *scheduleView) { v.Accepted, v.AcceptedAtGeneration = false, false }),
+		"accepted at an older generation": notAccepted(func(v *scheduleView) { v.AcceptedAtGeneration = false }),
+	} {
+		t.Run(name, func(t *testing.T) {
+			reason, detail := scheduleCheck(settledSource(v), userSubmit(), time.Now())
+			if reason != lib.TriggerRefusedNotAccepted || !strings.Contains(detail, "isn't Accepted at its current generation") {
+				t.Fatalf("settled: %q %q", reason, detail)
+			}
+			fresh := settledSource(v)
+			fresh.fresh[v.Name] = true
+			if reason, _ := scheduleCheck(fresh, userSubmit(), time.Now()); reason != lib.TriggerRefusedUnavailable {
+				t.Fatalf("lagging view: %q, want unavailable", reason)
+			}
+		})
+	}
+	if reason, detail := scheduleCheck(settledSource(userSchedule()), userSubmit(), time.Now()); reason != "" {
+		t.Fatalf("an accepted user schedule's run: %q %q", reason, detail)
+	}
+	builtin := complianceSchedule()
+	if reason, detail := scheduleCheck(settledSource(builtin), goodScheduleSubmit(), time.Now()); reason != "" {
+		t.Fatalf("a built-in run with no Accepted verdict in the view: %q %q", reason, detail)
+	}
+}
+
+// The view reads Accepted at the generation from the object: True with the
+// object's generation as its observedGeneration, and nothing else.
+func TestTheScheduleViewReadsAcceptedAtItsGeneration(t *testing.T) {
+	for name, c := range map[string]struct {
+		cond map[string]any
+		want bool
+	}{
+		"true at the generation":      {map[string]any{"type": "Accepted", "status": "True", "observedGeneration": int64(3)}, true},
+		"true at an older generation": {map[string]any{"type": "Accepted", "status": "True", "observedGeneration": int64(2)}, false},
+		"true with no generation":     {map[string]any{"type": "Accepted", "status": "True"}, false},
+		"false at the generation":     {map[string]any{"type": "Accepted", "status": "False", "observedGeneration": int64(3)}, false},
+		"no Accepted condition":       {map[string]any{"type": "Submitted", "status": "True", "observedGeneration": int64(3)}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := agentScheduleUnstructured("user", map[string]any{agentScheduleOriginLabel: "user"}, nil,
+				map[string]any{"schedule": "0 * * * *", "profileRef": map[string]any{"name": "fleet-audit"}, "prompt": "Run."})
+			u.SetGeneration(3)
+			u.Object["status"] = map[string]any{"conditions": []any{c.cond}}
+			v, ok := scheduleViewOf(u)
+			if !ok || v.AcceptedAtGeneration != c.want {
+				t.Fatalf("ok %v, AcceptedAtGeneration %v, want %v", ok, v.AcceptedAtGeneration, c.want)
+			}
+		})
 	}
 }

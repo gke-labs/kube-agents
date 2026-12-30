@@ -469,3 +469,50 @@ func TestAnAdmittedScheduleCappedByMigratedNeighboursIsRetriedWithRunClaims(t *t
 		t.Fatalf("admitted on a policy-read cap verdict: RequeueAfter = %s, want within %s", res.RequeueAfter, creatorPolicyRetry)
 	}
 }
+
+// A claim held on a gateway retry is resubmitted only after the pass's status
+// is stored (#11140): the gateway takes a user schedule's run only for a
+// schedule Accepted at its current generation, so a spec edited while the
+// claim waits is judged and that verdict written before the retry reaches the
+// gateway.
+func TestAPendingRetryStoresTheCurrentAcceptedBeforeItSubmits(t *testing.T) {
+	f := newScheduleFixture(t, userScheduleMut(true), agentv1alpha1.AgentProfileTierRead)
+	f.setRunClaims(t, metav1.ConditionTrue)
+	f.at(t, hourAt(0, 45))
+	f.gw.err = fmt.Errorf("dial: %w", ErrScheduleGatewayUnavailable)
+	f.at(t, hourAt(1, 0))
+	if f.get(t).Status.PendingSlot == nil {
+		t.Fatal("no claim held on the gateway retry")
+	}
+	s := f.get(t)
+	s.Spec.Prompt = "Run the compliance audit, edited."
+	if err := f.c.Update(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	edited := f.get(t)
+	if edited.Generation == s.Generation {
+		// The fake client may not bump generation on a spec write; do it
+		// as the API server would.
+		edited.Generation++
+		if err := f.c.Update(context.Background(), edited); err != nil {
+			t.Fatal(err)
+		}
+		edited = f.get(t)
+	}
+	var atSubmit []string
+	f.gw.onSubmit = func(ScheduleSubmission) {
+		stored := f.get(t)
+		c := meta.FindStatusCondition(stored.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
+		if c == nil || c.Status != metav1.ConditionTrue || c.ObservedGeneration != stored.Generation {
+			atSubmit = append(atSubmit, fmt.Sprintf("stored Accepted %+v at generation %d", c, stored.Generation))
+		}
+	}
+	f.gw.err = nil
+	f.at(t, hourAt(1, 1))
+	if len(atSubmit) != 0 {
+		t.Fatalf("the retry reached the gateway before the current verdict was stored: %v", atSubmit)
+	}
+	if f.get(t).Status.PendingSlot != nil {
+		t.Fatalf("the claim is still pending after the retry: %+v", f.get(t).Status)
+	}
+}

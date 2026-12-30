@@ -507,6 +507,12 @@ const (
 	// skipCounts.runClaimsOff. Turning the switch on is what enables user
 	// schedules.
 	TriggerRefusedRunClaimsOff = "run_claims_off"
+	// TriggerRefusedNotAccepted refuses a user schedule's run when the
+	// gateway's settled view of the AgentSchedule doesn't read Accepted=True
+	// at its current generation (#11140): defence in depth behind the
+	// operator, which stores that verdict before it submits. An operator
+	// that doesn't know the reason counts it as a plain refusal.
+	TriggerRefusedNotAccepted = "not_accepted"
 )
 
 // A trigger's status query (#5617): what state is one task the gateway
