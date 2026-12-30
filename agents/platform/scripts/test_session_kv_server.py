@@ -28,46 +28,6 @@ os.environ["SESSION_KV_DB_PATH"] = temp_db_path
 # Add the directory containing session_kv_server.py to sys.path so it can be imported
 sys.path.insert(0, str(Path(__file__).parent.absolute()))
 
-# session_kv_server imports agent_common_server, which imports mcp.server.
-# When that import fails this whole module fails to import -- so every test in it
-# silently does not run. That is how three denial tests for the /inject
-# authentication came to be passing-by-not-existing.
-#
-# ABSENT is not BROKEN: stub only when no mcp distribution is installed -- see
-# test_mcp_package_contract.py.
-try:  # pragma: no cover - depends on the installed mcp version
-    from mcp.server import MCPServer  # noqa: F401
-except Exception:  # pragma: no cover
-    import importlib.metadata
-    import types
-
-    # importlib.metadata, not find_spec -- see test_mcp_package_contract.py.
-    try:
-        importlib.metadata.distribution("mcp")
-    except importlib.metadata.PackageNotFoundError:
-        pass  # absent: a bare checkout, which is what the stub is for
-    else:
-        raise  # installed and incompatible: the ImportError is the finding
-
-    _stub = types.ModuleType("mcp.server")
-    _stub.__path__ = []
-
-    class _MCPServer:  # minimal stand-in; nothing under test touches it
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def tool(self, *args, **kwargs):
-            def decorate(fn):
-                return fn
-
-            return decorate
-
-        def run(self, *args, **kwargs):
-            pass
-
-    _stub.MCPServer = _MCPServer
-    sys.modules["mcp.server"] = _stub
-
 import chat_notify
 import no_live_kubectl
 import session_kv_server
@@ -2069,6 +2029,110 @@ class TestSessionKvServerAuth(unittest.TestCase):
             with self.subTest(authorization=authorization):
                 with self.assertRaises(session_kv_server.HTTPException) as caught:
                     session_kv_server.verify_findings_key(authorization=authorization, x_api_key="")
+                self.assertEqual(caught.exception.status_code, 401)
+
+    # The one route of the record insert key, which also takes the session-KV key (verify_record_insert_key).
+    RECORD_INSERT_ROUTE = ("POST", "/v1/post-merge/records")
+
+    def _record_insert_headers(self, key=API_KEY):
+        return {"Authorization": f"Bearer {session_kv_server.findings_key.derive_record_insert(key)}"}
+
+    def _record_insert_body(self):
+        (body,) = [body for method, path, body in self.PROTECTED_ROUTES if (method, path) == self.RECORD_INSERT_ROUTE]
+        return body
+
+    def test_the_record_insert_key_opens_the_record_insert(self):
+        method, path = self.RECORD_INSERT_ROUTE
+        response = self._call(method, path, self._record_insert_body(), self._record_insert_headers())
+        self.assertEqual(response.status_code, 200, response.text)
+        key = session_kv_server.findings_key.derive_record_insert(API_KEY)
+        response = self._call(method, path, self._record_insert_body(), {"X-Api-Key": key})
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_the_record_insert_key_opens_no_other_route(self):
+        """Not the read beside it under /v1/post-merge, not a findings route, not the events read, not the dial's routes."""
+        others = [route for route in self.PROTECTED_ROUTES if (route[0], route[1]) != self.RECORD_INSERT_ROUTE]
+        self.assertEqual(len(others), len(self.PROTECTED_ROUTES) - 1)
+        paths = {(method, path) for method, path, _ in others}
+        for expected in (
+            ("GET", "/v1/post-merge/clean-merges"), ("POST", "/v1/proposals/opened"), ("GET", "/v1/findings"),
+            ("GET", "/v1/board"), ("POST", "/v1/board/actions"),
+        ):
+            self.assertIn(expected, paths)
+        for method, path, body in others:
+            with self.subTest(route=f"{method} {path}"):
+                self.assertEqual(self._call(method, path, body, self._record_insert_headers()).status_code, 401)
+        response = self.client.get("/v1/events", params=self._events_since(), headers=self._record_insert_headers())
+        self.assertEqual(response.status_code, 401)
+
+    def test_the_findings_key_and_the_events_key_do_not_open_the_record_insert(self):
+        method, path = self.RECORD_INSERT_ROUTE
+        for name, headers in (
+            ("findings key", self._findings_headers()),
+            ("events key", self._events_headers()),
+            ("record insert key of another session-KV key", self._record_insert_headers(API_KEY + "-rotated")),
+            ("wrong key", {"Authorization": "Bearer not-the-key"}),
+            ("no key", {}),
+        ):
+            with self.subTest(key=name):
+                self.assertEqual(self._call(method, path, self._record_insert_body(), headers).status_code, 401)
+        # The session-KV key still opens it: the pr_opened hook presents that key.
+        for headers in (AUTH_HEADERS, {"X-Api-Key": API_KEY}):
+            self.assertEqual(self._call(method, path, self._record_insert_body(), headers).status_code, 200)
+
+    def test_an_empty_session_kv_key_gives_no_record_insert_key(self):
+        method, path = self.RECORD_INSERT_ROUTE
+        forged = session_kv_server.hmac.new(
+            b"", session_kv_server.findings_key.RECORD_INSERT_LABEL, session_kv_server.hashlib.sha256
+        ).hexdigest()
+        for unset in (None, "", "   "):
+            with self.subTest(key=unset):
+                if unset is None:
+                    os.environ.pop("SESSION_KV_API_KEY", None)
+                else:
+                    os.environ["SESSION_KV_API_KEY"] = unset
+                for headers in ({"Authorization": f"Bearer {forged}"}, {"Authorization": "Bearer "}, {}):
+                    self.assertEqual(self._call(method, path, self._record_insert_body(), headers).status_code, 503)
+                # Under the 503: the forged key is no record insert key of an unset key either.
+                self.assertFalse(session_kv_server._is_record_insert_key(f"Bearer {forged}", ""))
+                self.assertFalse(session_kv_server._is_record_insert_key("", forged))
+
+    def test_only_the_record_insert_takes_the_record_insert_key(self):
+        """Read from the app: one route has the record insert check, and it has no other."""
+        takes_record_insert_key, other_checks = set(), set()
+        for route in session_kv_server.app.routes:
+            checks = {dependency.dependency for dependency in getattr(route, "dependencies", [])}
+            for method in getattr(route, "methods", None) or ():
+                if session_kv_server.verify_record_insert_key in checks:
+                    takes_record_insert_key.add((method, route.path))
+                    other_checks |= checks - {session_kv_server.verify_record_insert_key}
+        self.assertEqual(takes_record_insert_key, {self.RECORD_INSERT_ROUTE})
+        self.assertEqual(other_checks, set())
+
+    def test_the_record_insert_key_answers_only_the_refusal_of_a_wrong_key(self):
+        """Any other refusal of the session-KV check stands, whatever key is presented."""
+        refusal = session_kv_server.HTTPException(status_code=403, detail="refused")
+        with patch.object(session_kv_server, "verify_api_key", side_effect=refusal):
+            with self.assertRaises(session_kv_server.HTTPException) as caught:
+                session_kv_server.verify_record_insert_key(
+                    authorization=self._record_insert_headers()["Authorization"], x_api_key=""
+                )
+        self.assertEqual(caught.exception.status_code, 403)
+
+    def test_the_record_insert_key_changes_with_the_session_kv_key(self):
+        method, path = self.RECORD_INSERT_ROUTE
+        before = self._record_insert_headers()
+        rotated = API_KEY + "-rotated"
+        os.environ["SESSION_KV_API_KEY"] = rotated
+        self.assertEqual(self._call(method, path, self._record_insert_body(), before).status_code, 401)
+        after = self._record_insert_headers(rotated)
+        self.assertEqual(self._call(method, path, self._record_insert_body(), after).status_code, 200)
+
+    def test_a_wrong_or_non_ascii_record_insert_key_is_rejected_rather_than_crashing(self):
+        for authorization in ("Bearer café", "Bearer not-the-key", "Bearer ", ""):
+            with self.subTest(authorization=authorization):
+                with self.assertRaises(session_kv_server.HTTPException) as caught:
+                    session_kv_server.verify_record_insert_key(authorization=authorization, x_api_key="")
                 self.assertEqual(caught.exception.status_code, 401)
 
     def test_schema_is_not_published(self):
@@ -4832,13 +4896,26 @@ class TestFrontDoorDelegation(unittest.TestCase):
 
 def _token_view_ignorable_sample(count):
     """`count` assigned code points the view drops for the
-    Default_Ignorable_Code_Point property alone (in none of the five
-    categories), spread over the table, taken from it rather than listed."""
+    Default_Ignorable_Code_Point property or as the braille blank (in none
+    of the seven categories), spread over the table, taken from it rather than listed."""
     members = [
         chr(cp)
         for lo, hi in session_kv_server._TOKEN_VIEW_DROPPED_BOUNDS
         for cp in range(lo, hi + 1)
-        if unicodedata.category(chr(cp)) not in ("Mn", "Me", "Mc", "Cf", "Cc", "Cn")
+        if unicodedata.category(chr(cp)) not in ("Mn", "Me", "Mc", "Cf", "Cc", "Co", "Cn")
+    ]
+    step = max(1, len(members) // count)
+    return members[::step][:count]
+
+
+def _token_view_unassigned_sample(count):
+    """`count` code points the view drops as unassigned that this Python's
+    tables also call unassigned, spread over the table."""
+    members = [
+        chr(cp)
+        for lo, hi in session_kv_server._TOKEN_VIEW_DROPPED_BOUNDS
+        for cp in range(lo, hi + 1, max(1, (hi - lo) // 4))
+        if unicodedata.category(chr(cp)) == "Cn"
     ]
     step = max(1, len(members) // count)
     return members[::step][:count]
@@ -4861,13 +4938,14 @@ def _token_view_sample(categories, count):
 
 
 class TestTheTokenViewTable(unittest.TestCase):
-    """The token view's dropped set is a literal Unicode 17.0 table (five
-    categories and the Default_Ignorable_Code_Point property), the same
+    """The token view's dropped set is a literal Unicode 17.0 table (seven
+    categories, the Default_Ignorable_Code_Point property and the braille
+    blank), the same
     ranges any other copy in the tree is pinned to. These tests ran under Python's Unicode
     15.1.0 and 16.0.0 tables."""
 
-    COUNT = 6551
-    SHA256 = "0e561a822fa31c49e97b3e05ac2e94dee4fe02f5724b11cf433ccb24556ef734"
+    COUNT = 954981
+    SHA256 = "5844e737a0eab556fe6d82ba1b001769e970e0f7ad2922a852e9d129ef67fad6"
 
     def test_the_table_is_the_shared_one(self):
         lines = "".join(f"{lo:04X}-{hi:04X}\n" for lo, hi in session_kv_server._TOKEN_VIEW_DROPPED_BOUNDS)
@@ -4878,10 +4956,29 @@ class TestTheTokenViewTable(unittest.TestCase):
         missing = [
             f"U+{cp:04X}"
             for cp in range(0x110000)
-            if unicodedata.category(chr(cp)) in ("Mn", "Me", "Mc", "Cf", "Cc")
+            if unicodedata.category(chr(cp)) in ("Mn", "Me", "Mc", "Cf", "Cc", "Co")
             and not session_kv_server._token_view_dropped(chr(cp))
         ]
         self.assertEqual(missing, [], "Unicode added a member: regenerate the table")
+
+    # The table's members this runtime assigns to none of the seven
+    # categories (the Default_Ignorable_Code_Point letters and the braille
+    # blank), as "%04X\n" lines, pinned the way the table is.
+    ASSIGNED_OUTSIDE_COUNT = 5
+    ASSIGNED_OUTSIDE_SHA256 = "4f47db608f47e07abb49788dfe2d4aaad115e3deec5a27536600ba2e3c709ce3"
+
+    def test_the_table_holds_no_code_point_this_runtime_assigns_outside_it(self):
+        # At every Unicode version, not just the table's: the table holds
+        # unassigned code points, so an update that assigns one shows here.
+        outside = [
+            cp
+            for lo, hi in session_kv_server._TOKEN_VIEW_DROPPED_BOUNDS
+            for cp in range(lo, hi + 1)
+            if unicodedata.category(chr(cp)) not in ("Mn", "Me", "Mc", "Cf", "Cc", "Co", "Cn")
+        ]
+        lines = "".join(f"{cp:04X}\n" for cp in outside)
+        self.assertEqual(len(outside), self.ASSIGNED_OUTSIDE_COUNT, "Unicode assigned a table member: regenerate the table")
+        self.assertEqual(hashlib.sha256(lines.encode()).hexdigest(), self.ASSIGNED_OUTSIDE_SHA256, "Unicode assigned a table member: regenerate the table")
 
 
 class TestTheDriftFieldReadsABoundedWindow(unittest.TestCase):
@@ -4930,7 +5027,12 @@ class TestTheFieldDefangsHoldTheirVerdictUnderEquivalentForms(unittest.TestCase)
 
     TOKENS = ("<|zq|>", "<<QZ>>")
     WORDS = ("zqa", "zqb")
-    MARKS = ("", *_token_view_sample(("Mn", "Me", "Mc", "Cf", "Cc"), 6), *_token_view_ignorable_sample(6))
+    MARKS = (
+        "",
+        *_token_view_sample(("Mn", "Me", "Mc", "Cf", "Cc", "Co"), 6),
+        *_token_view_ignorable_sample(6),
+        *_token_view_unassigned_sample(6),
+    )
 
     def setUp(self):
         token_res = tuple(
@@ -4950,16 +5052,24 @@ class TestTheFieldDefangsHoldTheirVerdictUnderEquivalentForms(unittest.TestCase)
         self.control_re = control_re
         self.words_re = words_re
 
-    @staticmethod
-    def view(text):
+    # The table's members in none of the seven categories (the
+    # Default_Ignorable_Code_Point letters and the braille blank): unicodedata
+    # has no property for them, and TestTheTokenViewTable pins this set.
+    ASSIGNED_OUTSIDE = frozenset(_token_view_ignorable_sample(1 << 20))
+
+    @classmethod
+    def view(cls, text):
         # Written again here, from unicodedata's own categories, so a bug in
-        # the module's view or table can't hide itself.
+        # the module's view or table can't hide itself. It drops every class
+        # MARKS draws from, so a defang that leaves one of them in a token
+        # fails here.
         out = []
         for ch in text:
             kept = "".join(
                 c
                 for c in unicodedata.normalize("NFKD", ch)
-                if unicodedata.category(c) not in ("Mn", "Me", "Mc", "Cf", "Cc")
+                if unicodedata.category(c) not in ("Mn", "Me", "Mc", "Cf", "Cc", "Co", "Cn")
+                and c not in cls.ASSIGNED_OUTSIDE
             )
             out.append(unicodedata.normalize("NFKC", kept))
         return "".join(out)
@@ -17870,7 +17980,15 @@ class TestProposalOrigin(unittest.TestCase):
         }
         with patch.object(session_kv_server.board_snapshot, "PROFILES_DIR", profiles):
             first = self.client.post("/v1/post-merge/records", json=body)
-            second = self.client.post("/v1/post-merge/records", json=dict(body, thread_chat_id="C2"))
+            # Another finding, workload, origin, time, task and thread: the first record stands in each field.
+            second = self.client.post(
+                "/v1/post-merge/records",
+                json=dict(
+                    body, finding_id="no-pdb.staging.cart.Deployment/cart", cluster="staging", namespace="cart",
+                    object="Deployment/cart", origin="chat", platform="slack", opened_at="2026-11-11T11:00:00+00:00",
+                    task_id="t_2", thread_platform="chat", thread_chat_id="C2", thread_id="18.2",
+                ),
+            )
         self.assertEqual(first.status_code, 200, first.text)
         self.assertEqual(first.json(), {"recorded": True})
         self.assertEqual(second.json(), {"recorded": False})
@@ -17881,11 +17999,11 @@ class TestProposalOrigin(unittest.TestCase):
         row = rows[0]
         self.assertEqual(
             (row["repo"], row["number"], row["kind"], row["finding_id"], row["project"], row["location"], row["cluster"],
-             row["namespace"], row["object"], row["origin"], row["opened_at"], row["task_id"], row["thread_platform"],
-             row["thread_chat_id"], row["thread_id"]),
+             row["namespace"], row["object"], row["origin"], row["origin_platform"], row["opened_at"], row["task_id"],
+             row["thread_platform"], row["thread_chat_id"], row["thread_id"]),
             ("https://github.com/example/fleet", 12, "no-pdb", "no-pdb.prod.shop.Deployment/checkout", "acme-prod",
-             "us-central1", "prod", "shop", "Deployment/checkout", "audit", "2026-11-10T10:00:00+00:00", "t_1", "slack",
-             "C1", "17.1"),
+             "us-central1", "prod", "shop", "Deployment/checkout", "audit", "", "2026-11-10T10:00:00+00:00", "t_1",
+             "slack", "C1", "17.1"),
         )
         for column in ("environment", "merged_at", "merge_commit", "closed_at", "merge_checked_at", "applied_at",
                        "sync_state", "health_baseline", "health_result", "health_detail", "health_at", "health_checked_at", "human_edited",
@@ -18025,6 +18143,65 @@ class TestProposalOrigin(unittest.TestCase):
         self.assertIsNone(row["environment"])
         self.assertIsNone(row["risk_level"])
         self.assertIsNone(row["reason_codes"])
+
+    def _post_merge_rows(self, url):
+        import sqlite3
+
+        with sqlite3.connect(temp_db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,))]
+
+    def test_post_merge_record_writes_no_placeholder_row_for_the_record_insert_key(self):
+        from fastapi.testclient import TestClient
+
+        # A client with no key of its own: each request names the one key it presents.
+        client = TestClient(session_kv_server.app)
+        record_insert_key = session_kv_server.findings_key.derive_record_insert(API_KEY)
+        url = "https://github.com/example/fleet/pull/779"
+        body = {"url": url, "track_risk": True, "origin": "chat"}
+        for name, headers in (
+            ("bearer", {"Authorization": f"Bearer {record_insert_key}"}),
+            ("x-api-key", {"X-Api-Key": record_insert_key}),
+        ):
+            for change in ({}, {"finding_id": ""}, {"finding_id": None}, {"kind": "risk:pending"}, {"cluster": "c", "object": "D/x"}):
+                with self.subTest(header=name, change=change):
+                    res = client.post("/v1/post-merge/records", json={**body, **change}, headers=headers)
+                    self.assertEqual(res.status_code, 400, res.text)
+                    self.assertIn("finding_id must name a finding of one of", res.json()["detail"])
+        self.assertEqual(self._post_merge_rows(url), [])
+        # The same key with a finding of a known kind writes the recipe row, with or without the field.
+        finding = {"finding_id": "no-pdb.c.shop.Deployment/x", "cluster": "c", "object": "Deployment/x"}
+        res = client.post(
+            "/v1/post-merge/records", json={**body, **finding}, headers={"Authorization": f"Bearer {record_insert_key}"}
+        )
+        self.assertEqual((res.status_code, res.json()), (200, {"recorded": True}))
+        self.assertEqual([row["kind"] for row in self._post_merge_rows(url)], ["no-pdb"])
+
+    def test_post_merge_record_keeps_the_placeholder_row_for_the_session_kv_key(self):
+        from fastapi.testclient import TestClient
+
+        client = TestClient(session_kv_server.app)
+        for n, headers in ((780, AUTH_HEADERS), (781, {"X-Api-Key": API_KEY})):
+            url = f"https://github.com/example/fleet/pull/{n}"
+            with self.subTest(headers=sorted(headers)):
+                res = client.post("/v1/post-merge/records", json={"url": url, "track_risk": True, "origin": "chat"}, headers=headers)
+                self.assertEqual((res.status_code, res.json()), (200, {"recorded": True}))
+                (row,) = self._post_merge_rows(url)
+                self.assertEqual(
+                    (row["kind"], row["finding_id"], row["cluster"], row["object"]),
+                    (session_kv_server.POST_MERGE_RISK_PENDING_KIND, "", "", ""),
+                )
+
+    def test_the_record_insert_check_says_which_key_passed(self):
+        record_insert_key = session_kv_server.findings_key.derive_record_insert(API_KEY)
+        check = session_kv_server.verify_record_insert_key
+        self.assertIs(check(authorization=f"Bearer {record_insert_key}", x_api_key=""), True)
+        self.assertIs(check(authorization="", x_api_key=record_insert_key), True)
+        self.assertIs(check(authorization=f"Bearer {API_KEY}", x_api_key=""), False)
+        self.assertIs(check(authorization="", x_api_key=API_KEY), False)
+        # The bearer token is the presented key when both headers are there.
+        self.assertIs(check(authorization=f"Bearer {API_KEY}", x_api_key=record_insert_key), False)
+        self.assertIs(check(authorization=f"Bearer {record_insert_key}", x_api_key=API_KEY), True)
 
     def test_post_merge_record_stores_budget_for_recipe_fix(self):
         import sqlite3

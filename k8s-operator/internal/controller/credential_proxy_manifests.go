@@ -1246,9 +1246,12 @@ func buildAgentAPIAuthVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volum
 			volumes[i].EmptyDir.SizeLimit = credentialProxyEmptyDirSizeLimit(credentialProxyTmpSizeLimit, agentAPIAuthEphemeralStorageLimit, ephemeralLimit)
 		}
 	}
-	return append(volumes, corev1.Volume{Name: eventWatcherAlertExcludeVolume, VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
-		LocalObjectReference: corev1.LocalObjectReference{Name: agent.Name + eventWatcherAlertExcludeSuffix},
-	}}})
+	return append(volumes,
+		corev1.Volume{Name: eventWatcherAlertExcludeVolume, VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: agent.Name + eventWatcherAlertExcludeSuffix},
+		}}},
+		eventWatcherHoldVolume(agent),
+	)
 }
 
 func filterVolumes(volumes []corev1.Volume, keep map[string]bool) []corev1.Volume {
@@ -1348,13 +1351,20 @@ func validateExtraVolumeMounts(agent *agentv1alpha1.PlatformAgent, agentPlugins 
 		}
 	}
 
+	var pluginOperatorSecretRefs []string
 	for _, plugin := range agentPlugins {
 		if plugin == nil {
 			continue
 		}
 		for ei, e := range plugin.Spec.Env {
-			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(brokerSecrets, e.ValueFrom.SecretKeyRef.Name) {
-				forgeEnvRefs = append(forgeEnvRefs, fmt.Sprintf("AgentPlugin %s spec.env[%d] (%s -> Secret %s)", plugin.Name, ei, e.Name, e.ValueFrom.SecretKeyRef.Name))
+			if e.ValueFrom == nil || e.ValueFrom.SecretKeyRef == nil {
+				continue
+			}
+			secretName := e.ValueFrom.SecretKeyRef.Name
+			if slices.Contains(brokerSecrets, secretName) {
+				forgeEnvRefs = append(forgeEnvRefs, fmt.Sprintf("AgentPlugin %s spec.env[%d] (%s -> Secret %s)", plugin.Name, ei, e.Name, secretName))
+			} else if isAgentPluginReservedSecretName(agent, secretName) {
+				pluginOperatorSecretRefs = append(pluginOperatorSecretRefs, fmt.Sprintf("AgentPlugin %s spec.env[%d] (%s -> Secret %s)", plugin.Name, ei, e.Name, secretName))
 			}
 		}
 	}
@@ -1397,6 +1407,14 @@ func validateExtraVolumeMounts(agent *agentv1alpha1.PlatformAgent, agentPlugins 
 				"The credentialsRef Secret of a forge or of an external MCP server is for the credential proxy alone. "+
 				"Remove those Secret references from spec.deployment or the offending AgentPlugin.",
 			strings.Join(forgeEnvRefs, ", "),
+		))
+	}
+	if len(pluginOperatorSecretRefs) > 0 {
+		messages = append(messages, fmt.Sprintf(
+			"AgentPlugin environment variable declarations reference Secrets reserved by the operator: %s. "+
+				"AgentPlugins may only reference their own Secrets, not operator-managed or platform-agent Secrets. "+
+				"Remove those Secret references from the offending AgentPlugin.",
+			strings.Join(pluginOperatorSecretRefs, ", "),
 		))
 	}
 	return strings.Join(messages, " ")

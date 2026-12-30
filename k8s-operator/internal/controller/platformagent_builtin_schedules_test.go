@@ -833,6 +833,7 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 		"upgrade-retrospective-canary":       "0 18 * * 0",
 		"obtainability-audit-canary":         "50 6 * * *",
 		"security-patch-orchestrator-canary": "20 7 * * 1",
+		"stockout-prevention-canary":         "20 9 * * *",
 	}
 	// Each canary's deadline: an hour, the fleet-audit profile's own
 	// (lifecycle.activeDeadlineSeconds), since a schedule's isn't applied to its runs.
@@ -1167,6 +1168,100 @@ func TestThePatchCanaryOrdersDelegatesAndMergesTheRecords(t *testing.T) {
 	}
 }
 
+// The stockout canary's two child commands, placeholders filled, qualify under the shipped
+// verbatim allowlist's one entry for fleet_stockout.py (#10995) as the worker matches it:
+// python3, the entry's script, its flag, and its args pattern anchored whole. Changing the
+// prompt or the allowlist without the other takes the record off the verbatim route, and this
+// test reads the allowlist itself, so it fails either way.
+func TestTheStockoutChildsCommandIsTheOneTheWorkerReturnsVerbatim(t *testing.T) {
+	const rel = "../../../agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
+	raw, err := os.ReadFile(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allow struct {
+		Commands []struct {
+			Script, Flag, Prefix, Args string
+		} `json:"commands"`
+	}
+	if err := json.Unmarshal(raw, &allow); err != nil {
+		t.Fatalf("the shipped allowlist doesn't decode: %v", err)
+	}
+	var entries int
+	for _, c := range allow.Commands {
+		if c.Script != stockoutCollector {
+			continue
+		}
+		entries++
+		if c.Prefix != "FLEET_STOCKOUT_RECORD " {
+			t.Errorf("the allowlist's stockout prefix is %q, the prompt names FLEET_STOCKOUT_RECORD", c.Prefix)
+		}
+		args := regexp.MustCompile(`^(?:` + c.Args + `)$`)
+		for _, projectReads := range []bool{true, false} {
+			filled := strings.NewReplacer("<project>", "p1", "<location>", "us-central1", "<cluster>", "c1").Replace(stockoutChildCommand(projectReads))
+			fields := strings.Fields(filled)
+			if len(fields) < 3 || fields[0] != "python3" || fields[1] != c.Script || !slices.Contains(fields[2:], c.Flag) || !args.MatchString(strings.Join(fields[2:], " ")) {
+				t.Errorf("project reads %v: the child's command %q doesn't qualify under the allowlist's entry (flag %s, args %s)", projectReads, filled, c.Flag, c.Args)
+			}
+		}
+	}
+	if entries != 1 {
+		t.Fatalf("the shipped allowlist has %d entries for %s, want 1", entries, stockoutCollector)
+	}
+}
+
+// The stockout canary delegates a record per cluster, reads each project's reservations from
+// exactly one child (the first it delegates there), merges the saved records once into the
+// manifest, a missing one as /dev/null, and builds its document from that manifest.
+func TestTheStockoutCanaryDelegatesRecordsAndMergesOnce(t *testing.T) {
+	prompt := stockoutCanaryPrompt
+	withReads, withoutReads := stockoutChildCommand(true), stockoutChildCommand(false)
+	for _, part := range []string{
+		"exactly `" + withReads + "` for the first cluster you delegate in its project",
+		"exactly `" + withoutReads + "` for every other cluster",
+		"In each project, the first cluster you delegate reads the project's reservations, and no other cluster of that project does.",
+		"starting FLEET_STOCKOUT_RECORD, so never copy it into your reply",
+		"each child's report has a line `Saved verbatim to <path>`",
+		"Never copy a child's quoted text",
+		"--scope-projects <every in-scope cluster's project, comma-separated> --merge-records <project>/<location>/<cluster>=<that child's saved path> ... > " + stockoutManifestFile + "`",
+		"name an empty file, `/dev/null`, for it",
+		"Run that merge once",
+		"never edit a saved file or run the merge again",
+	} {
+		if !strings.Contains(prompt, part) {
+			t.Errorf("the stockout canary's prompt doesn't say %q", part)
+		}
+	}
+	// Exactly one form carries --project-reads, and the merge carries none of the child's flags.
+	if strings.Count(prompt, "--project-reads") != 1 || strings.Contains(withoutReads, "--project-reads") || !strings.Contains(withReads, " --project-reads ") {
+		t.Errorf("the stockout canary's prompt names --project-reads %d times, want once, on the first child's form", strings.Count(prompt, "--project-reads"))
+	}
+	// The whole merge command, from its python3 to its closing backtick, so a refused flag
+	// anywhere in it, before --merge-records too, is seen.
+	start := "`python3 " + stockoutCollector + " --scope-projects"
+	at := strings.Index(prompt, start)
+	if at < 0 {
+		t.Fatalf("the stockout canary's prompt has no merge command starting %q", start)
+	}
+	merge := prompt[at+1:]
+	merge = merge[:strings.Index(merge, "`")]
+	if !strings.Contains(merge, " --merge-records ") {
+		t.Fatalf("the stockout canary's merge command %q has no --merge-records", merge)
+	}
+	for _, refused := range []string{"--project ", "--config-connector", "--primary-region"} {
+		if strings.Contains(merge, refused) {
+			t.Errorf("the stockout merge %q passes %s, which the collector refuses with --merge-records", merge, refused)
+		}
+	}
+	assertTheRecordRoute(t, "stockout", prompt, stockoutAudit, "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>")
+	if m, a := strings.Index(prompt, "--merge-records"), strings.Index(prompt, "`assemble "); m < 0 || a < m {
+		t.Error("the stockout canary's prompt doesn't put assemble after the merge")
+	}
+	if len(prompt) > 16384 {
+		t.Errorf("the stockout canary's prompt is %d characters, over the AgentSchedule prompt's 16384", len(prompt))
+	}
+}
+
 func TestTheCollectorCanariesRunTheRecordRoute(t *testing.T) {
 	for audit, prompt := range map[string]string{"compliance-audit": complianceAuditCanaryPrompt, "ai-security-audit": aiSecurityAuditCanaryPrompt, "obtainability-audit": obtainabilityAuditCanaryPrompt} {
 		for _, part := range []string{
@@ -1234,7 +1329,7 @@ func TestTheShippedTableRendersNothingWithSchedulesOff(t *testing.T) {
 // vote reads only its children's records and sweeps nothing, so it takes none.
 func TestEveryBuiltinCollectorCommandNamesItsProjects(t *testing.T) {
 	command := regexp.MustCompile("`python3 (/opt/kube-agents/scripts/fleet-audit/[a-z_]+\\.py)([^`]*)`")
-	for name, prompt := range map[string]string{"drift": fleetDriftCanaryPrompt, "retrospective": upgradeRetroCanaryPrompt, "security-patch": securityPatchCanaryPrompt} {
+	for name, prompt := range map[string]string{"drift": fleetDriftCanaryPrompt, "retrospective": upgradeRetroCanaryPrompt, "security-patch": securityPatchCanaryPrompt, "stockout": stockoutCanaryPrompt} {
 		if strings.Contains(prompt, "fleet_scope") || strings.Contains(prompt, "collector_args") {
 			t.Errorf("the %s canary's prompt names the fleet_scope tool, which a profile worker doesn't have", name)
 		}

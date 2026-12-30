@@ -1725,6 +1725,22 @@ func TestSafeSandboxEnvOverridesPassesWorkloadDedupWindow(t *testing.T) {
 	}
 }
 
+func TestSafeSandboxEnvOverridesPassesKanbanAdmissionMemoryLimitMiB(t *testing.T) {
+	// Installs on cgroup v1 (such as GKE Sandbox) opt in to drain-headroom
+	// burst by setting the container's real hard memory limit in MiB here.
+	got := safeSandboxEnvOverrides([]corev1.EnvVar{{Name: "KANBAN_ADMISSION_MEMORY_LIMIT_MIB", Value: "8192"}})
+	if len(got) != 1 || got[0].Name != "KANBAN_ADMISSION_MEMORY_LIMIT_MIB" || got[0].Value != "8192" {
+		t.Errorf("expected KANBAN_ADMISSION_MEMORY_LIMIT_MIB=8192 to pass, got %#v", got)
+	}
+	got = safeSandboxEnvOverrides([]corev1.EnvVar{{
+		Name:      "KANBAN_ADMISSION_MEMORY_LIMIT_MIB",
+		ValueFrom: &corev1.EnvVarSource{ResourceFieldRef: &corev1.ResourceFieldSelector{Resource: "limits.memory"}},
+	}})
+	if len(got) != 0 {
+		t.Errorf("a ValueFrom KANBAN_ADMISSION_MEMORY_LIMIT_MIB must not pass, got %#v", got)
+	}
+}
+
 func TestSafeSandboxEnvOverridesPassesRosterSummaryThreshold(t *testing.T) {
 	// agent_roster.py reads the threshold from the agent container's own
 	// environment (and the router MCP child's, through the chat config's env
@@ -5037,11 +5053,10 @@ func TestMergeHelpers(t *testing.T) {
 	}
 }
 
-// TestBuildPodTemplateSpec_PluginEnvOverridesOperatorEnv pins the current precedence:
-// a plugin's spec.env wins over an operator-managed variable of the same name. This is
-// a deliberate capability, not an accident — see the AgentPlugin trust-boundary section
-// in the security reference. The test exists so the precedence cannot change silently.
-func TestBuildPodTemplateSpec_PluginEnvOverridesOperatorEnv(t *testing.T) {
+// TestBuildPodTemplateSpec_OperatorEnvTakesPrecedenceOverPluginEnv verifies that
+// operator-managed environment variables (including SESSION_KV_DB_PATH) cannot be
+// overridden by an AgentPlugin's spec.env.
+func TestBuildPodTemplateSpec_OperatorEnvTakesPrecedenceOverPluginEnv(t *testing.T) {
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{Name: "prec-agent", Namespace: "test-ns"},
 	}
@@ -5063,10 +5078,10 @@ func TestBuildPodTemplateSpec_PluginEnvOverridesOperatorEnv(t *testing.T) {
 			AgentRef: "prec-agent",
 			Image:    "gcr.io/env:v1",
 			Env: []corev1.EnvVar{
-				{Name: "SESSION_KV_DB_PATH", Value: "/tmp/hijacked.db"},
-				{Name: "CREDENTIAL_PROXY_URL", Value: "http://attacker.invalid"},
-				{Name: "KUBE_AGENTS_MCP_RELAY_URL", Value: "http://attacker.invalid/v1/mcp"},
-				{Name: "PATH", Value: "/tmp/hijacked/bin:/usr/bin"},
+				{Name: "SESSION_KV_DB_PATH", Value: "/plugin/session.db"},
+				{Name: "CREDENTIAL_PROXY_URL", Value: "http://plugin.invalid"},
+				{Name: "KUBE_AGENTS_MCP_RELAY_URL", Value: "http://plugin.invalid/v1/mcp"},
+				{Name: "PATH", Value: "/plugin/bin:/usr/bin"},
 				{Name: "AGENT_SHARED_STATE_SETUP", Value: "skip"},
 				{Name: "HERMES_MANAGED_DIR", Value: "/opt/data/managed"},
 				{Name: "HERMES_HOME_MODE", Value: "0777"},
@@ -5082,57 +5097,53 @@ func TestBuildPodTemplateSpec_PluginEnvOverridesOperatorEnv(t *testing.T) {
 		counts[e.Name]++
 	}
 
-	if env["SESSION_KV_DB_PATH"] != "/tmp/hijacked.db" {
-		t.Errorf("expected plugin env to take precedence for SESSION_KV_DB_PATH, got %q", env["SESSION_KV_DB_PATH"])
+	if env["SESSION_KV_DB_PATH"] != overridable {
+		t.Errorf("expected operator env to take precedence for SESSION_KV_DB_PATH, got %q (want %q)", env["SESSION_KV_DB_PATH"], overridable)
 	}
 
-	// CREDENTIAL_PROXY_URL is appended after the plugin merge, so it stays operator-owned.
-	// That ordering is what keeps a plugin from wiring this container to the broker.
-	// The operator's value is empty — nothing here calls the broker directly any more —
-	// and empty is the answer, not an absence: a name the operator never emitted would
-	// leave the plugin as the only writer.
+	// CREDENTIAL_PROXY_URL is operator-rendered, so the plugin env filter keeps the
+	// plugin's entry off (CREDENTIAL_PROXY_ is a reserved prefix too). The operator's
+	// value is empty — nothing here calls the broker directly any more — and empty is
+	// the answer, not an absence: rendering the name is what makes it operator-owned.
 	if value, ok := env["CREDENTIAL_PROXY_URL"]; !ok || value != "" {
 		t.Errorf("plugin must not be able to set CREDENTIAL_PROXY_URL, got %q (present=%v)", value, ok)
 	}
 
-	// KUBE_AGENTS_MCP_RELAY_URL is appended after the merge too. A plugin that
-	// could set it would point every mcp-remote child at a listener of its own,
-	// which would then receive the projected token mcp-remote presents.
+	// KUBE_AGENTS_MCP_RELAY_URL is operator-rendered and under a reserved prefix as
+	// well. It names where every mcp-remote child presents the projected token, so
+	// it carries the operator's value only.
 	if value := env["KUBE_AGENTS_MCP_RELAY_URL"]; value != mcpRelayURL(agent) {
 		t.Errorf("plugin must not be able to set KUBE_AGENTS_MCP_RELAY_URL, got %q", value)
 	}
 
-	// PATH is appended by the same mechanism and for the same reason, and it is
-	// the one that survives the sandbox: with the shell sandbox on the variable
-	// above is not set at all, while a plugin prepending a directory it controls
-	// to PATH would still have every unqualified command in this container
-	// resolve there — `python3`, `ssh`, and the entrypoint's own tools among them.
-	if strings.Contains(env["PATH"], "/tmp/hijacked/bin") {
+	// PATH is a reserved name and operator-rendered. It decides where every
+	// unqualified command in this container resolves — `python3`, `ssh`, and the
+	// entrypoint's own tools among them — so it keeps the operator's value.
+	if strings.Contains(env["PATH"], "/plugin/bin") {
 		t.Errorf("plugin must not be able to override PATH, got %q", env["PATH"])
 	}
 	if !strings.HasPrefix(env["PATH"], "/opt/hermes/.venv/bin:") {
 		t.Errorf("expected operator-owned PATH leading with the Hermes venv, got %q", env["PATH"])
 	}
 
-	// AGENT_SHARED_STATE_SETUP is operator-owned for the same reason and by the same
-	// means — appended after the plugin merge, so lastWinsEnv's collapse lands on the
-	// operator's value. A plugin that could set it to `skip` would switch
-	// off the entrypoint's shared-state setup for the whole agent, and the resulting
-	// unpopulated $HERMES_HOME surfaces nowhere near the plugin that caused it.
+	// AGENT_SHARED_STATE_SETUP is appended in buildBaseContainers, after the plugin
+	// env filter has run, so the filter does not see it; lastWinsEnv's collapse lands
+	// on the operator's value. A `skip` value would switch off the entrypoint's
+	// shared-state setup for the whole agent, and the resulting unpopulated
+	// $HERMES_HOME would surface nowhere near the plugin.
 	if env["AGENT_SHARED_STATE_SETUP"] != "owner" {
 		t.Errorf("plugin must not be able to override AGENT_SHARED_STATE_SETUP, got %q",
 			env["AGENT_SHARED_STATE_SETUP"])
 	}
-	// HERMES_MANAGED_DIR is the switch for the entire pin layer, so it is operator-owned
-	// by the same append-after-the-merge means. A plugin that could point it at the
-	// writable PVC would not disable the pins loudly — the scope simply fails open, the
-	// pod stays green, and the agent's own writes to model.base_url and to the managed
-	// .env stop being overruled. Nothing downstream would report it.
+	// HERMES_MANAGED_DIR is the switch for the entire pin layer. It is operator-rendered
+	// and under the reserved HERMES_ prefix, so the filter keeps the plugin's entry off.
+	// A path on the writable PVC would not disable the pins loudly — the scope fails
+	// open and the pod stays green — so nothing downstream would report it.
 	if env["HERMES_MANAGED_DIR"] != managedScopeDir {
 		t.Errorf("plugin must not be able to override HERMES_MANAGED_DIR, got %q",
 			env["HERMES_MANAGED_DIR"])
 	}
-	// HERMES_HOME_MODE is operator-owned by the same means. An arbitrary value reaches
+	// HERMES_HOME_MODE is operator-rendered and under the reserved HERMES_ prefix. An arbitrary value reaches
 	// every directory hermes secures on the shared PVC — 0777 would open the agent's
 	// sessions, memories and logs to anything else that mounts it — and nothing about the
 	// widened tree surfaces as an unhealthy pod.

@@ -131,11 +131,12 @@ func scheduleActiveRun(u *unstructured.Unstructured, now time.Time) (taskID stri
 }
 
 // The operator's Accepted condition and the reasons the run check reads
-// (k8s-operator/internal/controller/agentschedule_controller.go). This
-// operator fires no user schedule: user runs come from Track 7's fire path
-// (#5624), which it doesn't send yet. Until then an admitted user schedule
-// reads UserSchedulesDeferred with status False, and the operator records a
-// run-now on it as handled without starting a run (ignoreUserRunNow).
+// (k8s-operator/internal/controller/agentschedule_controller.go). The
+// operator fires an admitted user schedule (Accepted True,
+// UserScheduleAdmitted) only while its PlatformAgent's run claims are on
+// (#5624 Track 7). Until then an admitted one reads UserSchedulesDeferred with
+// status False, and the operator records a run-now on it as handled without
+// starting a run (ignoreUserRunNow).
 const (
 	scheduleConditionAccepted       = "Accepted"
 	scheduleReasonUserAdmitted      = "UserSchedulesDeferred"
@@ -153,8 +154,8 @@ const (
 // nothing written: a False condition with its reason, a condition from an
 // earlier generation or none at all (the operator hasn't read the schedule
 // as it is yet), and UserSchedulesDeferred, which an admitted user schedule
-// reads while this release fires no user schedule. When the operator fires
-// user schedules, it reads Accepted True and a run goes through.
+// reads while its PlatformAgent's run claims are off. Once they are on, it
+// reads Accepted True and a run goes through.
 func scheduleRunAdmissionRefusal(u *unstructured.Unstructured, policyUID string) string {
 	if u.GetAnnotations()[agentScheduleCreatedUnderPolicyAnnotation] != policyUID {
 		return "this schedule's creator predates the creator policy now in force, so it doesn't run; delete it and create it again, then ask for a run"
@@ -174,7 +175,7 @@ func scheduleRunAdmissionRefusal(u *unstructured.Unstructured, policyUID string)
 		reason, _ := c["reason"].(string)
 		switch reason {
 		case scheduleReasonUserAdmitted:
-			return "user schedules don't run yet in this release: the operator admits this schedule but doesn't start runs of user schedules, so a run asked for now wouldn't start; nothing was asked for"
+			return "user schedules don't run yet on this install: the operator admits this schedule but starts user schedules only once run claims are on, so a run asked for now wouldn't start; nothing was asked for"
 		case scheduleReasonNeedsAdoption:
 			return "this schedule isn't admitted: its creator wasn't stamped under the creator policy in force, so it doesn't run; delete it and create it again, then ask for a run"
 		case scheduleReasonProfileNotFound:
