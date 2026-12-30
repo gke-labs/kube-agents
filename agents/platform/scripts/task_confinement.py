@@ -110,8 +110,8 @@ lists as a known limit rather than pretending to cover:
     target's location, its region or ``global``, the fleet rollout reads
     (``GCLOUD_GLOBAL_LOCATION_COMMANDS``, whose resources are only global)
     may name ``--location=global`` (that flag alone), a capacity ``--location-policy`` names
-    only zones of the target's region, and ``--zones`` and ``--regions`` are
-    refused. A read with no location (an aggregated list) is not held to
+    only zones of the target's region, ``--zones`` names only a zonal
+    target's own zone (#11024), and ``--regions`` is refused. A read with no location (an aggregated list) is not held to
     the target's location; the project and the broker identity's IAM bound
     it;
   * what a permitted read returns is bounded by the broker identity's IAM, as
@@ -227,8 +227,11 @@ GCLOUD_PROFILE_QUOTA_SERVICES = frozenset({"compute.googleapis.com"})
 # the target's.
 GCLOUD_LOCATION_FLAGS = frozenset({"--location", "--region", "--zone", "-z"})
 # Flags naming several locations at once. A cluster task names one location,
-# so these are refused for it.
+# so these are refused for it, except a --zones naming a zonal target's own
+# zone alone (_single_zone_admitted): some reads, such as `machine-types list`,
+# take no --zone.
 GCLOUD_PLURAL_LOCATION_FLAGS = frozenset({"--zones", "--regions"})
+GCLOUD_SINGLE_ZONE_FLAG = "--zones"
 # Reads whose positional is a region: for a cluster task it must be the
 # region of the target's location.
 GCLOUD_REGION_POSITIONAL_COMMANDS = frozenset({("compute", "regions", "describe")})
@@ -926,6 +929,18 @@ def _check_location_policy(value: str, target: "ClusterTarget") -> None:
             )
 
 
+def _single_zone_admitted(name: str, value: str | None, target: "ClusterTarget") -> bool:
+    """Whether a ``--zones`` names exactly one zone, of the public form, and that zone is the
+    target's location: what ``--zone`` with that value reaches, and no more (#11024). No
+    containment entry covers a read that takes ``--zones``, so none is consulted here."""
+    return (
+        name == GCLOUD_SINGLE_ZONE_FLAG
+        and value is not None
+        and _ZONE_FORM.match(value) is not None
+        and value == target.location
+    )
+
+
 def _region_of(location: str) -> str | None:
     """The region a region or zone of the public form is in, else None."""
     if _REGION_FORM.match(location):
@@ -1114,10 +1129,11 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Tar
                     "fall back to a stored default"
                 )
             continue
-        if name in GCLOUD_PLURAL_LOCATION_FLAGS:
+        if name in GCLOUD_PLURAL_LOCATION_FLAGS and not _single_zone_admitted(name, value, target):
+            own_zone = " (or --zones naming that zone alone)" if _ZONE_FORM.match(target.location) else ""
             raise ConfinementRefusal(
-                f"{name} names several locations; a profile task for cluster {target.cluster} names one, "
-                f"its location {target.location}, with --location, --region or --zone",
+                f"{name} is refused for this task: a profile task for cluster {target.cluster} names one "
+                f"location, its own, {target.location}, with --location, --region or --zone{own_zone}",
                 flag=name,
             )
         if (

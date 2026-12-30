@@ -429,15 +429,57 @@ class GcloudConfinementTest(unittest.TestCase):
 
     def test_the_plural_location_flags_are_refused_for_a_cluster_task(self):
         for argv in (
-            ["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"],
+            ["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"],  # a zone of a regional target
             ["gcloud", "compute", "machine-types", "list", "--zones", "us-central1-a,us-central1-b"],
             ["gcloud", "compute", "routers", "list", "--regions=us-central1"],
             ["gcloud", "compute", "instances", "list", "--zones=us-central1-a"],
         ):
             with self.subTest(argv=argv):
-                self.assertIn("names several locations", self.refused(argv))
+                self.assertIn("is refused for this task: a profile task for cluster", self.refused(argv))
         project = task_confinement.project_target_from_claims("proj-a")
         confine(["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"], None, project)
+
+    def test_a_zones_flag_naming_one_zone_that_zone_would_take_is_admitted(self):
+        # #11024: some reads (machine-types list) take --zones and no --zone. One zone
+        # that --zone=<it> would be admitted for reaches nothing more, so it passes.
+        zonal = ClusterTarget(project="proj-a", location="us-central1-a", cluster="cluster-z")
+        for argv in (
+            ["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"],
+            ["gcloud", "compute", "machine-types", "list", "--zones", "us-central1-a"],
+            ["gcloud", "beta", "compute", "advice", "capacity", "--region=us-central1", "--zones=us-central1-a",
+             "--provisioning-model=SPOT", "--instance-selection-machine-types=n2-standard-4", "--size=1"],
+        ):
+            with self.subTest(argv=argv):
+                confine(argv, None, zonal)
+        for value in (
+            "us-central1-b",                  # a sibling zone, which --zone refuses
+            "us-central1-a,us-central1-b",    # two zones
+            "us-central1-a,",                 # a trailing comma: a list, not one zone
+            "us-central1-a,us-central1-a",    # the same zone twice is still a list
+            "^:^us-central1-a",               # gcloud's custom-delimiter list syntax
+            "^:^us-central1-a:us-central1-b",
+            "us-central1",                    # the region: not a zone
+            "US-CENTRAL1-A",                  # not the public form
+            " us-central1-a",
+            "us-central1-a\n",
+            "",
+        ):
+            with self.subTest(value=value):
+                self.assertIn("is refused for this task: a profile task for cluster", self.refused(
+                    ["gcloud", "compute", "machine-types", "list", f"--zones={value}"], zonal))
+        # A second --zones is held on its own.
+        self.refused(["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a", "--zones=us-central1-b"],
+                     zonal)
+        # A regional target's location is a region, so no --zones value passes: not a zone of
+        # it (containment is never consulted), and not the region itself.
+        for value in ("us-central1-a", "us-central1"):
+            with self.subTest(regional=value):
+                self.refused(["gcloud", "compute", "machine-types", "list", f"--zones={value}"])
+        self.refused(["gcloud", "recommender", "recommendations", "list", "--recommender=r",
+                      "--location=us-central1", "--zones=us-central1-a"])
+        # --regions stays refused, even naming the target's own location, zonal or regional.
+        self.refused(["gcloud", "compute", "routers", "list", "--regions=us-central1"])
+        self.refused(["gcloud", "compute", "disks", "list", "--regions=us-central1-a"], zonal)
 
     def test_project_less_reads_are_refused(self):
         for argv in (

@@ -509,7 +509,8 @@ What the operator renders per profile, as built (amended 10/6):
     and `--insecure-skip-tls-verify` are refused. `gcloud --project` must be the target's, and
     a missing one is set to it, not the broker's default; `--cluster`, `--location`,
     `--region`, `--zone` and `-z` must be the target's, past the exceptions under
-    Known limits; `--zones` and `--regions` are refused; `get-credentials` must name the target
+    Known limits; `--zones` is refused except naming a zonal target's own zone alone, and
+    `--regions` is refused; `get-credentials` must name the target
     exactly; `--impersonate-service-account`, `--account` and the other identity flags are
     refused; reads with no project scope (`projects list`, `organizations`, `billing`,
     org-scoped `asset` searches, `storage`) are refused; and a `projects/<id>/...` name in any
