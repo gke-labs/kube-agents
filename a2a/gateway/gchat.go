@@ -186,6 +186,16 @@ const (
 	gchatLegacySpaceTypeDM   = "DM"
 	gchatSpaceTypeGroupChat  = "GROUP_CHAT"
 	gchatThreadingUnthreaded = "UNTHREADED_MESSAGES"
+
+	// gchatSpaceTypeSpace is a named space's spaceType. The legacy type
+	// ROOM covers a space and a group chat alike, so it places nothing.
+	gchatSpaceTypeSpace = "SPACE"
+	// gchatAccessDiscoverable is the accessState of a space its audience
+	// can find and join, and gchatAudienceOrg the org-default audience: the
+	// organization's default target audience, which an admin can narrow.
+	// Any other audience is a target audience the gateway can't size.
+	gchatAccessDiscoverable = "DISCOVERABLE"
+	gchatAudienceOrg        = "audiences/default"
 )
 
 // verifiedByFor names the mechanism that checked the requester at ingress
@@ -305,6 +315,13 @@ type gchatSpace struct {
 	Type                string `json:"type"`
 	SpaceType           string `json:"spaceType"`
 	SpaceThreadingState string `json:"spaceThreadingState"`
+	// AccessSettings says whether a space is discoverable, and to which
+	// audience; an event that leaves either out says nothing, and the space
+	// is not taken as open (gchatOpenSpace).
+	AccessSettings struct {
+		AccessState string `json:"accessState"`
+		Audience    string `json:"audience"`
+	} `json:"accessSettings"`
 }
 
 type gchatSender struct {
@@ -338,6 +355,10 @@ type gchatMessage struct {
 	// that does not support reply threading.
 	ThreadReply bool        `json:"threadReply"`
 	Sender      gchatSender `json:"sender"`
+	// CreateTime is when Chat says the message was created (RFC 3339),
+	// what a placing turn's state time is taken from
+	// (InboundMessage.SentAt); empty or unreadable reads as unknown.
+	CreateTime string `json:"createTime"`
 	// AccessoryWidgets are the buttons under the message, as a click event
 	// carries the clicked message (gchat_clicks.go).
 	AccessoryWidgets []gchatAccessoryWidget `json:"accessoryWidgets"`
@@ -411,6 +432,16 @@ type gchatEvent struct {
 	shape string
 	// click is set on a CARD_CLICKED event (gchat_clicks.go).
 	click *gchatClick
+}
+
+// gchatCreateTime is a message's createTime as a time, or zero when it is
+// empty or not RFC 3339.
+func gchatCreateTime(s string) time.Time {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.UTC()
 }
 
 // gchatWireEvent is the union of both wire shapes as JSON sees them.
@@ -1510,6 +1541,10 @@ func (a *GoogleChatAdapter) classify(ev *gchatEvent) (InboundMessage, string) {
 	msg := InboundMessage{
 		Conversation: gchatConversationID(ev.Space.Name, thread, kind),
 		Kind:         kind,
+		Channel:      ev.Space.SpaceType == gchatSpaceTypeSpace,
+		Open:         gchatOpenSpace(ev.Space),
+		GroupDM:      ev.Space.SpaceType == gchatSpaceTypeGroupChat,
+		SentAt:       gchatCreateTime(ev.Message.CreateTime),
 		AuthorID:     sender.Email,
 		MessageID:    ev.Message.Name,
 		TopLevel:     kind == sessionKindDM && thread != "" && !ev.Message.ThreadReply,
@@ -2024,3 +2059,11 @@ func gchatThreadName(s string) (space, thread string, ok bool) {
 // is held to as well, by this gateway and by the Hermes bridge: a bare space resource name
 // ("spaces/AAA", nothing nested under it).
 func gchatIsSpaceName(s string) bool { return lib.GchatIsSpaceName(s) }
+
+// gchatOpenSpace reports whether space is a named space discoverable to the
+// org-default audience (gchatAudienceOrg), the widest a space's events say.
+func gchatOpenSpace(space gchatSpace) bool {
+	return space.SpaceType == gchatSpaceTypeSpace &&
+		space.AccessSettings.AccessState == gchatAccessDiscoverable &&
+		space.AccessSettings.Audience == gchatAudienceOrg
+}

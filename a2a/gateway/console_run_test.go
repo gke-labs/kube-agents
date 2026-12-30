@@ -332,7 +332,7 @@ func TestTheGatewayReadsARunsStepsOnTheBus(t *testing.T) {
 		}
 	}
 	src := gatewayReportSource{r.g}
-	runs := gatewayConsoleReader{r.g, src}
+	runs := gatewayConsoleReader{r.g, src, kvDirectChatsFreezer{r.g.reg, r.g.log}}
 	person := *crPerson("dave")
 	var ans lib.ConsoleReadAnswer
 	waitFor(t, "the run's steps on TASKS", func() bool {

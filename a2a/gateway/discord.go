@@ -14,6 +14,9 @@ const (
 	// discordBackend names the backend in authority blocks and config, the
 	// way gchatBackend does for Google Chat.
 	discordBackend = "discord"
+	// discordKeyPrefix starts every Discord conversation key
+	// (conversationID).
+	discordKeyPrefix = "discord:"
 
 	// threadAutoArchiveMinutes is Discord's 24h auto-archive tier; an
 	// archived thread reopens on the next message, so sessions survive it.
@@ -219,6 +222,10 @@ func (d *DiscordAdapter) inbound(s *discordgo.Session, m *discordgo.MessageCreat
 		AuthorID:     m.Author.ID,
 		MessageID:    m.ID,
 		Text:         text,
+		// A guild's channel or thread; a DM, a group DM included, has no
+		// guild. Never Open: the message says nothing of who can see the
+		// channel.
+		Channel: !isDM,
 	}, true
 }
 

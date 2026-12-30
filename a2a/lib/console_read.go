@@ -11,8 +11,9 @@ import (
 
 // The console read route (#9208): the web console server asks the gateway for
 // one person's conversations, a conversation's metadata or its transcript,
-// and the gateway answers in a2a.console.reply.>, bounded by the person the
-// forwarded login token names. The web console's bus principal is the only
+// the report channels the person may read, or an install-wide metadata list
+// of chat conversations, and the gateway answers in a2a.console.reply.>, for
+// the person the forwarded login token names. The web console's bus principal is the only
 // publisher on the asks and holds no other read of the bus; every principal
 // that reads a2a.> is denied the asks, since each carries a login token.
 const (
@@ -37,6 +38,11 @@ const (
 	// report page listed, named by its channel, job key and task id, read
 	// back from TASKS under the same rule the page used for its report.
 	ConsoleReadRun = "run"
+	// ConsoleReadChats lists the install's chat conversations (#10221):
+	// every Slack, Google Chat, Discord and Teams conversation the gateway
+	// holds a record for, whoever's, as metadata alone, to anyone whose
+	// login the gateway checks. None of its rows can be opened.
+	ConsoleReadChats = "chats"
 
 	// ConsoleReadMaxBytes bounds an ask: a login token and either a
 	// conversation key, a report cursor, or a run's channel, job key, task id
@@ -80,7 +86,7 @@ const (
 )
 
 // ConsoleReadOps are the asks the route answers.
-var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript, ConsoleReadScheduled, ConsoleReadAlerts, ConsoleReadRun}
+var ConsoleReadOps = []string{ConsoleReadConversations, ConsoleReadConversation, ConsoleReadTranscript, ConsoleReadScheduled, ConsoleReadAlerts, ConsoleReadRun, ConsoleReadChats}
 
 // ParseConsoleReadSubject returns the op an ask's subject names.
 func ParseConsoleReadSubject(subject string) (string, error) {
@@ -141,7 +147,7 @@ type ConsoleReadAsk struct {
 	// Conversation names one conversation, console:<token>, for the
 	// conversation and transcript ops.
 	Conversation string `json:"conversation,omitempty"`
-	// Limit bounds the conversations op; zero or more than
+	// Limit bounds the conversations and chats ops; zero or more than
 	// ConsoleReadListMax is ConsoleReadListMax. For the scheduled and
 	// alerts ops the bound is ConsoleReadReportMax.
 	Limit int `json:"limit,omitempty"`
@@ -191,11 +197,15 @@ type ConsoleReadAnswer struct {
 	Conversation  *ConsoleConversation     `json:"conversation,omitempty"`
 	Transcript    []ConsoleTranscriptEntry `json:"transcript,omitempty"`
 	Reports       []ConsoleReport          `json:"reports,omitempty"`
-	// More says a report page stopped with records left unread: at its
-	// limit, or at the gateway's scan bound, so older reports may exist.
+	Chats         []ConsoleChat            `json:"chats,omitempty"`
+	// More says a report or chats page stopped with records left unread: at
+	// its limit, or, for reports, at the gateway's scan bound, so older ones
+	// may exist.
 	More bool `json:"more,omitempty"`
-	// Next is the cursor for the page after this one, set exactly when More
-	// is: the ask's Before for it (#10223). It's opaque to the console.
+	// Next is the cursor for the report page after this one, set exactly
+	// when a report page's More is: the ask's Before for it (#10223). It's
+	// opaque to the console. A chats page has no cursor yet; the console's
+	// paging (#9347) adds one.
 	//
 	// Pages follow the order records were last written, newest first, not
 	// the reports' finishedAt. A record rewritten while someone pages (its
@@ -332,6 +342,37 @@ type ConsoleConversation struct {
 	Key          string    `json:"key"`
 	LastActivity time.Time `json:"lastActivity"`
 	Turns        int       `json:"turns"`
+}
+
+// ConsoleChat is one row of the chats op's list. ID is opaque, derived
+// under the install's salt, so it names no channel, thread, space or person
+// and can't be turned back into a key; no op takes it. A channel
+// conversation's row has a stable ID, its exact LastActivity, and a Title
+// only for an open channel or space. Direct conversations (DMs and group
+// DMs) are listed by default as one row per backend: Kind dm, an ID fixed
+// per backend, Count of them, and the latest one's LastActivity to the hour,
+// both frozen for the UTC hour: the first read of the hour computes them and
+// the gateway stores them in its session-state bucket, and every read until
+// the hour turns, on any replica, serves the stored values, whatever happens
+// to the records. A backend whose stored values can't be read or written has
+// no row that hour's read, rather than an unfrozen one.
+// A record without activity times (written before them, or rewritten by an
+// older gateway) counts but gives no time, so the row's LastActivity is the
+// zero time (0001-01-01T00:00:00Z) when no counted record has activity
+// before the hour.
+// Where the gateway lists them one by one instead, a row's ID changes daily
+// and its LastActivity is cut to the UTC day, and it has no Title.
+type ConsoleChat struct {
+	ID string `json:"id"`
+	// Backend is slack, gchat, discord or teams.
+	Backend string `json:"backend"`
+	// Kind is dm or group.
+	Kind         string    `json:"kind,omitempty"`
+	Title        string    `json:"title,omitempty"`
+	LastActivity time.Time `json:"lastActivity"`
+	// Count is how many direct conversations a backend's aggregate row
+	// stands for; zero on every other row.
+	Count int `json:"count,omitempty"`
 }
 
 // ConsoleTranscriptEntry is one turn: what was asked and what came back.

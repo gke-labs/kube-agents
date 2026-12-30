@@ -10672,6 +10672,16 @@ Mutation(
         "pseudonym and tier then leave the gateway",
     ),
     Mutation(
+        "A3-console-owner-checked-after-the-touch",
+        "a2a/gateway/gateway.go",
+        ("\tif backend == consoleBackend {\n\t\thadOwner := rec.Owner != nil\n",
+         "\trec.touch(time.Now())\n\trec.LastUserMessage = rec.LastActivity\n\tif backend == consoleBackend {\n\t\thadOwner := rec.Owner != nil\n"),
+        "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
+        "touch the record as the turn arrives, since every turn is activity "
+        "-- a refused non-owner's frame then moves the owner's conversation "
+        "up the list and resets its idle clock",
+    ),
+    Mutation(
         "A3-console-run-before-the-token-check",
         "a2a/gateway/console_read.go",
         ("\tsubject, err := identity.Verify(ctx, ask.Token)\n",

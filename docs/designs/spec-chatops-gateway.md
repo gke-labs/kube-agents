@@ -67,6 +67,12 @@ pod at a time.** Concretely:
   session record's retention horizon.
 - In a group thread, everyone in the room shares the one session. Attribution is per
   turn, in the envelope, not per pod.
+- Each adapter also says where a conversation is: in a channel or space, or a DM or group DM,
+  or nowhere it can prove, and whether the channel is open (only Slack and Google Chat ever say
+  so; a Teams or Discord channel never is). The record keeps both, and they would decide whether the conversation keeps a
+  title for the web console's chat list
+  ([console-gateway-access.md](console-gateway-access.md#security-review), item 8); channel
+  titles are off for now, so no conversation is titled.
 
 This settles the payload spec's open `contextId` scope question: **per conversation
 (thread or DM), not per pod and not per space.** Per-pod would break correlation across
@@ -76,13 +82,19 @@ which nobody wants from a busy channel.
 
 Session state lives in a NATS KV bucket, keyed by session key (the bucket also holds the
 gateway's kept refused home posts under `refused.<backend>.`, bounded in count and age,
-"Proactive posts" below): `contextId`, current pod
+"Proactive posts" below, and the console's hourly direct-chat aggregate under
+`console.chats-direct.<platform>.<hour>`, a count and an hour per platform, the console access
+design's): `contextId`, current pod
 name, bus session name, last-activity timestamp, roster, the task history with each
 task's own addressee (session addressees rotate per incarnation, so a straggler's
 replay must use the addressee its subjects carried, not the record's current one), and
 the active task's serialization record - `taskId`, `correlationId`, the echoed `ask`
 (truncated) and its `submittedAt`, which feed the status card below; the `ask` copy is
-user content, governed by the content rule in the identity section. Runtime state is
+user content, governed by the content rule in the identity section. A chat conversation's
+record has room for a `title`, a prefix of the first ask that started a task: user content
+too, kept for the record's life. Channel titles are off for now, so no turn stores one and
+the console access design's `chats` op lists none; a title an earlier build stored stays on its
+record, unlisted. Runtime state is
 not git and not pod annotations; KV is the house answer. A gateway restart rediscovers its sessions
 from KV plus pod labels, so a gateway crash strands nothing - the pods keep running and
 the transcript is on the stream.

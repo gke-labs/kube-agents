@@ -28,6 +28,34 @@ type InboundMessage struct {
 	Conversation string
 	// Kind is "dm" or "group".
 	Kind string
+	// Channel marks a message in a channel or space a member joins as a
+	// room rather than a direct conversation, as the adapter read it from
+	// the platform: a Slack public or private channel, a Google Chat space
+	// (spaceType SPACE), a Teams channel, a Discord guild channel. False
+	// for a DM, a group DM (Slack mpim, Google Chat GROUP_CHAT, a Teams
+	// group chat), and wherever an adapter can't tell, so such a
+	// conversation is never titled (SessionRecord.Title).
+	Channel bool
+	// Open, beside Channel, says the platform positively marks the channel
+	// open: a Slack public channel (channel_type channel, or what
+	// conversations.info says on the message shortcut), a Google Chat space
+	// discoverable to the org-default audience (gchatOpenSpace). False for a
+	// private channel, on Teams
+	// and Discord, which give nothing to build it on, and wherever the event
+	// doesn't say. Read by chatTitled.
+	Open bool
+	// GroupDM marks a message the adapter read as a group direct
+	// conversation from the platform's own word: a Slack mpim, a Google
+	// Chat GROUP_CHAT, a Teams groupChat. With Kind "dm" it is what the
+	// console read route's chats op counts as direct (consoleChatDirect);
+	// a conversation with neither, nor Channel, is unplaced and not listed.
+	GroupDM bool
+	// SentAt is when the platform says the message was sent (a Slack
+	// message's ts, a Google Chat message's createTime), or zero where the
+	// adapter has none. A placing turn's state time (SessionRecord.OpenAt)
+	// is taken from it, so a turn delivered late can't reopen a channel a
+	// newer turn saw made private.
+	SentAt time.Time
 	// AuthorID is the sender id in the backend's own identity vocabulary.
 	AuthorID string
 	// ConsolePerson is the issuer and subject (consolePersonID) of the

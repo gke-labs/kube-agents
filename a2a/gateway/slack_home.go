@@ -667,6 +667,21 @@ func slackTSTime(ts string) time.Time {
 	return time.Unix(n, 0)
 }
 
+// slackTSPrecise is a Slack message ts ("<seconds>.<micros>") as a time to
+// the microsecond, or zero for one that does not read as that.
+func slackTSPrecise(ts string) time.Time {
+	sec, frac, _ := strings.Cut(ts, ".")
+	s, err := strconv.ParseInt(sec, 10, 64)
+	if err != nil || s <= 0 || len(frac) > 6 || strings.Trim(frac, "0123456789") != "" {
+		return time.Time{}
+	}
+	var us int64
+	if frac != "" {
+		us, _ = strconv.ParseInt(frac+strings.Repeat("0", 6-len(frac)), 10, 64)
+	}
+	return time.Unix(s, us*int64(time.Microsecond)).UTC()
+}
+
 // permalink is the question's message link, in its thread; empty before
 // auth.test has named the workspace.
 func (s *SlackAdapter) permalink(q slackQuestion) string {

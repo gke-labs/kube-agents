@@ -401,7 +401,7 @@ func TestTheGatewayReadsAKeptRunOnTheBus(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := gatewayReportSource{r.g}
-	runs := gatewayConsoleReader{r.g, src}
+	runs := gatewayConsoleReader{r.g, src, kvDirectChatsFreezer{r.g.reg, r.g.log}}
 	ask := lib.ConsoleReadAsk{Channel: lib.ConsoleReadAlerts, JobKey: "k8s-event", TaskID: "t-bus-kept"}
 	ans := consoleRun(ctx, src, runs, *crPerson("dave"), ask)
 	if ans.Code != "" || ans.Run == nil || ans.Run.Expired || stepKinds(ans.Run) != "progress::reading the event" || ans.Run.Result != "Done." {

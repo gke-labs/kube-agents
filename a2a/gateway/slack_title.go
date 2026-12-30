@@ -95,6 +95,16 @@ func slackFirstQuestion(text string) string {
 // slackSessionTitle is a short title agents.sessions.rename accepts, from
 // the ask up to its first question, or "" when nothing survives.
 func slackSessionTitle(ask string) string {
+	return conversationTitle(ask)
+}
+
+// conversationTitle is the title a chat conversation's record keeps
+// (SessionRecord.Title), from any backend's ask: the Slack rules above, which
+// no backend's text is held to more loosely, so one title reads the same in
+// a Slack thread and in the web console. Mention and link markup another
+// backend writes in Slack's angle-bracket form goes the same way; anything
+// else is plain text to these rules.
+func conversationTitle(ask string) string {
 	title := slackTitleMention.ReplaceAllString(ask, " ")
 	title = slackTitleChannel.ReplaceAllString(title, "$1")
 	title = slackTitleLink.ReplaceAllStringFunc(title, func(m string) string {
