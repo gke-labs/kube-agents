@@ -209,6 +209,7 @@ func (g *Gateway) batchChildEnded(ctx context.Context, rec *SessionRecord, child
 		} else {
 			end.Unsent = true
 		}
+		end.Record = relayedRecord{}
 		rec.setBatchEnd(child.ID, &end)
 		left := rec.batchLeft(parent)
 		log.Info("fan-out child ended", "state", end.State, "left", left, "parent", "profile")
@@ -219,6 +220,8 @@ func (g *Gateway) batchChildEnded(ctx context.Context, rec *SessionRecord, child
 		}
 		return
 	}
+	// A session parent's wake carries no record artifact.
+	end.Record = relayedRecord{}
 	// The child's words reach the session's model in the batch's wake, so
 	// they're scrubbed first, over the window a single child's wake reads
 	// (lib.DelegateTextCap), then cut to its share (#9807).

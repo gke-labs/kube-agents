@@ -148,7 +148,78 @@ const (
 	// artifact's absence; UsageTotal folds a task's turns (#2816;
 	// spec-a2a-payloads.md, "Reserved artifact names").
 	ArtifactUsage = "usage"
+	// ArtifactRecord is a delegated child's collector record, whole: one
+	// data part, RecordArtifactPart, published before the result by a
+	// worker whose allowlisted collector wrote it to its fixed file (#9795).
+	// The gateway relays it to a profile parent beside the child's result
+	// (ChildResult.Record) and never renders it; a reader that doesn't know
+	// it has the result's text, which carries the record capped.
+	ArtifactRecord = "record"
 )
+
+// ChildRecordCap bounds a record artifact in bytes, before its base64: a
+// child's worker attaches nothing larger and the gateway relays nothing
+// larger, so a childResult carrying one stays well under the bus's 1 MiB
+// payload limit (its base64 is 4/3 of it).
+const ChildRecordCap = 512 * 1024
+
+// childRecordRefusedCap bounds ChildResult.RecordRefused in bytes.
+const childRecordRefusedCap = 1024
+
+const recordArtifactKey = "record"
+
+// RecordArtifactPart is record as ArtifactRecord's one data part,
+// {"record": <base64>}, refused empty or over ChildRecordCap. Base64 keeps
+// its size on the bus fixed whatever bytes it holds.
+func RecordArtifactPart(record []byte) (Part, error) {
+	if len(record) == 0 || len(record) > ChildRecordCap {
+		return Part{}, fmt.Errorf("record artifact: %d bytes, needs 1 to %d", len(record), ChildRecordCap)
+	}
+	data, err := json.Marshal(map[string][]byte{recordArtifactKey: record})
+	if err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: "data", Data: data}, nil
+}
+
+// recordRefusedKey is the ArtifactRecord part a worker sends in place of the
+// record when its scrub would change it: {"recordRefused": true}, no text.
+const recordRefusedKey = "recordRefused"
+
+// RecordRefusedPart is ArtifactRecord's part saying the worker refused its
+// record (its scrub would change it), naming nothing of what it found.
+func RecordRefusedPart() Part {
+	return Part{Kind: "data", Data: json.RawMessage(`{"` + recordRefusedKey + `":true}`)}
+}
+
+// RecordRefusedOf is whether parts carry RecordRefusedPart.
+func RecordRefusedOf(parts []Part) bool {
+	for _, p := range parts {
+		raw, ok := wrappedData(p, recordRefusedKey)
+		var refused bool
+		if ok && json.Unmarshal(raw, &refused) == nil && refused {
+			return true
+		}
+	}
+	return false
+}
+
+// RecordArtifactOf is the record in parts' RecordArtifactPart, or false
+// when none decodes to 1 to ChildRecordCap bytes.
+func RecordArtifactOf(parts []Part) ([]byte, bool) {
+	for _, p := range parts {
+		raw, ok := wrappedData(p, recordArtifactKey)
+		if !ok {
+			continue
+		}
+		var record []byte
+		if json.Unmarshal(raw, &record) != nil || len(record) == 0 || len(record) > ChildRecordCap {
+			continue
+		}
+		return record, true
+	}
+	return nil, false
+}
 
 // HandoffCards is the ArtifactHandoff text part: the work went to kanban
 // cards.
@@ -1710,12 +1781,26 @@ type ChildResult struct {
 	// omitted for round one, at most DelegateRoundsReadCeiling. A parent dedupes
 	// a batch's ends on (Round, Entry), 0 read as one.
 	Round int `json:"round,omitempty"`
+	// Record is the child's record artifact (ArtifactRecord) as the gateway
+	// relays it, at most ChildRecordCap bytes, on a completed end only. A
+	// parent that doesn't know the field reads Text alone, as before (#9795).
+	Record []byte `json:"record,omitempty"`
+	// RecordRefused, instead of Record, is why the child's record artifact
+	// wasn't relayed: the child's worker or the gateway refused it because a
+	// scrub would change it. A parent that reads it saves the refusal, and
+	// the fleet-audit assemble reads the Text's capped record with a fixed
+	// limitation saying the whole record was refused.
+	RecordRefused string `json:"recordRefused,omitempty"`
 }
 
 // validChildResult: a terminal end, with text in the cap, that names its
 // child, or a batch entry that never got one and so ended failed.
 func validChildResult(c ChildResult) bool {
 	if !c.State.Terminal() || len(c.Text) > ChildResultTextCap || c.Entry < 0 || c.Entry > DelegateBatchReadMax || !validRound(c.Round) {
+		return false
+	}
+	if len(c.Record) > ChildRecordCap || len(c.RecordRefused) > childRecordRefusedCap || (len(c.Record) > 0 && c.RecordRefused != "") ||
+		((len(c.Record) > 0 || c.RecordRefused != "") && c.State != StateCompleted) {
 		return false
 	}
 	if c.ChildTaskID == "" {

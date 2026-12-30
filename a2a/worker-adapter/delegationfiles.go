@@ -9,6 +9,13 @@ package workeradapter
 // report's header. The file adds no authority: it holds what the model
 // already reads. The collectors still check each record's seal.
 //
+// An end carrying the child's whole record (lib.ChildResult.Record, #9795)
+// also gets <id>.record beside it, written first: more than the turn shows,
+// since the turn quotes the text's capped record, but only what the child's
+// worker and the gateway relayed unchanged by their scrubs, and this
+// worker's scrub would not change. A refused record gets <id>.record-refused
+// with the reason instead (saveRecord).
+//
 // The filename is the gateway-issued child task id, held to
 // delegationFileID; anything else gets no file. The directory is reached
 // without following a symlink at any component, created private when
@@ -121,10 +128,15 @@ func openPrivateDir(dir string, create bool) (int, error) {
 // outside delegationFileID and any name that already exists, a symlink
 // included (O_EXCL, and O_NOFOLLOW besides).
 func writeDelegationFile(dirfd int, dir, child, text string) (string, error) {
+	return writeDelegationFileAs(dirfd, dir, child, delegationFileSuffix, text)
+}
+
+// writeDelegationFileAs is writeDelegationFile with the name's suffix.
+func writeDelegationFileAs(dirfd int, dir, child, suffix, text string) (string, error) {
 	if !delegationFileID.MatchString(child) {
 		return "", fmt.Errorf("child task id %q can't name a file", child)
 	}
-	name := child + delegationFileSuffix
+	name := child + suffix
 	fd, err := unix.Openat(dirfd, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, delegationFileMode)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", name, err)
@@ -148,7 +160,8 @@ func writeDelegationFile(dirfd int, dir, child, text string) (string, error) {
 // end naming a child already written gets no file of its own (O_EXCL): no
 // path line ever names bytes another end's report carries. Empty dir writes
 // nothing. It returns the failures, for the log; an end that fails just gets
-// no path line.
+// no path line. Each end's record file, or its refusal, is written before its
+// result file (saveRecord).
 func (w *childWait) saveResults(dir string, scrub func(string) string) []error {
 	if dir == "" || len(w.got) == 0 {
 		return nil
@@ -193,6 +206,16 @@ func (w *childWait) saveResults(dir string, scrub func(string) string) []error {
 			errs = append(errs, fmt.Errorf("child %s: %s", c.ChildTaskID, why))
 			continue
 		}
+		// The record artifact first: a refusal that can't be saved leaves
+		// the end no file at all, never one read as the text route without
+		// the refusal's limitation.
+		if refusing, err := saveRecord(dirfd, dir, c, scrub); err != nil {
+			errs = append(errs, err)
+			if refusing {
+				w.files[fileKeyOf(c)] = ""
+				continue
+			}
+		}
 		path, err := writeDelegationFile(dirfd, dir, c.ChildTaskID, text)
 		if err != nil {
 			errs = append(errs, err)
@@ -200,6 +223,36 @@ func (w *childWait) saveResults(dir string, scrub func(string) string) []error {
 		w.files[fileKeyOf(c)] = path
 	}
 	return errs
+}
+
+// The record artifact's files beside a child's <id>.txt (#9795): the
+// record, or why it was refused. The fleet-audit assemble reads the record
+// in place of the text's capped copy, and on a refusal reads the text's
+// capped record with a fixed limitation saying the whole record was refused.
+const (
+	delegationRecordSuffix        = ".record"
+	delegationRecordRefusedSuffix = ".record-refused"
+	recordRefusedByParentScrub    = "the parent worker's secret scrub changed it"
+)
+
+// saveRecord writes end c's record artifact beside its result, at the same
+// mode and with the same checks: <id>.record when the scrub leaves it as it
+// is, else <id>.record-refused naming why, as also when the gateway refused
+// it (ChildResult.RecordRefused). An end with neither writes nothing. It
+// reports whether it was writing a refusal.
+func saveRecord(dirfd int, dir string, c lib.ChildResult, scrub func(string) string) (bool, error) {
+	why := c.RecordRefused
+	if why == "" && len(c.Record) > 0 && scrub(string(c.Record)) != string(c.Record) {
+		why = recordRefusedByParentScrub
+	}
+	var err error
+	switch {
+	case why != "":
+		_, err = writeDelegationFileAs(dirfd, dir, c.ChildTaskID, delegationRecordRefusedSuffix, scrub(why)+"\n")
+	case len(c.Record) > 0:
+		_, err = writeDelegationFileAs(dirfd, dir, c.ChildTaskID, delegationRecordSuffix, string(c.Record))
+	}
+	return why != "", err
 }
 
 // fileKey is one end's key in childWait.files: its entry and its child.

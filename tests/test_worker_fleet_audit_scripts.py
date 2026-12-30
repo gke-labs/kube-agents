@@ -140,10 +140,22 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
             with self.subTest(script=e["script"]):
                 # `args`, optional, pins the arguments after the script (the
                 # worker anchors it); an entry with one still names its flag.
-                self.assertIn(sorted(e), (["flag", "prefix", "script"], ["args", "flag", "prefix", "script"]))
+                # `file`, optional, is the fixed path the command writes its
+                # whole record to (#9795); its args pattern names it.
+                self.assertIn(
+                    sorted(e),
+                    (["flag", "prefix", "script"], ["args", "flag", "prefix", "script"], ["args", "file", "flag", "prefix", "script"]),
+                )
                 if "args" in e:
                     re.compile(e["args"])
                     self.assertIn(e["flag"], e["args"].split())
+                if "file" in e:
+                    self.assertIn(e["file"].replace(".", "\\."), e["args"])  # Go's regexp.QuoteMeta
+                    code = shipped[e["script"]].read_text()
+                    self.assertIn(
+                        e["prefix"].strip() + "_FILE sha256:", code,
+                        "the entry's collector prints no digest line for its file",
+                    )
                 self.assertIn(e["script"], shipped, "an entry names a script the image doesn't ship")
                 code = shipped[e["script"]].read_text()
                 self.assertRegex(code, r'add_argument\(\s*' + re.escape(json.dumps(e["flag"])))
