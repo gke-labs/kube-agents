@@ -3,6 +3,7 @@ package hermesbridge
 import (
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -32,6 +33,7 @@ type incidentStore struct {
 	// applyStatus is forced on every one when non-zero.
 	applies     []map[string]string
 	applyStatus int
+	statuses    map[[2]string]int // per-address GET status when non-zero
 }
 
 type incidentGet struct {
@@ -81,6 +83,9 @@ func newIncidentStore(t *testing.T, reports map[[2]string]string) *incidentStore
 		s.mu.Lock()
 		s.gets = append(s.gets, get)
 		status := s.status
+		if st := s.statuses[[2]string{get.chatID, get.threadID}]; st != 0 {
+			status = st
+		}
 		report, ok := s.reports[[2]string{get.chatID, get.threadID}]
 		source := s.sources[[2]string{get.chatID, get.threadID}]
 		s.mu.Unlock()
@@ -896,6 +901,31 @@ func TestAPI_AnApplyPassesOverAStoredRowThatOffersNoFix(t *testing.T) {
 			}
 		})
 	}
+	t.Run("failed remaining scan keeps first report", func(t *testing.T) {
+		_, url := startServer(t)
+		store := newScheduleAndTriageStore(t, "ctx-pass-err")
+		store.statuses = map[[2]string]int{{"a2a-ctx-pass-err", "slack:C0HOME/1712.0001"}: http.StatusInternalServerError}
+		stub := newAPIStub(t, nil)
+		var logs lockedBuffer
+		startAPIBridge(t, url, stub, func(c *Config) {
+			c.RouteURL, c.RouteKey = store.srv.URL, "kv-key"
+			c.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		})
+		c := gatewayClient(t, url)
+		const reply = "apply Option B: Restore the secret"
+
+		submitFrom(t, c, "task-pass-err", "ctx-pass-err", "slack:C0HOME/1712.0001", reply)
+		if task := waitTerminal(t, c, "task-pass-err"); task.State != lib.StateCompleted {
+			t.Fatalf("state = %s, want completed", task.State)
+		}
+		if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != incidentReply(incidentScheduleReport, reply) {
+			t.Fatalf("prompt = %+v, want the first stored report framed ahead of the reply", calls)
+		}
+		const wantLog = "remaining incident addresses not read; the reply is judged against the first stored report"
+		if !strings.Contains(logs.String(), wantLog) || strings.Contains(logs.String(), "pushed report not attached") {
+			t.Fatalf("logs = %q, want %q without the unattached warning", logs.String(), wantLog)
+		}
+	})
 }
 
 // Looking past a first row that offers no fix resumes after that row's
@@ -1005,9 +1035,11 @@ func TestAPI_AnApplyUnderARelayedTriageReportChecksTheStoredFirstReport(t *testi
 		name          string
 		relayedSource string
 		storedSource  string
+		storeStatus   int
 		reply         string
 		wantReads     int
 		want          string
+		wantLog       string
 	}{
 		{
 			name:          "colon apply naming stored first report",
@@ -1065,14 +1097,28 @@ func TestAPI_AnApplyUnderARelayedTriageReportChecksTheStoredFirstReport(t *testi
 			wantReads:     0,
 			want:          incidentReply(secondTriageReport, "apply Option A: Raise the memory limit to 128Mi"),
 		},
+		{
+			name:          "failed store read keeps relayed report",
+			relayedSource: lib.IncidentSourceTriage,
+			storeStatus:   http.StatusInternalServerError,
+			reply:         "apply Option A: Raise the memory limit to 128Mi",
+			wantReads:     1,
+			want:          incidentReply(secondTriageReport, "apply Option A: Raise the memory limit to 128Mi"),
+			wantLog:       "stored a2a-triage report not read; the relayed report is still attached",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, url := startServer(t)
 			store := newIncidentStore(t, map[[2]string]string{key: incidentApplyReport})
 			store.sources = map[[2]string]string{key: tc.storedSource}
+			store.status = tc.storeStatus
 			stub := newAPIStub(t, nil)
-			startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+			var logs lockedBuffer
+			startAPIBridge(t, url, stub, func(c *Config) {
+				c.RouteURL, c.RouteKey = store.srv.URL, "kv-key"
+				c.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+			})
 			c := gatewayClient(t, url)
 			relayed, err := lib.PushedReportPart(lib.PushedReport{TaskID: "task-second", Text: secondTriageReport, IncidentSource: tc.relayedSource})
 			if err != nil {
@@ -1091,6 +1137,9 @@ func TestAPI_AnApplyUnderARelayedTriageReportChecksTheStoredFirstReport(t *testi
 			}
 			if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != tc.want {
 				t.Fatalf("prompt = %+v, want %q", calls, tc.want)
+			}
+			if tc.wantLog != "" && (!strings.Contains(logs.String(), tc.wantLog) || strings.Contains(logs.String(), "pushed report not attached")) {
+				t.Fatalf("logs = %q, want %q without the unattached warning", logs.String(), tc.wantLog)
 			}
 		})
 	}

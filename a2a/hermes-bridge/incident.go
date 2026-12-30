@@ -186,8 +186,9 @@ func incidentThread(key string) (incidentAddress, bool) {
 // route store, the conversation names no thread, no report is stored, or
 // the lookup fails. A failed lookup is logged and the turn goes on without
 // the report, as the hook's does: a reply the agent has to find its way
-// back from beats one it never answers (when that lookup was the relayed
-// `a2a-triage` read below, the relayed report is still attached as before).
+// back from beats one it never answers (a failed relayed `a2a-triage` read
+// keeps the relayed report, and a failed scan of remaining addresses judges
+// the reply against the first stored report).
 //
 // An `apply` (lib.IsIncidentApply) acts only on a report that offers a fix
 // (lib.IncidentOffersFix):
@@ -227,9 +228,9 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 	if report, ok := b.relayedReport(env, parts); ok {
 		apply := lib.IsIncidentApply(prompt, report.Text)
 		if !apply && report.Source() == lib.IncidentSourceTriage && hasHome && lib.MayBeIncidentApply(prompt) {
-			if stored, _, found := b.findIncident(ctx, env, sessionID, []incidentAddress{home}, func(r storedIncident) bool {
-				return r.source == lib.IncidentSourceTriage
-			}); found && lib.IsIncidentApply(prompt, stored.report) {
+			if stored, _, found := b.findIncidentWithLog(ctx, env, sessionID, []incidentAddress{home},
+				"stored a2a-triage report not read; the relayed report is still attached",
+				func(r storedIncident) bool { return r.source == lib.IncidentSourceTriage }); found && lib.IsIncidentApply(prompt, stored.report) {
 				if lib.IncidentOffersFix(stored.source, stored.report) {
 					b.cfg.Logger.Info("pushed report attached to the reply under it",
 						"task", env.TaskID, "session", sessionID, "chat", home.chatID, "thread", home.threadID,
@@ -262,7 +263,9 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		// before deciding from the first row alone.
 		// The scan resumes after the first row's address: every address
 		// before it held no row, and its own row offers no fix.
-		if incident, at, found := b.findIncident(ctx, env, sessionID, addrsAfter(addrs, addr), offersFix); found {
+		if incident, at, found := b.findIncidentWithLog(ctx, env, sessionID, addrsAfter(addrs, addr),
+			"remaining incident addresses not read; the reply is judged against the first stored report",
+			offersFix); found {
 			first, addr = incident, at
 		} else if lib.IsIncidentApply(prompt, first.report) {
 			return b.refuseIncidentApply(env, sessionID, key, first.source, prompt)
@@ -301,6 +304,10 @@ func addrsAfter(addrs []incidentAddress, addr incidentAddress) []incidentAddress
 // takes, with its address, when the bridge has a route store. A failed
 // lookup is logged and ends the search with none.
 func (b *Bridge) findIncident(ctx context.Context, env *lib.Envelope, sessionID string, addrs []incidentAddress, accept func(storedIncident) bool) (storedIncident, incidentAddress, bool) {
+	return b.findIncidentWithLog(ctx, env, sessionID, addrs, "pushed report not attached; the turn runs without it", accept)
+}
+
+func (b *Bridge) findIncidentWithLog(ctx context.Context, env *lib.Envelope, sessionID string, addrs []incidentAddress, failLog string, accept func(storedIncident) bool) (storedIncident, incidentAddress, bool) {
 	if b.cfg.RouteURL == "" || strings.TrimSpace(b.cfg.RouteKey) == "" {
 		return storedIncident{}, incidentAddress{}, false
 	}
@@ -310,7 +317,7 @@ func (b *Bridge) findIncident(ctx context.Context, env *lib.Envelope, sessionID 
 			continue
 		}
 		if err != nil {
-			b.cfg.Logger.Warn("pushed report not attached; the turn runs without it",
+			b.cfg.Logger.Warn(failLog,
 				"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID, "err", err)
 			return storedIncident{}, incidentAddress{}, false
 		}
