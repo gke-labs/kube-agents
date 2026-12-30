@@ -45,8 +45,9 @@ const agentScheduleReasonHermesStillRunning = "HermesStillRunning"
 const agentScheduleSkipHermesStillRunning = "hermes_still_running"
 
 // hermesCronRemovalReleased is whether this release is at or after the one
-// that removes Hermes cron (hermesCronRemovalSince): no Hermes copy is left
-// to stand down, so nothing holds a migrated schedule.
+// that removes Hermes cron (hermesCronRemovalSince). An install that release
+// still holds on the image carrying Hermes cron (hermesCronHeldOnHermes)
+// still runs Hermes copies, so hermesCronGoneHere is what says none is left.
 func hermesCronRemovalReleased() bool {
 	rMajor, rMinor, ok := hermesCronRowRelease(hermesCronRemovalSince)
 	if !ok {
@@ -63,7 +64,8 @@ func hermesCronRemovalReleased() bool {
 // and it never runs twice. Off not in effect renders no list, and a job Off
 // leaves on Hermes (its yield withheld by a release or a bound) isn't in it.
 // A list the PlatformAgent doesn't control, or that doesn't parse, is read as
-// yielding nothing. From the release that removes Hermes cron, nothing holds.
+// yielding nothing. Once Hermes cron is gone from the install
+// (hermesCronGoneHere), nothing holds.
 // The agent reads the mounted list on its own sync, so a run may overlap the
 // Hermes copy's for up to the kubelet's sync period once a job is listed.
 func migratedYielded(ctx context.Context, c client.Reader, sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent) (bool, error) {
@@ -97,12 +99,13 @@ type hermesCronYieldDoc struct {
 }
 
 // hermesCronYieldListHas reads agent's rendered yield list and reports
-// whether listed finds the job in it. It is true from the release that
-// removes Hermes cron, and false whenever the list isn't what the agent
+// whether listed finds the job in it. It is true once Hermes cron is gone
+// here (hermesCronGoneHere: the removal release, on an install not held on
+// Hermes cron), and false whenever the list isn't what the agent
 // applies (hermesCronYieldStandsDown), is missing, isn't controlled by agent,
 // or doesn't parse: in each case the Hermes copy still runs every job.
 func hermesCronYieldListHas(ctx context.Context, c client.Reader, agent *agentv1alpha1.PlatformAgent, listed func(hermesCronYieldDoc) bool) (bool, error) {
-	if hermesCronRemovalReleased() {
+	if hermesCronGoneHere(agent) {
 		return true, nil
 	}
 	if agent == nil || !hermesCronYieldStandsDown(agent) {
@@ -146,6 +149,33 @@ const (
 	targetParamLocation = "location"
 	targetParamCluster  = "cluster"
 )
+
+// hermesCronHeldOnHermes is whether agent may still run jobs on Hermes cron:
+// status.hermesCron.remaining unset (not known to be none) or above zero. The
+// release that removes Hermes cron holds such an install on the image that
+// carries it, so a migrated job there still runs on Hermes until it yields,
+// and migratedYielded keeps holding its schedule (a stopped one that resumes
+// included) rather than run it alongside.
+//
+// It isn't a latch: remaining counts every migrated job not yielded,
+// suspended and stopped ones included, so suspending one on an install that
+// reached 0 reads as held again, and its other migrated schedules then fire
+// only through the yield list. The image hold the removal release needs, and
+// any release that stops rendering the yield list, must share this check or
+// replace it with one keyed on what the install runs (#11352).
+func hermesCronHeldOnHermes(agent *agentv1alpha1.PlatformAgent) bool {
+	if agent == nil || agent.Status.HermesCron == nil || agent.Status.HermesCron.Remaining == nil {
+		return true
+	}
+	return *agent.Status.HermesCron.Remaining > 0
+}
+
+// hermesCronGoneHere is whether no Hermes copy of a job can run on agent's
+// install: this release removes Hermes cron and the install isn't held on
+// the image that carries it.
+func hermesCronGoneHere(agent *agentv1alpha1.PlatformAgent) bool {
+	return hermesCronRemovalReleased() && !hermesCronHeldOnHermes(agent)
+}
 
 // hermesCronYieldStandsDown is whether the yield list the operator renders is
 // what the agent applies: Off in effect (so the agent mounts it), and the
@@ -353,7 +383,7 @@ const migratedRefusedReasonMax = 1024 - len("…")
 // recordMigratedRefusal is the reconciler's half of a refused migrated run:
 // counted under its profile's and the PlatformAgent's current basis, and at
 // the count that stops it a Warning naming the job and the refusal, the only
-// signal once Hermes cron is removed and nothing runs the job.
+// signal once Hermes cron is gone from the install and nothing runs the job.
 func (r *AgentScheduleReconciler) recordMigratedRefusal(ctx context.Context, sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent, reason string, now time.Time, pass *schedulePass) error {
 	var profile agentv1alpha1.AgentProfile
 	if err := r.Get(ctx, client.ObjectKey{Namespace: sched.Namespace, Name: sched.Spec.ProfileRef.Name}, &profile); err != nil && !apierrors.IsNotFound(err) {
@@ -364,7 +394,7 @@ func (r *AgentScheduleReconciler) recordMigratedRefusal(ctx context.Context, sch
 		// Sent once the status recording the stop is written, as the
 		// reconciler's other Warnings are, so a conflict retried doesn't
 		// repeat it.
-		msg := migratedRefusedMessage(sched)
+		msg := migratedRefusedMessage(sched, agent)
 		pass.events = append(pass.events, func() {
 			r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventMigratedRunRefused, "%s", msg)
 		})
@@ -373,14 +403,14 @@ func (r *AgentScheduleReconciler) recordMigratedRefusal(ctx context.Context, sch
 }
 
 // migratedRefusedMessage says why sched stopped and what clears it, naming
-// its Hermes job.
-func migratedRefusedMessage(sched *agentv1alpha1.AgentSchedule) string {
+// its Hermes job, and whether Hermes cron still runs it on agent's install.
+func migratedRefusedMessage(sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent) string {
 	reason := ""
 	if r := sched.Status.MigratedRefused; r != nil {
 		reason = r.Reason
 	}
 	where := "its job runs on Hermes cron again"
-	if hermesCronRemovalReleased() {
+	if hermesCronGoneHere(agent) {
 		where = "Hermes cron is removed, so its job runs nowhere until the cause is fixed"
 	}
 	return fmt.Sprintf("the gateway refused %d runs in a row of migrated job %q (profile %q): %s; it stopped firing and %s. It fires again once the profile or the PlatformAgent changes, or after spec.suspend is toggled",

@@ -9,6 +9,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -29,6 +30,23 @@ func yieldBuiltin(t *testing.T, f *scheduleFixture, controlled bool, names ...st
 			Name: agent.Name, UID: agent.UID, Controller: ptr.To(true)}}
 	}
 	if err := provenanceReader(t, f).Create(context.Background(), cm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// hermesCronRemainingOn sets the fixture's PlatformAgent's
+// status.hermesCron.remaining to n, writing the status if it has none.
+func hermesCronRemainingOn(t *testing.T, f *scheduleFixture, n *int32) {
+	t.Helper()
+	var a agentv1alpha1.PlatformAgent
+	if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: "kubeagents-system", Name: "platform-agent"}, &a); err != nil {
+		t.Fatal(err)
+	}
+	if a.Status.HermesCron == nil {
+		a.Status.HermesCron = &agentv1alpha1.HermesCronStatus{}
+	}
+	a.Status.HermesCron.Remaining = n
+	if err := f.c.Update(context.Background(), &a); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -111,11 +129,47 @@ func TestAReplacingBuiltinRowIsHeldWhileItsHermesJobRuns(t *testing.T) {
 		hermesCronOffInEffect(t, f, reasonHermesCronOff)
 		fires(t, f)
 	})
-	t.Run("the removal release: submitted with no list", func(t *testing.T) {
+	t.Run("the removal release, the install no longer held: submitted with no list", func(t *testing.T) {
 		savedRemoval, savedThis := hermesCronRemovalSince, hermesCronThisRelease
 		t.Cleanup(func() { hermesCronRemovalSince, hermesCronThisRelease = savedRemoval, savedThis })
 		hermesCronRemovalSince, hermesCronThisRelease = "0.70.0", func() string { return "0.70.0" }
-		fires(t, replacingFixture(t))
+		f := replacingFixture(t)
+		hermesCronRemainingOn(t, f, ptr.To(int32(0)))
+		fires(t, f)
+	})
+	// At the removal release an install still held on Hermes cron (remaining
+	// unset or above 0) runs the job there, so the removal shortcut doesn't
+	// count a replacing row as yielded: it waits for the yield list, as a
+	// migrated schedule does.
+	for _, tc := range []struct {
+		name string
+		n    *int32
+		set  bool
+	}{
+		{"no status", nil, false},
+		{"status written, remaining unset", nil, true},
+		{"remaining 2", ptr.To(int32(2)), true},
+	} {
+		t.Run("the removal release, the install held ("+tc.name+"): held", func(t *testing.T) {
+			savedRemoval, savedThis := hermesCronRemovalSince, hermesCronThisRelease
+			t.Cleanup(func() { hermesCronRemovalSince, hermesCronThisRelease = savedRemoval, savedThis })
+			hermesCronRemovalSince, hermesCronThisRelease = "0.70.0", func() string { return "0.70.0" }
+			f := replacingFixture(t)
+			if tc.set {
+				hermesCronRemainingOn(t, f, tc.n)
+			}
+			held(t, f)
+		})
+	}
+	t.Run("the removal release, the install held, its job listed: submitted", func(t *testing.T) {
+		savedRemoval, savedThis := hermesCronRemovalSince, hermesCronThisRelease
+		t.Cleanup(func() { hermesCronRemovalSince, hermesCronThisRelease = savedRemoval, savedThis })
+		hermesCronRemovalSince, hermesCronThisRelease = "0.70.0", func() string { return "0.70.0" }
+		f := replacingFixture(t)
+		yieldBuiltin(t, f, true, "compliance-audit")
+		hermesCronOffInEffect(t, f, reasonHermesCronOff)
+		hermesCronRemainingOn(t, f, ptr.To(int32(2)))
+		fires(t, f)
 	})
 	t.Run("the release before removal: held", func(t *testing.T) {
 		savedRemoval, savedThis := hermesCronRemovalSince, hermesCronThisRelease
