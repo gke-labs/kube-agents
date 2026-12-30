@@ -191,7 +191,7 @@ Selected by `AGENT_TRANSPORT=inject`, which is also the harness's default when t
 **A click on an option is the same exchange with two more requests.** The directive
 `[bench:click-on-planted-report]` ([bench-case-format.md](bench-case-format.md)) sends a click in
 place of a typed message ([inject-door-click.md](inject-door-click.md)). Before step 2 the harness
-plants a triage report on the fresh key (`POST /conversations/<key>/plant-report`). The door keeps
+plants a triage report on the key of the run (`POST /conversations/<key>/plant-report`). The door keeps
 the report under a root that it mints. With `incident_source: a2a-alert` in the directive, the plant
 carries `"alertRun": true`, and the harness ends the run as infrastructure when the door's answer
 has no such mark. The harness then reads the conversation and takes the
@@ -201,6 +201,22 @@ message id is `<run>/<case>/<rep>/click`. It has no
 `replyTo`, `intent`, `profile` or `parameters`. The door answers each of them, and any other text,
 with a 400, and the harness refuses such a request before it sends anything. Steps 3 and 4 follow
 the task that the click opened.
+
+With `opening:` in the directive, the click is the second exchange on the key. The harness first
+runs the whole exchange for the opening text, with the backend message id
+`<run>/<case>/<rep>-opening`, and takes the `contextId` that the probe reported. If the probe
+reported the `session` route for that exchange, the run ends there: the harness stores no row,
+plants nothing and sends no click. For a completed opening exchange on another route it stores the
+report in the agent pod as the hermes-bridge's row for the conversation, keyed to the Hermes session
+of that `contextId`, as for a reply under a pushed report; [bench-case-format.md](bench-case-format.md)
+has the other ends of an opening exchange. Then it plants the report, and as many more reports on
+the key as the gateway keeps for a conversation (`pushedReportsPerConversation`), so the gateway
+then keeps no copy of the first one, and the turn of the click carries no report. The click names
+the first plant. The gateway refuses an option click while its record still holds the task of the
+opening turn, and the door answers `no-task` with the gateway's notice of a running task. The
+harness sends such a click again, with the backend message ids `<run>/<case>/<rep>/click-2` and
+`<run>/<case>/<rep>/click-3`; a third such answer is infrastructure. A `no-task` answer to the click
+with another text is an error of the run, and the click is not sent again.
 
 For a click while a task runs, the harness first sends an ask on the key and reads the read route
 until the probe shows that task `working`. The budget of that task is the one limit of this wait.

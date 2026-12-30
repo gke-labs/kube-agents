@@ -182,20 +182,40 @@ the restart.
 A first line of `[bench:click-on-planted-report]`, with `report:` and `click:` lines under it, sends a click on
 an option of a triage report ([`bench/kube_agents_bench/option_click.py`](../../bench/kube_agents_bench/option_click.py),
 [inject-door-click.md](inject-door-click.md)). Each field is one line, and a report of several lines writes each
-line break as `\n`. The harness plants the report into a fresh conversation through the inject door's plant route,
+line break as `\n`. The harness plants the report into the run's conversation through the inject door's plant route,
 and it reads the `messageId` of the planted entry. Then it sends `click:` with that id as the door's `clicked`, and
 the door delivers the turn as a click on the report. `click:` is a fixed option reply, `apply` or
 `apply Option <letter>`. The reader refuses any other text, which the door would answer with a 400. The harness
 writes `harness_report_planted` for the plant. The directive needs a door that has the `clicked` field: an older
 door drops the key, and the click is then a typed turn, which is a steer while a task runs and a turn with no
-report with no task running. Without `running:`, the click is the conversation's first turn, and its answer is the
-deliverable. Cards the conversation's session filed are then waited out before the checks run, as a first turn's
-are, and a click that starts no task is infrastructure.
+report with no task running. Without `running:` and `opening:`, the click is the conversation's first turn, and its
+answer is the deliverable. Cards the conversation's session filed are then waited out before the checks run, as a
+first turn's are, and a click that starts no task is infrastructure.
+An optional `opening:` line grades a click that the stored row answers. On the `platform` route the hermes-bridge
+acts on an `apply` under a relayed report only when that report's incident source is on its apply list, and the door
+gives a planted report no such source, so a case that grades what an `apply` click opens uses this line. The harness sends `opening:` as the conversation's
+first turn; the text must make the agent file no card. Then it stores `report:` as the row that the bridge reads for
+the conversation, with the source `kanban-triage`, and writes `harness_pushed_report_stored`, as for a reply under a
+pushed report. Then it plants `report:`, and 8 more reports on the same conversation (`option_click.FILLER_PLANTS`).
+The gateway keeps 8 planted reports for a conversation (`pushedReportsPerConversation` in `a2a/gateway/reports.go`),
+the oldest forgotten first, so it then keeps no copy of `report:`, and the click turn carries no report. A unit test
+holds the first number to the second. If that bound grows, the click carries the kept copy and the bridge refuses
+the `apply`. Then the harness sends the click on the first planted report. The gateway refuses an option click while
+its record still holds the opening turn's task: the door answers `no-task` with the gateway's notice of a running
+task. The harness sends such a click again under a fresh message id, three times in all, and a click still refused
+with that notice is infrastructure. A click that the gateway refuses with another answer is not sent again, and the
+run is an error of its own with the texts of that answer. The click turn's answer is the
+deliverable, and the session's cards are waited out after it. An opening turn that did not complete gets no row, no
+plant and no click, and the run is that turn with an error that says so. The stored row is the hermes-bridge's, and
+on the session front door the gateway refuses an option click that carries no report, so a case that uses this line
+declares `requires_route: platform`. When the door reports the session front door for the opening turn, the harness
+stores no row, plants nothing and sends no click: the run is the opening turn with no error, and the case reads as
+not graded on that door. The reader refuses `opening:` beside `running:`, `confirm:` or `incident_source:`.
 An optional `incident_source: a2a-alert` line plants the report as the post of an alert route's run: the gateway
 relays it with that incident source to a turn that the click opens, and the `harness_report_planted` entry names it
 (`incident_source`). The reader refuses any other value. A door from before the mark plants the report without it,
-and such a run is infrastructure. The line goes with `confirm:` and with `running:`; with `running:` the click opens
-no turn, so the mark shows on the entry alone.
+and such a run is infrastructure. The line goes with `confirm:` and with `running:`, and not with `opening:`; with
+`running:` the click opens no turn, so the mark shows on the entry alone.
 An optional `confirm:` line is one more message after the agent's answer to the click, as for a reply under a pushed
 report: the answer of that last turn is the deliverable, the wait for the cards comes after it, the harness writes
 `harness_confirm_sent` between the two turns, and a click turn that did not complete gets no `confirm:`. With
