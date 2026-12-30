@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Latest stable Gitea release (v28.5.0, published 2026-12-17) pulled through
+# mirror.gcr.io so Docker Hub pulls do not hit anonymous rate limits.
+readonly GITEA_IMAGE_NAME="gitea"
+readonly GITEA_UPSTREAM_IMAGE="mirror.gcr.io/gitea/gitea:28.5.0-rootless"
+readonly PUSH_ATTEMPTS=4
+
 export DEBIAN_FRONTEND=noninteractive
 export DOCKER_BUILDKIT=1
 
@@ -41,14 +47,18 @@ build_and_push() {
   else
     docker build --platform "${PLATFORM}" -t "${ref}" "$@"
   fi
-  for attempt in 1 2 3 4; do
-    docker push "${ref}" && return 0
-    [ "${attempt}" -lt 4 ] || return 1
-    sleep $((attempt * 2))
-  done
+  retry "${PUSH_ATTEMPTS}" docker push "${ref}"
 }
 
-echo "==> Building and pushing 18 images for ${PLATFORM} (tag=${TAG})"
+mirror_image() {
+  local name="$1" src="$2"
+  local ref="${EVAL_IMAGE_REGISTRY}/kube-agents/${name}:${TAG}"
+  retry "${PUSH_ATTEMPTS}" docker pull --platform "${PLATFORM}" "${src}"
+  docker tag "${src}" "${ref}"
+  retry "${PUSH_ATTEMPTS}" docker push "${ref}"
+}
+
+echo "==> Building and pushing 18 images + gitea mirror for ${PLATFORM} (tag=${TAG})"
 build_and_push platform-agent --build-arg KUBE_AGENTS_VERSION="${TAG}" --build-arg HERMES_AGENT_TAG="${HERMES_AGENT_TAG}" --target platform -f deploy/docker/Dockerfile .
 build_and_push credential-proxy --build-arg KUBE_AGENTS_VERSION="${TAG}" --build-arg HERMES_AGENT_TAG="${HERMES_AGENT_TAG}" --target credential-proxy -f deploy/docker/Dockerfile .
 build_and_push agent-sandbox -f deploy/sandbox/Dockerfile .
@@ -67,4 +77,5 @@ build_and_push persona-fleet-audit -f a2a/Dockerfile.persona-fleet-audit agents/
 build_and_push persona-helpers -f a2a/Dockerfile.persona-helpers agents/helpers/persona
 build_and_push persona-helpers-cluster -f a2a/Dockerfile.persona-helpers-cluster agents/helpers-cluster/persona
 build_and_push persona-project-planner -f a2a/Dockerfile.persona-project-planner agents/project-planner/persona
+mirror_image "${GITEA_IMAGE_NAME}" "${GITEA_UPSTREAM_IMAGE}"
 echo "==> Prebuild complete (${TAG})"
