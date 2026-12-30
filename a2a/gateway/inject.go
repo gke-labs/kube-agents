@@ -404,6 +404,16 @@ type injectRequest struct {
 	// the turn's task is submitted with a change requested. Anything else
 	// is refused.
 	Intent string `json:"intent,omitempty"`
+	// OfferID names the offer a confirm approves (InboundMessage.OfferID):
+	// the conversation's live offer, which the read route reports
+	// (probeReport.OfferID). Optional with intent "confirm" until a persona
+	// emits the offer marker (#4429 PR 3): without it the confirm takes
+	// its old path (legacyInjectConfirm); with it, a confirm naming an id
+	// that is not the conversation's
+	// live offer, or from an author who is not a requester of the
+	// conversation, is refused by the gateway with nothing started
+	// (injectRefusalNoTask). Held to an offer id's shape here.
+	OfferID string `json:"offerId,omitempty"`
 	// Profile, when set, addresses the turn to that AgentProfile as a new
 	// top task, as the console's frame can (#5945): the turn takes the one
 	// shared profile path every door takes (handleInbound), with its card,
@@ -569,6 +579,10 @@ type probeReport struct {
 	TerminalSource string `json:"terminalSource,omitempty"`
 	Result         string `json:"result,omitempty"`
 	Reason         string `json:"reason,omitempty"`
+	// OfferID is the conversation's live confirm offer, the id a confirm
+	// names (injectRequest.OfferID): absent when there is none, or the
+	// newest has been used or has expired (ConversationState.OfferID).
+	OfferID string `json:"offerId,omitempty"`
 	// Activity is the task's tool-call trace as its stream holds it, final
 	// or not: the data part of every part of the activity artifact, in
 	// arrival order (stream order for an executor that appends to one
@@ -933,6 +947,20 @@ func NewInjectAdapter(listen, token string, firstEventGrace time.Duration, log *
 		settled:         map[string]struct{}{},
 		notify:          make(chan struct{}),
 	}, nil
+}
+
+// offerIDWellFormed holds an offer id to the shape the gateway mints
+// (ConfirmOffer.ID): lowercase hex, twice confirmOfferIDBytes long.
+func offerIDWellFormed(id string) bool {
+	if len(id) != 2*confirmOfferIDBytes {
+		return false
+	}
+	for _, c := range id {
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // injectConfirmOffError is the 400 for intent "confirm" on a door not armed
@@ -1778,6 +1806,14 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		injectError(w, http.StatusBadRequest, injectConfirmOffError)
 		return
 	}
+	if req.OfferID != "" && req.Intent != IntentConfirm {
+		injectError(w, http.StatusBadRequest, "offerId goes with intent \"confirm\" only")
+		return
+	}
+	if req.OfferID != "" && !offerIDWellFormed(req.OfferID) {
+		injectError(w, http.StatusBadRequest, "offerId is not an offer id")
+		return
+	}
 	if req.Profile != "" && !lib.ValidSubjectToken(req.Profile) {
 		injectError(w, http.StatusBadRequest, "profile is not an agent profile's name")
 		return
@@ -1869,6 +1905,7 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		MessageID:    messageID,
 		Text:         req.Text,
 		Intent:       req.Intent,
+		OfferID:      req.OfferID,
 		Profile:      req.Profile,
 		Parameters:   req.Parameters,
 		ReplyTo:      req.ReplyTo,
@@ -2384,6 +2421,7 @@ func (a *InjectAdapter) runProbe(ctx context.Context, key, taskID string, chainU
 		InjectOnly:     state.InjectOnly,
 		GraceSeconds:   int(state.Grace / time.Second),
 		ContextID:      state.ContextID,
+		OfferID:        state.OfferID,
 		Active:         state.Active,
 		TaskID:         state.TaskID,
 		AgeSeconds:     int(state.Age / time.Second),
