@@ -1098,8 +1098,8 @@ if [ "${SKIP_HOST_CLUSTER}" != "true" ]; then
     # check, in the hourly pool-state scan, is what reports a project this line
     # never reached, or one that lost a piece since.
     #
-    # drift_pubsub_topic_publishers is the pool's one departure from what an
-    # install provisions, and it is confined to the pool for the reason the
+    # drift_pubsub_topic_publishers is the drift ingress's one departure from what
+    # an install provisions, and it is confined to the pool for the reason the
     # variable's own description gives: anything that can publish to this topic
     # can make the detector report a change nobody made, so on a real install
     # the Log Router sink is the only publisher. A drift case has no other way

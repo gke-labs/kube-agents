@@ -3,5 +3,50 @@
     "address": "module.drift_pubsub[0]",
     "why": "drift audit ingress, added to the registered projects by hand in October",
     "change": "#2616"
+  },
+  {
+    "address": "google_project_service_identity.stockout_logging[0]",
+    "why": "stockout alert ingress: the project's Logging service agent",
+    "change": "#7720"
+  },
+  {
+    "address": "time_sleep.stockout_logging_identity[0]",
+    "why": "stockout alert ingress: the wait after the Logging service agent is made, before its publish grant",
+    "change": "#7720"
+  },
+  {
+    "address": "google_pubsub_topic.stockout_alerts[0]",
+    "why": "stockout alert ingress: the topic of the stockout alerts",
+    "change": "#7720"
+  },
+  {
+    "address": "google_pubsub_subscription.stockout_alerts[0]",
+    "why": "stockout alert ingress: the pull subscription on the topic",
+    "change": "#7720"
+  },
+  {
+    "address": "google_pubsub_topic_iam_member.stockout_sink_writer[0]",
+    "why": "stockout alert ingress: publisher on the topic for the Logging service agent",
+    "change": "#7720"
+  },
+  {
+    "address": "time_sleep.stockout_sink_drain[0]",
+    "why": "stockout alert ingress: the wait at a destroy that lets the sink drain before the publish grant goes",
+    "change": "#7720"
+  },
+  {
+    "address": "google_logging_project_sink.stockout_alerts[0]",
+    "why": "stockout alert ingress: the Log Router sink that exports the test-stockout log of the host cluster to the topic",
+    "change": "#7720"
+  },
+  {
+    "address": "google_pubsub_subscription_iam_member.stockout_agent_subscriber[0]",
+    "why": "stockout alert ingress: subscriber on the subscription for the agent's service account",
+    "change": "#7720"
+  },
+  {
+    "address": "google_pubsub_subscription_iam_member.stockout_agent_viewer[0]",
+    "why": "stockout alert ingress: viewer on the subscription for the agent's service account",
+    "change": "#7720"
   }
 ]
