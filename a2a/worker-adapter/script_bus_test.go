@@ -150,7 +150,7 @@ func TestPrepareScriptHandsTheBusSettingsToAnOptedInHelpersScript(t *testing.T) 
 		}
 		return n, last
 	}
-	sr, why := worker(lib.ScriptBusProfile, lib.ScriptBusTier).prepareScript(heldFor(true), time.Minute)
+	sr, why := worker(lib.ScriptBusProfile, lib.ScriptBusTier).prepareScript(heldFor(true), time.Now().Add(time.Minute))
 	if why != "" || sr == nil {
 		t.Fatalf("refused: %q", why)
 	}
@@ -166,13 +166,13 @@ func TestPrepareScriptHandsTheBusSettingsToAnOptedInHelpersScript(t *testing.T) 
 	}
 	for name, run := range map[string]func() (*scriptRun, string){
 		"no opt-in": func() (*scriptRun, string) {
-			return worker(lib.ScriptBusProfile, lib.ScriptBusTier).prepareScript(heldFor(false), time.Minute)
+			return worker(lib.ScriptBusProfile, lib.ScriptBusTier).prepareScript(heldFor(false), time.Now().Add(time.Minute))
 		},
 		"fleet-audit": func() (*scriptRun, string) {
-			return worker("fleet-audit", lib.ScriptBusTier).prepareScript(heldFor(true), time.Minute)
+			return worker("fleet-audit", lib.ScriptBusTier).prepareScript(heldFor(true), time.Now().Add(time.Minute))
 		},
 		"read tier": func() (*scriptRun, string) {
-			return worker(lib.ScriptBusProfile, "read").prepareScript(heldFor(true), time.Minute)
+			return worker(lib.ScriptBusProfile, "read").prepareScript(heldFor(true), time.Now().Add(time.Minute))
 		},
 	} {
 		sr, why := run()
