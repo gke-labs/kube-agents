@@ -21,8 +21,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -32,9 +34,18 @@ const (
 	channelListLimit = 200
 	// channelPostsLimit is how many posts a channel returns.
 	channelPostsLimit = 50
+	// channelStreamPollInterval is how often the alerts SSE stream checks for
+	// updates so active alerts update without a manual browser refresh.
+	channelStreamPollInterval = 2500 * time.Millisecond
+	// channelStreamKeepaliveInterval keeps proxies/IAP from closing idle streams.
+	channelStreamKeepaliveInterval = 15 * time.Second
+	// channelStreamMaxLifetime caps a single SSE connection so EventSource
+	// reconnects and re-validates the operator's gateway identity token.
+	channelStreamMaxLifetime = 15 * time.Minute
+	channelStreamEventPosts  = "posts"
 	// channelSnapshotCacheTTL serves warm channel reads from cache within the
-	// TTL to reduce repeated Hermes list calls across open browser tabs (cold
-	// misses are not coalesced).
+	// TTL to coalesce concurrent SSE/REST reads and reduce repeated Hermes list
+	// calls across open browser tabs (cold misses are not coalesced).
 	channelSnapshotCacheTTL = 5 * time.Second
 	// recentSessionsCacheTTL serves warm /api/sessions/recent reads from cache
 	// within the TTL (cold misses are not coalesced).
@@ -58,6 +69,10 @@ const (
 	channelFreshQueryParam = "fresh"
 	channelFreshQueryValue = "1"
 )
+
+// channelStreamLifetime is the active ceiling for handleChannelStream; tests
+// override it to exercise expiry without waiting 15 minutes.
+var channelStreamLifetime = channelStreamMaxLifetime
 
 type channelSnapshotEntry struct {
 	at    time.Time
@@ -156,6 +171,26 @@ func (s *server) buildChannelPostsResponse(ctx context.Context, name, kind strin
 	return resp, posts, nil
 }
 
+func channelPostsFingerprint(posts []recentSession) string {
+	var b strings.Builder
+	for _, p := range posts {
+		stage := ""
+		prCount := 0
+		traceLen := 0
+		msgCount := 0
+		if p.MessageCount != nil {
+			msgCount = *p.MessageCount
+		}
+		if p.Summary != nil {
+			stage = p.Summary.PipelineStage
+			prCount = len(p.Summary.PullRequests)
+			traceLen = len(p.Summary.Trace)
+		}
+		fmt.Fprintf(&b, "%s:%d:%s:%d:%d;", p.ID, msgCount, stage, prCount, traceLen)
+	}
+	return b.String()
+}
+
 func (s *server) invalidateChannelCache() {
 	s.channelCacheMu.Lock()
 	s.channelCacheGen++
@@ -222,4 +257,76 @@ func (s *server) handleChannelPosts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleChannelStream pushes Server-Sent Events whenever a channel's posts,
+// pipeline stages, execution traces, or PR links change.
+func (s *server) handleChannelStream(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	kind, ok := channelKinds[name]
+	if !ok {
+		writeError(w, http.StatusNotFound, "unknown_channel", "The console has two channels: alerts and scheduled.")
+		return
+	}
+	w.Header().Set("Content-Type", contentTypeEventStream)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+	_ = rc.Flush()
+
+	var lastFP string
+	sentInitial := false
+	sendSnapshot := func() bool {
+		resp, posts, failure := s.buildChannelPostsResponse(r.Context(), name, kind, true)
+		if failure != nil {
+			return true
+		}
+		fp := channelPostsFingerprint(posts)
+		if sentInitial && fp == lastFP {
+			return true
+		}
+		sentInitial = true
+		lastFP = fp
+		payload, err := json.Marshal(resp)
+		if err != nil {
+			return true
+		}
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", channelStreamEventPosts, payload); err != nil {
+			return false
+		}
+		_ = rc.Flush()
+		return true
+	}
+
+	if !sendSnapshot() {
+		return
+	}
+
+	pollTicker := time.NewTicker(channelStreamPollInterval)
+	defer pollTicker.Stop()
+	keepaliveTicker := time.NewTicker(channelStreamKeepaliveInterval)
+	defer keepaliveTicker.Stop()
+	lifetimeTimer := time.NewTimer(channelStreamLifetime)
+	defer lifetimeTimer.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-lifetimeTimer.C:
+			return
+		case <-keepaliveTicker.C:
+			if _, err := fmt.Fprint(w, sseKeepalive); err != nil {
+				return
+			}
+			_ = rc.Flush()
+		case <-pollTicker.C:
+			if !sendSnapshot() {
+				return
+			}
+		}
+	}
 }

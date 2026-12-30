@@ -17,11 +17,13 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 type channelList struct {
@@ -128,5 +130,102 @@ func TestSummaryCacheKeepsOtherListsUnderTheCap(t *testing.T) {
 	serve(h, channelReq("scheduled"))
 	if n := fake.gets("cron-sweep-20261006"); n != reads {
 		t.Errorf("listing another channel evicted the cached summary: %d reads, want %d", n, reads)
+	}
+}
+
+
+func TestChannelStreamEmitsPostsEventAndRejectsUnknown(t *testing.T) {
+	fake, h := setup(t)
+	fake.seed("k8s-evt-000000aa", "api_server", "Triage k8s-evt-000000aa")
+	fake.mu.Lock()
+	fake.post("k8s-evt-000000aa", "user", "Triage default/Pod/web (CrashLoopBackOff)")
+	fake.post("k8s-evt-000000aa", "assistant", "Opened https://github.com/org/gitops/pull/9.")
+	fake.mu.Unlock()
+
+	badReq := httptest.NewRequest(http.MethodGet, "/api/channels/unknown/stream", nil)
+	badReq.Host = "127.0.0.1:8080"
+	if rec := serve(h, badReq); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown channel stream status %d, want 404", rec.Code)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/api/channels/alerts/stream", nil).WithContext(ctx)
+	req.Host = "127.0.0.1:8080"
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		h.ServeHTTP(rec, req)
+		close(done)
+	}()
+	// Cancel shortly after initial snapshot flushes.
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	<-done
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stream status %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("Content-Type %q, want text/event-stream", ct)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control %q, want no-store", cc)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "event: posts\n") || !strings.Contains(body, "k8s-evt-000000aa") {
+		t.Fatalf("expected posts SSE payload, got:\n%s", body)
+	}
+
+	// Empty channel still emits an initial posts snapshot.
+	ctxEmpty, cancelEmpty := context.WithCancel(context.Background())
+	reqEmpty := httptest.NewRequest(http.MethodGet, "/api/channels/scheduled/stream", nil).WithContext(ctxEmpty)
+	reqEmpty.Host = "127.0.0.1:8080"
+	recEmpty := httptest.NewRecorder()
+	doneEmpty := make(chan struct{})
+	go func() {
+		h.ServeHTTP(recEmpty, reqEmpty)
+		close(doneEmpty)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancelEmpty()
+	<-doneEmpty
+	if !strings.Contains(recEmpty.Body.String(), "event: posts\n") {
+		t.Fatalf("expected initial empty posts SSE frame, got:\n%s", recEmpty.Body.String())
+	}
+}
+
+func TestHandleChannelStreamClosesAtMaxLifetime(t *testing.T) {
+	orig := channelStreamLifetime
+	channelStreamLifetime = 50 * time.Millisecond
+	t.Cleanup(func() { channelStreamLifetime = orig })
+
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer gw.Close()
+
+	s := newServer(config{HermesURL: gw.URL})
+	h := s.routes()
+	req := httptest.NewRequest(http.MethodGet, "/api/channels/alerts/stream", nil)
+	req.Host = "127.0.0.1:8080"
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		h.ServeHTTP(rec, req)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleChannelStream did not close when channelStreamLifetime elapsed")
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stream status %d, want 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "event: posts\n") {
+		t.Fatalf("expected initial posts frame before lifetime close, got:\n%s", rec.Body.String())
 	}
 }
