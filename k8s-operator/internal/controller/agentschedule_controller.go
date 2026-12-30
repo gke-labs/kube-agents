@@ -411,6 +411,9 @@ type AgentScheduleReconciler struct {
 	// BuiltinNames, when set, replaces the built-in set the PlatformAgent
 	// renders (agentScheduleBuiltinNames). Tests set it.
 	BuiltinNames func(*agentv1alpha1.PlatformAgent) []string
+	// ReplacingNames, when set, replaces the built-in rows that replace a
+	// Hermes cron job of their name (agentScheduleReplacingNames). Tests set it.
+	ReplacingNames func(*agentv1alpha1.PlatformAgent) []string
 	// APIReader reads the AgentSchedule creator admission policy uncached
 	// (creatorPolicyInPlace): the operator may get it by name and nothing
 	// more, so a cached read, which lists and watches, would be refused.
@@ -476,6 +479,29 @@ func agentScheduleBuiltinNames(agent *agentv1alpha1.PlatformAgent) []string {
 		return nil
 	}
 	return builtinScheduleNames(builtinSchedules(agent))
+}
+
+// agentScheduleReplacingNames is the built-in rows the install renders that
+// replace the Hermes cron job of their name (hermesCronReplacingRow). Their
+// runs are held while that job still runs on Hermes cron
+// (replacingBuiltinYielded).
+func agentScheduleReplacingNames(agent *agentv1alpha1.PlatformAgent) []string {
+	var names []string
+	for _, row := range builtinSchedules(agent) {
+		if hermesCronReplacingRow(row) {
+			names = append(names, row.Name)
+		}
+	}
+	return names
+}
+
+// replacingNames is the reconciler's replacing set: ReplacingNames when a
+// test sets it, the rendered set otherwise.
+func (r *AgentScheduleReconciler) replacingNames(agent *agentv1alpha1.PlatformAgent) []string {
+	if r.ReplacingNames != nil {
+		return r.ReplacingNames(agent)
+	}
+	return agentScheduleReplacingNames(agent)
 }
 
 // builtinNames is the reconciler's built-in set: BuiltinNames when a test
@@ -1449,6 +1475,28 @@ func (r *AgentScheduleReconciler) handleStop(ctx context.Context, sched *agentv1
 	return false, nil
 }
 
+// holdForHermes drops the claimed slot of a schedule whose Hermes cron copy
+// still runs its job (migratedYielded, replacingBuiltinYielded): the slot is
+// Hermes's, so it isn't submitted and the job never runs twice. Accepted
+// stays True, which is what lets the yield list stand the Hermes copy down.
+// kind names the schedule in a run-now's Warning ("migrated job", "built-in
+// row"), whose token is handled with nothing run.
+func (r *AgentScheduleReconciler) holdForHermes(sched *agentv1alpha1.AgentSchedule, cronSched cron.Schedule, now time.Time, pass *schedulePass, kind string) {
+	st := &sched.Status
+	meta.SetStatusCondition(&st.Conditions, metav1.Condition{
+		Type: agentv1alpha1.AgentScheduleConditionSubmitted, Status: metav1.ConditionFalse,
+		Reason: agentScheduleReasonHermesStillRunning, ObservedGeneration: sched.Generation,
+		Message: "held: Hermes cron still runs this job, so this run wasn't submitted; it's submitted once the job yields (spec.schedules.hermesCron Disabled in effect, the job in the yield list) or Hermes cron is removed",
+	})
+	pass.count(agentScheduleSkipsTotal.WithLabelValues(sched.Name, agentScheduleSkipHermesStillRunning))
+	if p := st.PendingSlot; p != nil && p.RunNow != "" && r.Recorder != nil {
+		// Hermes cron runs the job on its own schedule only.
+		r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventRunNowIgnored,
+			"run-now %q ignored: Hermes cron still runs this %s, so its AgentSchedule doesn't run it", p.RunNow, kind)
+	}
+	r.dropPending(sched, cronSched, now)
+}
+
 // submitPending sends the claimed slot. It reports retry when the gateway
 // did not take it and the deadline still allows another try.
 func (r *AgentScheduleReconciler) submitPending(ctx context.Context, sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent, cronSched cron.Schedule,
@@ -1476,24 +1524,24 @@ func (r *AgentScheduleReconciler) submitPending(ctx context.Context, sched *agen
 		}
 		if !yielded {
 			// Hermes cron still runs this job: the slot is its, so it's
-			// dropped here rather than run twice. Accepted stays True, which
-			// is what lets the yield list stand the Hermes copy down.
-			meta.SetStatusCondition(&st.Conditions, metav1.Condition{
-				Type: agentv1alpha1.AgentScheduleConditionSubmitted, Status: metav1.ConditionFalse,
-				Reason: agentScheduleReasonHermesStillRunning, ObservedGeneration: sched.Generation,
-				Message: "held: Hermes cron still runs this job, so this run wasn't submitted; it's submitted once the job yields (spec.schedules.hermesCron Disabled in effect, the job in the yield list) or Hermes cron is removed",
-			})
-			pass.count(agentScheduleSkipsTotal.WithLabelValues(sched.Name, agentScheduleSkipHermesStillRunning))
-			if p.RunNow != "" && r.Recorder != nil {
-				// The token is handled with nothing run here, and Hermes cron
-				// runs the job on its own schedule only.
-				r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventRunNowIgnored,
-					"run-now %q ignored: Hermes cron still runs this migrated job, so its AgentSchedule doesn't run it", p.RunNow)
-			}
-			r.dropPending(sched, cronSched, now)
+			// dropped here rather than run twice.
+			r.holdForHermes(sched, cronSched, now, pass, "migrated job")
 			return false, nil
 		}
 		origin = scheduleTriggerOriginMigrated
+	}
+	if origin == agentv1alpha1.AgentScheduleOriginBuiltin && slices.Contains(r.replacingNames(agent), sched.Name) {
+		yielded, err := replacingBuiltinYielded(ctx, r.APIReader, sched, agent)
+		if err != nil {
+			return false, err
+		}
+		if !yielded {
+			// The same hold as a migrated job's: Hermes cron still runs the
+			// job this row replaces, on the same report stream, so the slot
+			// is Hermes's and it's dropped here rather than run twice.
+			r.holdForHermes(sched, cronSched, now, pass, "built-in row")
+			return false, nil
+		}
 	}
 	taskID, err := r.Submitter.Submit(ctx, ScheduleSubmission{
 		IdempotencyKey: p.IdempotencyKey,
