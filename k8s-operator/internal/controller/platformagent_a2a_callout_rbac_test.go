@@ -22,15 +22,30 @@ import (
 	"testing"
 	"time"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/envtestguard"
+)
+
+const (
+	// calloutRBACSettleTimeout is a hang-only deadline for kube-apiserver's
+	// RBAC authorizer informer cache to observe the newly created Role and
+	// RoleBinding before the one-shot subtests run.
+	calloutRBACSettleTimeout = 30 * time.Second
+	// calloutRBACPollInterval is the interval between SelfSubjectAccessReview
+	// probes while waiting for the RBAC authorizer cache to settle.
+	calloutRBACPollInterval = 50 * time.Millisecond
+
+	calloutRBACReadinessVerb     = "get"
+	calloutRBACReadinessResource = "configmaps"
 )
 
 // The callout's Role and the callout's informer are one design, and neither
@@ -113,7 +128,41 @@ func TestTheCalloutRoleAuthorizesTheInformerItIsPairedWith(t *testing.T) {
 
 	// Shard 0: the map these tests render fits one shard, and the Role
 	// names every shard the render cut (buildA2ACalloutRole).
-	byName := "metadata.name=" + a2aAuthMapShardName(agent, 0)
+	shardName := a2aAuthMapShardName(agent, 0)
+
+	// kube-apiserver's RBAC authorizer reads Roles and RoleBindings from
+	// informer caches, so wait until the new binding is visible before running
+	// the one-shot authorization assertions below.
+	var lastErr error
+	var lastReason string
+	var lastEvalErr string
+	if err := wait.PollUntilContextTimeout(ctx, calloutRBACPollInterval, calloutRBACSettleTimeout, true, func(pollCtx context.Context) (bool, error) {
+		review, err := as.AuthorizationV1().SelfSubjectAccessReviews().Create(pollCtx, &authorizationv1.SelfSubjectAccessReview{
+			Spec: authorizationv1.SelfSubjectAccessReviewSpec{
+				ResourceAttributes: &authorizationv1.ResourceAttributes{
+					Namespace: ns,
+					Verb:      calloutRBACReadinessVerb,
+					Resource:  calloutRBACReadinessResource,
+					Name:      shardName,
+				},
+			},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			if pollCtx.Err() == nil {
+				lastErr = err
+			}
+			return false, nil
+		}
+		lastErr = nil
+		lastReason = review.Status.Reason
+		lastEvalErr = review.Status.EvaluationError
+		return review.Status.Allowed, nil
+	}); err != nil {
+		t.Fatalf("callout RBAC did not settle within %v (or the Role no longer grants %q on %s/%s): %v (lastErr=%v, reason=%q, evalErr=%q)",
+			calloutRBACSettleTimeout, calloutRBACReadinessVerb, calloutRBACReadinessResource, shardName, err, lastErr, lastReason, lastEvalErr)
+	}
+
+	byName := "metadata.name=" + shardName
 
 	t.Run("the narrowed LIST the informer issues is authorized", func(t *testing.T) {
 		list, err := as.CoreV1().ConfigMaps(ns).List(ctx, metav1.ListOptions{FieldSelector: byName})

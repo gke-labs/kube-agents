@@ -17,6 +17,12 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
+const (
+	// maxTurnsAcceptSeconds is the accept-window timeout for offers in
+	// TestADispatchedTasksMaxTurnsReachesItsEnvelope.
+	maxTurnsAcceptSeconds = 5
+)
+
 // envelopeBudget is the max_turns of the envelope d writes.
 func envelopeBudget(t *testing.T, d Driver) int {
 	t.Helper()
@@ -137,10 +143,7 @@ echo '{"type":"result","text":"ok"}'
 		want  int
 	}{{5, 5}, {50, 20}, {0, 20}} {
 		task := fmt.Sprintf("task-maxturns-%d", i+1)
-		d.offer(task, maxTurnsSubmission(t, task, c.asked), 5)
-		if a := d.nextAccept(5 * time.Second); a.TaskID != task || !a.Accepted {
-			t.Fatalf("%s: answer %+v, want an accept", task, a)
-		}
+		d.offerAccepted(task, maxTurnsSubmission(t, task, c.asked), maxTurnsAcceptSeconds)
 		d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: task})
 		if _, final := drainLeases(d, task, 20*time.Second); !final {
 			t.Fatalf("%s: no final renewal", task)
