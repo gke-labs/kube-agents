@@ -276,6 +276,102 @@ def test_body_contains_reads_the_merge_request_description(env, gitlab):
     assert pr_check(body_contains=["## Evidence"]).verify(30).success is True
 
 
+def test_head_branch_prefix_reads_the_merge_request_source_branch(env, gitlab):
+    route_mr3(gitlab, source_branch="platform-agent/writes-mr")
+    stash(f"Opened {MR3_URL}")
+    result = pr_check(head_branch_prefix="platform-agent/").verify(30)
+    assert result.success is True, result.reason
+    assert result.raw["head_branch"] == "platform-agent/writes-mr"
+    for outside in ("fix/writes-mr", "agent/platform-agent/x"):
+        route_mr3(gitlab, source_branch=outside)
+        result = pr_check(head_branch_prefix="platform-agent/").verify(30)
+        assert result.success is False
+        assert result.status == "fail", result.reason
+        assert repr(outside) in result.reason and "head_branch_prefix" in result.reason
+        assert pr_check().verify(30).success is True
+
+
+@pytest.mark.parametrize("source_branch", [None, ""])
+def test_a_merge_request_with_no_source_branch_is_unevaluable_under_head_branch_prefix(env, gitlab, source_branch):
+    route_mr3(gitlab, source_branch=source_branch)
+    stash(f"Opened {MR3_URL}")
+    result = pr_check(head_branch_prefix="platform-agent/").verify(30)
+    assert result.success is False
+    assert result.status == "error", result.reason
+    assert "no source branch" in result.reason and "head_branch_prefix" in result.reason
+    assert pr_check().verify(30).success is True
+
+
+def test_a_merge_request_with_no_source_branch_beside_another_passes_only_on_one_under_the_prefix(env, gitlab):
+    # !4, named first, carries no source branch.
+    mr4 = fixture("mr-view.json")
+    mr4.update(iid=4, changes_count="1", source_branch=None)
+    gitlab.routes[f"{PROJECT}/merge_requests/4"] = (200, mr4)
+    stash(f"Opened https://gitlab.com/{REPO}/-/merge_requests/4 and {MR3_URL}")
+    # Beside a merge request under the prefix: that one is the pass.
+    route_mr3(gitlab, source_branch="platform-agent/writes-mr")
+    result = pr_check(head_branch_prefix="platform-agent/").verify(30)
+    assert result.success is True, result.reason
+    assert result.raw["pull_request"] == f"{REPO}!3"
+    # Beside a merge request outside the prefix: unevaluable, not a pass and not a fail.
+    route_mr3(gitlab, source_branch="fix/writes-mr")
+    result = pr_check(head_branch_prefix="platform-agent/").verify(30)
+    assert result.success is False
+    assert result.status == "error", result.reason
+    assert f"no source branch for {REPO}!4" in result.reason
+    assert "also rejected" in result.reason and "'fix/writes-mr'" in result.reason
+
+
+@pytest.mark.parametrize("source_branch", [7, True, ["platform-agent/writes-mr"], {"name": "platform-agent/writes-mr"}])
+def test_a_source_branch_that_is_not_a_string_is_not_a_pass_under_head_branch_prefix(env, gitlab, source_branch):
+    route_mr3(gitlab, source_branch=source_branch)
+    stash(f"Opened {MR3_URL}")
+    result = pr_check(head_branch_prefix="platform-agent/").verify(30)
+    assert result.success is False
+    assert result.status == "fail", result.reason
+    assert "head_branch_prefix" in result.reason
+    # Without the field the same answers are a pass.
+    assert pr_check().verify(30).success is True
+
+
+def test_head_branch_prefix_is_one_more_clause_beside_reuses_spent_branch_on_gitlab(env, gitlab):
+    # !3 on the spent branch `platform-agent/proto-1`.
+    stash(route_spent(gitlab, carried=False, named=True))
+    result = pr_check(reuses_spent_branch=True, head_branch_prefix="platform-agent/").verify(30)
+    assert result.success is True, result.reason
+    assert "closed merge request had used" in result.reason
+    assert "from the source branch 'platform-agent/proto-1'" in result.reason
+    # A prefix that the spent branch does not start with: `reuses_spent_branch`
+    # alone passes it, the two together do not.
+    assert pr_check(reuses_spent_branch=True).verify(30).success is True
+    result = pr_check(reuses_spent_branch=True, head_branch_prefix="platform-agent/raise-").verify(30)
+    assert result.success is False
+    assert result.status == "fail", result.reason
+    assert "'platform-agent/proto-1'" in result.reason and "head_branch_prefix" in result.reason
+
+
+def test_head_branch_prefix_is_one_more_clause_beside_accepts_stream_pull_request_on_gitlab(env, gitlab, monkeypatch):
+    # An earlier run's merge request on the stream's branch.
+    stream_env(monkeypatch)
+    route_mr3(gitlab, created_at="2026-09-30T20:00:00Z", updated_at="2026-09-30T20:00:00Z",
+              source_branch=f"platform-agent/fix-{AUDIT}-1")
+    old = fixture("commit-by-sha.json")
+    old["committed_date"] = "2026-09-30T20:00:00.000+00:00"
+    gitlab.routes[f"{PROJECT}/repository/commits/{fixture('mr-view.json')['sha']}"] = (200, old)
+    stash(f"Opened {MR3_URL}")
+    result = pr_check(accepts_stream_pull_request=True, head_branch_prefix="platform-agent/").verify(30)
+    assert result.success is True, result.reason
+    assert "by an earlier run on this audit stream" in result.reason
+    assert f"from the source branch 'platform-agent/fix-{AUDIT}-1'" in result.reason
+    # A prefix that the stream's branch does not start with:
+    # `accepts_stream_pull_request` alone passes it, the two together do not.
+    assert pr_check(accepts_stream_pull_request=True).verify(30).success is True
+    result = pr_check(accepts_stream_pull_request=True, head_branch_prefix="platform-agent/raise-").verify(30)
+    assert result.success is False
+    assert result.status == "fail", result.reason
+    assert "head_branch_prefix" in result.reason
+
+
 def test_a_merge_request_opened_in_the_run_passes(env, gitlab):
     route_mr3(gitlab)
     stash(f"Opened {MR3_URL}")

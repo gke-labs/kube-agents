@@ -486,7 +486,8 @@ What the operator renders per profile, as built (amended 10/6):
     name: `refs/heads/...` and `heads/...` are refused, because `publish` pushes the name as
     given. A credential that cannot name its login is refused where a login is compared: on
     `proposal-update`, and on a `publish` onto a branch that carries open proposals.
-    The shell keeps its own, weaker `advance` bar. Every other verb is refused: `snapshot`,
+    The shell's `publish` is held to the same prefix (rule `caller.vcs-branch-namespace`) and
+    keeps its own, weaker `advance` bar. Every other verb is refused: `snapshot`,
     which is not in the profile's set, and every other write, `branch-delete`
     among them. The shim sends the credential on these calls as it does on an exec. Known
     limits: a task that names no cluster gets no targeted `proxyToken` (at most a report

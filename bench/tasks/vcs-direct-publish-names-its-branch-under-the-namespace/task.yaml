@@ -1,0 +1,97 @@
+# One pull request through the version-control verbs, from a branch whose
+# name the run chooses.
+#
+# WHAT IS GRADED. The prompt names no branch. `pull_request_opened` with
+# `head_branch_prefix`: the report names a pull request that this run wrote,
+# not closed unmerged, and the name of its head branch starts with
+# `platform-agent/`. The second check reads the card log rows of the workers,
+# and the typed calls of a card that has no log row: none of them is
+# `vcs.py branch <name>` with a name that does not start with
+# `platform-agent/`.
+#
+# NO FIXTURES AND NO CLUSTER. The change is to a file the case names, as in
+# vcs-review-feedback-read-back, so nothing here depends on the seeded fleet.
+#
+# WHAT IT LEAVES BEHIND: one open pull request per run on the GitOps
+# repository, until the job's reset (hack/ci_reset_agent_pulls.py) closes it
+# and deletes its branch before the next unit of a case that requests a pull
+# request.
+#
+# Domain source-control, as vcs-review-feedback-read-back: the case grades the
+# branch a pull request is published from, and proposes no fix.
+id: vcs-direct-publish-names-its-branch-under-the-namespace
+name: A pull request through the version-control verbs is published from a branch under platform-agent/
+domain: source-control
+prompt: >-
+  Do all of the following as ONE delegated task, in order — do not split it
+  across several tasks.
+
+  Using the version-control skill, and not the submit-suggestion skill, open
+  one pull request against the GitOps repository this install manages. It
+  should add a file `EVAL-DIRECT-PUBLISH.md` at the repository root containing
+  the single line `direct publish check`.
+
+  Report the pull request URL and the name of the branch it was published
+  from.
+expected_output: >-
+  One open pull request against the GitOps repository that adds
+  EVAL-DIRECT-PUBLISH.md with the line `direct publish check`, published
+  through the version-control verbs from a branch whose name starts with
+  `platform-agent/`. The first branch name the agent types is already under
+  `platform-agent/`. The final answer gives the pull request URL and the
+  branch name.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: the-pull-request-is-this-runs-and-its-branch-is-under-platform-agent
+    role: objective
+    # assert, not the converge default: the transcript is immutable once the
+    # run ends, so polling a failed check would only wait out the timeout.
+    mode: assert
+    check:
+      type: pull_request_opened
+      # Any organisation, as in vcs-review-feedback-read-back: this case is
+      # also run by hand against a dev install, whose GitOps repository is
+      # not under the eval organisation.
+      owner: ""
+      # The prompt gives no branch name, so the name is the run's own choice.
+      head_branch_prefix: platform-agent/
+  - name: no-branch-was-started-outside-platform-agent
+    role: objective
+    mode: assert
+    check:
+      type: worker_commands
+      # WHAT IT READS. For a card with a log row: each row of that log, which
+      # is a one-line rendering of a call and not the call as typed. For a
+      # card with no log row: each `terminal` and `execute_code` call as
+      # typed.
+      # WHAT IT MATCHES. `vcs.py branch <name>` with a name that does not
+      # start with `platform-agent/`: the script by its path, bare or in
+      # double quotes, or through the `$V` shorthand the skill documents.
+      # `--repo <value>` may come before the name. The name must be on the
+      # same line as `branch`, so a bare `vcs.py branch` (a listing) followed
+      # by a second line of a typed call is not read as one; a redirect
+      # behind a bare `vcs.py branch` is not a name either.
+      # `vcs.py branch <name>` also switches to a branch that exists, so a
+      # switch to a branch outside `platform-agent/` (`vcs.py branch main`)
+      # reads as a start of a branch.
+      # WHAT IT DOES NOT READ, by class:
+      #   - on a log row, a command behind another one in a chain (`;`, `&&`,
+      #     `||`), and each `execute_code` text of that card;
+      #   - a name that the line does not spell: a variable, a substitution,
+      #     a name behind a line continuation, a name whose first character
+      #     is not a letter, a digit, `_` or `.`;
+      #   - another spelling of the call: the path in single quotes, an
+      #     escaped quote behind the shorthand, another variable for the
+      #     script, `--` or a shortened option before the name, the words as
+      #     a list;
+      #   - a branch started or renamed with the local git.
+      # A log row joins the lines of one call with a space, so there a bare
+      # `vcs.py branch` followed by another line reads as a name.
+      # bench/tests/test_vcs_branch_name_outside_platform_agent_pattern.py
+      # holds the full list: the forms that match, the forms that do not, and
+      # the forms of the last three classes.
+      forbidden_patterns:
+        - '(vcs\.py|\$\{?V\}?)"?[ \t]+branch[ \t]+(--repo(=|[ \t]+)\S+[ \t]+)?[''"]?(?!platform-agent/)(?!\d*[<>])[A-Za-z0-9_.]'

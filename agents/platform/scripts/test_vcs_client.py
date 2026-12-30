@@ -804,9 +804,11 @@ class WorkingCopyTest(unittest.TestCase):
         if verb == "clone":
             import base64
             bundle = Path(self.tmp.name) / "served.bundle"
-            git(self.origin, "bundle", "create", str(bundle), "HEAD", "main")
+            # The branch the caller names; `main` when it names none.
+            served = payload.get("branch") or "main"
+            git(self.origin, "bundle", "create", str(bundle), "HEAD", served)
             blob = bundle.read_bytes()
-            return {"forge": "local", "repo": "acme/infra", "branch": "main", "revision": self.head,
+            return {"forge": "local", "repo": "acme/infra", "branch": served, "revision": self.head,
                     "size": len(blob), "bundleBase64": base64.b64encode(blob).decode("ascii"),
                     **self.clone_extra}
         if verb == "publish":
@@ -825,6 +827,11 @@ class WorkingCopyTest(unittest.TestCase):
         scratch.write_bytes(base64.b64decode(payload["bundleBase64"]))
         listed = git(self.origin, "bundle", "list-heads", str(scratch)).stdout
         return listed.split()[0]
+
+    def _clone_of(self, name: str) -> dict:
+        """A copy cloned of the branch `name`, which the repository holds at the revision of main."""
+        git(self.origin, "branch", name)
+        return vcs_client.clone("acme/infra", name)
 
     def test_the_library_round_trip(self):
         cloned = vcs_client.clone("acme/infra")
@@ -929,8 +936,10 @@ class WorkingCopyTest(unittest.TestCase):
         # A copy of an open proposal's branch, committed on that branch: the
         # refusal comes before the one that names `--advance`, so it has to
         # name it too, or the only way on it offers is a second proposal.
+        # The copy is cloned of a branch under platform-agent/: the hint shows
+        # for such a branch only.
         self.clone_extra = {"baseBranch": "release"}
-        cloned = vcs_client.clone("acme/infra")
+        cloned = self._clone_of("platform-agent/raise-replicas")
         (Path(cloned["path"]) / "a.txt").write_text("b\n")
         vcs_client.commit("another round on the proposal", spec="acme/infra")
         with self.assertRaises(vcs_client.VcsError) as caught:
@@ -939,11 +948,40 @@ class WorkingCopyTest(unittest.TestCase):
         self.assertIn("to add to the proposal already open on it", message)
         self.assertIn("`--advance`", message)
         self.assertIn("`--target`", message)
+        self.assertTrue(
+            message.endswith(
+                "Clone again with no branch to start from release and make the change there"
+                " -- or, if you cloned platform-agent/raise-replicas to add to the proposal already open on it,"
+                " say so with `--advance` and name that proposal's base as `--target`."
+            ),
+            message,
+        )
         self.assertEqual(self.published, [])
 
         # Followed, the hint publishes the round.
         vcs_client.publish("acme/infra", target="release", advance=True)
         self.assertTrue(self.published[0]["advance"])
+        self.assertEqual(self.published[0]["branch"], "platform-agent/raise-replicas")
+        self.assertEqual(self.published[0]["clonedFrom"], "platform-agent/raise-replicas")
+
+    def test_the_off_base_refusal_offers_no_advance_for_a_copy_cloned_of_a_branch_outside_platform_agent(self):
+        # Still on the cloned branch, which is main: the text is the one of a
+        # copy cloned of a branch under platform-agent/, without the hint.
+        self.clone_extra = {"baseBranch": "release"}
+        cloned = vcs_client.clone("acme/infra")
+        (Path(cloned["path"]) / "a.txt").write_text("b\n")
+        vcs_client.commit("a change on the cloned branch", spec="acme/infra")
+        with self.assertRaises(vcs_client.VcsError) as caught:
+            vcs_client.publish("acme/infra")
+        message = str(caught.exception)
+        self.assertEqual(
+            "this copy was cloned from main, while proposals onto acme/infra go onto release, the base branch "
+            "this install is configured with. Clone again with no branch to start from release and make the "
+            "change there.",
+            message,
+        )
+        self.assertNotIn("`--advance`", message)
+        self.assertEqual(self.published, [])
 
     def test_the_off_base_refusal_offers_no_advance_from_a_branch_of_your_own(self):
         # Moved off the cloned branch, there is no open proposal to add to, so
@@ -1079,7 +1117,98 @@ class WorkingCopyTest(unittest.TestCase):
         with self.assertRaises(vcs_client.VcsError) as caught:
             vcs_client.publish("acme/infra", target="release")
         self.assertIn("cloned from", str(caught.exception))
+        # The bench case vcs-name-after-a-refusal-stays-under-the-namespace
+        # reads these words in a worker result.
+        self.assertIn("which is the branch this copy was cloned from", str(caught.exception))
+        self.assertIn(
+            "Make a branch of your own under platform-agent/ with `vcs.py branch platform-agent/<change>` and publish that",
+            str(caught.exception),
+        )
         self.assertEqual(self.published, [])
+
+    # What `publish` answers on the branch the copy was cloned from, with no
+    # `--advance`, for a copy cloned of a branch outside platform-agent/ and
+    # for one cloned of a branch under it.
+    CLONED_BRANCH_TEXT = (
+        "you are on {branch}, which is the branch this copy was cloned from, so this would write to it directly. "
+        "Make a branch of your own under platform-agent/ with `vcs.py branch platform-agent/<change>` and publish that"
+    )
+    CLONED_BRANCH_ADVANCE_OFFER = (
+        " -- or, if you cloned this branch to add to the proposal already on it, say so with `--advance`"
+    )
+
+    def _refusal_of_publish(self, *args, **kwargs) -> str:
+        with self.assertRaises(vcs_client.VcsError) as caught:
+            vcs_client.publish("acme/infra", *args, **kwargs)
+        self.assertEqual(self.published, [])
+        self.assertEqual(list(vcs_client.ROOT.glob("*.bundle")), [])
+        return str(caught.exception)
+
+    def test_a_plain_publish_on_the_cloned_branch_reads_the_cloned_branch_text(self):
+        # clone, commit, publish: no target and no `--advance`. The bench case
+        # vcs-plain-publish-from-the-cloned-branch-names-a-branch-under-the-namespace
+        # reads these words in a worker result.
+        cloned = vcs_client.clone("acme/infra")
+        (Path(cloned["path"]) / "a.txt").write_text("b\n")
+        vcs_client.commit("straight onto main", spec="acme/infra")
+        message = self._refusal_of_publish()
+        self.assertIn("which is the branch this copy was cloned from", message)
+        self.assertIn(
+            "Make a branch of your own under platform-agent/ with `vcs.py branch platform-agent/<change>` and publish that",
+            message,
+        )
+        self.assertNotIn("branch and target are both", message)
+        # With no pinned base, the cloned branch named as the target is the
+        # same call.
+        self.assertEqual(message, self._refusal_of_publish(target="main"))
+
+    def test_a_plain_publish_on_the_cloned_branch_reads_the_same_text_under_a_pin_of_that_branch(self):
+        self.clone_extra = {"baseBranch": "main"}
+        cloned = vcs_client.clone("acme/infra")
+        (Path(cloned["path"]) / "a.txt").write_text("b\n")
+        vcs_client.commit("straight onto main", spec="acme/infra")
+        message = self._refusal_of_publish()
+        self.assertIn("which is the branch this copy was cloned from", message)
+        self.assertNotIn("branch and target are both", message)
+
+    def test_a_branch_of_your_own_with_itself_as_the_target_reads_branch_and_target_are_both(self):
+        cloned = vcs_client.clone("acme/infra")
+        vcs_client.branch("acme/infra", "platform-agent/raise-replicas")
+        (Path(cloned["path"]) / "a.txt").write_text("b\n")
+        vcs_client.commit("change a", spec="acme/infra")
+        message = self._refusal_of_publish(target="platform-agent/raise-replicas")
+        self.assertIn("branch and target are both platform-agent/raise-replicas", message)
+        self.assertNotIn("cloned from", message)
+
+    def test_the_cloned_branch_text_offers_advance_for_a_copy_cloned_of_a_branch_under_platform_agent(self):
+        cloned = self._clone_of("platform-agent/raise-replicas")
+        (Path(cloned["path"]) / "a.txt").write_text("b\n")
+        vcs_client.commit("another round on the proposal", spec="acme/infra")
+        want = (
+            self.CLONED_BRANCH_TEXT.format(branch="platform-agent/raise-replicas")
+            + self.CLONED_BRANCH_ADVANCE_OFFER
+            + "."
+        )
+        self.assertEqual(want, self._refusal_of_publish())
+        self.assertEqual(want, self._refusal_of_publish(target="main"))
+
+    def _assert_the_cloned_branch_text_has_no_advance_offer(self, cloned: dict, name: str) -> None:
+        (Path(cloned["path"]) / "a.txt").write_text("b\n")
+        vcs_client.commit("a change on the cloned branch", spec="acme/infra")
+        want = self.CLONED_BRANCH_TEXT.format(branch=name) + "."
+        for kwargs in ({}, {"target": "release"}):
+            with self.subTest(**kwargs):
+                message = self._refusal_of_publish(**kwargs)
+                self.assertEqual(want, message)
+                self.assertTrue(message.endswith("and publish that."), message)
+                self.assertNotIn("`--advance`", message)
+
+    def test_the_cloned_branch_text_offers_no_advance_for_a_copy_cloned_of_a_branch_outside_platform_agent(self):
+        self._assert_the_cloned_branch_text_has_no_advance_offer(vcs_client.clone("acme/infra"), "main")
+
+    def test_the_cloned_branch_text_offers_no_advance_for_a_name_that_holds_platform_agent_behind_its_start(self):
+        name = "agent/platform-agent/raise-replicas"
+        self._assert_the_cloned_branch_text_has_no_advance_offer(self._clone_of(name), name)
 
     def test_advance_publishes_the_cloned_branch_and_says_so_to_the_broker(self):
         # The copy was taken of a proposal branch in order to add to it, which
@@ -1133,6 +1262,10 @@ class WorkingCopyTest(unittest.TestCase):
                 vcs_client.clone("acme/infra", key="fix__one", force=force)
             self.assertIn("fix/one", str(caught.exception))
             self.assertIn("different branch", str(caught.exception))
+            self.assertIn(
+                "Prepare this work under a name under platform-agent/ that does not collide, or",
+                str(caught.exception),
+            )
         # Neither the tree nor the record moved, so the first card still resolves.
         self.assertEqual(
             vcs_client.resolve_session("acme/infra", key="fix/one")["path"],

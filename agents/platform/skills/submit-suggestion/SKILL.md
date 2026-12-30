@@ -185,7 +185,7 @@ not this install's, or the name is not under `platform-agent/`, or it has
 carried a full page of proposals, too long a history to read, or an open
 proposal targets it (the message says which). Either way, do not delete it another way. `DELETE_REFUSED` means the
 repository itself refuses to delete the branch (a branch rule, a hook, or a
-credential without the right), and it will refuse again. Choose a different name where
+credential without the right), and it will refuse again. Choose a different name under `platform-agent/` where
 the derived one is only a default, or report the refusal and stop where the name
 is fixed. `FORGE_CALL_FAILED`, `GIT_FAILED`, or a delete refused with no code
 is different: the delete did not complete (it may have landed before the
@@ -196,7 +196,7 @@ a few minutes, then run `prepare` once more. The same codes from the read of
 the branch that comes before the delete get the same moves, and `prepare` says
 which one. A proxy older than the
 sandbox cannot read the branch at all; `prepare` then refuses the name with
-`BROKER_ROUTE_UNSUPPORTED` and says so — use another name, or report it where the name is fixed.
+`BROKER_ROUTE_UNSUPPORTED` and says so — use another name under `platform-agent/`, or report it where the name is fixed.
 
 ### Step 2: Make the Changes
 
@@ -565,13 +565,17 @@ no token to refresh.
    Add `--diff` for the change under discussion. The `source` field of that
    answer is the branch to work on in the next step.
 
-2. **Apply the requested changes on the PR's own branch.** Run Step 1 against
-   that branch — `prepare --repo "<owner>/<repo>" --branch <source>` — then
-   Steps 2 and 3 exactly as written. Two things differ from a first submission
+2. **Apply the requested changes on the PR's own branch, when that branch is
+   under `platform-agent/`.** Run Step 1 against that branch —
+   `prepare --repo "<owner>/<repo>" --branch <source>` — then Steps 2 and 3
+   exactly as written. Two things differ from a first submission
    and both are handled for you: the copy comes down with the revisions already
    under review on it and yours go on top, and `submit` adds to the branch
    rather than replacing it, refusing outright if somebody else has moved it in
-   the meantime.
+   the meantime. When `<source>` does not start with `platform-agent/`,
+   do not run `prepare` on it: the broker takes a push only to a branch under
+   `platform-agent/`. Say in your reply that the branch is not one of yours,
+   and offer the change as a new pull request from a `platform-agent/` branch.
 
    Edit the files the reviewer commented on in the `workspace` — what is on the
    branch is what you are being asked to change, and rewriting a file from

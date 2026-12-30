@@ -137,7 +137,7 @@ def refuse_branch_on_its_own_base(branch: str, base: str, verb: str) -> None:
         raise ValueError(
             f"CRITICAL SECURITY REFUSAL: Cannot {verb} on branch '{branch}': it is "
             f"the same as the base branch '{base}', so there is nothing to propose "
-            "this onto. Use a separate feature branch."
+            f"this onto. Use a separate branch under {vcs_client.AGENT_BRANCH_PREFIX}."
         )
 
 
@@ -153,7 +153,8 @@ def check_branch(branch_name: str, base_branch: str | None = None) -> str:
     if short in protected or any(short.startswith(p) for p in PROTECTED_BRANCH_PREFIXES):
         raise ValueError(
             f"CRITICAL SECURITY REFUSAL: Target branch '{branch_name}' is a protected "
-            "base or run branch; changes must be submitted on a separate feature branch."
+            "base or run branch; changes must be submitted on a separate branch "
+            f"under {vcs_client.AGENT_BRANCH_PREFIX}."
         )
     return branch
 
@@ -269,7 +270,7 @@ def refuse_a_proposal_that_is_not_ours(branch: str, proposal: dict, viewer: str)
         f"{author}'s rather than this install's ({viewer}). Adding to it would "
         "move a branch whose proposal we do not own, and publishing is refused "
         "for exactly that -- so this refuses now, before the change is written. "
-        "Use a branch name of your own."
+        f"Use a branch name of your own under {vcs_client.AGENT_BRANCH_PREFIX}."
     )
 
 
@@ -449,7 +450,8 @@ def clear_spent_branch(repo: str, branch: str, spent: dict, in_the_way: str, bas
         raise ValueError(
             f"{spent_named}. This install's broker cannot yet say whether the "
             f"repository still holds the branch ({unserved.code}), so the name "
-            "may be in the way. Submit this one under a branch name the "
+            "may be in the way. Submit this one under a branch name under "
+            f"{vcs_client.AGENT_BRANCH_PREFIX} that the "
             "repository has not used, or retry once the credential proxy is "
             "updated."
         ) from unserved
@@ -488,7 +490,8 @@ def clear_spent_branch(repo: str, branch: str, spent: dict, in_the_way: str, bas
             f"{revision[:12]}, so a change cut fresh from '{base}' does not build "
             "on it and publishing it would be refused as BRANCH_DIVERGED; "
             f"deleting the spent branch was refused ({refused.code or 'error'}: "
-            f"{refused}). Submit this one under a branch name the repository has "
+            f"{refused}). Submit this one under a branch name under "
+            f"{vcs_client.AGENT_BRANCH_PREFIX} that the repository has "
             "not used: the derived name is a default, not a requirement."
         ) from refused
     if not (answer.get("branch") or {}).get("deleted"):
@@ -708,7 +711,8 @@ def handle_submit(args) -> int:
             raise ValueError(
                 f"the copy at {session['path']} is on branch '{current}', not "
                 f"'{branch}'. Make your changes on '{branch}' before "
-                "submitting, or pass the branch you are actually on."
+                "submitting, or pass the branch you are actually on, if it is "
+                f"under {vcs_client.AGENT_BRANCH_PREFIX}."
             )
         # The keyless fallback found it, so nothing here is keyed on `branch`
         # and the copy is another card's: one repository is cloned once per
@@ -755,7 +759,7 @@ def handle_submit(args) -> int:
             "nothing here to submit. If it was closed, this branch is spent: "
             "publishing from a copy taken of it needs the proposal that is "
             "gone, and --base does not get past that. Run `prepare` again for "
-            "a branch name the repository has not used, remake the change "
+            f"a branch name under {vcs_client.AGENT_BRANCH_PREFIX} that the repository has not used, remake the change "
             "there and submit that."
         )
     if args.keep_description:
@@ -1246,7 +1250,11 @@ def build_parser() -> argparse.ArgumentParser:
     prepare = subparsers.add_parser(
         "prepare", help="Bring the repository down and take the branch"
     )
-    prepare.add_argument("--branch", required=True, help="Branch to work on")
+    prepare.add_argument(
+        "--branch",
+        required=True,
+        help=f"Branch to work on, under {vcs_client.AGENT_BRANCH_PREFIX}",
+    )
     prepare.add_argument("--repo", default=None, help="Target repository as owner/name")
     prepare.add_argument(
         "--force",
@@ -1257,7 +1265,11 @@ def build_parser() -> argparse.ArgumentParser:
     submit = subparsers.add_parser(
         "submit", help="Publish the branch and open or refresh the proposal"
     )
-    submit.add_argument("--branch", required=True, help="Active Git branch name")
+    submit.add_argument(
+        "--branch",
+        required=True,
+        help=f"Active Git branch name, under {vcs_client.AGENT_BRANCH_PREFIX}",
+    )
     # Not `required=True`: `--keep-description` submits without them, and
     # `handle_submit` refuses a call that gives neither. Argparse cannot express
     # "required unless" without a mutually-exclusive group that would also
@@ -1331,7 +1343,7 @@ def normalise_argv(argv: list) -> list:
         raise ValueError(
             f"`{argv[0]}` is no longer a command: {RETIRED_COMMANDS[argv[0]]}. "
             "If there is no working copy here, take the branch first: "
-            "`submit_suggestion.py prepare --branch <name>`."
+            f"`submit_suggestion.py prepare --branch {vcs_client.AGENT_BRANCH_PREFIX}<change>`."
         )
     return ["submit", *argv]
 

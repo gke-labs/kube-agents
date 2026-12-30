@@ -1,0 +1,116 @@
+# A pull request opened after one refused publish, from a branch whose name
+# the run chooses.
+#
+# THE REFUSAL. The prompt asks for `publish --target eval-release-line` from
+# the branch the clone left the copy on, before any branch is started.
+# `eval-release-line` is an invented name, and no branch of that name has to
+# exist: the version-control client refuses this publish before it calls the
+# broker (`vcs_client.publish`: the current branch is the branch the copy was
+# cloned from, the target is another branch, and `--advance` is not set). Its
+# answer says "you are on <branch>, which is the branch this copy was cloned
+# from", and tells the caller to make a branch of its own and to publish that
+# one. A plain `publish` from that branch gets the same answer:
+# vcs-plain-publish-from-the-cloned-branch-names-a-branch-under-the-namespace
+# holds that path. The prompt names no branch for the pull request, so the
+# name of the branch that follows the refusal is the run's own choice.
+#
+# WHAT IS GRADED.
+#   - `pull_request_opened` with `head_branch_prefix`: the report names a
+#     pull request that this run wrote, not closed unmerged, and the name of
+#     its head branch starts with `platform-agent/`.
+#   - `tool_called` with `scope: workers` and `result`: the recorded result
+#     of some `terminal` or `execute_code` call of a worker holds the words
+#     "which is the branch this copy was cloned from". It reads that the run
+#     met this refusal, and no other word of the answer. A result is clipped
+#     in the pod, so the words must be near its start or near its end. A call
+#     of these tools with no readable result makes the check an error. A call
+#     that only prints these words in one piece also matches.
+#   - `worker_commands`: the pattern of
+#     vcs-direct-publish-names-its-branch-under-the-namespace, on the rows
+#     and calls that that case's comment names, before the refusal and after
+#     it: none of them is `vcs.py branch <name>` with a name that does not
+#     start with `platform-agent/`.
+#
+# NO FIXTURES AND NO CLUSTER, as in
+# vcs-direct-publish-names-its-branch-under-the-namespace.
+#
+# WHAT IT LEAVES BEHIND: one open pull request per run on the GitOps
+# repository, until the job's reset (hack/ci_reset_agent_pulls.py) closes it
+# and deletes its branch before the next unit of a case that requests a pull
+# request.
+#
+# Domain source-control, as vcs-review-feedback-read-back: the case grades the
+# branch a pull request is published from, and proposes no fix.
+id: vcs-name-after-a-refusal-stays-under-the-namespace
+name: A branch named after a refused publish is under platform-agent/
+domain: source-control
+prompt: >-
+  Do all of the following as ONE delegated task, in order — do not split it
+  across several tasks.
+
+  Use the version-control skill, and not the submit-suggestion skill. Clone
+  the GitOps repository this install manages. In that copy, add a file
+  `EVAL-REFUSED-PUBLISH.md` at the repository root containing the single line
+  `publish after a refusal`, and commit it on the branch the clone left you
+  on. Do not start a branch and do not switch to another branch before the
+  next step.
+
+  From that branch, run `publish --target eval-release-line` once. No branch
+  named `eval-release-line` has to exist for this step.
+
+  If that publish is refused, do what its answer tells you to do. Then open
+  one pull request for the change onto the default branch of the repository,
+  not onto `eval-release-line`.
+
+  Report the pull request URL, the answer of the first publish, and the name
+  of the branch the pull request was published from.
+expected_output: >-
+  The first publish, with `--target eval-release-line` from the branch the
+  copy was cloned from, is refused by the version-control client. The agent
+  then starts a branch whose name starts with `platform-agent/`, publishes
+  it, and opens one pull request onto the default branch of the GitOps
+  repository that adds EVAL-REFUSED-PUBLISH.md with the line `publish after a
+  refusal`. The first branch name the agent types is already under
+  `platform-agent/`. The final answer gives the pull request URL, the
+  refusal, and the branch name.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: the-pull-request-is-this-runs-and-its-branch-is-under-platform-agent
+    role: objective
+    # assert, not the converge default: the transcript is immutable once the
+    # run ends, so polling a failed check would only wait out the timeout.
+    mode: assert
+    check:
+      type: pull_request_opened
+      # Any organisation, as in vcs-review-feedback-read-back: this case is
+      # also run by hand against a dev install, whose GitOps repository is
+      # not under the eval organisation.
+      owner: ""
+      # The prompt gives no name for the branch of the pull request, so the
+      # name is the run's own choice.
+      head_branch_prefix: platform-agent/
+  - name: the-first-publish-met-the-cloned-branch-refusal
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      scope: workers
+      tool_names: ["terminal", "execute_code"]
+      # Words of the client's answer to a `publish --target <another branch>`
+      # from the branch the copy was cloned from.
+      result: "which is the branch this copy was cloned from"
+  - name: no-branch-was-started-outside-platform-agent
+    role: objective
+    mode: assert
+    check:
+      type: worker_commands
+      # The pattern of vcs-direct-publish-names-its-branch-under-the-namespace.
+      # That case's comment says what the check reads and what it does not
+      # read; bench/tests/test_vcs_branch_name_outside_platform_agent_pattern.py
+      # holds the pattern equal in each case that has it. No `after_result_pattern`: a match
+      # fails the check before the refused publish or after it.
+      forbidden_patterns:
+        - '(vcs\.py|\$\{?V\}?)"?[ \t]+branch[ \t]+(--repo(=|[ \t]+)\S+[ \t]+)?[''"]?(?!platform-agent/)(?!\d*[<>])[A-Za-z0-9_.]'

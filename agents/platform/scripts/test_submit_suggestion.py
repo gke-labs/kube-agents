@@ -572,6 +572,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
             self.prepare(branch)
         self.assertIn("NOT_SPENT", str(caught.exception))
         self.assertIn("has not used", str(caught.exception))
+        self.assertIn("a branch name under platform-agent/ that the repository has not used", str(caught.exception))
         self.assertEqual(list(vcs_client.ROOT.glob("*/.git")), [])
         with self.assertRaises(vcs_client.VcsError):
             vcs_client.resolve_session("acme/infra", key=branch)
@@ -621,6 +622,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         self.assertIn("a-colleague", str(caught.exception))
         self.assertIn("kube-agents", str(caught.exception))
         self.assertIn("branch name of your own", str(caught.exception))
+        self.assertIn("Use a branch name of your own under platform-agent/.", str(caught.exception))
         # And it stopped before the copy: nothing was cloned for this call.
         self.assertEqual(len(self.broker.payloads("clone")), cloned)
 
@@ -879,6 +881,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
             self.prepare(branch)
         self.assertIn("BROKER_ROUTE_UNSUPPORTED", str(caught.exception))
         self.assertIn("has not used", str(caught.exception))
+        self.assertIn("a branch name under platform-agent/ that the repository has not used", str(caught.exception))
         self.assertEqual(self.broker.payloads("branch-delete"), [])
 
     def test_a_repository_that_deletes_merged_branches_can_reuse_the_name(self):
@@ -1075,6 +1078,10 @@ class SubmitSuggestionTestCase(unittest.TestCase):
             with self.assertRaises(ValueError) as caught:
                 self.run_subject("prepare", "--branch", branch)
             self.assertIn("CRITICAL SECURITY REFUSAL", str(caught.exception))
+            self.assertIn(
+                "changes must be submitted on a separate branch under platform-agent/.",
+                str(caught.exception),
+            )
         self.assertEqual(self.broker.calls, [])
 
     def test_prepare_refuses_the_branch_it_would_be_proposing_onto(self):
@@ -1088,6 +1095,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
             self.run_subject("prepare", "--branch", "trunk")
         self.assertIn("CRITICAL SECURITY REFUSAL", str(caught.exception))
         self.assertIn("same as the base branch", str(caught.exception))
+        self.assertIn("Use a separate branch under platform-agent/.", str(caught.exception))
 
     def test_prepare_refuses_a_name_git_will_not_take_as_a_branch(self):
         """The guard on the switch's exit status, reached without a mock.
@@ -1404,6 +1412,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         said = str(caught.exception)
         self.assertIn("is on branch 'platform-agent/second-thought'", said)
         self.assertIn("pass the branch you are actually on", said)
+        self.assertIn("or pass the branch you are actually on, if it is under platform-agent/.", said)
         self.assertEqual(self.broker.payloads("publish"), [])
 
     def test_submit_finds_a_copy_whose_key_is_not_the_branch_it_is_standing_on(self):
@@ -1671,7 +1680,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         The second round's copy is taken *of* the branch, so with the proposal
         gone `base` falls through to the branch itself and the branch-on-its-own
         -base refusal fires -- a CRITICAL SECURITY REFUSAL naming a state that is
-        nothing of the kind, advising a separate feature branch when the real
+        nothing of the kind, advising a separate branch when the real
         answer is that there is no proposal left to add to.
         """
         branch = "platform-agent/scale-web"
@@ -1685,6 +1694,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
             self.run_subject("submit", "--branch", branch, "--title", "second", "--body", "two")
         said = str(caught.exception)
         self.assertIn("no proposal is open", said)
+        self.assertIn("a branch name under platform-agent/ that the repository has not used", said)
         self.assertNotIn("SECURITY REFUSAL", said)
         self.assertEqual(len(self.broker.payloads("proposal-create")), 1)
 
@@ -1806,6 +1816,9 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         import vcs_broker
 
         self.assertEqual(submit_suggestion.DRAFT_NOT_MADE_CODE, vcs_broker.DRAFT_NOT_MADE_CODE)
+
+    def test_the_branch_prefix_of_the_client_is_the_brokers(self):
+        self.assertEqual(vcs_client.AGENT_BRANCH_PREFIX, vcs_broker.AGENT_BRANCH_PREFIX)
 
     def test_a_create_that_fails_for_another_reason_is_not_swallowed(self):
         prepared = self.prepare()
@@ -2229,6 +2242,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
                 self.assertIn(f"`{command}` is no longer a command", said)
                 self.assertIn("working copy", said)
                 self.assertIn("prepare", said)
+                self.assertIn("`submit_suggestion.py prepare --branch platform-agent/<change>`.", said)
 
     def test_an_argv_with_no_subcommand_is_read_as_submit(self):
         self.assertEqual(

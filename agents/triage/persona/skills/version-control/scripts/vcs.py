@@ -32,7 +32,7 @@ Every subcommand prints one JSON object on stdout.
     vcs.py clone https://github.com/acme/infra
     vcs.py log -n 20 -- inventory/clusters.yaml
     vcs.py annotate scripts/rotate-keys.sh
-    vcs.py branch fix/replicas
+    vcs.py branch platform-agent/raise-replicas
     vcs.py commit inventory/clusters.yaml -m 'raise replicas to 5'
     vcs.py publish
     vcs.py proposal create --title 'Raise replicas' --body 'Evening peak headroom.'
@@ -497,7 +497,9 @@ def build_parser() -> argparse.ArgumentParser:
     repo_option(status).set_defaults(run=verb_status)
 
     branch = verbs.add_parser("branch", help="list lines of development, or start one")
-    branch.add_argument("name", nargs="?", help="the branch to create or switch to")
+    branch.add_argument(
+        "name", nargs="?", help="the branch to create (under platform-agent/) or switch to"
+    )
     repo_option(branch).set_defaults(run=verb_branch)
 
     commit = verbs.add_parser("commit", help="record a revision locally")
@@ -517,7 +519,7 @@ def build_parser() -> argparse.ArgumentParser:
     publish.add_argument(
         "--advance",
         action="store_true",
-        help="this copy was cloned of a proposal branch to add to it; needs --target",
+        help="this copy was cloned of a proposal branch under platform-agent/ to add to it; needs --target",
     )
     repo_option(publish).set_defaults(run=verb_publish)
 

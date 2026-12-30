@@ -332,17 +332,18 @@ pass that name as `--repo`. The fork check compares the head repository with the
 `owner/name` path, not the host-qualified name.
 
 - **Scope.** Open pull requests that satisfy all three of: authored by the account the credential
-  authenticates as, a head branch starting with `platform-agent/` — written in code only by
-  `audit_report.group_branch_for`, and instructed rather than enforced for `submit-suggestion`,
-  whose `check_branch` rejects an empty or protected branch name and nothing more — and a head that
-  lives in the configured repository rather than a fork. Minus any carrying `agent:ignore`.
+  authenticates as, a head branch starting with `platform-agent/` — written in code by
+  `audit_report.group_branch_for` among others, and instructed for `submit-suggestion`, whose
+  `check_branch` rejects an empty or protected branch name and nothing more; the broker holds the
+  Platform Agent's `publish` to the prefix — and a head that lives in the configured repository
+  rather than a fork. Minus any carrying `agent:ignore`.
 
   The plan scoped on the branch prefix alone, which is attacker-chosen: anyone may fork the
   repository, push `platform-agent/anything`, and open a pull request from it. Every comment on that
   pull request would then be read as a request on the agent's own work. The author check is what
   closes it, the fork check is what stops a same-named branch on someone else's copy from standing
-  in for ours, and the prefix check remains because the agent also opens pull requests by hand
-  through `submit-suggestion` that are not conversations to watch.
+  in for ours, and the prefix check remains because a pull request that the agent opened from a
+  branch outside `platform-agent/` is not a conversation to watch.
 
 - **Self-identity** is `viewer_login()` — the account the GitHub credential authenticates as, asked
   once per tick and shared by the scope test and the marker scan. The plan used the pull request's

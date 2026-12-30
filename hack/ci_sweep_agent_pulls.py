@@ -36,8 +36,8 @@ the next project's mint and listing too. Every run writes a
 report beside the job's artifacts (write_report), which the CI health bot reads.
 
 Two conditions, both required: authored by the agent's bot, and the head
-branch in the repository itself rather than a fork. Not the branch name: the
-agent names its own branches when it pushes with git from its sandbox, and
+branch in the repository itself rather than a fork. Not the branch name: a
+branch name does not say who made the branch, and
 42 of the 60 pull requests open across the pool on 2026-10-01 carried no
 `platform-agent/` prefix (#2260). A pull request carrying `audit:remediation`
 is labelled `audit:stale-closed` before it is closed, which is how the fleet
@@ -450,9 +450,9 @@ def open_pulls(repo, authorization):
 def is_agent_pull_request(pull, repo, bot_login):
     """Authored by the agent's bot, from a branch in the repository itself.
 
-    Not the branch name: forge.py's prefix is a convention two skills follow
-    and the agent's own `git push` does not, so it is a read filter there and
-    no test of ownership here. A fork's branch is never the agent's.
+    Not the branch name: forge.py's prefix is a mark on a branch name and does
+    not say who made the branch, so it is a read filter there and no test of
+    ownership here. A fork's branch is never the agent's.
     """
     head = pull.get("head") or {}
     head_repo = (head.get("repo") or {}).get("full_name") or ""

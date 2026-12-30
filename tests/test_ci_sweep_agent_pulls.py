@@ -11,7 +11,7 @@ Five properties. First, ownership: the script holds a credential that can
 write pull requests, so "which pull requests are the agent's" is a security
 question. Two conditions: the agent's bot as author, and the head branch in the
 repository itself, because anyone who can fork can name a branch anything. Not
-the branch name -- the agent names its own branches when it pushes with git,
+the branch name -- a branch name does not say who made the branch,
 and the pool held 42 open bot pull requests off the prefix on 2026-10-01
 (#2260). An audit's pull request is labelled `audit:stale-closed` before its
 close, or the audit reads the close as a human's refusal (#2228).
