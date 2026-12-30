@@ -746,8 +746,10 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 		cond.Message = fmt.Sprintf("AgentProfile %q does not allow an unattended-mode tier", profile.Name)
 	// A script run at a Tier resource of the unattended mode names a cluster,
 	// or the gateway refuses it: the worker re-verifies a script run's
-	// credential with no tier table, so one with no cluster runs only at the
-	// built-in tier. The target is the profile's pin, or the cluster parameter.
+	// credential, and a worker before #9887 knows the built-in tier alone, so
+	// until a release whose worker reads its tier's rendered mode, one with no
+	// cluster runs only at the built-in tier. The target is the profile's pin,
+	// or the cluster parameter.
 	case sched.Spec.Script != "" && tier != agentv1alpha1.AgentProfileTierUnattended && profile.Spec.ClusterRef == nil && sched.Spec.Parameters["cluster"] == "":
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileDisallowed
 		cond.Message = fmt.Sprintf("AgentProfile %q runs scheduled work at tier %q, a Tier resource, and a script run there needs a cluster target; the profile is pinned to none and the schedule names no cluster", profile.Name, tier)

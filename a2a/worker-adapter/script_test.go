@@ -1540,10 +1540,39 @@ func TestAScriptRunAtACustomUnattendedTierNeedsThePodsRenderedMode(t *testing.T)
 	}
 }
 
-// The worker's mode value is the Tier CRD's (agentv1alpha1.TierModeUnattended), which the
-// operator renders; k8s-operator's test holds the two names equal from its side.
-func TestTheTierModeEnvIsTheOperatorsName(t *testing.T) {
-	if lib.EnvProfileTierMode != "A2A_PROFILE_TIER_MODE" || lib.ProfileTierModeUnattended != "unattended" {
-		t.Fatalf("env %q, value %q", lib.EnvProfileTierMode, lib.ProfileTierModeUnattended)
+// prepareScript hands the check the pod's own tier and rendered mode (#9887): the same custom-tier
+// credential is taken on a worker whose config carries the tier rendered unattended, and refused on
+// one with no mode or another, so the wiring, not just the rule, is what a test holds.
+func TestPrepareScriptChecksTheCredentialUnderThePodsTierAndMode(t *testing.T) {
+	kp, pub := signingKey(t)
+	root, check := scriptRoot(t)
+	writeScript(t, filepath.Join(root, "sw.sh"), "#!/bin/sh\necho ok\n", 0o755)
+	const custom = "opsauto"
+	c := taskcred.Claims{Task: "t1", Profile: pwProfile, Tier: custom, Pod: pwPod,
+		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: taskcred.AudienceCredentialProxy, Expires: time.Now().Add(10 * time.Minute),
+		Trigger: &taskcred.Trigger{Name: "schedule/stall-watch", Origin: lib.TriggerOriginBuiltin, Script: "stall-watch"}}
+	tok, err := taskcred.MintWith(kp, c, func(tier string) bool { return tier == custom || tier == taskcred.ReportTier })
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &held{offer: lib.DispatchMessage{TaskID: "t1"},
+		origin:     profileSubmission(t, "t1", "x", nil),
+		proxyToken: tok,
+		script:     &lib.DispatchScript{Name: "stall-watch", Path: lib.ScriptRoot + "sw.sh", TimeoutSeconds: 60}}
+	worker := func(tier, mode string) *profileWorker {
+		return &profileWorker{cfg: Config{PodName: pwPod, Profile: pwProfile},
+			pw: ProfileWorkerConfig{OneShot: true, TaskSigningKeys: pub, scriptCheck: check, Tier: tier, TierMode: mode}}
+	}
+	if sr, why := worker(custom, lib.ProfileTierModeUnattended).prepareScript(h, time.Minute); why != "" || sr == nil {
+		t.Fatalf("the pod's tier, rendered unattended: refused %q, want it taken", why)
+	}
+	for name, w := range map[string]*profileWorker{
+		"no mode":                  worker(custom, ""),
+		"interactive":              worker(custom, "interactive"),
+		"another tier, unattended": worker("other", lib.ProfileTierModeUnattended),
+	} {
+		if sr, why := w.prepareScript(h, time.Minute); sr != nil || why == "" {
+			t.Errorf("%s: the credential at %s was taken, want refused", name, custom)
+		}
 	}
 }

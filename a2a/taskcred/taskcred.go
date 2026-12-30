@@ -401,8 +401,10 @@ const ReportTier = "unattended"
 // (ReportOnly) and every shape kept off such a tier (RepoReadOnly,
 // ClaimsOnly, interactive and a scheduled run), so all of them read one
 // definition. It is never a claim: the broker reads the same tiers file
-// itself (agents/platform/scripts/tier_modes.py). taskcred has no tier table,
-// so a nil UnattendedMode knows ReportTier alone.
+// itself (agents/platform/scripts/tier_modes.py), and the worker's script-run
+// check reads its own tier's mode from the operator-rendered Job template
+// (#9887). taskcred has no tier table, so a nil UnattendedMode knows
+// ReportTier alone.
 type UnattendedMode func(tier string) bool
 
 // unattended is m's answer for tier, or the literal ReportTier when m is nil.
