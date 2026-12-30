@@ -237,7 +237,9 @@ class SequenceTest(unittest.TestCase):
 OWN_NUMBER = "123456789012"
 OTHER_NUMBER = "210987654321"
 DESCRIBE_COMMAND = ["gcloud", "projects", "describe", PROJECT, "--format=value(projectNumber)"]
-TASK_PROJECT_REFUSAL = (126, "", f"policy rule: caller.task-target: --project must be this task's project, {PROJECT}")
+# The credential shim's refusal as it prints it: the broker's message, then its rule on a line
+# of its own, exit EX_NOPERM (credential_proxy_client).
+TASK_PROJECT_REFUSAL = (77, "", f"--project must be this task's project, {PROJECT}\npolicy rule: caller.task-target\n")
 
 
 class ConfinedRunner(FakeRunner):
@@ -293,9 +295,8 @@ class HostByNumberTest(unittest.TestCase):
         record = member_record("prod-a", host=OTHER_NUMBER)
         result, _ = evaluate(record, [record], runner)
         self.assertEqual(runner.calls[-1][0], ["gcloud", "container", "fleet", "rolloutsequences", "list", f"--project={OTHER_NUMBER}", "--format=json"])
-        self.assertEqual(result["risks"], [])
-        (unknown,) = result["unknown"]
-        self.assertTrue(unknown.startswith(f"RolloutSequences of host project {OTHER_NUMBER} not read ("), unknown)
+        self.assertEqual((result["risks"], result["unknown"]), ([], []))
+        self.assertEqual(result["notes"], [rule.NOTE_HOST_OUTSIDE.format(host=OTHER_NUMBER)])
 
     def test_a_host_named_by_id_makes_no_number_read(self):
         runner = FakeRunner({HOST: (0, recorded_list(), "")})
@@ -316,7 +317,9 @@ class HostByNumberTest(unittest.TestCase):
                 record = member_record("prod-a", host=OWN_NUMBER)
                 result, _ = evaluate(record, [record], runner)
                 self.assertIn(f"--project={OWN_NUMBER}", runner.calls[-1][0])
+                # The broker refuses the number, but the host may be the own project: no note.
                 self.assertEqual(len(result["unknown"]), 1)
+                self.assertEqual(result["notes"], [])
 
     def test_a_record_without_a_self_link_makes_no_number_read(self):
         runner = ConfinedRunner((0, recorded_list(), ""))
@@ -372,6 +375,46 @@ class OrchestrationSopQuotesTheRule(unittest.TestCase):
 
     def test_the_sop_carries_the_declared_precheck_line(self):
         self.assertIn(SOP_PRECHECK_LINE, self.sop)
+
+
+class HostOutsideTheProjectTest(unittest.TestCase):
+    """On profile work a fleet host in another project is refused by the broker; the rule says
+    so in its own note (accepted at the flip, #10294). Any other failed read is still unknown,
+    and nothing moves the verdict."""
+
+    def test_a_refused_host_in_another_project_is_a_note(self):
+        runner = ConfinedRunner((0, recorded_list(), ""))
+        record = member_record("prod-a", host="fleet-host")
+        result, _ = evaluate(record, [record], runner)
+        self.assertEqual(result, {"blocking": [], "risks": [], "unknown": [],
+                                  "notes": [rule.NOTE_HOST_OUTSIDE.format(host="fleet-host")]})
+        self.assertEqual(rule.NOTE_HOST_OUTSIDE.format(host="fleet-host"),
+                         "fleet host project fleet-host not read: outside this cluster's project")
+
+    def test_another_failure_of_that_read_stays_unknown(self):
+        cases = {
+            "another rule": (77, "", "denied\npolicy rule: caller.task-credential\n"),
+            "the rule named mid-line": (1, "", "ERROR: see policy rule: caller.task-target later"),
+            "the rule not at a line start": (1, "", "ERROR: quoted policy rule: caller.task-target"),
+            "permission denied": (1, "", "ERROR: (gcloud) PERMISSION_DENIED"),
+        }
+        record = member_record("prod-a", host="fleet-host")
+        for name, answer in cases.items():
+            with self.subTest(name):
+                result, _ = evaluate(record, [record], FakeRunner({"fleet-host": answer}))
+                self.assertEqual(result["notes"], [])
+                (unknown,) = result["unknown"]
+                self.assertTrue(unknown.startswith("RolloutSequences of host project fleet-host not read ("), unknown)
+
+    def test_a_refusal_of_the_own_project_stays_unknown(self):
+        # The broker never refuses the task's own project; if it did, the note would be false.
+        record = member_record("prod-a", host=PROJECT)
+        result, _ = evaluate(record, [record], FakeRunner({PROJECT: TASK_PROJECT_REFUSAL}))
+        self.assertEqual(result["notes"], [])
+        self.assertEqual(len(result["unknown"]), 1)
+
+    def test_the_rule_still_cannot_block(self):
+        self.assertFalse(rule.CAN_BLOCK)
 
 
 if __name__ == "__main__":
