@@ -186,8 +186,9 @@ func incidentThread(key string) (incidentAddress, bool) {
 // route store, the conversation names no thread, no report is stored, or
 // the lookup fails. A failed lookup is logged and the turn goes on without
 // the report, as the hook's does: a reply the agent has to find its way
-// back from beats one it never answers (when that lookup was the relayed
-// `a2a-triage` read below, the relayed report is still attached as before).
+// back from beats one it never answers (a failed relayed `a2a-triage` read
+// keeps the relayed report, and a failed scan of remaining addresses judges
+// the reply against the first stored report).
 //
 // An `apply` (lib.IsIncidentApply) acts only on a report that offers a fix
 // (lib.IncidentOffersFix):
@@ -262,7 +263,9 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		// before deciding from the first row alone.
 		// The scan resumes after the first row's address: every address
 		// before it held no row, and its own row offers no fix.
-		if incident, at, found := b.findIncident(ctx, env, sessionID, addrsAfter(addrs, addr), offersFix); found {
+		if incident, at, found := b.findIncidentWithLog(ctx, env, sessionID, addrsAfter(addrs, addr),
+			"remaining incident addresses not read; the reply is judged against the first stored report",
+			offersFix); found {
 			first, addr = incident, at
 		} else if lib.IsIncidentApply(prompt, first.report) {
 			return b.refuseIncidentApply(env, sessionID, key, first.source, prompt)
